@@ -1,0 +1,407 @@
+"""Unit tests for `lcb.py validate` and `lcb.py pack` subsystems."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import tarfile
+import zipfile
+from pathlib import Path
+
+from conftest import REPO_ROOT, SCHEMAS_DIR, init_git_repo
+from lib.git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_POLICY_FAIL
+
+
+def _write_skill(
+    repo: Path,
+    name: str,
+    *,
+    fm_name: str | None = None,
+    description: str = "Use when auditing multi-file invariants before structural edits.",
+    body: str = "# Sample Skill\n\nRun `python3 scripts/lcb.py validate --strict`.\n",
+    extra_refs: dict[str, str] | None = None,
+) -> Path:
+    skill_dir = repo / "skills" / name
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    actual_fm_name = name if fm_name is None else fm_name
+    content = (
+        f"---\n"
+        f"name: {actual_fm_name}\n"
+        f"description: >-\n"
+        f"  {description}\n"
+        f"---\n\n"
+        f"{body}"
+    )
+    skill_path = skill_dir / "SKILL.md"
+    skill_path.write_text(content, encoding="utf-8")
+    if extra_refs:
+        for rel, ref_content in extra_refs.items():
+            ref_path = skill_dir / "references" / rel
+            ref_path.parent.mkdir(parents=True, exist_ok=True)
+            ref_path.write_text(ref_content, encoding="utf-8")
+    return skill_path
+
+
+def _make_valid_plugin_repo(base: Path) -> Path:
+    repo = init_git_repo(
+        base,
+        files={
+            "plugin.json": json.dumps(
+                {
+                    "name": "lcb-sample",
+                    "version": "0.1.0",
+                    "description": "Sample LCB test plugin.",
+                },
+                indent=2,
+            )
+            + "\n",
+            "README.md": "# Sample Plugin\n",
+            "LICENSE": "Apache-2.0\n",
+            "SUPPORT.md": "# Support\n",
+            "scripts/lcb.py": "#!/usr/bin/env python3\nimport json\nfrom lib.helper import ok\n",
+            "scripts/lib/__init__.py": "",
+            "scripts/lib/helper.py": "import pathlib\n\ndef ok() -> bool:\n    return True\n",
+            "schemas/pack_manifest.schema.json": (SCHEMAS_DIR / "pack_manifest.schema.json").read_text(
+                encoding="utf-8"
+            ),
+        },
+    )
+    return repo
+
+
+def test_validate_real_repo_strict_passes(run_lcb) -> None:
+    res = run_lcb("--repo", str(REPO_ROOT), "validate", "--strict")
+    assert res.returncode == EXIT_OK, res.stdout + res.stderr
+    assert res.stderr == ""
+    payload = json.loads(res.stdout)
+    assert payload["ok"] is True
+    assert payload["errors"] == []
+    assert payload["scripts_checked"] >= 6
+    assert payload["adapters_checked"] >= 6
+
+
+def test_validate_zero_skills_warning_vs_require_skills(run_lcb, tmp_path: Path) -> None:
+    repo = _make_valid_plugin_repo(tmp_path / "no-skills")
+    res = run_lcb("--repo", str(repo), "validate", "--strict")
+    assert res.returncode == EXIT_OK
+    payload = json.loads(res.stdout)
+    assert payload["ok"] is True
+    assert payload["skills_checked"] == 0
+    assert any(w["code"] == "no_skills_found" for w in payload["warnings"])
+
+    req_res = run_lcb("--repo", str(repo), "validate", "--require-skills")
+    assert req_res.returncode == EXIT_POLICY_FAIL
+    req_payload = json.loads(req_res.stdout)
+    assert req_payload["ok"] is False
+    assert any(e["code"] == "no_skills_found" for e in req_payload["errors"])
+
+
+def test_validate_rejects_plugin_schema_and_bad_manifest(run_lcb, tmp_path: Path) -> None:
+    repo = _make_valid_plugin_repo(tmp_path / "bad-manifest")
+    (repo / "plugin.json").write_text(
+        json.dumps(
+            {
+                "$schema": "https://example.com/plugin.schema.json",
+                "name": "lcb-sample",
+                "version": "0.1.0",
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = run_lcb("--repo", str(repo), "validate")
+    assert res.returncode == EXIT_POLICY_FAIL
+    codes = {e["code"] for e in json.loads(res.stdout)["errors"]}
+    assert "schema_key_forbidden" in codes
+
+    (repo / "plugin.json").write_text(json.dumps({"name": "Bad_Plugin_Name"}), encoding="utf-8")
+    res_bad_name = run_lcb("--repo", str(repo), "validate")
+    assert res_bad_name.returncode == EXIT_POLICY_FAIL
+    assert "invalid_plugin_name" in {e["code"] for e in json.loads(res_bad_name.stdout)["errors"]}
+
+
+def test_validate_skill_frontmatter_size_and_word_budgets(run_lcb, tmp_path: Path) -> None:
+    repo = _make_valid_plugin_repo(tmp_path / "skill-rules")
+    _write_skill(
+        repo,
+        "lcb-valid-skill",
+        body=(
+            "# Valid Skill\n\n"
+            "See [reference guide](references/guide.md#deep-checks) and [self](#valid-skill).\n\n"
+            "Contact ops@example.com or inspect `@skills/lcb-valid-skill/SKILL.md`.\n\n"
+            "```bash\n"
+            "# @path/to/ignored-inside-fence.md\n"
+            "python3 scripts/lcb.py validate --strict\n"
+            "```\n"
+        ),
+        extra_refs={"guide.md": "# Reference\n\n## Deep Checks\n\nAll good.\n"},
+    )
+    ok_res = run_lcb("--repo", str(repo), "validate", "--strict")
+    assert ok_res.returncode == EXIT_OK, ok_res.stdout
+    ok_payload = json.loads(ok_res.stdout)
+    assert ok_payload["skills_checked"] == 1
+    assert ok_payload["warnings"] == []
+
+    # Description >500 chars warns in non-strict and fails in --strict; >1024 always fails.
+    long_550 = "Use when " + ("coupled modules require verification " * 16)
+    assert 500 < len(long_550) <= 1024
+    _write_skill(repo, "lcb-valid-skill", description=long_550)
+    assert run_lcb("--repo", str(repo), "validate").returncode == EXIT_OK
+    strict_desc = run_lcb("--repo", str(repo), "validate", "--strict")
+    assert strict_desc.returncode == EXIT_POLICY_FAIL
+    assert "description_exceeds_strict_limit" in {
+        e["code"] for e in json.loads(strict_desc.stdout)["errors"]
+    }
+
+    # First-person and workflow-summary leaks fail.
+    _write_skill(
+        repo,
+        "lcb-valid-skill",
+        description="Use when I refactor code. Step 1: run triage, then run verify.",
+    )
+    leak_res = run_lcb("--repo", str(repo), "validate")
+    assert leak_res.returncode == EXIT_POLICY_FAIL
+    leak_codes = {e["code"] for e in json.loads(leak_res.stdout)["errors"]}
+    assert "description_first_person" in leak_codes
+    assert "description_workflow_leak" in leak_codes
+
+    # Body >= 24,000 bytes fails --strict.
+    _write_skill(
+        repo,
+        "lcb-valid-skill",
+        description="Use when checking byte limits on skill payloads.",
+        body="# Large\n\n" + ("x" * 24_050) + "\n",
+    )
+    big_bytes = run_lcb("--repo", str(repo), "validate", "--strict")
+    assert big_bytes.returncode == EXIT_POLICY_FAIL
+    assert "body_exceeds_24k_bytes" in {e["code"] for e in json.loads(big_bytes.stdout)["errors"]}
+
+    # Word budget: 420 words warns without failing --strict; 460 words fails --strict.
+    words_420 = " ".join(["token"] * 420)
+    _write_skill(
+        repo,
+        "lcb-valid-skill",
+        description="Use when validating word budget targets.",
+        body=f"# Budget\n\n{words_420}\n",
+    )
+    warn_420 = run_lcb("--repo", str(repo), "validate", "--strict")
+    assert warn_420.returncode == EXIT_OK
+    assert any(w["code"] == "body_exceeds_word_target" for w in json.loads(warn_420.stdout)["warnings"])
+
+    words_460 = " ".join(["token"] * 460)
+    _write_skill(
+        repo,
+        "lcb-valid-skill",
+        description="Use when validating strict word budget ceilings.",
+        body=f"# Budget\n\n{words_460}\n",
+    )
+    fail_460 = run_lcb("--repo", str(repo), "validate", "--strict")
+    assert fail_460.returncode == EXIT_POLICY_FAIL
+    assert "body_exceeds_word_budget" in {e["code"] for e in json.loads(fail_460.stdout)["errors"]}
+
+
+def test_validate_broken_links_at_loads_and_collisions(run_lcb, tmp_path: Path) -> None:
+    repo = _make_valid_plugin_repo(tmp_path / "links-at")
+    _write_skill(
+        repo,
+        "lcb-links",
+        body=(
+            "# Links\n\n"
+            "Broken file [missing](references/nope.md) and bad anchor [bad](references/guide.md#nope).\n"
+            "Force load @skills/lcb-links/SKILL.md and @path/to/file.md.\n"
+        ),
+        extra_refs={"guide.md": "# Guide\n\n## Real Section\n\nOk.\n"},
+    )
+    res = run_lcb("--repo", str(repo), "validate")
+    assert res.returncode == EXIT_POLICY_FAIL
+    codes = [e["code"] for e in json.loads(res.stdout)["errors"]]
+    assert codes.count("broken_relative_link") == 2
+    assert "at_force_load" in codes
+
+    # Clean skill tested against collision lists (txt + json + builtin).
+    _write_skill(repo, "lcb-links", body="# Clean\n\nValid text.\n")
+    txt_list = tmp_path / "collisions.txt"
+    txt_list.write_text("# comment\nlcb-links\n", encoding="utf-8")
+    col_txt = run_lcb("--repo", str(repo), "validate", "--collision-list", str(txt_list))
+    assert col_txt.returncode == EXIT_POLICY_FAIL
+    assert "skill_collision" in {e["code"] for e in json.loads(col_txt.stdout)["errors"]}
+
+    json_list = tmp_path / "collisions.json"
+    json_list.write_text(json.dumps({"skills": ["lcb-links"]}), encoding="utf-8")
+    col_json = run_lcb("--repo", str(repo), "validate", "--collision-list", str(json_list))
+    assert col_json.returncode == EXIT_POLICY_FAIL
+    assert "skill_collision" in {e["code"] for e in json.loads(col_json.stdout)["errors"]}
+
+    missing_list = run_lcb("--repo", str(repo), "validate", "--collision-list", str(tmp_path / "absent.json"))
+    assert missing_list.returncode == EXIT_CLI_ERROR
+
+    _write_skill(repo, "brainstorming", body="# Collide\n\nValid text.\n")
+    col_builtin = run_lcb("--repo", str(repo), "validate", "--collision-list", "builtin")
+    assert col_builtin.returncode == EXIT_POLICY_FAIL
+    assert "skill_collision" in {e["code"] for e in json.loads(col_builtin.stdout)["errors"]}
+
+
+def test_validate_ast_stdlib_only_root_files_and_symlink_escapes(run_lcb, tmp_path: Path) -> None:
+    repo = _make_valid_plugin_repo(tmp_path / "ast-root")
+    (repo / "scripts" / "lib" / "bad_third_party.py").write_text(
+        "import requests\nfrom yaml import safe_load\n",
+        encoding="utf-8",
+    )
+    res_ast = run_lcb("--repo", str(repo), "validate")
+    assert res_ast.returncode == EXIT_POLICY_FAIL
+    ast_errors = [e for e in json.loads(res_ast.stdout)["errors"] if e["code"] == "non_stdlib_import"]
+    assert {e["module"] for e in ast_errors} == {"requests", "yaml"}
+    (repo / "scripts" / "lib" / "bad_third_party.py").unlink()
+
+    for forbidden in ("AGENTS.md", "GEMINI.md", "hooks/hooks.json"):
+        target = repo / forbidden
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("forbidden\n", encoding="utf-8")
+        res_forb = run_lcb("--repo", str(repo), "validate")
+        assert res_forb.returncode == EXIT_POLICY_FAIL
+        assert "forbidden_root_file" in {e["code"] for e in json.loads(res_forb.stdout)["errors"]}
+        target.unlink()
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret\n", encoding="utf-8")
+    escape_link = repo / "escape.txt"
+    escape_link.symlink_to(outside)
+    res_sym = run_lcb("--repo", str(repo), "validate")
+    assert res_sym.returncode == EXIT_POLICY_FAIL
+    assert "symlink_escape" in {e["code"] for e in json.loads(res_sym.stdout)["errors"]}
+
+
+def test_pack_unverified_gate_overwrite_refusal_and_allowlist(run_lcb, tmp_path: Path) -> None:
+    repo = _make_valid_plugin_repo(tmp_path / "pack-src")
+    _write_skill(
+        repo,
+        "lcb-sample-skill",
+        extra_refs={"notes.md": "# Notes\n\nReferenced file.\n"},
+    )
+    # Create excluded repo content that must never enter the packed bundle.
+    (repo / "tests" / "unit").mkdir(parents=True)
+    (repo / "tests" / "unit" / "test_ignore.py").write_text("assert True\n", encoding="utf-8")
+    (repo / ".lcb").mkdir()
+    (repo / ".lcb" / "scope.json").write_text("{}", encoding="utf-8")
+    (repo / "scripts" / "lib" / "__pycache__").mkdir()
+    (repo / "scripts" / "lib" / "__pycache__" / "helper.cpython-314.pyc").write_bytes(b"pyc")
+    (repo / "adapters" / "antigravity").mkdir(parents=True)
+    (repo / "adapters" / "antigravity" / "hooks.json").write_text('{"lcb":{}}\n', encoding="utf-8")
+
+    # Unverified targets fail without --allow-unverified.
+    for target in ("claude", "codex", "all"):
+        out = tmp_path / f"fail-{target}"
+        res = run_lcb("--repo", str(repo), "pack", "--target", target, "--output", str(out))
+        assert res.returncode == EXIT_POLICY_FAIL
+        assert json.loads(res.stdout)["code"] == "unverified_target"
+        assert not out.exists()
+
+    # Claude succeeds with --allow-unverified and records unverified status.
+    (repo / "adapters" / "claude" / ".claude-plugin").mkdir(parents=True)
+    (repo / "adapters" / "claude" / ".claude-plugin" / "plugin.json").write_text(
+        '{"name":"lcb-sample","version":"0.1.0","skills":"./skills/"}\n',
+        encoding="utf-8",
+    )
+    cl_out = tmp_path / "claude-bundle"
+    cl_res = run_lcb(
+        "--repo",
+        str(repo),
+        "pack",
+        "--target",
+        "claude",
+        "--output",
+        str(cl_out),
+        "--allow-unverified",
+    )
+    assert cl_res.returncode == EXIT_OK, cl_res.stdout
+    cl_payload = json.loads(cl_res.stdout)
+    assert cl_payload["unverified"] is True
+    assert cl_payload["verification_status"] == "unverified"
+    assert (cl_out / ".claude-plugin" / "plugin.json").is_file()
+    cl_manifest = json.loads((cl_out / "pack_manifest.json").read_text(encoding="utf-8"))
+    assert cl_manifest["verification_status"] == "unverified"
+    assert cl_manifest["unverified"] is True
+
+    # Antigravity stages hooks.json -> bundle root and enforces allowlist/exclusions.
+    ag_out = tmp_path / "agy-bundle"
+    ag_res = run_lcb("--repo", str(repo), "pack", "--target", "antigravity", "--output", str(ag_out))
+    assert ag_res.returncode == EXIT_OK, ag_res.stdout
+    ag_payload = json.loads(ag_res.stdout)
+    assert ag_payload["unverified"] is False
+    assert ag_payload["verification_status"] == "probed"
+    assert (ag_out / "hooks.json").is_file()
+    assert (ag_out / "skills" / "lcb-sample-skill" / "references" / "notes.md").is_file()
+    assert not (ag_out / "tests").exists()
+    assert not (ag_out / ".lcb").exists()
+    assert not (ag_out / ".git").exists()
+    assert not (ag_out / "scripts" / "lib" / "__pycache__").exists()
+
+    # Refuses existing --output destination.
+    dup_res = run_lcb("--repo", str(repo), "pack", "--target", "antigravity", "--output", str(ag_out))
+    assert dup_res.returncode == EXIT_POLICY_FAIL
+    assert json.loads(dup_res.stdout)["code"] == "output_exists"
+
+    # Fails if validate --strict fails without creating output.
+    (repo / "plugin.json").write_text('{"$schema":"bad","name":"lcb-sample"}', encoding="utf-8")
+    bad_out = tmp_path / "never-created"
+    bad_res = run_lcb("--repo", str(repo), "pack", "--target", "bare", "--output", str(bad_out))
+    assert bad_res.returncode == EXIT_POLICY_FAIL
+    assert json.loads(bad_res.stdout)["code"] == "validation_failed"
+    assert not bad_out.exists()
+
+
+def test_pack_reproducible_zip_and_targz_and_skill_hash_parity(run_lcb, tmp_path: Path) -> None:
+    repo = _make_valid_plugin_repo(tmp_path / "repro-src")
+    skill_path = _write_skill(
+        repo,
+        "lcb-repro",
+        extra_refs={"detail.md": "# Detail\n\nContent.\n"},
+    )
+    expected_sha = hashlib.sha256(skill_path.read_bytes()).hexdigest()
+
+    zip1 = tmp_path / "bundle-one.zip"
+    zip2 = tmp_path / "bundle-two.zip"
+    r1 = run_lcb("--repo", str(repo), "pack", "--target", "bare", "--output", str(zip1), "--format", "zip")
+    r2 = run_lcb("--repo", str(repo), "pack", "--target", "bare", "--output", str(zip2), "--format", "zip")
+    assert r1.returncode == EXIT_OK and r2.returncode == EXIT_OK
+    p1 = json.loads(r1.stdout)
+    p2 = json.loads(r2.stdout)
+    assert p1["archive_sha256"] == p2["archive_sha256"]
+    assert hashlib.sha256(zip1.read_bytes()).hexdigest() == p1["archive_sha256"]
+    assert zip1.read_bytes() == zip2.read_bytes()
+    assert p1["verified_skill_hashes"] == {"skills/lcb-repro/SKILL.md": expected_sha}
+
+    with zipfile.ZipFile(zip1, "r") as zf:
+        names = zf.namelist()
+        assert names == sorted(names, key=lambda s: s.encode("utf-8"))
+        for info in zf.infolist():
+            assert info.date_time == (1980, 1, 1, 0, 0, 0)
+            perm = (info.external_attr >> 16) & 0o777
+            if info.filename == "scripts/lcb.py":
+                assert perm == 0o755
+            else:
+                assert perm == 0o644
+
+    tgz1 = tmp_path / "bundle-one.tar.gz"
+    tgz2 = tmp_path / "bundle-two.tar.gz"
+    t1 = run_lcb("--repo", str(repo), "pack", "--target", "bare", "--output", str(tgz1), "--format", "tar.gz")
+    t2 = run_lcb("--repo", str(repo), "pack", "--target", "bare", "--output", str(tgz2), "--format", "tar.gz")
+    assert t1.returncode == EXIT_OK and t2.returncode == EXIT_OK
+    tp1 = json.loads(t1.stdout)
+    tp2 = json.loads(t2.stdout)
+    assert tp1["archive_sha256"] == tp2["archive_sha256"]
+    assert hashlib.sha256(tgz1.read_bytes()).hexdigest() == tp1["archive_sha256"]
+    assert tgz1.read_bytes() == tgz2.read_bytes()
+    assert tp1["verified_skill_hashes"] == {"skills/lcb-repro/SKILL.md": expected_sha}
+
+    with tarfile.open(tgz1, "r:gz") as tf:
+        members = tf.getmembers()
+        mnames = [m.name for m in members]
+        assert mnames == sorted(mnames, key=lambda s: s.encode("utf-8"))
+        for m in members:
+            assert m.mtime == 0
+            assert m.uid == 0
+            assert m.gid == 0
+            assert m.mode in (0o644, 0o755)
+        skill_data = tf.extractfile("skills/lcb-repro/SKILL.md")
+        assert skill_data is not None
+        assert hashlib.sha256(skill_data.read()).hexdigest() == expected_sha
