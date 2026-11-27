@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lcb.local/schemas/pack_manifest.schema.json",
+  "title": "LCB Pack Manifest",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "name",
+    "version",
+    "target",
+    "verified_skill_hashes"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "target": {
+      "type": "string",
+      "enum": ["bare", "antigravity", "gemini", "opencode", "claude", "codex", "all"]
+    },
+    "format": {
+      "type": "string",
+      "enum": ["dir", "zip", "tar.gz"]
+    },
+    "unverified": {
+      "type": "boolean"
+    },
+    "allow_unverified": {
+      "type": "boolean"
+    },
+    "bundle_dir": {
+      "type": ["string", "null"]
+    },
+    "archive_path": {
+      "type": ["string", "null"]
+    },
+    "archive_sha256": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "sha256", "mode"],
+        "properties": {
+          "path": { "type": "string" },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "mode": { "type": "string" }
+        },
+        "additionalProperties": true
+      }
+    },
+    "verified_skill_hashes": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+      }
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "additionalProperties": true
+}

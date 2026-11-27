@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lcb.local/schemas/guard_result.schema.json",
+  "title": "LCB Guard Result",
+  "$comment": "Models CLI, git-hook, and CI JSON reports from `lcb.py guard`. Hook modes (`hook-pretool`, `hook-stop`) emit host hook decision objects (`{decision, reason?}`).",
+  "type": "object",
+  "required": [
+    "ok",
+    "violations",
+    "nontest_count",
+    "test_count",
+    "verify_fresh",
+    "tree_hash"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["cli", "pre-commit", "pre-push", "ci", "hook-pretool", "hook-stop"]
+    },
+    "violations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["code", "message"],
+        "properties": {
+          "code": { "type": "string" },
+          "message": { "type": "string" },
+          "path": { "type": ["string", "null"] }
+        },
+        "additionalProperties": true
+      }
+    },
+    "nontest_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "test_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "nontest_files": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "test_files": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "changed_files": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "verify_fresh": {
+      "type": "boolean"
+    },
+    "tree_hash": {
+      "type": ["string", "null"]
+    },
+    "scope_path": {
+      "type": ["string", "null"]
+    },
+    "receipt_path": {
+      "type": ["string", "null"]
+    }
+  },
+  "additionalProperties": true
+}

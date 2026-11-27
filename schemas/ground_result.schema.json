@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lcb.local/schemas/ground_result.schema.json",
+  "title": "LCB Ground Result",
+  "type": "object",
+  "required": [
+    "ok",
+    "tsc_checked"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "citations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["target", "exists"],
+        "properties": {
+          "target": { "type": "string" },
+          "exists": { "type": "boolean" },
+          "kind": { "type": ["string", "null"] },
+          "method": { "type": ["string", "null"] },
+          "path": { "type": ["string", "null"] },
+          "symbol": { "type": ["string", "null"] },
+          "line": { "type": ["integer", "null"] },
+          "end_line": { "type": ["integer", "null"] },
+          "reason": { "type": ["string", "null"] }
+        },
+        "additionalProperties": true
+      }
+    },
+    "diff_drift": {
+      "type": ["object", "null"],
+      "properties": {
+        "base_ref": { "type": "string" },
+        "changed_source_files": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "removed_or_renamed_symbols": {
+          "type": "array"
+        },
+        "stale_mentions": {
+          "type": "array"
+        },
+        "missing_files": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      },
+      "additionalProperties": true
+    },
+    "links": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["source_file", "target", "ok"],
+        "properties": {
+          "source_file": { "type": "string" },
+          "target": { "type": "string" },
+          "line": { "type": ["integer", "null"] },
+          "ok": { "type": "boolean" },
+          "reason": { "type": ["string", "null"] }
+        },
+        "additionalProperties": true
+      }
+    },
+    "tsc_checked": {
+      "type": "boolean"
+    },
+    "tsc_ok": {
+      "type": ["boolean", "null"]
+    },
+    "tsc_projects": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "tsc_diagnostics": {
+      "type": "array"
+    },
+    "errors": {
+      "type": "array"
+    }
+  },
+  "additionalProperties": true
+}

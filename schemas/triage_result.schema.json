@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lcb.local/schemas/triage_result.schema.json",
+  "title": "LCB Triage Result",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "targets",
+    "base_ref",
+    "lane",
+    "stop_criteria_triggered"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "exit_code": {
+      "type": "integer"
+    },
+    "targets": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "base_ref": {
+      "type": "string"
+    },
+    "lane": {
+      "type": "string",
+      "enum": ["direct", "plan", "wave", "stop_for_human"]
+    },
+    "raw_churn": {
+      "type": ["integer", "object"]
+    },
+    "source_churn": {
+      "type": ["integer", "object"]
+    },
+    "hotspot_percentile": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "temporal_coupling": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "cochanges", "ratio"],
+        "properties": {
+          "path": { "type": "string" },
+          "cochanges": { "type": "integer", "minimum": 0 },
+          "ratio": { "type": "number", "minimum": 0, "maximum": 1 }
+        },
+        "additionalProperties": true
+      }
+    },
+    "packages": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "cross_package_imports": {
+      "type": "array"
+    },
+    "entrypoint_fan_in": {
+      "type": ["integer", "object"]
+    },
+    "stop_criteria_triggered": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "scope_path": {
+      "type": ["string", "null"]
+    },
+    "scope": {
+      "$ref": "scope.schema.json"
+    },
+    "dry_run": {
+      "type": "boolean"
+    }
+  },
+  "additionalProperties": true
+}

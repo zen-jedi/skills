@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lcb.local/schemas/scope.schema.json",
+  "title": "LCB Scope Lock (.lcb/scope.json)",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "allowed_paths",
+    "locked_test_paths",
+    "max_nontest_files",
+    "lane",
+    "base_ref",
+    "verification_cmd",
+    "created_at",
+    "stop_criteria_triggered",
+    "wave_id"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "allowed_paths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "locked_test_paths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "locked_tests_base_ref": {
+      "type": ["string", "null"],
+      "description": "Resolved commit SHA pinned by `lcb.py scope lock-tests` after characterization tests commit."
+    },
+    "max_nontest_files": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "lane": {
+      "type": "string",
+      "enum": ["direct", "plan", "wave", "stop_for_human"]
+    },
+    "base_ref": {
+      "type": "string",
+      "minLength": 1
+    },
+    "verification_cmd": {
+      "type": ["string", "null"]
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "updated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "stop_criteria_triggered": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "wave_id": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    }
+  },
+  "additionalProperties": true
+}

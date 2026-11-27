@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lcb.local/schemas/verify_receipt.schema.json",
+  "title": "LCB Verification Receipt (.lcb/verify_receipt.json)",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "cmd",
+    "exit_code",
+    "passed",
+    "tree_hash",
+    "pre_tree_hash",
+    "head_sha",
+    "cwd",
+    "started_at",
+    "finished_at",
+    "duration_ms"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "cmd": {
+      "type": ["array", "string"],
+      "items": {
+        "type": "string"
+      }
+    },
+    "exit_code": {
+      "type": "integer"
+    },
+    "passed": {
+      "type": "boolean"
+    },
+    "tree_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40,64}$"
+    },
+    "pre_tree_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40,64}$"
+    },
+    "post_tree_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40,64}$"
+    },
+    "tree_mutated": {
+      "type": "boolean"
+    },
+    "allow_tree_mutation": {
+      "type": "boolean"
+    },
+    "head_sha": {
+      "type": ["string", "null"]
+    },
+    "cwd": {
+      "type": "string",
+      "minLength": 1
+    },
+    "started_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "finished_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "duration_ms": {
+      "type": "number",
+      "minimum": 0
+    },
+    "output_tail": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": true
+}

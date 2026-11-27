@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""LCB (Large Codebase) Tier 0 CLI entrypoint (Python 3 stdlib only)."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from lib import ground, guard, pack, triage, worktree  # noqa: E402
+from lib.git_ops import (  # noqa: E402
+    EXIT_CLI_ERROR,
+    EXIT_INTERNAL,
+    LcbError,
+    diag,
+    json_emit,
+)
+
+
+class LcbArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that converts CLI usage errors into structured LcbError (exit 2)."""
+
+    def error(self, message: str) -> None:
+        raise LcbError(
+            message,
+            EXIT_CLI_ERROR,
+            code="cli_error",
+            details={"prog": self.prog},
+        )
+
+
+def _attach_global_options(parser: argparse.ArgumentParser, *, is_root: bool) -> None:
+    """Attach --repo and --pretty to root and every subparser without clobbering."""
+    existing = {opt for action in parser._actions for opt in action.option_strings}
+    repo_default = "." if is_root else argparse.SUPPRESS
+    pretty_default = False if is_root else argparse.SUPPRESS
+
+    if "--repo" not in existing:
+        parser.add_argument(
+            "--repo",
+            default=repo_default,
+            help="Target git repository path (default: .)",
+        )
+    if "--pretty" not in existing:
+        parser.add_argument(
+            "--pretty",
+            action="store_true",
+            default=pretty_default,
+            help="Pretty-print JSON output",
+        )
+
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for child in action.choices.values():
+                _attach_global_options(child, is_root=False)
+
+
+def build_parser() -> LcbArgumentParser:
+    """Construct the root CLI parser and register all subsystem subparsers."""
+    parser = LcbArgumentParser(
+        prog="lcb.py",
+        description="Autonomous, harness-independent large-codebase CLI sensors.",
+    )
+    subparsers = parser.add_subparsers(
+        dest="command",
+        metavar="<command>",
+        parser_class=LcbArgumentParser,
+    )
+
+    for module in (triage, guard, ground, worktree, pack):
+        module.register_subparsers(subparsers)
+
+    _attach_global_options(parser, is_root=True)
+    return parser
+
+
+def _detect_pretty_flag(argv: Sequence[str]) -> bool:
+    """Inspect argv prior to `--` so CLI parse errors respect `--pretty`."""
+    try:
+        cutoff = argv.index("--")
+    except ValueError:
+        cutoff = len(argv)
+    return "--pretty" in argv[:cutoff]
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the LCB CLI and emit JSON results or structured JSON errors."""
+    argv_list = list(sys.argv[1:] if argv is None else argv)
+    pretty = _detect_pretty_flag(argv_list)
+
+    try:
+        parser = build_parser()
+        args = parser.parse_args(argv_list)
+        pretty = bool(getattr(args, "pretty", pretty))
+
+        handler = getattr(args, "func", None)
+        if handler is None:
+            raise LcbError(
+                "Missing subcommand. Run with --help for usage.",
+                EXIT_CLI_ERROR,
+                code="missing_subcommand",
+            )
+        return int(handler(args))
+    except LcbError as exc:
+        json_emit(exc.to_dict(), pretty=pretty)
+        return exc.exit_code
+    except Exception as exc:  # pragma: no cover - defensive fallback
+        diag(f"lcb internal error: {exc}")
+        json_emit(
+            {
+                "ok": False,
+                "error": str(exc),
+                "code": "internal_error",
+                "exit_code": EXIT_INTERNAL,
+            },
+            pretty=pretty,
+        )
+        return EXIT_INTERNAL
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
