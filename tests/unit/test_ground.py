@@ -1,0 +1,472 @@
+"""Unit tests for `lcb.py ground` (AST/TS/MD/JSON grounding, diff drift, links, and tsc)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import stat
+from pathlib import Path
+
+from conftest import git_run, init_git_repo
+from lib.git_ops import EXIT_MISSING_BINARY, EXIT_OK, EXIT_POLICY_FAIL
+
+
+def test_ground_python_ast_and_citation_variants(run_lcb, tmp_path: Path) -> None:
+    repo = init_git_repo(
+        tmp_path / "py-repo",
+        files={
+            "pkg/mod.py": (
+                "__all__ = ['exported_fn', 'Service', 'alias_sym']\n"
+                "from .sub import real_sym as alias_sym\n"
+                "\n"
+                "TOP_CONST: int = 42\n"
+                "\n"
+                "def exported_fn(x: int) -> int:\n"
+                "    return x + 1\n"
+                "\n"
+                "async def async_helper() -> None:\n"
+                "    pass\n"
+                "\n"
+                "class Service:\n"
+                "    class Nested:\n"
+                "        def ping(self) -> str:\n"
+                "            return 'pong'\n"
+                "    async def run(self) -> int:\n"
+                "        return 1\n"
+            ),
+            "pkg/sub.py": "real_sym = 1\n",
+            "pkg/broken.py": "def broken(:\n",
+            "docs/guide.md": "# Top Guide\n\n## API Details\n\n### API Details\n",
+            "config.json": '{\n  "compilerOptions": {\n    "strict": true\n  }\n}\n',
+        },
+    )
+
+    res = run_lcb(
+        "--repo",
+        str(repo),
+        "ground",
+        "--targets",
+        "[pkg/mod.py:exported_fn]",
+        "pkg/mod.py:async_helper",
+        "pkg/mod.py:Service",
+        "pkg/mod.py:Service.run",
+        "pkg/mod.py:Service.Nested.ping",
+        "pkg/mod.py:TOP_CONST",
+        "pkg/mod.py:__all__",
+        "pkg/mod.py:alias_sym",
+        "[pkg/mod.py:L6-L7]",
+        "pkg/mod.py:11",
+        "pkg/sub.py",
+        "docs/guide.md#api-details",
+        "docs/guide.md#api-details-1",
+        "config.json:compilerOptions.strict",
+    )
+    assert res.returncode == EXIT_OK, res.stdout + res.stderr
+    data = json.loads(res.stdout)
+    assert data["schema_version"] == "1.0"
+    assert data["ok"] is True
+    assert data["tsc_checked"] is False
+    assert all(item["exists"] is True for item in data["citations"])
+    assert data["citations"][0]["method"] == "ast"
+    assert data["citations"][3]["kind"] == "async_method"
+    assert data["citations"][8]["line"] == 6
+    assert data["citations"][8]["end_line"] == 7
+
+    bad = run_lcb(
+        "--repo",
+        str(repo),
+        "ground",
+        "--citations",
+        "pkg/mod.py:missing_symbol",
+        "pkg/mod.py:L999",
+        "pkg/mod.py:L5-L2",
+        "pkg/broken.py:broken",
+        "docs/guide.md#no-such-heading",
+    )
+    assert bad.returncode == EXIT_POLICY_FAIL
+    bad_data = json.loads(bad.stdout)
+    assert bad_data["ok"] is False
+    assert all(item["exists"] is False for item in bad_data["citations"])
+    assert len(bad_data["errors"]) == 5
+
+
+def test_ground_complex_ts_and_tsx_lexer(run_lcb, tmp_path: Path) -> None:
+    ts_src = """\
+// export function FakeInLineComment() {}
+/*
+  export class FakeInBlockComment {
+    nope() {}
+  }
+*/
+import type { Context } from './ctx'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    sessions: SessionStore
+  }
+  interface Events {
+    'session/created'(session: string): void
+  }
+}
+
+const regexWithSlash = /foo\\/bar\\/[a/b]+/gu
+const divisionCheck = 10 / 2 / 5
+const fakeStr = "export function FakeInString() {}"
+const nestedTpl = `outer ${`inner ${ { a: 1, b: `deep ${regexWithSlash}` } }`} end`
+
+export interface Config {
+  readonly enabled: boolean
+}
+
+export const enum Mode {
+  Fast = 'fast',
+  Safe = 'safe',
+}
+
+export type Callback = (arg: string) => void
+
+export const { alpha, beta: renamedBeta } = { alpha: 1, beta: 2 }
+
+export function topFunc<T extends Record<string, unknown>>(val: T): T {
+  const localHelper = () => 1
+  return val
+}
+
+export class SessionStore {
+  static {
+    const init = 1
+  }
+  private secret = 0
+  #privateCounter = 0
+
+  constructor(private readonly ctx: Context) {}
+
+  get size(): number {
+    return this.#privateCounter
+  }
+
+  append(a: string): void
+  append(a: string | number): void {
+    this.#record(String(a))
+  }
+
+  #record(msg: string): void {
+    void msg
+  }
+
+  *install(): Generator<string> {
+    yield 'ok'
+  }
+}
+
+const internalAlias = 99
+export { internalAlias as exportedAlias }
+export default SessionStore
+"""
+
+    tsx_src = """\
+import React from 'react'
+
+export const identity = <T,>(x: T): T => x
+export const bounded = <T extends { id: string }>(x: T): string => x.id
+
+export function WidgetPanel({ title }: { title: string }) {
+  return (
+    <>
+      <List<string> label="a/b" />
+      <div className="box">
+        Don't break on apostrophes or https://example.com/a/b or 1 / 2!
+        {`nested ${`tpl ${title}`}`}
+      </div>
+    </>
+  )
+}
+
+export const AfterJsxSymbol = 123
+"""
+
+    repo = init_git_repo(
+        tmp_path / "ts-repo",
+        files={
+            "src/complex.ts": ts_src,
+            "src/panel.tsx": tsx_src,
+        },
+    )
+
+    good = run_lcb(
+        "--repo",
+        str(repo),
+        "ground",
+        "--citations",
+        "src/complex.ts:@deepseek-ai/cordis",
+        "src/complex.ts:Context",
+        "src/complex.ts:regexWithSlash",
+        "src/complex.ts:nestedTpl",
+        "src/complex.ts:Config",
+        "src/complex.ts:Mode",
+        "src/complex.ts:Mode.Fast",
+        "src/complex.ts:Callback",
+        "src/complex.ts:alpha",
+        "src/complex.ts:renamedBeta",
+        "src/complex.ts:topFunc",
+        "src/complex.ts:SessionStore",
+        "src/complex.ts:SessionStore.size",
+        "src/complex.ts:SessionStore.append",
+        "src/complex.ts:SessionStore.#record",
+        "src/complex.ts:SessionStore.install",
+        "src/complex.ts:exportedAlias",
+        "src/complex.ts:default",
+        "src/panel.tsx:identity",
+        "src/panel.tsx:bounded",
+        "src/panel.tsx:WidgetPanel",
+        "src/panel.tsx:AfterJsxSymbol",
+    )
+    assert good.returncode == EXIT_OK, good.stdout + good.stderr
+    good_data = json.loads(good.stdout)
+    assert good_data["ok"] is True
+    assert all(c["exists"] for c in good_data["citations"])
+
+    # Symbols inside comments, strings, or local function bodies must NOT resolve.
+    bad = run_lcb(
+        "--repo",
+        str(repo),
+        "ground",
+        "--citations",
+        "src/complex.ts:FakeInLineComment",
+        "src/complex.ts:FakeInBlockComment",
+        "src/complex.ts:FakeInString",
+        "src/complex.ts:localHelper",
+        "src/complex.ts:init",
+    )
+    assert bad.returncode == EXIT_POLICY_FAIL
+    bad_data = json.loads(bad.stdout)
+    assert bad_data["ok"] is False
+    assert all(not c["exists"] for c in bad_data["citations"])
+
+
+def test_ground_diff_scoped_drift_and_range_parsing(run_lcb, tmp_path: Path) -> None:
+    repo = init_git_repo(
+        tmp_path / "drift-repo",
+        files={
+            "AGENTS.md": "Use `keepMe` from `packages/core/src/api.ts`.\n",
+            "packages/core/README.md": (
+                "# Core Package\n\n"
+                "Call `oldRemovedFn()` or see [packages/core/src/api.ts:oldRemovedFn].\n"
+            ),
+            "packages/unrelated/README.md": (
+                "# Unrelated\n\n"
+                "Mentions `oldRemovedFn()` and [broken](does-not-exist.md) in untouched package.\n"
+            ),
+            "packages/core/src/api.ts": (
+                "export function oldRemovedFn(): number { return 1 }\n"
+                "export function keepMe(): number { return 2 }\n"
+            ),
+        },
+    )
+    base_sha = git_run(repo, "rev-parse", "HEAD").stdout.strip()
+
+    # Remove exported function in working tree; unrelated package doc must NOT be scanned.
+    (repo / "packages/core/src/api.ts").write_text(
+        "export function renamedFn(): number { return 1 }\n"
+        "export function keepMe(): number { return 2 }\n",
+        encoding="utf-8",
+    )
+
+    drift_res = run_lcb("--repo", str(repo), "ground", "--diff", "HEAD")
+    assert drift_res.returncode == EXIT_POLICY_FAIL
+    drift_data = json.loads(drift_res.stdout)
+    assert drift_data["ok"] is False
+    dd = drift_data["diff_drift"]
+    assert dd is not None
+    assert dd["changed_source_files"] == ["packages/core/src/api.ts"]
+    assert "packages/core/README.md" in dd["linked_docs"]
+    assert "AGENTS.md" in dd["linked_docs"]
+    assert "packages/unrelated/README.md" not in dd["linked_docs"]
+    assert any(r["symbol"] == "oldRemovedFn" for r in dd["removed_or_renamed_symbols"])
+    assert any(m["doc"] == "packages/core/README.md" for m in dd["stale_mentions"])
+
+    # Commit the source change and test A..B range parsing!
+    git_run(repo, "add", "packages/core/src/api.ts")
+    git_run(repo, "commit", "-m", "refactor: rename export")
+    mid_sha = git_run(repo, "rev-parse", "HEAD").stdout.strip()
+
+    range_fail = run_lcb("--repo", str(repo), "ground", "--diff", f"{base_sha}..{mid_sha}")
+    assert range_fail.returncode == EXIT_POLICY_FAIL
+    assert json.loads(range_fail.stdout)["diff_drift"]["base_ref"] == f"{base_sha}..{mid_sha}"
+
+    # Update linked README to cite the renamed symbol, commit, and re-check range.
+    (repo / "packages/core/README.md").write_text(
+        "# Core Package\n\nCall `renamedFn()` or see [packages/core/src/api.ts:renamedFn].\n",
+        encoding="utf-8",
+    )
+    git_run(repo, "add", "packages/core/README.md")
+    git_run(repo, "commit", "-m", "docs: update api README")
+    head_sha = git_run(repo, "rev-parse", "HEAD").stdout.strip()
+
+    range_ok = run_lcb("--repo", str(repo), "ground", "--diff", f"{base_sha}..{head_sha}")
+    assert range_ok.returncode == EXIT_OK, range_ok.stdout
+    ok_data = json.loads(range_ok.stdout)
+    assert ok_data["ok"] is True
+    assert ok_data["diff_drift"]["stale_mentions"] == []
+
+
+def test_ground_markdown_links_anchors_and_symlink_escape(run_lcb, tmp_path: Path) -> None:
+    outside = tmp_path / "outside_secret.md"
+    outside.write_text("# Secret\n", encoding="utf-8")
+
+    repo = init_git_repo(
+        tmp_path / "links-repo",
+        files={
+            "README.md": (
+                "# Home\n\n"
+                "See [guide](docs/guide.md#usage-notes) and [self](#home).\n"
+                "Ignore `[code](missing.md)` and:\n"
+                "```markdown\n[fenced](missing.md#nope)\n```\n"
+            ),
+            "docs/guide.md": "# Guide\n\n## Usage Notes\n\nDetails.\n",
+        },
+    )
+
+    ok_res = run_lcb("--repo", str(repo), "ground", "--check-links")
+    assert ok_res.returncode == EXIT_OK, ok_res.stdout
+    ok_data = json.loads(ok_res.stdout)
+    assert ok_data["ok"] is True
+    assert len(ok_data["links"]) == 2
+    assert all(link["ok"] for link in ok_data["links"])
+
+    # Add broken anchor, missing file, and symlink escape
+    escape_link = repo / "docs" / "escape.md"
+    escape_link.symlink_to(outside)
+    (repo / "docs" / "bad.md").write_text(
+        "[missing-file](nope.md)\n"
+        "[bad-anchor](guide.md#nonexistent)\n"
+        "[escape](escape.md)\n"
+        "[parent-escape](../../outside_secret.md)\n",
+        encoding="utf-8",
+    )
+
+    bad_res = run_lcb("--repo", str(repo), "ground", "--docs", "docs/bad.md", "--check-links")
+    assert bad_res.returncode == EXIT_POLICY_FAIL
+    bad_data = json.loads(bad_res.stdout)
+    assert bad_data["ok"] is False
+    reasons = {item["reason"] for item in bad_data["links"]}
+    assert "missing_target" in reasons
+    assert "missing_anchor" in reasons
+    assert "path_escapes_repo" in reasons
+
+    # Citation path escape check
+    cite_escape = run_lcb("--repo", str(repo), "ground", "--citations", "docs/escape.md", "../outside_secret.md")
+    assert cite_escape.returncode == EXIT_POLICY_FAIL
+    cite_data = json.loads(cite_escape.stdout)
+    assert all(c["reason"] == "path_escapes_repo" for c in cite_data["citations"])
+
+
+def test_ground_tsc_discovery_mocked_and_missing(run_lcb, tmp_path: Path) -> None:
+    repo = init_git_repo(
+        tmp_path / "tsc-repo",
+        files={
+            "tsconfig.json": '{\n  // Solution root\n  "files": [],\n  "references": []\n}\n',
+            "packages/alpha/tsconfig.json": '{"compilerOptions": {"strict": true}, "include": ["src"]}\n',
+            "packages/alpha/src/index.ts": "export const alphaVal = 1\n",
+        },
+    )
+
+    # Without tsc installed (restricted PATH containing git only):
+    # --tsc reports tsc_checked: false, exit 0; --require-tsc exits 5.
+    git_only_bin = tmp_path / "git-only-bin"
+    git_only_bin.mkdir()
+    real_git = shutil.which("git")
+    assert real_git is not None
+    (git_only_bin / "git").symlink_to(real_git)
+
+    soft_res = run_lcb(
+        "--repo",
+        str(repo),
+        "ground",
+        "--citations",
+        "packages/alpha/src/index.ts:alphaVal",
+        "--tsc",
+        env={"PATH": str(git_only_bin)},
+    )
+    assert soft_res.returncode == EXIT_OK, soft_res.stdout + soft_res.stderr
+    assert json.loads(soft_res.stdout)["tsc_checked"] is False
+
+    req_res = run_lcb(
+        "--repo",
+        str(repo),
+        "ground",
+        "--citations",
+        "packages/alpha/src/index.ts:alphaVal",
+        "--require-tsc",
+        env={"PATH": str(git_only_bin)},
+    )
+    assert req_res.returncode == EXIT_MISSING_BINARY, req_res.stdout + req_res.stderr
+    assert json.loads(req_res.stdout)["code"] == "missing_binary"
+
+    # Create mock node_modules/.bin/tsc that logs argv and succeeds
+    bin_dir = repo / "node_modules" / ".bin"
+    bin_dir.mkdir(parents=True)
+    tsc_log = tmp_path / "tsc_argv.txt"
+    mock_tsc = bin_dir / "tsc"
+    mock_tsc.write_text(
+        f"#!/usr/bin/env sh\necho \"$*\" > \"{tsc_log}\"\nexit 0\n",
+        encoding="utf-8",
+    )
+    mock_tsc.chmod(mock_tsc.stat().st_mode | stat.S_IEXEC)
+
+    pass_res = run_lcb(
+        "--repo",
+        str(repo),
+        "ground",
+        "--citations",
+        "packages/alpha/src/index.ts:alphaVal",
+        "--tsc",
+    )
+    assert pass_res.returncode == EXIT_OK, pass_res.stdout
+    pass_data = json.loads(pass_res.stdout)
+    assert pass_data["tsc_checked"] is True
+    assert pass_data["tsc_ok"] is True
+    assert pass_data["tsc_projects"] == ["packages/alpha/tsconfig.json"]
+    assert "packages/alpha/tsconfig.json" in tsc_log.read_text(encoding="utf-8")
+
+    # Root-level TS file with only root `"files": []` solution tsconfig must NOT run root solution config.
+    (repo / "scripts").mkdir()
+    (repo / "scripts" / "tool.ts").write_text("export const x = 1\n", encoding="utf-8")
+    git_run(repo, "add", "scripts/tool.ts")
+    git_run(repo, "commit", "-m", "add root script")
+    root_skip_res = run_lcb(
+        "--repo",
+        str(repo),
+        "ground",
+        "--citations",
+        "scripts/tool.ts:x",
+        "--tsc",
+    )
+    assert root_skip_res.returncode == EXIT_OK, root_skip_res.stdout
+    root_skip_data = json.loads(root_skip_res.stdout)
+    assert root_skip_data["tsc_checked"] is False
+    assert root_skip_data["tsc_projects"] == []
+
+    # Make mock tsc fail with a TypeScript diagnostic
+    mock_tsc.write_text(
+        "#!/usr/bin/env sh\n"
+        "echo 'packages/alpha/src/index.ts(1,14): error TS2322: Type string is not assignable to number.'\n"
+        "exit 2\n",
+        encoding="utf-8",
+    )
+    mock_tsc.chmod(mock_tsc.stat().st_mode | stat.S_IEXEC)
+
+    fail_res = run_lcb(
+        "--repo",
+        str(repo),
+        "ground",
+        "--citations",
+        "packages/alpha/src/index.ts:alphaVal",
+        "--tsc",
+    )
+    assert fail_res.returncode == EXIT_POLICY_FAIL
+    fail_data = json.loads(fail_res.stdout)
+    assert fail_data["ok"] is False
+    assert fail_data["tsc_checked"] is True
+    assert fail_data["tsc_ok"] is False
+    assert fail_data["tsc_diagnostics"][0]["code"] == "TS2322"
