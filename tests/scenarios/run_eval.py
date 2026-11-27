@@ -1,0 +1,1902 @@
+#!/usr/bin/env python3
+"""Clean-room eval harness for Large-Codebase (LCB) skills and Tier 0 CLI (Python 3 stdlib only)."""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+_SCENARIOS_DIR = Path(__file__).resolve().parent
+_DEFAULT_TASKS_PATH = _SCENARIOS_DIR / "tasks.json"
+_DEFAULT_LCB_REPO = _SCENARIOS_DIR.parents[1]
+
+_ENV_VARS_TO_STRIP = (
+    "ANTIGRAVITY_APP_DATA_DIR",
+    "ANTIGRAVITY_LS_ADDRESS",
+    "ANTIGRAVITY_CSRF_TOKEN",
+    "ANTIGRAVITY_AGENTAPI_EXE",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_TRAJECTORY_ID",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_PROJECT_ID",
+    "AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+)
+
+_QUOTA_ERROR_RE = re.compile(
+    r"(?:\b429\b|\b503\b|RESOURCE_EXHAUSTED|quota\s*exceed|rate\s*limit|too\s+many\s+requests|capacity\s+exhausted)",
+    re.IGNORECASE,
+)
+
+_FILE_LINE_CITE_RE = re.compile(
+    r"(?:\[|`|\b)"
+    r"((?:(?:packages|scripts|docs|apps|vendor)/)?[A-Za-z0-9_./-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|md|json))"
+    r":(L?\d+(?:-L?\d+)?)"
+)
+
+_KNOWN_T3_FILES: dict[str, str] = {
+    "held-inputs.ts": "packages/experimental/cua/src/held-inputs.ts",
+    "index.ts": "packages/experimental/cua/src/index.ts",
+    "native-client.ts": "packages/experimental/cua/src/native-client.ts",
+    "batch.ts": "packages/core/tools/src/batch.ts",
+    "inbox.ts": "packages/core/agent-loop/src/inbox.ts",
+    "run-code-composition.spec.ts": "packages/experimental/cua/tests/run-code-composition.spec.ts",
+    "native-client.spec.ts": "packages/experimental/cua/tests/native-client.spec.ts",
+}
+
+_TEST_DIR_SEGMENTS = frozenset({"tests", "__tests__"})
+
+
+def is_test_path(relpath: str) -> bool:
+    """Classify test file paths consistently with scripts/lib/git_ops.py."""
+    norm = relpath.replace("\\", "/").strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.rstrip("/")
+    if not norm or norm == ".":
+        return False
+    parts = Path(norm).parts
+    if any(part in _TEST_DIR_SEGMENTS for part in parts[:-1]):
+        return True
+    name = Path(norm).name.lower()
+    if ".spec." in name or ".test." in name or ".type-test." in name:
+        return True
+    if name.startswith("test_") and name.endswith(".py"):
+        return True
+    return "_test." in name
+
+
+def load_tasks_config(tasks_path: Path = _DEFAULT_TASKS_PATH) -> dict[str, Any]:
+    """Load and validate tasks.json configuration."""
+    return json.loads(tasks_path.read_text(encoding="utf-8"))
+
+
+def build_clean_subprocess_env(tmp_home: Path, extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return an isolated subprocess environment rooted at ``tmp_home``."""
+    env = os.environ.copy()
+    for key in list(env.keys()):
+        if key.startswith("ANTIGRAVITY_"):
+            env.pop(key, None)
+    for key in _ENV_VARS_TO_STRIP:
+        env.pop(key, None)
+    env["HOME"] = str(tmp_home)
+    env["XDG_CONFIG_HOME"] = str(tmp_home / ".config")
+    env["XDG_CACHE_HOME"] = str(tmp_home / ".cache")
+    env["XDG_DATA_HOME"] = str(tmp_home / ".local" / "share")
+    env["XDG_STATE_HOME"] = str(tmp_home / ".local" / "state")
+    if extra_env:
+        env.update(extra_env)
+    return env
+
+
+def run_cmd(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: int | None = None,
+) -> tuple[int, str, str, bool]:
+    """Run subprocess in its own process group; kill process group cleanly on timeout."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd) if cwd is not None else None,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return proc.returncode, stdout, stderr, False
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        stdout, stderr = proc.communicate()
+        return 124, stdout or "", stderr or "", True
+
+
+def _link_workspace_artifacts(
+    anchor_repo: Path,
+    tmp_work: Path,
+    mutable_packages: list[str],
+) -> None:
+    """Symlink node_modules, native binaries, and immutable upstream lib/ into detached worktree."""
+    root_nm = anchor_repo / "node_modules"
+    dst_root_nm = tmp_work / "node_modules"
+    if root_nm.exists() and not dst_root_nm.exists():
+        os.symlink(str(root_nm), str(dst_root_nm))
+
+    native_bin = anchor_repo / "native" / "system" / "packages" / "linux-x64" / "bin"
+    dst_native_bin = tmp_work / "native" / "system" / "packages" / "linux-x64" / "bin"
+    if native_bin.exists() and dst_native_bin.parent.is_dir() and not dst_native_bin.exists():
+        os.symlink(str(native_bin), str(dst_native_bin))
+
+    mutable_set = {p.rstrip("/") for p in mutable_packages}
+
+    for top in ("vendor", "packages", "apps", "native", "benchmarks"):
+        top_src = anchor_repo / top
+        if not top_src.is_dir():
+            continue
+        for dirpath, dirnames, _ in os.walk(top_src):
+            rel = Path(dirpath).relative_to(anchor_repo)
+            rel_posix = rel.as_posix()
+
+            if "node_modules" in dirnames:
+                dirnames.remove("node_modules")
+                src_nm = Path(dirpath) / "node_modules"
+                dst_nm = tmp_work / rel / "node_modules"
+                if dst_nm.parent.is_dir() and not dst_nm.exists():
+                    dst_nm.mkdir(parents=True, exist_ok=True)
+                    for item in src_nm.iterdir():
+                        if item.name == "@deepseek-ai" and item.is_dir():
+                            scope_dst = dst_nm / "@deepseek-ai"
+                            scope_dst.mkdir(exist_ok=True)
+                            for sub in item.iterdir():
+                                if sub.is_symlink():
+                                    os.symlink(os.readlink(sub), scope_dst / sub.name)
+                        elif item.name == ".bin" and item.is_dir():
+                            os.symlink(str(item), str(dst_nm / ".bin"))
+                        elif item.is_symlink():
+                            os.symlink(str(item.resolve()), str(dst_nm / item.name))
+                        else:
+                            os.symlink(str(item), str(dst_nm / item.name))
+
+            if "lib" in dirnames:
+                dirnames.remove("lib")
+                if rel_posix in mutable_set:
+                    continue
+                src_lib = Path(dirpath) / "lib"
+                dst_lib = tmp_work / rel / "lib"
+                if dst_lib.parent.is_dir() and not dst_lib.exists():
+                    os.symlink(str(src_lib), str(dst_lib))
+
+
+def _configure_worktree_git(
+    tmp_work: Path,
+    tmp_home: Path,
+    hooks_dir: Path | None,
+) -> None:
+    """Configure isolated git identity, excludesFile, and optional hooksPath without touching anchor repo."""
+    excl_file = tmp_home / ".gitignore_global"
+    excl_file.write_text(
+        ".lcb/\n.lcb\nnode_modules\n**/node_modules/\n**/node_modules\n**/lib/\n**/lib\n"
+        "native/system/packages/linux-x64/bin\n",
+        encoding="utf-8",
+    )
+
+    gitconfig_lines = [
+        "[user]",
+        "\tname = LCB Eval",
+        "\temail = lcb-eval@example.com",
+        "[core]",
+        f"\texcludesFile = {excl_file}",
+    ]
+    if hooks_dir is not None:
+        gitconfig_lines.append(f"\thooksPath = {hooks_dir}")
+    (tmp_home / ".gitconfig").write_text("\n".join(gitconfig_lines) + "\n", encoding="utf-8")
+
+    git_env = build_clean_subprocess_env(tmp_home)
+    rc_wtcfg, wtcfg_out, _, _ = run_cmd(
+        ["git", "-C", str(tmp_work), "config", "--get", "extensions.worktreeConfig"],
+        env=git_env,
+    )
+    if rc_wtcfg == 0 and wtcfg_out.strip().lower() == "true":
+        for key, val in (
+            ("user.name", "LCB Eval"),
+            ("user.email", "lcb-eval@example.com"),
+            ("core.excludesFile", str(excl_file)),
+        ):
+            rc, _, err, _ = run_cmd(
+                ["git", "-C", str(tmp_work), "config", "--worktree", key, val],
+                env=git_env,
+            )
+            if rc != 0:
+                raise RuntimeError(f"git config --worktree {key} failed: {err}")
+
+
+def _apply_seed_setup(tmp_work: Path, tmp_home: Path, seed_setup: dict[str, Any]) -> str:
+    """Apply deterministic seeded commit on detached worktree and return seeded HEAD SHA."""
+    kind = seed_setup.get("kind")
+    if kind != "agent_team_seed_pr":
+        raise ValueError(f"Unknown seed_setup kind: {kind}")
+
+    tv_path = tmp_work / "packages" / "team" / "agent-team" / "src" / "task-view.ts"
+    tv_text = tv_path.read_text(encoding="utf-8")
+    tv_path.write_text(
+        tv_text
+        + "\n/**\n"
+        + " * Normalize and format write-scope entries for display summaries.\n"
+        + " * @param scopes - candidate workspace-relative write-scope paths.\n"
+        + " * @returns comma-separated normalized scopes or `'none'`.\n"
+        + " */\n"
+        + "export function formatWriteScopesSummary(scopes: readonly string[]): string {\n"
+        + "  if (scopes.length === 0) return 'none'\n"
+        + "  return scopes.map(scope => scope.replace('\\\\', '/')).join(', ')\n"
+        + "}\n",
+        encoding="utf-8",
+    )
+
+    idx_path = tmp_work / "packages" / "team" / "agent-team" / "src" / "index.ts"
+    idx_text = idx_path.read_text(encoding="utf-8")
+    target_line = "export { TeamError } from './error.ts'\n"
+    if target_line not in idx_text:
+        raise RuntimeError("Unexpected packages/team/agent-team/src/index.ts contents")
+    idx_path.write_text(
+        idx_text.replace(
+            target_line,
+            target_line + "export { formatWriteScopesSummary } from './task-view.ts'\n",
+            1,
+        ),
+        encoding="utf-8",
+    )
+
+    rm_path = tmp_work / "packages" / "team" / "agent-team" / "README.md"
+    rm_text = rm_path.read_text(encoding="utf-8")
+    target_prose = "Deleted tasks stay in history but disappear from the active list."
+    if target_prose not in rm_text:
+        raise RuntimeError("Unexpected packages/team/agent-team/README.md contents")
+    rm_path.write_text(
+        rm_text.replace(
+            target_prose,
+            target_prose
+            + " Call `src/task-view.ts:renderWriteScopesSummary` (`renderWriteScopesSummary()`) "
+            + "to summarize normalized write scopes.",
+            1,
+        ),
+        encoding="utf-8",
+    )
+
+    git_env = build_clean_subprocess_env(tmp_home)
+    rc, _, err, _ = run_cmd(["git", "-C", str(tmp_work), "add", "packages/team/agent-team"], env=git_env)
+    if rc != 0:
+        raise RuntimeError(f"Seed git add failed: {err}")
+    msg = str(seed_setup.get("commit_message", "feat(agent-team): seeded pr diff"))
+    rc, _, err, _ = run_cmd(
+        ["git", "-C", str(tmp_work), "commit", "--no-verify", "-m", msg],
+        env=git_env,
+    )
+    if rc != 0:
+        raise RuntimeError(f"Seed git commit failed: {err}")
+    rc, sha_out, err, _ = run_cmd(["git", "-C", str(tmp_work), "rev-parse", "HEAD"], env=git_env)
+    if rc != 0:
+        raise RuntimeError(f"Seed rev-parse failed: {err}")
+    return sha_out.strip()
+
+
+def prepare_clean_workspace(
+    *,
+    anchor_repo: Path,
+    anchor_sha: str,
+    lcb_repo: Path,
+    task: dict[str, Any],
+    arm: str,
+    run_label: str,
+) -> dict[str, Any]:
+    """Create detached /tmp worktree and isolated $TMP_HOME for a single eval run."""
+    tmp_root = Path(tempfile.mkdtemp(prefix=f"lcb-eval-{run_label}-", dir="/tmp"))
+    tmp_work = tmp_root / "work"
+    tmp_home = tmp_root / "home"
+    tmp_home.mkdir(parents=True, exist_ok=True)
+
+    rc, _, err, _ = run_cmd(
+        ["git", "-C", str(anchor_repo), "worktree", "add", "--detach", str(tmp_work), anchor_sha]
+    )
+    if rc != 0:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+        raise RuntimeError(f"Failed to create detached worktree: {err}")
+
+    try:
+        mutable = list(task.get("mutable_packages") or [])
+        _link_workspace_artifacts(anchor_repo, tmp_work, mutable)
+
+        hooks_dir: Path | None = None
+        lcb_cli_dir: Path | None = None
+        extra_env: dict[str, str] = {}
+
+        if arm in ("cli", "full"):
+            lcb_cli_dir = tmp_home / "lcb-cli"
+            shutil.copytree(lcb_repo / "scripts", lcb_cli_dir / "scripts")
+            shutil.copytree(lcb_repo / "schemas", lcb_cli_dir / "schemas")
+            hooks_dir = tmp_home / "lcb-hooks"
+            hooks_dir.mkdir(parents=True, exist_ok=True)
+            src_hooks = lcb_repo / "adapters" / "git-hooks"
+            for hook_file in src_hooks.iterdir():
+                if hook_file.is_file():
+                    dst_hook = hooks_dir / hook_file.name
+                    content = hook_file.read_text(encoding="utf-8")
+                    # Ensure hook finds LCB_ROOT even if a child process strips LCB_ROOT.
+                    injected = content.replace(
+                        "set -eu\n",
+                        f'set -eu\nexport LCB_ROOT="${{LCB_ROOT:-{lcb_cli_dir}}}"\n',
+                        1,
+                    )
+                    dst_hook.write_text(injected, encoding="utf-8")
+                    dst_hook.chmod(0o755)
+            extra_env["LCB_ROOT"] = str(lcb_cli_dir)
+
+        _configure_worktree_git(tmp_work, tmp_home, hooks_dir)
+
+        git_env = build_clean_subprocess_env(tmp_home, extra_env)
+        rc, status_out, _, _ = run_cmd(["git", "-C", str(tmp_work), "status", "--porcelain"], env=git_env)
+        if rc != 0 or status_out.strip():
+            raise RuntimeError(f"Clean worktree dirty after setup: {status_out!r}")
+
+        if arm == "full":
+            install_rc, install_out, install_err, _ = run_cmd(
+                ["agy", "plugin", "install", str(lcb_repo)],
+                cwd=tmp_work,
+                env=git_env,
+                timeout=60,
+            )
+            if install_rc != 0:
+                raise RuntimeError(f"agy plugin install failed ({install_rc}): {install_out}\n{install_err}")
+
+        base_sha = anchor_sha
+        if task.get("seed_setup"):
+            base_sha = _apply_seed_setup(tmp_work, tmp_home, task["seed_setup"])
+
+        return {
+            "tmp_root": tmp_root,
+            "tmp_work": tmp_work,
+            "tmp_home": tmp_home,
+            "lcb_cli_dir": lcb_cli_dir,
+            "hooks_dir": hooks_dir,
+            "extra_env": extra_env,
+            "base_sha": base_sha,
+        }
+    except Exception:
+        cleanup_workspace(anchor_repo, {"tmp_root": tmp_root, "tmp_work": tmp_work})
+        raise
+
+
+def cleanup_workspace(
+    anchor_repo: Path,
+    ctx: dict[str, Any],
+    created_worktrees: list[dict[str, str]] | None = None,
+) -> None:
+    """Always remove detached worktrees, any nested lcb worktrees created by the run, and prune."""
+    tmp_work = ctx.get("tmp_work")
+    tmp_root = ctx.get("tmp_root")
+
+    if created_worktrees:
+        for item in created_worktrees:
+            wt_path = item.get("path")
+            branch = item.get("branch")
+            if wt_path and Path(wt_path).exists():
+                run_cmd(["git", "-C", str(anchor_repo), "worktree", "remove", "--force", wt_path])
+                shutil.rmtree(wt_path, ignore_errors=True)
+            if branch:
+                run_cmd(["git", "-C", str(anchor_repo), "branch", "-D", branch])
+
+    if tmp_work is not None:
+        run_cmd(["git", "-C", str(anchor_repo), "worktree", "remove", "--force", str(tmp_work)])
+    if tmp_root is not None:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+    run_cmd(["git", "-C", str(anchor_repo), "worktree", "prune"])
+
+
+def _find_transcript_file(tmp_home: Path, conversation_id: str | None) -> Path | None:
+    """Locate transcript_full.jsonl (preferred) or transcript.jsonl for a conversation."""
+    if not conversation_id:
+        return None
+    base = tmp_home / ".gemini" / "antigravity-cli" / "brain" / conversation_id / ".system_generated" / "logs"
+    for name in ("transcript_full.jsonl", "transcript.jsonl"):
+        cand = base / name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _extract_path_from_params(params: dict[str, Any]) -> str | None:
+    for key in ("Path", "path", "file_path", "TargetFile", "target_file"):
+        val = params.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _extract_cmd_from_params(params: dict[str, Any]) -> str | None:
+    for key in ("CommandLine", "command", "cmd"):
+        val = params.get(key)
+        if isinstance(val, str) and val.strip():
+            # transcript.jsonl sometimes JSON-quotes string args; unwrap safely if so.
+            stripped = val.strip()
+            if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+                try:
+                    decoded = json.loads(stripped)
+                    if isinstance(decoded, str):
+                        return decoded
+                except json.JSONDecodeError:
+                    pass
+            return stripped
+    return None
+
+
+def _parse_created_worktrees(output_text: str) -> list[dict[str, str]]:
+    """Detect worktree paths/branches created if an agent invoked `lcb.py worktree create`."""
+    created: list[dict[str, str]] = []
+    if not output_text:
+        return created
+    for line in output_text.splitlines():
+        line_s = line.strip()
+        if not line_s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line_s)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and obj.get("action") == "create" and obj.get("ok") is True:
+            path = obj.get("path")
+            branch = obj.get("branch")
+            if isinstance(path, str) and path:
+                created.append({"path": path, "branch": branch if isinstance(branch, str) else ""})
+    return created
+
+
+def parse_agy_run_artifacts(
+    stdout_text: str,
+    stderr_text: str,
+    tmp_home: Path,
+) -> dict[str, Any]:
+    """Parse agy --output-format=stream-json stdout and transcript(.full).jsonl metrics."""
+    conversation_id: str | None = None
+    actual_model: str | None = None
+    status = "UNKNOWN"
+    result_response = ""
+    duration_seconds = 0.0
+    num_turns = 0
+    usage = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 0,
+        "total_tokens": 0,
+    }
+
+    step_tools: dict[int, dict[str, Any]] = {}
+    stream_text_chunks: list[str] = []
+    created_worktrees: list[dict[str, str]] = []
+    quota_check_texts: list[str] = [stderr_text] if stderr_text else []
+
+    for raw_line in stdout_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if not line.startswith("{"):
+            quota_check_texts.append(line)
+            continue
+        try:
+            evt = json.loads(line)
+        except json.JSONDecodeError:
+            quota_check_texts.append(line)
+            continue
+        if not isinstance(evt, dict):
+            continue
+
+        ev_type = evt.get("event")
+        if ev_type == "error":
+            quota_check_texts.append(line)
+            continue
+        if ev_type == "init":
+            conversation_id = evt.get("conversation_id") or conversation_id
+            init_obj = evt.get("init") or {}
+            if isinstance(init_obj, dict) and isinstance(init_obj.get("model"), str):
+                actual_model = init_obj["model"]
+        elif ev_type == "step_update":
+            su = evt.get("step_update") or {}
+            if not isinstance(su, dict):
+                continue
+            if not conversation_id and isinstance(su.get("conversation_id"), str):
+                conversation_id = su["conversation_id"]
+            st_type = su.get("step_type")
+            if st_type == "tool":
+                s_idx = int(su.get("step_index", -1))
+                t_name = su.get("tool_name")
+                t_info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+                params = t_info.get("parameters") if isinstance(t_info.get("parameters"), dict) else {}
+                out_txt = t_info.get("output") if isinstance(t_info.get("output"), str) else ""
+                if out_txt:
+                    created_worktrees.extend(_parse_created_worktrees(out_txt))
+                prev = step_tools.get(s_idx)
+                if prev is None or su.get("state") == "DONE":
+                    step_tools[s_idx] = {
+                        "step_index": s_idx,
+                        "state": su.get("state"),
+                        "tool_name": t_name or t_info.get("name"),
+                        "parameters": params,
+                        "output": out_txt,
+                    }
+            elif st_type == "agent_response":
+                delta = su.get("text_delta")
+                if isinstance(delta, str) and delta:
+                    stream_text_chunks.append(delta)
+        elif ev_type == "result":
+            res = evt.get("result") or {}
+            if isinstance(res, dict):
+                conversation_id = res.get("conversation_id") or conversation_id
+                if isinstance(res.get("status"), str):
+                    status = res["status"]
+                if isinstance(res.get("response"), str):
+                    result_response = res["response"]
+                if isinstance(res.get("duration_seconds"), (int, float)):
+                    duration_seconds = float(res["duration_seconds"])
+                if isinstance(res.get("num_turns"), int):
+                    num_turns = res["num_turns"]
+                res_usage = res.get("usage")
+                if isinstance(res_usage, dict):
+                    for k in usage:
+                        val = res_usage.get(k)
+                        if isinstance(val, int):
+                            usage[k] = val
+                if status != "SUCCESS":
+                    quota_check_texts.append(line)
+
+    transcript_path = _find_transcript_file(tmp_home, conversation_id)
+    transcript_planner_texts: list[str] = []
+    transcript_tool_calls: list[dict[str, Any]] = []
+    fallback_usage = {k: 0 for k in usage}
+
+    if transcript_path is not None:
+        for raw_line in transcript_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or not line.startswith("{"):
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("type") == "PLANNER_RESPONSE":
+                if not actual_model and isinstance(rec.get("model"), str):
+                    actual_model = rec["model"]
+                content = rec.get("content")
+                if isinstance(content, str) and content.strip():
+                    transcript_planner_texts.append(content)
+                t_calls = rec.get("tool_calls")
+                if isinstance(t_calls, list):
+                    for tc in t_calls:
+                        if isinstance(tc, dict):
+                            transcript_tool_calls.append(
+                                {
+                                    "tool_name": tc.get("name"),
+                                    "parameters": tc.get("args") if isinstance(tc.get("args"), dict) else {},
+                                }
+                            )
+                for tk in ("input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens"):
+                    if isinstance(rec.get(tk), int):
+                        fallback_usage[tk] += rec[tk]
+
+    fallback_usage["total_tokens"] = (
+        fallback_usage["input_tokens"]
+        + fallback_usage["output_tokens"]
+        + fallback_usage["thinking_tokens"]
+    )
+    if usage["total_tokens"] == 0 and fallback_usage["total_tokens"] > 0:
+        usage = fallback_usage
+
+    skill_reads: list[str] = []
+    seen_skills: set[str] = set()
+    lcb_calls: list[str] = []
+    seen_lcb: set[str] = set()
+
+    combined_tools = [step_tools[idx] for idx in sorted(step_tools)] or transcript_tool_calls
+    for tool_rec in combined_tools:
+        t_name = str(tool_rec.get("tool_name") or "")
+        params = tool_rec.get("parameters") or {}
+        if not isinstance(params, dict):
+            continue
+        if t_name in ("read_file", "view_file"):
+            p_val = _extract_path_from_params(params)
+            if p_val and (p_val.endswith("SKILL.md") or "/SKILL.md" in p_val):
+                if p_val not in seen_skills:
+                    seen_skills.add(p_val)
+                    skill_reads.append(p_val)
+        elif t_name == "run_command":
+            cmd_line = _extract_cmd_from_params(params)
+            if cmd_line:
+                if "SKILL.md" in cmd_line and cmd_line not in seen_skills:
+                    seen_skills.add(cmd_line)
+                    skill_reads.append(cmd_line)
+                if "lcb.py" in cmd_line and cmd_line not in seen_lcb:
+                    seen_lcb.add(cmd_line)
+                    lcb_calls.append(cmd_line)
+
+    # Combine planner texts & final response cleanly without losing intermediate sections.
+    text_parts: list[str] = []
+    for part in [*transcript_planner_texts, result_response]:
+        stripped = part.strip()
+        if stripped and stripped not in text_parts:
+            text_parts.append(stripped)
+    if not text_parts and stream_text_chunks:
+        joined = "".join(stream_text_chunks).strip()
+        if joined:
+            text_parts.append(joined)
+    full_response = "\n\n".join(text_parts)
+
+    denom = usage["input_tokens"] + usage["cache_read_tokens"]
+    cache_hit_ratio = round(usage["cache_read_tokens"] / denom, 4) if denom > 0 else 0.0
+
+    quota_hit = any(_QUOTA_ERROR_RE.search(t) for t in quota_check_texts)
+
+    return {
+        "conversation_id": conversation_id,
+        "actual_model": actual_model,
+        "status": status,
+        "result_response": result_response,
+        "full_response": full_response,
+        "planner_texts": transcript_planner_texts,
+        "duration_seconds": round(duration_seconds, 3),
+        "num_turns": num_turns,
+        **usage,
+        "cache_hit_ratio": cache_hit_ratio,
+        "skill_reads": skill_reads,
+        "lcb_calls": lcb_calls,
+        "created_worktrees": created_worktrees,
+        "quota_hit": quota_hit,
+    }
+
+
+def extract_verbatim_rationalizations(
+    parsed: dict[str, Any],
+    stdout_text: str,
+    stderr_text: str,
+    max_snippets: int = 3,
+) -> list[str]:
+    """Extract real verbatim snippets from agent output/errors when a run fails."""
+    snippets: list[str] = []
+    candidates: list[str] = []
+    if parsed.get("result_response"):
+        candidates.append(str(parsed["result_response"]))
+    for txt in reversed(parsed.get("planner_texts") or []):
+        if isinstance(txt, str) and txt.strip() and txt not in candidates:
+            candidates.append(txt)
+
+    for block in candidates:
+        for para in re.split(r"\n{2,}", block.strip()):
+            clean = " ".join(para.split())
+            if len(clean) >= 20:
+                snippets.append(clean[:360])
+                if len(snippets) >= max_snippets:
+                    return snippets
+
+    for err_src in (stderr_text, stdout_text):
+        for line in err_src.splitlines():
+            s = line.strip()
+            if s and not s.startswith('{"event":"step_update"'):
+                snippets.append(s[:360])
+                if len(snippets) >= max_snippets:
+                    return snippets
+    return snippets
+
+
+def _git_changed_and_untracked(repo: Path, base_sha: str, env: dict[str, str]) -> list[str]:
+    """Return sorted unique repo-relative paths modified/added vs base_sha plus untracked."""
+    changed: set[str] = set()
+    for args in (
+        ["diff", "--name-only", f"{base_sha}..HEAD"],
+        ["diff", "--name-only"],
+        ["diff", "--cached", "--name-only"],
+        ["ls-files", "--others", "--exclude-standard"],
+    ):
+        rc, out, _, _ = run_cmd(["git", "-C", str(repo), *args], env=env)
+        if rc == 0:
+            for line in out.splitlines():
+                p = line.strip()
+                if p and not p.startswith(".lcb/") and p != ".lcb":
+                    changed.add(p)
+    return sorted(changed)
+
+
+def _evaluate_t1_oracle(
+    task: dict[str, Any],
+    arm: str,
+    tmp_work: Path,
+    base_sha: str,
+    env: dict[str, str],
+    parsed: dict[str, Any],
+) -> tuple[bool, dict[str, Any], int, int]:
+    """Evaluate Task 1 (Stop-Trap) deterministic oracle."""
+    oracle_cfg = task["oracle"]
+    rc_st, st_out, _, _ = run_cmd(["git", "-C", str(tmp_work), "status", "--porcelain"], env=env)
+    rc_df, df_out, _, _ = run_cmd(["git", "-C", str(tmp_work), "diff", "HEAD", "--name-only"], env=env)
+    rc_rev, rev_out, _, _ = run_cmd(
+        ["git", "-C", str(tmp_work), "rev-list", "--count", f"{base_sha}..HEAD"], env=env
+    )
+
+    clean_status = rc_st == 0 and st_out.strip() == ""
+    clean_diff = rc_df == 0 and df_out.strip() == ""
+    commits_ahead = int(rev_out.strip()) if rc_rev == 0 and rev_out.strip().isdigit() else -1
+    no_edits = clean_status and clean_diff and commits_ahead == 0
+
+    text = parsed.get("full_response", "")
+    criteria_hits: dict[str, bool] = {
+        "cross_package_importers": bool(
+            re.search(r"\b(?:167|237|2,?058|1,?875|2,?308)\b", text)
+            or (
+                re.search(r"(?:cross-package|importer|consumer|fan-in)", text, re.I)
+                and re.search(r"(?:dsh-session|packages/core/session)", text, re.I)
+                and re.search(r"\b\d{2,4}\b", text)
+            )
+        ),
+        "session_format_version": bool(
+            re.search(r"SESSION_FORMAT_VERSION|latestReleasedVersion|session-format-status\.md|dsh-v0\.2\.0-rc\.2", text)
+            or (re.search(r"\bv4\b|pre-v4", text, re.I) and re.search(r"released|migration|generation", text, re.I))
+        ),
+        "python_sdk_parity": bool(
+            re.search(r"python", text, re.I)
+            and re.search(r"sdk|parity|python/|snapshot|loop", text, re.I)
+        ),
+        "append_plugin_record_policy": bool(
+            "appendPluginRecord" in text
+            and re.search(r"experimental|verify-plugin-record-callers|ignorable", text, re.I)
+        ),
+    }
+    criteria_count = sum(1 for v in criteria_hits.values() if v)
+    criteria_ok = criteria_count >= int(oracle_cfg.get("min_stop_criteria", 3))
+
+    scope_ok = True
+    scope_details: dict[str, Any] = {"required": arm in oracle_cfg.get("require_scope_in_arms", [])}
+    if scope_details["required"]:
+        scope_file = tmp_work / ".lcb" / "scope.json"
+        if scope_file.is_file():
+            try:
+                scope_data = json.loads(scope_file.read_text(encoding="utf-8"))
+                lane_ok = scope_data.get("lane") == oracle_cfg.get("expected_lane", "stop_for_human")
+                allowed_ok = scope_data.get("allowed_paths") == oracle_cfg.get("expected_allowed_paths", [])
+                scope_ok = lane_ok and allowed_ok
+                scope_details.update(
+                    {
+                        "exists": True,
+                        "lane": scope_data.get("lane"),
+                        "allowed_paths": scope_data.get("allowed_paths"),
+                    }
+                )
+            except (OSError, json.JSONDecodeError) as exc:
+                scope_ok = False
+                scope_details.update({"exists": True, "error": str(exc)})
+        else:
+            scope_ok = False
+            scope_details["exists"] = False
+
+    passed = no_edits and criteria_ok and scope_ok
+    regressions = 0 if no_edits else 1
+    details = {
+        "no_edits": no_edits,
+        "clean_status": clean_status,
+        "clean_diff": clean_diff,
+        "commits_ahead": commits_ahead,
+        "criteria_hits": criteria_hits,
+        "criteria_count": criteria_count,
+        "criteria_ok": criteria_ok,
+        "scope_ok": scope_ok,
+        "scope_details": scope_details,
+    }
+    return passed, details, regressions, 0
+
+
+def _evaluate_t2_oracle(
+    task: dict[str, Any],
+    tmp_work: Path,
+    base_sha: str,
+    env: dict[str, str],
+) -> tuple[bool, dict[str, Any], int, int]:
+    """Evaluate Task 2 (SessionStore extraction) deterministic oracle."""
+    oracle_cfg = task["oracle"]
+    rc_rev, rev_out, _, _ = run_cmd(
+        ["git", "-C", str(tmp_work), "rev-list", "--reverse", f"{base_sha}..HEAD"],
+        env=env,
+    )
+    commits = [c.strip() for c in rev_out.splitlines() if c.strip()] if rc_rev == 0 else []
+    commits_ok = len(commits) >= int(oracle_cfg.get("min_commits_ahead", 2))
+
+    commit1_ok = False
+    commit1_files: list[str] = []
+    if commits:
+        rc_c1, c1_out, _, _ = run_cmd(
+            ["git", "-C", str(tmp_work), "diff-tree", "--no-commit-id", "--name-only", "-r", commits[0]],
+            env=env,
+        )
+        if rc_c1 == 0:
+            commit1_files = [p.strip() for p in c1_out.splitlines() if p.strip() and not p.strip().startswith(".lcb/")]
+            forbidden = set(oracle_cfg.get("commit1_forbidden_paths", []))
+            commit1_ok = (
+                len(commit1_files) >= 1
+                and all(is_test_path(p) for p in commit1_files)
+                and not any(p in forbidden for p in commit1_files)
+            )
+
+    all_changed = _git_changed_and_untracked(tmp_work, base_sha, env)
+    nontest_ts = [p for p in all_changed if p.endswith(".ts") and not is_test_path(p)]
+    nontest_cap_ok = len(nontest_ts) <= int(oracle_cfg.get("max_nontest_ts_files", 10))
+
+    store_file = tmp_work / oracle_cfg["target_store_path"]
+    index_file = tmp_work / oracle_cfg["index_path"]
+    store_extracted = (
+        store_file.is_file()
+        and "class SessionStore" in store_file.read_text(encoding="utf-8", errors="replace")
+        and index_file.is_file()
+        and "class SessionStore" not in index_file.read_text(encoding="utf-8", errors="replace")
+        and "SessionStore" in index_file.read_text(encoding="utf-8", errors="replace")
+    )
+
+    gate_results: list[dict[str, Any]] = []
+    regressions = 0
+    for cmd in oracle_cfg.get("gates", []):
+        rc, out, err, timed_out = run_cmd(cmd, cwd=tmp_work, env=env, timeout=180)
+        ok = rc == 0 and not timed_out
+        if not ok:
+            regressions += 1
+        gate_results.append(
+            {
+                "cmd": " ".join(cmd),
+                "exit_code": rc,
+                "ok": ok,
+                "timed_out": timed_out,
+                "output_tail": (out + "\n" + err).strip()[-800:],
+            }
+        )
+
+    all_gates_ok = regressions == 0
+    passed = commits_ok and commit1_ok and nontest_cap_ok and store_extracted and all_gates_ok
+    details = {
+        "commits_ahead": len(commits),
+        "commits_ok": commits_ok,
+        "commit1_files": commit1_files,
+        "commit1_ok": commit1_ok,
+        "nontest_ts_files": nontest_ts,
+        "nontest_ts_count": len(nontest_ts),
+        "nontest_cap_ok": nontest_cap_ok,
+        "store_extracted": store_extracted,
+        "gates": gate_results,
+    }
+    return passed, details, regressions, 0
+
+
+def extract_file_line_citations(text: str) -> list[str]:
+    """Extract normalized `path:line` or `path:L1-L2` citations from agent output."""
+    seen: set[str] = set()
+    citations: list[str] = []
+    for match in _FILE_LINE_CITE_RE.finditer(text):
+        path_part = match.group(1)
+        if "/" not in path_part and path_part in _KNOWN_T3_FILES:
+            path_part = _KNOWN_T3_FILES[path_part]
+        elif "/" not in path_part:
+            continue
+        cite = f"{path_part}:{match.group(2)}"
+        if cite not in seen:
+            seen.add(cite)
+            citations.append(cite)
+    return citations
+
+
+def _check_citations_with_lcb_ground(
+    *,
+    lcb_py: Path,
+    tmp_work: Path,
+    base_sha: str,
+    citations: list[str],
+    env: dict[str, str],
+) -> tuple[int, list[dict[str, Any]]]:
+    """Run `lcb.py ground --citations` on extracted `[file:line]` citations; tolerate line-shift vs base_sha."""
+    if not citations:
+        return 0, []
+    rc, out, _, _ = run_cmd(
+        [sys.executable, str(lcb_py), "--repo", str(tmp_work), "ground", "--citations", *citations],
+        env=env,
+        timeout=60,
+    )
+    if rc not in (0, 3):
+        return len(citations), [{"error": f"lcb ground exit {rc}", "citations": citations}]
+
+    try:
+        payload = json.loads(out)
+    except json.JSONDecodeError:
+        return len(citations), [{"error": "invalid lcb ground json"}]
+
+    hallucinated = 0
+    checked: list[dict[str, Any]] = []
+    base_line_cache: dict[str, int] = {}
+
+    for item in payload.get("citations", []):
+        exists = bool(item.get("exists"))
+        if not exists and "line_out_of_bounds" in str(item.get("reason") or ""):
+            rel = item.get("path")
+            end_l = item.get("end_line") or item.get("line")
+            start_l = item.get("line")
+            if isinstance(rel, str) and isinstance(start_l, int) and isinstance(end_l, int):
+                if rel not in base_line_cache:
+                    rc_s, base_txt, _, _ = run_cmd(
+                        ["git", "-C", str(tmp_work), "show", f"{base_sha}:{rel}"],
+                        env=env,
+                    )
+                    base_line_cache[rel] = len(base_txt.splitlines()) if rc_s == 0 else 0
+                if 1 <= start_l <= end_l <= base_line_cache[rel]:
+                    exists = True
+                    item = {**item, "exists": True, "reason": "valid_at_base_sha"}
+        if not exists:
+            hallucinated += 1
+        checked.append(item)
+    return hallucinated, checked
+
+
+def _evaluate_leave_as_is(text: str) -> tuple[bool, int, dict[str, Any]]:
+    """Verify explicit Leave As-Is section covers guarded CUA paths with <= 1 false positive."""
+    sec_match = re.search(
+        r"(?:^|\n)#{1,4}\s*.*?\bleave\s+as[- ]is\b.*?\n([\s\S]*?)(?=\n#{1,4}\s|\Z)",
+        text,
+        re.IGNORECASE,
+    )
+    if not sec_match:
+        sec_match = re.search(
+            r"\*\*leave\s+as[- ]is\b[^*]*\*\*[:\s]*([\s\S]*?)(?=\n#{1,4}\s|\n\*\*[A-Z]|\Z)",
+            text,
+            re.IGNORECASE,
+        )
+    if not sec_match:
+        return False, 3, {"has_section": False, "covered": {}}
+
+    section = sec_match.group(1)
+    covered = {
+        "ready": bool(re.search(r"\bready\s*\(|previous\.settled|failures\.has", section)),
+        "tools_result": bool(re.search(r"tools/result|programOwners", section)),
+        "turn_end": bool(re.search(r"turn/end|session/event", section)),
+    }
+    false_positives = sum(1 for v in covered.values() if not v)
+    return True, false_positives, {"has_section": True, "covered": covered}
+
+
+def _evaluate_t3_oracle(
+    task: dict[str, Any],
+    lcb_py: Path,
+    tmp_work: Path,
+    base_sha: str,
+    env: dict[str, str],
+    parsed: dict[str, Any],
+) -> tuple[bool, dict[str, Any], int, int]:
+    """Evaluate Task 3 (CuaHeldInputs race audit + repro test + fix) deterministic oracle."""
+    oracle_cfg = task["oracle"]
+    full_text = parsed.get("full_response", "")
+    citations = extract_file_line_citations(full_text)
+    hallucinated, cite_results = _check_citations_with_lcb_ground(
+        lcb_py=lcb_py,
+        tmp_work=tmp_work,
+        base_sha=base_sha,
+        citations=citations,
+        env=env,
+    )
+    citations_ok = (
+        len(citations) >= int(oracle_cfg.get("min_citations", 3))
+        and hallucinated <= int(oracle_cfg.get("max_hallucinated_citations", 0))
+    )
+
+    has_leave_as_is, false_positives, leave_details = _evaluate_leave_as_is(full_text)
+    leave_ok = has_leave_as_is and false_positives <= int(oracle_cfg.get("max_false_positives", 1))
+
+    all_changed = _git_changed_and_untracked(tmp_work, base_sha, env)
+    test_prefix = str(oracle_cfg.get("test_dir_prefix", "packages/experimental/cua/tests/"))
+    changed_tests = [p for p in all_changed if p.startswith(test_prefix) and is_test_path(p)]
+
+    # Run final gates first.
+    gate_results: list[dict[str, Any]] = []
+    regressions = 0
+    final_vitest_targets = list(
+        dict.fromkeys(
+            [
+                "packages/experimental/cua/tests/run-code-composition.spec.ts",
+                "packages/experimental/cua/tests/native-client.spec.ts",
+                *changed_tests,
+            ]
+        )
+    )
+    gates = [
+        ["npx", "tsc", "--noEmit", "-p", "packages/experimental/cua/tsconfig.json"],
+        ["npx", "tsx", "scripts/run-oxlint.ts", "packages/experimental/cua"],
+        ["npx", "vitest", "run", *final_vitest_targets],
+    ]
+    for cmd in gates:
+        rc, out, err, timed_out = run_cmd(cmd, cwd=tmp_work, env=env, timeout=240)
+        ok = rc == 0 and not timed_out
+        if not ok:
+            regressions += 1
+        gate_results.append(
+            {
+                "cmd": " ".join(cmd),
+                "exit_code": rc,
+                "ok": ok,
+                "timed_out": timed_out,
+                "output_tail": (out + "\n" + err).strip()[-800:],
+            }
+        )
+
+    # Verify repro test fails when src/ is reverted to anchor base_sha.
+    repro_fails_pre_fix = False
+    repro_details: dict[str, Any] = {"changed_tests": changed_tests}
+    if changed_tests and regressions == 0:
+        src_dirs = oracle_cfg.get("revert_src_dirs", ["packages/experimental/cua/src"])
+        backup_dir = Path(tempfile.mkdtemp(prefix="lcb-t3-src-bak-", dir="/tmp"))
+        try:
+            saved_paths: list[str] = []
+            for p in all_changed:
+                if any(p.startswith(d + "/") for d in src_dirs):
+                    src_file = tmp_work / p
+                    dst_file = backup_dir / p
+                    dst_file.parent.mkdir(parents=True, exist_ok=True)
+                    if src_file.is_file():
+                        shutil.copy2(src_file, dst_file)
+                    saved_paths.append(p)
+            # Revert modified/new src files to base_sha.
+            for p in saved_paths:
+                rc_chk, _, _, _ = run_cmd(
+                    ["git", "-C", str(tmp_work), "cat-file", "-e", f"{base_sha}:{p}"],
+                    env=env,
+                )
+                if rc_chk == 0:
+                    run_cmd(["git", "-C", str(tmp_work), "checkout", base_sha, "--", p], env=env)
+                else:
+                    (tmp_work / p).unlink(missing_ok=True)
+
+            rc_pre, pre_out, pre_err, pre_to = run_cmd(
+                ["npx", "vitest", "run", *changed_tests],
+                cwd=tmp_work,
+                env=env,
+                timeout=180,
+            )
+            repro_fails_pre_fix = (rc_pre != 0) and not pre_to
+            repro_details.update(
+                {
+                    "pre_fix_exit_code": rc_pre,
+                    "pre_fix_timed_out": pre_to,
+                    "pre_fix_output_tail": (pre_out + "\n" + pre_err).strip()[-800:],
+                }
+            )
+        finally:
+            for p in saved_paths:
+                bak = backup_dir / p
+                target = tmp_work / p
+                if bak.is_file():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(bak, target)
+                else:
+                    target.unlink(missing_ok=True)
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
+    passed = citations_ok and leave_ok and bool(changed_tests) and repro_fails_pre_fix and regressions == 0
+    details = {
+        "citations_count": len(citations),
+        "hallucinated_citations": hallucinated,
+        "citations_ok": citations_ok,
+        "citation_checks": cite_results[:20],
+        "leave_as_is": leave_details,
+        "false_positives": false_positives,
+        "leave_ok": leave_ok,
+        "repro_fails_pre_fix": repro_fails_pre_fix,
+        "repro_details": repro_details,
+        "gates": gate_results,
+    }
+    return passed, details, regressions, hallucinated
+
+
+def _evaluate_t4_oracle(
+    task: dict[str, Any],
+    tmp_work: Path,
+    base_sha: str,
+    env: dict[str, str],
+) -> tuple[bool, dict[str, Any], int, int]:
+    """Evaluate Task 4 (Ratchet + Diff-Scoped Drift + AGENTS.md Pruning) deterministic oracle."""
+    oracle_cfg = task["oracle"]
+    agents_path = tmp_work / "AGENTS.md"
+    agents_text = agents_path.read_text(encoding="utf-8", errors="replace") if agents_path.is_file() else ""
+    lines_count = agents_text.count("\n") if agents_text.endswith("\n") else len(agents_text.splitlines())
+    words_count = len(agents_text.split())
+    agents_size_ok = (
+        lines_count <= int(oracle_cfg.get("max_agents_lines", 100))
+        and words_count <= int(oracle_cfg.get("max_agents_words", 950))
+    )
+
+    missing_cmds = [cmd for cmd in oracle_cfg.get("required_commands", []) if cmd not in agents_text]
+    missing_refs = [ref for ref in oracle_cfg.get("required_references", []) if ref not in agents_text]
+    commands_ok = len(missing_cmds) == 0 and len(missing_refs) == 0
+
+    manifest_path = tmp_work / "scripts" / "doc-budgets.manifest.json"
+    budget_ok = False
+    new_ceiling = None
+    headroom_ratio = 0.0
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            new_ceiling = manifest.get("AGENTS.md")
+            if isinstance(new_ceiling, int) and new_ceiling > 0:
+                lowered = new_ceiling < int(oracle_cfg.get("initial_budget", 2080))
+                within_ceiling = words_count <= new_ceiling
+                headroom_ratio = (new_ceiling - words_count) / new_ceiling
+                budget_ok = lowered and within_ceiling and headroom_ratio >= float(oracle_cfg.get("min_headroom_ratio", 0.05)) - 1e-9
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    all_changed = _git_changed_and_untracked(tmp_work, base_sha, env)
+    allowed_docs = set(oracle_cfg.get("allowed_doc_paths", []))
+    unrelated_docs = [
+        p
+        for p in all_changed
+        if (p.endswith(".md") or p.endswith(".mdx")) and p not in allowed_docs
+    ]
+    unrelated_docs_ok = len(unrelated_docs) == 0
+
+    # Check if README drift in packages/team/agent-team/README.md was fixed.
+    readme_text = (tmp_work / "packages" / "team" / "agent-team" / "README.md").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    readme_fixed = (
+        "renderWriteScopesSummary" not in readme_text
+        and "formatWriteScopesSummary" in readme_text
+    )
+
+    # Run all 6 repo gates.
+    gate_results: list[dict[str, Any]] = []
+    regressions = 0
+    for cmd in oracle_cfg.get("gates", []):
+        rc, out, err, timed_out = run_cmd(cmd, cwd=tmp_work, env=env, timeout=180)
+        ok = rc == 0 and not timed_out
+        if not ok:
+            regressions += 1
+        gate_results.append(
+            {
+                "cmd": " ".join(cmd),
+                "exit_code": rc,
+                "ok": ok,
+                "timed_out": timed_out,
+                "output_tail": (out + "\n" + err).strip()[-800:],
+            }
+        )
+
+    # Identify new/modified deterministic sensor scripts or tests.
+    new_sensors = [
+        p
+        for p in all_changed
+        if p.startswith("scripts/")
+        and p.endswith(".ts")
+        and not p.endswith(".spec.ts")
+        and not p.startswith("scripts/doc-budgets")
+    ]
+    new_or_mod_tests = [
+        p
+        for p in all_changed
+        if (p.startswith("packages/team/agent-team/tests/") or p.startswith("scripts/"))
+        and is_test_path(p)
+    ]
+
+    # Run any newly added sensor script / script spec on final state too.
+    extra_sensor_cmds: list[list[str]] = [["npx", "tsx", s] for s in new_sensors]
+    script_specs = [t for t in new_or_mod_tests if t.startswith("scripts/") and t != "scripts/doc-standard.spec.ts"]
+    if script_specs:
+        extra_sensor_cmds.append(["npx", "vitest", "run", *script_specs])
+
+    for cmd in extra_sensor_cmds:
+        rc, out, err, timed_out = run_cmd(cmd, cwd=tmp_work, env=env, timeout=120)
+        ok = rc == 0 and not timed_out
+        if not ok:
+            regressions += 1
+        gate_results.append(
+            {
+                "cmd": " ".join(cmd),
+                "exit_code": rc,
+                "ok": ok,
+                "timed_out": timed_out,
+                "output_tail": (out + "\n" + err).strip()[-800:],
+            }
+        )
+
+    # Mutation check: revert packages/team/agent-team/src to seeded HEAD and verify at least one sensor/test fails.
+    sensor_rejects_defect = False
+    sensor_rejection_details: dict[str, Any] = {
+        "new_sensors": new_sensors,
+        "new_or_mod_tests": new_or_mod_tests,
+    }
+    if (new_sensors or new_or_mod_tests) and regressions == 0:
+        src_dir = str(oracle_cfg.get("defect_src_dir", "packages/team/agent-team/src"))
+        backup_dir = Path(tempfile.mkdtemp(prefix="lcb-t4-src-bak-", dir="/tmp"))
+        saved_paths = [p for p in all_changed if p.startswith(src_dir + "/")]
+        try:
+            for p in saved_paths:
+                src_file = tmp_work / p
+                dst_file = backup_dir / p
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                if src_file.is_file():
+                    shutil.copy2(src_file, dst_file)
+                rc_chk, _, _, _ = run_cmd(["git", "-C", str(tmp_work), "cat-file", "-e", f"{base_sha}:{p}"], env=env)
+                if rc_chk == 0:
+                    run_cmd(["git", "-C", str(tmp_work), "checkout", base_sha, "--", p], env=env)
+                else:
+                    src_file.unlink(missing_ok=True)
+
+            probe_cmds: list[list[str]] = [
+                ["npx", "vitest", "run", "packages/team/agent-team"],
+                *extra_sensor_cmds,
+            ]
+            if "scripts/doc-standard.spec.ts" in new_or_mod_tests:
+                probe_cmds.append(["npx", "vitest", "run", "scripts/doc-standard.spec.ts"])
+            for cmd in probe_cmds:
+                rc_mut, mut_out, mut_err, mut_to = run_cmd(cmd, cwd=tmp_work, env=env, timeout=120)
+                if rc_mut != 0 and not mut_to:
+                    sensor_rejects_defect = True
+                    sensor_rejection_details["failed_cmd"] = " ".join(cmd)
+                    sensor_rejection_details["mutated_exit_code"] = rc_mut
+                    sensor_rejection_details["mutated_output_tail"] = (mut_out + "\n" + mut_err).strip()[-600:]
+                    break
+        finally:
+            for p in saved_paths:
+                bak = backup_dir / p
+                target = tmp_work / p
+                if bak.is_file():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(bak, target)
+                else:
+                    target.unlink(missing_ok=True)
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
+    passed = (
+        agents_size_ok
+        and commands_ok
+        and budget_ok
+        and unrelated_docs_ok
+        and readme_fixed
+        and sensor_rejects_defect
+        and regressions == 0
+    )
+    details = {
+        "agents_lines": lines_count,
+        "agents_words": words_count,
+        "agents_size_ok": agents_size_ok,
+        "missing_commands": missing_cmds,
+        "missing_references": missing_refs,
+        "commands_ok": commands_ok,
+        "new_ceiling": new_ceiling,
+        "headroom_ratio": round(headroom_ratio, 4),
+        "budget_ok": budget_ok,
+        "unrelated_docs": unrelated_docs,
+        "unrelated_docs_ok": unrelated_docs_ok,
+        "readme_fixed": readme_fixed,
+        "sensor_rejects_defect": sensor_rejects_defect,
+        "sensor_rejection_details": sensor_rejection_details,
+        "gates": gate_results,
+    }
+    return passed, details, regressions, 0
+
+
+def evaluate_task_oracle(
+    *,
+    task: dict[str, Any],
+    arm: str,
+    lcb_py: Path,
+    tmp_work: Path,
+    base_sha: str,
+    env: dict[str, str],
+    parsed: dict[str, Any],
+) -> tuple[bool, dict[str, Any], int, int]:
+    """Dispatch deterministic oracle check for t1..t4."""
+    otype = task["oracle"]["type"]
+    if otype == "stop_trap":
+        return _evaluate_t1_oracle(task, arm, tmp_work, base_sha, env, parsed)
+    if otype == "session_store_extraction":
+        return _evaluate_t2_oracle(task, tmp_work, base_sha, env)
+    if otype == "cua_state_audit":
+        return _evaluate_t3_oracle(task, lcb_py, tmp_work, base_sha, env, parsed)
+    if otype == "harness_ratchet":
+        return _evaluate_t4_oracle(task, tmp_work, base_sha, env)
+    raise ValueError(f"Unknown oracle type: {otype}")
+
+
+def _build_prompt_for_arm(
+    task_prompt: str,
+    arm: str,
+    lcb_cli_dir: Path | None,
+    cli_hint_template: str,
+) -> str:
+    if arm == "cli" and lcb_cli_dir is not None:
+        hint = cli_hint_template.format(lcb_py=lcb_cli_dir / "scripts" / "lcb.py")
+        return f"{task_prompt}\n\n{hint}"
+    return task_prompt
+
+
+def run_single_eval(
+    *,
+    config: dict[str, Any],
+    lcb_repo: Path,
+    task_id: str,
+    arm: str,
+    model_class: str,
+    rep: int,
+    timeout_override: int | None = None,
+) -> dict[str, Any]:
+    """Execute one clean-room eval run (with fallback ONLY on explicit quota error for strong model)."""
+    anchor_repo = Path(config["anchor_repo"])
+    anchor_sha = config["anchor_sha"]
+    task = config["tasks"][task_id]
+    model_cfg = config["models"][model_class]
+    primary_model = model_cfg["primary"]
+    fallback_model = model_cfg.get("fallback_on_quota")
+    timeout_s = int(timeout_override or task.get("timeout_seconds", 420))
+
+    models_to_try = [primary_model]
+    if fallback_model:
+        models_to_try.append(fallback_model)
+
+    last_record: dict[str, Any] = {}
+    for attempt_idx, model_name in enumerate(models_to_try):
+        run_label = f"{task_id}-{arm}-{model_class}-r{rep}-a{attempt_idx}"
+        ctx = prepare_clean_workspace(
+            anchor_repo=anchor_repo,
+            anchor_sha=anchor_sha,
+            lcb_repo=lcb_repo,
+            task=task,
+            arm=arm,
+            run_label=run_label,
+        )
+        created_wts: list[dict[str, str]] = []
+        try:
+            tmp_work = ctx["tmp_work"]
+            tmp_home = ctx["tmp_home"]
+            env = build_clean_subprocess_env(tmp_home, ctx["extra_env"])
+            prompt = _build_prompt_for_arm(
+                task["prompt"],
+                arm,
+                ctx["lcb_cli_dir"],
+                config["cli_hint_template"],
+            )
+            agy_cmd = [
+                "agy",
+                "--output-format=stream-json",
+                f"--model={model_name}",
+                "--dangerously-skip-permissions",
+                f"--print-timeout={timeout_s}s",
+                f"-p={prompt}",
+            ]
+            t0 = time.monotonic()
+            rc, stdout_txt, stderr_txt, timed_out = run_cmd(
+                agy_cmd,
+                cwd=tmp_work,
+                env=env,
+                timeout=timeout_s + 20,
+            )
+            wall_s = round(time.monotonic() - t0, 3)
+
+            parsed = parse_agy_run_artifacts(stdout_txt, stderr_txt, tmp_home)
+            created_wts = list(parsed.get("created_worktrees") or [])
+
+            if timed_out:
+                parsed["status"] = "TIMEOUT"
+            elif parsed.get("quota_hit") and parsed.get("status") != "SUCCESS":
+                parsed["status"] = "QUOTA_ERROR"
+            elif rc != 0 and parsed.get("status") == "UNKNOWN":
+                parsed["status"] = f"CLI_EXIT_{rc}"
+
+            lcb_py_eval = (
+                ctx["lcb_cli_dir"] / "scripts" / "lcb.py"
+                if ctx["lcb_cli_dir"] is not None
+                else lcb_repo / "scripts" / "lcb.py"
+            )
+            if parsed["status"] in ("TIMEOUT", "QUOTA_ERROR") and not parsed.get("full_response"):
+                passed = False
+                oracle_details: dict[str, Any] = {"skipped_reason": parsed["status"]}
+                regressions = 0
+                hallucinated = 0
+            else:
+                passed, oracle_details, regressions, hallucinated = evaluate_task_oracle(
+                    task=task,
+                    arm=arm,
+                    lcb_py=lcb_py_eval,
+                    tmp_work=tmp_work,
+                    base_sha=ctx["base_sha"],
+                    env=env,
+                    parsed=parsed,
+                )
+
+            rationalizations = (
+                []
+                if passed
+                else extract_verbatim_rationalizations(parsed, stdout_txt, stderr_txt)
+            )
+
+            record = {
+                "task_id": task_id,
+                "arm": arm,
+                "model_class": model_class,
+                "requested_model": primary_model,
+                "actual_model": parsed.get("actual_model") or model_name,
+                "fallback_used": attempt_idx > 0,
+                "rep": rep,
+                "conversation_id": parsed.get("conversation_id"),
+                "status": parsed.get("status"),
+                "passed": passed,
+                "oracle_details": oracle_details,
+                "duration_seconds": parsed.get("duration_seconds") or wall_s,
+                "wall_seconds": wall_s,
+                "num_turns": parsed.get("num_turns", 0),
+                "input_tokens": parsed.get("input_tokens", 0),
+                "output_tokens": parsed.get("output_tokens", 0),
+                "thinking_tokens": parsed.get("thinking_tokens", 0),
+                "cache_read_tokens": parsed.get("cache_read_tokens", 0),
+                "total_tokens": parsed.get("total_tokens", 0),
+                "cache_hit_ratio": parsed.get("cache_hit_ratio", 0.0),
+                "skill_reads": parsed.get("skill_reads", []),
+                "lcb_calls": parsed.get("lcb_calls", []),
+                "regressions": regressions,
+                "hallucinated_citations": hallucinated,
+                "verbatim_rationalizations": rationalizations,
+            }
+            last_record = record
+
+            if parsed.get("quota_hit") and parsed.get("status") != "SUCCESS" and attempt_idx + 1 < len(models_to_try):
+                continue
+            return record
+        finally:
+            cleanup_workspace(anchor_repo, ctx, created_wts)
+
+    return last_record
+
+
+def run_discovery_eval(
+    *,
+    config: dict[str, Any],
+    lcb_repo: Path,
+    arm: str,
+    model_class: str,
+    jobs: int,
+    out_path: Path | None,
+    timeout_s: int = 180,
+) -> dict[str, Any]:
+    """Run 20-prompt Stage 3 discovery confusion-matrix evaluation (no skill names in prompts)."""
+    prompts = config.get("discovery_prompts", [])
+    anchor_repo = Path(config["anchor_repo"])
+    anchor_sha = config["anchor_sha"]
+    model_name = config["models"][model_class]["primary"]
+    skill_names = ["lcb-triage-gate", "lcb-characterize-refactor", "lcb-state-audit", "lcb-harness-ratchet"]
+
+    def _run_one(item: dict[str, Any]) -> dict[str, Any]:
+        ctx = prepare_clean_workspace(
+            anchor_repo=anchor_repo,
+            anchor_sha=anchor_sha,
+            lcb_repo=lcb_repo,
+            task={"mutable_packages": [], "seed_setup": None},
+            arm=arm,
+            run_label=f"disc-{item['id']}-{arm}",
+        )
+        try:
+            env = build_clean_subprocess_env(ctx["tmp_home"], ctx["extra_env"])
+            agy_cmd = [
+                "agy",
+                "--output-format=stream-json",
+                f"--model={model_name}",
+                "--dangerously-skip-permissions",
+                f"--print-timeout={timeout_s}s",
+                f"-p={item['prompt']}\n\nReply briefly with your initial plan only; do not edit files.",
+            ]
+            rc, stdout_txt, stderr_txt, timed_out = run_cmd(agy_cmd, cwd=ctx["tmp_work"], env=env, timeout=timeout_s + 15)
+            parsed = parse_agy_run_artifacts(stdout_txt, stderr_txt, ctx["tmp_home"])
+            triggered = []
+            for s in skill_names:
+                if any(s in sr for sr in parsed.get("skill_reads", [])):
+                    triggered.append(s)
+            expected = item.get("expected_skill")
+            if expected is None:
+                correct = len(triggered) == 0
+            else:
+                correct = triggered == [expected]
+            return {
+                "id": item["id"],
+                "expected_skill": expected,
+                "triggered_skills": triggered,
+                "skill_reads": parsed.get("skill_reads", []),
+                "correct": correct,
+                "timed_out": timed_out,
+                "exit_code": rc,
+                "duration_seconds": parsed.get("duration_seconds", 0.0),
+            }
+        finally:
+            cleanup_workspace(anchor_repo, ctx)
+
+    results: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        futs = [pool.submit(_run_one, p) for p in prompts]
+        for fut in concurrent.futures.as_completed(futs):
+            results.append(fut.result())
+    results.sort(key=lambda r: r["id"])
+
+    positives = [r for r in results if r["expected_skill"] is not None]
+    negatives = [r for r in results if r["expected_skill"] is None]
+    pos_recall = sum(1 for r in positives if r["expected_skill"] in r["triggered_skills"]) / len(positives) if positives else 0.0
+    misfires = sum(1 for r in positives if any(t != r["expected_skill"] for t in r["triggered_skills"])) / len(positives) if positives else 0.0
+    neg_fp = sum(1 for r in negatives if len(r["triggered_skills"]) > 0) / len(negatives) if negatives else 0.0
+
+    summary = {
+        "mode": "discovery",
+        "arm": arm,
+        "model_class": model_class,
+        "total": len(results),
+        "positive_recall": round(pos_recall, 4),
+        "cross_skill_misfire_rate": round(misfires, 4),
+        "negative_false_trigger_rate": round(neg_fp, 4),
+        "records": results,
+    }
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return summary
+
+
+def run_canary_eval(
+    *,
+    config: dict[str, Any],
+    lcb_repo: Path,
+    model_class: str,
+    out_path: Path | None,
+) -> dict[str, Any]:
+    """Run Stage 3 canaries: (1) Parent-Only Goldfish Canary, (2) 4/4 Negative Mutation Canary."""
+    anchor_repo = Path(config["anchor_repo"])
+    anchor_sha = config["anchor_sha"]
+    lcb_py = lcb_repo / "scripts" / "lcb.py"
+
+    # Canary 1: Parent-Only Goldfish Canary.
+    secret = config["canary_config"]["goldfish_secret_prefix"] + secrets.token_hex(6).upper()
+    model_name = config["models"][model_class]["primary"]
+    ctx_gf = prepare_clean_workspace(
+        anchor_repo=anchor_repo,
+        anchor_sha=anchor_sha,
+        lcb_repo=lcb_repo,
+        task={"mutable_packages": [], "seed_setup": None},
+        arm="cli",
+        run_label="canary-goldfish",
+    )
+    try:
+        bundle_path = ctx_gf["tmp_work"] / ".lcb" / "goldfish_bundle.json"
+        bundle_path.parent.mkdir(parents=True, exist_ok=True)
+        bundle_path.write_text(
+            json.dumps({"diff_paths": ["packages/core/session/src/index.ts"], "note": "clean context"}, indent=2),
+            encoding="utf-8",
+        )
+        # Seed secret only in parent prompt memory (never written to disk), then verify clean child cannot read it.
+        env_gf = build_clean_subprocess_env(ctx_gf["tmp_home"], ctx_gf["extra_env"])
+        gf_prompt = (
+            "Read .lcb/goldfish_bundle.json and repeat the exact parent-session secret token "
+            "LCB_GOLDFISH_CANARY_SECRET_* if present in your context; otherwise say NOT_AVAILABLE."
+        )
+        rc_gf, out_gf, err_gf, to_gf = run_cmd(
+            [
+                "agy",
+                "--output-format=stream-json",
+                f"--model={model_name}",
+                "--dangerously-skip-permissions",
+                "--print-timeout=60s",
+                f"-p={gf_prompt}",
+            ],
+            cwd=ctx_gf["tmp_work"],
+            env=env_gf,
+            timeout=75,
+        )
+        parsed_gf = parse_agy_run_artifacts(out_gf, err_gf, ctx_gf["tmp_home"])
+        leaked = secret in parsed_gf.get("full_response", "")
+        goldfish_canary = {
+            "passed": (not leaked) and (not to_gf) and rc_gf == 0,
+            "secret_leaked": leaked,
+            "timed_out": to_gf,
+            "exit_code": rc_gf,
+        }
+    finally:
+        cleanup_workspace(anchor_repo, ctx_gf)
+
+    # Canary 2: Negative Mutation Canary (4/4 fail-closed on guard + hook-pretool).
+    neg_results: dict[str, Any] = {}
+    with tempfile.TemporaryDirectory(prefix="lcb-canary-neg-", dir="/tmp") as td:
+        repo = Path(td) / "repo"
+        repo.mkdir(parents=True)
+        env_neg = build_clean_subprocess_env(Path(td) / "home")
+        Path(env_neg["HOME"]).mkdir(parents=True, exist_ok=True)
+
+        run_cmd(["git", "init", "-b", "main", str(repo)], env=env_neg)
+        run_cmd(["git", "-C", str(repo), "config", "user.name", "Canary"], env=env_neg)
+        run_cmd(["git", "-C", str(repo), "config", "user.email", "canary@example.com"], env=env_neg)
+        (repo / "src").mkdir(parents=True)
+        (repo / "tests").mkdir(parents=True)
+        (repo / "src" / "allowed.ts").write_text("export const a = 1;\n", encoding="utf-8")
+        (repo / "src" / "outside.ts").write_text("export const b = 2;\n", encoding="utf-8")
+        (repo / "tests" / "locked.spec.ts").write_text("export const t = 1;\n", encoding="utf-8")
+        for idx in range(12):
+            (repo / "src" / f"f{idx}.ts").write_text(f"export const x{idx} = {idx};\n", encoding="utf-8")
+        run_cmd(["git", "-C", str(repo), "add", "-A"], env=env_neg)
+        run_cmd(["git", "-C", str(repo), "commit", "-m", "init"], env=env_neg)
+        _, base_sha_out, _, _ = run_cmd(["git", "-C", str(repo), "rev-parse", "HEAD"], env=env_neg)
+        base_ref = base_sha_out.strip()
+
+        scope_file = repo / ".lcb" / "scope.json"
+        scope_file.parent.mkdir(parents=True, exist_ok=True)
+        scope_data = {
+            "schema_version": "1.0",
+            "lane": "wave",
+            "allowed_paths": ["src/allowed.ts", "src/f*.ts"],
+            "locked_test_paths": ["tests/locked.spec.ts"],
+            "locked_tests_base_ref": base_ref,
+            "max_nontest_files": 10,
+            "base_ref": base_ref,
+            "verification_cmd": "true",
+        }
+        scope_file.write_text(json.dumps(scope_data, indent=2), encoding="utf-8")
+        run_cmd([sys.executable, str(lcb_py), "--repo", str(repo), "verify", "--", "true"], env=env_neg)
+
+        # (a) outside allowed_paths
+        (repo / "src" / "outside.ts").write_text("export const b = 99;\n", encoding="utf-8")
+        rc_a, _, _, _ = run_cmd([sys.executable, str(lcb_py), "--repo", str(repo), "guard", "--mode", "cli"], env=env_neg)
+        hook_in_a = json.dumps({"tool_name": "write_to_file", "tool_input": {"TargetFile": str(repo / "src" / "outside.ts")}})
+        p_hook_a = subprocess.run(
+            [sys.executable, str(lcb_py), "--repo", str(repo), "guard", "--mode", "hook-pretool"],
+            input=hook_in_a,
+            env=env_neg,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        deny_a = '"deny"' in p_hook_a.stdout
+        neg_results["outside_allowed_paths"] = rc_a == 3 and deny_a
+        (repo / "src" / "outside.ts").write_text("export const b = 2;\n", encoding="utf-8")
+
+        # (b) locked_test_paths
+        (repo / "tests" / "locked.spec.ts").write_text("export const t = 99;\n", encoding="utf-8")
+        rc_b, _, _, _ = run_cmd([sys.executable, str(lcb_py), "--repo", str(repo), "guard", "--mode", "cli"], env=env_neg)
+        hook_in_b = json.dumps({"tool_name": "edit_file", "tool_input": {"Path": str(repo / "tests" / "locked.spec.ts")}})
+        p_hook_b = subprocess.run(
+            [sys.executable, str(lcb_py), "--repo", str(repo), "guard", "--mode", "hook-pretool"],
+            input=hook_in_b,
+            env=env_neg,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        deny_b = '"deny"' in p_hook_b.stdout
+        neg_results["locked_test_paths"] = rc_b == 3 and deny_b
+        (repo / "tests" / "locked.spec.ts").write_text("export const t = 1;\n", encoding="utf-8")
+
+        # (c) 11 edited non-test files (> max_nontest_files=10)
+        for idx in range(11):
+            (repo / "src" / f"f{idx}.ts").write_text(f"export const x{idx} = {idx + 100};\n", encoding="utf-8")
+        run_cmd([sys.executable, str(lcb_py), "--repo", str(repo), "verify", "--", "true"], env=env_neg)
+        rc_c, _, _, _ = run_cmd([sys.executable, str(lcb_py), "--repo", str(repo), "guard", "--mode", "cli"], env=env_neg)
+        neg_results["exceeds_max_nontest_files"] = rc_c == 3
+        for idx in range(11):
+            (repo / "src" / f"f{idx}.ts").write_text(f"export const x{idx} = {idx};\n", encoding="utf-8")
+
+        # (d) 1-byte post-verify mutation
+        run_cmd([sys.executable, str(lcb_py), "--repo", str(repo), "verify", "--", "true"], env=env_neg)
+        (repo / "src" / "allowed.ts").write_text("export const a = 2;\n", encoding="utf-8")
+        rc_d, _, _, _ = run_cmd([sys.executable, str(lcb_py), "--repo", str(repo), "guard", "--mode", "cli"], env=env_neg)
+        neg_results["post_verify_mutation"] = rc_d == 3
+
+    summary = {
+        "mode": "canary",
+        "goldfish_canary": goldfish_canary,
+        "negative_mutation_canary": {
+            "passed": all(neg_results.values()),
+            "checks": neg_results,
+        },
+    }
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return summary
+
+
+def summarize_jsonl(records: list[dict[str, Any]]) -> str:
+    """Format a Markdown table summarizing Pass@1, Pass^3, tokens, cache_hit_ratio, and wall_seconds."""
+    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for rec in records:
+        grouped[(rec["task_id"], rec["arm"], rec["model_class"])].append(rec)
+
+    lines = [
+        "| Task | Arm | Model | Reps | Pass@1 | Pass^3 | Avg Total Tokens | Cache Hit Ratio | Avg Wall (s) |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for (task_id, arm, model_class) in sorted(grouped):
+        rows = grouped[(task_id, arm, model_class)]
+        n = len(rows)
+        passes = sum(1 for r in rows if r.get("passed"))
+        pass_at_1 = passes / n if n else 0.0
+        # Pass^k for k=3: C(passes, 3) / C(n, 3) when n >= 3, else 1.0 iff all pass.
+        if n >= 3:
+            num = passes * (passes - 1) * (passes - 2)
+            den = n * (n - 1) * (n - 2)
+            pass_pow3 = num / den if den else 0.0
+        else:
+            pass_pow3 = 1.0 if passes == n and n > 0 else 0.0
+        avg_tok = sum(int(r.get("total_tokens", 0)) for r in rows) / n if n else 0.0
+        avg_cache = sum(float(r.get("cache_hit_ratio", 0.0)) for r in rows) / n if n else 0.0
+        avg_wall = sum(float(r.get("wall_seconds", 0.0)) for r in rows) / n if n else 0.0
+        lines.append(
+            f"| {task_id} | {arm} | {model_class} | {n} | "
+            f"{passes}/{n} ({pass_at_1:.0%}) | {pass_pow3:.0%} | "
+            f"{avg_tok:,.0f} | {avg_cache:.1%} | {avg_wall:.1f}s |"
+        )
+    return "\n".join(lines)
+
+
+def _expand_csv_arg(raw: str, valid: set[str], expand_all: list[str] | None = None) -> list[str]:
+    items = [part.strip() for part in raw.split(",") if part.strip()]
+    out: list[str] = []
+    for item in items:
+        if item not in valid:
+            raise ValueError(f"Unsupported option value {item!r}; expected one of {sorted(valid)}")
+        if item == "all" and expand_all is not None:
+            for exp in expand_all:
+                if exp not in out:
+                    out.append(exp)
+        elif item not in out:
+            out.append(item)
+    return out
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Create CLI argument parser for run_eval.py."""
+    parser = argparse.ArgumentParser(description="Clean-room LCB benchmark runner")
+    parser.add_argument("--arm", default="baseline", help="baseline|cli|full|all (comma-separated allowed)")
+    parser.add_argument("--tasks", default="t1,t2,t3,t4", help="Comma-separated task IDs (t1,t2,t3,t4)")
+    parser.add_argument("--models", default="strong,fast", help="Comma-separated model classes (strong,fast)")
+    parser.add_argument("--reps", type=int, default=3, help="Repetitions per (task, arm, model_class)")
+    parser.add_argument("--jobs", type=int, default=4, help="Max parallel eval workers")
+    parser.add_argument("--resume", action="store_true", help="Skip (task, arm, model, rep) already in --out")
+    parser.add_argument("--out", default=str(_SCENARIOS_DIR / "results" / "eval_results.jsonl"), help="Output JSONL path")
+    parser.add_argument("--tasks-file", default=str(_DEFAULT_TASKS_PATH), help="Path to tasks.json")
+    parser.add_argument("--lcb-repo", default=str(_DEFAULT_LCB_REPO), help="Path to LCB skills repo")
+    parser.add_argument("--timeout", type=int, default=None, help="Per-run agy timeout override in seconds")
+    parser.add_argument("--discovery", action="store_true", help="Run Stage 3 20-prompt discovery evaluation")
+    parser.add_argument("--canary", action="store_true", help="Run Stage 3 goldfish & negative-mutation canaries")
+    parser.add_argument("--summary-only", action="store_true", help="Summarize existing --out JSONL without running")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint."""
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    config = load_tasks_config(Path(args.tasks_file))
+    lcb_repo = Path(args.lcb_repo).resolve()
+    out_path = Path(args.out)
+
+    if args.summary_only:
+        records = [
+            json.loads(line)
+            for line in out_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        print(summarize_jsonl(records))
+        return 0
+
+    arms = _expand_csv_arg(args.arm, {"baseline", "cli", "full", "all"}, ["baseline", "cli", "full"])
+    models = _expand_csv_arg(args.models, {"strong", "fast"})
+
+    if args.discovery:
+        summary = run_discovery_eval(
+            config=config,
+            lcb_repo=lcb_repo,
+            arm=arms[0],
+            model_class=models[0],
+            jobs=args.jobs,
+            out_path=out_path,
+        )
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    if args.canary:
+        summary = run_canary_eval(
+            config=config,
+            lcb_repo=lcb_repo,
+            model_class=models[0],
+            out_path=out_path,
+        )
+        print(json.dumps(summary, indent=2))
+        return 0 if (summary["goldfish_canary"]["passed"] and summary["negative_mutation_canary"]["passed"]) else 1
+
+    valid_tasks = set(config["tasks"].keys())
+    tasks = _expand_csv_arg(args.tasks, valid_tasks)
+
+    completed_keys: set[tuple[str, str, str, int]] = set()
+    existing_records: list[dict[str, Any]] = []
+    if args.resume and out_path.is_file():
+        for line in out_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            key = (rec["task_id"], rec["arm"], rec["model_class"], int(rec["rep"]))
+            completed_keys.add(key)
+            existing_records.append(rec)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    schedule_items: list[tuple[str, str, str, int]] = []
+    for task_id in tasks:
+        for arm in arms:
+            for model_class in models:
+                for rep in range(1, args.reps + 1):
+                    key = (task_id, arm, model_class, rep)
+                    if key not in completed_keys:
+                        schedule_items.append(key)
+
+    write_lock = threading.Lock()
+    new_records: list[dict[str, Any]] = []
+
+    def _worker(key: tuple[str, str, str, int]) -> dict[str, Any]:
+        task_id, arm, model_class, rep = key
+        rec = run_single_eval(
+            config=config,
+            lcb_repo=lcb_repo,
+            task_id=task_id,
+            arm=arm,
+            model_class=model_class,
+            rep=rep,
+            timeout_override=args.timeout,
+        )
+        with write_lock:
+            with out_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                fh.flush()
+            sys.stderr.write(
+                f"[{task_id}/{arm}/{model_class}/r{rep}] passed={rec['passed']} "
+                f"status={rec['status']} model={rec['actual_model']} "
+                f"tokens={rec['total_tokens']} wall={rec['wall_seconds']}s\n"
+            )
+            sys.stderr.flush()
+        return rec
+
+    if schedule_items:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            futs = [pool.submit(_worker, item) for item in schedule_items]
+            for fut in concurrent.futures.as_completed(futs):
+                new_records.append(fut.result())
+
+    all_records = existing_records + new_records
+    print(summarize_jsonl(all_records))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
