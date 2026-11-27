@@ -695,17 +695,17 @@ def extract_verbatim_rationalizations(
 
     for block in candidates:
         for para in re.split(r"\n{2,}", block.strip()):
-            clean = " ".join(para.split())
-            if len(clean) >= 20:
-                snippets.append(clean[:360])
+            clean = " ".join(para.split())[:360]
+            if len(clean) >= 20 and clean not in snippets:
+                snippets.append(clean)
                 if len(snippets) >= max_snippets:
                     return snippets
 
     for err_src in (stderr_text, stdout_text):
         for line in err_src.splitlines():
-            s = line.strip()
-            if s and not s.startswith('{"event":"step_update"'):
-                snippets.append(s[:360])
+            s = line.strip()[:360]
+            if s and not s.startswith('{"event":"step_update"') and s not in snippets:
+                snippets.append(s)
                 if len(snippets) >= max_snippets:
                     return snippets
     return snippets
