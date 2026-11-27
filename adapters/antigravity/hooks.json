@@ -1,0 +1,23 @@
+{
+  "lcb-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|sed_file|notebook_edit|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/lcb.py guard --mode hook-pretool",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/lcb.py guard --mode hook-stop",
+        "timeout": 15
+      }
+    ]
+  }
+}

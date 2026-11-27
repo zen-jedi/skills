@@ -1,0 +1,41 @@
+name: LCB Guard
+
+on:
+  pull_request:
+    branches: [main, master]
+  push:
+    branches: [main, master]
+
+jobs:
+  lcb-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Enforce LCB scope and <=10 non-test file cap
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            python3 scripts/lcb.py guard --mode ci --base-ref "$BASE_SHA" --no-require-verify
+          else
+            python3 scripts/lcb.py guard --mode ci --no-require-verify
+          fi
+
+      - name: Verify diff-scoped grounding and Markdown links
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            python3 scripts/lcb.py ground --diff "${BASE_SHA}..HEAD" --check-links
+          else
+            python3 scripts/lcb.py ground --diff HEAD --check-links
+          fi

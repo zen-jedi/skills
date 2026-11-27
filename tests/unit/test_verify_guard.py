@@ -1,0 +1,531 @@
+"""Unit tests for `scope`, `verify`, `guard`, and Tier 0/2 adapters."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import jsonschema
+
+from conftest import REPO_ROOT, SCHEMAS_DIR, git_run, init_git_repo
+from lib.git_ops import EXIT_CLI_ERROR, EXIT_MISSING_BINARY, EXIT_OK, EXIT_POLICY_FAIL, head_sha
+
+
+def _validate_schema(schema_name: str, payload: dict[str, Any]) -> None:
+    schema = json.loads((SCHEMAS_DIR / schema_name).read_text(encoding="utf-8"))
+    jsonschema.Draft202012Validator(schema).validate(payload)
+
+
+def _write_scope(
+    repo: Path,
+    *,
+    allowed_paths: list[str],
+    locked_test_paths: list[str] | None = None,
+    locked_tests_base_ref: str | None = None,
+    max_nontest_files: int = 10,
+    lane: str = "wave",
+    base_ref: str | None = None,
+    verification_cmd: str | None = None,
+) -> Path:
+    scope_file = repo / ".lcb" / "scope.json"
+    scope_file.parent.mkdir(parents=True, exist_ok=True)
+    resolved_base = base_ref or head_sha(repo) or "HEAD"
+    payload = {
+        "schema_version": "1.0",
+        "allowed_paths": allowed_paths,
+        "locked_test_paths": locked_test_paths or [],
+        "locked_tests_base_ref": locked_tests_base_ref,
+        "max_nontest_files": max_nontest_files,
+        "lane": lane,
+        "base_ref": resolved_base,
+        "verification_cmd": verification_cmd,
+        "created_at": "2026-11-28T00:00:00Z",
+        "stop_criteria_triggered": ["non_hotspot"] if lane == "stop_for_human" else [],
+        "wave_id": 1 if lane == "wave" else None,
+    }
+    scope_file.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return scope_file
+
+
+def test_verify_receipt_pass_fail_missing_binary_and_mutation(temp_repo: Path, run_lcb) -> None:
+    # 1. Passing verification command writes schema-valid receipt.
+    ok_res = run_lcb("--repo", str(temp_repo), "verify", "--", sys.executable, "-c", "print('ok')")
+    assert ok_res.returncode == EXIT_OK
+    ok_json = json.loads(ok_res.stdout)
+    receipt = json.loads((temp_repo / ".lcb" / "verify_receipt.json").read_text(encoding="utf-8"))
+    _validate_schema("verify_receipt.schema.json", receipt)
+    assert ok_json["passed"] is True
+    assert receipt["passed"] is True
+    assert receipt["tree_hash"] == receipt["pre_tree_hash"] == receipt["post_tree_hash"]
+
+    # 2. Failing verification command -> exit 3, passed False.
+    fail_res = run_lcb("--repo", str(temp_repo), "verify", "--", sys.executable, "-c", "import sys; sys.exit(2)")
+    assert fail_res.returncode == EXIT_POLICY_FAIL
+    fail_receipt = json.loads((temp_repo / ".lcb" / "verify_receipt.json").read_text(encoding="utf-8"))
+    _validate_schema("verify_receipt.schema.json", fail_receipt)
+    assert fail_receipt["passed"] is False
+    assert fail_receipt["exit_code"] == 2
+
+    # 3. Missing executable -> exit 5.
+    missing_res = run_lcb("--repo", str(temp_repo), "verify", "--", "lcb_nonexistent_cmd_xyz_12345")
+    assert missing_res.returncode == EXIT_MISSING_BINARY
+    assert json.loads(missing_res.stdout)["code"] == "missing_binary"
+
+    # 4. Tree mutation during verification -> exit 3 unless --allow-tree-mutation.
+    mut_cmd = "from pathlib import Path; Path('src/mutated.py').write_text('x=1\\n')"
+    mut_fail = run_lcb("--repo", str(temp_repo), "verify", "--", sys.executable, "-c", mut_cmd)
+    assert mut_fail.returncode == EXIT_POLICY_FAIL
+    mut_receipt = json.loads((temp_repo / ".lcb" / "verify_receipt.json").read_text(encoding="utf-8"))
+    assert mut_receipt["tree_mutated"] is True
+    assert mut_receipt["passed"] is False
+
+    mut_allow_cmd = "from pathlib import Path; Path('src/mutated2.py').write_text('x=2\\n')"
+    mut_ok = run_lcb("--repo", str(temp_repo), "verify", "--allow-tree-mutation", "--", sys.executable, "-c", mut_allow_cmd)
+    assert mut_ok.returncode == EXIT_OK
+    assert json.loads(mut_ok.stdout)["passed"] is True
+
+
+def test_verify_and_guard_in_linked_worktree_and_1_byte_invalidation(temp_worktree: Path, run_lcb) -> None:
+    assert (temp_worktree / ".git").is_file()
+    _write_scope(
+        temp_worktree,
+        allowed_paths=["src/**"],
+        verification_cmd=f"{sys.executable} -c pass",
+    )
+    (temp_worktree / "src" / "app.py").write_text("def run():\n    return 10\n", encoding="utf-8")
+
+    # Verify passes in worktree.
+    v_res = run_lcb("--repo", str(temp_worktree), "verify", "--", sys.executable, "-c", "pass")
+    assert v_res.returncode == EXIT_OK
+
+    # Guard passes immediately after verify.
+    g_ok = run_lcb("--repo", str(temp_worktree), "guard", "--mode", "cli")
+    assert g_ok.returncode == EXIT_OK
+    g_ok_json = json.loads(g_ok.stdout)
+    _validate_schema("guard_result.schema.json", g_ok_json)
+    assert g_ok_json["verify_fresh"] is True
+
+    # 1-byte post-verify edit invalidates tree_hash and fails guard.
+    (temp_worktree / "src" / "app.py").write_text("def run():\n    return 11\n", encoding="utf-8")
+    g_stale = run_lcb("--repo", str(temp_worktree), "guard", "--mode", "cli")
+    assert g_stale.returncode == EXIT_POLICY_FAIL
+    g_stale_json = json.loads(g_stale.stdout)
+    _validate_schema("guard_result.schema.json", g_stale_json)
+    assert g_stale_json["verify_fresh"] is False
+    assert any(v["code"] == "stale_or_missing_verify_receipt" for v in g_stale_json["violations"])
+
+
+def test_scope_lock_tests_wave_flow_bug2(tmp_path: Path, run_lcb) -> None:
+    repo = init_git_repo(
+        tmp_path / "wave-flow",
+        files={
+            "src/core.py": "def calc(x):\n    return x + 1\n",
+            "tests/test_existing.py": "def test_ok():\n    assert True\n",
+        },
+    )
+    # 1. Triage writes scope at C0 (base_ref = C0).
+    triage_res = run_lcb(
+        "--repo",
+        str(repo),
+        "triage",
+        "--targets",
+        "src/core.py",
+        "--allowed-paths",
+        "src/**",
+        "--verification-cmd",
+        f"{sys.executable} -c pass",
+    )
+    assert triage_res.returncode == EXIT_OK
+
+    # 2. Write & commit characterization test at C1.
+    char_test = repo / "tests" / "char_core.py"
+    char_test.write_text("def test_char():\n    assert 1 == 1\n", encoding="utf-8")
+    git_run(repo, "add", "tests/char_core.py")
+    git_run(repo, "commit", "-m", "test: characterization pin")
+    c1_sha = head_sha(repo)
+
+    # 3. Pin locked_tests_base_ref via `scope lock-tests --tests ...`.
+    lock_res = run_lcb("--repo", str(repo), "scope", "lock-tests", "--tests", "tests/char_*.py")
+    assert lock_res.returncode == EXIT_OK
+    lock_json = json.loads(lock_res.stdout)
+    assert lock_json["locked_tests_base_ref"] == c1_sha
+    assert "tests/char_*.py" in lock_json["locked_test_paths"]
+
+    # `scope show` displays updated scope.
+    show_res = run_lcb("--repo", str(repo), "scope", "show")
+    assert show_res.returncode == EXIT_OK
+    assert json.loads(show_res.stdout)["scope"]["locked_tests_base_ref"] == c1_sha
+
+    # 4. Refactor src/core.py, verify, and run guard -> MUST pass without flagging C1 commit!
+    (repo / "src" / "core.py").write_text("def calc(x):\n    return x + 2\n", encoding="utf-8")
+    assert run_lcb("--repo", str(repo), "verify", "--", sys.executable, "-c", "pass").returncode == EXIT_OK
+    guard_ok = run_lcb("--repo", str(repo), "guard", "--mode", "cli")
+    assert guard_ok.returncode == EXIT_OK, guard_ok.stdout
+
+    # 5. Now edit the locked characterization test -> guard MUST fail with locked_test_modified!
+    char_test.write_text("def test_char():\n    assert 2 == 2\n", encoding="utf-8")
+    assert run_lcb("--repo", str(repo), "verify", "--", sys.executable, "-c", "pass").returncode == EXIT_OK
+    guard_fail = run_lcb("--repo", str(repo), "guard", "--mode", "cli")
+    assert guard_fail.returncode == EXIT_POLICY_FAIL
+    codes = {v["code"] for v in json.loads(guard_fail.stdout)["violations"]}
+    assert "locked_test_modified" in codes
+
+
+def test_guard_enforces_stop_out_of_scope_symlink_and_11_nontest_cap(temp_repo: Path, run_lcb) -> None:
+    # 1. stop_for_human blocks edits.
+    _write_scope(temp_repo, allowed_paths=[], lane="stop_for_human")
+    (temp_repo / "src" / "app.py").write_text("def run():\n    return 2\n", encoding="utf-8")
+    stop_guard = run_lcb("--repo", str(temp_repo), "guard", "--no-require-verify")
+    assert stop_guard.returncode == EXIT_POLICY_FAIL
+    assert {v["code"] for v in json.loads(stop_guard.stdout)["violations"]} >= {"stop_for_human", "out_of_scope"}
+
+    # 2. 10 non-test files + 2 test files -> allowed; 11th non-test file -> blocked!
+    _write_scope(temp_repo, allowed_paths=["src/**", "tests/**"], lane="wave", max_nontest_files=10)
+    for idx in range(9):  # src/app.py is already 1 -> total 10 non-test files.
+        (temp_repo / "src" / f"mod_{idx}.py").write_text(f"VAL = {idx}\n", encoding="utf-8")
+    (temp_repo / "tests").mkdir(exist_ok=True)
+    (temp_repo / "tests" / "test_a.py").write_text("assert True\n", encoding="utf-8")
+    (temp_repo / "tests" / "test_b.py").write_text("assert True\n", encoding="utf-8")
+
+    ok_10 = run_lcb("--repo", str(temp_repo), "guard", "--no-require-verify")
+    assert ok_10.returncode == EXIT_OK
+    ok_10_json = json.loads(ok_10.stdout)
+    assert ok_10_json["nontest_count"] == 10
+    assert ok_10_json["test_count"] == 2
+
+    # Add 11th non-test file -> fails cap.
+    (temp_repo / "src" / "mod_10.py").write_text("VAL = 10\n", encoding="utf-8")
+    fail_11 = run_lcb("--repo", str(temp_repo), "guard", "--no-require-verify")
+    assert fail_11.returncode == EXIT_POLICY_FAIL
+    assert any(v["code"] == "nontest_file_cap_exceeded" for v in json.loads(fail_11.stdout)["violations"])
+
+    # 3. Symlink inside allowed_paths pointing outside allowed_paths fails.
+    (temp_repo / "src" / "mod_10.py").unlink()
+    (temp_repo / "secret.txt").write_text("secret\n", encoding="utf-8")
+    git_run(temp_repo, "add", "secret.txt")
+    git_run(temp_repo, "commit", "-m", "add secret")
+    _write_scope(temp_repo, allowed_paths=["src/**"], lane="wave")
+    (temp_repo / "src" / "link_to_secret.txt").symlink_to(temp_repo / "secret.txt")
+    sym_fail = run_lcb("--repo", str(temp_repo), "guard", "--no-require-verify")
+    assert sym_fail.returncode == EXIT_POLICY_FAIL
+    assert any(v["code"] == "out_of_scope" for v in json.loads(sym_fail.stdout)["violations"])
+
+
+def test_real_git_hook_pre_commit_pre_push_and_ci(temp_repo: Path, clean_home: Path, run_lcb) -> None:
+    hook_src = REPO_ROOT / "adapters" / "git-hooks" / "pre-commit"
+    hook_dst = temp_repo / ".git" / "hooks" / "pre-commit"
+    shutil.copy2(hook_src, hook_dst)
+    hook_dst.chmod(hook_dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    env = os.environ.copy()
+    env["HOME"] = str(clean_home)
+    env["LCB_ROOT"] = str(REPO_ROOT)
+    for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        env.pop(k, None)
+
+    # 1. Without .lcb/scope.json: real `git commit` passes (no-op exit 0).
+    (temp_repo / "src" / "app.py").write_text("def run():\n    return 2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(temp_repo), "add", "src/app.py"], env=env, check=True)
+    commit_noop = subprocess.run(
+        ["git", "-C", str(temp_repo), "commit", "-m", "no scope noop"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert commit_noop.returncode == 0, commit_noop.stderr
+
+    # 2. Without .lcb/scope.json + LCB_REQUIRE_SCOPE=1 -> guard exits 2 (missing_scope).
+    req_env = {**env, "LCB_REQUIRE_SCOPE": "1"}
+    req_res = run_lcb("--repo", str(temp_repo), "guard", "--mode", "pre-commit", env=req_env)
+    assert req_res.returncode == EXIT_CLI_ERROR
+
+    # 3. With .lcb/scope.json: out-of-scope or unverified commit is aborted by real .git/hooks/pre-commit!
+    _write_scope(temp_repo, allowed_paths=["src/**"], lane="direct")
+    (temp_repo / "README.md").write_text("# out of scope\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(temp_repo), "add", "README.md"], env=env, check=True)
+    aborted = subprocess.run(
+        ["git", "-C", str(temp_repo), "commit", "-m", "should abort"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert aborted.returncode != 0
+    assert "out_of_scope" in (aborted.stdout + aborted.stderr)
+
+    # Revert out-of-scope edit, make in-scope edit, verify, then real `git commit` passes!
+    subprocess.run(["git", "-C", str(temp_repo), "reset", "HEAD", "README.md"], env=env, check=True)
+    subprocess.run(["git", "-C", str(temp_repo), "checkout", "--", "README.md"], env=env, check=True)
+    (temp_repo / "src" / "app.py").write_text("def run():\n    return 3\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(temp_repo), "add", "src/app.py"], env=env, check=True)
+
+    # Without verify receipt, commit still aborts.
+    unverified_commit = subprocess.run(
+        ["git", "-C", str(temp_repo), "commit", "-m", "unverified"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert unverified_commit.returncode != 0
+    assert "stale_or_missing_verify_receipt" in (unverified_commit.stdout + unverified_commit.stderr)
+
+    assert run_lcb("--repo", str(temp_repo), "verify", "--", sys.executable, "-c", "pass").returncode == EXIT_OK
+    verified_commit = subprocess.run(
+        ["git", "-C", str(temp_repo), "commit", "-m", "verified commit"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert verified_commit.returncode == 0, verified_commit.stdout + verified_commit.stderr
+
+    # 4. pre-push fails when working tree is dirty, passes when clean & verified.
+    (temp_repo / "src" / "app.py").write_text("def run():\n    return 4\n", encoding="utf-8")
+    push_dirty = run_lcb("--repo", str(temp_repo), "guard", "--mode", "pre-push", "--no-require-verify")
+    assert push_dirty.returncode == EXIT_POLICY_FAIL
+    assert any(v["code"] == "dirty_working_tree" for v in json.loads(push_dirty.stdout)["violations"])
+
+    git_run(temp_repo, "checkout", "--", "src/app.py")
+    assert run_lcb("--repo", str(temp_repo), "verify", "--", sys.executable, "-c", "pass").returncode == EXIT_OK
+    push_clean = run_lcb("--repo", str(temp_repo), "guard", "--mode", "pre-push")
+    assert push_clean.returncode == EXIT_OK
+
+    # 5. CI mode without scope passes <=10 files.
+    (temp_repo / ".lcb" / "scope.json").unlink()
+    ci_ok = run_lcb("--repo", str(temp_repo), "guard", "--mode", "ci")
+    assert ci_ok.returncode == EXIT_OK
+
+
+def test_hook_pretool_and_hook_stop(temp_repo: Path, run_lcb) -> None:
+    # 1. Without .lcb/scope.json: pretool & stop both allow cleanly (never {}).
+    no_scope_pre = run_lcb(
+        "guard",
+        "--mode",
+        "hook-pretool",
+        stdin=json.dumps({"cwd": str(temp_repo), "toolCall": {"name": "write_file", "args": {"Path": "README.md"}}}),
+    )
+    assert no_scope_pre.returncode == EXIT_OK
+    assert json.loads(no_scope_pre.stdout) == {"decision": "allow"}
+
+    no_scope_stop = run_lcb(
+        "guard",
+        "--mode",
+        "hook-stop",
+        stdin=json.dumps({"cwd": str(temp_repo), "continuationActive": False}),
+    )
+    assert no_scope_stop.returncode == EXIT_OK
+    assert json.loads(no_scope_stop.stdout) == {"decision": "allow"}
+
+    # 2. With active scope.json: test all write tools, path keys, cap, and run_command blocks.
+    _write_scope(
+        temp_repo,
+        allowed_paths=["src/**", "tests/**"],
+        locked_test_paths=["tests/char_*.py"],
+        max_nontest_files=10,
+        lane="wave",
+    )
+
+    # All 7 write tools & path key variants.
+    allowed_cases = [
+        ("write_file", {"Path": "src/app.py"}),
+        ("edit_file", {"path": "src/app.py"}),
+        ("write_to_file", {"TargetFile": "src/app.py"}),
+        ("replace_file_content", {"target_file": "src/app.py"}),
+        ("multi_replace_file_content", {"TargetFile": "src/app.py"}),
+        ("sed_file", {"file_path": "src/app.py"}),
+        ("notebook_edit", {"Path": "src/app.py"}),
+    ]
+    for tool_name, args_obj in allowed_cases:
+        res = run_lcb(
+            "guard",
+            "--mode",
+            "hook-pretool",
+            stdin=json.dumps({"cwd": str(temp_repo), "toolCall": {"name": tool_name, "args": args_obj}}),
+        )
+        assert res.returncode == EXIT_OK
+        assert json.loads(res.stdout) == {"decision": "allow"}, tool_name
+
+    denied_write_cases = [
+        ("write_file", {"Path": "README.md"}),  # out of scope
+        ("write_to_file", {"TargetFile": "tests/char_pinned.py"}),  # locked test
+        ("edit_file", {"Path": ".lcb/verify_receipt.json"}),  # .lcb tampering
+        ("sed_file", {"file_path": "../escape.py"}),  # traversal
+    ]
+    for tool_name, args_obj in denied_write_cases:
+        res = run_lcb(
+            "guard",
+            "--mode",
+            "hook-pretool",
+            stdin=json.dumps({"cwd": str(temp_repo), "toolCall": {"name": tool_name, "args": args_obj}}),
+        )
+        assert res.returncode == EXIT_OK
+        out = json.loads(res.stdout)
+        assert out["decision"] == "deny" and out.get("reason")
+
+    # 11th non-test file write denied by hook-pretool.
+    for idx in range(10):
+        (temp_repo / "src" / f"f_{idx}.py").write_text("x=1\n", encoding="utf-8")
+    cap_deny = run_lcb(
+        "guard",
+        "--mode",
+        "hook-pretool",
+        stdin=json.dumps({"cwd": str(temp_repo), "toolCall": {"name": "write_file", "args": {"Path": "src/f_10.py"}}}),
+    )
+    assert json.loads(cap_deny.stdout)["decision"] == "deny"
+
+    # Clean up extra files so cap doesn't mask run_command tests.
+    for idx in range(10):
+        (temp_repo / "src" / f"f_{idx}.py").unlink()
+
+    allowed_cmds = [
+        "pytest -v",
+        "git status",
+        "sed -n '1,5p' tests/char_pinned.py",
+        "pytest > /dev/null 2>&1",
+        "python3 scripts/lcb.py verify -- pytest",
+    ]
+    for cmd in allowed_cmds:
+        res = run_lcb(
+            "guard",
+            "--mode",
+            "hook-pretool",
+            stdin=json.dumps({"cwd": str(temp_repo), "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}),
+        )
+        assert json.loads(res.stdout) == {"decision": "allow"}, cmd
+
+    denied_cmds = [
+        "git commit --no-verify -m x",
+        "git commit -n -m x",
+        "git push --force origin main",
+        "git push origin +main",
+        "echo '{}' > .lcb/verify_receipt.json",
+        "rm -rf .lcb",
+        "tee tests/char_pinned.py < /dev/null",
+        "sed -i 's/a/b/' README.md",
+        "mv src/app.py README.md",
+        "cp src/app.py tests/char_pinned.py",
+        "rm tests/char_pinned.py",
+        "git checkout -- tests/char_pinned.py",
+        "python3 -c \"open('.lcb/scope.json', 'w').write('{}')\"",
+    ]
+    for cmd in denied_cmds:
+        res = run_lcb(
+            "guard",
+            "--mode",
+            "hook-pretool",
+            stdin=json.dumps({"cwd": str(temp_repo), "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}),
+        )
+        assert res.returncode == EXIT_OK
+        assert json.loads(res.stdout)["decision"] == "deny", cmd
+
+    # Subdirectory cwd relative path resolution in hook-pretool.
+    sub_allow = run_lcb(
+        "guard",
+        "--mode",
+        "hook-pretool",
+        stdin=json.dumps({"cwd": str(temp_repo / "src"), "toolCall": {"name": "edit_file", "args": {"Path": "app.py"}}}),
+    )
+    assert json.loads(sub_allow.stdout) == {"decision": "allow"}
+
+    sub_deny = run_lcb(
+        "guard",
+        "--mode",
+        "hook-pretool",
+        stdin=json.dumps(
+            {"cwd": str(temp_repo / "src"), "toolCall": {"name": "edit_file", "args": {"Path": "../tests/char_pinned.py"}}}
+        ),
+    )
+    assert json.loads(sub_deny.stdout)["decision"] == "deny"
+
+    # 3. hook-stop: unverified edit -> {"decision": "continue", "reason": ...}; continuationActive=True -> allow; verified -> allow.
+    (temp_repo / "src" / "app.py").write_text("def run():\n    return 99\n", encoding="utf-8")
+    stop_continue = run_lcb(
+        "guard",
+        "--mode",
+        "hook-stop",
+        stdin=json.dumps({"cwd": str(temp_repo), "continuationActive": False}),
+    )
+    assert stop_continue.returncode == EXIT_OK
+    stop_json = json.loads(stop_continue.stdout)
+    assert stop_json["decision"] == "continue" and "reason" in stop_json
+
+    stop_cont_active = run_lcb(
+        "guard",
+        "--mode",
+        "hook-stop",
+        stdin=json.dumps({"cwd": str(temp_repo), "continuationActive": True}),
+    )
+    assert json.loads(stop_cont_active.stdout) == {"decision": "allow"}
+
+    assert run_lcb("--repo", str(temp_repo), "verify", "--", sys.executable, "-c", "pass").returncode == EXIT_OK
+    stop_allow = run_lcb(
+        "guard",
+        "--mode",
+        "hook-stop",
+        stdin=json.dumps({"cwd": str(temp_repo), "continuationActive": False}),
+    )
+    assert json.loads(stop_allow.stdout) == {"decision": "allow"}
+
+
+def test_adapters_present_valid_and_executable() -> None:
+    for hook_name in ("pre-commit", "pre-push"):
+        hook_path = REPO_ROOT / "adapters" / "git-hooks" / hook_name
+        assert hook_path.is_file()
+        assert os.access(hook_path, os.X_OK), f"{hook_path} must be executable"
+        syntax_chk = subprocess.run(["sh", "-n", str(hook_path)], capture_output=True, text=True, check=False)
+        assert syntax_chk.returncode == 0, syntax_chk.stderr
+
+    hooks_json_path = REPO_ROOT / "adapters" / "antigravity" / "hooks.json"
+    hooks_data = json.loads(hooks_json_path.read_text(encoding="utf-8"))
+    assert "lcb-guard" in hooks_data
+    pre = hooks_data["lcb-guard"]["PreToolUse"][0]
+    for tool in (
+        "write_file",
+        "edit_file",
+        "write_to_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "sed_file",
+        "notebook_edit",
+        "run_command",
+    ):
+        assert tool in pre["matcher"]
+    assert "$PLUGIN_ROOT" not in pre["hooks"][0]["command"]
+    assert "./scripts/lcb.py guard --mode hook-pretool" in pre["hooks"][0]["command"]
+    assert "$PLUGIN_ROOT" not in hooks_data["lcb-guard"]["Stop"][0]["command"]
+    assert "./scripts/lcb.py guard --mode hook-stop" in hooks_data["lcb-guard"]["Stop"][0]["command"]
+
+    # Validate staged hooks.json with agy plugin validate --strict if agy is installed.
+    agy_bin = shutil.which("agy")
+    if agy_bin:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pkg_dir = Path(tmpdir)
+            shutil.copy2(REPO_ROOT / "plugin.json", pkg_dir / "plugin.json")
+            shutil.copytree(REPO_ROOT / "scripts", pkg_dir / "scripts")
+            shutil.copy2(hooks_json_path, pkg_dir / "hooks.json")
+            env = os.environ.copy()
+            env["HOME"] = str(pkg_dir / "home")
+            (pkg_dir / "home").mkdir()
+            val_res = subprocess.run(
+                [agy_bin, "plugin", "validate", str(pkg_dir), "--strict", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert val_res.returncode == 0, val_res.stdout + val_res.stderr
+
+    gh_yml = REPO_ROOT / "adapters" / "github-actions" / "lcb-guard.yml"
+    assert gh_yml.is_file()
+    yml_text = gh_yml.read_text(encoding="utf-8")
+    assert "guard --mode ci" in yml_text

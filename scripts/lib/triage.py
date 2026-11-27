@@ -1,20 +1,1141 @@
-"""LCB triage subsystem (stub; implemented in Stage 2)."""
+"""LCB triage subsystem: churn, temporal coupling, package seams, stop-criteria, and scope lock."""
 
 from __future__ import annotations
 
 import argparse
+import ast
+import json
+import os
+import re
+from collections import defaultdict
+from datetime import datetime, timezone
+from fnmatch import fnmatch
+from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .git_ops import EXIT_INTERNAL, LcbError
+from .git_ops import (
+    EXIT_CLI_ERROR,
+    EXIT_OK,
+    EXIT_POLICY_FAIL,
+    EXIT_STOP_FOR_HUMAN,
+    LcbError,
+    head_sha,
+    is_test_path,
+    json_emit,
+    realpath_in_repo,
+    repo_root,
+    run_git,
+)
+
+_NON_SOURCE_EXTS = frozenset(
+    {
+        ".md",
+        ".markdown",
+        ".mdx",
+        ".txt",
+        ".rst",
+        ".adoc",
+        ".json",
+        ".jsonc",
+        ".json5",
+        ".lock",
+        ".svg",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".ico",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".eot",
+        ".pdf",
+        ".map",
+    }
+)
+
+_LOCKFILE_NAMES = frozenset(
+    {
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "bun.lockb",
+        "bun.lock",
+        "cargo.lock",
+        "poetry.lock",
+        "pipfile.lock",
+        "uv.lock",
+        "gemfile.lock",
+        "composer.lock",
+        "go.sum",
+        "flake.lock",
+    }
+)
+
+_PKG_MANIFESTS = ("package.json", "pyproject.toml", "Cargo.toml", "go.mod")
+_PY_EXTS = frozenset({".py", ".pyi"})
+_TS_JS_EXTS = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"})
+_GENERIC_LAYOUT_DIRS = frozenset({"src", "lib", "tests", "test", "__tests__", "dist", "build"})
+_IGNORED_WALK_DIRS = frozenset({".git", ".lcb", "node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", ".venv", "dist"})
+
+_TS_COMMENT_BLOCK_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_TS_COMMENT_LINE_RE = re.compile(r"//[^\n]*")
+_TS_IMPORT_RE = re.compile(
+    r"""(?:import|export)\s+(?:[^;"']*?\s+from\s+)?['"]([^'"]+)['"]"""
+    r"""|(?:require|import)\(\s*['"]([^'"]+)['"]\s*\)""",
+    re.MULTILINE,
+)
+_TS_BRANCH_RE = re.compile(
+    r"\b(?:if|else\s+if|switch|catch|enum)\b|:\s*boolean\b|=\s*(?:true|false)\b"
+)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _normalize_rel(rel: str) -> str:
+    cleaned = rel.replace("\\", "/").strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.rstrip("/")
+
+
+def _is_lcb_path(relpath: str) -> bool:
+    norm = _normalize_rel(relpath)
+    return norm == ".lcb" or norm.startswith(".lcb/")
+
+
+def _is_source_churn_file(relpath: str) -> bool:
+    norm = _normalize_rel(relpath)
+    if not norm or _is_lcb_path(norm):
+        return False
+    posix = PurePosixPath(norm)
+    name_lower = posix.name.lower()
+    if name_lower in _LOCKFILE_NAMES:
+        return False
+    if name_lower.endswith(".min.js") or name_lower.endswith(".min.css"):
+        return False
+    if posix.suffix.lower() in _NON_SOURCE_EXTS:
+        return False
+    return True
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    norm = _normalize_rel(pattern)
+    if pattern.replace("\\", "/").endswith("/"):
+        norm = f"{norm}/**" if norm else "**"
+    parts: list[str] = ["^"]
+    i = 0
+    n = len(norm)
+    while i < n:
+        ch = norm[i]
+        if ch == "*":
+            if i + 1 < n and norm[i + 1] == "*":
+                if i + 2 < n and norm[i + 2] == "/":
+                    parts.append("(?:.+/)?")
+                    i += 3
+                    continue
+                if i > 0 and norm[i - 1] == "/":
+                    parts.append(".*")
+                else:
+                    parts.append(".*")
+                i += 2
+                continue
+            parts.append("[^/]*")
+        elif ch == "?":
+            parts.append("[^/]")
+        elif ch == "[":
+            end = norm.find("]", i + 1)
+            if end == -1:
+                parts.append(re.escape(ch))
+            else:
+                body = norm[i + 1 : end]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                parts.append(f"[{body}]")
+                i = end
+        else:
+            parts.append(re.escape(ch))
+        i += 1
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def _matches_glob(relpath: str, pattern: str) -> bool:
+    norm_path = _normalize_rel(relpath)
+    norm_pat = _normalize_rel(pattern)
+    if not norm_pat:
+        return False
+    if not any(ch in norm_pat for ch in "*?[") and not pattern.replace("\\", "/").endswith("/"):
+        return norm_path == norm_pat or norm_path.startswith(f"{norm_pat}/")
+    return bool(_glob_to_regex(pattern).match(norm_path))
+
+
+def _list_repo_files(root: Path, resolved_base: str | None) -> list[str]:
+    """Return sorted repo-relative files from working tree (tracked + untracked non-ignored) and base_ref."""
+    found: set[str] = set()
+    for git_args in (
+        ["-c", "core.quotePath=false", "ls-files", "-z"],
+        ["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "-z"],
+    ):
+        res = run_git(root, git_args)
+        if res.returncode == 0 and res.stdout:
+            for item in res.stdout.split("\0"):
+                norm = _normalize_rel(item)
+                if norm and not _is_lcb_path(norm):
+                    found.add(norm)
+    if resolved_base:
+        res = run_git(root, ["-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", "-z", resolved_base])
+        if res.returncode == 0 and res.stdout:
+            for item in res.stdout.split("\0"):
+                norm = _normalize_rel(item)
+                if norm and not _is_lcb_path(norm):
+                    found.add(norm)
+    return sorted(found)
+
+
+def _walk_dir_files(root: Path, dir_rel: str) -> list[str]:
+    base_dir = root if dir_rel in ("", ".") else (root / dir_rel)
+    results: list[str] = []
+    if not base_dir.is_dir():
+        return results
+    for cur_root, dirs, files in os.walk(base_dir):
+        dirs[:] = sorted(d for d in dirs if d not in _IGNORED_WALK_DIRS)
+        cur_path = Path(cur_root)
+        for fname in sorted(files):
+            fpath = cur_path / fname
+            if fpath.is_symlink():
+                try:
+                    resolved = fpath.resolve(strict=False)
+                except OSError:
+                    continue
+                if not resolved.is_relative_to(root):
+                    continue
+            rel = _normalize_rel(fpath.relative_to(root).as_posix())
+            if rel and not _is_lcb_path(rel):
+                results.append(rel)
+    return results
+
+
+def _resolve_targets(
+    root: Path,
+    raw_targets: list[str],
+    repo_files: list[str],
+) -> tuple[list[str], list[str], list[str]]:
+    """Resolve CLI targets into (expanded_files, default_allowed_globs, warnings)."""
+    expanded: list[str] = []
+    seen_files: set[str] = set()
+    allowed_globs: list[str] = []
+    seen_globs: set[str] = set()
+    warnings: list[str] = []
+
+    def _add_file(rel: str) -> None:
+        if rel not in seen_files:
+            seen_files.add(rel)
+            expanded.append(rel)
+
+    def _add_glob(pat: str) -> None:
+        if pat not in seen_globs:
+            seen_globs.add(pat)
+            allowed_globs.append(pat)
+
+    repo_file_set = set(repo_files)
+    for raw in raw_targets:
+        has_glob = any(ch in raw for ch in "*?[")
+        if has_glob:
+            prefix = raw.split("*", 1)[0].split("?", 1)[0].split("[", 1)[0].rstrip("/\\")
+            if prefix:
+                realpath_in_repo(root, prefix)
+            norm_pat = _normalize_rel(raw)
+            matches = [f for f in repo_files if _matches_glob(f, norm_pat)]
+            if not matches:
+                raise LcbError(
+                    f"Target glob matched no repository files: {raw}",
+                    EXIT_CLI_ERROR,
+                    code="missing_target",
+                    details={"target": raw},
+                )
+            _add_glob(norm_pat)
+            for match in matches:
+                _add_file(match)
+            continue
+
+        resolved = realpath_in_repo(root, raw)
+        rel = _normalize_rel(resolved.relative_to(root).as_posix()) if resolved != root else "."
+        if rel and _is_lcb_path(rel):
+            raise LcbError(
+                f"Cannot target internal .lcb path: {raw}",
+                EXIT_POLICY_FAIL,
+                code="invalid_target",
+                details={"target": raw},
+            )
+        if resolved.is_dir():
+            dir_glob = "**" if rel == "." else f"{rel}/**"
+            _add_glob(dir_glob)
+            dir_files = _walk_dir_files(root, rel)
+            if not dir_files and rel != ".":
+                prefix = f"{rel}/"
+                dir_files = [f for f in repo_files if f.startswith(prefix)]
+            if not dir_files:
+                warnings.append(f"Target directory contains no files: {rel}")
+            for df in dir_files:
+                _add_file(df)
+        elif resolved.is_file() or rel in repo_file_set:
+            _add_file(rel)
+            _add_glob(rel)
+        else:
+            raise LcbError(
+                f"Target path does not exist in repository: {raw}",
+                EXIT_CLI_ERROR,
+                code="missing_target",
+                details={"target": raw},
+            )
+
+    return expanded, allowed_globs, warnings
+
+
+def _resolve_base_ref(root: Path, base_ref: str) -> tuple[str, str | None]:
+    """Return (scope_base_ref, resolved_commit_sha_or_none)."""
+    current_head = head_sha(root)
+    if current_head is None and base_ref == "HEAD":
+        return "HEAD", None
+    res = run_git(root, ["rev-parse", "--verify", f"{base_ref}^{{commit}}"])
+    if res.returncode != 0 or not res.stdout.strip():
+        raise LcbError(
+            f"Invalid --base-ref '{base_ref}': cannot resolve commit",
+            EXIT_CLI_ERROR,
+            code="invalid_base_ref",
+            details={"base_ref": base_ref, "stderr": res.stderr.strip()},
+        )
+    sha = res.stdout.strip()
+    return sha, sha
+
+
+def _dirty_status_paths(root: Path) -> list[str]:
+    """Return dirty working tree paths from git status --porcelain -z, excluding .lcb/."""
+    res = run_git(root, ["-c", "core.quotePath=false", "status", "--porcelain", "-z"], check=True)
+    raw = res.stdout
+    if not raw:
+        return []
+    tokens = raw.split("\0")
+    dirty: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        idx += 1
+        if not entry:
+            continue
+        status_code = entry[:2]
+        path_part = entry[3:] if len(entry) > 3 else ""
+        norm = _normalize_rel(path_part)
+        if status_code[0] in ("R", "C") and idx < len(tokens):
+            orig = _normalize_rel(tokens[idx])
+            idx += 1
+            if orig and not _is_lcb_path(orig):
+                dirty.append(orig)
+        if norm and not _is_lcb_path(norm):
+            dirty.append(norm)
+    return dirty
+
+
+def _parse_git_log_commits(
+    root: Path,
+    resolved_base: str | None,
+    since_commits: int,
+) -> list[tuple[str, int, list[tuple[str, int, int]]]]:
+    """Parse git log --numstat into [(sha, ts, [(path, added, deleted), ...]), ...]."""
+    if resolved_base is None:
+        return []
+    res = run_git(
+        root,
+        [
+            "-c",
+            "core.quotePath=false",
+            "log",
+            f"-n{since_commits}",
+            "--numstat",
+            "--format=%H%x09%ct",
+            "--no-renames",
+            resolved_base,
+        ],
+        check=True,
+    )
+    commits: list[tuple[str, int, list[tuple[str, int, int]]]] = []
+    cur_sha: str | None = None
+    cur_ts = 0
+    cur_files: list[tuple[str, int, int]] = []
+
+    for line in res.stdout.splitlines():
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) == 2 and len(parts[0]) >= 40 and parts[1].isdigit():
+            if cur_sha is not None:
+                commits.append((cur_sha, cur_ts, cur_files))
+            cur_sha = parts[0]
+            cur_ts = int(parts[1])
+            cur_files = []
+        elif len(parts) >= 3 and cur_sha is not None:
+            added = int(parts[0]) if parts[0].isdigit() else 0
+            deleted = int(parts[1]) if parts[1].isdigit() else 0
+            fpath = _normalize_rel("\t".join(parts[2:]))
+            if fpath and not _is_lcb_path(fpath):
+                cur_files.append((fpath, added, deleted))
+
+    if cur_sha is not None:
+        commits.append((cur_sha, cur_ts, cur_files))
+    return commits
+
+
+def _compute_churn_and_coupling(
+    commits: list[tuple[str, int, list[tuple[str, int, int]]]],
+    target_files: list[str],
+    repo_files: list[str],
+    min_cochanges: int,
+    min_ratio: float,
+) -> tuple[dict[str, Any], dict[str, Any], float, list[dict[str, Any]]]:
+    """Compute raw_churn, source_churn, hotspot_percentile, and temporal_coupling."""
+    target_set = set(target_files)
+    repo_file_set = set(repo_files)
+
+    raw_commits: dict[str, int] = defaultdict(int)
+    raw_ins: dict[str, int] = defaultdict(int)
+    raw_del: dict[str, int] = defaultdict(int)
+    src_commits: dict[str, int] = defaultdict(int)
+    src_ins: dict[str, int] = defaultdict(int)
+    src_del: dict[str, int] = defaultdict(int)
+
+    target_raw_commit_count = 0
+    target_raw_ins = 0
+    target_raw_del = 0
+    target_src_commit_count = 0
+    target_src_ins = 0
+    target_src_del = 0
+
+    nonbulk_target_commits: dict[str, int] = defaultdict(int)
+    cochange_counts: dict[tuple[str, str], int] = defaultdict(int)
+
+    for _sha, _ts, file_entries in commits:
+        touched_paths = {fp for fp, _, _ in file_entries}
+        hit_raw = False
+        hit_src = False
+
+        for fp, added, deleted in file_entries:
+            raw_commits[fp] += 1
+            raw_ins[fp] += added
+            raw_del[fp] += deleted
+            is_src = _is_source_churn_file(fp)
+            if is_src:
+                src_commits[fp] += 1
+                src_ins[fp] += added
+                src_del[fp] += deleted
+            if fp in target_set:
+                hit_raw = True
+                target_raw_ins += added
+                target_raw_del += deleted
+                if is_src:
+                    hit_src = True
+                    target_src_ins += added
+                    target_src_del += deleted
+
+        if hit_raw:
+            target_raw_commit_count += 1
+        if hit_src:
+            target_src_commit_count += 1
+
+        # Temporal coupling skips bulk sweeps (>50 files).
+        if len(touched_paths) <= 50:
+            hit_targets = touched_paths & target_set
+            if hit_targets:
+                partners = (touched_paths - target_set) & repo_file_set
+                for t in hit_targets:
+                    nonbulk_target_commits[t] += 1
+                    for partner in partners:
+                        cochange_counts[(t, partner)] += 1
+
+    raw_churn_obj: dict[str, Any] = {
+        "commits": target_raw_commit_count,
+        "insertions": target_raw_ins,
+        "deletions": target_raw_del,
+        "per_target": {t: raw_commits.get(t, 0) for t in target_files},
+    }
+    source_churn_obj: dict[str, Any] = {
+        "commits": target_src_commit_count,
+        "insertions": target_src_ins,
+        "deletions": target_src_del,
+        "per_target": {t: src_commits.get(t, 0) for t in target_files if _is_source_churn_file(t)},
+    }
+
+    # Repo hotspot percentile across all tracked/historical source files.
+    source_population = {f for f in repo_files if _is_source_churn_file(f)} | set(src_commits.keys())
+    target_src_files = [t for t in target_files if _is_source_churn_file(t)]
+    if not source_population or not target_src_files:
+        hotspot_percentile = 0.0
+    else:
+        max_target_src = max(src_commits.get(t, 0) for t in target_src_files)
+        below = sum(1 for f in source_population if src_commits.get(f, 0) < max_target_src)
+        equal = sum(1 for f in source_population if src_commits.get(f, 0) == max_target_src)
+        hotspot_percentile = round(((below + 0.5 * equal) / len(source_population)) * 100.0, 2)
+
+    best_partner: dict[str, tuple[int, float]] = {}
+    for (t, partner), count in cochange_counts.items():
+        denom = nonbulk_target_commits.get(t, 0)
+        if denom <= 0:
+            continue
+        ratio = min(1.0, count / denom)
+        if count >= min_cochanges and ratio >= min_ratio:
+            prev = best_partner.get(partner)
+            if prev is None or (ratio, count) > (prev[1], prev[0]):
+                best_partner[partner] = (count, ratio)
+
+    temporal_coupling = [
+        {
+            "path": partner,
+            "cochanges": count,
+            "ratio": round(ratio, 4),
+        }
+        for partner, (count, ratio) in sorted(
+            best_partner.items(),
+            key=lambda kv: (-kv[1][1], -kv[1][0], kv[0]),
+        )
+    ]
+    return raw_churn_obj, source_churn_obj, hotspot_percentile, temporal_coupling
+
+
+def _find_package_root(root: Path, relpath: str) -> str:
+    """Resolve the enclosing package root for a repo-relative path."""
+    norm = _normalize_rel(relpath)
+    posix = PurePosixPath(norm)
+    parts = posix.parts
+
+    # Walk upward from file's directory (excluding repo root first) for explicit package manifests.
+    start_dir = posix if (root / norm).is_dir() else posix.parent
+    cur = start_dir
+    while str(cur) not in ("", "."):
+        for manifest in _PKG_MANIFESTS:
+            if (root / cur / manifest).is_file():
+                return cur.as_posix()
+        cur = cur.parent
+
+    # Monorepo convention fallback: packages/<grp>/<pkg> or packages/<pkg> or apps/<app>.
+    if parts and parts[0] == "packages":
+        if len(parts) >= 4 and parts[2] not in _GENERIC_LAYOUT_DIRS:
+            return f"{parts[0]}/{parts[1]}/{parts[2]}"
+        if len(parts) >= 3:
+            return f"{parts[0]}/{parts[1]}"
+    if parts and parts[0] == "apps" and len(parts) >= 3:
+        return f"{parts[0]}/{parts[1]}"
+
+    return "."
+
+
+def _read_package_metadata(root: Path, pkg_roots: set[str]) -> tuple[dict[str, str], dict[str, set[str]]]:
+    """Return (pkg_name_to_root, pkg_root_to_entrypoints) from manifests and standard entry files."""
+    name_to_root: dict[str, str] = {}
+    entrypoints: dict[str, set[str]] = defaultdict(set)
+
+    for pkg_root in sorted(pkg_roots):
+        pkg_dir = root if pkg_root == "." else (root / pkg_root)
+        prefix = "" if pkg_root == "." else f"{pkg_root}/"
+
+        # Standard entrypoint filenames.
+        for candidate in (
+            "index.ts",
+            "index.tsx",
+            "index.js",
+            "index.mjs",
+            "src/index.ts",
+            "src/index.tsx",
+            "src/index.js",
+            "src/index.mjs",
+            "__init__.py",
+            "src/__init__.py",
+            "mod.rs",
+            "lib.rs",
+            "src/lib.rs",
+        ):
+            if (pkg_dir / candidate).is_file():
+                entrypoints[pkg_root].add(f"{prefix}{candidate}")
+
+        pkg_json = pkg_dir / "package.json"
+        if pkg_json.is_file():
+            try:
+                data = json.loads(pkg_json.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, ValueError):
+                data = {}
+            if isinstance(data, dict):
+                pkg_name = data.get("name")
+                if isinstance(pkg_name, str) and pkg_name:
+                    name_to_root[pkg_name] = pkg_root
+                for key in ("main", "module", "types"):
+                    val = data.get(key)
+                    if isinstance(val, str):
+                        _register_js_entrypoint(root, pkg_root, val, entrypoints[pkg_root])
+                _collect_exports_targets(root, pkg_root, data.get("exports"), entrypoints[pkg_root])
+
+        pyproject = pkg_dir / "pyproject.toml"
+        if pyproject.is_file():
+            try:
+                text = pyproject.read_text(encoding="utf-8", errors="replace")
+                match = re.search(r'(?m)^\s*name\s*=\s*["\']([^"\']+)["\']', text)
+                if match:
+                    name_to_root[match.group(1).replace("-", "_")] = pkg_root
+            except OSError:
+                pass
+
+    return name_to_root, entrypoints
+
+
+def _register_js_entrypoint(root: Path, pkg_root: str, raw_target: str, out: set[str]) -> None:
+    cleaned = _normalize_rel(raw_target)
+    if not cleaned:
+        return
+    prefix = "" if pkg_root == "." else f"{pkg_root}/"
+    candidate = f"{prefix}{cleaned}"
+    if (root / candidate).is_file():
+        out.add(candidate)
+    # Map common dist/foo.js -> src/foo.ts(x)
+    if cleaned.startswith("dist/"):
+        stem = cleaned[len("dist/") :]
+        for ext_old, ext_new in ((".js", ".ts"), (".mjs", ".ts"), (".cjs", ".ts"), (".d.ts", ".ts")):
+            if stem.endswith(ext_old):
+                src_cand = f"{prefix}src/{stem[:-len(ext_old)]}{ext_new}"
+                if (root / src_cand).is_file():
+                    out.add(src_cand)
+
+
+def _collect_exports_targets(root: Path, pkg_root: str, node: Any, out: set[str]) -> None:
+    if isinstance(node, str):
+        _register_js_entrypoint(root, pkg_root, node, out)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_exports_targets(root, pkg_root, item, out)
+    elif isinstance(node, dict):
+        for val in node.values():
+            _collect_exports_targets(root, pkg_root, val, out)
+
+
+def _resolve_ts_relative(root: Path, importer_rel: str, spec: str, repo_file_set: set[str]) -> str | None:
+    base_dir = PurePosixPath(importer_rel).parent
+    joined = PurePosixPath(os.path.normpath((base_dir / spec).as_posix())).as_posix()
+    if joined.startswith("../") or joined == "..":
+        return None
+    joined = _normalize_rel(joined)
+    candidates = [joined]
+    if joined.endswith((".js", ".mjs", ".cjs")):
+        stem = joined.rsplit(".", 1)[0]
+        candidates.extend([f"{stem}.ts", f"{stem}.tsx", f"{stem}.mts", f"{stem}.cts"])
+    for ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
+        candidates.append(f"{joined}{ext}")
+    for idx in ("index.ts", "index.tsx", "index.js", "index.jsx", "index.mjs"):
+        candidates.append(f"{joined}/{idx}")
+    for cand in candidates:
+        if cand in repo_file_set or (root / cand).is_file():
+            return cand
+    return None
+
+
+def _resolve_py_module(
+    mod_name: str,
+    pkg_roots: set[str],
+    repo_file_set: set[str],
+) -> str | None:
+    mod_path = mod_name.replace(".", "/")
+    prefixes = [""]
+    for pkg in sorted(pkg_roots):
+        if pkg != ".":
+            prefixes.append(f"{pkg}/")
+            prefixes.append(f"{pkg}/src/")
+    prefixes.append("src/")
+    for pref in prefixes:
+        for cand in (f"{pref}{mod_path}.py", f"{pref}{mod_path}/__init__.py"):
+            if cand in repo_file_set:
+                return cand
+    return None
+
+
+def _extract_file_imports(
+    root: Path,
+    relpath: str,
+    file_pkg: dict[str, str],
+    name_to_root: dict[str, str],
+    pkg_entrypoints: dict[str, set[str]],
+    repo_file_set: set[str],
+) -> list[tuple[str, str, str | None]]:
+    """Return list of (specifier, target_pkg, resolved_target_file_or_none)."""
+    fpath = root / relpath
+    if not fpath.is_file():
+        return []
+    suffix = PurePosixPath(relpath).suffix.lower()
+    results: list[tuple[str, str, str | None]] = []
+    pkg_roots = set(file_pkg.values())
+
+    if suffix in _PY_EXTS:
+        try:
+            source = fpath.read_text(encoding="utf-8", errors="replace")
+            tree = ast.parse(source, filename=relpath)
+        except (OSError, SyntaxError):
+            return []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    spec = alias.name
+                    resolved = _resolve_py_module(spec, pkg_roots, repo_file_set)
+                    if resolved:
+                        results.append((spec, file_pkg.get(resolved, _find_package_root(root, resolved)), resolved))
+                    else:
+                        top = spec.split(".", 1)[0]
+                        if top in name_to_root:
+                            t_pkg = name_to_root[top]
+                            eps = sorted(pkg_entrypoints.get(t_pkg, ()))
+                            results.append((spec, t_pkg, eps[0] if eps else None))
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    cur = PurePosixPath(relpath).parent
+                    for _ in range(node.level - 1):
+                        cur = cur.parent
+                    rel_mod = (cur / (node.module or "").replace(".", "/")).as_posix()
+                    resolved = None
+                    for cand in (f"{rel_mod}.py", f"{rel_mod}/__init__.py"):
+                        norm_c = _normalize_rel(cand)
+                        if norm_c in repo_file_set:
+                            resolved = norm_c
+                            break
+                    if resolved:
+                        results.append(
+                            (
+                                f"{'.' * node.level}{node.module or ''}",
+                                file_pkg.get(resolved, _find_package_root(root, resolved)),
+                                resolved,
+                            )
+                        )
+                elif node.module:
+                    spec = node.module
+                    resolved = _resolve_py_module(spec, pkg_roots, repo_file_set)
+                    if resolved is None and node.names:
+                        matched_any = False
+                        for alias in node.names:
+                            cand_mod = f"{spec}.{alias.name}"
+                            sub_resolved = _resolve_py_module(cand_mod, pkg_roots, repo_file_set)
+                            if sub_resolved:
+                                matched_any = True
+                                results.append(
+                                    (
+                                        cand_mod,
+                                        file_pkg.get(sub_resolved, _find_package_root(root, sub_resolved)),
+                                        sub_resolved,
+                                    )
+                                )
+                        if matched_any:
+                            continue
+                    if resolved:
+                        results.append((spec, file_pkg.get(resolved, _find_package_root(root, resolved)), resolved))
+                    else:
+                        top = spec.split(".", 1)[0]
+                        if top in name_to_root:
+                            t_pkg = name_to_root[top]
+                            sub_parts = spec.split(".")[1:]
+                            sub_resolved = None
+                            if sub_parts:
+                                prefix = "" if t_pkg == "." else f"{t_pkg}/"
+                                rel_sub = "/".join(sub_parts)
+                                for cand in (f"{prefix}{rel_sub}.py", f"{prefix}{rel_sub}/__init__.py"):
+                                    if cand in repo_file_set:
+                                        sub_resolved = cand
+                                        break
+                            eps = sorted(pkg_entrypoints.get(t_pkg, ()))
+                            results.append((spec, t_pkg, sub_resolved or (eps[0] if eps else None)))
+
+    elif suffix in _TS_JS_EXTS:
+        try:
+            text = fpath.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return []
+        stripped = _TS_COMMENT_BLOCK_RE.sub(" ", text)
+        stripped = _TS_COMMENT_LINE_RE.sub("", stripped)
+        for match in _TS_IMPORT_RE.finditer(stripped):
+            spec = match.group(1) or match.group(2)
+            if not spec:
+                continue
+            if spec.startswith("."):
+                resolved = _resolve_ts_relative(root, relpath, spec, repo_file_set)
+                if resolved:
+                    results.append((spec, file_pkg.get(resolved, _find_package_root(root, resolved)), resolved))
+            else:
+                # Match bare package name or subpath import against package.json names.
+                matched_pkg: str | None = None
+                for pkg_name, pkg_root in name_to_root.items():
+                    if spec == pkg_name or spec.startswith(f"{pkg_name}/"):
+                        matched_pkg = pkg_root
+                        break
+                if matched_pkg is not None:
+                    eps = sorted(pkg_entrypoints.get(matched_pkg, ()))
+                    target_file = eps[0] if eps else None
+                    if target_file is None:
+                        # Pick any matching file inside package if no standard entrypoint.
+                        sub_spec = spec.split("/", 1)[1] if "/" in spec else ""
+                        if sub_spec:
+                            prefix = "" if matched_pkg == "." else f"{matched_pkg}/"
+                            for cand in (f"{prefix}{sub_spec}.ts", f"{prefix}src/{sub_spec}.ts"):
+                                if cand in repo_file_set:
+                                    target_file = cand
+                                    break
+                    results.append((spec, matched_pkg, target_file))
+
+    return results
+
+
+def _analyze_packages_and_imports(
+    root: Path,
+    target_files: list[str],
+    repo_files: list[str],
+) -> tuple[list[str], list[dict[str, Any]], dict[str, Any]]:
+    """Compute packages, cross-package imports, and entrypoint external fan-in."""
+    code_files = [
+        f for f in repo_files if PurePosixPath(f).suffix.lower() in (_PY_EXTS | _TS_JS_EXTS)
+    ]
+    all_relevant = sorted(set(code_files) | set(target_files))
+    file_pkg: dict[str, str] = {f: _find_package_root(root, f) for f in all_relevant}
+    pkg_roots = set(file_pkg.values())
+    name_to_root, pkg_entrypoints = _read_package_metadata(root, pkg_roots)
+
+    target_set = set(target_files)
+    target_packages = sorted({file_pkg[t] for t in target_files if t in file_pkg})
+    repo_file_set = set(repo_files)
+
+    cross_package_imports: list[dict[str, Any]] = []
+    # Track distinct external packages importing each file OR importing a package entrypoint.
+    ext_importers_by_file: dict[str, set[str]] = defaultdict(set)
+    ext_importers_by_pkg: dict[str, set[str]] = defaultdict(set)
+
+    for src_file in code_files:
+        src_pkg = file_pkg[src_file]
+        for spec, dst_pkg, dst_file in _extract_file_imports(
+            root, src_file, file_pkg, name_to_root, pkg_entrypoints, repo_file_set
+        ):
+            if dst_pkg == src_pkg:
+                continue
+            if src_file in target_set or (dst_file is not None and dst_file in target_set):
+                cross_package_imports.append(
+                    {
+                        "source": src_file,
+                        "source_package": src_pkg,
+                        "target": dst_file or dst_pkg,
+                        "target_package": dst_pkg,
+                        "specifier": spec,
+                    }
+                )
+            ext_importers_by_pkg[dst_pkg].add(src_pkg)
+            if dst_file is not None:
+                ext_importers_by_file[dst_file].add(src_pkg)
+
+    entrypoint_details: dict[str, dict[str, Any]] = {}
+    max_external_packages = 0
+    all_external_pkgs: set[str] = set()
+
+    for t in target_files:
+        t_pkg = file_pkg.get(t, _find_package_root(root, t))
+        is_declared_ep = t in pkg_entrypoints.get(t_pkg, set())
+        direct_ext = set(ext_importers_by_file.get(t, set()))
+        if is_declared_ep:
+            direct_ext |= ext_importers_by_pkg.get(t_pkg, set())
+        direct_ext.discard(t_pkg)
+        if is_declared_ep or direct_ext:
+            sorted_ext = sorted(direct_ext)
+            entrypoint_details[t] = {
+                "is_entrypoint": is_declared_ep or len(direct_ext) > 0,
+                "external_packages": sorted_ext,
+                "external_package_count": len(sorted_ext),
+            }
+            max_external_packages = max(max_external_packages, len(sorted_ext))
+            all_external_pkgs |= direct_ext
+
+    fan_in_summary: dict[str, Any] = {
+        "max_external_packages": max_external_packages,
+        "external_packages": sorted(all_external_pkgs),
+        "per_target": entrypoint_details,
+    }
+    return target_packages, cross_package_imports, fan_in_summary
+
+
+def _is_migration_path(relpath: str) -> bool:
+    norm = _normalize_rel(relpath).lower()
+    parts = PurePosixPath(norm).parts
+    if norm.endswith(".sql"):
+        return True
+    if "migrations" in parts or "alembic" in parts:
+        return True
+    if "prisma/migrations" in norm:
+        return True
+    return False
+
+
+def _estimate_states_count(root: Path, target_files: list[str]) -> int:
+    """Estimate coupled state/branch variables across target source files."""
+    count = 0
+    for rel in target_files:
+        if is_test_path(rel) or not _is_source_churn_file(rel):
+            continue
+        fpath = root / rel
+        if not fpath.is_file():
+            continue
+        suffix = PurePosixPath(rel).suffix.lower()
+        try:
+            text = fpath.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if suffix in _PY_EXTS:
+            try:
+                tree = ast.parse(text, filename=rel)
+            except SyntaxError:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.If, ast.While, ast.Try)):
+                    count += 1
+                elif hasattr(ast, "Match") and isinstance(node, ast.Match):
+                    count += len(node.cases)
+                elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
+                    if isinstance(node.value.value, bool):
+                        count += 1
+        elif suffix in _TS_JS_EXTS:
+            stripped = _TS_COMMENT_BLOCK_RE.sub(" ", text)
+            stripped = _TS_COMMENT_LINE_RE.sub("", stripped)
+            count += len(_TS_BRANCH_RE.findall(stripped))
+        else:
+            count += len(re.findall(r"\b(?:if|elif|switch|case)\b", text))
+    return count
+
+
+def _discover_matching_tests(
+    root: Path,
+    target_files: list[str],
+    repo_files: list[str],
+    locked_patterns: list[str],
+) -> list[str]:
+    """Discover existing test files matching targets or locked_tests patterns."""
+    matched: set[str] = set()
+    test_files = [f for f in repo_files if is_test_path(f)]
+
+    for tf in target_files:
+        if is_test_path(tf):
+            matched.add(tf)
+
+    for pat in locked_patterns:
+        for f in repo_files:
+            if _matches_glob(f, pat) and (root / f).is_file():
+                matched.add(f)
+
+    if matched:
+        return sorted(matched)
+
+    for tf in target_files:
+        posix = PurePosixPath(tf)
+        stem = posix.stem.lower()
+        if stem in ("index", "__init__", "mod", "lib") and posix.parent.name:
+            stem = posix.parent.name.lower()
+        if not stem or stem == ".":
+            continue
+        candidate_patterns = (
+            f"test_{stem}.*",
+            f"test_{stem}_*",
+            f"{stem}_test.*",
+            f"{stem}.spec.*",
+            f"{stem}.test.*",
+        )
+        for cand in test_files:
+            cname = PurePosixPath(cand).name.lower()
+            if any(fnmatch(cname, pat) for pat in candidate_patterns):
+                matched.add(cand)
+                continue
+            # Also check if a test file in the repo directly imports/mentions the target stem.
+            if (root / cand).is_file() and len(stem) >= 3:
+                try:
+                    content = (root / cand).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if re.search(rf"\b{re.escape(stem)}\b", content):
+                    matched.add(cand)
+
+    return sorted(matched)
 
 
 def _handle_triage(args: argparse.Namespace) -> int:
-    raise LcbError(
-        "triage subcommand is not yet implemented",
-        EXIT_INTERNAL,
-        code="not_implemented",
-        details={"subcommand": "triage", "repo": getattr(args, "repo", ".")},
+    root = repo_root(args.repo)
+    if args.since_commits < 1:
+        raise LcbError("--since-commits must be >= 1", EXIT_CLI_ERROR, code="invalid_argument")
+    if args.coupling_min_cochanges < 1:
+        raise LcbError("--coupling-min-cochanges must be >= 1", EXIT_CLI_ERROR, code="invalid_argument")
+    if not (0.0 <= args.coupling_min_ratio <= 1.0):
+        raise LcbError("--coupling-min-ratio must be in [0.0, 1.0]", EXIT_CLI_ERROR, code="invalid_argument")
+    if args.max_nontest_files < 0:
+        raise LcbError("--max-nontest-files must be >= 0", EXIT_CLI_ERROR, code="invalid_argument")
+
+    scope_base_ref, resolved_base = _resolve_base_ref(root, args.base_ref)
+    repo_files = _list_repo_files(root, resolved_base)
+    target_files, auto_allowed_globs, warnings = _resolve_targets(root, list(args.targets), repo_files)
+
+    commits = _parse_git_log_commits(root, resolved_base, args.since_commits)
+    raw_churn, source_churn, hotspot_percentile, temporal_coupling = _compute_churn_and_coupling(
+        commits,
+        target_files,
+        repo_files,
+        args.coupling_min_cochanges,
+        args.coupling_min_ratio,
     )
+
+    packages, cross_pkg_imports, fan_in = _analyze_packages_and_imports(root, target_files, repo_files)
+
+    locked_tests = [_normalize_rel(p) for p in (args.locked_tests or []) if _normalize_rel(p)]
+    for lt in locked_tests:
+        prefix = lt.split("*", 1)[0].split("?", 1)[0].split("[", 1)[0].rstrip("/")
+        if prefix:
+            realpath_in_repo(root, prefix)
+
+    matched_tests = _discover_matching_tests(root, target_files, repo_files, locked_tests)
+    verification_cmd = args.verification_cmd.strip() if isinstance(args.verification_cmd, str) and args.verification_cmd.strip() else None
+
+    # Evaluate ALL 5 stop-criteria + --pre-pmf.
+    stop_criteria: list[str] = []
+    hard_stop = False
+
+    # 1. non_hotspot (advisory stop-criterion)
+    target_src_commits = int(source_churn["commits"])
+    if target_src_commits < 3 and hotspot_percentile < 60.0:
+        stop_criteria.append("non_hotspot")
+        warnings.append(
+            f"non_hotspot: target source churn is {target_src_commits} (<3 commits) at {hotspot_percentile}th percentile."
+        )
+
+    # 2. lt_3_states (advisory stop-criterion)
+    states_count = args.states_count if args.states_count is not None else _estimate_states_count(root, target_files)
+    if states_count < 3:
+        stop_criteria.append("lt_3_states")
+        warnings.append(f"lt_3_states: detected {states_count} (<3) coupled state/branch indicators.")
+
+    # 3. missing_oracle (hard stop -> exit 4)
+    if verification_cmd is None and not matched_tests:
+        stop_criteria.append("missing_oracle")
+        hard_stop = True
+
+    # 4. mixed_tidy_and_fix (hard stop -> exit 4)
+    dirty_paths = _dirty_status_paths(root)
+    if args.intent == "mixed" or len(dirty_paths) > 0:
+        stop_criteria.append("mixed_tidy_and_fix")
+        hard_stop = True
+
+    # 5. public_api_or_migration_seam (hard stop -> exit 4 unless --allow-public-api)
+    touches_migration = any(_is_migration_path(t) for t in target_files)
+    high_fan_in = int(fan_in["max_external_packages"]) >= 2
+    if (touches_migration or high_fan_in) and not args.allow_public_api:
+        stop_criteria.append("public_api_or_migration_seam")
+        hard_stop = True
+
+    # 6. --pre-pmf (hard stop -> exit 4)
+    if args.pre_pmf:
+        stop_criteria.append("pre_pmf")
+        hard_stop = True
+
+    # Compute impacted non-test files (targets + temporal coupling non-test partners).
+    impacted_nontest: list[str] = []
+    seen_nt: set[str] = set()
+    for path in [*target_files, *(item["path"] for item in temporal_coupling)]:
+        if not is_test_path(path) and path not in seen_nt:
+            seen_nt.add(path)
+            impacted_nontest.append(path)
+
+    effective_cap = min(int(args.max_nontest_files), 10)
+    if args.max_nontest_files > 10:
+        warnings.append(f"Requested --max-nontest-files={args.max_nontest_files} capped at 10 per wave.")
+    if len(impacted_nontest) > effective_cap and not hard_stop:
+        warnings.append(
+            f"Impacted non-test files ({len(impacted_nontest)}) exceed wave cap ({effective_cap}); split into waves."
+        )
+
+    # Select lane.
+    if hard_stop:
+        lane = "stop_for_human"
+    elif len(packages) >= 2 or len(impacted_nontest) > 3:
+        lane = "wave"
+    elif 2 <= len(impacted_nontest) <= 3:
+        lane = "plan"
+    else:
+        lane = "direct"
+
+    # Build allowed_paths for scope.json.
+    if lane == "stop_for_human":
+        allowed_paths: list[str] = []
+    elif args.allowed_paths is not None:
+        allowed_paths = []
+        for pat in args.allowed_paths:
+            norm_pat = _normalize_rel(pat)
+            if not norm_pat:
+                continue
+            prefix = norm_pat.split("*", 1)[0].split("?", 1)[0].split("[", 1)[0].rstrip("/")
+            if prefix:
+                realpath_in_repo(root, prefix)
+            if norm_pat not in allowed_paths:
+                allowed_paths.append(norm_pat)
+    else:
+        allowed_paths = list(auto_allowed_globs)
+        for item in temporal_coupling:
+            p = item["path"]
+            if p not in allowed_paths and not any(_matches_glob(p, g) for g in allowed_paths):
+                allowed_paths.append(p)
+        for mt in matched_tests:
+            if any(_matches_glob(mt, lt) for lt in locked_tests):
+                continue
+            if mt not in allowed_paths and not any(_matches_glob(mt, g) for g in allowed_paths):
+                allowed_paths.append(mt)
+
+    locked_tests_base_ref = resolved_base if (locked_tests and resolved_base) else None
+    scope_payload: dict[str, Any] = {
+        "schema_version": "1.0",
+        "allowed_paths": allowed_paths,
+        "locked_test_paths": locked_tests,
+        "locked_tests_base_ref": locked_tests_base_ref,
+        "max_nontest_files": effective_cap,
+        "lane": lane,
+        "base_ref": scope_base_ref,
+        "verification_cmd": verification_cmd,
+        "created_at": _utc_now_iso(),
+        "stop_criteria_triggered": stop_criteria,
+        "wave_id": 1 if lane == "wave" else None,
+    }
+
+    scope_path_rel: str | None = None
+    if not args.dry_run:
+        scope_file = realpath_in_repo(root, ".lcb/scope.json")
+        scope_file.parent.mkdir(parents=True, exist_ok=True)
+        scope_file.write_text(json.dumps(scope_payload, indent=2) + "\n", encoding="utf-8")
+        scope_path_rel = ".lcb/scope.json"
+
+    exit_code = EXIT_STOP_FOR_HUMAN if lane == "stop_for_human" else EXIT_OK
+    result: dict[str, Any] = {
+        "schema_version": "1.0",
+        "ok": exit_code == EXIT_OK,
+        "exit_code": exit_code,
+        "targets": target_files,
+        "base_ref": scope_base_ref,
+        "lane": lane,
+        "raw_churn": raw_churn,
+        "source_churn": source_churn,
+        "hotspot_percentile": hotspot_percentile,
+        "temporal_coupling": temporal_coupling,
+        "packages": packages,
+        "cross_package_imports": cross_pkg_imports,
+        "entrypoint_fan_in": fan_in,
+        "impacted_nontest_files": impacted_nontest,
+        "discovered_tests": matched_tests,
+        "stop_criteria_triggered": stop_criteria,
+        "warnings": warnings,
+        "scope_path": scope_path_rel,
+        "scope": scope_payload,
+        "dry_run": bool(args.dry_run),
+    }
+    json_emit(result, pretty=bool(getattr(args, "pretty", False)))
+    return exit_code
 
 
 def register_subparsers(subparsers: Any) -> None:
@@ -33,7 +1154,7 @@ def register_subparsers(subparsers: Any) -> None:
     parser.add_argument("--allowed-paths", nargs="*", default=None, help="Explicit allowed path globs")
     parser.add_argument("--locked-tests", nargs="*", default=None, help="Characterization/repro test globs to lock")
     parser.add_argument("--states-count", type=int, default=None, help="Explicit coupled state/branch variable count")
-    parser.add_argument("--intent", choices=["fix", "tidy", "mixed"], default=None, help="Change intent")
+    parser.add_argument("--intent", choices=["fix", "tidy", "mixed"], default="fix", help="Change intent (default: fix)")
     parser.add_argument("--allow-public-api", action="store_true", help="Permit public API / migration seam changes")
     parser.add_argument("--pre-pmf", action="store_true", help="Trigger pre-PMF hard stop")
     parser.add_argument("--dry-run", action="store_true", help="Evaluate triage without writing .lcb/scope.json")

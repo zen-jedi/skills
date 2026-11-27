@@ -1,23 +1,976 @@
-"""LCB scope, verify, and guard subsystems (stub; implemented in Stage 2)."""
+"""LCB scope, verify, and guard subsystems (Python 3 stdlib only)."""
 
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
-from .git_ops import EXIT_INTERNAL, LcbError
+from .git_ops import (
+    EXIT_CLI_ERROR,
+    EXIT_MISSING_BINARY,
+    EXIT_OK,
+    EXIT_POLICY_FAIL,
+    LcbError,
+    compute_tree_hash,
+    head_sha,
+    is_test_path,
+    json_emit,
+    realpath_in_repo,
+    repo_root,
+    run_git,
+)
+from .triage import _is_lcb_path, _matches_glob, _normalize_rel, _utc_now_iso
+
+_WRITE_TOOLS = frozenset(
+    {
+        "write_file",
+        "edit_file",
+        "write_to_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "sed_file",
+        "notebook_edit",
+    }
+)
+_PATH_ARG_KEYS = ("Path", "path", "file_path", "TargetFile", "target_file")
+_REQUIRED_SCOPE_KEYS = ("lane", "allowed_paths", "locked_test_paths", "max_nontest_files", "base_ref")
+_SHELL_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\||\n)\s*")
+_REDIRECT_RE = re.compile(r"(?:^|\s)(?:\d+|&)?>>?\|?\s*([^\s;&|]+)")
+_INLINE_LCB_WRITE_RE = re.compile(
+    r"(?:\bopen\s*\([^)]*\.lcb|\bwrite(?:File|Text|Bytes)|unlink|rmtree|remove|rmSync|rmdir|truncate|rename)[^;\n]*\.lcb"
+    r"|\.lcb[^;\n]*(?:open\s*\(|write|unlink|rmtree|remove|rmSync|rmdir|truncate|rename)",
+    re.IGNORECASE,
+)
 
 
-def _make_not_implemented(subcommand: str):
-    def _handler(args: argparse.Namespace) -> int:
+def _read_json_file(path: Path, *, missing_code: str, invalid_code: str, label: str) -> dict[str, Any]:
+    if not path.is_file():
         raise LcbError(
-            f"{subcommand} subcommand is not yet implemented",
-            EXIT_INTERNAL,
-            code="not_implemented",
-            details={"subcommand": subcommand, "repo": getattr(args, "repo", ".")},
+            f"Missing {label}: {path}",
+            EXIT_CLI_ERROR,
+            code=missing_code,
+            details={"path": str(path)},
+        )
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise LcbError(
+            f"Malformed {label} JSON at {path}: {exc}",
+            EXIT_CLI_ERROR,
+            code=invalid_code,
+            details={"path": str(path), "error": str(exc)},
+        ) from exc
+    if not isinstance(data, dict):
+        raise LcbError(
+            f"Invalid {label}: expected JSON object at {path}",
+            EXIT_CLI_ERROR,
+            code=invalid_code,
+            details={"path": str(path)},
+        )
+    return data
+
+
+def _load_and_validate_scope(scope_path: Path) -> dict[str, Any]:
+    scope = _read_json_file(
+        scope_path,
+        missing_code="missing_scope",
+        invalid_code="invalid_scope",
+        label="scope.json",
+    )
+    missing = [k for k in _REQUIRED_SCOPE_KEYS if k not in scope]
+    if missing:
+        raise LcbError(
+            f"Invalid scope.json missing required keys: {', '.join(missing)}",
+            EXIT_CLI_ERROR,
+            code="invalid_scope",
+            details={"missing": missing},
+        )
+    if not isinstance(scope["allowed_paths"], list) or not isinstance(scope["locked_test_paths"], list):
+        raise LcbError(
+            "Invalid scope.json: allowed_paths and locked_test_paths must be lists",
+            EXIT_CLI_ERROR,
+            code="invalid_scope",
+        )
+    if not isinstance(scope["max_nontest_files"], int) or isinstance(scope["max_nontest_files"], bool):
+        raise LcbError(
+            "Invalid scope.json: max_nontest_files must be an integer",
+            EXIT_CLI_ERROR,
+            code="invalid_scope",
+        )
+    return scope
+
+
+def _resolve_commit_sha(root: Path, ref: str) -> str | None:
+    res = run_git(root, ["rev-parse", "--verify", f"{ref}^{{commit}}"])
+    if res.returncode != 0:
+        return None
+    sha = res.stdout.strip()
+    return sha or None
+
+
+def _git_nul_paths(root: Path, args: list[str]) -> set[str]:
+    res = run_git(root, ["-c", "core.quotePath=false", *args])
+    if res.returncode != 0 or not res.stdout:
+        return set()
+    paths: set[str] = set()
+    for raw in res.stdout.split("\0"):
+        norm = _normalize_rel(raw)
+        if norm and not _is_lcb_path(norm):
+            paths.add(norm)
+    return paths
+
+
+def _collect_working_changes(root: Path) -> set[str]:
+    staged = _git_nul_paths(root, ["diff", "--cached", "--name-only", "-z"])
+    unstaged = _git_nul_paths(root, ["diff", "--name-only", "-z"])
+    untracked = _git_nul_paths(root, ["ls-files", "--others", "--exclude-standard", "-z"])
+    return staged | unstaged | untracked
+
+
+def _collect_diff_changes(root: Path, ref_spec: str | None) -> set[str]:
+    if not ref_spec:
+        return set()
+    if ".." in ref_spec and "..." not in ref_spec:
+        left, right = ref_spec.split("..", 1)
+        if not left or not right:
+            return set()
+        if _resolve_commit_sha(root, left) is None or _resolve_commit_sha(root, right) is None:
+            return set()
+        return _git_nul_paths(root, ["diff", "--name-only", "-z", ref_spec])
+
+    cur_head = head_sha(root)
+    if cur_head is None:
+        return set()
+    if _resolve_commit_sha(root, ref_spec) is None:
+        raise LcbError(
+            f"Cannot resolve base_ref '{ref_spec}' in repository",
+            EXIT_CLI_ERROR,
+            code="invalid_base_ref",
+            details={"base_ref": ref_spec},
+        )
+    return _git_nul_paths(root, ["diff", "--name-only", "-z", f"{ref_spec}..HEAD"])
+
+
+def _commands_match(receipt_cmd: Any, scope_cmd: str | None) -> bool:
+    if not scope_cmd or not scope_cmd.strip():
+        return True
+    expected = scope_cmd.strip()
+    if isinstance(receipt_cmd, str):
+        return receipt_cmd.strip() == expected
+    if isinstance(receipt_cmd, list):
+        cmd_strs = [str(x) for x in receipt_cmd]
+        if " ".join(cmd_strs).strip() == expected:
+            return True
+        try:
+            if cmd_strs == shlex.split(expected):
+                return True
+        except ValueError:
+            pass
+        if len(cmd_strs) == 3 and cmd_strs[0] in ("sh", "bash") and cmd_strs[1] == "-c":
+            return cmd_strs[2].strip() == expected
+    return False
+
+
+def _check_verify_receipt(
+    root: Path,
+    receipt_path: Path,
+    current_tree_hash: str,
+    scope_cmd: str | None,
+) -> tuple[bool, str | None]:
+    """Return (verify_fresh, failure_reason_or_none)."""
+    if not receipt_path.is_file():
+        return False, f"Verification receipt missing: {receipt_path.relative_to(root).as_posix()}"
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return False, f"Malformed verify_receipt.json: {exc}"
+    if not isinstance(receipt, dict):
+        return False, "Invalid verify_receipt.json: expected JSON object"
+
+    if receipt.get("passed") is not True or receipt.get("exit_code") != 0:
+        return False, "Latest verification receipt did not pass (passed != true or exit_code != 0)"
+
+    rec_cwd = receipt.get("cwd")
+    if not isinstance(rec_cwd, str) or not rec_cwd:
+        return False, "Verification receipt missing cwd"
+    try:
+        if Path(rec_cwd).resolve(strict=False) != root.resolve():
+            return False, f"Verification receipt cwd mismatch ({rec_cwd} != {root})"
+    except OSError:
+        return False, f"Verification receipt invalid cwd: {rec_cwd}"
+
+    rec_hash = receipt.get("tree_hash")
+    if rec_hash != current_tree_hash:
+        return False, f"Stale verification receipt: tree_hash {rec_hash} != current {current_tree_hash}"
+
+    if not _commands_match(receipt.get("cmd"), scope_cmd):
+        return False, f"Verification receipt cmd {receipt.get('cmd')!r} does not match scope.verification_cmd {scope_cmd!r}"
+
+    return True, None
+
+
+def _rel_display(root: Path, path: Path) -> str:
+    try:
+        return _normalize_rel(path.relative_to(root).as_posix())
+    except ValueError:
+        return str(path)
+
+
+def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
+    root = repo_root(args.repo)
+    scope_file = realpath_in_repo(root, args.scope)
+    scope = _load_and_validate_scope(scope_file)
+
+    sha = _resolve_commit_sha(root, args.ref)
+    if sha is None:
+        raise LcbError(
+            f"Cannot resolve --ref '{args.ref}' to a commit SHA",
+            EXIT_CLI_ERROR,
+            code="invalid_ref",
+            details={"ref": args.ref},
         )
 
-    return _handler
+    locked = list(scope["locked_test_paths"])
+    if args.paths is not None:
+        for raw in args.paths:
+            norm = _normalize_rel(raw)
+            if not norm:
+                continue
+            prefix = norm.split("*", 1)[0].split("?", 1)[0].split("[", 1)[0].rstrip("/")
+            if prefix:
+                realpath_in_repo(root, prefix)
+            if norm not in locked:
+                locked.append(norm)
+
+    scope["locked_test_paths"] = locked
+    scope["locked_tests_base_ref"] = sha
+    scope["updated_at"] = _utc_now_iso()
+
+    scope_file.write_text(json.dumps(scope, indent=2) + "\n", encoding="utf-8")
+    payload = {
+        "ok": True,
+        "scope_path": _rel_display(root, scope_file),
+        "locked_test_paths": locked,
+        "locked_tests_base_ref": sha,
+        "scope": scope,
+    }
+    json_emit(payload, pretty=bool(getattr(args, "pretty", False)))
+    return EXIT_OK
+
+
+def _handle_scope_show(args: argparse.Namespace) -> int:
+    root = repo_root(args.repo)
+    scope_file = realpath_in_repo(root, args.scope)
+    scope = _load_and_validate_scope(scope_file)
+    json_emit(
+        {
+            "ok": True,
+            "scope_path": _rel_display(root, scope_file),
+            "scope": scope,
+        },
+        pretty=bool(getattr(args, "pretty", False)),
+    )
+    return EXIT_OK
+
+
+def _handle_verify(args: argparse.Namespace) -> int:
+    root = repo_root(args.repo)
+    receipt_file = realpath_in_repo(root, args.receipt)
+    # Validate --scope path safety if passed; scope does not have to exist for standalone verify.
+    realpath_in_repo(root, args.scope)
+
+    cmd_list = list(args.cmd or [])
+    if cmd_list and cmd_list[0] == "--":
+        cmd_list = cmd_list[1:]
+    if not cmd_list:
+        raise LcbError(
+            "Missing verification command after `--`",
+            EXIT_CLI_ERROR,
+            code="missing_cmd",
+        )
+
+    pre_tree_hash = compute_tree_hash(root, exclude_lcb=True)
+    current_head = head_sha(root)
+    started_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    t0 = time.monotonic()
+
+    try:
+        proc = subprocess.run(
+            cmd_list,
+            cwd=str(root),
+            shell=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise LcbError(
+            f"Verification executable not found: {cmd_list[0]}",
+            EXIT_MISSING_BINARY,
+            code="missing_binary",
+            details={"executable": cmd_list[0], "cmd": cmd_list},
+        ) from exc
+
+    duration_ms = round((time.monotonic() - t0) * 1000.0, 3)
+    finished_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    post_tree_hash = compute_tree_hash(root, exclude_lcb=True)
+    tree_mutated = post_tree_hash != pre_tree_hash
+    passed = (proc.returncode == 0) and (not tree_mutated or bool(args.allow_tree_mutation))
+
+    combined_output = ""
+    if proc.stdout:
+        combined_output += proc.stdout
+    if proc.stderr:
+        if combined_output and not combined_output.endswith("\n"):
+            combined_output += "\n"
+        combined_output += proc.stderr
+    output_tail = combined_output[-4000:]
+
+    receipt: dict[str, Any] = {
+        "schema_version": "1.0",
+        "cmd": cmd_list,
+        "exit_code": int(proc.returncode),
+        "passed": bool(passed),
+        "tree_hash": post_tree_hash,
+        "pre_tree_hash": pre_tree_hash,
+        "post_tree_hash": post_tree_hash,
+        "tree_mutated": bool(tree_mutated),
+        "allow_tree_mutation": bool(args.allow_tree_mutation),
+        "head_sha": current_head,
+        "cwd": str(root),
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "duration_ms": duration_ms,
+        "output_tail": output_tail,
+    }
+
+    receipt_file.parent.mkdir(parents=True, exist_ok=True)
+    receipt_file.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+
+    payload = {
+        "ok": passed,
+        "receipt_path": _rel_display(root, receipt_file),
+        **receipt,
+    }
+    json_emit(payload, pretty=bool(getattr(args, "pretty", False)))
+    return EXIT_OK if passed else EXIT_POLICY_FAIL
+
+
+def _evaluate_guard(
+    root: Path,
+    *,
+    scope_rel_or_abs: str,
+    receipt_rel_or_abs: str,
+    base_ref_override: str | None,
+    mode: str,
+    no_require_verify: bool,
+) -> tuple[dict[str, Any], int]:
+    """Run all deterministic guard checks and return (result_payload, exit_code)."""
+    scope_file = realpath_in_repo(root, scope_rel_or_abs)
+    receipt_file = realpath_in_repo(root, receipt_rel_or_abs)
+    require_scope_env = os.environ.get("LCB_REQUIRE_SCOPE") == "1"
+
+    if not scope_file.is_file():
+        if mode in ("pre-commit", "pre-push") and not require_scope_env:
+            return (
+                {
+                    "schema_version": "1.0",
+                    "ok": True,
+                    "skipped": "no_scope",
+                    "mode": mode,
+                    "violations": [],
+                    "nontest_count": 0,
+                    "test_count": 0,
+                    "nontest_files": [],
+                    "test_files": [],
+                    "changed_files": [],
+                    "verify_fresh": False,
+                    "tree_hash": None,
+                    "scope_path": None,
+                    "receipt_path": None,
+                },
+                EXIT_OK,
+            )
+        if mode == "ci" and not require_scope_env:
+            return _evaluate_ci_without_scope(root, base_ref_override, receipt_file)
+        raise LcbError(
+            f"Missing required scope file: {_rel_display(root, scope_file)}",
+            EXIT_CLI_ERROR,
+            code="missing_scope",
+            details={"scope_path": _rel_display(root, scope_file), "mode": mode},
+        )
+
+    scope = _load_and_validate_scope(scope_file)
+    effective_base_ref = base_ref_override if base_ref_override is not None else str(scope["base_ref"])
+    locked_base_ref = scope.get("locked_tests_base_ref") or effective_base_ref
+
+    working_changed = _collect_working_changes(root)
+    committed_changed = _collect_diff_changes(root, effective_base_ref)
+    changed_files = sorted(working_changed | committed_changed)
+
+    locked_committed_changed = _collect_diff_changes(root, str(locked_base_ref) if locked_base_ref else None)
+    locked_scope_changed = sorted(working_changed | locked_committed_changed)
+
+    violations: list[dict[str, Any]] = []
+    allowed_paths: list[str] = [str(p) for p in scope["allowed_paths"]]
+    locked_test_paths: list[str] = [str(p) for p in scope["locked_test_paths"]]
+    has_pinned_locked_base = bool(scope.get("locked_tests_base_ref"))
+
+    if scope.get("lane") == "stop_for_human":
+        violations.append(
+            {
+                "code": "stop_for_human",
+                "message": "Scope lane is stop_for_human; all edits are blocked until human review.",
+                "path": None,
+            }
+        )
+
+    locked_changed_set = set(locked_scope_changed)
+    for rel in changed_files:
+        try:
+            resolved = realpath_in_repo(root, rel)
+            resolved_rel = _normalize_rel(resolved.relative_to(root).as_posix())
+        except LcbError as exc:
+            violations.append({"code": exc.code, "message": exc.message, "path": rel})
+            continue
+
+        in_allowed = any(_matches_glob(rel, pat) for pat in allowed_paths) and any(
+            _matches_glob(resolved_rel, pat) for pat in allowed_paths
+        )
+        # Baseline characterization tests pinned via `scope lock-tests` are permitted in base_ref..HEAD
+        # as long as they were not modified after `locked_tests_base_ref`.
+        is_unmodified_locked_baseline = (
+            has_pinned_locked_base
+            and any(_matches_glob(rel, pat) for pat in locked_test_paths)
+            and rel not in locked_changed_set
+            and resolved_rel not in locked_changed_set
+        )
+        if not in_allowed and not is_unmodified_locked_baseline:
+            violations.append(
+                {
+                    "code": "out_of_scope",
+                    "message": f"Path '{rel}' is outside allowed_paths",
+                    "path": rel,
+                }
+            )
+
+    for rel in locked_scope_changed:
+        try:
+            resolved = realpath_in_repo(root, rel)
+            resolved_rel = _normalize_rel(resolved.relative_to(root).as_posix())
+        except LcbError:
+            resolved_rel = rel
+        if any(_matches_glob(rel, pat) or _matches_glob(resolved_rel, pat) for pat in locked_test_paths):
+            violations.append(
+                {
+                    "code": "locked_test_modified",
+                    "message": f"Locked characterization/repro test modified: '{rel}'",
+                    "path": rel,
+                }
+            )
+
+    test_files = [p for p in changed_files if is_test_path(p)]
+    nontest_files = [p for p in changed_files if not is_test_path(p)]
+    effective_cap = min(int(scope["max_nontest_files"]), 10)
+    if len(nontest_files) > effective_cap:
+        violations.append(
+            {
+                "code": "nontest_file_cap_exceeded",
+                "message": f"Modified {len(nontest_files)} non-test files, exceeding cap {effective_cap}",
+                "path": None,
+            }
+        )
+
+    if mode == "pre-push" and working_changed:
+        violations.append(
+            {
+                "code": "dirty_working_tree",
+                "message": "Working tree contains uncommitted changes before push",
+                "path": None,
+            }
+        )
+
+    current_tree_hash = compute_tree_hash(root, exclude_lcb=True)
+    verify_fresh, verify_err = _check_verify_receipt(
+        root,
+        receipt_file,
+        current_tree_hash,
+        scope.get("verification_cmd"),
+    )
+    if not no_require_verify and not verify_fresh:
+        violations.append(
+            {
+                "code": "stale_or_missing_verify_receipt",
+                "message": verify_err or "Verification receipt is missing or stale",
+                "path": _rel_display(root, receipt_file),
+            }
+        )
+
+    ok = len(violations) == 0
+    payload: dict[str, Any] = {
+        "schema_version": "1.0",
+        "ok": ok,
+        "mode": mode,
+        "violations": violations,
+        "nontest_count": len(nontest_files),
+        "test_count": len(test_files),
+        "nontest_files": nontest_files,
+        "test_files": test_files,
+        "changed_files": changed_files,
+        "verify_fresh": verify_fresh,
+        "tree_hash": current_tree_hash,
+        "scope_path": _rel_display(root, scope_file),
+        "receipt_path": _rel_display(root, receipt_file) if receipt_file.is_file() else None,
+    }
+    return payload, (EXIT_OK if ok else EXIT_POLICY_FAIL)
+
+
+def _evaluate_ci_without_scope(
+    root: Path,
+    base_ref_override: str | None,
+    receipt_file: Path,
+) -> tuple[dict[str, Any], int]:
+    """Fallback CI mode when no .lcb/scope.json exists: enforce <=10 non-test file cap."""
+    working_changed = _collect_working_changes(root)
+    ref_to_diff = base_ref_override
+    if ref_to_diff is None and _resolve_commit_sha(root, "HEAD~1") is not None:
+        ref_to_diff = "HEAD~1"
+    committed_changed = _collect_diff_changes(root, ref_to_diff)
+    changed_files = sorted(working_changed | committed_changed)
+
+    test_files = [p for p in changed_files if is_test_path(p)]
+    nontest_files = [p for p in changed_files if not is_test_path(p)]
+    violations: list[dict[str, Any]] = []
+    if len(nontest_files) > 10:
+        violations.append(
+            {
+                "code": "nontest_file_cap_exceeded",
+                "message": f"Modified {len(nontest_files)} non-test files, exceeding cap 10",
+                "path": None,
+            }
+        )
+    tree_hash = compute_tree_hash(root, exclude_lcb=True)
+    ok = len(violations) == 0
+    return (
+        {
+            "schema_version": "1.0",
+            "ok": ok,
+            "mode": "ci",
+            "violations": violations,
+            "nontest_count": len(nontest_files),
+            "test_count": len(test_files),
+            "nontest_files": nontest_files,
+            "test_files": test_files,
+            "changed_files": changed_files,
+            "verify_fresh": False,
+            "tree_hash": tree_hash,
+            "scope_path": None,
+            "receipt_path": _rel_display(root, receipt_file) if receipt_file.is_file() else None,
+        },
+        EXIT_OK if ok else EXIT_POLICY_FAIL,
+    )
+
+
+def _resolve_hook_target_rel(root: Path, base_cwd: Path, raw_target: str) -> tuple[str | None, str | None]:
+    """Resolve hook target path relative to base_cwd inside root.
+
+    Returns (relpath_or_none, error_reason_or_none). Special harmless devices like /dev/null
+    or /tmp/ paths (not containing '..') return (None, None) when allowed for shell redirects.
+    """
+    cleaned = raw_target.strip().strip("\"'")
+    if not cleaned or cleaned in ("/dev/null", "/dev/stderr", "/dev/stdout") or cleaned.startswith("&"):
+        return None, None
+    candidate = Path(cleaned)
+    if candidate.is_absolute():
+        target_arg = str(candidate)
+    else:
+        target_arg = str(base_cwd / candidate)
+    try:
+        resolved = realpath_in_repo(root, target_arg)
+    except LcbError as exc:
+        return None, exc.message
+    rel = _normalize_rel(resolved.relative_to(root).as_posix()) if resolved != root else "."
+    return rel, None
+
+
+def _check_proposed_write(
+    root: Path,
+    base_cwd: Path,
+    scope: dict[str, Any],
+    raw_target: str,
+    existing_nontest: set[str],
+    *,
+    allow_outside_tmp: bool = False,
+) -> str | None:
+    """Validate a prospective write/delete path against active scope. Returns denial reason or None."""
+    cleaned = raw_target.strip().strip("\"'")
+    if allow_outside_tmp and cleaned in ("/dev/null", "/dev/stderr", "/dev/stdout"):
+        return None
+    if allow_outside_tmp and cleaned.startswith("/tmp/") and ".." not in Path(cleaned).parts:
+        return None
+
+    rel, err = _resolve_hook_target_rel(root, base_cwd, raw_target)
+    if err is not None:
+        return f"Blocked path escaping repository root: {raw_target}"
+    if rel is None:
+        return None
+
+    if _is_lcb_path(rel):
+        return f"Direct modification of internal LCB state path '{rel}' is blocked; use scripts/lcb.py"
+
+    if scope.get("lane") == "stop_for_human":
+        return "LCB scope lane is stop_for_human; all file modifications are blocked."
+
+    locked_test_paths = [str(p) for p in scope["locked_test_paths"]]
+    if any(_matches_glob(rel, pat) for pat in locked_test_paths):
+        return f"Blocked modification to locked test path: '{rel}'"
+
+    allowed_paths = [str(p) for p in scope["allowed_paths"]]
+    if not any(_matches_glob(rel, pat) for pat in allowed_paths):
+        return f"Blocked write outside allowed_paths: '{rel}'"
+
+    effective_cap = min(int(scope["max_nontest_files"]), 10)
+    if not is_test_path(rel) and rel not in existing_nontest:
+        if len(existing_nontest) + 1 > effective_cap:
+            return (
+                f"Blocked write to '{rel}': would modify {len(existing_nontest) + 1} non-test files "
+                f"(cap {effective_cap})"
+            )
+    elif len(existing_nontest) > effective_cap:
+        return f"Blocked write: existing modified non-test files ({len(existing_nontest)}) exceed cap {effective_cap}"
+
+    return None
+
+
+def _extract_shell_write_targets(segment: str) -> tuple[list[str], bool]:
+    """Return (candidate_write_paths, has_mutating_command) for a single shell pipeline segment."""
+    targets: list[str] = []
+    mutating = False
+
+    for match in _REDIRECT_RE.finditer(segment):
+        targets.append(match.group(1))
+        mutating = True
+
+    cleaned_seg = _REDIRECT_RE.sub(" ", segment).strip()
+    if not cleaned_seg:
+        return targets, mutating
+
+    try:
+        tokens = shlex.split(cleaned_seg)
+    except ValueError:
+        tokens = cleaned_seg.split()
+    if not tokens:
+        return targets, mutating
+
+    # Strip leading env var assignments like FOO=bar.
+    idx = 0
+    while idx < len(tokens) and "=" in tokens[idx] and not tokens[idx].startswith("-"):
+        name_part = tokens[idx].split("=", 1)[0]
+        if name_part.isidentifier():
+            idx += 1
+        else:
+            break
+    if idx >= len(tokens):
+        return targets, mutating
+
+    cmd = Path(tokens[idx]).name
+    rest = tokens[idx + 1 :]
+
+    if cmd == "tee":
+        mutating = True
+        targets.extend(arg for arg in rest if not arg.startswith("-"))
+    elif cmd == "sed":
+        has_inplace = any(
+            arg == "--in-place" or arg.startswith("--in-place=") or (arg.startswith("-") and not arg.startswith("--") and "i" in arg[1:])
+            for arg in rest
+        )
+        if has_inplace:
+            mutating = True
+            non_flags: list[str] = []
+            skip_next = False
+            has_expr_flag = False
+            for arg in rest:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if arg in ("-e", "-f", "--expression", "--file"):
+                    has_expr_flag = True
+                    skip_next = True
+                    continue
+                if arg.startswith("-"):
+                    continue
+                non_flags.append(arg)
+            # Without -e/-f, the first positional argument is the sed script expression.
+            file_args = non_flags if has_expr_flag else non_flags[1:]
+            targets.extend(file_args)
+    elif cmd in ("rm", "touch", "truncate"):
+        mutating = True
+        targets.extend(arg for arg in rest if not arg.startswith("-"))
+    elif cmd == "mv":
+        mutating = True
+        pos = [arg for arg in rest if not arg.startswith("-")]
+        targets.extend(pos)
+    elif cmd in ("cp", "install"):
+        mutating = True
+        pos = [arg for arg in rest if not arg.startswith("-")]
+        if pos:
+            targets.append(pos[-1])
+    elif cmd == "dd":
+        mutating = True
+        for arg in rest:
+            if arg.startswith("of="):
+                targets.append(arg[3:])
+    elif cmd == "git" and rest:
+        sub = rest[0]
+        sub_rest = rest[1:]
+        if sub in ("mv", "rm", "restore"):
+            mutating = True
+            targets.extend(arg for arg in sub_rest if not arg.startswith("-") and arg != "--")
+        elif sub == "checkout":
+            mutating = True
+            if "--" in sub_rest:
+                dash_idx = sub_rest.index("--")
+                targets.extend(arg for arg in sub_rest[dash_idx + 1 :] if arg)
+        elif sub in ("commit", "push", "reset", "clean", "apply", "am"):
+            mutating = True
+
+    return targets, mutating
+
+
+def _strip_env_prefix(tokens: list[str]) -> list[str]:
+    idx = 0
+    while idx < len(tokens) and "=" in tokens[idx] and not tokens[idx].startswith("-"):
+        name_part = tokens[idx].split("=", 1)[0]
+        if name_part.isidentifier():
+            idx += 1
+        else:
+            break
+    return tokens[idx:]
+
+
+def _check_run_command(
+    root: Path,
+    base_cwd: Path,
+    scope: dict[str, Any],
+    cmd_line: str,
+    existing_nontest: set[str],
+) -> str | None:
+    """Validate a run_command CommandLine against active LCB scope lock."""
+    if not cmd_line.strip():
+        return None
+
+    # Check inline script `.lcb` tampering.
+    if _INLINE_LCB_WRITE_RE.search(cmd_line):
+        return "Blocked inline command attempting to modify .lcb/ state"
+
+    segments = [seg.strip() for seg in _SHELL_SPLIT_RE.split(cmd_line) if seg.strip()]
+    for seg in segments:
+        try:
+            raw_tokens = shlex.split(seg)
+        except ValueError:
+            raw_tokens = seg.split()
+        tokens = _strip_env_prefix(raw_tokens)
+
+        # Block git --no-verify / commit -n and force pushes.
+        if tokens and Path(tokens[0]).name == "git" and len(tokens) >= 2:
+            sub = tokens[1]
+            sub_args = tokens[2:]
+            if sub in ("commit", "push") and "--no-verify" in sub_args:
+                return "Blocked git --no-verify while LCB scope lock is active"
+            if sub == "commit" and any(
+                a == "-n" or (a.startswith("-") and not a.startswith("--") and "n" in a[1:])
+                for a in sub_args
+            ):
+                return "Blocked git commit -n (--no-verify) while LCB scope lock is active"
+            if sub == "push":
+                if any(
+                    a in ("-f", "--force", "--force-with-lease", "--force-if-includes")
+                    or (a.startswith("-") and not a.startswith("--") and "f" in a[1:])
+                    or a.startswith("+")
+                    for a in sub_args
+                ):
+                    return "Blocked force push while LCB scope lock is active"
+
+        write_targets, is_mutating = _extract_shell_write_targets(seg)
+        if scope.get("lane") == "stop_for_human" and is_mutating:
+            return "LCB scope lane is stop_for_human; mutating shell commands are blocked."
+
+        for target in write_targets:
+            denial = _check_proposed_write(
+                root,
+                base_cwd,
+                scope,
+                target,
+                existing_nontest,
+                allow_outside_tmp=True,
+            )
+            if denial is not None:
+                return denial
+
+    return None
+
+
+def _read_hook_stdin() -> tuple[dict[str, Any], str | None]:
+    raw = sys.stdin.read()
+    if not raw.strip():
+        return {}, None
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        return {}, f"Malformed hook stdin JSON: {exc}"
+    if not isinstance(parsed, dict):
+        return {}, "Hook stdin JSON must be an object"
+    return parsed, None
+
+
+def _resolve_hook_repo_and_scope(
+    cwd_raw: str | None,
+    fallback_repo: str,
+    scope_arg: str,
+) -> tuple[Path | None, Path | None, Path]:
+    base_dir = Path(cwd_raw) if cwd_raw else Path(fallback_repo)
+    try:
+        root = repo_root(base_dir)
+    except LcbError:
+        return None, None, base_dir
+    scope_file = realpath_in_repo(root, scope_arg)
+    if not scope_file.is_file():
+        return root, None, base_dir.resolve() if base_dir.exists() else root
+    base_resolved = base_dir.resolve() if base_dir.exists() else root
+    if not base_resolved.is_relative_to(root):
+        base_resolved = root
+    return root, scope_file, base_resolved
+
+
+def _handle_hook_pretool(args: argparse.Namespace) -> int:
+    payload, stdin_err = _read_hook_stdin()
+    if stdin_err is not None:
+        json_emit({"decision": "deny", "reason": stdin_err}, pretty=bool(getattr(args, "pretty", False)))
+        return EXIT_OK
+
+    cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+    root, scope_file, base_cwd = _resolve_hook_repo_and_scope(cwd_raw, args.repo, args.scope)
+    if root is None or scope_file is None:
+        json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
+        return EXIT_OK
+
+    try:
+        scope = _load_and_validate_scope(scope_file)
+    except LcbError as exc:
+        json_emit({"decision": "deny", "reason": exc.message}, pretty=bool(getattr(args, "pretty", False)))
+        return EXIT_OK
+
+    tool_call = payload.get("toolCall")
+    if not isinstance(tool_call, dict):
+        json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
+        return EXIT_OK
+
+    tool_name = str(tool_call.get("name") or "").lower()
+    tool_args = tool_call.get("args")
+    if not isinstance(tool_args, dict):
+        tool_args = {}
+
+    effective_base = args.base_ref if args.base_ref is not None else str(scope["base_ref"])
+    working_changed = _collect_working_changes(root)
+    committed_changed = _collect_diff_changes(root, effective_base)
+    existing_nontest = {p for p in (working_changed | committed_changed) if not is_test_path(p)}
+
+    denial: str | None = None
+    if tool_name in _WRITE_TOOLS:
+        target_val: str | None = None
+        for key in _PATH_ARG_KEYS:
+            val = tool_args.get(key)
+            if isinstance(val, str) and val.strip():
+                target_val = val.strip()
+                break
+        if target_val is None:
+            denial = f"Missing target path argument for write tool '{tool_name}'"
+        else:
+            denial = _check_proposed_write(root, base_cwd, scope, target_val, existing_nontest)
+    elif tool_name == "run_command":
+        cmd_line = ""
+        for key in ("CommandLine", "command", "cmd"):
+            val = tool_args.get(key)
+            if isinstance(val, str) and val.strip():
+                cmd_line = val
+                break
+        denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest)
+
+    if denial is not None:
+        json_emit({"decision": "deny", "reason": denial}, pretty=bool(getattr(args, "pretty", False)))
+    else:
+        json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
+    return EXIT_OK
+
+
+def _handle_hook_stop(args: argparse.Namespace) -> int:
+    payload, _stdin_err = _read_hook_stdin()
+    if payload.get("continuationActive") is True:
+        json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
+        return EXIT_OK
+
+    cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+    root, scope_file, _base_cwd = _resolve_hook_repo_and_scope(cwd_raw, args.repo, args.scope)
+    if root is None or scope_file is None:
+        json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
+        return EXIT_OK
+
+    try:
+        report, code = _evaluate_guard(
+            root,
+            scope_rel_or_abs=args.scope,
+            receipt_rel_or_abs=args.receipt,
+            base_ref_override=args.base_ref,
+            mode="hook-stop",
+            no_require_verify=bool(args.no_require_verify),
+        )
+    except LcbError as exc:
+        json_emit(
+            {"decision": "continue", "reason": f"LCB guard check failed: {exc.message}"},
+            pretty=bool(getattr(args, "pretty", False)),
+        )
+        return EXIT_OK
+
+    if code == EXIT_OK:
+        json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
+        return EXIT_OK
+
+    summary = "; ".join(f"{v['code']}: {v['message']}" for v in report["violations"])
+    json_emit(
+        {"decision": "continue", "reason": f"LCB guard blocked stop: {summary}"},
+        pretty=bool(getattr(args, "pretty", False)),
+    )
+    return EXIT_OK
+
+
+def _handle_guard(args: argparse.Namespace) -> int:
+    if args.mode == "hook-pretool":
+        return _handle_hook_pretool(args)
+    if args.mode == "hook-stop":
+        return _handle_hook_stop(args)
+
+    root = repo_root(args.repo)
+    report, code = _evaluate_guard(
+        root,
+        scope_rel_or_abs=args.scope,
+        receipt_rel_or_abs=args.receipt,
+        base_ref_override=args.base_ref,
+        mode=args.mode,
+        no_require_verify=bool(args.no_require_verify),
+    )
+    json_emit(report, pretty=bool(getattr(args, "pretty", False)))
+    return code
 
 
 def register_subparsers(subparsers: Any) -> None:
@@ -34,12 +987,19 @@ def register_subparsers(subparsers: Any) -> None:
     )
     lock_tests.add_argument("--scope", default=".lcb/scope.json", help="Path to scope.json")
     lock_tests.add_argument("--ref", default="HEAD", help="Git ref to pin as locked_tests_base_ref")
-    lock_tests.add_argument("--paths", nargs="*", default=None, help="Additional locked test path globs")
-    lock_tests.set_defaults(func=_make_not_implemented("scope lock-tests"))
+    lock_tests.add_argument(
+        "--paths",
+        "--tests",
+        nargs="*",
+        default=None,
+        dest="paths",
+        help="Additional locked test path globs",
+    )
+    lock_tests.set_defaults(func=_handle_scope_lock_tests)
 
     scope_show = scope_sub.add_parser("show", help="Display current .lcb/scope.json")
     scope_show.add_argument("--scope", default=".lcb/scope.json", help="Path to scope.json")
-    scope_show.set_defaults(func=_make_not_implemented("scope show"))
+    scope_show.set_defaults(func=_handle_scope_show)
 
     verify_parser = subparsers.add_parser(
         "verify",
@@ -57,7 +1017,7 @@ def register_subparsers(subparsers: Any) -> None:
         nargs=argparse.REMAINDER,
         help="Verification command to execute (pass after --)",
     )
-    verify_parser.set_defaults(func=_make_not_implemented("verify"))
+    verify_parser.set_defaults(func=_handle_verify)
 
     guard_parser = subparsers.add_parser(
         "guard",
@@ -77,4 +1037,4 @@ def register_subparsers(subparsers: Any) -> None:
         action="store_true",
         help="Skip fresh verification receipt check",
     )
-    guard_parser.set_defaults(func=_make_not_implemented("guard"))
+    guard_parser.set_defaults(func=_handle_guard)

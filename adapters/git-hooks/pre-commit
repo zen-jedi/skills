@@ -1,0 +1,25 @@
+#!/usr/bin/env sh
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+
+LCB_PY=""
+if [ -n "${LCB_ROOT:-}" ] && [ -f "$LCB_ROOT/scripts/lcb.py" ]; then
+  LCB_PY="$LCB_ROOT/scripts/lcb.py"
+elif [ -f "$SCRIPT_DIR/../../scripts/lcb.py" ]; then
+  LCB_PY="$SCRIPT_DIR/../../scripts/lcb.py"
+elif [ -f "$REPO_ROOT/scripts/lcb.py" ]; then
+  LCB_PY="$REPO_ROOT/scripts/lcb.py"
+fi
+
+if [ -n "$LCB_PY" ]; then
+  exec python3 "$LCB_PY" --repo "$REPO_ROOT" guard --mode pre-commit
+elif [ -n "${LCB_BIN:-}" ] && command -v "$LCB_BIN" >/dev/null 2>&1; then
+  exec "$LCB_BIN" --repo "$REPO_ROOT" guard --mode pre-commit
+elif command -v lcb >/dev/null 2>&1; then
+  exec lcb --repo "$REPO_ROOT" guard --mode pre-commit
+else
+  echo "lcb pre-commit error: scripts/lcb.py not found (set LCB_ROOT)" >&2
+  exit 1
+fi
