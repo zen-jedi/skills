@@ -1,0 +1,18 @@
+{
+  "hooks": {
+    "BeforeTool": [
+      {
+        "matcher": "write_file|replace|run_shell_command",
+        "hooks": [
+          {
+            "name": "lcb-guard",
+            "type": "command",
+            "command": "sh -c 'if [ -f .lcb/scope.json ]; then python3 \"${extensionPath}/scripts/lcb.py\" guard --mode cli --no-require-verify >/dev/null || exit 2; fi; printf \"{}\\n\"'",
+            "timeout": 10000,
+            "description": "Delegate tool scope check to canonical scripts/lcb.py when .lcb/scope.json is active."
+          }
+        ]
+      }
+    ]
+  }
+}
