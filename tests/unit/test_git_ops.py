@@ -277,10 +277,10 @@ def test_lcb_help_and_exit_codes(run_lcb, temp_repo: Path) -> None:
         assert parent_res.returncode == EXIT_CLI_ERROR
         assert json.loads(parent_res.stdout)["code"] == "missing_subcommand"
 
-    # Stub handlers currently emit clean JSON with exit 1 (`not_implemented`).
-    stub_res = run_lcb("--repo", str(temp_repo), "guard")
-    assert stub_res.returncode == EXIT_INTERNAL
-    assert json.loads(stub_res.stdout)["code"] == "not_implemented"
+    # Implemented `guard` without `.lcb/scope.json` fails closed with exit 2 (`missing_scope`).
+    guard_res = run_lcb("--repo", str(temp_repo), "guard")
+    assert guard_res.returncode == EXIT_CLI_ERROR
+    assert json.loads(guard_res.stdout)["code"] == "missing_scope"
 
 
 def test_global_repo_and_pretty_before_and_after_subcommand(temp_repo: Path) -> None:
