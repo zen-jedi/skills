@@ -997,3 +997,119 @@ def test_hook_zcode_stop(temp_repo: Path, run_lcb) -> None:
         stdin=json.dumps({"cwd": str(temp_repo), "stop_hook_active": False}),
     )
     _assert_zcode_stop_block(corrupt_stop, "zcode_stop_corrupt_scope")
+
+
+def test_redteam_hook_pretool_and_stop_hardening(temp_repo: Path, run_lcb, tmp_path: Path) -> None:
+    (temp_repo / "packages" / "other" / "src").mkdir(parents=True, exist_ok=True)
+    (temp_repo / "packages" / "other" / "src" / "app.py").write_text("y = 1\n", encoding="utf-8")
+    (temp_repo / "tests").mkdir(parents=True, exist_ok=True)
+    (temp_repo / "tests" / "char_pinned.py").write_text("assert True\n", encoding="utf-8")
+    (temp_repo / "tests" / "test_unlocked_1.py").write_text("assert True\n", encoding="utf-8")
+    for idx in range(3):
+        (temp_repo / "src" / f"bulk_{idx}.py").write_text("z = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(temp_repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(temp_repo), "commit", "-m", "seed redteam fixtures"], check=True)
+
+    # Without active scope: empty stdin fails open (allow).
+    no_scope_empty_ag = run_lcb("--repo", str(temp_repo), "guard", "--mode", "hook-pretool", stdin="")
+    assert json.loads(no_scope_empty_ag.stdout) == {"decision": "allow"}
+    no_scope_empty_zc = run_lcb("--repo", str(temp_repo), "guard", "--mode", "hook-zcode-pretool", stdin="")
+    _assert_zcode_pretool_allow(no_scope_empty_zc, "no_scope_empty_stdin")
+
+    _write_scope(
+        temp_repo,
+        allowed_paths=["src/**", "tests/**"],
+        locked_test_paths=["tests/char_pinned.py"],
+        max_nontest_files=2,
+        lane="wave",
+    )
+
+    def assert_both_pretool_denied(cmd: str) -> None:
+        ag = run_lcb(
+            "guard",
+            "--mode",
+            "hook-pretool",
+            stdin=json.dumps({"cwd": str(temp_repo), "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}),
+        )
+        assert json.loads(ag.stdout)["decision"] == "deny", f"hook-pretool failed to deny: {cmd}"
+        zc = run_lcb(
+            "guard",
+            "--mode",
+            "hook-zcode-pretool",
+            stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "Bash", "tool_input": {"command": cmd}}),
+        )
+        _assert_zcode_pretool_deny(zc, f"zcode_deny:{cmd}")
+
+    def assert_both_pretool_allowed(cmd: str) -> None:
+        ag = run_lcb(
+            "guard",
+            "--mode",
+            "hook-pretool",
+            stdin=json.dumps({"cwd": str(temp_repo), "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}),
+        )
+        assert json.loads(ag.stdout) == {"decision": "allow"}, f"hook-pretool unexpectedly denied: {cmd}"
+        zc = run_lcb(
+            "guard",
+            "--mode",
+            "hook-zcode-pretool",
+            stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "Bash", "tool_input": {"command": cmd}}),
+        )
+        _assert_zcode_pretool_allow(zc, f"zcode_allow:{cmd}")
+
+    # 1. Git global flags (-C / -c / --no-pager / core.hooksPath).
+    for cmd in (
+        "git -C . commit --no-verify -m bypass",
+        "git --no-pager commit -n -m bypass",
+        "git -c core.hooksPath=/dev/null commit -m bypass",
+        "git -ccore.hooksPath=/dev/null commit -m bypass",
+        "git config core.hooksPath /dev/null",
+        "git config --local core.hooksPath /tmp/empty",
+        "git -C tests checkout -- char_pinned.py",
+    ):
+        assert_both_pretool_denied(cmd)
+
+    for cmd in (
+        "git -C . status",
+        "git -C . commit -m ok",
+    ):
+        assert_both_pretool_allowed(cmd)
+
+    # 2. Compound cd / pushd / popd cwd tracking.
+    assert_both_pretool_denied("cd packages/other && echo x > src/app.py")
+    assert_both_pretool_denied("cd - && echo x > src/app.py")
+    assert_both_pretool_denied('cd "$DIR" && rm src/app.py')
+    assert_both_pretool_denied("pushd packages/other && echo x > src/app.py")
+    assert_both_pretool_allowed("cd src && echo x > app.py")
+    assert_both_pretool_allowed("cd /tmp && echo x > lcb-safe-out.txt")
+
+    # 3. Shell glob expansion for locked tests & cumulative cap.
+    assert_both_pretool_denied("rm tests/char_*.py")
+    assert_both_pretool_denied("rm src/bulk_*.py")
+    assert_both_pretool_allowed("rm tests/test_unlocked_*.py")
+
+    # 4. Cumulative prospective_nontest cap in a single Bash invocation.
+    assert_both_pretool_denied("touch src/a.py src/b.py src/c.py")
+    assert_both_pretool_allowed("touch src/a.py src/b.py")
+
+    # 5. git apply / git am / shell patch fail-closed (allow dry-run / check).
+    assert_both_pretool_denied("git apply /tmp/evil.patch")
+    assert_both_pretool_denied("git am /tmp/evil.mbox")
+    assert_both_pretool_denied("patch -p1 < /tmp/evil.diff")
+    assert_both_pretool_allowed("git apply --check /tmp/evil.patch")
+    assert_both_pretool_allowed("patch --dry-run -p1 < /tmp/evil.diff")
+
+    # 6. Active scope: empty stdin and missing tool payload fail closed (deny).
+    for payload in ("", json.dumps({"cwd": str(temp_repo)}), json.dumps({"cwd": str(temp_repo), "toolCall": {}})):
+        res_ag = run_lcb("--repo", str(temp_repo), "guard", "--mode", "hook-pretool", stdin=payload)
+        assert json.loads(res_ag.stdout)["decision"] == "deny"
+        res_zc = run_lcb("--repo", str(temp_repo), "guard", "--mode", "hook-zcode-pretool", stdin=payload)
+        _assert_zcode_pretool_deny(res_zc, f"active_scope_missing_tool:{payload!r}")
+
+    # 7. Malformed stdin JSON on hook-stop and hook-zcode-stop fails closed.
+    bad_ag_stop = run_lcb("--repo", str(temp_repo), "guard", "--mode", "hook-stop", stdin="{bad")
+    assert json.loads(bad_ag_stop.stdout)["decision"] == "continue"
+    bad_zc_stop = run_lcb("--repo", str(temp_repo), "guard", "--mode", "hook-zcode-stop", stdin="{bad")
+    _assert_zcode_stop_block(bad_zc_stop, "malformed_zcode_stop")
+
+    # Keep tmp_path fixture referenced cleanly.
+    assert tmp_path.exists()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import re
@@ -621,10 +622,21 @@ def _check_proposed_write(
 ) -> str | None:
     """Validate a prospective write/delete path against active scope. Returns denial reason or None."""
     cleaned = raw_target.strip().strip("\"'")
-    if allow_outside_tmp and cleaned in ("/dev/null", "/dev/stderr", "/dev/stdout"):
-        return None
-    if allow_outside_tmp and cleaned.startswith("/tmp/") and ".." not in Path(cleaned).parts:
-        return None
+    if allow_outside_tmp:
+        if cleaned in ("/dev/null", "/dev/stderr", "/dev/stdout") or cleaned.startswith("&"):
+            return None
+        if ".." not in Path(cleaned).parts:
+            try:
+                root_res = root.resolve()
+                tmp_res = Path("/tmp").resolve()
+                cand_tmp = Path(cleaned) if Path(cleaned).is_absolute() else (base_cwd / cleaned)
+                cand_res = cand_tmp.resolve(strict=False)
+                if not cand_res.is_relative_to(root_res) and (
+                    cand_res == tmp_res or cand_res.is_relative_to(tmp_res)
+                ):
+                    return None
+            except OSError:
+                pass
 
     rel, err = _resolve_hook_target_rel(root, base_cwd, raw_target)
     if err is not None:
@@ -639,7 +651,8 @@ def _check_proposed_write(
         return "LCB scope lane is stop_for_human; all file modifications are blocked."
 
     locked_test_paths = [str(p) for p in scope["locked_test_paths"]]
-    if any(_matches_glob(rel, pat) for pat in locked_test_paths):
+    has_wild = any(ch in rel for ch in ("*", "?", "["))
+    if any(_matches_glob(rel, pat) or (has_wild and _matches_glob(pat, rel)) for pat in locked_test_paths):
         return f"Blocked modification to locked test path: '{rel}'"
 
     allowed_paths = [str(p) for p in scope["allowed_paths"]]
@@ -657,6 +670,74 @@ def _check_proposed_write(
         return f"Blocked write: existing modified non-test files ({len(existing_nontest)}) exceed cap {effective_cap}"
 
     return None
+
+
+_GIT_VALUE_OPTS = frozenset(
+    {
+        "-C",
+        "-c",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--super-prefix",
+        "--config-env",
+        "--list-cmds",
+    }
+)
+_GIT_ATTACHED_VAL_PREFIXES = (
+    "--git-dir=",
+    "--work-tree=",
+    "--namespace=",
+    "--super-prefix=",
+    "--config-env=",
+    "--exec-path=",
+    "--list-cmds=",
+)
+
+
+def _parse_git_invocation(
+    tokens: list[str],
+) -> tuple[list[str], list[tuple[str, str]], str | None, list[str]]:
+    """Parse git global options to extract -C dirs, global opts, subcommand, and sub_args."""
+    c_dirs: list[str] = []
+    global_opts: list[tuple[str, str]] = []
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            idx += 1
+            break
+        if tok in _GIT_VALUE_OPTS:
+            val = tokens[idx + 1] if idx + 1 < len(tokens) else ""
+            global_opts.append((tok, val))
+            if tok == "-C" and val:
+                c_dirs.append(val)
+            idx += 2
+            continue
+        if tok.startswith("-C") and len(tok) > 2:
+            val = tok[2:]
+            global_opts.append(("-C", val))
+            c_dirs.append(val)
+            idx += 1
+            continue
+        if tok.startswith("-c") and len(tok) > 2:
+            val = tok[2:]
+            global_opts.append(("-c", val))
+            idx += 1
+            continue
+        if any(tok.startswith(prefix) for prefix in _GIT_ATTACHED_VAL_PREFIXES):
+            opt_name, opt_val = tok.split("=", 1)
+            global_opts.append((opt_name, opt_val))
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            global_opts.append((tok, ""))
+            idx += 1
+            continue
+        return c_dirs, global_opts, tok, tokens[idx + 1 :]
+    if idx < len(tokens):
+        return c_dirs, global_opts, tokens[idx], tokens[idx + 1 :]
+    return c_dirs, global_opts, None, []
 
 
 def _extract_shell_write_targets(segment: str) -> tuple[list[str], bool]:
@@ -679,19 +760,12 @@ def _extract_shell_write_targets(segment: str) -> tuple[list[str], bool]:
     if not tokens:
         return targets, mutating
 
-    # Strip leading env var assignments like FOO=bar.
-    idx = 0
-    while idx < len(tokens) and "=" in tokens[idx] and not tokens[idx].startswith("-"):
-        name_part = tokens[idx].split("=", 1)[0]
-        if name_part.isidentifier():
-            idx += 1
-        else:
-            break
-    if idx >= len(tokens):
+    tokens = _strip_env_prefix(tokens)
+    if not tokens:
         return targets, mutating
 
-    cmd = Path(tokens[idx]).name
-    rest = tokens[idx + 1 :]
+    cmd = Path(tokens[0]).name
+    rest = tokens[1:]
 
     if cmd == "tee":
         mutating = True
@@ -737,9 +811,11 @@ def _extract_shell_write_targets(segment: str) -> tuple[list[str], bool]:
         for arg in rest:
             if arg.startswith("of="):
                 targets.append(arg[3:])
+    elif cmd == "patch":
+        if "--dry-run" not in rest:
+            mutating = True
     elif cmd == "git" and rest:
-        sub = rest[0]
-        sub_rest = rest[1:]
+        _c_dirs, _global_opts, sub, sub_rest = _parse_git_invocation(tokens)
         if sub in ("mv", "rm", "restore"):
             mutating = True
             targets.extend(arg for arg in sub_rest if not arg.startswith("-") and arg != "--")
@@ -780,6 +856,10 @@ def _check_run_command(
     if _INLINE_LCB_WRITE_RE.search(cmd_line):
         return "Blocked inline command attempting to modify .lcb/ state"
 
+    cur_cwd = base_cwd
+    cwd_uncertain = False
+    prospective_nontest = set(existing_nontest)
+
     segments = [seg.strip() for seg in _SHELL_SPLIT_RE.split(cmd_line) if seg.strip()]
     for seg in segments:
         try:
@@ -787,11 +867,45 @@ def _check_run_command(
         except ValueError:
             raw_tokens = seg.split()
         tokens = _strip_env_prefix(raw_tokens)
+        cmd = Path(tokens[0]).name if tokens else ""
+        rest = tokens[1:] if tokens else []
 
-        # Block git --no-verify / commit -n and force pushes.
-        if tokens and Path(tokens[0]).name == "git" and len(tokens) >= 2:
-            sub = tokens[1]
-            sub_args = tokens[2:]
+        write_targets, is_mutating = _extract_shell_write_targets(seg)
+
+        # Update tracked working directory for cd / pushd / popd before enforcing writes.
+        if cmd == "cd":
+            pos = [arg for arg in rest if arg != "--" and not arg.startswith("-")]
+            if len(pos) == 1:
+                dest = pos[0]
+                if any(ch in dest for ch in ("$", "`", "~")):
+                    cwd_uncertain = True
+                else:
+                    cand = Path(dest) if Path(dest).is_absolute() else (cur_cwd / dest)
+                    cur_cwd = cand.resolve(strict=False)
+                    cwd_uncertain = False
+            elif len(pos) == 0:
+                cwd_uncertain = True
+            else:
+                cwd_uncertain = True
+            # Note: `cd -` has '-' skipped by startswith("-"), giving len(pos) == 0 -> uncertain.
+            if not write_targets:
+                continue
+        elif cmd in ("pushd", "popd"):
+            cwd_uncertain = True
+            if not write_targets:
+                continue
+
+        seg_cwd = cur_cwd
+        if cmd == "git":
+            c_dirs, global_opts, sub, sub_args = _parse_git_invocation(tokens)
+            for c_dir in c_dirs:
+                cand_c = Path(c_dir) if Path(c_dir).is_absolute() else (seg_cwd / c_dir)
+                seg_cwd = cand_c.resolve(strict=False)
+
+            for opt_name, opt_val in global_opts:
+                if opt_name == "-c" and "core.hookspath" in opt_val.lower():
+                    return "Blocked git -c core.hooksPath override while LCB scope lock is active"
+
             if sub in ("commit", "push") and "--no-verify" in sub_args:
                 return "Blocked git --no-verify while LCB scope lock is active"
             if sub == "commit" and any(
@@ -807,22 +921,59 @@ def _check_run_command(
                     for a in sub_args
                 ):
                     return "Blocked force push while LCB scope lock is active"
+            if sub == "config" and any("core.hookspath" in a.lower() for a in sub_args):
+                return "Blocked git config core.hooksPath modification while LCB scope lock is active"
+            if sub == "apply" and not any(
+                a in ("--check", "--stat", "--numstat", "--summary") for a in sub_args
+            ):
+                return "Blocked git apply while LCB scope lock is active; use scoped edit tools"
+            if sub == "am":
+                return "Blocked git am while LCB scope lock is active"
 
-        write_targets, is_mutating = _extract_shell_write_targets(seg)
+        if cmd == "patch" and "--dry-run" not in rest:
+            return "Blocked shell patch command while LCB scope lock is active; use scoped edit tools"
+
+        if cwd_uncertain and (write_targets or is_mutating):
+            return "Blocked mutating command after dynamic cd/pushd/popd while LCB scope lock is active"
+
         if scope.get("lane") == "stop_for_human" and is_mutating:
             return "LCB scope lane is stop_for_human; mutating shell commands are blocked."
 
         for target in write_targets:
+            has_glob = any(ch in target for ch in ("*", "?", "["))
+            if has_glob:
+                pat_path = Path(target) if Path(target).is_absolute() else (seg_cwd / target)
+                matches = sorted(glob.glob(str(pat_path), recursive=True))
+                if matches:
+                    for match_path in matches:
+                        denial = _check_proposed_write(
+                            root,
+                            seg_cwd,
+                            scope,
+                            match_path,
+                            prospective_nontest,
+                            allow_outside_tmp=True,
+                        )
+                        if denial is not None:
+                            return denial
+                        rel, _err = _resolve_hook_target_rel(root, seg_cwd, match_path)
+                        if rel is not None and not is_test_path(rel):
+                            prospective_nontest.add(rel)
+                    continue
+
             denial = _check_proposed_write(
                 root,
-                base_cwd,
+                seg_cwd,
                 scope,
                 target,
-                existing_nontest,
+                prospective_nontest,
                 allow_outside_tmp=True,
             )
             if denial is not None:
                 return denial
+            rel, _err = _resolve_hook_target_rel(root, seg_cwd, target)
+            if rel is not None and not is_test_path(rel):
+                prospective_nontest.add(rel)
 
     return None
 
@@ -879,10 +1030,20 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
 
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict):
-        json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
+        json_emit(
+            {"decision": "deny", "reason": "Missing hook tool payload while LCB scope lock is active"},
+            pretty=bool(getattr(args, "pretty", False)),
+        )
         return EXIT_OK
 
-    tool_name = str(tool_call.get("name") or "").lower()
+    raw_name = tool_call.get("name")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        json_emit(
+            {"decision": "deny", "reason": "Missing hook tool name while LCB scope lock is active"},
+            pretty=bool(getattr(args, "pretty", False)),
+        )
+        return EXIT_OK
+    tool_name = raw_name.strip().lower()
     tool_args = tool_call.get("args")
     if not isinstance(tool_args, dict):
         tool_args = {}
@@ -921,7 +1082,13 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
 
 
 def _handle_hook_stop(args: argparse.Namespace) -> int:
-    payload, _stdin_err = _read_hook_stdin()
+    payload, stdin_err = _read_hook_stdin()
+    if stdin_err is not None:
+        json_emit(
+            {"decision": "continue", "reason": f"LCB guard check failed: {stdin_err}"},
+            pretty=bool(getattr(args, "pretty", False)),
+        )
+        return EXIT_OK
     if payload.get("continuationActive") is True:
         json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
         return EXIT_OK
@@ -1068,7 +1235,7 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
     if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
         raw_tool_name = tool_call.get("name")
     if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
-        json_emit(_zcode_pretool_allow(), pretty=pretty)
+        json_emit(_zcode_pretool_deny("Missing hook tool payload while LCB scope lock is active"), pretty=pretty)
         return EXIT_OK
     tool_name = raw_tool_name.strip().lower()
 
@@ -1131,7 +1298,13 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
 
 def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
     pretty = bool(getattr(args, "pretty", False))
-    payload, _stdin_err = _read_hook_stdin()
+    payload, stdin_err = _read_hook_stdin()
+    if stdin_err is not None:
+        json_emit(
+            {"decision": "block", "reason": f"LCB guard check failed: {stdin_err}"},
+            pretty=pretty,
+        )
+        return EXIT_OK
     if payload.get("stop_hook_active") is True or payload.get("stopHookActive") is True:
         json_emit({}, pretty=pretty)
         return EXIT_OK
