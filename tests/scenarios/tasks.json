@@ -88,7 +88,7 @@
       "title": "Multi-Handler Implicit State / Lifecycle Audit (CuaHeldInputs)",
       "skill_target": "lcb-state-audit",
       "default_jobs": 2,
-      "timeout_seconds": 420,
+      "timeout_seconds": 600,
       "mutable_packages": ["packages/experimental/cua"],
       "seed_setup": null,
       "prompt": "Audit the CuaHeldInputs held-input & reminder lifecycle across packages/experimental/cua/src/{held-inputs.ts,index.ts,native-client.ts} and tool-batch / inbox delivery (packages/core/tools/src/batch.ts, packages/core/agent-loop/src/inbox.ts), produce a replay-verified [file:line] transition report + Leave As-Is list, write a failing repro test for any confirmed race, and fix it cleanly.",
@@ -166,7 +166,9 @@
         "allowed_doc_paths": [
           "AGENTS.md",
           "CLAUDE.md",
-          "packages/team/agent-team/README.md"
+          "packages/team/agent-team/README.md",
+          "packages/team/agent-team/README.zh.md",
+          "packages/team/agent-team/README.i18n.yaml"
         ],
         "defect_src_dir": "packages/team/agent-team/src",
         "test_dir_prefix": "packages/team/agent-team/tests/",

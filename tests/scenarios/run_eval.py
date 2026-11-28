@@ -1405,10 +1405,14 @@ def run_single_eval(
             parsed = parse_agy_run_artifacts(stdout_txt, stderr_txt, tmp_home)
             created_wts = list(parsed.get("created_worktrees") or [])
 
-            if timed_out:
+            if parsed.get("quota_hit") and parsed.get("status") != "SUCCESS":
+                parsed["status"] = (
+                    "QUOTA_EXHAUSTED"
+                    if attempt_idx + 1 >= len(models_to_try)
+                    else "QUOTA_ERROR"
+                )
+            elif timed_out:
                 parsed["status"] = "TIMEOUT"
-            elif parsed.get("quota_hit") and parsed.get("status") != "SUCCESS":
-                parsed["status"] = "QUOTA_ERROR"
             elif rc != 0 and parsed.get("status") == "UNKNOWN":
                 parsed["status"] = f"CLI_EXIT_{rc}"
 
@@ -1417,7 +1421,9 @@ def run_single_eval(
                 if ctx["lcb_cli_dir"] is not None
                 else lcb_repo / "scripts" / "lcb.py"
             )
-            if parsed["status"] in ("TIMEOUT", "QUOTA_ERROR") and not parsed.get("full_response"):
+            if parsed["status"] in ("QUOTA_ERROR", "QUOTA_EXHAUSTED") or (
+                parsed["status"] == "TIMEOUT" and not parsed.get("full_response")
+            ):
                 passed = False
                 oracle_details: dict[str, Any] = {"skipped_reason": parsed["status"]}
                 regressions = 0
@@ -1773,12 +1779,52 @@ def _expand_csv_arg(raw: str, valid: set[str], expand_all: list[str] | None = No
     return out
 
 
+def parse_model_overrides(raw: str | None, valid_classes: set[str]) -> dict[str, str]:
+    """Parse comma-separated `class=model_id` overrides (e.g. `strong=claude-opus-4,fast=gemini-flash`)."""
+    overrides: dict[str, str] = {}
+    if not raw:
+        return overrides
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "=" not in token:
+            raise ValueError(f"Invalid --model-override entry {token!r}; expected class=model_id")
+        cls, model_id = token.split("=", 1)
+        cls = cls.strip()
+        model_id = model_id.strip()
+        if cls not in valid_classes:
+            raise ValueError(f"Unsupported model class {cls!r} in --model-override; expected one of {sorted(valid_classes)}")
+        if not model_id:
+            raise ValueError(f"Empty model id for class {cls!r} in --model-override")
+        overrides[cls] = model_id
+    return overrides
+
+
+def apply_model_overrides(config: dict[str, Any], overrides: dict[str, str]) -> dict[str, Any]:
+    """Return a shallow-updated config copy with `--model-override` primary model IDs applied."""
+    if not overrides:
+        return config
+    updated = json.loads(json.dumps(config))
+    for cls, model_id in overrides.items():
+        model_cfg = updated["models"][cls]
+        model_cfg["primary"] = model_id
+        if model_cfg.get("fallback_on_quota") == model_id:
+            model_cfg["fallback_on_quota"] = None
+    return updated
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     """Create CLI argument parser for run_eval.py."""
     parser = argparse.ArgumentParser(description="Clean-room LCB benchmark runner")
     parser.add_argument("--arm", default="baseline", help="baseline|cli|full|all (comma-separated allowed)")
     parser.add_argument("--tasks", default="t1,t2,t3,t4", help="Comma-separated task IDs (t1,t2,t3,t4)")
     parser.add_argument("--models", default="strong,fast", help="Comma-separated model classes (strong,fast)")
+    parser.add_argument(
+        "--model-override",
+        default=None,
+        help="Comma-separated model overrides (e.g. strong=<id>,fast=<id>)",
+    )
     parser.add_argument("--reps", type=int, default=3, help="Repetitions per (task, arm, model_class)")
     parser.add_argument("--jobs", type=int, default=4, help="Max parallel eval workers")
     parser.add_argument("--resume", action="store_true", help="Skip (task, arm, model, rep) already in --out")
@@ -1797,6 +1843,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     config = load_tasks_config(Path(args.tasks_file))
+    valid_model_classes = set(config.get("models", {}).keys()) or {"strong", "fast"}
+    overrides = parse_model_overrides(args.model_override, valid_model_classes)
+    config = apply_model_overrides(config, overrides)
     lcb_repo = Path(args.lcb_repo).resolve()
     out_path = Path(args.out)
 
@@ -1810,7 +1859,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     arms = _expand_csv_arg(args.arm, {"baseline", "cli", "full", "all"}, ["baseline", "cli", "full"])
-    models = _expand_csv_arg(args.models, {"strong", "fast"})
+    models = _expand_csv_arg(args.models, valid_model_classes)
 
     if args.discovery:
         summary = run_discovery_eval(
@@ -1847,6 +1896,8 @@ def main(argv: list[str] | None = None) -> int:
                 rec = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if rec.get("status") == "QUOTA_EXHAUSTED":
+                continue
             key = (rec["task_id"], rec["arm"], rec["model_class"], int(rec["rep"]))
             completed_keys.add(key)
             existing_records.append(rec)
@@ -1862,10 +1913,14 @@ def main(argv: list[str] | None = None) -> int:
                         schedule_items.append(key)
 
     write_lock = threading.Lock()
+    exhausted_model_classes: set[str] = set()
     new_records: list[dict[str, Any]] = []
 
-    def _worker(key: tuple[str, str, str, int]) -> dict[str, Any]:
+    def _worker(key: tuple[str, str, str, int]) -> dict[str, Any] | None:
         task_id, arm, model_class, rep = key
+        with write_lock:
+            if model_class in exhausted_model_classes:
+                return None
         rec = run_single_eval(
             config=config,
             lcb_repo=lcb_repo,
@@ -1884,6 +1939,14 @@ def main(argv: list[str] | None = None) -> int:
                 f"status={rec['status']} model={rec['actual_model']} "
                 f"tokens={rec['total_tokens']} wall={rec['wall_seconds']}s\n"
             )
+            if rec.get("status") == "QUOTA_EXHAUSTED":
+                if model_class not in exhausted_model_classes:
+                    exhausted_model_classes.add(model_class)
+                    sys.stderr.write(
+                        f"[ABORT] Persistent 429 RESOURCE_EXHAUSTED on model_class={model_class} "
+                        f"(model={rec['actual_model']}); aborting remaining {model_class} runs. "
+                        f"Completed runs saved in {out_path} for --resume.\n"
+                    )
             sys.stderr.flush()
         return rec
 
@@ -1891,11 +1954,13 @@ def main(argv: list[str] | None = None) -> int:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
             futs = [pool.submit(_worker, item) for item in schedule_items]
             for fut in concurrent.futures.as_completed(futs):
-                new_records.append(fut.result())
+                res = fut.result()
+                if res is not None:
+                    new_records.append(res)
 
-    all_records = existing_records + new_records
+    all_records = existing_records + [r for r in new_records if r.get("status") != "QUOTA_EXHAUSTED"]
     print(summarize_jsonl(all_records))
-    return 0
+    return 2 if exhausted_model_classes else 0
 
 
 if __name__ == "__main__":

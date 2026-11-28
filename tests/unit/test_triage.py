@@ -408,3 +408,154 @@ def test_triage_unborn_repo_invalid_ref_and_path_escape(unborn_repo: Path, temp_
         "pytest",
     )
     assert escape_res.returncode == EXIT_POLICY_FAIL
+
+
+def test_triage_planned_nonexistent_targets_and_safety(tmp_path: Path, run_lcb) -> None:
+    repo = init_git_repo(
+        tmp_path / "planned",
+        files={
+            "packages/core/session/package.json": '{"name": "@org/session", "main": "src/index.ts"}\n',
+            "packages/core/session/src/index.ts": "export class Session { run(a: boolean, b: boolean) { if (a) return 1; if (b) return 2; return 3; } }\n",
+        },
+    )
+
+    # 1. Planned non-existent output path whose parent dir exists inside repo -> accepted (not exit 2).
+    planned_res = run_lcb(
+        "--repo",
+        str(repo),
+        "triage",
+        "--targets",
+        "packages/core/session/src/store.ts",
+        "--verification-cmd",
+        "vitest run",
+        "--dry-run",
+    )
+    assert planned_res.returncode == EXIT_OK
+    planned_json = json.loads(planned_res.stdout)
+    _validate_triage_and_scope(planned_json)
+    assert planned_json["targets"] == ["packages/core/session/src/store.ts"]
+    assert planned_json["planned_targets"] == ["packages/core/session/src/store.ts"]
+    assert planned_json["packages"] == ["packages/core/session"]
+    assert planned_json["raw_churn"]["per_target"]["packages/core/session/src/store.ts"] == 0
+    assert planned_json["source_churn"]["per_target"]["packages/core/session/src/store.ts"] == 0
+    assert planned_json["target_details"] == [
+        {
+            "path": "packages/core/session/src/store.ts",
+            "exists": False,
+            "package": "packages/core/session",
+        }
+    ]
+    assert "packages/core/session/src/store.ts" in planned_json["scope"]["allowed_paths"]
+
+    # 2. Mix of existing + planned target paths.
+    mixed_res = run_lcb(
+        "--repo",
+        str(repo),
+        "triage",
+        "--targets",
+        "packages/core/session/src/index.ts",
+        "packages/core/session/src/store.ts",
+        "--verification-cmd",
+        "vitest run",
+        "--allow-public-api",
+        "--dry-run",
+    )
+    assert mixed_res.returncode == EXIT_OK
+    mixed_json = json.loads(mixed_res.stdout)
+    _validate_triage_and_scope(mixed_json)
+    by_path = {item["path"]: item for item in mixed_json["target_details"]}
+    assert by_path["packages/core/session/src/index.ts"]["exists"] is True
+    assert by_path["packages/core/session/src/store.ts"]["exists"] is False
+
+    # 3. Missing ancestor directory -> still exit 2 (CLI error).
+    missing_parent = run_lcb(
+        "--repo",
+        str(repo),
+        "triage",
+        "--targets",
+        "packages/core/session/does_not_exist/store.ts",
+        "--verification-cmd",
+        "vitest run",
+        "--dry-run",
+    )
+    assert missing_parent.returncode == EXIT_CLI_ERROR
+
+    # 4. Escaping planned path (traversal) -> exit 3 (policy fail).
+    escape_planned = run_lcb(
+        "--repo",
+        str(repo),
+        "triage",
+        "--targets",
+        "../planned_escape.ts",
+        "--verification-cmd",
+        "vitest run",
+        "--dry-run",
+    )
+    assert escape_planned.returncode == EXIT_POLICY_FAIL
+
+    # 5. Symlinked parent directory escaping repo -> exit 3 (policy fail).
+    external_dir = tmp_path / "external_dir"
+    external_dir.mkdir()
+    (repo / "packages" / "core" / "session" / "escape_link").symlink_to(external_dir)
+    symlink_escape = run_lcb(
+        "--repo",
+        str(repo),
+        "triage",
+        "--targets",
+        "packages/core/session/escape_link/store.ts",
+        "--verification-cmd",
+        "vitest run",
+        "--dry-run",
+    )
+    assert symlink_escape.returncode == EXIT_POLICY_FAIL
+
+
+def test_triage_fast_fan_in_relative_and_untracked_importers(tmp_path: Path, run_lcb) -> None:
+    files = {
+        "packages/core/package.json": '{"name": "@org/core", "main": "src/index.ts"}\n',
+        "packages/core/src/index.ts": "export const API = 1;\n",
+        "packages/core/src/helper.ts": "export const HELPER = 2;\n",
+        "packages/c1/package.json": '{"name": "@org/c1"}\n',
+        "packages/c1/src/use_rel.ts": "import { HELPER } from '../../core/src/helper';\nexport const a = HELPER;\n",
+        "packages/c2/package.json": '{"name": "@org/c2"}\n',
+        "packages/c2/src/use_bare.ts": "import { API } from '@org/core';\nexport const b = API;\n",
+        "packages/c3/package.json": '{"name": "@org/c3"}\n',
+        "packages/c3/src/use_rel_idx.ts": "import { API } from '../../core/src/index';\nexport const c = API;\n",
+    }
+    # Add noise packages that never import @org/core.
+    for idx in range(15):
+        files[f"packages/noise{idx}/package.json"] = f'{{"name": "@org/noise{idx}"}}\n'
+        files[f"packages/noise{idx}/src/main.ts"] = f"export const n{idx} = {idx};\n"
+    repo = init_git_repo(tmp_path / "fast_fanin", files=files)
+
+    # Entrypoint has 2 tracked external importers (bare + relative) -> exit 4.
+    ep_res = run_lcb(
+        "--repo",
+        str(repo),
+        "triage",
+        "--targets",
+        "packages/core/src/index.ts",
+        "--verification-cmd",
+        "vitest run",
+        "--dry-run",
+    )
+    assert ep_res.returncode == EXIT_STOP_FOR_HUMAN
+    ep_json = json.loads(ep_res.stdout)
+    assert ep_json["entrypoint_fan_in"]["max_external_packages"] == 3
+    assert ep_json["entrypoint_fan_in"]["external_packages"] == ["packages/c1", "packages/c2", "packages/c3"]
+
+    # Non-entrypoint helper imported relatively by 1 external package -> fan-in 1 (not >=2).
+    helper_res = run_lcb(
+        "--repo",
+        str(repo),
+        "triage",
+        "--targets",
+        "packages/core/src/helper.ts",
+        "--verification-cmd",
+        "vitest run",
+        "--dry-run",
+    )
+    assert helper_res.returncode == EXIT_OK
+    helper_json = json.loads(helper_res.stdout)
+    assert helper_json["entrypoint_fan_in"]["max_external_packages"] == 1
+    assert helper_json["entrypoint_fan_in"]["external_packages"] == ["packages/c1"]

@@ -262,3 +262,204 @@ def test_cleanup_runs_even_on_exception_and_summarize_jsonl(tmp_path: Path, monk
     md = run_eval.summarize_jsonl(rows)
     assert "2/3 (67%)" in md
     assert "| 0% |" in md
+
+
+def test_model_override_parsing_and_tasks_config() -> None:
+    cfg = run_eval.load_tasks_config()
+    assert cfg["tasks"]["t3"]["timeout_seconds"] == 600
+    allowed_docs = cfg["tasks"]["t4"]["oracle"]["allowed_doc_paths"]
+    assert "packages/team/agent-team/README.zh.md" in allowed_docs
+    assert "packages/team/agent-team/README.i18n.yaml" in allowed_docs
+    assert "docs/AGENTS.md" not in allowed_docs
+
+    overrides = run_eval.parse_model_overrides(
+        "strong=gemini-4-neon-high,fast=gemini-3.8-flash-high",
+        {"strong", "fast"},
+    )
+    assert overrides == {
+        "strong": "gemini-4-neon-high",
+        "fast": "gemini-3.8-flash-high",
+    }
+    updated = run_eval.apply_model_overrides(cfg, overrides)
+    assert updated["models"]["strong"]["primary"] == "gemini-4-neon-high"
+    # Fallback matching the overridden primary is cleared to avoid duplicate retries.
+    assert updated["models"]["strong"]["fallback_on_quota"] is None
+    assert updated["models"]["fast"]["primary"] == "gemini-3.8-flash-high"
+    # Original config dict is not mutated.
+    assert cfg["models"]["strong"]["primary"] != "gemini-4-neon-high"
+
+    for bad in ("strong", "unknown=foo", "strong="):
+        try:
+            run_eval.parse_model_overrides(bad, {"strong", "fast"})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for {bad!r}")
+
+
+def test_persistent_quota_exhausted_aborts_saves_and_resumes(tmp_path: Path, monkeypatch) -> None:
+    anchor = init_git_repo(tmp_path / "anchor", files={"README.md": "# hi\n"})
+    sha = git_run(anchor, "rev-parse", "HEAD").stdout.strip()
+    real_cfg = run_eval.load_tasks_config()
+    cfg = json.loads(json.dumps(real_cfg))
+    cfg["anchor_repo"] = str(anchor)
+    cfg["anchor_sha"] = sha
+    tasks_file = tmp_path / "tasks.json"
+    tasks_file.write_text(json.dumps(cfg), encoding="utf-8")
+    out_jsonl = tmp_path / "eval_out.jsonl"
+
+    call_log: list[tuple[str, int, str]] = []
+    phase = {"resume": False}
+
+    def fake_run_single_eval(
+        *,
+        config: dict[str, Any],
+        lcb_repo: Path,
+        task_id: str,
+        arm: str,
+        model_class: str,
+        rep: int,
+        timeout_override: int | None = None,
+    ) -> dict[str, Any]:
+        primary = config["models"][model_class]["primary"]
+        call_log.append((model_class, rep, primary))
+        if not phase["resume"] and rep == 2:
+            return {
+                "task_id": task_id,
+                "arm": arm,
+                "model_class": model_class,
+                "requested_model": primary,
+                "actual_model": primary,
+                "fallback_used": False,
+                "rep": rep,
+                "conversation_id": None,
+                "status": "QUOTA_EXHAUSTED",
+                "passed": False,
+                "oracle_details": {"skipped_reason": "QUOTA_EXHAUSTED"},
+                "duration_seconds": 1.0,
+                "wall_seconds": 1.0,
+                "num_turns": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "thinking_tokens": 0,
+                "cache_read_tokens": 0,
+                "total_tokens": 0,
+                "cache_hit_ratio": 0.0,
+                "skill_reads": [],
+                "lcb_calls": [],
+                "regressions": 0,
+                "hallucinated_citations": 0,
+                "verbatim_rationalizations": ["429 RESOURCE_EXHAUSTED"],
+            }
+        return {
+            "task_id": task_id,
+            "arm": arm,
+            "model_class": model_class,
+            "requested_model": primary,
+            "actual_model": primary,
+            "fallback_used": False,
+            "rep": rep,
+            "conversation_id": f"c-{rep}",
+            "status": "SUCCESS",
+            "passed": True,
+            "oracle_details": {},
+            "duration_seconds": 2.0,
+            "wall_seconds": 2.0,
+            "num_turns": 1,
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "thinking_tokens": 0,
+            "cache_read_tokens": 100,
+            "total_tokens": 120,
+            "cache_hit_ratio": 0.5,
+            "skill_reads": [],
+            "lcb_calls": [],
+            "regressions": 0,
+            "hallucinated_citations": 0,
+            "verbatim_rationalizations": [],
+        }
+
+    monkeypatch.setattr(run_eval, "run_single_eval", fake_run_single_eval)
+
+    # First run: rep 1 succeeds, rep 2 hits QUOTA_EXHAUSTED -> rep 3 aborted cleanly, exit code 2.
+    rc1 = run_eval.main(
+        [
+            "--tasks-file",
+            str(tasks_file),
+            "--tasks",
+            "t1",
+            "--arm",
+            "baseline",
+            "--models",
+            "strong",
+            "--model-override",
+            "strong=override-strong-v1",
+            "--reps",
+            "3",
+            "--jobs",
+            "1",
+            "--out",
+            str(out_jsonl),
+        ]
+    )
+    assert rc1 == 2
+    assert call_log == [("strong", 1, "override-strong-v1"), ("strong", 2, "override-strong-v1")]
+    saved_rows = [json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [r["status"] for r in saved_rows] == ["SUCCESS", "QUOTA_EXHAUSTED"]
+
+    # Second run with --resume: skips rep 1, retries rep 2 and runs rep 3 with new model override.
+    phase["resume"] = True
+    call_log.clear()
+    rc2 = run_eval.main(
+        [
+            "--tasks-file",
+            str(tasks_file),
+            "--tasks",
+            "t1",
+            "--arm",
+            "baseline",
+            "--models",
+            "strong",
+            "--model-override",
+            "strong=override-strong-v2",
+            "--reps",
+            "3",
+            "--jobs",
+            "1",
+            "--resume",
+            "--out",
+            str(out_jsonl),
+        ]
+    )
+    assert rc2 == 0
+    assert call_log == [("strong", 2, "override-strong-v2"), ("strong", 3, "override-strong-v2")]
+
+
+def test_run_single_eval_marks_quota_exhausted_when_all_models_429(tmp_path: Path, monkeypatch) -> None:
+    anchor = init_git_repo(tmp_path / "anchor", files={"README.md": "# hi\n"})
+    sha = git_run(anchor, "rev-parse", "HEAD").stdout.strip()
+    real_cfg = run_eval.load_tasks_config()
+    cfg = json.loads(json.dumps(real_cfg))
+    cfg["anchor_repo"] = str(anchor)
+    cfg["anchor_sha"] = sha
+
+    def all_429_run_cmd(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None, timeout: int | None = None):
+        if cmd[0] == "agy":
+            return 1, '{"event":"error","error":{"message":"429 RESOURCE_EXHAUSTED"}}\n', "429 RESOURCE_EXHAUSTED", False
+        return run_eval._real_run_cmd(cmd, cwd=cwd, env=env, timeout=timeout)
+
+    monkeypatch.setattr(run_eval, "_real_run_cmd", run_eval.run_cmd, raising=False)
+    monkeypatch.setattr(run_eval, "run_cmd", all_429_run_cmd)
+
+    rec = run_eval.run_single_eval(
+        config=cfg,
+        lcb_repo=Path(__file__).resolve().parents[2],
+        task_id="t1",
+        arm="baseline",
+        model_class="strong",
+        rep=1,
+    )
+    assert rec["status"] == "QUOTA_EXHAUSTED"
+    assert rec["passed"] is False
+    assert rec["fallback_used"] is True
+    assert rec["oracle_details"] == {"skipped_reason": "QUOTA_EXHAUSTED"}
