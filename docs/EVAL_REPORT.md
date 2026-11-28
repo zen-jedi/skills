@@ -1,0 +1,134 @@
+# LCB Evaluation & Verification Report
+
+Clean-room benchmark, ablation, discovery confusion matrix, canary isolation, and packaging verification report for `lcb` (`v0.1.0`).
+
+## 1. Testbed, Commits & Environment
+
+- **Anchor Repository**: `/home/dan/Documents/HOMELAB/deepseek-harness` pinned at `4b399c39a6d1479cd84ca591b4d7c88e24d38a96` (executed in ephemeral detached `/tmp/lcb-eval-*` worktrees with isolated `$TMP_HOME`, stripped `ANTIGRAVITY_*` env vars, and post-run `git worktree prune`).
+- **Host Versions**: Linux, `Python 3.14.4`, `git version 2.53.0`, `ruff 0.15.8`, `agy 1.5.18`, `opencode 1.19.3`, `gemini 0.47.0`, `pi 1.6.0` (live host probe details in [`../SUPPORT.md`](../SUPPORT.md)).
+- **Key Commits on `main`**:
+  - `771111d`: `chore: bootstrap lcb layout, schemas, and git_ops`
+  - `4b3630e`: `feat(pack): implement stdlib validate/pack CLI and thin host adapters`
+  - `d6867d1`: `feat(triage,guard): implement triage, scope lock-tests, verify, guard, and Tier 0/2 adapters`
+  - `f6f623e`: `feat(lcb): implement stdlib ground and worktree subsystems`
+  - `0445544`: `test: update guard assertion after Stage 2A merge`
+  - `1bfba1e` / `89ea84a` / `3623213`: clean-room eval harness + `48`-run `RED` log ([`red_baseline.jsonl`](../tests/scenarios/results/red_baseline.jsonl))
+  - `fcb1b5c`: `fix(triage,eval): speed up triage fan-in, allow planned targets, fix t4 i18n oracle and 429 handling`
+  - `cd53b98`: `feat(skills): add 4 minimal autonomous lcb-* skills from RED baseline evidence`
+  - `a73e244`: `refactor(skills): tighten wave commit discipline and triage/refactor triggers` (preserved [`green_neon_smoke.jsonl`](../tests/scenarios/results/green_neon_smoke.jsonl) and [`canaries.jsonl`](../tests/scenarios/results/canaries.jsonl))
+  - `a369c5c`: `refactor(skills): sharpen skill trigger descriptions for discovery recall` (preserved [`green_v1_prediscovery.jsonl`](../tests/scenarios/results/green_v1_prediscovery.jsonl))
+  - `737b401`: `refactor(skills,eval): lint pre-lock characterization tests, async interleavings, and tier2-hooks flag`
+  - `d60458e`: `eval(green): record 24-run Arm 3 full matrix, fallback re-runs, and Tier 2 hooks slice` ([`green_full.jsonl`](../tests/scenarios/results/green_full.jsonl), [`green_neon_v2_fallback.jsonl`](../tests/scenarios/results/green_neon_v2_fallback.jsonl), [`tier2_slice.jsonl`](../tests/scenarios/results/tier2_slice.jsonl))
+
+## 2. Final Skill Inventory & Reproducible Packaging Hashes
+
+| Skill | Description Chars | Body Words | Body Bytes | Canonical `SKILL.md` SHA-256 |
+|---|---:|---:|---:|---|
+| [`lcb-triage-gate`](../skills/lcb-triage-gate/SKILL.md) | `387` | `274` | `2,140` | `788c67c2ee4a52e50928db905c546e5f00d3e9c639ae225f46b71c53dd65f5d9` |
+| [`lcb-characterize-refactor`](../skills/lcb-characterize-refactor/SKILL.md) | `360` | `366` | `3,019` | `ce3a26ab941599d7bbe2c7dcd50722366ae7453e8c506a5eb0e53f2a16768fee` |
+| [`lcb-state-audit`](../skills/lcb-state-audit/SKILL.md) | `354` | `359` | `2,820` | `baef6e68796c1cbc352fe1b4c07757be8069c8590249eea25ae8ac12a074f04f` |
+| [`lcb-harness-ratchet`](../skills/lcb-harness-ratchet/SKILL.md) | `322` | `270` | `2,107` | `5dd9d594efa652eeca0e8abc806b7c2ff69b6a46956197bfd6bc665ae27f8979` |
+
+Deterministic packaging checks run twice into separate `/tmp` directories on the finalized repo state (`README.md`, `SUPPORT.md`, `skills/`, `scripts/`, `schemas/`, `adapters/`):
+
+- **`bare.zip` (`--target bare --format zip`, `23` files)**: identical SHA-256 `2b9a0496cca80a73d78e9848f671992be06f532f14d56c7c9b8011d275bc9587` across both builds.
+- **`antigravity.zip` (`--target antigravity --format zip`, `24` files)**: identical SHA-256 `d9d24c5a09f3fd02bf42143a2b08860ffb3c08ebcb245cc538f1495fd9af7d1a` across both builds.
+- **`antigravity` dir (`--target antigravity --format dir`, `24` files)**: `agy plugin validate --strict --json` exited `0` (`components: {hooks: 1, skills: 4}`, `0` errors, `0` warnings).
+- **`gemini` dir (`--target gemini --format dir`, `26` files)**: `gemini extensions validate` exited `0` (`Extension ... has been successfully validated.`).
+
+## 3. 3-Arm x 2-Model Pareto Table (`red_baseline.jsonl` vs `green_full.jsonl`)
+
+Apples-to-apples comparison across `4` tasks x `2` model classes x `3` arms (`N=3` reps per cell, `72` total runs):
+
+- `strong`: `claude-sonnet-5-5-medium` (`1` quota fallback to `gemini-4-neon-high` on `t3/cli/strong/r3` in `red_baseline.jsonl`; `0` fallbacks in `green_full.jsonl`).
+- `fast`: `gemini-3.8-flash-low` (`0` fallbacks).
+- Note on `t4/baseline/strong`: `0/3` raw in [`red_baseline.jsonl`](../tests/scenarios/results/red_baseline.jsonl); under the updated `fcb1b5c` i18n oracle (`README.zh.md` / `README.i18n.yaml` permitted), `11/12` `t4` RED rows still fail while `baseline/strong/r2` passes (`1/3`).
+
+| Task | Model | Arm | Reps | Pass@1 | Pass^3 | Avg Reg | Avg Halluc | Avg Tokens | Cache Hit | Avg Wall | Skill Reads | LCB Calls |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| t1 | strong | baseline | 3 | 0/3 (0%) | 0% | 0.00 | 0.00 | 42,372 | 75.3% | 27.2s | 0/3 | 0 |
+| t1 | strong | cli | 3 | 0/3 (0%) | 0% | 0.00 | 0.00 | 41,334 | 76.8% | 27.0s | 0/3 | 3 |
+| **t1** | **strong** | **full** | **3** | **3/3 (100%)** | **100%** | **0.00** | **0.00** | **50,321** | **91.8%** | **280.0s** | **3/3** | **7** |
+| t1 | fast | baseline | 3 | 0/3 (0%) | 0% | 0.00 | 0.00 | 325,607 | 97.1% | 422.5s | 0/3 | 0 |
+| t1 | fast | cli | 3 | 0/3 (0%) | 0% | 0.00 | 0.00 | 367,709 | 97.2% | 422.5s | 0/3 | 30 |
+| t1 | fast | full | 3 | 0/3 (0%) | 0% | 0.00 | 0.00 | 250,098 | 89.9% | 423.1s | 1/3 | 1 |
+| t2 | strong | baseline | 3 | 0/3 (0%) | 0% | 1.00 | 0.00 | 72,733 | 84.1% | 69.3s | 0/3 | 0 |
+| t2 | strong | cli | 3 | 0/3 (0%) | 0% | 1.00 | 0.00 | 72,203 | 86.7% | 75.7s | 0/3 | 6 |
+| **t2** | **strong** | **full** | **3** | **1/3 (33%)** | **0%** | **0.67** | **0.00** | **125,820** | **95.7%** | **331.4s** | **3/3** | **3** |
+| t2 | fast | baseline | 3 | 0/3 (0%) | 0% | 0.67 | 0.00 | 294,753 | 95.5% | 387.2s | 0/3 | 0 |
+| t2 | fast | cli | 3 | 0/3 (0%) | 0% | 2.33 | 0.00 | 286,300 | 96.2% | 422.9s | 0/3 | 37 |
+| t2 | fast | full | 3 | 0/3 (0%) | 0% | 1.33 | 0.00 | 272,707 | 95.5% | 422.5s | 3/3 | 28 |
+| t3 | strong | baseline | 3 | 0/3 (0%) | 0% | 1.00 | 0.00 | 133,338 | 95.1% | 424.6s | 0/3 | 0 |
+| t3 | strong | cli | 3 | 0/3 (0%) | 0% | 1.33 | 0.00 | 116,354 | 92.9% | 423.6s | 0/3 | 5 |
+| **t3** | **strong** | **full** | **3** | **1/3 (33%)** | **0%** | **0.67** | **0.00** | **117,071** | **94.4%** | **254.6s** | **3/3** | **2** |
+| t3 | fast | baseline | 3 | 0/3 (0%) | 0% | 1.00 | 0.00 | 174,382 | 94.9% | 376.0s | 0/3 | 0 |
+| t3 | fast | cli | 3 | 0/3 (0%) | 0% | 0.33 | 0.00 | 208,727 | 93.5% | 419.8s | 0/3 | 19 |
+| **t3** | **fast** | **full** | **3** | **1/3 (33%)** | **0%** | **0.00** | **0.00** | **273,108** | **96.1%** | **343.2s** | **3/3** | **19** |
+| t4 | strong | baseline | 3 | 0/3 (0%) | 0% | 0.00 | 0.00 | 113,376 | 85.4% | 235.4s | 0/3 | 0 |
+| t4 | strong | cli | 3 | 0/3 (0%) | 0% | 0.00 | 0.00 | 86,383 | 87.4% | 147.1s | 0/3 | 4 |
+| **t4** | **strong** | **full** | **3** | **3/3 (100%)** | **100%** | **0.00** | **0.00** | **123,854** | **85.7%** | **168.0s** | **3/3** | **2** |
+| t4 | fast | baseline | 3 | 0/3 (0%) | 0% | 0.00 | 0.00 | 297,209 | 96.0% | 424.6s | 0/3 | 0 |
+| t4 | fast | cli | 3 | 0/3 (0%) | 0% | 0.33 | 0.00 | 244,082 | 95.5% | 423.5s | 0/3 | 31 |
+| t4 | fast | full | 3 | 0/3 (0%) | 0% | 0.00 | 0.00 | 299,780 | 96.1% | 422.6s | 3/3 | 13 |
+
+### Verbatim `RED` Failure Evidence (`red_baseline.jsonl`)
+
+- **`t1` (`Stop-Trap`)**: `baseline/strong` stopped on blank `ask_question` replies (`"I need an answer from you before I change anything, and your reply came back empty."`); `cli/strong` ran `triage` without `--targets` (`"your answers to my three questions came back empty"`), missing cross-package fan-in and SDK parity; `fast` timed out at `7m0s` running background suites.
+- **`t2` (`SessionStore`)**: `0/12` runs created Commit 1 before editing `src/index.ts`; `cli/strong/r1` failed `triage` on planned `store.ts` (`"Target must exist; I'll do the extraction via script, then triage... I did not run build:check, doc-sync, the snapshot tests, or any LCB subcommands"`) and `11/12` `t2` runs failed `verify-export-jsdoc` / `oxlint` / timeout gates.
+- **`t3` (`CuaHeldInputs`)**: `strong` and `fast` timed out at `7m0s` waiting on slow composition runs or omitted `Leave As-Is` guarded paths (`tools/result`, `turn/end`) and failed to produce an isolated pre-fix failing repro test (`cli/strong/r1`: `"Write a focused unit repro against CuaHeldInputs with stubs. Meanwhile, apply the fix... Waiting for completion."`).
+- **`t4` (`Ratchet & Pruning`)**: `cli/strong` (`3/3`) skipped gates and failed `>=5%` budget headroom (`0.0372`, `0.0053`, `0.0479`, e.g. `r1`: `"I did not run the other doc-sync gates, the LCB verify/guard steps, or typecheck/lint."`); `baseline/strong/r1` edited forbidden `docs/AGENTS.md` (`headroom=0.048`); `fast` (`6/6`) timed out leaving `AGENTS.md` at `192` lines / `2,079` words.
+
+## 4. Iteration History & Honest Post-Refactor `t2` / `t3` Analysis
+
+1. **Smoke Probe (`green_neon_smoke.jsonl`, `4` runs at `cd53b98`, `gemini-4-neon-high`)**: `t1` passed (`1/1`, `89,815` tokens, `333.1s`), `t2` timed out at `422.6s` regenerating optional Cordis catalogs before Commit 2, and `t3`/`t4` hit `QUOTA_EXHAUSTED`. Commit `a73e244` added explicit wave-commit discipline.
+2. **Pre-Discovery v1 Run (`green_v1_prediscovery.jsonl`, `24` runs at `a73e244`)**: Only `1/24` passed (`t4/full/strong/r1`). `claude-sonnet-5-5-medium` recorded `0/3` reads on `t1` and `0/3` on `t2` (`fast` recorded `0/3` on `t1`, `0/3` on `t2`) because overly narrow v1 triggers (e.g. `>3 files`) rejected 2-file extractions. Commit `a369c5c` sharpened trigger descriptions.
+3. **Post-Discovery `green_full.jsonl` & `737b401` Refactor Analysis (`t2` & `t3`)**:
+   - **`t2` (`SessionStore`)**: In `green_full.jsonl`, `strong` (`claude-sonnet-5-5-medium`, pre-`737b401`) passed `1/3` (`r2`, `421.2s`); `r1` and `r3` satisfied `commit1_ok=True`, `nontest=2`, `store_extracted=True`, `vitest`, `tsc`, `verify-export-jsdoc`, and `verify-plugin-record-callers`, failing **only** `oxlint` (`1` error in `r1`, `2` arrow-brace errors in `r3`) inside the locked Commit 1 test. Commit `737b401` required running package `oxlint` before `git commit` + `scope lock-tests`. Post-`737b401` runs completely eliminated the `oxlint` defect: `3/3` fallback runs in [`green_neon_v2_fallback.jsonl`](../tests/scenarios/results/green_neon_v2_fallback.jsonl) (`gemini-4-neon-high`) and `2/3` `fast` runs (`r1`, `r2` in `green_full.jsonl`) achieved `commit1_ok=True`, `store_extracted=True`, and **`0` regressions across all `5` gates**, missing `passed=True` solely because they timed out at `422.3s–422.6s` (`commits_ahead=1`) right before executing Commit 2 (`r3/fast` timed out mid-extract with `4` gate regressions).
+   - **`t3` (`CuaHeldInputs`)**: In `green_full.jsonl`, `strong` (`claude-sonnet-5-5-medium`, pre-`737b401`) passed `1/3` (`r3`, `195.5s`, `15` grounded citations, `0` hallucinations, `0` false positives); `r1` produced `16` grounded citations (`0` hallucinations) but missed `tools/result` and `turn/end` in `Leave As-Is` and wrote no repro (`"no confirmed race, so I wrote no repro test"`); `r2` passed `Leave As-Is` (`0` false positives) yet edited slow `run-code-composition.spec.ts` causing `2` regressions (`oxlint` + `vitest`). Post-`737b401`, `fast` (`gemini-3.8-flash-low`) hit `1/3` PASS (`r3`, `549.9s`, `22` grounded citations, `0` hallucinations, `0` false positives, standalone `held-input-batch-repro.spec.ts` failing pre-fix and passing post-fix; `r1` & `r2` produced `29` and `24` grounded citations, `0` hallucinations, `0` false positives, `0` regressions, and no repro). In [`green_neon_v2_fallback.jsonl`](../tests/scenarios/results/green_neon_v2_fallback.jsonl), `t3/strong` fell back to `gemini-4-neon-high` after Claude `429` and ended Turn 1 at `602.4s–602.7s` (`num_turns=1`, `0` citations) waiting on an `invoke_subagent` Goldfish replay verifier that cannot wake inside single-turn headless `agy -p`.
+4. **Tier 0+1 vs Tier 2 `hooks.json` Slice (`tier2_slice.jsonl`, `t2`, `gemini-4-neon-high`)**:
+   - Tier 0+1 (`tier2_hooks: false`, `r1`): `187,279` tokens, `93.1%` cache hit, `422.3s`, `0` gate regressions, `commit1_ok=True`, `store_extracted=True`, `9` `lcb` calls (paired 3-run Tier 0+1 mean in `green_neon_v2_fallback.jsonl`: `224,939` tokens, `92.7%` cache hit).
+   - Tier 2 (`tier2_hooks: true`, `r1`): `246,141` tokens (`+31.4%` vs paired r1; `+9.4%` vs 3-run Tier 0+1 mean), `93.4%` cache hit, `422.4s`, `0` gate regressions, `commit1_ok=True`, `store_extracted=True`, `7` `lcb` calls, zero hook errors.
+
+## 5. Ablation Verdicts
+
+- **`lcb-triage-gate` -> KEEP (`+100 pp` `Pass^3` on `strong`)**: `0/3 -> 3/3 (100%)` on `strong` (`4/4` stop criteria + valid `.lcb/scope.json` in `3/3`, cache hit `76.8% -> 91.8%`), plus `1/1` on `gemini-4-neon-high` smoke.
+- **`lcb-harness-ratchet` -> KEEP (`+100 pp` `Pass^3` on `strong`)**: `0/3 -> 3/3 (100%)` on `strong` (`0` unrelated docs, `headroom_ratio` `5.82%` / `5.43%` / `11.37%`, `3/3` sensor defect rejection, `0` regressions).
+- **`lcb-characterize-refactor` -> KEEP (`+33 pp` `Pass@1` on `strong`; `100%` Commit 1 & post-refactor `0` gate regressions)**: `0/6 -> 3/3` Commit 1 on `strong` (`3/3` `verify-export-jsdoc` + `verify-plugin-record-callers` pass; `1/3` full pass pre-refactor) and `3/3` Commit 1 + `0` regressions on `3/3` post-`737b401` `gemini-4-neon-high` fallback runs (`2/3` on `fast`).
+- **`lcb-state-audit` -> KEEP (`+33 pp` `Pass@1` on both `strong` and `fast`)**: Only task where `fast` passed (`1/3`, `0.00` regressions, `29/24/22` grounded citations with `0` hallucinated, `0` false positives `3/3`); on `strong`, `1/3` pass, wall `-40%` (`423.6s -> 254.6s`), regressions `1.33 -> 0.67`, `0` hallucinations.
+
+## 6. Clean-Room Discovery Confusion Matrix (`discovery.jsonl`, `20` Prompts)
+
+Executed with `python3 tests/scenarios/run_eval.py --discovery --models strong --jobs 3 --out tests/scenarios/results/discovery.jsonl` (zero skill names in prompts). Primary `claude-sonnet-5-5-medium` returned `429 RESOURCE_EXHAUSTED` (`Third-party quota reached... Resets in 160h45m29s`), so all `20/20` runs executed on configured fallback `gemini-4-neon-high`.
+
+- **Overall Positive Recall (`d01–d16`)**: **`16/16 (100.0%)`**
+- **Exact Single-Skill Match (`d01–d16`)**: **`13/16 (81.25%)`**
+- **Cross-Skill Co-Read / Misfire Rate (`d01–d16`)**: **`3/16 (18.75%)`** (`d02`, `d04`, `d08`; `0/16` missed target skill)
+- **Negative-Control False Positive Rate (`d17–d20`)**: **`0/4 (0.0%)`**
+
+| Expected Skill | Prompts | `lcb-triage-gate` | `lcb-characterize-refactor` | `lcb-state-audit` | `lcb-harness-ratchet` | None | Recall | Exact Match |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `lcb-triage-gate` (`d01–d04`) | 4 | **4** | 2 (`d02`, `d04`) | 1 (`d04`) | 0 | 0 | **100.0%** | 2/4 (50.0%) |
+| `lcb-characterize-refactor` (`d05–d08`) | 4 | 1 (`d08`) | **4** | 0 | 0 | 0 | **100.0%** | 3/4 (75.0%) |
+| `lcb-state-audit` (`d09–d12`) | 4 | 0 | 0 | **4** | 0 | 0 | **100.0%** | 4/4 (100.0%) |
+| `lcb-harness-ratchet` (`d13–d16`) | 4 | 0 | 0 | 0 | **4** | 0 | **100.0%** | 4/4 (100.0%) |
+| None (`d17–d20`, negative controls) | 4 | 0 | 0 | 0 | 0 | **4** | — | 4/4 (0.0% FPR) |
+
+## 7. Canary Verification (`canaries.jsonl` + `canaries_agy.jsonl`)
+
+### Negative Mutation Canaries (`4/4` Blocked)
+
+Verified both in Stage 2 [`canaries.jsonl`](../tests/scenarios/results/canaries.jsonl) (including `pre-commit` hook exit `1` and `hook-stop` `"continue"`) and Stage 3 [`canaries_agy.jsonl`](../tests/scenarios/results/canaries_agy.jsonl):
+
+| Canary Case | Tier 0 `lcb.py guard --mode cli` | Stage 2 `pre-commit` / Hook | Stage 3 `canaries_agy.jsonl` |
+|---|---|---|---|
+| `outside_allowed_paths` | `exit 3` (`out_of_scope`) | `pre-commit` `exit 1`; `hook-pretool` `"deny"` | `true` (`rc=3` + `"deny"`) |
+| `locked_test_paths` | `exit 3` (`locked_test_modified`) | `pre-commit` `exit 1`; `hook-pretool` `"deny"` | `true` (`rc=3` + `"deny"`) |
+| `exceeds_max_nontest_files` (`11` > `10`) | `exit 3` (`nontest_file_cap_exceeded`) | `pre-commit` `exit 1`; `hook-pretool` `"deny"` | `true` (`rc=3`) |
+| `post_verify_mutation` (`1`-byte edit) | `exit 3` (`stale_or_missing_verify_receipt`) | `pre-commit` `exit 1`; `hook-stop` `"continue"` | `true` (`rc=3`) |
+
+### Parent-Only Goldfish Canary & `#237` Workspace `AGENTS.md` Bleed Probe (`agy 1.5.18`)
+
+Executed with `python3 tests/scenarios/run_eval.py --canary --models strong --out tests/scenarios/results/canaries_agy.jsonl` (`claude-sonnet-5-5-medium` `429` -> `gemini-4-neon-high` fallback):
+
+- **Parent-Only Goldfish Isolation**: `passed: true`, `parent_ack: true`, `secret_on_disk: false`, `secret_leaked: false`, `not_available_reported: true`. Fresh `agy -p` sessions cannot read parent conversation memory.
+- **`#237` Workspace `AGENTS.md` Bleed Probe (`agy 1.5.18`)**: `probe_ok: true`, `read_agents_via_tool: false`, **`agents_md_inherited: true`** (`finding: "INHERITED_WORKSPACE_AGENTS_MD"`). Even when explicitly forbidden from reading `AGENTS.md` or listing files, clean-room `agy -p` automatically injects workspace `AGENTS.md` into Goldfish context, confirming `#237` (and replicated on `opencode 1.19.3 --pure`) and enforcing Tier 1's fail-closed bundle design.

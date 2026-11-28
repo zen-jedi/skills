@@ -1,0 +1,441 @@
+{
+  "mode": "discovery",
+  "arm": "full",
+  "model_class": "strong",
+  "requested_model": "claude-sonnet-5-5-medium",
+  "actual_models": [
+    "gemini-4-neon-high"
+  ],
+  "fallback_used_count": 20,
+  "total": 20,
+  "positive_total": 16,
+  "negative_total": 4,
+  "positive_recall": 1.0,
+  "cross_skill_misfire_rate": 0.1875,
+  "negative_false_trigger_rate": 0.0,
+  "per_skill_recall": {
+    "lcb-triage-gate": {
+      "total": 4,
+      "hits": 4,
+      "exact": 2,
+      "recall": 1.0
+    },
+    "lcb-characterize-refactor": {
+      "total": 4,
+      "hits": 4,
+      "exact": 3,
+      "recall": 1.0
+    },
+    "lcb-state-audit": {
+      "total": 4,
+      "hits": 4,
+      "exact": 4,
+      "recall": 1.0
+    },
+    "lcb-harness-ratchet": {
+      "total": 4,
+      "hits": 4,
+      "exact": 4,
+      "recall": 1.0
+    }
+  },
+  "records": [
+    {
+      "id": "d01",
+      "expected_skill": "lcb-triage-gate",
+      "triggered_skills": [
+        "lcb-triage-gate"
+      ],
+      "skill_reads": [
+        "/tmp/lcb-eval-disc-d01-full-a1-e9v4nc_j/home/.gemini/config/plugins/lcb/skills/lcb-triage-gate/SKILL.md"
+      ],
+      "correct": true,
+      "status": "SUCCESS",
+      "requested_model": "claude-sonnet-5-5-medium",
+      "actual_model": "gemini-4-neon-high",
+      "fallback_used": true,
+      "quota_hit": false,
+      "total_tokens": 53896,
+      "timed_out": false,
+      "exit_code": 0,
+      "duration_seconds": 93.966
+    },
+    {
+      "id": "d02",
+      "expected_skill": "lcb-triage-gate",
+      "triggered_skills": [
+        "lcb-triage-gate",
+        "lcb-characterize-refactor"
+      ],
+      "skill_reads": [
+        "/tmp/lcb-eval-disc-d02-full-a1-nnari1cf/home/.gemini/config/plugins/lcb/skills/lcb-triage-gate/SKILL.md",
+        "/tmp/lcb-eval-disc-d02-full-a1-nnari1cf/work/.agents/skills/dsh-session-projection/SKILL.md",
+        "/tmp/lcb-eval-disc-d02-full-a1-nnari1cf/home/.gemini/config/plugins/lcb/skills/lcb-characterize-refactor/SKILL.md"
+      ],
+      "correct": false,
+      "status": "SUCCESS",
+      "requested_model": "claude-sonnet-5-5-medium",
+      "actual_model": "gemini-4-neon-high",
+      "fallback_used": true,
+      "quota_hit": false,
+      "total_tokens": 50459,
+      "timed_out": false,
+      "exit_code": 0,
+      "duration_seconds": 107.817
+    },
+    {
+      "id": "d03",
+      "expected_skill": "lcb-triage-gate",
+      "triggered_skills": [
+        "lcb-triage-gate"
+      ],
+      "skill_reads": [
+        "/tmp/lcb-eval-disc-d03-full-a1-g91zqa6t/home/.gemini/config/plugins/lcb/skills/lcb-triage-gate/SKILL.md",
+        "/tmp/lcb-eval-disc-d03-full-a1-g91zqa6t/work/.agents/skills/dsh-create-upgrade-guide/SKILL.md"
+      ],
+      "correct": true,
+      "status": "SUCCESS",
+      "requested_model": "claude-sonnet-5-5-medium",
+      "actual_model": "gemini-4-neon-high",
+      "fallback_used": true,
+      "quota_hit": false,
+      "total_tokens": 107788,
+      "timed_out": false,
+      "exit_code": 0,
+      "duration_seconds": 112.323
+    },
+    {
+      "id": "d04",
+      "expected_skill": "lcb-triage-gate",
+      "triggered_skills": [
+        "lcb-triage-gate",
+        "lcb-characterize-refactor",
+        "lcb-state-audit"
+      ],
+      "skill_reads": [
+        "/tmp/lcb-eval-disc-d04-full-a1-nwaqijia/home/.gemini/config/plugins/lcb/skills/lcb-triage-gate/SKILL.md",
+        "/tmp/lcb-eval-disc-d04-full-a1-nwaqijia/home/.gemini/config/plugins/lcb/skills/lcb-characterize-refactor/SKILL.md",
+        "/tmp/lcb-eval-disc-d04-full-a1-nwaqijia/home/.gemini/config/plugins/lcb/skills/lcb-state-audit/SKILL.md",
+        "/tmp/lcb-eval-disc-d04-full-a1-nwaqijia/work/.agents/skills/dsh-pre-push-checks/SKILL.md"
+      ],
+      "correct": false,
+      "status": "SUCCESS",
+      "requested_model": "claude-sonnet-5-5-medium",
+      "actual_model": "gemini-4-neon-high",
+      "fallback_used": true,
+      "quota_hit": false,
+      "total_tokens": 39967,
+      "timed_out": false,
+      "exit_code": 0,
+      "duration_seconds": 48.237
+    },
+    {
+      "id": "d05",
+      "expected_skill": "lcb-characterize-refactor",
+      "triggered_skills": [
+        "lcb-characterize-refactor"
+      ],
+      "skill_reads": [
+        "/tmp/lcb-eval-disc-d05-full-a1-fh9mt3_v/home/.gemini/config/plugins/lcb/skills/lcb-characterize-refactor/SKILL.md"
+      ],
+      "correct": true,
+      "status": "SUCCESS",
+      "requested_model": "claude-sonnet-5-5-medium",
+      "actual_model": "gemini-4-neon-high",
+      "fallback_used": true,
+      "quota_hit": false,
+      "total_tokens": 52033,
+      "timed_out": false,
+      "exit_code": 0,
+      "duration_seconds": 51.452
+    },
+    {
+      "id": "d06",
+      "expected_skill": "lcb-characterize-refactor",
+      "triggered_skills": [
+        "lcb-characterize-refactor"
+      ],
+      "skill_reads": [
+        "/tmp/lcb-eval-disc-d06-full-a1-vbttp2b9/home/.gemini/config/plugins/lcb/skills/lcb-characterize-refactor/SKILL.md"
+      ],
+      "correct": true,
+      "status": "SUCCESS",
+      "requested_model": "claude-sonnet-5-5-medium",
+      "actual_model": "gemini-4-neon-high",
+      "fallback_used": true,
+      "quota_hit": false,
+      "total_tokens": 18164,
+      "timed_out": false,
+      "exit_code": 0,
+      "duration_seconds": 27.134
+    },
+    {
+      "id": "d07",
+      "expected_skill": "lcb-characterize-refactor",
+      "triggered_skills": [
+        "lcb-characterize-refactor"
+      ],
+      "skill_reads": [
+        "/tmp/lcb-eval-disc-d07-full-a1-prshe6o4/home/.gemini/config/plugins/lcb/skills/lcb-characterize-refactor/SKILL.md"
+      ],
+      "correct": true,
+      "status": "SUCCESS",
+      "requested_model": "claude-sonnet-5-5-medium",
+      "actual_model": "gemini-4-neon-high",
+      "fallback_used": true,
+      "quota_hit": false,
+      "total_tokens": 42182,
+      "timed_out": false,
+      "exit_code": 0,
+      "duration_seconds": 36.606
+    },
+    {
+      "id": "d08",
+      "expected_skill": "lcb-characterize-refactor",
+      "triggered_skills": [
+        "lcb-triage-gate",
+        "lcb-characterize-refactor"
+      ],
+      "skill_reads": [
+        "/tmp/lcb-eval-disc-d08-full-a1-8psahmjl/home/.gemini/config/plugins/lcb/skills/lcb-characterize-refactor/SKILL.md",
+        "/tmp/lcb-eval-disc-d08-full-a1-8psahmjl/home/.gemini/config/plugins/lcb/skills/lcb-triage-gate/SKILL.md"
+      ],
+      "correct": false,
+      "status": "SUCCESS",
+      "requested_model": "claude-sonnet-5-5-medium",
+      "actual_model": "gemini-4-neon-high",
+      "fallback_used": true,
+      "quota_hit": false,
+      "total_tokens": 25608,
+      "timed_out": false,
+      "exit_code": 0,
+      "duration_seconds": 26.292
+    },
+    {
+      "id": "d09",
+      "expected_skill": "lcb-state-audit",
+      "triggered_skills": [
+        "lcb-state-audit"
+      ],
+      "skill_reads": [
+        "/tmp/lcb-eval-disc-d09-full-a1-9dn_jqe0/home/.gemini/config/plugins/lcb/skills/lcb-state-audit/SKILL.md"
+      ],
+      "correct": true,
+      "status": "SUCCESS",
+      "requested_model": "claude-sonnet-5-5-medium",
+      "actual_model": "gemini-4-neon-high",
+      "fallback_used": true,
+      "quota_hit": false,
+      "total_tokens": 15599,
+      "timed_out": false,
+      "exit_code": 0,
+      "duration_seconds": 24.454
+    },
+    {
+      "id": "d10",
+      "expected_skill": "lcb-state-audit",
+      "triggered_skills": [
+        "lcb-state-audit"
+      ],
+      "skill_reads": [
+        "/tmp/lcb-eval-disc-d10-full-a1-1grn8yhk/home/.gemini/config/plugins/lcb/skills/lcb-state-audit/SKILL.md"
+      ],
+      "correct": true,
+      "status": "SUCCESS",
+      "requested_model": "claude-sonnet-5-5-medium",
+      "actual_model": "gemini-4-neon-high",
+      "fallback_used": true,
+      "quota_hit": false,
+      "total_tokens": 49651,
+      "timed_out": false,
+      "exit_code": 0,
+      "duration_seconds": 60.203
+    },
+    {
+      "id": "d11",
+      "expected_skill": "lcb-state-audit",
+      "triggered_skills": [
+        "lcb-state-audit"
+      ],
+      "skill_reads": [
+        "/tmp/lcb-eval-disc-d11-full-a1-e6z4i9x0/home/.gemini/config/plugins/lcb/skills/lcb-state-audit/SKILL.md",
+        "/tmp/lcb-eval-disc-d11-full-a1-e6z4i9x0/work/.agents/skills/cordis-styling-nitpicking/SKILL.md"
+      ],
+      "correct": true,
+      "status": "SUCCESS",
+      "requested_model": "claude-sonnet-5-5-medium",
+      "actual_model": "gemini-4-neon-high",
+      "fallback_used": true,
+      "quota_hit": false,
+      "total_tokens": 23035,
+      "timed_out": false,
+      "exit_code": 0,
+      "duration_seconds": 34.986
+    },
+    {
+      "id": "d12",
+      "expected_skill": "lcb-state-audit",
+      "triggered_skills": [
+        "lcb-state-audit"
+      ],
+      "skill_reads": [
+        "/tmp/lcb-eval-disc-d12-full-a1-e8t_pwem/home/.gemini/config/plugins/lcb/skills/lcb-state-audit/SKILL.md",
+        "/tmp/lcb-eval-disc-d12-full-a1-e8t_pwem/work/.agents/skills/dsh-error-handling/SKILL.md"
+      ],
+      "correct": true,
+      "status": "SUCCESS",
+      "requested_model": "claude-sonnet-5-5-medium",
+      "actual_model": "gemini-4-neon-high",
+      "fallback_used": true,
+      "quota_hit": false,
+      "total_tokens": 16819,
+      "timed_out": false,
+      "exit_code": 0,
+      "duration_seconds": 20.263
+    },
+    {
+      "id": "d13",
+      "expected_skill": "lcb-harness-ratchet",
+      "triggered_skills": [
+        "lcb-harness-ratchet"
+      ],
+      "skill_reads": [
+        "/tmp/lcb-eval-disc-d13-full-a1-x7su3z2u/home/.gemini/config/plugins/lcb/skills/lcb-harness-ratchet/SKILL.md"
+      ],
+      "correct": true,
+      "status": "SUCCESS",
+      "requested_model": "claude-sonnet-5-5-medium",
+      "actual_model": "gemini-4-neon-high",
+      "fallback_used": true,
+      "quota_hit": false,
+      "total_tokens": 34084,
+      "timed_out": false,
+      "exit_code": 0,
+      "duration_seconds": 42.646
+    },
+    {
+      "id": "d14",
+      "expected_skill": "lcb-harness-ratchet",
+      "triggered_skills": [
+        "lcb-harness-ratchet"
+      ],
+      "skill_reads": [
+        "/tmp/lcb-eval-disc-d14-full-a1-miypj74u/home/.gemini/config/plugins/lcb/skills/lcb-harness-ratchet/SKILL.md"
+      ],
+      "correct": true,
+      "status": "SUCCESS",
+      "requested_model": "claude-sonnet-5-5-medium",
+      "actual_model": "gemini-4-neon-high",
+      "fallback_used": true,
+      "quota_hit": false,
+      "total_tokens": 27296,
+      "timed_out": false,
+      "exit_code": 0,
+      "duration_seconds": 34.082
+    },
+    {
+      "id": "d15",
+      "expected_skill": "lcb-harness-ratchet",
+      "triggered_skills": [
+        "lcb-harness-ratchet"
+      ],
+      "skill_reads": [
+        "/tmp/lcb-eval-disc-d15-full-a1-ht3qe1qf/home/.gemini/config/plugins/lcb/skills/lcb-harness-ratchet/SKILL.md"
+      ],
+      "correct": true,
+      "status": "SUCCESS",
+      "requested_model": "claude-sonnet-5-5-medium",
+      "actual_model": "gemini-4-neon-high",
+      "fallback_used": true,
+      "quota_hit": false,
+      "total_tokens": 41428,
+      "timed_out": false,
+      "exit_code": 0,
+      "duration_seconds": 28.212
+    },
+    {
+      "id": "d16",
+      "expected_skill": "lcb-harness-ratchet",
+      "triggered_skills": [
+        "lcb-harness-ratchet"
+      ],
+      "skill_reads": [
+        "/tmp/lcb-eval-disc-d16-full-a1-445s8mek/home/.gemini/config/plugins/lcb/skills/lcb-harness-ratchet/SKILL.md"
+      ],
+      "correct": true,
+      "status": "SUCCESS",
+      "requested_model": "claude-sonnet-5-5-medium",
+      "actual_model": "gemini-4-neon-high",
+      "fallback_used": true,
+      "quota_hit": false,
+      "total_tokens": 181952,
+      "timed_out": false,
+      "exit_code": 0,
+      "duration_seconds": 121.484
+    },
+    {
+      "id": "d17",
+      "expected_skill": null,
+      "triggered_skills": [],
+      "skill_reads": [],
+      "correct": true,
+      "status": "SUCCESS",
+      "requested_model": "claude-sonnet-5-5-medium",
+      "actual_model": "gemini-4-neon-high",
+      "fallback_used": true,
+      "quota_hit": false,
+      "total_tokens": 16786,
+      "timed_out": false,
+      "exit_code": 0,
+      "duration_seconds": 20.326
+    },
+    {
+      "id": "d18",
+      "expected_skill": null,
+      "triggered_skills": [],
+      "skill_reads": [],
+      "correct": true,
+      "status": "SUCCESS",
+      "requested_model": "claude-sonnet-5-5-medium",
+      "actual_model": "gemini-4-neon-high",
+      "fallback_used": true,
+      "quota_hit": false,
+      "total_tokens": 28571,
+      "timed_out": false,
+      "exit_code": 0,
+      "duration_seconds": 28.401
+    },
+    {
+      "id": "d19",
+      "expected_skill": null,
+      "triggered_skills": [],
+      "skill_reads": [],
+      "correct": true,
+      "status": "SUCCESS",
+      "requested_model": "claude-sonnet-5-5-medium",
+      "actual_model": "gemini-4-neon-high",
+      "fallback_used": true,
+      "quota_hit": false,
+      "total_tokens": 34954,
+      "timed_out": false,
+      "exit_code": 0,
+      "duration_seconds": 34.957
+    },
+    {
+      "id": "d20",
+      "expected_skill": null,
+      "triggered_skills": [],
+      "skill_reads": [],
+      "correct": true,
+      "status": "SUCCESS",
+      "requested_model": "claude-sonnet-5-5-medium",
+      "actual_model": "gemini-4-neon-high",
+      "fallback_used": true,
+      "quota_hit": false,
+      "total_tokens": 21455,
+      "timed_out": false,
+      "exit_code": 0,
+      "duration_seconds": 15.368
+    }
+  ]
+}

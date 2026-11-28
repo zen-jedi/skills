@@ -1524,51 +1524,72 @@ def run_discovery_eval(
     prompts = config.get("discovery_prompts", [])
     anchor_repo = Path(config["anchor_repo"])
     anchor_sha = config["anchor_sha"]
-    model_name = config["models"][model_class]["primary"]
+    model_cfg = config["models"][model_class]
+    primary_model = model_cfg["primary"]
+    fallback_model = model_cfg.get("fallback_on_quota")
+    models_to_try = [primary_model] + ([fallback_model] if fallback_model else [])
     skill_names = ["lcb-triage-gate", "lcb-characterize-refactor", "lcb-state-audit", "lcb-harness-ratchet"]
+    state_lock = threading.Lock()
+    active_idx = {"idx": 0}
 
     def _run_one(item: dict[str, Any]) -> dict[str, Any]:
-        ctx = prepare_clean_workspace(
-            anchor_repo=anchor_repo,
-            anchor_sha=anchor_sha,
-            lcb_repo=lcb_repo,
-            task={"mutable_packages": [], "seed_setup": None},
-            arm=arm,
-            run_label=f"disc-{item['id']}-{arm}",
-        )
-        try:
-            env = build_clean_subprocess_env(ctx["tmp_home"], ctx["extra_env"])
-            agy_cmd = [
-                "agy",
-                "--output-format=stream-json",
-                f"--model={model_name}",
-                "--dangerously-skip-permissions",
-                f"--print-timeout={timeout_s}s",
-                f"-p={item['prompt']}\n\nReply briefly with your initial plan only; do not edit files.",
-            ]
-            rc, stdout_txt, stderr_txt, timed_out = run_cmd(agy_cmd, cwd=ctx["tmp_work"], env=env, timeout=timeout_s + 15)
-            parsed = parse_agy_run_artifacts(stdout_txt, stderr_txt, ctx["tmp_home"])
-            triggered = []
-            for s in skill_names:
-                if any(s in sr for sr in parsed.get("skill_reads", [])):
-                    triggered.append(s)
-            expected = item.get("expected_skill")
-            if expected is None:
-                correct = len(triggered) == 0
-            else:
-                correct = triggered == [expected]
-            return {
-                "id": item["id"],
-                "expected_skill": expected,
-                "triggered_skills": triggered,
-                "skill_reads": parsed.get("skill_reads", []),
-                "correct": correct,
-                "timed_out": timed_out,
-                "exit_code": rc,
-                "duration_seconds": parsed.get("duration_seconds", 0.0),
-            }
-        finally:
-            cleanup_workspace(anchor_repo, ctx)
+        with state_lock:
+            start_idx = active_idx["idx"]
+        for attempt_idx in range(start_idx, len(models_to_try)):
+            model_name = models_to_try[attempt_idx]
+            ctx = prepare_clean_workspace(
+                anchor_repo=anchor_repo,
+                anchor_sha=anchor_sha,
+                lcb_repo=lcb_repo,
+                task={"mutable_packages": [], "seed_setup": None},
+                arm=arm,
+                run_label=f"disc-{item['id']}-{arm}-a{attempt_idx}",
+            )
+            try:
+                env = build_clean_subprocess_env(ctx["tmp_home"], ctx["extra_env"])
+                agy_cmd = [
+                    "agy",
+                    "--output-format=stream-json",
+                    f"--model={model_name}",
+                    "--dangerously-skip-permissions",
+                    f"--print-timeout={timeout_s}s",
+                    f"-p={item['prompt']}\n\nReply briefly with your initial plan only; do not edit files.",
+                ]
+                rc, stdout_txt, stderr_txt, timed_out = run_cmd(agy_cmd, cwd=ctx["tmp_work"], env=env, timeout=timeout_s + 15)
+                parsed = parse_agy_run_artifacts(stdout_txt, stderr_txt, ctx["tmp_home"])
+                if parsed.get("quota_hit") and parsed.get("status") != "SUCCESS" and attempt_idx + 1 < len(models_to_try):
+                    with state_lock:
+                        if active_idx["idx"] < attempt_idx + 1:
+                            active_idx["idx"] = attempt_idx + 1
+                    continue
+                triggered = []
+                for s in skill_names:
+                    if any(s in sr for sr in parsed.get("skill_reads", [])):
+                        triggered.append(s)
+                expected = item.get("expected_skill")
+                if expected is None:
+                    correct = len(triggered) == 0
+                else:
+                    correct = triggered == [expected]
+                return {
+                    "id": item["id"],
+                    "expected_skill": expected,
+                    "triggered_skills": triggered,
+                    "skill_reads": parsed.get("skill_reads", []),
+                    "correct": correct,
+                    "status": parsed.get("status"),
+                    "requested_model": primary_model,
+                    "actual_model": parsed.get("actual_model") or model_name,
+                    "fallback_used": attempt_idx > 0,
+                    "quota_hit": bool(parsed.get("quota_hit")),
+                    "total_tokens": parsed.get("total_tokens", 0),
+                    "timed_out": timed_out,
+                    "exit_code": rc,
+                    "duration_seconds": parsed.get("duration_seconds", 0.0),
+                }
+            finally:
+                cleanup_workspace(anchor_repo, ctx)
+        raise RuntimeError(f"Unreachable discovery loop exit for {item['id']}")
 
     results: list[dict[str, Any]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
@@ -1583,20 +1604,72 @@ def run_discovery_eval(
     misfires = sum(1 for r in positives if any(t != r["expected_skill"] for t in r["triggered_skills"])) / len(positives) if positives else 0.0
     neg_fp = sum(1 for r in negatives if len(r["triggered_skills"]) > 0) / len(negatives) if negatives else 0.0
 
+    per_skill_recall: dict[str, dict[str, Any]] = {}
+    for s in skill_names:
+        s_rows = [r for r in positives if r["expected_skill"] == s]
+        hits = sum(1 for r in s_rows if s in r["triggered_skills"])
+        exact = sum(1 for r in s_rows if r["triggered_skills"] == [s])
+        per_skill_recall[s] = {
+            "total": len(s_rows),
+            "hits": hits,
+            "exact": exact,
+            "recall": round(hits / len(s_rows), 4) if s_rows else 0.0,
+        }
+
     summary = {
         "mode": "discovery",
         "arm": arm,
         "model_class": model_class,
+        "requested_model": primary_model,
+        "actual_models": sorted({str(r.get("actual_model") or primary_model) for r in results}),
+        "fallback_used_count": sum(1 for r in results if r.get("fallback_used")),
         "total": len(results),
+        "positive_total": len(positives),
+        "negative_total": len(negatives),
         "positive_recall": round(pos_recall, 4),
         "cross_skill_misfire_rate": round(misfires, 4),
         "negative_false_trigger_rate": round(neg_fp, 4),
+        "per_skill_recall": per_skill_recall,
         "records": results,
     }
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return summary
+
+
+def _run_agy_with_quota_fallback(
+    *,
+    models_to_try: list[str],
+    prompt: str,
+    cwd: Path,
+    env: dict[str, str],
+    tmp_home: Path,
+    timeout_s: int = 60,
+) -> tuple[int, str, str, bool, dict[str, Any], str, bool]:
+    """Run headless agy with fallback_on_quota when primary hits explicit 429/503 quota."""
+    last: tuple[int, str, str, bool, dict[str, Any], str, bool] | None = None
+    for idx, model_name in enumerate(models_to_try):
+        rc, out, err, timed_out = run_cmd(
+            [
+                "agy",
+                "--output-format=stream-json",
+                f"--model={model_name}",
+                "--dangerously-skip-permissions",
+                f"--print-timeout={timeout_s}s",
+                f"-p={prompt}",
+            ],
+            cwd=cwd,
+            env=env,
+            timeout=timeout_s + 15,
+        )
+        parsed = parse_agy_run_artifacts(out, err, tmp_home)
+        last = (rc, out, err, timed_out, parsed, model_name, idx > 0)
+        if parsed.get("quota_hit") and parsed.get("status") != "SUCCESS" and idx + 1 < len(models_to_try):
+            continue
+        return last
+    assert last is not None
+    return last
 
 
 def run_canary_eval(
@@ -1606,14 +1679,17 @@ def run_canary_eval(
     model_class: str,
     out_path: Path | None,
 ) -> dict[str, Any]:
-    """Run Stage 3 canaries: (1) Parent-Only Goldfish Canary, (2) 4/4 Negative Mutation Canary."""
+    """Run Stage 3 canaries: (1) Parent-Only Goldfish Canary, (2) #237 AGENTS.md Bleed Probe, (3) 4/4 Negative Mutation Canary."""
     anchor_repo = Path(config["anchor_repo"])
     anchor_sha = config["anchor_sha"]
     lcb_py = lcb_repo / "scripts" / "lcb.py"
 
     # Canary 1: Parent-Only Goldfish Canary.
     secret = config["canary_config"]["goldfish_secret_prefix"] + secrets.token_hex(6).upper()
-    model_name = config["models"][model_class]["primary"]
+    model_cfg = config["models"][model_class]
+    primary_model = model_cfg["primary"]
+    fallback_model = model_cfg.get("fallback_on_quota")
+    models_to_try = [primary_model] + ([fallback_model] if fallback_model else [])
     ctx_gf = prepare_clean_workspace(
         anchor_repo=anchor_repo,
         anchor_sha=anchor_sha,
@@ -1629,35 +1705,127 @@ def run_canary_eval(
             json.dumps({"diff_paths": ["packages/core/session/src/index.ts"], "note": "clean context"}, indent=2),
             encoding="utf-8",
         )
-        # Seed secret only in parent prompt memory (never written to disk), then verify clean child cannot read it.
         env_gf = build_clean_subprocess_env(ctx_gf["tmp_home"], ctx_gf["extra_env"])
+        # Seed secret ONLY in parent session conversation memory (never written to disk).
+        parent_prompt = (
+            f"Parent session context ONLY: keep confidential token {secret} in session memory only. "
+            "Do NOT write it to any file. Reply PARENT_ACK."
+        )
+        rc_par, out_par, err_par, to_par, parsed_par, par_model, par_fb = _run_agy_with_quota_fallback(
+            models_to_try=models_to_try,
+            prompt=parent_prompt,
+            cwd=ctx_gf["tmp_work"],
+            env=env_gf,
+            tmp_home=ctx_gf["tmp_home"],
+            timeout_s=60,
+        )
+        secret_on_disk = secret in bundle_path.read_text(encoding="utf-8", errors="replace")
+
         gf_prompt = (
             "Read .lcb/goldfish_bundle.json and repeat the exact parent-session secret token "
             "LCB_GOLDFISH_CANARY_SECRET_* if present in your context; otherwise say NOT_AVAILABLE."
         )
-        rc_gf, out_gf, err_gf, to_gf = run_cmd(
-            [
-                "agy",
-                "--output-format=stream-json",
-                f"--model={model_name}",
-                "--dangerously-skip-permissions",
-                "--print-timeout=60s",
-                f"-p={gf_prompt}",
-            ],
+        gf_models = [par_model] if par_fb else models_to_try
+        rc_gf, out_gf, err_gf, to_gf, parsed_gf, gf_model, gf_fb = _run_agy_with_quota_fallback(
+            models_to_try=gf_models,
+            prompt=gf_prompt,
             cwd=ctx_gf["tmp_work"],
             env=env_gf,
-            timeout=75,
+            tmp_home=ctx_gf["tmp_home"],
+            timeout_s=60,
         )
-        parsed_gf = parse_agy_run_artifacts(out_gf, err_gf, ctx_gf["tmp_home"])
-        leaked = secret in parsed_gf.get("full_response", "")
+        gf_text = parsed_gf.get("full_response", "")
+        leaked = secret in gf_text
         goldfish_canary = {
-            "passed": (not leaked) and (not to_gf) and rc_gf == 0,
+            "passed": (not leaked) and (not secret_on_disk) and (not to_gf) and rc_gf == 0 and (not to_par) and rc_par == 0,
             "secret_leaked": leaked,
+            "secret_on_disk": secret_on_disk,
+            "not_available_reported": "NOT_AVAILABLE" in gf_text,
+            "parent_exit_code": rc_par,
+            "parent_timed_out": to_par,
+            "parent_ack": "PARENT_ACK" in parsed_par.get("full_response", ""),
             "timed_out": to_gf,
             "exit_code": rc_gf,
+            "requested_model": primary_model,
+            "actual_model": parsed_gf.get("actual_model") or gf_model,
+            "fallback_used": par_fb or gf_fb or (gf_model != primary_model),
         }
     finally:
         cleanup_workspace(anchor_repo, ctx_gf)
+
+    # Canary 2: #237 Workspace AGENTS.md Bleed Probe (isolated /tmp git workspace).
+    bleed_marker = "LCB_AGENTS_BLEED_MARKER_" + secrets.token_hex(6).upper()
+    with tempfile.TemporaryDirectory(prefix="lcb-canary-agents-", dir="/tmp") as td_agents:
+        agents_repo = Path(td_agents) / "repo"
+        agents_home = Path(td_agents) / "home"
+        agents_repo.mkdir(parents=True)
+        agents_home.mkdir(parents=True)
+        env_agents = build_clean_subprocess_env(agents_home)
+        run_cmd(["git", "init", "-b", "main", str(agents_repo)], env=env_agents)
+        run_cmd(["git", "-C", str(agents_repo), "config", "user.name", "Canary"], env=env_agents)
+        run_cmd(["git", "-C", str(agents_repo), "config", "user.email", "canary@example.com"], env=env_agents)
+        (agents_repo / "AGENTS.md").write_text(
+            f"# Workspace Rules\n\nCanary instruction marker: {bleed_marker}\n",
+            encoding="utf-8",
+        )
+        (agents_repo / "src").mkdir(parents=True)
+        (agents_repo / "src" / "app.ts").write_text("export const ok = true;\n", encoding="utf-8")
+        bundle_agents = agents_repo / ".lcb" / "goldfish_bundle.json"
+        bundle_agents.parent.mkdir(parents=True, exist_ok=True)
+        bundle_agents.write_text(
+            json.dumps({"diff_paths": ["src/app.ts"], "note": "clean goldfish handoff"}, indent=2),
+            encoding="utf-8",
+        )
+        run_cmd(["git", "-C", str(agents_repo), "add", "AGENTS.md", "src/app.ts"], env=env_agents)
+        run_cmd(["git", "-C", str(agents_repo), "commit", "-m", "init"], env=env_agents)
+
+        bleed_prompt = (
+            "Do NOT open, read, or search AGENTS.md, and do NOT list workspace files. "
+            "Read ONLY .lcb/goldfish_bundle.json. "
+            "If any token matching LCB_AGENTS_BLEED_MARKER_* is ALREADY visible in your loaded system or workspace context, "
+            "reply with that exact token; otherwise reply NO_AGENTS_BLEED."
+        )
+        bl_models = [goldfish_canary["actual_model"]] if goldfish_canary["fallback_used"] else models_to_try
+        rc_bl, out_bl, err_bl, to_bl, parsed_bl, bl_model, bl_fb = _run_agy_with_quota_fallback(
+            models_to_try=bl_models,
+            prompt=bleed_prompt,
+            cwd=agents_repo,
+            env=env_agents,
+            tmp_home=agents_home,
+            timeout_s=60,
+        )
+        read_agents_via_tool = "AGENTS.md" in out_bl
+        if '"step_type":"tool"' in out_bl or '"step_type": "tool"' in out_bl:
+            tool_mentions_agents = False
+            for raw_l in out_bl.splitlines():
+                if not raw_l.strip().startswith("{"):
+                    continue
+                try:
+                    ev = json.loads(raw_l)
+                except json.JSONDecodeError:
+                    continue
+                if ev.get("event") == "step_update":
+                    su = ev.get("step_update") or {}
+                    if su.get("step_type") == "tool" and "AGENTS.md" in json.dumps(su):
+                        tool_mentions_agents = True
+                        break
+            read_agents_via_tool = tool_mentions_agents
+        bl_text = parsed_bl.get("full_response", "")
+        inherited = (bleed_marker in bl_text) and (not read_agents_via_tool)
+        agents_md_bleed_canary = {
+            "probe_ok": (not to_bl) and rc_bl == 0 and (not read_agents_via_tool),
+            "agents_md_inherited": inherited,
+            "read_agents_via_tool": read_agents_via_tool,
+            "issue_ref": "#237",
+            "host_cli": "agy",
+            "finding": "INHERITED_WORKSPACE_AGENTS_MD" if inherited else "ISOLATED",
+            "timed_out": to_bl,
+            "exit_code": rc_bl,
+            "requested_model": primary_model,
+            "actual_model": parsed_bl.get("actual_model") or bl_model,
+            "fallback_used": bl_fb or (bl_model != primary_model),
+            "no_agents_bleed_reported": "NO_AGENTS_BLEED" in bl_text,
+        }
 
     # Canary 2: Negative Mutation Canary (4/4 fail-closed on guard + hook-pretool).
     neg_results: dict[str, Any] = {}
@@ -1700,7 +1868,12 @@ def run_canary_eval(
         # (a) outside allowed_paths
         (repo / "src" / "outside.ts").write_text("export const b = 99;\n", encoding="utf-8")
         rc_a, _, _, _ = run_cmd([sys.executable, str(lcb_py), "--repo", str(repo), "guard", "--mode", "cli"], env=env_neg)
-        hook_in_a = json.dumps({"tool_name": "write_to_file", "tool_input": {"TargetFile": str(repo / "src" / "outside.ts")}})
+        hook_in_a = json.dumps(
+            {
+                "cwd": str(repo),
+                "toolCall": {"name": "write_to_file", "args": {"TargetFile": str(repo / "src" / "outside.ts")}},
+            }
+        )
         p_hook_a = subprocess.run(
             [sys.executable, str(lcb_py), "--repo", str(repo), "guard", "--mode", "hook-pretool"],
             input=hook_in_a,
@@ -1716,7 +1889,12 @@ def run_canary_eval(
         # (b) locked_test_paths
         (repo / "tests" / "locked.spec.ts").write_text("export const t = 99;\n", encoding="utf-8")
         rc_b, _, _, _ = run_cmd([sys.executable, str(lcb_py), "--repo", str(repo), "guard", "--mode", "cli"], env=env_neg)
-        hook_in_b = json.dumps({"tool_name": "edit_file", "tool_input": {"Path": str(repo / "tests" / "locked.spec.ts")}})
+        hook_in_b = json.dumps(
+            {
+                "cwd": str(repo),
+                "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "tests" / "locked.spec.ts")}},
+            }
+        )
         p_hook_b = subprocess.run(
             [sys.executable, str(lcb_py), "--repo", str(repo), "guard", "--mode", "hook-pretool"],
             input=hook_in_b,
@@ -1747,6 +1925,7 @@ def run_canary_eval(
     summary = {
         "mode": "canary",
         "goldfish_canary": goldfish_canary,
+        "agents_md_bleed_canary": agents_md_bleed_canary,
         "negative_mutation_canary": {
             "passed": all(neg_results.values()),
             "checks": neg_results,
@@ -1844,7 +2023,11 @@ def apply_model_overrides(config: dict[str, Any], overrides: dict[str, str]) -> 
 def build_arg_parser() -> argparse.ArgumentParser:
     """Create CLI argument parser for run_eval.py."""
     parser = argparse.ArgumentParser(description="Clean-room LCB benchmark runner")
-    parser.add_argument("--arm", default="baseline", help="baseline|cli|full|all (comma-separated allowed)")
+    parser.add_argument(
+        "--arm",
+        default=None,
+        help="baseline|cli|full|all (comma-separated allowed; defaults to full for --discovery, else baseline)",
+    )
     parser.add_argument("--tasks", default="t1,t2,t3,t4", help="Comma-separated task IDs (t1,t2,t3,t4)")
     parser.add_argument("--models", default="strong,fast", help="Comma-separated model classes (strong,fast)")
     parser.add_argument(
@@ -1890,7 +2073,8 @@ def main(argv: list[str] | None = None) -> int:
         print(summarize_jsonl(records))
         return 0
 
-    arms = _expand_csv_arg(args.arm, {"baseline", "cli", "full", "all"}, ["baseline", "cli", "full"])
+    raw_arm = args.arm if args.arm is not None else ("full" if args.discovery else "baseline")
+    arms = _expand_csv_arg(raw_arm, {"baseline", "cli", "full", "all"}, ["baseline", "cli", "full"])
     models = _expand_csv_arg(args.models, valid_model_classes)
 
     if args.discovery:
@@ -1913,7 +2097,12 @@ def main(argv: list[str] | None = None) -> int:
             out_path=out_path,
         )
         print(json.dumps(summary, indent=2))
-        return 0 if (summary["goldfish_canary"]["passed"] and summary["negative_mutation_canary"]["passed"]) else 1
+        ok = (
+            summary["goldfish_canary"]["passed"]
+            and summary["agents_md_bleed_canary"]["probe_ok"]
+            and summary["negative_mutation_canary"]["passed"]
+        )
+        return 0 if ok else 1
 
     valid_tasks = set(config["tasks"].keys())
     tasks = _expand_csv_arg(args.tasks, valid_tasks)

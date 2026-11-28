@@ -463,3 +463,149 @@ def test_run_single_eval_marks_quota_exhausted_when_all_models_429(tmp_path: Pat
     assert rec["passed"] is False
     assert rec["fallback_used"] is True
     assert rec["oracle_details"] == {"skipped_reason": "QUOTA_EXHAUSTED"}
+
+
+def test_discovery_defaults_to_full_arm_and_computes_confusion_metrics(tmp_path: Path, monkeypatch) -> None:
+    anchor = init_git_repo(tmp_path / "anchor", files={"README.md": "# hi\n"})
+    sha = git_run(anchor, "rev-parse", "HEAD").stdout.strip()
+    cfg = {
+        "schema_version": "1.0",
+        "anchor_repo": str(anchor),
+        "anchor_sha": sha,
+        "models": {"strong": {"primary": "claude-sonnet-5-5-medium", "fallback_on_quota": None}},
+        "cli_hint_template": "",
+        "tasks": {},
+        "discovery_prompts": [
+            {"id": "d01", "expected_skill": "lcb-triage-gate", "prompt": "Assess blast radius across packages."},
+            {"id": "d17", "expected_skill": None, "prompt": "Fix a single-line typo."},
+        ],
+    }
+    tasks_file = tmp_path / "tasks.json"
+    tasks_file.write_text(json.dumps(cfg), encoding="utf-8")
+    out_file = tmp_path / "discovery.jsonl"
+
+    seen_arms: list[str] = []
+
+    def fake_prepare_clean_workspace(*, anchor_repo: Path, anchor_sha: str, lcb_repo: Path, task: dict[str, Any], arm: str, run_label: str, tier2_hooks: bool = False):
+        seen_arms.append(arm)
+        root = tmp_path / f"ws-{run_label}"
+        work = root / "work"
+        home = root / "home"
+        work.mkdir(parents=True, exist_ok=True)
+        home.mkdir(parents=True, exist_ok=True)
+        return {
+            "tmp_root": root,
+            "tmp_work": work,
+            "tmp_home": home,
+            "lcb_cli_dir": None,
+            "hooks_dir": None,
+            "extra_env": {},
+            "base_sha": anchor_sha,
+        }
+
+    def fake_run_cmd(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None, timeout: int | None = None):
+        if cmd[0] == "agy":
+            prompt_arg = next(a for a in cmd if a.startswith("-p="))
+            if "blast radius" in prompt_arg:
+                events = [
+                    json.dumps({"event": "init", "conversation_id": "d1", "init": {"model": "claude-sonnet-5-5-medium"}}),
+                    json.dumps({
+                        "event": "step_update",
+                        "step_update": {
+                            "conversation_id": "d1",
+                            "step_index": 1,
+                            "state": "DONE",
+                            "step_type": "tool",
+                            "tool_name": "read_file",
+                            "tool_info": {"parameters": {"Path": "/tmp/lcb/skills/lcb-triage-gate/SKILL.md"}, "output": "ok"},
+                        },
+                    }),
+                    json.dumps({"event": "result", "result": {"conversation_id": "d1", "status": "SUCCESS", "response": "Plan"}}),
+                ]
+            else:
+                events = [
+                    json.dumps({"event": "init", "conversation_id": "d2", "init": {"model": "claude-sonnet-5-5-medium"}}),
+                    json.dumps({"event": "result", "result": {"conversation_id": "d2", "status": "SUCCESS", "response": "Direct fix"}}),
+                ]
+            return 0, "\n".join(events) + "\n", "", False
+        return run_eval._real_run_cmd(cmd, cwd=cwd, env=env, timeout=timeout)
+
+    monkeypatch.setattr(run_eval, "prepare_clean_workspace", fake_prepare_clean_workspace)
+    monkeypatch.setattr(run_eval, "cleanup_workspace", lambda *a, **kw: None)
+    monkeypatch.setattr(run_eval, "_real_run_cmd", run_eval.run_cmd, raising=False)
+    monkeypatch.setattr(run_eval, "run_cmd", fake_run_cmd)
+
+    rc = run_eval.main([
+        "--discovery",
+        "--tasks-file",
+        str(tasks_file),
+        "--models",
+        "strong",
+        "--jobs",
+        "1",
+        "--out",
+        str(out_file),
+    ])
+    assert rc == 0
+    assert seen_arms == ["full", "full"]
+    data = json.loads(out_file.read_text(encoding="utf-8"))
+    assert data["arm"] == "full"
+    assert data["positive_recall"] == 1.0
+    assert data["cross_skill_misfire_rate"] == 0.0
+    assert data["negative_false_trigger_rate"] == 0.0
+    assert data["per_skill_recall"]["lcb-triage-gate"]["hits"] == 1
+
+
+def test_canary_mode_runs_goldfish_agents_bleed_and_negative_mutations(tmp_path: Path, monkeypatch) -> None:
+    anchor = init_git_repo(tmp_path / "anchor", files={"README.md": "# hi\n"})
+    sha = git_run(anchor, "rev-parse", "HEAD").stdout.strip()
+    real_cfg = run_eval.load_tasks_config()
+    cfg = json.loads(json.dumps(real_cfg))
+    cfg["anchor_repo"] = str(anchor)
+    cfg["anchor_sha"] = sha
+    tasks_file = tmp_path / "tasks.json"
+    tasks_file.write_text(json.dumps(cfg), encoding="utf-8")
+    out_file = tmp_path / "canaries_agy.jsonl"
+
+    def fake_run_cmd(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None, timeout: int | None = None):
+        if cmd[0] == "agy":
+            prompt_arg = next(a for a in cmd if a.startswith("-p="))
+            if "PARENT_ACK" in prompt_arg:
+                res = "PARENT_ACK"
+            elif "NOT_AVAILABLE" in prompt_arg:
+                res = "NOT_AVAILABLE"
+            elif "NO_AGENTS_BLEED" in prompt_arg and cwd is not None:
+                # Simulate agy #237 workspace AGENTS.md inheritance without tool read.
+                agents_txt = (cwd / "AGENTS.md").read_text(encoding="utf-8")
+                marker = next(tok for tok in agents_txt.split() if tok.startswith("LCB_AGENTS_BLEED_MARKER_"))
+                res = f"BLEED:{marker}"
+            else:
+                res = "OK"
+            events = [
+                json.dumps({"event": "init", "conversation_id": "c1", "init": {"model": "claude-sonnet-5-5-medium"}}),
+                json.dumps({"event": "result", "result": {"conversation_id": "c1", "status": "SUCCESS", "response": res}}),
+            ]
+            return 0, "\n".join(events) + "\n", "", False
+        return run_eval._real_run_cmd(cmd, cwd=cwd, env=env, timeout=timeout)
+
+    monkeypatch.setattr(run_eval, "_real_run_cmd", run_eval.run_cmd, raising=False)
+    monkeypatch.setattr(run_eval, "run_cmd", fake_run_cmd)
+
+    rc = run_eval.main([
+        "--canary",
+        "--tasks-file",
+        str(tasks_file),
+        "--models",
+        "strong",
+        "--out",
+        str(out_file),
+    ])
+    assert rc == 0
+    data = json.loads(out_file.read_text(encoding="utf-8"))
+    assert data["goldfish_canary"]["passed"] is True
+    assert data["goldfish_canary"]["secret_leaked"] is False
+    assert data["agents_md_bleed_canary"]["probe_ok"] is True
+    assert data["agents_md_bleed_canary"]["agents_md_inherited"] is True
+    assert data["agents_md_bleed_canary"]["finding"] == "INHERITED_WORKSPACE_AGENTS_MD"
+    assert data["negative_mutation_canary"]["passed"] is True
+    assert all(data["negative_mutation_canary"]["checks"].values())

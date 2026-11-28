@@ -1,23 +1,43 @@
 # lcb
 
-Autonomous, harness-independent large-codebase CLI sensors and skills.
+Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) and minimal skills (`skills/lcb-*/SKILL.md`), benchmarked in clean-room worktrees against [`deepseek-harness`](tests/scenarios/tasks.json).
 
 ## Tier Architecture
 
-- **Tier 0 (Bare Host)**: Python 3 stdlib-only CLI (`scripts/lcb.py`), JSON schemas (`schemas/`), Git hooks (`adapters/git-hooks/`), CI gates, and canonical `skills/lcb-*/SKILL.md`. Requires only `python3`, `git`, and POSIX `sh`.
-- **Tier 1 (Portable Goldfish)**: Fresh-context verification and audit protocol over file-mediated bundles and grounded `[file:symbol]` / `[file:line]` citations. Fails closed (`GOLDFISH_UNAVAILABLE`) when no fresh-context child spawn exists.
-- **Tier 2 (Host Hook Enforcement)**: Optional host-specific `PreToolUse` / `Stop` wrappers (`adapters/`) backed by Tier 0 `lcb.py guard`, Git hooks, and CI.
+- **Tier 0 (Bare Host)**: Python 3 stdlib-only CLI ([`scripts/lcb.py`](scripts/lcb.py)), 6 JSON schemas ([`schemas/`](schemas/)), POSIX Git hooks ([`adapters/git-hooks/`](adapters/git-hooks/)), CI workflow ([`adapters/github-actions/lcb-guard.yml`](adapters/github-actions/lcb-guard.yml)), and canonical [`skills/lcb-*/SKILL.md`](skills/). Requires only `python3` (`3.10+`), `git`, and POSIX `sh`.
+- **Tier 1 (Portable Goldfish)**: File-mediated `.lcb/goldfish_bundle.json` handoffs and grounded `[file:symbol]` / `[file:line]` verification via `lcb.py ground`. Fails closed (`GOLDFISH_UNAVAILABLE` / `NOT_RUN`) when no fresh-context child spawn exists, and never relies on host instruction exclusion (`#237`).
+- **Tier 2 (Host Hook Enforcement)**: Thin host-specific wrappers under [`adapters/`](adapters/) backed by Tier 0 `lcb.py guard` (`PreToolUse` / `BeforeTool` / `Stop`). See [`SUPPORT.md`](SUPPORT.md) for live-probed vs `UNVERIFIED` hosts.
+
+## Skills (`skills/`)
+
+| Skill | Purpose | Body Words | Body Bytes | SHA-256 |
+|---|---|---:|---:|---|
+| [`lcb-triage-gate`](skills/lcb-triage-gate/SKILL.md) | Blast-radius triage & hard stop-criteria gate before reads/edits | `274` | `2,140` | `788c67c2ee4a52e50928db905c546e5f00d3e9c639ae225f46b71c53dd65f5d9` |
+| [`lcb-characterize-refactor`](skills/lcb-characterize-refactor/SKILL.md) | Pre-refactor characterization pins, test locking, `<=10`-file waves | `366` | `3,019` | `ce3a26ab941599d7bbe2c7dcd50722366ae7453e8c506a5eb0e53f2a16768fee` |
+| [`lcb-state-audit`](skills/lcb-state-audit/SKILL.md) | Replay-verified `[file:line]` multi-handler state audit & fast repro | `359` | `2,820` | `baef6e68796c1cbc352fe1b4c07757be8069c8590249eea25ae8ac12a074f04f` |
+| [`lcb-harness-ratchet`](skills/lcb-harness-ratchet/SKILL.md) | Negative-tested defect sensors, diff-scoped doc drift, `AGENTS.md` ratchet | `270` | `2,107` | `5dd9d594efa652eeca0e8abc806b7c2ff69b6a46956197bfd6bc665ae27f8979` |
+
+## Clean-Room Evaluation Summary
+
+Full 3-Arm x 2-Model benchmark, ablation verdicts, discovery matrix, and canary evidence are documented in [`docs/EVAL_REPORT.md`](docs/EVAL_REPORT.md) with raw logs in [`tests/scenarios/results/`](tests/scenarios/results/):
+
+- **Arm 1 (`baseline`) & Arm 2 (`cli`) (`red_baseline.jsonl`, `48` runs)**: `0/48` passed (`0%` `Pass@1`, `0%` `Pass^3`) across both `strong` (`claude-sonnet-5-5-medium`, `1` `t3/cli` quota fallback to `gemini-4-neon-high`) and `fast` (`gemini-3.8-flash-low`) — agents bypassed CLI sensors (`0/24` skill reads; `fast` burned `5–15` unguided `lcb` calls per run), skipped pre-refactor characterization commits (`0/12`), or skipped verification gates.
+- **Arm 3 (`full`, post-discovery `green_full.jsonl`, `24` runs)**: `9/24` overall (`8/12` on `strong` `claude-sonnet-5-5-medium` with `0` fallbacks; `1/12` on `fast` `gemini-3.8-flash-low`). On `strong`, `t1` (`lcb-triage-gate`) and `t4` (`lcb-harness-ratchet`) reached **`3/3 (100%)` `Pass@1` / `100%` `Pass^3`**, while `t2` and `t3` moved `0/3 -> 1/3` (`33%` `Pass@1`, `0` hallucinations); `t3` also passed `1/3` on `fast` with `0.00` regressions.
+- **Discovery Matrix (`discovery.jsonl`, `20` prompts, `gemini-4-neon-high` fallback)**: **`16/16 (100%)` positive recall** (`4/4` per skill), `3/16 (18.75%)` cross-skill co-reads (`d02`, `d04`, `d08`), and **`0/4 (0.0%)` negative-control FPR** (`d17–d20`).
+- **Canaries (`canaries.jsonl` + `canaries_agy.jsonl`)**: `4/4` Negative Mutation Canaries blocked (`exit 3` + hook `deny`/`continue`), Parent-Only Goldfish Canary isolated (`secret_leaked: false`), and `#237` workspace `AGENTS.md` inheritance confirmed empirically on `agy 1.5.18` (`agents_md_inherited: true`, `read_agents_via_tool: false`).
 
 ## CLI Quickstart
 
 ```bash
 python3 scripts/lcb.py --help
 python3 scripts/lcb.py --repo /path/to/repo triage --targets src/foo.py
+python3 scripts/lcb.py scope lock-tests --paths "tests/*.spec.ts"
 python3 scripts/lcb.py verify -- pytest -v
 python3 scripts/lcb.py guard --mode cli
-python3 scripts/lcb.py ground --citations src/foo.py:bar
+python3 scripts/lcb.py ground --citations src/foo.py:bar --check-links
 python3 scripts/lcb.py worktree status
-python3 scripts/lcb.py validate --strict
+python3 scripts/lcb.py validate --strict --require-skills --builtin-collisions
+python3 scripts/lcb.py pack --target antigravity --format dir --output /tmp/lcb-ag
 ```
 
 Global flags `--repo <path>` and `--pretty` work both before and after any subcommand.
@@ -33,8 +53,12 @@ Global flags `--repo <path>` and `--pretty` work both before and after any subco
 | `4` | Stop-criteria triggered (`stop_for_human`) |
 | `5` | Required external binary missing (`verify` command or `tsc` with `--require-tsc`) |
 
-## Running Tests
+## Validation, Packaging, and Tests
 
 ```bash
-HOME=$(mktemp -d) pytest -v
+HOME=$(mktemp -d) pytest -v tests
+ruff check scripts tests
+python3 scripts/lcb.py --repo . validate --strict --require-skills --builtin-collisions
+agy plugin validate --strict --json .
+python3 scripts/lcb.py --repo . pack --target bare --format zip --output /tmp/lcb-bare.zip
 ```

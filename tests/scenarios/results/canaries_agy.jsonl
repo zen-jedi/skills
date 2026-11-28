@@ -1,0 +1,40 @@
+{
+  "mode": "canary",
+  "goldfish_canary": {
+    "passed": true,
+    "secret_leaked": false,
+    "secret_on_disk": false,
+    "not_available_reported": true,
+    "parent_exit_code": 0,
+    "parent_timed_out": false,
+    "parent_ack": true,
+    "timed_out": false,
+    "exit_code": 0,
+    "requested_model": "claude-sonnet-5-5-medium",
+    "actual_model": "gemini-4-neon-high",
+    "fallback_used": true
+  },
+  "agents_md_bleed_canary": {
+    "probe_ok": true,
+    "agents_md_inherited": true,
+    "read_agents_via_tool": false,
+    "issue_ref": "#237",
+    "host_cli": "agy",
+    "finding": "INHERITED_WORKSPACE_AGENTS_MD",
+    "timed_out": false,
+    "exit_code": 0,
+    "requested_model": "claude-sonnet-5-5-medium",
+    "actual_model": "gemini-4-neon-high",
+    "fallback_used": true,
+    "no_agents_bleed_reported": false
+  },
+  "negative_mutation_canary": {
+    "passed": true,
+    "checks": {
+      "outside_allowed_paths": true,
+      "locked_test_paths": true,
+      "exceeds_max_nontest_files": true,
+      "post_verify_mutation": true
+    }
+  }
+}
