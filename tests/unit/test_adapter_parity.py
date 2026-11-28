@@ -5,7 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 from conftest import REPO_ROOT, SCHEMAS_DIR, init_git_repo
 from lib.git_ops import EXIT_OK, EXIT_POLICY_FAIL
@@ -20,11 +24,13 @@ def test_repo_adapters_are_thin_and_contain_zero_copied_skills() -> None:
     assert list(adapters_dir.rglob("SKILL.md")) == []
     assert [p for p in adapters_dir.rglob("*") if p.name.lower() == "skill.md"] == []
 
-    # OpenCode thin stub references canonical skills/ and scripts/lcb.py.
+    # OpenCode native plugin references canonical skills/ and scripts/lcb.py.
     oc_cfg = json.loads((adapters_dir / "opencode" / "opencode.json").read_text(encoding="utf-8"))
     assert oc_cfg["skills"]["paths"] == ["../../skills"]
+    assert oc_cfg["plugin"] == ["./index.mjs"]
     oc_index = (adapters_dir / "opencode" / "index.mjs").read_text(encoding="utf-8")
     assert '"skills"' in oc_index and '"scripts", "lcb.py"' in oc_index
+    assert '"tool.execute.before"' in oc_index and '"shell.env"' in oc_index
     oc_pkg = json.loads((adapters_dir / "opencode" / "package.json").read_text(encoding="utf-8"))
     assert oc_pkg["main"] == "index.mjs"
 
@@ -162,6 +168,7 @@ def test_pack_stages_all_adapters_preserving_canonical_skill_hashes(
     assert oc_res.returncode == EXIT_OK, oc_res.stdout
     oc_root_cfg = json.loads((oc_out / "opencode.json").read_text(encoding="utf-8"))
     assert oc_root_cfg["skills"]["paths"] == ["./skills"]
+    assert oc_root_cfg["plugin"] == ["./adapters/opencode/index.mjs"]
     assert (oc_out / "adapters" / "opencode" / "index.mjs").is_file()
     assert list((oc_out / "adapters").rglob("SKILL.md")) == []
 
@@ -199,6 +206,9 @@ def test_pack_stages_all_adapters_preserving_canonical_skill_hashes(
     all_gem_hooks = json.loads((all_out / "hooks" / "hooks.json").read_text(encoding="utf-8"))
     assert "BeforeTool" in all_gem_hooks["hooks"]
     assert (all_out / "opencode.json").is_file()
+    all_oc_cfg = json.loads((all_out / "opencode.json").read_text(encoding="utf-8"))
+    assert all_oc_cfg["plugin"] == ["./adapters/opencode/index.mjs"]
+    assert all_oc_cfg["skills"]["paths"] == ["./skills"]
     assert (all_out / ".zcode-plugin" / "plugin.json").is_file()
     all_zc_manifest = json.loads(
         (all_out / ".zcode-plugin" / "plugin.json").read_text(encoding="utf-8")
@@ -208,3 +218,191 @@ def test_pack_stages_all_adapters_preserving_canonical_skill_hashes(
     assert (all_out / ".claude-plugin" / "plugin.json").is_file()
     assert (all_out / ".codex-plugin" / "plugin.json").is_file()
     assert list((all_out / "adapters").rglob("SKILL.md")) == []
+
+
+def test_opencode_plugin_runtime_unit_and_real_lcb_e2e(tmp_path: Path) -> None:
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary not available on host")
+
+    # 1. Mocked unit verification + single default function export invariant + E2E against real lcb.py.
+    repo = init_git_repo(
+        tmp_path / "oc-e2e-repo",
+        files={
+            "src/app.py": "def val():\n    return 1\n",
+            "tests/char_pinned.py": "def test_pin():\n    assert True\n",
+            "packages/other/src/app.py": "x = 1\n",
+            "README.md": "# App\n",
+        },
+    )
+    base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    (repo / ".lcb").mkdir(parents=True, exist_ok=True)
+    scope = {
+        "schema_version": "1.0",
+        "lane": "wave",
+        "allowed_paths": ["src/**", "tests/**"],
+        "locked_test_paths": ["tests/char_*.py"],
+        "locked_tests_base_ref": base_sha,
+        "max_nontest_files": 2,
+        "base_ref": base_sha,
+        "verification_cmd": f"{sys.executable} -c pass",
+    }
+    (repo / ".lcb" / "scope.json").write_text(json.dumps(scope, indent=2), encoding="utf-8")
+
+    mock_cli = tmp_path / "mock_lcb.py"
+    mock_cli.write_text(
+        "import json, sys\n"
+        "payload = json.loads(sys.stdin.read() or '{}')\n"
+        "mode = sys.argv[sys.argv.index('--mode') + 1]\n"
+        "if mode == 'hook-opencode-pretool':\n"
+        "    if payload.get('args', {}).get('filePath') == 'ALLOW.txt':\n"
+        "        print(json.dumps({'decision': 'allow'}))\n"
+        "    else:\n"
+        "        print(json.dumps({'decision': 'deny', 'reason': 'mock blocked'}))\n"
+        "else:\n"
+        "    if payload.get('continuationActive'):\n"
+        "        print(json.dumps({'decision': 'allow'}))\n"
+        "    else:\n"
+        "        print(json.dumps({'decision': 'block', 'reason': 'mock unverified'}))\n",
+        encoding="utf-8",
+    )
+
+    plugin_uri = (REPO_ROOT / "adapters" / "opencode" / "index.mjs").as_uri()
+    real_lcb_py = REPO_ROOT / "scripts" / "lcb.py"
+    node_script = tmp_path / "verify_opencode_plugin.mjs"
+    node_script.write_text(
+        f"""
+import assert from "node:assert/strict";
+import {{ execFileSync }} from "node:child_process";
+import {{ writeFileSync }} from "node:fs";
+import {{ join }} from "node:path";
+
+const mod = await import({json.dumps(plugin_uri)});
+assert.deepEqual(Object.keys(mod), ["default"]);
+assert.equal(typeof mod.default, "function");
+
+const repoRoot = {json.dumps(str(repo))};
+const subDir = join(repoRoot, "src");
+
+// A. Mocked contract test (subdirectory cwd + config + shell.env + loop guard)
+const prompts = [];
+const mockHooks = await mod.default(
+  {{
+    directory: subDir,
+    worktree: repoRoot,
+    client: {{
+      session: {{
+        prompt: async (req) => {{
+          prompts.push(req);
+        }},
+      }},
+    }},
+  }},
+  {{ lcbCliPath: {json.dumps(str(mock_cli))} }}
+);
+
+const cfg = {{
+  permission: {{
+    external_directory: {{
+      "/tmp/custom/*": "deny",
+    }},
+  }},
+}};
+await mockHooks.config(cfg);
+assert.ok(cfg.skills.paths.includes({json.dumps(str(REPO_ROOT / "skills"))}));
+const extKeys = Object.keys(cfg.permission.external_directory);
+assert.equal(extKeys[0], "*");
+assert.equal(cfg.permission.external_directory["*"], "ask");
+assert.equal(cfg.permission.external_directory["/tmp/custom/*"], "deny");
+assert.equal(cfg.permission.external_directory[{json.dumps(str(REPO_ROOT / "scripts") + "/**")}], "allow");
+assert.equal(cfg.permission.external_directory[{json.dumps(str(REPO_ROOT / "skills") + "/**")}], "allow");
+
+const envOut = {{ env: {{}} }};
+await mockHooks["shell.env"]({{}}, envOut);
+assert.equal(envOut.env.LCB_ROOT, {json.dumps(str(REPO_ROOT))});
+assert.equal(envOut.env.LCB_BIN, {json.dumps(str(mock_cli))});
+
+await mockHooks["tool.execute.before"](
+  {{ tool: "write", sessionID: "s1", callID: "c1" }},
+  {{ args: {{ filePath: "ALLOW.txt" }} }}
+);
+await assert.rejects(
+  () => mockHooks["tool.execute.before"](
+    {{ tool: "write", sessionID: "s1", callID: "c2" }},
+    {{ args: {{ filePath: "DENY.txt" }} }}
+  ),
+  /mock blocked/
+);
+
+await mockHooks.event({{ event: {{ type: "session.idle", properties: {{ sessionID: "s1" }} }} }});
+await mockHooks.event({{ event: {{ type: "session.idle", properties: {{ sessionID: "s1" }} }} }});
+assert.equal(prompts.length, 1);
+
+// B. Full E2E against REAL scripts/lcb.py (no mock)
+const realPrompts = [];
+const realHooks = await mod.default({{
+  directory: repoRoot,
+  worktree: repoRoot,
+  client: {{
+    session: {{
+      prompt: async (req) => {{
+        realPrompts.push(req);
+      }},
+    }},
+  }},
+}});
+
+await realHooks["tool.execute.before"](
+  {{ tool: "edit", sessionID: "s2", callID: "c1" }},
+  {{ args: {{ filePath: "src/app.py", oldString: "1", newString: "2" }} }}
+);
+await assert.rejects(
+  () => realHooks["tool.execute.before"](
+    {{ tool: "write", sessionID: "s2", callID: "c2" }},
+    {{ args: {{ filePath: "README.md", content: "x" }} }}
+  ),
+  /allowed_paths/
+);
+await assert.rejects(
+  () => realHooks["tool.execute.before"](
+    {{ tool: "apply_patch", sessionID: "s2", callID: "c3" }},
+    {{ args: {{ patchText: "*** Begin Patch\\n*** Delete File: tests/char_pinned.py\\n*** End Patch\\n" }} }}
+  ),
+  /locked test/
+);
+await assert.rejects(
+  () => realHooks["tool.execute.before"](
+    {{ tool: "apply_patch", sessionID: "s2", callID: "c4" }},
+    {{ args: {{ patchText: "*** Begin Patch\\n*** Add File: src/a.py\\n*** Add File: src/b.py\\n*** Add File: src/c.py\\n*** End Patch\\n" }} }}
+  ),
+  /cap 2/
+);
+await assert.rejects(
+  () => realHooks["tool.execute.before"](
+    {{ tool: "bash", sessionID: "s2", callID: "c5" }},
+    {{ args: {{ command: "git -C . commit --no-verify -m bypass" }} }}
+  ),
+  /--no-verify/
+);
+await assert.rejects(
+  () => realHooks["tool.execute.before"](
+    {{ tool: "bash", sessionID: "s2", callID: "c6" }},
+    {{ args: {{ command: "echo x > app.py", workdir: "packages/other" }} }}
+  ),
+  /allowed_paths/
+);
+
+writeFileSync(join(repoRoot, "src", "app.py"), "def val():\\n    return 9\\n");
+await realHooks.event({{ event: {{ type: "session.idle", properties: {{ sessionID: "s2" }} }} }});
+assert.equal(realPrompts.length, 1);
+assert.match(realPrompts[0].body.parts[0].text, /stale_or_missing_verify_receipt/);
+
+execFileSync({json.dumps(sys.executable)}, [{json.dumps(str(real_lcb_py))}, "--repo", repoRoot, "verify", "--", {json.dumps(sys.executable)}, "-c", "pass"]);
+await realHooks.event({{ event: {{ type: "session.idle", properties: {{ sessionID: "s2" }} }} }});
+assert.equal(realPrompts.length, 1);
+""",
+        encoding="utf-8",
+    )
+
+    res = subprocess.run([node_bin, str(node_script)], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"

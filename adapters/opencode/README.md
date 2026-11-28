@@ -1,12 +1,19 @@
-# OpenCode Adapter (Thin Single-Source Stub)
+# OpenCode Adapter (Native Plugin + Single-Source Skills)
 
-This adapter configures OpenCode to discover canonical skills directly from `../../skills/` and run CLI sensors via `../../scripts/lcb.py`.
+Thin native OpenCode `1.19.3` plugin adapter referencing canonical `../../skills/` and `../../scripts/lcb.py` with zero copied skills or npm dependencies.
 
-Zero `SKILL.md` files or duplicated skill prose live under `adapters/opencode/`.
+## Hooks & Configuration
 
-## Usage
+- `opencode.json` registers the plugin (`./index.mjs` at repo adapter root, rewritten to `./adapters/opencode/index.mjs` in packed bundles) and canonical `skills.paths`.
+- `index.mjs` exports only `default async function lcbOpenCodePlugin(ctx, options)` (strict OpenCode function-only export contract) returning:
+  - `config(cfg)`: registers `skills/` and appends narrow `permission.external_directory` allow rules for `scripts/**` and `skills/**`.
+  - `"shell.env"`: exports `LCB_ROOT` and `LCB_BIN`.
+  - `"tool.execute.before"`: invokes `python3 scripts/lcb.py guard --mode hook-opencode-pretool` when `.lcb/scope.json` is active and throws on deny (`write`, `edit`, `apply_patch`, `multiedit`, `notebook_edit`, `bash`).
+  - `event` (`session.idle`): runs `guard --mode hook-opencode-stop` with loop guard and prompts the active session if unverified violations remain.
 
-- From the repository root or a packed bundle (`python3 scripts/lcb.py pack --target opencode --output <new_dir>`):
-  - `opencode.json` registers canonical `skills/` via `skills.paths`.
-  - `index.mjs` resolves `../../skills` and `../../scripts/lcb.py` dynamically.
-  - CLI enforcement delegates directly to `python3 scripts/lcb.py`.
+## Packaging & Inspection
+
+```bash
+python3 scripts/lcb.py pack --target opencode --format dir --output /tmp/lcb-oc
+(cd /tmp/lcb-oc && HOME=$(mktemp -d) opencode debug config && opencode debug skill)
+```

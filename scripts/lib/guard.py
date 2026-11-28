@@ -43,10 +43,12 @@ _WRITE_TOOLS = frozenset(
     }
 )
 _ZCODE_WRITE_TOOLS = frozenset({"write", "edit", "notebookedit"})
-_ZCODE_PATCH_TOOLS = frozenset({"applypatch", "apply_patch"})
+_PATCH_TOOLS = frozenset({"applypatch", "apply_patch", "patch"})
+_ZCODE_PATCH_TOOLS = _PATCH_TOOLS
 _ZCODE_SHELL_TOOLS = frozenset({"bash", "run_command"})
-_PATH_ARG_KEYS = ("Path", "path", "file_path", "notebook_path", "TargetFile", "target_file")
-_APPLY_PATCH_TEXT_KEYS = ("patch", "input", "diff", "patch_text", "raw_patch")
+_OPENCODE_MULTIEDIT_TOOLS = frozenset({"multiedit"})
+_PATH_ARG_KEYS = ("Path", "path", "file_path", "filePath", "notebook_path", "TargetFile", "target_file")
+_APPLY_PATCH_TEXT_KEYS = ("patchText", "patch", "input", "diff", "patch_text", "raw_patch")
 _APPLY_PATCH_HEADER_RE = re.compile(r"^\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to):\s*(.+?)\s*$")
 _UNIFIED_DIFF_HEADER_RE = re.compile(r"^(?:\+\+\+|---)\s+(.+?)\s*$")
 _REQUIRED_SCOPE_KEYS = ("lane", "allowed_paths", "locked_test_paths", "max_nontest_files", "base_ref")
@@ -1351,6 +1353,208 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _extract_multiedit_targets(tool_input: dict[str, Any]) -> list[str]:
+    """Extract unique target file paths in order from OpenCode multiedit input."""
+    targets: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: Any) -> None:
+        if isinstance(raw, str):
+            cleaned = raw.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                targets.append(cleaned)
+
+    for key in _PATH_ARG_KEYS:
+        _add(tool_input.get(key))
+
+    edits = tool_input.get("edits")
+    if isinstance(edits, list):
+        for item in edits:
+            if isinstance(item, dict):
+                for key in _PATH_ARG_KEYS:
+                    _add(item.get(key))
+
+    return targets
+
+
+def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
+    pretty = bool(getattr(args, "pretty", False))
+    payload, stdin_err = _read_hook_stdin()
+    if stdin_err is not None:
+        json_emit({"decision": "deny", "reason": stdin_err}, pretty=pretty)
+        return EXIT_OK
+
+    cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+    try:
+        root, scope_file, base_cwd = _resolve_hook_repo_and_scope(cwd_raw, args.repo, args.scope)
+    except LcbError as exc:
+        json_emit({"decision": "deny", "reason": exc.message}, pretty=pretty)
+        return EXIT_OK
+
+    if root is None or scope_file is None:
+        json_emit({"decision": "allow"}, pretty=pretty)
+        return EXIT_OK
+
+    try:
+        scope = _load_and_validate_scope(scope_file)
+    except LcbError as exc:
+        json_emit({"decision": "deny", "reason": exc.message}, pretty=pretty)
+        return EXIT_OK
+
+    tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    raw_tool_name = payload.get("tool")
+    if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
+        raw_tool_name = payload.get("tool_name")
+    if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
+        raw_tool_name = payload.get("toolName")
+    if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
+        raw_tool_name = tool_call.get("name")
+    if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
+        json_emit(
+            {"decision": "deny", "reason": "Missing hook tool payload while LCB scope lock is active"},
+            pretty=pretty,
+        )
+        return EXIT_OK
+    tool_name = raw_tool_name.strip().lower()
+
+    raw_tool_input = payload.get("args")
+    if not isinstance(raw_tool_input, dict):
+        raw_tool_input = payload.get("tool_input")
+    if not isinstance(raw_tool_input, dict):
+        raw_tool_input = payload.get("toolInput")
+    if not isinstance(raw_tool_input, dict):
+        raw_tool_input = tool_call.get("args")
+    tool_input: dict[str, Any] = raw_tool_input if isinstance(raw_tool_input, dict) else {}
+
+    try:
+        effective_base = args.base_ref if args.base_ref is not None else str(scope["base_ref"])
+        working_changed = _collect_working_changes(root)
+        committed_changed = _collect_diff_changes(root, effective_base)
+    except LcbError as exc:
+        json_emit({"decision": "deny", "reason": exc.message}, pretty=pretty)
+        return EXIT_OK
+    existing_nontest = {p for p in (working_changed | committed_changed) if not is_test_path(p)}
+
+    denial: str | None = None
+    if tool_name in _ZCODE_WRITE_TOOLS or tool_name in _WRITE_TOOLS:
+        target_val: str | None = None
+        for key in _PATH_ARG_KEYS:
+            val = tool_input.get(key)
+            if isinstance(val, str) and val.strip():
+                target_val = val.strip()
+                break
+        if target_val is None:
+            denial = f"Missing target path argument for write tool '{tool_name}'"
+        else:
+            denial = _check_proposed_write(root, base_cwd, scope, target_val, existing_nontest)
+    elif tool_name in _OPENCODE_MULTIEDIT_TOOLS:
+        targets = _extract_multiedit_targets(tool_input)
+        if not targets:
+            denial = f"Unable to determine target path(s) for multiedit tool '{tool_name}'"
+        else:
+            prospective_nontest = set(existing_nontest)
+            for target in targets:
+                denial = _check_proposed_write(root, base_cwd, scope, target, prospective_nontest)
+                if denial is not None:
+                    break
+                rel, _err = _resolve_hook_target_rel(root, base_cwd, target)
+                if rel is not None and not is_test_path(rel):
+                    prospective_nontest.add(rel)
+    elif tool_name in _PATCH_TOOLS:
+        targets = _extract_apply_patch_targets(tool_input)
+        if not targets:
+            denial = f"Unable to determine target path(s) for patch tool '{tool_name}'"
+        else:
+            prospective_nontest = set(existing_nontest)
+            for target in targets:
+                denial = _check_proposed_write(root, base_cwd, scope, target, prospective_nontest)
+                if denial is not None:
+                    break
+                rel, _err = _resolve_hook_target_rel(root, base_cwd, target)
+                if rel is not None and not is_test_path(rel):
+                    prospective_nontest.add(rel)
+    elif tool_name in _ZCODE_SHELL_TOOLS:
+        cmd_line = ""
+        for key in ("command", "CommandLine", "cmd"):
+            val = tool_input.get(key)
+            if isinstance(val, str) and val.strip():
+                cmd_line = val
+                break
+        bash_cwd = base_cwd
+        raw_workdir = tool_input.get("workdir")
+        if isinstance(raw_workdir, str) and raw_workdir.strip():
+            wd = raw_workdir.strip()
+            wd_path = Path(wd) if Path(wd).is_absolute() else (base_cwd / wd)
+            bash_cwd = wd_path.resolve(strict=False)
+        denial = _check_run_command(root, bash_cwd, scope, cmd_line, existing_nontest)
+
+    if denial is not None:
+        json_emit({"decision": "deny", "reason": denial}, pretty=pretty)
+    else:
+        json_emit({"decision": "allow"}, pretty=pretty)
+    return EXIT_OK
+
+
+def _handle_hook_opencode_stop(args: argparse.Namespace) -> int:
+    pretty = bool(getattr(args, "pretty", False))
+    payload, stdin_err = _read_hook_stdin()
+    if stdin_err is not None:
+        json_emit(
+            {"decision": "block", "reason": f"LCB guard check failed: {stdin_err}"},
+            pretty=pretty,
+        )
+        return EXIT_OK
+    if (
+        payload.get("continuationActive") is True
+        or payload.get("stop_hook_active") is True
+        or payload.get("stopHookActive") is True
+    ):
+        json_emit({"decision": "allow"}, pretty=pretty)
+        return EXIT_OK
+
+    cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+    try:
+        root, scope_file, _base_cwd = _resolve_hook_repo_and_scope(cwd_raw, args.repo, args.scope)
+    except LcbError as exc:
+        json_emit(
+            {"decision": "block", "reason": f"LCB guard check failed: {exc.message}"},
+            pretty=pretty,
+        )
+        return EXIT_OK
+
+    if root is None or scope_file is None:
+        json_emit({"decision": "allow"}, pretty=pretty)
+        return EXIT_OK
+
+    try:
+        report, code = _evaluate_guard(
+            root,
+            scope_rel_or_abs=args.scope,
+            receipt_rel_or_abs=args.receipt,
+            base_ref_override=args.base_ref,
+            mode="hook-opencode-stop",
+            no_require_verify=bool(args.no_require_verify),
+        )
+    except LcbError as exc:
+        json_emit(
+            {"decision": "block", "reason": f"LCB guard check failed: {exc.message}"},
+            pretty=pretty,
+        )
+        return EXIT_OK
+
+    if code == EXIT_OK:
+        json_emit({"decision": "allow"}, pretty=pretty)
+        return EXIT_OK
+
+    summary = "; ".join(f"{v['code']}: {v['message']}" for v in report["violations"])
+    json_emit(
+        {"decision": "block", "reason": f"LCB guard blocked stop: {summary}"},
+        pretty=pretty,
+    )
+    return EXIT_OK
+
+
 def _handle_guard(args: argparse.Namespace) -> int:
     if args.mode == "hook-pretool":
         return _handle_hook_pretool(args)
@@ -1360,6 +1564,10 @@ def _handle_guard(args: argparse.Namespace) -> int:
         return _handle_hook_zcode_pretool(args)
     if args.mode == "hook-zcode-stop":
         return _handle_hook_zcode_stop(args)
+    if args.mode == "hook-opencode-pretool":
+        return _handle_hook_opencode_pretool(args)
+    if args.mode == "hook-opencode-stop":
+        return _handle_hook_opencode_stop(args)
 
     root = repo_root(args.repo)
     report, code = _evaluate_guard(
@@ -1438,6 +1646,8 @@ def register_subparsers(subparsers: Any) -> None:
             "hook-stop",
             "hook-zcode-pretool",
             "hook-zcode-stop",
+            "hook-opencode-pretool",
+            "hook-opencode-stop",
         ],
         default="cli",
         help="Enforcement surface mode (default: cli)",

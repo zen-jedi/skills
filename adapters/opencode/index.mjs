@@ -1,29 +1,177 @@
+import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ADAPTER_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(ADAPTER_DIR, "..", "..");
-
-export const skillsDir = existsSync(resolve(REPO_ROOT, "skills"))
-  ? resolve(REPO_ROOT, "skills")
+const PACKAGE_ROOT = resolve(ADAPTER_DIR, "..", "..");
+const SKILLS_DIR = existsSync(resolve(PACKAGE_ROOT, "skills"))
+  ? resolve(PACKAGE_ROOT, "skills")
   : resolve(ADAPTER_DIR, "skills");
+const SCRIPTS_DIR = resolve(PACKAGE_ROOT, "scripts");
+const LCB_CLI_PATH = resolve(PACKAGE_ROOT, "scripts", "lcb.py");
 
-export const lcbCliPath = resolve(REPO_ROOT, "scripts", "lcb.py");
+const GUARDED_TOOLS = new Set([
+  "write",
+  "edit",
+  "apply_patch",
+  "applypatch",
+  "patch",
+  "multiedit",
+  "notebook_edit",
+  "notebookedit",
+  "bash",
+  "run_command",
+]);
 
-export async function server() {
+function hasActiveScope(startDir) {
+  if (!startDir || typeof startDir !== "string") {
+    return false;
+  }
+  let cur = resolve(startDir);
+  while (true) {
+    if (existsSync(join(cur, ".lcb", "scope.json"))) {
+      return true;
+    }
+    if (existsSync(join(cur, ".git"))) {
+      return false;
+    }
+    const parent = dirname(cur);
+    if (parent === cur) {
+      return false;
+    }
+    cur = parent;
+  }
+}
+
+function runGuard(cliPath, mode, payload) {
+  try {
+    const stdout = execFileSync("python3", [cliPath, "guard", "--mode", mode], {
+      input: JSON.stringify(payload),
+      encoding: "utf8",
+      timeout: 15000,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const parsed = JSON.parse(stdout);
+    if (parsed && typeof parsed === "object" && typeof parsed.decision === "string") {
+      return parsed;
+    }
+    return {
+      decision: "deny",
+      reason: `LCB guard (${mode}) returned malformed payload`,
+    };
+  } catch (err) {
+    const rawOut = err && typeof err.stdout === "string" ? err.stdout.trim() : "";
+    if (rawOut.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(rawOut);
+        if (parsed && typeof parsed === "object" && typeof parsed.decision === "string") {
+          return parsed;
+        }
+      } catch {
+        // fall through to fail-closed deny
+      }
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      decision: "deny",
+      reason: `LCB guard (${mode}) execution failed: ${detail}`,
+    };
+  }
+}
+
+export default async function lcbOpenCodePlugin(ctx = {}, options = {}) {
+  const cliPath =
+    typeof options?.lcbCliPath === "string" && options.lcbCliPath.trim()
+      ? resolve(options.lcbCliPath)
+      : LCB_CLI_PATH;
+  const baseCwd = ctx?.directory || ctx?.worktree || process.cwd();
+  const stopNotified = new Set();
+
   return {
-    async config(input) {
-      input.skills ??= {};
-      input.skills.paths ??= [];
-      if (!input.skills.paths.includes(skillsDir)) {
-        input.skills.paths.push(skillsDir);
+    async config(cfg) {
+      cfg.skills ??= {};
+      cfg.skills.paths ??= [];
+      if (!cfg.skills.paths.includes(SKILLS_DIR)) {
+        cfg.skills.paths.push(SKILLS_DIR);
+      }
+
+      if (typeof cfg.permission !== "string") {
+        cfg.permission ??= {};
+        if (typeof cfg.permission.external_directory !== "string") {
+          const existing =
+            cfg.permission.external_directory &&
+            typeof cfg.permission.external_directory === "object"
+              ? cfg.permission.external_directory
+              : {};
+          cfg.permission.external_directory = {
+            "*": "ask",
+            ...existing,
+            [`${SCRIPTS_DIR}/*`]: "allow",
+            [`${SCRIPTS_DIR}/**`]: "allow",
+            [`${SKILLS_DIR}/*`]: "allow",
+            [`${SKILLS_DIR}/**`]: "allow",
+          };
+        }
+      }
+    },
+
+    "shell.env": async (_input, output) => {
+      output.env ??= {};
+      output.env.LCB_ROOT = PACKAGE_ROOT;
+      output.env.LCB_BIN = cliPath;
+    },
+
+    "tool.execute.before": async (input, output) => {
+      const tool = String(input?.tool || "")
+        .trim()
+        .toLowerCase();
+      if (!GUARDED_TOOLS.has(tool)) {
+        return;
+      }
+      const cwd = ctx?.directory || ctx?.worktree || process.cwd();
+      if (!hasActiveScope(cwd)) {
+        return;
+      }
+      const res = runGuard(cliPath, "hook-opencode-pretool", {
+        cwd,
+        tool,
+        args:
+          output?.args && typeof output.args === "object" && !Array.isArray(output.args)
+            ? output.args
+            : {},
+      });
+      if (res.decision !== "allow") {
+        throw new Error(res.reason || `LCB guard blocked tool '${tool}'`);
+      }
+    },
+
+    event: async ({ event }) => {
+      if (event?.type !== "session.idle") {
+        return;
+      }
+      const cwd = ctx?.directory || ctx?.worktree || baseCwd;
+      if (!hasActiveScope(cwd)) {
+        return;
+      }
+      const sessionID = event?.properties?.sessionID || event?.sessionID || "default";
+      const res = runGuard(cliPath, "hook-opencode-stop", {
+        cwd,
+        continuationActive: stopNotified.has(sessionID),
+      });
+      if (res.decision === "block") {
+        stopNotified.add(sessionID);
+        if (typeof ctx?.client?.session?.prompt === "function" && sessionID !== "default") {
+          await ctx.client.session
+            .prompt({
+              path: { id: sessionID },
+              body: { parts: [{ type: "text", text: res.reason }] },
+            })
+            .catch(() => {});
+        }
+      } else {
+        stopNotified.delete(sessionID);
       }
     },
   };
 }
-
-export default {
-  id: "lcb",
-  server,
-};

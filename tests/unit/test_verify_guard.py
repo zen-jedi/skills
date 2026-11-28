@@ -1113,3 +1113,158 @@ def test_redteam_hook_pretool_and_stop_hardening(temp_repo: Path, run_lcb, tmp_p
 
     # Keep tmp_path fixture referenced cleanly.
     assert tmp_path.exists()
+
+
+def test_hook_opencode_pretool_and_stop(temp_repo: Path, run_lcb) -> None:
+    (temp_repo / "packages" / "other" / "src").mkdir(parents=True, exist_ok=True)
+    (temp_repo / "packages" / "other" / "src" / "app.py").write_text("y = 1\n", encoding="utf-8")
+    (temp_repo / "notebooks").mkdir(parents=True, exist_ok=True)
+    (temp_repo / "tests").mkdir(parents=True, exist_ok=True)
+    (temp_repo / "tests" / "char_pinned.py").write_text("assert True\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(temp_repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(temp_repo), "commit", "-m", "seed opencode fixtures"], check=True)
+
+    # 1. Without active scope -> allow & allow on stop.
+    no_scope_pre = run_lcb(
+        "guard",
+        "--mode",
+        "hook-opencode-pretool",
+        stdin=json.dumps({"cwd": str(temp_repo), "tool": "write", "args": {"filePath": "README.md"}}),
+    )
+    assert no_scope_pre.returncode == EXIT_OK
+    assert json.loads(no_scope_pre.stdout) == {"decision": "allow"}
+
+    no_scope_stop = run_lcb(
+        "guard",
+        "--mode",
+        "hook-opencode-stop",
+        stdin=json.dumps({"cwd": str(temp_repo), "continuationActive": False}),
+    )
+    assert no_scope_stop.returncode == EXIT_OK
+    assert json.loads(no_scope_stop.stdout) == {"decision": "allow"}
+
+    # 2. Malformed stdin JSON -> deny (pretool) and block (stop).
+    bad_pre = run_lcb("--repo", str(temp_repo), "guard", "--mode", "hook-opencode-pretool", stdin="{bad")
+    assert bad_pre.returncode == EXIT_OK
+    assert json.loads(bad_pre.stdout)["decision"] == "deny"
+
+    bad_stop = run_lcb("--repo", str(temp_repo), "guard", "--mode", "hook-opencode-stop", stdin="{bad")
+    assert bad_stop.returncode == EXIT_OK
+    assert json.loads(bad_stop.stdout)["decision"] == "block"
+
+    # 3. With active scope: missing tool fails closed; write/edit/apply_patch/multiedit/bash checked.
+    _write_scope(
+        temp_repo,
+        allowed_paths=["src/**", "tests/**", "notebooks/**"],
+        locked_test_paths=["tests/char_*.py"],
+        max_nontest_files=2,
+        lane="wave",
+        verification_cmd=f"{sys.executable} -c pass",
+    )
+
+    for empty_payload in ("", json.dumps({"cwd": str(temp_repo)}), json.dumps({"cwd": str(temp_repo), "tool": ""})):
+        res_empty = run_lcb("--repo", str(temp_repo), "guard", "--mode", "hook-opencode-pretool", stdin=empty_payload)
+        assert res_empty.returncode == EXIT_OK
+        assert json.loads(res_empty.stdout)["decision"] == "deny", empty_payload
+
+    allowed_cases = [
+        ("write", {"filePath": "src/app.py"}),
+        ("edit", {"filePath": "src/app.py", "oldString": "1", "newString": "2"}),
+        ("notebook_edit", {"notebook_path": "notebooks/demo.ipynb"}),
+        ("read", {"filePath": "README.md"}),
+        (
+            "apply_patch",
+            {
+                "patchText": (
+                    "*** Begin Patch\n"
+                    "*** Update File: src/app.py\n"
+                    "@@\n-x = 1\n+x = 2\n"
+                    "*** Add File: tests/test_new.py\n"
+                    "+def test_ok(): pass\n"
+                    "*** End Patch\n"
+                )
+            },
+        ),
+        ("multiedit", {"edits": [{"filePath": "src/app.py"}, {"filePath": "src/second.py"}]}),
+        ("bash", {"command": "echo hi > app.py", "workdir": "src"}),
+        ("bash", {"command": "pytest -v"}),
+    ]
+    for tool_name, tool_args in allowed_cases:
+        res = run_lcb(
+            "guard",
+            "--mode",
+            "hook-opencode-pretool",
+            stdin=json.dumps({"cwd": str(temp_repo), "tool": tool_name, "args": tool_args}),
+        )
+        assert res.returncode == EXIT_OK
+        assert json.loads(res.stdout) == {"decision": "allow"}, (tool_name, tool_args)
+
+    denied_cases = [
+        ("write_oos", "write", {"filePath": "README.md"}),
+        ("edit_locked", "edit", {"filePath": "tests/char_pinned.py"}),
+        ("write_lcb", "write", {"filePath": ".lcb/scope.json"}),
+        ("write_missing_path", "write", {}),
+        ("apply_patch_locked", "apply_patch", {"patchText": "*** Begin Patch\n*** Delete File: tests/char_pinned.py\n*** End Patch\n"}),
+        (
+            "apply_patch_cap_exceed",
+            "apply_patch",
+            {
+                "patchText": (
+                    "*** Begin Patch\n"
+                    "*** Add File: src/m1.py\n"
+                    "*** Add File: src/m2.py\n"
+                    "*** Add File: src/m3.py\n"
+                    "*** End Patch\n"
+                )
+            },
+        ),
+        ("apply_patch_empty", "apply_patch", {"patchText": ""}),
+        (
+            "multiedit_cap_exceed",
+            "multiedit",
+            {"edits": [{"filePath": "src/m1.py"}, {"filePath": "src/m2.py"}, {"filePath": "src/m3.py"}]},
+        ),
+        ("multiedit_locked", "multiedit", {"edits": [{"filePath": "src/m1.py"}, {"filePath": "tests/char_pinned.py"}]}),
+        ("multiedit_empty", "multiedit", {"edits": []}),
+        ("bash_oos_workdir", "bash", {"command": "echo x > src/app.py", "workdir": "packages/other"}),
+        ("bash_git_no_verify", "bash", {"command": "git -C . commit --no-verify -m x"}),
+    ]
+    for label, tool_name, tool_args in denied_cases:
+        res = run_lcb(
+            "guard",
+            "--mode",
+            "hook-opencode-pretool",
+            stdin=json.dumps({"cwd": str(temp_repo), "tool": tool_name, "args": tool_args}),
+        )
+        assert res.returncode == EXIT_OK
+        out = json.loads(res.stdout)
+        assert out["decision"] == "deny" and out.get("reason"), (label, out)
+
+    # 4. hook-opencode-stop: unverified edit -> block; continuationActive=True -> allow; verified -> allow.
+    (temp_repo / "src" / "app.py").write_text("x = 99\n", encoding="utf-8")
+    blocked_stop = run_lcb(
+        "guard",
+        "--mode",
+        "hook-opencode-stop",
+        stdin=json.dumps({"cwd": str(temp_repo), "continuationActive": False}),
+    )
+    blocked_out = json.loads(blocked_stop.stdout)
+    assert blocked_out["decision"] == "block"
+    assert "stale_or_missing_verify_receipt" in blocked_out["reason"]
+
+    cont_stop = run_lcb(
+        "guard",
+        "--mode",
+        "hook-opencode-stop",
+        stdin=json.dumps({"cwd": str(temp_repo), "continuationActive": True}),
+    )
+    assert json.loads(cont_stop.stdout) == {"decision": "allow"}
+
+    assert run_lcb("--repo", str(temp_repo), "verify", "--", sys.executable, "-c", "pass").returncode == EXIT_OK
+    verified_stop = run_lcb(
+        "guard",
+        "--mode",
+        "hook-opencode-stop",
+        stdin=json.dumps({"cwd": str(temp_repo), "continuationActive": False}),
+    )
+    assert json.loads(verified_stop.stdout) == {"decision": "allow"}

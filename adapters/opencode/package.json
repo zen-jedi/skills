@@ -1,7 +1,7 @@
 {
   "name": "lcb-opencode",
   "version": "0.1.0",
-  "description": "Thin OpenCode adapter referencing canonical skills/ and scripts/lcb.py.",
+  "description": "Native OpenCode plugin adapter wiring config, shell.env, tool.execute.before, and session.idle hooks to canonical skills/ and scripts/lcb.py.",
   "type": "module",
   "main": "index.mjs",
   "license": "Apache-2.0"
