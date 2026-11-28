@@ -1,6 +1,6 @@
 ---
 name: lcb-characterize-refactor
-description: Use when modifying, refactoring, extracting, or migrating coupled existing code across >3 files where tests do not pin callers or hidden runtime dependencies exist. Do NOT use for isolated greenfield helpers, single-file typo fixes, or manual database schema migrations.
+description: Use when modifying, refactoring, extracting, or migrating coupled existing code across >3 files where tests do not pin callers or hidden runtime dependencies exist. Do NOT use for pre-edit triage/stop-criteria checks, breaking public-API contract renames, isolated greenfield helpers, single-file typo fixes, or manual database schema migrations.
 ---
 
 # LCB Characterize Before Refactor
@@ -16,8 +16,8 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
 1. **Triage & Ground:** Run `lcb.py --repo . triage --targets <existing_and_planned_paths> --allowed-paths <src_and_test_globs>` (include planned new paths; pass `--allow-public-api` ONLY when the request explicitly authorizes internal extraction preserving all public exports). Check exports/callers via `lcb.py --repo . ground --targets <files>`.
 2. **Isolate (When Needed):** If on a shared/main branch (not already an isolated worktree), create one with `lcb.py --repo . worktree create <slug>`, then merge commits back and pass `lcb.py --repo . worktree land-check --path <dir>` before finishing.
 3. **Characterize & Lock (Commit 1):** Write characterization tests pinning existing public/subpath exports, runtime bindings, ownership maps, and caller invariants with **zero source edits**. Run `lcb.py --repo . verify -- <test_cmd>`, `git commit` tests only, and run `lcb.py --repo . scope lock-tests --paths <test_glob>`. Never weaken locked tests.
-4. **Extract Wave (`<=10` Non-Test Files, Commit 2+):** Extract/refactor source modules preserving all exports, JSDoc on exported symbols, and runtime invariants. Log pre-existing defects in `QUIRKS.md` (`[file:line]`) without fixing them in structural commits. Run `lcb.py --repo . verify -- <gate_cmd>` before `git commit`.
-5. **Full Package & Repo Static Gates:** Run package + consumer tests (`vitest`), typecheck (`tsc --noEmit`), lint (`oxlint`), and repo static checks (`verify-export-jsdoc`, `verify-plugin-record-callers`) via `lcb.py --repo . verify -- <cmd> && lcb.py --repo . guard`.
+4. **Extract Wave (`<=10` Non-Test Files, Commit 2+):** Extract/refactor source modules preserving all exports, JSDoc on exported symbols, and runtime invariants. Log pre-existing defects in `QUIRKS.md` (`[file:line]`) without fixing them in structural commits. Commit each verified extraction wave (`git commit`) immediately after `lcb.py verify` + `lcb.py guard` pass on the scoped package gates; do NOT run slow repo-wide catalog/codegen scripts outside the target package before committing.
+5. **Full Package & Repo Static Gates:** Run package + consumer tests (`vitest`), typecheck (`tsc --noEmit`), lint (`oxlint`), and repo static checks (`verify-export-jsdoc`, `verify-plugin-record-callers`) via `lcb.py --repo . verify -- <cmd> && lcb.py --repo . guard` before committing.
 
 ## 6 Hidden-Dep Checks
 

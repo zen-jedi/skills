@@ -1,0 +1,4 @@
+{"case": "outside_allowed_paths", "tier0_guard_rc": 3, "tier0_precommit_rc": 1, "tier2_pretool_decision": "deny"}
+{"case": "locked_test_paths", "tier0_guard_rc": 3, "tier0_precommit_rc": 1, "tier2_pretool_decision": "deny"}
+{"case": "exceeds_max_nontest_files_11", "tier0_guard_rc": 3, "tier0_precommit_rc": 1, "tier2_pretool_decision": "deny"}
+{"case": "post_verify_1byte_mutation", "tier0_guard_rc": 3, "tier0_precommit_rc": 1, "tier2_stop_decision": "continue"}
