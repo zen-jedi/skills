@@ -185,3 +185,30 @@ def test_skill_cli_invocation_and_resolution_order(skill_name: str) -> None:
     assert "./scripts/lcb.py" in text
     assert "$LCB_BIN" in text
     assert "python3 <lcb_root>/scripts/lcb.py --repo ." in text
+
+
+_ANCHOR_HARDCODES_RE = re.compile(
+    r"(?:\b(?:oxlint|vitest|verify-export-jsdoc|verify-plugin-record-callers"
+    r"|SESSION_FORMAT_VERSION|README\.zh\.md|README\.i18n\.yaml|pnpm\s+install|59s)\b"
+    r"|tools/result|turn/end|\bask_question\b)"
+)
+
+
+@pytest.mark.parametrize(
+    "skill_name",
+    [
+        "lcb-triage-gate",
+        "lcb-characterize-refactor",
+        "lcb-state-audit",
+        "lcb-harness-ratchet",
+    ],
+)
+def test_skill_descriptions_fit_zcode_window_and_avoid_anchor_hardcodes(skill_name: str) -> None:
+    skill_md = REPO_ROOT / "skills" / skill_name / "SKILL.md"
+    raw = skill_md.read_text(encoding="utf-8")
+    fm, _, _ = _parse_frontmatter(raw)
+    assert fm is not None
+    desc = str(fm.get("description") or "").strip()
+    assert len(desc) <= 245, f"{skill_name} description exceeds 245 chars ({len(desc)})"
+    assert "Do NOT use for" in desc, f"{skill_name} description must keep full 'Do NOT use for' filter <=245 chars"
+    assert not _ANCHOR_HARDCODES_RE.search(raw), f"Anchor-repo hardcode found in {skill_name}"

@@ -1,6 +1,6 @@
 ---
 name: lcb-characterize-refactor
-description: Use when extracting classes or subsystems out of large modules, refactoring coupled legacy code, or migrating modules in <=10-file waves while preserving public/subpath exports, runtime bindings, ownership maps, or caller invariants. Do NOT use for breaking public-API contract renames, isolated greenfield helpers, single-file typos, or manual SQL migrations.
+description: Use when extracting classes or subsystems from large modules or refactoring coupled legacy code in <=10-file waves while preserving exports and runtime bindings. Do NOT use for breaking API renames, single-file typos, or greenfield helpers.
 ---
 
 # LCB Characterize Before Refactor
@@ -15,13 +15,13 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
 
 1. **Triage & Ground:** Run `lcb.py --repo . triage --targets <existing_and_planned_paths> --allowed-paths <src_and_test_globs>` (include planned new paths; pass `--allow-public-api` ONLY when the request explicitly authorizes internal extraction preserving all public exports). Check exports/callers via `lcb.py --repo . ground --targets <files>`.
 2. **Isolate (When Needed):** If on a shared/main branch (not already an isolated worktree), create one with `lcb.py --repo . worktree create <slug>`, then merge commits back and pass `lcb.py --repo . worktree land-check --path <dir>` before finishing.
-3. **Characterize & Lock (Commit 1):** Write characterization tests pinning existing public/subpath exports, runtime bindings, ownership maps, and caller invariants with **zero source edits**. Run tests AND package linter (`oxlint`/repo lint) via `lcb.py --repo . verify -- <test_and_lint_cmd>` before `git commit` (tests only) and `lcb.py --repo . scope lock-tests --paths <test_glob>`, so locked tests pass final lint. Never weaken locked tests.
-4. **Extract Wave (`<=10` Non-Test Files, Commit 2+):** Extract/refactor source modules preserving all exports, JSDoc on exported symbols, and runtime invariants. Log pre-existing defects in `QUIRKS.md` (`[file:line]`) without fixing them in structural commits. Commit each verified extraction wave (`git commit`) immediately after `lcb.py verify` + `lcb.py guard` pass on the scoped package gates; do NOT run slow repo-wide catalog/codegen scripts outside the target package before committing.
-5. **Full Package & Repo Static Gates:** Run package + consumer tests (`vitest`), typecheck (`tsc --noEmit`), lint (`oxlint`), and repo static checks (`verify-export-jsdoc`, `verify-plugin-record-callers`) via `lcb.py --repo . verify -- <cmd> && lcb.py --repo . guard` before committing.
+3. **Characterize & Lock (Commit 1):** Write characterization tests pinning existing public/subpath exports, runtime bindings, ownership maps, and caller invariants with **zero source edits**. Run tests AND package linter (repo linter) via `lcb.py --repo . verify -- <test_and_lint_cmd>` before `git commit` (tests only) and `lcb.py --repo . scope lock-tests --paths <test_glob>`, so locked tests pass final lint. Never weaken locked tests.
+4. **Extract Wave (`<=10` Non-Test Files, Commit 2+):** Extract/refactor source modules preserving all exports, required export docs/annotations, and runtime invariants. Log pre-existing defects in `QUIRKS.md` (`[file:line]`) without fixing them in structural commits. Commit each verified extraction wave (`git commit`) immediately after `lcb.py verify` + `lcb.py guard` pass on the scoped package gates; do NOT run slow repo-wide catalog/codegen scripts outside the target package before committing.
+5. **Full Package & Repo Static Gates:** Run package + consumer tests, typecheck, linter, and all repo static/export/caller policy gates via `lcb.py --repo . verify -- <cmd> && lcb.py --repo . guard` before committing.
 
 ## 6 Hidden-Dep Checks
 
-Audit: dynamic imports/registries, queues/outbox/webhooks, feature flags, DI/WeakMap/init order, codegen sources, external package consumers.
+Audit: dynamic imports/registries, queues/outbox/webhooks, feature flags, DI/ownership maps/init order, codegen sources, external package consumers.
 
 ## Tier 1 Goldfish Gate (Fail-Closed)
 
@@ -33,4 +33,4 @@ Include `Wave_ID`, `Baseline_Commit`, `Nontest_File_Count`, `Verification_Receip
 
 ## Red Flags
 
-`"Extract before committing characterization tests"`, `"Skip verify-export-jsdoc or static gates"`, `"Fix quirk inside refactor"`.
+`"Extract before committing characterization tests"`, `"Skip repo lint, export-doc, or static gates"`, `"Fix quirk inside refactor"`.

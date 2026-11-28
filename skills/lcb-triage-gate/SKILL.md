@@ -1,11 +1,11 @@
 ---
 name: lcb-triage-gate
-description: Use when simplifying, renaming, removing, or changing persistence contracts, public APIs, legacy migrations, or multi-package callers—or when a request conflicts with repo/API rules and requires blast-radius triage, coupling/rollback assessment, and a stop-criteria verdict before asking the user or editing code. Do NOT use for single-file typos, greenfield ideation, or one-file fixes.
+description: Use when simplifying, renaming, or changing persistence contracts, public APIs, legacy migrations, or cross-package callers needing blast-radius triage and stop-criteria checks. Do NOT use for single-file typos or greenfield ideation.
 ---
 
 # LCB Triage Gate
 
-**Iron Law:** `NO DEEP READS, NO ask_question, NO SLOW TEST SUITES, AND NO SOURCE EDITS BEFORE lcb.py triage.`
+**Iron Law:** `NO DEEP READS, NO CLARIFYING QUESTIONS, NO SLOW TEST SUITES, AND NO SOURCE EDITS BEFORE lcb.py triage.`
 
 ## CLI Resolution
 
@@ -15,7 +15,7 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
 
 1. **Run Mechanical Triage First (`Low` freedom):** Immediately invoke:
    `python3 <lcb_root>/scripts/lcb.py --repo . triage --targets <paths>`
-   Never call `ask_question` and never run slow repo test or typecheck suites before `triage` writes `.lcb/scope.json`.
+   Never ask clarifying questions and never run slow repo test or typecheck suites before `triage` writes `.lcb/scope.json`.
 2. **Enforce Hard Stop-Criteria:**
    - `IF triage exits 4 (stop_for_human)`: **NEVER** pass `--allow-public-api` to bypass a breaking public-API or migration stop, and **NEVER** edit any file. Quickly inspect only the targeted contract, version/SDK parity, and policy files to gather exact facts, output the 4-part Triage Verdict, and stop immediately.
    - `IF non_hotspot OR (<3 coupled states AND linear dataflow)`: set `Lane: Direct`.

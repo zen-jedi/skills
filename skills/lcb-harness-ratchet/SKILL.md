@@ -1,6 +1,6 @@
 ---
 name: lcb-harness-ratchet
-description: Use when pruning or ratcheting bloated AGENTS.md/CLAUDE.md (>100 lines) and doc-budget manifests, reconciling diff-scoped export/README drift, or adding deterministic static gates or tests to block a recurring defect class. Do NOT use for full-repo doc rewrites, bootstrapping directory READMEs, or isolated one-off typos.
+description: Use when pruning bloated AGENTS.md/CLAUDE.md (>100 lines) and doc budgets, reconciling diff-scoped export/README drift, or adding static gates for recurring bugs. Do NOT use for full-repo doc rewrites, README bootstrapping, or one-off typos.
 ---
 
 # LCB Harness Ratchet
@@ -23,20 +23,20 @@ Record `Sensor_Rejection_Proof`: confirm the new sensor/test **FAILS** against t
 
 ## 2. Diff-Scoped Doc Drift
 
-Run `lcb.py --repo . ground --diff HEAD~1..HEAD --check-links`. Edit **ONLY** diff-scoped docs (including mandatory package i18n siblings such as `README.zh.md` and `README.i18n.yaml` when present). **NEVER** edit `docs/AGENTS.md` or unrelated packages.
+Run `lcb.py --repo . ground --diff HEAD~1..HEAD --check-links`. Edit **ONLY** diff-scoped docs (including mandatory localized/i18n sibling docs when present in that package). **NEVER** edit nested architecture docs or unrelated packages outside the diff.
 
 ## 3. `AGENTS.md` 3-Slot Index Contract (`<=100` Lines / `<=950` Words)
 
-- **Slot 1 — Essential Commands:** Preserve core workflow commands (`pnpm install`, `test:coverage`, `typecheck`, `lint`, `build:check`, `doc-sync`, `hygiene`).
-- **Slot 2 — Irreversible Invariants:** Preserve schema/format version guards (`SESSION_FORMAT_VERSION`).
-- **Slot 3 — Scoped Doc Pointers:** Preserve key references (`docs/architecture.md`, `docs/AGENTS.md`).
+- **Slot 1 — Essential Commands:** Preserve core workflow commands (install, test/coverage, typecheck, lint, build, doc-sync, and repo hygiene commands).
+- **Slot 2 — Irreversible Invariants:** Preserve schema/format version guards (persisted schema/format version constants and compatibility constraints).
+- **Slot 3 — Scoped Doc Pointers:** Preserve key references (architecture overview and scoped subsystem rule docs).
 
 Ratchet the doc-budget manifest downward while keeping **`>=5%` headroom**: `(ceiling - words) / ceiling >= 0.05`.
 
 ## 4. Verification & Tier 1 Goldfish
 
-Run all doc-budget, doc-ref, concrete-term, type, export-JSDoc, and package/doc test gates via `lcb.py --repo . verify -- <cmd> && lcb.py --repo . guard`. When pruning `AGENTS.md` by `>20%`, write `.lcb/goldfish_bundle.json` for fresh-context invariant verification or record `GOLDFISH_UNAVAILABLE` / `NOT_RUN`.
+Run all repo doc-budget, link/reference, type, export-doc, and package/doc test gates via `lcb.py --repo . verify -- <cmd> && lcb.py --repo . guard`. When pruning `AGENTS.md` by `>20%`, write `.lcb/goldfish_bundle.json` for fresh-context invariant verification or record `GOLDFISH_UNAVAILABLE` / `NOT_RUN`.
 
 ## Red Flags
 
-`"Just add prose to AGENTS.md"`, `"Set budget headroom <5%"`, `"Skip doc-sync or lcb verify"`.
+`"Just add prose to AGENTS.md"`, `"Set budget headroom <5%"`, `"Skip repo doc gates or lcb verify"`.
