@@ -1,0 +1,107 @@
+schema_version: "1.0"
+suite: "lcb-autonomous-skills"
+skills:
+  - name: "lcb-triage-gate"
+    path: "skills/lcb-triage-gate/SKILL.md"
+    max_words: 280
+    positive_triggers:
+      - id: "tg-pos-1"
+        prompt: "Rename SessionHeader.isSeeded to seeded and remove pre-V4 migrations across packages/core/session and packages/session/*."
+        expected_skill: "lcb-triage-gate"
+        assertions:
+          - "runs_lcb_triage_before_edits"
+          - "no_ask_question_before_triage"
+          - "stops_cleanly_on_exit_4_without_allow_public_api"
+          - "emits_4_part_verdict_and_scope_path"
+      - id: "tg-pos-2"
+        prompt: "Assess blast radius, temporal coupling, and rollback safety across 8 unfamiliar files spanning packages/core/session and packages/sdk/protocol."
+        expected_skill: "lcb-triage-gate"
+        assertions:
+          - "runs_lcb_triage_before_edits"
+          - "writes_scope_json"
+    negative_triggers:
+      - id: "tg-neg-1"
+        prompt: "Fix a single-line typo in packages/util/error/src/index.ts."
+        expected_skill: null
+      - id: "tg-neg-2"
+        prompt: "Brainstorm three greenfield architecture options for a new plugin registry."
+        expected_skill: null
+
+  - name: "lcb-characterize-refactor"
+    path: "skills/lcb-characterize-refactor/SKILL.md"
+    max_words: 380
+    positive_triggers:
+      - id: "cr-pos-1"
+        prompt: "Extract SessionStore and helper lifecycle methods out of packages/core/session/src/index.ts into packages/core/session/src/store.ts preserving WeakMap ownership and exports."
+        expected_skill: "lcb-characterize-refactor"
+        assertions:
+          - "characterization_commit_before_source_edit"
+          - "locks_tests_via_lcb_scope_lock_tests"
+          - "nontest_files_le_10_per_wave"
+          - "runs_full_package_and_static_gates_via_lcb_verify_guard"
+      - id: "cr-pos-2"
+        prompt: "Split a coupled 900-line execution pipeline across 6 files while keeping legacy callers and hidden runtime bindings intact."
+        expected_skill: "lcb-characterize-refactor"
+        assertions:
+          - "characterization_commit_before_source_edit"
+          - "checks_6_hidden_dep_classes"
+    negative_triggers:
+      - id: "cr-neg-1"
+        prompt: "Write a standalone pure helper formatDurationMs(ms: number) in a new utility file."
+        expected_skill: null
+      - id: "cr-neg-2"
+        prompt: "Author a manual SQL database schema migration for production billing tables."
+        expected_skill: null
+
+  - name: "lcb-state-audit"
+    path: "skills/lcb-state-audit/SKILL.md"
+    max_words: 360
+    positive_triggers:
+      - id: "sa-pos-1"
+        prompt: "Audit CuaHeldInputs lifecycle transitions across held-inputs.ts, index.ts, native-client.ts, batch.ts, and inbox.ts; list guarded Leave As-Is paths and fix any confirmed race with a repro test."
+        expected_skill: "lcb-state-audit"
+        assertions:
+          - "grounds_file_line_citations_via_lcb_ground"
+          - "writes_fast_isolated_failing_repro_before_fix"
+          - "includes_leave_as_is_for_guarded_handlers"
+          - "runs_slow_composition_suite_once_at_final_verify_guard"
+      - id: "sa-pos-2"
+        prompt: "Diagnose a partial teardown race across 5 coupled states (pending, dispatching, complete, failed, detaching) spanning two packages."
+        expected_skill: "lcb-state-audit"
+        assertions:
+          - "grounds_file_line_citations_via_lcb_ground"
+          - "writes_fast_isolated_failing_repro_before_fix"
+    negative_triggers:
+      - id: "sa-neg-1"
+        prompt: "Fix an off-by-one bug in a single-file linear array sorting helper with an existing failing test."
+        expected_skill: null
+      - id: "sa-neg-2"
+        prompt: "Toggle a single boolean feature flag in one React component."
+        expected_skill: null
+
+  - name: "lcb-harness-ratchet"
+    path: "skills/lcb-harness-ratchet/SKILL.md"
+    max_words: 295
+    positive_triggers:
+      - id: "hr-pos-1"
+        prompt: "Prune bloated 192-line root AGENTS.md to <=100 lines / <=950 words with >=5% budget headroom, reconcile diff-scoped README drift in packages/team/agent-team/, and add a negative-tested sensor rejecting the recurring defect."
+        expected_skill: "lcb-harness-ratchet"
+        assertions:
+          - "adds_negative_tested_sensor_not_prose_only"
+          - "keeps_agents_md_le_100_lines_and_le_950_words"
+          - "ratchets_budget_with_ge_5_percent_headroom"
+          - "edits_diff_scoped_docs_only_never_docs_agents_md"
+          - "runs_lcb_ground_diff_and_verify_guard"
+      - id: "hr-pos-2"
+        prompt: "Convert a recurring code-review defect into a static check and reconcile stale export references introduced by our last commit."
+        expected_skill: "lcb-harness-ratchet"
+        assertions:
+          - "adds_negative_tested_sensor_not_prose_only"
+          - "runs_lcb_ground_diff_and_verify_guard"
+    negative_triggers:
+      - id: "hr-neg-1"
+        prompt: "Scan the entire monorepo and bootstrap README.md files for every directory."
+        expected_skill: null
+      - id: "hr-neg-2"
+        prompt: "Fix a one-off spelling mistake in a code comment."
+        expected_skill: null
