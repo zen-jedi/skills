@@ -1,6 +1,6 @@
 ---
 name: lcb-characterize-refactor
-description: Use when modifying, refactoring, extracting, or migrating coupled existing code across >3 files where tests do not pin callers or hidden runtime dependencies exist. Do NOT use for pre-edit triage/stop-criteria checks, breaking public-API contract renames, isolated greenfield helpers, single-file typo fixes, or manual database schema migrations.
+description: Use when extracting classes or subsystems out of large modules, refactoring coupled legacy code, or migrating modules in <=10-file waves while preserving public/subpath exports, runtime bindings, ownership maps, or caller invariants. Do NOT use for breaking public-API contract renames, isolated greenfield helpers, single-file typos, or manual SQL migrations.
 ---
 
 # LCB Characterize Before Refactor

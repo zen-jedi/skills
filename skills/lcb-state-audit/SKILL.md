@@ -1,6 +1,6 @@
 ---
 name: lcb-state-audit
-description: Use when diagnosing or hardening bugs involving >=3 coupled states, boolean flags, lifecycle transitions, or async/concurrent handlers across >=2 files such as races, partial teardown, or desynced status flags. Do NOT use for single-file crashes, linear data transforms, or <3-state toggles.
+description: Use when auditing or fixing multi-handler lifecycle transitions, implicit state, async/inbox/tool-batch races, partial teardown, or >=3 coupled states/flags across >=2 files—including replay-verified [file:line] transition reports, Leave As-Is audits, and race repro tests. Do NOT use for single-file crashes, linear data transforms, or <3-state toggles.
 ---
 
 # LCB State Audit

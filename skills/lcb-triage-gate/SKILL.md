@@ -1,6 +1,6 @@
 ---
 name: lcb-triage-gate
-description: Use when planning or starting an unfamiliar change spanning >2 modules or >5 files in a large repository, before deep reading or editing, when blast radius, coupling, public API seams, or rollback safety are unclear. Do NOT use for single-file typos, greenfield feature ideation, or already-scoped trivial fixes.
+description: Use when simplifying, renaming, removing, or changing persistence contracts, public APIs, legacy migrations, or multi-package callers—or when a request conflicts with repo/API rules and requires blast-radius triage, coupling/rollback assessment, and a stop-criteria verdict before asking the user or editing code. Do NOT use for single-file typos, greenfield ideation, or one-file fixes.
 ---
 
 # LCB Triage Gate

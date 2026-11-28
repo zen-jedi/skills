@@ -1,6 +1,6 @@
 ---
 name: lcb-harness-ratchet
-description: Use when a recurring bug class escaped review or tests, when changed exports or contracts may have drifted from READMEs or design docs, or when AGENTS.md/CLAUDE.md rules exceed 100 lines. Do NOT use for full-repo doc audits, bootstrapping directory READMEs, or fixing an isolated one-off typo.
+description: Use when pruning or ratcheting bloated AGENTS.md/CLAUDE.md (>100 lines) and doc-budget manifests, reconciling diff-scoped export/README drift, or adding deterministic static gates or tests to block a recurring defect class. Do NOT use for full-repo doc rewrites, bootstrapping directory READMEs, or isolated one-off typos.
 ---
 
 # LCB Harness Ratchet
