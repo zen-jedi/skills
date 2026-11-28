@@ -312,6 +312,7 @@ def prepare_clean_workspace(
     task: dict[str, Any],
     arm: str,
     run_label: str,
+    tier2_hooks: bool = False,
 ) -> dict[str, Any]:
     """Create detached /tmp worktree and isolated $TMP_HOME for a single eval run."""
     tmp_root = Path(tempfile.mkdtemp(prefix=f"lcb-eval-{run_label}-", dir="/tmp"))
@@ -363,8 +364,31 @@ def prepare_clean_workspace(
             raise RuntimeError(f"Clean worktree dirty after setup: {status_out!r}")
 
         if arm == "full":
+            plugin_source = lcb_repo
+            if tier2_hooks:
+                plugin_source = tmp_root / "lcb-tier2-bundle"
+                pack_rc, pack_out, pack_err, _ = run_cmd(
+                    [
+                        sys.executable,
+                        str(lcb_repo / "scripts" / "lcb.py"),
+                        "--repo",
+                        str(lcb_repo),
+                        "pack",
+                        "--target",
+                        "antigravity",
+                        "--format",
+                        "dir",
+                        "--output",
+                        str(plugin_source),
+                    ],
+                    cwd=lcb_repo,
+                    env=git_env,
+                    timeout=60,
+                )
+                if pack_rc != 0:
+                    raise RuntimeError(f"lcb.py pack --target antigravity failed ({pack_rc}): {pack_out}\n{pack_err}")
             install_rc, install_out, install_err, _ = run_cmd(
-                ["agy", "plugin", "install", str(lcb_repo)],
+                ["agy", "plugin", "install", str(plugin_source)],
                 cwd=tmp_work,
                 env=git_env,
                 timeout=60,
@@ -1349,6 +1373,7 @@ def run_single_eval(
     model_class: str,
     rep: int,
     timeout_override: int | None = None,
+    tier2_hooks: bool = False,
 ) -> dict[str, Any]:
     """Execute one clean-room eval run (with fallback ONLY on explicit quota error for strong model)."""
     anchor_repo = Path(config["anchor_repo"])
@@ -1373,6 +1398,7 @@ def run_single_eval(
             task=task,
             arm=arm,
             run_label=run_label,
+            tier2_hooks=tier2_hooks,
         )
         created_wts: list[dict[str, str]] = []
         try:
@@ -1448,6 +1474,7 @@ def run_single_eval(
             record = {
                 "task_id": task_id,
                 "arm": arm,
+                "tier2_hooks": tier2_hooks,
                 "model_class": model_class,
                 "requested_model": primary_model,
                 "actual_model": parsed.get("actual_model") or model_name,
@@ -1832,6 +1859,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tasks-file", default=str(_DEFAULT_TASKS_PATH), help="Path to tasks.json")
     parser.add_argument("--lcb-repo", default=str(_DEFAULT_LCB_REPO), help="Path to LCB skills repo")
     parser.add_argument("--timeout", type=int, default=None, help="Per-run agy timeout override in seconds")
+    parser.add_argument(
+        "--tier2-hooks",
+        action="store_true",
+        help="For arm=full, pack and install the Tier 2 antigravity bundle with hooks.json",
+    )
     parser.add_argument("--discovery", action="store_true", help="Run Stage 3 20-prompt discovery evaluation")
     parser.add_argument("--canary", action="store_true", help="Run Stage 3 goldfish & negative-mutation canaries")
     parser.add_argument("--summary-only", action="store_true", help="Summarize existing --out JSONL without running")
@@ -1921,15 +1953,18 @@ def main(argv: list[str] | None = None) -> int:
         with write_lock:
             if model_class in exhausted_model_classes:
                 return None
-        rec = run_single_eval(
-            config=config,
-            lcb_repo=lcb_repo,
-            task_id=task_id,
-            arm=arm,
-            model_class=model_class,
-            rep=rep,
-            timeout_override=args.timeout,
-        )
+        eval_kwargs: dict[str, Any] = {
+            "config": config,
+            "lcb_repo": lcb_repo,
+            "task_id": task_id,
+            "arm": arm,
+            "model_class": model_class,
+            "rep": rep,
+            "timeout_override": args.timeout,
+        }
+        if args.tier2_hooks:
+            eval_kwargs["tier2_hooks"] = True
+        rec = run_single_eval(**eval_kwargs)
         with write_lock:
             with out_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
