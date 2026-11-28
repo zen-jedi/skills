@@ -1,0 +1,10 @@
+{
+  "name": "lcb",
+  "version": "0.1.0",
+  "description": "Autonomous, harness-independent large-codebase CLI sensors and skills.",
+  "author": {
+    "name": "lcb"
+  },
+  "skills": "./skills",
+  "hooks": "./hooks/hooks.json"
+}

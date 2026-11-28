@@ -74,7 +74,7 @@ _EXCLUDED_BUNDLE_SEGMENTS = frozenset(
     {"tests", "dist", ".lcb", ".git", "__pycache__", ".pytest_cache", ".venv", "node_modules"}
 )
 
-_PROBED_TARGETS = frozenset({"bare", "antigravity", "gemini", "opencode"})
+_PROBED_TARGETS = frozenset({"bare", "antigravity", "gemini", "opencode", "zcode"})
 _UNVERIFIED_TARGETS = frozenset({"claude", "codex", "all"})
 
 # Known installed skill names across local host plugins/builtins for optional collision guard.
@@ -1247,6 +1247,46 @@ def _collect_pack_entries(
                     0o644,
                 )
 
+    if target == "zcode":
+        zc_dir = root / "adapters" / "zcode"
+        if (zc_dir / ".zcode-plugin" / "plugin.json").is_file():
+            entries[".zcode-plugin/plugin.json"] = (
+                _read_repo_file_bytes(root, "adapters/zcode/.zcode-plugin/plugin.json"),
+                0o644,
+            )
+        if (zc_dir / "hooks" / "hooks.json").is_file():
+            entries["hooks/hooks.json"] = (
+                _read_repo_file_bytes(root, "adapters/zcode/hooks/hooks.json"),
+                0o644,
+            )
+        if (zc_dir / "README.md").is_file():
+            entries["adapters/zcode/README.md"] = (
+                _read_repo_file_bytes(root, "adapters/zcode/README.md"),
+                0o644,
+            )
+    elif target == "all":
+        zc_dir = root / "adapters" / "zcode"
+        if (zc_dir / ".zcode-plugin" / "plugin.json").is_file():
+            zc_manifest = json.loads(
+                _read_repo_file_bytes(root, "adapters/zcode/.zcode-plugin/plugin.json").decode("utf-8")
+            )
+            if isinstance(zc_manifest, dict):
+                zc_manifest["hooks"] = "./adapters/zcode/hooks/hooks.json"
+                entries[".zcode-plugin/plugin.json"] = (
+                    (json.dumps(zc_manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"),
+                    0o644,
+                )
+        if (zc_dir / "hooks" / "hooks.json").is_file():
+            entries["adapters/zcode/hooks/hooks.json"] = (
+                _read_repo_file_bytes(root, "adapters/zcode/hooks/hooks.json"),
+                0o644,
+            )
+        if (zc_dir / "README.md").is_file():
+            entries["adapters/zcode/README.md"] = (
+                _read_repo_file_bytes(root, "adapters/zcode/README.md"),
+                0o644,
+            )
+
     if target in ("claude", "all"):
         cl_dir = root / "adapters" / "claude"
         cl_manifest = cl_dir / ".claude-plugin" / "plugin.json"
@@ -1512,7 +1552,7 @@ def register_subparsers(subparsers: Any) -> None:
     )
     pack_p.add_argument(
         "--target",
-        choices=["bare", "antigravity", "gemini", "opencode", "claude", "codex", "all"],
+        choices=["bare", "antigravity", "gemini", "opencode", "zcode", "claude", "codex", "all"],
         default="bare",
         help="Target host packaging profile (default: bare)",
     )

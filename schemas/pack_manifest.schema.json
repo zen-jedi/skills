@@ -25,7 +25,7 @@
     },
     "target": {
       "type": "string",
-      "enum": ["bare", "antigravity", "gemini", "opencode", "claude", "codex", "all"]
+      "enum": ["bare", "antigravity", "gemini", "opencode", "zcode", "claude", "codex", "all"]
     },
     "format": {
       "type": "string",

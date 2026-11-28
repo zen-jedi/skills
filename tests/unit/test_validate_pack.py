@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
+import subprocess
 import tarfile
 import zipfile
 from pathlib import Path
+
+import pytest
 
 from conftest import REPO_ROOT, SCHEMAS_DIR, init_git_repo
 from lib.git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_POLICY_FAIL
@@ -405,3 +410,115 @@ def test_pack_reproducible_zip_and_targz_and_skill_hash_parity(run_lcb, tmp_path
         skill_data = tf.extractfile("skills/lcb-repro/SKILL.md")
         assert skill_data is not None
         assert hashlib.sha256(skill_data.read()).hexdigest() == expected_sha
+
+
+def test_pack_zcode_dir_zip_parity_and_target_all_preserves_gemini_hooks(
+    run_lcb,
+    tmp_path: Path,
+) -> None:
+    repo = _make_valid_plugin_repo(tmp_path / "zcode-pack-src")
+    skill_path = _write_skill(
+        repo,
+        "lcb-zcode-check",
+        extra_refs={"detail.md": "# Detail\n\nContent.\n"},
+    )
+    shutil.copytree(REPO_ROOT / "adapters" / "zcode", repo / "adapters" / "zcode")
+    shutil.copytree(REPO_ROOT / "adapters" / "gemini", repo / "adapters" / "gemini")
+    expected_sha = hashlib.sha256(skill_path.read_bytes()).hexdigest()
+
+    # Probed target=zcode packs without --allow-unverified in dir format.
+    zc_dir = tmp_path / "zcode-dir"
+    dir_res = run_lcb("--repo", str(repo), "pack", "--target", "zcode", "--output", str(zc_dir))
+    assert dir_res.returncode == EXIT_OK, dir_res.stdout
+    dir_payload = json.loads(dir_res.stdout)
+    assert dir_payload["unverified"] is False
+    assert dir_payload["verification_status"] == "probed"
+    assert dir_payload["verified_skill_hashes"] == {"skills/lcb-zcode-check/SKILL.md": expected_sha}
+    assert (zc_dir / ".zcode-plugin" / "plugin.json").is_file()
+    assert (zc_dir / "hooks" / "hooks.json").is_file()
+    assert (zc_dir / "skills" / "lcb-zcode-check" / "SKILL.md").is_file()
+    assert (zc_dir / "scripts" / "lcb.py").is_file()
+    assert (zc_dir / "schemas" / "pack_manifest.schema.json").is_file()
+    zc_manifest = json.loads((zc_dir / "pack_manifest.json").read_text(encoding="utf-8"))
+    assert zc_manifest["target"] == "zcode"
+    assert zc_manifest["unverified"] is False
+    assert zc_manifest["verification_status"] == "probed"
+
+    # Deterministic zip SHA-256 parity for target=zcode.
+    zip1 = tmp_path / "zcode-one.zip"
+    zip2 = tmp_path / "zcode-two.zip"
+    z1 = run_lcb("--repo", str(repo), "pack", "--target", "zcode", "--output", str(zip1), "--format", "zip")
+    z2 = run_lcb("--repo", str(repo), "pack", "--target", "zcode", "--output", str(zip2), "--format", "zip")
+    assert z1.returncode == EXIT_OK and z2.returncode == EXIT_OK
+    zp1 = json.loads(z1.stdout)
+    zp2 = json.loads(z2.stdout)
+    assert zp1["unverified"] is False
+    assert zp1["verification_status"] == "probed"
+    assert zp1["archive_sha256"] == zp2["archive_sha256"]
+    assert hashlib.sha256(zip1.read_bytes()).hexdigest() == zp1["archive_sha256"]
+    assert zip1.read_bytes() == zip2.read_bytes()
+    with zipfile.ZipFile(zip1, "r") as zf:
+        names = set(zf.namelist())
+        assert ".zcode-plugin/plugin.json" in names
+        assert "hooks/hooks.json" in names
+        assert "skills/lcb-zcode-check/SKILL.md" in names
+        assert "scripts/lcb.py" in names
+        assert "schemas/pack_manifest.schema.json" in names
+
+    # target=all rewrites ZCode manifest hooks path and preserves Gemini hooks/hooks.json.
+    all_dir = tmp_path / "all-dir"
+    all_res = run_lcb(
+        "--repo",
+        str(repo),
+        "pack",
+        "--target",
+        "all",
+        "--output",
+        str(all_dir),
+        "--allow-unverified",
+    )
+    assert all_res.returncode == EXIT_OK, all_res.stdout
+    all_zc_plugin = json.loads((all_dir / ".zcode-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    assert all_zc_plugin["hooks"] == "./adapters/zcode/hooks/hooks.json"
+    all_zc_hooks = json.loads((all_dir / "adapters" / "zcode" / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+    assert "PreToolUse" in all_zc_hooks["hooks"]
+    assert "Stop" in all_zc_hooks["hooks"]
+    all_gem_hooks = json.loads((all_dir / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+    assert "BeforeTool" in all_gem_hooks["hooks"]
+
+
+def test_pack_real_repo_zcode_passes_zcode_plugin_validator(run_lcb, tmp_path: Path) -> None:
+    zcode_cli = Path("/opt/ZCode/resources/glm/zcode.cjs")
+    validator = Path(
+        "/opt/ZCode/resources/glm/packages/plugin-creator-plugin/skills/plugin-creator/scripts/validate-plugin.mjs"
+    )
+    node_bin = shutil.which("node")
+    if not (node_bin and zcode_cli.is_file() and validator.is_file()):
+        pytest.skip("ZCode CLI / validate-plugin.mjs / node not available on host")
+
+    bundle_dir = tmp_path / "lcb-zcode-bundle"
+    pack_res = run_lcb(
+        "--repo",
+        str(REPO_ROOT),
+        "pack",
+        "--target",
+        "zcode",
+        "--format",
+        "dir",
+        "--output",
+        str(bundle_dir),
+    )
+    assert pack_res.returncode == EXIT_OK, pack_res.stdout + pack_res.stderr
+
+    tmp_home = tmp_path / "zcode-home"
+    tmp_home.mkdir()
+    env = dict(os.environ)
+    env["HOME"] = str(tmp_home)
+    val_res = subprocess.run(
+        [node_bin, str(validator), str(bundle_dir), "--cli", str(zcode_cli)],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert val_res.returncode == 0, f"stdout:\n{val_res.stdout}\nstderr:\n{val_res.stderr}"

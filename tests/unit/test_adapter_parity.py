@@ -13,7 +13,7 @@ from lib.git_ops import EXIT_OK, EXIT_POLICY_FAIL
 
 def test_repo_adapters_are_thin_and_contain_zero_copied_skills() -> None:
     adapters_dir = REPO_ROOT / "adapters"
-    for host in ("opencode", "gemini", "claude"):
+    for host in ("opencode", "gemini", "zcode", "claude"):
         assert (adapters_dir / host).is_dir(), f"Missing adapters/{host}"
 
     # Zero SKILL.md files anywhere under adapters/.
@@ -34,6 +34,25 @@ def test_repo_adapters_are_thin_and_contain_zero_copied_skills() -> None:
     gem_hooks = json.loads((adapters_dir / "gemini" / "hooks" / "hooks.json").read_text(encoding="utf-8"))
     hook_cmd = gem_hooks["hooks"]["BeforeTool"][0]["hooks"][0]["command"]
     assert "scripts/lcb.py" in hook_cmd
+
+    # ZCode thin stub declares plugin manifest and process hooks delegating to scripts/lcb.py.
+    zc_manifest = json.loads(
+        (adapters_dir / "zcode" / ".zcode-plugin" / "plugin.json").read_text(encoding="utf-8")
+    )
+    assert zc_manifest["name"] == "lcb"
+    assert zc_manifest["skills"] == "./skills"
+    assert zc_manifest["hooks"] == "./hooks/hooks.json"
+    zc_hooks = json.loads((adapters_dir / "zcode" / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+    zc_pretool = zc_hooks["hooks"]["PreToolUse"][0]["hooks"][0]
+    assert zc_pretool["type"] == "process"
+    assert zc_pretool["command"] == "python3"
+    assert "${CLAUDE_PLUGIN_ROOT}/scripts/lcb.py" in zc_pretool["args"]
+    assert "hook-zcode-pretool" in zc_pretool["args"]
+    zc_stop = zc_hooks["hooks"]["Stop"][0]["hooks"][0]
+    assert zc_stop["type"] == "process"
+    assert zc_stop["command"] == "python3"
+    assert "${CLAUDE_PLUGIN_ROOT}/scripts/lcb.py" in zc_stop["args"]
+    assert "hook-zcode-stop" in zc_stop["args"]
 
     # Claude thin schema-only stub is explicitly UNVERIFIED in adapter docs.
     cl_manifest = json.loads(
@@ -122,7 +141,7 @@ def test_pack_stages_all_adapters_preserving_canonical_skill_hashes(
             "adapters/antigravity/hooks.json": '{"lcb":{"Stop":[]}}\n',
         },
     )
-    for host in ("opencode", "gemini", "claude"):
+    for host in ("opencode", "gemini", "zcode", "claude"):
         shutil.copytree(REPO_ROOT / "adapters" / host, repo / "adapters" / host)
 
     src_skill_sha = hashlib.sha256(
@@ -146,6 +165,18 @@ def test_pack_stages_all_adapters_preserving_canonical_skill_hashes(
     assert (oc_out / "adapters" / "opencode" / "index.mjs").is_file()
     assert list((oc_out / "adapters").rglob("SKILL.md")) == []
 
+    zc_out = tmp_path / "dist-zcode"
+    zc_res = run_lcb("--repo", str(repo), "pack", "--target", "zcode", "--output", str(zc_out))
+    assert zc_res.returncode == EXIT_OK, zc_res.stdout
+    zc_payload = json.loads(zc_res.stdout)
+    assert zc_payload["unverified"] is False
+    assert zc_payload["verification_status"] == "probed"
+    assert (zc_out / ".zcode-plugin" / "plugin.json").is_file()
+    assert (zc_out / "hooks" / "hooks.json").is_file()
+    assert (zc_out / "adapters" / "zcode" / "README.md").is_file()
+    assert (zc_out / "skills" / "lcb-alpha" / "SKILL.md").is_file()
+    assert list((zc_out / "adapters").rglob("SKILL.md")) == []
+
     # Combined target=all stages all host adapters with --allow-unverified.
     all_out = tmp_path / "dist-all"
     all_res = run_lcb(
@@ -165,7 +196,15 @@ def test_pack_stages_all_adapters_preserving_canonical_skill_hashes(
     assert (all_out / "hooks.json").is_file()
     assert (all_out / "gemini-extension.json").is_file()
     assert (all_out / "hooks" / "hooks.json").is_file()
+    all_gem_hooks = json.loads((all_out / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+    assert "BeforeTool" in all_gem_hooks["hooks"]
     assert (all_out / "opencode.json").is_file()
+    assert (all_out / ".zcode-plugin" / "plugin.json").is_file()
+    all_zc_manifest = json.loads(
+        (all_out / ".zcode-plugin" / "plugin.json").read_text(encoding="utf-8")
+    )
+    assert all_zc_manifest["hooks"] == "./adapters/zcode/hooks/hooks.json"
+    assert (all_out / "adapters" / "zcode" / "hooks" / "hooks.json").is_file()
     assert (all_out / ".claude-plugin" / "plugin.json").is_file()
     assert (all_out / ".codex-plugin" / "plugin.json").is_file()
     assert list((all_out / "adapters").rglob("SKILL.md")) == []
