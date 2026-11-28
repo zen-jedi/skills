@@ -38,6 +38,7 @@ python3 scripts/lcb.py ground --citations src/foo.py:bar --check-links
 python3 scripts/lcb.py worktree status
 python3 scripts/lcb.py validate --strict --require-skills --builtin-collisions
 python3 scripts/lcb.py pack --target antigravity --format dir --output /tmp/lcb-ag
+python3 scripts/lcb.py pack --target zcode --format dir --output /tmp/lcb-zcode
 ```
 
 Global flags `--repo <path>` and `--pretty` work both before and after any subcommand.
