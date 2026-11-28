@@ -529,3 +529,471 @@ def test_adapters_present_valid_and_executable() -> None:
     assert gh_yml.is_file()
     yml_text = gh_yml.read_text(encoding="utf-8")
     assert "guard --mode ci" in yml_text
+
+
+_ZCODE_O5R_ALLOWED_KEYS = frozenset(
+    {
+        "continue",
+        "stopReason",
+        "suppressOutput",
+        "systemMessage",
+        "decision",
+        "reason",
+        "hookSpecificOutput",
+    }
+)
+_ZCODE_JBS_ALLOWED_KEYS = frozenset(
+    {
+        "hookEventName",
+        "permissionDecision",
+        "permissionDecisionReason",
+        "updatedInput",
+    }
+)
+
+
+def _assert_zcode_pretool_allow(res: subprocess.CompletedProcess[str], label: str = "") -> dict[str, Any]:
+    assert res.returncode == EXIT_OK, f"{label}: {res.stdout} {res.stderr}"
+    out = json.loads(res.stdout)
+    assert set(out.keys()) <= _ZCODE_O5R_ALLOWED_KEYS, f"{label}: {out}"
+    assert "decision" not in out, f"{label}: unexpected decision key in PreToolUse allow: {out}"
+    assert out == {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
+        }
+    }, f"{label}: {out}"
+    assert set(out["hookSpecificOutput"].keys()) <= _ZCODE_JBS_ALLOWED_KEYS
+    return out
+
+
+def _assert_zcode_pretool_deny(res: subprocess.CompletedProcess[str], label: str = "") -> dict[str, Any]:
+    assert res.returncode == EXIT_OK, f"{label}: {res.stdout} {res.stderr}"
+    out = json.loads(res.stdout)
+    assert set(out.keys()) == {"continue", "reason", "hookSpecificOutput"}, f"{label}: {out}"
+    assert set(out.keys()) <= _ZCODE_O5R_ALLOWED_KEYS, f"{label}: {out}"
+    assert "decision" not in out, f"{label}: unexpected decision key in PreToolUse deny: {out}"
+    assert out["continue"] is False, f"{label}: {out}"
+    assert isinstance(out["reason"], str) and out["reason"], f"{label}: {out}"
+    hso = out["hookSpecificOutput"]
+    assert isinstance(hso, dict)
+    assert set(hso.keys()) == {"hookEventName", "permissionDecision", "permissionDecisionReason"}, f"{label}: {hso}"
+    assert set(hso.keys()) <= _ZCODE_JBS_ALLOWED_KEYS
+    assert hso["hookEventName"] == "PreToolUse"
+    assert hso["permissionDecision"] == "deny"
+    assert hso["permissionDecisionReason"] == out["reason"]
+    return out
+
+
+def _assert_zcode_stop_allow(res: subprocess.CompletedProcess[str], label: str = "") -> dict[str, Any]:
+    assert res.returncode == EXIT_OK, f"{label}: {res.stdout} {res.stderr}"
+    out = json.loads(res.stdout)
+    assert out == {}, f"{label}: expected empty object, got {out}"
+    return out
+
+
+def _assert_zcode_stop_block(res: subprocess.CompletedProcess[str], label: str = "") -> dict[str, Any]:
+    assert res.returncode == EXIT_OK, f"{label}: {res.stdout} {res.stderr}"
+    out = json.loads(res.stdout)
+    assert set(out.keys()) == {"decision", "reason"}, f"{label}: {out}"
+    assert set(out.keys()) <= _ZCODE_O5R_ALLOWED_KEYS, f"{label}: {out}"
+    assert out["decision"] == "block", f"{label}: {out}"
+    assert isinstance(out["reason"], str) and out["reason"], f"{label}: {out}"
+    return out
+
+
+def test_hook_zcode_pretool_write_edit_notebook_and_errors(temp_repo: Path, run_lcb) -> None:
+    # 1. No scope -> allow cleanly with strict ZCode PreToolUse allow payload.
+    no_scope = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-pretool",
+        stdin=json.dumps(
+            {
+                "cwd": str(temp_repo),
+                "hook_event_name": "PreToolUse",
+                "session_id": "sess-1",
+                "tool_name": "Write",
+                "tool_input": {"file_path": "README.md"},
+            }
+        ),
+    )
+    _assert_zcode_pretool_allow(no_scope, "no_scope")
+
+    # 2. Malformed stdin JSON -> exit 0 + strict ZCode deny payload.
+    bad_json = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-pretool",
+        stdin="{not-valid-json",
+    )
+    _assert_zcode_pretool_deny(bad_json, "malformed_json")
+
+    # 3. Invalid scope.json -> exit 0 + strict ZCode deny payload.
+    scope_path = temp_repo / ".lcb" / "scope.json"
+    scope_path.parent.mkdir(parents=True, exist_ok=True)
+    scope_path.write_text("{broken json", encoding="utf-8")
+    invalid_scope = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-pretool",
+        stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "Write", "tool_input": {"file_path": "src/app.py"}}),
+    )
+    _assert_zcode_pretool_deny(invalid_scope, "invalid_scope")
+
+    # 4. Active scope: Write / Edit / NotebookEdit allowed variants & read-only tools.
+    _write_scope(
+        temp_repo,
+        allowed_paths=["src/**", "tests/**", "notebooks/**"],
+        locked_test_paths=["tests/char_*.py"],
+        max_nontest_files=10,
+        lane="wave",
+    )
+
+    allowed_payloads = [
+        ("Write_file_path", {"cwd": str(temp_repo), "tool_name": "Write", "tool_input": {"file_path": "src/app.py"}}),
+        ("Edit_path", {"cwd": str(temp_repo), "toolName": "Edit", "toolInput": {"path": "src/app.py"}}),
+        ("Edit_TargetFile", {"cwd": str(temp_repo), "tool_name": "Edit", "tool_input": {"TargetFile": "src/app.py"}}),
+        ("Write_target_file", {"cwd": str(temp_repo), "tool_name": "Write", "tool_input": {"target_file": "src/app.py"}}),
+        ("Write_Path", {"cwd": str(temp_repo), "toolCall": {"name": "Write", "args": {"Path": "src/app.py"}}}),
+        (
+            "NotebookEdit_notebook_path",
+            {
+                "cwd": str(temp_repo),
+                "tool_name": "NotebookEdit",
+                "tool_input": {"notebook_path": "notebooks/demo.ipynb"},
+            },
+        ),
+        ("Read_allowed", {"cwd": str(temp_repo), "tool_name": "Read", "tool_input": {"file_path": "README.md"}}),
+    ]
+    for label, payload in allowed_payloads:
+        res = run_lcb("guard", "--mode", "hook-zcode-pretool", stdin=json.dumps(payload))
+        _assert_zcode_pretool_allow(res, label)
+
+    # Denied writes: out-of-scope, locked test, .lcb/, traversal, missing path.
+    denied_payloads = [
+        ("out_of_scope_Write", {"cwd": str(temp_repo), "tool_name": "Write", "tool_input": {"file_path": "README.md"}}),
+        ("out_of_scope_NotebookEdit", {"cwd": str(temp_repo), "tool_name": "NotebookEdit", "tool_input": {"notebook_path": "other/nb.ipynb"}}),
+        ("locked_test_Edit", {"cwd": str(temp_repo), "tool_name": "Edit", "tool_input": {"file_path": "tests/char_pinned.py"}}),
+        ("lcb_state_Write", {"cwd": str(temp_repo), "tool_name": "Write", "tool_input": {"file_path": ".lcb/verify_receipt.json"}}),
+        ("traversal_Edit", {"cwd": str(temp_repo), "tool_name": "Edit", "tool_input": {"file_path": "../escape.py"}}),
+        ("missing_path_Write", {"cwd": str(temp_repo), "tool_name": "Write", "tool_input": {}}),
+    ]
+    for label, payload in denied_payloads:
+        res = run_lcb("guard", "--mode", "hook-zcode-pretool", stdin=json.dumps(payload))
+        _assert_zcode_pretool_deny(res, label)
+
+    # Subdirectory cwd relative path resolution.
+    sub_allow = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-pretool",
+        stdin=json.dumps({"cwd": str(temp_repo / "src"), "tool_name": "Edit", "tool_input": {"file_path": "app.py"}}),
+    )
+    _assert_zcode_pretool_allow(sub_allow, "subdir_allow")
+
+    sub_deny = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-pretool",
+        stdin=json.dumps(
+            {
+                "cwd": str(temp_repo / "src"),
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "../tests/char_pinned.py"},
+            }
+        ),
+    )
+    _assert_zcode_pretool_deny(sub_deny, "subdir_deny_locked_test")
+
+    # Non-test file cap enforcement (11th non-test file denied, test file still allowed).
+    for idx in range(10):
+        (temp_repo / "src" / f"z_{idx}.py").write_text("x = 1\n", encoding="utf-8")
+    cap_deny = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-pretool",
+        stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "Write", "tool_input": {"file_path": "src/z_10.py"}}),
+    )
+    _assert_zcode_pretool_deny(cap_deny, "nontest_cap_deny")
+
+    test_file_ok = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-pretool",
+        stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "Write", "tool_input": {"file_path": "tests/test_extra.py"}}),
+    )
+    _assert_zcode_pretool_allow(test_file_ok, "test_file_under_nontest_cap")
+
+    for idx in range(10):
+        (temp_repo / "src" / f"z_{idx}.py").unlink()
+
+    # stop_for_human blocks all writes.
+    _write_scope(temp_repo, allowed_paths=["src/**"], lane="stop_for_human")
+    stop_human = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-pretool",
+        stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "Write", "tool_input": {"file_path": "src/app.py"}}),
+    )
+    _assert_zcode_pretool_deny(stop_human, "stop_for_human")
+
+
+def test_hook_zcode_pretool_apply_patch_and_bash(temp_repo: Path, run_lcb) -> None:
+    _write_scope(
+        temp_repo,
+        allowed_paths=["src/**", "tests/**"],
+        locked_test_paths=["tests/char_*.py"],
+        max_nontest_files=2,
+        lane="wave",
+    )
+
+    # 1. ApplyPatch with *** Update/Add/Delete File: and *** Move to: (in-scope, within cap).
+    patch_ok = (
+        "*** Begin Patch\n"
+        "*** Update File: src/app.py\n"
+        "*** Move to: src/app_v2.py\n"
+        "@@\n-return 1\n+return 2\n"
+        "*** Add File: tests/test_new.py\n"
+        "+def test_new(): pass\n"
+        "*** End Patch\n"
+    )
+    res_patch_ok = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-pretool",
+        stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "ApplyPatch", "tool_input": {"patch": patch_ok}}),
+    )
+    _assert_zcode_pretool_allow(res_patch_ok, "apply_patch_ok")
+
+    # ApplyPatch Move to out-of-scope denied.
+    patch_move_oos = (
+        "*** Begin Patch\n"
+        "*** Update File: src/app.py\n"
+        "*** Move to: README.md\n"
+        "*** End Patch\n"
+    )
+    res_move_oos = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-pretool",
+        stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "ApplyPatch", "tool_input": {"input": patch_move_oos}}),
+    )
+    _assert_zcode_pretool_deny(res_move_oos, "apply_patch_move_oos")
+
+    # ApplyPatch Delete File on locked test denied.
+    patch_del_locked = (
+        "*** Begin Patch\n"
+        "*** Update File: src/app.py\n"
+        "*** Delete File: tests/char_pinned.py\n"
+        "*** End Patch\n"
+    )
+    res_del_locked = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-pretool",
+        stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "ApplyPatch", "tool_input": {"patch_text": patch_del_locked}}),
+    )
+    _assert_zcode_pretool_deny(res_del_locked, "apply_patch_locked_test")
+
+    # ApplyPatch unified diff (--- /dev/null, +++ b/..., --- a/..., plain ---/+++).
+    udiff_ok = (
+        "--- /dev/null\n"
+        "+++ b/src/new_mod.py\n"
+        "@@ -0,0 +1 @@\n+x = 1\n"
+        "--- a/src/app.py\t2026-11-28\n"
+        "+++ b/src/app.py\t2026-11-28\n"
+        "@@ -1 +1 @@\n-a\n+b\n"
+    )
+    res_udiff_ok = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-pretool",
+        stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "apply_patch", "tool_input": {"diff": udiff_ok}}),
+    )
+    _assert_zcode_pretool_allow(res_udiff_ok, "apply_patch_udiff_ok")
+
+    udiff_oos = "--- README.md\n+++ README.md\n@@ -1 +1 @@\n-old\n+new\n"
+    res_udiff_oos = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-pretool",
+        stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "ApplyPatch", "tool_input": {"raw_patch": udiff_oos}}),
+    )
+    _assert_zcode_pretool_deny(res_udiff_oos, "apply_patch_udiff_oos")
+
+    # ApplyPatch operation.path and operations[*].path.
+    res_op_ok = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-pretool",
+        stdin=json.dumps(
+            {
+                "cwd": str(temp_repo),
+                "tool_name": "ApplyPatch",
+                "tool_input": {"operation": {"type": "update_file", "path": "src/app.py"}},
+            }
+        ),
+    )
+    _assert_zcode_pretool_allow(res_op_ok, "apply_patch_operation_path_ok")
+
+    res_op_deny = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-pretool",
+        stdin=json.dumps(
+            {
+                "cwd": str(temp_repo),
+                "tool_name": "ApplyPatch",
+                "tool_input": {"operation": {"type": "update_file", "path": "README.md"}},
+            }
+        ),
+    )
+    _assert_zcode_pretool_deny(res_op_deny, "apply_patch_operation_path_deny")
+
+    # Cumulative multi-file cap exceeded in a SINGLE ApplyPatch (max_nontest_files=2, 3 non-test files -> deny).
+    patch_cap_exceed = (
+        "*** Begin Patch\n"
+        "*** Add File: src/m1.py\n+a = 1\n"
+        "*** Add File: src/m2.py\n+b = 2\n"
+        "*** Add File: src/m3.py\n+c = 3\n"
+        "*** End Patch\n"
+    )
+    res_cap_exceed = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-pretool",
+        stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "ApplyPatch", "tool_input": {"patch": patch_cap_exceed}}),
+    )
+    out_cap = _assert_zcode_pretool_deny(res_cap_exceed, "apply_patch_multifile_cap_exceed")
+    assert "cap 2" in out_cap["reason"]
+
+    # operations[*] cumulative multi-file cap exceeded.
+    res_ops_cap = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-pretool",
+        stdin=json.dumps(
+            {
+                "cwd": str(temp_repo),
+                "tool_name": "ApplyPatch",
+                "tool_input": {
+                    "operations": [
+                        {"path": "src/m1.py"},
+                        {"path": "src/m2.py"},
+                        {"path": "src/m3.py"},
+                    ]
+                },
+            }
+        ),
+    )
+    _assert_zcode_pretool_deny(res_ops_cap, "apply_patch_operations_cap_exceed")
+
+    # Empty / unparseable ApplyPatch fails closed (deny).
+    for label, tool_in in [
+        ("empty_dict", {}),
+        ("empty_patch_text", {"patch": "*** Begin Patch\n*** End Patch\n"}),
+        ("only_dev_null", {"diff": "--- /dev/null\n+++ /dev/null\n"}),
+    ]:
+        res_empty = run_lcb(
+            "guard",
+            "--mode",
+            "hook-zcode-pretool",
+            stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "ApplyPatch", "tool_input": tool_in}),
+        )
+        _assert_zcode_pretool_deny(res_empty, f"apply_patch_fail_closed_{label}")
+
+    # 2. Bash tool checks (safe allow vs denied commands).
+    for cmd in (
+        "pytest -v",
+        "git status",
+        "sed -n '1,5p' tests/char_pinned.py",
+        "pytest > /dev/null 2>&1",
+    ):
+        res = run_lcb(
+            "guard",
+            "--mode",
+            "hook-zcode-pretool",
+            stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "Bash", "tool_input": {"command": cmd}}),
+        )
+        _assert_zcode_pretool_allow(res, f"bash_allow:{cmd}")
+
+    for key, cmd in (
+        ("command", "git commit --no-verify -m x"),
+        ("command", "rm -rf .lcb"),
+        ("CommandLine", "sed -i 's/a/b/' README.md"),
+        ("cmd", "git checkout -- tests/char_pinned.py"),
+    ):
+        res = run_lcb(
+            "guard",
+            "--mode",
+            "hook-zcode-pretool",
+            stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "Bash", "tool_input": {key: cmd}}),
+        )
+        _assert_zcode_pretool_deny(res, f"bash_deny:{cmd}")
+
+
+def test_hook_zcode_stop(temp_repo: Path, run_lcb) -> None:
+    # 1. No scope -> {}.
+    no_scope = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-stop",
+        stdin=json.dumps({"cwd": str(temp_repo), "hook_event_name": "Stop", "stop_hook_active": False}),
+    )
+    _assert_zcode_stop_allow(no_scope, "zcode_stop_no_scope")
+
+    # 2. Active scope + unverified edit -> {"decision": "block", "reason": ...}.
+    _write_scope(
+        temp_repo,
+        allowed_paths=["src/**"],
+        lane="wave",
+        verification_cmd=f"{sys.executable} -c pass",
+    )
+    (temp_repo / "src" / "app.py").write_text("def run():\n    return 42\n", encoding="utf-8")
+
+    blocked = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-stop",
+        stdin=json.dumps({"cwd": str(temp_repo), "stop_hook_active": False}),
+    )
+    blocked_out = _assert_zcode_stop_block(blocked, "zcode_stop_unverified")
+    assert "stale_or_missing_verify_receipt" in blocked_out["reason"]
+
+    # 3. Loop guard: stop_hook_active=True and stopHookActive=True -> {}.
+    loop_snake = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-stop",
+        stdin=json.dumps({"cwd": str(temp_repo), "stop_hook_active": True}),
+    )
+    _assert_zcode_stop_allow(loop_snake, "zcode_stop_hook_active_snake")
+
+    loop_camel = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-stop",
+        stdin=json.dumps({"cwd": str(temp_repo), "stopHookActive": True}),
+    )
+    _assert_zcode_stop_allow(loop_camel, "zcode_stop_hook_active_camel")
+
+    # 4. After fresh verify -> {}.
+    assert run_lcb("--repo", str(temp_repo), "verify", "--", sys.executable, "-c", "pass").returncode == EXIT_OK
+    verified_stop = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-stop",
+        stdin=json.dumps({"cwd": str(temp_repo), "stop_hook_active": False}),
+    )
+    _assert_zcode_stop_allow(verified_stop, "zcode_stop_verified")
+
+    # 5. LcbError (invalid scope.json) -> {"decision": "block", "reason": ...}.
+    (temp_repo / ".lcb" / "scope.json").write_text("{corrupt", encoding="utf-8")
+    corrupt_stop = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-stop",
+        stdin=json.dumps({"cwd": str(temp_repo), "stop_hook_active": False}),
+    )
+    _assert_zcode_stop_block(corrupt_stop, "zcode_stop_corrupt_scope")

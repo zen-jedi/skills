@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://lcb.local/schemas/guard_result.schema.json",
   "title": "LCB Guard Result",
-  "$comment": "Models CLI, git-hook, and CI JSON reports from `lcb.py guard`. Hook modes (`hook-pretool`, `hook-stop`) emit host hook decision objects (`{decision, reason?}`).",
+  "$comment": "Models CLI, git-hook, and CI JSON reports from `lcb.py guard`. Hook modes (`hook-pretool`, `hook-stop`, `hook-zcode-pretool`, `hook-zcode-stop`) emit host hook decision objects (Antigravity `{decision, reason?}`; ZCode `{hookSpecificOutput, continue?, reason?}` or `{}`/`{decision: 'block', reason}`).",
   "type": "object",
   "required": [
     "ok",
@@ -22,7 +22,7 @@
     },
     "mode": {
       "type": "string",
-      "enum": ["cli", "pre-commit", "pre-push", "ci", "hook-pretool", "hook-stop"]
+      "enum": ["cli", "pre-commit", "pre-push", "ci", "hook-pretool", "hook-stop", "hook-zcode-pretool", "hook-zcode-stop"]
     },
     "violations": {
       "type": "array",
