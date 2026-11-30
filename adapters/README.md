@@ -1,0 +1,15 @@
+# adapters
+
+## Overview
+
+`adapters` contains thin host-specific wrappers, hook configurations, and plugin manifests linking external coding harnesses and VCS/CI triggers to canonical `../skills/` and `../scripts/lcb.py`. Strict single-source validation (`[scripts/lib/pack.py:_validate_adapters_single_source]`) prohibits forked `SKILL.md` files or duplicated skill prose anywhere under this directory.
+
+## Subdirectories & Boundaries
+
+- `opencode`: [`./opencode/README.md`](./opencode/README.md) — Native zero-dependency OpenCode `1.19.3` plugin (`index.mjs`, `opencode.json`, `package.json`) wiring `config`, `"shell.env"`, `"tool.execute.before"`, and `session.idle` events to `scripts/lcb.py`.
+- `git-hooks`: [`./git-hooks/README.md`](./git-hooks/README.md) — POSIX `sh` `pre-commit` and `pre-push` scripts delegating commit and push gates to `scripts/lcb.py guard`.
+- `zcode`: [`./zcode/README.md`](./zcode/README.md) — Thin ZCode plugin manifest (`./zcode/.zcode-plugin/plugin.json`) and `type: "process"` `PreToolUse`/`Stop` hooks (`./zcode/hooks/hooks.json`).
+- `gemini`: [`./gemini/README.md`](./gemini/README.md) — Thin Gemini CLI extension manifest (`./gemini/gemini-extension.json`) and `BeforeTool` hook config (`./gemini/hooks/hooks.json`).
+- `claude`: [`./claude/README.md`](./claude/README.md) — UNVERIFIED thin schema-only stub (`./claude/.claude-plugin/plugin.json`).
+- `antigravity`: [`./antigravity/hooks.json`](./antigravity/hooks.json) — Antigravity `PreToolUse` and `Stop` hook config invoking `./scripts/lcb.py guard --mode hook-pretool` and `hook-stop`.
+- `github-actions`: [`./github-actions/lcb-guard.yml`](./github-actions/lcb-guard.yml) — CI workflow executing `guard --mode ci --no-require-verify` and diff-scoped `ground --diff ... --check-links`.

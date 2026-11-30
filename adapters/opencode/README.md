@@ -1,17 +1,37 @@
 # OpenCode Adapter (Native Plugin + Single-Source Skills)
 
-Thin native OpenCode `1.19.3` plugin adapter referencing canonical `../../skills/` and `../../scripts/lcb.py` with zero copied skills or npm dependencies.
+## Overview
 
-## Hooks & Configuration
+Thin native OpenCode `1.19.3` plugin adapter referencing canonical `../../skills/` and `../../scripts/lcb.py` with zero copied skills and zero npm dependencies. Registers single-source skills, `external_directory` allow rules, `LCB_ROOT`/`LCB_BIN` shell environment variables, and `PreToolUse` / `session.idle` guard enforcement.
 
-- `opencode.json` registers the plugin (`./index.mjs` at repo adapter root, rewritten to `./adapters/opencode/index.mjs` in packed bundles) and canonical `skills.paths`.
-- `index.mjs` exports only `default async function lcbOpenCodePlugin(ctx, options)` (strict OpenCode function-only export contract) returning:
-  - `config(cfg)`: registers `skills/` and appends narrow `permission.external_directory` allow rules for `scripts/**` and `skills/**`.
-  - `"shell.env"`: exports `LCB_ROOT` and `LCB_BIN`.
-  - `"tool.execute.before"`: invokes `python3 scripts/lcb.py guard --mode hook-opencode-pretool` when `.lcb/scope.json` is active and throws on deny (`write`, `edit`, `apply_patch`, `multiedit`, `notebook_edit`, `bash`).
-  - `event` (`session.idle`): runs `guard --mode hook-opencode-stop` with loop guard and prompts the active session if unverified violations remain.
+## Interface
 
-## Packaging & Inspection
+- **Plugin factory (`index.mjs`):** `[adapters/opencode/index.mjs:lcbOpenCodePlugin]` (`export default async function lcbOpenCodePlugin(ctx = {}, options = {})`) accepts optional `options.lcbCliPath` (defaulting to `[adapters/opencode/index.mjs:LCB_CLI_PATH]`) and returns the OpenCode hook object containing:
+  - `config(cfg)`: registers `[adapters/opencode/index.mjs:SKILLS_DIR]` in `cfg.skills.paths` and configures `cfg.permission.external_directory` rules for `[adapters/opencode/index.mjs:SCRIPTS_DIR]` and `[adapters/opencode/index.mjs:SKILLS_DIR]`.
+  - `"shell.env"`: injects `LCB_ROOT` (`[adapters/opencode/index.mjs:PACKAGE_ROOT]`) and `LCB_BIN` (`cliPath`) into `output.env`.
+  - `"tool.execute.before"`: enforces `guard --mode hook-opencode-pretool` via `[adapters/opencode/index.mjs:runGuard]` for tools in `[adapters/opencode/index.mjs:GUARDED_TOOLS]`.
+  - `event`: listens for `"session.idle"` events, invokes `guard --mode hook-opencode-stop`, and triggers `ctx.client.session.prompt` on `"block"`.
+- **Internal helpers (`index.mjs`):** `[adapters/opencode/index.mjs:ADAPTER_DIR]`, `[adapters/opencode/index.mjs:PACKAGE_ROOT]`, `[adapters/opencode/index.mjs:SKILLS_DIR]` (uses `<PACKAGE_ROOT>/skills` if present, else falls back to `<ADAPTER_DIR>/skills`), `[adapters/opencode/index.mjs:SCRIPTS_DIR]`, `[adapters/opencode/index.mjs:LCB_CLI_PATH]`, `[adapters/opencode/index.mjs:GUARDED_TOOLS]`, `[adapters/opencode/index.mjs:hasActiveScope]`, `[adapters/opencode/index.mjs:runGuard]`.
+- **OpenCode & NPM manifests:**
+  - `opencode.json`: declares `[adapters/opencode/opencode.json:$schema]`, `[adapters/opencode/opencode.json:plugin]` (`["./index.mjs"]` at repo adapter root, rewritten by `lcb.py pack` to `["./adapters/opencode/index.mjs"]` in packed bundles), and `[adapters/opencode/opencode.json:skills.paths]` (`["../../skills"]`, rewritten to `["./skills"]`).
+  - `package.json`: declares `[adapters/opencode/package.json:name]` (`"lcb-opencode"`), `[adapters/opencode/package.json:version]` (`"0.1.0"`), `[adapters/opencode/package.json:description]`, `[adapters/opencode/package.json:type]` (`"module"`), `[adapters/opencode/package.json:main]` (`"index.mjs"`), and `[adapters/opencode/package.json:license]` (`"Apache-2.0"`).
+
+## Invariants
+
+- **Single default export contract:** `index.mjs` exports only `default` (`[adapters/opencode/index.mjs:lcbOpenCodePlugin]`) so OpenCode's plugin loader (`bx`) finds only functions on module exports, with zero npm dependencies and zero forked `SKILL.md` files.
+- **No-op outside active scope:** `[adapters/opencode/index.mjs:hasActiveScope]` walks upward from `resolve(startDir)` to the enclosing `.git` marker or filesystem root (`"tool.execute.before"` resolves `cwd` via `ctx?.directory || ctx?.worktree || process.cwd()`, while `event` uses `ctx?.directory || ctx?.worktree || baseCwd`); both hooks return immediately without invoking Python when `.lcb/scope.json` is absent or the tool name is outside `[adapters/opencode/index.mjs:GUARDED_TOOLS]` (`write`, `edit`, `apply_patch`, `applypatch`, `patch`, `multiedit`, `notebook_edit`, `notebookedit`, `bash`, `run_command`).
+- **Fail-closed guard wrapper & narrow permissions:** `[adapters/opencode/index.mjs:runGuard]` invokes `python3` with a `15000` ms timeout; on non-zero exit it attempts to parse trimmed `err.stdout` (when starting with `{`) for a string `decision` before failing closed with `{ decision: "deny", ... }` on execution error or malformed output; `"tool.execute.before"` throws `Error` whenever `res.decision !== "allow"`. `config(cfg)` skips `cfg.permission` updates if string-typed, preserves existing `cfg.permission.external_directory` rules atop `"*": "ask"`, and allows `${SCRIPTS_DIR}/*`, `${SCRIPTS_DIR}/**`, `${SKILLS_DIR}/*`, and `${SKILLS_DIR}/**`.
+- **Stop loop guard:** `event` derives `sessionID` from `event?.properties?.sessionID || event?.sessionID || "default"`, tracks it in a per-instance `stopNotified` `Set`, passes `continuationActive: stopNotified.has(sessionID)` to `hook-opencode-stop`, adds `sessionID` on `"block"`, clears it otherwise, and prompts only when `ctx?.client?.session?.prompt` is a function and `sessionID !== "default"`.
+
+## Side Effects
+
+- **In-place OpenCode object mutations:** `config(cfg)` mutates `cfg.skills.paths` and `cfg.permission.external_directory`; `"shell.env"` mutates `output.env`; `event` mutates its internal `stopNotified` `Set`.
+- **Filesystem probes & subprocesses:** `[adapters/opencode/index.mjs:SKILLS_DIR]` and `[adapters/opencode/index.mjs:hasActiveScope]` call `existsSync`; `[adapters/opencode/index.mjs:runGuard]` executes `python3 <cliPath> guard --mode hook-opencode-pretool|hook-opencode-stop` synchronously via `execFileSync`; `event` calls `ctx.client.session.prompt` on blocked stop events (ignoring rejections); `"tool.execute.before"` throws `Error` to abort blocked tool calls.
+
+## Verification
+
+- Run adapter parity and E2E runtime tests: `HOME=$(mktemp -d) pytest -v tests/unit/test_adapter_parity.py tests/unit/test_verify_guard.py`
+- Pack and inspect live with OpenCode (`1.19.3`):
 
 ```bash
 python3 scripts/lcb.py pack --target opencode --format dir --output /tmp/lcb-oc
