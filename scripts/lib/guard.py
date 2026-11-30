@@ -59,6 +59,19 @@ _INLINE_LCB_WRITE_RE = re.compile(
     r"|\.lcb[^;\n]*(?:open\s*\(|write|unlink|rmtree|remove|rmSync|rmdir|truncate|rename)",
     re.IGNORECASE,
 )
+_PROJECT_MEMORY_ROOTS = (
+    (".zcode", "cli", "memories", "projects"),
+    (".zcode", "memories", "projects"),
+    (".zcode", "projects"),
+    (".claude", "projects"),
+)
+_AGENT_MEMORY_ROOTS = (
+    (".zcode", "agent-memory"),
+    (".zcode", "cli", "agent-memory"),
+    (".claude", "agent-memory"),
+)
+_BRAIN_MEMORY_ROOTS = ((".gemini", "antigravity", "brain"),)
+_EXTERNAL_WRITE_ENV_VAR = "LCB_ALLOW_EXTERNAL_WRITE_PATHS"
 
 
 def _read_json_file(path: Path, *, missing_code: str, invalid_code: str, label: str) -> dict[str, Any]:
@@ -613,6 +626,86 @@ def _resolve_hook_target_rel(root: Path, base_cwd: Path, raw_target: str) -> tup
     return rel, None
 
 
+def _safe_home() -> Path | None:
+    try:
+        return Path.home()
+    except (RuntimeError, OSError):
+        return None
+
+
+def _expand_external_path(raw: str, home: Path | None) -> Path | None:
+    cleaned = raw.strip().strip("\"'")
+    if not cleaned or cleaned == "~":
+        return None
+    raw_path = Path(cleaned)
+    if ".." in raw_path.parts:
+        return None
+    if cleaned.startswith("~/") or (os.sep != "/" and cleaned.startswith(f"~{os.sep}")):
+        if home is None:
+            return None
+        return home / cleaned[2:]
+    if raw_path.is_absolute():
+        return raw_path
+    return None
+
+
+def _is_allowed_external_write(root: Path, raw_target: str) -> bool:
+    """Return True if raw_target resolves outside root into an allowed harness memory directory."""
+    home = _safe_home()
+    cand = _expand_external_path(raw_target, home)
+    if cand is None:
+        return False
+    try:
+        root_res = root.resolve()
+        cand_res = cand.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+    if cand_res == root_res or cand_res.is_relative_to(root_res):
+        return False
+
+    if home is not None:
+        try:
+            home_res = home.resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            home_res = None
+        for parts in _PROJECT_MEMORY_ROOTS:
+            base = home.joinpath(*parts).resolve(strict=False)
+            if cand_res.is_relative_to(base):
+                rel_parts = cand_res.relative_to(base).parts
+                if len(rel_parts) >= 3 and rel_parts[0] not in ("", ".", "..") and rel_parts[1] == "memory":
+                    return True
+        for parts in _AGENT_MEMORY_ROOTS:
+            base = home.joinpath(*parts).resolve(strict=False)
+            if cand_res.is_relative_to(base):
+                rel_parts = cand_res.relative_to(base).parts
+                if len(rel_parts) >= 2 and rel_parts[0] not in ("", ".", ".."):
+                    return True
+        for parts in _BRAIN_MEMORY_ROOTS:
+            base = home.joinpath(*parts).resolve(strict=False)
+            if cand_res != base and cand_res.is_relative_to(base):
+                return True
+    else:
+        home_res = None
+
+    for entry in os.environ.get(_EXTERNAL_WRITE_ENV_VAR, "").split(os.pathsep):
+        if not entry.strip():
+            continue
+        prefix = _expand_external_path(entry, home)
+        if prefix is None:
+            continue
+        try:
+            prefix_res = prefix.resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if prefix_res == prefix_res.parent or (home_res is not None and prefix_res == home_res):
+            continue
+        if cand_res == prefix_res or cand_res.is_relative_to(prefix_res):
+            return True
+
+    return False
+
+
 def _check_proposed_write(
     root: Path,
     base_cwd: Path,
@@ -621,6 +714,7 @@ def _check_proposed_write(
     existing_nontest: set[str],
     *,
     allow_outside_tmp: bool = False,
+    allow_external_memory: bool = False,
 ) -> str | None:
     """Validate a prospective write/delete path against active scope. Returns denial reason or None."""
     cleaned = raw_target.strip().strip("\"'")
@@ -639,6 +733,9 @@ def _check_proposed_write(
                     return None
             except OSError:
                 pass
+
+    if allow_external_memory and _is_allowed_external_write(root, cleaned):
+        return None
 
     rel, err = _resolve_hook_target_rel(root, base_cwd, raw_target)
     if err is not None:
@@ -1066,7 +1163,14 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
         if target_val is None:
             denial = f"Missing target path argument for write tool '{tool_name}'"
         else:
-            denial = _check_proposed_write(root, base_cwd, scope, target_val, existing_nontest)
+            denial = _check_proposed_write(
+                root,
+                base_cwd,
+                scope,
+                target_val,
+                existing_nontest,
+                allow_external_memory=True,
+            )
     elif tool_name == "run_command":
         cmd_line = ""
         for key in ("CommandLine", "command", "cmd"):
@@ -1268,7 +1372,14 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
         if target_val is None:
             denial = f"Missing target path argument for write tool '{tool_name}'"
         else:
-            denial = _check_proposed_write(root, base_cwd, scope, target_val, existing_nontest)
+            denial = _check_proposed_write(
+                root,
+                base_cwd,
+                scope,
+                target_val,
+                existing_nontest,
+                allow_external_memory=True,
+            )
     elif tool_name in _ZCODE_PATCH_TOOLS:
         targets = _extract_apply_patch_targets(tool_input)
         if not targets:
@@ -1276,7 +1387,14 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
         else:
             prospective_nontest = set(existing_nontest)
             for target in targets:
-                denial = _check_proposed_write(root, base_cwd, scope, target, prospective_nontest)
+                denial = _check_proposed_write(
+                    root,
+                    base_cwd,
+                    scope,
+                    target,
+                    prospective_nontest,
+                    allow_external_memory=True,
+                )
                 if denial is not None:
                     break
                 rel, _err = _resolve_hook_target_rel(root, base_cwd, target)
@@ -1447,7 +1565,14 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
         if target_val is None:
             denial = f"Missing target path argument for write tool '{tool_name}'"
         else:
-            denial = _check_proposed_write(root, base_cwd, scope, target_val, existing_nontest)
+            denial = _check_proposed_write(
+                root,
+                base_cwd,
+                scope,
+                target_val,
+                existing_nontest,
+                allow_external_memory=True,
+            )
     elif tool_name in _OPENCODE_MULTIEDIT_TOOLS:
         targets = _extract_multiedit_targets(tool_input)
         if not targets:
@@ -1455,7 +1580,14 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
         else:
             prospective_nontest = set(existing_nontest)
             for target in targets:
-                denial = _check_proposed_write(root, base_cwd, scope, target, prospective_nontest)
+                denial = _check_proposed_write(
+                    root,
+                    base_cwd,
+                    scope,
+                    target,
+                    prospective_nontest,
+                    allow_external_memory=True,
+                )
                 if denial is not None:
                     break
                 rel, _err = _resolve_hook_target_rel(root, base_cwd, target)
@@ -1468,7 +1600,14 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
         else:
             prospective_nontest = set(existing_nontest)
             for target in targets:
-                denial = _check_proposed_write(root, base_cwd, scope, target, prospective_nontest)
+                denial = _check_proposed_write(
+                    root,
+                    base_cwd,
+                    scope,
+                    target,
+                    prospective_nontest,
+                    allow_external_memory=True,
+                )
                 if denial is not None:
                     break
                 rel, _err = _resolve_hook_target_rel(root, base_cwd, target)

@@ -1268,3 +1268,296 @@ def test_hook_opencode_pretool_and_stop(temp_repo: Path, run_lcb) -> None:
         stdin=json.dumps({"cwd": str(temp_repo), "continuationActive": False}),
     )
     assert json.loads(verified_stop.stdout) == {"decision": "allow"}
+
+
+def test_hook_pretool_external_harness_memory_allowlist_and_security(
+    temp_repo: Path,
+    clean_home: Path,
+    run_lcb,
+    tmp_path: Path,
+) -> None:
+    (temp_repo / "tests").mkdir(parents=True, exist_ok=True)
+    (temp_repo / "tests" / "char_pinned.py").write_text("assert True\n", encoding="utf-8")
+    git_run(temp_repo, "add", "tests/char_pinned.py")
+    git_run(temp_repo, "commit", "-m", "seed pinned test")
+
+    _write_scope(
+        temp_repo,
+        allowed_paths=["src/**"],
+        locked_test_paths=["tests/char_pinned.py"],
+        max_nontest_files=1,
+        lane="wave",
+    )
+    base_env = {**os.environ, "HOME": str(clean_home)}
+
+    def _run_hook(mode: str, payload: dict[str, Any], *, extra_env: dict[str, str] | None = None) -> dict[str, Any]:
+        run_env = {**base_env, **(extra_env or {})}
+        res = run_lcb("guard", "--mode", mode, stdin=json.dumps(payload), env=run_env)
+        assert res.returncode == EXIT_OK, f"{mode}: {res.stdout} {res.stderr}"
+        return json.loads(res.stdout)
+
+    def _assert_all_file_hooks_allow(target: str, *, extra_env: dict[str, str] | None = None) -> None:
+        ag = _run_hook(
+            "hook-pretool",
+            {"cwd": str(temp_repo), "toolCall": {"name": "write_file", "args": {"Path": target}}},
+            extra_env=extra_env,
+        )
+        assert ag == {"decision": "allow"}, f"hook-pretool denied {target}: {ag}"
+
+        for tool_name, tool_in in (
+            ("Write", {"file_path": target}),
+            ("Edit", {"file_path": target}),
+            ("ApplyPatch", {"patch": f"*** Begin Patch\n*** Update File: {target}\n*** End Patch\n"}),
+        ):
+            zc = run_lcb(
+                "guard",
+                "--mode",
+                "hook-zcode-pretool",
+                stdin=json.dumps({"cwd": str(temp_repo), "tool_name": tool_name, "tool_input": tool_in}),
+                env={**base_env, **(extra_env or {})},
+            )
+            _assert_zcode_pretool_allow(zc, f"zcode_{tool_name}:{target}")
+
+        for tool_name, tool_args in (
+            ("write", {"filePath": target}),
+            ("edit", {"filePath": target}),
+            ("multiedit", {"edits": [{"filePath": target}]}),
+            ("apply_patch", {"patchText": f"*** Begin Patch\n*** Add File: {target}\n+ok\n*** End Patch\n"}),
+        ):
+            oc = _run_hook(
+                "hook-opencode-pretool",
+                {"cwd": str(temp_repo), "tool": tool_name, "args": tool_args},
+                extra_env=extra_env,
+            )
+            assert oc == {"decision": "allow"}, f"opencode_{tool_name} denied {target}: {oc}"
+
+    def _assert_all_file_hooks_deny(target: str, *, extra_env: dict[str, str] | None = None) -> None:
+        ag = _run_hook(
+            "hook-pretool",
+            {"cwd": str(temp_repo), "toolCall": {"name": "write_file", "args": {"Path": target}}},
+            extra_env=extra_env,
+        )
+        assert ag["decision"] == "deny" and ag.get("reason"), f"hook-pretool allowed {target}: {ag}"
+
+        for tool_name, tool_in in (
+            ("Write", {"file_path": target}),
+            ("Edit", {"file_path": target}),
+            ("ApplyPatch", {"patch": f"*** Begin Patch\n*** Update File: {target}\n*** End Patch\n"}),
+        ):
+            zc = run_lcb(
+                "guard",
+                "--mode",
+                "hook-zcode-pretool",
+                stdin=json.dumps({"cwd": str(temp_repo), "tool_name": tool_name, "tool_input": tool_in}),
+                env={**base_env, **(extra_env or {})},
+            )
+            _assert_zcode_pretool_deny(zc, f"zcode_{tool_name}_deny:{target}")
+
+        for tool_name, tool_args in (
+            ("write", {"filePath": target}),
+            ("edit", {"filePath": target}),
+            ("multiedit", {"edits": [{"filePath": target}]}),
+            ("apply_patch", {"patchText": f"*** Begin Patch\n*** Add File: {target}\n+no\n*** End Patch\n"}),
+        ):
+            oc = _run_hook(
+                "hook-opencode-pretool",
+                {"cwd": str(temp_repo), "tool": tool_name, "args": tool_args},
+                extra_env=extra_env,
+            )
+            assert oc["decision"] == "deny" and oc.get("reason"), f"opencode_{tool_name} allowed {target}: {oc}"
+
+    # 1. Allowed standard harness memory locations.
+    allowed_memory_targets = [
+        str(clean_home / ".zcode" / "cli" / "memories" / "projects" / "skills-abc123" / "memory" / "MEMORY.md"),
+        str(clean_home / ".zcode" / "memories" / "projects" / "skills" / "memory" / "note.md"),
+        str(clean_home / ".zcode" / "projects" / "skills" / "memory" / "MEMORY.md"),
+        str(clean_home / ".zcode" / "agent-memory" / "reviewer" / "notes.md"),
+        str(clean_home / ".zcode" / "cli" / "agent-memory" / "reviewer" / "notes.md"),
+        str(clean_home / ".claude" / "projects" / "skills" / "memory" / "MEMORY.md"),
+        str(clean_home / ".claude" / "agent-memory" / "reviewer" / "notes.md"),
+        "~/.claude/projects/skills/memory/tilde_note.md",
+        str(clean_home / ".gemini" / "antigravity" / "brain" / "conv-1" / "task.md"),
+    ]
+    for target in allowed_memory_targets:
+        _assert_all_file_hooks_allow(target)
+
+    # 2. Still allowed when max_nontest_files=1 is already full.
+    (temp_repo / "src" / "app.py").write_text("def run():\n    return 2\n", encoding="utf-8")
+    _assert_all_file_hooks_allow(allowed_memory_targets[0])
+
+    # Mixed ApplyPatch / multiedit: memory + out-of-scope README.md -> DENIED; memory + in-scope src/app.py -> ALLOWED.
+    mixed_deny_patch = (
+        f"*** Begin Patch\n*** Update File: {allowed_memory_targets[0]}\n*** Update File: README.md\n*** End Patch\n"
+    )
+    _assert_zcode_pretool_deny(
+        run_lcb(
+            "guard",
+            "--mode",
+            "hook-zcode-pretool",
+            stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "ApplyPatch", "tool_input": {"patch": mixed_deny_patch}}),
+            env=base_env,
+        ),
+        "mixed_apply_patch_oos",
+    )
+    assert (
+        _run_hook(
+            "hook-opencode-pretool",
+            {
+                "cwd": str(temp_repo),
+                "tool": "multiedit",
+                "args": {"edits": [{"filePath": allowed_memory_targets[0]}, {"filePath": "README.md"}]},
+            },
+        )["decision"]
+        == "deny"
+    )
+
+    mixed_ok_patch = (
+        f"*** Begin Patch\n*** Update File: {allowed_memory_targets[0]}\n*** Update File: src/app.py\n*** End Patch\n"
+    )
+    _assert_zcode_pretool_allow(
+        run_lcb(
+            "guard",
+            "--mode",
+            "hook-zcode-pretool",
+            stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "ApplyPatch", "tool_input": {"patch": mixed_ok_patch}}),
+            env=base_env,
+        ),
+        "mixed_apply_patch_ok",
+    )
+    assert (
+        _run_hook(
+            "hook-opencode-pretool",
+            {
+                "cwd": str(temp_repo),
+                "tool": "multiedit",
+                "args": {"edits": [{"filePath": allowed_memory_targets[0]}, {"filePath": "src/app.py"}]},
+            },
+        )
+        == {"decision": "allow"}
+    )
+
+    # 3. Denied non-memory home paths, directory-self targets, and '..' traversal.
+    denied_targets = [
+        str(clean_home / ".zcode" / "cli" / "config.json"),
+        str(clean_home / ".zcode" / "projects" / "skills" / "settings.json"),
+        str(clean_home / ".zcode" / "projects" / "skills" / "memory"),
+        str(clean_home / ".zcode" / "agent-memory" / "reviewer"),
+        str(clean_home / ".gemini" / "antigravity" / "brain"),
+        str(clean_home / ".claude" / "settings.json"),
+        str(clean_home / ".gemini" / "settings.json"),
+        str(clean_home / ".ssh" / "authorized_keys"),
+        f"{clean_home}/.claude/projects/skills/memory/../../settings.json",
+        f"{clean_home}/.zcode/cli/memories/projects/skills/memory/../../../../../../tmp/escape.txt",
+        "~/.zcode/cli/config.json",
+        "~/evil.txt",
+        "~",
+    ]
+    for target in denied_targets:
+        _assert_all_file_hooks_deny(target)
+
+    # 4. Symlink escapes into repo and non-memory home config are DENIED.
+    mem_dir = clean_home / ".zcode" / "cli" / "memories" / "projects" / "skills-sym" / "memory"
+    mem_dir.mkdir(parents=True, exist_ok=True)
+    cfg_file = clean_home / ".zcode" / "cli" / "config.json"
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    cfg_file.write_text("{}\n", encoding="utf-8")
+
+    (mem_dir / "link_readme.md").symlink_to(temp_repo / "README.md")
+    (mem_dir / "link_scope.json").symlink_to(temp_repo / ".lcb" / "scope.json")
+    (mem_dir / "link_src_dir").symlink_to(temp_repo / "src")
+    (mem_dir / "link_cfg.json").symlink_to(cfg_file)
+    for sym_target in (
+        str(mem_dir / "link_readme.md"),
+        str(mem_dir / "link_scope.json"),
+        str(mem_dir / "link_src_dir" / "new_file.py"),
+        str(mem_dir / "link_cfg.json"),
+    ):
+        _assert_all_file_hooks_deny(sym_target)
+
+    # 5. Repo located inside brain/ still denies out-of-scope writes to its own README.md.
+    nested_repo = init_git_repo(
+        clean_home / ".gemini" / "antigravity" / "brain" / "nested-repo",
+        files={"README.md": "# nested\n", "src/ok.py": "x = 1\n"},
+    )
+    _write_scope(nested_repo, allowed_paths=["src/**"], max_nontest_files=1, lane="wave")
+    assert (
+        _run_hook(
+            "hook-pretool",
+            {"cwd": str(nested_repo), "toolCall": {"name": "write_file", "args": {"Path": str(nested_repo / "README.md")}}},
+        )["decision"]
+        == "deny"
+    )
+    _assert_zcode_pretool_deny(
+        run_lcb(
+            "guard",
+            "--mode",
+            "hook-zcode-pretool",
+            stdin=json.dumps({"cwd": str(nested_repo), "tool_name": "Write", "tool_input": {"file_path": str(nested_repo / "README.md")}}),
+            env=base_env,
+        ),
+        "nested_repo_readme_deny",
+    )
+    assert (
+        _run_hook(
+            "hook-opencode-pretool",
+            {"cwd": str(nested_repo), "tool": "write", "args": {"filePath": str(nested_repo / "README.md")}},
+        )["decision"]
+        == "deny"
+    )
+
+    # 6. Bash / run_command writing to harness memory remains DENIED across all 3 hook modes.
+    # Use a non-/tmp HOME so _check_run_command's existing /tmp redirect allowance does not mask the test.
+    virtual_home = "/home/lcb-virtual-home"
+    virtual_mem_target = f"{virtual_home}/.zcode/cli/memories/projects/skills-abc123/memory/MEMORY.md"
+    virtual_home_env = {"HOME": virtual_home}
+    _assert_all_file_hooks_allow(virtual_mem_target, extra_env=virtual_home_env)
+    bash_cmd = f"echo hi > {virtual_mem_target}"
+    assert (
+        _run_hook(
+            "hook-pretool",
+            {"cwd": str(temp_repo), "toolCall": {"name": "run_command", "args": {"CommandLine": bash_cmd}}},
+            extra_env=virtual_home_env,
+        )["decision"]
+        == "deny"
+    )
+    _assert_zcode_pretool_deny(
+        run_lcb(
+            "guard",
+            "--mode",
+            "hook-zcode-pretool",
+            stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "Bash", "tool_input": {"command": bash_cmd}}),
+            env={**base_env, **virtual_home_env},
+        ),
+        "bash_memory_deny_zcode",
+    )
+    assert (
+        _run_hook(
+            "hook-opencode-pretool",
+            {"cwd": str(temp_repo), "tool": "bash", "args": {"command": bash_cmd}},
+            extra_env=virtual_home_env,
+        )["decision"]
+        == "deny"
+    )
+
+    # 7. LCB_ALLOW_EXTERNAL_WRITE_PATHS: custom dirs allowed, prefix-confusion & unsafe prefixes rejected.
+    custom_mem = tmp_path / "custom_mem"
+    custom_mem_evil = tmp_path / "custom_mem_evil"
+    env_override = {
+        "LCB_ALLOW_EXTERNAL_WRITE_PATHS": os.pathsep.join(
+            [str(custom_mem), "~/custom_mem2", "/", str(clean_home), "~", "../rel"]
+        )
+    }
+    _assert_all_file_hooks_allow(str(custom_mem / "sub" / "note.md"), extra_env=env_override)
+    _assert_all_file_hooks_allow("~/custom_mem2/note.md", extra_env=env_override)
+    _assert_all_file_hooks_deny(str(custom_mem_evil / "x.md"), extra_env=env_override)
+    _assert_all_file_hooks_deny(str(clean_home / "evil.txt"), extra_env=env_override)
+    _assert_all_file_hooks_deny(str(tmp_path / "outside.txt"), extra_env=env_override)
+    _assert_all_file_hooks_deny(
+        str(temp_repo / "README.md"),
+        extra_env={"LCB_ALLOW_EXTERNAL_WRITE_PATHS": str(temp_repo.parent)},
+    )
+
+    # 8. stop_for_human blocks repo writes while still allowing external memory writes.
+    _write_scope(temp_repo, allowed_paths=["src/**"], max_nontest_files=1, lane="stop_for_human")
+    _assert_all_file_hooks_allow(allowed_memory_targets[0])
+    _assert_all_file_hooks_deny("src/app.py")
