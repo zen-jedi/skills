@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -310,3 +311,139 @@ def realpath_in_repo(repo: str | Path, target: str | Path) -> Path:
             },
         )
     return resolved
+
+
+def git_state_dir(repo: str | Path) -> Path:
+    """`<git-dir>/lcb`: where lcb records the active scope, outside the working tree.
+
+    The git dir comes from `git rev-parse --absolute-git-dir` (per worktree) and is resolved
+    physically; `lcb` below it is not resolved, so a planted symlink there stays visible.
+    """
+    root = repo_root(repo)
+    res = run_git(root, ["rev-parse", "--absolute-git-dir"])
+    raw = res.stdout.strip()
+    if res.returncode != 0 or not raw:
+        raise LcbError(
+            f"Cannot locate the git dir of {root}",
+            EXIT_CLI_ERROR,
+            code="not_a_git_repo",
+            details={"path": str(root), "stderr": res.stderr.strip()},
+        )
+    return Path(raw).resolve() / "lcb"
+
+
+_STATE_TEMP_PREFIX = ".lcb-tmp-"
+
+
+def _refuse_link(path: Path, what: str) -> LcbError:
+    return LcbError(
+        f"Refusing to write LCB state through {path}: {what}. Next: ask a human to remove it "
+        "(lcb never writes its state through a symlink), then run the lcb command again.",
+        EXIT_POLICY_FAIL,
+        code="invalid_path",
+        details={"path": str(path)},
+    )
+
+
+def write_state_file(base: Path, rel: str, text: str) -> Path:
+    """Atomically write `base/rel` without following a symlink at or below `base`.
+
+    `base` is trusted (a physical repo root or git dir). Missing directories in `rel` are created;
+    an existing component that is a symlink or not a directory, or a final path that is anything but
+    a regular file, is refused (`invalid_path`). The file is written to a fresh temp name in the same
+    directory and renamed over the target, so a link planted at the last moment is replaced, never
+    followed. With `dir_fd` support (POSIX) each directory is opened with `O_NOFOLLOW`.
+    """
+    parts = PurePosixPath(rel).parts
+    if not parts or any(p in ("", ".", "..", "/") for p in parts):
+        raise LcbError(f"Invalid state path: {rel}", EXIT_CLI_ERROR, code="invalid_path", details={"path": rel})
+    data = text.encode("utf-8")
+    target = base.joinpath(*parts)
+    use_fd = os.open in os.supports_dir_fd and os.replace in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
+    if not use_fd:  # pragma: no cover - Windows
+        return _write_state_file_by_path(base, parts, data)
+    nofollow_dir = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+    fd = os.open(base, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        cur = base
+        for name in parts[:-1]:
+            cur = cur / name
+            try:
+                os.mkdir(name, dir_fd=fd)
+            except FileExistsError:
+                pass
+            try:
+                nfd = os.open(name, nofollow_dir, dir_fd=fd)
+            except OSError as exc:
+                raise _refuse_link(cur, "it is a symlink or not a directory") from exc
+            os.close(fd)
+            fd = nfd
+        name = parts[-1]
+        try:
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
+        if st is not None and not stat.S_ISREG(st.st_mode):
+            raise _refuse_link(target, "it is a symlink or not a regular file")
+        tmp = f"{_STATE_TEMP_PREFIX}{os.getpid()}-{os.urandom(6).hex()}"
+        tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=fd)
+        try:
+            with os.fdopen(tfd, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(fd)
+    return target
+
+
+def _write_state_file_by_path(base: Path, parts: tuple[str, ...], data: bytes) -> Path:  # pragma: no cover
+    cur = base
+    for name in parts[:-1]:
+        cur = cur / name
+        if cur.is_symlink() or (cur.exists() and not cur.is_dir()):
+            raise _refuse_link(cur, "it is a symlink or not a directory")
+        cur.mkdir(exist_ok=True)
+    target = cur / parts[-1]
+    if target.is_symlink() or (target.exists() and not target.is_file()):
+        raise _refuse_link(target, "it is a symlink or not a regular file")
+    fd, tmp = tempfile.mkstemp(prefix=_STATE_TEMP_PREFIX, dir=cur)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, target)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    return target
+
+
+def read_regular_file(path: Path) -> bytes:
+    """Bytes of `path` if it is a regular file with one link, opened without following a symlink.
+
+    Raises OSError otherwise (missing, symlink, FIFO, directory, hard link), and never blocks on a FIFO.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if not hasattr(os, "O_NOFOLLOW") and path.is_symlink():  # pragma: no cover - Windows
+        raise OSError(f"{path} is a symlink")
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"{path} is not a regular file")
+        if st.st_nlink != 1:
+            raise OSError(f"{path} has {st.st_nlink} links")
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1 << 16)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)

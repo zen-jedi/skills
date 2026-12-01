@@ -7,7 +7,10 @@ import ast
 import json
 import os
 import re
+import shutil
+import stat
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
@@ -19,12 +22,15 @@ from .git_ops import (
     EXIT_POLICY_FAIL,
     EXIT_STOP_FOR_HUMAN,
     LcbError,
+    git_state_dir,
     head_sha,
     is_test_path,
     json_emit,
+    read_regular_file,
     realpath_in_repo,
     repo_root,
     run_git,
+    write_state_file,
 )
 
 _NON_SOURCE_EXTS = frozenset(
@@ -1410,16 +1416,176 @@ RELEASABLE_LANES = frozenset({"direct", "plan", "wave"})
 _GLOB_CHARS = "*?["
 
 
-def read_active_scope(root: Path) -> dict[str, Any] | None:
-    """Raw `.lcb/scope.json` as a dict, `{}` when present but unreadable, None when absent."""
+RECORD_FILE = "scope.json"  # inside `git_state_dir(root)`, i.e. `<git-dir>/lcb/scope.json`
+
+
+@dataclass(frozen=True)
+class ScopeState:
+    """The active scope as checks must see it.
+
+    `recorded`: a writing triage left a copy of the scope under `<git-dir>/lcb/`.
+    `tampered`: why `.lcb/scope.json` no longer matches that copy (missing, unreadable, a symlink,
+    replaced), or why the record itself is unusable; None when it matches or nothing is recorded.
+    `scope`: the raw scope (`{}` when present but unreadable, None when absent); when tampered, a
+    `stop_for_human` copy of the recorded scope carrying `tampered` (see `_stopped_copy`).
+    """
+
+    scope: dict[str, Any] | None
+    recorded: bool
+    tampered: str | None
+
+
+def _parse_scope_bytes(data: bytes) -> dict[str, Any]:
+    try:
+        parsed = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _read_legacy_scope(root: Path) -> dict[str, Any] | None:
     scope_file = realpath_in_repo(root, SCOPE_REL)
     if not scope_file.exists():
         return None
     try:
-        data = json.loads(scope_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        return _parse_scope_bytes(scope_file.read_bytes())
+    except OSError:
         return {}
-    return data if isinstance(data, dict) else {}
+
+
+def _read_record(record_dir: Path) -> tuple[bool, bytes | None, str | None]:
+    """(recorded, record bytes, problem). A directory without the record file is no record."""
+    try:
+        mode = record_dir.lstat().st_mode
+    except FileNotFoundError:
+        return False, None, None
+    except OSError as exc:
+        return True, None, f"the scope record {record_dir} cannot be read ({exc})"
+    if not stat.S_ISDIR(mode):
+        return True, None, f"the scope record directory {record_dir} is a symlink or not a directory"
+    record_file = record_dir / RECORD_FILE
+    try:
+        return True, read_regular_file(record_file), None
+    except FileNotFoundError:
+        return False, None, None
+    except OSError as exc:
+        return True, None, f"the scope record {record_file} is not a regular single-link file ({exc})"
+
+
+def _current_scope_problem(root: Path, recorded: bytes) -> str | None:
+    """Why `.lcb/scope.json` does not match the recorded bytes; None when it does."""
+    lcb_dir = root / ".lcb"
+    try:
+        mode = lcb_dir.lstat().st_mode
+    except FileNotFoundError:
+        return ".lcb/ is missing"
+    except OSError as exc:
+        return f".lcb/ cannot be read ({exc})"
+    if not stat.S_ISDIR(mode):
+        return ".lcb is a symlink or not a directory"
+    scope_file = root / SCOPE_REL
+    if scope_file.is_symlink():
+        return f"{SCOPE_REL} is a symlink"
+    try:
+        current = read_regular_file(scope_file)
+    except FileNotFoundError:
+        return f"{SCOPE_REL} is missing"
+    except OSError as exc:
+        return f"{SCOPE_REL} is not a readable regular single-link file ({exc})"
+    if current != recorded:
+        return f"{SCOPE_REL} differs from the copy triage recorded"
+    return None
+
+
+def _stopped_copy(root: Path, recorded: dict[str, Any] | None, why: str) -> dict[str, Any]:
+    """A `stop_for_human` scope built from the recorded copy: it allows nothing and keeps the
+    recorded base_ref and targets, so a release approval is computed from what triage recorded."""
+    scope = dict(recorded or {})
+    scope.pop("approval", None)
+    locked = scope.get("locked_test_paths")
+    cap = scope.get("max_nontest_files")
+    base = scope.get("base_ref")
+    scope.update(
+        {
+            "lane": "stop_for_human",
+            "allowed_paths": [],
+            "locked_test_paths": locked if isinstance(locked, list) and all(isinstance(p, str) for p in locked) else [],
+            "max_nontest_files": cap if isinstance(cap, int) and not isinstance(cap, bool) else 0,
+            "base_ref": base if isinstance(base, str) and base.strip() else (head_sha(root) or "HEAD"),
+            "tampered": why,
+        }
+    )
+    return scope
+
+
+def scope_state(root: Path) -> ScopeState:
+    """The active scope, checked against the record a writing triage left under `<git-dir>/lcb/`.
+
+    Without a record `.lcb/scope.json` is read as before. With one, a missing, unreadable, symlinked or
+    replaced scope file (or `.lcb` that is not a real directory), and an unusable record, fail closed.
+    """
+    recorded, record_bytes, problem = _read_record(git_state_dir(root))
+    if not recorded:
+        return ScopeState(_read_legacy_scope(root), False, None)
+    if problem is None and record_bytes is not None:
+        problem = _current_scope_problem(root, record_bytes)
+    if problem is None and record_bytes is not None:
+        return ScopeState(_parse_scope_bytes(record_bytes), True, None)
+    recorded_scope = _parse_scope_bytes(record_bytes) if record_bytes is not None else None
+    return ScopeState(_stopped_copy(root, recorded_scope, str(problem)), True, str(problem))
+
+
+def tamper_next_step(scope: dict[str, Any]) -> str:
+    """The way out of a tampered (`stop_for_human`) scope: a human-approved `scope release`.
+
+    The approval id is computed from the recorded copy's base_ref and targets.
+    """
+    from .approval import approval_id  # local import: approval imports this module
+
+    base, targets = scope.get("base_ref"), scope.get("targets")
+    if isinstance(base, str) and isinstance(targets, list) and all(isinstance(t, str) for t in targets):
+        return (
+            "stop editing and ask a human: they check what changed .lcb/, sign the recorded scope's request "
+            f"(`git tag -s -m \"lcb-approve {approval_id(base, targets)}\" <tag>`), then run "
+            "`lcb.py scope release --approval <tag>`."
+        )
+    return (
+        "stop editing and ask a human: the record under <git-dir>/lcb/ is unusable, so "
+        "`lcb.py scope release --approval <tag>` has no request to approve; they inspect it, remove "
+        "<git-dir>/lcb/ and .lcb/ by hand, and triage again."
+    )
+
+
+def read_active_scope(root: Path) -> dict[str, Any] | None:
+    """The active scope (`scope_state`): `{}` when present but unreadable, None when absent."""
+    return scope_state(root).scope
+
+
+def write_scope(root: Path, text: str, *, record: bool) -> Path:
+    """Write `.lcb/scope.json` (never through a symlink) and, when `record`, the copy under `<git-dir>/lcb/`.
+
+    Without `record` a stale record is cleared, so it cannot stop the scope just written.
+    """
+    path = write_state_file(root, SCOPE_REL, text)
+    if record:
+        record_dir = git_state_dir(root)
+        write_state_file(record_dir.parent, f"{record_dir.name}/{RECORD_FILE}", text)
+    else:
+        clear_scope_record(root)
+    return path
+
+
+def clear_scope_record(root: Path) -> None:
+    """Remove `<git-dir>/lcb/` (a symlink there is unlinked, never followed)."""
+    record_dir = git_state_dir(root)
+    try:
+        mode = record_dir.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(mode):
+        shutil.rmtree(record_dir)
+    else:
+        record_dir.unlink()
 
 
 def _guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[str, Any] | None:
@@ -1452,6 +1618,15 @@ def _guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[s
     if approval_given and lane == "stop_for_human" and well_formed:
         return scope
     if lane not in RELEASABLE_LANES or not well_formed:
+        tampered = scope.get("tampered")
+        if isinstance(tampered, str):
+            raise LcbError(
+                f"The active scope is locked: {tampered}, so it stopped for a human; re-running triage cannot "
+                f"lift it. Next: {tamper_next_step(scope)}",
+                EXIT_POLICY_FAIL,
+                code="scope_locked",
+                details={"lane": lane, "scope_path": SCOPE_REL, "tampered": tampered},
+            )
         raise LcbError(
             f"The active scope ({SCOPE_REL}, lane {lane!r}) is locked; re-running triage cannot lift it. "
             "Next: a human signs the approval_request from `triage --dry-run` (`git tag -s -m "
@@ -1786,10 +1961,10 @@ def _handle_triage(args: argparse.Namespace) -> int:
 
     scope_path_rel: str | None = None
     if not args.dry_run:
-        scope_file = realpath_in_repo(root, SCOPE_REL)
-        scope_file.parent.mkdir(parents=True, exist_ok=True)
-        scope_file.write_text(json.dumps(scope_payload, indent=2) + "\n", encoding="utf-8")
-        scope_path_rel = ".lcb/scope.json"
+        # Under a policy the scope is also recorded under <git-dir>/lcb/, so deleting or replacing
+        # .lcb/scope.json stops instead of lifting the lock (`scope_state`).
+        write_scope(root, json.dumps(scope_payload, indent=2) + "\n", record=policy is not None)
+        scope_path_rel = SCOPE_REL
 
     exit_code = EXIT_STOP_FOR_HUMAN if lane == "stop_for_human" else EXIT_OK
     result: dict[str, Any] = {

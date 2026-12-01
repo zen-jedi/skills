@@ -14,4 +14,4 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P0.U6 Human approval replaces `--allow-public-api`
 - [x] P0.U7 CI mode enforces the policy
 - [x] P0.U8 No false blocks; every deny says what to do next
-- [ ] P0.U11 Scope state survives deletion and replacement
+- [x] P0.U11 Scope state survives deletion and replacement

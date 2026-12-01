@@ -16,6 +16,7 @@ import time
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -28,6 +29,7 @@ from .git_ops import (
     EXIT_STOP_FOR_HUMAN,
     LcbError,
     compute_tree_hash,
+    git_state_dir,
     head_sha,
     is_test_path,
     is_tool_cache_file,
@@ -35,6 +37,7 @@ from .git_ops import (
     realpath_in_repo,
     repo_root,
     run_git,
+    write_state_file,
 )
 from .junit import (
     PROBE_ENV,
@@ -71,7 +74,11 @@ from .triage import (
     _matches_glob,
     _normalize_rel,
     _utc_now_iso,
+    clear_scope_record,
     read_active_scope,
+    scope_state,
+    tamper_next_step,
+    write_scope,
 )
 
 _WRITE_TOOLS = frozenset(
@@ -231,6 +238,10 @@ def _load_and_validate_scope(scope_path: Path) -> dict[str, Any]:
         invalid_code="invalid_scope",
         label="scope.json",
     )
+    return _validate_scope(scope)
+
+
+def _validate_scope(scope: dict[str, Any]) -> dict[str, Any]:
     missing = [k for k in _REQUIRED_SCOPE_KEYS if k not in scope]
     if missing:
         raise LcbError(
@@ -252,6 +263,56 @@ def _load_and_validate_scope(scope_path: Path) -> dict[str, Any]:
             code="invalid_scope",
         )
     return scope
+
+
+def _active_guard_scope(root: Path, scope_path: Path) -> dict[str, Any] | None:
+    """The scope the guard enforces, or None when no scope is active.
+
+    A tampered scope (`scope_state`: `.lcb/scope.json` missing, replaced or a symlink while triage's
+    record exists) is the recorded copy turned `stop_for_human`. A recorded scope that still matches is
+    validated from the bytes that were compared, so it cannot be swapped between check and use.
+    """
+    state = scope_state(root)
+    if state.tampered is not None:
+        return state.scope
+    if state.recorded and scope_path == root / SCOPE_REL:
+        return _validate_scope(state.scope or {})
+    if not scope_path.is_file():
+        return None
+    return _load_and_validate_scope(scope_path)
+
+
+def _guard_path(root: Path, raw: str) -> Path:
+    """`realpath_in_repo`, except that a tampered scope (e.g. `.lcb` linked outside the repository) keeps
+    the lexical path, so the guard reports the stop and its way out instead of a path error."""
+    try:
+        return realpath_in_repo(root, raw)
+    except LcbError:
+        if scope_state(root).tampered is None:
+            raise
+        return Path(os.path.normpath(Path(raw) if Path(raw).is_absolute() else root / raw))
+
+
+def _tamper_error(scope: dict[str, Any]) -> LcbError:
+    return LcbError(
+        f"LCB scope state was removed or replaced: {scope.get('tampered')}. The scope stopped for a human. "
+        f"Next: {tamper_next_step(scope)}",
+        EXIT_STOP_FOR_HUMAN,
+        code="scope_state_tampered",
+        details={"tampered": scope.get("tampered"), "scope_path": SCOPE_REL},
+    )
+
+
+def _state_rel(root: Path, raw: str) -> str:
+    """Repo-relative path of an lcb state file argument, without resolving symlinks (the writer refuses them)."""
+    realpath_in_repo(root, raw)  # containment check on the physical path
+    cand = Path(raw) if Path(raw).is_absolute() else root / raw
+    lexical = Path(os.path.normpath(cand))
+    if not lexical.is_relative_to(root):  # e.g. an absolute path through a symlinked prefix of the root
+        lexical = lexical.parent.resolve() / lexical.name
+    if not lexical.is_relative_to(root) or lexical == root:
+        raise LcbError(f"Invalid state path: {raw}", EXIT_CLI_ERROR, code="invalid_path", details={"path": raw})
+    return lexical.relative_to(root).as_posix()
 
 
 def _resolve_commit_sha(root: Path, ref: str) -> str | None:
@@ -401,7 +462,11 @@ def _locked_files_changed_between(root: Path, scope: dict[str, Any], new_sha: st
 def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
     root = repo_root(args.repo)
     scope_file = realpath_in_repo(root, args.scope)
-    scope = _load_and_validate_scope(scope_file)
+    state = scope_state(root)
+    is_active_scope = scope_file == root / SCOPE_REL
+    if is_active_scope and state.tampered is not None and state.scope is not None:
+        raise _tamper_error(state.scope)
+    scope = _validate_scope(state.scope or {}) if is_active_scope and state.recorded else _load_and_validate_scope(scope_file)
 
     sha = _resolve_commit_sha(root, args.ref)
     if sha is None:
@@ -445,7 +510,12 @@ def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
     scope["locked_tests_base_ref"] = sha
     scope["updated_at"] = _utc_now_iso()
 
-    scope_file.write_text(json.dumps(scope, indent=2) + "\n", encoding="utf-8")
+    text = json.dumps(scope, indent=2) + "\n"
+    if is_active_scope:
+        has_policy = state.recorded or read_policy_at(root, policy_ref(scope)) is not None
+        write_scope(root, text, record=has_policy)
+    else:
+        write_state_file(root, _state_rel(root, args.scope), text)
     payload = {
         "ok": True,
         "scope_path": _rel_display(root, scope_file),
@@ -460,15 +530,21 @@ def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
 def _handle_scope_show(args: argparse.Namespace) -> int:
     root = repo_root(args.repo)
     scope_file = realpath_in_repo(root, args.scope)
-    scope = _load_and_validate_scope(scope_file)
-    json_emit(
-        {
-            "ok": True,
-            "scope_path": _rel_display(root, scope_file),
-            "scope": scope,
-        },
-        pretty=bool(getattr(args, "pretty", False)),
-    )
+    scope = _active_guard_scope(root, scope_file) if scope_file == root / SCOPE_REL else None
+    if scope is None:
+        scope = _load_and_validate_scope(scope_file)
+    result: dict[str, Any] = {"ok": True, "scope_path": _rel_display(root, scope_file), "scope": scope}
+    if scope.get("tampered"):
+        result["tampered"] = scope["tampered"]
+        result["next"] = tamper_next_step(scope)
+        if scope.get("targets") is not None:
+            from .approval import approval_request
+
+            try:
+                result["approval_request"] = approval_request(str(scope["base_ref"]), scope["targets"])
+            except (TypeError, ValueError):
+                pass
+    json_emit(result, pretty=bool(getattr(args, "pretty", False)))
     return EXIT_OK
 
 
@@ -515,6 +591,8 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
     if scope is not None:
         lane = scope.get("lane")
         if lane not in RELEASABLE_LANES:
+            if args.approval is None and scope.get("tampered"):
+                raise _tamper_error(scope)
             if args.approval is None:
                 raise LcbError(
                     f"The active scope ({SCOPE_REL}, lane {lane!r}) stopped for a human; releasing it requires "
@@ -524,9 +602,10 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
                     code="approval_required",
                     details={"lane": lane, "scope_path": SCOPE_REL},
                 )
-            approval = verify_approval(
-                root, read_policy_at(root, policy_ref(scope)), args.approval, _scope_request_id(scope)
-            )
+            request_id = _scope_request_id(scope)
+            if not request_id and scope.get("tampered"):
+                raise _tamper_error(scope)
+            approval = verify_approval(root, read_policy_at(root, policy_ref(scope)), args.approval, request_id)
         dirty = sorted(set(_dirty_status_paths(root, untracked=False)) | set(_hidden_tracked_changes(root)))
         if dirty:
             raise LcbError(
@@ -535,14 +614,20 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
                 code="release_requires_clean_tree",
                 details={"paths": sorted(dirty)[:50], "count": len(dirty)},
             )
-    if (root / ".lcb").is_symlink():
-        raise LcbError(".lcb is a symlink; refusing to delete through it", EXIT_POLICY_FAIL, code="invalid_path")
     removed: list[str] = []
-    for rel in (SCOPE_REL, ".lcb/verify_receipt.json"):
-        path = root / rel  # unresolved on purpose: unlink a symlink itself, never its target
-        if path.is_symlink() or path.is_file():
-            path.unlink()
-            removed.append(rel)
+    if (root / ".lcb").is_symlink():
+        if approval is None:
+            raise LcbError(".lcb is a symlink; refusing to delete through it", EXIT_POLICY_FAIL, code="invalid_path")
+        (root / ".lcb").unlink()  # an approved release of a tampered scope removes the link itself
+        removed.append(".lcb")
+    else:
+        for rel in (SCOPE_REL, ".lcb/verify_receipt.json"):
+            path = root / rel  # unresolved on purpose: unlink a symlink itself, never its target
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+                removed.append(rel)
+    # Last: if anything above fails, the record still stops the scope instead of lifting it.
+    clear_scope_record(root)
     result: dict[str, Any] = {"ok": True, "released": scope is not None, "removed": removed}
     if approval is not None:
         result["approval"] = approval
@@ -585,6 +670,15 @@ def _is_pytest_command(argv: list[str]) -> bool:
 def _handle_verify(args: argparse.Namespace) -> int:
     root = repo_root(args.repo)
     receipt_file = realpath_in_repo(root, args.receipt)
+    receipt_rel = _state_rel(root, args.receipt)
+    if (root / receipt_rel).is_symlink():  # refuse before running anything; the writer re-checks
+        raise LcbError(
+            f"{receipt_rel} is a symlink; lcb never writes its state through one. Next: remove the link with "
+            "`lcb.py scope release` or ask a human, then run verify again.",
+            EXIT_POLICY_FAIL,
+            code="invalid_path",
+            details={"path": receipt_rel},
+        )
     # Validate --scope path safety if passed; scope does not have to exist for standalone verify.
     realpath_in_repo(root, args.scope)
 
@@ -691,8 +785,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
         "output_tail": output_tail,
     }
 
-    receipt_file.parent.mkdir(parents=True, exist_ok=True)
-    receipt_file.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    write_state_file(root, receipt_rel, json.dumps(receipt, indent=2) + "\n")
 
     if empty_oracle:
         if report_error is None:
@@ -733,11 +826,12 @@ def _evaluate_guard(
     no_require_verify: bool,
 ) -> tuple[dict[str, Any], int]:
     """Run all deterministic guard checks and return (result_payload, exit_code)."""
-    scope_file = realpath_in_repo(root, scope_rel_or_abs)
-    receipt_file = realpath_in_repo(root, receipt_rel_or_abs)
+    scope_file = _guard_path(root, scope_rel_or_abs)
+    receipt_file = _guard_path(root, receipt_rel_or_abs)
     require_scope_env = os.environ.get("LCB_REQUIRE_SCOPE") == "1"
+    active = _active_guard_scope(root, scope_file)
 
-    if not scope_file.is_file():
+    if active is None:
         if mode in ("pre-commit", "pre-push") and not require_scope_env:
             return (
                 {
@@ -767,7 +861,7 @@ def _evaluate_guard(
             details={"scope_path": _rel_display(root, scope_file), "mode": mode},
         )
 
-    scope = _load_and_validate_scope(scope_file)
+    scope = active
     effective_base_ref = base_ref_override if base_ref_override is not None else str(scope["base_ref"])
     locked_base_ref = scope.get("locked_tests_base_ref") or effective_base_ref
 
@@ -783,7 +877,17 @@ def _evaluate_guard(
     locked_test_paths: list[str] = [str(p) for p in scope["locked_test_paths"]]
     has_pinned_locked_base = bool(scope.get("locked_tests_base_ref"))
 
-    if scope.get("lane") == "stop_for_human":
+    if scope.get("tampered"):
+        violations.append(
+            {
+                "code": "scope_state_tampered",
+                "message": f"LCB scope state was removed or replaced ({scope['tampered']}); the scope stopped "
+                "for a human and blocks all edits",
+                "path": SCOPE_REL,
+                "next": tamper_next_step(scope),
+            }
+        )
+    elif scope.get("lane") == "stop_for_human":
         violations.append(
             {
                 "code": "stop_for_human",
@@ -1458,6 +1562,8 @@ def _check_proposed_write(
     else keeps the no-scope behavior. Returns a denial reason or None.
     """
     cleaned = raw_target.strip().strip("\"'")
+    if (scope is not None or policy is not None) and _hits_lcb_state(root, base_cwd, raw_target, ancestors=False):
+        return _with_next(f"Direct modification of internal LCB state path '{cleaned}' is blocked", _NEXT_LCB_STATE)
     if allow_outside_tmp:
         if cleaned in ("/dev/null", "/dev/stderr", "/dev/stdout") or cleaned.startswith("&"):
             return None
@@ -1505,7 +1611,7 @@ def _check_proposed_write(
         return None
 
     if scope.get("lane") == "stop_for_human":
-        return _with_next("LCB scope lane is stop_for_human; all file modifications are blocked", _NEXT_STOP)
+        return _stop_lane_denial(scope, "all file modifications")
 
     locked_test_paths = [str(p) for p in scope["locked_test_paths"]]
     has_wild = any(ch in rel for ch in ("*", "?", "["))
@@ -1694,9 +1800,52 @@ def _extract_shell_write_targets(segment: str) -> tuple[list[str], bool]:
             # Without -e/-f, the first positional argument is the sed script expression.
             file_args = non_flags if has_expr_flag else non_flags[1:]
             targets.extend(file_args)
-    elif cmd in ("rm", "touch", "truncate"):
+    elif cmd in ("rm", "touch", "truncate", "unlink", "rmdir", "shred"):
         mutating = True
         targets.extend(arg for arg in rest if not arg.startswith("-"))
+    elif cmd == "ln":
+        mutating = True
+        pos: list[str] = []
+        skip_next = False
+        target_dir: str | None = None
+        for idx, arg in enumerate(rest):
+            if skip_next:
+                skip_next = False
+                continue
+            if arg in ("-t", "--target-directory"):
+                target_dir = rest[idx + 1] if idx + 1 < len(rest) else None
+                skip_next = True
+            elif arg.startswith("--target-directory="):
+                target_dir = arg.split("=", 1)[1]
+            elif arg in ("-S", "--suffix"):
+                skip_next = True
+            elif not arg.startswith("-") or arg == "-":
+                pos.append(arg)
+        symbolic = any(a in ("-s", "--symbolic") or (a.startswith("-") and not a.startswith("--") and "s" in a[1:]) for a in rest)
+        if target_dir is not None:
+            targets.append(target_dir)
+        elif len(pos) >= 2:
+            targets.append(pos[-1])
+        elif pos:
+            targets.append(Path(pos[0]).name)  # `ln -s x/y` creates ./y
+        if not symbolic:
+            # A hard link makes the source writable through the new name.
+            targets.extend(pos if target_dir is not None else pos[:-1])
+    elif cmd == "rsync":
+        mutating = True
+        pos = [arg for arg in rest if not arg.startswith("-")]
+        if pos:
+            targets.append(pos[-1])
+    elif cmd == "find":
+        if _find_is_destructive(rest):
+            mutating = True
+        for idx, arg in enumerate(rest):
+            if arg in _FIND_WRITE_ACTIONS and idx + 1 < len(rest):
+                mutating = True
+                targets.append(rest[idx + 1])
+    elif cmd == "xargs":
+        if _xargs_command(rest) not in _READ_ONLY_CMDS:
+            mutating = True
     elif cmd == "mv":
         mutating = True
         pos = [arg for arg in rest if not arg.startswith("-")]
@@ -1757,6 +1906,261 @@ def _patch_like_command(tokens: list[str]) -> str | None:
     return None
 
 
+@lru_cache(maxsize=16)
+def _lcb_state_dirs(root: Path) -> tuple[Path, ...]:
+    """`.lcb/` and `<git-dir>/lcb/`: the state the hooks keep every tool away from."""
+    dirs = [root / ".lcb"]
+    try:
+        dirs.append(git_state_dir(root))
+    except LcbError:
+        pass
+    return tuple(dirs)
+
+
+def _file_id(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.lstat()
+    except (OSError, ValueError):
+        return None
+    return st.st_dev, st.st_ino
+
+
+def _hits_lcb_state(root: Path, base_cwd: Path, raw_target: str, *, ancestors: bool) -> bool:
+    """True when a target is LCB state (`.lcb/`, `<git-dir>/lcb/`) or inside it; with `ancestors`, also
+    when it contains that state, for commands that delete or move a whole tree (`rm -rf .git`, `find .`).
+
+    The target is compared as written (a link itself), with its parent resolved, fully resolved, and by
+    inode, so another spelling (`x/../.lcb`, a symlinked directory, other letter case on a
+    case-insensitive filesystem) still matches.
+    """
+    cleaned = raw_target.strip().strip("\"'")
+    if not cleaned or cleaned.startswith("&") or cleaned in ("/dev/null", "/dev/stdout", "/dev/stderr"):
+        return False
+    cand = Path(cleaned) if Path(cleaned).is_absolute() else base_cwd / cleaned
+    lexical = Path(os.path.normpath(cand))
+    forms = {lexical}
+    try:
+        forms.add(lexical.parent.resolve() / lexical.name if lexical.name else lexical.resolve())
+        forms.add(lexical.resolve())
+    except (OSError, RuntimeError):
+        pass
+    states = _lcb_state_dirs(root)
+    state_ids = {fid for s in states if (fid := _file_id(s)) is not None}
+    above_ids = {fid for s in states for a in s.parents if (fid := _file_id(a)) is not None} if ancestors else set()
+    for form in forms:
+        if any(form == s or form.is_relative_to(s) or (ancestors and s.is_relative_to(form)) for s in states):
+            return True
+        if state_ids and any(_file_id(q) in state_ids for q in (form, *form.parents)):
+            return True
+        if ancestors and _file_id(form) in above_ids:
+            return True
+    return False
+
+
+# Commands that remove or move their operands; with a scope active, an operand that holds LCB state
+# (`.lcb/`, `<git-dir>/lcb/`, or a directory above them) is denied.
+_REMOVAL_CMDS = frozenset({"rm", "rmdir", "unlink", "shred", "mv", "trash", "trash-put"})
+# Commands that read files and run nothing else; used to tell a read of LCB state from a change to it.
+_READ_ONLY_CMDS = frozenset(
+    {
+        "cat", "head", "tail", "less", "more", "ls", "stat", "wc", "jq", "grep", "egrep", "fgrep", "diff",
+        "cmp", "sha1sum", "sha256sum", "md5sum", "readlink", "realpath", "test", "[", "echo", "printf",
+        "true", "pwd", "du", "basename", "dirname", "cd",
+    }
+)  # fmt: skip
+# git subcommands that cannot remove untracked or ignored files.
+_STATE_SAFE_GIT = frozenset({"status", "log", "diff", "show", "rev-parse", "ls-files", "check-ignore", "cat-file",
+                             "ls-tree", "commit", "add"})  # fmt: skip
+_FIND_EXEC_ACTIONS = ("-exec", "-execdir", "-ok", "-okdir")
+_FIND_WRITE_ACTIONS = ("-fprint", "-fprint0", "-fprintf", "-fls")
+_XARGS_VALUE_OPTS = frozenset({"-I", "-n", "-P", "-d", "-E", "-L", "-s", "-a"})
+_LCB_DIR_MENTION_RE = re.compile(r"(?<![\w.-])\.lcb(?![\w-])", re.IGNORECASE)
+_LCB_WORD_RE = re.compile(r"(?<![\w.-])lcb(?![\w.-])", re.IGNORECASE)
+_GIT_DIR_MENTION_RE = re.compile(
+    r"(?<![\w.-])\.git(?![\w-])|\bGIT_DIR\b|--(?:absolute-)?git-(?:dir|path|common-dir)\b", re.IGNORECASE
+)
+_NEXT_STATE_SHELL = (
+    "leave .lcb/ and <git-dir>/lcb/ alone and change LCB state only through lcb.py (`triage`, `scope "
+    "lock-tests`, `scope release`, `verify`, `goldfish pack`); read it with `lcb.py scope show`, or delete "
+    "specific files with `rm <path>` below the repository root."
+)
+
+
+_BRACE_RE = re.compile(r"\{([^{}]*,[^{}]*)\}")
+
+
+def _brace_expand(word: str, limit: int = 64) -> list[str]:
+    """Shell brace expansion of `{a,b}` lists (nested too; quoting ignored, so it may over-expand).
+    Ranges (`{a..c}`) are not expanded. Past `limit` words the rest are returned unexpanded."""
+    done: list[str] = []
+    todo = [word]
+    while todo and len(done) + len(todo) <= limit:
+        cur = todo.pop()
+        match = _BRACE_RE.search(cur)
+        if match is None:
+            done.append(cur)
+            continue
+        todo.extend(cur[: match.start()] + alt + cur[match.end() :] for alt in match.group(1).split(","))
+    return done + todo
+
+
+def _find_is_destructive(args: list[str]) -> bool:
+    """`find` deletes, or runs a command that is not a plain reader, on what it finds."""
+    for idx, arg in enumerate(args):
+        if arg == "-delete":
+            return True
+        if arg in _FIND_EXEC_ACTIONS:
+            nxt = args[idx + 1] if idx + 1 < len(args) else ""
+            if Path(nxt).name not in _READ_ONLY_CMDS - {"cd"}:
+                return True
+    return False
+
+
+def _find_start_points(args: list[str]) -> list[str]:
+    starts: list[str] = []
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+            continue
+        if arg in ("-H", "-L", "-P") or arg.startswith("-O"):
+            continue
+        if arg == "-D":
+            skip = True
+            continue
+        if arg.startswith("-") or arg in ("(", "!", ")", "\\(", "\\)"):
+            break
+        starts.append(arg)
+    return starts or ["."]
+
+
+def _xargs_command(args: list[str]) -> str:
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+            continue
+        if arg in _XARGS_VALUE_OPTS:
+            skip = True
+            continue
+        if arg.startswith("-"):
+            continue
+        return Path(arg).name
+    return "echo"
+
+
+def _is_lcb_cli(tokens: list[str]) -> bool:
+    """argv runs lcb itself (`lcb.py ...` or `<python> [flags] .../lcb.py ...`)."""
+    name = Path(tokens[0]).name
+    if name == "lcb.py":
+        return True
+    if _PYTHON_EXE_RE.match(name):
+        first = next((t for t in tokens[1:] if not t.startswith("-")), "")
+        return Path(first).name == "lcb.py" and "-c" not in tokens[1:] and "-m" not in tokens[1:]
+    return False
+
+
+def _mentions_lcb_state(root: Path, cmd_line: str) -> bool:
+    """The command names `.lcb`, or both the git dir (`.git`, `$GIT_DIR`, `rev-parse --git-dir`, its
+    absolute path) and `lcb`: a candidate for reaching LCB state through a variable, `$(...)`, `xargs`
+    or a script the guard cannot follow."""
+    if "{" in cmd_line:
+        cmd_line = " ".join([cmd_line, *(w for tok in cmd_line.split() if "{" in tok for w in _brace_expand(tok))])
+    if _LCB_DIR_MENTION_RE.search(cmd_line):
+        return True
+    if not _LCB_WORD_RE.search(cmd_line):
+        return False
+    if _GIT_DIR_MENTION_RE.search(cmd_line):
+        return True
+    return any(str(state.parent) in cmd_line for state in _lcb_state_dirs(root)[1:])
+
+
+def _command_is_read_only(cmd_line: str) -> bool:
+    """Every segment only reads (a plain reader, a non-destructive `find`, a safe git subcommand, or lcb
+    itself), without command substitution, variable assignments, or redirects to files."""
+    if any(tok in cmd_line for tok in ("$(", "`", "<(", ">(")):
+        return False
+    for seg in (s.strip() for s in _SHELL_SPLIT_RE.split(cmd_line) if s.strip()):
+        for match in _REDIRECT_RE.finditer(seg):
+            if not (match.group(1).startswith("&") or match.group(1) in ("/dev/null", "/dev/stdout", "/dev/stderr")):
+                return False
+        try:
+            tokens = shlex.split(_REDIRECT_RE.sub(" ", seg))
+        except ValueError:
+            return False
+        stripped = _strip_env_prefix(tokens)
+        if not stripped or len(stripped) != len(tokens):
+            return False
+        name = Path(stripped[0]).name
+        if name in _READ_ONLY_CMDS or _is_lcb_cli(stripped):
+            continue
+        if name == "find" and not _find_is_destructive(stripped[1:]) and not any(
+            a in _FIND_WRITE_ACTIONS for a in stripped[1:]
+        ):
+            continue
+        if name == "git":
+            _c, global_opts, sub, _args = _parse_git_invocation(stripped)
+            if sub in _STATE_SAFE_GIT and not global_opts:
+                continue
+        return False
+    return True
+
+
+def _lcb_state_segment_denial(
+    root: Path, seg_cwd: Path, tokens: list[str], sub: str | None, sub_args: list[str]
+) -> str | None:
+    """Deny one shell segment that would remove, move or replace LCB state (only called under a scope)."""
+    if not tokens:
+        return None
+    cmd, rest = Path(tokens[0]).name, tokens[1:]
+    operands: list[str] = []
+    if cmd in _REMOVAL_CMDS:
+        operands = [a for a in rest if not a.startswith("-")]
+    elif cmd == "find" and _find_is_destructive(rest):
+        operands = _find_start_points(rest)
+    elif cmd == "xargs" and (_xargs_command(rest) in _REMOVAL_CMDS or _xargs_command(rest) in ("find", "ln", "cp")):
+        return _with_next(
+            f"Blocked `xargs {_xargs_command(rest)}` while an LCB scope is active: the paths it changes come from "
+            "stdin, so the guard cannot see whether they include .lcb/ or <git-dir>/lcb/",
+            "run the command on literal paths, whose targets the guard can check.",
+        )
+    elif cmd == "git" and sub == "clean" and not any(
+        a in ("-n", "--dry-run") or (a.startswith("-") and not a.startswith("--") and "n" in a[1:]) for a in sub_args
+    ):
+        return _with_next(
+            "Blocked git clean while an LCB scope is active: it deletes untracked and ignored files, LCB state "
+            "included",
+            "delete specific untracked files with `rm <path>`, or preview with `git clean -n`.",
+        )
+    elif cmd == "git" and sub == "stash" and any(a in ("-a", "--all") for a in sub_args):
+        return _with_next(
+            "Blocked git stash --all while an LCB scope is active: it removes ignored files, LCB state included",
+            "stash without --all.",
+        )
+    for operand in operands:
+        expanded = _brace_expand(operand)
+        for word in list(expanded):
+            if any(ch in word for ch in "*?["):
+                pattern = Path(word) if Path(word).is_absolute() else seg_cwd / word
+                expanded += sorted(glob.glob(str(pattern), recursive=True))  # shell rules: `*` skips dotfiles
+        if any(_hits_lcb_state(root, seg_cwd, item, ancestors=True) for item in expanded):
+            return _with_next(
+                f"Blocked `{cmd}` on '{operand}': it would remove or move LCB state (.lcb/ or <git-dir>/lcb/)",
+                _NEXT_STATE_SHELL,
+            )
+    return None
+
+
+def _stop_lane_denial(scope: dict[str, Any], what: str) -> str:
+    if scope.get("tampered"):
+        return _with_next(
+            f"LCB scope state was removed or replaced ({scope['tampered']}); the scope stopped for a human and "
+            f"{what} are blocked",
+            tamper_next_step(scope),
+        )
+    return _with_next(f"LCB scope lane is stop_for_human; {what} are blocked", _NEXT_STOP)
+
+
 def _check_run_command(
     root: Path,
     base_cwd: Path,
@@ -1783,6 +2187,13 @@ def _check_run_command(
     # Check inline script `.lcb` tampering.
     if (scope is not None or policy is not None) and _INLINE_LCB_WRITE_RE.search(cmd_line):
         return _with_next("Blocked inline command attempting to modify .lcb/ state", _NEXT_LCB_STATE)
+    # Variables, `$(...)`, `xargs` and scripts hide their targets; a command that names LCB state must
+    # only read.
+    if scope is not None and _mentions_lcb_state(root, cmd_line) and not _command_is_read_only(cmd_line):
+        return _with_next(
+            "Blocked command that names LCB state (.lcb/ or <git-dir>/lcb/) and does more than read it",
+            _NEXT_STATE_SHELL,
+        )
 
     protected_files: list[str] | None = None
 
@@ -1870,6 +2281,11 @@ def _check_run_command(
                     return _with_next("Blocked git apply while LCB scope lock is active", _NEXT_EDIT_TOOLS)
                 if sub == "am":
                     return _with_next("Blocked git am while LCB scope lock is active", _NEXT_EDIT_TOOLS)
+        if scope is not None:
+            git_sub, git_args = (_parse_git_invocation(tokens)[2:] if cmd == "git" else (None, []))
+            state_denial = _lcb_state_segment_denial(root, seg_cwd, tokens, git_sub, git_args)
+            if state_denial is not None:
+                return state_denial
 
         if scope is None and policy is not None:
             # Policy-only mode: no scope lock, but protected paths must stay untouched.
@@ -1899,9 +2315,9 @@ def _check_run_command(
                     _NEXT_LITERAL_CD,
                 )
             if scope.get("lane") == "stop_for_human" and is_mutating:
-                return _with_next("LCB scope lane is stop_for_human; mutating shell commands are blocked", _NEXT_STOP)
+                return _stop_lane_denial(scope, "mutating shell commands")
 
-        for target in write_targets:
+        for target in (word for raw in write_targets for word in _brace_expand(raw)):
             has_glob = any(ch in target for ch in ("*", "?", "["))
             if has_glob:
                 pat_path = Path(target) if Path(target).is_absolute() else (seg_cwd / target)
@@ -1965,8 +2381,9 @@ def _resolve_hook_repo_and_scope(
         root = repo_root(base_dir)
     except LcbError:
         return None, None, base_dir
-    scope_file = realpath_in_repo(root, scope_arg)
-    if not scope_file.is_file():
+    scope_file = _guard_path(root, scope_arg)
+    # A missing scope file is still an active (stopped) scope while triage's record exists.
+    if not scope_file.is_file() and not scope_state(root).recorded:
         return root, None, base_dir.resolve() if base_dir.exists() else root
     base_resolved = base_dir.resolve() if base_dir.exists() else root
     if not base_resolved.is_relative_to(root):
@@ -1978,7 +2395,7 @@ def _load_hook_scope_and_policy(
     root: Path, scope_file: Path | None
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Load the active scope (if any) and the policy committed at its base_ref (HEAD without a scope)."""
-    scope = _load_and_validate_scope(scope_file) if scope_file is not None else None
+    scope = _active_guard_scope(root, scope_file) if scope_file is not None else None
     return scope, read_policy_at(root, policy_ref(scope))
 
 
@@ -2040,6 +2457,8 @@ def _stop_reason(violations: list[dict[str, Any]]) -> str:
     hints: list[str] = []
     for v in violations:
         hint = _STOP_NEXT.get(str(v.get("code")), "run `lcb.py guard` and fix what it reports")
+        if v.get("code") == "scope_state_tampered" and isinstance(v.get("next"), str):
+            hint = str(v["next"]).rstrip(".")
         if hint not in hints:
             hints.append(hint)
     return f"LCB guard blocked stop: {summary}. Next: {'; '.join(hints)}."

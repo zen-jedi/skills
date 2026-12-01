@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -24,17 +24,45 @@ const GUARDED_TOOLS = new Set([
   "run_command",
 ]);
 
+function lexists(path) {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// `<git-dir>/lcb` of the repository whose top level is `dir` (`.git` is a directory, or a file
+// `gitdir: <path>` in a linked worktree); null when it cannot be read.
+function scopeRecordDir(dir) {
+  const dotGit = join(dir, ".git");
+  try {
+    const st = lstatSync(dotGit);
+    if (st.isDirectory()) {
+      return join(dotGit, "lcb");
+    }
+    const match = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, "utf8"));
+    return match ? join(resolve(dir, match[1]), "lcb") : null;
+  } catch {
+    return null;
+  }
+}
+
+// A scope is active when `.lcb/scope.json` exists, or when triage recorded one under `<git-dir>/lcb/`
+// (then a missing or replaced scope file is a stop the guard must see, not "no scope").
 function hasActiveScope(startDir) {
   if (!startDir || typeof startDir !== "string") {
     return false;
   }
   let cur = resolve(startDir);
   while (true) {
-    if (existsSync(join(cur, ".lcb", "scope.json"))) {
+    if (lexists(join(cur, ".lcb", "scope.json"))) {
       return true;
     }
     if (existsSync(join(cur, ".git"))) {
-      return false;
+      const record = scopeRecordDir(cur);
+      return record !== null && lexists(record);
     }
     const parent = dirname(cur);
     if (parent === cur) {
