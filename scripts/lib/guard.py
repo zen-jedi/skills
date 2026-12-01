@@ -322,6 +322,32 @@ def _handle_scope_show(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _hidden_tracked_changes(root: Path) -> list[str]:
+    """Tracked files outside .lcb/ whose edits `git status` cannot see (assume-unchanged / skip-worktree).
+
+    Content on disk is hashed and compared with HEAD. A skip-worktree file absent from disk is a
+    sparse checkout and counts as clean; any other absent or symlinked flagged file counts as dirty.
+    """
+    listing = run_git(root, ["-c", "core.quotePath=false", "ls-files", "-v", "-z"])
+    hidden: list[str] = []
+    for item in listing.stdout.split("\0"):
+        if len(item) < 3:
+            continue
+        tag, rel = item[0], _normalize_rel(item[2:])
+        if _is_lcb_path(rel) or not (tag.islower() or tag == "S"):
+            continue
+        path = root / rel
+        if path.is_symlink() or not path.is_file():
+            if tag != "S" or path.exists() or path.is_symlink():
+                hidden.append(rel)
+            continue
+        head_blob = run_git(root, ["rev-parse", "-q", "--verify", f"HEAD:{rel}"]).stdout.strip()
+        disk_blob = run_git(root, ["hash-object", "--", rel]).stdout.strip()
+        if not head_blob or head_blob != disk_blob:
+            hidden.append(rel)
+    return hidden
+
+
 def _handle_scope_release(args: argparse.Namespace) -> int:
     """Delete the active scope and its receipt: only from a releasable lane and a clean tracked tree."""
     root = repo_root(args.repo)
@@ -336,7 +362,7 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
                 code="approval_required",
                 details={"lane": lane, "scope_path": SCOPE_REL},
             )
-        dirty = _dirty_status_paths(root, untracked=False)
+        dirty = sorted(set(_dirty_status_paths(root, untracked=False)) | set(_hidden_tracked_changes(root)))
         if dirty:
             raise LcbError(
                 "Tracked files outside .lcb/ differ from HEAD; commit or revert them before `scope release`.",

@@ -1451,8 +1451,14 @@ def _widening_patterns(root: Path, current: list[str], new: list[str], targets: 
     A new pattern is covered when it equals a current pattern, or when it has no glob characters,
     names an existing file or one of `targets`, and a current pattern matches it. Any other glob
     (even one matching nothing today) and any directory counts as widening.
+
+    A literal pattern `X` also matches everything under `X/` (`_matches_glob`), so the covering
+    current pattern must match that whole subtree too: it must itself be a literal or end in `**`
+    (the only patterns whose match is closed under appending `/...`). Otherwise `src/*` would admit
+    a planned target `src/newdir` and with it `src/newdir/**`.
     """
     cur = {_normalize_rel(p) for p in current}
+    subtree_closed = [c for c in cur if c.endswith("**") or not any(ch in c for ch in _GLOB_CHARS)]
     target_set = {_normalize_rel(t) for t in targets}
     widening: list[str] = []
     for raw in new:
@@ -1461,7 +1467,7 @@ def _widening_patterns(root: Path, current: list[str], new: list[str], targets: 
             continue
         literal = not any(ch in pat for ch in _GLOB_CHARS)
         names_file = literal and (pat in target_set or (root / pat).is_file())
-        if names_file and any(_matches_glob(pat, c) for c in cur):
+        if names_file and any(_matches_glob(pat, c) for c in subtree_closed):
             continue
         widening.append(pat)
     return widening

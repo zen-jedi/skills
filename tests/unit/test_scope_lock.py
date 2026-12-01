@@ -88,6 +88,43 @@ def test_retriage_subset_rule(tmp_path: Path, run_lcb: Runner, targets: list[str
         assert (repo / SCOPE).read_bytes() == before
 
 
+@pytest.mark.parametrize(
+    ("current", "targets", "new"),
+    [
+        (["src/*"], ["src/newdir"], ["src/newdir"]),  # planned dir: the literal would open src/newdir/**
+        (["src/*"], ["src/newdir"], None),  # same through the default allowed_paths
+        (["src/*.py"], ["src/app.py"], ["src/app.py"]),  # would open src/app.py/** after rm + mkdir
+    ],
+)
+def test_literal_under_non_recursive_glob_is_widening(
+    tmp_path: Path, run_lcb: Runner, current: list[str], targets: list[str], new: list[str] | None
+) -> None:
+    repo = _repo(tmp_path)
+    _write_scope(repo, allowed=current)
+    before = (repo / SCOPE).read_bytes()
+    extra = ["--allowed-paths", *new] if new is not None else []
+    rc, out = _triage(run_lcb, repo, targets, *extra)
+    assert (rc, out.get("code")) == (EXIT_POLICY_FAIL, "scope_widening_blocked"), out
+    assert (repo / SCOPE).read_bytes() == before
+
+
+def test_release_sees_edits_hidden_by_update_index(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    _write_scope(repo, allowed=["src/**"])
+    for flag in ("--assume-unchanged", "--skip-worktree"):
+        (repo / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+        git_run(repo, "update-index", flag, "src/app.py")
+        assert git_run(repo, "status", "--porcelain").stdout == "?? .lcb/\n"
+        rc, out = _lcb(run_lcb, repo, "scope", "release")
+        assert (rc, out.get("code")) == (EXIT_POLICY_FAIL, "release_requires_clean_tree"), (flag, out)
+        assert out["details"]["paths"] == ["src/app.py"]
+        (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+        rc, out = _lcb(run_lcb, repo, "scope", "release")
+        assert rc == EXIT_OK, (flag, out)  # flag set but content matches HEAD: clean
+        git_run(repo, "update-index", flag.replace("--", "--no-"), "src/app.py")
+        _write_scope(repo, allowed=["src/**"])
+
+
 def test_legacy_repo_retriage_may_still_widen_and_lift(tmp_path: Path, run_lcb: Runner) -> None:
     repo = _repo(tmp_path, policy=False)
     _write_scope(repo, allowed=["src/app.py"])
