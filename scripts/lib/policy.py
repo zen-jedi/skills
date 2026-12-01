@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -185,4 +186,36 @@ def inline_write_regex(policy: dict[str, Any]) -> re.Pattern[str]:
         rf"\bopen\s*\(\s*{q}[^'\"]*{lit}[^'\"]*{q}\s*,\s*(?:mode\s*=\s*)?{q}[^'\"]*[wax+]"
         rf"|\b(?:write\w*|unlink|rmtree|remove|rmSync|truncate|rename|copy\w*|move|appendFile\w*)\s*\([^)]*{lit}"
         rf"|{lit}[^'\"]*{q}\s*\)\s*\.\s*(?:write\w*|unlink|rename|replace|touch|open\s*\(\s*{q}[^'\"]*[wax+])"
+    )
+
+
+def verify_command_allowed(argv: list[str], policy: dict[str, Any]) -> bool:
+    """True when `argv` starts with one of the policy's `verify_commands` prefixes (exact tokens)."""
+    return any(argv[: len(prefix)] == prefix for prefix in policy["verify_commands"])
+
+
+def require_verify_command(cmd: list[str] | str, policy: dict[str, Any] | None, ref: str) -> None:
+    """Raise `verify_command_not_allowed` unless `cmd` (argv, or a shell-quoted string) is policy-approved.
+
+    Without a policy (legacy mode) every command is allowed.
+    """
+    if policy is None:
+        return
+    argv: list[str] | None
+    if isinstance(cmd, str):
+        try:
+            argv = shlex.split(cmd)
+        except ValueError:
+            argv = None
+    else:
+        argv = list(cmd)
+    if argv and verify_command_allowed(argv, policy):
+        return
+    raise LcbError(
+        f"Verification command {cmd!r} is not allowed by {POLICY_PATH} at {ref}. "
+        f"Next: use a command that starts with one of verify_commands {policy['verify_commands']}; "
+        "a human changes that list in a reviewed commit.",
+        EXIT_POLICY_FAIL,
+        code="verify_command_not_allowed",
+        details={"cmd": cmd, "verify_commands": policy["verify_commands"], "ref": ref},
     )

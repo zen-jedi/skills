@@ -37,6 +37,7 @@ from .policy import (
     protected_write_reason,
     read_policy_at,
     relative_target_may_hit,
+    require_verify_command,
 )
 from .triage import (
     RELEASABLE_LANES,
@@ -426,6 +427,70 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+_PYTHON_EXE_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?w?(?:\.exe)?$", re.IGNORECASE)
+# `python -<flags>m <module>`: flags that take no argument may be bundled before `m`.
+_PYTHON_BUNDLED_M_RE = re.compile(r"^-[bBdEhiIOPqRsSuvx]*m(.*)$")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_PYTEST_SUMMARY_RE = re.compile(r"^=*\s*(?P<body>.+?)\s+in\s+\d+(?:\.\d+)?s(?:\s+\([\d:]+\))?\s*=*$")
+_PYTEST_COUNT_RE = re.compile(r"^(\d+)\s+([a-z]+)$")
+_PYTEST_EXECUTED_WORDS = frozenset({"passed", "failed", "xfailed", "xpassed"})
+_PYTEST_SUMMARY_WORDS = _PYTEST_EXECUTED_WORDS | {
+    "skipped", "deselected", "error", "errors", "warning", "warnings", "rerun", "subtests",
+}
+
+
+def _is_pytest_command(argv: list[str]) -> bool:
+    """True for `pytest ...`, `py.test ...` and `<python> [-flags] -m pytest ...`."""
+    if not argv:
+        return False
+    exe = Path(argv[0]).name
+    if exe.lower() in ("pytest", "py.test", "pytest.exe", "py.test.exe"):
+        return True
+    if not _PYTHON_EXE_RE.match(exe):
+        return False
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        bundled = _PYTHON_BUNDLED_M_RE.match(arg)
+        if bundled:
+            module = bundled.group(1) or (argv[i + 1] if i + 1 < len(argv) else "")
+            return module == "pytest"
+        if arg in ("-W", "-X"):
+            i += 2
+            continue
+        if not arg.startswith("-") or arg == "-" or arg.startswith("-c"):
+            return False
+        i += 1
+    return False
+
+
+def _pytest_tests_executed(output: str) -> int | None:
+    """Tests pytest ran (passed + failed + xfailed + xpassed) from its last summary line, or None.
+
+    Collection-only (`N tests collected`), `no tests ran` and all-deselected summaries count as 0.
+    """
+    for raw in reversed(output.splitlines()):
+        line = _ANSI_RE.sub("", raw).strip()
+        match = _PYTEST_SUMMARY_RE.match(line)
+        if not match:
+            continue
+        body = match.group("body")
+        if body.startswith("no tests ran") or "collected" in body:
+            return 0
+        executed = 0
+        recognized = True
+        for part in body.split(","):
+            count = _PYTEST_COUNT_RE.match(part.strip())
+            if not count or count.group(2) not in _PYTEST_SUMMARY_WORDS:
+                recognized = False
+                break
+            if count.group(2) in _PYTEST_EXECUTED_WORDS:
+                executed += int(count.group(1))
+        if recognized:
+            return executed
+    return None
+
+
 def _handle_verify(args: argparse.Namespace) -> int:
     root = repo_root(args.repo)
     receipt_file = realpath_in_repo(root, args.receipt)
@@ -441,6 +506,11 @@ def _handle_verify(args: argparse.Namespace) -> int:
             EXIT_CLI_ERROR,
             code="missing_cmd",
         )
+
+    # The policy comes from git: the active scope's base_ref, else HEAD (unreadable scope -> HEAD).
+    active_scope = read_active_scope(root)
+    ref = policy_ref(active_scope or None)
+    require_verify_command(cmd_list, read_policy_at(root, ref), ref)
 
     pre_tree_hash = compute_tree_hash(root, exclude_lcb=True)
     current_head = head_sha(root)
@@ -472,6 +542,17 @@ def _handle_verify(args: argparse.Namespace) -> int:
     tree_mutated = post_tree_hash != pre_tree_hash
     passed = (proc.returncode == 0) and (not tree_mutated or bool(args.allow_tree_mutation))
 
+    # Empty oracle: a recognized runner that exits 0 without executing a test proves nothing.
+    tests_executed: int | None = None
+    summary_found = False
+    if _is_pytest_command(cmd_list):
+        parsed = _pytest_tests_executed(proc.stdout or "")
+        summary_found = parsed is not None
+        tests_executed = parsed if parsed is not None else 0
+    empty_oracle = proc.returncode == 0 and tests_executed == 0
+    if empty_oracle:
+        passed = False
+
     combined_output = ""
     if proc.stdout:
         combined_output += proc.stdout
@@ -496,11 +577,29 @@ def _handle_verify(args: argparse.Namespace) -> int:
         "started_at": started_at,
         "finished_at": finished_at,
         "duration_ms": duration_ms,
+        "tests_executed": tests_executed,
         "output_tail": output_tail,
     }
 
     receipt_file.parent.mkdir(parents=True, exist_ok=True)
     receipt_file.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+
+    if empty_oracle:
+        why = "ran no tests" if summary_found else "printed no summary line (is -qq or -p no:terminal set?)"
+        raise LcbError(
+            f"Empty oracle: the verification command exited 0 but pytest {why}. "
+            "Next: run a command that executes at least one test, without --collect-only or a -k/-m "
+            "filter that deselects everything.",
+            EXIT_POLICY_FAIL,
+            code="empty_oracle",
+            details={
+                "receipt_path": _rel_display(root, receipt_file),
+                "cmd": cmd_list,
+                "tests_executed": tests_executed,
+                "summary_found": summary_found,
+                "output_tail": output_tail[-1000:],
+            },
+        )
 
     payload = {
         "ok": passed,

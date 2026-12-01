@@ -70,6 +70,11 @@
       "type": "number",
       "minimum": 0
     },
+    "tests_executed": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "description": "Tests the runner executed (pytest: passed+failed+xfailed+xpassed); null for runners lcb does not recognize."
+    },
     "output_tail": {
       "type": "string"
     }

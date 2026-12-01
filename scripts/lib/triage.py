@@ -1545,6 +1545,12 @@ def _handle_triage(args: argparse.Namespace) -> int:
     scope_base_ref, resolved_base = _resolve_base_ref(root, args.base_ref)
     if not args.dry_run:
         _require_policy_matches_head(root, scope_base_ref)
+    raw_cmd = carried["verification_cmd"]
+    verification_cmd = raw_cmd.strip() if isinstance(raw_cmd, str) and raw_cmd.strip() else None
+    if verification_cmd is not None:
+        from .policy import read_policy_at, require_verify_command  # local import: policy imports this module
+
+        require_verify_command(verification_cmd, read_policy_at(root, scope_base_ref), scope_base_ref)
     repo_files, untracked_files = _list_repo_and_untracked_files(
         root, resolved_base, current_head=current_head
     )
@@ -1585,8 +1591,6 @@ def _handle_triage(args: argparse.Namespace) -> int:
     matched_tests = _discover_matching_tests(
         root, target_files, repo_files, locked_tests, untracked_files=untracked_files
     )
-    raw_cmd = carried["verification_cmd"]
-    verification_cmd = raw_cmd.strip() if isinstance(raw_cmd, str) and raw_cmd.strip() else None
 
     # Evaluate ALL 5 stop-criteria + --pre-pmf.
     stop_criteria: list[str] = []
