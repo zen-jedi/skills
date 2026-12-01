@@ -35,7 +35,7 @@ These apply to every unit. A unit implements the part it names.
 
 ### Errors and exit codes
 
-Unchanged: errors print `{"ok": false, "error": ..., "code": ..., "exit_code": ...}`. Exit `3` = policy/verification failure, `4` = stop for human, `2` = usage. New `code` values: `scope_locked`, `scope_widening_blocked`, `approval_required`, `approval_invalid`, `release_requires_clean_tree`, `verify_command_not_allowed`, `empty_oracle`. New CI violation codes: `locked_test_modified` (existing), `protected_path_modified`, `policy_modified`, `verify_failed`.
+Unchanged: errors print `{"ok": false, "error": ..., "code": ..., "exit_code": ...}`. Exit `3` = policy/verification failure, `4` = stop for human, `2` = usage. New `code` values: `scope_locked`, `scope_widening_blocked`, `approval_required`, `approval_invalid`, `release_requires_clean_tree`, `verify_command_not_allowed`, `empty_oracle`, `policy_ref_mismatch`, `invalid_policy`. New CI violation codes: `locked_test_modified` (existing), `protected_path_modified`, `policy_modified`, `verify_failed`.
 
 ### Approval
 
@@ -131,8 +131,9 @@ Any violation exits 3. The shipped workflow `adapters/github-actions/lcb-guard.y
 - Every skill that mentions `goldfish_bundle` tells the agent to run `goldfish pack` instead of writing the file.
 - `verify` does not count untracked `__pycache__/`, `.pytest_cache/`, `.ruff_cache/` or `.mypy_cache/` as tree mutation.
 - Every hook deny reason contains `Next:` followed by the action that resolves it (for example: `Next: add the path with lcb.py triage --allowed-paths, or record it in docs/FOLLOWUPS.md`).
+- Every shipped `adapters/*/hooks/hooks.json` matcher covers every file-editing tool the guard handles, including `MultiEdit`.
 
-**May touch.** `scripts/lib/guard.py`, a new `scripts/lib/goldfish.py`, `scripts/lcb.py`, `scripts/lib/git_ops.py`, `schemas/goldfish_bundle.schema.json`, `skills/*/SKILL.md` (stay within word budgets), `scripts/lib/README.md`, `README.md`, `tests/unit/`.
+**May touch.** `scripts/lib/guard.py`, a new `scripts/lib/goldfish.py`, `adapters/*/hooks/hooks.json`, `adapters/opencode/index.mjs`, `scripts/lcb.py`, `scripts/lib/git_ops.py`, `schemas/goldfish_bundle.schema.json`, `skills/*/SKILL.md` (stay within word budgets), `scripts/lib/README.md`, `README.md`, `tests/unit/`.
 
 **Acceptance.** `test_u8_false_blocks.py`.
 
