@@ -4,7 +4,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 ## Phase 0 (docs/specs/phase-0.md)
 
-- [ ] P0.U1 Pin dev tooling, ruff config, repo CI
+- [x] P0.U1 Pin dev tooling, ruff config, repo CI
 - [ ] P0.U2 Work with `.lcb/` ignored by git
 - [ ] P0.U3 Policy file read from git
 - [ ] P0.U4 Triage cannot widen or lift an active scope

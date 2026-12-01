@@ -340,7 +340,7 @@ def _extract_python_symbols(text: str, filename: str = "<string>") -> tuple[dict
                 entry = symbols[name]
                 symbols[name] = SymbolEntry(entry.name, entry.kind, entry.line, entry.end_line, exported=True)
         # Include public methods on exported classes
-        for qname, entry in list(symbols.items()):
+        for qname in list(symbols):
             if "." in qname:
                 owner = qname.split(".", 1)[0]
                 member = qname.rsplit(".", 1)[1]
