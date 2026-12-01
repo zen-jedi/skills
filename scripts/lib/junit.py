@@ -8,11 +8,13 @@ report is an error the caller must treat as a failed run.
 from __future__ import annotations
 
 import json
+import secrets
 import shutil
 import tempfile
 import xml.etree.ElementTree as ET
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from .git_ops import EXIT_CLI_ERROR, LcbError
@@ -58,12 +60,12 @@ def _count_attr(suite: ET.Element, name: str) -> int:
     return value
 
 
-def ci_report_args(report: Path, root: Path) -> list[str]:
+def ci_report_args(report: Path, root: Path, probe_module: str) -> list[str]:
     """Flags appended to a CI pytest run so each test case can be mapped back to its file.
 
     Appended last, so they override `addopts` from pytest config and the command itself: the report
     path, `xunit1` (adds the `file` attribute), no classname prefix, the repository as rootdir (node
-    ids, file and classname are relative to it), and the probe plugin.
+    ids, file and classname are relative to it), and this run's probe plugin (`write_probe`).
     """
     return [
         f"--junitxml={report}",
@@ -72,7 +74,7 @@ def ci_report_args(report: Path, root: Path) -> list[str]:
         "--junit-prefix=",
         f"--rootdir={root}",
         "-p",
-        PROBE_MODULE,
+        probe_module,
     ]
 
 
@@ -159,13 +161,16 @@ def case_is_test(case: tuple[str, str, str], rel: str, classes: tuple[str, ...],
     return file == rel and classname == expected_class and node_id_is(name, func)
 
 
-PROBE_MODULE = "lcb_ci_probe"
+PROBE_PREFIX = "lcb_ci_probe_"
 PROBE_ENV = "LCB_CI_PROBE_OUT"
-_PROBE_SOURCE = f'''"""lcb CI probe: the node ids pytest reported, and those whose call phase ran (not skipped)."""
+# The nonce is part of the module source, never in the environment or argv: code that only shadows
+# the module name (a repo-root module, `pythonpath` in pytest config) cannot know it.
+_PROBE_SOURCE = '''"""lcb CI probe: the node ids pytest reported, and those whose call phase ran (not skipped)."""
 import json
 import os
 
-_OUT = os.environ.pop("{PROBE_ENV}", "")
+_NONCE = @NONCE@
+_OUT = os.environ.pop(@ENV@, "")
 _reported = set()
 _executed = set()
 
@@ -179,28 +184,44 @@ def pytest_runtest_logreport(report):
 def pytest_sessionfinish(session):
     if _OUT:
         with open(_OUT, "w", encoding="utf-8") as fh:
-            json.dump({{"reported": sorted(_reported), "executed": sorted(_executed)}}, fh)
+            json.dump({"nonce": _NONCE, "reported": sorted(_reported), "executed": sorted(_executed)}, fh)
 '''
 
 
-def write_probe(directory: Path) -> Path:
-    """Write the probe plugin into `directory` (put it on PYTHONPATH, load with `-p`); return its output path.
+@dataclass(frozen=True)
+class Probe:
+    """One run's probe: the module name to load with `-p`, where it writes, and the nonce it echoes."""
+
+    module: str
+    out: Path
+    nonce: str
+
+
+def write_probe(directory: Path) -> Probe:
+    """Write a probe plugin with a random module name and nonce into `directory` (put it on PYTHONPATH).
 
     Node ids come from pytest's own reports, which a test fixture cannot rewrite the way it can
-    rewrite JUnit attributes.
+    rewrite JUnit attributes. A random name per run means no module in the change can be imported
+    in its place; code inside the pytest process can still find and imitate it.
     """
-    (directory / f"{PROBE_MODULE}.py").write_text(_PROBE_SOURCE, encoding="utf-8")
-    return directory / "probe.json"
+    module = PROBE_PREFIX + secrets.token_hex(8)
+    nonce = secrets.token_hex(16)
+    source = _PROBE_SOURCE.replace("@NONCE@", repr(nonce)).replace("@ENV@", repr(PROBE_ENV))
+    (directory / f"{module}.py").write_text(source, encoding="utf-8")
+    return Probe(module, directory / "probe.json", nonce)
 
 
-def read_probe(path: Path) -> tuple[set[str], set[str]]:
-    """`(reported, executed)` node ids from the probe's output; JUnitReportError when missing or malformed."""
+def read_probe(probe: Probe) -> tuple[set[str], set[str]]:
+    """`(reported, executed)` node ids from the probe's output; JUnitReportError when missing, malformed
+    or written without this run's nonce."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(probe.out.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise JUnitReportError(f"lcb's pytest probe left no usable output ({exc})") from exc
     if not isinstance(data, dict):
         raise JUnitReportError("lcb's pytest probe output is not an object")
+    if data.get("nonce") != probe.nonce:
+        raise JUnitReportError("lcb's pytest probe output lacks this run's nonce (written by other code)")
     out: list[set[str]] = []
     for key in ("reported", "executed"):
         val = data.get(key)

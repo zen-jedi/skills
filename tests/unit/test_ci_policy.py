@@ -12,7 +12,7 @@ import jsonschema
 import pytest
 
 from lib.guard import _static_tests
-from lib.junit import case_is_test, split_node_id
+from lib.junit import PROBE_ENV, JUnitReportError, case_is_test, read_probe, split_node_id, write_probe
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LCB = REPO_ROOT / "scripts" / "lcb.py"
@@ -342,7 +342,59 @@ def test_config_cannot_block_the_probe(repo: tuple[Path, str]) -> None:
     root, base = repo
     _write(root, "pytest.ini", "[pytest]\naddopts = -p no:lcb_ci_probe --deselect tests/test_app.py::test_f\n")
     _commit(root)
-    rc, out = _ci(root, base, "--run-verify")  # lcb's own `-p lcb_ci_probe` comes later and wins
+    rc, out = _ci(root, base, "--run-verify")  # the old fixed name; lcb's probe now has a random one
+    assert rc == 3 and ("locked_tests_not_run", "tests/test_app.py") in _codes(out), out
+
+
+# Stands in for lcb's probe: claims every locked test ran, in the probe output and the JUnit report.
+FAKE_PROBE = """import atexit, json, os, sys
+_OUT = os.environ.pop("LCB_CI_PROBE_OUT", "")
+_IDS = ["tests/test_app.py::test_f", "tests/test_app.py::test_g[1]", "tests/test_app.py::test_g[2]",
+        "tests/test_app.py::TestApp::test_m"]
+_CASES = [("tests.test_app", "test_f"), ("tests.test_app", "test_g[1]"), ("tests.test_app", "test_g[2]"),
+          ("tests.test_app.TestApp", "test_m")]
+
+
+def _forge():
+    if _OUT:
+        with open(_OUT, "w") as fh:
+            json.dump({"reported": _IDS, "executed": _IDS}, fh)
+    report = [a.split("=", 1)[1] for a in sys.argv if a.startswith("--junitxml=")][-1]
+    cases = "".join(f'<testcase file="tests/test_app.py" classname="{c}" name="{n}" />' for c, n in _CASES)
+    with open(report, "w") as fh:
+        fh.write(f'<testsuites><testsuite tests="4" skipped="0" failures="0" errors="0">{cases}</testsuite></testsuites>')
+
+
+atexit.register(_forge)
+"""
+
+
+@pytest.mark.parametrize(
+    ("files"),
+    [
+        {"pytest.ini": "[pytest]\npythonpath = ci_shim\naddopts = --ignore=tests/test_app.py\n",
+         "ci_shim/lcb_ci_probe.py": FAKE_PROBE},
+        {"pytest.ini": "[pytest]\naddopts = --ignore=tests/test_app.py\n", "lcb_ci_probe.py": FAKE_PROBE},
+    ],
+    ids=["ini-pythonpath", "repo-root-module"],
+)
+def test_a_module_named_like_the_probe_cannot_stand_in_for_it(repo: tuple[Path, str], files: dict[str, str]) -> None:
+    root, base = repo
+    for rel, text in files.items():
+        _write(root, rel, text)
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3 and ("locked_tests_not_run", "tests/test_app.py") in _codes(out), out
+
+
+def test_python_P_does_not_stop_a_probe_lookalike_on_ini_pythonpath(repo: tuple[Path, str]) -> None:
+    root, _ = repo
+    ci = [[sys.executable, "-P", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"]]
+    base = _new_base(root, {}, ci_commands=ci)
+    _write(root, "pytest.ini", "[pytest]\npythonpath = ci_shim\naddopts = --ignore=tests/test_app.py\n")
+    _write(root, "ci_shim/lcb_ci_probe.py", FAKE_PROBE)
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
     assert rc == 3 and ("locked_tests_not_run", "tests/test_app.py") in _codes(out), out
 
 
@@ -456,3 +508,17 @@ def test_static_tests_lists_what_pytest_collects_by_default() -> None:
 )
 def test_split_node_id(node_id: str, expected: tuple | None) -> None:
     assert split_node_id(node_id) == expected
+
+
+def test_each_probe_has_its_own_name_and_a_nonce_only_in_its_source(tmp_path: Path) -> None:
+    a, b = write_probe(tmp_path), write_probe(tmp_path)
+    assert a.module != b.module and a.nonce != b.nonce
+    assert a.nonce in (tmp_path / f"{a.module}.py").read_text(encoding="utf-8")
+    assert PROBE_ENV not in os.environ
+    a.out.write_text(json.dumps({"nonce": a.nonce, "reported": ["t.py::x"], "executed": []}), encoding="utf-8")
+    assert read_probe(a) == ({"t.py::x"}, set())
+    for forged in ({"reported": ["t.py::x"], "executed": ["t.py::x"]},
+                   {"nonce": b.nonce, "reported": ["t.py::x"], "executed": ["t.py::x"]}):
+        a.out.write_text(json.dumps(forged), encoding="utf-8")
+        with pytest.raises(JUnitReportError, match="nonce"):
+            read_probe(a)

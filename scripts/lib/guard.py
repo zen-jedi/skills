@@ -37,6 +37,7 @@ from .git_ops import (
 from .junit import (
     PROBE_ENV,
     JUnitReportError,
+    Probe,
     case_is_test,
     ci_report_args,
     executed_cases,
@@ -1051,7 +1052,7 @@ def _locked_test_violations(
                 {
                     "code": "locked_tests_not_run",
                     "message": f"Cannot tell whether locked tests in '{rel}' ran: {'; '.join(probe_errors)}. "
-                    "Next: remove what stops lcb's probe plugin (-p no:lcb_ci_probe, python -I/-E; use -P).",
+                    "Next: remove what stops or imitates lcb's probe plugin (python -I/-E ignores PYTHONPATH; use -P).",
                     "path": rel,
                 }
             )
@@ -1108,11 +1109,11 @@ def _run_ci_commands(
         env = dict(base_env)
         with fresh_report_path(root) if is_pytest else nullcontext() as report:
             run_argv = list(argv)
-            probe_out: Path | None = None
+            probe: Probe | None = None
             if report is not None:
-                run_argv = [*argv, *ci_report_args(report, root)]
-                probe_out = write_probe(report.parent)
-                env[PROBE_ENV] = str(probe_out)
+                probe = write_probe(report.parent)
+                run_argv = [*argv, *ci_report_args(report, root, probe.module)]
+                env[PROBE_ENV] = str(probe.out)
                 env["PYTHONPATH"] = os.pathsep.join(p for p in (str(report.parent), env.get("PYTHONPATH")) if p)
             try:
                 proc = subprocess.run(
@@ -1129,14 +1130,14 @@ def _run_ci_commands(
                 exit_code, output = proc.returncode, (proc.stdout or "") + (proc.stderr or "")
             except OSError as exc:
                 exit_code, output = 127, f"cannot run {argv[0]}: {exc}"
-            if report is not None and probe_out is not None:
+            if report is not None and probe is not None:
                 try:
                     tests_executed = executed_tests(report)
                     cases |= executed_cases(report)
                 except JUnitReportError as exc:
                     report_error = str(exc)
                 try:
-                    run_reported, run_executed = read_probe(probe_out)
+                    run_reported, run_executed = read_probe(probe)
                     reported |= run_reported
                     executed |= run_executed
                 except JUnitReportError as exc:
