@@ -18,6 +18,8 @@ jobs:
         python-version: ["3.11", "3.14"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the Test step reads every past version of docs/PROGRESS.md
 
       - uses: actions/setup-python@v5
         with:
@@ -33,11 +35,17 @@ jobs:
         run: python scripts/lcb.py --repo . validate --strict --require-skills --builtin-collisions
 
       - name: Test
-        # Same selection as the local Stop hook: everything outside tests/acceptance, plus the
-        # acceptance file of every unit ticked in docs/PROGRESS.md.
+        # Like the local Stop hook: everything outside tests/acceptance, plus the acceptance file of
+        # every unit ever ticked in docs/PROGRESS.md (unticking a unit does not drop its tests).
         run: |
           shopt -s nullglob
           acceptance=()
+          ticked() {
+            cat docs/PROGRESS.md
+            for sha in $(git log --format=%H -- docs/PROGRESS.md); do
+              git show "$sha:docs/PROGRESS.md" 2>/dev/null || true
+            done
+          }
           while read -r phase unit; do
             files=(tests/acceptance/phase"$phase"/test_u"$unit"_*.py)
             if [ ${#files[@]} -eq 0 ]; then
@@ -45,5 +53,15 @@ jobs:
               exit 1
             fi
             acceptance+=("${files[@]}")
-          done < <(sed -nE 's/^- \[[xX]\] P([0-9]+)\.U([0-9]+).*/\1 \2/p' docs/PROGRESS.md)
-          HOME="$(mktemp -d)" python -m pytest -q -p no:cacheprovider tests --ignore=tests/acceptance "${acceptance[@]}"
+          done < <(ticked | sed -nE 's/^- \[[xX]\] P([0-9]+)\.U([0-9]+).*/\1 \2/p' | sort -un)
+          # Not `--ignore=tests/acceptance`: pytest would then drop the explicitly listed files too.
+          base=()
+          for p in tests/*; do
+            name="${p##*/}"
+            if [ -d "$p" ] && [ "$name" != acceptance ] && [ "$name" != __pycache__ ]; then
+              base+=("$p")
+            elif [[ "$name" == test_* ]]; then
+              base+=("$p")
+            fi
+          done
+          HOME="$(mktemp -d)" python -m pytest -q -p no:cacheprovider "${base[@]}" "${acceptance[@]}"
