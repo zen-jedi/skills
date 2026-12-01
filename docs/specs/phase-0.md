@@ -108,6 +108,17 @@ Without a policy, hook behavior is unchanged.
 
 **Acceptance.** `test_u5_oracle.py`.
 
+### P0.U10 Count executed tests from a JUnit report
+
+**Contract.** Replaces the stdout parsing from U5 for pytest commands, because test code controls stdout (`-s -p no:terminal` plus a printed summary line fakes the count).
+- `verify` appends `--junitxml=<path>` with a fresh temporary file outside the repository and computes `tests_executed` from that report: test cases that were neither skipped nor xfail-not-run, summed over all suites (`tests - skipped` per suite). Stdout is not used for the count.
+- If the report is missing or cannot be parsed, the run fails closed: exit 3, receipt `passed: false` (`empty_oracle` when the command itself exited 0).
+- `guard --mode ci --run-verify` counts the same way, and `locked_tests_not_run` (U7) uses the same report.
+
+**May touch.** `scripts/lib/guard.py`, `scripts/lib/policy.py`, a new `scripts/lib/junit.py`, `schemas/verify_receipt.schema.json`, `scripts/lib/README.md`, `docs/FOLLOWUPS.md` (update the entries this unit resolves), `tests/unit/`.
+
+**Acceptance.** `test_u10_junit_count.py`.
+
 ### P0.U6 Human approval replaces `--allow-public-api`
 
 **Contract.**
