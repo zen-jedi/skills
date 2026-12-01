@@ -141,3 +141,13 @@ def test_legacy_lock_tests_may_still_move_the_base(tmp_path: Path, run_lcb: Runn
     rc, out = _lcb(run_lcb, repo, "scope", "lock-tests", "--ref", "HEAD")
     assert rc == EXIT_OK, out
     assert _scope(repo)["locked_tests_base_ref"] == new
+
+
+def test_malformed_scope_fields_fail_closed(tmp_path: Path, run_lcb: Runner) -> None:
+    for bad in ({"locked_test_paths": "tests/test_app.py"}, {"max_nontest_files": "3"}, {"verification_cmd": 1}):
+        repo = _repo(tmp_path / str(len(list(tmp_path.iterdir()))))
+        _write_scope(repo, **bad)
+        before = (repo / SCOPE).read_bytes()
+        rc, out = _retriage(run_lcb, repo)
+        assert (rc, out.get("code")) == (EXIT_POLICY_FAIL, "scope_locked"), (bad, out)
+        assert (repo / SCOPE).read_bytes() == before

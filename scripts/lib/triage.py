@@ -1435,7 +1435,19 @@ def _guarded_active_scope(root: Path) -> dict[str, Any] | None:
         return None
     lane = scope.get("lane")
     allowed = scope.get("allowed_paths")
-    if lane not in RELEASABLE_LANES or not isinstance(allowed, list) or not all(isinstance(p, str) for p in allowed):
+    locked = scope.get("locked_test_paths")
+    cap = scope.get("max_nontest_files")
+    cmd = scope.get("verification_cmd")
+    well_formed = (
+        isinstance(allowed, list)
+        and all(isinstance(p, str) for p in allowed)
+        and isinstance(locked, list)
+        and all(isinstance(p, str) for p in locked)
+        and isinstance(cap, int)
+        and not isinstance(cap, bool)
+        and (cmd is None or isinstance(cmd, str))
+    )
+    if lane not in RELEASABLE_LANES or not well_formed:
         raise LcbError(
             f"The active scope ({SCOPE_REL}, lane {lane!r}) is locked; re-running triage cannot lift it. "
             "A human must approve it; `triage --dry-run` still reports the assessment.",
