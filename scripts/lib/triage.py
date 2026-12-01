@@ -1550,7 +1550,9 @@ def _handle_triage(args: argparse.Namespace) -> int:
     if verification_cmd is not None:
         from .policy import read_policy_at, require_verify_command  # local import: policy imports this module
 
-        require_verify_command(verification_cmd, read_policy_at(root, scope_base_ref), scope_base_ref)
+        # The new scope's base_ref and HEAD (equal policies unless --dry-run skipped the match check).
+        for ref in dict.fromkeys([scope_base_ref, "HEAD"]):
+            require_verify_command(verification_cmd, read_policy_at(root, ref), ref)
     repo_files, untracked_files = _list_repo_and_untracked_files(
         root, resolved_base, current_head=current_head
     )

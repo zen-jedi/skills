@@ -455,7 +455,7 @@ def _is_pytest_command(argv: list[str]) -> bool:
         if bundled:
             module = bundled.group(1) or (argv[i + 1] if i + 1 < len(argv) else "")
             return module == "pytest"
-        if arg in ("-W", "-X"):
+        if arg in ("-W", "-X", "--check-hash-based-pycs"):
             i += 2
             continue
         if not arg.startswith("-") or arg == "-" or arg.startswith("-c"):

@@ -69,6 +69,7 @@ def _receipt(repo: Path) -> dict[str, Any]:
         (["python", "-mpytest"], True),
         (["python3", "-Im", "pytest"], True),
         (["python3", "-W", "ignore", "-m", "pytest"], True),
+        (["python3", "--check-hash-based-pycs", "always", "-m", "pytest"], True),
         (["python3", "-m", "unittest"], False),
         (["python3", "-c", "import pytest; pytest.main()"], False),
         (["python3", "run_tests.py"], False),
@@ -214,3 +215,17 @@ def test_triage_without_policy_accepts_any_command(tmp_path: Path, run_lcb: Runn
     repo = _repo(tmp_path)
     res = run_lcb("--repo", str(repo), "triage", "--targets", "src/app.py", "--verification-cmd", "true")
     assert res.returncode == 0, res.stdout
+
+
+def test_triage_dry_run_with_policyless_base_ref_still_checks_head(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = init_git_repo(tmp_path / "repo", files={"README.md": "# r\n", "src/app.py": "x = 1\n"})
+    old = git_run(repo, "rev-parse", "HEAD").stdout.strip()
+    (repo / POLICY_PATH).write_text(json.dumps(_policy()) + "\n", encoding="utf-8")
+    git_run(repo, "add", "-A")
+    git_run(repo, "commit", "-q", "-m", "add policy")
+    res = run_lcb(
+        "--repo", str(repo), "triage", "--targets", "src/app.py", "--base-ref", old,
+        "--verification-cmd", "true", "--dry-run",
+    )
+    assert res.returncode == 3, res.stdout
+    assert json.loads(res.stdout)["code"] == "verify_command_not_allowed"
