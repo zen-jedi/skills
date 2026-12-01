@@ -78,7 +78,7 @@ Without a policy, hook behavior is unchanged.
 
 **Contract.**
 - With an active scope in lane `stop_for_human`, a writing `triage` exits 3 with `scope_locked` and leaves `.lcb/scope.json` byte-identical. `--dry-run` is always allowed and still reports `approval_request`.
-- With an active scope in another lane, a writing `triage` whose `allowed_paths` are not a subset of the current ones exits 3 with `scope_widening_blocked`. A pattern counts as a subset when it equals a current pattern or every repo file and target it matches is matched by a current pattern. Narrowing succeeds and rewrites the scope.
+- With an active scope in another lane, a writing `triage` whose `allowed_paths` are not a subset of the current ones exits 3 with `scope_widening_blocked`. A new pattern is allowed only if it equals a current pattern, or it has no glob characters and names an existing file or target that a current pattern matches. Anything else is widening, including a glob that matches no file today. Narrowing succeeds and rewrites the scope.
 - New `scope release`: in `stop_for_human` it exits 3 or 4 with `approval_required` unless given `--approval <tag>` (validated per U6). In other lanes it exits 3 with `release_requires_clean_tree` if tracked files outside `.lcb/` differ from `HEAD`; otherwise it deletes `.lcb/scope.json` and `.lcb/verify_receipt.json` and exits 0.
 - Shell removal of `.lcb/` state stays denied.
 
