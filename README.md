@@ -58,6 +58,7 @@ python3 scripts/lcb.py --repo /path/to/repo triage --targets src/foo.py
 python3 scripts/lcb.py scope lock-tests --paths "tests/*.spec.ts"
 python3 scripts/lcb.py verify -- pytest -v
 python3 scripts/lcb.py guard --mode cli
+python3 scripts/lcb.py goldfish pack
 python3 scripts/lcb.py ground --citations src/foo.py:bar --check-links
 python3 scripts/lcb.py worktree status
 python3 scripts/lcb.py validate --strict --require-skills --builtin-collisions

@@ -35,7 +35,7 @@ Ratchet the doc-budget manifest downward while keeping **`>=5%` headroom**: `(ce
 
 ## 4. Verification & Tier 1 Goldfish
 
-Run all repo doc-budget, link/reference, type, export-doc, and package/doc test gates via `lcb.py --repo . verify -- <cmd> && lcb.py --repo . guard`. When pruning `AGENTS.md` by `>20%`, write `.lcb/goldfish_bundle.json` for fresh-context invariant verification or record `GOLDFISH_UNAVAILABLE` / `NOT_RUN`.
+Run all repo doc-budget, link/reference, type, export-doc, and package/doc test gates via `lcb.py --repo . verify -- <cmd> && lcb.py --repo . guard`. When pruning `AGENTS.md` by `>20%`, run `lcb.py --repo . goldfish pack` (not a hand-written `goldfish_bundle`) for fresh-context checks or record `GOLDFISH_UNAVAILABLE` / `NOT_RUN`.
 
 ## Red Flags
 

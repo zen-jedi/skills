@@ -7,7 +7,7 @@
           {
             "name": "lcb-guard",
             "type": "command",
-            "command": "sh -c 'if [ -f .lcb/scope.json ]; then python3 \"${extensionPath}/scripts/lcb.py\" guard --mode cli --no-require-verify >/dev/null || exit 2; fi; printf \"{}\\n\"'",
+            "command": "sh -c 'if [ -f .lcb/scope.json ]; then python3 \"${extensionPath}/scripts/lcb.py\" guard --mode cli --no-require-verify >/dev/null || { echo \"LCB guard: the working tree breaks the active scope. Next: run python3 ${extensionPath}/scripts/lcb.py guard --no-require-verify to see the violations, then revert out-of-scope or locked-test edits, or record the need in QUIRKS.md.\" >&2; exit 2; }; fi; printf \"{}\\n\"'",
             "timeout": 10000,
             "description": "Delegate tool scope check to canonical scripts/lcb.py when .lcb/scope.json is active."
           }

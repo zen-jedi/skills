@@ -2,7 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Write|Edit|ApplyPatch|NotebookEdit|Bash",
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|ApplyPatch|Bash",
         "hooks": [
           {
             "type": "process",

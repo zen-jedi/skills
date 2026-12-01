@@ -58,7 +58,7 @@ function runGuard(cliPath, mode, payload) {
     }
     return {
       decision: "deny",
-      reason: `LCB guard (${mode}) returned malformed payload`,
+      reason: `LCB guard (${mode}) returned malformed payload. Next: run python3 ${cliPath} guard to check the scope, and fix the lcb install if the guard does not print JSON.`,
     };
   } catch (err) {
     const rawOut = err && typeof err.stdout === "string" ? err.stdout.trim() : "";
@@ -75,7 +75,7 @@ function runGuard(cliPath, mode, payload) {
     const detail = err instanceof Error ? err.message : String(err);
     return {
       decision: "deny",
-      reason: `LCB guard (${mode}) execution failed: ${detail}`,
+      reason: `LCB guard (${mode}) execution failed: ${detail}. Next: check that python3 and ${cliPath} run, then retry the tool call.`,
     };
   }
 }
@@ -142,7 +142,10 @@ export default async function lcbOpenCodePlugin(ctx = {}, options = {}) {
             : {},
       });
       if (res.decision !== "allow") {
-        throw new Error(res.reason || `LCB guard blocked tool '${tool}'`);
+        throw new Error(
+          res.reason ||
+            `LCB guard blocked tool '${tool}'. Next: run python3 ${cliPath} guard to see the active scope's checks.`,
+        );
       }
     },
 

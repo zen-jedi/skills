@@ -1,0 +1,144 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lcb.local/schemas/goldfish_bundle.schema.json",
+  "title": "LCB Goldfish Bundle (.lcb/goldfish_bundle.json)",
+  "description": "Written only by `lcb.py goldfish pack`. Structured facts from git and .lcb/ state; no conversation text, command output or environment.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "created_at",
+    "base_ref",
+    "head_sha",
+    "tree_hash",
+    "diff_paths",
+    "scope",
+    "verify_receipt",
+    "quirks_log"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "base_ref": {
+      "type": "string",
+      "minLength": 1
+    },
+    "head_sha": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tree_hash": {
+      "type": "string",
+      "minLength": 1
+    },
+    "diff_paths": {
+      "type": "array",
+      "description": "Files changed relative to the scope's base_ref: committed, staged, unstaged and untracked (not .lcb/, not untracked tool caches).",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "scope": {
+      "type": "object",
+      "description": "The structured fields of .lcb/scope.json.",
+      "additionalProperties": false,
+      "properties": {
+        "lane": {
+          "type": "string"
+        },
+        "base_ref": {
+          "type": "string"
+        },
+        "targets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "allowed_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "locked_test_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "locked_tests_base_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_nontest_files": {
+          "type": "integer"
+        },
+        "verification_cmd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stop_criteria_triggered": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "wave_id": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      }
+    },
+    "verify_receipt": {
+      "description": "Summary of .lcb/verify_receipt.json without its output; null when absent or unreadable.",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "fresh"
+          ],
+          "properties": {
+            "cmd": {},
+            "exit_code": {},
+            "passed": {},
+            "tree_hash": {},
+            "head_sha": {},
+            "tests_executed": {},
+            "finished_at": {},
+            "fresh": {
+              "type": "boolean"
+            }
+          }
+        }
+      ]
+    },
+    "quirks_log": {
+      "description": "Repo-relative path of the quirks log when it exists as a regular file, else null. The bundle does not copy its text.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  }
+}

@@ -34,6 +34,23 @@ EXIT_STOP_FOR_HUMAN = int(ExitCode.STOP_FOR_HUMAN)
 EXIT_MISSING_BINARY = int(ExitCode.MISSING_BINARY)
 
 _TEST_DIR_SEGMENTS = frozenset({"tests", "__tests__"})
+# Directories that test and lint tools fill on every run. Untracked files inside them are not part of
+# the change: `verify` does not count them as tree mutation and the guard does not count them as edits.
+TOOL_CACHE_DIRS = frozenset({"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"})
+
+
+def is_tool_cache_file(relpath: str) -> bool:
+    """True when a repo-relative file lies inside a tool cache directory.
+
+    Only directory components count, never the file name, so a file or symlink named `__pycache__`
+    is not a cache. Inside `__pycache__` only `*.pyc` counts: a `.py` there is importable source.
+    Callers apply this to untracked files only; a tracked file in a cache directory always counts.
+    """
+    parts = PurePosixPath(str(relpath).replace("\\", "/")).parts
+    for idx, part in enumerate(parts[:-1]):
+        if part in TOOL_CACHE_DIRS:
+            return part != "__pycache__" or (idx == len(parts) - 2 and parts[-1].endswith(".pyc"))
+    return False
 
 
 class LcbError(Exception):
@@ -194,8 +211,8 @@ def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
     Copies any non-empty existing index into a temporary ``GIT_INDEX_FILE`` (or
     uses an absent temp path for unborn repos so Git creates a valid index
     without a 0-byte index error), stages all tracked/untracked non-ignored
-    files (excluding ``.lcb`` when ``exclude_lcb=True``), and runs
-    ``git write-tree``.
+    files (excluding ``.lcb`` when ``exclude_lcb=True``, and untracked files inside tool cache
+    directories, see ``is_tool_cache_file``), and runs ``git write-tree``.
     """
     root = repo_root(repo)
     real_index = resolve_git_index(root)
@@ -211,7 +228,24 @@ def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
         # is only needed when `.lcb` is not ignored.
         if exclude_lcb and run_git(root, ["check-ignore", "-q", ".lcb"]).returncode != 0:
             add_args.append(":!.lcb")
+        # Untracked files are listed against the real index, before `add` stages them.
+        caches = [
+            rel
+            for rel in run_git(
+                root, ["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "-z"], check=True
+            ).stdout.split("\0")
+            if rel and is_tool_cache_file(rel)
+        ]
         run_git(root, add_args, env=git_env, check=True)
+        if caches:
+            spec_file = Path(tmpdir) / "tool-caches"
+            spec_file.write_text("".join(f":(literal){rel}\0" for rel in caches), encoding="utf-8")
+            run_git(
+                root,
+                ["rm", "-q", "--cached", "--ignore-unmatch", f"--pathspec-from-file={spec_file}", "--pathspec-file-nul"],
+                env=git_env,
+                check=True,
+            )
 
         if exclude_lcb and real_index is not None:
             # Ensure `.lcb` cannot leak in from a copied index if previously tracked.

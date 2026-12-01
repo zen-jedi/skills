@@ -25,7 +25,7 @@ Audit: dynamic imports/registries, queues/outbox/webhooks, feature flags, DI/own
 
 ## Tier 1 Goldfish Gate (Fail-Closed)
 
-Write `.lcb/goldfish_bundle.json` (diff paths, `.lcb/scope.json`, `.lcb/verify_receipt.json`, `ground` output, `QUIRKS.md`; zero parent narrative). Dispatch a fresh-context reviewer ONLY in interactive sessions with synchronous fresh spawns; in headless/single-turn runs or on error, NEVER wait on async subagents—set `Goldfish_Verdict: GOLDFISH_UNAVAILABLE` or `NOT_RUN` (never `"PASS"`).
+Run `lcb.py --repo . goldfish pack` (writes `.lcb/goldfish_bundle.json`; never by hand; zero parent narrative). Dispatch a fresh-context reviewer ONLY in interactive sessions with synchronous fresh spawns; in headless/single-turn runs or on error, NEVER wait on async subagents—set `Goldfish_Verdict: GOLDFISH_UNAVAILABLE` or `NOT_RUN` (never `"PASS"`).
 
 ## Required Wave Report
 

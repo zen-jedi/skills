@@ -361,6 +361,7 @@ def test_scripts_stdlib_only_and_manifest_schemas() -> None:
         "ground_result.schema.json",
         "pack_manifest.schema.json",
         "policy.schema.json",
+        "goldfish_bundle.schema.json",
     }
     assert {p.name for p in SCHEMAS_DIR.glob("*.json")} == expected_schemas
     for schema_path in SCHEMAS_DIR.glob("*.json"):

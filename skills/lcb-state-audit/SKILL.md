@@ -23,7 +23,7 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
 
 ## Tier 1 Goldfish Replay Verifier (Fail-Closed)
 
-Write candidate chains and paths to `.lcb/goldfish_bundle.json` (zero parent narrative). Dispatch a fresh replay verifier ONLY in interactive sessions with sync spawns; drop ungrounded claims as `FALSE_POSITIVE`. In headless/single-turn runs or on error, NEVER wait on async subagents—set `Goldfish_Replay_Verdict: GOLDFISH_UNAVAILABLE` or `NOT_RUN` (never `"PASS"`).
+Run `lcb.py --repo . goldfish pack` for `.lcb/goldfish_bundle.json` (never by hand; zero parent narrative). Dispatch a fresh replay verifier ONLY in interactive sessions with sync spawns; drop ungrounded claims as `FALSE_POSITIVE`. In headless/single-turn runs or on error, NEVER wait on async subagents—set `Goldfish_Replay_Verdict: GOLDFISH_UNAVAILABLE` or `NOT_RUN` (never `"PASS"`).
 
 ## Required 4-Section Report
 

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import time
@@ -29,6 +30,7 @@ from .git_ops import (
     compute_tree_hash,
     head_sha,
     is_test_path,
+    is_tool_cache_file,
     json_emit,
     realpath_in_repo,
     repo_root,
@@ -113,6 +115,69 @@ _AGENT_MEMORY_ROOTS = (
 )
 _BRAIN_MEMORY_ROOTS = ((".gemini", "antigravity", "brain"),)
 _EXTERNAL_WRITE_ENV_VAR = "LCB_ALLOW_EXTERNAL_WRITE_PATHS"
+# The quirks log: writable under any active scope except `stop_for_human`, and not counted toward the cap.
+QUIRKS_REL = "QUIRKS.md"
+
+# "Next:" hints. Every hook deny reason ends with one (`_with_next`); emitters add `_NEXT_GENERIC` if a
+# reason has none.
+_NEXT_LCB_STATE = (
+    "change LCB state only through lcb.py (`triage`, `scope lock-tests`, `scope release`, `verify`, "
+    "`goldfish pack`)."
+)
+_NEXT_STOP = (
+    "stop editing and ask a human to review the stop: they sign the approval_request from "
+    "`lcb.py triage --dry-run` (`git tag -s -m \"lcb-approve <id>\" <tag>`), then run "
+    "`lcb.py triage --approval <tag>`, or `lcb.py scope release --approval <tag>`."
+)
+_NEXT_PAYLOAD = (
+    "the harness sent a hook payload the guard cannot read; check that the adapter's hooks.json passes the "
+    "tool call JSON on stdin (see adapters/README.md), then retry the tool call."
+)
+_NEXT_BROKEN_STATE = (
+    "run `lcb.py scope show` and `lcb.py guard` to see the error, then ask a human: a broken .lcb/scope.json "
+    "is released with `lcb.py scope release --approval <tag>`, and a broken .lcb-policy.json or base_ref is "
+    "fixed by a human in a reviewed commit."
+)
+_NEXT_EDIT_TOOLS = "make the change with the file edit tools (Write/Edit), whose target paths the guard can check."
+_NEXT_LITERAL_CD = (
+    "use a literal directory (`cd src && ...`) or a repo-relative or absolute path, so the guard can see "
+    "the target."
+)
+_NEXT_NO_BYPASS = "run the git command without the bypass and fix what the git hooks report."
+_NEXT_GENERIC = (
+    "run `lcb.py guard` to see the active scope's checks; keep the call within the scope, or record what you "
+    "need in QUIRKS.md for a human."
+)
+
+
+def _with_next(reason: str, hint: str) -> str:
+    """`reason` followed by "Next: <hint>", unless it already says what to do next."""
+    if "Next:" in reason:
+        return reason
+    return f"{reason.rstrip().rstrip('.')}. Next: {hint}"
+
+
+def _record_hint(scope: dict[str, Any] | None) -> str:
+    """Where the agent writes down work it may not do: QUIRKS.md, except when the scope stopped for a human."""
+    if scope is not None and scope.get("lane") == "stop_for_human":
+        return "report it to a human; the scope stopped for human review"
+    return "record it in QUIRKS.md"
+
+
+def _is_quirks_log(root: Path, rel: str) -> bool:
+    """True when `rel` is the repo-root QUIRKS.md and it is absent or a regular file with one link.
+
+    A symlink or hard link would let a write to QUIRKS.md change another file, so neither counts.
+    """
+    if _normalize_rel(rel) != QUIRKS_REL:
+        return False
+    try:
+        st = (root / QUIRKS_REL).lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_nlink == 1
 
 
 def _read_json_file(path: Path, *, missing_code: str, invalid_code: str, label: str) -> dict[str, Any]:
@@ -196,7 +261,7 @@ def _collect_working_changes(root: Path) -> set[str]:
     staged = _git_nul_paths(root, ["diff", "--cached", "--name-only", "-z"])
     unstaged = _git_nul_paths(root, ["diff", "--name-only", "-z"])
     untracked = _git_nul_paths(root, ["ls-files", "--others", "--exclude-standard", "-z"])
-    return staged | unstaged | untracked
+    return staged | unstaged | {rel for rel in untracked if not is_tool_cache_file(rel)}
 
 
 def _collect_diff_changes(root: Path, ref_spec: str | None) -> set[str]:
@@ -726,7 +791,8 @@ def _evaluate_guard(
             and rel not in locked_changed_set
             and resolved_rel not in locked_changed_set
         )
-        if not in_allowed and not is_unmodified_locked_baseline:
+        is_quirks_log = rel == QUIRKS_REL and _is_quirks_log(root, rel)
+        if not in_allowed and not is_unmodified_locked_baseline and not is_quirks_log:
             violations.append(
                 {
                     "code": "out_of_scope",
@@ -752,12 +818,13 @@ def _evaluate_guard(
 
     test_files = [p for p in changed_files if is_test_path(p)]
     nontest_files = [p for p in changed_files if not is_test_path(p)]
+    capped = [p for p in nontest_files if not (p == QUIRKS_REL and _is_quirks_log(root, p))]
     effective_cap = min(int(scope["max_nontest_files"]), 10)
-    if len(nontest_files) > effective_cap:
+    if len(capped) > effective_cap:
         violations.append(
             {
                 "code": "nontest_file_cap_exceeded",
-                "message": f"Modified {len(nontest_files)} non-test files, exceeding cap {effective_cap}",
+                "message": f"Modified {len(capped)} non-test files, exceeding cap {effective_cap}",
                 "path": None,
             }
         )
@@ -1391,40 +1458,78 @@ def _check_proposed_write(
 
     rel, err = _resolve_hook_target_rel(root, base_cwd, raw_target)
     if err is not None:
-        return None if scope is None else f"Blocked path escaping repository root: {raw_target}"
+        if scope is None:
+            return None
+        return _with_next(
+            f"Blocked path escaping repository root: {raw_target}",
+            "keep the write inside the repository; a human can allow an outside directory with "
+            f"{_EXTERNAL_WRITE_ENV_VAR}.",
+        )
     if rel is None:
         return None
 
     if (scope is not None or policy is not None) and _is_lcb_path(rel):
-        return f"Direct modification of internal LCB state path '{rel}' is blocked; use scripts/lcb.py"
+        return _with_next(f"Direct modification of internal LCB state path '{rel}' is blocked", _NEXT_LCB_STATE)
 
     protected = protected_write_reason(rel, policy, root)
     if protected is not None and not _approved_protected_write(root, scope, policy, rel):
-        return protected
+        if is_policy_path(rel):
+            return _with_next(protected, f"leave it unchanged and {_record_hint(scope)}.")
+        return _with_next(
+            protected,
+            f"leave it unchanged and {_record_hint(scope)}; only a human-approved scope may change it "
+            "(`lcb.py triage --dry-run` shows the approval_request a human signs).",
+        )
     if scope is None:
         return None
 
     if scope.get("lane") == "stop_for_human":
-        return "LCB scope lane is stop_for_human; all file modifications are blocked."
+        return _with_next("LCB scope lane is stop_for_human; all file modifications are blocked", _NEXT_STOP)
 
     locked_test_paths = [str(p) for p in scope["locked_test_paths"]]
     has_wild = any(ch in rel for ch in ("*", "?", "["))
     if any(_matches_glob(rel, pat) or (has_wild and _matches_glob(pat, rel)) for pat in locked_test_paths):
-        return f"Blocked modification to locked test path: '{rel}'"
+        return _with_next(
+            f"Blocked modification to locked test path: '{rel}'",
+            "leave the locked test unchanged and fix the code under test; if the test itself is wrong, "
+            "record it in QUIRKS.md.",
+        )
+
+    if _normalize_rel(rel) == QUIRKS_REL:
+        if _is_quirks_log(root, rel):
+            return None
+        return _with_next(
+            f"Blocked write to '{QUIRKS_REL}': it is not a regular file with a single link, so the write "
+            "could change another file",
+            f"replace {QUIRKS_REL} with a regular file (remove it, then write it again), or log quirks in "
+            "the final report.",
+        )
 
     allowed_paths = [str(p) for p in scope["allowed_paths"]]
     if not any(_matches_glob(rel, pat) for pat in allowed_paths):
-        return f"Blocked write outside allowed_paths: '{rel}'"
+        return _with_next(
+            f"Blocked write outside allowed_paths: '{rel}'",
+            "if the file belongs to this task, commit or revert your edits, run `lcb.py scope release`, and "
+            "triage again with it in `lcb.py triage --allowed-paths`; otherwise record it in QUIRKS.md.",
+        )
 
+    counted = existing_nontest - {QUIRKS_REL}
     effective_cap = min(int(scope["max_nontest_files"]), 10)
-    if not is_test_path(rel) and rel not in existing_nontest:
-        if len(existing_nontest) + 1 > effective_cap:
-            return (
-                f"Blocked write to '{rel}': would modify {len(existing_nontest) + 1} non-test files "
-                f"(cap {effective_cap})"
+    cap_next = (
+        f"keep this wave within {effective_cap} non-test files: revert a file you do not need, or record "
+        "the rest in QUIRKS.md for a later wave."
+    )
+    if not is_test_path(rel) and rel not in counted:
+        if len(counted) + 1 > effective_cap:
+            return _with_next(
+                f"Blocked write to '{rel}': would modify {len(counted) + 1} non-test files (cap {effective_cap})",
+                cap_next,
             )
-    elif len(existing_nontest) > effective_cap:
-        return f"Blocked write: existing modified non-test files ({len(existing_nontest)}) exceed cap {effective_cap}"
+    elif len(counted) > effective_cap:
+        return _with_next(
+            f"Blocked write: existing modified non-test files ({len(counted)}) exceed cap {effective_cap}",
+            cap_next,
+        )
 
     return None
 
@@ -1647,11 +1752,16 @@ def _check_run_command(
         return None
 
     if policy is not None and inline_write_regex(policy).search(cmd_line):
-        return "Blocked inline command attempting to write a protected path (LCB policy protected_paths or .lcb-policy.json)"
+        return _with_next(
+            "Blocked inline command attempting to write a protected path (LCB policy protected_paths or "
+            ".lcb-policy.json)",
+            f"leave protected files unchanged and {_record_hint(scope)}; write other files with an edit tool "
+            "or a shell redirect, whose target the guard can see.",
+        )
 
     # Check inline script `.lcb` tampering.
     if (scope is not None or policy is not None) and _INLINE_LCB_WRITE_RE.search(cmd_line):
-        return "Blocked inline command attempting to modify .lcb/ state"
+        return _with_next("Blocked inline command attempting to modify .lcb/ state", _NEXT_LCB_STATE)
 
     protected_files: list[str] | None = None
 
@@ -1704,15 +1814,19 @@ def _check_run_command(
             if scope is not None:
                 for opt_name, opt_val in global_opts:
                     if opt_name == "-c" and "core.hookspath" in opt_val.lower():
-                        return "Blocked git -c core.hooksPath override while LCB scope lock is active"
+                        return _with_next(
+                            "Blocked git -c core.hooksPath override while LCB scope lock is active", _NEXT_NO_BYPASS
+                        )
 
                 if sub in ("commit", "push") and "--no-verify" in sub_args:
-                    return "Blocked git --no-verify while LCB scope lock is active"
+                    return _with_next("Blocked git --no-verify while LCB scope lock is active", _NEXT_NO_BYPASS)
                 if sub == "commit" and any(
                     a == "-n" or (a.startswith("-") and not a.startswith("--") and "n" in a[1:])
                     for a in sub_args
                 ):
-                    return "Blocked git commit -n (--no-verify) while LCB scope lock is active"
+                    return _with_next(
+                        "Blocked git commit -n (--no-verify) while LCB scope lock is active", _NEXT_NO_BYPASS
+                    )
                 if sub == "push":
                     if any(
                         a in ("-f", "--force", "--force-with-lease", "--force-if-includes")
@@ -1720,41 +1834,51 @@ def _check_run_command(
                         or a.startswith("+")
                         for a in sub_args
                     ):
-                        return "Blocked force push while LCB scope lock is active"
+                        return _with_next(
+                            "Blocked force push while LCB scope lock is active",
+                            "push without force; if history must be rewritten, ask a human.",
+                        )
                 if sub == "config" and any("core.hookspath" in a.lower() for a in sub_args):
-                    return "Blocked git config core.hooksPath modification while LCB scope lock is active"
+                    return _with_next(
+                        "Blocked git config core.hooksPath modification while LCB scope lock is active",
+                        _NEXT_NO_BYPASS,
+                    )
                 if sub == "apply" and not any(
                     a in ("--check", "--stat", "--numstat", "--summary") for a in sub_args
                 ):
-                    return "Blocked git apply while LCB scope lock is active; use scoped edit tools"
+                    return _with_next("Blocked git apply while LCB scope lock is active", _NEXT_EDIT_TOOLS)
                 if sub == "am":
-                    return "Blocked git am while LCB scope lock is active"
+                    return _with_next("Blocked git am while LCB scope lock is active", _NEXT_EDIT_TOOLS)
 
         if scope is None and policy is not None:
             # Policy-only mode: no scope lock, but protected paths must stay untouched.
             patch_like = _patch_like_command(tokens)
             if patch_like is not None:
-                return (
-                    f"Blocked {patch_like}: the files it changes are unknown and the LCB policy has "
-                    "protected paths; use file edit tools"
+                return _with_next(
+                    f"Blocked {patch_like}: the files it changes are unknown and the LCB policy has protected paths",
+                    _NEXT_EDIT_TOOLS,
                 )
             if cwd_uncertain and write_targets:
                 if protected_files is None:
                     protected_files = protected_tracked_files(root, policy)
                 for target in write_targets:
                     if not Path(target.strip("\"'")).is_absolute() and relative_target_may_hit(target, protected_files):
-                        return (
+                        return _with_next(
                             f"Blocked write to '{target}' after dynamic cd/pushd/popd: it may resolve to a "
-                            "protected path (LCB policy protected_paths)"
+                            "protected path (LCB policy protected_paths)",
+                            _NEXT_LITERAL_CD,
                         )
 
         if scope is not None:
             if cmd == "patch" and "--dry-run" not in rest:
-                return "Blocked shell patch command while LCB scope lock is active; use scoped edit tools"
+                return _with_next("Blocked shell patch command while LCB scope lock is active", _NEXT_EDIT_TOOLS)
             if cwd_uncertain and (write_targets or is_mutating):
-                return "Blocked mutating command after dynamic cd/pushd/popd while LCB scope lock is active"
+                return _with_next(
+                    "Blocked mutating command after dynamic cd/pushd/popd while LCB scope lock is active",
+                    _NEXT_LITERAL_CD,
+                )
             if scope.get("lane") == "stop_for_human" and is_mutating:
-                return "LCB scope lane is stop_for_human; mutating shell commands are blocked."
+                return _with_next("LCB scope lane is stop_for_human; mutating shell commands are blocked", _NEXT_STOP)
 
         for target in write_targets:
             has_glob = any(ch in target for ch in ("*", "?", "["))
@@ -1847,13 +1971,67 @@ def _hook_existing_nontest(root: Path, scope: dict[str, Any] | None, base_ref_ov
 
 def _missing_tool_reason(scope: dict[str, Any] | None) -> str:
     active = "LCB scope lock" if scope is not None else "LCB policy"
-    return f"Missing hook tool payload while {active} is active"
+    return _with_next(f"Missing hook tool payload while {active} is active", _NEXT_PAYLOAD)
+
+
+def _deny_reason(reason: str) -> str:
+    """Final form of every pretool deny reason: it always says what to do next."""
+    return _with_next(reason, _NEXT_GENERIC)
+
+
+def _stdin_error_reason(err: str) -> str:
+    return _with_next(err, _NEXT_PAYLOAD)
+
+
+def _state_error_reason(exc: LcbError) -> str:
+    return _with_next(exc.message, _NEXT_BROKEN_STATE)
+
+
+def _missing_path_reason(tool_name: str) -> str:
+    return _with_next(
+        f"Missing target path argument for write tool '{tool_name}'",
+        "retry the call with its file path argument (file_path or path).",
+    )
+
+
+def _unknown_patch_targets_reason(kind: str, tool_name: str) -> str:
+    return _with_next(
+        f"Unable to determine target path(s) for {kind} tool '{tool_name}'",
+        "edit each file with Write/Edit, or give the patch explicit file headers "
+        "(`*** Update File: <path>` or `+++ b/<path>`).",
+    )
+
+
+# What resolves each stop-hook violation, by code.
+_STOP_NEXT = {
+    "stop_for_human": "ask a human to review the stop (`lcb.py triage --dry-run` shows the approval_request)",
+    "out_of_scope": "revert files outside allowed_paths, or release the scope and triage again with them in "
+    "--allowed-paths",
+    "locked_test_modified": "restore locked tests (`git checkout <locked base> -- <path>`) and fix the code instead",
+    "nontest_file_cap_exceeded": "revert non-test files until the wave is within the cap; log the rest in QUIRKS.md",
+    "dirty_working_tree": "commit or revert uncommitted changes before pushing",
+    "stale_or_missing_verify_receipt": "re-run `lcb.py verify -- <scope verification_cmd>` after your last edit",
+}
+
+
+def _stop_reason(violations: list[dict[str, Any]]) -> str:
+    summary = "; ".join(f"{v['code']}: {v['message']}" for v in violations)
+    hints: list[str] = []
+    for v in violations:
+        hint = _STOP_NEXT.get(str(v.get("code")), "run `lcb.py guard` and fix what it reports")
+        if hint not in hints:
+            hints.append(hint)
+    return f"LCB guard blocked stop: {summary}. Next: {'; '.join(hints)}."
+
+
+def _stop_error_reason(message: str, hint: str = _NEXT_BROKEN_STATE) -> str:
+    return _with_next(f"LCB guard check failed: {message}", hint)
 
 
 def _handle_hook_pretool(args: argparse.Namespace) -> int:
     payload, stdin_err = _read_hook_stdin()
     if stdin_err is not None:
-        json_emit({"decision": "deny", "reason": stdin_err}, pretty=bool(getattr(args, "pretty", False)))
+        json_emit(_plain_deny(_stdin_error_reason(stdin_err)), pretty=bool(getattr(args, "pretty", False)))
         return EXIT_OK
 
     cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
@@ -1865,7 +2043,7 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
     try:
         scope, policy = _load_hook_scope_and_policy(root, scope_file)
     except LcbError as exc:
-        json_emit({"decision": "deny", "reason": exc.message}, pretty=bool(getattr(args, "pretty", False)))
+        json_emit(_plain_deny(_state_error_reason(exc)), pretty=bool(getattr(args, "pretty", False)))
         return EXIT_OK
     if scope is None and policy is None:
         json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
@@ -1874,7 +2052,7 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict):
         json_emit(
-            {"decision": "deny", "reason": _missing_tool_reason(scope)},
+            _plain_deny(_missing_tool_reason(scope)),
             pretty=bool(getattr(args, "pretty", False)),
         )
         return EXIT_OK
@@ -1883,7 +2061,7 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
     if not isinstance(raw_name, str) or not raw_name.strip():
         active = "LCB scope lock" if scope is not None else "LCB policy"
         json_emit(
-            {"decision": "deny", "reason": f"Missing hook tool name while {active} is active"},
+            _plain_deny(_with_next(f"Missing hook tool name while {active} is active", _NEXT_PAYLOAD)),
             pretty=bool(getattr(args, "pretty", False)),
         )
         return EXIT_OK
@@ -1895,7 +2073,7 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
     try:
         existing_nontest = _hook_existing_nontest(root, scope, args.base_ref)
     except LcbError as exc:
-        json_emit({"decision": "deny", "reason": exc.message}, pretty=bool(getattr(args, "pretty", False)))
+        json_emit(_plain_deny(_state_error_reason(exc)), pretty=bool(getattr(args, "pretty", False)))
         return EXIT_OK
 
     denial: str | None = None
@@ -1907,7 +2085,7 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
                 target_val = val.strip()
                 break
         if target_val is None:
-            denial = f"Missing target path argument for write tool '{tool_name}'"
+            denial = _missing_path_reason(tool_name)
         else:
             denial = _check_proposed_write(
                 root,
@@ -1928,7 +2106,7 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
         denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest, policy)
 
     if denial is not None:
-        json_emit({"decision": "deny", "reason": denial}, pretty=bool(getattr(args, "pretty", False)))
+        json_emit(_plain_deny(denial), pretty=bool(getattr(args, "pretty", False)))
     else:
         json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
     return EXIT_OK
@@ -1938,7 +2116,7 @@ def _handle_hook_stop(args: argparse.Namespace) -> int:
     payload, stdin_err = _read_hook_stdin()
     if stdin_err is not None:
         json_emit(
-            {"decision": "continue", "reason": f"LCB guard check failed: {stdin_err}"},
+            {"decision": "continue", "reason": _stop_error_reason(stdin_err, _NEXT_PAYLOAD)},
             pretty=bool(getattr(args, "pretty", False)),
         )
         return EXIT_OK
@@ -1963,7 +2141,7 @@ def _handle_hook_stop(args: argparse.Namespace) -> int:
         )
     except LcbError as exc:
         json_emit(
-            {"decision": "continue", "reason": f"LCB guard check failed: {exc.message}"},
+            {"decision": "continue", "reason": _stop_error_reason(exc.message)},
             pretty=bool(getattr(args, "pretty", False)),
         )
         return EXIT_OK
@@ -1972,9 +2150,8 @@ def _handle_hook_stop(args: argparse.Namespace) -> int:
         json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
         return EXIT_OK
 
-    summary = "; ".join(f"{v['code']}: {v['message']}" for v in report["violations"])
     json_emit(
-        {"decision": "continue", "reason": f"LCB guard blocked stop: {summary}"},
+        {"decision": "continue", "reason": _stop_reason(report["violations"])},
         pretty=bool(getattr(args, "pretty", False)),
     )
     return EXIT_OK
@@ -2045,7 +2222,13 @@ def _zcode_pretool_allow() -> dict[str, Any]:
     }
 
 
+def _plain_deny(reason: str) -> dict[str, Any]:
+    """Antigravity and OpenCode deny payload."""
+    return {"decision": "deny", "reason": _deny_reason(reason)}
+
+
 def _zcode_pretool_deny(reason: str) -> dict[str, Any]:
+    reason = _deny_reason(reason)
     return {
         "continue": False,
         "reason": reason,
@@ -2061,14 +2244,14 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
     pretty = bool(getattr(args, "pretty", False))
     payload, stdin_err = _read_hook_stdin()
     if stdin_err is not None:
-        json_emit(_zcode_pretool_deny(stdin_err), pretty=pretty)
+        json_emit(_zcode_pretool_deny(_stdin_error_reason(stdin_err)), pretty=pretty)
         return EXIT_OK
 
     cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     try:
         root, scope_file, base_cwd = _resolve_hook_repo_and_scope(cwd_raw, args.repo, args.scope)
     except LcbError as exc:
-        json_emit(_zcode_pretool_deny(exc.message), pretty=pretty)
+        json_emit(_zcode_pretool_deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
 
     if root is None:
@@ -2078,7 +2261,7 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
     try:
         scope, policy = _load_hook_scope_and_policy(root, scope_file)
     except LcbError as exc:
-        json_emit(_zcode_pretool_deny(exc.message), pretty=pretty)
+        json_emit(_zcode_pretool_deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
     if scope is None and policy is None:
         json_emit(_zcode_pretool_allow(), pretty=pretty)
@@ -2105,7 +2288,7 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
     try:
         existing_nontest = _hook_existing_nontest(root, scope, args.base_ref)
     except LcbError as exc:
-        json_emit(_zcode_pretool_deny(exc.message), pretty=pretty)
+        json_emit(_zcode_pretool_deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
 
     denial: str | None = None
@@ -2117,7 +2300,7 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
                 target_val = val.strip()
                 break
         if target_val is None:
-            denial = f"Missing target path argument for write tool '{tool_name}'"
+            denial = _missing_path_reason(tool_name)
         else:
             denial = _check_proposed_write(
                 root,
@@ -2134,7 +2317,7 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
         else:
             targets = _extract_apply_patch_targets(tool_input)
         if not targets:
-            denial = f"Unable to determine target path(s) for patch tool '{tool_name}'"
+            denial = _unknown_patch_targets_reason("patch", tool_name)
         else:
             prospective_nontest = set(existing_nontest)
             for target in targets:
@@ -2173,7 +2356,7 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
     payload, stdin_err = _read_hook_stdin()
     if stdin_err is not None:
         json_emit(
-            {"decision": "block", "reason": f"LCB guard check failed: {stdin_err}"},
+            {"decision": "block", "reason": _stop_error_reason(stdin_err, _NEXT_PAYLOAD)},
             pretty=pretty,
         )
         return EXIT_OK
@@ -2186,7 +2369,7 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
         root, scope_file, _base_cwd = _resolve_hook_repo_and_scope(cwd_raw, args.repo, args.scope)
     except LcbError as exc:
         json_emit(
-            {"decision": "block", "reason": f"LCB guard check failed: {exc.message}"},
+            {"decision": "block", "reason": _stop_error_reason(exc.message)},
             pretty=pretty,
         )
         return EXIT_OK
@@ -2206,7 +2389,7 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
         )
     except LcbError as exc:
         json_emit(
-            {"decision": "block", "reason": f"LCB guard check failed: {exc.message}"},
+            {"decision": "block", "reason": _stop_error_reason(exc.message)},
             pretty=pretty,
         )
         return EXIT_OK
@@ -2215,9 +2398,8 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
         json_emit({}, pretty=pretty)
         return EXIT_OK
 
-    summary = "; ".join(f"{v['code']}: {v['message']}" for v in report["violations"])
     json_emit(
-        {"decision": "block", "reason": f"LCB guard blocked stop: {summary}"},
+        {"decision": "block", "reason": _stop_reason(report["violations"])},
         pretty=pretty,
     )
     return EXIT_OK
@@ -2252,14 +2434,14 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
     pretty = bool(getattr(args, "pretty", False))
     payload, stdin_err = _read_hook_stdin()
     if stdin_err is not None:
-        json_emit({"decision": "deny", "reason": stdin_err}, pretty=pretty)
+        json_emit(_plain_deny(_stdin_error_reason(stdin_err)), pretty=pretty)
         return EXIT_OK
 
     cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     try:
         root, scope_file, base_cwd = _resolve_hook_repo_and_scope(cwd_raw, args.repo, args.scope)
     except LcbError as exc:
-        json_emit({"decision": "deny", "reason": exc.message}, pretty=pretty)
+        json_emit(_plain_deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
 
     if root is None:
@@ -2269,7 +2451,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
     try:
         scope, policy = _load_hook_scope_and_policy(root, scope_file)
     except LcbError as exc:
-        json_emit({"decision": "deny", "reason": exc.message}, pretty=pretty)
+        json_emit(_plain_deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
     if scope is None and policy is None:
         json_emit({"decision": "allow"}, pretty=pretty)
@@ -2284,7 +2466,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
     if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
         raw_tool_name = tool_call.get("name")
     if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
-        json_emit({"decision": "deny", "reason": _missing_tool_reason(scope)}, pretty=pretty)
+        json_emit(_plain_deny(_missing_tool_reason(scope)), pretty=pretty)
         return EXIT_OK
     tool_name = raw_tool_name.strip().lower()
 
@@ -2300,7 +2482,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
     try:
         existing_nontest = _hook_existing_nontest(root, scope, args.base_ref)
     except LcbError as exc:
-        json_emit({"decision": "deny", "reason": exc.message}, pretty=pretty)
+        json_emit(_plain_deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
 
     denial: str | None = None
@@ -2312,7 +2494,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
                 target_val = val.strip()
                 break
         if target_val is None:
-            denial = f"Missing target path argument for write tool '{tool_name}'"
+            denial = _missing_path_reason(tool_name)
         else:
             denial = _check_proposed_write(
                 root,
@@ -2326,7 +2508,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
     elif tool_name in _OPENCODE_MULTIEDIT_TOOLS:
         targets = _extract_multiedit_targets(tool_input)
         if not targets:
-            denial = f"Unable to determine target path(s) for multiedit tool '{tool_name}'"
+            denial = _unknown_patch_targets_reason("multiedit", tool_name)
         else:
             prospective_nontest = set(existing_nontest)
             for target in targets:
@@ -2347,7 +2529,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
     elif tool_name in _PATCH_TOOLS:
         targets = _extract_apply_patch_targets(tool_input)
         if not targets:
-            denial = f"Unable to determine target path(s) for patch tool '{tool_name}'"
+            denial = _unknown_patch_targets_reason("patch", tool_name)
         else:
             prospective_nontest = set(existing_nontest)
             for target in targets:
@@ -2381,7 +2563,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
         denial = _check_run_command(root, bash_cwd, scope, cmd_line, existing_nontest, policy)
 
     if denial is not None:
-        json_emit({"decision": "deny", "reason": denial}, pretty=pretty)
+        json_emit(_plain_deny(denial), pretty=pretty)
     else:
         json_emit({"decision": "allow"}, pretty=pretty)
     return EXIT_OK
@@ -2392,7 +2574,7 @@ def _handle_hook_opencode_stop(args: argparse.Namespace) -> int:
     payload, stdin_err = _read_hook_stdin()
     if stdin_err is not None:
         json_emit(
-            {"decision": "block", "reason": f"LCB guard check failed: {stdin_err}"},
+            {"decision": "block", "reason": _stop_error_reason(stdin_err, _NEXT_PAYLOAD)},
             pretty=pretty,
         )
         return EXIT_OK
@@ -2409,7 +2591,7 @@ def _handle_hook_opencode_stop(args: argparse.Namespace) -> int:
         root, scope_file, _base_cwd = _resolve_hook_repo_and_scope(cwd_raw, args.repo, args.scope)
     except LcbError as exc:
         json_emit(
-            {"decision": "block", "reason": f"LCB guard check failed: {exc.message}"},
+            {"decision": "block", "reason": _stop_error_reason(exc.message)},
             pretty=pretty,
         )
         return EXIT_OK
@@ -2429,7 +2611,7 @@ def _handle_hook_opencode_stop(args: argparse.Namespace) -> int:
         )
     except LcbError as exc:
         json_emit(
-            {"decision": "block", "reason": f"LCB guard check failed: {exc.message}"},
+            {"decision": "block", "reason": _stop_error_reason(exc.message)},
             pretty=pretty,
         )
         return EXIT_OK
@@ -2438,29 +2620,47 @@ def _handle_hook_opencode_stop(args: argparse.Namespace) -> int:
         json_emit({"decision": "allow"}, pretty=pretty)
         return EXIT_OK
 
-    summary = "; ".join(f"{v['code']}: {v['message']}" for v in report["violations"])
     json_emit(
-        {"decision": "block", "reason": f"LCB guard blocked stop: {summary}"},
+        {"decision": "block", "reason": _stop_reason(report["violations"])},
         pretty=pretty,
     )
     return EXIT_OK
 
 
+_HOOK_HANDLERS = {
+    "hook-pretool": _handle_hook_pretool,
+    "hook-stop": _handle_hook_stop,
+    "hook-zcode-pretool": _handle_hook_zcode_pretool,
+    "hook-zcode-stop": _handle_hook_zcode_stop,
+    "hook-opencode-pretool": _handle_hook_opencode_pretool,
+    "hook-opencode-stop": _handle_hook_opencode_stop,
+}
+
+
+def _hook_failure(mode: str, exc: Exception) -> dict[str, Any]:
+    """Fail-closed hook output for an unexpected error: harnesses treat a crashed hook as "allow"."""
+    message = exc.message if isinstance(exc, LcbError) else f"{type(exc).__name__}: {exc}"
+    reason = _with_next(
+        f"LCB guard failed: {message}",
+        "retry the tool call; if it fails again, run `lcb.py guard` and report the error to a human.",
+    )
+    if mode == "hook-zcode-pretool":
+        return _zcode_pretool_deny(reason)
+    if mode.endswith("-pretool"):
+        return _plain_deny(reason)
+    return {"decision": "continue" if mode == "hook-stop" else "block", "reason": reason}
+
+
 def _handle_guard(args: argparse.Namespace) -> int:
     # Every git call the guard makes inherits this: a replace ref must not change what a commit contains.
     os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
-    if args.mode == "hook-pretool":
-        return _handle_hook_pretool(args)
-    if args.mode == "hook-stop":
-        return _handle_hook_stop(args)
-    if args.mode == "hook-zcode-pretool":
-        return _handle_hook_zcode_pretool(args)
-    if args.mode == "hook-zcode-stop":
-        return _handle_hook_zcode_stop(args)
-    if args.mode == "hook-opencode-pretool":
-        return _handle_hook_opencode_pretool(args)
-    if args.mode == "hook-opencode-stop":
-        return _handle_hook_opencode_stop(args)
+    hook = _HOOK_HANDLERS.get(args.mode)
+    if hook is not None:
+        try:
+            return hook(args)
+        except Exception as exc:  # noqa: BLE001 - any crash must still deny, with a Next: hint
+            json_emit(_hook_failure(args.mode, exc), pretty=bool(getattr(args, "pretty", False)))
+            return EXIT_OK
 
     run_verify = bool(getattr(args, "run_verify", False))
     if run_verify and args.mode != "ci":
