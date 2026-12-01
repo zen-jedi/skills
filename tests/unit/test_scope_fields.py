@@ -1,0 +1,143 @@
+"""Unit tests for P0.U9: re-triage and `scope lock-tests` cannot loosen the other fields of an active scope."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from conftest import git_run, init_git_repo
+from lib.git_ops import EXIT_OK, EXIT_POLICY_FAIL, head_sha
+
+Runner = Callable[..., subprocess.CompletedProcess[str]]
+POLICY = {
+    "schema_version": "1.0",
+    "verify_commands": [["pytest"]],
+    "ci_commands": [["pytest"]],
+    "protected_paths": [],
+    "locked_tests": [],
+    "approvers": [],
+}
+SCOPE = Path(".lcb") / "scope.json"
+FILES = {"README.md": "# r\n", "src/app.py": "x = 1\n", "tests/test_app.py": "def test_x():\n    pass\n"}
+
+
+def _repo(tmp_path: Path, *, policy: bool = True) -> Path:
+    files = dict(FILES)
+    if policy:
+        files[".lcb-policy.json"] = json.dumps(POLICY) + "\n"
+    return init_git_repo(tmp_path / "repo", files=files)
+
+
+def _write_scope(repo: Path, **fields: Any) -> None:
+    data = {
+        "schema_version": "1.0",
+        "allowed_paths": ["src/**"],
+        "locked_test_paths": [],
+        "locked_tests_base_ref": None,
+        "max_nontest_files": 10,
+        "lane": "direct",
+        "base_ref": head_sha(repo),
+        "verification_cmd": "pytest",
+        "created_at": "2026-12-01T00:00:00Z",
+        "stop_criteria_triggered": [],
+        "wave_id": None,
+        **fields,
+    }
+    (repo / SCOPE).parent.mkdir(parents=True, exist_ok=True)
+    (repo / SCOPE).write_text(json.dumps(data) + "\n", encoding="utf-8")
+
+
+def _lcb(run_lcb: Runner, repo: Path, *args: str) -> tuple[int, dict[str, Any]]:
+    res = run_lcb("--repo", str(repo), *args)
+    return res.returncode, (json.loads(res.stdout) if res.stdout.strip() else {})
+
+
+def _retriage(run_lcb: Runner, repo: Path, *extra: str) -> tuple[int, dict[str, Any]]:
+    return _lcb(run_lcb, repo, "triage", "--targets", "src/app.py", "--allowed-paths", "src/**", *extra)
+
+
+def _scope(repo: Path) -> dict[str, Any]:
+    return json.loads((repo / SCOPE).read_text(encoding="utf-8"))
+
+
+def _commit(repo: Path, rel: str, text: str) -> str:
+    (repo / rel).write_text(text, encoding="utf-8")
+    git_run(repo, "add", "--", rel)
+    git_run(repo, "commit", "-q", "-m", f"edit {rel}")
+    return head_sha(repo) or ""
+
+
+def test_adding_locked_paths_and_lowering_cap_are_allowed(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    _write_scope(repo, locked_test_paths=["tests/test_app.py"], max_nontest_files=5)
+    rc, out = _retriage(run_lcb, repo, "--locked-tests", "tests/test_app.py", "tests/test_new.py",
+                        "--max-nontest-files", "4")
+    assert rc == EXIT_OK, out
+    scope = _scope(repo)
+    assert scope["locked_test_paths"] == ["tests/test_app.py", "tests/test_new.py"]
+    assert scope["max_nontest_files"] == 4
+
+
+def test_setting_a_command_where_there_was_none_is_allowed(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    _write_scope(repo, verification_cmd=None)
+    rc, out = _retriage(run_lcb, repo, "--verification-cmd", "pytest -q")
+    assert rc == EXIT_OK, out
+    assert _scope(repo)["verification_cmd"] == "pytest -q"
+
+
+def test_cap_above_ten_counts_as_raising_a_cap_of_ten(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    _write_scope(repo, max_nontest_files=10)
+    rc, out = _retriage(run_lcb, repo, "--max-nontest-files", "50")
+    assert (rc, out.get("code")) == (EXIT_OK, None), out  # both cap at 10: not a raise
+    assert _scope(repo)["max_nontest_files"] == 10
+
+
+def test_retriage_keeps_the_pinned_locked_base(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    base = head_sha(repo)
+    _write_scope(repo, locked_test_paths=["tests/test_app.py"], locked_tests_base_ref=base)
+    _commit(repo, "tests/test_app.py", "def test_x():\n    assert True\n")
+    rc, out = _retriage(run_lcb, repo, "--base-ref", "HEAD")
+    assert rc == EXIT_OK, out
+    assert _scope(repo)["locked_tests_base_ref"] == base
+
+
+def test_legacy_repo_retriage_resets_omitted_fields(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path, policy=False)
+    _write_scope(repo, locked_test_paths=["tests/test_app.py"], max_nontest_files=3)
+    rc, out = _retriage(run_lcb, repo, "--verification-cmd", "other")
+    assert rc == EXIT_OK, out
+    scope = _scope(repo)
+    assert (scope["locked_test_paths"], scope["max_nontest_files"], scope["verification_cmd"]) == ([], 10, "other")
+
+
+def test_lock_tests_falls_back_to_scope_base_ref(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    _write_scope(repo, locked_test_paths=["tests/**"], locked_tests_base_ref=None)
+    _commit(repo, "tests/test_app.py", "def test_x():\n    assert True\n")
+    before = (repo / SCOPE).read_bytes()
+    rc, out = _lcb(run_lcb, repo, "scope", "lock-tests", "--ref", "HEAD")
+    assert (rc, out.get("code")) == (EXIT_POLICY_FAIL, "scope_widening_blocked"), out
+    assert out["details"]["changed_locked_files"] == ["tests/test_app.py"]
+    assert (repo / SCOPE).read_bytes() == before
+
+
+def test_lock_tests_fails_closed_on_an_unresolvable_base(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    _write_scope(repo, locked_test_paths=["tests/test_app.py"], locked_tests_base_ref="0" * 40)
+    rc, out = _lcb(run_lcb, repo, "scope", "lock-tests", "--ref", "HEAD")
+    assert (rc, out.get("code")) == (EXIT_POLICY_FAIL, "scope_widening_blocked"), out
+
+
+def test_legacy_lock_tests_may_still_move_the_base(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path, policy=False)
+    _write_scope(repo, locked_test_paths=["tests/test_app.py"], locked_tests_base_ref=head_sha(repo))
+    new = _commit(repo, "tests/test_app.py", "def test_x():\n    assert True\n")
+    rc, out = _lcb(run_lcb, repo, "scope", "lock-tests", "--ref", "HEAD")
+    assert rc == EXIT_OK, out
+    assert _scope(repo)["locked_tests_base_ref"] == new

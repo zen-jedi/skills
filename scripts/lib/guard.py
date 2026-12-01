@@ -265,6 +265,30 @@ def _rel_display(root: Path, path: Path) -> str:
         return str(path)
 
 
+def _locked_files_changed_between(root: Path, scope: dict[str, Any], new_sha: str) -> list[str] | None:
+    """Currently locked files whose content differs between the scope's locked base and `new_sha`.
+
+    The locked base is `locked_tests_base_ref`, else `base_ref` (what the guard diffs against).
+    Returns None when that base cannot be resolved or diffed, so the caller fails closed.
+    """
+    patterns = [str(p) for p in scope["locked_test_paths"]]
+    if not patterns:
+        return []
+    old = scope.get("locked_tests_base_ref") or scope.get("base_ref")
+    old_sha = _resolve_commit_sha(root, str(old)) if old else None
+    if old_sha is None:
+        return None
+    if old_sha == new_sha:
+        return []
+    res = run_git(
+        root, ["-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "-z", old_sha, new_sha, "--"]
+    )
+    if res.returncode != 0:
+        return None
+    changed = {_normalize_rel(raw) for raw in res.stdout.split("\0") if raw}
+    return sorted(rel for rel in changed if any(_matches_glob(rel, pat) for pat in patterns))
+
+
 def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
     root = repo_root(args.repo)
     scope_file = realpath_in_repo(root, args.scope)
@@ -278,6 +302,23 @@ def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
             code="invalid_ref",
             details={"ref": args.ref},
         )
+
+    if read_policy_at(root, policy_ref(scope)) is not None:
+        moved = _locked_files_changed_between(root, scope, sha)
+        if moved is None or moved:
+            reason = (
+                f"locked files changed since the locked base: {moved}"
+                if moved
+                else "the current locked base cannot be resolved"
+            )
+            raise LcbError(
+                f"Cannot move locked_tests_base_ref to {sha}: {reason}. A new base must keep every locked "
+                "file byte-identical; revert the locked files, or release the scope with `scope release` "
+                "and triage again.",
+                EXIT_POLICY_FAIL,
+                code="scope_widening_blocked",
+                details={"ref": sha, "changed_locked_files": moved or []},
+            )
 
     locked = list(scope["locked_test_paths"])
     if args.paths is not None:

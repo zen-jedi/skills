@@ -1404,6 +1404,7 @@ def _require_policy_matches_head(root: Path, scope_base_ref: str) -> None:
 
 
 SCOPE_REL = ".lcb/scope.json"
+DEFAULT_MAX_NONTEST_FILES = 10
 # Lanes whose active scope may be narrowed or released on a clean tree; any other lane value is locked.
 RELEASABLE_LANES = frozenset({"direct", "plan", "wave"})
 _GLOB_CHARS = "*?["
@@ -1473,6 +1474,48 @@ def _widening_patterns(root: Path, current: list[str], new: list[str], targets: 
     return widening
 
 
+def _carry_over_scope_fields(args: argparse.Namespace, active_scope: dict[str, Any] | None) -> dict[str, Any]:
+    """Scope fields for this triage: command-line values, else the active scope's, else defaults.
+
+    Only a guarded active scope (policy present, releasable lane) is carried over; without one,
+    omitted fields take their defaults as before.
+    """
+    prior = active_scope or {}
+    locked = args.locked_tests
+    if locked is None and isinstance(prior.get("locked_test_paths"), list):
+        locked = [str(p) for p in prior["locked_test_paths"]]
+    cap = args.max_nontest_files
+    if cap is None:
+        prior_cap = prior.get("max_nontest_files")
+        cap = prior_cap if isinstance(prior_cap, int) and not isinstance(prior_cap, bool) else DEFAULT_MAX_NONTEST_FILES
+    cmd = args.verification_cmd
+    if cmd is None and isinstance(prior.get("verification_cmd"), str):
+        cmd = prior["verification_cmd"]
+    return {"locked_tests": locked, "max_nontest_files": cap, "verification_cmd": cmd}
+
+
+def _loosened_fields(
+    active_scope: dict[str, Any], locked_tests: list[str], cap: int, verification_cmd: str | None
+) -> list[str]:
+    """Ways the new scope fields loosen the active scope; empty when they keep or tighten it."""
+    loosened: list[str] = []
+    prior_locked = active_scope.get("locked_test_paths")
+    prior_locked = [_normalize_rel(str(p)) for p in prior_locked] if isinstance(prior_locked, list) else []
+    dropped = [p for p in prior_locked if p and p not in locked_tests]
+    if dropped:
+        loosened.append(f"drops locked_test_paths {dropped}")
+    prior_cap = active_scope.get("max_nontest_files")
+    if not isinstance(prior_cap, int) or isinstance(prior_cap, bool):
+        prior_cap = DEFAULT_MAX_NONTEST_FILES
+    if cap > min(prior_cap, 10):
+        loosened.append(f"raises max_nontest_files from {prior_cap} to {cap}")
+    prior_cmd = active_scope.get("verification_cmd")
+    prior_cmd = prior_cmd.strip() if isinstance(prior_cmd, str) and prior_cmd.strip() else None
+    if prior_cmd is not None and verification_cmd != prior_cmd:
+        loosened.append(f"changes verification_cmd from {prior_cmd!r} to {verification_cmd!r}")
+    return loosened
+
+
 def _handle_triage(args: argparse.Namespace) -> int:
     root = repo_root(args.repo)
     if args.since_commits < 1:
@@ -1481,10 +1524,11 @@ def _handle_triage(args: argparse.Namespace) -> int:
         raise LcbError("--coupling-min-cochanges must be >= 1", EXIT_CLI_ERROR, code="invalid_argument")
     if not (0.0 <= args.coupling_min_ratio <= 1.0):
         raise LcbError("--coupling-min-ratio must be in [0.0, 1.0]", EXIT_CLI_ERROR, code="invalid_argument")
-    if args.max_nontest_files < 0:
+    if args.max_nontest_files is not None and args.max_nontest_files < 0:
         raise LcbError("--max-nontest-files must be >= 0", EXIT_CLI_ERROR, code="invalid_argument")
 
     active_scope = None if args.dry_run else _guarded_active_scope(root)
+    carried = _carry_over_scope_fields(args, active_scope)
     current_head = head_sha(root)
     scope_base_ref, resolved_base = _resolve_base_ref(root, args.base_ref)
     if not args.dry_run:
@@ -1520,7 +1564,7 @@ def _handle_triage(args: argparse.Namespace) -> int:
         for t in target_files
     ]
 
-    locked_tests = [_normalize_rel(p) for p in (args.locked_tests or []) if _normalize_rel(p)]
+    locked_tests = [_normalize_rel(p) for p in (carried["locked_tests"] or []) if _normalize_rel(p)]
     for lt in locked_tests:
         prefix = lt.split("*", 1)[0].split("?", 1)[0].split("[", 1)[0].rstrip("/")
         if prefix:
@@ -1529,7 +1573,8 @@ def _handle_triage(args: argparse.Namespace) -> int:
     matched_tests = _discover_matching_tests(
         root, target_files, repo_files, locked_tests, untracked_files=untracked_files
     )
-    verification_cmd = args.verification_cmd.strip() if isinstance(args.verification_cmd, str) and args.verification_cmd.strip() else None
+    raw_cmd = carried["verification_cmd"]
+    verification_cmd = raw_cmd.strip() if isinstance(raw_cmd, str) and raw_cmd.strip() else None
 
     # Evaluate ALL 5 stop-criteria + --pre-pmf.
     stop_criteria: list[str] = []
@@ -1580,9 +1625,10 @@ def _handle_triage(args: argparse.Namespace) -> int:
             seen_nt.add(path)
             impacted_nontest.append(path)
 
-    effective_cap = min(int(args.max_nontest_files), 10)
-    if args.max_nontest_files > 10:
-        warnings.append(f"Requested --max-nontest-files={args.max_nontest_files} capped at 10 per wave.")
+    requested_cap = int(carried["max_nontest_files"])
+    effective_cap = min(requested_cap, 10)
+    if requested_cap > 10:
+        warnings.append(f"Requested --max-nontest-files={requested_cap} capped at 10 per wave.")
     if len(impacted_nontest) > effective_cap and not hard_stop:
         warnings.append(
             f"Impacted non-test files ({len(impacted_nontest)}) exceed wave cap ({effective_cap}); split into waves."
@@ -1625,6 +1671,9 @@ def _handle_triage(args: argparse.Namespace) -> int:
                 allowed_paths.append(mt)
 
     locked_tests_base_ref = resolved_base if (locked_tests and resolved_base) else None
+    if active_scope is not None and active_scope.get("locked_test_paths"):
+        # Keep the pinned base: re-pinning would hide edits already committed to locked tests.
+        locked_tests_base_ref = active_scope.get("locked_tests_base_ref") or active_scope.get("base_ref")
     scope_payload: dict[str, Any] = {
         "schema_version": "1.0",
         "allowed_paths": allowed_paths,
@@ -1640,6 +1689,16 @@ def _handle_triage(args: argparse.Namespace) -> int:
     }
 
     if active_scope is not None:
+        loosened = _loosened_fields(active_scope, locked_tests, effective_cap, verification_cmd)
+        if loosened:
+            raise LcbError(
+                "Re-running triage would loosen the active scope (" + "; ".join(loosened) + "). It may only "
+                "add locked tests, lower max_nontest_files, or set a verification_cmd where there was none. "
+                "Release the scope on a clean tree with `scope release`, then triage again.",
+                EXIT_POLICY_FAIL,
+                code="scope_widening_blocked",
+                details={"loosened": loosened},
+            )
         widening = _widening_patterns(root, active_scope["allowed_paths"], allowed_paths, target_files)
         if widening:
             raise LcbError(
@@ -1698,7 +1757,12 @@ def register_subparsers(subparsers: Any) -> None:
     parser.add_argument("--since-commits", type=int, default=500, help="Commit window for churn/coupling")
     parser.add_argument("--coupling-min-cochanges", type=int, default=3, help="Minimum co-change count")
     parser.add_argument("--coupling-min-ratio", type=float, default=0.35, help="Minimum co-change ratio")
-    parser.add_argument("--max-nontest-files", type=int, default=10, help="Maximum non-test files per wave")
+    parser.add_argument(
+        "--max-nontest-files",
+        type=int,
+        default=None,
+        help=f"Maximum non-test files per wave (default {DEFAULT_MAX_NONTEST_FILES}, or the active scope's)",
+    )
     parser.add_argument("--verification-cmd", default=None, help="Verification command oracle")
     parser.add_argument("--allowed-paths", nargs="*", default=None, help="Explicit allowed path globs")
     parser.add_argument("--locked-tests", nargs="*", default=None, help="Characterization/repro test globs to lock")
