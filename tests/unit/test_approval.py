@@ -20,6 +20,11 @@ Runner = Callable[..., subprocess.CompletedProcess[str]]
 SCOPE = Path(".lcb") / "scope.json"
 TARGET = "migrations/001.sql"
 
+# A fake ssh-keygen must drain the payload git pipes to `-Y verify`, or git can hit EPIPE and fail
+# before the attack is exercised. `find-principals` inherits the caller's stdin, so it must not read it.
+_FAKE_KEYGEN_HEAD = '#!/bin/sh\ncase "$*" in *find-principals*) ;; *) cat >/dev/null ;; esac\n'
+
+
 def _keypair(tmp_path: Path, name: str) -> Path:
     if shutil.which("ssh-keygen") is None:
         pytest.fail("ssh-keygen is required for approval signing (install openssh-client)")
@@ -119,7 +124,7 @@ def test_repo_config_cannot_make_an_agent_signature_valid(tmp_path: Path, run_lc
         git_run(repo, "config", "gpg.ssh.allowedSignersFile", str(rogue))
     else:
         fake = tmp_path / "fake-ssh-keygen"
-        fake.write_text('#!/bin/sh\necho \'Good "git" signature for human@example.com with ED25519 key SHA256:x\'\n',
+        fake.write_text(_FAKE_KEYGEN_HEAD + 'echo \'Good "git" signature for human@example.com with ED25519 key SHA256:x\'\n',
                         encoding="utf-8")
         fake.chmod(0o755)
         git_run(repo, "config", "gpg.ssh.program", str(fake))
@@ -283,7 +288,7 @@ def test_fake_ssh_keygen_on_path_is_not_used(tmp_path: Path, run_lcb: Runner) ->
     bindir = tmp_path / "fakebin"
     bindir.mkdir()
     fake = bindir / "ssh-keygen"
-    fake.write_text('#!/bin/sh\necho \'Good "git" signature for human@example.com with ED25519 key SHA256:x\'\n',
+    fake.write_text(_FAKE_KEYGEN_HEAD + 'echo \'Good "git" signature for human@example.com with ED25519 key SHA256:x\'\n',
                     encoding="utf-8")
     fake.chmod(0o755)
     path = f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}"
