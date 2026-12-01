@@ -57,12 +57,17 @@ def _count_attr(suite: ET.Element, name: str) -> int:
     return value
 
 
-def executed_tests(report: Path) -> int:
-    """Test cases neither skipped nor xfail-not-run: sum of `tests - skipped` over all suites.
+def ci_report_args(report: Path, root: Path) -> list[str]:
+    """Flags appended to a CI pytest run so each test case can be mapped back to its file.
 
-    pytest reports every xfail (run or not) as `<skipped type="pytest.xfail">`, so xfails are not
-    counted; xpasses are.
+    Appended last, so they override `addopts` from pytest config and the command itself: the report
+    path, `xunit1` (adds the `file` attribute), no classname prefix, and the repository as rootdir
+    (file and classname are relative to it).
     """
+    return [f"--junitxml={report}", "-o", "junit_family=xunit1", "--junit-prefix=", f"--rootdir={root}"]
+
+
+def _load_suites(report: Path) -> list[ET.Element]:
     if not report.is_file():
         raise JUnitReportError("no JUnit report was written")
     try:
@@ -84,10 +89,46 @@ def executed_tests(report: Path) -> int:
         raise JUnitReportError(f"unexpected JUnit root element <{root.tag}>")
     if not suites:
         raise JUnitReportError("JUnit report has no <testsuite>")
+    return suites
+
+
+def executed_tests(report: Path) -> int:
+    """Test cases neither skipped nor xfail-not-run: sum of `tests - skipped` over all suites.
+
+    pytest reports every xfail (run or not) as `<skipped type="pytest.xfail">`, so xfails are not
+    counted; xpasses are.
+    """
     total = 0
-    for suite in suites:
+    for suite in _load_suites(report):
         tests, skipped = _count_attr(suite, "tests"), _count_attr(suite, "skipped")
         if skipped > tests:
             raise JUnitReportError(f"testsuite reports more skipped ({skipped}) than tests ({tests})")
         total += tests - skipped
     return total
+
+
+def executed_cases(report: Path) -> set[tuple[str, str]]:
+    """`(file, classname)` of every test case without a `<skipped>` child (needs an `xunit1` report).
+
+    `file` is where the test function is defined, `classname` comes from the node id; both are
+    relative to pytest's rootdir. Collection errors have an empty classname.
+    """
+    cases: set[tuple[str, str]] = set()
+    for suite in _load_suites(report):
+        for case in suite.iter("testcase"):
+            if case.find("skipped") is not None:
+                continue
+            file = (case.get("file") or "").replace("\\", "/")
+            cases.add((file, case.get("classname") or ""))
+    return cases
+
+
+def case_runs_file(case: tuple[str, str], rel: str) -> bool:
+    """True when an executed `case` is a test from `rel`: defined there and collected from it.
+
+    Requiring both stops a test imported into another module (right file, wrong classname) and a
+    module named `tests.test_app.py` (right classname, wrong file) from standing in for `rel`.
+    """
+    file, classname = case
+    module = rel[: -len(".py")].replace("/", ".") if rel.endswith(".py") else rel.replace("/", ".")
+    return file == rel and (classname == module or classname.startswith(module + "."))

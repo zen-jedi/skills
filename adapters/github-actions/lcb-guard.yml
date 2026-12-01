@@ -20,14 +20,26 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Enforce LCB scope and <=10 non-test file cap
+      # --run-verify runs the base policy's ci_commands; install what they need here.
+      - name: Install test dependencies
+        run: |
+          if [ -f requirements-dev.txt ]; then python3 -m pip install -r requirements-dev.txt; fi
+
+      - name: Enforce LCB policy, scope and <=10 non-test file cap
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ]; then
-            python3 scripts/lcb.py guard --mode ci --base-ref "$BASE_SHA" --no-require-verify
+            # Run the guard as committed at the base, so the change under review cannot edit it.
+            LCB=scripts/lcb.py
+            if git cat-file -e "$BASE_SHA:scripts/lcb.py" 2>/dev/null; then
+              mkdir -p "$RUNNER_TEMP/lcb-base"
+              git archive "$BASE_SHA" scripts | tar -x -C "$RUNNER_TEMP/lcb-base"
+              LCB="$RUNNER_TEMP/lcb-base/scripts/lcb.py"
+            fi
+            python3 "$LCB" --repo . guard --mode ci --base-ref "$BASE_SHA" --run-verify
           else
-            python3 scripts/lcb.py guard --mode ci --no-require-verify
+            python3 scripts/lcb.py --repo . guard --mode ci --run-verify
           fi
 
       - name: Verify diff-scoped grounding and Markdown links

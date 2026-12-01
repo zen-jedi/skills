@@ -1,0 +1,283 @@
+"""Unit tests for P0.U7: `guard --mode ci` cannot be passed by moving, retyping or deselecting guarded files."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import jsonschema
+import pytest
+
+from lib.junit import case_runs_file
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+LCB = REPO_ROOT / "scripts" / "lcb.py"
+
+APP_TEST = "from src.app import f\n\n\ndef test_f():\n    assert f() == 1\n"
+POLICY = {
+    "schema_version": "1.0",
+    "verify_commands": [[sys.executable, "-m", "pytest"]],
+    "ci_commands": [[sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"]],
+    "protected_paths": ["migrations/**"],
+    "locked_tests": ["tests/test_app.py"],
+    "approvers": [],
+}
+
+
+def _env(home: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "LCB_REQUIRE_SCOPE", "PYTEST_ADDOPTS"):
+        env.pop(key, None)
+    env.update(HOME=str(home), GIT_CONFIG_NOSYSTEM="1", PYTHONDONTWRITEBYTECODE="1")
+    return env
+
+
+def _git(repo: Path, *args: str) -> str:
+    res = subprocess.run(
+        ["git", "-C", str(repo), *args], env=_env(repo.parent), capture_output=True, text=True, check=True
+    )
+    return res.stdout.strip()
+
+
+def _write(repo: Path, rel: str, text: str) -> None:
+    (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+    (repo / rel).write_text(text, encoding="utf-8")
+
+
+def _commit(repo: Path, msg: str = "change") -> None:
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", msg)
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> tuple[Path, str]:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    for key, val in (("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")):
+        _git(repo, "config", key, val)
+    files = {
+        ".gitignore": "__pycache__/\n",
+        "src/__init__.py": "",
+        "src/app.py": "def f():\n    return 1\n",
+        "tests/test_app.py": APP_TEST,
+        "tests/test_other.py": "def test_other():\n    assert True\n",
+        "migrations/001.sql": "create table t (id int);\n",
+        ".lcb-policy.json": json.dumps(POLICY, indent=2) + "\n",
+    }
+    for rel, text in files.items():
+        _write(repo, rel, text)
+    _commit(repo, "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "-b", "change")
+    return repo.resolve(), base
+
+
+def _ci(repo: Path, base: str, *extra: str) -> tuple[int, dict]:
+    proc = subprocess.run(
+        [sys.executable, str(LCB), "--repo", str(repo), "guard", "--mode", "ci", "--base-ref", base, *extra],
+        env=_env(repo.parent),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode, json.loads(proc.stdout)
+
+
+def _codes(out: dict) -> set[tuple[str, str | None]]:
+    return {(v["code"], v.get("path")) for v in out["violations"]}
+
+
+def test_clean_change_passes_and_reports_the_count(repo: tuple[Path, str]) -> None:
+    root, base = repo
+    _write(root, "src/app.py", "def f():\n    # same\n    return 1\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 0, out
+    assert out["policy_ref"] == base
+    assert out["tests_executed"] == 2
+    assert [r["exit_code"] for r in out["ci_commands"]] == [0]
+    schema = json.loads((REPO_ROOT / "schemas" / "guard_result.schema.json").read_text(encoding="utf-8"))
+    jsonschema.validate(out, schema)
+
+
+@pytest.mark.parametrize(
+    ("plant", "expected"),
+    [
+        # Rename: both sides of the move are listed, not just the new name.
+        (lambda r: _git(r, "mv", "tests/test_app.py", "tests/test_renamed.py"),
+         {("locked_test_modified", "tests/test_app.py")}),
+        (lambda r: _git(r, "rm", "-q", "tests/test_app.py"), {("locked_test_modified", "tests/test_app.py")}),
+        (lambda r: os.chmod(r / "tests/test_app.py", 0o755),
+         {("locked_test_modified", "tests/test_app.py")}),
+        (lambda r: (os.remove(r / "tests/test_app.py"), os.symlink("test_other.py", r / "tests/test_app.py")),
+         {("locked_test_modified", "tests/test_app.py")}),
+        (lambda r: _git(r, "mv", "migrations/001.sql", "src/001.sql"),
+         {("protected_path_modified", "migrations/001.sql")}),
+        (lambda r: _git(r, "mv", "src/app.py", "migrations/app.py"),
+         {("protected_path_modified", "migrations/app.py")}),
+        (lambda r: os.chmod(r / "migrations/001.sql", 0o755),
+         {("protected_path_modified", "migrations/001.sql")}),
+        (lambda r: _git(r, "rm", "-q", ".lcb-policy.json"), {("policy_modified", ".lcb-policy.json")}),
+    ],
+    ids=["rename-locked", "delete-locked", "chmod-locked", "symlink-locked", "move-out-of-protected",
+         "move-into-protected", "chmod-protected", "delete-policy"],
+)
+def test_path_level_bypasses_are_violations(repo: tuple[Path, str], plant, expected) -> None:
+    root, base = repo
+    plant(root)
+    _commit(root)
+    rc, out = _ci(root, base)
+    assert rc == 3, out
+    assert expected <= _codes(out), out
+
+
+def test_rename_detection_config_does_not_hide_the_old_name(repo: tuple[Path, str]) -> None:
+    root, base = repo
+    _git(root, "config", "diff.renames", "copies")
+    _git(root, "mv", "tests/test_app.py", "tests/test_moved.py")
+    _commit(root)
+    rc, out = _ci(root, base)
+    assert rc == 3 and ("locked_test_modified", "tests/test_app.py") in _codes(out), out
+
+
+def test_deleted_policy_still_enforces_the_base_policy(repo: tuple[Path, str]) -> None:
+    root, base = repo
+    _git(root, "rm", "-q", ".lcb-policy.json")
+    _write(root, "tests/test_app.py", "def test_f():\n    assert True\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3, out
+    assert {("policy_modified", ".lcb-policy.json"), ("locked_test_modified", "tests/test_app.py")} <= _codes(out)
+
+
+def test_base_ref_not_an_ancestor_is_a_violation(repo: tuple[Path, str]) -> None:
+    root = repo[0]
+    # A side branch where the locked test is already weakened and the policy is gone.
+    _git(root, "checkout", "-q", "--orphan", "side")
+    _git(root, "rm", "-rq", "--cached", ".")
+    _write(root, "tests/test_app.py", "def test_f():\n    assert True\n")
+    _git(root, "add", "tests/test_app.py")
+    _git(root, "commit", "-q", "-m", "side")
+    side = _git(root, "rev-parse", "HEAD")
+    _git(root, "checkout", "-q", "-f", "change")
+    _write(root, "tests/test_app.py", "def test_f():\n    assert True\n")
+    _commit(root)
+    rc, out = _ci(root, side)
+    assert rc == 3, out
+    assert ("base_ref_not_ancestor", None) in _codes(out), out
+
+
+@pytest.mark.parametrize(
+    ("rel", "text"),
+    [
+        ("pyproject.toml", '[tool.pytest.ini_options]\naddopts = "--deselect tests/test_app.py::test_f"\n'),
+        ("pytest.ini", "[pytest]\naddopts = -k 'not test_f'\n"),
+        ("pytest.ini", "[pytest]\naddopts = --ignore=tests/test_app.py\n"),
+        ("setup.cfg", "[tool:pytest]\npython_files = test_other.py\n"),
+        # A lookalike under another rootdir; pytest ignores --rootdir in addopts, and lcb pins it anyway.
+        ("pytest.ini", "[pytest]\naddopts = --rootdir=sub --ignore=tests/test_app.py sub/tests/test_app.py\n"),
+        # Overriding lcb's report settings must not hide the locked file either.
+        ("pytest.ini", "[pytest]\naddopts = --junit-prefix=x -o junit_family=xunit2 --ignore=tests/test_app.py\n"),
+    ],
+    ids=["pyproject-deselect", "ini-k", "ini-ignore", "setup-cfg-python-files", "ini-rootdir", "ini-report-opts"],
+)
+def test_config_deselection_is_locked_tests_not_run(repo: tuple[Path, str], rel: str, text: str) -> None:
+    root, base = repo
+    _write(root, rel, text)
+    _write(root, "sub/tests/test_app.py", "def test_f():\n    assert True\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3, out
+    assert ("locked_tests_not_run", "tests/test_app.py") in _codes(out), out
+    assert out["tests_executed"] >= 1  # the run itself passed; only the locked file is missing
+
+
+def test_disabling_the_junit_plugin_fails_closed(repo: tuple[Path, str]) -> None:
+    root, base = repo
+    _write(root, "pytest.ini", "[pytest]\naddopts = -p no:junitxml\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3, out
+    assert {("verify_failed", None), ("locked_tests_not_run", "tests/test_app.py")} <= _codes(out), out
+
+
+def test_a_skipped_locked_test_did_not_run(repo: tuple[Path, str]) -> None:
+    root, base = repo
+    _write(root, "tests/conftest.py",
+           "import pytest\n\n\ndef pytest_collection_modifyitems(items):\n"
+           "    for i in items:\n        if 'test_app' in i.nodeid:\n            i.add_marker(pytest.mark.skip)\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3 and ("locked_tests_not_run", "tests/test_app.py") in _codes(out), out
+
+
+def test_lookalike_module_does_not_stand_in_for_the_locked_file(repo: tuple[Path, str]) -> None:
+    root, base = repo
+    # `tests.test_app.py` gets classname `tests.test_app`; its file attribute gives it away.
+    _write(root, "tests.test_app.py", "def test_f():\n    assert True\n")
+    _write(root, "pytest.ini", "[pytest]\naddopts = --ignore=tests/test_app.py\n")
+    policy = {**POLICY, "ci_commands": [[sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                                         "tests", "tests.test_app.py"]]}
+    _git(root, "checkout", "-q", "main")
+    _write(root, ".lcb-policy.json", json.dumps(policy) + "\n")
+    _git(root, "add", ".lcb-policy.json")
+    _git(root, "commit", "-q", "-m", "policy runs two paths")
+    base = _git(root, "rev-parse", "HEAD")
+    _git(root, "checkout", "-q", "-B", "change")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3 and ("locked_tests_not_run", "tests/test_app.py") in _codes(out), out
+
+
+def test_no_pytest_in_ci_commands_with_locked_tests(repo: tuple[Path, str]) -> None:
+    root, _ = repo
+    _git(root, "checkout", "-q", "main")
+    _write(root, ".lcb-policy.json", json.dumps({**POLICY, "ci_commands": [[sys.executable, "-c", "pass"]]}) + "\n")
+    _commit(root, "policy without pytest")
+    base = _git(root, "rev-parse", "HEAD")
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3 and ("locked_tests_not_run", None) in _codes(out), out
+
+
+def test_run_verify_outside_ci_is_a_usage_error(repo: tuple[Path, str]) -> None:
+    root, _ = repo
+    proc = subprocess.run(
+        [sys.executable, str(LCB), "--repo", str(root), "guard", "--mode", "cli", "--run-verify"],
+        env=_env(root.parent), capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 2 and json.loads(proc.stdout)["code"] == "invalid_argument"
+
+
+def test_legacy_repo_without_policy_skips_the_oracle(tmp_path: Path) -> None:
+    repo = tmp_path / "legacy"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "T")
+    _write(repo, "a.txt", "a\n")
+    _commit(repo, "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    _write(repo, "a.txt", "b\n")
+    _commit(repo)
+    rc, out = _ci(repo.resolve(), base, "--run-verify")
+    assert rc == 0, out
+    assert out["policy_ref"] is None and out["ci_commands"] == {"skipped": "no_policy"}
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        (("tests/test_app.py", "tests.test_app"), True),
+        (("tests/test_app.py", "tests.test_app.TestX"), True),
+        (("tests/test_app.py", "tests.test_other"), False),  # imported into another module
+        (("tests.test_app.py", "tests.test_app"), False),  # lookalike module name
+        (("tests/test_app.py", ""), False),  # collection error
+        (("tests/test_app.py", "tests.test_appx"), False),
+    ],
+)
+def test_case_runs_file(case: tuple[str, str], expected: bool) -> None:
+    assert case_runs_file(case, "tests/test_app.py") is expected
