@@ -79,3 +79,18 @@ def test_shipped_workflow_runs_the_oracle() -> None:
     text = (LCB_ROOT / "adapters" / "github-actions" / "lcb-guard.yml").read_text(encoding="utf-8")
     assert "--run-verify" in text
     assert "--no-require-verify" not in text
+
+
+def test_deselected_locked_test_fails(base: tuple[Path, str]) -> None:
+    repo, sha = base
+    write(
+        repo,
+        "tests/conftest.py",
+        "def pytest_collection_modifyitems(config, items):\n"
+        '    items[:] = [i for i in items if "test_app" not in i.nodeid]\n',
+    )
+    write(repo, "tests/test_other.py", "def test_other():\n    assert True\n")
+    commit_all(repo, "deselect the locked test")
+    rc, out = _ci(repo, sha)
+    assert rc == 3, out
+    assert "locked_tests_not_run" in violation_codes(out), out

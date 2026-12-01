@@ -35,7 +35,7 @@ These apply to every unit. A unit implements the part it names.
 
 ### Errors and exit codes
 
-Unchanged: errors print `{"ok": false, "error": ..., "code": ..., "exit_code": ...}`. Exit `3` = policy/verification failure, `4` = stop for human, `2` = usage. New `code` values: `scope_locked`, `scope_widening_blocked`, `approval_required`, `approval_invalid`, `release_requires_clean_tree`, `verify_command_not_allowed`, `empty_oracle`, `policy_ref_mismatch`, `invalid_policy`. New CI violation codes: `locked_test_modified` (existing), `protected_path_modified`, `policy_modified`, `verify_failed`.
+Unchanged: errors print `{"ok": false, "error": ..., "code": ..., "exit_code": ...}`. Exit `3` = policy/verification failure, `4` = stop for human, `2` = usage. New `code` values: `scope_locked`, `scope_widening_blocked`, `approval_required`, `approval_invalid`, `release_requires_clean_tree`, `verify_command_not_allowed`, `empty_oracle`, `policy_ref_mismatch`, `invalid_policy`. New CI violation codes: `locked_test_modified` (existing), `protected_path_modified`, `policy_modified`, `verify_failed`, `locked_tests_not_run`.
 
 ### Approval
 
@@ -127,6 +127,7 @@ Without a policy, hook behavior is unchanged.
 - `protected_path_modified` for changed files matching base `protected_paths`;
 - `policy_modified` when `.lcb-policy.json` changed;
 - `verify_failed` when `--run-verify` is given and any `ci_commands` entry exits non-zero or is an empty oracle per U5.
+- `locked_tests_not_run` when `--run-verify` is given and some file matching base `locked_tests` has no executed (non-skipped) test case in the pytest runs of `ci_commands`, for example because a `conftest.py` hook or `-k` deselected it. Collect results with pytest's `--junitxml` and parse them with the stdlib. If `locked_tests` is non-empty and no `ci_commands` entry runs pytest, report it as well.
 
 Any violation exits 3. The shipped workflow `adapters/github-actions/lcb-guard.yml` passes `--run-verify` and no longer passes `--no-require-verify`.
 
