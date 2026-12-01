@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -19,10 +20,9 @@ Runner = Callable[..., subprocess.CompletedProcess[str]]
 SCOPE = Path(".lcb") / "scope.json"
 TARGET = "migrations/001.sql"
 
-pytestmark = pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="approval signing needs ssh-keygen")
-
-
 def _keypair(tmp_path: Path, name: str) -> Path:
+    if shutil.which("ssh-keygen") is None:
+        pytest.fail("ssh-keygen is required for approval signing (install openssh-client)")
     key = tmp_path / f"{name}_key"
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", str(key)], check=True)
     return key
@@ -231,3 +231,63 @@ def test_policy_ignores_allow_public_api_with_warning(tmp_path: Path, run_lcb: R
     rc, out = _triage(run_lcb, repo, "--allow-public-api", "--dry-run")
     assert rc == EXIT_STOP_FOR_HUMAN, out
     assert any("--allow-public-api is ignored" in w for w in out["warnings"]), out
+
+
+def test_tag_for_another_request_cannot_lift_a_stop(tmp_path: Path, run_lcb: Runner) -> None:
+    human = _keypair(tmp_path, "human")
+    repo = _repo(tmp_path, human)
+    rc, out = _triage(run_lcb, repo, targets=("migrations/002.sql",))
+    assert rc == EXIT_STOP_FOR_HUMAN, out
+    _sign(repo, human, "lcb-approve/old", f"lcb-approve {approval_id(out['base_ref'], [TARGET])}")
+    before = (repo / SCOPE).read_bytes()
+    rc, out = _triage(run_lcb, repo, "--approval", "lcb-approve/old", "--allowed-paths", "migrations/002.sql")
+    assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "approval_invalid"), out
+    assert (repo / SCOPE).read_bytes() == before
+
+
+def test_tag_for_an_older_base_cannot_be_replayed(tmp_path: Path, run_lcb: Runner) -> None:
+    human = _keypair(tmp_path, "human")
+    repo = _repo(tmp_path, human)
+    old = _approved(run_lcb, repo, human)["base_ref"]
+    rc, out = _lcb(run_lcb, repo, "scope", "release")
+    assert rc == EXIT_OK, out
+    (repo / "README.md").write_text("# r2\n", encoding="utf-8")
+    git_run(repo, "commit", "-qam", "move HEAD")
+    rc, out = _triage(run_lcb, repo, "--base-ref", old, "--approval", "lcb-approve/ok")
+    assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "approval_invalid"), out
+    assert not (repo / SCOPE).exists()
+
+
+def test_approved_lift_cannot_loosen_the_stopped_scope(tmp_path: Path, run_lcb: Runner) -> None:
+    human = _keypair(tmp_path, "human")
+    repo = _repo(tmp_path, human)
+    rc, out = _triage(run_lcb, repo, "--locked-tests", "tests/test_app.py", "--max-nontest-files", "2")
+    assert rc == EXIT_STOP_FOR_HUMAN, out
+    _sign(repo, human, "lcb-approve/ok", out["approval_request"]["message"])
+    before = (repo / SCOPE).read_bytes()
+    for extra in (("--locked-tests",), ("--max-nontest-files", "9")):
+        rc, out = _triage(run_lcb, repo, "--approval", "lcb-approve/ok", *extra)
+        assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "scope_widening_blocked"), (extra, out)
+        assert (repo / SCOPE).read_bytes() == before
+    rc, out = _triage(run_lcb, repo, "--approval", "lcb-approve/ok")
+    assert rc == EXIT_OK, out
+    assert out["scope"]["locked_test_paths"] == ["tests/test_app.py"]
+    assert out["scope"]["max_nontest_files"] == 2
+
+
+def test_fake_ssh_keygen_on_path_is_not_used(tmp_path: Path, run_lcb: Runner) -> None:
+    human, agent = _keypair(tmp_path, "human"), _keypair(tmp_path, "agent")
+    repo = _repo(tmp_path, human)
+    rc, out = _triage(run_lcb, repo)
+    _sign(repo, agent, "lcb-approve/fake", out["approval_request"]["message"])
+    bindir = tmp_path / "fakebin"
+    bindir.mkdir()
+    fake = bindir / "ssh-keygen"
+    fake.write_text('#!/bin/sh\necho \'Good "git" signature for human@example.com with ED25519 key SHA256:x\'\n',
+                    encoding="utf-8")
+    fake.chmod(0o755)
+    path = f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}"
+    res = run_lcb("--repo", str(repo), "triage", "--targets", TARGET, "--verification-cmd", "pytest",
+                  "--approval", "lcb-approve/fake", env={"PATH": path})
+    out = json.loads(res.stdout)
+    assert (res.returncode, out["code"]) == (EXIT_POLICY_FAIL, "approval_invalid"), out

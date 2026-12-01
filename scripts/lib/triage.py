@@ -1426,9 +1426,9 @@ def _guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[s
     """The active scope a writing triage must not lift or widen, or None (no scope, or no policy).
 
     The policy is read from the scope's base_ref (HEAD when the scope is unreadable). Without a
-    policy the repo runs in legacy mode and re-triage may rewrite the scope as before. A
-    `stop_for_human` scope is replaced only by a triage that carries `--approval`; the caller must
-    verify that approval before writing.
+    policy the repo runs in legacy mode and re-triage may rewrite the scope as before. A well-formed
+    `stop_for_human` scope is returned (not locked) only to a triage that carries `--approval`; the
+    caller must verify that the approval is for that scope's own request before writing.
     """
     from .policy import policy_ref, read_policy_at  # local import: policy imports this module
 
@@ -1436,8 +1436,6 @@ def _guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[s
     if scope is None or read_policy_at(root, policy_ref(scope or None)) is None:
         return None
     lane = scope.get("lane")
-    if lane == "stop_for_human" and approval_given:
-        return None
     allowed = scope.get("allowed_paths")
     locked = scope.get("locked_test_paths")
     cap = scope.get("max_nontest_files")
@@ -1451,6 +1449,8 @@ def _guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[s
         and not isinstance(cap, bool)
         and (cmd is None or isinstance(cmd, str))
     )
+    if approval_given and lane == "stop_for_human" and well_formed:
+        return scope
     if lane not in RELEASABLE_LANES or not well_formed:
         raise LcbError(
             f"The active scope ({SCOPE_REL}, lane {lane!r}) is locked; re-running triage cannot lift it. "
@@ -1494,8 +1494,8 @@ def _widening_patterns(root: Path, current: list[str], new: list[str], targets: 
 def _carry_over_scope_fields(args: argparse.Namespace, active_scope: dict[str, Any] | None) -> dict[str, Any]:
     """Scope fields for this triage: command-line values, else the active scope's, else defaults.
 
-    Only a guarded active scope (policy present, releasable lane) is carried over; without one,
-    omitted fields take their defaults as before.
+    Only a guarded active scope (policy present, releasable lane, or a stopped scope being replaced
+    under `--approval`) is carried over; without one, omitted fields take their defaults as before.
     """
     prior = active_scope or {}
     locked = args.locked_tests
@@ -1531,6 +1531,33 @@ def _loosened_fields(
     if prior_cmd is not None and verification_cmd != prior_cmd:
         loosened.append(f"changes verification_cmd from {prior_cmd!r} to {verification_cmd!r}")
     return loosened
+
+
+def _require_current_request(
+    root: Path, tag: str, request_id: str, scope_base_ref: str, stopped_scope: dict[str, Any] | None
+) -> None:
+    """Raise `approval_invalid` unless `request_id` is the current request: based on HEAD and, when a
+    `stop_for_human` scope is being replaced, equal to that scope's own request (its base_ref and targets).
+
+    Stops a tag signed for an older base or another target set from lifting an unrelated stop.
+    """
+    from .approval import approval_id  # local import: approval imports this module
+
+    why = None
+    if scope_base_ref != head_sha(root):
+        why = "an approval applies only to a triage based on the current HEAD (omit --base-ref)"
+    elif stopped_scope is not None:
+        base, targets = stopped_scope.get("base_ref"), stopped_scope.get("targets")
+        valid = isinstance(base, str) and isinstance(targets, list) and all(isinstance(t, str) for t in targets)
+        if not valid or approval_id(base, targets) != request_id:
+            why = "it is not for the stopped scope's request; triage the same --targets the stop recorded"
+    if why is not None:
+        raise LcbError(
+            f"Approval tag {tag!r} is not valid: {why}.",
+            EXIT_POLICY_FAIL,
+            code="approval_invalid",
+            details={"tag": tag, "reason": why},
+        )
 
 
 def _handle_triage(args: argparse.Namespace) -> int:
@@ -1572,7 +1599,9 @@ def _handle_triage(args: argparse.Namespace) -> int:
     policy = _read_policy_at(root, scope_base_ref) or _read_policy_at(root, "HEAD")
     request = approval_request(scope_base_ref, target_files)
     approval = None
+    replacing_stop = active_scope is not None and active_scope.get("lane") == "stop_for_human"
     if args.approval is not None:
+        _require_current_request(root, args.approval, request["id"], scope_base_ref, active_scope if replacing_stop else None)
         approval = verify_approval(root, policy, args.approval, request["id"])
     allow_public_api = bool(args.allow_public_api) and policy is None
     if args.allow_public_api and policy is not None:
@@ -1741,7 +1770,10 @@ def _handle_triage(args: argparse.Namespace) -> int:
                 code="scope_widening_blocked",
                 details={"loosened": loosened},
             )
-        widening = _widening_patterns(root, active_scope["allowed_paths"], allowed_paths, target_files)
+        # A stopped scope allows nothing; the approval of its request (checked above) defines the new paths.
+        widening = [] if replacing_stop else _widening_patterns(
+            root, active_scope["allowed_paths"], allowed_paths, target_files
+        )
         if widening:
             raise LcbError(
                 f"allowed_paths {widening} widen the active scope {active_scope['allowed_paths']}; "

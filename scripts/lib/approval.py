@@ -15,6 +15,9 @@ from .git_ops import EXIT_POLICY_FAIL, LcbError, run_git
 from .triage import _normalize_rel
 
 APPROVAL_PREFIX = "lcb-approve"
+# Binaries that judge a signature come from system directories, never the caller's PATH (a fake
+# ssh-keygen or git earlier on PATH could print a good result). Windows keeps the PATH lookup.
+_SYSTEM_BIN_PATH = os.pathsep.join(("/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"))
 _SSH_SIG_BEGIN = "-----BEGIN SSH SIGNATURE-----"
 _OTHER_SIG_BEGINS = ("-----BEGIN PGP SIGNATURE-----", "-----BEGIN PGP MESSAGE-----", "-----BEGIN SIGNED MESSAGE-----")
 # Ambient git config or repo redirection from the environment must not change how a signature is checked.
@@ -68,9 +71,10 @@ def _check_message(raw: str, tag: str, expected_id: str) -> None:
 
 
 def _verify_signature(root: Path, sha: str, approvers: list[str], tag: str, expected_id: str) -> None:
-    keygen = shutil.which("ssh-keygen")
-    if keygen is None:
-        raise _invalid(tag, "ssh-keygen is not on PATH, so the signature cannot be checked", expected_id)
+    search = None if os.name == "nt" else _SYSTEM_BIN_PATH
+    keygen, git = shutil.which("ssh-keygen", path=search), shutil.which("git", path=search)
+    if keygen is None or git is None:
+        raise _invalid(tag, f"ssh-keygen and git must be installed in {search or 'PATH'}", expected_id)
     lines = [line.strip() for line in approvers if line.strip() and "\n" not in line and "\r" not in line]
     if not lines:
         raise _invalid(tag, "the policy lists no approvers", expected_id)
@@ -79,7 +83,7 @@ def _verify_signature(root: Path, sha: str, approvers: list[str], tag: str, expe
         signers = Path(tmp) / "allowed_signers"
         signers.write_text("\n".join(lines) + "\n", encoding="utf-8")
         cmd = [
-            "git", "-C", str(root),
+            git, "-C", str(root),
             "-c", "gpg.format=ssh",
             "-c", f"gpg.ssh.program={keygen}",
             "-c", f"gpg.ssh.allowedSignersFile={signers}",
