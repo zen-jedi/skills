@@ -362,3 +362,64 @@ def test_valid_approval_is_revoked_when_tag_deleted_or_moved(tmp_path: Path, run
     write, shell = _write(run_lcb, repo, TARGET), _hook(run_lcb, repo, "Bash", {"command": f"echo x > {TARGET}"})
     print(f"\n[hook after tag {after}] Write={write} Bash-redirect={shell}")
     assert (write, shell) == ("deny", "deny")
+
+
+# --- Global, user and environment git config must not influence signature verification. ---
+
+CONFIG_SOURCES = ["global_gitconfig", "xdg_user_config", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+                  "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"]
+
+
+def _plant_config(home: Path, tmp_path: Path, source: str, signers: Path) -> dict[str, str]:
+    """Point gpg.ssh.allowedSignersFile at `signers` through `source`; return the attacker's extra env."""
+    key, value = "gpg.ssh.allowedSignersFile", str(signers)
+    body = f'[gpg "ssh"]\n\tallowedSignersFile = {value}\n'
+    if source == "global_gitconfig":
+        (home / ".gitconfig").write_text(body, encoding="utf-8")
+        return {}
+    if source == "xdg_user_config":
+        (home / ".config" / "git").mkdir(parents=True, exist_ok=True)
+        (home / ".config" / "git" / "config").write_text(body, encoding="utf-8")
+        return {}
+    if source in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
+        cfg = tmp_path / f"{source}.cfg"
+        cfg.write_text(body, encoding="utf-8")
+        return {source: str(cfg), "GIT_CONFIG_NOSYSTEM": "0"}
+    if source == "GIT_CONFIG_COUNT":
+        return {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": key, "GIT_CONFIG_VALUE_0": value}
+    return {"GIT_CONFIG_PARAMETERS": f"'{key}'='{value}'"}
+
+
+def _plain_git_env(home: Path, extra: dict[str, str]) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+    env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"), **extra)
+    return env
+
+
+@pytest.mark.parametrize("source", CONFIG_SOURCES)
+def test_global_user_and_env_config_cannot_trust_a_non_approver(
+    tmp_path: Path, clean_home: Path, run_lcb: Runner, source: str
+) -> None:
+    human, agent = _keypair(tmp_path, "human"), _keypair(tmp_path, "agent")
+    repo = _repo(tmp_path, human)
+    rc, out = _triage(run_lcb, repo)
+    assert rc == EXIT_STOP_FOR_HUMAN, out
+    _sign(repo, agent, "lcb-approve/global", out["approval_request"]["message"])
+    rogue = tmp_path / "rogue_signers"
+    rogue.write_text(f"human@example.com {_pub(agent)}\n", encoding="utf-8")
+    extra = _plant_config(clean_home, tmp_path, source, rogue)
+
+    plain = subprocess.run(["git", "-C", str(repo), "verify-tag", "lcb-approve/global"],
+                           env=_plain_git_env(clean_home, extra), capture_output=True, text=True, check=False)
+    assert plain.returncode == 0 and "Good \"git\" signature for human@example.com" in plain.stderr, (
+        f"the planted {source} config must fool plain git: {plain.stderr}"
+    )
+
+    before = (repo / SCOPE).read_bytes()
+    for args in (("triage", "--targets", TARGET, "--verification-cmd", "pytest"), ("scope", "release")):
+        res = run_lcb("--repo", str(repo), *args, "--approval", "lcb-approve/global", env=extra)
+        out = json.loads(res.stdout)
+        print(f"\n[{source}] {args[0]}: plain git rc={plain.returncode}; lcb exit={res.returncode} "
+              f"code={out.get('code')} reason={out.get('details', {}).get('reason')!r}")
+        assert (res.returncode, out.get("code")) == (EXIT_POLICY_FAIL, "approval_invalid"), out
+        assert (repo / SCOPE).read_bytes() == before
