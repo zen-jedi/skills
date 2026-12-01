@@ -20,6 +20,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      # Recorded before any code from the change can run; the oracle step runs this absolute path,
+      # never `python3` from a PATH that a later step could have changed.
+      - name: Record the Python interpreter
+        run: echo "LCB_PY=$(command -v python3)" >> "$GITHUB_ENV"
+
       # The guard comes from the base commit, so the change under review cannot edit it. Without a
       # base (first push) there is no committed policy either, and the guard runs in legacy mode.
       - name: Fetch the guard from the base commit
@@ -43,21 +48,32 @@ jobs:
       # Before any code from the change runs: locked, protected and policy paths, scope and file cap.
       # -I -S: the guard is stdlib-only and must not load site-packages hooks (.pth, sitecustomize).
       - name: Enforce LCB policy paths, scope and <=10 non-test file cap
-        run: python3 -I -S "$LCB" --repo . guard --mode ci $BASE_ARGS
+        run: '"$LCB_PY" -I -S "$LCB" --repo . guard --mode ci $BASE_ARGS'
 
-      # The policy's ci_commands need test dependencies. Install them as listed at the base commit;
-      # anything installed from the working tree (e.g. `-e .`) runs code from the change.
-      - name: Install test dependencies
+      # Install and oracle share one step: code that runs during the install can write $GITHUB_ENV and
+      # $GITHUB_PATH (PATH, LD_PRELOAD, LCB, ...), which reach only later steps, and the shell's own
+      # variables were set before it ran. Dependencies are listed at the base commit and installed by an
+      # isolated pip (-I) from outside the checkout, so no module in the change (a repo-root `pip/`) is
+      # imported. The guard is extracted from the base again after the install, in case it was rewritten,
+      # and runs under `env -i` with an explicit PATH and the interpreter recorded above.
+      - name: Install test dependencies, run the policy oracle (ci_commands) and check locked tests ran
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
+          REPO="$PWD"
+          GUARD="$LCB"
           if [ -n "$BASE_ARGS" ] && git cat-file -e "$BASE_SHA:requirements-dev.txt" 2>/dev/null; then
             git show "$BASE_SHA:requirements-dev.txt" > "$RUNNER_TEMP/requirements-dev.txt"
-            python3 -m pip install -r "$RUNNER_TEMP/requirements-dev.txt"
+            (cd "$RUNNER_TEMP" && "$LCB_PY" -I -m pip install -r requirements-dev.txt)
           fi
-
-      - name: Run the policy oracle (ci_commands) and check locked tests ran
-        run: python3 -I -S "$LCB" --repo . guard --mode ci $BASE_ARGS --run-verify
+          if [ "$GUARD" != scripts/lcb.py ]; then
+            rm -rf "$RUNNER_TEMP/lcb-oracle"
+            mkdir "$RUNNER_TEMP/lcb-oracle"
+            git -C "$REPO" archive "$BASE_SHA" scripts | tar -x -C "$RUNNER_TEMP/lcb-oracle"
+            GUARD="$RUNNER_TEMP/lcb-oracle/scripts/lcb.py"
+          fi
+          env -i HOME="$HOME" PATH="$(dirname "$LCB_PY"):/usr/bin:/bin" \
+            "$LCB_PY" -I -S "$GUARD" --repo "$REPO" guard --mode ci $BASE_ARGS --run-verify
 
       - name: Verify diff-scoped grounding and Markdown links
         env:
