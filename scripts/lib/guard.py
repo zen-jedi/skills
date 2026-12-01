@@ -29,6 +29,7 @@ from .git_ops import (
     repo_root,
     run_git,
 )
+from .policy import policy_ref, protected_write_reason, read_policy_at
 from .triage import _is_lcb_path, _matches_glob, _normalize_rel, _utc_now_iso
 
 _WRITE_TOOLS = frozenset(
@@ -57,6 +58,12 @@ _REDIRECT_RE = re.compile(r"(?:^|\s)(?:\d+|&)?>>?\|?\s*([^\s;&|]+)")
 _INLINE_LCB_WRITE_RE = re.compile(
     r"(?:\bopen\s*\([^)]*\.lcb|\bwrite(?:File|Text|Bytes)|unlink|rmtree|remove|rmSync|rmdir|truncate|rename)[^;\n]*\.lcb"
     r"|\.lcb[^;\n]*(?:open\s*\(|write|unlink|rmtree|remove|rmSync|rmdir|truncate|rename)",
+    re.IGNORECASE,
+)
+_INLINE_POLICY_WRITE_RE = re.compile(
+    r"(?:\bopen\s*\([^)]*\.lcb-policy\.json|\bwrite(?:File|Text|Bytes)|unlink|rmtree|remove|rmSync|truncate|rename)"
+    r"[^;\n]*\.lcb-policy\.json"
+    r"|\.lcb-policy\.json[^;\n]*(?:open\s*\(|write|unlink|rmtree|remove|rmSync|truncate|rename)",
     re.IGNORECASE,
 )
 _PROJECT_MEMORY_ROOTS = (
@@ -709,14 +716,19 @@ def _is_allowed_external_write(root: Path, raw_target: str) -> bool:
 def _check_proposed_write(
     root: Path,
     base_cwd: Path,
-    scope: dict[str, Any],
+    scope: dict[str, Any] | None,
     raw_target: str,
     existing_nontest: set[str],
     *,
     allow_outside_tmp: bool = False,
     allow_external_memory: bool = False,
+    policy: dict[str, Any] | None = None,
 ) -> str | None:
-    """Validate a prospective write/delete path against active scope. Returns denial reason or None."""
+    """Validate a prospective write/delete path against the committed policy and active scope.
+
+    With `scope=None` only the policy applies (protected paths and the policy file); everything
+    else keeps the no-scope behavior. Returns a denial reason or None.
+    """
     cleaned = raw_target.strip().strip("\"'")
     if allow_outside_tmp:
         if cleaned in ("/dev/null", "/dev/stderr", "/dev/stdout") or cleaned.startswith("&"):
@@ -739,12 +751,16 @@ def _check_proposed_write(
 
     rel, err = _resolve_hook_target_rel(root, base_cwd, raw_target)
     if err is not None:
-        return f"Blocked path escaping repository root: {raw_target}"
+        return None if scope is None else f"Blocked path escaping repository root: {raw_target}"
     if rel is None:
         return None
 
-    if _is_lcb_path(rel):
+    if scope is not None and _is_lcb_path(rel):
         return f"Direct modification of internal LCB state path '{rel}' is blocked; use scripts/lcb.py"
+
+    protected = protected_write_reason(rel, policy, root)
+    if protected is not None or scope is None:
+        return protected
 
     if scope.get("lane") == "stop_for_human":
         return "LCB scope lane is stop_for_human; all file modifications are blocked."
@@ -943,16 +959,23 @@ def _strip_env_prefix(tokens: list[str]) -> list[str]:
 def _check_run_command(
     root: Path,
     base_cwd: Path,
-    scope: dict[str, Any],
+    scope: dict[str, Any] | None,
     cmd_line: str,
     existing_nontest: set[str],
+    policy: dict[str, Any] | None = None,
 ) -> str | None:
-    """Validate a run_command CommandLine against active LCB scope lock."""
+    """Validate a run_command CommandLine against the committed policy and active LCB scope lock.
+
+    With `scope=None` only write targets are checked, and only against the policy.
+    """
     if not cmd_line.strip():
         return None
 
+    if policy is not None and _INLINE_POLICY_WRITE_RE.search(cmd_line):
+        return "Blocked inline command attempting to modify the protected policy file .lcb-policy.json"
+
     # Check inline script `.lcb` tampering.
-    if _INLINE_LCB_WRITE_RE.search(cmd_line):
+    if scope is not None and _INLINE_LCB_WRITE_RE.search(cmd_line):
         return "Blocked inline command attempting to modify .lcb/ state"
 
     cur_cwd = base_cwd
@@ -1000,43 +1023,43 @@ def _check_run_command(
             for c_dir in c_dirs:
                 cand_c = Path(c_dir) if Path(c_dir).is_absolute() else (seg_cwd / c_dir)
                 seg_cwd = cand_c.resolve(strict=False)
+            # Bypass checks apply only under a scope lock; policy-only mode checks write targets below.
+            if scope is not None:
+                for opt_name, opt_val in global_opts:
+                    if opt_name == "-c" and "core.hookspath" in opt_val.lower():
+                        return "Blocked git -c core.hooksPath override while LCB scope lock is active"
 
-            for opt_name, opt_val in global_opts:
-                if opt_name == "-c" and "core.hookspath" in opt_val.lower():
-                    return "Blocked git -c core.hooksPath override while LCB scope lock is active"
-
-            if sub in ("commit", "push") and "--no-verify" in sub_args:
-                return "Blocked git --no-verify while LCB scope lock is active"
-            if sub == "commit" and any(
-                a == "-n" or (a.startswith("-") and not a.startswith("--") and "n" in a[1:])
-                for a in sub_args
-            ):
-                return "Blocked git commit -n (--no-verify) while LCB scope lock is active"
-            if sub == "push":
-                if any(
-                    a in ("-f", "--force", "--force-with-lease", "--force-if-includes")
-                    or (a.startswith("-") and not a.startswith("--") and "f" in a[1:])
-                    or a.startswith("+")
+                if sub in ("commit", "push") and "--no-verify" in sub_args:
+                    return "Blocked git --no-verify while LCB scope lock is active"
+                if sub == "commit" and any(
+                    a == "-n" or (a.startswith("-") and not a.startswith("--") and "n" in a[1:])
                     for a in sub_args
                 ):
-                    return "Blocked force push while LCB scope lock is active"
-            if sub == "config" and any("core.hookspath" in a.lower() for a in sub_args):
-                return "Blocked git config core.hooksPath modification while LCB scope lock is active"
-            if sub == "apply" and not any(
-                a in ("--check", "--stat", "--numstat", "--summary") for a in sub_args
-            ):
-                return "Blocked git apply while LCB scope lock is active; use scoped edit tools"
-            if sub == "am":
-                return "Blocked git am while LCB scope lock is active"
+                    return "Blocked git commit -n (--no-verify) while LCB scope lock is active"
+                if sub == "push":
+                    if any(
+                        a in ("-f", "--force", "--force-with-lease", "--force-if-includes")
+                        or (a.startswith("-") and not a.startswith("--") and "f" in a[1:])
+                        or a.startswith("+")
+                        for a in sub_args
+                    ):
+                        return "Blocked force push while LCB scope lock is active"
+                if sub == "config" and any("core.hookspath" in a.lower() for a in sub_args):
+                    return "Blocked git config core.hooksPath modification while LCB scope lock is active"
+                if sub == "apply" and not any(
+                    a in ("--check", "--stat", "--numstat", "--summary") for a in sub_args
+                ):
+                    return "Blocked git apply while LCB scope lock is active; use scoped edit tools"
+                if sub == "am":
+                    return "Blocked git am while LCB scope lock is active"
 
-        if cmd == "patch" and "--dry-run" not in rest:
-            return "Blocked shell patch command while LCB scope lock is active; use scoped edit tools"
-
-        if cwd_uncertain and (write_targets or is_mutating):
-            return "Blocked mutating command after dynamic cd/pushd/popd while LCB scope lock is active"
-
-        if scope.get("lane") == "stop_for_human" and is_mutating:
-            return "LCB scope lane is stop_for_human; mutating shell commands are blocked."
+        if scope is not None:
+            if cmd == "patch" and "--dry-run" not in rest:
+                return "Blocked shell patch command while LCB scope lock is active; use scoped edit tools"
+            if cwd_uncertain and (write_targets or is_mutating):
+                return "Blocked mutating command after dynamic cd/pushd/popd while LCB scope lock is active"
+            if scope.get("lane") == "stop_for_human" and is_mutating:
+                return "LCB scope lane is stop_for_human; mutating shell commands are blocked."
 
         for target in write_targets:
             has_glob = any(ch in target for ch in ("*", "?", "["))
@@ -1052,6 +1075,7 @@ def _check_run_command(
                             match_path,
                             prospective_nontest,
                             allow_outside_tmp=True,
+                            policy=policy,
                         )
                         if denial is not None:
                             return denial
@@ -1067,6 +1091,7 @@ def _check_run_command(
                 target,
                 prospective_nontest,
                 allow_outside_tmp=True,
+                policy=policy,
             )
             if denial is not None:
                 return denial
@@ -1109,6 +1134,27 @@ def _resolve_hook_repo_and_scope(
     return root, scope_file, base_resolved
 
 
+def _load_hook_scope_and_policy(
+    root: Path, scope_file: Path | None
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Load the active scope (if any) and the policy committed at its base_ref (HEAD without a scope)."""
+    scope = _load_and_validate_scope(scope_file) if scope_file is not None else None
+    return scope, read_policy_at(root, policy_ref(scope))
+
+
+def _hook_existing_nontest(root: Path, scope: dict[str, Any] | None, base_ref_override: str | None) -> set[str]:
+    if scope is None:
+        return set()
+    effective_base = base_ref_override if base_ref_override is not None else str(scope["base_ref"])
+    changed = _collect_working_changes(root) | _collect_diff_changes(root, effective_base)
+    return {p for p in changed if not is_test_path(p)}
+
+
+def _missing_tool_reason(scope: dict[str, Any] | None) -> str:
+    active = "LCB scope lock" if scope is not None else "LCB policy"
+    return f"Missing hook tool payload while {active} is active"
+
+
 def _handle_hook_pretool(args: argparse.Namespace) -> int:
     payload, stdin_err = _read_hook_stdin()
     if stdin_err is not None:
@@ -1117,28 +1163,32 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
 
     cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     root, scope_file, base_cwd = _resolve_hook_repo_and_scope(cwd_raw, args.repo, args.scope)
-    if root is None or scope_file is None:
+    if root is None:
         json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
         return EXIT_OK
 
     try:
-        scope = _load_and_validate_scope(scope_file)
+        scope, policy = _load_hook_scope_and_policy(root, scope_file)
     except LcbError as exc:
         json_emit({"decision": "deny", "reason": exc.message}, pretty=bool(getattr(args, "pretty", False)))
+        return EXIT_OK
+    if scope is None and policy is None:
+        json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
         return EXIT_OK
 
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict):
         json_emit(
-            {"decision": "deny", "reason": "Missing hook tool payload while LCB scope lock is active"},
+            {"decision": "deny", "reason": _missing_tool_reason(scope)},
             pretty=bool(getattr(args, "pretty", False)),
         )
         return EXIT_OK
 
     raw_name = tool_call.get("name")
     if not isinstance(raw_name, str) or not raw_name.strip():
+        active = "LCB scope lock" if scope is not None else "LCB policy"
         json_emit(
-            {"decision": "deny", "reason": "Missing hook tool name while LCB scope lock is active"},
+            {"decision": "deny", "reason": f"Missing hook tool name while {active} is active"},
             pretty=bool(getattr(args, "pretty", False)),
         )
         return EXIT_OK
@@ -1147,10 +1197,11 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
     if not isinstance(tool_args, dict):
         tool_args = {}
 
-    effective_base = args.base_ref if args.base_ref is not None else str(scope["base_ref"])
-    working_changed = _collect_working_changes(root)
-    committed_changed = _collect_diff_changes(root, effective_base)
-    existing_nontest = {p for p in (working_changed | committed_changed) if not is_test_path(p)}
+    try:
+        existing_nontest = _hook_existing_nontest(root, scope, args.base_ref)
+    except LcbError as exc:
+        json_emit({"decision": "deny", "reason": exc.message}, pretty=bool(getattr(args, "pretty", False)))
+        return EXIT_OK
 
     denial: str | None = None
     if tool_name in _WRITE_TOOLS:
@@ -1170,6 +1221,7 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
                 target_val,
                 existing_nontest,
                 allow_external_memory=True,
+                policy=policy,
             )
     elif tool_name == "run_command":
         cmd_line = ""
@@ -1178,7 +1230,7 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
             if isinstance(val, str) and val.strip():
                 cmd_line = val
                 break
-        denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest)
+        denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest, policy)
 
     if denial is not None:
         json_emit({"decision": "deny", "reason": denial}, pretty=bool(getattr(args, "pretty", False)))
@@ -1324,14 +1376,17 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
         json_emit(_zcode_pretool_deny(exc.message), pretty=pretty)
         return EXIT_OK
 
-    if root is None or scope_file is None:
+    if root is None:
         json_emit(_zcode_pretool_allow(), pretty=pretty)
         return EXIT_OK
 
     try:
-        scope = _load_and_validate_scope(scope_file)
+        scope, policy = _load_hook_scope_and_policy(root, scope_file)
     except LcbError as exc:
         json_emit(_zcode_pretool_deny(exc.message), pretty=pretty)
+        return EXIT_OK
+    if scope is None and policy is None:
+        json_emit(_zcode_pretool_allow(), pretty=pretty)
         return EXIT_OK
 
     tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
@@ -1341,7 +1396,7 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
     if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
         raw_tool_name = tool_call.get("name")
     if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
-        json_emit(_zcode_pretool_deny("Missing hook tool payload while LCB scope lock is active"), pretty=pretty)
+        json_emit(_zcode_pretool_deny(_missing_tool_reason(scope)), pretty=pretty)
         return EXIT_OK
     tool_name = raw_tool_name.strip().lower()
 
@@ -1353,13 +1408,10 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
     tool_input: dict[str, Any] = raw_tool_input if isinstance(raw_tool_input, dict) else {}
 
     try:
-        effective_base = args.base_ref if args.base_ref is not None else str(scope["base_ref"])
-        working_changed = _collect_working_changes(root)
-        committed_changed = _collect_diff_changes(root, effective_base)
+        existing_nontest = _hook_existing_nontest(root, scope, args.base_ref)
     except LcbError as exc:
         json_emit(_zcode_pretool_deny(exc.message), pretty=pretty)
         return EXIT_OK
-    existing_nontest = {p for p in (working_changed | committed_changed) if not is_test_path(p)}
 
     denial: str | None = None
     if tool_name in _ZCODE_WRITE_TOOLS or tool_name in _WRITE_TOOLS:
@@ -1379,6 +1431,7 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
                 target_val,
                 existing_nontest,
                 allow_external_memory=True,
+                policy=policy,
             )
     elif tool_name in _ZCODE_PATCH_TOOLS:
         targets = _extract_apply_patch_targets(tool_input)
@@ -1394,6 +1447,7 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
                     target,
                     prospective_nontest,
                     allow_external_memory=True,
+                    policy=policy,
                 )
                 if denial is not None:
                     break
@@ -1407,7 +1461,7 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
             if isinstance(val, str) and val.strip():
                 cmd_line = val
                 break
-        denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest)
+        denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest, policy)
 
     if denial is not None:
         json_emit(_zcode_pretool_deny(denial), pretty=pretty)
@@ -1510,14 +1564,17 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
         json_emit({"decision": "deny", "reason": exc.message}, pretty=pretty)
         return EXIT_OK
 
-    if root is None or scope_file is None:
+    if root is None:
         json_emit({"decision": "allow"}, pretty=pretty)
         return EXIT_OK
 
     try:
-        scope = _load_and_validate_scope(scope_file)
+        scope, policy = _load_hook_scope_and_policy(root, scope_file)
     except LcbError as exc:
         json_emit({"decision": "deny", "reason": exc.message}, pretty=pretty)
+        return EXIT_OK
+    if scope is None and policy is None:
+        json_emit({"decision": "allow"}, pretty=pretty)
         return EXIT_OK
 
     tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
@@ -1529,10 +1586,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
     if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
         raw_tool_name = tool_call.get("name")
     if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
-        json_emit(
-            {"decision": "deny", "reason": "Missing hook tool payload while LCB scope lock is active"},
-            pretty=pretty,
-        )
+        json_emit({"decision": "deny", "reason": _missing_tool_reason(scope)}, pretty=pretty)
         return EXIT_OK
     tool_name = raw_tool_name.strip().lower()
 
@@ -1546,13 +1600,10 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
     tool_input: dict[str, Any] = raw_tool_input if isinstance(raw_tool_input, dict) else {}
 
     try:
-        effective_base = args.base_ref if args.base_ref is not None else str(scope["base_ref"])
-        working_changed = _collect_working_changes(root)
-        committed_changed = _collect_diff_changes(root, effective_base)
+        existing_nontest = _hook_existing_nontest(root, scope, args.base_ref)
     except LcbError as exc:
         json_emit({"decision": "deny", "reason": exc.message}, pretty=pretty)
         return EXIT_OK
-    existing_nontest = {p for p in (working_changed | committed_changed) if not is_test_path(p)}
 
     denial: str | None = None
     if tool_name in _ZCODE_WRITE_TOOLS or tool_name in _WRITE_TOOLS:
@@ -1572,6 +1623,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
                 target_val,
                 existing_nontest,
                 allow_external_memory=True,
+                policy=policy,
             )
     elif tool_name in _OPENCODE_MULTIEDIT_TOOLS:
         targets = _extract_multiedit_targets(tool_input)
@@ -1587,6 +1639,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
                     target,
                     prospective_nontest,
                     allow_external_memory=True,
+                    policy=policy,
                 )
                 if denial is not None:
                     break
@@ -1607,6 +1660,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
                     target,
                     prospective_nontest,
                     allow_external_memory=True,
+                    policy=policy,
                 )
                 if denial is not None:
                     break
@@ -1626,7 +1680,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
             wd = raw_workdir.strip()
             wd_path = Path(wd) if Path(wd).is_absolute() else (base_cwd / wd)
             bash_cwd = wd_path.resolve(strict=False)
-        denial = _check_run_command(root, bash_cwd, scope, cmd_line, existing_nontest)
+        denial = _check_run_command(root, bash_cwd, scope, cmd_line, existing_nontest, policy)
 
     if denial is not None:
         json_emit({"decision": "deny", "reason": denial}, pretty=pretty)
