@@ -19,3 +19,4 @@
 - No root `AGENTS.md` or `GEMINI.md` (`validate` rejects them). `.claude/` and this file are not shipped by `pack`.
 - Skill bodies have a word budget under `validate --strict`; re-run it after touching `skills/`.
 - Claude Code hook payloads (`tool_name` / `tool_input`) go through `guard --mode hook-zcode-pretool`; `hook-pretool` is the Antigravity format.
+- When a unit changes a gate (hook, CI, verify), show it catching a planted failure and show the collected test count.
