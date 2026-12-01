@@ -405,9 +405,15 @@ def _resolve_base_ref(root: Path, base_ref: str) -> tuple[str, str | None]:
     return sha, sha
 
 
-def _dirty_status_paths(root: Path) -> list[str]:
-    """Return dirty working tree paths from git status --porcelain -z, excluding .lcb/."""
-    res = run_git(root, ["-c", "core.quotePath=false", "status", "--porcelain", "-z"], check=True)
+def _dirty_status_paths(root: Path, *, untracked: bool = True) -> list[str]:
+    """Return dirty working tree paths from git status --porcelain -z, excluding .lcb/.
+
+    With `untracked=False`, only tracked files that differ from HEAD (staged or not) are returned.
+    """
+    cmd = ["-c", "core.quotePath=false", "status", "--porcelain", "-z"]
+    if not untracked:
+        cmd.append("--untracked-files=no")
+    res = run_git(root, cmd, check=True)
     raw = res.stdout
     if not raw:
         return []
@@ -1397,6 +1403,70 @@ def _require_policy_matches_head(root: Path, scope_base_ref: str) -> None:
         )
 
 
+SCOPE_REL = ".lcb/scope.json"
+# Lanes whose active scope may be narrowed or released on a clean tree; any other lane value is locked.
+RELEASABLE_LANES = frozenset({"direct", "plan", "wave"})
+_GLOB_CHARS = "*?["
+
+
+def read_active_scope(root: Path) -> dict[str, Any] | None:
+    """Raw `.lcb/scope.json` as a dict, `{}` when present but unreadable, None when absent."""
+    scope_file = realpath_in_repo(root, SCOPE_REL)
+    if not scope_file.exists():
+        return None
+    try:
+        data = json.loads(scope_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _guarded_active_scope(root: Path) -> dict[str, Any] | None:
+    """The active scope a writing triage must not lift or widen, or None (no scope, or no policy).
+
+    The policy is read from the scope's base_ref (HEAD when the scope is unreadable). Without a
+    policy the repo runs in legacy mode and re-triage may rewrite the scope as before.
+    """
+    from .policy import policy_ref, read_policy_at  # local import: policy imports this module
+
+    scope = read_active_scope(root)
+    if scope is None or read_policy_at(root, policy_ref(scope or None)) is None:
+        return None
+    lane = scope.get("lane")
+    allowed = scope.get("allowed_paths")
+    if lane not in RELEASABLE_LANES or not isinstance(allowed, list) or not all(isinstance(p, str) for p in allowed):
+        raise LcbError(
+            f"The active scope ({SCOPE_REL}, lane {lane!r}) is locked; re-running triage cannot lift it. "
+            "A human must approve it; `triage --dry-run` still reports the assessment.",
+            EXIT_POLICY_FAIL,
+            code="scope_locked",
+            details={"lane": lane, "scope_path": SCOPE_REL},
+        )
+    return scope
+
+
+def _widening_patterns(root: Path, current: list[str], new: list[str], targets: list[str]) -> list[str]:
+    """Patterns in `new` not covered by `current`.
+
+    A new pattern is covered when it equals a current pattern, or when it has no glob characters,
+    names an existing file or one of `targets`, and a current pattern matches it. Any other glob
+    (even one matching nothing today) and any directory counts as widening.
+    """
+    cur = {_normalize_rel(p) for p in current}
+    target_set = {_normalize_rel(t) for t in targets}
+    widening: list[str] = []
+    for raw in new:
+        pat = _normalize_rel(raw)
+        if pat in cur:
+            continue
+        literal = not any(ch in pat for ch in _GLOB_CHARS)
+        names_file = literal and (pat in target_set or (root / pat).is_file())
+        if names_file and any(_matches_glob(pat, c) for c in cur):
+            continue
+        widening.append(pat)
+    return widening
+
+
 def _handle_triage(args: argparse.Namespace) -> int:
     root = repo_root(args.repo)
     if args.since_commits < 1:
@@ -1408,6 +1478,7 @@ def _handle_triage(args: argparse.Namespace) -> int:
     if args.max_nontest_files < 0:
         raise LcbError("--max-nontest-files must be >= 0", EXIT_CLI_ERROR, code="invalid_argument")
 
+    active_scope = None if args.dry_run else _guarded_active_scope(root)
     current_head = head_sha(root)
     scope_base_ref, resolved_base = _resolve_base_ref(root, args.base_ref)
     if not args.dry_run:
@@ -1562,9 +1633,21 @@ def _handle_triage(args: argparse.Namespace) -> int:
         "wave_id": 1 if lane == "wave" else None,
     }
 
+    if active_scope is not None:
+        widening = _widening_patterns(root, active_scope["allowed_paths"], allowed_paths, target_files)
+        if widening:
+            raise LcbError(
+                f"allowed_paths {widening} widen the active scope {active_scope['allowed_paths']}; "
+                "re-running triage may only keep or narrow it. Release the scope on a clean tree with "
+                "`scope release`, then triage again.",
+                EXIT_POLICY_FAIL,
+                code="scope_widening_blocked",
+                details={"widening": widening, "current_allowed_paths": active_scope["allowed_paths"]},
+            )
+
     scope_path_rel: str | None = None
     if not args.dry_run:
-        scope_file = realpath_in_repo(root, ".lcb/scope.json")
+        scope_file = realpath_in_repo(root, SCOPE_REL)
         scope_file.parent.mkdir(parents=True, exist_ok=True)
         scope_file.write_text(json.dumps(scope_payload, indent=2) + "\n", encoding="utf-8")
         scope_path_rel = ".lcb/scope.json"

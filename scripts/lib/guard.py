@@ -20,6 +20,7 @@ from .git_ops import (
     EXIT_MISSING_BINARY,
     EXIT_OK,
     EXIT_POLICY_FAIL,
+    EXIT_STOP_FOR_HUMAN,
     LcbError,
     compute_tree_hash,
     head_sha,
@@ -37,7 +38,16 @@ from .policy import (
     read_policy_at,
     relative_target_may_hit,
 )
-from .triage import _is_lcb_path, _matches_glob, _normalize_rel, _utc_now_iso
+from .triage import (
+    RELEASABLE_LANES,
+    SCOPE_REL,
+    _dirty_status_paths,
+    _is_lcb_path,
+    _matches_glob,
+    _normalize_rel,
+    _utc_now_iso,
+    read_active_scope,
+)
 
 _WRITE_TOOLS = frozenset(
     {
@@ -307,6 +317,43 @@ def _handle_scope_show(args: argparse.Namespace) -> int:
             "scope_path": _rel_display(root, scope_file),
             "scope": scope,
         },
+        pretty=bool(getattr(args, "pretty", False)),
+    )
+    return EXIT_OK
+
+
+def _handle_scope_release(args: argparse.Namespace) -> int:
+    """Delete the active scope and its receipt: only from a releasable lane and a clean tracked tree."""
+    root = repo_root(args.repo)
+    scope = read_active_scope(root)
+    if scope is not None:
+        lane = scope.get("lane")
+        if lane not in RELEASABLE_LANES:
+            raise LcbError(
+                f"The active scope ({SCOPE_REL}, lane {lane!r}) stopped for a human; releasing it requires "
+                "a human approval.",
+                EXIT_STOP_FOR_HUMAN,
+                code="approval_required",
+                details={"lane": lane, "scope_path": SCOPE_REL},
+            )
+        dirty = _dirty_status_paths(root, untracked=False)
+        if dirty:
+            raise LcbError(
+                "Tracked files outside .lcb/ differ from HEAD; commit or revert them before `scope release`.",
+                EXIT_POLICY_FAIL,
+                code="release_requires_clean_tree",
+                details={"paths": sorted(dirty)[:50], "count": len(dirty)},
+            )
+    if (root / ".lcb").is_symlink():
+        raise LcbError(".lcb is a symlink; refusing to delete through it", EXIT_POLICY_FAIL, code="invalid_path")
+    removed: list[str] = []
+    for rel in (SCOPE_REL, ".lcb/verify_receipt.json"):
+        path = root / rel  # unresolved on purpose: unlink a symlink itself, never its target
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+            removed.append(rel)
+    json_emit(
+        {"ok": True, "released": scope is not None, "removed": removed},
         pretty=bool(getattr(args, "pretty", False)),
     )
     return EXIT_OK
@@ -1842,6 +1889,12 @@ def register_subparsers(subparsers: Any) -> None:
     scope_show = scope_sub.add_parser("show", help="Display current .lcb/scope.json")
     scope_show.add_argument("--scope", default=".lcb/scope.json", help="Path to scope.json")
     scope_show.set_defaults(func=_handle_scope_show)
+
+    scope_release = scope_sub.add_parser(
+        "release",
+        help="Delete .lcb/scope.json and .lcb/verify_receipt.json (clean tracked tree; not in stop_for_human)",
+    )
+    scope_release.set_defaults(func=_handle_scope_release)
 
     verify_parser = subparsers.add_parser(
         "verify",
