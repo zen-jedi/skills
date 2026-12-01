@@ -160,8 +160,22 @@ Any violation exits 3. The shipped workflow `adapters/github-actions/lcb-guard.y
 
 **Acceptance.** `test_u8_false_blocks.py`.
 
+### P0.U11 Scope state survives deletion and replacement
+
+**Contract.** Applies when a policy exists, in every lane.
+- A writing `triage` also records the active scope under `<git-dir>/lcb/` (`git rev-parse --absolute-git-dir`), including a copy of the scope. `scope release` (with or without `--approval`) clears that record.
+- While the record exists, a missing, unreadable or replaced `.lcb/scope.json` (content differs from the recorded copy) is treated as `stop_for_human`: every PreToolUse hook mode denies writes, and every Stop hook mode blocks with a `Next:` hint that names `lcb.py scope release --approval <tag>` as the way out. Approval for that release is computed from the recorded copy.
+- Every PreToolUse hook mode denies shell commands that would delete, move, truncate, overwrite or symlink anything under `.lcb/` or `<git-dir>/lcb/`, including `find ... -delete`, `find ... -exec rm`, `ln -sf`, and `git clean` that would remove `.lcb/` (denying every `git clean` while a scope is active is acceptable).
+- `lcb` never follows a symlink when it writes its own state files (`.lcb/*`, `<git-dir>/lcb/*`); it refuses instead.
+
+**May touch.** `scripts/lib/guard.py`, `scripts/lib/triage.py`, `scripts/lib/git_ops.py`, `scripts/lib/approval.py`, `adapters/opencode/index.mjs`, `scripts/lib/README.md`, `docs/FOLLOWUPS.md` (update the entries this unit resolves), `tests/unit/`.
+
+**Acceptance.** `test_u11_scope_tamper.py`.
+
 ## Known limits of phase 0
 
 - Local hooks are a convenience layer; `guard --mode ci` on the PR base commit is the authoritative check.
 - Shell-write detection in hooks stays heuristic; a determined script can still write files. CI catches the result.
 - The `spec-frozen` tag protects the spec only as far as the agent cannot move tags; `.claude/settings.json` denies `git tag` and `git update-ref`, and the human checks the tag before merging.
+- The CI oracle executes code from the PR. Tampering from inside the pytest process (`conftest.py`, monkeypatching, a planted `-p` plugin) is caught only by human review of test-infrastructure changes.
+- Local scope state is only as durable as `.lcb/` and `<git-dir>/lcb/`; an obfuscated shell command can still remove both. CI does not see scopes; moving stop criteria into CI is phase-1 work.
