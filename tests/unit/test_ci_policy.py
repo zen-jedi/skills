@@ -12,7 +12,7 @@ import jsonschema
 import pytest
 
 from lib.guard import _static_tests
-from lib.junit import case_is_test
+from lib.junit import case_is_test, split_node_id
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LCB = REPO_ROOT / "scripts" / "lcb.py"
@@ -259,6 +259,56 @@ def test_deselecting_some_locked_tests_is_a_violation(repo: tuple[Path, str], re
     assert v["path"] == "tests/test_app.py" and v["missing_tests"] == [missing], v
 
 
+def _new_base(root: Path, files: dict[str, str | None], **policy: object) -> str:
+    """Commit `files` (None: a symlink to tests/test_other.py) and `policy` on main; return to `change`."""
+    _git(root, "checkout", "-q", "main")
+    for rel, text in files.items():
+        if text is None:
+            os.symlink("test_other.py", root / rel)
+        else:
+            _write(root, rel, text)
+    _write(root, ".lcb-policy.json", json.dumps({**POLICY, **policy}) + "\n")
+    _commit(root, "new base")
+    base = _git(root, "rev-parse", "HEAD")
+    _git(root, "checkout", "-q", "-B", "change")
+    return base
+
+
+# Locked files whose tests `ast` cannot list; pytest still collects them.
+UNLISTABLE = {
+    "unittest-class-not-named-Test": "import unittest\n\n\nclass UserModelTests(unittest.TestCase):\n"
+                                     "    def test_x(self):\n        self.assertTrue(True)\n",
+    "inherited-only": "class Base:\n    def test_x(self):\n        assert True\n\n\nclass TestApi(Base):\n    pass\n",
+    "made-by-assignment": "def _case():\n    assert True\n\n\ntest_x = _case\n",
+    "inside-if": "import sys\n\nif sys:\n    def test_x():\n        assert True\n",
+    "symlink": None,
+}
+
+
+@pytest.mark.parametrize("text", list(UNLISTABLE.values()), ids=list(UNLISTABLE))
+def test_locked_file_with_unlistable_tests_is_still_checked(repo: tuple[Path, str], text: str | None) -> None:
+    root, _ = repo
+    base = _new_base(root, {"tests/test_extra.py": text}, locked_tests=["tests/test_app.py", "tests/test_extra.py"])
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 0, out  # collected and run: no false block
+    _write(root, "pytest.ini", "[pytest]\naddopts = --ignore=tests/test_extra.py\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3, out
+    [v] = [v for v in out["violations"] if v["code"] == "locked_tests_not_run"]
+    assert v["path"] == "tests/test_extra.py" and v["missing_tests"] == [], v
+
+
+def test_unparsable_locked_file_is_still_checked(repo: tuple[Path, str]) -> None:
+    root, _ = repo
+    base = _new_base(root, {"tests/test_extra.py": "def test_x(:\n"},
+                     locked_tests=["tests/test_app.py", "tests/test_extra.py"])
+    _write(root, "pytest.ini", "[pytest]\naddopts = --ignore=tests/test_extra.py\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3 and ("locked_tests_not_run", "tests/test_extra.py") in _codes(out), out
+
+
 def test_forged_junit_attributes_do_not_stand_in_for_a_locked_test(repo: tuple[Path, str]) -> None:
     root, base = repo
     # The stock record_xml_attribute fixture can rewrite file, classname and name in the JUnit report.
@@ -392,3 +442,17 @@ def test_static_tests_lists_what_pytest_collects_by_default() -> None:
     }
     assert _static_tests("__test__ = False\ndef test_a(): pass\n") == set()
     assert _static_tests("def test_a(:\n") == set()
+
+
+@pytest.mark.parametrize(
+    ("node_id", "expected"),
+    [
+        ("tests/test_app.py::test_f", ("tests/test_app.py", (), "test_f")),
+        ("tests/test_app.py::test_g[a::b[1]]", ("tests/test_app.py", (), "test_g")),
+        ("tests/test_app.py::A::B::test_m", ("tests/test_app.py", ("A", "B"), "test_m")),
+        ("tests/test_app.py", None),
+        ("tests/test_app.py::", None),
+    ],
+)
+def test_split_node_id(node_id: str, expected: tuple | None) -> None:
+    assert split_node_id(node_id) == expected

@@ -45,6 +45,7 @@ from .junit import (
     node_id_for,
     node_id_is,
     read_probe,
+    split_node_id,
     with_report,
     write_probe,
 )
@@ -948,8 +949,9 @@ def _static_tests(source: str) -> set[tuple[tuple[str, ...], str]]:
     """`(classes, function)` of the tests pytest collects from a module by default, read without running it.
 
     Top-level `test*` functions and `test*` methods defined in `Test*` classes (nested too) that have
-    no `__init__`/`__new__`; fixtures and `__test__ = False` are skipped. Tests made at runtime or
-    inherited from elsewhere are not listed, so they are not required (never a false block).
+    no `__init__`/`__new__`; fixtures and `__test__ = False` are skipped. Tests pytest finds another way
+    (unittest classes not named `Test*`, inherited methods, assignment, `if`/`try` blocks) are not
+    listed; a locked file with none listed still needs one executed test (`_locked_test_violations`).
     """
     try:
         tree = ast.parse(source)
@@ -978,9 +980,10 @@ def _static_tests(source: str) -> set[tuple[tuple[str, ...], str]]:
 def _expected_locked_tests(
     root: Path, base_sha: str, policy: dict[str, Any]
 ) -> dict[str, set[tuple[tuple[str, ...], str]]]:
-    """Locked files at the base commit (default pytest file names) mapped to the tests they define there.
+    """Every locked file at the base commit (default pytest file names) mapped to the tests `ast` lists there.
 
     Read from the base commit, not the working tree, so the change under review cannot shrink the list.
+    A file is kept even when nothing is listed (unparsable, a symlink, tests pytest finds another way).
     """
     if not policy["locked_tests"]:
         return {}
@@ -992,9 +995,7 @@ def _expected_locked_tests(
         if not any(fnmatchcase(PurePosixPath(rel).name, pat) for pat in _PYTEST_FILE_PATTERNS):
             continue
         blob = run_git(root, ["cat-file", "blob", f"{base_sha}:{rel}"])
-        tests = _static_tests(blob.stdout) if blob.returncode == 0 else set()
-        if tests:
-            expected[rel] = tests
+        expected[rel] = _static_tests(blob.stdout) if blob.returncode == 0 else set()
     return expected
 
 
@@ -1019,6 +1020,16 @@ def _python_ignores_pythonpath(argv: list[str]) -> bool:
     return False
 
 
+def _executed_in_file(rel: str, executed: set[str]) -> list[tuple[tuple[str, ...], str]]:
+    """`(classes, function)` of each executed node id in module file `rel`."""
+    found = []
+    for nid in executed:
+        parsed = split_node_id(nid)
+        if parsed is not None and parsed[0] == rel:
+            found.append(parsed[1:])
+    return found
+
+
 def _locked_test_violations(
     expected: dict[str, set[tuple[tuple[str, ...], str]]],
     reported: set[str],
@@ -1029,7 +1040,8 @@ def _locked_test_violations(
     """`locked_tests_not_run` for each locked file with a missing test or no executed test.
 
     Missing: no pytest report at all for a test the base file defines (deselected or not collected).
-    Executed: the probe saw its call phase run unskipped and the JUnit report agrees.
+    Executed: the probe saw its call phase run unskipped and the JUnit report agrees. A file whose
+    tests `ast` cannot list needs one such test from that file, whatever its name.
     """
     violations: list[dict[str, Any]] = []
     for rel in sorted(expected):
@@ -1052,7 +1064,7 @@ def _locked_test_violations(
         ran = any(
             any(node_id_is(nid, node_id_for(rel, classes, func)) for nid in executed)
             and any(case_is_test(case, rel, classes, func) for case in cases)
-            for classes, func in tests
+            for classes, func in (tests or _executed_in_file(rel, executed))
         )
         if not missing and ran:
             continue
