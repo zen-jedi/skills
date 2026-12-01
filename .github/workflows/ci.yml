@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.11 is the oldest Python the test suite supports (tomllib); 3.14 is the verified host.
+        python-version: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the Test step reads every past version of docs/PROGRESS.md
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dev dependencies
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Lint
+        run: ruff check scripts tests
+
+      - name: Validate
+        run: python scripts/lcb.py --repo . validate --strict --require-skills --builtin-collisions
+
+      - name: Test
+        # Like the local Stop hook: everything outside tests/acceptance, plus the acceptance file of
+        # every unit ever ticked in docs/PROGRESS.md (unticking a unit does not drop its tests).
+        run: |
+          shopt -s nullglob
+          acceptance=()
+          ticked() {
+            cat docs/PROGRESS.md
+            for sha in $(git log --format=%H -- docs/PROGRESS.md); do
+              git show "$sha:docs/PROGRESS.md" 2>/dev/null || true
+            done
+          }
+          while read -r phase unit; do
+            files=(tests/acceptance/phase"$phase"/test_u"$unit"_*.py)
+            if [ ${#files[@]} -eq 0 ]; then
+              echo "P$phase.U$unit is ticked but has no acceptance file" >&2
+              exit 1
+            fi
+            acceptance+=("${files[@]}")
+          done < <(ticked | sed -nE 's/^- \[[xX]\] P([0-9]+)\.U([0-9]+).*/\1 \2/p' | sort -un)
+          # Not `--ignore=tests/acceptance`: pytest would then drop the explicitly listed files too.
+          base=()
+          for p in tests/*; do
+            name="${p##*/}"
+            if [ -d "$p" ] && [ "$name" != acceptance ] && [ "$name" != __pycache__ ]; then
+              base+=("$p")
+            elif [[ "$name" == test_* ]]; then
+              base+=("$p")
+            fi
+          done
+          HOME="$(mktemp -d)" python -m pytest -q -p no:cacheprovider "${base[@]}" "${acceptance[@]}"

@@ -70,6 +70,20 @@
       "type": "number",
       "minimum": 0
     },
+    "tests_executed": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "description": "Tests the runner executed. pytest: sum of tests - skipped over the suites of a JUnit report lcb asked for (xfails count as skipped); null for runners lcb does not recognize, and for pytest when the report is missing or unreadable."
+    },
+    "test_report_error": {
+      "type": ["string", "null"],
+      "description": "Why the pytest JUnit report could not be used (missing, malformed); null when it was read or the runner is not pytest. A non-null value means passed is false."
+    },
+    "env_removed": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "Environment variables (PYTEST_ADDOPTS, PYTEST_PLUGINS) removed before running the command because a policy applies."
+    },
     "output_tail": {
       "type": "string"
     }

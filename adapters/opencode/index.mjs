@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -24,17 +24,45 @@ const GUARDED_TOOLS = new Set([
   "run_command",
 ]);
 
+function lexists(path) {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// `<git-dir>/lcb` of the repository whose top level is `dir` (`.git` is a directory, or a file
+// `gitdir: <path>` in a linked worktree); null when it cannot be read.
+function scopeRecordDir(dir) {
+  const dotGit = join(dir, ".git");
+  try {
+    const st = lstatSync(dotGit);
+    if (st.isDirectory()) {
+      return join(dotGit, "lcb");
+    }
+    const match = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, "utf8"));
+    return match ? join(resolve(dir, match[1]), "lcb") : null;
+  } catch {
+    return null;
+  }
+}
+
+// A scope is active when `.lcb/scope.json` exists, or when triage recorded one under `<git-dir>/lcb/`
+// (then a missing or replaced scope file is a stop the guard must see, not "no scope").
 function hasActiveScope(startDir) {
   if (!startDir || typeof startDir !== "string") {
     return false;
   }
   let cur = resolve(startDir);
   while (true) {
-    if (existsSync(join(cur, ".lcb", "scope.json"))) {
+    if (lexists(join(cur, ".lcb", "scope.json"))) {
       return true;
     }
     if (existsSync(join(cur, ".git"))) {
-      return false;
+      const record = scopeRecordDir(cur);
+      return record !== null && lexists(record);
     }
     const parent = dirname(cur);
     if (parent === cur) {
@@ -58,7 +86,7 @@ function runGuard(cliPath, mode, payload) {
     }
     return {
       decision: "deny",
-      reason: `LCB guard (${mode}) returned malformed payload`,
+      reason: `LCB guard (${mode}) returned malformed payload. Next: run python3 ${cliPath} guard to check the scope, and fix the lcb install if the guard does not print JSON.`,
     };
   } catch (err) {
     const rawOut = err && typeof err.stdout === "string" ? err.stdout.trim() : "";
@@ -75,7 +103,7 @@ function runGuard(cliPath, mode, payload) {
     const detail = err instanceof Error ? err.message : String(err);
     return {
       decision: "deny",
-      reason: `LCB guard (${mode}) execution failed: ${detail}`,
+      reason: `LCB guard (${mode}) execution failed: ${detail}. Next: check that python3 and ${cliPath} run, then retry the tool call.`,
     };
   }
 }
@@ -142,7 +170,10 @@ export default async function lcbOpenCodePlugin(ctx = {}, options = {}) {
             : {},
       });
       if (res.decision !== "allow") {
-        throw new Error(res.reason || `LCB guard blocked tool '${tool}'`);
+        throw new Error(
+          res.reason ||
+            `LCB guard blocked tool '${tool}'. Next: run python3 ${cliPath} guard to see the active scope's checks.`,
+        );
       }
     },
 
@@ -159,7 +190,7 @@ export default async function lcbOpenCodePlugin(ctx = {}, options = {}) {
         cwd,
         continuationActive: stopNotified.has(sessionID),
       });
-      if (res.decision === "block") {
+      if (res.decision !== "allow") {
         stopNotified.add(sessionID);
         if (typeof ctx?.client?.session?.prompt === "function" && sessionID !== "default") {
           await ctx.client.session

@@ -1,0 +1,5 @@
+# Test and lint dependencies. scripts/ itself is stdlib-only and needs none of these.
+pytest>=8
+jsonschema>=4.18
+pyyaml>=6
+ruff==0.17.6

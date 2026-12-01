@@ -1,0 +1,31 @@
+{
+  "permissions": {
+    "deny": [
+      "Edit(./tests/acceptance/**)",
+      "Edit(./docs/specs/**)",
+      "Edit(./.claude/**)",
+      "Edit(./CLAUDE.md)",
+      "Read(~/.ssh/**)",
+      "Bash(git tag *)",
+      "Bash(git update-ref *)",
+      "Bash(git push --force *)",
+      "Bash(git push -f *)"
+    ]
+  },
+  "enabledPlugins": {
+    "pyright-lsp@claude-plugins-official": true,
+    "security-guidance@claude-plugins-official": true
+  },
+  "env": {
+    "ENABLE_CODE_SECURITY_REVIEW": "0"
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/stop_check.py\"" }
+        ]
+      }
+    ]
+  }
+}

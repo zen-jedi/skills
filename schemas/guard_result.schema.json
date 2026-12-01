@@ -79,6 +79,40 @@
     },
     "receipt_path": {
       "type": ["string", "null"]
+    },
+    "policy_ref": {
+      "$comment": "ci mode: the commit the policy was read from (--base-ref, else HEAD~1); null in legacy mode.",
+      "type": ["string", "null"]
+    },
+    "ci_commands": {
+      "$comment": "ci mode with --run-verify: one result per policy ci_commands entry, or {skipped: no_policy}.",
+      "oneOf": [
+        {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["cmd", "exit_code", "tests_executed"],
+            "properties": {
+              "cmd": { "type": "array", "items": { "type": "string" } },
+              "exit_code": { "type": "integer" },
+              "tests_executed": { "type": ["integer", "null"], "minimum": 0 },
+              "test_report_error": { "type": ["string", "null"] },
+              "output_tail": { "type": "string" }
+            },
+            "additionalProperties": true
+          }
+        },
+        {
+          "type": "object",
+          "required": ["skipped"],
+          "properties": { "skipped": { "const": "no_policy" } }
+        }
+      ]
+    },
+    "tests_executed": {
+      "$comment": "ci mode with --run-verify and a policy: executed tests summed over ci_commands pytest runs.",
+      "type": "integer",
+      "minimum": 0
     }
   },
   "additionalProperties": true

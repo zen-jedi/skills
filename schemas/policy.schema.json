@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lcb.local/schemas/policy.schema.json",
+  "title": "LCB Repository Policy (.lcb-policy.json, read from git)",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "verify_commands",
+    "ci_commands",
+    "protected_paths",
+    "locked_tests",
+    "approvers"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "verify_commands": {
+      "description": "argv prefixes accepted by `verify --` and `triage --verification-cmd`.",
+      "$ref": "#/$defs/argvList"
+    },
+    "ci_commands": {
+      "description": "Full argv lists executed by `guard --mode ci --run-verify`.",
+      "$ref": "#/$defs/argvList"
+    },
+    "protected_paths": {
+      "description": "Globs no agent write may touch without a valid approval.",
+      "$ref": "#/$defs/globList"
+    },
+    "locked_tests": {
+      "description": "Globs whose content must not change relative to the base commit in CI.",
+      "$ref": "#/$defs/globList"
+    },
+    "approvers": {
+      "description": "Lines in git allowed_signers format.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  },
+  "$defs": {
+    "argvList": {
+      "type": "array",
+      "items": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "globList": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  }
+}

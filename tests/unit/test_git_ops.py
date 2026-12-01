@@ -113,6 +113,22 @@ def test_compute_tree_hash_excludes_lcb_and_preserves_real_index(temp_repo: Path
     assert edited_hash != modified_hash
 
 
+@pytest.mark.parametrize("where", [".gitignore", ".git/info/exclude"])
+def test_compute_tree_hash_with_gitignored_lcb(temp_repo: Path, where: str) -> None:
+    ignore_file = temp_repo / where
+    ignore_file.parent.mkdir(parents=True, exist_ok=True)
+    existing = ignore_file.read_text(encoding="utf-8") if ignore_file.exists() else ""
+    ignore_file.write_text(existing + "\n.lcb/\n", encoding="utf-8")
+    base_hash = compute_tree_hash(temp_repo)
+
+    (temp_repo / ".lcb").mkdir()
+    (temp_repo / ".lcb" / "scope.json").write_text('{"lane":"direct"}\n', encoding="utf-8")
+    assert compute_tree_hash(temp_repo, exclude_lcb=True) == base_hash
+
+    (temp_repo / "src" / "app.py").write_text("def run():\n    return 3\n", encoding="utf-8")
+    assert compute_tree_hash(temp_repo, exclude_lcb=True) != base_hash
+
+
 def test_compute_tree_hash_unborn_and_worktree(unborn_repo: Path, temp_worktree: Path) -> None:
     # Empty unborn repo returns Git's empty tree OID without creating `.git/index`.
     empty_oid = compute_tree_hash(unborn_repo)
@@ -344,6 +360,8 @@ def test_scripts_stdlib_only_and_manifest_schemas() -> None:
         "guard_result.schema.json",
         "ground_result.schema.json",
         "pack_manifest.schema.json",
+        "policy.schema.json",
+        "goldfish_bundle.schema.json",
     }
     assert {p.name for p in SCHEMAS_DIR.glob("*.json")} == expected_schemas
     for schema_path in SCHEMAS_DIR.glob("*.json"):

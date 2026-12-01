@@ -17,7 +17,7 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
    `python3 <lcb_root>/scripts/lcb.py --repo . triage --targets <paths>`
    Never ask clarifying questions and never run slow repo test or typecheck suites before `triage` writes `.lcb/scope.json`.
 2. **Enforce Hard Stop-Criteria:**
-   - `IF triage exits 4 (stop_for_human)`: **NEVER** pass `--allow-public-api` to bypass a breaking public-API or migration stop, and **NEVER** edit any file. Quickly inspect only the targeted contract, version/SDK parity, and policy files to gather exact facts, output the 4-part Triage Verdict, and stop immediately.
+   - `IF triage exits 4 (stop_for_human)`: **NEVER** pass `--allow-public-api` to bypass a breaking public-API or migration stop, and **NEVER** edit any file. Quickly inspect only the targeted contract, version/SDK parity, and policy files to gather exact facts, output the 4-part Triage Verdict plus `approval_request.message` for human signing, and stop.
    - `IF non_hotspot OR (<3 coupled states AND linear dataflow)`: set `Lane: Direct`.
    - `IF git_revert_safe == NO OR oracle_missing`: set `Lane: Stop-for-Human`.
    - `IF coupled_nontest_files > 3 OR packages >= 2`: set `Lane: Wave` (`<=10` non-test files per wave).
@@ -31,4 +31,4 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
 
 - `"Ask clarifying questions before running triage"` -> Run `lcb.py triage` first.
 - `"Run the full test suite to inspect impact"` -> Never run slow suites pre-triage.
-- `"Pass --allow-public-api to unblock exit 4"` -> Forbidden on breaking public contracts; stop for human sign-off.
+- `"Pass --allow-public-api to unblock exit 4"` -> Forbidden; only a human-signed `--approval <tag>` lifts it.

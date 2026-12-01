@@ -7,7 +7,10 @@ import ast
 import json
 import os
 import re
+import shutil
+import stat
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
@@ -19,12 +22,15 @@ from .git_ops import (
     EXIT_POLICY_FAIL,
     EXIT_STOP_FOR_HUMAN,
     LcbError,
+    git_state_dir,
     head_sha,
     is_test_path,
     json_emit,
+    read_regular_file,
     realpath_in_repo,
     repo_root,
     run_git,
+    write_state_file,
 )
 
 _NON_SOURCE_EXTS = frozenset(
@@ -405,9 +411,15 @@ def _resolve_base_ref(root: Path, base_ref: str) -> tuple[str, str | None]:
     return sha, sha
 
 
-def _dirty_status_paths(root: Path) -> list[str]:
-    """Return dirty working tree paths from git status --porcelain -z, excluding .lcb/."""
-    res = run_git(root, ["-c", "core.quotePath=false", "status", "--porcelain", "-z"], check=True)
+def _dirty_status_paths(root: Path, *, untracked: bool = True) -> list[str]:
+    """Return dirty working tree paths from git status --porcelain -z, excluding .lcb/.
+
+    With `untracked=False`, only tracked files that differ from HEAD (staged or not) are returned.
+    """
+    cmd = ["-c", "core.quotePath=false", "status", "--porcelain", "-z"]
+    if not untracked:
+        cmd.append("--untracked-files=no")
+    res = run_git(root, cmd, check=True)
     raw = res.stdout
     if not raw:
         return []
@@ -1377,6 +1389,353 @@ def _discover_matching_tests(
     return sorted(matched)
 
 
+def _require_policy_matches_head(root: Path, scope_base_ref: str) -> None:
+    """Refuse a scope whose base_ref carries a different committed policy than HEAD.
+
+    Hooks read the policy from the scope's base_ref, so an agent must not pick a base_ref that drops
+    or loosens the policy committed at HEAD.
+    """
+    from .policy import POLICY_PATH, read_policy_at  # local import: policy imports this module
+
+    if scope_base_ref == "HEAD":
+        return
+    if read_policy_at(root, scope_base_ref) != read_policy_at(root, "HEAD"):
+        raise LcbError(
+            f"--base-ref {scope_base_ref} has a different {POLICY_PATH} than HEAD; hooks read the policy "
+            "from the scope's base_ref. Use a base_ref with the same committed policy as HEAD.",
+            EXIT_POLICY_FAIL,
+            code="policy_ref_mismatch",
+            details={"base_ref": scope_base_ref},
+        )
+
+
+SCOPE_REL = ".lcb/scope.json"
+DEFAULT_MAX_NONTEST_FILES = 10
+# Lanes whose active scope may be narrowed or released on a clean tree; any other lane value is locked.
+RELEASABLE_LANES = frozenset({"direct", "plan", "wave"})
+_GLOB_CHARS = "*?["
+
+
+RECORD_FILE = "scope.json"  # inside `git_state_dir(root)`, i.e. `<git-dir>/lcb/scope.json`
+
+
+@dataclass(frozen=True)
+class ScopeState:
+    """The active scope as checks must see it.
+
+    `recorded`: a writing triage left a copy of the scope under `<git-dir>/lcb/`.
+    `tampered`: why `.lcb/scope.json` no longer matches that copy (missing, unreadable, a symlink,
+    replaced), or why the record itself is unusable; None when it matches or nothing is recorded.
+    `scope`: the raw scope (`{}` when present but unreadable, None when absent); when tampered, a
+    `stop_for_human` copy of the recorded scope carrying `tampered` (see `_stopped_copy`).
+    """
+
+    scope: dict[str, Any] | None
+    recorded: bool
+    tampered: str | None
+
+
+def _parse_scope_bytes(data: bytes) -> dict[str, Any]:
+    try:
+        parsed = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _read_legacy_scope(root: Path) -> dict[str, Any] | None:
+    scope_file = realpath_in_repo(root, SCOPE_REL)
+    if not scope_file.exists():
+        return None
+    try:
+        return _parse_scope_bytes(scope_file.read_bytes())
+    except OSError:
+        return {}
+
+
+def _read_record(record_dir: Path) -> tuple[bool, bytes | None, str | None]:
+    """(recorded, record bytes, problem). An existing record directory without its file is a missing
+    record (tampered); only `clear_scope_record` removes the directory itself."""
+    try:
+        mode = record_dir.lstat().st_mode
+    except FileNotFoundError:
+        return False, None, None
+    except OSError as exc:
+        return True, None, f"the scope record {record_dir} cannot be read ({exc})"
+    if not stat.S_ISDIR(mode):
+        return True, None, f"the scope record directory {record_dir} is a symlink or not a directory"
+    record_file = record_dir / RECORD_FILE
+    try:
+        return True, read_regular_file(record_file), None
+    except FileNotFoundError:
+        return True, None, f"the scope record {record_file} is missing"
+    except OSError as exc:
+        return True, None, f"the scope record {record_file} is not a regular single-link file ({exc})"
+
+
+def _current_scope_problem(root: Path, recorded: bytes) -> str | None:
+    """Why `.lcb/scope.json` does not match the recorded bytes; None when it does."""
+    lcb_dir = root / ".lcb"
+    try:
+        mode = lcb_dir.lstat().st_mode
+    except FileNotFoundError:
+        return ".lcb/ is missing"
+    except OSError as exc:
+        return f".lcb/ cannot be read ({exc})"
+    if not stat.S_ISDIR(mode):
+        return ".lcb is a symlink or not a directory"
+    scope_file = root / SCOPE_REL
+    if scope_file.is_symlink():
+        return f"{SCOPE_REL} is a symlink"
+    try:
+        current = read_regular_file(scope_file)
+    except FileNotFoundError:
+        return f"{SCOPE_REL} is missing"
+    except OSError as exc:
+        return f"{SCOPE_REL} is not a readable regular single-link file ({exc})"
+    if current != recorded:
+        return f"{SCOPE_REL} differs from the copy triage recorded"
+    return None
+
+
+def _stopped_copy(root: Path, recorded: dict[str, Any] | None, why: str) -> dict[str, Any]:
+    """A `stop_for_human` scope built from the recorded copy: it allows nothing and keeps the
+    recorded base_ref and targets, so a release approval is computed from what triage recorded."""
+    scope = dict(recorded or {})
+    scope.pop("approval", None)
+    locked = scope.get("locked_test_paths")
+    cap = scope.get("max_nontest_files")
+    base = scope.get("base_ref")
+    scope.update(
+        {
+            "lane": "stop_for_human",
+            "allowed_paths": [],
+            "locked_test_paths": locked if isinstance(locked, list) and all(isinstance(p, str) for p in locked) else [],
+            "max_nontest_files": cap if isinstance(cap, int) and not isinstance(cap, bool) else 0,
+            "base_ref": base if isinstance(base, str) and base.strip() else (head_sha(root) or "HEAD"),
+            "tampered": why,
+        }
+    )
+    return scope
+
+
+def scope_state(root: Path) -> ScopeState:
+    """The active scope, checked against the record a writing triage left under `<git-dir>/lcb/`.
+
+    Without a record `.lcb/scope.json` is read as before. With one, a missing, unreadable, symlinked or
+    replaced scope file (or `.lcb` that is not a real directory), and an unusable record, fail closed.
+    """
+    recorded, record_bytes, problem = _read_record(git_state_dir(root))
+    if not recorded:
+        return ScopeState(_read_legacy_scope(root), False, None)
+    if problem is None and record_bytes is not None:
+        problem = _current_scope_problem(root, record_bytes)
+    if problem is None and record_bytes is not None:
+        return ScopeState(_parse_scope_bytes(record_bytes), True, None)
+    recorded_scope = _parse_scope_bytes(record_bytes) if record_bytes is not None else None
+    return ScopeState(_stopped_copy(root, recorded_scope, str(problem)), True, str(problem))
+
+
+def tamper_next_step(scope: dict[str, Any]) -> str:
+    """The way out of a tampered (`stop_for_human`) scope: a human-approved `scope release`.
+
+    The approval id is computed from the recorded copy's base_ref and targets.
+    """
+    from .approval import approval_id  # local import: approval imports this module
+
+    base, targets = scope.get("base_ref"), scope.get("targets")
+    if isinstance(base, str) and isinstance(targets, list) and all(isinstance(t, str) for t in targets):
+        return (
+            "stop editing and ask a human: they check what changed .lcb/, sign the recorded scope's request "
+            f"(`git tag -s -m \"lcb-approve {approval_id(base, targets)}\" <tag>`), then run "
+            "`lcb.py scope release --approval <tag>`."
+        )
+    return (
+        "stop editing and ask a human: the record under <git-dir>/lcb/ is unusable, so "
+        "`lcb.py scope release --approval <tag>` has no request to approve; they inspect it, remove "
+        "<git-dir>/lcb/ and .lcb/ by hand, and triage again."
+    )
+
+
+def read_active_scope(root: Path) -> dict[str, Any] | None:
+    """The active scope (`scope_state`): `{}` when present but unreadable, None when absent."""
+    return scope_state(root).scope
+
+
+def write_scope(root: Path, text: str, *, record: bool) -> Path:
+    """Write `.lcb/scope.json` (never through a symlink) and, when `record`, the copy under `<git-dir>/lcb/`.
+
+    Without `record` a stale record is cleared, so it cannot stop the scope just written.
+    """
+    path = write_state_file(root, SCOPE_REL, text)
+    if record:
+        record_dir = git_state_dir(root)
+        write_state_file(record_dir.parent, f"{record_dir.name}/{RECORD_FILE}", text)
+    else:
+        clear_scope_record(root)
+    return path
+
+
+def clear_scope_record(root: Path) -> None:
+    """Remove `<git-dir>/lcb/` (a symlink there is unlinked, never followed)."""
+    record_dir = git_state_dir(root)
+    try:
+        mode = record_dir.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(mode):
+        shutil.rmtree(record_dir)
+    else:
+        record_dir.unlink()
+
+
+def _guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[str, Any] | None:
+    """The active scope a writing triage must not lift or widen, or None (no scope, or no policy).
+
+    The policy is read from the scope's base_ref (HEAD when the scope is unreadable). Without a
+    policy the repo runs in legacy mode and re-triage may rewrite the scope as before. A well-formed
+    `stop_for_human` scope is returned (not locked) only to a triage that carries `--approval`; the
+    caller must verify that the approval is for that scope's own request before writing.
+    """
+    from .policy import policy_ref, read_policy_at  # local import: policy imports this module
+
+    scope = read_active_scope(root)
+    if scope is None or read_policy_at(root, policy_ref(scope or None)) is None:
+        return None
+    lane = scope.get("lane")
+    allowed = scope.get("allowed_paths")
+    locked = scope.get("locked_test_paths")
+    cap = scope.get("max_nontest_files")
+    cmd = scope.get("verification_cmd")
+    well_formed = (
+        isinstance(allowed, list)
+        and all(isinstance(p, str) for p in allowed)
+        and isinstance(locked, list)
+        and all(isinstance(p, str) for p in locked)
+        and isinstance(cap, int)
+        and not isinstance(cap, bool)
+        and (cmd is None or isinstance(cmd, str))
+    )
+    if approval_given and lane == "stop_for_human" and well_formed:
+        return scope
+    if lane not in RELEASABLE_LANES or not well_formed:
+        tampered = scope.get("tampered")
+        if isinstance(tampered, str):
+            raise LcbError(
+                f"The active scope is locked: {tampered}, so it stopped for a human; re-running triage cannot "
+                f"lift it. Next: {tamper_next_step(scope)}",
+                EXIT_POLICY_FAIL,
+                code="scope_locked",
+                details={"lane": lane, "scope_path": SCOPE_REL, "tampered": tampered},
+            )
+        raise LcbError(
+            f"The active scope ({SCOPE_REL}, lane {lane!r}) is locked; re-running triage cannot lift it. "
+            "Next: a human signs the approval_request from `triage --dry-run` (`git tag -s -m "
+            "\"lcb-approve <id>\" <tag>`), then run triage again with --approval <tag>.",
+            EXIT_POLICY_FAIL,
+            code="scope_locked",
+            details={"lane": lane, "scope_path": SCOPE_REL},
+        )
+    return scope
+
+
+def _widening_patterns(root: Path, current: list[str], new: list[str], targets: list[str]) -> list[str]:
+    """Patterns in `new` not covered by `current`.
+
+    A new pattern is covered when it equals a current pattern, or when it has no glob characters,
+    names an existing file or one of `targets`, and a current pattern matches it. Any other glob
+    (even one matching nothing today) and any directory counts as widening.
+
+    A literal pattern `X` also matches everything under `X/` (`_matches_glob`), so the covering
+    current pattern must match that whole subtree too: it must itself be a literal or end in `**`
+    (the only patterns whose match is closed under appending `/...`). Otherwise `src/*` would admit
+    a planned target `src/newdir` and with it `src/newdir/**`.
+    """
+    cur = {_normalize_rel(p) for p in current}
+    subtree_closed = [c for c in cur if c.endswith("**") or not any(ch in c for ch in _GLOB_CHARS)]
+    target_set = {_normalize_rel(t) for t in targets}
+    widening: list[str] = []
+    for raw in new:
+        pat = _normalize_rel(raw)
+        if pat in cur:
+            continue
+        literal = not any(ch in pat for ch in _GLOB_CHARS)
+        names_file = literal and (pat in target_set or (root / pat).is_file())
+        if names_file and any(_matches_glob(pat, c) for c in subtree_closed):
+            continue
+        widening.append(pat)
+    return widening
+
+
+def _carry_over_scope_fields(args: argparse.Namespace, active_scope: dict[str, Any] | None) -> dict[str, Any]:
+    """Scope fields for this triage: command-line values, else the active scope's, else defaults.
+
+    Only a guarded active scope (policy present, releasable lane, or a stopped scope being replaced
+    under `--approval`) is carried over; without one, omitted fields take their defaults as before.
+    """
+    prior = active_scope or {}
+    locked = args.locked_tests
+    if locked is None and isinstance(prior.get("locked_test_paths"), list):
+        locked = [str(p) for p in prior["locked_test_paths"]]
+    cap = args.max_nontest_files
+    if cap is None:
+        prior_cap = prior.get("max_nontest_files")
+        cap = prior_cap if isinstance(prior_cap, int) and not isinstance(prior_cap, bool) else DEFAULT_MAX_NONTEST_FILES
+    cmd = args.verification_cmd
+    if cmd is None and isinstance(prior.get("verification_cmd"), str):
+        cmd = prior["verification_cmd"]
+    return {"locked_tests": locked, "max_nontest_files": cap, "verification_cmd": cmd}
+
+
+def _loosened_fields(
+    active_scope: dict[str, Any], locked_tests: list[str], cap: int, verification_cmd: str | None
+) -> list[str]:
+    """Ways the new scope fields loosen the active scope; empty when they keep or tighten it."""
+    loosened: list[str] = []
+    prior_locked = active_scope.get("locked_test_paths")
+    prior_locked = [_normalize_rel(str(p)) for p in prior_locked] if isinstance(prior_locked, list) else []
+    dropped = [p for p in prior_locked if p and p not in locked_tests]
+    if dropped:
+        loosened.append(f"drops locked_test_paths {dropped}")
+    prior_cap = active_scope.get("max_nontest_files")
+    if not isinstance(prior_cap, int) or isinstance(prior_cap, bool):
+        prior_cap = DEFAULT_MAX_NONTEST_FILES
+    if cap > min(prior_cap, 10):
+        loosened.append(f"raises max_nontest_files from {prior_cap} to {cap}")
+    prior_cmd = active_scope.get("verification_cmd")
+    prior_cmd = prior_cmd.strip() if isinstance(prior_cmd, str) and prior_cmd.strip() else None
+    if prior_cmd is not None and verification_cmd != prior_cmd:
+        loosened.append(f"changes verification_cmd from {prior_cmd!r} to {verification_cmd!r}")
+    return loosened
+
+
+def _require_current_request(
+    root: Path, tag: str, request_id: str, scope_base_ref: str, stopped_scope: dict[str, Any] | None
+) -> None:
+    """Raise `approval_invalid` unless `request_id` is the current request: based on HEAD and, when a
+    `stop_for_human` scope is being replaced, equal to that scope's own request (its base_ref and targets).
+
+    Stops a tag signed for an older base or another target set from lifting an unrelated stop.
+    """
+    from .approval import approval_id  # local import: approval imports this module
+
+    why = None
+    if scope_base_ref != head_sha(root):
+        why = "an approval applies only to a triage based on the current HEAD (omit --base-ref)"
+    elif stopped_scope is not None:
+        base, targets = stopped_scope.get("base_ref"), stopped_scope.get("targets")
+        valid = isinstance(base, str) and isinstance(targets, list) and all(isinstance(t, str) for t in targets)
+        if not valid or approval_id(base, targets) != request_id:
+            why = "it is not for the stopped scope's request; triage the same --targets the stop recorded"
+    if why is not None:
+        raise LcbError(
+            f"Approval tag {tag!r} is not valid: {why}.",
+            EXIT_POLICY_FAIL,
+            code="approval_invalid",
+            details={"tag": tag, "reason": why},
+        )
+
+
 def _handle_triage(args: argparse.Namespace) -> int:
     root = repo_root(args.repo)
     if args.since_commits < 1:
@@ -1385,17 +1744,47 @@ def _handle_triage(args: argparse.Namespace) -> int:
         raise LcbError("--coupling-min-cochanges must be >= 1", EXIT_CLI_ERROR, code="invalid_argument")
     if not (0.0 <= args.coupling_min_ratio <= 1.0):
         raise LcbError("--coupling-min-ratio must be in [0.0, 1.0]", EXIT_CLI_ERROR, code="invalid_argument")
-    if args.max_nontest_files < 0:
+    if args.max_nontest_files is not None and args.max_nontest_files < 0:
         raise LcbError("--max-nontest-files must be >= 0", EXIT_CLI_ERROR, code="invalid_argument")
 
+    active_scope = None if args.dry_run else _guarded_active_scope(root, approval_given=args.approval is not None)
+    carried = _carry_over_scope_fields(args, active_scope)
     current_head = head_sha(root)
     scope_base_ref, resolved_base = _resolve_base_ref(root, args.base_ref)
+    if not args.dry_run:
+        _require_policy_matches_head(root, scope_base_ref)
+    raw_cmd = carried["verification_cmd"]
+    verification_cmd = raw_cmd.strip() if isinstance(raw_cmd, str) and raw_cmd.strip() else None
+    if verification_cmd is not None:
+        from .policy import read_policy_at, require_verify_command  # local import: policy imports this module
+
+        # The new scope's base_ref and HEAD (equal policies unless --dry-run skipped the match check).
+        for ref in dict.fromkeys([scope_base_ref, "HEAD"]):
+            require_verify_command(verification_cmd, read_policy_at(root, ref), ref)
     repo_files, untracked_files = _list_repo_and_untracked_files(
         root, resolved_base, current_head=current_head
     )
     target_files, auto_allowed_globs, warnings, planned_targets = _resolve_targets(
         root, list(args.targets), repo_files
     )
+
+    from .approval import approval_request, verify_approval  # local import: approval imports this module
+    from .policy import read_policy_at as _read_policy_at  # local import: policy imports this module
+
+    # Equal to HEAD's policy unless --dry-run skipped the match check; either one turns legacy mode off.
+    policy = _read_policy_at(root, scope_base_ref) or _read_policy_at(root, "HEAD")
+    request = approval_request(scope_base_ref, target_files)
+    approval = None
+    replacing_stop = active_scope is not None and active_scope.get("lane") == "stop_for_human"
+    if args.approval is not None:
+        _require_current_request(root, args.approval, request["id"], scope_base_ref, active_scope if replacing_stop else None)
+        approval = verify_approval(root, policy, args.approval, request["id"])
+    allow_public_api = bool(args.allow_public_api) and policy is None
+    if args.allow_public_api and policy is not None:
+        warnings.append(
+            "--allow-public-api is ignored: .lcb-policy.json is committed, so only a signed approval "
+            "(--approval <tag>) lifts a stop."
+        )
 
     commits = _parse_git_log_commits(root, resolved_base, args.since_commits, target_files=target_files)
     raw_churn, source_churn, hotspot_percentile, temporal_coupling = _compute_churn_and_coupling(
@@ -1421,7 +1810,7 @@ def _handle_triage(args: argparse.Namespace) -> int:
         for t in target_files
     ]
 
-    locked_tests = [_normalize_rel(p) for p in (args.locked_tests or []) if _normalize_rel(p)]
+    locked_tests = [_normalize_rel(p) for p in (carried["locked_tests"] or []) if _normalize_rel(p)]
     for lt in locked_tests:
         prefix = lt.split("*", 1)[0].split("?", 1)[0].split("[", 1)[0].rstrip("/")
         if prefix:
@@ -1430,7 +1819,6 @@ def _handle_triage(args: argparse.Namespace) -> int:
     matched_tests = _discover_matching_tests(
         root, target_files, repo_files, locked_tests, untracked_files=untracked_files
     )
-    verification_cmd = args.verification_cmd.strip() if isinstance(args.verification_cmd, str) and args.verification_cmd.strip() else None
 
     # Evaluate ALL 5 stop-criteria + --pre-pmf.
     stop_criteria: list[str] = []
@@ -1464,7 +1852,7 @@ def _handle_triage(args: argparse.Namespace) -> int:
     # 5. public_api_or_migration_seam (hard stop -> exit 4 unless --allow-public-api)
     touches_migration = any(_is_migration_path(t) for t in target_files)
     high_fan_in = int(fan_in["max_external_packages"]) >= 2
-    if (touches_migration or high_fan_in) and not args.allow_public_api:
+    if (touches_migration or high_fan_in) and not allow_public_api:
         stop_criteria.append("public_api_or_migration_seam")
         hard_stop = True
 
@@ -1481,16 +1869,17 @@ def _handle_triage(args: argparse.Namespace) -> int:
             seen_nt.add(path)
             impacted_nontest.append(path)
 
-    effective_cap = min(int(args.max_nontest_files), 10)
-    if args.max_nontest_files > 10:
-        warnings.append(f"Requested --max-nontest-files={args.max_nontest_files} capped at 10 per wave.")
+    requested_cap = int(carried["max_nontest_files"])
+    effective_cap = min(requested_cap, 10)
+    if requested_cap > 10:
+        warnings.append(f"Requested --max-nontest-files={requested_cap} capped at 10 per wave.")
     if len(impacted_nontest) > effective_cap and not hard_stop:
         warnings.append(
             f"Impacted non-test files ({len(impacted_nontest)}) exceed wave cap ({effective_cap}); split into waves."
         )
 
-    # Select lane.
-    if hard_stop:
+    # Select lane. A verified human approval for exactly these targets at this base lifts the stop.
+    if hard_stop and approval is None:
         lane = "stop_for_human"
     elif len(packages) >= 2 or len(impacted_nontest) > 3:
         lane = "wave"
@@ -1526,6 +1915,9 @@ def _handle_triage(args: argparse.Namespace) -> int:
                 allowed_paths.append(mt)
 
     locked_tests_base_ref = resolved_base if (locked_tests and resolved_base) else None
+    if active_scope is not None and active_scope.get("locked_test_paths"):
+        # Keep the pinned base: re-pinning would hide edits already committed to locked tests.
+        locked_tests_base_ref = active_scope.get("locked_tests_base_ref") or active_scope.get("base_ref")
     scope_payload: dict[str, Any] = {
         "schema_version": "1.0",
         "allowed_paths": allowed_paths,
@@ -1538,14 +1930,42 @@ def _handle_triage(args: argparse.Namespace) -> int:
         "created_at": _utc_now_iso(),
         "stop_criteria_triggered": stop_criteria,
         "wave_id": 1 if lane == "wave" else None,
+        "targets": target_files,
     }
+    if approval is not None:
+        scope_payload["approval"] = {**approval, "targets": target_files}
+
+    if active_scope is not None:
+        loosened = _loosened_fields(active_scope, locked_tests, effective_cap, verification_cmd)
+        if loosened:
+            raise LcbError(
+                "Re-running triage would loosen the active scope (" + "; ".join(loosened) + "). It may only "
+                "add locked tests, lower max_nontest_files, or set a verification_cmd where there was none. "
+                "Release the scope on a clean tree with `scope release`, then triage again.",
+                EXIT_POLICY_FAIL,
+                code="scope_widening_blocked",
+                details={"loosened": loosened},
+            )
+        # A stopped scope allows nothing; the approval of its request (checked above) defines the new paths.
+        widening = [] if replacing_stop else _widening_patterns(
+            root, active_scope["allowed_paths"], allowed_paths, target_files
+        )
+        if widening:
+            raise LcbError(
+                f"allowed_paths {widening} widen the active scope {active_scope['allowed_paths']}; "
+                "re-running triage may only keep or narrow it. Release the scope on a clean tree with "
+                "`scope release`, then triage again.",
+                EXIT_POLICY_FAIL,
+                code="scope_widening_blocked",
+                details={"widening": widening, "current_allowed_paths": active_scope["allowed_paths"]},
+            )
 
     scope_path_rel: str | None = None
     if not args.dry_run:
-        scope_file = realpath_in_repo(root, ".lcb/scope.json")
-        scope_file.parent.mkdir(parents=True, exist_ok=True)
-        scope_file.write_text(json.dumps(scope_payload, indent=2) + "\n", encoding="utf-8")
-        scope_path_rel = ".lcb/scope.json"
+        # Under a policy the scope is also recorded under <git-dir>/lcb/, so deleting or replacing
+        # .lcb/scope.json stops instead of lifting the lock (`scope_state`).
+        write_scope(root, json.dumps(scope_payload, indent=2) + "\n", record=policy is not None)
+        scope_path_rel = SCOPE_REL
 
     exit_code = EXIT_STOP_FOR_HUMAN if lane == "stop_for_human" else EXIT_OK
     result: dict[str, Any] = {
@@ -1572,6 +1992,10 @@ def _handle_triage(args: argparse.Namespace) -> int:
         "scope": scope_payload,
         "dry_run": bool(args.dry_run),
     }
+    if lane == "stop_for_human":
+        result["approval_request"] = request
+    if approval is not None:
+        result["approval"] = approval
     json_emit(result, pretty=bool(getattr(args, "pretty", False)))
     return exit_code
 
@@ -1587,13 +2011,28 @@ def register_subparsers(subparsers: Any) -> None:
     parser.add_argument("--since-commits", type=int, default=500, help="Commit window for churn/coupling")
     parser.add_argument("--coupling-min-cochanges", type=int, default=3, help="Minimum co-change count")
     parser.add_argument("--coupling-min-ratio", type=float, default=0.35, help="Minimum co-change ratio")
-    parser.add_argument("--max-nontest-files", type=int, default=10, help="Maximum non-test files per wave")
+    parser.add_argument(
+        "--max-nontest-files",
+        type=int,
+        default=None,
+        help=f"Maximum non-test files per wave (default {DEFAULT_MAX_NONTEST_FILES}, or the active scope's)",
+    )
     parser.add_argument("--verification-cmd", default=None, help="Verification command oracle")
     parser.add_argument("--allowed-paths", nargs="*", default=None, help="Explicit allowed path globs")
     parser.add_argument("--locked-tests", nargs="*", default=None, help="Characterization/repro test globs to lock")
     parser.add_argument("--states-count", type=int, default=None, help="Explicit coupled state/branch variable count")
     parser.add_argument("--intent", choices=["fix", "tidy", "mixed"], default="fix", help="Change intent (default: fix)")
-    parser.add_argument("--allow-public-api", action="store_true", help="Permit public API / migration seam changes")
+    parser.add_argument(
+        "--allow-public-api",
+        action="store_true",
+        help="Permit public API / migration seam changes (legacy repos only; ignored with a committed policy)",
+    )
+    parser.add_argument(
+        "--approval",
+        default=None,
+        metavar="TAG",
+        help="Signed annotated tag `lcb-approve <id>` from a policy approver; lifts stop_for_human",
+    )
     parser.add_argument("--pre-pmf", action="store_true", help="Trigger pre-PMF hard stop")
     parser.add_argument("--dry-run", action="store_true", help="Evaluate triage without writing .lcb/scope.json")
     parser.set_defaults(func=_handle_triage)
