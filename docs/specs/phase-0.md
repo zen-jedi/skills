@@ -86,6 +86,17 @@ Without a policy, hook behavior is unchanged.
 
 **Acceptance.** `test_u4_scope_lock.py`. (`scope release --approval` is exercised in U6.)
 
+### P0.U9 Re-triage and lock-tests cannot loosen other scope fields
+
+**Contract.** Applies when a policy exists and a scope is active in a lane other than `stop_for_human`.
+- A writing `triage` carries over every field not given on the command line (`locked_test_paths`, `max_nontest_files`, `verification_cmd`).
+- It exits 3 with `scope_widening_blocked`, leaving `.lcb/scope.json` byte-identical, if it would drop any locked test path, raise `max_nontest_files`, or change a non-null `verification_cmd`. Adding locked paths, lowering the cap, or setting a command where there was none is allowed.
+- `scope lock-tests` may add paths. It may move `locked_tests_base_ref` to a new ref only if every currently locked file is byte-identical between the old base and the new ref; otherwise it exits 3 with `scope_widening_blocked` and leaves the scope unchanged.
+
+**May touch.** `scripts/lib/triage.py`, `scripts/lib/guard.py`, `schemas/scope.schema.json`, `scripts/lib/README.md`, `docs/FOLLOWUPS.md` (remove the two lines this unit resolves), `tests/unit/`.
+
+**Acceptance.** `test_u9_scope_fields.py`.
+
 ### P0.U5 Oracle comes from policy and must execute tests
 
 **Contract.**
