@@ -162,7 +162,7 @@ export default async function lcbOpenCodePlugin(ctx = {}, options = {}) {
         cwd,
         continuationActive: stopNotified.has(sessionID),
       });
-      if (res.decision === "block") {
+      if (res.decision !== "allow") {
         stopNotified.add(sessionID);
         if (typeof ctx?.client?.session?.prompt === "function" && sessionID !== "default") {
           await ctx.client.session

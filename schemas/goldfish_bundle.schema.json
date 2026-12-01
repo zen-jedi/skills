@@ -107,7 +107,7 @@
       }
     },
     "verify_receipt": {
-      "description": "Summary of .lcb/verify_receipt.json without its output; null when absent or unreadable.",
+      "description": "Summary of .lcb/verify_receipt.json without its argv, output or cwd; null when absent or unreadable.",
       "oneOf": [
         {
           "type": "null"
@@ -116,16 +116,46 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
+            "cmd_matches_scope",
             "fresh"
           ],
           "properties": {
-            "cmd": {},
-            "exit_code": {},
-            "passed": {},
-            "tree_hash": {},
-            "head_sha": {},
-            "tests_executed": {},
-            "finished_at": {},
+            "exit_code": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "passed": {
+              "type": "boolean"
+            },
+            "tree_hash": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "head_sha": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tests_executed": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "finished_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "cmd_matches_scope": {
+              "type": "boolean"
+            },
             "fresh": {
               "type": "boolean"
             }

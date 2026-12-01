@@ -150,11 +150,18 @@ _NEXT_GENERIC = (
 )
 
 
+class _Hinted(str):
+    """A deny reason that already ends with a code-written "Next:" hint."""
+
+
 def _with_next(reason: str, hint: str) -> str:
-    """`reason` followed by "Next: <hint>", unless it already says what to do next."""
-    if "Next:" in reason:
+    """`reason` followed by "Next: <hint>", unless `_with_next` already added one.
+
+    The reason may quote agent-controlled text (a path, an error), so "Next:" inside it does not count.
+    """
+    if isinstance(reason, _Hinted):
         return reason
-    return f"{reason.rstrip().rstrip('.')}. Next: {hint}"
+    return _Hinted(f"{reason.rstrip().rstrip('.')}. Next: {hint}")
 
 
 def _record_hint(scope: dict[str, Any] | None) -> str:
@@ -162,6 +169,16 @@ def _record_hint(scope: dict[str, Any] | None) -> str:
     if scope is not None and scope.get("lane") == "stop_for_human":
         return "report it to a human; the scope stopped for human review"
     return "record it in QUIRKS.md"
+
+
+def _quirks_exempt(root: Path, scope: dict[str, Any]) -> bool:
+    """True when a changed QUIRKS.md is exempt from out_of_scope and the cap at stop/commit time.
+
+    Same rules as the pretool: a regular single-link file, not protected by the policy at the scope's base.
+    """
+    if not _is_quirks_log(root, QUIRKS_REL):
+        return False
+    return protected_write_reason(QUIRKS_REL, read_policy_at(root, policy_ref(scope)), root) is None
 
 
 def _is_quirks_log(root: Path, rel: str) -> bool:
@@ -245,12 +262,15 @@ def _resolve_commit_sha(root: Path, ref: str) -> str | None:
     return sha or None
 
 
-def _git_nul_paths(root: Path, args: list[str]) -> set[str]:
+def _git_nul_paths(root: Path, args: list[str], *, skip_tool_caches: bool = False) -> set[str]:
     res = run_git(root, ["-c", "core.quotePath=false", *args])
     if res.returncode != 0 or not res.stdout:
         return set()
     paths: set[str] = set()
     for raw in res.stdout.split("\0"):
+        # Classify git's own `/`-separated path: normalizing first would turn `x\.mypy_cache/` into a cache dir.
+        if skip_tool_caches and is_tool_cache_file(raw):
+            continue
         norm = _normalize_rel(raw)
         if norm and not _is_lcb_path(norm):
             paths.add(norm)
@@ -258,10 +278,11 @@ def _git_nul_paths(root: Path, args: list[str]) -> set[str]:
 
 
 def _collect_working_changes(root: Path) -> set[str]:
-    staged = _git_nul_paths(root, ["diff", "--cached", "--name-only", "-z"])
-    unstaged = _git_nul_paths(root, ["diff", "--name-only", "-z"])
-    untracked = _git_nul_paths(root, ["ls-files", "--others", "--exclude-standard", "-z"])
-    return staged | unstaged | {rel for rel in untracked if not is_tool_cache_file(rel)}
+    # `--no-renames`: a rename names both its old and new path.
+    staged = _git_nul_paths(root, ["diff", "--cached", "--no-renames", "--name-only", "-z"])
+    unstaged = _git_nul_paths(root, ["diff", "--no-renames", "--name-only", "-z"])
+    untracked = _git_nul_paths(root, ["ls-files", "--others", "--exclude-standard", "-z"], skip_tool_caches=True)
+    return staged | unstaged | untracked
 
 
 def _collect_diff_changes(root: Path, ref_spec: str | None) -> set[str]:
@@ -273,7 +294,7 @@ def _collect_diff_changes(root: Path, ref_spec: str | None) -> set[str]:
             return set()
         if _resolve_commit_sha(root, left) is None or _resolve_commit_sha(root, right) is None:
             return set()
-        return _git_nul_paths(root, ["diff", "--name-only", "-z", ref_spec])
+        return _git_nul_paths(root, ["diff", "--no-renames", "--name-only", "-z", ref_spec])
 
     cur_head = head_sha(root)
     if cur_head is None:
@@ -285,7 +306,7 @@ def _collect_diff_changes(root: Path, ref_spec: str | None) -> set[str]:
             code="invalid_base_ref",
             details={"base_ref": ref_spec},
         )
-    return _git_nul_paths(root, ["diff", "--name-only", "-z", f"{ref_spec}..HEAD"])
+    return _git_nul_paths(root, ["diff", "--no-renames", "--name-only", "-z", f"{ref_spec}..HEAD"])
 
 
 def _commands_match(receipt_cmd: Any, scope_cmd: str | None) -> bool:
@@ -791,7 +812,7 @@ def _evaluate_guard(
             and rel not in locked_changed_set
             and resolved_rel not in locked_changed_set
         )
-        is_quirks_log = rel == QUIRKS_REL and _is_quirks_log(root, rel)
+        is_quirks_log = rel == QUIRKS_REL and _quirks_exempt(root, scope)
         if not in_allowed and not is_unmodified_locked_baseline and not is_quirks_log:
             violations.append(
                 {
@@ -818,7 +839,7 @@ def _evaluate_guard(
 
     test_files = [p for p in changed_files if is_test_path(p)]
     nontest_files = [p for p in changed_files if not is_test_path(p)]
-    capped = [p for p in nontest_files if not (p == QUIRKS_REL and _is_quirks_log(root, p))]
+    capped = [p for p in nontest_files if not (p == QUIRKS_REL and _quirks_exempt(root, scope))]
     effective_cap = min(int(scope["max_nontest_files"]), 10)
     if len(capped) > effective_cap:
         violations.append(
@@ -1984,7 +2005,7 @@ def _stdin_error_reason(err: str) -> str:
 
 
 def _state_error_reason(exc: LcbError) -> str:
-    return _with_next(exc.message, _NEXT_BROKEN_STATE)
+    return _with_next(exc.message, _NEXT_BROKEN_STATE)  # appended even when the message has its own hint
 
 
 def _missing_path_reason(tool_name: str) -> str:

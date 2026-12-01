@@ -46,7 +46,8 @@ def is_tool_cache_file(relpath: str) -> bool:
     is not a cache. Inside `__pycache__` only `*.pyc` counts: a `.py` there is importable source.
     Callers apply this to untracked files only; a tracked file in a cache directory always counts.
     """
-    parts = PurePosixPath(str(relpath).replace("\\", "/")).parts
+    # git separates with `/` on every platform; a backslash is part of a name, never a separator.
+    parts = PurePosixPath(str(relpath)).parts
     for idx, part in enumerate(parts[:-1]):
         if part in TOOL_CACHE_DIRS:
             return part != "__pycache__" or (idx == len(parts) - 2 and parts[-1].endswith(".pyc"))

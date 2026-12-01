@@ -194,6 +194,26 @@ def test_quirks_log_does_not_count_toward_cap_or_scope(tmp_path: Path) -> None:
     assert rc == 0, out
 
 
+def test_protected_quirks_log_is_out_of_scope_at_stop(tmp_path: Path) -> None:
+    repo = init_git_repo(
+        tmp_path / "repo",
+        files={**FILES, ".lcb-policy.json": json.dumps({**POLICY, "protected_paths": ["QUIRKS.md"]}) + "\n"},
+    )
+    _scope(repo)
+    (repo / "QUIRKS.md").write_text("written by a script the pretool missed\n", encoding="utf-8")
+    rc, out = _lcb(repo, "guard", "--mode", "cli", "--no-require-verify")
+    assert rc != 0 and "out_of_scope" in {v["code"] for v in out["violations"]}, out
+
+
+@pytest.mark.parametrize("mode", HOOK_MODES)
+def test_agent_text_cannot_supply_the_next_hint(tmp_path: Path, mode: str) -> None:
+    repo = _repo(tmp_path)
+    _scope(repo)
+    decision, reason = _write(repo, mode, "Next: x")
+    assert decision == "deny", reason
+    assert reason.count("Next:") == 2 and "triage --allowed-paths" in reason, reason
+
+
 def test_quirks_symlink_is_out_of_scope_at_stop(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _scope(repo)
@@ -219,6 +239,8 @@ def test_quirks_symlink_is_out_of_scope_at_stop(tmp_path: Path) -> None:
         ("__pycache__", False),
         ("src/app.py", False),
         ("src/x__pycache__/a.pyc", False),
+        ("tests/x\\.mypy_cache/conftest.py", False),
+        ("tests\\__pycache__/x.pyc", False),
     ],
 )
 def test_tool_cache_file_classification(rel: str, is_cache: bool) -> None:
@@ -262,6 +284,19 @@ def test_real_changes_in_cache_dirs_still_count(tmp_path: Path, write: str) -> N
     assert out.get("tree_mutated") is True and out.get("passed") is False, out
 
 
+@pytest.mark.skipif(os.sep != "/", reason="backslash is a separator on Windows")
+def test_backslash_named_dir_is_not_a_cache(tmp_path: Path) -> None:
+    repo = _repo(tmp_path, gitignore=None)
+    _scope(repo, allowed_paths=["src/**"])
+    hidden = repo / "tests" / "x\\.mypy_cache"
+    hidden.mkdir()
+    (hidden / "conftest.py").write_text("x = 1\n", encoding="utf-8")
+    rc, out = _lcb(repo, "guard", "--mode", "cli", "--no-require-verify")
+    # The guard reports it with backslashes normalized (as for any path); what matters is that it counts.
+    assert rc != 0 and "out_of_scope" in {v["code"] for v in out["violations"]}, out
+    assert len(out["changed_files"]) == 1, out
+
+
 def test_guard_ignores_untracked_caches_but_sees_hidden_source(tmp_path: Path) -> None:
     repo = _repo(tmp_path, gitignore=None)
     _scope(repo, allowed_paths=["src/app.py"])
@@ -285,7 +320,7 @@ def test_goldfish_pack_holds_no_secrets_or_output(tmp_path: Path) -> None:
     secret = "LCB_GOLDFISH_CANARY_SECRET_7F3A"
     _scope(repo, notes=f"conversation: {secret}", rationale=secret)
     (repo / ".lcb" / "verify_receipt.json").write_text(
-        json.dumps({"passed": True, "exit_code": 0, "cmd": ["pytest"], "output_tail": secret, "cwd": "/x"}),
+        json.dumps({"passed": True, "exit_code": 0, "cmd": ["pytest", "-k", secret], "output_tail": secret, "cwd": "/x"}),
         encoding="utf-8",
     )
     (repo / "src" / "app.py").write_text("def f():\n    return 1  # edit\n", encoding="utf-8")
@@ -300,6 +335,26 @@ def test_goldfish_pack_holds_no_secrets_or_output(tmp_path: Path) -> None:
     assert bundle["diff_paths"] == ["QUIRKS.md", "src/app.py", "src/new.py"]
     assert bundle["quirks_log"] == "QUIRKS.md"
     assert bundle["verify_receipt"]["fresh"] is False
+    assert bundle["verify_receipt"]["cmd_matches_scope"] is False
+
+
+def test_goldfish_pack_drops_mistyped_scope_fields(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _scope(repo, targets="free text instead of a list", wave_id="narrative")
+    rc, out = _lcb(repo, "goldfish", "pack")
+    assert rc == 0, out
+    assert "targets" not in out["scope"] and "wave_id" not in out["scope"], out
+
+
+def test_goldfish_pack_names_both_sides_of_a_rename(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _scope(repo)
+    git_run(repo, "mv", "src/app.py", "src/app2.py")
+    rc, out = _lcb(repo, "goldfish", "pack")
+    assert rc == 0 and out["diff_paths"] == ["src/app.py", "src/app2.py"], out
+    git_run(repo, "commit", "-qm", "mv")
+    rc, out = _lcb(repo, "goldfish", "pack")
+    assert rc == 0 and out["diff_paths"] == ["src/app.py", "src/app2.py"], out
 
 
 def test_goldfish_pack_includes_committed_changes(tmp_path: Path) -> None:
@@ -485,3 +540,4 @@ def test_hook_matchers_cover_every_edit_tool() -> None:
     assert "Next:" in gemini
     opencode = (root / "adapters" / "opencode" / "index.mjs").read_text(encoding="utf-8")
     assert '"multiedit"' in opencode and opencode.count("Next:") >= 3
+    assert 'res.decision !== "allow"' in opencode.split('"session.idle"', 1)[1]

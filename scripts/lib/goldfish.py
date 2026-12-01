@@ -1,7 +1,9 @@
 """`goldfish pack`: the fresh-context handoff bundle, built only from git and `.lcb/` state (stdlib only).
 
-The bundle names what changed and under which scope; it never copies text an agent wrote (no
-conversation, no command output, no environment), so a fresh reviewer starts from the repository.
+The bundle names what changed and under which scope. It reads no environment and copies no
+conversation, command output or receipt argv (shell-expanded, so it may hold a secret). The only strings
+it copies verbatim are the scope's own fields (target paths, globs, `verification_cmd` as given to
+triage), each type-checked, so a fresh reviewer starts from the repository.
 """
 
 from __future__ import annotations
@@ -25,27 +27,54 @@ from .git_ops import (
     json_emit,
     repo_root,
 )
-from .guard import QUIRKS_REL, _collect_diff_changes, _collect_working_changes, _is_quirks_log
+from .guard import QUIRKS_REL, _collect_diff_changes, _collect_working_changes, _commands_match, _is_quirks_log
 from .triage import SCOPE_REL, read_active_scope
 
 BUNDLE_REL = ".lcb/goldfish_bundle.json"
 RECEIPT_REL = ".lcb/verify_receipt.json"
 BUNDLE_SCHEMA_VERSION = "1.0"
-# Structured scope fields copied into the bundle; anything else in scope.json is left out.
-_SCOPE_FIELDS = (
-    "lane",
-    "base_ref",
-    "targets",
-    "allowed_paths",
-    "locked_test_paths",
-    "locked_tests_base_ref",
-    "max_nontest_files",
-    "verification_cmd",
-    "stop_criteria_triggered",
-    "wave_id",
-)
-# Receipt fields copied into the bundle; `output_tail` (test output) and `cwd` are left out.
-_RECEIPT_FIELDS = ("cmd", "exit_code", "passed", "tree_hash", "head_sha", "tests_executed", "finished_at")
+def _is_str(v: Any) -> bool:
+    return isinstance(v, str)
+
+
+def _is_str_list(v: Any) -> bool:
+    return isinstance(v, list) and all(isinstance(x, str) for x in v)
+
+
+def _is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _opt(check: Any) -> Any:
+    return lambda v: v is None or check(v)
+
+
+# Structured scope fields copied into the bundle, with the type each must have; anything else is left out.
+_SCOPE_FIELDS = {
+    "lane": _is_str,
+    "base_ref": _is_str,
+    "targets": _is_str_list,
+    "allowed_paths": _is_str_list,
+    "locked_test_paths": _is_str_list,
+    "locked_tests_base_ref": _opt(_is_str),
+    "max_nontest_files": _is_int,
+    "verification_cmd": _opt(_is_str),
+    "stop_criteria_triggered": _is_str_list,
+    "wave_id": _opt(_is_int),
+}
+# Receipt fields copied into the bundle; `cmd` (argv), `output_tail` (test output) and `cwd` are left out.
+_RECEIPT_FIELDS = {
+    "exit_code": _opt(_is_int),
+    "passed": lambda v: isinstance(v, bool),
+    "tree_hash": _opt(_is_str),
+    "head_sha": _opt(_is_str),
+    "tests_executed": _opt(_is_int),
+    "finished_at": _opt(_is_str),
+}
+
+
+def _typed(data: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
+    return {key: data[key] for key, check in fields.items() if key in data and check(data[key])}
 
 
 def _active_scope(root: Path) -> dict[str, Any]:
@@ -69,7 +98,7 @@ def _active_scope(root: Path) -> dict[str, Any]:
     return scope
 
 
-def _receipt_summary(root: Path, tree_hash: str) -> dict[str, Any] | None:
+def _receipt_summary(root: Path, tree_hash: str, scope_cmd: Any) -> dict[str, Any] | None:
     path = root / RECEIPT_REL
     if path.is_symlink() or not path.is_file():
         return None
@@ -79,8 +108,11 @@ def _receipt_summary(root: Path, tree_hash: str) -> dict[str, Any] | None:
         return None
     if not isinstance(receipt, dict):
         return None
-    summary = {key: receipt.get(key) for key in _RECEIPT_FIELDS}
-    summary["fresh"] = receipt.get("passed") is True and receipt.get("tree_hash") == tree_hash
+    summary = _typed(receipt, _RECEIPT_FIELDS)
+    summary["cmd_matches_scope"] = _commands_match(receipt.get("cmd"), scope_cmd if _is_str(scope_cmd) else None)
+    summary["fresh"] = (
+        receipt.get("passed") is True and receipt.get("tree_hash") == tree_hash and summary["cmd_matches_scope"]
+    )
     return summary
 
 
@@ -132,8 +164,8 @@ def _handle_goldfish_pack(args: argparse.Namespace) -> int:
         "head_sha": head_sha(root),
         "tree_hash": tree_hash,
         "diff_paths": diff_paths,
-        "scope": {key: scope[key] for key in _SCOPE_FIELDS if key in scope},
-        "verify_receipt": _receipt_summary(root, tree_hash),
+        "scope": _typed(scope, _SCOPE_FIELDS),
+        "verify_receipt": _receipt_summary(root, tree_hash, scope.get("verification_cmd")),
         "quirks_log": QUIRKS_REL if (root / QUIRKS_REL).is_file() and _is_quirks_log(root, QUIRKS_REL) else None,
     }
     _write_bundle(root, bundle)
