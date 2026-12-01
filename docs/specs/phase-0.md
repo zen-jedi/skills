@@ -142,7 +142,7 @@ Without a policy, hook behavior is unchanged.
 
 Any violation exits 3. The shipped workflow `adapters/github-actions/lcb-guard.yml` passes `--run-verify` and no longer passes `--no-require-verify`.
 
-**May touch.** `scripts/lib/guard.py`, `scripts/lib/policy.py`, `adapters/github-actions/lcb-guard.yml`, `schemas/guard_result.schema.json`, `scripts/lib/README.md`, `SUPPORT.md`, `tests/unit/`.
+**May touch.** `scripts/lib/guard.py`, `scripts/lib/policy.py`, `scripts/lib/junit.py`, `adapters/github-actions/lcb-guard.yml`, `schemas/guard_result.schema.json`, `scripts/lib/README.md`, `SUPPORT.md`, `tests/unit/`.
 
 **Acceptance.** `test_u7_ci.py`.
 
