@@ -11,6 +11,7 @@ import shlex
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -497,8 +498,9 @@ def _handle_verify(args: argparse.Namespace) -> int:
     is_pytest = _is_pytest_command(cmd_list)
     tests_executed: int | None = None
     report_error: str | None = None
-    with fresh_report_path(root) as report:
-        run_argv = with_report(cmd_list, report) if is_pytest else cmd_list
+    # Only pytest gets a report directory, so TMPDIR cannot affect other runners.
+    with fresh_report_path(root) if is_pytest else nullcontext() as report:
+        run_argv = with_report(cmd_list, report) if report is not None else cmd_list
         try:
             proc = subprocess.run(
                 run_argv,
@@ -518,7 +520,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
                 code="missing_binary",
                 details={"executable": cmd_list[0], "cmd": cmd_list},
             ) from exc
-        if is_pytest:
+        if report is not None:
             try:
                 tests_executed = executed_tests(report)
             except JUnitReportError as exc:

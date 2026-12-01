@@ -242,6 +242,13 @@ def test_tmpdir_inside_repo_is_refused(tmp_path: Path, run_lcb: Runner) -> None:
     assert out["code"] == "invalid_tmpdir" and "Next:" in out["error"]
     assert list(inside.iterdir()) == []
     assert not (repo / ".lcb" / "verify_receipt.json").exists()
+    # Runners other than pytest need no report, so TMPDIR does not stop them from running.
+    legacy = _repo(tmp_path / "legacy")
+    (legacy / "tmp").mkdir()
+    res = run_lcb("--repo", str(legacy), "verify", "--", PY, "-c", "pass", env={"TMPDIR": str(legacy / "tmp")})
+    out = json.loads(res.stdout)
+    assert "code" not in out, out
+    assert _receipt(legacy)["exit_code"] == 0
 
 
 def test_all_deselected_fails_via_pytest_exit_code(tmp_path: Path, run_lcb: Runner) -> None:
