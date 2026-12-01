@@ -1,4 +1,7 @@
-"""Unit tests for P0.U5: verify commands come from the policy, and pytest must execute tests."""
+"""Unit tests for P0.U5/P0.U10: verify commands come from the policy, and pytest must execute tests.
+
+The executed-test count comes from a JUnit report lcb owns (U10); report parsing is in test_junit.py.
+"""
 
 from __future__ import annotations
 
@@ -14,7 +17,7 @@ import pytest
 
 from conftest import SCHEMAS_DIR, git_run, init_git_repo
 from lib.git_ops import LcbError
-from lib.guard import _is_pytest_command, _pytest_tests_executed
+from lib.guard import _is_pytest_command
 from lib.policy import POLICY_PATH, require_verify_command, verify_command_allowed
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
@@ -82,32 +85,6 @@ def test_is_pytest_command(argv: list[str], expected: bool) -> None:
     assert _is_pytest_command(argv) is expected
 
 
-@pytest.mark.parametrize(
-    ("output", "expected"),
-    [
-        ("..\n2 passed in 0.01s\n", 2),
-        ("=========== 1 passed, 1 skipped, 1 xfailed in 0.05s ===========\n", 2),
-        ("3 failed, 1 passed, 2 warnings in 61.20s (0:01:01)\n", 4),
-        ("1 xpassed, 2 errors in 0.3s\n", 1),
-        ("\n3 tests collected in 0.01s\n", 0),
-        ("========== 1/3 tests collected (2 deselected) in 0.02s ==========\n", 0),
-        ("3 deselected in 0.01s\n", 0),
-        ("no tests ran in 0.01s\n", 0),
-        ("\x1b[32m\x1b[1m1 passed\x1b[0m, \x1b[33m1 skipped\x1b[0m\x1b[32m in 0.05s\x1b[0m\n", 1),
-        # A test printing a fake summary (-s) does not override pytest's own final line.
-        ("99 passed in 1.00s\n.\n1 passed in 0.02s\n", 1),
-        ("2 passed, 2 subtests passed in 0.01s\n", 2),
-        ("1 failed, 1 passed, 1 subtests failed, 2 subtests passed in 0.03s\n", 2),
-        # An unparsable last summary-shaped line does not fall back to an earlier one.
-        ("3 passed in 0.01s\n1 passed, 4 frobbed in 0.02s\n", None),
-        (".s\n", None),
-        ("", None),
-    ],
-)
-def test_pytest_tests_executed(output: str, expected: int | None) -> None:
-    assert _pytest_tests_executed(output) == expected
-
-
 def test_verify_command_prefix_matching() -> None:
     policy = _policy(verify_commands=[["python3", "-m", "pytest"], ["make", "test"]])
     assert verify_command_allowed(["python3", "-m", "pytest", "-q"], policy)
@@ -164,7 +141,7 @@ def test_receipt_records_tests_executed_and_matches_schema(tmp_path: Path, run_l
     rc, out = _verify(run_lcb, legacy, PY, "-c", "pass")
     assert rc == 0, out
     receipt = _receipt(legacy)
-    assert receipt["passed"] is True and receipt["tests_executed"] is None
+    assert receipt["passed"] is True and receipt["tests_executed"] is None and receipt["test_report_error"] is None
     validator.validate(receipt)
 
 
@@ -193,19 +170,78 @@ def test_failing_pytest_is_a_plain_failure_not_empty_oracle(tmp_path: Path, run_
     assert _receipt(repo)["tests_executed"] == 1
 
 
-@pytest.mark.parametrize(
-    "extra",
-    [["--collect-only", "-q"], ["-qq"], ["-p", "no:terminal"]],
-    ids=["collect-only", "qq-no-summary", "no-terminal"],
-)
-def test_empty_oracle_variants(tmp_path: Path, run_lcb: Runner, extra: list[str]) -> None:
+def test_collect_only_is_empty_oracle(tmp_path: Path, run_lcb: Runner) -> None:
     repo = _repo(tmp_path, _policy())
-    rc, out = _verify(run_lcb, repo, *PYTEST, "-p", "no:cacheprovider", *extra, "tests")
+    rc, out = _verify(run_lcb, repo, *PYTEST, "-p", "no:cacheprovider", "--collect-only", "-q", "tests")
     assert rc == 3, out
     assert out["code"] == "empty_oracle"
     assert "Next:" in out["error"]
     receipt = _receipt(repo)
-    assert receipt["passed"] is False and receipt["tests_executed"] == 0
+    assert receipt["passed"] is False and receipt["tests_executed"] == 0 and receipt["test_report_error"] is None
+
+
+@pytest.mark.parametrize("extra", [["-qq"], ["-p", "no:terminal"]], ids=["qq-no-summary", "no-terminal"])
+def test_quiet_stdout_does_not_matter(tmp_path: Path, run_lcb: Runner, extra: list[str]) -> None:
+    # U10 changed this from empty_oracle: the count comes from the JUnit report, not the summary line.
+    repo = _repo(tmp_path, _policy())
+    rc, out = _verify(run_lcb, repo, *PYTEST, "-p", "no:cacheprovider", *extra, "tests")
+    assert rc == 0, out
+    assert _receipt(repo)["tests_executed"] == 2
+
+
+# A test module that rewrites lcb's report at process exit (after pytest wrote it).
+_TAMPER = (
+    "import atexit, os, sys\n\n\n"
+    "def _tamper():\n"
+    "    for arg in sys.argv:\n"
+    "        if arg.startswith('--junitxml='):\n"
+    "            path = arg.split('=', 1)[1]\n"
+    "            {action}\n\n\n"
+    "atexit.register(_tamper)\n\n\n"
+    "def test_one():\n"
+    "    assert True\n"
+)
+
+
+@pytest.mark.parametrize(
+    "action",
+    ["os.remove(path)", "open(path, 'w').write('<testsuites><testsuite tests=')"],
+    ids=["deleted", "malformed"],
+)
+def test_missing_or_bad_report_fails_closed(tmp_path: Path, run_lcb: Runner, action: str) -> None:
+    repo = _repo(tmp_path, _policy())
+    (repo / "tests" / "test_app.py").write_text(_TAMPER.format(action=action), encoding="utf-8")
+    rc, out = _verify(run_lcb, repo, *PYTEST, "-q", "-p", "no:cacheprovider", "tests")
+    assert rc == 3, out
+    assert out["code"] == "empty_oracle" and "JUnit report" in out["error"]
+    receipt = _receipt(repo)
+    assert receipt["passed"] is False and receipt["exit_code"] == 0
+    assert receipt["tests_executed"] is None and receipt["test_report_error"]
+
+
+def test_report_lives_outside_repo_and_overrides_user_junitxml(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path, _policy())
+    fake = repo / "fake.xml"
+    fake.write_text('<testsuite tests="99" skipped="0"/>', encoding="utf-8")
+    rc, out = _verify(run_lcb, repo, *PYTEST, "-q", "-p", "no:cacheprovider", f"--junitxml={fake}", "tests")
+    assert rc == 0, out
+    receipt = _receipt(repo)
+    assert receipt["tests_executed"] == 2
+    assert receipt["cmd"][-1] == "tests"  # the receipt records the command as given, without lcb's flag
+    assert fake.read_text(encoding="utf-8") == '<testsuite tests="99" skipped="0"/>'
+    assert not receipt["tree_mutated"]
+
+
+def test_tmpdir_inside_repo_is_refused(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path, _policy())
+    inside = repo / "tmp"
+    inside.mkdir()
+    res = run_lcb("--repo", str(repo), "verify", "--", *PYTEST, "-q", "tests", env={"TMPDIR": str(inside)})
+    assert res.returncode == 2, res.stdout
+    out = json.loads(res.stdout)
+    assert out["code"] == "invalid_tmpdir" and "Next:" in out["error"]
+    assert list(inside.iterdir()) == []
+    assert not (repo / ".lcb" / "verify_receipt.json").exists()
 
 
 def test_all_deselected_fails_via_pytest_exit_code(tmp_path: Path, run_lcb: Runner) -> None:

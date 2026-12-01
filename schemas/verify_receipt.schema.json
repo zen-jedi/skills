@@ -73,7 +73,11 @@
     "tests_executed": {
       "type": ["integer", "null"],
       "minimum": 0,
-      "description": "Tests the runner executed (pytest: passed+failed+xfailed+xpassed); null for runners lcb does not recognize."
+      "description": "Tests the runner executed. pytest: sum of tests - skipped over the suites of a JUnit report lcb asked for (xfails count as skipped); null for runners lcb does not recognize, and for pytest when the report is missing or unreadable."
+    },
+    "test_report_error": {
+      "type": ["string", "null"],
+      "description": "Why the pytest JUnit report could not be used (missing, malformed); null when it was read or the runner is not pytest. A non-null value means passed is false."
     },
     "env_removed": {
       "type": "array",

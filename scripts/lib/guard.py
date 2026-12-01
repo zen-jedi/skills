@@ -30,6 +30,7 @@ from .git_ops import (
     repo_root,
     run_git,
 )
+from .junit import JUnitReportError, executed_tests, fresh_report_path, with_report
 from .policy import (
     inline_write_regex,
     policy_ref,
@@ -430,14 +431,6 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
 _PYTHON_EXE_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?w?(?:\.exe)?$", re.IGNORECASE)
 # `python -<flags>m <module>`: flags that take no argument may be bundled before `m`.
 _PYTHON_BUNDLED_M_RE = re.compile(r"^-[bBdEhiIOPqRsSuvx]*m(.*)$")
-_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-_PYTEST_SUMMARY_RE = re.compile(r"^=*\s*(?P<body>.+?)\s+in\s+\d+(?:\.\d+)?s(?:\s+\([\d:]+\))?\s*=*$")
-# "N word" or "N subtests word" (pytest 9 / pytest-subtests: `2 passed, 2 subtests passed in 0.01s`).
-_PYTEST_COUNT_RE = re.compile(r"^(\d+)\s+(subtests\s+)?([a-z]+)$")
-_PYTEST_EXECUTED_WORDS = frozenset({"passed", "failed", "xfailed", "xpassed"})
-_PYTEST_SUMMARY_WORDS = _PYTEST_EXECUTED_WORDS | {
-    "skipped", "deselected", "error", "errors", "warning", "warnings", "rerun", "reruns",
-}
 # Environment that changes what pytest runs without showing in argv; dropped under a policy.
 _PYTEST_ENV_OVERRIDES = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
 
@@ -465,33 +458,6 @@ def _is_pytest_command(argv: list[str]) -> bool:
             return False
         i += 1
     return False
-
-
-def _pytest_tests_executed(output: str) -> int | None:
-    """Tests pytest ran (passed + failed + xfailed + xpassed) from its last summary line, or None.
-
-    Only the last summary-shaped line is read; if it does not parse, the result is None rather than
-    an earlier line (which could be test output). Subtest counts are recognized but not added: the
-    tests that hold them are already counted. Collection-only (`N tests collected`), `no tests ran`
-    and all-deselected summaries count as 0.
-    """
-    for raw in reversed(output.splitlines()):
-        line = _ANSI_RE.sub("", raw).strip()
-        match = _PYTEST_SUMMARY_RE.match(line)
-        if not match:
-            continue
-        body = match.group("body")
-        if body.startswith("no tests ran") or "collected" in body:
-            return 0
-        executed = 0
-        for part in body.split(","):
-            count = _PYTEST_COUNT_RE.match(part.strip())
-            if not count or count.group(3) not in _PYTEST_SUMMARY_WORDS:
-                return None
-            if not count.group(2) and count.group(3) in _PYTEST_EXECUTED_WORDS:
-                executed += int(count.group(1))
-        return executed
-    return None
 
 
 def _handle_verify(args: argparse.Namespace) -> int:
@@ -527,25 +493,36 @@ def _handle_verify(args: argparse.Namespace) -> int:
     started_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     t0 = time.monotonic()
 
-    try:
-        proc = subprocess.run(
-            cmd_list,
-            cwd=str(root),
-            env=run_env,
-            shell=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-    except FileNotFoundError as exc:
-        raise LcbError(
-            f"Verification executable not found: {cmd_list[0]}",
-            EXIT_MISSING_BINARY,
-            code="missing_binary",
-            details={"executable": cmd_list[0], "cmd": cmd_list},
-        ) from exc
+    # pytest: count executed tests from a JUnit report lcb owns, never from stdout (test code controls it).
+    is_pytest = _is_pytest_command(cmd_list)
+    tests_executed: int | None = None
+    report_error: str | None = None
+    with fresh_report_path(root) as report:
+        run_argv = with_report(cmd_list, report) if is_pytest else cmd_list
+        try:
+            proc = subprocess.run(
+                run_argv,
+                cwd=str(root),
+                env=run_env,
+                shell=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise LcbError(
+                f"Verification executable not found: {cmd_list[0]}",
+                EXIT_MISSING_BINARY,
+                code="missing_binary",
+                details={"executable": cmd_list[0], "cmd": cmd_list},
+            ) from exc
+        if is_pytest:
+            try:
+                tests_executed = executed_tests(report)
+            except JUnitReportError as exc:
+                report_error = str(exc)
 
     duration_ms = round((time.monotonic() - t0) * 1000.0, 3)
     finished_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -554,13 +531,10 @@ def _handle_verify(args: argparse.Namespace) -> int:
     passed = (proc.returncode == 0) and (not tree_mutated or bool(args.allow_tree_mutation))
 
     # Empty oracle: a recognized runner that exits 0 without executing a test proves nothing.
-    tests_executed: int | None = None
-    summary_found = False
-    if _is_pytest_command(cmd_list):
-        parsed = _pytest_tests_executed(proc.stdout or "")
-        summary_found = parsed is not None
-        tests_executed = parsed if parsed is not None else 0
-    empty_oracle = proc.returncode == 0 and tests_executed == 0
+    # A missing or unreadable report fails closed (and is an empty oracle when the command exited 0).
+    if report_error is not None:
+        passed = False
+    empty_oracle = proc.returncode == 0 and is_pytest and (report_error is not None or tests_executed == 0)
     if empty_oracle:
         passed = False
 
@@ -589,6 +563,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
         "finished_at": finished_at,
         "duration_ms": duration_ms,
         "tests_executed": tests_executed,
+        "test_report_error": report_error,
         "env_removed": env_removed,
         "output_tail": output_tail,
     }
@@ -597,18 +572,21 @@ def _handle_verify(args: argparse.Namespace) -> int:
     receipt_file.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
     if empty_oracle:
-        why = "ran no tests" if summary_found else "printed no recognizable summary line (-qq, -p no:terminal?)"
+        if report_error is None:
+            why = "its JUnit report shows no executed test (all skipped, xfail, or none collected)"
+        else:
+            why = f"left no usable JUnit report ({report_error})"
         raise LcbError(
             f"Empty oracle: the verification command exited 0 but pytest {why}. "
-            "Next: run a command that executes at least one test, without --collect-only or a -k/-m "
-            "filter that deselects everything.",
+            "Next: run a command that executes at least one test, without --collect-only, -p no:junitxml, "
+            "or a -k/-m filter that deselects everything.",
             EXIT_POLICY_FAIL,
             code="empty_oracle",
             details={
                 "receipt_path": _rel_display(root, receipt_file),
                 "cmd": cmd_list,
                 "tests_executed": tests_executed,
-                "summary_found": summary_found,
+                "test_report_error": report_error,
                 "output_tail": output_tail[-1000:],
             },
         )
