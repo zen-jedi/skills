@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .approval import approval_id, approved_targets, verify_approval
 from .git_ops import (
     EXIT_CLI_ERROR,
     EXIT_MISSING_BINARY,
@@ -34,6 +35,7 @@ from .git_ops import (
 from .junit import JUnitReportError, executed_tests, fresh_report_path, with_report
 from .policy import (
     inline_write_regex,
+    is_policy_path,
     policy_ref,
     protected_tracked_files,
     protected_write_reason,
@@ -392,19 +394,34 @@ def _hidden_tracked_changes(root: Path) -> list[str]:
     return hidden
 
 
+def _scope_request_id(scope: dict[str, Any]) -> str:
+    """The approval id of the request that created `scope` (its base_ref and targets); "" when unknown."""
+    base, targets = scope.get("base_ref"), scope.get("targets")
+    if not isinstance(base, str) or not isinstance(targets, list) or not all(isinstance(t, str) for t in targets):
+        return ""
+    return approval_id(base, targets)
+
+
 def _handle_scope_release(args: argparse.Namespace) -> int:
-    """Delete the active scope and its receipt: only from a releasable lane and a clean tracked tree."""
+    """Delete the active scope and its receipt: from a releasable lane, or with a verified human approval
+    for the scope's request, and only on a clean tracked tree."""
     root = repo_root(args.repo)
     scope = read_active_scope(root)
+    approval: dict[str, str] | None = None
     if scope is not None:
         lane = scope.get("lane")
         if lane not in RELEASABLE_LANES:
-            raise LcbError(
-                f"The active scope ({SCOPE_REL}, lane {lane!r}) stopped for a human; releasing it requires "
-                "a human approval.",
-                EXIT_STOP_FOR_HUMAN,
-                code="approval_required",
-                details={"lane": lane, "scope_path": SCOPE_REL},
+            if args.approval is None:
+                raise LcbError(
+                    f"The active scope ({SCOPE_REL}, lane {lane!r}) stopped for a human; releasing it requires "
+                    "a human approval. Next: a human signs the approval_request from `triage --dry-run` "
+                    "(`git tag -s -m \"lcb-approve <id>\" <tag>`), then run `scope release --approval <tag>`.",
+                    EXIT_STOP_FOR_HUMAN,
+                    code="approval_required",
+                    details={"lane": lane, "scope_path": SCOPE_REL},
+                )
+            approval = verify_approval(
+                root, read_policy_at(root, policy_ref(scope)), args.approval, _scope_request_id(scope)
             )
         dirty = sorted(set(_dirty_status_paths(root, untracked=False)) | set(_hidden_tracked_changes(root)))
         if dirty:
@@ -422,10 +439,10 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
         if path.is_symlink() or path.is_file():
             path.unlink()
             removed.append(rel)
-    json_emit(
-        {"ok": True, "released": scope is not None, "removed": removed},
-        pretty=bool(getattr(args, "pretty", False)),
-    )
+    result: dict[str, Any] = {"ok": True, "released": scope is not None, "removed": removed}
+    if approval is not None:
+        result["approval"] = approval
+    json_emit(result, pretty=bool(getattr(args, "pretty", False)))
     return EXIT_OK
 
 
@@ -965,8 +982,10 @@ def _check_proposed_write(
         return f"Direct modification of internal LCB state path '{rel}' is blocked; use scripts/lcb.py"
 
     protected = protected_write_reason(rel, policy, root)
-    if protected is not None or scope is None:
+    if protected is not None and not _approved_protected_write(root, scope, policy, rel):
         return protected
+    if scope is None:
+        return None
 
     if scope.get("lane") == "stop_for_human":
         return "LCB scope lane is stop_for_human; all file modifications are blocked."
@@ -991,6 +1010,23 @@ def _check_proposed_write(
         return f"Blocked write: existing modified non-test files ({len(existing_nontest)}) exceed cap {effective_cap}"
 
     return None
+
+
+def _approved_protected_write(
+    root: Path, scope: dict[str, Any] | None, policy: dict[str, Any] | None, rel: str
+) -> bool:
+    """True when `rel` is exactly one of the scope's approved targets and the approval tag verifies now.
+
+    Never true for the policy file. The tag is re-verified on every call, so deleting or moving it
+    revokes the permission.
+    """
+    norm = _normalize_rel(rel)
+    record = scope.get("approval") if scope is not None else None
+    if not isinstance(record, dict) or not isinstance(record.get("targets"), list) or is_policy_path(norm):
+        return False
+    if norm not in {_normalize_rel(str(t)) for t in record["targets"]}:
+        return False
+    return norm in approved_targets(root, scope, policy)
 
 
 _GIT_VALUE_OPTS = frozenset(
@@ -2051,6 +2087,12 @@ def register_subparsers(subparsers: Any) -> None:
     scope_release = scope_sub.add_parser(
         "release",
         help="Delete .lcb/scope.json and .lcb/verify_receipt.json (clean tracked tree; not in stop_for_human)",
+    )
+    scope_release.add_argument(
+        "--approval",
+        default=None,
+        metavar="TAG",
+        help="Signed annotated tag `lcb-approve <id>` from a policy approver (required in stop_for_human)",
     )
     scope_release.set_defaults(func=_handle_scope_release)
 

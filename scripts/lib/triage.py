@@ -1422,11 +1422,13 @@ def read_active_scope(root: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else {}
 
 
-def _guarded_active_scope(root: Path) -> dict[str, Any] | None:
+def _guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[str, Any] | None:
     """The active scope a writing triage must not lift or widen, or None (no scope, or no policy).
 
     The policy is read from the scope's base_ref (HEAD when the scope is unreadable). Without a
-    policy the repo runs in legacy mode and re-triage may rewrite the scope as before.
+    policy the repo runs in legacy mode and re-triage may rewrite the scope as before. A
+    `stop_for_human` scope is replaced only by a triage that carries `--approval`; the caller must
+    verify that approval before writing.
     """
     from .policy import policy_ref, read_policy_at  # local import: policy imports this module
 
@@ -1434,6 +1436,8 @@ def _guarded_active_scope(root: Path) -> dict[str, Any] | None:
     if scope is None or read_policy_at(root, policy_ref(scope or None)) is None:
         return None
     lane = scope.get("lane")
+    if lane == "stop_for_human" and approval_given:
+        return None
     allowed = scope.get("allowed_paths")
     locked = scope.get("locked_test_paths")
     cap = scope.get("max_nontest_files")
@@ -1450,7 +1454,8 @@ def _guarded_active_scope(root: Path) -> dict[str, Any] | None:
     if lane not in RELEASABLE_LANES or not well_formed:
         raise LcbError(
             f"The active scope ({SCOPE_REL}, lane {lane!r}) is locked; re-running triage cannot lift it. "
-            "A human must approve it; `triage --dry-run` still reports the assessment.",
+            "Next: a human signs the approval_request from `triage --dry-run` (`git tag -s -m "
+            "\"lcb-approve <id>\" <tag>`), then run triage again with --approval <tag>.",
             EXIT_POLICY_FAIL,
             code="scope_locked",
             details={"lane": lane, "scope_path": SCOPE_REL},
@@ -1539,7 +1544,7 @@ def _handle_triage(args: argparse.Namespace) -> int:
     if args.max_nontest_files is not None and args.max_nontest_files < 0:
         raise LcbError("--max-nontest-files must be >= 0", EXIT_CLI_ERROR, code="invalid_argument")
 
-    active_scope = None if args.dry_run else _guarded_active_scope(root)
+    active_scope = None if args.dry_run else _guarded_active_scope(root, approval_given=args.approval is not None)
     carried = _carry_over_scope_fields(args, active_scope)
     current_head = head_sha(root)
     scope_base_ref, resolved_base = _resolve_base_ref(root, args.base_ref)
@@ -1559,6 +1564,22 @@ def _handle_triage(args: argparse.Namespace) -> int:
     target_files, auto_allowed_globs, warnings, planned_targets = _resolve_targets(
         root, list(args.targets), repo_files
     )
+
+    from .approval import approval_request, verify_approval  # local import: approval imports this module
+    from .policy import read_policy_at as _read_policy_at  # local import: policy imports this module
+
+    # Equal to HEAD's policy unless --dry-run skipped the match check; either one turns legacy mode off.
+    policy = _read_policy_at(root, scope_base_ref) or _read_policy_at(root, "HEAD")
+    request = approval_request(scope_base_ref, target_files)
+    approval = None
+    if args.approval is not None:
+        approval = verify_approval(root, policy, args.approval, request["id"])
+    allow_public_api = bool(args.allow_public_api) and policy is None
+    if args.allow_public_api and policy is not None:
+        warnings.append(
+            "--allow-public-api is ignored: .lcb-policy.json is committed, so only a signed approval "
+            "(--approval <tag>) lifts a stop."
+        )
 
     commits = _parse_git_log_commits(root, resolved_base, args.since_commits, target_files=target_files)
     raw_churn, source_churn, hotspot_percentile, temporal_coupling = _compute_churn_and_coupling(
@@ -1626,7 +1647,7 @@ def _handle_triage(args: argparse.Namespace) -> int:
     # 5. public_api_or_migration_seam (hard stop -> exit 4 unless --allow-public-api)
     touches_migration = any(_is_migration_path(t) for t in target_files)
     high_fan_in = int(fan_in["max_external_packages"]) >= 2
-    if (touches_migration or high_fan_in) and not args.allow_public_api:
+    if (touches_migration or high_fan_in) and not allow_public_api:
         stop_criteria.append("public_api_or_migration_seam")
         hard_stop = True
 
@@ -1652,8 +1673,8 @@ def _handle_triage(args: argparse.Namespace) -> int:
             f"Impacted non-test files ({len(impacted_nontest)}) exceed wave cap ({effective_cap}); split into waves."
         )
 
-    # Select lane.
-    if hard_stop:
+    # Select lane. A verified human approval for exactly these targets at this base lifts the stop.
+    if hard_stop and approval is None:
         lane = "stop_for_human"
     elif len(packages) >= 2 or len(impacted_nontest) > 3:
         lane = "wave"
@@ -1704,7 +1725,10 @@ def _handle_triage(args: argparse.Namespace) -> int:
         "created_at": _utc_now_iso(),
         "stop_criteria_triggered": stop_criteria,
         "wave_id": 1 if lane == "wave" else None,
+        "targets": target_files,
     }
+    if approval is not None:
+        scope_payload["approval"] = {**approval, "targets": target_files}
 
     if active_scope is not None:
         loosened = _loosened_fields(active_scope, locked_tests, effective_cap, verification_cmd)
@@ -1760,6 +1784,10 @@ def _handle_triage(args: argparse.Namespace) -> int:
         "scope": scope_payload,
         "dry_run": bool(args.dry_run),
     }
+    if lane == "stop_for_human":
+        result["approval_request"] = request
+    if approval is not None:
+        result["approval"] = approval
     json_emit(result, pretty=bool(getattr(args, "pretty", False)))
     return exit_code
 
@@ -1786,7 +1814,17 @@ def register_subparsers(subparsers: Any) -> None:
     parser.add_argument("--locked-tests", nargs="*", default=None, help="Characterization/repro test globs to lock")
     parser.add_argument("--states-count", type=int, default=None, help="Explicit coupled state/branch variable count")
     parser.add_argument("--intent", choices=["fix", "tidy", "mixed"], default="fix", help="Change intent (default: fix)")
-    parser.add_argument("--allow-public-api", action="store_true", help="Permit public API / migration seam changes")
+    parser.add_argument(
+        "--allow-public-api",
+        action="store_true",
+        help="Permit public API / migration seam changes (legacy repos only; ignored with a committed policy)",
+    )
+    parser.add_argument(
+        "--approval",
+        default=None,
+        metavar="TAG",
+        help="Signed annotated tag `lcb-approve <id>` from a policy approver; lifts stop_for_human",
+    )
     parser.add_argument("--pre-pmf", action="store_true", help="Trigger pre-PMF hard stop")
     parser.add_argument("--dry-run", action="store_true", help="Evaluate triage without writing .lcb/scope.json")
     parser.set_defaults(func=_handle_triage)

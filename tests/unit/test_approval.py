@@ -1,0 +1,233 @@
+"""Unit tests for P0.U6: signed `lcb-approve <id>` tags replace `--allow-public-api` under a policy."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from conftest import git_run, init_git_repo
+from lib.approval import approval_id
+from lib.git_ops import EXIT_OK, EXIT_POLICY_FAIL, EXIT_STOP_FOR_HUMAN
+
+Runner = Callable[..., subprocess.CompletedProcess[str]]
+SCOPE = Path(".lcb") / "scope.json"
+TARGET = "migrations/001.sql"
+
+pytestmark = pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="approval signing needs ssh-keygen")
+
+
+def _keypair(tmp_path: Path, name: str) -> Path:
+    key = tmp_path / f"{name}_key"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", str(key)], check=True)
+    return key
+
+
+def _pub(key: Path) -> str:
+    return key.with_name(key.name + ".pub").read_text(encoding="utf-8").strip()
+
+
+def _repo(tmp_path: Path, approver: Path | None) -> Path:
+    files = {
+        "README.md": "# r\n",
+        "src/app.py": "x = 1\n",
+        "tests/test_app.py": "def test_x():\n    assert True\n",
+        TARGET: "create table t (id int);\n",
+        "migrations/002.sql": "create table u (id int);\n",
+    }
+    if approver is not None:
+        policy = {
+            "schema_version": "1.0",
+            "verify_commands": [["pytest"]],
+            "ci_commands": [["pytest"]],
+            "protected_paths": ["migrations/**"],
+            "locked_tests": [],
+            "approvers": [f"human@example.com {_pub(approver)}"],
+        }
+        files[".lcb-policy.json"] = json.dumps(policy) + "\n"
+    repo = init_git_repo(tmp_path / "repo", files=files)
+    git_run(repo, "config", "tag.gpgsign", "false")
+    return repo
+
+
+def _sign(repo: Path, key: Path, tag: str, message: str) -> None:
+    git_run(repo, "-c", "gpg.format=ssh", "-c", f"user.signingkey={key}.pub", "tag", "-s", "-m", message, tag)
+
+
+def _lcb(run_lcb: Runner, repo: Path, *args: str) -> tuple[int, dict[str, Any]]:
+    res = run_lcb("--repo", str(repo), *args)
+    return res.returncode, (json.loads(res.stdout) if res.stdout.strip() else {})
+
+
+def _triage(run_lcb: Runner, repo: Path, *extra: str, targets: tuple[str, ...] = (TARGET,)) -> tuple[int, dict[str, Any]]:
+    return _lcb(run_lcb, repo, "triage", "--targets", *targets, "--verification-cmd", "pytest", *extra)
+
+
+def _hook(run_lcb: Runner, repo: Path, tool: str, tool_input: dict[str, Any]) -> str:
+    payload = json.dumps({"cwd": str(repo), "tool_name": tool, "tool_input": tool_input})
+    res = run_lcb("--repo", str(repo), "guard", "--mode", "hook-zcode-pretool", stdin=payload)
+    return json.loads(res.stdout)["hookSpecificOutput"]["permissionDecision"]
+
+
+def _write(run_lcb: Runner, repo: Path, rel: str) -> str:
+    return _hook(run_lcb, repo, "Write", {"file_path": rel, "content": "x\n"})
+
+
+def _approved(run_lcb: Runner, repo: Path, human: Path, tag: str = "lcb-approve/ok") -> dict[str, Any]:
+    rc, out = _triage(run_lcb, repo)
+    assert rc == EXIT_STOP_FOR_HUMAN, out
+    _sign(repo, human, tag, out["approval_request"]["message"])
+    rc, out = _triage(run_lcb, repo, "--approval", tag)
+    assert rc == EXIT_OK, out
+    return out
+
+
+def test_approval_id_binds_base_and_sorted_targets() -> None:
+    base = "a" * 40
+    assert approval_id(base, ["b", "a"]) == approval_id(base, ["a", "b", "./a"])
+    assert approval_id(base, ["a"]) != approval_id(base, ["a", "b"])
+    assert approval_id(base, ["a"]) != approval_id("b" * 40, ["a"])
+    assert len(approval_id(base, ["a"])) >= 16
+
+
+def test_stop_result_and_scope_carry_the_request(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path, _keypair(tmp_path, "human"))
+    rc, out = _triage(run_lcb, repo)
+    assert rc == EXIT_STOP_FOR_HUMAN, out
+    req = out["approval_request"]
+    assert req["message"] == f"lcb-approve {req['id']}"
+    scope = json.loads((repo / SCOPE).read_text(encoding="utf-8"))
+    assert req["id"] == approval_id(scope["base_ref"], scope["targets"])
+
+
+@pytest.mark.parametrize("attack", ["allowed_signers", "ssh_program"])
+def test_repo_config_cannot_make_an_agent_signature_valid(tmp_path: Path, run_lcb: Runner, attack: str) -> None:
+    """Each rogue setting alone makes plain `git verify-tag` pass; lcb must override it."""
+    human, agent = _keypair(tmp_path, "human"), _keypair(tmp_path, "agent")
+    repo = _repo(tmp_path, human)
+    rc, out = _triage(run_lcb, repo)
+    assert rc == EXIT_STOP_FOR_HUMAN, out
+    _sign(repo, agent, "lcb-approve/rogue", out["approval_request"]["message"])
+    if attack == "allowed_signers":
+        rogue = tmp_path / "rogue_signers"
+        rogue.write_text(f"human@example.com {_pub(agent)}\n", encoding="utf-8")
+        git_run(repo, "config", "gpg.ssh.allowedSignersFile", str(rogue))
+    else:
+        fake = tmp_path / "fake-ssh-keygen"
+        fake.write_text('#!/bin/sh\necho \'Good "git" signature for human@example.com with ED25519 key SHA256:x\'\n',
+                        encoding="utf-8")
+        fake.chmod(0o755)
+        git_run(repo, "config", "gpg.ssh.program", str(fake))
+    signers = tmp_path / "policy_signers"
+    signers.write_text(f"human@example.com {_pub(human)}\n", encoding="utf-8")
+    plain = git_run(repo, "-c", f"gpg.ssh.allowedSignersFile={signers}", "verify-tag", "lcb-approve/rogue", check=False)
+    if attack == "allowed_signers":  # repo config wins over nothing; lcb's -c must win over repo config
+        plain = git_run(repo, "verify-tag", "lcb-approve/rogue", check=False)
+    assert plain.returncode == 0, f"the attack must fool plain git: {plain.stderr}"
+    before = (repo / SCOPE).read_bytes()
+    rc, out = _triage(run_lcb, repo, "--approval", "lcb-approve/rogue")
+    assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "approval_invalid"), out
+    assert (repo / SCOPE).read_bytes() == before
+
+
+def test_lightweight_and_missing_tags_are_invalid(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path, _keypair(tmp_path, "human"))
+    _triage(run_lcb, repo)
+    git_run(repo, "tag", "lcb-approve/light")
+    for tag in ("lcb-approve/light", "lcb-approve/none", "--help", "refs/tags/lcb-approve/light"):
+        rc, out = _triage(run_lcb, repo, f"--approval={tag}")
+        assert (rc, out.get("code")) == (EXIT_POLICY_FAIL, "approval_invalid"), (tag, out)
+
+
+def test_approved_target_is_writable_but_nothing_else_protected(tmp_path: Path, run_lcb: Runner) -> None:
+    human = _keypair(tmp_path, "human")
+    repo = _repo(tmp_path, human)
+    out = _approved(run_lcb, repo, human)
+    assert out["scope"]["approval"]["targets"] == [TARGET]
+    assert _write(run_lcb, repo, TARGET) == "allow"
+    assert _hook(run_lcb, repo, "Bash", {"command": f"echo x > {TARGET}"}) == "allow"
+    assert _write(run_lcb, repo, "migrations/002.sql") == "deny"
+    assert _hook(run_lcb, repo, "Bash", {"command": "rm -rf migrations"}) == "deny"
+    assert _write(run_lcb, repo, ".lcb-policy.json") == "deny"
+
+
+def test_tampered_scope_voids_the_approval(tmp_path: Path, run_lcb: Runner) -> None:
+    human = _keypair(tmp_path, "human")
+    repo = _repo(tmp_path, human)
+    _approved(run_lcb, repo, human)
+    scope = json.loads((repo / SCOPE).read_text(encoding="utf-8"))
+    scope["approval"]["targets"].append("migrations/002.sql")
+    scope["targets"].append("migrations/002.sql")
+    scope["allowed_paths"].append("migrations/002.sql")
+    (repo / SCOPE).write_text(json.dumps(scope), encoding="utf-8")
+    assert _write(run_lcb, repo, "migrations/002.sql") == "deny"
+    assert _write(run_lcb, repo, TARGET) == "deny"
+
+
+def test_moved_tag_revokes_the_approval(tmp_path: Path, run_lcb: Runner) -> None:
+    human = _keypair(tmp_path, "human")
+    repo = _repo(tmp_path, human)
+    _approved(run_lcb, repo, human)
+    assert _write(run_lcb, repo, TARGET) == "allow"
+    git_run(repo, "tag", "-f", "-a", "-m", "something else", "lcb-approve/ok")
+    assert _write(run_lcb, repo, TARGET) == "deny"
+
+
+def test_policy_file_target_is_never_unlocked(tmp_path: Path, run_lcb: Runner) -> None:
+    human = _keypair(tmp_path, "human")
+    repo = _repo(tmp_path, human)
+    rc, out = _triage(run_lcb, repo, "--dry-run", targets=(".lcb-policy.json",))
+    req_id = approval_id(out["base_ref"], out["targets"])
+    _sign(repo, human, "lcb-approve/policy", f"lcb-approve {req_id}")
+    rc, out = _triage(run_lcb, repo, "--approval", "lcb-approve/policy", targets=(".lcb-policy.json",))
+    assert rc == EXIT_OK, out
+    assert out["scope"]["approval"]["targets"] == [".lcb-policy.json"]
+    assert _write(run_lcb, repo, ".lcb-policy.json") == "deny"
+
+
+@pytest.mark.parametrize("case", ["agent", "other_request"])
+def test_release_rejects_invalid_approval(tmp_path: Path, run_lcb: Runner, case: str) -> None:
+    human, agent = _keypair(tmp_path, "human"), _keypair(tmp_path, "agent")
+    repo = _repo(tmp_path, human)
+    rc, out = _triage(run_lcb, repo)
+    assert rc == EXIT_STOP_FOR_HUMAN, out
+    if case == "agent":
+        _sign(repo, agent, "lcb-approve/r", out["approval_request"]["message"])
+    else:
+        other = approval_id(out["base_ref"], ["migrations/002.sql"])
+        _sign(repo, human, "lcb-approve/r", f"lcb-approve {other}")
+    before = (repo / SCOPE).read_bytes()
+    rc, out = _lcb(run_lcb, repo, "scope", "release", "--approval", "lcb-approve/r")
+    assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "approval_invalid"), out
+    assert (repo / SCOPE).read_bytes() == before
+
+
+def test_release_with_approval_still_requires_clean_tree(tmp_path: Path, run_lcb: Runner) -> None:
+    human = _keypair(tmp_path, "human")
+    repo = _repo(tmp_path, human)
+    rc, out = _triage(run_lcb, repo)
+    _sign(repo, human, "lcb-approve/r", out["approval_request"]["message"])
+    (repo / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+    rc, out = _lcb(run_lcb, repo, "scope", "release", "--approval", "lcb-approve/r")
+    assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "release_requires_clean_tree"), out
+    assert (repo / SCOPE).exists()
+
+
+def test_legacy_repo_keeps_allow_public_api(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path, None)
+    rc, out = _triage(run_lcb, repo)
+    assert rc == EXIT_STOP_FOR_HUMAN, out
+    rc, out = _triage(run_lcb, repo, "--allow-public-api")
+    assert rc == EXIT_OK, out
+
+
+def test_policy_ignores_allow_public_api_with_warning(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path, _keypair(tmp_path, "human"))
+    rc, out = _triage(run_lcb, repo, "--allow-public-api", "--dry-run")
+    assert rc == EXIT_STOP_FOR_HUMAN, out
+    assert any("--allow-public-api is ignored" in w for w in out["warnings"]), out

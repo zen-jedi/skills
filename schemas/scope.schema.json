@@ -35,7 +35,10 @@
       }
     },
     "locked_tests_base_ref": {
-      "type": ["string", "null"],
+      "type": [
+        "string",
+        "null"
+      ],
       "description": "Resolved commit SHA pinned by `lcb.py scope lock-tests` after characterization tests commit."
     },
     "max_nontest_files": {
@@ -44,14 +47,22 @@
     },
     "lane": {
       "type": "string",
-      "enum": ["direct", "plan", "wave", "stop_for_human"]
+      "enum": [
+        "direct",
+        "plan",
+        "wave",
+        "stop_for_human"
+      ]
     },
     "base_ref": {
       "type": "string",
       "minLength": 1
     },
     "verification_cmd": {
-      "type": ["string", "null"]
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "created_at": {
       "type": "string",
@@ -68,8 +79,50 @@
       }
     },
     "wave_id": {
-      "type": ["integer", "null"],
+      "type": [
+        "integer",
+        "null"
+      ],
       "minimum": 0
+    },
+    "targets": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Resolved triage targets; with base_ref they define the approval request id."
+    },
+    "approval": {
+      "type": "object",
+      "required": [
+        "tag",
+        "id",
+        "tag_object",
+        "targets"
+      ],
+      "description": "Verified human approval (P0.U6). Hooks re-verify the tag on every protected-path decision.",
+      "properties": {
+        "tag": {
+          "type": "string",
+          "minLength": 1
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{16,}$"
+        },
+        "tag_object": {
+          "type": "string",
+          "minLength": 1
+        },
+        "targets": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
     }
   },
   "additionalProperties": true

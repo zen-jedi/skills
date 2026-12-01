@@ -11,6 +11,6 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P0.U9 Re-triage and lock-tests cannot loosen other scope fields
 - [x] P0.U5 Oracle comes from policy and must execute tests
 - [x] P0.U10 Count executed tests from a JUnit report
-- [ ] P0.U6 Human approval replaces `--allow-public-api`
+- [x] P0.U6 Human approval replaces `--allow-public-api`
 - [ ] P0.U7 CI mode enforces the policy
 - [ ] P0.U8 No false blocks; every deny says what to do next

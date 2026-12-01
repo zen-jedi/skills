@@ -32,13 +32,24 @@
     },
     "lane": {
       "type": "string",
-      "enum": ["direct", "plan", "wave", "stop_for_human"]
+      "enum": [
+        "direct",
+        "plan",
+        "wave",
+        "stop_for_human"
+      ]
     },
     "raw_churn": {
-      "type": ["integer", "object"]
+      "type": [
+        "integer",
+        "object"
+      ]
     },
     "source_churn": {
-      "type": ["integer", "object"]
+      "type": [
+        "integer",
+        "object"
+      ]
     },
     "hotspot_percentile": {
       "type": "number",
@@ -49,11 +60,24 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["path", "cochanges", "ratio"],
+        "required": [
+          "path",
+          "cochanges",
+          "ratio"
+        ],
         "properties": {
-          "path": { "type": "string" },
-          "cochanges": { "type": "integer", "minimum": 0 },
-          "ratio": { "type": "number", "minimum": 0, "maximum": 1 }
+          "path": {
+            "type": "string"
+          },
+          "cochanges": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ratio": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          }
         },
         "additionalProperties": true
       }
@@ -68,7 +92,10 @@
       "type": "array"
     },
     "entrypoint_fan_in": {
-      "type": ["integer", "object"]
+      "type": [
+        "integer",
+        "object"
+      ]
     },
     "stop_criteria_triggered": {
       "type": "array",
@@ -83,13 +110,54 @@
       }
     },
     "scope_path": {
-      "type": ["string", "null"]
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "scope": {
       "$ref": "scope.schema.json"
     },
     "dry_run": {
       "type": "boolean"
+    },
+    "approval_request": {
+      "type": "object",
+      "required": [
+        "id",
+        "message"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{16,}$"
+        },
+        "message": {
+          "type": "string",
+          "pattern": "^lcb-approve [0-9a-f]{16,}$"
+        }
+      },
+      "description": "Present when lane is stop_for_human: a policy approver signs an annotated tag whose first message line is `message`."
+    },
+    "approval": {
+      "type": "object",
+      "required": [
+        "tag",
+        "id",
+        "tag_object"
+      ],
+      "description": "The verified --approval tag that lifted stop_for_human.",
+      "properties": {
+        "tag": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "tag_object": {
+          "type": "string"
+        }
+      }
     }
   },
   "additionalProperties": true
