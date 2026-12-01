@@ -310,9 +310,16 @@ def _state_rel(root: Path, raw: str) -> str:
     lexical = Path(os.path.normpath(cand))
     if not lexical.is_relative_to(root):  # e.g. an absolute path through a symlinked prefix of the root
         lexical = lexical.parent.resolve() / lexical.name
-    if not lexical.is_relative_to(root) or lexical == root:
-        raise LcbError(f"Invalid state path: {raw}", EXIT_CLI_ERROR, code="invalid_path", details={"path": raw})
-    return lexical.relative_to(root).as_posix()
+    rel = lexical.relative_to(root).as_posix() if lexical.is_relative_to(root) else ""
+    if not rel.startswith(".lcb/"):
+        raise LcbError(
+            f"Invalid state path: {raw}; lcb writes its state only under .lcb/. Next: omit the option to use the "
+            "default path.",
+            EXIT_CLI_ERROR,
+            code="invalid_path",
+            details={"path": raw},
+        )
+    return rel
 
 
 def _resolve_commit_sha(root: Path, ref: str) -> str | None:
@@ -1564,6 +1571,11 @@ def _check_proposed_write(
     cleaned = raw_target.strip().strip("\"'")
     if (scope is not None or policy is not None) and _hits_lcb_state(root, base_cwd, raw_target, ancestors=False):
         return _with_next(f"Direct modification of internal LCB state path '{cleaned}' is blocked", _NEXT_LCB_STATE)
+    if scope is not None and _hits_git_dir(root, base_cwd, raw_target):
+        return _with_next(
+            f"Blocked write to '{cleaned}' inside the git directory while an LCB scope is active",
+            "change git state with git commands; a human edits .git/ by hand if it is needed.",
+        )
     if allow_outside_tmp:
         if cleaned in ("/dev/null", "/dev/stderr", "/dev/stdout") or cleaned.startswith("&"):
             return None
@@ -1917,6 +1929,40 @@ def _lcb_state_dirs(root: Path) -> tuple[Path, ...]:
     return tuple(dirs)
 
 
+@lru_cache(maxsize=16)
+def _git_dirs(root: Path) -> tuple[Path, ...]:
+    """`<root>/.git` (a directory, or a worktree's gitlink file), the absolute git dir and the common dir."""
+    dirs = {root / ".git"}
+    for flag in ("--absolute-git-dir", "--git-common-dir"):
+        res = run_git(root, ["rev-parse", "--path-format=absolute", flag] if flag != "--absolute-git-dir" else
+                      ["rev-parse", flag])  # fmt: skip
+        if res.returncode == 0 and res.stdout.strip():
+            dirs.add(Path(res.stdout.strip()).resolve())
+    return tuple(sorted(dirs))
+
+
+def _hits_git_dir(root: Path, base_cwd: Path, raw_target: str) -> bool:
+    """True when a target is the git dir (or the `.git` gitlink) or inside it."""
+    cleaned = raw_target.strip().strip("\"'")
+    if not cleaned or cleaned.startswith("&"):
+        return False
+    lexical = Path(os.path.normpath(Path(cleaned) if Path(cleaned).is_absolute() else base_cwd / cleaned))
+    forms = {lexical}
+    try:
+        forms.add(lexical.parent.resolve() / lexical.name if lexical.name else lexical.resolve())
+        forms.add(lexical.resolve())
+    except (OSError, RuntimeError):
+        pass
+    gits = _git_dirs(root)
+    git_ids = {fid for g in gits if (fid := _file_id(g)) is not None}
+    for form in forms:
+        if any(form == g or form.is_relative_to(g) for g in gits):
+            return True
+        if git_ids and any(_file_id(q) in git_ids for q in (form, *form.parents)):
+            return True
+    return False
+
+
 def _file_id(path: Path) -> tuple[int, int] | None:
     try:
         st = path.lstat()
@@ -2106,6 +2152,75 @@ def _command_is_read_only(cmd_line: str) -> bool:
     return True
 
 
+_ARCHIVE_EXTRACTORS = frozenset({"tar", "bsdtar", "gtar", "unzip", "cpio", "7z", "7za"})
+_COPY_CMDS = frozenset({"cp", "rsync", "install"})
+_DYNAMIC_PATH_CHARS = ("$", "`", "~")
+
+
+def _archive_destination(cmd: str, rest: list[str]) -> str | None:
+    """Directory an archive command extracts into ("." when not given), or None when it does not extract."""
+    if cmd in ("tar", "bsdtar", "gtar"):
+        first = rest[0] if rest else ""
+        extracting = any(a in ("--extract", "--get") or (a.startswith("-") and not a.startswith("--") and "x" in a)
+                         for a in rest) or (bool(first) and not first.startswith("-") and "x" in first)  # fmt: skip
+        if not extracting:
+            return None
+        for idx, arg in enumerate(rest):
+            if arg in ("-C", "--directory") and idx + 1 < len(rest):
+                return rest[idx + 1]
+            if arg.startswith("--directory="):
+                return arg.split("=", 1)[1]
+        return "."
+    if cmd == "unzip":
+        for idx, arg in enumerate(rest):
+            if arg == "-d" and idx + 1 < len(rest):
+                return rest[idx + 1]
+        return "."
+    if cmd == "cpio":
+        return "." if any(a in ("-i", "--extract") or (a.startswith("-") and not a.startswith("--") and "i" in a)
+                          for a in rest) else None  # fmt: skip
+    if cmd in ("7z", "7za"):
+        if not rest or rest[0] not in ("x", "e"):
+            return None
+        return next((a[2:] for a in rest if a.startswith("-o") and len(a) > 2), ".")
+    return None
+
+
+def _git_state_denial(sub: str | None, sub_args: list[str]) -> str | None:
+    """git subcommands that remove untracked or ignored files, or move or replace the git dir."""
+    shorts = "".join(a[1:] for a in sub_args if a.startswith("-") and not a.startswith("--"))
+    if sub == "clean":
+        return _with_next(
+            "Blocked git clean while an LCB scope is active: it deletes untracked and ignored files, LCB state "
+            "included",
+            "delete specific untracked files with `rm <path>`.",
+        )
+    if sub == "stash" and (
+        any(a in ("--all", "--include-untracked") for a in sub_args) or "a" in shorts or "u" in shorts
+    ):
+        return _with_next(
+            "Blocked git stash of untracked or ignored files while an LCB scope is active: it removes them, LCB "
+            "state included",
+            "stash tracked changes only (`git stash` without -u/-a).",
+        )
+    if sub == "worktree" and sub_args[:1] and sub_args[0] in ("remove", "move"):
+        return _with_next(
+            f"Blocked git worktree {sub_args[0]} while an LCB scope is active: it deletes or moves a worktree's "
+            ".lcb/ and its record",
+            "ask a human to remove or move worktrees.",
+        )
+    if sub == "init":
+        return _with_next("Blocked git init while an LCB scope is active: it can move the git dir",
+                          "ask a human.")  # fmt: skip
+    if sub == "config" and any(k in a.lower() for a in sub_args for k in ("core.bare", "core.worktree")):
+        return _with_next(
+            "Blocked git config core.bare/core.worktree while an LCB scope is active: it changes where the guard "
+            "finds the repository",
+            "ask a human.",
+        )
+    return None
+
+
 def _lcb_state_segment_denial(
     root: Path, seg_cwd: Path, tokens: list[str], sub: str | None, sub_args: list[str]
 ) -> str | None:
@@ -2117,38 +2232,117 @@ def _lcb_state_segment_denial(
     if cmd in _REMOVAL_CMDS:
         operands = [a for a in rest if not a.startswith("-")]
     elif cmd == "find" and _find_is_destructive(rest):
+        if any(a in ("-L", "-follow") for a in rest):
+            return _with_next(
+                "Blocked destructive `find -L`/`-follow` while an LCB scope is active: it follows symlinks, so its "
+                "start points do not show what it deletes",
+                "run find without -L, on a literal directory below the repository root.",
+            )
         operands = _find_start_points(rest)
-    elif cmd == "xargs" and (_xargs_command(rest) in _REMOVAL_CMDS or _xargs_command(rest) in ("find", "ln", "cp")):
+    elif cmd in ("xargs", "parallel") and (
+        _xargs_command(rest) in _REMOVAL_CMDS or _xargs_command(rest) in ("find", "ln", "cp", "rsync", "tar")
+    ):
         return _with_next(
-            f"Blocked `xargs {_xargs_command(rest)}` while an LCB scope is active: the paths it changes come from "
+            f"Blocked `{cmd} {_xargs_command(rest)}` while an LCB scope is active: the paths it changes come from "
             "stdin, so the guard cannot see whether they include .lcb/ or <git-dir>/lcb/",
             "run the command on literal paths, whose targets the guard can check.",
         )
-    elif cmd == "git" and sub == "clean" and not any(
-        a in ("-n", "--dry-run") or (a.startswith("-") and not a.startswith("--") and "n" in a[1:]) for a in sub_args
-    ):
-        return _with_next(
-            "Blocked git clean while an LCB scope is active: it deletes untracked and ignored files, LCB state "
-            "included",
-            "delete specific untracked files with `rm <path>`, or preview with `git clean -n`.",
-        )
-    elif cmd == "git" and sub == "stash" and any(a in ("-a", "--all") for a in sub_args):
-        return _with_next(
-            "Blocked git stash --all while an LCB scope is active: it removes ignored files, LCB state included",
-            "stash without --all.",
-        )
+    elif cmd == "git":
+        denial = _git_state_denial(sub, sub_args)
+        if denial is not None:
+            return denial
+    elif cmd in _ARCHIVE_EXTRACTORS:
+        dest = _archive_destination(cmd, rest)
+        if dest is not None:
+            operands = [dest]
+    elif cmd in _COPY_CMDS and (cmd == "rsync" or any(
+        a in ("--recursive", "--archive") or (a.startswith("-") and not a.startswith("--") and set(a[1:]) & set("rRa"))
+        for a in rest
+    )):  # fmt: skip
+        pos = [a for a in rest if not a.startswith("-")]
+        operands = pos[-1:]  # a recursive copy into a directory above the state can replace it
+    for operand in operands:
+        if any(ch in operand for ch in _DYNAMIC_PATH_CHARS):
+            return _with_next(
+                f"Blocked `{cmd}` on '{operand}' while an LCB scope is active: the path depends on a variable or "
+                "expansion, so the guard cannot see whether it holds LCB state",
+                "use a literal path below the repository root.",
+            )
     for operand in operands:
         expanded = _brace_expand(operand)
         for word in list(expanded):
             if any(ch in word for ch in "*?["):
                 pattern = Path(word) if Path(word).is_absolute() else seg_cwd / word
                 expanded += sorted(glob.glob(str(pattern), recursive=True))  # shell rules: `*` skips dotfiles
-        if any(_hits_lcb_state(root, seg_cwd, item, ancestors=True) for item in expanded):
+        if any(
+            _hits_lcb_state(root, seg_cwd, item, ancestors=True) or _hits_git_dir(root, seg_cwd, item) for item in expanded
+        ):
             return _with_next(
                 f"Blocked `{cmd}` on '{operand}': it would remove or move LCB state (.lcb/ or <git-dir>/lcb/)",
                 _NEXT_STATE_SHELL,
             )
     return None
+
+
+_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "busybox"})
+# Prefix commands that run the rest of argv as a command, with the options that take a value.
+_PREFIX_CMDS: dict[str, frozenset[str]] = {
+    "env": frozenset({"-u", "--unset", "-C", "--chdir"}),
+    "command": frozenset(),
+    "exec": frozenset({"-a"}),
+    "nohup": frozenset(),
+    "setsid": frozenset(),
+    "time": frozenset({"-f", "-o"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "ionice": frozenset({"-c", "-n", "-p"}),
+    "stdbuf": frozenset({"-i", "-o", "-e"}),
+    "timeout": frozenset({"-s", "--signal", "-k", "--kill-after"}),
+    "sudo": frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"}),
+    "doas": frozenset({"-u", "-C"}),
+    "chronic": frozenset(),
+    "unbuffer": frozenset(),
+}
+
+
+def _unwrap_command(tokens: list[str]) -> tuple[list[str] | None, str | None]:
+    """(inner argv, inner script) of a wrapper: `env/nice/timeout/sudo/... cmd`, `bash -c '<script>'`,
+    `env -S '<cmd>'`, `eval <words>`. (None, None) when `tokens` is not a wrapper."""
+    if not tokens:
+        return None, None
+    name = Path(tokens[0]).name
+    rest = tokens[1:]
+    if name == "eval":
+        return None, " ".join(rest)
+    if name in _SHELLS:
+        if name == "busybox" and rest and rest[0] in _SHELLS:
+            rest = rest[1:]
+        for idx, arg in enumerate(rest):
+            if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]:
+                return None, rest[idx + 1] if idx + 1 < len(rest) else ""
+            if not arg.startswith("-") and not arg.startswith("+"):
+                break  # a script file: its contents are not visible
+        return None, None
+    value_opts = _PREFIX_CMDS.get(name)
+    if value_opts is None:
+        return None, None
+    idx = 0
+    while idx < len(rest):
+        arg = rest[idx]
+        if name == "env" and arg in ("-S", "--split-string") and idx + 1 < len(rest):
+            return None, " ".join(rest[idx + 1 :])
+        if name == "env" and arg.startswith("--split-string="):
+            return None, " ".join([arg.split("=", 1)[1], *rest[idx + 1 :]])
+        if arg in value_opts:
+            idx += 2
+            continue
+        if arg.startswith("-") or (name == "env" and "=" in arg and arg.split("=", 1)[0].isidentifier()):
+            idx += 1
+            continue
+        break
+    inner = rest[idx:]
+    if name == "timeout" and inner:
+        inner = inner[1:]  # the duration
+    return (inner or None), None
 
 
 def _stop_lane_denial(scope: dict[str, Any], what: str) -> str:
@@ -2168,6 +2362,7 @@ def _check_run_command(
     cmd_line: str,
     existing_nontest: set[str],
     policy: dict[str, Any] | None = None,
+    _depth: int = 0,
 ) -> str | None:
     """Validate a run_command CommandLine against the committed policy and active LCB scope lock.
 
@@ -2212,6 +2407,18 @@ def _check_run_command(
         rest = tokens[1:] if tokens else []
 
         write_targets, is_mutating = _extract_shell_write_targets(seg)
+
+        # A wrapper runs another command: check that command (or script) as its own command line.
+        inner_argv, inner_script = _unwrap_command(tokens)
+        if inner_script is not None or inner_argv is not None:
+            inner_line = inner_script if inner_script is not None else shlex.join(inner_argv or [])
+            if _depth >= 4:
+                return _with_next("Blocked deeply nested wrapper commands", "run the inner command directly.")
+            inner_denial = _check_run_command(
+                root, cur_cwd, scope, inner_line, existing_nontest, policy, _depth=_depth + 1
+            )
+            if inner_denial is not None:
+                return inner_denial
 
         # Update tracked working directory for cd / pushd / popd before enforcing writes.
         if cmd == "cd":

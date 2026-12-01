@@ -180,6 +180,8 @@ TAMPERS = {
     "record-dir-symlink": lambda r: (shutil.rmtree(_record(r)), _record(r).symlink_to(r / ".lcb")),
     "record-hardlink": _hardlinked_pair,
     "record-garbage": lambda r: (_record(r) / "scope.json").write_text("nope", encoding="utf-8"),
+    "record-file-missing": lambda r: (_record(r) / "scope.json").unlink(),
+    "both-files-missing": lambda r: ((_record(r) / "scope.json").unlink(), (r / SCOPE).unlink()),
 }
 
 
@@ -252,6 +254,20 @@ DENIED = [
     "rsync -a --delete /tmp/x/ .git/lcb/",
     "rm -rf .{git,}/lcb",
     "cp /dev/null .l{c,x}b/scope.json",
+    # review of P0.U11
+    'find "$PWD" -name scope.json -delete',
+    "find -L src -name scope.json -delete",
+    "git stash -u",
+    "git stash push -qa",
+    "git clean -n --no-dry-run -fdx",
+    "git worktree remove --force ../wt",
+    "git config core.bare true",
+    "bash -c 'rm -rf .git/l?b .l?b'",
+    "env FOO=1 rm -rf .g*",
+    "timeout 5 rm -rf .l?b",
+    "tar -xf /tmp/x.tar",
+    "rsync -a src/fake/ .",
+    "echo x > .git/config",
 ]
 ALLOWED = [
     "cat .lcb/scope.json",
@@ -262,7 +278,10 @@ ALLOWED = [
     "find . -name '*.py' -exec grep -l x {} +",
     "rm -f src/app.py",
     "rm -f src/{a,b}.py",
-    "git clean -n",
+    "git stash",
+    "tar -xf /tmp/x.tar -C src/sub",
+    "timeout 60 python3 -m pytest",
+    "bash -c 'python3 -m pytest -q'",
     "python3 scripts/lcb.py verify --receipt .lcb/verify_receipt.json -- pytest",
 ]
 
@@ -292,3 +311,11 @@ def test_worktree_record_lives_in_its_own_git_dir(temp_worktree: Path, run_lcb: 
     assert "worktrees" in record.parts and (record / "scope.json").is_file()
     (temp_worktree / SCOPE).unlink()
     assert _write(run_lcb, temp_worktree.resolve(), "src/app.py") == "deny"
+
+
+def test_lcb_writes_state_files_only_under_lcb(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    before = (repo / ".git" / "config").read_bytes()
+    rc, out = _lcb(run_lcb, repo, "verify", "--receipt", ".git/config", "--", "pytest")
+    assert rc != EXIT_OK and out["code"] == "invalid_path", out
+    assert (repo / ".git" / "config").read_bytes() == before

@@ -1454,7 +1454,8 @@ def _read_legacy_scope(root: Path) -> dict[str, Any] | None:
 
 
 def _read_record(record_dir: Path) -> tuple[bool, bytes | None, str | None]:
-    """(recorded, record bytes, problem). A directory without the record file is no record."""
+    """(recorded, record bytes, problem). An existing record directory without its file is a missing
+    record (tampered); only `clear_scope_record` removes the directory itself."""
     try:
         mode = record_dir.lstat().st_mode
     except FileNotFoundError:
@@ -1467,7 +1468,7 @@ def _read_record(record_dir: Path) -> tuple[bool, bytes | None, str | None]:
     try:
         return True, read_regular_file(record_file), None
     except FileNotFoundError:
-        return False, None, None
+        return True, None, f"the scope record {record_file} is missing"
     except OSError as exc:
         return True, None, f"the scope record {record_file} is not a regular single-link file ({exc})"
 
