@@ -96,6 +96,10 @@ def test_is_pytest_command(argv: list[str], expected: bool) -> None:
         ("\x1b[32m\x1b[1m1 passed\x1b[0m, \x1b[33m1 skipped\x1b[0m\x1b[32m in 0.05s\x1b[0m\n", 1),
         # A test printing a fake summary (-s) does not override pytest's own final line.
         ("99 passed in 1.00s\n.\n1 passed in 0.02s\n", 1),
+        ("2 passed, 2 subtests passed in 0.01s\n", 2),
+        ("1 failed, 1 passed, 1 subtests failed, 2 subtests passed in 0.03s\n", 2),
+        # An unparsable last summary-shaped line does not fall back to an earlier one.
+        ("3 passed in 0.01s\n1 passed, 4 frobbed in 0.02s\n", None),
         (".s\n", None),
         ("", None),
     ],
@@ -162,6 +166,22 @@ def test_receipt_records_tests_executed_and_matches_schema(tmp_path: Path, run_l
     receipt = _receipt(legacy)
     assert receipt["passed"] is True and receipt["tests_executed"] is None
     validator.validate(receipt)
+
+
+def test_pytest_env_overrides_are_dropped_under_policy(tmp_path: Path, run_lcb: Runner) -> None:
+    env = {"PYTHONDONTWRITEBYTECODE": "1", "PYTEST_ADDOPTS": "--collect-only", "PYTEST_PLUGINS": "no_such_plugin"}
+    repo = _repo(tmp_path, _policy())
+    cmd = ("--repo", str(repo), "verify", "--", *PYTEST, "-q", "-p", "no:cacheprovider", "tests")
+    res = run_lcb(*cmd, env=env)
+    assert res.returncode == 0, res.stdout
+    receipt = _receipt(repo)
+    assert receipt["tests_executed"] == 2 and receipt["env_removed"] == ["PYTEST_ADDOPTS", "PYTEST_PLUGINS"]
+    # Without a policy the environment is passed through as before (and the empty oracle still caught).
+    legacy = _repo(tmp_path / "legacy")
+    res = run_lcb("--repo", str(legacy), *cmd[2:], env={**env, "PYTEST_PLUGINS": ""})
+    assert res.returncode == 3, res.stdout
+    assert json.loads(res.stdout)["code"] == "empty_oracle"
+    assert _receipt(legacy)["env_removed"] == []
 
 
 def test_failing_pytest_is_a_plain_failure_not_empty_oracle(tmp_path: Path, run_lcb: Runner) -> None:

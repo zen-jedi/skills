@@ -75,6 +75,11 @@
       "minimum": 0,
       "description": "Tests the runner executed (pytest: passed+failed+xfailed+xpassed); null for runners lcb does not recognize."
     },
+    "env_removed": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "Environment variables (PYTEST_ADDOPTS, PYTEST_PLUGINS) removed before running the command because a policy applies."
+    },
     "output_tail": {
       "type": "string"
     }

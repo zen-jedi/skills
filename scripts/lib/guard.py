@@ -432,11 +432,14 @@ _PYTHON_EXE_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?w?(?:\.exe)?$", re.IGNORE
 _PYTHON_BUNDLED_M_RE = re.compile(r"^-[bBdEhiIOPqRsSuvx]*m(.*)$")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _PYTEST_SUMMARY_RE = re.compile(r"^=*\s*(?P<body>.+?)\s+in\s+\d+(?:\.\d+)?s(?:\s+\([\d:]+\))?\s*=*$")
-_PYTEST_COUNT_RE = re.compile(r"^(\d+)\s+([a-z]+)$")
+# "N word" or "N subtests word" (pytest 9 / pytest-subtests: `2 passed, 2 subtests passed in 0.01s`).
+_PYTEST_COUNT_RE = re.compile(r"^(\d+)\s+(subtests\s+)?([a-z]+)$")
 _PYTEST_EXECUTED_WORDS = frozenset({"passed", "failed", "xfailed", "xpassed"})
 _PYTEST_SUMMARY_WORDS = _PYTEST_EXECUTED_WORDS | {
-    "skipped", "deselected", "error", "errors", "warning", "warnings", "rerun", "subtests",
+    "skipped", "deselected", "error", "errors", "warning", "warnings", "rerun", "reruns",
 }
+# Environment that changes what pytest runs without showing in argv; dropped under a policy.
+_PYTEST_ENV_OVERRIDES = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
 
 
 def _is_pytest_command(argv: list[str]) -> bool:
@@ -467,7 +470,10 @@ def _is_pytest_command(argv: list[str]) -> bool:
 def _pytest_tests_executed(output: str) -> int | None:
     """Tests pytest ran (passed + failed + xfailed + xpassed) from its last summary line, or None.
 
-    Collection-only (`N tests collected`), `no tests ran` and all-deselected summaries count as 0.
+    Only the last summary-shaped line is read; if it does not parse, the result is None rather than
+    an earlier line (which could be test output). Subtest counts are recognized but not added: the
+    tests that hold them are already counted. Collection-only (`N tests collected`), `no tests ran`
+    and all-deselected summaries count as 0.
     """
     for raw in reversed(output.splitlines()):
         line = _ANSI_RE.sub("", raw).strip()
@@ -478,16 +484,13 @@ def _pytest_tests_executed(output: str) -> int | None:
         if body.startswith("no tests ran") or "collected" in body:
             return 0
         executed = 0
-        recognized = True
         for part in body.split(","):
             count = _PYTEST_COUNT_RE.match(part.strip())
-            if not count or count.group(2) not in _PYTEST_SUMMARY_WORDS:
-                recognized = False
-                break
-            if count.group(2) in _PYTEST_EXECUTED_WORDS:
+            if not count or count.group(3) not in _PYTEST_SUMMARY_WORDS:
+                return None
+            if not count.group(2) and count.group(3) in _PYTEST_EXECUTED_WORDS:
                 executed += int(count.group(1))
-        if recognized:
-            return executed
+        return executed
     return None
 
 
@@ -510,7 +513,14 @@ def _handle_verify(args: argparse.Namespace) -> int:
     # The policy comes from git: the active scope's base_ref, else HEAD (unreadable scope -> HEAD).
     active_scope = read_active_scope(root)
     ref = policy_ref(active_scope or None)
-    require_verify_command(cmd_list, read_policy_at(root, ref), ref)
+    policy = read_policy_at(root, ref)
+    require_verify_command(cmd_list, policy, ref)
+    run_env = os.environ.copy()
+    env_removed: list[str] = []
+    if policy is not None:
+        env_removed = [k for k in _PYTEST_ENV_OVERRIDES if k in run_env]
+        for key in env_removed:
+            run_env.pop(key)
 
     pre_tree_hash = compute_tree_hash(root, exclude_lcb=True)
     current_head = head_sha(root)
@@ -521,6 +531,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
         proc = subprocess.run(
             cmd_list,
             cwd=str(root),
+            env=run_env,
             shell=False,
             capture_output=True,
             text=True,
@@ -578,6 +589,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
         "finished_at": finished_at,
         "duration_ms": duration_ms,
         "tests_executed": tests_executed,
+        "env_removed": env_removed,
         "output_tail": output_tail,
     }
 
@@ -585,7 +597,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
     receipt_file.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
     if empty_oracle:
-        why = "ran no tests" if summary_found else "printed no summary line (is -qq or -p no:terminal set?)"
+        why = "ran no tests" if summary_found else "printed no recognizable summary line (-qq, -p no:terminal?)"
         raise LcbError(
             f"Empty oracle: the verification command exited 0 but pytest {why}. "
             "Next: run a command that executes at least one test, without --collect-only or a -k/-m "
