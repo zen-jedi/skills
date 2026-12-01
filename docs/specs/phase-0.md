@@ -1,0 +1,143 @@
+# Phase 0: close the core
+
+**Goal.** An agent working under `lcb` cannot lift its own locks, cannot pass verification with an empty oracle, and is not blocked from the artifacts the skills ask it to write.
+
+**Exit criterion.** All files in `tests/acceptance/phase0/` pass, the Stop hook is clean, and every line in `docs/PROGRESS.md` under Phase 0 is ticked.
+
+**Out of scope for phase 0.** Session ledger, `wave next/close`, review skills, `lcb map`, greenfield lanes, non-Python/TS language support, `ruff format`, the Claude adapter under `adapters/claude/`, and the eval harness in `tests/scenarios/`. Ideas about them go to `docs/FOLLOWUPS.md`.
+
+## Shared contracts
+
+These apply to every unit. A unit implements the part it names.
+
+### Policy file
+
+`.lcb-policy.json` at the root of the *target* repository, committed. Schema: `schemas/policy.schema.json` (JSON Schema 2020-12, created in U3).
+
+```json
+{
+  "schema_version": "1.0",
+  "verify_commands": [["python3", "-m", "pytest"]],
+  "ci_commands": [["python3", "-m", "pytest", "-q", "tests"]],
+  "protected_paths": ["migrations/**"],
+  "locked_tests": ["tests/characterization/**"],
+  "approvers": ["alice@example.com ssh-ed25519 AAAA..."]
+}
+```
+
+- `verify_commands`: argv **prefixes**. `verify -- <argv>` and `triage --verification-cmd` accept a command only if its argv starts with one of them.
+- `ci_commands`: full argv lists that `guard --mode ci --run-verify` executes.
+- `protected_paths`: globs that no agent write may touch unless a valid approval covers that path.
+- `locked_tests`: globs whose content must not change relative to the base commit in CI.
+- `approvers`: lines in git `allowed_signers` format.
+
+**Where the policy is read from.** Always from git, never from the working tree: the active scope's `base_ref` when `.lcb/scope.json` exists, `HEAD` otherwise, and the `--base-ref` commit in CI mode. A repo with no policy at that ref runs in legacy mode (current behavior), except where a unit says otherwise.
+
+### Errors and exit codes
+
+Unchanged: errors print `{"ok": false, "error": ..., "code": ..., "exit_code": ...}`. Exit `3` = policy/verification failure, `4` = stop for human, `2` = usage. New `code` values: `scope_locked`, `scope_widening_blocked`, `approval_required`, `approval_invalid`, `release_requires_clean_tree`, `verify_command_not_allowed`, `empty_oracle`. New CI violation codes: `locked_test_modified` (existing), `protected_path_modified`, `policy_modified`, `verify_failed`.
+
+### Approval
+
+A human approval is an annotated tag whose first message line is `lcb-approve <id>`, signed with a key listed in the policy's `approvers`. Verification uses git only: write `approvers` to a temporary allowed-signers file and run `git -c gpg.ssh.allowedSignersFile=<file> verify-tag <tag>`. `<id>` comes from `approval_request.id` in triage output and depends only on the scope's `base_ref` and the sorted target list.
+
+## Units
+
+### P0.U1 Pin dev tooling, ruff config, repo CI
+
+**Contract.** `requirements-dev.txt` lists `pytest`, `jsonschema`, `pyyaml` and `ruff==X.Y.Z`. The ruff configuration lives in the repo (`pyproject.toml [tool.ruff]` or `ruff.toml`). `ruff check scripts tests` passes. A workflow in `.github/workflows/` installs `requirements-dev.txt` and runs ruff, pytest and `validate --strict`.
+
+**May touch.** `requirements-dev.txt`, `pyproject.toml` or `ruff.toml`, `.github/workflows/*`, lint-only fixes in `scripts/` and `tests/unit/`, `tests/scenarios/run_eval.py`.
+
+**Acceptance.** `tests/acceptance/phase0/test_u1_tooling.py`.
+
+**Notes.** Pick a rule set the code can meet with lint-only fixes; this unit changes no behavior. If the chosen rules flag `tests/acceptance/`, add a per-file ignore in the config rather than touching those files.
+
+### P0.U2 Work with `.lcb/` ignored by git
+
+**Contract.** `triage`, `verify` and `guard --mode cli` work when `.lcb/` is listed in `.gitignore` or `.git/info/exclude`. Today `compute_tree_hash` fails because `git add -A -- . :!.lcb` errors on an ignored pathspec.
+
+**May touch.** `scripts/lib/git_ops.py`, `scripts/lib/guard.py`, tests in `tests/unit/`.
+
+**Acceptance.** `test_u2_gitignored_state.py`.
+
+### P0.U3 Policy file read from git
+
+**Contract.** The policy file and schema from *Shared contracts*. When a policy exists at the applicable ref:
+- every PreToolUse hook mode denies writes (tool or shell) to `protected_paths`, with or without an active scope, and the deny reason contains the word `protected`;
+- every hook mode denies writes to `.lcb-policy.json` itself;
+- editing the policy in the working tree changes nothing.
+
+Without a policy, hook behavior is unchanged.
+
+**May touch.** `schemas/policy.schema.json`, a new `scripts/lib/policy.py`, `scripts/lib/guard.py`, `scripts/lib/triage.py`, `scripts/lib/__init__.py`, `scripts/lib/README.md`, `tests/unit/`.
+
+**Acceptance.** `test_u3_policy.py`.
+
+### P0.U4 Triage cannot widen or lift an active scope
+
+**Contract.**
+- With an active scope in lane `stop_for_human`, a writing `triage` exits 3 with `scope_locked` and leaves `.lcb/scope.json` byte-identical. `--dry-run` is always allowed and still reports `approval_request`.
+- With an active scope in another lane, a writing `triage` whose `allowed_paths` are not a subset of the current ones exits 3 with `scope_widening_blocked`. A pattern counts as a subset when it equals a current pattern or every repo file and target it matches is matched by a current pattern. Narrowing succeeds and rewrites the scope.
+- New `scope release`: in `stop_for_human` it exits 3 or 4 with `approval_required` unless given `--approval <tag>` (validated per U6). In other lanes it exits 3 with `release_requires_clean_tree` if tracked files outside `.lcb/` differ from `HEAD`; otherwise it deletes `.lcb/scope.json` and `.lcb/verify_receipt.json` and exits 0.
+- Shell removal of `.lcb/` state stays denied.
+
+**May touch.** `scripts/lib/triage.py`, `scripts/lib/guard.py`, `schemas/scope.schema.json`, `schemas/triage_result.schema.json`, `scripts/lib/README.md`, `tests/unit/`.
+
+**Acceptance.** `test_u4_scope_lock.py`. (`scope release --approval` is exercised in U6.)
+
+### P0.U5 Oracle comes from policy and must execute tests
+
+**Contract.**
+- With a policy: `verify` refuses argv outside `verify_commands` (exit 3, `verify_command_not_allowed`, no passing receipt written), and `triage --verification-cmd` does the same.
+- With or without a policy: when the command is pytest (`pytest`, `py.test`, or `<python> -m pytest`), `verify` parses the summary line and records `tests_executed` (an integer) in the receipt. Zero executed tests with exit 0 is a failure: exit 3, `empty_oracle`, receipt `passed: false`.
+- For runners `lcb` does not recognize, `tests_executed` is `null` and the empty-oracle check does not apply.
+
+**May touch.** `scripts/lib/guard.py`, `scripts/lib/triage.py`, `scripts/lib/policy.py`, `schemas/verify_receipt.schema.json`, `scripts/lib/README.md`, `tests/unit/`.
+
+**Acceptance.** `test_u5_oracle.py`.
+
+### P0.U6 Human approval replaces `--allow-public-api`
+
+**Contract.**
+- When a policy exists, `--allow-public-api` no longer lifts any stop criterion (keep the flag for legacy repos without a policy).
+- A stop result includes `"approval_request": {"id": "<hex, >=16 chars>", "message": "lcb-approve <id>"}`.
+- `triage --approval <tag>` and `scope release --approval <tag>` accept only a tag that verifies against the policy's `approvers` and whose message's first line is `lcb-approve <id>` for the current request; anything else exits 3 with `approval_invalid` and leaves the scope unchanged.
+- A valid approval lifts `stop_for_human` and lets hooks write the approved targets even when they match `protected_paths`. Hooks re-verify the tag on every such decision, so a deleted or moved tag revokes the permission.
+
+**May touch.** `scripts/lib/triage.py`, `scripts/lib/guard.py`, `scripts/lib/policy.py`, a new `scripts/lib/approval.py`, schemas, `skills/lcb-triage-gate/SKILL.md`, `scripts/lib/README.md`, `tests/unit/`.
+
+**Acceptance.** `test_u6_approval.py`.
+
+### P0.U7 CI mode enforces the policy
+
+**Contract.** `guard --mode ci --base-ref <sha> [--run-verify]` reads the policy from `<sha>` and reports violations for the diff `<sha>..HEAD`:
+- `locked_test_modified` for changed files matching base `locked_tests`;
+- `protected_path_modified` for changed files matching base `protected_paths`;
+- `policy_modified` when `.lcb-policy.json` changed;
+- `verify_failed` when `--run-verify` is given and any `ci_commands` entry exits non-zero or is an empty oracle per U5.
+
+Any violation exits 3. The shipped workflow `adapters/github-actions/lcb-guard.yml` passes `--run-verify` and no longer passes `--no-require-verify`.
+
+**May touch.** `scripts/lib/guard.py`, `scripts/lib/policy.py`, `adapters/github-actions/lcb-guard.yml`, `schemas/guard_result.schema.json`, `scripts/lib/README.md`, `SUPPORT.md`, `tests/unit/`.
+
+**Acceptance.** `test_u7_ci.py`.
+
+### P0.U8 No false blocks; every deny says what to do next
+
+**Contract.**
+- `QUIRKS.md` at the repo root is writable while a scope is active (unless the lane is `stop_for_human`).
+- New `goldfish pack` writes `.lcb/goldfish_bundle.json`, valid against new `schemas/goldfish_bundle.schema.json`, whose `required` includes `schema_version`, `base_ref`, `diff_paths`, `scope`. `diff_paths` lists files changed relative to the scope's `base_ref`, including uncommitted ones. The bundle holds no conversation text.
+- Every skill that mentions `goldfish_bundle` tells the agent to run `goldfish pack` instead of writing the file.
+- `verify` does not count untracked `__pycache__/`, `.pytest_cache/`, `.ruff_cache/` or `.mypy_cache/` as tree mutation.
+- Every hook deny reason contains `Next:` followed by the action that resolves it (for example: `Next: add the path with lcb.py triage --allowed-paths, or record it in docs/FOLLOWUPS.md`).
+
+**May touch.** `scripts/lib/guard.py`, a new `scripts/lib/goldfish.py`, `scripts/lcb.py`, `scripts/lib/git_ops.py`, `schemas/goldfish_bundle.schema.json`, `skills/*/SKILL.md` (stay within word budgets), `scripts/lib/README.md`, `README.md`, `tests/unit/`.
+
+**Acceptance.** `test_u8_false_blocks.py`.
+
+## Known limits of phase 0
+
+- Local hooks are a convenience layer; `guard --mode ci` on the PR base commit is the authoritative check.
+- Shell-write detection in hooks stays heuristic; a determined script can still write files. CI catches the result.
+- The `spec-frozen` tag protects the spec only as far as the agent cannot move tags; `.claude/settings.json` denies `git tag` and `git update-ref`, and the human checks the tag before merging.

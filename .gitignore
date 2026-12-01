@@ -5,3 +5,9 @@ __pycache__/
 .pytest_cache/
 tests/scenarios/results/*.tmp
 .venv/
+
+# Claude Code session state
+.claude/settings.local.json
+.claude/worktrees/
+CLAUDE.local.md
+.review/
