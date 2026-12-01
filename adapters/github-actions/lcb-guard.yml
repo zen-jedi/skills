@@ -9,6 +9,13 @@ on:
 jobs:
   lcb-guard:
     runs-on: ubuntu-latest
+    # Explicit `bash` runs steps as `bash --noprofile --norc -eo pipefail`, so a failed stage of a
+    # pipeline (`git archive | tar`) fails the step. Replace refs never change what a commit contains.
+    defaults:
+      run:
+        shell: bash
+    env:
+      GIT_NO_REPLACE_OBJECTS: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

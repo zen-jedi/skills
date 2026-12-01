@@ -117,12 +117,14 @@ def _run_workflow(repo: Path, base: str, pydir: Path) -> list[tuple[str, int, st
     """Run the workflow's `run:` steps through the oracle; return `(name, exit code, output)` per step."""
     jobs = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
     [job] = jobs.values()
+    # GitHub runs an explicit `shell: bash` as `bash --noprofile --norc -eo pipefail`, as below.
+    assert job.get("defaults", {}).get("run", {}).get("shell") == "bash", "the simulator assumes shell: bash"
     tmp = repo.parent
     runner_temp = tmp / "runner_temp"
     runner_temp.mkdir()
     env = {"PATH": f"{pydir}{os.pathsep}/usr/bin{os.pathsep}/bin", "HOME": str(tmp / "home"),
            "RUNNER_TEMP": str(runner_temp), "GITHUB_WORKSPACE": str(repo), "EVIL": str(tmp / "evil"),
-           "GIT_CONFIG_NOSYSTEM": "1"}
+           "GIT_CONFIG_NOSYSTEM": "1", **{k: str(v) for k, v in job.get("env", {}).items()}}
     (tmp / "home").mkdir()
     path_prefix: list[str] = []
 
