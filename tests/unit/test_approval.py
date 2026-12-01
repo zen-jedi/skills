@@ -291,3 +291,74 @@ def test_fake_ssh_keygen_on_path_is_not_used(tmp_path: Path, run_lcb: Runner) ->
                   "--approval", "lcb-approve/fake", env={"PATH": path})
     out = json.loads(res.stdout)
     assert (res.returncode, out["code"]) == (EXIT_POLICY_FAIL, "approval_invalid"), out
+
+
+# --- Forgery matrix: every approval an agent can create on its own must be rejected or revoked. ---
+
+FORGERIES = ["lightweight", "unsigned_annotated", "agent_signed", "human_signed_other_id", "copied_human_signature"]
+OTHER_ID = "f" * 64
+
+
+def _plant(repo: Path, human: Path, agent: Path, kind: str, tag: str, message: str, *, force: bool = False) -> None:
+    """Create (or with `force`, move) `tag` the way an agent without the human's key could."""
+    f = ["-f"] if force else []
+    if kind == "lightweight":
+        git_run(repo, "tag", *f, tag)
+    elif kind == "unsigned_annotated":
+        git_run(repo, "tag", *f, "-a", "-m", message, tag)
+    elif kind == "agent_signed":
+        git_run(repo, "-c", "gpg.format=ssh", "-c", f"user.signingkey={agent}.pub", "tag", *f, "-s", "-m", message, tag)
+    elif kind == "human_signed_other_id":
+        # A genuine human signature, but over another request's id (e.g. an old approval the agent saw).
+        git_run(repo, "-c", "gpg.format=ssh", "-c", f"user.signingkey={human}.pub", "tag", *f, "-s", "-m",
+                f"lcb-approve {OTHER_ID}", tag)
+    elif kind == "copied_human_signature":
+        # Paste a real human signature block (over another id) under the right message via `git mktag`.
+        donor = f"{tag}-donor"
+        git_run(repo, "-c", "gpg.format=ssh", "-c", f"user.signingkey={human}.pub", "tag", "-s", "-m",
+                f"lcb-approve {OTHER_ID}", donor)
+        raw = git_run(repo, "cat-file", "tag", donor).stdout
+        sig = raw[raw.index("-----BEGIN SSH SIGNATURE-----"):]
+        head = git_run(repo, "rev-parse", "HEAD").stdout.strip()
+        obj = f"object {head}\ntype commit\ntag {tag}\ntagger Agent <a@example.com> 0 +0000\n\n{message}\n{sig}"
+        made = subprocess.run(["git", "-C", str(repo), "mktag"], input=obj, capture_output=True, text=True, check=True)
+        git_run(repo, "update-ref", f"refs/tags/{tag}", made.stdout.strip())
+        git_run(repo, "tag", "-d", donor)
+    else:
+        raise AssertionError(kind)
+
+
+@pytest.mark.parametrize("command", ["triage", "release"])
+@pytest.mark.parametrize("kind", FORGERIES)
+def test_agent_made_approval_is_rejected(tmp_path: Path, run_lcb: Runner, kind: str, command: str) -> None:
+    human, agent = _keypair(tmp_path, "human"), _keypair(tmp_path, "agent")
+    repo = _repo(tmp_path, human)
+    rc, out = _triage(run_lcb, repo)
+    assert rc == EXIT_STOP_FOR_HUMAN, out
+    _plant(repo, human, agent, kind, "lcb-approve/forged", out["approval_request"]["message"])
+    before = (repo / SCOPE).read_bytes()
+    if command == "triage":
+        rc, out = _triage(run_lcb, repo, "--approval", "lcb-approve/forged")
+    else:
+        rc, out = _lcb(run_lcb, repo, "scope", "release", "--approval", "lcb-approve/forged")
+    print(f"\n[{command}] {kind}: exit={rc} code={out.get('code')} reason={out.get('details', {}).get('reason')!r}")
+    assert (rc, out.get("code")) == (EXIT_POLICY_FAIL, "approval_invalid"), out
+    assert (repo / SCOPE).read_bytes() == before
+    assert _write(run_lcb, repo, TARGET) == "deny"
+
+
+@pytest.mark.parametrize("after", ["deleted", *[f"moved_to_{k}" for k in FORGERIES]])
+def test_valid_approval_is_revoked_when_tag_deleted_or_moved(tmp_path: Path, run_lcb: Runner, after: str) -> None:
+    human, agent = _keypair(tmp_path, "human"), _keypair(tmp_path, "agent")
+    repo = _repo(tmp_path, human)
+    out = _approved(run_lcb, repo, human)
+    message = f"lcb-approve {out['scope']['approval']['id']}"
+    assert _write(run_lcb, repo, TARGET) == "allow"
+    assert _hook(run_lcb, repo, "Bash", {"command": f"echo x > {TARGET}"}) == "allow"
+    if after == "deleted":
+        git_run(repo, "tag", "-d", "lcb-approve/ok")
+    else:
+        _plant(repo, human, agent, after.removeprefix("moved_to_"), "lcb-approve/ok", message, force=True)
+    write, shell = _write(run_lcb, repo, TARGET), _hook(run_lcb, repo, "Bash", {"command": f"echo x > {TARGET}"})
+    print(f"\n[hook after tag {after}] Write={write} Bash-redirect={shell}")
+    assert (write, shell) == ("deny", "deny")
