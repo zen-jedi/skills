@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+import re
+from fnmatch import fnmatchcase
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .git_ops import EXIT_CLI_ERROR, EXIT_POLICY_FAIL, LcbError, run_git
@@ -133,3 +135,54 @@ def protected_write_reason(rel: str, policy: dict[str, Any] | None, root: Path |
             if reason is not None:
                 return reason
     return None
+
+
+def protected_tracked_files(root: Path, policy: dict[str, Any]) -> list[str]:
+    """Tracked files (plus the policy file) that the policy protects."""
+    listing = run_git(root, ["-c", "core.quotePath=false", "ls-files", "-z"])
+    files = {_normalize_rel(item) for item in listing.stdout.split("\0") if item}
+    files.add(POLICY_PATH)
+    return sorted(f for f in files if _protected_match(f, policy) is not None)
+
+
+def relative_target_may_hit(target: str, protected_files: list[str]) -> bool:
+    """True when a relative `target`, resolved from an unknown directory, could name a protected file.
+
+    Compares `target` (shell wildcards allowed) against every run of consecutive path components of
+    every protected file, so `rm 001.sql` or `rm -rf migrations` after `cd "$X"` is caught.
+    """
+    norm = _normalize_rel(target.strip().strip("\"'"))
+    if not norm or not protected_files:
+        return False
+    if norm in (".", "..") or norm.startswith("../"):
+        return True
+    for f in protected_files:
+        parts = PurePosixPath(f).parts
+        for i in range(len(parts)):
+            for j in range(i + 1, len(parts) + 1):
+                if fnmatchcase("/".join(parts[i:j]), norm):
+                    return True
+    return False
+
+
+def _literal_prefix(pattern: str) -> str:
+    norm = _normalize_rel(pattern)
+    cut = min((norm.find(ch) for ch in "*?[" if ch in norm), default=len(norm))
+    return norm[:cut]
+
+
+def inline_write_regex(policy: dict[str, Any]) -> re.Pattern[str]:
+    """Heuristic regex for inline-script writes (python -c, node -e, ...) to protected paths.
+
+    Matches only write-like uses: `open(<path>, "w"/"a"/"x"/"+")`, path passed to a write/remove/rename
+    style call, or `Path(<path>).write_text(...)`-style method calls. Reads stay allowed.
+    """
+    literals = {POLICY_PATH}
+    literals.update(lit for lit in (_literal_prefix(p) for p in policy["protected_paths"]) if lit)
+    lit = "(?:" + "|".join(re.escape(x) for x in sorted(literals)) + ")"
+    q = "['\"]"
+    return re.compile(
+        rf"\bopen\s*\(\s*{q}[^'\"]*{lit}[^'\"]*{q}\s*,\s*(?:mode\s*=\s*)?{q}[^'\"]*[wax+]"
+        rf"|\b(?:write\w*|unlink|rmtree|remove|rmSync|truncate|rename|copy\w*|move|appendFile\w*)\s*\([^)]*{lit}"
+        rf"|{lit}[^'\"]*{q}\s*\)\s*\.\s*(?:write\w*|unlink|rename|replace|touch|open\s*\(\s*{q}[^'\"]*[wax+])"
+    )

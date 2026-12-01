@@ -203,10 +203,70 @@ def test_no_scope_policy_mode_keeps_other_no_scope_behavior(
     tmp_path: Path, run_lcb: Runner, mode: str, write_payload: Any, bash_payload: Any
 ) -> None:
     repo = _repo(tmp_path, _policy())
-    # Without a scope, only the policy applies: no .lcb/ lock, no git bypass checks, no path cap.
-    for cmd in ("git commit --no-verify -m x", "cd $HOME && touch x", "rm -rf .lcb"):
+    # Without a scope, only the policy applies: no git bypass checks, no allowed_paths, no path cap.
+    for cmd in (
+        "git commit --no-verify -m x",
+        "cd $HOME && touch x",
+        "git apply --check fix.diff",
+        "patch --dry-run -p1 < fix.diff",
+        "python3 -c \"print(open('migrations/001.sql').read())\"",
+    ):
         assert _hook(run_lcb, repo, mode, bash_payload(repo, cmd))[0] == "allow", (mode, cmd)
     assert _hook(run_lcb, repo, mode, write_payload(repo, "README.md"))[0] == "allow"
+
+
+@pytest.mark.parametrize(("mode", "write_payload", "bash_payload"), HOOK_MODES)
+def test_no_scope_policy_mode_closes_bypasses(
+    tmp_path: Path, run_lcb: Runner, mode: str, write_payload: Any, bash_payload: Any
+) -> None:
+    repo = _repo(tmp_path, _policy())
+    # .lcb/ state is only written by lcb.py: a hand-written scope could point base_ref at a policy-less commit.
+    assert _hook(run_lcb, repo, mode, write_payload(repo, ".lcb/scope.json"))[0] == "deny"
+    for cmd in (
+        "rm -rf .lcb",
+        "mkdir -p .lcb && echo '{}' > .lcb/scope.json",
+        "patch -p1 < evil.diff",
+        "git apply evil.diff",
+        "git am evil.mbox",
+        'cd "$(git rev-parse --show-toplevel)/migrations" && rm 001.sql',
+        'cd "$X" && rm -rf migrations',
+        "python3 -c \"open('migrations/002.sql','w').write('x')\"",
+        "node -e \"require('fs').writeFileSync('migrations/002.sql','x')\"",
+        "python3 -c \"import pathlib; pathlib.Path('migrations/001.sql').write_text('x')\"",
+    ):
+        assert _hook(run_lcb, repo, mode, bash_payload(repo, cmd))[0] == "deny", (mode, cmd)
+    assert _hook(run_lcb, repo, mode, bash_payload(repo, 'cd "$X" && rm notes.txt'))[0] == "allow"
+
+
+def test_zcode_multiedit_is_checked(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path, _policy())
+    edits = [{"old_string": "t", "new_string": "u"}]
+    for file_path, expected in (("migrations/001.sql", "deny"), ("src/app.py", "allow")):
+        payload = {"cwd": str(repo), "tool_name": "MultiEdit", "tool_input": {"file_path": file_path, "edits": edits}}
+        assert _hook(run_lcb, repo, "hook-zcode-pretool", payload)[0] == expected, file_path
+
+
+def test_triage_refuses_base_ref_with_different_policy(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    pre_policy = head_sha(repo)
+    (repo / POLICY_PATH).write_text(json.dumps(_policy()) + "\n", encoding="utf-8")
+    git_run(repo, "add", POLICY_PATH)
+    git_run(repo, "commit", "-q", "-m", "add policy")
+    with_policy = head_sha(repo)
+    (repo / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+    git_run(repo, "commit", "-q", "-am", "work")
+
+    base = ["--repo", str(repo), "triage", "--targets", "src/app.py", "--allowed-paths", "**",
+            "--verification-cmd", "python3 -m pytest"]
+    res = run_lcb(*base, "--base-ref", str(pre_policy))
+    assert res.returncode == 3, res.stdout
+    assert json.loads(res.stdout)["code"] == "policy_ref_mismatch"
+    assert not (repo / ".lcb" / "scope.json").exists()
+    # Read-only dry runs are fine; a base_ref with the same policy as HEAD is fine.
+    assert run_lcb(*base, "--base-ref", str(pre_policy), "--dry-run").returncode in (0, 4)
+    res = run_lcb(*base, "--base-ref", str(with_policy))
+    assert res.returncode == 0, res.stdout
+    assert (repo / ".lcb" / "scope.json").exists()
 
 
 @pytest.mark.parametrize(("mode", "write_payload", "_bash"), HOOK_MODES)

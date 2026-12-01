@@ -29,7 +29,14 @@ from .git_ops import (
     repo_root,
     run_git,
 )
-from .policy import policy_ref, protected_write_reason, read_policy_at
+from .policy import (
+    inline_write_regex,
+    policy_ref,
+    protected_tracked_files,
+    protected_write_reason,
+    read_policy_at,
+    relative_target_may_hit,
+)
 from .triage import _is_lcb_path, _matches_glob, _normalize_rel, _utc_now_iso
 
 _WRITE_TOOLS = frozenset(
@@ -58,12 +65,6 @@ _REDIRECT_RE = re.compile(r"(?:^|\s)(?:\d+|&)?>>?\|?\s*([^\s;&|]+)")
 _INLINE_LCB_WRITE_RE = re.compile(
     r"(?:\bopen\s*\([^)]*\.lcb|\bwrite(?:File|Text|Bytes)|unlink|rmtree|remove|rmSync|rmdir|truncate|rename)[^;\n]*\.lcb"
     r"|\.lcb[^;\n]*(?:open\s*\(|write|unlink|rmtree|remove|rmSync|rmdir|truncate|rename)",
-    re.IGNORECASE,
-)
-_INLINE_POLICY_WRITE_RE = re.compile(
-    r"(?:\bopen\s*\([^)]*\.lcb-policy\.json|\bwrite(?:File|Text|Bytes)|unlink|rmtree|remove|rmSync|truncate|rename)"
-    r"[^;\n]*\.lcb-policy\.json"
-    r"|\.lcb-policy\.json[^;\n]*(?:open\s*\(|write|unlink|rmtree|remove|rmSync|truncate|rename)",
     re.IGNORECASE,
 )
 _PROJECT_MEMORY_ROOTS = (
@@ -755,7 +756,7 @@ def _check_proposed_write(
     if rel is None:
         return None
 
-    if scope is not None and _is_lcb_path(rel):
+    if (scope is not None or policy is not None) and _is_lcb_path(rel):
         return f"Direct modification of internal LCB state path '{rel}' is blocked; use scripts/lcb.py"
 
     protected = protected_write_reason(rel, policy, root)
@@ -956,6 +957,22 @@ def _strip_env_prefix(tokens: list[str]) -> list[str]:
     return tokens[idx:]
 
 
+def _patch_like_command(tokens: list[str]) -> str | None:
+    """Name of a patch-applying command whose target files cannot be read from argv, else None."""
+    if not tokens:
+        return None
+    cmd = Path(tokens[0]).name
+    if cmd == "patch" and "--dry-run" not in tokens[1:]:
+        return "patch"
+    if cmd == "git":
+        _c, _g, sub, sub_args = _parse_git_invocation(tokens)
+        if sub == "am":
+            return "git am"
+        if sub == "apply" and not any(a in ("--check", "--stat", "--numstat", "--summary") for a in sub_args):
+            return "git apply"
+    return None
+
+
 def _check_run_command(
     root: Path,
     base_cwd: Path,
@@ -971,12 +988,14 @@ def _check_run_command(
     if not cmd_line.strip():
         return None
 
-    if policy is not None and _INLINE_POLICY_WRITE_RE.search(cmd_line):
-        return "Blocked inline command attempting to modify the protected policy file .lcb-policy.json"
+    if policy is not None and inline_write_regex(policy).search(cmd_line):
+        return "Blocked inline command attempting to write a protected path (LCB policy protected_paths or .lcb-policy.json)"
 
     # Check inline script `.lcb` tampering.
-    if scope is not None and _INLINE_LCB_WRITE_RE.search(cmd_line):
+    if (scope is not None or policy is not None) and _INLINE_LCB_WRITE_RE.search(cmd_line):
         return "Blocked inline command attempting to modify .lcb/ state"
+
+    protected_files: list[str] | None = None
 
     cur_cwd = base_cwd
     cwd_uncertain = False
@@ -1052,6 +1071,24 @@ def _check_run_command(
                     return "Blocked git apply while LCB scope lock is active; use scoped edit tools"
                 if sub == "am":
                     return "Blocked git am while LCB scope lock is active"
+
+        if scope is None and policy is not None:
+            # Policy-only mode: no scope lock, but protected paths must stay untouched.
+            patch_like = _patch_like_command(tokens)
+            if patch_like is not None:
+                return (
+                    f"Blocked {patch_like}: the files it changes are unknown and the LCB policy has "
+                    "protected paths; use file edit tools"
+                )
+            if cwd_uncertain and write_targets:
+                if protected_files is None:
+                    protected_files = protected_tracked_files(root, policy)
+                for target in write_targets:
+                    if not Path(target.strip("\"'")).is_absolute() and relative_target_may_hit(target, protected_files):
+                        return (
+                            f"Blocked write to '{target}' after dynamic cd/pushd/popd: it may resolve to a "
+                            "protected path (LCB policy protected_paths)"
+                        )
 
         if scope is not None:
             if cmd == "patch" and "--dry-run" not in rest:
@@ -1433,8 +1470,11 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
                 allow_external_memory=True,
                 policy=policy,
             )
-    elif tool_name in _ZCODE_PATCH_TOOLS:
-        targets = _extract_apply_patch_targets(tool_input)
+    elif tool_name in _ZCODE_PATCH_TOOLS or tool_name in _OPENCODE_MULTIEDIT_TOOLS:
+        if tool_name in _OPENCODE_MULTIEDIT_TOOLS:
+            targets = _extract_multiedit_targets(tool_input)
+        else:
+            targets = _extract_apply_patch_targets(tool_input)
         if not targets:
             denial = f"Unable to determine target path(s) for patch tool '{tool_name}'"
         else:

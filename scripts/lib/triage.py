@@ -1377,6 +1377,26 @@ def _discover_matching_tests(
     return sorted(matched)
 
 
+def _require_policy_matches_head(root: Path, scope_base_ref: str) -> None:
+    """Refuse a scope whose base_ref carries a different committed policy than HEAD.
+
+    Hooks read the policy from the scope's base_ref, so an agent must not pick a base_ref that drops
+    or loosens the policy committed at HEAD.
+    """
+    from .policy import POLICY_PATH, read_policy_at  # local import: policy imports this module
+
+    if scope_base_ref == "HEAD":
+        return
+    if read_policy_at(root, scope_base_ref) != read_policy_at(root, "HEAD"):
+        raise LcbError(
+            f"--base-ref {scope_base_ref} has a different {POLICY_PATH} than HEAD; hooks read the policy "
+            "from the scope's base_ref. Use a base_ref with the same committed policy as HEAD.",
+            EXIT_POLICY_FAIL,
+            code="policy_ref_mismatch",
+            details={"base_ref": scope_base_ref},
+        )
+
+
 def _handle_triage(args: argparse.Namespace) -> int:
     root = repo_root(args.repo)
     if args.since_commits < 1:
@@ -1390,6 +1410,8 @@ def _handle_triage(args: argparse.Namespace) -> int:
 
     current_head = head_sha(root)
     scope_base_ref, resolved_base = _resolve_base_ref(root, args.base_ref)
+    if not args.dry_run:
+        _require_policy_matches_head(root, scope_base_ref)
     repo_files, untracked_files = _list_repo_and_untracked_files(
         root, resolved_base, current_head=current_head
     )
