@@ -7,6 +7,7 @@ report is an error the caller must treat as a failed run.
 
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
 import xml.etree.ElementTree as ET
@@ -61,10 +62,18 @@ def ci_report_args(report: Path, root: Path) -> list[str]:
     """Flags appended to a CI pytest run so each test case can be mapped back to its file.
 
     Appended last, so they override `addopts` from pytest config and the command itself: the report
-    path, `xunit1` (adds the `file` attribute), no classname prefix, and the repository as rootdir
-    (file and classname are relative to it).
+    path, `xunit1` (adds the `file` attribute), no classname prefix, the repository as rootdir (node
+    ids, file and classname are relative to it), and the probe plugin.
     """
-    return [f"--junitxml={report}", "-o", "junit_family=xunit1", "--junit-prefix=", f"--rootdir={root}"]
+    return [
+        f"--junitxml={report}",
+        "-o",
+        "junit_family=xunit1",
+        "--junit-prefix=",
+        f"--rootdir={root}",
+        "-p",
+        PROBE_MODULE,
+    ]
 
 
 def _load_suites(report: Path) -> list[ET.Element]:
@@ -107,28 +116,86 @@ def executed_tests(report: Path) -> int:
     return total
 
 
-def executed_cases(report: Path) -> set[tuple[str, str]]:
-    """`(file, classname)` of every test case without a `<skipped>` child (needs an `xunit1` report).
+def executed_cases(report: Path) -> set[tuple[str, str, str]]:
+    """`(file, classname, name)` of every test case without a `<skipped>` child (`file` needs `xunit1`).
 
-    `file` is where the test function is defined, `classname` comes from the node id; both are
-    relative to pytest's rootdir. Collection errors have an empty classname.
+    A test can rewrite all three with the stock `record_xml_attribute` fixture, so these only
+    corroborate the probe (`read_probe`); they never prove on their own that a test ran.
     """
-    cases: set[tuple[str, str]] = set()
+    cases: set[tuple[str, str, str]] = set()
     for suite in _load_suites(report):
         for case in suite.iter("testcase"):
             if case.find("skipped") is not None:
                 continue
             file = (case.get("file") or "").replace("\\", "/")
-            cases.add((file, case.get("classname") or ""))
+            cases.add((file, case.get("classname") or "", case.get("name") or ""))
     return cases
 
 
-def case_runs_file(case: tuple[str, str], rel: str) -> bool:
-    """True when an executed `case` is a test from `rel`: defined there and collected from it.
+def node_id_for(rel: str, classes: tuple[str, ...], func: str) -> str:
+    """pytest's node id for test `func` in nested classes `classes` of module file `rel` (no params)."""
+    return "::".join((rel, *classes, func))
 
-    Requiring both stops a test imported into another module (right file, wrong classname) and a
-    module named `tests.test_app.py` (right classname, wrong file) from standing in for `rel`.
+
+def node_id_is(node_id: str, base: str) -> bool:
+    """True when `node_id` is `base` or one of its parametrized instances (`base[...]`)."""
+    return node_id == base or node_id.startswith(base + "[")
+
+
+def case_is_test(case: tuple[str, str, str], rel: str, classes: tuple[str, ...], func: str) -> bool:
+    """True when a JUnit `case` reports test `func` of `classes` in `rel` (pytest's xunit1 naming)."""
+    file, classname, name = case
+    module = rel[: -len(".py")] if rel.endswith(".py") else rel
+    expected_class = ".".join((module.replace("/", "."), *classes))
+    return file == rel and classname == expected_class and node_id_is(name, func)
+
+
+PROBE_MODULE = "lcb_ci_probe"
+PROBE_ENV = "LCB_CI_PROBE_OUT"
+_PROBE_SOURCE = f'''"""lcb CI probe: the node ids pytest reported, and those whose call phase ran (not skipped)."""
+import json
+import os
+
+_OUT = os.environ.pop("{PROBE_ENV}", "")
+_reported = set()
+_executed = set()
+
+
+def pytest_runtest_logreport(report):
+    _reported.add(report.nodeid)
+    if report.when == "call" and not report.skipped:
+        _executed.add(report.nodeid)
+
+
+def pytest_sessionfinish(session):
+    if _OUT:
+        with open(_OUT, "w", encoding="utf-8") as fh:
+            json.dump({{"reported": sorted(_reported), "executed": sorted(_executed)}}, fh)
+'''
+
+
+def write_probe(directory: Path) -> Path:
+    """Write the probe plugin into `directory` (put it on PYTHONPATH, load with `-p`); return its output path.
+
+    Node ids come from pytest's own reports, which a test fixture cannot rewrite the way it can
+    rewrite JUnit attributes.
     """
-    file, classname = case
-    module = rel[: -len(".py")].replace("/", ".") if rel.endswith(".py") else rel.replace("/", ".")
-    return file == rel and (classname == module or classname.startswith(module + "."))
+    (directory / f"{PROBE_MODULE}.py").write_text(_PROBE_SOURCE, encoding="utf-8")
+    return directory / "probe.json"
+
+
+def read_probe(path: Path) -> tuple[set[str], set[str]]:
+    """`(reported, executed)` node ids from the probe's output; JUnitReportError when missing or malformed."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise JUnitReportError(f"lcb's pytest probe left no usable output ({exc})") from exc
+    if not isinstance(data, dict):
+        raise JUnitReportError("lcb's pytest probe output is not an object")
+    out: list[set[str]] = []
+    for key in ("reported", "executed"):
+        val = data.get(key)
+        if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+            raise JUnitReportError(f"lcb's pytest probe output has no list of strings {key!r}")
+        out.append(set(val))
+    return out[0], out[1]

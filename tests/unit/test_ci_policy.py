@@ -11,12 +11,19 @@ from pathlib import Path
 import jsonschema
 import pytest
 
-from lib.junit import case_runs_file
+from lib.guard import _static_tests
+from lib.junit import case_is_test
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LCB = REPO_ROOT / "scripts" / "lcb.py"
 
-APP_TEST = "from src.app import f\n\n\ndef test_f():\n    assert f() == 1\n"
+# Several tests, so deselecting only some of them is a case of its own.
+APP_TEST = (
+    "import pytest\n\nfrom src.app import f\n\n\n"
+    "def test_f():\n    assert f() == 1\n\n\n"
+    "@pytest.mark.parametrize('n', [1, 2])\ndef test_g(n):\n    assert f() * n == n\n\n\n"
+    "class TestApp:\n    def test_m(self):\n        assert f()\n"
+)
 POLICY = {
     "schema_version": "1.0",
     "verify_commands": [[sys.executable, "-m", "pytest"]],
@@ -98,7 +105,7 @@ def test_clean_change_passes_and_reports_the_count(repo: tuple[Path, str]) -> No
     rc, out = _ci(root, base, "--run-verify")
     assert rc == 0, out
     assert out["policy_ref"] == base
-    assert out["tests_executed"] == 2
+    assert out["tests_executed"] == 5
     assert [r["exit_code"] for r in out["ci_commands"]] == [0]
     schema = json.loads((REPO_ROOT / "schemas" / "guard_result.schema.json").read_text(encoding="utf-8"))
     jsonschema.validate(out, schema)
@@ -233,6 +240,85 @@ def test_lookalike_module_does_not_stand_in_for_the_locked_file(repo: tuple[Path
     assert rc == 3 and ("locked_tests_not_run", "tests/test_app.py") in _codes(out), out
 
 
+@pytest.mark.parametrize(
+    ("rel", "text", "missing"),
+    [
+        ("pytest.ini", "[pytest]\naddopts = -k 'not test_m'\n", "tests/test_app.py::TestApp::test_m"),
+        ("pyproject.toml", '[tool.pytest.ini_options]\naddopts = "--deselect tests/test_app.py::test_g"\n',
+         "tests/test_app.py::test_g"),
+    ],
+    ids=["ini-k-one-of-several", "pyproject-deselect-one-parametrized"],
+)
+def test_deselecting_some_locked_tests_is_a_violation(repo: tuple[Path, str], rel: str, text: str, missing: str) -> None:
+    root, base = repo
+    _write(root, rel, text)
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3, out
+    [v] = [v for v in out["violations"] if v["code"] == "locked_tests_not_run"]
+    assert v["path"] == "tests/test_app.py" and v["missing_tests"] == [missing], v
+
+
+def test_forged_junit_attributes_do_not_stand_in_for_a_locked_test(repo: tuple[Path, str]) -> None:
+    root, base = repo
+    # The stock record_xml_attribute fixture can rewrite file, classname and name in the JUnit report.
+    _write(root, "tests/test_other.py",
+           "def test_forged(record_xml_attribute):\n"
+           "    record_xml_attribute('file', 'tests/test_app.py')\n"
+           "    record_xml_attribute('classname', 'tests.test_app.TestApp')\n"
+           "    record_xml_attribute('name', 'test_m')\n")
+    _write(root, "pytest.ini", "[pytest]\naddopts = --deselect tests/test_app.py::TestApp::test_m\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3 and ("locked_tests_not_run", "tests/test_app.py") in _codes(out), out
+
+
+def test_forged_case_does_not_make_skipped_locked_tests_count_as_run(repo: tuple[Path, str]) -> None:
+    root, base = repo
+    _write(root, "tests/conftest.py",
+           "import pytest\n\n\ndef pytest_collection_modifyitems(items):\n"
+           "    for i in items:\n        if 'test_app' in i.nodeid:\n            i.add_marker(pytest.mark.skip)\n")
+    _write(root, "tests/test_other.py",
+           "def test_forged(record_xml_attribute):\n"
+           "    record_xml_attribute('file', 'tests/test_app.py')\n"
+           "    record_xml_attribute('classname', 'tests.test_app')\n"
+           "    record_xml_attribute('name', 'test_f')\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3 and ("locked_tests_not_run", "tests/test_app.py") in _codes(out), out
+
+
+def test_config_cannot_block_the_probe(repo: tuple[Path, str]) -> None:
+    root, base = repo
+    _write(root, "pytest.ini", "[pytest]\naddopts = -p no:lcb_ci_probe --deselect tests/test_app.py::test_f\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")  # lcb's own `-p lcb_ci_probe` comes later and wins
+    assert rc == 3 and ("locked_tests_not_run", "tests/test_app.py") in _codes(out), out
+
+
+def test_probe_that_cannot_load_fails_closed(repo: tuple[Path, str]) -> None:
+    root, _ = repo
+    _git(root, "checkout", "-q", "main")
+    ci = [[sys.executable, "-I", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_other.py"]]
+    _write(root, ".lcb-policy.json", json.dumps({**POLICY, "ci_commands": ci}) + "\n")
+    _commit(root, "isolated interpreter")
+    base = _git(root, "rev-parse", "HEAD")
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3, out
+    [v] = [v for v in out["violations"] if v["code"] == "locked_tests_not_run"]
+    assert "-I/-E" in v["message"], v
+
+
+def test_untracked_leftovers_are_not_changes_but_tracked_edits_are(repo: tuple[Path, str]) -> None:
+    root, base = repo
+    _write(root, "migrations/build.log", "leftover from an install step\n")
+    rc, out = _ci(root, base)
+    assert rc == 0, out
+    _write(root, "tests/test_app.py", "def test_f():\n    assert True\n")  # rewritten after checkout
+    rc, out = _ci(root, base)
+    assert rc == 3 and ("locked_test_modified", "tests/test_app.py") in _codes(out), out
+
+
 def test_no_pytest_in_ci_commands_with_locked_tests(repo: tuple[Path, str]) -> None:
     root, _ = repo
     _git(root, "checkout", "-q", "main")
@@ -269,15 +355,40 @@ def test_legacy_repo_without_policy_skips_the_oracle(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("case", "expected"),
+    ("case", "classes", "expected"),
     [
-        (("tests/test_app.py", "tests.test_app"), True),
-        (("tests/test_app.py", "tests.test_app.TestX"), True),
-        (("tests/test_app.py", "tests.test_other"), False),  # imported into another module
-        (("tests.test_app.py", "tests.test_app"), False),  # lookalike module name
-        (("tests/test_app.py", ""), False),  # collection error
-        (("tests/test_app.py", "tests.test_appx"), False),
+        (("tests/test_app.py", "tests.test_app", "test_f"), (), True),
+        (("tests/test_app.py", "tests.test_app", "test_f[1-a]"), (), True),
+        (("tests/test_app.py", "tests.test_app.TestApp", "test_f"), ("TestApp",), True),
+        (("tests/test_app.py", "tests.test_other", "test_f"), (), False),  # imported into another module
+        (("tests.test_app.py", "tests.test_app", "test_f"), (), False),  # lookalike module name
+        (("tests/test_app.py", "", "tests.test_app"), (), False),  # collection error
+        (("tests/test_app.py", "tests.test_app", "test_fx"), (), False),
+        (("tests/test_app.py", "tests.test_app.TestApp", "test_f"), (), False),
     ],
 )
-def test_case_runs_file(case: tuple[str, str], expected: bool) -> None:
-    assert case_runs_file(case, "tests/test_app.py") is expected
+def test_case_is_test(case: tuple[str, str, str], classes: tuple[str, ...], expected: bool) -> None:
+    assert case_is_test(case, "tests/test_app.py", classes, "test_f") is expected
+
+
+def test_static_tests_lists_what_pytest_collects_by_default() -> None:
+    src = (
+        "import pytest\n"
+        "def test_a(): pass\n"
+        "async def test_b(): pass\n"
+        "def helper_test(): pass\n"
+        "@pytest.fixture\ndef test_fixture(): pass\n"
+        "class TestX:\n    def test_m(self): pass\n    def helper(self): pass\n"
+        "    class TestInner:\n        def test_n(self): pass\n"
+        "class TestInit:\n    def __init__(self): pass\n    def test_no(self): pass\n"
+        "class TestOff:\n    __test__ = False\n    def test_no(self): pass\n"
+        "class Helper:\n    def test_no(self): pass\n"
+    )
+    assert _static_tests(src) == {
+        ((), "test_a"),
+        ((), "test_b"),
+        (("TestX",), "test_m"),
+        (("TestX", "TestInner"), "test_n"),
+    }
+    assert _static_tests("__test__ = False\ndef test_a(): pass\n") == set()
+    assert _static_tests("def test_a(:\n") == set()

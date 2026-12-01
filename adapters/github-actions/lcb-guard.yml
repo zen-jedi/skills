@@ -20,27 +20,44 @@ jobs:
         with:
           python-version: "3.12"
 
-      # --run-verify runs the base policy's ci_commands; install what they need here.
-      - name: Install test dependencies
-        run: |
-          if [ -f requirements-dev.txt ]; then python3 -m pip install -r requirements-dev.txt; fi
-
-      - name: Enforce LCB policy, scope and <=10 non-test file cap
+      # The guard comes from the base commit, so the change under review cannot edit it. Without a
+      # base (first push) there is no committed policy either, and the guard runs in legacy mode.
+      - name: Fetch the guard from the base commit
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
+          LCB=scripts/lcb.py
           if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ]; then
-            # Run the guard as committed at the base, so the change under review cannot edit it.
-            LCB=scripts/lcb.py
             if git cat-file -e "$BASE_SHA:scripts/lcb.py" 2>/dev/null; then
               mkdir -p "$RUNNER_TEMP/lcb-base"
               git archive "$BASE_SHA" scripts | tar -x -C "$RUNNER_TEMP/lcb-base"
               LCB="$RUNNER_TEMP/lcb-base/scripts/lcb.py"
+            elif git cat-file -e "$BASE_SHA:.lcb-policy.json" 2>/dev/null; then
+              echo "The base commit has .lcb-policy.json but no scripts/lcb.py to enforce it." >&2
+              exit 1
             fi
-            python3 "$LCB" --repo . guard --mode ci --base-ref "$BASE_SHA" --run-verify
-          else
-            python3 scripts/lcb.py --repo . guard --mode ci --run-verify
+            echo "BASE_ARGS=--base-ref $BASE_SHA" >> "$GITHUB_ENV"
           fi
+          echo "LCB=$LCB" >> "$GITHUB_ENV"
+
+      # Before any code from the change runs: locked, protected and policy paths, scope and file cap.
+      # -I -S: the guard is stdlib-only and must not load site-packages hooks (.pth, sitecustomize).
+      - name: Enforce LCB policy paths, scope and <=10 non-test file cap
+        run: python3 -I -S "$LCB" --repo . guard --mode ci $BASE_ARGS
+
+      # The policy's ci_commands need test dependencies. Install them as listed at the base commit;
+      # anything installed from the working tree (e.g. `-e .`) runs code from the change.
+      - name: Install test dependencies
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -n "$BASE_ARGS" ] && git cat-file -e "$BASE_SHA:requirements-dev.txt" 2>/dev/null; then
+            git show "$BASE_SHA:requirements-dev.txt" > "$RUNNER_TEMP/requirements-dev.txt"
+            python3 -m pip install -r "$RUNNER_TEMP/requirements-dev.txt"
+          fi
+
+      - name: Run the policy oracle (ci_commands) and check locked tests ran
+        run: python3 -I -S "$LCB" --repo . guard --mode ci $BASE_ARGS --run-verify
 
       - name: Verify diff-scoped grounding and Markdown links
         env:
