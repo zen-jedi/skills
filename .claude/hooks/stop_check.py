@@ -11,6 +11,7 @@ Gates, in order:
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import re
 import shutil
@@ -90,7 +91,8 @@ def main() -> None:
             for p in (ROOT / "tests").iterdir()
             if (p.is_dir() and p.name not in {"acceptance", "__pycache__"}) or p.name.startswith("test_")
         )
-        cmd = [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *base, *acceptance]
+        xdist = ["-n", "auto"] if importlib.util.find_spec("xdist") else []
+        cmd = [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *xdist, *base, *acceptance]
         res = run(cmd, env=env)
     if res.returncode != 0:
         block("pytest failed (" + " ".join(cmd[3:]) + ").", res.stdout + res.stderr)
