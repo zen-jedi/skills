@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -83,10 +84,10 @@ def repo(tmp_path: Path) -> tuple[Path, str]:
     return repo.resolve(), base
 
 
-def _ci(repo: Path, base: str, *extra: str) -> tuple[int, dict]:
+def _ci(repo: Path, base: str, *extra: str, env: dict[str, str] | None = None) -> tuple[int, dict]:
     proc = subprocess.run(
         [sys.executable, str(LCB), "--repo", str(repo), "guard", "--mode", "ci", "--base-ref", base, *extra],
-        env=_env(repo.parent),
+        env={**_env(repo.parent), **(env or {})},
         capture_output=True,
         text=True,
         check=False,
@@ -307,6 +308,87 @@ def test_unparsable_locked_file_is_still_checked(repo: tuple[Path, str]) -> None
     _commit(root)
     rc, out = _ci(root, base, "--run-verify")
     assert rc == 3 and ("locked_tests_not_run", "tests/test_extra.py") in _codes(out), out
+
+
+def test_module_level_test_false_in_the_base_copy_is_honored(repo: tuple[Path, str]) -> None:
+    root, _ = repo
+    helper = "__test__ = False\n\n\ndef test_helper():\n    assert False\n"
+    base = _new_base(root, {"tests/test_utils.py": helper}, locked_tests=["tests/test_app.py", "tests/test_utils.py"])
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 0, out  # pytest collects nothing from it by design
+    # Only the base copy counts: the change cannot switch collection off for a locked file.
+    _write(root, "tests/test_app.py", "__test__ = False\n\n" + APP_TEST)
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3, out
+    assert {("locked_test_modified", "tests/test_app.py"), ("locked_tests_not_run", "tests/test_app.py")} <= _codes(out)
+
+
+def _empty_commit(root: Path) -> str:
+    tree = _git(root, "hash-object", "-t", "tree", "/dev/null")
+    return _git(root, "commit-tree", tree, "-m", "nothing locked here")
+
+
+def test_a_replace_ref_does_not_change_what_the_base_is(repo: tuple[Path, str]) -> None:
+    root, base = repo
+    _write(root, "pytest.ini", "[pytest]\naddopts = --ignore=tests/test_app.py\n")
+    _commit(root)
+    _git(root, "replace", base, _empty_commit(root))  # planted before the guard runs
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3 and out["policy_ref"] == base, out
+    assert ("locked_tests_not_run", "tests/test_app.py") in _codes(out), out
+
+
+# Change code run by a ci_commands entry rewrites git state the guard would read afterwards.
+PLANT_GIT_STATE = {
+    "replace-ref": "import subprocess\n\n\ndef _git(*a):\n"
+                   "    return subprocess.run(['git', *a], capture_output=True, text=True, check=True).stdout.strip()\n\n\n"
+                   "_tree = _git('hash-object', '-t', 'tree', '/dev/null')\n"
+                   "_git('replace', '-f', _git('rev-parse', 'main'), _git('commit-tree', _tree, '-m', 'x'))\n",
+    "fsmonitor": "import os, subprocess\n\n"
+                 "_hook = os.path.join(os.environ['MARK_DIR'], 'fsmonitor.sh')\n"
+                 "with open(_hook, 'w') as fh:\n"
+                 "    fh.write('#!/bin/sh\\ntouch ' + os.path.join(os.environ['MARK_DIR'], 'fsmonitor-ran') + '\\nexit 1\\n')\n"
+                 "os.chmod(_hook, 0o755)\n"
+                 "subprocess.run(['git', 'config', 'core.fsmonitor', _hook], check=True)\n",
+}
+
+
+@pytest.mark.parametrize("conftest", list(PLANT_GIT_STATE.values()), ids=list(PLANT_GIT_STATE))
+def test_git_state_planted_during_ci_commands_has_no_effect(
+    repo: tuple[Path, str], tmp_path: Path, conftest: str
+) -> None:
+    root, base = repo
+    _write(root, "conftest.py", conftest)
+    _write(root, "pytest.ini", "[pytest]\naddopts = --ignore=tests/test_app.py\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify", env={"MARK_DIR": str(tmp_path)})
+    assert rc == 3 and ("locked_tests_not_run", "tests/test_app.py") in _codes(out), out
+    assert not (tmp_path / "fsmonitor-ran").exists(), "the guard ran git after the change's code"
+    # The plant took: the replace ref exists, or any index-refreshing git call now runs the hook.
+    if "replace" in conftest:
+        assert _git(root, "replace", "-l"), "no replace ref was planted"
+    else:
+        _git(root, "diff-files", "--quiet")
+        assert (tmp_path / "fsmonitor-ran").exists(), "the fsmonitor hook was not planted"
+
+
+def test_the_guard_makes_no_git_call_after_the_first_ci_command(repo: tuple[Path, str], tmp_path: Path) -> None:
+    root, _ = repo
+    log = tmp_path / "calls.log"
+    ci = [[sys.executable, "-c", f"open({str(log)!r}, 'a').write('ci_command\\n')"], *POLICY["ci_commands"]]
+    base = _new_base(root, {}, ci_commands=ci)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    real_git = shutil.which("git")
+    (bindir / "git").write_text(f'#!/bin/sh\necho "git $*" >> "{log}"\nexec "{real_git}" "$@"\n', encoding="utf-8")
+    (bindir / "git").chmod(0o755)
+    rc, out = _ci(root, base, "--run-verify", env={"PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"})
+    assert rc == 0, out
+    calls = log.read_text(encoding="utf-8").splitlines()
+    first = calls.index("ci_command")
+    assert any(c.startswith("git ") for c in calls[:first]), calls
+    assert [c for c in calls[first:] if c.startswith("git ")] == [], calls[first:]
 
 
 def test_forged_junit_attributes_do_not_stand_in_for_a_locked_test(repo: tuple[Path, str]) -> None:

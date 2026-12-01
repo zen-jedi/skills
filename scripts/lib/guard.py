@@ -946,6 +946,14 @@ def _sets_test_false(body: list[ast.stmt]) -> bool:
     )
 
 
+def _module_disables_collection(source: str) -> bool:
+    """True when the module sets `__test__ = False` at top level (pytest then collects nothing from it)."""
+    try:
+        return _sets_test_false(ast.parse(source).body)
+    except (SyntaxError, ValueError):
+        return False
+
+
 def _static_tests(source: str) -> set[tuple[tuple[str, ...], str]]:
     """`(classes, function)` of the tests pytest collects from a module by default, read without running it.
 
@@ -984,7 +992,8 @@ def _expected_locked_tests(
     """Every locked file at the base commit (default pytest file names) mapped to the tests `ast` lists there.
 
     Read from the base commit, not the working tree, so the change under review cannot shrink the list.
-    A file is kept even when nothing is listed (unparsable, a symlink, tests pytest finds another way).
+    A file is kept even when nothing is listed (unparsable, a symlink, tests pytest finds another way),
+    unless its base copy sets module-level `__test__ = False`, so pytest collects nothing from it by design.
     """
     if not policy["locked_tests"]:
         return {}
@@ -996,6 +1005,8 @@ def _expected_locked_tests(
         if not any(fnmatchcase(PurePosixPath(rel).name, pat) for pat in _PYTEST_FILE_PATTERNS):
             continue
         blob = run_git(root, ["cat-file", "blob", f"{base_sha}:{rel}"])
+        if blob.returncode == 0 and _module_disables_collection(blob.stdout):
+            continue
         expected[rel] = _static_tests(blob.stdout) if blob.returncode == 0 else set()
     return expected
 
@@ -1090,9 +1101,15 @@ def _locked_test_violations(
 def _run_ci_commands(
     root: Path, policy: dict[str, Any], base_sha: str
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Run every `ci_commands` entry; report `verify_failed` and `locked_tests_not_run`."""
+    """Run every `ci_commands` entry; report `verify_failed` and `locked_tests_not_run`.
+
+    Once the first entry runs, the change's code controls the checkout and `.git` (replace refs,
+    `core.fsmonitor`, textconv, hooks), so everything read from git is read before it and no git
+    call follows it.
+    """
+    expected = _expected_locked_tests(root, base_sha, policy)
     base_env = os.environ.copy()
-    for key in (*_PYTEST_ENV_OVERRIDES, PROBE_ENV):
+    for key in (*_PYTEST_ENV_OVERRIDES, PROBE_ENV, "GIT_NO_REPLACE_OBJECTS"):
         base_env.pop(key, None)
     results: list[dict[str, Any]] = []
     violations: list[dict[str, Any]] = []
@@ -1181,7 +1198,6 @@ def _run_ci_commands(
             }
         )
     elif ran_pytest:
-        expected = _expected_locked_tests(root, base_sha, policy)
         violations.extend(_locked_test_violations(expected, reported, executed, cases, probe_errors))
     return results, violations
 
@@ -2431,6 +2447,8 @@ def _handle_hook_opencode_stop(args: argparse.Namespace) -> int:
 
 
 def _handle_guard(args: argparse.Namespace) -> int:
+    # Every git call the guard makes inherits this: a replace ref must not change what a commit contains.
+    os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
     if args.mode == "hook-pretool":
         return _handle_hook_pretool(args)
     if args.mode == "hook-stop":
