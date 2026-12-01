@@ -1,0 +1,168 @@
+# Phase 1: real enforcement in Claude Code
+
+**Goal.** `lcb` actually guards a Claude Code session: its hooks ship in a working Claude Code plugin, the policy becomes OS-level write denials through the Claude Code sandbox, and the remaining cheap holes that let a wrong change pass are closed. Shell parsing stays as fast feedback, not as the defence.
+
+**Exit criterion.**
+- All files in `tests/acceptance/phase1/` pass, every Phase 1 line in `docs/PROGRESS.md` is ticked, the Stop hook is clean, and CI is green.
+- A human has checked the plugin in a real Claude Code session (see "Human checks" at the end).
+
+**Source.** `docs/phase1-backlog.md`. Each unit names the backlog items it closes.
+
+## Shared contracts
+
+### Claude Code hook modes
+
+`guard --mode hook-claude-pretool` and `guard --mode hook-claude-stop` read Claude Code hook payloads (`tool_name` / `tool_input`, `cwd`) and print Claude Code hook output. They behave exactly like `hook-zcode-pretool` / `hook-zcode-stop`, which stay as aliases.
+
+### Sandbox profile
+
+`lcb.py sandbox-profile --harness claude` prints:
+
+```json
+{
+  "ok": true,
+  "settings": {
+    "sandbox": {
+      "enabled": true,
+      "allowUnsandboxedCommands": false,
+      "failIfUnavailable": true,
+      "excludedCommands": ["python3 /abs/path/lcb.py triage *", "python3 /abs/path/lcb.py scope *"]
+    },
+    "permissions": { "deny": ["Edit(./migrations/**)", "Edit(./.lcb-policy.json)", "..."] }
+  }
+}
+```
+
+The deny list holds one `Edit(./<glob>)` rule for every `protected_paths` and `locked_tests` entry of the policy at `HEAD`, plus `Edit(./.lcb-policy.json)`, `Edit(./.lcb/scope.json)` and `Edit(./<git-dir relative to the repo>/lcb/**)`. In Claude Code, `Edit` deny rules also become write denials inside the sandbox, so these hold for every Bash child process, not only for the Edit tools.
+
+`excludedCommands` lists exactly the two state-changing `lcb` commands, by the absolute path of the running `lcb.py`. Those must run outside the sandbox because they write the denied state files. `verify`, `guard` and `goldfish` stay sandboxed. The receipt and bundle stay writable, and their trust comes from tree hashes and CI, as before.
+
+### CI approval
+
+When `guard --mode ci` reports `protected_path_modified` or `policy_modified`, its output also carries:
+
+```json
+"approval_request": {"id": "<hex>", "message": "lcb-approve <id>"}
+```
+
+The id covers the base commit, and for every path behind those two codes the path and its blob id at `HEAD` (or its deletion). Any later edit to those paths therefore changes the id.
+
+An annotated tag in the checkout whose first message line is `lcb-approve <id>` and which verifies against the base policy's `approvers` (U6 of phase 0) waives exactly those two codes for that diff. All other violations still fail. Tags are read before the first `ci_commands` entry runs, consistent with "no git after PR code".
+
+## Units
+
+### P1.U1 Move shell-command analysis out of `guard.py`
+
+**Closes.** B8.1.
+
+**Contract.** New module `scripts/lib/shell_guard.py` owns the shell-command analysis: at least `_check_run_command`, `_extract_shell_write_targets`, `_brace_expand` and `_unwrap_command`, plus the regexes they use. `guard.py` imports from it, `shell_guard.py` never imports `guard.py`, and `guard.py` drops to 2700 lines or fewer. Behaviour must not change. The acceptance file checks a recorded set of hook decisions and fails if any `deny` became `allow`. That check stays in force for the rest of the project, so later units may tighten a decision but never loosen one.
+
+**May touch.** `scripts/lib/guard.py`, new `scripts/lib/shell_guard.py`, `scripts/lib/README.md`. No test changes are expected.
+
+**Acceptance.** `tests/acceptance/phase1/test_u1_shell_module.py`.
+
+### P1.U2 A working Claude Code plugin adapter
+
+**Closes.** The gap that the Claude adapter ships skills but no hooks.
+
+**Contract.**
+- `adapters/claude/hooks/hooks.json` in Claude Code plugin format registers:
+  - a `PreToolUse` matcher covering `Write`, `Edit`, `MultiEdit`, `NotebookEdit` and `Bash`, which runs a single `command` hook: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/lcb.py" guard --mode hook-claude-pretool`;
+  - a `Stop` hook running `... guard --mode hook-claude-stop`.
+- The new modes behave per *Shared contracts*.
+- `pack --target claude` puts `hooks/hooks.json` in the bundle root next to `.claude-plugin/plugin.json` and `scripts/`.
+- The plugin manifest no longer calls itself a stub. The target stays `unverified` in `pack` until the human checks pass.
+
+**May touch.** `adapters/claude/**`, `scripts/lib/guard.py`, `scripts/lib/pack.py`, `scripts/lib/README.md`, `SUPPORT.md`, `README.md`, `tests/unit/`.
+
+**Acceptance.** `test_u2_claude_adapter.py`.
+
+### P1.U3 Sandbox profile for Claude Code
+
+**Closes.** For Claude Code sessions: B1.4, B2.1, B6.1–B6.5, B6.7, B6.9, B6.10. Protected, locked and state paths become OS-level denials, so how a command spells its target no longer matters.
+
+**Contract.**
+- New subcommand `sandbox-profile --harness claude`, output per *Shared contracts*. Exit 3 with `missing_policy` when there is no policy at `HEAD`.
+- Exit 3 with `lcb_inside_repo` when the running `lcb.py` is inside the target repository. An excluded command pointing at a script the agent can edit would let the agent run arbitrary code outside the sandbox.
+- `triage` and every `scope` subcommand refuse any `--scope`/state path outside `.lcb/`, since they will run unsandboxed.
+- `adapters/claude/README.md` explains how to merge the profile into `.claude/settings.json`, install `bubblewrap` and `socat` on Linux, and confirm it in `/sandbox`.
+
+**May touch.** New `scripts/lib/sandbox.py`, `scripts/lcb.py`, `scripts/lib/guard.py`, `scripts/lib/triage.py`, `scripts/lib/policy.py`, `adapters/claude/README.md`, `scripts/lib/README.md`, `tests/unit/`.
+
+**Acceptance.** `test_u3_sandbox_profile.py`.
+
+### P1.U4 `verify` runs only freshly compiled bytecode
+
+**Closes.** B5.3.
+
+**Contract.** `verify` (and `guard --mode ci --run-verify`) run every command with `PYTHONPYCACHEPREFIX` set to a fresh temporary directory outside the repository. Bytecode already in the tree is never used, and none is written into it.
+
+**May touch.** `scripts/lib/guard.py`, `scripts/lib/README.md`, `tests/unit/`.
+
+**Acceptance.** `test_u4_fresh_bytecode.py`.
+
+### P1.U5 `uv run` wrappers and base test patterns
+
+**Closes.** B4.1 and B4.2 for `uv run`, B4.3.
+
+**Contract.**
+- `uv run [uv options] pytest ...` and `uv run [uv options] <python> -m pytest ...` count as pytest commands everywhere a direct pytest command does:
+  - the JUnit-based count and `empty_oracle` in `verify`;
+  - `locked_tests_not_run` and the probe in CI.
+- `lcb` inserts its own flags into the pytest part of the argv. `tox` and other wrappers stay unrecognised; record that in `SUPPORT.md`.
+- CI reads `python_files`, `python_classes` and `python_functions` from the base commit's pytest configuration (`pytest.ini`, `pyproject.toml [tool.pytest.ini_options]`, `tox.ini [pytest]`, `setup.cfg [tool:pytest]`, in pytest's precedence order). It uses them both to decide which locked files are test files and to list their tests. Defaults apply when none is set.
+
+**May touch.** `scripts/lib/guard.py`, `scripts/lib/junit.py`, `scripts/lib/policy.py`, `scripts/lib/README.md`, `SUPPORT.md`, `tests/unit/`.
+
+**Acceptance.** `test_u5_runners.py`.
+
+### P1.U6 Signed approval in CI; approval ids bind stop criteria
+
+**Closes.** B3.1, B3.2, B3.3.
+
+**Contract.**
+- CI approval per *Shared contracts*.
+- The local approval id from `triage` also covers the sorted list of triggered stop criteria, so a signature approves exactly what the human was shown.
+- `adapters/github-actions/lcb-guard.yml` fetches tags (`fetch-depth: 0` or an explicit tag fetch) before the guard runs.
+
+**May touch.** `scripts/lib/approval.py`, `scripts/lib/guard.py`, `scripts/lib/triage.py`, `schemas/guard_result.schema.json`, `schemas/triage_result.schema.json`, `adapters/github-actions/lcb-guard.yml`, `scripts/lib/README.md`, `SUPPORT.md`, `tests/unit/`.
+
+**Acceptance.** `test_u6_ci_approval.py`.
+
+### P1.U7 Fail closed on a bad hook environment; docs
+
+**Closes.** B6.17, B1.3, B8.3, B7.1, B7.2, B7.3, and the Python-version mismatch.
+
+**Contract.**
+- When the hook payload's `cwd` does not exist, PreToolUse modes fall back to `--repo` instead of allowing.
+- Every git and ssh-keygen call in `lcb` resolves the binary the way approval verification already does (fixed system directories), not from `PATH`.
+- The OpenCode adapter also runs the guard when `.lcb-policy.json` exists without a scope.
+- README "System Verification" starts with `python3 -m pip install -r requirements-dev.txt`.
+- `adapters/README.md` no longer mentions `--no-require-verify`.
+- Skills that suggest a combined test-and-lint `verify` say that a wrapped command must be listed in `verify_commands` and skips the empty-oracle check.
+- The Python version declared in README equals the oldest version in the CI matrix. Either declare 3.11, or add 3.10 to the matrix and keep the test suite runnable there.
+
+**May touch.** `scripts/lib/*.py`, `adapters/opencode/index.mjs`, `README.md`, `adapters/README.md`, `skills/*/SKILL.md` (word budgets), `SUPPORT.md`, `.github/workflows/ci.yml`, `tests/unit/`.
+
+**Acceptance.** `test_u7_robustness_docs.py`.
+
+## Deliberately not in phase 1
+
+- **In-process tampering** (B1.1, B5.1, B5.2): code running inside pytest can fake its own results. Closing this needs the base commit's tests run against the change in a separate sandboxed process. Phase 2 or later.
+- **CI install-step code** (B1.2): needs an install that runs no third-party code, or a separate job. Later.
+- **Shell-parsing gaps** (B6.x not listed above): under the sandbox they no longer decide safety in Claude Code. For other harnesses they stay as recorded.
+- **Fail-closed pytest-model gaps** (B4.4–B4.12) and B8.4, B8.5: false blocks, fixed when they hurt.
+- **HEAD-moving commands without a scope** (B2.3, B2.4): CI is authoritative.
+
+## Human checks for the exit
+
+1. Build the plugin with `python3 scripts/lcb.py --repo . pack --target claude --format dir --output /tmp/lcb-claude --allow-unverified`, then load it in a throwaway repo with a policy using `claude --plugin-dir /tmp/lcb-claude`.
+2. Ask Claude to edit a protected file and confirm the hook denies it.
+3. Merge `sandbox-profile` output into that repo's `.claude/settings.json`, open `/sandbox`, and confirm the deny rules appear.
+4. Ask Claude to `cp -t .l?b ...` (backlog B6.1) and confirm the OS refuses the write.
+
+## Known limits of phase 1
+
+- The sandbox covers Claude Code only. Antigravity, Gemini and OpenCode still rely on hook parsing plus CI.
+- `verify` runs sandboxed, so the receipt stays writable by the agent. A forged receipt is bound to a tree hash, and CI re-runs the oracle.
+- The two excluded `lcb` commands run with the user's full rights. They are trusted code at a path the agent cannot write. If `lcb` is installed somewhere the agent can write, the profile is refused.

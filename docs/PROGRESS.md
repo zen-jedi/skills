@@ -15,3 +15,13 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P0.U7 CI mode enforces the policy
 - [x] P0.U8 No false blocks; every deny says what to do next
 - [x] P0.U11 Scope state survives deletion and replacement
+
+## Phase 1 (docs/specs/phase-1.md)
+
+- [ ] P1.U1 Move shell-command analysis out of guard.py
+- [ ] P1.U2 A working Claude Code plugin adapter
+- [ ] P1.U3 Sandbox profile for Claude Code
+- [ ] P1.U4 verify runs only freshly compiled bytecode
+- [ ] P1.U5 uv run wrappers and base test patterns
+- [ ] P1.U6 Signed approval in CI; approval ids bind stop criteria
+- [ ] P1.U7 Fail closed on a bad hook environment; docs
