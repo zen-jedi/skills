@@ -279,3 +279,25 @@ def test_worktree_at_a_custom_path_is_recognised(tmp_path: Path) -> None:
     (admin[0] / "commondir").write_text(f"{other}\n", encoding="utf-8")
     rc, out = h.lcb(custom, "scope", "show")
     assert rc == 3 and "unexpected_commondir" in h.violation_codes(out), out
+
+
+def _bind_null(path: Path, *cmd: str, cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Run cmd with /dev/null bound over path in a private mount namespace, as the Linux sandbox does."""
+    script = 'mount --bind /dev/null "$0" && exec "$@"'
+    return subprocess.run(["unshare", "-rm", "sh", "-c", script, str(path), *cmd],
+                          cwd=cwd, env=env, capture_output=True, text=True, check=False)
+
+
+def test_sandbox_placeholders_do_not_break_verify(tmp_path: Path) -> None:
+    probe = tmp_path / "probe"
+    probe.touch()
+    if shutil.which("unshare") is None or _bind_null(probe, "true", cwd=tmp_path, env=dict(h.clean_env(tmp_path))).returncode:
+        pytest.skip("needs unprivileged user and mount namespaces to imitate the sandbox's placeholder files")
+    repo = h.make_repo(tmp_path, with_policy=h.policy())
+    rc, out = h.lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", h.PYTEST_CMD)
+    assert rc == 0, out
+    placeholder = repo / ".bash_profile"
+    placeholder.touch()
+    proc = _bind_null(placeholder, h.PY, str(h.LCB), "--repo", str(repo), "verify", "--", *h.PYTEST_CMD.split(),
+                      cwd=repo, env=h.clean_env(tmp_path / "home"))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
