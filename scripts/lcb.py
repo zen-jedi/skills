@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import os
 import sys
 from collections.abc import Sequence
@@ -19,7 +21,9 @@ from lib.git_ops import (  # noqa: E402
     EXIT_INTERNAL,
     LcbError,
     diag,
+    forget_git_dirs,
     json_emit,
+    recheck_git_dirs,
     repo_root,
 )
 
@@ -90,12 +94,34 @@ def _detect_pretty_flag(argv: Sequence[str]) -> bool:
     return "--pretty" in argv[:cutoff]
 
 
+def _run_rechecked(args: argparse.Namespace, pretty: bool) -> int:
+    """Run the handler, holding its stdout until every git dir it ran git in passes `recheck_git_dirs` again
+    after its last git read: a `commondir` planted meanwhile refuses the result (`unexpected_commondir`)."""
+    held = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(held):
+            rc = int(args.func(args))
+    except BaseException:
+        sys.stdout.write(held.getvalue())
+        raise
+    try:
+        recheck_git_dirs()
+    except LcbError as exc:
+        if args.command == "guard" and str(getattr(args, "mode", "")).startswith("hook-"):
+            json_emit(guard._hook_failure(args.mode, exc), pretty=pretty)  # deny / block, as for any hook error
+            return 0
+        raise
+    sys.stdout.write(held.getvalue())
+    return rc
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the LCB CLI and emit JSON results or structured JSON errors."""
     argv_list = list(sys.argv[1:] if argv is None else argv)
     pretty = _detect_pretty_flag(argv_list)
     # Every git call inherits this: a replace ref must not change what a commit (and its policy) contains.
     os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
+    forget_git_dirs()
 
     try:
         sandbox.require_single_repo(argv_list)
@@ -120,7 +146,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sandbox.set_hint_root(repo_root(args.repo))
             except LcbError:
                 pass  # the handler reports the bad path
-        return int(handler(args))
+        return _run_rechecked(args, pretty)
     except LcbError as exc:
         payload = exc.to_dict()
         payload["error"] = sandbox.name_lcb_commands(str(payload["error"]))

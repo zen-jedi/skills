@@ -14,7 +14,16 @@ import shlex
 from pathlib import Path
 from typing import Any
 
-from .git_ops import EXIT_OK, EXIT_POLICY_FAIL, LcbError, git_state_dir, json_emit, repo_root, run_git
+from .git_ops import (
+    EXIT_OK,
+    EXIT_POLICY_FAIL,
+    LcbError,
+    git_dirs,
+    git_state_dir,
+    json_emit,
+    repo_root,
+    run_git,
+)
 from .policy import POLICY_PATH, read_policy_at
 from .triage import SCOPE_REL, _normalize_rel
 
@@ -169,6 +178,16 @@ def require_own_git_dir(repo: str | Path) -> None:
     )
 
 
+def _repo_relative(directory: str | Path, origin: str) -> str:
+    """A config file inside the work tree of `directory` as a path from its root (the hints run from there).
+
+    Git names it absolutely since lcb passes an absolute `GIT_DIR` (`git_ops.git_dirs`)."""
+    dirs = git_dirs(directory)
+    if dirs is None or not os.path.isabs(origin) or not Path(origin).is_relative_to(dirs[0]):
+        return origin
+    return Path(origin).relative_to(dirs[0]).as_posix()
+
+
 def unsafe_git_config(directory: str | Path) -> list[tuple[str, str]]:
     """(origin, key) of every local or worktree git config key outside the allowlist, includes followed.
 
@@ -195,7 +214,7 @@ def unsafe_git_config(directory: str | Path) -> list[tuple[str, str]]:
             continue
         key = entry.split("\n", 1)[0]
         if key not in _SAFE_GIT_KEYS and not _SAFE_GIT_KEY_RE.match(key):
-            unsafe.append((origin.removeprefix("file:"), key))
+            unsafe.append((_repo_relative(directory, origin.removeprefix("file:")), key))
     return list(dict.fromkeys(unsafe))
 
 
@@ -308,10 +327,14 @@ def _git_config_rules(root: Path, git_dir: Path) -> list[str]:
     raw = res.stdout.strip()
     common = (root / raw).resolve() if res.returncode == 0 and raw else git_dir
     rules: list[str] = []
+    # Only paths that exist now: Linux's sandbox blocks a missing denied path by planting an unreadable file
+    # there, which breaks every git command inside it. lcb never needs a missing `commondir` or `gitdir`
+    # denied, since it pins its git dirs through GIT_DIR/GIT_COMMON_DIR (`git_ops.git_dirs`).
     for d in dict.fromkeys([git_dir, common]):
-        rules += [_edit_rule(root, d / "config"), _edit_rule(root, d / "config.worktree"), _edit_tree_rule(root, d / "hooks")]
-        # `commondir` and `gitdir` decide which git dir (and so which config) git reads.
-        rules += [_edit_rule(root, d / "commondir"), _edit_rule(root, d / "gitdir")]
+        rules += [_edit_rule(root, d / n) for n in ("config", "config.worktree", "commondir", "gitdir")
+                  if os.path.lexists(d / n)]
+        if os.path.lexists(d / "hooks"):
+            rules.append(_edit_tree_rule(root, d / "hooks"))
     if (root / ".git").is_file():  # a linked worktree's gitfile names its git dir
         rules.append(_edit_rule(root, root / ".git"))
     return rules

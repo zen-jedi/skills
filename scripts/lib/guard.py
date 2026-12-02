@@ -2539,7 +2539,7 @@ def _hook_config_dir(raw: str, fallback_repo: str, mode: str) -> str:
 def _hook_failure(mode: str, exc: Exception) -> dict[str, Any]:
     """Fail-closed hook output for an unexpected error: harnesses treat a crashed hook as "allow"."""
     message = exc.message if isinstance(exc, LcbError) else f"{type(exc).__name__}: {exc}"
-    if isinstance(exc, LcbError) and exc.code in ("unsafe_git_config", "project_not_a_repo", "project_below_lcb_root"):
+    if isinstance(exc, LcbError) and "reason" in exc.details and "next" in exc.details:  # a refusal for a human
         reason = _with_next(str(exc.details["reason"]), str(exc.details["next"]))
     else:
         reason = _with_next(

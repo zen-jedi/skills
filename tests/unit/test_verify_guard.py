@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 import jsonschema
+import pytest
+from lcb_worktree import lcb_worktree
 
 from conftest import REPO_ROOT, SCHEMAS_DIR, git_run, init_git_repo
 from lib.git_ops import EXIT_CLI_ERROR, EXIT_MISSING_BINARY, EXIT_OK, EXIT_POLICY_FAIL, head_sha
@@ -1561,3 +1563,9 @@ def test_hook_pretool_external_harness_memory_allowlist_and_security(
     _write_scope(temp_repo, allowed_paths=["src/**"], max_nontest_files=1, lane="stop_for_human")
     _assert_all_file_hooks_allow(allowed_memory_targets[0])
     _assert_all_file_hooks_deny("src/app.py")
+
+
+@pytest.fixture
+def temp_worktree(temp_repo: Path) -> Path:
+    """Overrides the shared fixture with a worktree lcb accepts (P1.U3, see `lcb_worktree`)."""
+    return lcb_worktree(temp_repo, "feature", "-b", "lcb/feature")

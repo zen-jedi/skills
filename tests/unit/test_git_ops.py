@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from lcb_worktree import lcb_worktree
 
 import lcb
 from conftest import REPO_ROOT, SCHEMAS_DIR, SCRIPTS_DIR, git_run
@@ -388,3 +389,9 @@ def test_git_comes_from_system_directories_not_path(tmp_path: Path, monkeypatch:
     with pytest.raises(LcbError) as exc:
         git_ops.run_git(repo, ["status"])
     assert (exc.value.code, exc.value.exit_code) == ("missing_binary", EXIT_MISSING_BINARY)
+
+
+@pytest.fixture
+def temp_worktree(temp_repo: Path) -> Path:
+    """Overrides the shared fixture with a worktree lcb accepts (P1.U3, see `lcb_worktree`)."""
+    return lcb_worktree(temp_repo, "feature", "-b", "lcb/feature")

@@ -50,10 +50,16 @@ def test_worktree_create_positional_and_flag_and_status(run_lcb, tmp_path: Path)
     (wt1 / ".lcb").mkdir()
     (wt1 / ".lcb" / "scope.json").write_text('{"lane":"wave"}\n', encoding="utf-8")
 
+    # A worktree outside `.lcb-worktrees/` has a git dir lcb can only learn from its agent-writable .git file:
+    # status fails closed while it exists (P1.U3), and works again once it is gone.
     st = run_lcb("--repo", str(repo), "worktree", "status")
-    assert st.returncode == EXIT_OK
+    assert st.returncode == EXIT_POLICY_FAIL and json.loads(st.stdout)["code"] == "foreign_git_dir", st.stdout
+    git_run(repo, "worktree", "remove", str(custom_wt))
+
+    st = run_lcb("--repo", str(repo), "worktree", "status")
+    assert st.returncode == EXIT_OK, st.stdout
     wt_list = json.loads(st.stdout)["worktrees"]
-    assert len(wt_list) == 3
+    assert len(wt_list) == 2
 
     main_entry = next(item for item in wt_list if item["is_main"])
     assert Path(main_entry["path"]) == repo
