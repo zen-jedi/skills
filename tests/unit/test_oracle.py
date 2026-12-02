@@ -17,7 +17,7 @@ import pytest
 
 from conftest import SCHEMAS_DIR, git_run, init_git_repo
 from lib.git_ops import LcbError
-from lib.guard import _is_pytest_command
+from lib.junit import is_pytest_command
 from lib.policy import POLICY_PATH, require_verify_command, verify_command_allowed
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
@@ -76,13 +76,14 @@ def _receipt(repo: Path) -> dict[str, Any]:
         (["python3", "-m", "unittest"], False),
         (["python3", "-c", "import pytest; pytest.main()"], False),
         (["python3", "run_tests.py"], False),
-        (["uv", "run", "pytest"], False),
+        (["uv", "run", "pytest"], True),
+        (["tox", "-e", "py"], False),
         (["true"], False),
         ([], False),
     ],
 )
 def test_is_pytest_command(argv: list[str], expected: bool) -> None:
-    assert _is_pytest_command(argv) is expected
+    assert is_pytest_command(argv) is expected
 
 
 def test_verify_command_prefix_matching() -> None:

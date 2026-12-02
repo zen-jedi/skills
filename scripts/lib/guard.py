@@ -18,8 +18,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
-from fnmatch import fnmatchcase
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 from .approval import approval_id, approved_targets, verify_approval
@@ -42,18 +41,26 @@ from .git_ops import (
 )
 from .junit import (
     PROBE_ENV,
+    PYTEST_COLLECT_DEFAULTS,
     JUnitReportError,
     Probe,
+    PytestConfigError,
+    base_pytest_patterns,
     case_is_test,
     ci_report_args,
     executed_cases,
     executed_tests,
     fresh_report_path,
+    is_pytest_command,
     node_id_for,
     node_id_is,
+    pytest_file_matches,
+    pytest_name_matches,
+    pytest_runner,
     read_probe,
+    report_args,
     split_node_id,
-    with_report,
+    with_pytest_flags,
     write_probe,
 )
 from .policy import (
@@ -67,7 +74,6 @@ from .policy import (
 from .sandbox import name_lcb_commands, require_safe_git_config, set_hint_root
 from .shell_guard import (
     _NEXT_LCB_STATE,
-    _PYTHON_EXE_RE,
     _check_run_command,
     _hits_git_dir,
     _hits_lcb_state,
@@ -611,9 +617,9 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-# `python -<flags>m <module>`: flags that take no argument may be bundled before `m`.
-_PYTHON_BUNDLED_M_RE = re.compile(r"^-[bBdEhiIOPqRsSuvx]*m(.*)$")
-# Environment that changes what pytest runs without showing in argv; dropped under a policy.
+# Environment that changes what pytest runs without showing in argv; set empty under a policy. Empty,
+# not removed: `uv run` fills unset variables from `--env-file`/`UV_ENV_FILE` (`.env` in the tree) but
+# keeps set ones, and pytest ignores both when empty.
 _PYTEST_ENV_OVERRIDES = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
 
 
@@ -642,10 +648,12 @@ def _fresh_pycache(root: Path, env: dict[str, str]) -> Iterator[str]:
 
 
 def _pycache_argv(argv: list[str], prefix: str) -> list[str]:
-    """`<python> ...` gets `-X pycache_prefix=<prefix>` first; `-X` options hold under `-E`/`-I`."""
-    if argv and _PYTHON_EXE_RE.match(Path(argv[0]).name):
-        return [argv[0], "-X", f"pycache_prefix={prefix}", *argv[1:]]
-    return argv
+    """`<python> ...` (also under `uv run`) gets `-X pycache_prefix=<prefix>` right after the executable;
+    `-X` options hold under `-E`/`-I`."""
+    python = pytest_runner(argv)[0]
+    if python is None:
+        return argv
+    return [*argv[: python + 1], "-X", f"pycache_prefix={prefix}", *argv[python + 1 :]]
 
 
 def _sourceless_bytecode(root: Path) -> list[str]:
@@ -657,31 +665,6 @@ def _sourceless_bytecode(root: Path) -> list[str]:
         if Path(dirpath).name != "__pycache__":
             found += [Path(dirpath, f).relative_to(root).as_posix() for f in filenames if f.lower().endswith(".pyc")]
     return sorted(found)
-
-
-def _is_pytest_command(argv: list[str]) -> bool:
-    """True for `pytest ...`, `py.test ...` and `<python> [-flags] -m pytest ...`."""
-    if not argv:
-        return False
-    exe = Path(argv[0]).name
-    if exe.lower() in ("pytest", "py.test", "pytest.exe", "py.test.exe"):
-        return True
-    if not _PYTHON_EXE_RE.match(exe):
-        return False
-    i = 1
-    while i < len(argv):
-        arg = argv[i]
-        bundled = _PYTHON_BUNDLED_M_RE.match(arg)
-        if bundled:
-            module = bundled.group(1) or (argv[i + 1] if i + 1 < len(argv) else "")
-            return module == "pytest"
-        if arg in ("-W", "-X", "--check-hash-based-pycs"):
-            i += 2
-            continue
-        if not arg.startswith("-") or arg == "-" or arg.startswith("-c"):
-            return False
-        i += 1
-    return False
 
 
 def _handle_verify(args: argparse.Namespace) -> int:
@@ -718,8 +701,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
     env_removed: list[str] = []
     if policy is not None:
         env_removed = [k for k in _PYTEST_ENV_OVERRIDES if k in run_env]
-        for key in env_removed:
-            run_env.pop(key)
+        run_env.update(dict.fromkeys(_PYTEST_ENV_OVERRIDES, ""))
 
     sourceless = _sourceless_bytecode(root)
     if sourceless:
@@ -736,12 +718,14 @@ def _handle_verify(args: argparse.Namespace) -> int:
     t0 = time.monotonic()
 
     # pytest: count executed tests from a JUnit report lcb owns, never from stdout (test code controls it).
-    is_pytest = _is_pytest_command(cmd_list)
+    is_pytest = is_pytest_command(cmd_list)
     tests_executed: int | None = None
     report_error: str | None = None
     # Every runner gets a fresh bytecode directory outside the tree; only pytest also gets a report directory.
     with _fresh_pycache(root, run_env) as pycache, fresh_report_path(root) if is_pytest else nullcontext() as report:
-        run_argv = _pycache_argv(with_report(cmd_list, report) if report is not None else cmd_list, pycache)
+        run_argv = _pycache_argv(
+            with_pytest_flags(cmd_list, report_args(report)) if report is not None else cmd_list, pycache
+        )
         try:
             proc = subprocess.run(
                 run_argv,
@@ -1070,8 +1054,6 @@ def _evaluate_ci_without_scope(
     )
 
 
-# pytest's default `python_files`: the locked files `locked_tests_not_run` expects tests from.
-_PYTEST_FILE_PATTERNS = ("test_*.py", "*_test.py")
 # Locked tests named in one violation message before it says "and N more".
 _MISSING_SHOWN = 5
 
@@ -1172,11 +1154,16 @@ def _module_disables_collection(source: str) -> bool:
         return False
 
 
-def _static_tests(source: str) -> set[tuple[tuple[str, ...], str]]:
-    """`(classes, function)` of the tests pytest collects from a module by default, read without running it.
+def _static_tests(
+    source: str,
+    classes: tuple[str, ...] = PYTEST_COLLECT_DEFAULTS["python_classes"],
+    functions: tuple[str, ...] = PYTEST_COLLECT_DEFAULTS["python_functions"],
+) -> set[tuple[tuple[str, ...], str]]:
+    """`(classes, function)` of the tests pytest collects from a module, read without running it.
 
-    Top-level `test*` functions and `test*` methods defined in `Test*` classes (nested too) that have
-    no `__init__`/`__new__`; fixtures and `__test__ = False` are skipped. Tests pytest finds another way
+    Top-level functions matching `functions` (`python_functions`, default `test`) and such methods defined
+    in classes matching `classes` (`python_classes`, default `Test`; nested too) that have no
+    `__init__`/`__new__`; fixtures and `__test__ = False` are skipped. Tests pytest finds another way
     (unittest classes not named `Test*`, inherited methods, assignment, `if`/`try` blocks) are not
     listed; a locked file with none listed still needs one executed test (`_locked_test_violations`).
     """
@@ -1189,26 +1176,28 @@ def _static_tests(source: str) -> set[tuple[tuple[str, ...], str]]:
     found: set[tuple[tuple[str, ...], str]] = set()
     funcs = (ast.FunctionDef, ast.AsyncFunctionDef)
 
-    def walk(body: list[ast.stmt], classes: tuple[str, ...]) -> None:
+    def walk(body: list[ast.stmt], outer: tuple[str, ...]) -> None:
         for stmt in body:
-            if isinstance(stmt, funcs) and stmt.name.startswith("test") and not _is_fixture_def(stmt):
-                found.add((classes, stmt.name))
-            elif isinstance(stmt, ast.ClassDef) and stmt.name.startswith("Test"):
+            if isinstance(stmt, funcs) and pytest_name_matches(stmt.name, functions) and not _is_fixture_def(stmt):
+                found.add((outer, stmt.name))
+            elif isinstance(stmt, ast.ClassDef) and pytest_name_matches(stmt.name, classes):
                 if _sets_test_false(stmt.body) or any(
                     isinstance(m, funcs) and m.name in ("__init__", "__new__") for m in stmt.body
                 ):
                     continue
-                walk(stmt.body, (*classes, stmt.name))
+                walk(stmt.body, (*outer, stmt.name))
 
     walk(tree.body, ())
     return found
 
 
 def _expected_locked_tests(
-    root: Path, base_sha: str, policy: dict[str, Any]
+    root: Path, base_sha: str, policy: dict[str, Any], patterns: dict[str, tuple[str, ...]]
 ) -> dict[str, set[tuple[tuple[str, ...], str]]]:
-    """Every locked file at the base commit (default pytest file names) mapped to the tests `ast` lists there.
+    """Every locked test file at the base commit mapped to the tests `ast` lists there.
 
+    `patterns` are the base commit's `python_files`/`python_classes`/`python_functions`
+    (`base_pytest_patterns`): they decide which locked files are test files and which tests they hold.
     Read from the base commit, not the working tree, so the change under review cannot shrink the list.
     A file is kept even when nothing is listed (unparsable, a symlink, tests pytest finds another way),
     unless its base copy sets module-level `__test__ = False`, so pytest collects nothing from it by design.
@@ -1220,20 +1209,22 @@ def _expected_locked_tests(
     for rel in files:
         if not any(_matches_glob(rel, pat) for pat in policy["locked_tests"]):
             continue
-        if not any(fnmatchcase(PurePosixPath(rel).name, pat) for pat in _PYTEST_FILE_PATTERNS):
+        if not pytest_file_matches(root.resolve() / rel, patterns["python_files"]):
             continue
         blob = run_git(root, ["cat-file", "blob", f"{base_sha}:{rel}"])
         if blob.returncode == 0 and _module_disables_collection(blob.stdout):
             continue
-        expected[rel] = _static_tests(blob.stdout) if blob.returncode == 0 else set()
+        listed = _static_tests(blob.stdout, patterns["python_classes"], patterns["python_functions"])
+        expected[rel] = listed if blob.returncode == 0 else set()
     return expected
 
 
 def _python_ignores_pythonpath(argv: list[str]) -> bool:
-    """True for `<python> -I/-E ... -m pytest`: lcb's probe on PYTHONPATH cannot load there."""
-    if not argv or not _PYTHON_EXE_RE.match(Path(argv[0]).name):
+    """True for `<python> -I/-E ... -m pytest` (also under `uv run`): lcb's probe on PYTHONPATH cannot load there."""
+    python = pytest_runner(argv)[0]
+    if python is None:
         return False
-    i = 1
+    i = python + 1
     while i < len(argv):
         arg = argv[i]
         if arg in ("-W", "-X", "--check-hash-based-pycs"):
@@ -1325,12 +1316,28 @@ def _run_ci_commands(
     `core.fsmonitor`, textconv, hooks), so everything read from git is read before it and no git
     call follows it.
     """
-    expected = _expected_locked_tests(root, base_sha, policy)
-    base_env = os.environ.copy()
-    for key in (*_PYTEST_ENV_OVERRIDES, PROBE_ENV, "GIT_NO_REPLACE_OBJECTS"):
-        base_env.pop(key, None)
-    results: list[dict[str, Any]] = []
     violations: list[dict[str, Any]] = []
+    patterns = dict(PYTEST_COLLECT_DEFAULTS)
+    if policy["locked_tests"]:
+        try:
+            patterns = base_pytest_patterns(root, base_sha)
+        except PytestConfigError as exc:
+            violations.append(
+                {
+                    "code": "locked_tests_not_run",
+                    "message": f"Cannot read the base commit's pytest configuration ({exc}), so lcb cannot tell "
+                    "which locked files are test files (python_files/python_classes/python_functions); "
+                    "pytest's defaults were checked instead. Next: a human fixes the configuration in a "
+                    "reviewed commit.",
+                    "path": None,
+                }
+            )
+    expected = _expected_locked_tests(root, base_sha, policy, patterns)
+    base_env = os.environ.copy()
+    for key in (PROBE_ENV, "GIT_NO_REPLACE_OBJECTS"):
+        base_env.pop(key, None)
+    base_env.update(dict.fromkeys(_PYTEST_ENV_OVERRIDES, ""))  # empty, so `uv run --env-file` cannot set them
+    results: list[dict[str, Any]] = []
     cases: set[tuple[str, str, str]] = set()
     reported: set[str] = set()
     executed: set[str] = set()
@@ -1340,7 +1347,7 @@ def _run_ci_commands(
         violations.append({"code": "sourceless_bytecode", "path": rel, "message": f"'{rel}' is bytecode outside "
                            "__pycache__; Python runs it instead of any source. Next: delete it with `git rm`."})
     for argv in policy["ci_commands"]:
-        is_pytest = _is_pytest_command(argv)
+        is_pytest = is_pytest_command(argv)
         ran_pytest = ran_pytest or is_pytest
         tests_executed: int | None = None
         report_error: str | None = None
@@ -1350,7 +1357,7 @@ def _run_ci_commands(
             probe: Probe | None = None
             if report is not None:
                 probe = write_probe(report.parent)
-                run_argv = [*argv, *ci_report_args(report, root, probe.module)]
+                run_argv = with_pytest_flags(argv, ci_report_args(report, root, probe.module))
                 env[PROBE_ENV] = str(probe.out)
                 env["PYTHONPATH"] = os.pathsep.join(p for p in (str(report.parent), env.get("PYTHONPATH")) if p)
             try:

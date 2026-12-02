@@ -1,4 +1,5 @@
-"""Count executed tests from a JUnit XML report that lcb asks pytest to write (stdlib only).
+"""lcb's model of a pytest run (stdlib only): which commands are pytest, where lcb's flags go, the
+collection patterns of the base config, and the executed-test count from a JUnit XML report.
 
 Stdout is never used for the count: code under test controls it (`-s -p no:terminal` plus a printed
 summary line). The report path is fresh and lies outside the repository; a missing or malformed
@@ -8,16 +9,23 @@ report is an error the caller must treat as a failed run.
 from __future__ import annotations
 
 import json
+import os
+import re
 import secrets
+import shlex
 import shutil
+import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from fnmatch import fnmatch
 from pathlib import Path
+from typing import Any
 
-from .git_ops import EXIT_CLI_ERROR, LcbError
+from .git_ops import EXIT_CLI_ERROR, LcbError, run_git
+from .shell_guard import _PYTHON_EXE_RE
 
 REPORT_NAME = "report.xml"
 
@@ -44,9 +52,10 @@ def fresh_report_path(root: Path) -> Generator[Path, None, None]:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def with_report(argv: list[str], report: Path) -> list[str]:
-    """Append `--junitxml=<report>`; pytest keeps the last value, so an earlier one is overridden."""
-    return [*argv, f"--junitxml={report}"]
+def report_args(report: Path) -> list[str]:
+    """`--junitxml=<report>` for `verify`; pytest keeps the last value, so the caller puts it after the
+    command's own options (`with_pytest_flags`) and an earlier one is overridden."""
+    return [f"--junitxml={report}"]
 
 
 def _count_attr(suite: ET.Element, name: str) -> int:
@@ -63,7 +72,8 @@ def _count_attr(suite: ET.Element, name: str) -> int:
 def ci_report_args(report: Path, root: Path, probe_module: str) -> list[str]:
     """Flags appended to a CI pytest run so each test case can be mapped back to its file.
 
-    Appended last, so they override `addopts` from pytest config and the command itself: the report
+    Placed after the command's own pytest options (`with_pytest_flags`), so they override `addopts`
+    from pytest config and the command itself: the report
     path, `xunit1` (adds the `file` attribute), no classname prefix, the repository as rootdir (node
     ids, file and classname are relative to it), and this run's probe plugin (`write_probe`).
     """
@@ -229,3 +239,321 @@ def read_probe(probe: Probe) -> tuple[set[str], set[str]]:
             raise JUnitReportError(f"lcb's pytest probe output has no list of strings {key!r}")
         out.append(set(val))
     return out[0], out[1]
+
+
+# `python -<flags>m <module>`: flags that take no argument may be bundled before `m`.
+_PYTHON_BUNDLED_M_RE = re.compile(r"^-[bBdEhiIOPqRsSuvx]*m(.*)$")
+_PYTEST_EXES = ("pytest", "py.test", "pytest.exe", "py.test.exe")
+
+# `uv` options, from `uv run --help` (uv 0.13.10) plus the hidden ones it accepts. Any other option makes
+# a `uv` command unrecognised (CI then reports `locked_tests_not_run`, never a pytest run it cannot place).
+# Global options may also come before `run`; the run options only after it.
+_UV_GLOBAL_FLAGS = frozenset(
+    "--quiet --verbose --no-cache --system-certs --no-system-certs --native-tls --no-native-tls --offline "
+    "--no-offline --no-progress --no-config --managed-python --no-managed-python --no-python-downloads "
+    "--allow-python-downloads --preview --no-preview --no-color --isolated --show-settings --help --version".split()
+)
+_UV_GLOBAL_VALUES = frozenset(
+    "--color --allow-insecure-host --trusted-host --directory --project --config-file --cache-dir "
+    "--python-preference --python-fetch --preview-features".split()
+)
+_UV_RUN_FLAGS = _UV_GLOBAL_FLAGS | frozenset(
+    "--all-extras --no-all-extras --dev --no-dev --only-dev --no-default-groups --all-groups --module "
+    "--no-editable --editable --exact --inexact --no-exact --no-env-file --active --no-active --no-sync "
+    "--locked --no-locked --frozen --no-frozen --all-packages --no-project --no-index --upgrade --no-upgrade "
+    "--no-sources --reinstall --no-reinstall --compile-bytecode --no-compile-bytecode --no-build-isolation "
+    "--build-isolation --no-build --build --no-binary --binary --require-build-hashes "
+    "--no-require-build-hashes --refresh --no-refresh --script --gui-script".split()
+)
+_UV_RUN_VALUES = _UV_GLOBAL_VALUES | frozenset(
+    "--extra --no-extra --group --no-group --only-group --no-editable-package --env-file --with --with-editable "
+    "--with-requirements --package --python-platform --index --default-index --index-url --extra-index-url "
+    "--find-links --index-strategy --keyring-provider --upgrade-package --upgrade-group --resolution "
+    "--prerelease --prerelease-package --fork-strategy --exclude-newer --exclude-newer-package "
+    "--no-sources-package --reinstall-package --link-mode --config-setting --config-settings-package "
+    "--no-build-isolation-package --no-build-package --no-binary-package --refresh-package --python".split()
+)
+_UV_GLOBAL_SHORT_FLAGS, _UV_RUN_SHORT_FLAGS = "qvnhV", "qvnhmsU"
+_UV_RUN_SHORT_VALUES = "wifPCp"  # -w/--with, -i, -f, -P, -C, -p/--python
+# The command is a script file, not an executable: never pytest.
+_UV_SCRIPT_OPTS = ("--script", "--gui-script", "-s")
+
+
+def uv_run_command(argv: list[str]) -> tuple[int, bool] | None:
+    """`(index of <command>, module mode)` for `uv [global opts] run [opts] [--] <command> ...`, else None.
+
+    Module mode is `-m`/`--module`: `<command>` is then a module run as `python -m <command>`. Values
+    are skipped in every form uv takes (`--with x`, `--with=x`, `-p 3.12`, `-p3.12`, `-p=3.12`, `-qp 3.12`).
+    Everything from `<command>` on, `--` included, belongs to the command.
+    """
+    if not argv or Path(argv[0]).name.lower() not in ("uv", "uv.exe"):
+        return None
+    in_run = module = False
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        if not arg.startswith("-") or arg == "-":
+            if in_run:
+                return i, module
+            if arg != "run":
+                return None  # another subcommand (`uv pip`, `uv tool run`)
+            in_run = True
+            i += 1
+            continue
+        if arg == "--":
+            return (i + 1, module) if in_run and i + 1 < len(argv) else None
+        flags, values = (_UV_RUN_FLAGS, _UV_RUN_VALUES) if in_run else (_UV_GLOBAL_FLAGS, _UV_GLOBAL_VALUES)
+        if arg.startswith("--"):
+            name, eq, _ = arg.partition("=")
+            if name in values:
+                i += 1 if eq else 2
+                continue
+            if eq or name not in flags or name in _UV_SCRIPT_OPTS:
+                return None
+            module = module or name == "--module"
+            i += 1
+            continue
+        short_flags = _UV_RUN_SHORT_FLAGS if in_run else _UV_GLOBAL_SHORT_FLAGS
+        short_values = _UV_RUN_SHORT_VALUES if in_run else ""
+        for j, ch in enumerate(arg[1:], start=1):
+            if ch in short_values:
+                i += 1 if j + 1 < len(arg) else 2  # `-p3.12` / `-p=3.12` carry the value
+                break
+            if ch not in short_flags or ch == "s":
+                return None
+            module = module or ch == "m"
+        else:
+            i += 1
+    return None
+
+
+def _python_m_pytest_args(argv: list[str], python: int) -> int | None:
+    """Index of pytest's first argument in `<python> [-flags] -m pytest ...` at `python`, else None."""
+    i = python + 1
+    while i < len(argv):
+        arg = argv[i]
+        bundled = _PYTHON_BUNDLED_M_RE.match(arg)
+        if bundled:
+            if bundled.group(1):
+                return i + 1 if bundled.group(1) == "pytest" else None
+            return i + 2 if i + 1 < len(argv) and argv[i + 1] == "pytest" else None
+        if arg in ("-W", "-X", "--check-hash-based-pycs"):
+            i += 2
+            continue
+        if not arg.startswith("-") or arg == "-" or arg.startswith("-c"):
+            return None
+        i += 1
+    return None
+
+
+def pytest_runner(argv: list[str]) -> tuple[int | None, int | None]:
+    """`(python, pytest_args)` of a command, `uv run` unwrapped: the index of the Python executable lcb
+    may pass `-X` to, and the index where pytest's own arguments start (None when it is not pytest)."""
+    start, module = uv_run_command(argv) or (0, False)
+    if start >= len(argv):
+        return None, None
+    if module:  # `uv run -m pytest ...`: uv starts the interpreter itself
+        return None, (start + 1 if argv[start] == "pytest" else None)
+    exe = Path(argv[start]).name
+    if exe.lower() in _PYTEST_EXES:
+        return None, start + 1
+    if not _PYTHON_EXE_RE.match(exe):
+        return None, None
+    return start, _python_m_pytest_args(argv, start)
+
+
+def with_pytest_flags(argv: list[str], flags: list[str]) -> list[str]:
+    """`argv` with lcb's `flags` in its pytest part: after the command's own options, before a `--` that
+    ends pytest's options (after it they would be paths), never among `uv`'s or Python's options."""
+    start = pytest_runner(argv)[1]
+    if start is None:
+        raise ValueError(f"not a pytest command: {argv}")
+    at = next((k for k in range(start, len(argv)) if argv[k] == "--"), len(argv))
+    return [*argv[:at], *flags, *argv[at:]]
+
+
+def is_pytest_command(argv: list[str]) -> bool:
+    """True for `pytest ...`, `py.test ...` and `<python> [-flags] -m pytest ...`, each also under
+    `uv run [uv options]`, and for `uv run [uv options] -m pytest ...`."""
+    return pytest_runner(argv)[1] is not None
+
+
+# pytest's defaults for the settings that decide which files, classes and functions it collects.
+PYTEST_COLLECT_DEFAULTS: dict[str, tuple[str, ...]] = {
+    "python_files": ("test_*.py", "*_test.py"),
+    "python_classes": ("Test",),
+    "python_functions": ("test",),
+}
+# The files pytest takes its configuration from, in its precedence order (pytest 9, `CONFIG_LOADERS_BY_NAME`).
+_PYTEST_CONFIG_NAMES = ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini",
+                        "setup.cfg")
+
+
+class PytestConfigError(Exception):
+    """The base commit's pytest configuration cannot be read the way pytest reads it."""
+
+
+def _parse_pytest_ini(text: str, name: str) -> dict[str, dict[str, str]]:
+    """Sections of an INI file the way pytest's `iniconfig` reads them: `#`/`;` comments on their own
+    lines only, `=` or `:` between name and value, indented lines continue a value (joined with newlines),
+    duplicate sections or names are errors."""
+    sections: dict[str, dict[str, list[str]]] = {}
+    section: str | None = None
+    value: list[str] | None = None
+    for lineno, raw in enumerate(text.removeprefix("﻿").splitlines(True), start=1):
+        line = "" if raw.lstrip()[:1] in "#;" else raw.rstrip()
+        if not line:
+            continue
+        if line[0] == "[":
+            head = line
+            for ch in "#;":
+                head = head.split(ch)[0].rstrip()
+            if head[-1] == "]":
+                section, value = head[1:-1], None
+                if not section or section in sections:
+                    raise PytestConfigError(f"{name}:{lineno}: empty or duplicate section [{section}]")
+                sections[section] = {}
+                continue
+            more = line.strip()
+        elif not line[0].isspace():
+            key, sep, rest = line.partition("=")
+            if not sep or ":" in key:
+                key, sep, rest = line.partition(":")
+                if not sep:
+                    raise PytestConfigError(f"{name}:{lineno}: unexpected line {line!r}")
+            key = key.strip()
+            if section is None or key in sections[section]:
+                raise PytestConfigError(f"{name}:{lineno}: {key!r} outside a section or set twice")
+            value = [rest.strip()] if rest.strip() else []
+            sections[section][key] = value
+            continue
+        else:
+            more = line.strip()
+        if value is None:
+            raise PytestConfigError(f"{name}:{lineno}: unexpected value continuation")
+        value.append(more)
+    return {sec: {k: "\n".join(v) for k, v in items.items()} for sec, items in sections.items()}
+
+
+def _parse_toml(text: str, name: str) -> dict[str, Any]:
+    try:
+        import tomllib
+    except ImportError as exc:  # Python 3.10
+        raise PytestConfigError(f"{name}: reading TOML needs Python 3.11 or newer (tomllib)") from exc
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise PytestConfigError(f"{name}: {exc}") from exc
+
+
+def _pytest_config_values(name: str, text: str) -> tuple[dict[str, Any], bool] | None:
+    """`(settings, toml_mode)` pytest takes from config file `name`, or None when it holds no pytest
+    configuration and pytest looks further. `pytest.toml`/`.pytest.toml`/`pytest.ini`/`.pytest.ini` count
+    even when empty; errors pytest raises on the file are `PytestConfigError`."""
+    if name in ("pytest.toml", ".pytest.toml"):
+        doc = _parse_toml(text, name)
+        if "pytest" in doc:
+            if not isinstance(doc["pytest"], dict):
+                raise PytestConfigError(f"{name}: [pytest] is not a table")
+            return dict(doc["pytest"]), True
+        if any(not isinstance(v, dict) for v in doc.values()):
+            raise PytestConfigError(f"{name}: pytest configuration must be under a [pytest] table")
+        return {}, True
+    if name == "pyproject.toml":
+        tool = _parse_toml(text, name).get("tool", {})
+        tool_pytest = tool.get("pytest", {}) if isinstance(tool, dict) else None
+        if not isinstance(tool_pytest, dict):
+            raise PytestConfigError(f"{name}: [tool] or [tool.pytest] is not a table")
+        native = {k: v for k, v in tool_pytest.items() if k != "ini_options"}
+        ini = tool_pytest.get("ini_options")
+        if native and ini:
+            raise PytestConfigError(f"{name}: both [tool.pytest] and [tool.pytest.ini_options]")
+        if native:
+            return native, True
+        if ini is None:
+            return None
+        if not isinstance(ini, dict):
+            raise PytestConfigError(f"{name}: [tool.pytest.ini_options] is not a table")
+        return {k: v if isinstance(v, list) else str(v) for k, v in ini.items()}, False
+    sections = _parse_pytest_ini(text, name)
+    if name in ("pytest.ini", ".pytest.ini"):
+        return sections.get("pytest", {}), False
+    if name == "tox.ini":
+        return (sections["pytest"], False) if "pytest" in sections else None
+    if "tool:pytest" in sections:  # setup.cfg
+        return sections["tool:pytest"], False
+    if "pytest" in sections:
+        raise PytestConfigError(f"{name}: [pytest] in setup.cfg is no longer supported by pytest")
+    return None
+
+
+def _pytest_args_setting(value: Any, toml_mode: bool, key: str, name: str) -> tuple[str, ...]:
+    """A pytest `args` setting as `config.getini` returns it: an INI string split with `shlex`, a list as is."""
+    if isinstance(value, str) and not toml_mode:
+        try:
+            items: Any = shlex.split(value)
+        except ValueError as exc:
+            raise PytestConfigError(f"{name}: {key}: {exc}") from exc
+    else:
+        items = value
+    if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+        raise PytestConfigError(f"{name}: {key} is not a list of strings: {value!r}")
+    return tuple(items)
+
+
+def base_pytest_patterns(root: Path, base_sha: str) -> dict[str, tuple[str, ...]]:
+    """`python_files`, `python_classes` and `python_functions` from the base commit's pytest configuration
+    at the repository root: the first of `_PYTEST_CONFIG_NAMES` that pytest would take, unset keys and no
+    configuration at all giving pytest's defaults. A config name that is a symlink is refused (pytest would
+    follow it); a directory or submodule of that name is skipped, as pytest skips it."""
+    listing = run_git(root, ["ls-tree", "-z", base_sha, "--", *_PYTEST_CONFIG_NAMES])
+    if listing.returncode != 0:
+        raise PytestConfigError(f"git ls-tree failed: {listing.stderr.strip()}")
+    entries: dict[str, tuple[str, str]] = {}
+    for record in listing.stdout.split("\0"):
+        meta, _, path = record.partition("\t")
+        if path:
+            mode, kind, _sha = meta.split()
+            entries[path] = (mode, kind)
+    for name in _PYTEST_CONFIG_NAMES:
+        mode, kind = entries.get(name, ("", ""))
+        if kind != "blob":
+            continue
+        if mode == "120000":
+            raise PytestConfigError(f"{name} is a symlink at the base commit")
+        blob = run_git(root, ["cat-file", "blob", f"{base_sha}:{name}"])
+        if blob.returncode != 0:
+            raise PytestConfigError(f"cannot read {name} at the base commit: {blob.stderr.strip()}")
+        found = _pytest_config_values(name, blob.stdout)
+        if found is not None:
+            values, toml_mode = found
+            return {
+                key: _pytest_args_setting(values[key], toml_mode, key, name) if key in values else default
+                for key, default in PYTEST_COLLECT_DEFAULTS.items()
+            }
+    return dict(PYTEST_COLLECT_DEFAULTS)
+
+
+def pytest_file_matches(path: Path, patterns: tuple[str, ...]) -> bool:
+    """pytest's `fnmatch_ex` over `python_files`: a pattern without a separator matches the file's base
+    name; one with a separator matches the absolute path (a relative one with `*/` put in front)."""
+    for pattern in patterns:
+        if sys.platform.startswith("win") and os.sep not in pattern and "/" in pattern:
+            pattern = pattern.replace("/", os.sep)
+        if os.sep not in pattern:
+            name = path.name
+        else:
+            name = str(path)
+            if path.is_absolute() and not os.path.isabs(pattern):
+                pattern = f"*{os.sep}{pattern}"
+        if fnmatch(name, pattern):
+            return True
+    return False
+
+
+def pytest_name_matches(name: str, options: tuple[str, ...]) -> bool:
+    """pytest's `python_classes`/`python_functions` test: an option is a name prefix, or a glob when it
+    holds `*`, `?` or `[`."""
+    return any(
+        name.startswith(opt) or (any(ch in opt for ch in "*?[") and fnmatch(name, opt)) for opt in options
+    )

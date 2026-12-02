@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from lib.git_ops import LcbError
-from lib.junit import JUnitReportError, executed_tests, fresh_report_path, with_report
+from lib.junit import JUnitReportError, executed_tests, fresh_report_path, report_args, with_pytest_flags
 
 # What pytest 9 writes for: 1 passed, 1 skipped, 1 xfail(run=False), 1 xfailed, 1 xpassed.
 PYTEST_REPORT = (
@@ -78,7 +78,8 @@ def test_fresh_report_path_is_new_outside_root_and_removed(tmp_path: Path) -> No
         report.write_text("x", encoding="utf-8")
         parent = report.parent
     assert not parent.exists()
-    assert with_report(["pytest", "--junitxml=a.xml"], report) == ["pytest", "--junitxml=a.xml", f"--junitxml={report}"]
+    flagged = with_pytest_flags(["pytest", "--junitxml=a.xml"], report_args(report))
+    assert flagged == ["pytest", "--junitxml=a.xml", f"--junitxml={report}"]
 
 
 def test_fresh_report_path_refuses_tmpdir_inside_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
