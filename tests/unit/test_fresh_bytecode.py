@@ -20,11 +20,12 @@ from lib.policy import POLICY_PATH
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 PYTEST = [sys.executable, "-m", "pytest"]
+ISOLATED = [sys.executable, "-I", "-m", "pytest"]
 GOOD = "def f():\n    return 1\n"
 BAD = "def f():\n    return 9\n"
 POLICY = {
     "schema_version": "1.0",
-    "verify_commands": [PYTEST],
+    "verify_commands": [PYTEST, ISOLATED],
     "ci_commands": [[*PYTEST, "-q", "-p", "no:cacheprovider", "tests"]],
     "protected_paths": [],
     "locked_tests": [],
@@ -35,6 +36,7 @@ POLICY = {
 def _repo(tmp_path: Path) -> Path:
     files = {
         ".gitignore": "__pycache__/\n",
+        "conftest.py": "",  # puts the repo root on sys.path, so `python -I -m pytest` can import src
         POLICY_PATH: json.dumps(POLICY) + "\n",
         "src/__init__.py": "",
         "src/app.py": GOOD,
@@ -87,9 +89,10 @@ def test_ci_writes_no_bytecode_into_the_tree(tmp_path: Path, run_lcb: Runner) ->
     assert not list(repo.rglob("__pycache__/*.pyc"))
 
 
-def test_verify_overrides_an_ambient_pycache_prefix_inside_the_tree(tmp_path: Path, run_lcb: Runner) -> None:
+def test_verify_overrides_an_inherited_pycache_prefix(tmp_path: Path, run_lcb: Runner) -> None:
+    """A prefix inside the tree is refused as sourceless bytecode; one outside it must be replaced."""
     repo = _repo(tmp_path)
-    prefix = repo / "cache"
+    prefix = tmp_path / "inherited"
     src = repo / "src" / "app.py"
     _unchecked_pyc(src, prefix / str(src.parent).lstrip("/") / Path(importlib.util.cache_from_source(str(src))).name)
     src.write_text(BAD, encoding="utf-8")
@@ -101,3 +104,61 @@ def test_verify_overrides_an_ambient_pycache_prefix_inside_the_tree(tmp_path: Pa
     assert res.returncode == 3, res.stdout
     receipt = json.loads((repo / ".lcb" / "verify_receipt.json").read_text(encoding="utf-8"))
     assert receipt["passed"] is False and receipt["exit_code"] != 0, receipt
+
+
+def _verify(run_lcb: Runner, repo: Path, *cmd: str) -> tuple[int, dict[str, Any]]:
+    res = run_lcb("--repo", str(repo), "verify", "--", *cmd, "-q", "-p", "no:cacheprovider", "tests",
+                  env=_bytecode_env())
+    return res.returncode, json.loads(res.stdout)
+
+
+def test_python_isolated_mode_still_gets_the_fresh_prefix(tmp_path: Path, run_lcb: Runner) -> None:
+    """`-I`/`-E` ignore PYTHONPYCACHEPREFIX; lcb's `-X pycache_prefix` still applies."""
+    repo = _repo(tmp_path)
+    src = repo / "src" / "app.py"
+    _unchecked_pyc(src, Path(importlib.util.cache_from_source(str(src))))
+    src.write_text(BAD, encoding="utf-8")
+    rc, out = _verify(run_lcb, repo, *ISOLATED)
+    assert rc == 3, out
+    assert out["passed"] is False and out["exit_code"] != 0, out
+    assert out["cmd"][:2] == ISOLATED[:2], "the receipt records the command as given"
+    assert [p.name for p in repo.rglob("__pycache__/*.pyc")] == [Path(importlib.util.cache_from_source(str(src))).name]
+
+
+def _plant_sourceless(repo: Path) -> None:
+    """`src/app/__init__.pyc` from the old code shadows the broken `src/app.py`."""
+    src = repo / "src" / "app.py"
+    _unchecked_pyc(src, repo / "src" / "app" / "__init__.pyc")
+    src.write_text(BAD, encoding="utf-8")
+
+
+def test_verify_refuses_bytecode_outside_pycache(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    _plant_sourceless(repo)
+    rc, out = _verify(run_lcb, repo, *PYTEST)
+    assert rc == 3, out
+    assert out["code"] == "sourceless_bytecode" and "Next:" in out["error"], out
+    assert out["details"]["paths"] == ["src/app/__init__.pyc"], out
+    assert not (repo / ".lcb" / "verify_receipt.json").exists()
+
+
+def test_ci_reports_committed_bytecode_outside_pycache(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    base = git_run(repo, "rev-parse", "HEAD").stdout.strip()
+    _plant_sourceless(repo)
+    git_run(repo, "add", "-f", "-A")
+    git_run(repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "-m", "shadow")
+    rc, out = _ci(run_lcb, repo, base)
+    assert rc != 0, out
+    assert ("sourceless_bytecode", "src/app/__init__.pyc") in {(v["code"], v.get("path")) for v in out["violations"]}
+
+
+def test_bytecode_inside_a_virtualenv_is_not_refused(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    (repo / ".gitignore").write_text("__pycache__/\n.venv/\n", encoding="utf-8")
+    git_run(repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "-am", "ignore venv")
+    (repo / ".venv" / "lib").mkdir(parents=True)
+    (repo / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (repo / ".venv" / "lib" / "vendored.pyc").write_bytes(b"\0")
+    rc, out = _verify(run_lcb, repo, *PYTEST)
+    assert rc == 0, out

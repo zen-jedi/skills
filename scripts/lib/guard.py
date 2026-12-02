@@ -618,11 +618,12 @@ _PYTEST_ENV_OVERRIDES = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
 
 
 @contextmanager
-def _fresh_pycache(root: Path, env: dict[str, str]) -> Iterator[None]:
-    """Point `PYTHONPYCACHEPREFIX` in `env` at a new empty directory outside `root`.
+def _fresh_pycache(root: Path, env: dict[str, str]) -> Iterator[str]:
+    """Point `PYTHONPYCACHEPREFIX` in `env` at a new empty directory outside `root`; yield it.
 
     Python then reads and writes bytecode only there, so a stale `.pyc` in the tree can never
-    stand in for its source, and the run leaves no bytecode in the tree.
+    stand in for its source, and the run leaves no bytecode in the tree. `-E`/`-I` ignore the
+    variable, so `_pycache_argv` also passes the directory as `-X pycache_prefix`.
     """
     tmp = Path(tempfile.mkdtemp(prefix="lcb-pycache-")).resolve()
     try:
@@ -635,9 +636,27 @@ def _fresh_pycache(root: Path, env: dict[str, str]) -> Iterator[None]:
                 details={"tmpdir": str(tmp)},
             )
         env["PYTHONPYCACHEPREFIX"] = str(tmp)
-        yield
+        yield str(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _pycache_argv(argv: list[str], prefix: str) -> list[str]:
+    """`<python> ...` gets `-X pycache_prefix=<prefix>` first; `-X` options hold under `-E`/`-I`."""
+    if argv and _PYTHON_EXE_RE.match(Path(argv[0]).name):
+        return [argv[0], "-X", f"pycache_prefix={prefix}", *argv[1:]]
+    return argv
+
+
+def _sourceless_bytecode(root: Path) -> list[str]:
+    """`.pyc` files outside `__pycache__`: Python imports them without any source (`pkg/__init__.pyc`
+    shadows `pkg.py`), whatever the cache prefix. `.git` and virtualenvs (`pyvenv.cfg`) are skipped."""
+    found: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d != ".git" and not (Path(dirpath, d, "pyvenv.cfg")).is_file()]
+        if Path(dirpath).name != "__pycache__":
+            found += [Path(dirpath, f).relative_to(root).as_posix() for f in filenames if f.lower().endswith(".pyc")]
+    return sorted(found)
 
 
 def _is_pytest_command(argv: list[str]) -> bool:
@@ -702,6 +721,15 @@ def _handle_verify(args: argparse.Namespace) -> int:
         for key in env_removed:
             run_env.pop(key)
 
+    sourceless = _sourceless_bytecode(root)
+    if sourceless:
+        raise LcbError(
+            f"Bytecode without its source would run instead of the code in the tree: {', '.join(sourceless[:5])}. "
+            "Next: delete these .pyc files (`git rm` if tracked), then run `verify` again.",
+            EXIT_POLICY_FAIL,
+            code="sourceless_bytecode",
+            details={"paths": sourceless},
+        )
     pre_tree_hash = compute_tree_hash(root, exclude_lcb=True)
     current_head = head_sha(root)
     started_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -711,9 +739,9 @@ def _handle_verify(args: argparse.Namespace) -> int:
     is_pytest = _is_pytest_command(cmd_list)
     tests_executed: int | None = None
     report_error: str | None = None
-    # Only pytest gets a report directory, so TMPDIR cannot affect other runners.
-    with _fresh_pycache(root, run_env), fresh_report_path(root) if is_pytest else nullcontext() as report:
-        run_argv = with_report(cmd_list, report) if report is not None else cmd_list
+    # Every runner gets a fresh bytecode directory outside the tree; only pytest also gets a report directory.
+    with _fresh_pycache(root, run_env) as pycache, fresh_report_path(root) if is_pytest else nullcontext() as report:
+        run_argv = _pycache_argv(with_report(cmd_list, report) if report is not None else cmd_list, pycache)
         try:
             proc = subprocess.run(
                 run_argv,
@@ -1308,13 +1336,16 @@ def _run_ci_commands(
     executed: set[str] = set()
     probe_errors: list[str] = []
     ran_pytest = False
+    for rel in _sourceless_bytecode(root):
+        violations.append({"code": "sourceless_bytecode", "path": rel, "message": f"'{rel}' is bytecode outside "
+                           "__pycache__; Python runs it instead of any source. Next: delete it with `git rm`."})
     for argv in policy["ci_commands"]:
         is_pytest = _is_pytest_command(argv)
         ran_pytest = ran_pytest or is_pytest
         tests_executed: int | None = None
         report_error: str | None = None
         env = dict(base_env)
-        with _fresh_pycache(root, env), fresh_report_path(root) if is_pytest else nullcontext() as report:
+        with _fresh_pycache(root, env) as pycache, fresh_report_path(root) if is_pytest else nullcontext() as report:
             run_argv = list(argv)
             probe: Probe | None = None
             if report is not None:
@@ -1324,7 +1355,7 @@ def _run_ci_commands(
                 env["PYTHONPATH"] = os.pathsep.join(p for p in (str(report.parent), env.get("PYTHONPATH")) if p)
             try:
                 proc = subprocess.run(
-                    run_argv,
+                    _pycache_argv(run_argv, pycache),
                     cwd=str(root),
                     env=env,
                     shell=False,
