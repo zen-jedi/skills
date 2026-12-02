@@ -21,3 +21,33 @@ claude --plugin-dir /tmp/lcb-claude
 The bundle root holds `.claude-plugin/plugin.json`, `hooks/hooks.json`, `scripts/` and `skills/`. Claude Code finds `hooks/hooks.json` at the plugin root without a manifest entry. Prefer `--target claude`. An `all` bundle also loads, because Claude Code merges the root `hooks/hooks.json` (Gemini's) with the manifest's `./adapters/claude/hooks/hooks.json`, but it ignores Gemini's `BeforeTool` event with a warning, so `claude plugin validate --strict` fails on it.
 
 Check a bundle with `claude plugin validate --strict /tmp/lcb-claude`.
+
+## Sandbox profile
+
+The hooks parse shell commands, and a command can always spell a path in a way the parser misses. The Claude Code sandbox turns the policy into OS-level write denials instead, so how a Bash command names its target no longer matters.
+
+1. Install the sandbox dependencies. On Linux (Debian/Ubuntu): `sudo apt-get install bubblewrap socat`. On Fedora: `sudo dnf install bubblewrap socat`. macOS needs nothing extra.
+2. Print the profile with the copy of lcb that Claude Code will run, which must live outside the repository (for a plugin install, the bundle's `scripts/lcb.py`):
+
+   ```sh
+   python3 /abs/path/to/lcb/scripts/lcb.py --repo . sandbox-profile --harness claude --pretty
+   ```
+
+   It exits 3 with `missing_policy` when no `.lcb-policy.json` is committed at `HEAD`, `lcb_inside_repo` when that `lcb.py` is inside the repository, and `unsafe_lcb_path` when its path has spaces, quotes, wildcards or other characters that need shell quoting.
+3. Merge `settings` into `.claude/settings.json`: replace the `sandbox` block, and append the `permissions.deny` entries to any existing `deny` list (keep your own rules). For example, with `jq`:
+
+   ```sh
+   python3 /abs/path/to/lcb/scripts/lcb.py --repo . sandbox-profile --harness claude > /tmp/lcb-profile.json
+   jq -s '.[0] * {sandbox: .[1].settings.sandbox}
+          | .permissions.deny = ((.[0].permissions.deny // []) + .[1].settings.permissions.deny | unique)' \
+     .claude/settings.json /tmp/lcb-profile.json > /tmp/settings.json && mv /tmp/settings.json .claude/settings.json
+   ```
+
+   The deny list is read from the policy at `HEAD`. Print and merge the profile again after a reviewed commit changes `protected_paths` or `locked_tests`, or after moving lcb.
+4. Restart Claude Code and run `/sandbox`. It should show the sandbox enabled, with the two `excludedCommands` and the denied paths. In a session, `echo x > migrations/x.sql` (any protected path) must fail with a permission error from the sandbox, not from the hook.
+
+What the profile does:
+
+- `failIfUnavailable: true` and `allowUnsandboxedCommands: false`: no Bash command runs unsandboxed because the sandbox is missing or because Claude retried it with the sandbox off.
+- `permissions.deny` has one `Edit(...)` rule per `protected_paths` and `locked_tests` entry, plus `.lcb-policy.json`, `.lcb/scope.json`, `<git-dir>/lcb/**` and the directory of the `lcb.py` that printed it. Claude Code applies `Edit` deny rules to the Edit tools and as write denials for every sandboxed Bash process.
+- `excludedCommands` lists `python3 <abs lcb.py> triage *` and `python3 <abs lcb.py> scope *`. They write the state that is denied to everything else, so they must run outside the sandbox. They still go through Claude Code's permission prompt. Claude Code keeps a call sandboxed when it chains another command, adds a `cd`, or contains `$(...)`. `verify`, `guard` and `goldfish` stay sandboxed. Every lcb hint names commands with exactly this prefix, so copy them as written.

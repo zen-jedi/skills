@@ -1553,7 +1553,7 @@ def tamper_next_step(scope: dict[str, Any]) -> str:
     return (
         "stop editing and ask a human: the record under <git-dir>/lcb/ is unusable, so "
         "`lcb.py scope release --approval <tag>` has no request to approve; they inspect it, remove "
-        "<git-dir>/lcb/ and .lcb/ by hand, and triage again."
+        "<git-dir>/lcb/ and .lcb/ by hand, and run `triage` again."
     )
 
 
@@ -1631,7 +1631,7 @@ def _guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[s
         raise LcbError(
             f"The active scope ({SCOPE_REL}, lane {lane!r}) is locked; re-running triage cannot lift it. "
             "Next: a human signs the approval_request from `triage --dry-run` (`git tag -s -m "
-            "\"lcb-approve <id>\" <tag>`), then run triage again with --approval <tag>.",
+            "\"lcb-approve <id>\" <tag>`), then run `triage --approval <tag>` with the same targets.",
             EXIT_POLICY_FAIL,
             code="scope_locked",
             details={"lane": lane, "scope_path": SCOPE_REL},
@@ -1941,7 +1941,7 @@ def _handle_triage(args: argparse.Namespace) -> int:
             raise LcbError(
                 "Re-running triage would loosen the active scope (" + "; ".join(loosened) + "). It may only "
                 "add locked tests, lower max_nontest_files, or set a verification_cmd where there was none. "
-                "Release the scope on a clean tree with `scope release`, then triage again.",
+                "Release the scope on a clean tree with `scope release`, then run `triage` again.",
                 EXIT_POLICY_FAIL,
                 code="scope_widening_blocked",
                 details={"loosened": loosened},
@@ -1954,7 +1954,7 @@ def _handle_triage(args: argparse.Namespace) -> int:
             raise LcbError(
                 f"allowed_paths {widening} widen the active scope {active_scope['allowed_paths']}; "
                 "re-running triage may only keep or narrow it. Release the scope on a clean tree with "
-                "`scope release`, then triage again.",
+                "`scope release`, then run `triage` again.",
                 EXIT_POLICY_FAIL,
                 code="scope_widening_blocked",
                 details={"widening": widening, "current_allowed_paths": active_scope["allowed_paths"]},

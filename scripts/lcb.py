@@ -12,7 +12,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-from lib import goldfish, ground, guard, pack, triage, worktree  # noqa: E402
+from lib import goldfish, ground, guard, pack, sandbox, triage, worktree  # noqa: E402
 from lib.git_ops import (  # noqa: E402
     EXIT_CLI_ERROR,
     EXIT_INTERNAL,
@@ -72,7 +72,7 @@ def build_parser() -> LcbArgumentParser:
         parser_class=LcbArgumentParser,
     )
 
-    for module in (triage, guard, ground, worktree, pack, goldfish):
+    for module in (triage, guard, ground, worktree, pack, goldfish, sandbox):
         module.register_subparsers(subparsers)
 
     _attach_global_options(parser, is_root=True)
@@ -107,7 +107,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         return int(handler(args))
     except LcbError as exc:
-        json_emit(exc.to_dict(), pretty=pretty)
+        payload = exc.to_dict()
+        payload["error"] = sandbox.name_lcb_commands(str(payload["error"]))
+        json_emit(payload, pretty=pretty)
         return exc.exit_code
     except Exception as exc:  # pragma: no cover - defensive fallback
         diag(f"lcb internal error: {exc}")

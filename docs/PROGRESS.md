@@ -20,7 +20,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 - [x] P1.U1 Move shell-command analysis out of guard.py
 - [x] P1.U2 A working Claude Code plugin adapter
-- [ ] P1.U3 Sandbox profile for Claude Code
+- [x] P1.U3 Sandbox profile for Claude Code
 - [ ] P1.U4 verify runs only freshly compiled bytecode
 - [ ] P1.U5 uv run wrappers and base test patterns
 - [ ] P1.U6 Signed approval in CI; approval ids bind stop criteria

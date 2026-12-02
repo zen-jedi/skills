@@ -61,6 +61,7 @@ from .policy import (
     read_policy_at,
     require_verify_command,
 )
+from .sandbox import name_lcb_commands
 from .shell_guard import (
     _NEXT_LCB_STATE,
     _PYTHON_EXE_RE,
@@ -431,6 +432,7 @@ def _locked_files_changed_between(root: Path, scope: dict[str, Any], new_sha: st
 
 def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
     root = repo_root(args.repo)
+    _state_rel(root, args.scope)  # `scope` runs outside the sandbox: it touches state only under .lcb/
     scope_file = realpath_in_repo(root, args.scope)
     state = scope_state(root)
     is_active_scope = scope_file == root / SCOPE_REL
@@ -458,7 +460,7 @@ def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
             raise LcbError(
                 f"Cannot move locked_tests_base_ref to {sha}: {reason}. A new base must keep every locked "
                 "file byte-identical; revert the locked files, or release the scope with `scope release` "
-                "and triage again.",
+                "and run `triage` again.",
                 EXIT_POLICY_FAIL,
                 code="scope_widening_blocked",
                 details={"ref": sha, "changed_locked_files": moved or []},
@@ -499,6 +501,7 @@ def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
 
 def _handle_scope_show(args: argparse.Namespace) -> int:
     root = repo_root(args.repo)
+    _state_rel(root, args.scope)  # `scope` runs outside the sandbox: it touches state only under .lcb/
     scope_file = realpath_in_repo(root, args.scope)
     scope = _active_guard_scope(root, scope_file) if scope_file == root / SCOPE_REL else None
     if scope is None:
@@ -506,7 +509,7 @@ def _handle_scope_show(args: argparse.Namespace) -> int:
     result: dict[str, Any] = {"ok": True, "scope_path": _rel_display(root, scope_file), "scope": scope}
     if scope.get("tampered"):
         result["tampered"] = scope["tampered"]
-        result["next"] = tamper_next_step(scope)
+        result["next"] = name_lcb_commands(tamper_next_step(scope))
         if scope.get("targets") is not None:
             from .approval import approval_request
 
@@ -1685,8 +1688,8 @@ def _missing_tool_reason(scope: dict[str, Any] | None) -> str:
 
 
 def _deny_reason(reason: str) -> str:
-    """Final form of every pretool deny reason: it always says what to do next."""
-    return _with_next(reason, _NEXT_GENERIC)
+    """Final form of every pretool deny reason: it always says what to do next, naming lcb exactly."""
+    return name_lcb_commands(_with_next(reason, _NEXT_GENERIC))
 
 
 def _stdin_error_reason(err: str) -> str:
@@ -1715,8 +1718,8 @@ def _unknown_patch_targets_reason(kind: str, tool_name: str) -> str:
 # What resolves each stop-hook violation, by code.
 _STOP_NEXT = {
     "stop_for_human": "ask a human to review the stop (`lcb.py triage --dry-run` shows the approval_request)",
-    "out_of_scope": "revert files outside allowed_paths, or release the scope and triage again with them in "
-    "--allowed-paths",
+    "out_of_scope": "revert files outside allowed_paths, or run `scope release` and `triage --allowed-paths ...` "
+    "with them listed",
     "locked_test_modified": "restore locked tests (`git checkout <locked base> -- <path>`) and fix the code instead",
     "nontest_file_cap_exceeded": "revert non-test files until the wave is within the cap; log the rest in QUIRKS.md",
     "dirty_working_tree": "commit or revert uncommitted changes before pushing",
@@ -1733,11 +1736,11 @@ def _stop_reason(violations: list[dict[str, Any]]) -> str:
             hint = str(v["next"]).rstrip(".")
         if hint not in hints:
             hints.append(hint)
-    return f"LCB guard blocked stop: {summary}. Next: {'; '.join(hints)}."
+    return name_lcb_commands(f"LCB guard blocked stop: {summary}. Next: {'; '.join(hints)}.")
 
 
 def _stop_error_reason(message: str, hint: str = _NEXT_BROKEN_STATE) -> str:
-    return _with_next(f"LCB guard check failed: {message}", hint)
+    return name_lcb_commands(_with_next(f"LCB guard check failed: {message}", hint))
 
 
 def _handle_hook_pretool(args: argparse.Namespace) -> int:
@@ -2395,7 +2398,7 @@ def _hook_failure(mode: str, exc: Exception) -> dict[str, Any]:
         return _zcode_pretool_deny(reason)
     if mode.endswith("-pretool"):
         return _plain_deny(reason)
-    return {"decision": "continue" if mode == "hook-stop" else "block", "reason": reason}
+    return {"decision": "continue" if mode == "hook-stop" else "block", "reason": name_lcb_commands(reason)}
 
 
 def _handle_guard(args: argparse.Namespace) -> int:
