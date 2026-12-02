@@ -12,7 +12,11 @@
 
 ### Claude Code hook modes
 
-`guard --mode hook-claude-pretool` and `guard --mode hook-claude-stop` read Claude Code hook payloads (`tool_name` / `tool_input`, `cwd`) and print Claude Code hook output. They behave exactly like `hook-zcode-pretool` / `hook-zcode-stop`, which stay as aliases.
+`guard --mode hook-claude-pretool` and `guard --mode hook-claude-stop` read Claude Code hook payloads (`tool_name` / `tool_input`, `cwd`, `stop_hook_active`). They reach the same allow/deny decisions as `hook-zcode-pretool` / `hook-zcode-stop`, which stay unchanged. Their output follows Claude Code semantics instead of copying ZCode's:
+
+- **Deny.** The output is only `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "... Next: ..."}}`. It has no `continue`, `stopReason`, top-level `decision` or `reason`, so Claude reads the reason and keeps working instead of ending the turn.
+- **No objection.** The output carries no permission decision at all (empty or `{}`), so Claude Code's own permission rules and prompts still apply. `lcb` can only take permission away; it never grants it.
+- **Stop.** The hook blocks whenever the guard finds violations, including when `stop_hook_active` is true. Claude Code's own cap on consecutive Stop blocks prevents loops.
 
 ### Sandbox profile
 

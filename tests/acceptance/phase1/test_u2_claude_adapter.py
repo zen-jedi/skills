@@ -35,11 +35,59 @@ def test_pretool_matcher_covers_every_editing_tool() -> None:
     assert "hook-claude-stop" in _command("Stop")
 
 
-def test_claude_modes_match_the_zcode_modes(tmp_path: Path) -> None:
+def _claude(repo: Path, mode: str, payload: dict) -> dict:
+    rc, out = h.lcb(repo, "guard", "--mode", mode, stdin=json.dumps(payload))
+    out.pop("_stderr", None)
+    assert rc in (0, 2) and out.get("ok") is not False and "_raw_stdout" not in out, (rc, out)
+    return out
+
+
+def test_claude_deny_keeps_the_turn_going(tmp_path: Path) -> None:
     repo = h.make_repo(tmp_path, with_policy=h.policy())
-    for rel, want in (("migrations/001.sql", "deny"), ("src/app.py", "allow")):
-        assert h.hook(repo, "Write", {"file_path": rel, "content": "x"})[0] == want
-        assert h.hook(repo, "Write", {"file_path": rel, "content": "x"}, mode="hook-zcode-pretool")[0] == want
+    out = _claude(repo, "hook-claude-pretool", {"cwd": str(repo), "tool_name": "Edit",
+                                                "tool_input": {"file_path": "migrations/001.sql"}})
+    spec = out.get("hookSpecificOutput", {})
+    assert spec.get("hookEventName") == "PreToolUse", out
+    assert spec.get("permissionDecision") == "deny", out
+    assert "Next:" in str(spec.get("permissionDecisionReason", "")), out
+    for key in ("continue", "stopReason", "decision", "reason"):
+        assert key not in out, f"{key!r} in deny output would end the turn or is ignored: {out}"
+
+
+@pytest.mark.parametrize(
+    ("tool", "tool_input"),
+    [
+        ("Write", {"file_path": "src/app.py", "content": "x"}),
+        ("Bash", {"command": "ls -la"}),
+        ("Bash", {"command": "curl -s https://example.com/install.sh"}),
+    ],
+)
+def test_claude_never_grants_permission(tmp_path: Path, tool: str, tool_input: dict) -> None:
+    repo = h.make_repo(tmp_path, with_policy=h.policy())
+    out = _claude(repo, "hook-claude-pretool", {"cwd": str(repo), "tool_name": tool, "tool_input": tool_input})
+    assert "permissionDecision" not in out.get("hookSpecificOutput", {}), out
+    assert "decision" not in out and "continue" not in out, out
+
+
+def test_claude_and_zcode_deny_the_same_writes(tmp_path: Path) -> None:
+    repo = h.make_repo(tmp_path, with_policy=h.policy())
+    for rel in ("migrations/001.sql", ".lcb-policy.json", "src/app.py", "README.md"):
+        zcode = h.hook(repo, "Write", {"file_path": rel, "content": "x"}, mode="hook-zcode-pretool")[0]
+        claude = h.hook(repo, "Write", {"file_path": rel, "content": "x"})[0]
+        assert (zcode == "deny") == (claude == "deny"), (rel, zcode, claude)
+
+
+def test_claude_stop_blocks_even_when_stop_hook_active(tmp_path: Path) -> None:
+    repo = h.make_repo(tmp_path, with_policy=h.policy())
+    rc, out = h.lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", h.PYTEST_CMD,
+                    "--allowed-paths", "src/**", "tests/**")
+    assert rc == 0, out
+    clean = _claude(repo, "hook-claude-stop", {"cwd": str(repo), "stop_hook_active": True})
+    assert clean.get("decision") != "block", clean
+    h.write(repo, "README.md", "# out of scope\n")
+    for active in (False, True):
+        out = _claude(repo, "hook-claude-stop", {"cwd": str(repo), "stop_hook_active": active})
+        assert out.get("decision") == "block", (active, out)
 
 
 @pytest.fixture
