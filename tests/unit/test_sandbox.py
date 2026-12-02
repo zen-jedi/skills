@@ -558,3 +558,9 @@ def test_claude_hooks_fail_closed_when_the_project_has_no_repo(tmp_path: Path, r
     other = init_git_repo(project / "other", files={"a.txt": "x\n"})
     assert _project_hook(run_lcb, project, other, "hook-claude-pretool", write) == {}
     assert _project_hook(run_lcb, project, other, "hook-claude-stop", {}) == {}
+    # Each lcb marker alone is enough, so deleting the others does not lift the fail-closed.
+    for marker in (".lcb-policy.json", ".lcb", ".git/lcb"):
+        (other / marker).mkdir(parents=True)
+        out = _project_hook(run_lcb, project, other, "hook-claude-stop", {})
+        assert out.get("decision") == "block", (marker, out)
+        (other / marker).rmdir()

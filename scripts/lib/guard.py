@@ -1655,13 +1655,15 @@ def _claude_project_dir(mode: str) -> str | None:
 
 def _inside_an_lcb_worktree(path: Path) -> bool:
     """True when the work tree around `path` (the nearest directory above holding `.git`) uses lcb: it has
-    `.lcb-policy.json` or `.lcb/` at its top. Looked up without running git."""
+    `.lcb-policy.json` or `.lcb/` at its top, or triage's record in `.git/lcb`. Looked up without running git."""
     try:
         start = path.resolve()
     except OSError:
         return False
     top = next((d for d in (start, *start.parents) if (d / ".git").exists()), None)
-    return top is not None and ((top / ".lcb-policy.json").exists() or (top / ".lcb").exists())
+    if top is None:
+        return False
+    return any(p.exists() for p in (top / ".lcb-policy.json", top / ".lcb", top / ".git" / "lcb"))
 
 
 def _project_not_a_repo(project_dir: str, cwd: Path) -> LcbError:
