@@ -1631,8 +1631,9 @@ def _guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[s
             )
         raise LcbError(
             f"The active scope ({SCOPE_REL}, lane {lane!r}) is locked; re-running triage cannot lift it. "
-            "Next: a human signs the approval_request from `triage --dry-run` (`git tag -s -m "
-            "\"lcb-approve <id>\" <tag>`), then run `triage --approval <tag>` with the same targets.",
+            "Next: a human signs the approval_request from `scope show` (`git tag -s -m "
+            "\"lcb-approve <id>\" <tag>`), then run `triage --approval <tag>` with the same targets and options, "
+            "so the same stop criteria fire.",
             EXIT_POLICY_FAIL,
             code="scope_locked",
             details={"lane": lane, "scope_path": SCOPE_REL},

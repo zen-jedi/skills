@@ -227,7 +227,7 @@ def verify_approval(root: Path, policy: dict[str, Any] | None, tag: str, expecte
     if policy is None:
         raise _invalid(tag, "no committed .lcb-policy.json, so there are no approvers", expected_id)
     if not expected_id:
-        raise _invalid(tag, "the scope records no approval request (base_ref and targets)", expected_id)
+        raise _invalid(tag, "the scope records no approval request (base_ref, targets, stop criteria)", expected_id)
     sha = _tag_object(root, tag, expected_id)
     raw = run_git(root, ["cat-file", "tag", sha])
     if raw.returncode != 0:

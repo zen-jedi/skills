@@ -440,3 +440,21 @@ def test_global_user_and_env_config_cannot_trust_a_non_approver(
               f"code={out.get('code')} reason={out.get('details', {}).get('reason')!r}")
         assert (res.returncode, out.get("code")) == (EXIT_POLICY_FAIL, "approval_invalid"), out
         assert (repo / SCOPE).read_bytes() == before
+
+
+def test_scope_show_gives_the_recorded_stops_request(tmp_path: Path, run_lcb: Runner) -> None:
+    """The hints send the human to `scope show`: a bare `triage --dry-run` drops --verification-cmd, adds
+    missing_oracle, and so shows another id than the stop that was recorded."""
+    human = _keypair(tmp_path, "human")
+    repo = _repo(tmp_path, human)
+    rc, stopped = _triage(run_lcb, repo)
+    assert rc == EXIT_STOP_FOR_HUMAN, stopped
+    rc, out = _lcb(run_lcb, repo, "scope", "release")
+    assert out["code"] == "approval_required" and "scope show`" in out["error"], out
+    _rc, bare = _lcb(run_lcb, repo, "triage", "--targets", TARGET, "--dry-run")
+    assert bare["approval_request"]["id"] != stopped["approval_request"]["id"]
+    rc, shown = _lcb(run_lcb, repo, "scope", "show")
+    assert rc == EXIT_OK and shown["approval_request"] == stopped["approval_request"], shown
+    _sign(repo, human, "lcb-approve/shown", shown["approval_request"]["message"])
+    rc, out = _lcb(run_lcb, repo, "scope", "release", "--approval", "lcb-approve/shown")
+    assert rc == EXIT_OK and out["approval"]["tag"] == "lcb-approve/shown", out

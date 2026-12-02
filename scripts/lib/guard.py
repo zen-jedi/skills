@@ -519,9 +519,10 @@ def _handle_scope_show(args: argparse.Namespace) -> int:
     if scope.get("tampered"):
         result["tampered"] = scope["tampered"]
         result["next"] = name_lcb_commands(tamper_next_step(scope))
-        request_id = scope_request_id(scope)
-        if request_id:
-            result["approval_request"] = request_for_id(request_id)
+    # The recorded stop's own request (base_ref, targets, stop criteria): what a human signs to lift it.
+    request_id = scope_request_id(scope) if scope.get("lane") == "stop_for_human" else ""
+    if request_id:
+        result["approval_request"] = request_for_id(request_id)
     json_emit(result, pretty=bool(getattr(args, "pretty", False)))
     return EXIT_OK
 
@@ -566,7 +567,7 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
             if args.approval is None:
                 raise LcbError(
                     f"The active scope ({SCOPE_REL}, lane {lane!r}) stopped for a human; releasing it requires "
-                    "a human approval. Next: a human signs the approval_request from `triage --dry-run` "
+                    "a human approval. Next: a human signs the approval_request from `scope show` "
                     "(`git tag -s -m \"lcb-approve <id>\" <tag>`), then run `scope release --approval <tag>`.",
                     EXIT_STOP_FOR_HUMAN,
                     code="approval_required",
@@ -1816,7 +1817,7 @@ def _unknown_patch_targets_reason(kind: str, tool_name: str) -> str:
 
 # What resolves each stop-hook violation, by code.
 _STOP_NEXT = {
-    "stop_for_human": "ask a human to review the stop (`lcb.py triage --dry-run` shows the approval_request)",
+    "stop_for_human": "ask a human to review the stop (`lcb.py scope show` shows the approval_request)",
     "out_of_scope": "revert files outside allowed_paths, or run `scope release` and `triage --allowed-paths ...` "
     "with them listed",
     "locked_test_modified": "restore locked tests (`git checkout <locked base> -- <path>`) and fix the code instead",
