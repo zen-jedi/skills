@@ -5,8 +5,9 @@ Status: **UNVERIFIED**. The hooks are tested against Claude Code hook payloads, 
 - `.claude-plugin/plugin.json` is the plugin manifest; it references the canonical `./skills/`.
 - `hooks/hooks.json` registers two `command` hooks that run the bundled `scripts/lcb.py`:
   - `PreToolUse` on `Write|Edit|MultiEdit|NotebookEdit|Bash`: `guard --mode hook-claude-pretool`. It denies writes outside the active scope, to locked tests, to `protected_paths` and to LCB state.
-  - `Stop`: `guard --mode hook-claude-stop`. It blocks the stop while the scope, cap or verify receipt check fails.
+  - `Stop`: `guard --mode hook-claude-stop`. It blocks a stop while the scope, cap or verify receipt check fails, but only once per turn: Claude Code marks the next stop with `stop_hook_active`, and the guard then allows it so the session cannot loop. CI is the gate that holds.
 - `hook-claude-pretool`/`hook-claude-stop` behave exactly like `hook-zcode-pretool`/`hook-zcode-stop`.
+- **Caveat:** when the guard allows a call, the hook prints `permissionDecision: "allow"`, which skips Claude Code's permission prompt. With the plugin enabled, every Write/Edit/MultiEdit/NotebookEdit/Bash call the guard does not deny runs without asking, in any repository, including one with no policy and no scope. Your settings' `deny` and `ask` rules still apply. See `docs/FOLLOWUPS.md`.
 - Zero `SKILL.md` files or duplicated skill prose are stored under `adapters/claude/`.
 
 ## Build and load
@@ -16,4 +17,4 @@ python3 scripts/lcb.py --repo . pack --target claude --format dir --output /tmp/
 claude --plugin-dir /tmp/lcb-claude
 ```
 
-The bundle root holds `.claude-plugin/plugin.json`, `hooks/hooks.json`, `scripts/` and `skills/`. Claude Code finds `hooks/hooks.json` at the plugin root without a manifest entry.
+The bundle root holds `.claude-plugin/plugin.json`, `hooks/hooks.json`, `scripts/` and `skills/`. Claude Code finds `hooks/hooks.json` at the plugin root without a manifest entry. Use `--target claude`, not `--target all`: in an `all` bundle the root `hooks/hooks.json` is Gemini's, and Claude Code loads it too.
