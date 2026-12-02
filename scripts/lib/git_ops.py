@@ -149,6 +149,11 @@ def _is_real_dir(path: Path) -> bool:
         return False
 
 
+def _looks_like_a_git_dir(path: Path) -> bool:
+    """What git's discovery requires of a `.git` directory before using it: `HEAD`, `objects/` and `refs/`."""
+    return (path / "HEAD").is_file() and _is_real_dir(path / "objects") and _is_real_dir(path / "refs")
+
+
 def _lcb_worktree_git_dirs(top: Path) -> tuple[Path, Path]:
     """(git dir, common dir) of a linked worktree at `<P>/.lcb-worktrees/<main>-<slug>`, from its path alone.
 
@@ -196,6 +201,8 @@ def git_dirs(path: str | Path) -> tuple[Path, Path, Path] | None:
         except OSError as exc:
             raise _foreign_git_dir(top, f"{dot_git} cannot be read ({exc})") from exc
         if stat.S_ISDIR(mode):
+            if not _looks_like_a_git_dir(dot_git):
+                continue  # as git's own discovery: an empty `src/.git` must not hide the repository above
             return top, dot_git, dot_git
         if not stat.S_ISREG(mode):
             raise _foreign_git_dir(top, f"{dot_git} is a symlink or not a regular file")
@@ -527,6 +534,7 @@ def write_state_file(base: Path, rel: str, text: str) -> Path:
     directory and renamed over the target, so a link planted at the last moment is replaced, never
     followed. With `dir_fd` support (POSIX) each directory is opened with `O_NOFOLLOW`.
     """
+    recheck_git_dirs()  # state computed from git reads is never written after a planted `commondir`
     parts = PurePosixPath(rel).parts
     if not parts or any(p in ("", ".", "..", "/") for p in parts):
         raise LcbError(f"Invalid state path: {rel}", EXIT_CLI_ERROR, code="invalid_path", details={"path": rel})

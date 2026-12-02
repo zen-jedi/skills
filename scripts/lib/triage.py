@@ -28,6 +28,7 @@ from .git_ops import (
     json_emit,
     read_regular_file,
     realpath_in_repo,
+    recheck_git_dirs,
     repo_root,
     run_git,
     write_state_file,
@@ -1579,6 +1580,7 @@ def write_scope(root: Path, text: str, *, record: bool) -> Path:
 
 def clear_scope_record(root: Path) -> None:
     """Remove `<git-dir>/lcb/` (a symlink there is unlinked, never followed)."""
+    recheck_git_dirs()  # never lift a scope on git reads a planted `commondir` redirected
     record_dir = git_state_dir(root)
     try:
         mode = record_dir.lstat().st_mode

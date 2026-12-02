@@ -19,6 +19,8 @@ from lib import guard
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 # Only the refusal says this; "commondir" alone also matches the tmp path pytest names after the test.
 REFUSED = "git follows it to read refs"
+POLICY = {"schema_version": "1.0", "verify_commands": [["pytest"]], "ci_commands": [["pytest"]],
+          "protected_paths": ["migrations/**"], "locked_tests": [], "approvers": []}
 
 
 def _repo(tmp_path: Path) -> Path:
@@ -114,3 +116,36 @@ def test_a_removed_worktree_git_dir_passes_the_recheck(tmp_path: Path, run_lcb: 
     created = _lcb(run_lcb, repo, "worktree", "create", "gone")[1]
     rc, out = _lcb(run_lcb, repo, "worktree", "remove", "--path", created["path"])
     assert rc == 0, out
+
+
+def test_no_state_is_written_after_a_commondir_is_planted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from lib import triage
+
+    repo = _repo(tmp_path)
+    real = triage.write_scope
+
+    def plant_then_write(*args: Any, **kwargs: Any) -> Path:  # after triage's git reads, before its write
+        (repo / ".git" / "commondir").write_text("/elsewhere.git\n", encoding="utf-8")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(triage, "write_scope", plant_then_write)
+    rc = lcb.main(["--repo", str(repo), "triage", "--targets", "src/app.py", "--verification-cmd", "pytest",
+                   "--allowed-paths", "src/**"])
+    out = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert rc == 3 and "unexpected_commondir" in _codes(out), out
+    assert not (repo / ".lcb" / "scope.json").exists() and not (repo / ".git" / "lcb").exists()
+
+
+def test_an_empty_dot_git_directory_does_not_hide_the_repository(tmp_path: Path, run_lcb: Runner) -> None:
+    from lib.git_ops import git_dirs
+
+    repo = init_git_repo(tmp_path / "repo", files={"src/app.py": "x = 1\n", "migrations/001.sql": "x\n",
+                                                   ".lcb-policy.json": json.dumps(POLICY) + "\n"})
+    (repo / "src" / ".git").mkdir()  # git's discovery skips it, and so must lcb
+    assert git_dirs(repo / "src") == (repo, repo / ".git", repo / ".git")
+    write = {"cwd": str(repo / "src"), "tool_name": "Write",
+             "tool_input": {"file_path": str(repo / "migrations" / "001.sql"), "content": "x"}}
+    out = _lcb(run_lcb, repo, "guard", "--mode", "hook-zcode-pretool", stdin=json.dumps(write))[1]
+    assert out.get("continue") is False and "protected" in out["reason"], out
