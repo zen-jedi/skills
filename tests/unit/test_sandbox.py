@@ -460,6 +460,9 @@ def test_every_spelling_of_a_second_repo_is_refused(tmp_path: Path, run_lcb: Run
 def test_repo_after_double_dash_is_verifys_own(tmp_path: Path, run_lcb: Runner) -> None:
     sandbox.require_single_repo(["--repo", "/r", "verify", "--", "pytest", "--repo", "x"])
     sandbox.require_parsed_repo(["--repo", "/r", "verify", "--", "pytest", "--repo", "x"], "/r")
+    sandbox.require_parsed_repo(["verify", "--", "gh", "pr", "checks", "--repo", "o/x"], ".")
+    rc, out = _lcb(run_lcb, _repo(tmp_path), "verify", "--", "true", "--repo", "o/x")
+    assert out.get("code") != "ambiguous_repo", out
     with pytest.raises(LcbError) as exc:
         sandbox.require_single_repo(["--repo", "/r", "verify", "--repo=/s", "--", "pytest"])
     assert exc.value.code == "ambiguous_repo"
@@ -471,7 +474,7 @@ def test_double_dash_before_a_scope_subcommand_cannot_redirect(tmp_path: Path, r
     rc, out = _triage_ok(run_lcb, other)
     assert rc == 0, out
     rc, out = _lcb(run_lcb, repo, "scope", "--", sub, "--repo", str(other))
-    assert rc == 3 and out.get("code") == "ambiguous_repo", out
+    assert rc == 3 and out.get("code") == "ambiguous_repo", out  # every Python: counted before parsing
     assert (other / ".lcb" / "scope.json").is_file()
 
 
@@ -548,7 +551,10 @@ def test_claude_hooks_fail_closed_when_the_project_has_no_repo(tmp_path: Path, r
     assert "not in a git repository" in reason and reason.count("Next:") == 1, reason
     out = _project_hook(run_lcb, project, repo, "hook-claude-stop", {})
     assert out.get("decision") == "block" and "start Claude Code at the root" in out["reason"], out
-    # Outside any repository the hook has nothing to guard and stays out of the way.
+    # Outside any repository, or in a repository that does not use lcb, the hook stays out of the way.
     plain = tmp_path / "plain"
     plain.mkdir()
     assert _project_hook(run_lcb, project, plain, "hook-claude-pretool", write) == {}
+    other = init_git_repo(project / "other", files={"a.txt": "x\n"})
+    assert _project_hook(run_lcb, project, other, "hook-claude-pretool", write) == {}
+    assert _project_hook(run_lcb, project, other, "hook-claude-stop", {}) == {}

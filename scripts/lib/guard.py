@@ -1653,13 +1653,15 @@ def _claude_project_dir(mode: str) -> str | None:
     return project or None
 
 
-def _inside_a_worktree(path: Path) -> bool:
-    """True when `path` or a directory above it holds `.git` (looked up without running git)."""
+def _inside_an_lcb_worktree(path: Path) -> bool:
+    """True when the work tree around `path` (the nearest directory above holding `.git`) uses lcb: it has
+    `.lcb-policy.json` or `.lcb/` at its top. Looked up without running git."""
     try:
         start = path.resolve()
     except OSError:
         return False
-    return any((d / ".git").exists() for d in (start, *start.parents))
+    top = next((d for d in (start, *start.parents) if (d / ".git").exists()), None)
+    return top is not None and ((top / ".lcb-policy.json").exists() or (top / ".lcb").exists())
 
 
 def _project_not_a_repo(project_dir: str, cwd: Path) -> LcbError:
@@ -1687,7 +1689,7 @@ def _resolve_hook_repo_and_scope(
     try:
         root = repo_root(project_dir if project_dir else base_dir)
     except LcbError:
-        if project_dir and _inside_a_worktree(base_dir):
+        if project_dir and _inside_an_lcb_worktree(base_dir):
             raise _project_not_a_repo(project_dir, base_dir) from None
         return None, None, base_dir
     set_hint_root(root)

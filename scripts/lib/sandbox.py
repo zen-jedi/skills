@@ -76,8 +76,22 @@ def name_lcb_commands(text: str) -> str:
     return _LCB_CMD_RE.sub(lambda _m: f"`{prefix} ", text).replace(f"`{prefix} `", f"`{prefix}`")
 
 
+def _lcb_options(argv: list[str]) -> list[str]:
+    """argv up to `verify`'s `--`, after which its own command follows; all of it for every other command.
+
+    A `--` elsewhere (`scope -- release --repo X`) is not an end of options: Python 3.13+ argparse strips it
+    in front of a nested subcommand and still parses what follows.
+    """
+    if "--" in argv:
+        cut = argv.index("--")
+        if "verify" in argv[:cut]:
+            return argv[:cut]
+    return argv
+
+
 def _first_repo_value(argv: list[str]) -> str | None:
-    """The value of the first repository option in argv, or None when there is none."""
+    """The value of the first repository option in lcb's own options, or None when there is none."""
+    argv = _lcb_options(argv)
     for i, arg in enumerate(argv):
         if _REPO_OPTION_RE.match(arg):
             if "=" in arg:
@@ -103,13 +117,12 @@ def require_parsed_repo(argv: list[str], parsed_repo: str) -> None:
 
 
 def require_single_repo(argv: list[str]) -> None:
-    """Exit 3 `ambiguous_repo` when argv (before `--`) names the repository more than once.
+    """Exit 3 `ambiguous_repo` when lcb's own options name the repository more than once.
 
     The excluded commands pin `--repo <root>` before the subcommand; argparse keeps the last `--repo`, so a
     second one appended after the pattern's `*` would move an unsandboxed run to another repository.
     """
-    cut = argv.index("--") if "--" in argv else len(argv)
-    repos = [a for a in argv[:cut] if _REPO_OPTION_RE.match(a)]
+    repos = [a for a in _lcb_options(argv) if _REPO_OPTION_RE.match(a)]
     if len(repos) > 1:
         raise _refuse(
             f"The repository is named {len(repos)} times ({', '.join(repos)}); lcb takes exactly one --repo. "
