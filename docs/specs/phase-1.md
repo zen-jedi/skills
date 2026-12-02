@@ -182,3 +182,5 @@ An annotated tag in the checkout whose first message line is `lcb-approve <id>` 
 - The sandbox covers Claude Code only. Antigravity, Gemini and OpenCode still rely on hook parsing plus CI.
 - `verify` runs sandboxed, so the receipt stays writable by the agent. A forged receipt is bound to a tree hash, and CI re-runs the oracle.
 - The two excluded `lcb` commands run with the user's full rights. They are trusted code at a path the agent cannot write. If `lcb` is installed somewhere the agent can write, the profile is refused.
+- A Claude Code session started outside any repository, or a hook run without `$CLAUDE_PROJECT_DIR`, guards nothing beyond what CI checks. Start Claude Code at the repository root.
+- Non-Claude hook modes still allow when the payload's `cwd` exists but lies outside every repository; only Claude Code has a sandbox and a pinned project directory.
