@@ -2341,6 +2341,9 @@ def _handle_hook_opencode_stop(args: argparse.Namespace) -> int:
 _HOOK_HANDLERS = {
     "hook-pretool": _handle_hook_pretool,
     "hook-stop": _handle_hook_stop,
+    # Claude Code and ZCode share the hook payload and output format; the zcode names stay as aliases.
+    "hook-claude-pretool": _handle_hook_zcode_pretool,
+    "hook-claude-stop": _handle_hook_zcode_stop,
     "hook-zcode-pretool": _handle_hook_zcode_pretool,
     "hook-zcode-stop": _handle_hook_zcode_stop,
     "hook-opencode-pretool": _handle_hook_opencode_pretool,
@@ -2355,7 +2358,7 @@ def _hook_failure(mode: str, exc: Exception) -> dict[str, Any]:
         f"LCB guard failed: {message}",
         "retry the tool call; if it fails again, run `lcb.py guard` and report the error to a human.",
     )
-    if mode == "hook-zcode-pretool":
+    if mode in ("hook-claude-pretool", "hook-zcode-pretool"):
         return _zcode_pretool_deny(reason)
     if mode.endswith("-pretool"):
         return _plain_deny(reason)
@@ -2480,6 +2483,8 @@ def register_subparsers(subparsers: Any) -> None:
             "ci",
             "hook-pretool",
             "hook-stop",
+            "hook-claude-pretool",
+            "hook-claude-stop",
             "hook-zcode-pretool",
             "hook-zcode-stop",
             "hook-opencode-pretool",

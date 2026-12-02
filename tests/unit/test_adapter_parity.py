@@ -60,12 +60,25 @@ def test_repo_adapters_are_thin_and_contain_zero_copied_skills() -> None:
     assert "${CLAUDE_PLUGIN_ROOT}/scripts/lcb.py" in zc_stop["args"]
     assert "hook-zcode-stop" in zc_stop["args"]
 
-    # Claude thin schema-only stub is explicitly UNVERIFIED in adapter docs.
+    # Claude plugin: manifest plus command hooks on hook-claude-*; still UNVERIFIED in adapter docs.
     cl_manifest = json.loads(
         (adapters_dir / "claude" / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")
     )
     assert cl_manifest["name"] == "lcb"
     assert cl_manifest["skills"] == "./skills/"
+    assert "stub" not in cl_manifest["description"].lower()
+    assert "hooks" not in cl_manifest  # hooks/hooks.json at the plugin root loads without an entry
+    cl_hooks = json.loads((adapters_dir / "claude" / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+    (cl_pre_entry,) = cl_hooks["hooks"]["PreToolUse"]
+    assert cl_pre_entry["matcher"].split("|") == ["Write", "Edit", "MultiEdit", "NotebookEdit", "Bash"]
+    (cl_pretool,) = cl_pre_entry["hooks"]
+    assert cl_pretool["type"] == "command"
+    assert cl_pretool["command"] == (
+        'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/lcb.py" guard --mode hook-claude-pretool'
+    )
+    ((cl_stop,),) = [e["hooks"] for e in cl_hooks["hooks"]["Stop"]]
+    assert cl_stop["type"] == "command"
+    assert cl_stop["command"] == 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/lcb.py" guard --mode hook-claude-stop'
     cl_readme = (adapters_dir / "claude" / "README.md").read_text(encoding="utf-8")
     assert "UNVERIFIED" in cl_readme
 
@@ -184,6 +197,22 @@ def test_pack_stages_all_adapters_preserving_canonical_skill_hashes(
     assert (zc_out / "skills" / "lcb-alpha" / "SKILL.md").is_file()
     assert list((zc_out / "adapters").rglob("SKILL.md")) == []
 
+    cl_out = tmp_path / "dist-claude"
+    assert run_lcb("--repo", str(repo), "pack", "--target", "claude", "--output", str(cl_out)).returncode != EXIT_OK
+    cl_res = run_lcb(
+        "--repo", str(repo), "pack", "--target", "claude", "--output", str(cl_out), "--allow-unverified"
+    )
+    assert cl_res.returncode == EXIT_OK, cl_res.stdout
+    assert json.loads(cl_res.stdout)["unverified"] is True
+    assert (cl_out / ".claude-plugin" / "plugin.json").read_bytes() == (
+        repo / "adapters" / "claude" / ".claude-plugin" / "plugin.json"
+    ).read_bytes()
+    assert (cl_out / "hooks" / "hooks.json").read_bytes() == (
+        repo / "adapters" / "claude" / "hooks" / "hooks.json"
+    ).read_bytes()
+    assert (cl_out / "skills" / "lcb-alpha" / "SKILL.md").is_file()
+    assert (cl_out / "scripts" / "lcb.py").is_file()
+
     # Combined target=all stages all host adapters with --allow-unverified.
     all_out = tmp_path / "dist-all"
     all_res = run_lcb(
@@ -215,7 +244,10 @@ def test_pack_stages_all_adapters_preserving_canonical_skill_hashes(
     )
     assert all_zc_manifest["hooks"] == "./adapters/zcode/hooks/hooks.json"
     assert (all_out / "adapters" / "zcode" / "hooks" / "hooks.json").is_file()
-    assert (all_out / ".claude-plugin" / "plugin.json").is_file()
+    all_cl_manifest = json.loads((all_out / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    assert all_cl_manifest["hooks"] == "./adapters/claude/hooks/hooks.json"
+    all_cl_hooks = json.loads((all_out / "adapters" / "claude" / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+    assert "hook-claude-pretool" in all_cl_hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
     assert (all_out / ".codex-plugin" / "plugin.json").is_file()
     assert list((all_out / "adapters").rglob("SKILL.md")) == []
 

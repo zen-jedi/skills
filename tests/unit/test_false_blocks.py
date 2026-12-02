@@ -30,7 +30,7 @@ FILES = {
     "migrations/001.sql": "create table t (id int);\n",
 }
 # One hook payload per harness format: (mode, payload builder, decision extractor).
-HOOK_MODES = ("hook-pretool", "hook-zcode-pretool", "hook-opencode-pretool")
+HOOK_MODES = ("hook-pretool", "hook-claude-pretool", "hook-zcode-pretool", "hook-opencode-pretool")
 
 
 def _repo(tmp_path: Path, *, gitignore: str | None = "__pycache__/\n.pytest_cache/\n") -> Path:
@@ -84,7 +84,7 @@ def _lcb(repo: Path, *args: str, stdin: str | None = None, env: dict[str, str] |
 def _payload(mode: str, repo: Path, tool: str, tool_input: dict[str, Any]) -> dict[str, Any]:
     if mode == "hook-pretool":
         return {"cwd": str(repo), "toolCall": {"name": tool, "args": tool_input}}
-    if mode == "hook-zcode-pretool":
+    if mode in ("hook-claude-pretool", "hook-zcode-pretool"):
         return {"cwd": str(repo), "tool_name": tool, "tool_input": tool_input}
     return {"cwd": str(repo), "tool": tool, "args": tool_input}
 
@@ -106,8 +106,18 @@ def _raw_hook(repo: Path, mode: str, stdin: str) -> tuple[str, str]:
 
 
 # Write tool and shell tool names per mode.
-_WRITE = {"hook-pretool": "write_to_file", "hook-zcode-pretool": "Write", "hook-opencode-pretool": "write"}
-_SHELL = {"hook-pretool": "run_command", "hook-zcode-pretool": "Bash", "hook-opencode-pretool": "bash"}
+_WRITE = {
+    "hook-pretool": "write_to_file",
+    "hook-claude-pretool": "Write",
+    "hook-zcode-pretool": "Write",
+    "hook-opencode-pretool": "write",
+}
+_SHELL = {
+    "hook-pretool": "run_command",
+    "hook-claude-pretool": "Bash",
+    "hook-zcode-pretool": "Bash",
+    "hook-opencode-pretool": "bash",
+}
 
 
 def _write(repo: Path, mode: str, path: str) -> tuple[str, str]:
@@ -396,7 +406,12 @@ def test_goldfish_pack_needs_a_scope(tmp_path: Path) -> None:
 
 
 def _deny_cases(repo: Path, mode: str) -> list[tuple[str, str]]:
-    patch = {"hook-pretool": "apply_patch", "hook-zcode-pretool": "ApplyPatch", "hook-opencode-pretool": "patch"}
+    patch = {
+        "hook-pretool": "apply_patch",
+        "hook-claude-pretool": "ApplyPatch",
+        "hook-zcode-pretool": "ApplyPatch",
+        "hook-opencode-pretool": "patch",
+    }
     cases = [
         _write(repo, mode, "README.md"),
         _write(repo, mode, ".lcb/scope.json"),
@@ -493,7 +508,9 @@ def test_hook_crash_fails_closed_with_next(tmp_path: Path, mode: str) -> None:
     assert decision == "deny" and "LCB guard failed" in reason and "Next:" in reason, reason
 
 
-@pytest.mark.parametrize(("mode", "blocked"), [("hook-stop", "continue"), ("hook-zcode-stop", "block")])
+@pytest.mark.parametrize(
+    ("mode", "blocked"), [("hook-stop", "continue"), ("hook-claude-stop", "block"), ("hook-zcode-stop", "block")]
+)
 def test_stop_hook_crash_blocks_with_next(tmp_path: Path, mode: str, blocked: str) -> None:
     repo = _repo(tmp_path)
     _scope(repo, base_ref="HEAD\0x")  # git argv with a NUL byte raises ValueError
@@ -512,7 +529,7 @@ def test_stop_lane_denies_say_what_to_do_next(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("mode", "blocked"),
-    [("hook-stop", "continue"), ("hook-zcode-stop", "block"), ("hook-opencode-stop", "block")],
+    [("hook-stop", "continue"), ("hook-claude-stop", "block"), ("hook-zcode-stop", "block"), ("hook-opencode-stop", "block")],
 )
 def test_stop_hook_blocks_say_what_to_do_next(tmp_path: Path, mode: str, blocked: str) -> None:
     repo = _repo(tmp_path)

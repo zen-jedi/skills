@@ -1291,11 +1291,33 @@ def _collect_pack_entries(
     if target in ("claude", "all"):
         cl_dir = root / "adapters" / "claude"
         cl_manifest = cl_dir / ".claude-plugin" / "plugin.json"
-        if cl_manifest.is_file():
-            entries[".claude-plugin/plugin.json"] = (
-                _read_repo_file_bytes(root, "adapters/claude/.claude-plugin/plugin.json"),
-                0o644,
-            )
+        cl_hooks = cl_dir / "hooks" / "hooks.json"
+        if target == "claude":
+            # Claude Code loads `hooks/hooks.json` from the plugin root without a manifest entry.
+            if cl_manifest.is_file():
+                entries[".claude-plugin/plugin.json"] = (
+                    _read_repo_file_bytes(root, "adapters/claude/.claude-plugin/plugin.json"),
+                    0o644,
+                )
+            if cl_hooks.is_file():
+                entries["hooks/hooks.json"] = (_read_repo_file_bytes(root, "adapters/claude/hooks/hooks.json"), 0o644)
+        else:
+            # In `all` the root `hooks/hooks.json` is Gemini's; point the manifest at the Claude copy.
+            if cl_manifest.is_file():
+                cl_data = json.loads(
+                    _read_repo_file_bytes(root, "adapters/claude/.claude-plugin/plugin.json").decode("utf-8")
+                )
+                if isinstance(cl_data, dict) and cl_hooks.is_file():
+                    cl_data["hooks"] = "./adapters/claude/hooks/hooks.json"
+                entries[".claude-plugin/plugin.json"] = (
+                    (json.dumps(cl_data, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"),
+                    0o644,
+                )
+            if cl_hooks.is_file():
+                entries["adapters/claude/hooks/hooks.json"] = (
+                    _read_repo_file_bytes(root, "adapters/claude/hooks/hooks.json"),
+                    0o644,
+                )
         if (cl_dir / "README.md").is_file():
             entries["adapters/claude/README.md"] = (
                 _read_repo_file_bytes(root, "adapters/claude/README.md"),

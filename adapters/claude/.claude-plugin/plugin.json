@@ -1,6 +1,9 @@
 {
   "name": "lcb",
   "version": "0.1.0",
-  "description": "Autonomous, harness-independent large-codebase CLI sensors and skills (UNVERIFIED Claude adapter stub).",
+  "description": "Autonomous, harness-independent large-codebase CLI sensors and skills, with PreToolUse and Stop guard hooks for Claude Code.",
+  "author": {
+    "name": "lcb"
+  },
   "skills": "./skills/"
 }
