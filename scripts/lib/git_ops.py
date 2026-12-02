@@ -444,6 +444,20 @@ def resolve_git_index(repo: str | Path) -> Path | None:
     return resolved if resolved.exists() else None
 
 
+def git_can_store(root: Path, rel: str) -> bool:
+    """Whether git can store `root/rel`: a regular file, a symlink or a directory (e.g. a nested repository).
+
+    Inside the Linux sandbox a denied path that does not exist is a character device (`/dev/null` bound over an
+    empty file, e.g. `.bash_profile`): git lists it as untracked, but `git add` fails on it. Every untracked list
+    lcb builds leaves such a path out. A path that is gone counts as storable; git decides then.
+    """
+    try:
+        mode = os.lstat(Path(root) / rel).st_mode
+    except OSError:
+        return True
+    return stat.S_ISREG(mode) or stat.S_ISLNK(mode) or stat.S_ISDIR(mode)
+
+
 def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
     """Compute working-tree OID without mutating the repository's real git index.
 
@@ -468,13 +482,20 @@ def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
         if exclude_lcb and run_git(root, ["check-ignore", "-q", ".lcb"]).returncode != 0:
             add_args.append(":!.lcb")
         # Untracked files are listed against the real index, before `add` stages them.
-        caches = [
+        untracked = [
             rel
             for rel in run_git(
                 root, ["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "-z"], check=True
             ).stdout.split("\0")
-            if rel and is_tool_cache_file(rel)
+            if rel
         ]
+        caches = [rel for rel in untracked if is_tool_cache_file(rel)]
+        unstorable = [rel for rel in untracked if not git_can_store(root, rel)]
+        if unstorable:  # never handed to `git add`, which fails on them ("can only add regular files")
+            add_spec = Path(tmpdir) / "add-pathspec"
+            specs = [*add_args[3:], *(f":(exclude,literal){rel}" for rel in unstorable)]
+            add_spec.write_text("".join(f"{spec}\0" for spec in specs), encoding="utf-8")
+            add_args = ["add", "-A", f"--pathspec-from-file={add_spec}", "--pathspec-file-nul"]
         run_git(root, add_args, env=git_env, check=True)
         if caches:
             spec_file = Path(tmpdir) / "tool-caches"

@@ -30,6 +30,7 @@ from .git_ops import (
     EXIT_STOP_FOR_HUMAN,
     LcbError,
     compute_tree_hash,
+    git_can_store,
     git_state_dir,
     head_sha,
     is_test_path,
@@ -314,12 +315,11 @@ def _resolve_commit_sha(root: Path, ref: str) -> str | None:
 
 def _git_nul_paths(root: Path, args: list[str], *, skip_tool_caches: bool = False) -> set[str]:
     res = run_git(root, ["-c", "core.quotePath=false", *args])
-    if res.returncode != 0 or not res.stdout:
-        return set()
     paths: set[str] = set()
-    for raw in res.stdout.split("\0"):
+    for raw in res.stdout.split("\0") if res.returncode == 0 else []:
         # Classify git's own `/`-separated path: normalizing first would turn `x\.mypy_cache/` into a cache dir.
-        if skip_tool_caches and is_tool_cache_file(raw):
+        # Untracked lists also skip what git cannot store (a sandbox placeholder, `git_can_store`).
+        if skip_tool_caches and (is_tool_cache_file(raw) or not git_can_store(root, raw)):
             continue
         norm = _normalize_rel(raw)
         if norm and not _is_lcb_path(norm):

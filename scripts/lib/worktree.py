@@ -16,6 +16,7 @@ from .git_ops import (
     LcbError,
     compute_tree_hash,
     forget_worktree,
+    git_can_store,
     git_dirs,
     head_sha,
     json_emit,
@@ -133,6 +134,8 @@ def _count_dirty_excluding_lcb(wt_path: Path) -> int:
             continue
         status = rec[:2]
         path_a = rec[3:]
+        if status == "??" and not git_can_store(wt_path, path_a):
+            continue  # an untracked sandbox placeholder git cannot store (`git_ops.git_can_store`)
         path_b: str | None = None
         if status[0] in ("R", "C") or status[1] in ("R", "C"):
             if idx < len(tokens):
