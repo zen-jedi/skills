@@ -2082,6 +2082,15 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+_HUMAN_ONLY_CODES = frozenset({"stop_for_human", "scope_state_tampered"})
+
+
+def _only_a_human_can_help(violations: list[dict[str, Any]]) -> bool:
+    """A human-only stop: the first block already said to ask a human, and the agent can clear nothing else."""
+    codes = {v.get("code") for v in violations}
+    return bool(codes & _HUMAN_ONLY_CODES) and codes <= _HUMAN_ONLY_CODES | {"stale_or_missing_verify_receipt"}
+
+
 def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
     pretty = bool(getattr(args, "pretty", False))
     payload, stdin_err = _read_hook_stdin()
@@ -2091,10 +2100,9 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
             pretty=pretty,
         )
         return EXIT_OK
+    repeat_stop = payload.get("stop_hook_active") is True or payload.get("stopHookActive") is True
     # Claude Code caps consecutive Stop blocks itself, so its mode keeps blocking while violations remain.
-    if args.mode != "hook-claude-stop" and (
-        payload.get("stop_hook_active") is True or payload.get("stopHookActive") is True
-    ):
+    if args.mode != "hook-claude-stop" and repeat_stop:
         json_emit({}, pretty=pretty)
         return EXIT_OK
 
@@ -2128,7 +2136,7 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
         )
         return EXIT_OK
 
-    if code == EXIT_OK:
+    if code == EXIT_OK or (repeat_stop and _only_a_human_can_help(report["violations"])):
         json_emit({}, pretty=pretty)
         return EXIT_OK
 

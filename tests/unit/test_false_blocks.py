@@ -537,6 +537,22 @@ def test_claude_stop_keeps_blocking_when_stop_hook_active(tmp_path: Path) -> Non
     assert _lcb(repo, "guard", "--mode", "hook-zcode-stop", stdin=active)[1] == {}
 
 
+def test_claude_stop_lets_a_repeat_through_on_tampered_scope_only(tmp_path: Path) -> None:
+    # Only a human can restore removed scope state; an edit the agent can revert keeps blocking.
+    repo = _repo(tmp_path)
+    rc, out = _lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", f"{sys.executable} -m pytest -q tests",
+                   "--allowed-paths", "src/**", "tests/**")
+    assert rc == 0, out
+    (repo / ".lcb" / "scope.json").unlink()
+    first = _lcb(repo, "guard", "--mode", "hook-claude-stop", stdin=json.dumps({"cwd": str(repo)}))[1]
+    assert first.get("decision") == "block" and "scope_state_tampered" in first["reason"], first
+    active = json.dumps({"cwd": str(repo), "stop_hook_active": True})
+    assert _lcb(repo, "guard", "--mode", "hook-claude-stop", stdin=active)[1] == {}
+    (repo / "README.md").write_text("# edited\n", encoding="utf-8")
+    out = _lcb(repo, "guard", "--mode", "hook-claude-stop", stdin=active)[1]
+    assert out.get("decision") == "block" and "out_of_scope" in out["reason"], out
+
+
 def test_claude_pretool_crash_deny_keeps_the_turn_going(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _scope(repo)
