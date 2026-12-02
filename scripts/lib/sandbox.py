@@ -37,10 +37,15 @@ OWN_GIT_DIR_COMMANDS = (*EXCLUDED_SUBCOMMANDS, "sandbox-profile")
 # excluded prefix) or is a wildcard in the `excludedCommands` pattern itself.
 _SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9_./@+,:=%-]+$")
 _SUBCOMMANDS = "triage|scope|verify|guard|goldfish|ground|worktree|pack|validate|sandbox-profile"
-# A backticked lcb command: `lcb.py ...`, `<python> <path>/lcb.py ...`, or a bare `<subcommand> ...`.
+# A backticked lcb command: `lcb.py [--repo X] ...`, `<python> <path>/lcb.py [--repo X] ...`, or a bare
+# `<subcommand> ...`.
 _LCB_CMD_RE = re.compile(
-    rf"`(?:(?:python3?\s+)?(?:\S*/)?lcb\.py(?=[\s`])\s*|(?=(?:{_SUBCOMMANDS})[\s`]))"
+    rf"`(?:(?:python3?\s+)?(?:\S*/)?lcb\.py(?=[\s`])\s*(?:--repo(?:=|\s+)\S+\s*)?|(?=(?:{_SUBCOMMANDS})[\s`]))"
 )
+# Every spelling argparse accepts for `--repo` (it expands unambiguous prefixes), with or without `=value`.
+_REPO_OPTION_RE = re.compile(r"^--r(?:e(?:p(?:o)?)?)?(?:=.*)?$", re.DOTALL)
+# The repository this process works on, once known; hints name it after `--repo`.
+_hint_root: Path | None = None
 
 
 def lcb_script() -> Path:
@@ -48,15 +53,43 @@ def lcb_script() -> Path:
     return (Path(__file__).resolve().parents[1] / "lcb.py").resolve()
 
 
-def lcb_prefix() -> str:
-    """The prefix every hint and every `excludedCommands` entry uses: `python3 <abs lcb.py>`."""
-    return f"python3 {lcb_script()}"
+def set_hint_root(root: Path | None) -> None:
+    """Record the repository root hints name (`--repo <root>`); the first one recorded wins."""
+    global _hint_root
+    if _hint_root is None and root is not None:
+        _hint_root = root
+
+
+def lcb_prefix(root: Path | None = None) -> str:
+    """The prefix of every hint and `excludedCommands` entry: `python3 <abs lcb.py> --repo <abs root>`.
+
+    Without a known root (not in a repository) it is `python3 <abs lcb.py>`.
+    """
+    root = root or _hint_root
+    return f"python3 {lcb_script()}" + (f" --repo {root}" if root is not None else "")
 
 
 def name_lcb_commands(text: str) -> str:
     """Rewrite every backticked lcb command in `text` to start with `lcb_prefix()` (idempotent)."""
     prefix = lcb_prefix()
     return _LCB_CMD_RE.sub(lambda _m: f"`{prefix} ", text).replace(f"`{prefix} `", f"`{prefix}`")
+
+
+def require_single_repo(argv: list[str]) -> None:
+    """Exit 3 `ambiguous_repo` when argv (before `--`) names the repository more than once.
+
+    The excluded commands pin `--repo <root>` before the subcommand; argparse keeps the last `--repo`, so a
+    second one appended after the pattern's `*` would move an unsandboxed run to another repository.
+    """
+    cut = argv.index("--") if "--" in argv else len(argv)
+    repos = [a for a in argv[:cut] if _REPO_OPTION_RE.match(a)]
+    if len(repos) > 1:
+        raise _refuse(
+            f"The repository is named {len(repos)} times ({', '.join(repos)}); lcb takes exactly one --repo. "
+            "Next: copy the lcb command from the hint as written and add no --repo of your own.",
+            "ambiguous_repo",
+            repo_options=repos,
+        )
 
 
 def _refuse(message: str, code: str, **details: Any) -> LcbError:
@@ -138,7 +171,7 @@ def require_safe_git_config(directory: str | Path) -> None:
     keys = ", ".join(f"`{key}` ({origin})" for origin, key in unsafe)
     reason = (
         f"Git config of {directory} sets {keys}, which can make git run a program; lcb runs git outside the "
-        "sandbox (hooks, `triage`, `scope`), so it refuses this repository"
+        "sandbox (hooks, triage and scope), so it refuses this repository"
     )
     fixes = "; ".join(f"`git config --file {shlex.quote(o)} --unset-all {shlex.quote(k)}`" for o, k in unsafe)
     hint = (
@@ -223,6 +256,13 @@ def build_profile(root: Path) -> dict[str, Any]:
             "unsafe_lcb_path",
             lcb=str(script),
         )
+    if not _SAFE_PATH_RE.match(str(root)) or ".." in root.parts:
+        raise _refuse(
+            f"The repository path ({root}) has characters that need shell quoting or act as wildcards in "
+            "excludedCommands. Next: move the repository under a path of letters, digits and `._-/`.",
+            "unsafe_repo_path",
+            repo_root=str(root),
+        )
     policy = read_policy_at(root, "HEAD")
     if policy is None:
         raise _refuse(
@@ -239,7 +279,7 @@ def build_profile(root: Path) -> dict[str, Any]:
     deny.extend(_git_config_rules(root, state_dir.parent))
     # lcb's own code: the excluded commands (and the plugin's hooks) run it outside the sandbox.
     deny.append(_edit_tree_rule(root, _lcb_code_dir(root, script)))
-    prefix = lcb_prefix()
+    prefix = lcb_prefix(root)  # pins the repository: `ambiguous_repo` refuses a second --repo
     return {
         "sandbox": {
             "enabled": True,

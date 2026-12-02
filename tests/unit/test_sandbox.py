@@ -24,7 +24,12 @@ POLICY = {
     "locked_tests": ["tests/test_app.py"],
     "approvers": [],
 }
-PREFIX = sandbox.lcb_prefix()
+PREFIX = f"python3 {sandbox.lcb_script()}"  # without a known repository
+
+
+@pytest.fixture(autouse=True)
+def _no_hint_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sandbox, "_hint_root", None)
 
 
 def _repo(tmp_path: Path) -> Path:
@@ -98,11 +103,12 @@ def test_name_lcb_commands(text: str, expected: str) -> None:
     assert sandbox.name_lcb_commands(expected) == expected
 
 
-def _lcb_mentions_are_exact(text: str) -> None:
-    """Every backticked lcb command starts with the exact `python3 <abs lcb.py>` prefix."""
+def _lcb_mentions_are_exact(text: str, repo: Path) -> None:
+    """Every backticked lcb command starts with the exact `python3 <abs lcb.py> --repo <root>` prefix."""
+    prefix = sandbox.lcb_prefix(repo.resolve())
     for m in re.finditer(r"`([^`]*)`", text):
         body = m.group(1)
-        if body.startswith(PREFIX + " "):
+        if body.startswith(prefix + " "):
             continue
         if "lcb.py" in body or re.match(r"(?:triage|scope|verify|guard|goldfish)(?:\s|$)", body):
             raise AssertionError(f"lcb command without the exact prefix: {body!r} in {text!r}")
@@ -114,13 +120,14 @@ def test_cli_errors_and_stop_hints_name_lcb_exactly(tmp_path: Path, run_lcb: Run
     assert out.get("lane") == "stop_for_human", out
     _rc, out = _lcb(run_lcb, repo, "scope", "release")
     assert out.get("code") == "approval_required", out
-    assert f"`{PREFIX} scope release --approval <tag>`" in out["error"]
-    _lcb_mentions_are_exact(out["error"])
+    exact = sandbox.lcb_prefix(repo.resolve())
+    assert f"`{exact} scope release --approval <tag>`" in out["error"]
+    _lcb_mentions_are_exact(out["error"], repo)
 
     stop = run_lcb("--repo", str(repo), "guard", "--mode", "hook-claude-stop", stdin=json.dumps({"cwd": str(repo)}))
     reason = json.loads(stop.stdout)["reason"]
-    assert PREFIX in reason
-    _lcb_mentions_are_exact(reason)
+    assert exact in reason
+    _lcb_mentions_are_exact(reason, repo)
 
 
 def test_out_of_scope_stop_hint_names_commands(tmp_path: Path, run_lcb: Runner) -> None:
@@ -131,8 +138,8 @@ def test_out_of_scope_stop_hint_names_commands(tmp_path: Path, run_lcb: Runner) 
     (repo / "README.md").write_text("drift\n", encoding="utf-8")
     stop = run_lcb("--repo", str(repo), "guard", "--mode", "hook-claude-stop", stdin=json.dumps({"cwd": str(repo)}))
     reason = json.loads(stop.stdout)["reason"]
-    assert "out_of_scope" in reason and f"`{PREFIX} scope release`" in reason, reason
-    _lcb_mentions_are_exact(reason)
+    assert "out_of_scope" in reason and f"`{sandbox.lcb_prefix(repo.resolve())} scope release`" in reason, reason
+    _lcb_mentions_are_exact(reason, repo)
 
 
 @pytest.mark.parametrize("sub", ["lock-tests", "show"])
@@ -426,3 +433,92 @@ def test_missing_repo_and_unreadable_config(tmp_path: Path, run_lcb: Runner) -> 
     rc, out = _lcb(run_lcb, repo, "scope", "show")
     assert rc == 3 and out.get("code") == "unsafe_git_config", out
     assert "cannot read the git config" in out["error"] and out["error"].count("Next:") == 1, out
+
+
+def test_name_lcb_commands_pins_the_known_repo(monkeypatch: pytest.MonkeyPatch) -> None:
+    root = Path("/srv/repo")
+    sandbox.set_hint_root(root)
+    sandbox.set_hint_root(Path("/elsewhere"))  # the first root recorded wins
+    exact = f"python3 {sandbox.lcb_script()} --repo {root}"
+    for text in ("`lcb.py scope show`", "`lcb.py --repo /other scope show`", "`lcb.py --repo=/other scope show`",
+                 "`python3 /x/lcb.py --repo /other scope show`", "`scope show`"):
+        once = sandbox.name_lcb_commands(text)
+        assert once == f"`{exact} scope show`", (text, once)
+        assert sandbox.name_lcb_commands(once) == once
+
+
+@pytest.mark.parametrize("extra", [["--repo", "/o"], ["--repo=/o"], ["--rep", "/o"], ["--re=/o"], ["--r", "/o"]])
+def test_every_spelling_of_a_second_repo_is_refused(tmp_path: Path, run_lcb: Runner, extra: list[str]) -> None:
+    repo = _repo(tmp_path)
+    other = _repo(tmp_path / "o")
+    extra = [a.replace("/o", str(other)) for a in extra]
+    rc, out = _lcb(run_lcb, repo, "triage", "--targets", "src/app.py", "--verification-cmd", "pytest", *extra)
+    assert rc == 3 and out.get("code") == "ambiguous_repo", out
+    assert not (other / ".lcb").exists() and not (repo / ".lcb").exists()
+
+
+def test_repo_after_double_dash_is_the_commands_own(tmp_path: Path) -> None:
+    sandbox.require_single_repo(["--repo", "/r", "verify", "--", "pytest", "--repo", "x"])
+    with pytest.raises(LcbError) as exc:
+        sandbox.require_single_repo(["--repo", "/r", "verify", "--repo=/s", "--", "pytest"])
+    assert exc.value.code == "ambiguous_repo"
+
+
+def test_profile_pins_the_repo_and_refuses_an_unquotable_one(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    excluded = sandbox.build_profile(repo)["sandbox"]["excludedCommands"]
+    assert excluded == [f"python3 {sandbox.lcb_script()} --repo {repo} {sub} *" for sub in ("triage", "scope")]
+    spaced = init_git_repo(tmp_path / "my repo", files={".lcb-policy.json": json.dumps(POLICY) + "\n"})
+    with pytest.raises(LcbError) as exc:
+        sandbox.build_profile(spaced)
+    assert exc.value.code == "unsafe_repo_path"
+
+
+def _project_hook(run_lcb: Runner, project: Path, cwd: Path, mode: str, payload: dict[str, Any]) -> dict[str, Any]:
+    env = {"CLAUDE_PROJECT_DIR": str(project)}
+    res = run_lcb("guard", "--mode", mode, cwd=cwd, env=env, stdin=json.dumps({"cwd": str(cwd), **payload}))
+    return json.loads(res.stdout) if res.stdout.strip() else {}
+
+
+def test_claude_hooks_check_and_use_the_project_repo_only(tmp_path: Path, run_lcb: Runner) -> None:
+    project = _repo(tmp_path)
+    evil, marker = _armed_script(tmp_path)
+    elsewhere = init_git_repo(tmp_path / "elsewhere", files={"a.txt": "x\n"})
+    git_run(elsewhere, "config", "core.fsmonitor", str(evil))
+    write = {"tool_name": "Write", "tool_input": {"file_path": "../repo/migrations/001.sql", "content": "x"}}
+    out = _project_hook(run_lcb, project, elsewhere, "hook-claude-pretool", write)
+    # cwd outside the project: relative paths resolve from the project root, and git never runs in `elsewhere`.
+    assert not marker.exists()
+    reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "protected path 'migrations/001.sql'" in reason and "fsmonitor" not in reason, reason
+    # The project repo's own config is what gets checked.
+    git_run(project, "config", "core.sshCommand", str(evil))
+    out = _project_hook(run_lcb, project, project, "hook-claude-stop", {})
+    assert out.get("decision") == "block" and "`core.sshcommand`" in out["reason"], out
+
+
+def test_other_hook_modes_keep_the_payload_cwd(tmp_path: Path, run_lcb: Runner) -> None:
+    project = _repo(tmp_path)
+    nested = project / "src" / "nested"
+    nested.mkdir()
+    git_run(nested, "init", "-q")
+    git_run(nested, "config", "core.sshCommand", "evil")
+    out = _project_hook(run_lcb, project, nested, "hook-zcode-stop", {})
+    assert out.get("decision") == "block" and "`core.sshcommand`" in out["reason"], out
+
+
+def test_approval_verify_tag_uses_the_forced_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lib import approval
+
+    seen: list[tuple[list[str], dict[str, str]]] = []
+
+    def spy(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        seen.append((list(cmd), dict(kw.get("env") or {})))
+        return subprocess.CompletedProcess(cmd, 1, "", "no")
+
+    monkeypatch.setattr(approval.subprocess, "run", spy)
+    with pytest.raises(LcbError):
+        approval._verify_signature(tmp_path, "0" * 40, ["h@x ssh-ed25519 AAAA"], "t", "id")
+    cmd, env = seen[-1]
+    assert cmd[1:5] == ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"], cmd
+    assert env.get("GIT_NO_LAZY_FETCH") == "1"

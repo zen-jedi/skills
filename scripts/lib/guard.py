@@ -62,7 +62,7 @@ from .policy import (
     read_policy_at,
     require_verify_command,
 )
-from .sandbox import name_lcb_commands, require_safe_git_config
+from .sandbox import name_lcb_commands, require_safe_git_config, set_hint_root
 from .shell_guard import (
     _NEXT_LCB_STATE,
     _PYTHON_EXE_RE,
@@ -1647,16 +1647,29 @@ def _read_hook_stdin() -> tuple[dict[str, Any], str | None]:
     return parsed, None
 
 
+def _claude_project_dir(mode: str) -> str | None:
+    """`$CLAUDE_PROJECT_DIR` for the Claude Code modes: their repository, wherever the payload's `cwd` is."""
+    project = os.environ.get("CLAUDE_PROJECT_DIR") if mode.startswith("hook-claude-") else None
+    return project or None
+
+
 def _resolve_hook_repo_and_scope(
     cwd_raw: str | None,
     fallback_repo: str,
     scope_arg: str,
+    project_dir: str | None = None,
 ) -> tuple[Path | None, Path | None, Path]:
-    base_dir = Path(cwd_raw) if cwd_raw else Path(fallback_repo)
+    """(root, scope file, directory relative paths resolve from).
+
+    With `project_dir` the root is that directory's repository and the payload's `cwd` only resolves relative
+    paths: git never runs in a repository the agent may have made (a nested one under `cwd`).
+    """
+    base_dir = Path(cwd_raw) if cwd_raw else Path(project_dir or fallback_repo)
     try:
-        root = repo_root(base_dir)
+        root = repo_root(project_dir if project_dir else base_dir)
     except LcbError:
         return None, None, base_dir
+    set_hint_root(root)
     scope_file = _guard_path(root, scope_arg)
     # A missing scope file is still an active (stopped) scope while triage's record exists.
     if not scope_file.is_file() and not scope_state(root).recorded:
@@ -1984,7 +1997,9 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
 
     cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     try:
-        root, scope_file, base_cwd = _resolve_hook_repo_and_scope(cwd_raw, args.repo, args.scope)
+        root, scope_file, base_cwd = _resolve_hook_repo_and_scope(
+            cwd_raw, args.repo, args.scope, _claude_project_dir(args.mode)
+        )
     except LcbError as exc:
         json_emit(deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
@@ -2112,7 +2127,9 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
 
     cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     try:
-        root, scope_file, _base_cwd = _resolve_hook_repo_and_scope(cwd_raw, args.repo, args.scope)
+        root, scope_file, _base_cwd = _resolve_hook_repo_and_scope(
+            cwd_raw, args.repo, args.scope, _claude_project_dir(args.mode)
+        )
     except LcbError as exc:
         json_emit(
             {"decision": "block", "reason": _stop_error_reason(exc.message)},
@@ -2386,8 +2403,11 @@ _HOOK_HANDLERS = {
 }
 
 
-def _hook_config_dir(raw: str, fallback_repo: str) -> str:
-    """The directory a hook acts on: the payload's `cwd` when it is a directory, else `--repo`."""
+def _hook_config_dir(raw: str, fallback_repo: str, mode: str) -> str:
+    """The directory whose repository the hook will run git in (as `_resolve_hook_repo_and_scope`)."""
+    project = _claude_project_dir(mode)
+    if project:
+        return project
     try:
         payload = json.loads(raw) if raw.strip() else {}
     except ValueError:
@@ -2425,7 +2445,7 @@ def _handle_guard(args: argparse.Namespace) -> int:
         try:
             raw = sys.stdin.read()
             sys.stdin = io.StringIO(raw)  # the handler reads the same payload
-            require_safe_git_config(_hook_config_dir(raw, args.repo))  # before any other git call
+            require_safe_git_config(_hook_config_dir(raw, args.repo, args.mode))  # before any other git call
             return hook(args)
         except Exception as exc:  # noqa: BLE001 - any crash must still deny, with a Next: hint
             json_emit(_hook_failure(args.mode, exc), pretty=bool(getattr(args, "pretty", False)))

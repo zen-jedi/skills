@@ -11,7 +11,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from .git_ops import EXIT_POLICY_FAIL, LcbError, run_git
+from .git_ops import EXIT_POLICY_FAIL, GIT_SAFETY_ARGS, LcbError, run_git
 from .triage import _normalize_rel
 
 APPROVAL_PREFIX = "lcb-approve"
@@ -79,11 +79,12 @@ def _verify_signature(root: Path, sha: str, approvers: list[str], tag: str, expe
     if not lines:
         raise _invalid(tag, "the policy lists no approvers", expected_id)
     env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_DROP and not k.startswith("GIT_CONFIG_")}
+    env["GIT_NO_LAZY_FETCH"] = "1"
     with tempfile.TemporaryDirectory(prefix="lcb-approvers-") as tmp:
         signers = Path(tmp) / "allowed_signers"
         signers.write_text("\n".join(lines) + "\n", encoding="utf-8")
         cmd = [
-            git, "-C", str(root),
+            git, *GIT_SAFETY_ARGS, "-C", str(root),
             "-c", "gpg.format=ssh",
             "-c", f"gpg.ssh.program={keygen}",
             "-c", f"gpg.ssh.allowedSignersFile={signers}",

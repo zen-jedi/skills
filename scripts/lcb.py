@@ -20,6 +20,7 @@ from lib.git_ops import (  # noqa: E402
     LcbError,
     diag,
     json_emit,
+    repo_root,
 )
 
 
@@ -97,6 +98,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
 
     try:
+        sandbox.require_single_repo(argv_list)
         parser = build_parser()
         args = parser.parse_args(argv_list)
         pretty = bool(getattr(args, "pretty", pretty))
@@ -112,6 +114,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             sandbox.require_safe_git_config(args.repo)  # before any other git call
         if args.command in sandbox.OWN_GIT_DIR_COMMANDS:
             sandbox.require_own_git_dir(args.repo)
+        if not str(getattr(args, "mode", "")).startswith("hook-"):  # hook modes find their repo in guard.py
+            try:
+                sandbox.set_hint_root(repo_root(args.repo))
+            except LcbError:
+                pass  # the handler reports the bad path
         return int(handler(args))
     except LcbError as exc:
         payload = exc.to_dict()
