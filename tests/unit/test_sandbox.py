@@ -49,7 +49,7 @@ def test_profile_rules_follow_lcb_glob_semantics(tmp_path: Path) -> None:
     assert "Edit(./vendor/**)" in deny and "Edit(./vendor)" not in deny
     assert {"Edit(./tests/test_app.py)", "Edit(./.lcb-policy.json)", "Edit(./.lcb/scope.json)"} <= set(deny)
     assert "Edit(./.git/lcb/**)" in deny
-    assert f"Edit(/{sandbox.lcb_script().parent}/**)" in deny  # lcb's own code runs unsandboxed
+    assert f"Edit(/{sandbox.lcb_script().parent.parent}/**)" in deny  # the bundle: code and hooks run unsandboxed
     assert len(deny) == len(set(deny))
 
 
@@ -156,3 +156,76 @@ def test_triage_has_no_state_path_option(tmp_path: Path, run_lcb: Runner) -> Non
                        opt, str(outside))
         assert rc != 0 and out.get("code") == "cli_error", (opt, out)
     assert not outside.exists()
+
+
+def _git(repo: Path, *args: str) -> str:
+    return git_run(repo, *args).stdout.strip()
+
+
+def test_replace_refs_cannot_hide_the_policy(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    rc, out = _lcb(run_lcb, repo, "triage", "--targets", "migrations/001.sql", "--verification-cmd", "pytest")
+    assert out.get("lane") == "stop_for_human", out
+    profile = _lcb(run_lcb, repo, "sandbox-profile", "--harness", "claude")[1]["settings"]
+    head = _git(repo, "rev-parse", "HEAD")
+    entries = [e for e in _git(repo, "ls-tree", "HEAD").splitlines() if not e.endswith("\t.lcb-policy.json")]
+    tree = subprocess.run(["git", "-C", str(repo), "mktree"], input="\n".join(entries) + "\n",
+                          capture_output=True, text=True, check=True).stdout.strip()
+    fake = _git(repo, "-c", "user.name=a", "-c", "user.email=a@a", "commit-tree", tree, "-m", "no policy")
+    _git(repo, "replace", head, fake)
+
+    rc, out = _lcb(run_lcb, repo, "triage", "--targets", "src/app.py", "--verification-cmd", "pytest",
+                   "--allowed-paths", "**")
+    assert out.get("code") == "scope_locked", out
+    assert (repo / ".git" / "lcb" / "scope.json").is_file()
+    rc, out = _lcb(run_lcb, repo, "sandbox-profile", "--harness", "claude")
+    assert rc == 0 and out["settings"] == profile, out
+
+
+def _released_elsewhere(run_lcb: Runner, repo: Path, other: Path) -> dict[str, Any]:
+    rc, out = _lcb(run_lcb, repo, "triage", "--targets", "src/app.py", "--verification-cmd", "pytest",
+                   "--allowed-paths", "src/**")
+    assert rc == 0, out
+    return _lcb(run_lcb, other, "scope", "release")[1]
+
+
+def test_excluded_commands_refuse_a_gitfile_into_another_repo(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    other = tmp_path / "x"
+    other.mkdir()
+    (other / ".git").write_text(f"gitdir: {repo / '.git'}\n", encoding="utf-8")
+    git_run(other, "checkout", "-q", "-f", "HEAD", "--", ".")
+    (other / ".lcb").mkdir()
+    (other / ".lcb" / "scope.json").write_bytes(b"{}")
+    out = _released_elsewhere(run_lcb, repo, other)
+    assert out.get("code") == "foreign_git_dir", out
+    assert (repo / ".git" / "lcb" / "scope.json").is_file() and (repo / ".lcb" / "scope.json").is_file()
+
+
+def test_excluded_commands_refuse_a_git_dir_with_a_foreign_worktree(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    gdir, wdir = tmp_path / "g", tmp_path / "w"
+    subprocess.run(["git", "init", "-q", "--bare", str(gdir)], check=True)
+    git_run(gdir, "config", "core.bare", "false")
+    git_run(gdir, "config", "core.worktree", str(repo))
+    wdir.mkdir()
+    (wdir / ".git").write_text(f"gitdir: {gdir}\n", encoding="utf-8")
+    rc, out = _lcb(run_lcb, repo, "triage", "--targets", "src/app.py", "--verification-cmd", "pytest",
+                   "--allowed-paths", "src/**")
+    assert rc == 0, out
+    (repo / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")  # tracked, uncommitted
+    git_run(gdir, "add", "-A")  # g's index says the tree is clean; lcb must use the repo's own .git
+    rc, out = _lcb(run_lcb, wdir, "scope", "release")
+    assert rc != 0 and out.get("code") in ("foreign_git_dir", "release_requires_clean_tree"), out
+    assert (repo / ".lcb" / "scope.json").is_file() and (repo / ".git" / "lcb" / "scope.json").is_file()
+
+
+def test_linked_worktree_may_run_state_commands(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    wt = tmp_path / "wt"
+    git_run(repo, "worktree", "add", "-q", str(wt))
+    rc, out = _lcb(run_lcb, wt, "triage", "--targets", "src/app.py", "--verification-cmd", "pytest",
+                   "--allowed-paths", "src/**")
+    assert rc == 0, out
+    rc, out = _lcb(run_lcb, wt, "scope", "release")
+    assert rc == 0 and out.get("released") is True, out

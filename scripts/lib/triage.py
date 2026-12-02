@@ -1726,7 +1726,7 @@ def _require_current_request(
         base, targets = stopped_scope.get("base_ref"), stopped_scope.get("targets")
         valid = isinstance(base, str) and isinstance(targets, list) and all(isinstance(t, str) for t in targets)
         if not valid or approval_id(base, targets) != request_id:
-            why = "it is not for the stopped scope's request; triage the same --targets the stop recorded"
+            why = "it is not for the stopped scope's request; run `triage --targets <targets>` with the targets the stop recorded"
     if why is not None:
         raise LcbError(
             f"Approval tag {tag!r} is not valid: {why}.",

@@ -12,12 +12,14 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .git_ops import EXIT_OK, EXIT_POLICY_FAIL, LcbError, git_state_dir, json_emit, repo_root
+from .git_ops import EXIT_OK, EXIT_POLICY_FAIL, LcbError, git_state_dir, json_emit, repo_root, run_git
 from .policy import POLICY_PATH, read_policy_at
 from .triage import SCOPE_REL, _normalize_rel
 
 # Subcommands that write the state the profile denies; they run outside the sandbox.
 EXCLUDED_SUBCOMMANDS = ("triage", "scope")
+# Commands that must see the repository's own git dir: the excluded ones, and the profile that names their paths.
+OWN_GIT_DIR_COMMANDS = (*EXCLUDED_SUBCOMMANDS, "sandbox-profile")
 # Characters an lcb path may contain: anything else would need shell quoting (and then never match the
 # excluded prefix) or is a wildcard in the `excludedCommands` pattern itself.
 _SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9_./@+,:=%-]+$")
@@ -46,6 +48,46 @@ def name_lcb_commands(text: str) -> str:
 
 def _refuse(message: str, code: str, **details: Any) -> LcbError:
     return LcbError(message, EXIT_POLICY_FAIL, code=code, details=details)
+
+
+def require_own_git_dir(repo: str | Path) -> None:
+    """Refuse a work tree whose git dir is not its own (`foreign_git_dir`).
+
+    The excluded commands run unsandboxed and delete state in both the work tree and the git dir. A gitfile
+    pointing at another repository's git dir, or a git dir whose `core.worktree` names another work tree,
+    would let them act on state the sandbox denies. Allowed: `<top>/.git` is that directory, or `<top>/.git`
+    is a gitfile for a linked worktree whose `gitdir` backlink names `<top>/.git`.
+    """
+    root = repo_root(repo)
+    res = run_git(root, ["rev-parse", "--absolute-git-dir"])
+    git_dir = Path(res.stdout.strip()).resolve() if res.returncode == 0 and res.stdout.strip() else None
+    dot_git = root / ".git"
+    if git_dir is not None and not dot_git.is_symlink():
+        if dot_git.is_dir() and dot_git.resolve() == git_dir:
+            return
+        try:
+            backlink = (git_dir / "gitdir").read_text(encoding="utf-8").strip()
+        except OSError:
+            backlink = ""
+        if dot_git.is_file() and backlink and Path(backlink).resolve() == dot_git.resolve():
+            return
+    raise _refuse(
+        f"The git dir of {root} ({git_dir}) is not that work tree's own .git. lcb's state commands run outside "
+        "the sandbox, so they only act on a repository whose .git belongs to it. Next: run the command from "
+        "the repository itself (or a linked worktree made with `git worktree add`), without --repo pointing "
+        "elsewhere.",
+        "foreign_git_dir",
+        repo_root=str(root),
+        git_dir=str(git_dir) if git_dir else None,
+    )
+
+
+def _lcb_code_dir(root: Path, script: Path) -> Path:
+    """What the agent must not edit: the plugin bundle (hooks too) when the repo is outside it, else `scripts/`."""
+    bundle = script.parent.parent
+    if script.parent.name == "scripts" and bundle != Path(bundle.anchor) and not root.is_relative_to(bundle):
+        return bundle
+    return script.parent
 
 
 def _edit_tree_rule(root: Path, path: Path) -> str:
@@ -91,15 +133,15 @@ def build_profile(root: Path) -> dict[str, Any]:
     if policy is None:
         raise _refuse(
             f"No {POLICY_PATH} is committed at HEAD, so there is nothing to deny. Next: a human commits a "
-            f"{POLICY_PATH} in a reviewed commit, then run sandbox-profile again.",
+            f"{POLICY_PATH} in a reviewed commit, then run `sandbox-profile --harness claude` again.",
             "missing_policy",
         )
     deny: list[str] = []
     for pattern in [*policy["protected_paths"], *policy["locked_tests"]]:
         deny.extend(_policy_rules(pattern))
     deny.extend([f"Edit(./{POLICY_PATH})", f"Edit(./{SCOPE_REL})", _edit_tree_rule(root, git_state_dir(root))])
-    # lcb's own code: the excluded commands run it outside the sandbox, so the agent must not edit it.
-    deny.append(_edit_tree_rule(root, script.parent))
+    # lcb's own code: the excluded commands (and the plugin's hooks) run it outside the sandbox.
+    deny.append(_edit_tree_rule(root, _lcb_code_dir(root, script)))
     prefix = lcb_prefix()
     return {
         "sandbox": {

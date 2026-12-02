@@ -646,7 +646,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
     if (root / receipt_rel).is_symlink():  # refuse before running anything; the writer re-checks
         raise LcbError(
             f"{receipt_rel} is a symlink; lcb never writes its state through one. Next: remove the link with "
-            "`lcb.py scope release` or ask a human, then run verify again.",
+            "`lcb.py scope release` or ask a human, then run `verify` again.",
             EXIT_POLICY_FAIL,
             code="invalid_path",
             details={"path": receipt_rel},
@@ -856,7 +856,7 @@ def _evaluate_guard(
                 "message": f"LCB scope state was removed or replaced ({scope['tampered']}); the scope stopped "
                 "for a human and blocks all edits",
                 "path": SCOPE_REL,
-                "next": tamper_next_step(scope),
+                "next": name_lcb_commands(tamper_next_step(scope)),
             }
         )
     elif scope.get("lane") == "stop_for_human":

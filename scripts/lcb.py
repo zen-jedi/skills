@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -92,6 +93,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Run the LCB CLI and emit JSON results or structured JSON errors."""
     argv_list = list(sys.argv[1:] if argv is None else argv)
     pretty = _detect_pretty_flag(argv_list)
+    # Every git call inherits this: a replace ref must not change what a commit (and its policy) contains.
+    os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
 
     try:
         parser = build_parser()
@@ -105,6 +108,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 EXIT_CLI_ERROR,
                 code="missing_subcommand",
             )
+        if args.command in sandbox.OWN_GIT_DIR_COMMANDS:
+            sandbox.require_own_git_dir(args.repo)
         return int(handler(args))
     except LcbError as exc:
         payload = exc.to_dict()

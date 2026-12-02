@@ -33,7 +33,7 @@ The hooks parse shell commands, and a command can always spell a path in a way t
    python3 /abs/path/to/lcb/scripts/lcb.py --repo . sandbox-profile --harness claude --pretty
    ```
 
-   It exits 3 with `missing_policy` when no `.lcb-policy.json` is committed at `HEAD`, `lcb_inside_repo` when that `lcb.py` is inside the repository, and `unsafe_lcb_path` when its path has spaces, quotes, wildcards or other characters that need shell quoting.
+   It exits 3 with `missing_policy` when no `.lcb-policy.json` is committed at `HEAD`, `lcb_inside_repo` when that `lcb.py` is inside the repository, `foreign_git_dir` when the repository's `.git` is a gitfile into another repository (only linked worktrees from `git worktree add` are accepted; the same check guards `triage` and `scope`), and `unsafe_lcb_path` when its path has spaces, quotes, wildcards or other characters that need shell quoting.
 3. Merge `settings` into `.claude/settings.json`: replace the `sandbox` block, and append the `permissions.deny` entries to any existing `deny` list (keep your own rules). For example, with `jq`:
 
    ```sh
@@ -49,5 +49,5 @@ The hooks parse shell commands, and a command can always spell a path in a way t
 What the profile does:
 
 - `failIfUnavailable: true` and `allowUnsandboxedCommands: false`: no Bash command runs unsandboxed because the sandbox is missing or because Claude retried it with the sandbox off.
-- `permissions.deny` has one `Edit(...)` rule per `protected_paths` and `locked_tests` entry, plus `.lcb-policy.json`, `.lcb/scope.json`, `<git-dir>/lcb/**` and the directory of the `lcb.py` that printed it. Claude Code applies `Edit` deny rules to the Edit tools and as write denials for every sandboxed Bash process.
+- `permissions.deny` has one `Edit(...)` rule per `protected_paths` and `locked_tests` entry, plus `.lcb-policy.json`, `.lcb/scope.json`, `<git-dir>/lcb/**` and the lcb bundle that printed it (its `scripts/` and plugin hooks run outside the sandbox). Claude Code applies `Edit` deny rules to the Edit tools and as write denials for every sandboxed Bash process.
 - `excludedCommands` lists `python3 <abs lcb.py> triage *` and `python3 <abs lcb.py> scope *`. They write the state that is denied to everything else, so they must run outside the sandbox. They still go through Claude Code's permission prompt. Claude Code keeps a call sandboxed when it chains another command, adds a `cd`, or contains `$(...)`. `verify`, `guard` and `goldfish` stay sandboxed. Every lcb hint names commands with exactly this prefix, so copy them as written.
