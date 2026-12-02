@@ -30,7 +30,7 @@
       "enabled": true,
       "allowUnsandboxedCommands": false,
       "failIfUnavailable": true,
-      "excludedCommands": ["python3 /abs/path/lcb.py triage *", "python3 /abs/path/lcb.py scope *"]
+      "excludedCommands": ["python3 /abs/path/lcb.py --repo /abs/repo triage *", "python3 /abs/path/lcb.py --repo /abs/repo scope *"]
     },
     "permissions": { "deny": ["Edit(./migrations/**)", "Edit(./.lcb-policy.json)", "..."] }
   }
@@ -39,7 +39,7 @@
 
 The deny list holds one `Edit(./<glob>)` rule for every `protected_paths` and `locked_tests` entry of the policy at `HEAD`, plus `Edit(./.lcb-policy.json)`, `Edit(./.lcb/scope.json)` and `Edit(./<git-dir relative to the repo>/lcb/**)`. In Claude Code, `Edit` deny rules also become write denials inside the sandbox, so these hold for every Bash child process, not only for the Edit tools.
 
-`excludedCommands` lists exactly the two state-changing `lcb` commands, by the absolute path of the running `lcb.py`. Those must run outside the sandbox because they write the denied state files. `verify`, `guard` and `goldfish` stay sandboxed. The receipt and bundle stay writable, and their trust comes from tree hashes and CI, as before.
+`excludedCommands` lists exactly the two state-changing `lcb` commands, by the absolute path of the running `lcb.py` and the absolute repository root, so an unsandboxed run can only ever touch the profiled repository. `lcb` refuses a second `--repo` (in either `--repo X` or `--repo=X` form) with exit 3 and `ambiguous_repo`, so nothing appended after the pattern's `*` can redirect it. Those must run outside the sandbox because they write the denied state files. `verify`, `guard` and `goldfish` stay sandboxed. The receipt and bundle stay writable, and their trust comes from tree hashes and CI, as before.
 
 ### CI approval
 
@@ -89,12 +89,16 @@ An annotated tag in the checkout whose first message line is `lcb-approve <id>` 
 - New subcommand `sandbox-profile --harness claude`, output per *Shared contracts*. Exit 3 with `missing_policy` when there is no policy at `HEAD`.
 - Exit 3 with `lcb_inside_repo` when the running `lcb.py` is inside the target repository. An excluded command pointing at a script the agent can edit would let the agent run arbitrary code outside the sandbox.
 - `triage` and every `scope` subcommand refuse any `--scope`/state path outside `.lcb/`, since they will run unsandboxed.
-- Every `Next:` hint that tells the agent to run an `lcb` command (hook denials, Stop blocks, CLI errors) names it as `python3 <absolute path of the running lcb.py> <subcommand>`, the same prefix as `excludedCommands`. Otherwise the agent guesses among installed copies (seen in the live U2 check), and under the sandbox a wrong copy runs sandboxed and cannot write state.
+- Every `Next:` hint that tells the agent to run an `lcb` command (hook denials, Stop blocks, CLI errors) names it as `python3 <absolute path of the running lcb.py> --repo <absolute repository root> <subcommand>`, the same prefix as `excludedCommands`. Otherwise the agent guesses among installed copies (seen in the live U2 check), and under the sandbox a wrong copy runs sandboxed and cannot write state.
 - Hooks and the two excluded commands run outside the sandbox, so git configuration the agent can write must never make them run a program. Before its first other git call, every agent-harness hook mode (`hook-*`), `triage` and every `scope` subcommand reads the repository's local and worktree git config, following `include`/`includeIf`, and checks every key against an allowlist of keys that cannot run a program. The allowlist holds at least: `core.repositoryformatversion`, `core.filemode`, `core.bare`, `core.logallrefupdates`, `core.ignorecase`, `core.precomposeunicode`, `core.symlinks`, `core.autocrlf`, `core.eol`, `user.*`, `commit.gpgsign`, `tag.gpgsign`, `gpg.format`, `init.defaultbranch`, `pull.rebase`, `extensions.*`, `remote.*.url`, `remote.*.pushurl`, `remote.*.fetch`, `branch.*.remote`, `branch.*.merge`, `branch.*.rebase`, and `core.hooksPath` (allowed because the forced `-c core.hooksPath=/dev/null` below neutralises it, and the git-hooks adapter sets it). The `guard` modes `cli`, `pre-commit`, `pre-push` and `ci` are not affected. Any other key is refused, failing closed:
   - the CLI exits 3 with `unsafe_git_config`;
   - hooks deny, and Stop blocks;
   - each refusal carries a `Next:` hint naming the key and telling a human to remove it.
 - In addition, every git call `lcb` makes passes `-c core.fsmonitor=false -c core.hooksPath=/dev/null`.
+- The config check runs once and later git calls read the config again, so it cannot protect a repository whose config the agent can rewrite. Code outside the sandbox therefore never runs git in such a repository:
+  - in `hook-claude-*` modes, the repository is the git top level of `$CLAUDE_PROJECT_DIR` whenever that is set, and the payload's `cwd` only resolves relative paths;
+  - `triage` and `scope` are pinned by the profile pattern and `ambiguous_repo`.
+  The profiled repository's own `.git/config` is OS-denied to the agent.
 - The profile's deny list also holds `Edit(./.git/config)` and `Edit(./.git/hooks/**)`, plus the same for each linked worktree's git dir when the repository is one.
 - `adapters/claude/README.md` explains how to merge the profile into `.claude/settings.json`, install `bubblewrap` and `socat` on Linux, and confirm it in `/sandbox`.
 

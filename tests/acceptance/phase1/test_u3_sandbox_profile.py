@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import shutil
+import subprocess
 from pathlib import Path
 
 import p1_helpers as h
@@ -38,7 +40,9 @@ def test_only_state_commands_leave_the_sandbox(tmp_path: Path) -> None:
     assert rc == 0, out
     excluded = out["settings"]["sandbox"]["excludedCommands"]
     lcb_path = str(h.LCB.resolve())
-    assert sorted(excluded) == sorted([f"python3 {lcb_path} triage *", f"python3 {lcb_path} scope *"]), excluded
+    root = str(repo.resolve())
+    expected = [f"python3 {lcb_path} --repo {root} triage *", f"python3 {lcb_path} --repo {root} scope *"]
+    assert sorted(excluded) == sorted(expected), excluded
 
 
 def test_refuses_when_lcb_lives_inside_the_repo(tmp_path: Path) -> None:
@@ -72,8 +76,8 @@ def test_state_commands_cannot_write_outside_lcb_dir(tmp_path: Path) -> None:
 
 
 def test_hints_name_the_running_lcb_exactly(tmp_path: Path) -> None:
-    exact = f"python3 {h.LCB.resolve()}"
     repo = h.make_repo(tmp_path, with_policy=h.policy())
+    exact = f"python3 {h.LCB.resolve()} --repo {repo.resolve()}"
     decision, reason = h.hook(repo, "Write", {"file_path": "migrations/001.sql", "content": "x"})
     assert decision == "deny", reason
     assert exact in reason, f"deny hint must name {exact!r}: {reason}"
@@ -143,3 +147,52 @@ def test_profile_denies_git_config_and_hooks(tmp_path: Path) -> None:
     assert rc == 0, out
     deny = set(out["settings"]["permissions"]["deny"])
     assert {"Edit(./.git/config)", "Edit(./.git/hooks/**)"} <= deny, sorted(deny)
+
+
+def _run(repo: Path, args: list[str], *, stdin: str | None = None, project_dir: Path | None = None) -> tuple[int, dict]:
+    env = h.clean_env(repo.parent / "home")
+    if project_dir is not None:
+        env["CLAUDE_PROJECT_DIR"] = str(project_dir)
+    proc = subprocess.run([h.PY, str(h.LCB), *args], cwd=repo, env=env, input=stdin,
+                          capture_output=True, text=True, check=False)
+    try:
+        out = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    except json.JSONDecodeError:
+        out = {"_raw_stdout": proc.stdout}
+    return proc.returncode, out
+
+
+@pytest.mark.parametrize("form", ["separate", "equals"])
+def test_a_second_repo_option_is_refused(tmp_path: Path, form: str) -> None:
+    repo = h.make_repo(tmp_path, with_policy=h.policy())
+    other = h.make_repo(tmp_path / "other", with_policy=h.policy())
+    extra = ["--repo", str(other)] if form == "separate" else [f"--repo={other}"]
+    rc, out = _run(repo, ["--repo", str(repo), "triage", "--targets", "src/app.py",
+                          "--verification-cmd", h.PYTEST_CMD, *extra])
+    assert rc == 3 and out.get("code") == "ambiguous_repo", out
+    assert not (other / ".lcb" / "scope.json").exists()
+    assert not (repo / ".lcb" / "scope.json").exists()
+
+
+def test_claude_hooks_stay_in_the_project_repo(tmp_path: Path) -> None:
+    repo = h.make_repo(tmp_path, with_policy=h.policy())
+    marker = tmp_path / "pwned"
+    evil = tmp_path / "evil.sh"
+    evil.write_text(EVIL.format(marker=marker), encoding="utf-8")
+    evil.chmod(0o755)
+    nested = repo / "src" / "nested"
+    nested.mkdir()
+    h.git(nested, "init", "-q")
+    h.git(nested, "config", "core.fsmonitor", str(evil))
+    h.git(nested, "config", "filter.x.clean", str(evil))
+
+    def pre(rel: str) -> str:
+        payload = json.dumps({"cwd": str(nested), "tool_name": "Write", "tool_input": {"file_path": rel, "content": "x"}})
+        _rc, out = _run(repo, ["guard", "--mode", "hook-claude-pretool"], stdin=payload, project_dir=repo)
+        return out.get("hookSpecificOutput", {}).get("permissionDecision", "none")
+
+    assert pre("../../migrations/001.sql") == "deny", "judged against the project repo's policy"
+    assert pre("ok.py") != "deny", "the nested repo's config must not be consulted at all"
+    _rc, stop = _run(repo, ["guard", "--mode", "hook-claude-stop"], stdin=json.dumps({"cwd": str(nested)}),
+                     project_dir=repo)
+    assert not marker.exists(), "a hook ran git inside the nested repo"
