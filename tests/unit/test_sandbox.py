@@ -372,3 +372,57 @@ def test_profile_denies_git_config_of_a_linked_worktree(tmp_path: Path) -> None:
         assert {f"Edit(/{d}/config)", f"Edit(/{d}/config.worktree)", f"Edit(/{d}/hooks/**)"} <= set(deny), deny
     main = sandbox.build_profile(repo)["permissions"]["deny"]
     assert {"Edit(./.git/config)", "Edit(./.git/config.worktree)", "Edit(./.git/hooks/**)"} <= set(main)
+
+
+def test_profile_denies_what_decides_the_git_dir(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    deny = set(sandbox.build_profile(repo)["permissions"]["deny"])
+    assert {"Edit(./.git/commondir)", "Edit(./.git/gitdir)"} <= deny, sorted(deny)
+    assert "Edit(./.git)" not in deny  # a real .git directory: its files are listed one by one
+    wt = tmp_path / "wt"
+    git_run(repo, "worktree", "add", "-q", str(wt))
+    wt_deny = set(sandbox.build_profile(wt.resolve())["permissions"]["deny"])
+    own = (repo / ".git" / "worktrees" / "wt").resolve()
+    assert {"Edit(./.git)", f"Edit(/{own}/commondir)", f"Edit(/{own}/gitdir)"} <= wt_deny, sorted(wt_deny)
+
+
+def test_every_git_call_disables_lazy_fetch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lib import git_ops
+
+    seen: list[tuple[list[str], dict[str, str]]] = []
+    real = subprocess.run
+
+    def spy(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        seen.append((list(cmd), dict(kw.get("env") or {})))
+        return real(cmd, **kw)
+
+    monkeypatch.setattr(git_ops.subprocess, "run", spy)
+    monkeypatch.delenv("GIT_NO_LAZY_FETCH", raising=False)
+    git_ops.run_git(_repo(tmp_path), ["rev-parse", "HEAD"])
+    cmd, env = seen[-1]
+    assert cmd[1:5] == ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"], cmd
+    assert env.get("GIT_NO_LAZY_FETCH") == "1"
+
+
+def test_hook_checks_the_repo_its_payload_cwd_names(tmp_path: Path, run_lcb: Runner) -> None:
+    armed = _repo(tmp_path / "a")
+    clean = _repo(tmp_path / "b")
+    evil, marker = _armed_script(tmp_path)
+    git_run(armed, "config", "core.fsmonitor", str(evil))
+    payload = {"cwd": str(armed / "src" / "app.py"), "tool_name": "Write",
+               "tool_input": {"file_path": "src/app.py", "content": "x"}}
+    res = run_lcb("--repo", str(clean), "guard", "--mode", "hook-claude-pretool", stdin=json.dumps(payload))
+    spec = json.loads(res.stdout).get("hookSpecificOutput", {})
+    assert spec.get("permissionDecision") == "deny" and "core.fsmonitor" in spec["permissionDecisionReason"], res.stdout
+    assert not marker.exists()
+
+
+def test_missing_repo_and_unreadable_config(tmp_path: Path, run_lcb: Runner) -> None:
+    rc, out = _lcb(run_lcb, tmp_path / "nope", "scope", "show")
+    assert out.get("code") == "invalid_repo_path", out
+    repo = _repo(tmp_path)
+    with (repo / ".git" / "config").open("a", encoding="utf-8") as fh:
+        fh.write("[broken\n")
+    rc, out = _lcb(run_lcb, repo, "scope", "show")
+    assert rc == 3 and out.get("code") == "unsafe_git_config", out
+    assert "cannot read the git config" in out["error"] and out["error"].count("Next:") == 1, out

@@ -2393,7 +2393,9 @@ def _hook_config_dir(raw: str, fallback_repo: str) -> str:
     except ValueError:
         payload = {}
     cwd = payload.get("cwd") if isinstance(payload, dict) else None
-    return cwd if isinstance(cwd, str) and cwd and Path(cwd).is_dir() else fallback_repo
+    base = Path(cwd) if isinstance(cwd, str) and cwd else Path(fallback_repo)
+    # As `_resolve_hook_repo_and_scope`: a file's directory; a missing path gets no git call there at all.
+    return str(base.parent if base.is_file() else base)
 
 
 def _hook_failure(mode: str, exc: Exception) -> dict[str, Any]:

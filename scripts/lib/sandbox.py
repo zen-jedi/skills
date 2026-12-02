@@ -103,7 +103,16 @@ def unsafe_git_config(directory: str | Path) -> list[tuple[str, str]]:
     """
     res = run_git(directory, ["config", "--list", "--show-scope", "--show-origin", "--includes", "-z"])
     if res.returncode != 0:
-        return [("?", f"<unreadable git config: {res.stderr.strip()[:200]}>")]
+        raise _refuse(
+            f"git cannot read the git config of {directory} ({res.stderr.strip()[:200]}); lcb runs git outside the "
+            "sandbox and only after checking that config. Next: stop and ask a human to fix the config "
+            "(`git config --list --show-origin` shows the error).",
+            "unsafe_git_config",
+            keys=[],
+            origins=[],
+            reason=f"git cannot read the git config of {directory} ({res.stderr.strip()[:200]})",
+            next="stop and ask a human to fix the config (`git config --list --show-origin` shows the error)",
+        )
     fields = res.stdout.split("\0")
     unsafe: list[tuple[str, str]] = []
     for i in range(0, len(fields) - 2, 3):
@@ -117,7 +126,12 @@ def unsafe_git_config(directory: str | Path) -> list[tuple[str, str]]:
 
 
 def require_safe_git_config(directory: str | Path) -> None:
-    """Exit 3 `unsafe_git_config` when the repository at `directory` has git config that can run a program."""
+    """Exit 3 `unsafe_git_config` when the repository at `directory` has git config that can run a program.
+
+    A missing `directory` has no config to check; the command then fails on the path itself.
+    """
+    if not Path(directory).exists():
+        return
     unsafe = unsafe_git_config(directory)
     if not unsafe:
         return
@@ -163,6 +177,10 @@ def _git_config_rules(root: Path, git_dir: Path) -> list[str]:
     rules: list[str] = []
     for d in dict.fromkeys([git_dir, common]):
         rules += [_edit_rule(root, d / "config"), _edit_rule(root, d / "config.worktree"), _edit_tree_rule(root, d / "hooks")]
+        # `commondir` and `gitdir` decide which git dir (and so which config) git reads.
+        rules += [_edit_rule(root, d / "commondir"), _edit_rule(root, d / "gitdir")]
+    if (root / ".git").is_file():  # a linked worktree's gitfile names its git dir
+        rules.append(_edit_rule(root, root / ".git"))
     return rules
 
 

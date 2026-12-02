@@ -126,6 +126,9 @@ def run_git(
         proc_env.pop("GIT_DIR", None)
     if env is None or "GIT_WORK_TREE" not in env:
         proc_env.pop("GIT_WORK_TREE", None)
+    # An allowlisted `extensions.partialClone` would make a read of a missing object fetch through a remote
+    # helper taken from PATH. Git >= 2.44 honours this; lcb never needs a lazy fetch.
+    proc_env.setdefault("GIT_NO_LAZY_FETCH", "1")
     if env is not None:
         proc_env.update(env)
 
