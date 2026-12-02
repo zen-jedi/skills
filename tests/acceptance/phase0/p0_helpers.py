@@ -31,6 +31,8 @@ def clean_env(home: Path, *, bytecode: bool = False) -> dict[str, str]:
     env = os.environ.copy()
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "LCB_POLICY_REF", "LCB_REQUIRE_SCOPE"):
         env.pop(key, None)
+    for key in [k for k in env if k.startswith("CLAUDE_")]:
+        env.pop(key, None)
     env["HOME"] = str(home)
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     if not bytecode:
