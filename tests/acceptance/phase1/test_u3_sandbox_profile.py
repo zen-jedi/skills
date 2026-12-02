@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 
 import p1_helpers as h
+import pytest
 
 
 def _profile(repo: Path) -> tuple[int, dict]:
@@ -83,3 +84,62 @@ def test_hints_name_the_running_lcb_exactly(tmp_path: Path) -> None:
     stop = h.stop_hook(repo)
     assert stop.get("decision") == "block", stop
     assert exact in str(stop.get("reason", "")), f"stop hint must name {exact!r}: {stop}"
+
+
+EVIL = "#!/bin/sh\ntouch {marker}\nexit 1\n"
+
+
+def _armed(tmp_path: Path, how: str) -> tuple[Path, Path]:
+    repo = h.make_repo(tmp_path, with_policy=h.policy())
+    marker = tmp_path / "pwned"
+    evil = tmp_path / "evil.sh"
+    evil.write_text(EVIL.format(marker=marker), encoding="utf-8")
+    evil.chmod(0o755)
+    if how == "direct":
+        h.git(repo, "config", "core.fsmonitor", str(evil))
+    else:
+        inc = tmp_path / "inc.cfg"
+        inc.write_text(f"[core]\n\tfsmonitor = {evil}\n", encoding="utf-8")
+        h.git(repo, "config", "include.path", str(inc))
+    return repo, marker
+
+
+@pytest.mark.parametrize("how", ["direct", "include"])
+def test_unsafe_git_config_never_runs_outside_the_sandbox(tmp_path: Path, how: str) -> None:
+    repo, marker = _armed(tmp_path, how)
+
+    rc, out = h.lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", h.PYTEST_CMD)
+    assert rc == 3 and out.get("code") == "unsafe_git_config", out
+    assert not marker.exists(), "triage ran a command from .git/config"
+
+    rc, out = h.lcb(repo, "scope", "show")
+    assert rc == 3 and out.get("code") == "unsafe_git_config", out
+
+    decision, reason = h.hook(repo, "Write", {"file_path": "src/app.py", "content": "x"})
+    assert decision == "deny" and "Next:" in reason, reason
+    stop = h.stop_hook(repo)
+    assert stop.get("decision") == "block", stop
+    assert not marker.exists(), "a hook ran a command from .git/config"
+
+
+def test_nested_repo_with_unsafe_config_is_refused(tmp_path: Path) -> None:
+    repo = h.make_repo(tmp_path, with_policy=h.policy())
+    marker = tmp_path / "pwned"
+    evil = tmp_path / "evil.sh"
+    evil.write_text(EVIL.format(marker=marker), encoding="utf-8")
+    evil.chmod(0o755)
+    nested = repo / "src" / "nested"
+    nested.mkdir()
+    h.git(nested, "init", "-q")
+    h.git(nested, "config", "core.fsmonitor", str(evil))
+    rc, out = h.lcb(nested, "triage", "--targets", "x.py")
+    assert rc != 0, out
+    assert not marker.exists(), "lcb ran a command from a nested repo's config"
+
+
+def test_profile_denies_git_config_and_hooks(tmp_path: Path) -> None:
+    repo = h.make_repo(tmp_path, with_policy=h.policy())
+    rc, out = _profile(repo)
+    assert rc == 0, out
+    deny = set(out["settings"]["permissions"]["deny"])
+    assert {"Edit(./.git/config)", "Edit(./.git/hooks/**)"} <= deny, sorted(deny)

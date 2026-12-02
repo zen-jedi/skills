@@ -90,9 +90,15 @@ An annotated tag in the checkout whose first message line is `lcb-approve <id>` 
 - Exit 3 with `lcb_inside_repo` when the running `lcb.py` is inside the target repository. An excluded command pointing at a script the agent can edit would let the agent run arbitrary code outside the sandbox.
 - `triage` and every `scope` subcommand refuse any `--scope`/state path outside `.lcb/`, since they will run unsandboxed.
 - Every `Next:` hint that tells the agent to run an `lcb` command (hook denials, Stop blocks, CLI errors) names it as `python3 <absolute path of the running lcb.py> <subcommand>`, the same prefix as `excludedCommands`. Otherwise the agent guesses among installed copies (seen in the live U2 check), and under the sandbox a wrong copy runs sandboxed and cannot write state.
+- Hooks and the two excluded commands run outside the sandbox, so git configuration the agent can write must never make them run a program. Before its first other git call, every agent-harness hook mode (`hook-*`), `triage` and every `scope` subcommand reads the repository's local and worktree git config, following `include`/`includeIf`, and checks every key against an allowlist of keys that cannot run a program. The allowlist holds at least: `core.repositoryformatversion`, `core.filemode`, `core.bare`, `core.logallrefupdates`, `core.ignorecase`, `core.precomposeunicode`, `core.symlinks`, `core.autocrlf`, `core.eol`, `user.*`, `commit.gpgsign`, `tag.gpgsign`, `gpg.format`, `init.defaultbranch`, `pull.rebase`, `extensions.*`, `remote.*.url`, `remote.*.pushurl`, `remote.*.fetch`, `branch.*.remote`, `branch.*.merge`, `branch.*.rebase`, and `core.hooksPath` (allowed because the forced `-c core.hooksPath=/dev/null` below neutralises it, and the git-hooks adapter sets it). The `guard` modes `cli`, `pre-commit`, `pre-push` and `ci` are not affected. Any other key is refused, failing closed:
+  - the CLI exits 3 with `unsafe_git_config`;
+  - hooks deny, and Stop blocks;
+  - each refusal carries a `Next:` hint naming the key and telling a human to remove it.
+- In addition, every git call `lcb` makes passes `-c core.fsmonitor=false -c core.hooksPath=/dev/null`.
+- The profile's deny list also holds `Edit(./.git/config)` and `Edit(./.git/hooks/**)`, plus the same for each linked worktree's git dir when the repository is one.
 - `adapters/claude/README.md` explains how to merge the profile into `.claude/settings.json`, install `bubblewrap` and `socat` on Linux, and confirm it in `/sandbox`.
 
-**May touch.** New `scripts/lib/sandbox.py`, `scripts/lcb.py`, `scripts/lib/guard.py`, `scripts/lib/triage.py`, `scripts/lib/policy.py`, `adapters/claude/README.md`, `scripts/lib/README.md`, `tests/unit/`.
+**May touch.** New `scripts/lib/sandbox.py`, `scripts/lcb.py`, `scripts/lib/guard.py`, `scripts/lib/git_ops.py`, `scripts/lib/triage.py`, `scripts/lib/policy.py`, `adapters/claude/README.md`, `scripts/lib/README.md`, `tests/unit/`.
 
 **Acceptance.** `test_u3_sandbox_profile.py`.
 
