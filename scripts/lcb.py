@@ -108,6 +108,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 EXIT_CLI_ERROR,
                 code="missing_subcommand",
             )
+        if args.command in sandbox.SAFE_CONFIG_COMMANDS:
+            sandbox.require_safe_git_config(args.repo)  # before any other git call
         if args.command in sandbox.OWN_GIT_DIR_COMMANDS:
             sandbox.require_own_git_dir(args.repo)
         return int(handler(args))

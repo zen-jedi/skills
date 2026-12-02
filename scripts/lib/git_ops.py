@@ -107,6 +107,11 @@ def json_emit(
     out.flush()
 
 
+# Passed to every git call: lcb runs outside the sandbox (hooks, `triage`, `scope`), so repository config
+# must not make git run a program. `-c` outranks every config file.
+GIT_SAFETY_ARGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+
+
 def run_git(
     repo: str | Path,
     args: Sequence[str],
@@ -124,7 +129,7 @@ def run_git(
     if env is not None:
         proc_env.update(env)
 
-    cmd = ["git", "-C", str(repo), *args]
+    cmd = ["git", *GIT_SAFETY_ARGS, "-C", str(repo), *args]
     try:
         proc = subprocess.run(
             cmd,

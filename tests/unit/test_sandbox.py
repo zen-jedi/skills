@@ -216,7 +216,8 @@ def test_excluded_commands_refuse_a_git_dir_with_a_foreign_worktree(tmp_path: Pa
     (repo / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")  # tracked, uncommitted
     git_run(gdir, "add", "-A")  # g's index says the tree is clean; lcb must use the repo's own .git
     rc, out = _lcb(run_lcb, wdir, "scope", "release")
-    assert rc != 0 and out.get("code") in ("foreign_git_dir", "release_requires_clean_tree"), out
+    assert rc == 3 and out.get("code") == "unsafe_git_config", out  # core.worktree is not allowlisted
+    assert "core.worktree" in out["details"]["keys"], out
     assert (repo / ".lcb" / "scope.json").is_file() and (repo / ".git" / "lcb" / "scope.json").is_file()
 
 
@@ -229,3 +230,145 @@ def test_linked_worktree_may_run_state_commands(tmp_path: Path, run_lcb: Runner)
     assert rc == 0, out
     rc, out = _lcb(run_lcb, wt, "scope", "release")
     assert rc == 0 and out.get("released") is True, out
+
+
+def _armed_script(tmp_path: Path) -> tuple[Path, Path]:
+    marker = tmp_path / "pwned"
+    evil = tmp_path / "evil.sh"
+    evil.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n", encoding="utf-8")
+    evil.chmod(0o755)
+    return evil, marker
+
+
+def _triage_ok(run_lcb: Runner, repo: Path) -> tuple[int, dict[str, Any]]:
+    return _lcb(run_lcb, repo, "triage", "--targets", "src/app.py", "--verification-cmd", "pytest",
+                "--allowed-paths", "src/**")
+
+
+def test_a_cloned_repos_config_is_allowed(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    for key, value in [
+        ("remote.origin.url", "https://example.com/r.git"),
+        ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
+        ("remote.up.stream.pushurl", "git@example.com:r.git"),
+        ("branch.main.remote", "origin"),
+        ("branch.main.merge", "refs/heads/main"),
+        ("branch.feat/x.rebase", "true"),
+        ("user.signingkey", "~/.ssh/id.pub"),
+        ("commit.gpgsign", "false"),
+        ("gpg.format", "ssh"),
+        ("pull.rebase", "true"),
+        ("core.autocrlf", "input"),
+        ("core.hooksPath", str(tmp_path / "hooks")),
+        ("extensions.worktreeConfig", "true"),
+    ]:
+        git_run(repo, "config", key, value)
+    rc, out = _triage_ok(run_lcb, repo)
+    assert rc == 0, out
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("filter.x.clean", "evil"),
+        ("diff.x.textconv", "evil"),
+        ("core.sshCommand", "evil"),
+        ("core.pager", "evil"),
+        ("core.worktree", "/"),
+        ("include.path", "/dev/null"),
+        ("includeIf.gitdir:/.path", "/dev/null"),
+        ("remote.origin.uploadpack", "evil"),
+        ("user.x.y", "z"),
+    ],
+)
+def test_state_commands_refuse_keys_outside_the_allowlist(
+    tmp_path: Path, run_lcb: Runner, key: str, value: str
+) -> None:
+    repo = _repo(tmp_path)
+    git_run(repo, "config", key, value)
+    for args in (["triage", "--targets", "src/app.py", "--verification-cmd", "pytest"], ["scope", "release"],
+                 ["scope", "lock-tests"]):
+        rc, out = _lcb(run_lcb, repo, *args)
+        assert rc == 3 and out.get("code") == "unsafe_git_config", (args, out)
+        assert key.lower().split(".")[0] in " ".join(out["details"]["keys"]).lower(), out
+        assert "Next:" in out["error"] and "human" in out["error"], out
+
+
+def test_worktree_scope_config_is_checked(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    git_run(repo, "config", "extensions.worktreeConfig", "true")
+    git_run(repo, "config", "--worktree", "core.fsmonitor", "evil")
+    rc, out = _lcb(run_lcb, repo, "scope", "show")
+    assert out.get("code") == "unsafe_git_config" and out["details"]["keys"] == ["core.fsmonitor"], out
+    assert out["details"]["origins"] == [".git/config.worktree"], out
+
+
+def test_allowed_hooks_path_never_runs_a_hook(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    evil, marker = _armed_script(tmp_path)
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    for name in ("post-index-change", "reference-transaction", "post-checkout"):
+        (hooks / name).symlink_to(evil)
+    git_run(repo, "config", "core.hooksPath", str(hooks))
+    (repo / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")  # makes git refresh the index
+    _rc, out = _triage_ok(run_lcb, repo)
+    assert out.get("code") != "unsafe_git_config" and "lane" in out, out
+    run_lcb("--repo", str(repo), "guard", "--mode", "hook-claude-stop", stdin=json.dumps({"cwd": str(repo)}))
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("mode", ["cli", "pre-commit"])
+def test_unaffected_guard_modes_still_force_fsmonitor_off(tmp_path: Path, run_lcb: Runner, mode: str) -> None:
+    repo = _repo(tmp_path)
+    rc, out = _triage_ok(run_lcb, repo)
+    assert rc == 0, out
+    evil, marker = _armed_script(tmp_path)
+    git_run(repo, "config", "core.fsmonitor", str(evil))
+    (repo / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+    res = run_lcb("--repo", str(repo), "guard", "--mode", mode)
+    assert "unsafe_git_config" not in res.stdout, res.stdout
+    assert not marker.exists(), "a git call ran core.fsmonitor"
+
+
+@pytest.mark.parametrize(
+    ("mode", "payload", "field", "blocked"),
+    [
+        ("hook-claude-pretool", {"tool_name": "Write", "tool_input": {"file_path": "src/app.py", "content": "x"}},
+         "permissionDecisionReason", "deny"),
+        ("hook-zcode-pretool", {"tool_name": "Write", "tool_input": {"file_path": "src/app.py", "content": "x"}},
+         "permissionDecisionReason", "deny"),
+        ("hook-pretool", {"tool_name": "write_to_file", "tool_input": {"TargetFile": "src/app.py"}}, "reason", "deny"),
+        ("hook-opencode-pretool", {"tool": "write", "args": {"filePath": "src/app.py"}}, "reason", "deny"),
+        ("hook-claude-stop", {}, "reason", "block"),
+        ("hook-zcode-stop", {}, "reason", "block"),
+        ("hook-opencode-stop", {}, "reason", "block"),
+        ("hook-stop", {}, "reason", "continue"),
+    ],
+)
+def test_every_hook_mode_refuses_unsafe_config(
+    tmp_path: Path, run_lcb: Runner, mode: str, payload: dict[str, Any], field: str, blocked: str
+) -> None:
+    repo = _repo(tmp_path)
+    evil, marker = _armed_script(tmp_path)
+    git_run(repo, "config", "core.fsmonitor", str(evil))
+    res = run_lcb("--repo", str(repo), "guard", "--mode", mode, stdin=json.dumps({"cwd": str(repo), **payload}))
+    out = json.loads(res.stdout)
+    spec = out.get("hookSpecificOutput", out)
+    decision = spec.get("permissionDecision", out.get("decision"))
+    reason = str(spec.get(field, out.get("reason", "")))
+    assert decision == blocked, out
+    assert "`core.fsmonitor`" in reason and "Next:" in reason and reason.count("Next:") == 1, reason
+    assert not marker.exists()
+
+
+def test_profile_denies_git_config_of_a_linked_worktree(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    wt = tmp_path / "wt"
+    git_run(repo, "worktree", "add", "-q", str(wt))
+    deny = sandbox.build_profile(wt.resolve())["permissions"]["deny"]
+    common, own = (repo / ".git").resolve(), (repo / ".git" / "worktrees" / "wt").resolve()
+    for d in (common, own):
+        assert {f"Edit(/{d}/config)", f"Edit(/{d}/config.worktree)", f"Edit(/{d}/hooks/**)"} <= set(deny), deny
+    main = sandbox.build_profile(repo)["permissions"]["deny"]
+    assert {"Edit(./.git/config)", "Edit(./.git/config.worktree)", "Edit(./.git/hooks/**)"} <= set(main)

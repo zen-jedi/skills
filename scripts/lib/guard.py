@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import io
 import json
 import os
 import re
@@ -61,7 +62,7 @@ from .policy import (
     read_policy_at,
     require_verify_command,
 )
-from .sandbox import name_lcb_commands
+from .sandbox import name_lcb_commands, require_safe_git_config
 from .shell_guard import (
     _NEXT_LCB_STATE,
     _PYTHON_EXE_RE,
@@ -2385,13 +2386,26 @@ _HOOK_HANDLERS = {
 }
 
 
+def _hook_config_dir(raw: str, fallback_repo: str) -> str:
+    """The directory a hook acts on: the payload's `cwd` when it is a directory, else `--repo`."""
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        payload = {}
+    cwd = payload.get("cwd") if isinstance(payload, dict) else None
+    return cwd if isinstance(cwd, str) and cwd and Path(cwd).is_dir() else fallback_repo
+
+
 def _hook_failure(mode: str, exc: Exception) -> dict[str, Any]:
     """Fail-closed hook output for an unexpected error: harnesses treat a crashed hook as "allow"."""
     message = exc.message if isinstance(exc, LcbError) else f"{type(exc).__name__}: {exc}"
-    reason = _with_next(
-        f"LCB guard failed: {message}",
-        "retry the tool call; if it fails again, run `lcb.py guard` and report the error to a human.",
-    )
+    if isinstance(exc, LcbError) and exc.code == "unsafe_git_config":
+        reason = _with_next(str(exc.details["reason"]), str(exc.details["next"]))
+    else:
+        reason = _with_next(
+            f"LCB guard failed: {message}",
+            "retry the tool call; if it fails again, run `lcb.py guard` and report the error to a human.",
+        )
     if mode == "hook-claude-pretool":
         return _claude_pretool_deny(reason)
     if mode == "hook-zcode-pretool":
@@ -2407,6 +2421,9 @@ def _handle_guard(args: argparse.Namespace) -> int:
     hook = _HOOK_HANDLERS.get(args.mode)
     if hook is not None:
         try:
+            raw = sys.stdin.read()
+            sys.stdin = io.StringIO(raw)  # the handler reads the same payload
+            require_safe_git_config(_hook_config_dir(raw, args.repo))  # before any other git call
             return hook(args)
         except Exception as exc:  # noqa: BLE001 - any crash must still deny, with a Next: hint
             json_emit(_hook_failure(args.mode, exc), pretty=bool(getattr(args, "pretty", False)))

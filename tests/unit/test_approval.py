@@ -13,8 +13,9 @@ from typing import Any
 import pytest
 
 from conftest import git_run, init_git_repo
-from lib.approval import approval_id
-from lib.git_ops import EXIT_OK, EXIT_POLICY_FAIL, EXIT_STOP_FOR_HUMAN
+from lib.approval import approval_id, verify_approval
+from lib.git_ops import EXIT_OK, EXIT_POLICY_FAIL, EXIT_STOP_FOR_HUMAN, LcbError
+from lib.policy import read_policy_at
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 SCOPE = Path(".lcb") / "scope.json"
@@ -117,6 +118,7 @@ def test_repo_config_cannot_make_an_agent_signature_valid(tmp_path: Path, run_lc
     repo = _repo(tmp_path, human)
     rc, out = _triage(run_lcb, repo)
     assert rc == EXIT_STOP_FOR_HUMAN, out
+    request_id = out["approval_request"]["id"]
     _sign(repo, agent, "lcb-approve/rogue", out["approval_request"]["message"])
     if attack == "allowed_signers":
         rogue = tmp_path / "rogue_signers"
@@ -136,8 +138,13 @@ def test_repo_config_cannot_make_an_agent_signature_valid(tmp_path: Path, run_lc
     assert plain.returncode == 0, f"the attack must fool plain git: {plain.stderr}"
     before = (repo / SCOPE).read_bytes()
     rc, out = _triage(run_lcb, repo, "--approval", "lcb-approve/rogue")
-    assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "approval_invalid"), out
+    # P1.U3: the rogue key is outside the git config allowlist, so triage refuses before verify-tag runs.
+    assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "unsafe_git_config"), out
     assert (repo / SCOPE).read_bytes() == before
+    # approval.py's own -c overrides must still beat the repo config on their own.
+    with pytest.raises(LcbError) as exc:
+        verify_approval(repo, read_policy_at(repo, "HEAD"), "lcb-approve/rogue", request_id)
+    assert exc.value.code == "approval_invalid", exc.value.message
 
 
 def test_lightweight_and_missing_tags_are_invalid(tmp_path: Path, run_lcb: Runner) -> None:

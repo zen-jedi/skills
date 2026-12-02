@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,18 @@ from .triage import SCOPE_REL, _normalize_rel
 
 # Subcommands that write the state the profile denies; they run outside the sandbox.
 EXCLUDED_SUBCOMMANDS = ("triage", "scope")
+# Repository-level git config keys that cannot make git run a program (git lowercases section and key names).
+# `core.hookspath` is safe only because every git call forces `-c core.hooksPath=/dev/null`.
+_SAFE_GIT_KEYS = frozenset({
+    "core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates", "core.ignorecase",
+    "core.precomposeunicode", "core.symlinks", "core.autocrlf", "core.eol", "core.hookspath",
+    "commit.gpgsign", "tag.gpgsign", "gpg.format", "init.defaultbranch", "pull.rebase",
+})
+_SAFE_GIT_KEY_RE = re.compile(
+    r"^(?:user\.[^.]+|extensions\.[^.]+|remote\..+\.(?:url|pushurl|fetch)|branch\..+\.(?:remote|merge|rebase))$"
+)
+# Commands that refuse git config outside the allowlist before any other git call (hook modes: `guard.py`).
+SAFE_CONFIG_COMMANDS = EXCLUDED_SUBCOMMANDS
 # Commands that must see the repository's own git dir: the excluded ones, and the profile that names their paths.
 OWN_GIT_DIR_COMMANDS = (*EXCLUDED_SUBCOMMANDS, "sandbox-profile")
 # Characters an lcb path may contain: anything else would need shell quoting (and then never match the
@@ -82,12 +95,75 @@ def require_own_git_dir(repo: str | Path) -> None:
     )
 
 
+def unsafe_git_config(directory: str | Path) -> list[tuple[str, str]]:
+    """(origin, key) of every local or worktree git config key outside the allowlist, includes followed.
+
+    `include.path`/`includeIf.*.path` are themselves refused: an included file may sit where the sandboxed
+    agent can write it after this check.
+    """
+    res = run_git(directory, ["config", "--list", "--show-scope", "--show-origin", "--includes", "-z"])
+    if res.returncode != 0:
+        return [("?", f"<unreadable git config: {res.stderr.strip()[:200]}>")]
+    fields = res.stdout.split("\0")
+    unsafe: list[tuple[str, str]] = []
+    for i in range(0, len(fields) - 2, 3):
+        scope, origin, entry = fields[i], fields[i + 1], fields[i + 2]
+        if scope not in ("local", "worktree"):
+            continue
+        key = entry.split("\n", 1)[0]
+        if key not in _SAFE_GIT_KEYS and not _SAFE_GIT_KEY_RE.match(key):
+            unsafe.append((origin.removeprefix("file:"), key))
+    return list(dict.fromkeys(unsafe))
+
+
+def require_safe_git_config(directory: str | Path) -> None:
+    """Exit 3 `unsafe_git_config` when the repository at `directory` has git config that can run a program."""
+    unsafe = unsafe_git_config(directory)
+    if not unsafe:
+        return
+    keys = ", ".join(f"`{key}` ({origin})" for origin, key in unsafe)
+    reason = (
+        f"Git config of {directory} sets {keys}, which can make git run a program; lcb runs git outside the "
+        "sandbox (hooks, `triage`, `scope`), so it refuses this repository"
+    )
+    fixes = "; ".join(f"`git config --file {shlex.quote(o)} --unset-all {shlex.quote(k)}`" for o, k in unsafe)
+    hint = (
+        f"stop and ask a human to check how {'they' if len(unsafe) > 1 else 'it'} got there and remove "
+        f"{'them' if len(unsafe) > 1 else 'it'} from the repository root: {fixes}"
+    )
+    raise LcbError(
+        f"{reason}. Next: {hint}.",
+        EXIT_POLICY_FAIL,
+        code="unsafe_git_config",
+        details={"keys": [key for _o, key in unsafe], "origins": [o for o, _k in unsafe], "reason": reason,
+                 "next": hint},
+    )
+
+
 def _lcb_code_dir(root: Path, script: Path) -> Path:
     """What the agent must not edit: the plugin bundle (hooks too) when the repo is outside it, else `scripts/`."""
     bundle = script.parent.parent
     if script.parent.name == "scripts" and bundle != Path(bundle.anchor) and not root.is_relative_to(bundle):
         return bundle
     return script.parent
+
+
+def _edit_rule(root: Path, path: Path) -> str:
+    """`Edit(./<rel>)` inside the repo, `Edit(//<abs>)` outside it."""
+    if path.is_relative_to(root):
+        return f"Edit(./{path.relative_to(root).as_posix()})"
+    return f"Edit(/{path.as_posix()})"
+
+
+def _git_config_rules(root: Path, git_dir: Path) -> list[str]:
+    """Deny the config and hooks of the work tree's git dir and, for a linked worktree, of the common dir."""
+    res = run_git(root, ["rev-parse", "--git-common-dir"])
+    raw = res.stdout.strip()
+    common = (root / raw).resolve() if res.returncode == 0 and raw else git_dir
+    rules: list[str] = []
+    for d in dict.fromkeys([git_dir, common]):
+        rules += [_edit_rule(root, d / "config"), _edit_rule(root, d / "config.worktree"), _edit_tree_rule(root, d / "hooks")]
+    return rules
 
 
 def _edit_tree_rule(root: Path, path: Path) -> str:
@@ -139,7 +215,10 @@ def build_profile(root: Path) -> dict[str, Any]:
     deny: list[str] = []
     for pattern in [*policy["protected_paths"], *policy["locked_tests"]]:
         deny.extend(_policy_rules(pattern))
-    deny.extend([f"Edit(./{POLICY_PATH})", f"Edit(./{SCOPE_REL})", _edit_tree_rule(root, git_state_dir(root))])
+    state_dir = git_state_dir(root)
+    deny.extend([f"Edit(./{POLICY_PATH})", f"Edit(./{SCOPE_REL})", _edit_tree_rule(root, state_dir)])
+    # The hooks and the excluded commands run git outside the sandbox; its config must stay as the human left it.
+    deny.extend(_git_config_rules(root, state_dir.parent))
     # lcb's own code: the excluded commands (and the plugin's hooks) run it outside the sandbox.
     deny.append(_edit_tree_rule(root, _lcb_code_dir(root, script)))
     prefix = lcb_prefix()
