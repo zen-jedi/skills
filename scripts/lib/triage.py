@@ -22,6 +22,7 @@ from .git_ops import (
     EXIT_POLICY_FAIL,
     EXIT_STOP_FOR_HUMAN,
     LcbError,
+    compute_tree_hash,
     git_state_dir,
     head_sha,
     is_test_path,
@@ -1588,6 +1589,60 @@ def clear_scope_record(root: Path) -> None:
         shutil.rmtree(record_dir)
     else:
         record_dir.unlink()
+
+
+STOP_BLOCK_FILE = "stop_block.json"  # inside `git_state_dir(root)`: the tree lcb's last Claude Stop block saw
+
+
+def stop_tree(root: Path) -> str | None:
+    """`HEAD` plus the working tree (tracked and untracked non-ignored contents, `.lcb` excluded), or None."""
+    try:
+        return json.dumps({"head": head_sha(root), "tree": compute_tree_hash(root)}, sort_keys=True)
+    except (LcbError, OSError):
+        return None
+
+
+def _stop_block_dir(root: Path) -> Path | None:
+    """`<git-dir>/lcb` when it is a real directory. lcb never creates it here: without `scope.json` beside
+    the stop record, `scope_state` would read the directory as a tampered scope record."""
+    try:
+        state_dir = git_state_dir(root)
+        return state_dir if stat.S_ISDIR(state_dir.lstat().st_mode) else None
+    except (LcbError, OSError):
+        return None
+
+
+def blocked_on_this_tree(root: Path, tree: str) -> bool:
+    """lcb's own previous Claude Stop block saw exactly `tree`."""
+    state_dir = _stop_block_dir(root)
+    if state_dir is None:
+        return False
+    try:
+        return read_regular_file(state_dir / STOP_BLOCK_FILE) == tree.encode("utf-8")
+    except OSError:
+        return False
+
+
+def record_stop_block(root: Path, tree: str | None) -> None:
+    """Remember the tree of this block; when it cannot be written, a repeat stop just keeps blocking."""
+    state_dir = _stop_block_dir(root)
+    if tree is None or state_dir is None:
+        return
+    try:
+        write_state_file(state_dir.parent, f"{state_dir.name}/{STOP_BLOCK_FILE}", tree)
+    except (LcbError, OSError):
+        return
+
+
+def forget_stop_block(root: Path) -> None:
+    """A stop that was let through ends the chain; a later repeat on the old tree must run the guard."""
+    state_dir = _stop_block_dir(root)
+    if state_dir is None:
+        return
+    try:
+        (state_dir / STOP_BLOCK_FILE).unlink()  # a symlink is unlinked, never followed
+    except OSError:
+        return
 
 
 def _guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[str, Any] | None:

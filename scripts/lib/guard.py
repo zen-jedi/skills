@@ -97,9 +97,13 @@ from .triage import (
     _matches_glob,
     _normalize_rel,
     _utc_now_iso,
+    blocked_on_this_tree,
     clear_scope_record,
+    forget_stop_block,
     read_active_scope,
+    record_stop_block,
     scope_state,
+    stop_tree,
     tamper_next_step,
     write_scope,
 )
@@ -2194,7 +2198,7 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
         )
         return EXIT_OK
     repeat_stop = payload.get("stop_hook_active") is True or payload.get("stopHookActive") is True
-    # Claude Code caps consecutive Stop blocks itself, so its mode keeps blocking while violations remain.
+    # The Claude mode decides a repeat stop below: it keeps blocking unless nothing changed or only a human can help.
     if args.mode != "hook-claude-stop" and repeat_stop:
         json_emit({}, pretty=pretty)
         return EXIT_OK
@@ -2217,6 +2221,12 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
         json_emit({}, pretty=pretty)
         return EXIT_OK
 
+    # Claude only: a repeat stop on the tree lcb's own last block saw cannot be helped by another block.
+    tree = stop_tree(root) if args.mode == "hook-claude-stop" and repeat_stop else None
+    if tree is not None and blocked_on_this_tree(root, tree):
+        json_emit({}, pretty=pretty)
+        return EXIT_OK
+
     try:
         report, code = _evaluate_guard(
             root,
@@ -2234,9 +2244,13 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     if code == EXIT_OK or (repeat_stop and _only_a_human_can_help(report["violations"])):
+        if args.mode == "hook-claude-stop":
+            forget_stop_block(root)
         json_emit({}, pretty=pretty)
         return EXIT_OK
 
+    if args.mode == "hook-claude-stop":
+        record_stop_block(root, tree if tree is not None else stop_tree(root))
     json_emit(
         {"decision": "block", "reason": _stop_reason(report["violations"])},
         pretty=pretty,
