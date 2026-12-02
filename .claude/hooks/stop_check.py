@@ -7,11 +7,18 @@ Gates, in order:
 3. lcb.py validate --strict
 4. pytest: everything except tests/acceptance, plus the acceptance file of every unit that was ever
    ticked in docs/PROGRESS.md since the tag (unticking a unit does not drop its tests).
+
+Repeat guard: when Claude Code re-runs this hook with `stop_hook_active` (it was just blocked) and
+the working tree is byte-identical to the one that was blocked, the turn is allowed to end with a
+note, instead of re-running everything and blocking again. Nothing changed, so another block cannot
+lead anywhere; a human has to look. The block state lives in the git dir, outside the working tree.
 """
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -30,11 +37,55 @@ def run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=False, **kw)  # type: ignore[arg-type]
 
 
+def _state_file() -> Path:
+    git_dir = run(["git", "rev-parse", "--absolute-git-dir"]).stdout.strip()
+    return Path(git_dir) / "claude-stop-block.json"
+
+
+def tree_signature() -> str:
+    """Hash of HEAD, the tracked diff and every untracked, non-ignored file's content."""
+    digest = hashlib.sha256()
+    digest.update(run(["git", "rev-parse", "HEAD"]).stdout.encode())
+    diff = subprocess.run(["git", "diff", "HEAD", "--binary"], cwd=ROOT, capture_output=True, check=False)
+    digest.update(diff.stdout)
+    untracked = run(["git", "ls-files", "-o", "--exclude-standard", "-z"]).stdout.split("\0")
+    for rel in sorted(filter(None, untracked)):
+        digest.update(rel.encode())
+        try:
+            digest.update((ROOT / rel).read_bytes())
+        except OSError:
+            digest.update(b"<unreadable>")
+    return digest.hexdigest()
+
+
+SIGNATURE = ""
+
+
 def block(title: str, detail: str = "") -> None:
     print(f"STOP HOOK: {title}", file=sys.stderr)
     if detail:
         print(detail[-4000:], file=sys.stderr)
+    try:
+        _state_file().write_text(json.dumps({"signature": SIGNATURE, "title": title}), encoding="utf-8")
+    except OSError:
+        pass
     sys.exit(2)
+
+
+def release_if_unchanged(payload: dict) -> None:
+    if not payload.get("stop_hook_active"):
+        return
+    try:
+        last = json.loads(_state_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if last.get("signature") == SIGNATURE:
+        print(
+            "STOP HOOK: nothing changed since the last block, so blocking again cannot help. "
+            f"Ending the turn for a human to look. Last block: {last.get('title', '?')}",
+            file=sys.stderr,
+        )
+        sys.exit(0)
 
 
 def ticked_units() -> set[tuple[int, int]]:
@@ -51,7 +102,13 @@ def ticked_units() -> set[tuple[int, int]]:
 
 
 def main() -> None:
-    sys.stdin.read()
+    global SIGNATURE
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        payload = {}
+    SIGNATURE = tree_signature()
+    release_if_unchanged(payload)
 
     if run(["git", "rev-parse", "-q", "--verify", f"refs/tags/{TAG}"]).returncode != 0:
         block(f"tag {TAG} is missing.", "A human reviews docs/specs and tests/acceptance, commits, and runs: git tag spec-frozen")
@@ -96,6 +153,10 @@ def main() -> None:
         res = run(cmd, env=env)
     if res.returncode != 0:
         block("pytest failed (" + " ".join(cmd[3:]) + ").", res.stdout + res.stderr)
+    try:
+        _state_file().unlink()
+    except OSError:
+        pass
 
 
 if __name__ == "__main__":
