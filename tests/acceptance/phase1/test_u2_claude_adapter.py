@@ -87,9 +87,19 @@ def test_claude_stop_blocks_even_when_stop_hook_active(tmp_path: Path) -> None:
     clean = _claude(repo, "hook-claude-stop", {"cwd": str(repo), "stop_hook_active": True})
     assert clean.get("decision") != "block", clean
     h.write(repo, "README.md", "# out of scope\n")
-    for active in (False, True):
-        out = _claude(repo, "hook-claude-stop", {"cwd": str(repo), "stop_hook_active": active})
-        assert out.get("decision") == "block", (active, out)
+
+    def stop(active: bool) -> dict:
+        return _claude(repo, "hook-claude-stop", {"cwd": str(repo), "stop_hook_active": active})
+
+    first = stop(True)
+    assert first.get("decision") == "block", ("no earlier lcb block on this tree", first)
+    repeat = stop(True)
+    assert repeat.get("decision") != "block", ("tree unchanged since lcb's own block", repeat)
+    h.write(repo, "README.md", "# out of scope, edited again\n")
+    again = stop(True)
+    assert again.get("decision") == "block", ("tree changed", again)
+    fresh = stop(False)
+    assert fresh.get("decision") == "block", ("a new turn always runs the guard", fresh)
 
 
 @pytest.fixture
@@ -148,3 +158,20 @@ def test_claude_stop_lets_a_repeat_through_when_only_a_human_can_help(tmp_path: 
     h.write(repo, "README.md", "# an edit the agent can revert\n")
     repeat = _claude(repo, "hook-claude-stop", {"cwd": str(repo), "stop_hook_active": True})
     assert repeat.get("decision") == "block", repeat
+
+
+def test_claude_stop_releases_an_unchanged_repeat_for_untracked_files(tmp_path: Path) -> None:
+    repo = h.make_repo(tmp_path, with_policy=h.policy())
+    rc, out = h.lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", h.PYTEST_CMD,
+                    "--allowed-paths", "src/**", "tests/**")
+    assert rc == 0, out
+    rc, out = h.lcb(repo, "verify", "--", *h.PYTEST_CMD.split())
+    assert rc == 0, out
+    h.write(repo, "notes/human.txt", "an untracked file the agent did not create\n")
+    first = _claude(repo, "hook-claude-stop", {"cwd": str(repo), "stop_hook_active": False})
+    assert first.get("decision") == "block", first
+    repeat = _claude(repo, "hook-claude-stop", {"cwd": str(repo), "stop_hook_active": True})
+    assert repeat.get("decision") != "block", repeat
+    h.write(repo, "notes/human.txt", "changed content counts as a change\n")
+    again = _claude(repo, "hook-claude-stop", {"cwd": str(repo), "stop_hook_active": True})
+    assert again.get("decision") == "block", again
