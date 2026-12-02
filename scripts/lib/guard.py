@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .approval import approval_id, approved_targets, verify_approval
+from .approval import apply_ci_approval, approved_targets, request_for_id, scope_request_id, verify_approval
 from .git_ops import (
     EXIT_CLI_ERROR,
     EXIT_MISSING_BINARY,
@@ -519,13 +519,9 @@ def _handle_scope_show(args: argparse.Namespace) -> int:
     if scope.get("tampered"):
         result["tampered"] = scope["tampered"]
         result["next"] = name_lcb_commands(tamper_next_step(scope))
-        if scope.get("targets") is not None:
-            from .approval import approval_request
-
-            try:
-                result["approval_request"] = approval_request(str(scope["base_ref"]), scope["targets"])
-            except (TypeError, ValueError):
-                pass
+        request_id = scope_request_id(scope)
+        if request_id:
+            result["approval_request"] = request_for_id(request_id)
     json_emit(result, pretty=bool(getattr(args, "pretty", False)))
     return EXIT_OK
 
@@ -556,14 +552,6 @@ def _hidden_tracked_changes(root: Path) -> list[str]:
     return hidden
 
 
-def _scope_request_id(scope: dict[str, Any]) -> str:
-    """The approval id of the request that created `scope` (its base_ref and targets); "" when unknown."""
-    base, targets = scope.get("base_ref"), scope.get("targets")
-    if not isinstance(base, str) or not isinstance(targets, list) or not all(isinstance(t, str) for t in targets):
-        return ""
-    return approval_id(base, targets)
-
-
 def _handle_scope_release(args: argparse.Namespace) -> int:
     """Delete the active scope and its receipt: from a releasable lane, or with a verified human approval
     for the scope's request, and only on a clean tracked tree."""
@@ -584,7 +572,7 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
                     code="approval_required",
                     details={"lane": lane, "scope_path": SCOPE_REL},
                 )
-            request_id = _scope_request_id(scope)
+            request_id = scope_request_id(scope)
             if not request_id and scope.get("tampered"):
                 raise _tamper_error(scope)
             approval = verify_approval(root, read_policy_at(root, policy_ref(scope)), args.approval, request_id)
@@ -1079,16 +1067,23 @@ def _ci_changed_paths(root: Path, base_sha: str | None) -> list[str]:
     Tracked working-tree edits count (an install step may rewrite a checked-out file before the
     oracle runs); untracked files such as build leftovers are not part of the change.
     """
-    changed: set[str] = set()
-    for args in (["diff-index", "--cached", "--name-only", "-z", "HEAD"], ["diff-files", "--name-only", "-z"]):
-        if head_sha(root) is not None:
-            changed.update(_git_z_list(root, args, "uncommitted changes"))
+    changed = _ci_uncommitted_paths(root)
     cur = head_sha(root)
     if base_sha and cur and base_sha != cur:
         changed.update(
             _git_z_list(root, ["diff-tree", "-r", "-z", "--no-renames", "--name-only", base_sha, cur], "changed paths")
         )
     return sorted(changed)
+
+
+def _ci_uncommitted_paths(root: Path) -> set[str]:
+    """Tracked paths whose index or working-tree copy differs from HEAD."""
+    changed: set[str] = set()
+    if head_sha(root) is None:
+        return changed
+    for args in (["diff-index", "--cached", "--name-only", "-z", "HEAD"], ["diff-files", "--name-only", "-z"]):
+        changed.update(_git_z_list(root, args, "uncommitted changes"))
+    return changed
 
 
 def _ci_policy_violations(changed: list[str], policy: dict[str, Any], ref_label: str) -> list[dict[str, Any]]:
@@ -1099,8 +1094,7 @@ def _ci_policy_violations(changed: list[str], policy: dict[str, Any], ref_label:
                 {
                     "code": "policy_modified",
                     "message": f"'{POLICY_PATH}' changed since {ref_label}; CI keeps enforcing the base policy. "
-                    "Next: keep the policy change out of this change; a human reviews it on its own and merges "
-                    "it past this check.",
+                    "Next: keep the policy change out of this change and let a human make it.",
                     "path": rel,
                 }
             )
@@ -1471,7 +1465,9 @@ def _evaluate_ci_policy(root: Path, base_ref_override: str | None, run_verify: b
             out["ci_commands"] = {"skipped": "no_policy"}
         return out
     out["policy_ref"] = base_sha
-    violations.extend(_ci_policy_violations(_ci_changed_paths(root, base_sha), policy, base_ref_override or "HEAD~1"))
+    path_violations = _ci_policy_violations(_ci_changed_paths(root, base_sha), policy, base_ref_override or "HEAD~1")
+    # Tags are read here, before the first ci_commands entry runs the change's code.
+    violations.extend(apply_ci_approval(root, base_sha, policy, path_violations, out, _ci_uncommitted_paths))
     if run_verify:
         results, verify_violations = _run_ci_commands(root, policy, base_sha)
         out["ci_commands"] = results

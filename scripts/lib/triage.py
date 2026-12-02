@@ -1500,7 +1500,8 @@ def _current_scope_problem(root: Path, recorded: bytes) -> str | None:
 
 def _stopped_copy(root: Path, recorded: dict[str, Any] | None, why: str) -> dict[str, Any]:
     """A `stop_for_human` scope built from the recorded copy: it allows nothing and keeps the
-    recorded base_ref and targets, so a release approval is computed from what triage recorded."""
+    recorded base_ref, targets and stop criteria, so a release approval is computed from what triage
+    recorded."""
     scope = dict(recorded or {})
     scope.pop("approval", None)
     locked = scope.get("locked_test_paths")
@@ -1539,15 +1540,15 @@ def scope_state(root: Path) -> ScopeState:
 def tamper_next_step(scope: dict[str, Any]) -> str:
     """The way out of a tampered (`stop_for_human`) scope: a human-approved `scope release`.
 
-    The approval id is computed from the recorded copy's base_ref and targets.
+    The approval id is computed from the recorded copy's base_ref, targets and stop criteria.
     """
-    from .approval import approval_id  # local import: approval imports this module
+    from .approval import scope_request_id  # local import: approval imports this module
 
-    base, targets = scope.get("base_ref"), scope.get("targets")
-    if isinstance(base, str) and isinstance(targets, list) and all(isinstance(t, str) for t in targets):
+    request_id = scope_request_id(scope)
+    if request_id:
         return (
             "stop editing and ask a human: they check what changed .lcb/, sign the recorded scope's request "
-            f"(`git tag -s -m \"lcb-approve {approval_id(base, targets)}\" <tag>`), then run "
+            f"(`git tag -s -m \"lcb-approve {request_id}\" <tag>`), then run "
             "`lcb.py scope release --approval <tag>`."
         )
     return (
@@ -1713,20 +1714,19 @@ def _require_current_request(
     root: Path, tag: str, request_id: str, scope_base_ref: str, stopped_scope: dict[str, Any] | None
 ) -> None:
     """Raise `approval_invalid` unless `request_id` is the current request: based on HEAD and, when a
-    `stop_for_human` scope is being replaced, equal to that scope's own request (its base_ref and targets).
+    `stop_for_human` scope is being replaced, equal to that scope's own request (its base_ref, targets
+    and stop criteria).
 
     Stops a tag signed for an older base or another target set from lifting an unrelated stop.
     """
-    from .approval import approval_id  # local import: approval imports this module
+    from .approval import scope_request_id  # local import: approval imports this module
 
     why = None
     if scope_base_ref != head_sha(root):
         why = "an approval applies only to a triage based on the current HEAD (omit --base-ref)"
-    elif stopped_scope is not None:
-        base, targets = stopped_scope.get("base_ref"), stopped_scope.get("targets")
-        valid = isinstance(base, str) and isinstance(targets, list) and all(isinstance(t, str) for t in targets)
-        if not valid or approval_id(base, targets) != request_id:
-            why = "it is not for the stopped scope's request; run `triage --targets <targets>` with the targets the stop recorded"
+    elif stopped_scope is not None and scope_request_id(stopped_scope) != request_id:
+        why = ("it is not for the stopped scope's request; run `triage --targets <targets>` with the targets the "
+               "stop recorded, under the same stop criteria")
     if why is not None:
         raise LcbError(
             f"Approval tag {tag!r} is not valid: {why}.",
@@ -1773,12 +1773,7 @@ def _handle_triage(args: argparse.Namespace) -> int:
 
     # Equal to HEAD's policy unless --dry-run skipped the match check; either one turns legacy mode off.
     policy = _read_policy_at(root, scope_base_ref) or _read_policy_at(root, "HEAD")
-    request = approval_request(scope_base_ref, target_files)
-    approval = None
     replacing_stop = active_scope is not None and active_scope.get("lane") == "stop_for_human"
-    if args.approval is not None:
-        _require_current_request(root, args.approval, request["id"], scope_base_ref, active_scope if replacing_stop else None)
-        approval = verify_approval(root, policy, args.approval, request["id"])
     allow_public_api = bool(args.allow_public_api) and policy is None
     if args.allow_public_api and policy is not None:
         warnings.append(
@@ -1860,6 +1855,13 @@ def _handle_triage(args: argparse.Namespace) -> int:
     if args.pre_pmf:
         stop_criteria.append("pre_pmf")
         hard_stop = True
+
+    # The request binds the triggered stop criteria, so a signature approves exactly the stop shown.
+    request = approval_request(scope_base_ref, target_files, stop_criteria)
+    approval = None
+    if args.approval is not None:
+        _require_current_request(root, args.approval, request["id"], scope_base_ref, active_scope if replacing_stop else None)
+        approval = verify_approval(root, policy, args.approval, request["id"])
 
     # Compute impacted non-test files (targets + temporal coupling non-test partners).
     impacted_nontest: list[str] = []

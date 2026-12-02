@@ -17,6 +17,8 @@ jobs:
     env:
       GIT_NO_REPLACE_OBJECTS: "1"
     steps:
+      # fetch-depth 0 brings every tag: a protected or policy change passes only with an `lcb-approve`
+      # tag signed by a base-policy approver, and the guard reads tags before any code from the change runs.
       - name: Checkout repository
         uses: actions/checkout@v4
         with:

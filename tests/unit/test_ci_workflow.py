@@ -199,3 +199,32 @@ def test_install_time_code_cannot_take_over_the_oracle(ws: tuple[Path, str], tmp
     _commit_change(repo, IGNORE_LOCKED)
     rc, out = _oracle(_run_workflow(repo, base, _python_dir(tmp_path, on_pip=POISON_SH)))
     assert rc == 3 and "locked_tests_not_run" in out, out
+
+
+def test_checkout_fetches_the_tags_an_approval_lives_in() -> None:
+    steps = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["lcb-guard"]["steps"]
+    checkout = next(s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@"))
+    assert checkout["with"]["fetch-depth"] == 0, checkout  # full history, and with it every tag
+
+
+def test_a_signed_approval_tag_lets_a_protected_change_through(ws: tuple[Path, str], tmp_path: Path) -> None:
+    repo, _ = ws
+    if shutil.which("ssh-keygen") is None:
+        pytest.fail("ssh-keygen is required for approval signing (install openssh-client)")
+    key = tmp_path / "human_key"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "human", "-f", str(key)], check=True)
+    pub = key.with_name(key.name + ".pub").read_text(encoding="utf-8").strip()
+    _git(repo, "checkout", "-q", "main")
+    _commit_change(repo, {".lcb-policy.json": json.dumps({**POLICY, "approvers": [f"human@example.com {pub}"]})})
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "-B", "change")
+    _commit_change(repo, {"migrations/001.sql": "create table t (id int);\n"})
+    results = _run_workflow(repo, base, _python_dir(tmp_path / "unsigned"))
+    name, rc, out = results[-1]
+    assert rc == 3 and "protected_path_modified" in out and "--run-verify" not in name, results
+    message = json.loads(out[out.index("{"):])["approval_request"]["message"]
+    _git(repo, "-c", "gpg.format=ssh", "-c", f"user.signingkey={key}.pub", "tag", "-s", "-m", message, "lcb-approve/m")
+    shutil.rmtree(repo.parent / "runner_temp")
+    shutil.rmtree(repo.parent / "home")
+    rc, out = _oracle(_run_workflow(repo, base, _python_dir(tmp_path / "signed")))
+    assert rc == 0 and json.loads(out[out.index("{"):])["approval"]["tag"] == "lcb-approve/m", out
