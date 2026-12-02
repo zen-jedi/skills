@@ -150,6 +150,7 @@ An annotated tag in the checkout whose first message line is `lcb-approve <id>` 
 
 **Contract.**
 - When the hook payload's `cwd` does not exist, PreToolUse modes fall back to `--repo` instead of allowing.
+- In `hook-claude-*` modes, `$CLAUDE_PROJECT_DIR` must be the lcb-managed repository root. If it lies below one, every PreToolUse call denies and Stop blocks, each with a `Next:` hint naming the root to restart Claude Code in. That covers a session started in a subdirectory, or in a repository the agent created there with `git init`. "Lies below one" means some ancestor directory holds `.lcb-policy.json`, `.lcb/` or `.git/lcb/`, found by looking at the file system, never by running git. A session started outside any lcb-managed repository guards nothing, as before, and `adapters/claude/README.md` says to start Claude Code at the repository root.
 - Every git and ssh-keygen call in `lcb` resolves the binary the way approval verification already does (fixed system directories), not from `PATH`.
 - The OpenCode adapter also runs the guard when `.lcb-policy.json` exists without a scope.
 - README "System Verification" starts with `python3 -m pip install -r requirements-dev.txt`.

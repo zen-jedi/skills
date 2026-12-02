@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
 from pathlib import Path
 
 import p1_helpers as h
@@ -46,3 +48,34 @@ def test_declared_python_matches_ci() -> None:
     assert matrix, "ci.yml has no python-version matrix"
     versions = [tuple(map(int, v.strip().strip("'\"").split("."))) for v in matrix.group(1).split(",")]
     assert min(versions) == next(iter(declared)), (declared, versions)
+
+
+def _claude_hook(repo: Path, mode: str, payload: dict, project_dir: Path) -> dict:
+    env = h.clean_env(repo.parent / "home")
+    env["CLAUDE_PROJECT_DIR"] = str(project_dir)
+    proc = subprocess.run([h.PY, str(h.LCB), "guard", "--mode", mode], cwd=project_dir, env=env,
+                          input=json.dumps(payload), capture_output=True, text=True, check=False)
+    return json.loads(proc.stdout) if proc.stdout.strip() else {}
+
+
+def test_claude_session_must_start_at_the_lcb_repo_root(tmp_path: Path) -> None:
+    repo = h.make_repo(tmp_path, with_policy=h.policy())
+    marker = tmp_path / "pwned"
+    evil = tmp_path / "evil.sh"
+    evil.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n", encoding="utf-8")
+    evil.chmod(0o755)
+    sub = repo / "src" / "sub"
+    sub.mkdir()
+    h.git(sub, "init", "-q")
+    h.git(sub, "config", "core.fsmonitor", str(evil))
+    h.git(sub, "config", "filter.x.clean", str(evil))
+    root = str(repo.resolve())
+    for project_dir in (repo / "src", sub):
+        payload = {"cwd": str(project_dir), "tool_name": "Write", "tool_input": {"file_path": "x.py", "content": "x"}}
+        out = _claude_hook(repo, "hook-claude-pretool", payload, project_dir)
+        spec = out.get("hookSpecificOutput", {})
+        assert spec.get("permissionDecision") == "deny", (project_dir, out)
+        assert root in str(spec.get("permissionDecisionReason", "")), (project_dir, out)
+        stop = _claude_hook(repo, "hook-claude-stop", {"cwd": str(project_dir)}, project_dir)
+        assert stop.get("decision") == "block", (project_dir, stop)
+    assert not marker.exists(), "a hook ran git in the agent-made repo"
