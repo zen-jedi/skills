@@ -89,6 +89,7 @@ An annotated tag in the checkout whose first message line is `lcb-approve <id>` 
 - New subcommand `sandbox-profile --harness claude`, output per *Shared contracts*. Exit 3 with `missing_policy` when there is no policy at `HEAD`.
 - Exit 3 with `lcb_inside_repo` when the running `lcb.py` is inside the target repository. An excluded command pointing at a script the agent can edit would let the agent run arbitrary code outside the sandbox.
 - `triage` and every `scope` subcommand refuse any `--scope`/state path outside `.lcb/`, since they will run unsandboxed.
+- Every `Next:` hint that tells the agent to run an `lcb` command (hook denials, Stop blocks, CLI errors) names it as `python3 <absolute path of the running lcb.py> <subcommand>`, the same prefix as `excludedCommands`. Otherwise the agent guesses among installed copies (seen in the live U2 check), and under the sandbox a wrong copy runs sandboxed and cannot write state.
 - `adapters/claude/README.md` explains how to merge the profile into `.claude/settings.json`, install `bubblewrap` and `socat` on Linux, and confirm it in `/sandbox`.
 
 **May touch.** New `scripts/lib/sandbox.py`, `scripts/lcb.py`, `scripts/lib/guard.py`, `scripts/lib/triage.py`, `scripts/lib/policy.py`, `adapters/claude/README.md`, `scripts/lib/README.md`, `tests/unit/`.
