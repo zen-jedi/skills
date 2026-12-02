@@ -1653,6 +1653,25 @@ def _claude_project_dir(mode: str) -> str | None:
     return project or None
 
 
+def _inside_a_worktree(path: Path) -> bool:
+    """True when `path` or a directory above it holds `.git` (looked up without running git)."""
+    try:
+        start = path.resolve()
+    except OSError:
+        return False
+    return any((d / ".git").exists() for d in (start, *start.parents))
+
+
+def _project_not_a_repo(project_dir: str, cwd: Path) -> LcbError:
+    reason = (
+        f"Claude Code's project directory ({project_dir}) is not in a git repository, but the working directory "
+        f"({cwd}) is; lcb guards only the project's repository and never runs git elsewhere"
+    )
+    hint = "stop and ask a human to start Claude Code at the root of the repository you are working in"
+    return LcbError(f"{reason}. Next: {hint}.", EXIT_POLICY_FAIL, code="project_not_a_repo",
+                    details={"reason": reason, "next": hint})
+
+
 def _resolve_hook_repo_and_scope(
     cwd_raw: str | None,
     fallback_repo: str,
@@ -1668,6 +1687,8 @@ def _resolve_hook_repo_and_scope(
     try:
         root = repo_root(project_dir if project_dir else base_dir)
     except LcbError:
+        if project_dir and _inside_a_worktree(base_dir):
+            raise _project_not_a_repo(project_dir, base_dir) from None
         return None, None, base_dir
     set_hint_root(root)
     scope_file = _guard_path(root, scope_arg)
@@ -2001,6 +2022,8 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
             cwd_raw, args.repo, args.scope, _claude_project_dir(args.mode)
         )
     except LcbError as exc:
+        if exc.code == "project_not_a_repo":
+            raise  # `_hook_failure` gives its own one-hint reason
         json_emit(deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
 
@@ -2131,6 +2154,8 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
             cwd_raw, args.repo, args.scope, _claude_project_dir(args.mode)
         )
     except LcbError as exc:
+        if exc.code == "project_not_a_repo":
+            raise  # `_hook_failure` gives its own one-hint reason
         json_emit(
             {"decision": "block", "reason": _stop_error_reason(exc.message)},
             pretty=pretty,
@@ -2421,7 +2446,7 @@ def _hook_config_dir(raw: str, fallback_repo: str, mode: str) -> str:
 def _hook_failure(mode: str, exc: Exception) -> dict[str, Any]:
     """Fail-closed hook output for an unexpected error: harnesses treat a crashed hook as "allow"."""
     message = exc.message if isinstance(exc, LcbError) else f"{type(exc).__name__}: {exc}"
-    if isinstance(exc, LcbError) and exc.code == "unsafe_git_config":
+    if isinstance(exc, LcbError) and exc.code in ("unsafe_git_config", "project_not_a_repo"):
         reason = _with_next(str(exc.details["reason"]), str(exc.details["next"]))
     else:
         reason = _with_next(

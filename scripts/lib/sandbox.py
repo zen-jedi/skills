@@ -20,6 +20,7 @@ from .triage import SCOPE_REL, _normalize_rel
 # Subcommands that write the state the profile denies; they run outside the sandbox.
 EXCLUDED_SUBCOMMANDS = ("triage", "scope")
 # Repository-level git config keys that cannot make git run a program (git lowercases section and key names).
+# Beyond the spec's minimum: `branch.*.vscode-merge-base`, a ref name VS Code writes into every repo it opens.
 # `core.hookspath` is safe only because every git call forces `-c core.hooksPath=/dev/null`.
 _SAFE_GIT_KEYS = frozenset({
     "core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates", "core.ignorecase",
@@ -27,7 +28,7 @@ _SAFE_GIT_KEYS = frozenset({
     "commit.gpgsign", "tag.gpgsign", "gpg.format", "init.defaultbranch", "pull.rebase",
 })
 _SAFE_GIT_KEY_RE = re.compile(
-    r"^(?:user\.[^.]+|extensions\.[^.]+|remote\..+\.(?:url|pushurl|fetch)|branch\..+\.(?:remote|merge|rebase))$"
+    r"^(?:user\.[^.]+|extensions\.[^.]+|remote\..+\.(?:url|pushurl|fetch)|branch\..+\.(?:remote|merge|rebase|vscode-merge-base))$"
 )
 # Commands that refuse git config outside the allowlist before any other git call (hook modes: `guard.py`).
 SAFE_CONFIG_COMMANDS = EXCLUDED_SUBCOMMANDS
@@ -73,6 +74,32 @@ def name_lcb_commands(text: str) -> str:
     """Rewrite every backticked lcb command in `text` to start with `lcb_prefix()` (idempotent)."""
     prefix = lcb_prefix()
     return _LCB_CMD_RE.sub(lambda _m: f"`{prefix} ", text).replace(f"`{prefix} `", f"`{prefix}`")
+
+
+def _first_repo_value(argv: list[str]) -> str | None:
+    """The value of the first repository option in argv, or None when there is none."""
+    for i, arg in enumerate(argv):
+        if _REPO_OPTION_RE.match(arg):
+            if "=" in arg:
+                return arg.split("=", 1)[1]
+            return argv[i + 1] if i + 1 < len(argv) else None
+    return None
+
+
+def require_parsed_repo(argv: list[str], parsed_repo: str) -> None:
+    """Exit 3 `ambiguous_repo` unless argparse ended up with the first `--repo` of argv (or the default).
+
+    Counting tokens is not enough: since Python 3.13 argparse strips a `--` in front of a nested subcommand,
+    so `scope -- release --repo X` reaches the `release` parser with `--repo X`.
+    """
+    first = _first_repo_value(argv)
+    if parsed_repo != (first if first is not None else "."):
+        raise _refuse(
+            f"The repository resolved to {parsed_repo!r}, not the first --repo ({first!r}); lcb takes exactly one "
+            "--repo. Next: copy the lcb command from the hint as written and add no --repo of your own.",
+            "ambiguous_repo",
+            repo_options=[a for a in argv if _REPO_OPTION_RE.match(a)],
+        )
 
 
 def require_single_repo(argv: list[str]) -> None:

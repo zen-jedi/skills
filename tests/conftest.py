@@ -19,6 +19,15 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 
+@pytest.fixture(autouse=True)
+def _no_ambient_claude_project(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`hook-claude-*` modes take their repository from `$CLAUDE_PROJECT_DIR` (P1.U3), which a Claude Code session
+    exports to everything it runs; tests pass their own when they need one. Frozen acceptance tests are left as
+    they are (docs/FOLLOWUPS.md)."""
+    if "acceptance" not in Path(str(request.node.path)).parts:
+        monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+
+
 def git_run(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     """Run git in an isolated repo directory without ambient GIT_DIR interference."""
     env = os.environ.copy()

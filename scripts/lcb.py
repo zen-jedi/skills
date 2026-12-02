@@ -101,6 +101,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         sandbox.require_single_repo(argv_list)
         parser = build_parser()
         args = parser.parse_args(argv_list)
+        sandbox.require_parsed_repo(argv_list, str(getattr(args, "repo", ".")))
         pretty = bool(getattr(args, "pretty", pretty))
 
         handler = getattr(args, "func", None)

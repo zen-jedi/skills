@@ -457,11 +457,22 @@ def test_every_spelling_of_a_second_repo_is_refused(tmp_path: Path, run_lcb: Run
     assert not (other / ".lcb").exists() and not (repo / ".lcb").exists()
 
 
-def test_repo_after_double_dash_is_the_commands_own(tmp_path: Path) -> None:
+def test_repo_after_double_dash_is_verifys_own(tmp_path: Path, run_lcb: Runner) -> None:
     sandbox.require_single_repo(["--repo", "/r", "verify", "--", "pytest", "--repo", "x"])
+    sandbox.require_parsed_repo(["--repo", "/r", "verify", "--", "pytest", "--repo", "x"], "/r")
     with pytest.raises(LcbError) as exc:
         sandbox.require_single_repo(["--repo", "/r", "verify", "--repo=/s", "--", "pytest"])
     assert exc.value.code == "ambiguous_repo"
+
+
+@pytest.mark.parametrize("sub", ["show", "release", "lock-tests"])
+def test_double_dash_before_a_scope_subcommand_cannot_redirect(tmp_path: Path, run_lcb: Runner, sub: str) -> None:
+    repo, other = _repo(tmp_path), _repo(tmp_path / "o")
+    rc, out = _triage_ok(run_lcb, other)
+    assert rc == 0, out
+    rc, out = _lcb(run_lcb, repo, "scope", "--", sub, "--repo", str(other))
+    assert rc == 3 and out.get("code") == "ambiguous_repo", out
+    assert (other / ".lcb" / "scope.json").is_file()
 
 
 def test_profile_pins_the_repo_and_refuses_an_unquotable_one(tmp_path: Path) -> None:
@@ -522,3 +533,22 @@ def test_approval_verify_tag_uses_the_forced_flags(tmp_path: Path, monkeypatch: 
     cmd, env = seen[-1]
     assert cmd[1:5] == ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"], cmd
     assert env.get("GIT_NO_LAZY_FETCH") == "1"
+
+
+def test_claude_hooks_fail_closed_when_the_project_has_no_repo(tmp_path: Path, run_lcb: Runner) -> None:
+    project = tmp_path / "work"
+    project.mkdir()
+    repo = _repo(project)
+    rc, out = _triage_ok(run_lcb, repo)
+    assert rc == 0, out
+    write = {"tool_name": "Write", "tool_input": {"file_path": "migrations/001.sql", "content": "x"}}
+    out = _project_hook(run_lcb, project, repo, "hook-claude-pretool", write)
+    reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny" and "project_not_a_repo" not in reason, out
+    assert "not in a git repository" in reason and reason.count("Next:") == 1, reason
+    out = _project_hook(run_lcb, project, repo, "hook-claude-stop", {})
+    assert out.get("decision") == "block" and "start Claude Code at the root" in out["reason"], out
+    # Outside any repository the hook has nothing to guard and stays out of the way.
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert _project_hook(run_lcb, project, plain, "hook-claude-pretool", write) == {}
