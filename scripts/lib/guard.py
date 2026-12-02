@@ -1209,7 +1209,8 @@ def _expected_locked_tests(
     for rel in files:
         if not any(_matches_glob(rel, pat) for pat in policy["locked_tests"]):
             continue
-        if not pytest_file_matches(root.resolve() / rel, patterns["python_files"]):
+        # pytest only collects `.py` files by `python_files` (a pattern such as `test_*` names data files too).
+        if not rel.endswith(".py") or not pytest_file_matches(root.resolve() / rel, patterns["python_files"]):
             continue
         blob = run_git(root, ["cat-file", "blob", f"{base_sha}:{rel}"])
         if blob.returncode == 0 and _module_disables_collection(blob.stdout):

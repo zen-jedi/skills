@@ -207,8 +207,17 @@ def _pytest_getini(repo: Path, tmp_path: Path) -> dict[str, list[str]] | None:
     return json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
 
 
+# pytest 9 added pytest.toml, .pytest.toml and [tool.pytest], and takes an empty .pytest.ini; lcb follows
+# pytest 9, so these cases only agree with pytest 9 or newer.
+PYTEST9_ONLY = {"pytest_toml_beats_pytest_ini", "pyproject_native", "pyproject_both_tables", "pytest_toml_top_level",
+                "pytest_toml_string_value", "dot_pytest_ini_empty_wins"}
+PYTEST_MAJOR = int(pytest.__version__.split(".")[0])
+
+
 @pytest.mark.parametrize("name", list(CONFIGS))
 def test_base_patterns_match_what_pytest_reads(tmp_path: Path, name: str) -> None:
+    if name in PYTEST9_ONLY and PYTEST_MAJOR < 9:
+        pytest.skip(f"pytest {pytest.__version__} predates the pytest 9 config lookup lcb follows")
     repo = init_git_repo(tmp_path / "repo", files={"README.md": "x\n", **CONFIGS[name]})
     expected = _pytest_getini(repo, tmp_path)
     base = git_run(repo, "rev-parse", "HEAD").stdout.strip()
@@ -333,6 +342,46 @@ def test_ci_fails_closed_on_an_unreadable_base_config(tmp_path: Path, run_lcb: R
     assert rc == 3, out
     assert any(v["code"] == "locked_tests_not_run" and v["path"] is None and "setup.cfg" in v["message"]
                for v in out["violations"]), out
+
+
+def test_ci_ignores_locked_files_pytest_would_not_collect(tmp_path: Path, run_lcb: Runner) -> None:
+    """`python_files = test_*` also names `tests/test_data.json`; pytest only collects `.py` files."""
+    policy = {**CI_POLICY, "locked_tests": ["tests/**"]}
+    repo, base = _repo(tmp_path, policy, {"pytest.ini": "[pytest]\npython_files = test_*\npythonpath = .\n",
+                                          "tests/test_data.json": "{}\n"})
+    rc, out = _ci(run_lcb, repo, base)
+    assert rc == 0, out
+
+
+# A stand-in for `uv run` that needs no uv: like real uv (0.13.10), `--env-file` fills only variables
+# that are unset, then the command runs. Real uv is checked below when it is installed.
+FAKE_UV_ENV_FILE = """import os, sys
+args = sys.argv[1:]
+assert args[0] == "run", args
+args = args[1:]
+while args[0] == "--env-file":
+    for line in open(args[1], encoding="utf-8").read().splitlines():
+        key, _, value = line.partition("=")
+        os.environ.setdefault(key, value)
+    args = args[2:]
+os.execvp(args[0], args)
+"""
+
+
+def test_an_env_file_cannot_bring_back_pytest_addopts(tmp_path: Path, run_lcb: Runner) -> None:
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake = bindir / "uv"
+    fake.write_text(f"#!{sys.executable}\n{FAKE_UV_ENV_FILE}", encoding="utf-8")
+    fake.chmod(0o755)
+    cmd = [str(fake), "run", "--env-file", ".env", sys.executable, "-m", "pytest"]
+    repo, _ = _repo(tmp_path, {"verify_commands": [cmd], "ci_commands": [], "locked_tests": []},
+                    {".env": "PYTEST_ADDOPTS=--collect-only\nPYTEST_PLUGINS=no_such_plugin\n", "conftest.py": ""})
+    res = run_lcb("--repo", str(repo), "verify", "--", *cmd, "-q", "-p", "no:cacheprovider", "tests",
+                  env={"PYTHONDONTWRITEBYTECODE": "1", "PYTEST_ADDOPTS": "-x"})
+    receipt = json.loads((repo / ".lcb" / "verify_receipt.json").read_text(encoding="utf-8"))
+    assert res.returncode == 0, res.stdout
+    assert receipt["tests_executed"] == 1 and receipt["env_removed"] == ["PYTEST_ADDOPTS"], receipt
 
 
 # --- real uv -------------------------------------------------------------------------------------
