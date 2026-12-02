@@ -22,8 +22,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 @pytest.fixture(autouse=True)
 def _no_ambient_claude_project(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """`hook-claude-*` modes take their repository from `$CLAUDE_PROJECT_DIR` (P1.U3), which a Claude Code session
-    exports to everything it runs; tests pass their own when they need one. Frozen acceptance tests are left as
-    they are (docs/FOLLOWUPS.md)."""
+    exports to everything it runs; tests pass their own when they need one. Acceptance tests get the same from
+    `p0_helpers.clean_env`."""
     if "acceptance" not in Path(str(request.node.path)).parts:
         monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
 
