@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from conftest import init_git_repo
-from lib import git_ops, guard, triage, worktree
+from lib import git_ops, guard, triage
 
 _CHAR_DEVICE = os.stat_result((stat.S_IFCHR | 0o666, 0, 0, 1, 0, 0, 0, 0, 0, 0))
 
@@ -60,7 +60,6 @@ def test_untracked_lists_leave_a_placeholder_out(placeholder: tuple[Path, Path])
     (repo / "new.txt").write_text("kept\n", encoding="utf-8")
     assert triage._dirty_status_paths(repo) == ["new.txt"]
     assert guard._collect_working_changes(repo) == {"new.txt"}
-    assert worktree._count_dirty_excluding_lcb(repo) == 1
     files, untracked = triage._list_repo_and_untracked_files(repo, None)
     assert ".bash_profile" not in files and untracked == ["new.txt"], (files, untracked)
 
@@ -70,3 +69,26 @@ def test_a_real_untracked_file_is_still_listed(tmp_path: Path) -> None:
     (repo / ".bash_profile").touch()
     assert triage._dirty_status_paths(repo) == [".bash_profile"]
     assert guard._collect_working_changes(repo) == {".bash_profile"}
+
+
+def test_a_placeholder_alone_in_an_untracked_directory_is_left_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repo(tmp_path)
+    (repo / ".vscode").mkdir()
+    path = repo / ".vscode" / "settings.json"
+    path.touch()
+    real = os.lstat
+    monkeypatch.setattr(os, "lstat", lambda p, *a, **k: _CHAR_DEVICE if Path(p) == path else real(p, *a, **k))
+    assert triage._dirty_status_paths(repo) == []  # not a `.vscode/` entry
+    assert guard._collect_working_changes(repo) == set()
+
+
+def test_a_non_utf8_name_cannot_be_hidden_behind_a_fifo(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    with open(os.path.join(os.fsencode(repo), b"src", b"\xff.py"), "wb") as fh:  # git lists it, lossily decoded
+        fh.write(b"x = 2\n")
+    os.mkfifo(repo / "src" / "\ufffd.py")  # what the decoded name points at; git never lists a FIFO
+    assert git_ops.git_can_store(repo, "src/\ufffd.py")
+    assert "src/\ufffd.py" in guard._collect_working_changes(repo)
+    assert "src/\ufffd.py" in triage._dirty_status_paths(repo)

@@ -449,8 +449,12 @@ def git_can_store(root: Path, rel: str) -> bool:
 
     Inside the Linux sandbox a denied path that does not exist is a character device (`/dev/null` bound over an
     empty file, e.g. `.bash_profile`): git lists it as untracked, but `git add` fails on it. Every untracked list
-    lcb builds leaves such a path out. A path that is gone counts as storable; git decides then.
+    lcb builds leaves such a path out. A path that is gone counts as storable; git decides then. So does a name
+    with U+FFFD: `run_git` decodes git's output with `errors="replace"`, so it may name another file (an agent's
+    FIFO called `x\ufffd.py` must not hide the untracked `x\xff.py` git listed).
     """
+    if "\ufffd" in rel:
+        return True
     try:
         mode = os.lstat(Path(root) / rel).st_mode
     except OSError:

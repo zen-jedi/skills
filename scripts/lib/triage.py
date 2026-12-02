@@ -419,9 +419,9 @@ def _dirty_status_paths(root: Path, *, untracked: bool = True) -> list[str]:
 
     With `untracked=False`, only tracked files that differ from HEAD (staged or not) are returned.
     """
+    # Untracked files one by one (`all`): a `dir/` entry would hide whether it holds only sandbox placeholders.
     cmd = ["-c", "core.quotePath=false", "status", "--porcelain", "-z"]
-    if not untracked:
-        cmd.append("--untracked-files=no")
+    cmd.append("--untracked-files=all" if untracked else "--untracked-files=no")
     res = run_git(root, cmd, check=True)
     raw = res.stdout
     if not raw:
