@@ -1,8 +1,8 @@
 # Lint config for `ruff check scripts tests`. The ruff version is pinned in requirements-dev.txt.
 # Rules are listed explicitly so a ruff upgrade cannot silently change what is checked.
 
-# scripts/ must run on Python 3.10+ (SUPPORT.md); the test suite needs 3.11+ (tomllib).
-target-version = "py310"
+# scripts/ and the test suite run on Python 3.11+ (README, SUPPORT.md; the oldest CI matrix version).
+target-version = "py311"
 line-length = 120
 
 [per-file-target-version]

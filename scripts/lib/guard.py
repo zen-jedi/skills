@@ -17,7 +17,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -710,7 +710,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
         )
     pre_tree_hash = compute_tree_hash(root, exclude_lcb=True)
     current_head = head_sha(root)
-    started_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    started_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     t0 = time.monotonic()
 
     # pytest: count executed tests from a JUnit report lcb owns, never from stdout (test code controls it).
@@ -748,7 +748,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
                 report_error = str(exc)
 
     duration_ms = round((time.monotonic() - t0) * 1000.0, 3)
-    finished_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    finished_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     post_tree_hash = compute_tree_hash(root, exclude_lcb=True)
     tree_mutated = post_tree_hash != pre_tree_hash
     passed = (proc.returncode == 0) and (not tree_mutated or bool(args.allow_tree_mutation))

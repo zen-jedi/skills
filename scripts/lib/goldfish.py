@@ -13,7 +13,7 @@ import json
 import os
 import stat
 import tempfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -159,7 +159,7 @@ def _handle_goldfish_pack(args: argparse.Namespace) -> int:
     tree_hash = compute_tree_hash(root, exclude_lcb=True)
     bundle: dict[str, Any] = {
         "schema_version": BUNDLE_SCHEMA_VERSION,
-        "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "base_ref": base_ref,
         "head_sha": head_sha(root),
         "tree_hash": tree_hash,
