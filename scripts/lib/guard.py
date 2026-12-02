@@ -9,12 +9,14 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
-from collections.abc import Callable
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
@@ -615,6 +617,29 @@ _PYTHON_BUNDLED_M_RE = re.compile(r"^-[bBdEhiIOPqRsSuvx]*m(.*)$")
 _PYTEST_ENV_OVERRIDES = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
 
 
+@contextmanager
+def _fresh_pycache(root: Path, env: dict[str, str]) -> Iterator[None]:
+    """Point `PYTHONPYCACHEPREFIX` in `env` at a new empty directory outside `root`.
+
+    Python then reads and writes bytecode only there, so a stale `.pyc` in the tree can never
+    stand in for its source, and the run leaves no bytecode in the tree.
+    """
+    tmp = Path(tempfile.mkdtemp(prefix="lcb-pycache-")).resolve()
+    try:
+        if tmp == root.resolve() or root.resolve() in tmp.parents:
+            raise LcbError(
+                f"Temporary directory {tmp} is inside the repository; bytecode must be written outside it. "
+                "Next: set TMPDIR to a directory outside the repository and rerun.",
+                EXIT_CLI_ERROR,
+                code="invalid_tmpdir",
+                details={"tmpdir": str(tmp)},
+            )
+        env["PYTHONPYCACHEPREFIX"] = str(tmp)
+        yield
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _is_pytest_command(argv: list[str]) -> bool:
     """True for `pytest ...`, `py.test ...` and `<python> [-flags] -m pytest ...`."""
     if not argv:
@@ -687,7 +712,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
     tests_executed: int | None = None
     report_error: str | None = None
     # Only pytest gets a report directory, so TMPDIR cannot affect other runners.
-    with fresh_report_path(root) if is_pytest else nullcontext() as report:
+    with _fresh_pycache(root, run_env), fresh_report_path(root) if is_pytest else nullcontext() as report:
         run_argv = with_report(cmd_list, report) if report is not None else cmd_list
         try:
             proc = subprocess.run(
@@ -1289,7 +1314,7 @@ def _run_ci_commands(
         tests_executed: int | None = None
         report_error: str | None = None
         env = dict(base_env)
-        with fresh_report_path(root) if is_pytest else nullcontext() as report:
+        with _fresh_pycache(root, env), fresh_report_path(root) if is_pytest else nullcontext() as report:
             run_argv = list(argv)
             probe: Probe | None = None
             if report is not None:
