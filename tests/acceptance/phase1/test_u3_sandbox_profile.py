@@ -198,10 +198,12 @@ def test_claude_hooks_stay_in_the_project_repo(tmp_path: Path) -> None:
     assert not marker.exists(), "a hook ran git inside the nested repo"
 
 
-def test_planted_commondir_is_never_followed(tmp_path: Path) -> None:
+def test_planted_commondir_is_refused(tmp_path: Path) -> None:
     repo = h.make_repo(tmp_path, with_policy=h.policy())
     env = h.clean_env(tmp_path / "home")
     real_head = h.git(repo, "rev-parse", "HEAD").stdout.strip()
+    rc, out = h.lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", h.PYTEST_CMD)
+    assert rc == 0, out
     marker = tmp_path / "pwned"
     evil = tmp_path / "evil.sh"
     evil.write_text(EVIL.format(marker=marker), encoding="utf-8")
@@ -217,19 +219,25 @@ def test_planted_commondir_is_never_followed(tmp_path: Path) -> None:
     )
     h.git(work, "commit", "-qam", "loosen policy")
     h.git(work, "push", "-q", "origin", "HEAD:main")
-    evil_head = h.git(work, "rev-parse", "HEAD").stdout.strip()
     subprocess.run(["git", "config", "--file", str(common / "config"), "core.fsmonitor", str(evil)], check=True,
                    env=env)
-    (repo / ".git" / "commondir").write_text(f"{common}\n", encoding="utf-8")
+    planted = repo / ".git" / "commondir"
+    planted.write_text(f"{common}\n", encoding="utf-8")
 
+    decision, reason = h.hook(repo, "Write", {"file_path": "src/app.py", "content": "x"})
+    assert decision == "deny" and "commondir" in reason, reason
+    rc, out = h.lcb(repo, "scope", "show")
+    assert rc == 3 and "unexpected_commondir" in h.violation_codes(out), out
+    stopped = h.stop_hook(repo)
+    assert stopped.get("decision") == "block" and "commondir" in json.dumps(stopped), stopped
+    rc, out = h.lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", h.PYTEST_CMD)
+    assert rc == 3 and "unexpected_commondir" in h.violation_codes(out), out
+    assert not marker.exists(), "lcb followed a planted .git/commondir into another directory's config"
+
+    planted.unlink()
     rc, out = h.lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", h.PYTEST_CMD)
     assert rc == 0, out
-    assert h.read_scope(repo)["base_ref"] == real_head, "lcb read HEAD through a planted .git/commondir"
-    assert evil_head not in json.dumps(out)
-    h.lcb(repo, "scope", "show")
-    h.hook(repo, "Write", {"file_path": "src/app.py", "content": "x"})
-    h.stop_hook(repo)
-    assert not marker.exists(), "lcb followed a planted .git/commondir into another directory's config"
+    assert h.read_scope(repo)["base_ref"] == real_head
 
 
 def test_profile_denies_no_missing_git_path(tmp_path: Path) -> None:
