@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -30,10 +30,12 @@ from .git_ops import (
     EXIT_STOP_FOR_HUMAN,
     LcbError,
     compute_tree_hash,
+    git_state_dir,
     head_sha,
     is_test_path,
     is_tool_cache_file,
     json_emit,
+    read_regular_file,
     realpath_in_repo,
     repo_root,
     run_git,
@@ -97,13 +99,9 @@ from .triage import (
     _matches_glob,
     _normalize_rel,
     _utc_now_iso,
-    blocked_on_this_tree,
     clear_scope_record,
-    forget_stop_block,
     read_active_scope,
-    record_stop_block,
     scope_state,
-    stop_tree,
     tamper_next_step,
     write_scope,
 )
@@ -2188,6 +2186,36 @@ def _only_a_human_can_help(violations: list[dict[str, Any]]) -> bool:
     return bool(codes & _HUMAN_ONLY_CODES) and codes <= _HUMAN_ONLY_CODES | {"stale_or_missing_verify_receipt"}
 
 
+_STOP_BLOCK = "stop_block.json"  # in <git-dir>/lcb/, never created by lcb (without scope.json it reads as tampered)
+
+
+def _stop_tree(root: Path) -> str | None:
+    try:
+        return f"{head_sha(root)} {compute_tree_hash(root)}"  # tracked + untracked non-ignored, .lcb excluded
+    except (LcbError, OSError):
+        return None
+
+
+def _swap_stop_record(root: Path, tree: str | None) -> str | None:
+    """Replace lcb's Claude Stop record with `tree` (None or a failed write removes it); return the old one."""
+    try:
+        record = git_state_dir(root) / _STOP_BLOCK
+        if not stat.S_ISDIR(record.parent.lstat().st_mode):
+            return None
+    except (LcbError, OSError):
+        return None
+    old = None
+    with suppress(OSError, UnicodeDecodeError):
+        old = read_regular_file(record).decode()
+    with suppress(LcbError, OSError):
+        if tree is not None:
+            write_state_file(record.parent, _STOP_BLOCK, tree)  # no mkdir: the directory is the base
+            return old
+    with suppress(OSError):
+        record.unlink()  # a symlink is unlinked, never followed
+    return old
+
+
 def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
     pretty = bool(getattr(args, "pretty", False))
     payload, stdin_err = _read_hook_stdin()
@@ -2198,7 +2226,6 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
         )
         return EXIT_OK
     repeat_stop = payload.get("stop_hook_active") is True or payload.get("stopHookActive") is True
-    # The Claude mode decides a repeat stop below: it keeps blocking unless nothing changed or only a human can help.
     if args.mode != "hook-claude-stop" and repeat_stop:
         json_emit({}, pretty=pretty)
         return EXIT_OK
@@ -2221,11 +2248,12 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
         json_emit({}, pretty=pretty)
         return EXIT_OK
 
-    # Claude only: a repeat stop on the tree lcb's own last block saw cannot be helped by another block.
-    tree = stop_tree(root) if args.mode == "hook-claude-stop" and repeat_stop else None
-    if tree is not None and blocked_on_this_tree(root, tree):
+    tree = _stop_tree(root) if args.mode == "hook-claude-stop" and repeat_stop else None
+    if tree is not None and _swap_stop_record(root, tree) == tree:  # unchanged since lcb's own Claude block
         json_emit({}, pretty=pretty)
         return EXIT_OK
+    if args.mode == "hook-claude-stop":
+        _swap_stop_record(root, None)  # the guard runs: only a block on violations below records a tree
 
     try:
         report, code = _evaluate_guard(
@@ -2244,13 +2272,11 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     if code == EXIT_OK or (repeat_stop and _only_a_human_can_help(report["violations"])):
-        if args.mode == "hook-claude-stop":
-            forget_stop_block(root)
         json_emit({}, pretty=pretty)
         return EXIT_OK
 
     if args.mode == "hook-claude-stop":
-        record_stop_block(root, tree if tree is not None else stop_tree(root))
+        _swap_stop_record(root, tree or _stop_tree(root))
     json_emit(
         {"decision": "block", "reason": _stop_reason(report["violations"])},
         pretty=pretty,
