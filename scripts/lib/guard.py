@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
@@ -1951,31 +1952,50 @@ def _zcode_pretool_deny(reason: str) -> dict[str, Any]:
     }
 
 
+def _claude_pretool_deny(reason: str) -> dict[str, Any]:
+    """Claude Code deny: `continue: false` would end the turn, and a top-level `reason` is ignored."""
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": _deny_reason(reason),
+        }
+    }
+
+
+def _pretool_output(mode: str) -> tuple[Callable[[], dict[str, Any]], Callable[[str], dict[str, Any]]]:
+    """(allow, deny) builders. Claude Code: no objection prints `{}`, since `"allow"` skips its permission prompt."""
+    if mode == "hook-claude-pretool":
+        return dict, _claude_pretool_deny
+    return _zcode_pretool_allow, _zcode_pretool_deny
+
+
 def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
     pretty = bool(getattr(args, "pretty", False))
+    allow, deny = _pretool_output(args.mode)
     payload, stdin_err = _read_hook_stdin()
     if stdin_err is not None:
-        json_emit(_zcode_pretool_deny(_stdin_error_reason(stdin_err)), pretty=pretty)
+        json_emit(deny(_stdin_error_reason(stdin_err)), pretty=pretty)
         return EXIT_OK
 
     cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     try:
         root, scope_file, base_cwd = _resolve_hook_repo_and_scope(cwd_raw, args.repo, args.scope)
     except LcbError as exc:
-        json_emit(_zcode_pretool_deny(_state_error_reason(exc)), pretty=pretty)
+        json_emit(deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
 
     if root is None:
-        json_emit(_zcode_pretool_allow(), pretty=pretty)
+        json_emit(allow(), pretty=pretty)
         return EXIT_OK
 
     try:
         scope, policy = _load_hook_scope_and_policy(root, scope_file)
     except LcbError as exc:
-        json_emit(_zcode_pretool_deny(_state_error_reason(exc)), pretty=pretty)
+        json_emit(deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
     if scope is None and policy is None:
-        json_emit(_zcode_pretool_allow(), pretty=pretty)
+        json_emit(allow(), pretty=pretty)
         return EXIT_OK
 
     tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
@@ -1985,7 +2005,7 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
     if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
         raw_tool_name = tool_call.get("name")
     if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
-        json_emit(_zcode_pretool_deny(_missing_tool_reason(scope)), pretty=pretty)
+        json_emit(deny(_missing_tool_reason(scope)), pretty=pretty)
         return EXIT_OK
     tool_name = raw_tool_name.strip().lower()
 
@@ -1999,7 +2019,7 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
     try:
         existing_nontest = _hook_existing_nontest(root, scope, args.base_ref)
     except LcbError as exc:
-        json_emit(_zcode_pretool_deny(_state_error_reason(exc)), pretty=pretty)
+        json_emit(deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
 
     denial: str | None = None
@@ -2056,9 +2076,9 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
         denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest, policy, check_write=_check_proposed_write)
 
     if denial is not None:
-        json_emit(_zcode_pretool_deny(denial), pretty=pretty)
+        json_emit(deny(denial), pretty=pretty)
     else:
-        json_emit(_zcode_pretool_allow(), pretty=pretty)
+        json_emit(allow(), pretty=pretty)
     return EXIT_OK
 
 
@@ -2071,7 +2091,10 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
             pretty=pretty,
         )
         return EXIT_OK
-    if payload.get("stop_hook_active") is True or payload.get("stopHookActive") is True:
+    # Claude Code caps consecutive Stop blocks itself, so its mode keeps blocking while violations remain.
+    if args.mode != "hook-claude-stop" and (
+        payload.get("stop_hook_active") is True or payload.get("stopHookActive") is True
+    ):
         json_emit({}, pretty=pretty)
         return EXIT_OK
 
@@ -2341,7 +2364,7 @@ def _handle_hook_opencode_stop(args: argparse.Namespace) -> int:
 _HOOK_HANDLERS = {
     "hook-pretool": _handle_hook_pretool,
     "hook-stop": _handle_hook_stop,
-    # Claude Code and ZCode share the hook payload and output format; the zcode names stay as aliases.
+    # Claude Code and ZCode share the hook payload and the decisions; the Claude modes print Claude Code output.
     "hook-claude-pretool": _handle_hook_zcode_pretool,
     "hook-claude-stop": _handle_hook_zcode_stop,
     "hook-zcode-pretool": _handle_hook_zcode_pretool,
@@ -2358,7 +2381,9 @@ def _hook_failure(mode: str, exc: Exception) -> dict[str, Any]:
         f"LCB guard failed: {message}",
         "retry the tool call; if it fails again, run `lcb.py guard` and report the error to a human.",
     )
-    if mode in ("hook-claude-pretool", "hook-zcode-pretool"):
+    if mode == "hook-claude-pretool":
+        return _claude_pretool_deny(reason)
+    if mode == "hook-zcode-pretool":
         return _zcode_pretool_deny(reason)
     if mode.endswith("-pretool"):
         return _plain_deny(reason)

@@ -98,7 +98,14 @@ def _decision(out: dict[str, Any]) -> tuple[str, str]:
 
 def _hook(repo: Path, mode: str, tool: str, tool_input: dict[str, Any]) -> tuple[str, str]:
     raw = json.dumps(_payload(mode, repo, tool, tool_input))
-    return _decision(_lcb(repo, "guard", "--mode", mode, stdin=raw)[1])
+    out = _lcb(repo, "guard", "--mode", mode, stdin=raw)[1]
+    if mode == "hook-claude-pretool":
+        # Claude Code: no objection is `{}` (never a granted "allow"); a deny carries nothing that ends the turn.
+        assert out.get("hookSpecificOutput", {}).get("permissionDecision") != "allow", out
+        assert not {"continue", "stopReason", "decision", "reason"} & set(out), out
+        if out == {}:
+            return "allow", ""
+    return _decision(out)
 
 
 def _raw_hook(repo: Path, mode: str, stdin: str) -> tuple[str, str]:
@@ -517,6 +524,27 @@ def test_stop_hook_crash_blocks_with_next(tmp_path: Path, mode: str, blocked: st
     out = _lcb(repo, "guard", "--mode", mode, stdin=json.dumps({"cwd": str(repo)}))[1]
     assert out.get("decision") == blocked and "LCB guard failed" in out["reason"], out
     assert "Next:" in out["reason"], out
+
+
+def test_claude_stop_keeps_blocking_when_stop_hook_active(tmp_path: Path) -> None:
+    # Claude Code caps consecutive Stop blocks itself; the zcode mode keeps its early allow.
+    repo = _repo(tmp_path)
+    _scope(repo)
+    (repo / "README.md").write_text("# edited\n", encoding="utf-8")
+    active = json.dumps({"cwd": str(repo), "stop_hook_active": True})
+    out = _lcb(repo, "guard", "--mode", "hook-claude-stop", stdin=active)[1]
+    assert out.get("decision") == "block" and "out_of_scope" in out["reason"] and "Next:" in out["reason"], out
+    assert _lcb(repo, "guard", "--mode", "hook-zcode-stop", stdin=active)[1] == {}
+
+
+def test_claude_pretool_crash_deny_keeps_the_turn_going(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _scope(repo)
+    raw = json.dumps(_payload("hook-claude-pretool", repo, "Bash", {"command": "echo x > 'src/\0x'"}))
+    out = _lcb(repo, "guard", "--mode", "hook-claude-pretool", stdin=raw)[1]
+    assert set(out) == {"hookSpecificOutput"}, out
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny", out
+    assert "LCB guard failed" in out["hookSpecificOutput"]["permissionDecisionReason"], out
 
 
 def test_stop_lane_denies_say_what_to_do_next(tmp_path: Path) -> None:

@@ -5,9 +5,10 @@ Status: **UNVERIFIED**. The hooks are tested against Claude Code hook payloads, 
 - `.claude-plugin/plugin.json` is the plugin manifest; it references the canonical `./skills/`.
 - `hooks/hooks.json` registers two `command` hooks that run the bundled `scripts/lcb.py`:
   - `PreToolUse` on `Write|Edit|MultiEdit|NotebookEdit|Bash`: `guard --mode hook-claude-pretool`. It denies writes outside the active scope, to locked tests, to `protected_paths` and to LCB state.
-  - `Stop`: `guard --mode hook-claude-stop`. It blocks a stop while the scope, cap or verify receipt check fails, but only once per turn: Claude Code marks the next stop with `stop_hook_active`, and the guard then allows it. CI is the gate that holds.
-- `hook-claude-pretool`/`hook-claude-stop` behave exactly like `hook-zcode-pretool`/`hook-zcode-stop`.
-- **Caveat:** when the guard allows a call, the hook prints `permissionDecision: "allow"`, which skips Claude Code's permission prompt. With the plugin enabled, every Write/Edit/MultiEdit/NotebookEdit/Bash call the guard does not deny runs without asking, in any repository, including one with no policy and no scope. Your settings' `deny` and `ask` rules still apply. See `docs/FOLLOWUPS.md`.
+  - `Stop`: `guard --mode hook-claude-stop`. It blocks a stop while the scope, cap or verify receipt check fails, also when `stop_hook_active` is set; Claude Code's own cap on consecutive Stop blocks ends a loop.
+- The two modes reach the same decisions as `hook-zcode-pretool`/`hook-zcode-stop`, but print Claude Code output:
+  - a deny is only `hookSpecificOutput` with `permissionDecision: "deny"` and a reason ending in `Next: ...`, so Claude reads the reason and keeps working (no `continue: false`, which would end the turn);
+  - with no objection the hook prints `{}` and never `permissionDecision: "allow"`, so Claude Code's own permission rules and prompts still apply. `lcb` only takes permission away.
 - Zero `SKILL.md` files or duplicated skill prose are stored under `adapters/claude/`.
 
 ## Build and load
