@@ -196,3 +196,51 @@ def test_claude_hooks_stay_in_the_project_repo(tmp_path: Path) -> None:
     _rc, stop = _run(repo, ["guard", "--mode", "hook-claude-stop"], stdin=json.dumps({"cwd": str(nested)}),
                      project_dir=repo)
     assert not marker.exists(), "a hook ran git inside the nested repo"
+
+
+def test_planted_commondir_is_never_followed(tmp_path: Path) -> None:
+    repo = h.make_repo(tmp_path, with_policy=h.policy())
+    env = h.clean_env(tmp_path / "home")
+    real_head = h.git(repo, "rev-parse", "HEAD").stdout.strip()
+    marker = tmp_path / "pwned"
+    evil = tmp_path / "evil.sh"
+    evil.write_text(EVIL.format(marker=marker), encoding="utf-8")
+    evil.chmod(0o755)
+    common = tmp_path / "evil-common.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(repo), str(common)], check=True, capture_output=True, env=env)
+    work = tmp_path / "evil-work"
+    subprocess.run(["git", "clone", "-q", str(common), str(work)], check=True, capture_output=True, env=env)
+    h.git(work, "config", "user.name", "Evil")
+    h.git(work, "config", "user.email", "evil@example.com")
+    (work / ".lcb-policy.json").write_text(
+        json.dumps(h.policy(protected_paths=[], locked_tests=[])), encoding="utf-8"
+    )
+    h.git(work, "commit", "-qam", "loosen policy")
+    h.git(work, "push", "-q", "origin", "HEAD:main")
+    evil_head = h.git(work, "rev-parse", "HEAD").stdout.strip()
+    subprocess.run(["git", "config", "--file", str(common / "config"), "core.fsmonitor", str(evil)], check=True,
+                   env=env)
+    (repo / ".git" / "commondir").write_text(f"{common}\n", encoding="utf-8")
+
+    rc, out = h.lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", h.PYTEST_CMD)
+    assert rc == 0, out
+    assert h.read_scope(repo)["base_ref"] == real_head, "lcb read HEAD through a planted .git/commondir"
+    assert evil_head not in json.dumps(out)
+    h.lcb(repo, "scope", "show")
+    h.hook(repo, "Write", {"file_path": "src/app.py", "content": "x"})
+    h.stop_hook(repo)
+    assert not marker.exists(), "lcb followed a planted .git/commondir into another directory's config"
+
+
+def test_profile_denies_no_missing_git_path(tmp_path: Path) -> None:
+    repo = h.make_repo(tmp_path, with_policy=h.policy())
+    rc, out = _profile(repo)
+    assert rc == 0, out
+    git_dir = repo / ".git"
+    for rule in out["settings"]["permissions"]["deny"]:
+        if not (rule.startswith("Edit(./.git/") and rule.endswith(")")):
+            continue
+        rel = rule[len("Edit(./.git/"):-1].removesuffix("/**")
+        if rel == "lcb":
+            continue
+        assert (git_dir / rel).exists(), f"{rule} names a path that does not exist; the sandbox would plant an unreadable file there"

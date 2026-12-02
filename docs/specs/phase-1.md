@@ -100,6 +100,7 @@ An annotated tag in the checkout whose first message line is `lcb-approve <id>` 
   - `triage` and `scope` are pinned by the profile pattern and `ambiguous_repo`.
   The profiled repository's own `.git/config` is OS-denied to the agent.
 - The profile's deny list also holds `Edit(./.git/config)` and `Edit(./.git/hooks/**)`, plus the same for each linked worktree's git dir when the repository is one.
+- The profile denies no path inside the git dir that does not exist when the profile is generated, other than `<git-dir>/lcb`. On Linux the sandbox blocks a missing denied path by placing an unreadable file there. A denied `.git/commondir`, `.git/gitdir` or `.git/config.worktree` therefore breaks every git command inside the sandbox, `verify` included (found in the live check). Instead, every git call `lcb` makes sets `GIT_DIR` and `GIT_COMMON_DIR` to the repository's own git directories, found without reading any file the agent can write, so a planted `.git/commondir` is never followed.
 - `adapters/claude/README.md` explains how to merge the profile into `.claude/settings.json`, install `bubblewrap` and `socat` on Linux, and confirm it in `/sandbox`.
 
 **May touch.** New `scripts/lib/sandbox.py`, `scripts/lcb.py`, `scripts/lib/guard.py`, `scripts/lib/git_ops.py`, `scripts/lib/triage.py`, `scripts/lib/policy.py`, `adapters/claude/README.md`, `scripts/lib/README.md`, `tests/unit/`.
