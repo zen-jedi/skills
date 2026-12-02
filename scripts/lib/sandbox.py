@@ -23,6 +23,7 @@ from .git_ops import (
     json_emit,
     repo_root,
     run_git,
+    worktree_index_dir,
 )
 from .policy import POLICY_PATH, read_policy_at
 from .triage import SCOPE_REL, _normalize_rel
@@ -341,6 +342,10 @@ def _git_config_rules(root: Path, git_dir: Path) -> list[str]:
             rules.append(_edit_tree_rule(root, d / "hooks"))
     if (root / ".git").is_file():  # a linked worktree's gitfile names its git dir
         rules.append(_edit_rule(root, root / ".git"))
+        # Its git dir comes from `lcb worktree create`'s record and index (`git_ops.git_dirs`); both exist here.
+        for record_dir in (common / "lcb", worktree_index_dir()):
+            if record_dir is not None and os.path.lexists(record_dir):
+                rules.append(_edit_tree_rule(root, record_dir))
     return rules
 
 

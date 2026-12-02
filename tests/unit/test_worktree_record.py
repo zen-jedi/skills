@@ -44,7 +44,10 @@ def made(tmp_path: Path, clean_home: Path, monkeypatch: pytest.MonkeyPatch) -> t
 def test_create_records_path_and_git_dir(made: tuple[Path, Path, Path]) -> None:
     repo, wt, record = made
     own = (repo / ".git" / "worktrees" / "beta").resolve()
-    assert json.loads(record.read_text(encoding="utf-8")) == {"path": str(wt), "git_dir": str(own)}
+    st = own.lstat()
+    assert json.loads(record.read_text(encoding="utf-8")) == {
+        "path": str(wt), "git_dir": str(own), "git_dir_id": f"{st.st_dev}:{st.st_ino}"
+    }
     index = worktree_index_dir()
     assert index is not None
     entry = json.loads((index / f"{worktree_key(wt)}.json").read_text(encoding="utf-8"))
@@ -110,3 +113,47 @@ def test_a_plain_git_worktree_is_refused(tmp_path: Path, run_lcb: Runner) -> Non
     git_run(repo, "worktree", "add", "-q", str(wt))
     rc, out = _lcb(run_lcb, wt, "scope", "show")
     assert rc == 3 and out.get("code") == "foreign_git_dir" and "lcb.py worktree create" in out["error"], out
+
+
+def test_a_worktree_profile_denies_the_record_that_chooses_its_git_dir(made: tuple[Path, Path, Path]) -> None:
+    from lib import sandbox
+
+    repo, wt, _record = made
+    deny = sandbox.build_profile(wt)["permissions"]["deny"]
+    index = worktree_index_dir()
+    assert index is not None
+    assert f"Edit(/{(repo / '.git' / 'lcb').resolve()}/**)" in deny, deny
+    assert f"Edit(/{index}/**)" in deny, deny
+
+
+def test_a_plain_worktree_reusing_a_removed_one_s_path_is_refused(
+    made: tuple[Path, Path, Path], run_lcb: Runner
+) -> None:
+    repo, wt, record = made
+    git_run(repo, "worktree", "remove", str(wt))  # plain git: lcb's record stays behind
+    git_run(repo, "worktree", "add", "-q", str(wt))  # same path, same admin dir name
+    assert record.is_file()
+    rc, out = _lcb(run_lcb, wt, "scope", "show")
+    assert rc == 3 and out.get("code") == "foreign_git_dir", out
+
+
+def test_a_worktree_that_cannot_be_recorded_is_rolled_back(tmp_path: Path, run_lcb: Runner, clean_home: Path) -> None:
+    repo = _repo(tmp_path)
+    blocker = clean_home / ".local" / "state" / "lcb" / "worktrees"
+    blocker.parent.mkdir(parents=True)
+    blocker.write_text("not a directory\n", encoding="utf-8")  # the index cannot be written
+    rc, out = _lcb(run_lcb, repo, "worktree", "create", "gamma")
+    assert rc == 3 and out.get("code") == "worktree_record_failed", out
+    assert out["details"]["rolled_back"] is True and "Next:" in out["error"], out
+    assert not Path(out["details"]["path"]).exists()
+    assert git_run(repo, "branch", "--list", "lcb/gamma").stdout.strip() == ""
+    assert not (repo / ".git" / "worktrees" / f"{repo.name}-gamma").exists()
+
+
+def test_create_without_a_usable_home_makes_nothing(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    res = run_lcb("--repo", str(repo), "worktree", "create", "delta", env={"HOME": "relative/home"})
+    out = json.loads(res.stdout)
+    assert res.returncode == 2 and out.get("code") == "no_worktree_index", out
+    assert git_run(repo, "branch", "--list", "lcb/delta").stdout.strip() == ""
+    assert not (repo.parent / ".lcb-worktrees").exists()

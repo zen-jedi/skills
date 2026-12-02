@@ -194,6 +194,8 @@ def _recorded_worktree_git_dirs(top: Path) -> tuple[Path, Path]:
     own = Path(raw_own) if isinstance(raw_own, str) else None
     if own is None or own != common / "worktrees" / own.name or not _is_real_dir(own):
         raise _foreign_git_dir(top, f"the worktree record under {common / 'lcb'} does not name its git dir")
+    if record.get("git_dir_id") != _dir_id(own):  # a plain `git worktree add` reusing the name gets a new dir
+        raise _foreign_git_dir(top, f"{own} is not the git dir `lcb worktree create` recorded for it")
     try:
         backlink = Path(read_regular_file(own / "gitdir").decode("utf-8").strip())
     except (OSError, UnicodeDecodeError):
@@ -201,6 +203,14 @@ def _recorded_worktree_git_dirs(top: Path) -> tuple[Path, Path]:
     if backlink is None or not backlink.is_absolute() or backlink.resolve() != top / ".git":
         raise _foreign_git_dir(top, f"{own / 'gitdir'} does not name {top / '.git'}")
     return own, common
+
+
+def _dir_id(path: Path) -> str | None:
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    return f"{st.st_dev}:{st.st_ino}"
 
 
 def record_worktree(top: Path, own: Path, common: Path) -> None:
@@ -211,19 +221,21 @@ def record_worktree(top: Path, own: Path, common: Path) -> None:
                        code="no_worktree_index", details={"path": str(top)})
     key = worktree_key(top)
     write_state_file(common, f"lcb/{WORKTREE_RECORDS}/{key}.json",
-                     json.dumps({"path": str(top), "git_dir": str(own)}, sort_keys=True) + "\n")
+                     json.dumps({"path": str(top), "git_dir": str(own), "git_dir_id": _dir_id(own)},
+                                sort_keys=True) + "\n")
     index.mkdir(parents=True, exist_ok=True)
     write_state_file(index, f"{key}.json", json.dumps({"path": str(top), "git_common_dir": str(common)},
                                                       sort_keys=True) + "\n")
 
 
 def forget_worktree(top: Path, common: Path) -> None:
-    """Drop the record and index entry of a removed worktree (a missing one is fine)."""
+    """Drop the record and index entry of a removed worktree. Best effort: a record left behind matches no
+    later worktree at that path, since it names the removed git dir's identity (`git_dir_id`)."""
     index, key = worktree_index_dir(), worktree_key(top)
     for path in (common / "lcb" / WORKTREE_RECORDS / f"{key}.json", *([index / f"{key}.json"] if index else [])):
         try:
             path.unlink()
-        except FileNotFoundError:
+        except OSError:
             pass
 
 
