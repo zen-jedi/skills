@@ -16,7 +16,7 @@
 
 - **Deny.** The output is only `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "... Next: ..."}}`. It has no `continue`, `stopReason`, top-level `decision` or `reason`, so Claude reads the reason and keeps working instead of ending the turn.
 - **No objection.** The output carries no permission decision at all (empty or `{}`), so Claude Code's own permission rules and prompts still apply. `lcb` can only take permission away; it never grants it.
-- **Stop.** The hook blocks whenever the guard finds violations, including when `stop_hook_active` is true. Claude Code's own cap on consecutive Stop blocks prevents loops.
+- **Stop.** The hook blocks whenever the guard finds violations, including when `stop_hook_active` is true. There is one exception. Suppose a `stop_for_human` or `scope_state_tampered` violation is present and every other violation is `stale_or_missing_verify_receipt`. Then only a human can move things on, so after the first block has told the agent to ask a human, a repeat stop (`stop_hook_active` true) is let through. Any violation the agent can undo itself (`out_of_scope`, `locked_test_modified`, `protected_path_modified`, the file cap, and so on) keeps blocking. Claude Code's own cap on consecutive Stop blocks prevents loops.
 
 ### Sandbox profile
 

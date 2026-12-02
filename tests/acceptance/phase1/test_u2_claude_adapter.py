@@ -133,3 +133,18 @@ def test_bundled_hooks_enforce_the_policy(bundle: Path, tmp_path: Path) -> None:
     h.write(repo, "README.md", "# out of scope\n")
     stopped = _run_hook(_command("Stop"), bundle, repo, {"cwd": str(repo)})
     assert stopped.get("decision") == "block", stopped
+
+
+def test_claude_stop_lets_a_repeat_through_when_only_a_human_can_help(tmp_path: Path) -> None:
+    repo = h.make_repo(tmp_path, with_policy=h.policy())
+    rc, out = h.lcb(repo, "triage", "--targets", "migrations/001.sql", "--verification-cmd", h.PYTEST_CMD)
+    assert rc == 4, out
+    first = _claude(repo, "hook-claude-stop", {"cwd": str(repo), "stop_hook_active": False})
+    assert first.get("decision") == "block", first
+    assert "human" in str(first.get("reason", "")).lower(), first
+    repeat = _claude(repo, "hook-claude-stop", {"cwd": str(repo), "stop_hook_active": True})
+    assert repeat.get("decision") != "block", repeat
+
+    h.write(repo, "README.md", "# an edit the agent can revert\n")
+    repeat = _claude(repo, "hook-claude-stop", {"cwd": str(repo), "stop_hook_active": True})
+    assert repeat.get("decision") == "block", repeat
