@@ -225,11 +225,11 @@ def test_planted_commondir_is_refused(tmp_path: Path) -> None:
     planted.write_text(f"{common}\n", encoding="utf-8")
 
     decision, reason = h.hook(repo, "Write", {"file_path": "src/app.py", "content": "x"})
-    assert decision == "deny" and "commondir" in reason, reason
+    assert decision == "deny" and "unexpected_commondir" in reason, reason
     rc, out = h.lcb(repo, "scope", "show")
     assert rc == 3 and "unexpected_commondir" in h.violation_codes(out), out
     stopped = h.stop_hook(repo)
-    assert stopped.get("decision") == "block" and "commondir" in json.dumps(stopped), stopped
+    assert stopped.get("decision") == "block" and "unexpected_commondir" in json.dumps(stopped), stopped
     rc, out = h.lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", h.PYTEST_CMD)
     assert rc == 3 and "unexpected_commondir" in h.violation_codes(out), out
     assert not marker.exists(), "lcb followed a planted .git/commondir into another directory's config"
@@ -252,3 +252,30 @@ def test_profile_denies_no_missing_git_path(tmp_path: Path) -> None:
         if rel == "lcb":
             continue
         assert (git_dir / rel).exists(), f"{rule} names a path that does not exist; the sandbox would plant an unreadable file there"
+
+
+def test_profile_creates_a_missing_hooks_dir(tmp_path: Path) -> None:
+    repo = h.make_repo(tmp_path, with_policy=h.policy())
+    shutil.rmtree(repo / ".git" / "hooks", ignore_errors=True)
+    rc, out = _profile(repo)
+    assert rc == 0, out
+    assert (repo / ".git" / "hooks").is_dir()
+    assert "Edit(./.git/hooks/**)" in out["settings"]["permissions"]["deny"]
+
+
+def test_worktree_at_a_custom_path_is_recognised(tmp_path: Path) -> None:
+    repo = h.make_repo(tmp_path, with_policy=h.policy())
+    custom = tmp_path / "custom"
+    rc, out = h.lcb(repo, "worktree", "create", "beta", "--path", str(custom))
+    assert rc == 0, out
+    rc, out = h.lcb(custom, "triage", "--targets", "src/app.py", "--verification-cmd", h.PYTEST_CMD)
+    assert rc == 0, out
+    assert h.read_scope(custom)["base_ref"] == h.git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    admin = [p for p in (repo / ".git" / "worktrees").iterdir() if (p / "commondir").exists()]
+    assert len(admin) == 1, admin
+    other = tmp_path / "other.git"
+    h.git(tmp_path, "init", "-q", "--bare", str(other))
+    (admin[0] / "commondir").write_text(f"{other}\n", encoding="utf-8")
+    rc, out = h.lcb(custom, "scope", "show")
+    assert rc == 3 and "unexpected_commondir" in h.violation_codes(out), out

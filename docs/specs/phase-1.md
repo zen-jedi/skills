@@ -104,6 +104,9 @@ An annotated tag in the checkout whose first message line is `lcb-approve <id>` 
   - `lcb` finds the repository's git dir without reading any file the agent can write (for a linked worktree made by `lcb worktree`, from its own record under `<git-dir>/lcb`);
   - a `commondir` file in the main git dir, or one in a linked worktree's git dir that does not resolve to the main git dir, is refused: the CLI exits 3 with `unexpected_commondir`, hooks deny, Stop blocks, and the `Next:` hint tells a human to inspect and remove the file;
   - the check runs before the first git call of every `lcb` invocation and again after its last git read, so a file planted in between still refuses the result.
+  - the deny or block reason names `unexpected_commondir`.
+- `sandbox-profile` creates `<git-dir>/hooks` (an empty directory, as `git init` does) when it is missing, so `Edit(./.git/hooks/**)` stays in the deny list and the agent cannot plant a hook that a human's git later runs outside the sandbox.
+- `lcb worktree create` records each worktree it makes (its path and its admin dir under `<git-dir>/worktrees`) under `<git-dir>/lcb`, whether or not `--path` is given. A linked worktree is recognised from that record only; a `.git` file with no record is refused with `foreign_git_dir`. U3 may change `scripts/lib/worktree.py` for this.
 - `adapters/claude/README.md` explains how to merge the profile into `.claude/settings.json`, install `bubblewrap` and `socat` on Linux, and confirm it in `/sandbox`.
 
 **May touch.** New `scripts/lib/sandbox.py`, `scripts/lcb.py`, `scripts/lib/guard.py`, `scripts/lib/git_ops.py`, `scripts/lib/triage.py`, `scripts/lib/policy.py`, `adapters/claude/README.md`, `scripts/lib/README.md`, `tests/unit/`.
