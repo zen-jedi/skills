@@ -325,6 +325,6 @@ def test_lcb_writes_state_files_only_under_lcb(tmp_path: Path, run_lcb: Runner) 
 
 
 @pytest.fixture
-def temp_worktree(temp_repo: Path) -> Path:
+def temp_worktree(temp_repo: Path, clean_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Overrides the shared fixture with a worktree lcb accepts (P1.U3, see `lcb_worktree`)."""
-    return lcb_worktree(temp_repo, "feature", "-b", "lcb/feature")
+    return lcb_worktree(monkeypatch, clean_home, temp_repo, "feature")

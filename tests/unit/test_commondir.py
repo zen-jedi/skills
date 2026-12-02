@@ -11,14 +11,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from lcb_worktree import lcb_worktree
 
 import lcb
-from conftest import git_run, init_git_repo
+from conftest import init_git_repo
 from lib import guard
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
-# Only the refusal says this; "commondir" alone also matches the tmp path pytest names after the test.
-REFUSED = "git follows it to read refs"
+# The refusal names its code; "commondir" alone also matches the tmp path pytest names after the test.
+REFUSED = "unexpected_commondir: "
 POLICY = {"schema_version": "1.0", "verify_commands": [["pytest"]], "ci_commands": [["pytest"]],
           "protected_paths": ["migrations/**"], "locked_tests": [], "approvers": []}
 
@@ -57,10 +58,11 @@ def test_main_git_dir_commondir_is_refused_everywhere(tmp_path: Path, run_lcb: R
         assert out.get("decision") == "block" and REFUSED in out["reason"], (mode, out)
 
 
-def test_linked_worktree_commondir_must_name_the_main_git_dir(tmp_path: Path, run_lcb: Runner) -> None:
+def test_linked_worktree_commondir_must_name_the_main_git_dir(
+    tmp_path: Path, run_lcb: Runner, clean_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     repo = _repo(tmp_path)
-    wt = repo.parent / ".lcb-worktrees" / f"{repo.name}-wt"
-    git_run(repo, "worktree", "add", "-q", str(wt))
+    wt = lcb_worktree(monkeypatch, clean_home, repo, "wt", path=tmp_path / "anywhere" / "wt")
     own = repo / ".git" / "worktrees" / wt.name
     assert (own / "commondir").read_text(encoding="utf-8").strip() == "../.."
     assert _triage(run_lcb, wt)[0] == 0

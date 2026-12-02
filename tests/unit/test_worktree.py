@@ -50,16 +50,10 @@ def test_worktree_create_positional_and_flag_and_status(run_lcb, tmp_path: Path)
     (wt1 / ".lcb").mkdir()
     (wt1 / ".lcb" / "scope.json").write_text('{"lane":"wave"}\n', encoding="utf-8")
 
-    # A worktree outside `.lcb-worktrees/` has a git dir lcb can only learn from its agent-writable .git file:
-    # status fails closed while it exists (P1.U3), and works again once it is gone.
     st = run_lcb("--repo", str(repo), "worktree", "status")
-    assert st.returncode == EXIT_POLICY_FAIL and json.loads(st.stdout)["code"] == "foreign_git_dir", st.stdout
-    git_run(repo, "worktree", "remove", str(custom_wt))
-
-    st = run_lcb("--repo", str(repo), "worktree", "status")
-    assert st.returncode == EXIT_OK, st.stdout
+    assert st.returncode == EXIT_OK
     wt_list = json.loads(st.stdout)["worktrees"]
-    assert len(wt_list) == 2
+    assert len(wt_list) == 3
 
     main_entry = next(item for item in wt_list if item["is_main"])
     assert Path(main_entry["path"]) == repo
@@ -75,7 +69,9 @@ def test_worktree_create_positional_and_flag_and_status(run_lcb, tmp_path: Path)
     assert len(json.loads(st_one.stdout)["worktrees"]) == 1
 
 
-def test_worktree_land_check_and_safe_remove(run_lcb, tmp_path: Path) -> None:
+def test_worktree_land_check_and_safe_remove(run_lcb, tmp_path: Path, clean_home: Path, monkeypatch) -> None:
+    # This process computes the worktree's tree hash below: it must see the worktree index `run_lcb` writes (P1.U3).
+    monkeypatch.setenv("HOME", str(clean_home))
     repo = init_git_repo(tmp_path / "land-repo", files={"README.md": "# test\n", "src/mod.py": "v = 1\n"})
 
     # Create worktree via CLI

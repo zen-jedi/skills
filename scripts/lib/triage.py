@@ -21,6 +21,7 @@ from .git_ops import (
     EXIT_OK,
     EXIT_POLICY_FAIL,
     EXIT_STOP_FOR_HUMAN,
+    WORKTREE_RECORDS,
     LcbError,
     git_state_dir,
     head_sha,
@@ -1454,9 +1455,14 @@ def _read_legacy_scope(root: Path) -> dict[str, Any] | None:
         return {}
 
 
+# Kept in `<git-dir>/lcb/` beside the scope record, and not part of it.
+_NOT_SCOPE_RECORD = frozenset({WORKTREE_RECORDS, "stop_block.json"})
+
+
 def _read_record(record_dir: Path) -> tuple[bool, bytes | None, str | None]:
     """(recorded, record bytes, problem). An existing record directory without its file is a missing
-    record (tampered); only `clear_scope_record` removes the directory itself."""
+    record (tampered); only `clear_scope_record` removes the directory itself. A directory that holds only
+    `lcb worktree create`'s worktree records (and the Claude Stop record) has no scope recorded."""
     try:
         mode = record_dir.lstat().st_mode
     except FileNotFoundError:
@@ -1466,6 +1472,12 @@ def _read_record(record_dir: Path) -> tuple[bool, bytes | None, str | None]:
     if not stat.S_ISDIR(mode):
         return True, None, f"the scope record directory {record_dir} is a symlink or not a directory"
     record_file = record_dir / RECORD_FILE
+    try:
+        entries = set(os.listdir(record_dir))
+    except OSError as exc:
+        return True, None, f"the scope record {record_dir} cannot be read ({exc})"
+    if WORKTREE_RECORDS in entries and entries <= _NOT_SCOPE_RECORD:
+        return False, None, None
     try:
         return True, read_regular_file(record_file), None
     except FileNotFoundError:
@@ -1579,17 +1591,28 @@ def write_scope(root: Path, text: str, *, record: bool) -> Path:
 
 
 def clear_scope_record(root: Path) -> None:
-    """Remove `<git-dir>/lcb/` (a symlink there is unlinked, never followed)."""
+    """Remove the scope record in `<git-dir>/lcb/` (a symlink there is unlinked, never followed).
+
+    `lcb worktree create`'s worktree records stay; the directory goes when nothing else is left in it.
+    """
     recheck_git_dirs()  # never lift a scope on git reads a planted `commondir` redirected
     record_dir = git_state_dir(root)
     try:
         mode = record_dir.lstat().st_mode
     except FileNotFoundError:
         return
-    if stat.S_ISDIR(mode):
-        shutil.rmtree(record_dir)
-    else:
+    if not stat.S_ISDIR(mode):
         record_dir.unlink()
+        return
+    for entry in os.scandir(record_dir):
+        if entry.name == WORKTREE_RECORDS and entry.is_dir(follow_symlinks=False):
+            continue
+        if entry.is_dir(follow_symlinks=False):
+            shutil.rmtree(entry.path)
+        else:
+            os.unlink(entry.path)
+    if not os.listdir(record_dir):
+        record_dir.rmdir()
 
 
 def _guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[str, Any] | None:

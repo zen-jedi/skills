@@ -164,6 +164,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             pretty=pretty,
         )
         return EXIT_INTERNAL
+    finally:
+        forget_git_dirs()  # the recheck covers one invocation; in-process callers run several
 
 
 if __name__ == "__main__":

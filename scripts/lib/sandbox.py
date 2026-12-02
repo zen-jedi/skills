@@ -327,6 +327,10 @@ def _git_config_rules(root: Path, git_dir: Path) -> list[str]:
     raw = res.stdout.strip()
     common = (root / raw).resolve() if res.returncode == 0 and raw else git_dir
     rules: list[str] = []
+    # Git runs hooks from the common dir: create a missing one empty, as `git init` does, so its deny stays and
+    # the agent cannot plant a hook that a human's own git later runs outside the sandbox.
+    if not os.path.lexists(common / "hooks"):
+        (common / "hooks").mkdir(mode=0o755)
     # Only paths that exist now: Linux's sandbox blocks a missing denied path by planting an unreadable file
     # there, which breaks every git command inside it. lcb never needs a missing `commondir` or `gitdir`
     # denied, since it pins its git dirs through GIT_DIR/GIT_COMMON_DIR (`git_ops.git_dirs`).

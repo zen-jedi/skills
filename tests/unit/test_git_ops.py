@@ -392,6 +392,6 @@ def test_git_comes_from_system_directories_not_path(tmp_path: Path, monkeypatch:
 
 
 @pytest.fixture
-def temp_worktree(temp_repo: Path) -> Path:
+def temp_worktree(temp_repo: Path, clean_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Overrides the shared fixture with a worktree lcb accepts (P1.U3, see `lcb_worktree`)."""
-    return lcb_worktree(temp_repo, "feature", "-b", "lcb/feature")
+    return lcb_worktree(monkeypatch, clean_home, temp_repo, "feature")
