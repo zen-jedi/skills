@@ -5,30 +5,37 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-from .git_ops import EXIT_CLI_ERROR, EXIT_POLICY_FAIL, GIT_SAFETY_ARGS, LcbError, run_git
+from .git_ops import (
+    EXIT_CLI_ERROR,
+    EXIT_POLICY_FAIL,
+    GIT_SAFETY_ARGS,
+    LcbError,
+    bin_search_path,
+    run_git,
+    system_binary,
+)
 from .triage import _normalize_rel
 
 APPROVAL_PREFIX = "lcb-approve"
-# Binaries that judge a signature come from system directories, never the caller's PATH (a fake
-# ssh-keygen or git earlier on PATH could print a good result). Windows keeps the PATH lookup.
-_SYSTEM_BIN_PATH = os.pathsep.join(("/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"))
 _SSH_SIG_BEGIN = "-----BEGIN SSH SIGNATURE-----"
 _OTHER_SIG_BEGINS = ("-----BEGIN PGP SIGNATURE-----", "-----BEGIN PGP MESSAGE-----", "-----BEGIN SIGNED MESSAGE-----")
 # Ambient git config or repo redirection from the environment must not change how a signature is checked.
 _GIT_ENV_DROP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG")
 
 
-def approval_id(base_ref: str, targets: Iterable[str], stop_criteria: Iterable[str]) -> str:
+def approval_id(base_ref: str, targets: Iterable[str], stop_criteria: Iterable[str], *, tampered: bool = False) -> str:
     """Request id: the scope's base_ref, its sorted, de-duplicated targets and the sorted stop criteria
-    it triggered, so a signature approves exactly the stop the human was shown."""
-    payload = [base_ref, sorted({_normalize_rel(t) for t in targets}), sorted(set(stop_criteria))]
+    it triggered, so a signature approves exactly the stop the human was shown. `tampered` marks the
+    release of a tampered scope, so a tag signed for the original stop cannot release it."""
+    payload: list[Any] = [base_ref, sorted({_normalize_rel(t) for t in targets}), sorted(set(stop_criteria))]
+    if tampered:
+        payload.append("tampered")
     data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(b"lcb-approval-v2\0" + data).hexdigest()
 
@@ -48,13 +55,14 @@ def _str_list(value: Any) -> list[str] | None:
 def scope_request_id(scope: dict[str, Any]) -> str:
     """The id of the request that created `scope` (base_ref, targets, stop criteria); "" when unknown.
 
-    A scope without `stop_criteria_triggered` (written before the field existed) counts as none.
+    A scope without `stop_criteria_triggered` (written before the field existed) counts as none. A tampered
+    scope gets its own id (the `tampered` marker), so releasing it always takes a fresh signature.
     """
     base, targets = scope.get("base_ref"), _str_list(scope.get("targets"))
     criteria = _str_list(scope.get("stop_criteria_triggered", []))
     if not isinstance(base, str) or targets is None or criteria is None:
         return ""
-    return approval_id(base, targets, criteria)
+    return approval_id(base, targets, criteria, tampered=bool(scope.get("tampered")))
 
 
 def ci_approval_id(base_sha: str, entries: dict[str, str]) -> str:
@@ -188,10 +196,10 @@ def _check_message(raw: str, tag: str, expected_id: str) -> None:
 
 
 def _verify_signature(root: Path, sha: str, approvers: list[str], tag: str, expected_id: str) -> None:
-    search = None if os.name == "nt" else _SYSTEM_BIN_PATH
-    keygen, git = shutil.which("ssh-keygen", path=search), shutil.which("git", path=search)
+    # Binaries that judge a signature come from system directories (`system_binary`), never PATH.
+    keygen, git = system_binary("ssh-keygen"), system_binary("git")
     if keygen is None or git is None:
-        raise _invalid(tag, f"ssh-keygen and git must be installed in {search or 'PATH'}", expected_id)
+        raise _invalid(tag, f"ssh-keygen and git must be installed in {bin_search_path()}", expected_id)
     lines = [line.strip() for line in approvers if line.strip() and "\n" not in line and "\r" not in line]
     if not lines:
         raise _invalid(tag, "the policy lists no approvers", expected_id)

@@ -42,7 +42,7 @@ _NEXT_LCB_STATE = (
 )
 _NEXT_STOP = (
     "stop editing and ask a human to review the stop: they sign the approval_request from "
-    "`lcb.py triage --dry-run` (`git tag -s -m \"lcb-approve <id>\" <tag>`), then run "
+    "`lcb.py scope show` (`git tag -s -m \"lcb-approve <id>\" <tag>`), then run "
     "`lcb.py triage --approval <tag>`, or `lcb.py scope release --approval <tag>`."
 )
 _NEXT_EDIT_TOOLS = "make the change with the file edit tools (Write/Edit), whose target paths the guard can check."

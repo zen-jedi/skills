@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -378,17 +377,14 @@ def test_the_guard_makes_no_git_call_after_the_first_ci_command(repo: tuple[Path
     log = tmp_path / "calls.log"
     ci = [[sys.executable, "-c", f"open({str(log)!r}, 'a').write('ci_command\\n')"], *POLICY["ci_commands"]]
     base = _new_base(root, {}, ci_commands=ci)
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
-    real_git = shutil.which("git")
-    (bindir / "git").write_text(f'#!/bin/sh\necho "git $*" >> "{log}"\nexec "{real_git}" "$@"\n', encoding="utf-8")
-    (bindir / "git").chmod(0o755)
-    rc, out = _ci(root, base, "--run-verify", env={"PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"})
+    # lcb runs git from system directories (P1.U7), so a wrapper on PATH would not see its calls; git itself
+    # appends one `trace:` line per invocation to the same log.
+    rc, out = _ci(root, base, "--run-verify", env={"GIT_TRACE": str(log)})
     assert rc == 0, out
     calls = log.read_text(encoding="utf-8").splitlines()
     first = calls.index("ci_command")
-    assert any(c.startswith("git ") for c in calls[:first]), calls
-    assert [c for c in calls[first:] if c.startswith("git ")] == [], calls[first:]
+    assert any("trace:" in c for c in calls[:first]), calls
+    assert [c for c in calls[first:] if "trace:" in c] == [], calls[first:]
 
 
 def test_forged_junit_attributes_do_not_stand_in_for_a_locked_test(repo: tuple[Path, str]) -> None:

@@ -71,7 +71,14 @@ from .policy import (
     read_policy_at,
     require_verify_command,
 )
-from .sandbox import name_lcb_commands, require_safe_git_config, set_hint_root
+from .sandbox import (
+    inside_an_lcb_worktree,
+    name_lcb_commands,
+    project_not_a_repo,
+    require_project_at_lcb_root,
+    require_safe_git_config,
+    set_hint_root,
+)
 from .shell_guard import (
     _NEXT_LCB_STATE,
     _check_run_command,
@@ -1714,29 +1721,6 @@ def _claude_project_dir(mode: str) -> str | None:
     return project or None
 
 
-def _inside_an_lcb_worktree(path: Path) -> bool:
-    """True when the work tree around `path` (the nearest directory above holding `.git`) uses lcb: it has
-    `.lcb-policy.json` or `.lcb/` at its top, or triage's record in `.git/lcb`. Looked up without running git."""
-    try:
-        start = path.resolve()
-    except OSError:
-        return False
-    top = next((d for d in (start, *start.parents) if (d / ".git").exists()), None)
-    if top is None:
-        return False
-    return any(p.exists() for p in (top / ".lcb-policy.json", top / ".lcb", top / ".git" / "lcb"))
-
-
-def _project_not_a_repo(project_dir: str, cwd: Path) -> LcbError:
-    reason = (
-        f"Claude Code's project directory ({project_dir}) is not in a git repository, but the working directory "
-        f"({cwd}) is; lcb guards only the project's repository and never runs git elsewhere"
-    )
-    hint = "stop and ask a human to start Claude Code at the root of the repository you are working in"
-    return LcbError(f"{reason}. Next: {hint}.", EXIT_POLICY_FAIL, code="project_not_a_repo",
-                    details={"reason": reason, "next": hint})
-
-
 def _resolve_hook_repo_and_scope(
     cwd_raw: str | None,
     fallback_repo: str,
@@ -1749,11 +1733,13 @@ def _resolve_hook_repo_and_scope(
     paths: git never runs in a repository the agent may have made (a nested one under `cwd`).
     """
     base_dir = Path(cwd_raw) if cwd_raw else Path(project_dir or fallback_repo)
+    if not base_dir.exists():  # a deleted or misspelled cwd is judged against the hook's repo, not allowed
+        base_dir = Path(project_dir or fallback_repo)
     try:
         root = repo_root(project_dir if project_dir else base_dir)
     except LcbError:
-        if project_dir and _inside_an_lcb_worktree(base_dir):
-            raise _project_not_a_repo(project_dir, base_dir) from None
+        if project_dir and inside_an_lcb_worktree(base_dir):
+            raise project_not_a_repo(project_dir, base_dir) from None
         return None, None, base_dir
     set_hint_root(root)
     scope_file = _guard_path(root, scope_arg)
@@ -2504,14 +2490,16 @@ def _hook_config_dir(raw: str, fallback_repo: str, mode: str) -> str:
         payload = {}
     cwd = payload.get("cwd") if isinstance(payload, dict) else None
     base = Path(cwd) if isinstance(cwd, str) and cwd else Path(fallback_repo)
-    # As `_resolve_hook_repo_and_scope`: a file's directory; a missing path gets no git call there at all.
+    # As `_resolve_hook_repo_and_scope`: a file's directory; a missing `cwd` falls back to `--repo`.
+    if not base.exists():
+        base = Path(fallback_repo)
     return str(base.parent if base.is_file() else base)
 
 
 def _hook_failure(mode: str, exc: Exception) -> dict[str, Any]:
     """Fail-closed hook output for an unexpected error: harnesses treat a crashed hook as "allow"."""
     message = exc.message if isinstance(exc, LcbError) else f"{type(exc).__name__}: {exc}"
-    if isinstance(exc, LcbError) and exc.code in ("unsafe_git_config", "project_not_a_repo"):
+    if isinstance(exc, LcbError) and exc.code in ("unsafe_git_config", "project_not_a_repo", "project_below_lcb_root"):
         reason = _with_next(str(exc.details["reason"]), str(exc.details["next"]))
     else:
         reason = _with_next(
@@ -2535,6 +2523,7 @@ def _handle_guard(args: argparse.Namespace) -> int:
         try:
             raw = sys.stdin.read()
             sys.stdin = io.StringIO(raw)  # the handler reads the same payload
+            require_project_at_lcb_root(_claude_project_dir(args.mode))  # file system only, before any git
             require_safe_git_config(_hook_config_dir(raw, args.repo, args.mode))  # before any other git call
             return hook(args)
         except Exception as exc:  # noqa: BLE001 - any crash must still deny, with a Next: hint

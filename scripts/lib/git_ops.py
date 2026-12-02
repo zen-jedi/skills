@@ -111,6 +111,21 @@ def json_emit(
 # must not make git run a program. `-c` outranks every config file.
 GIT_SAFETY_ARGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
 
+# lcb runs `git` and `ssh-keygen` from fixed system directories, never from the caller's PATH: a fake
+# binary earlier on PATH could answer anything (a "not a repository", a good signature). Windows keeps
+# the PATH lookup.
+SYSTEM_BIN_PATH = os.pathsep.join(("/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"))
+
+
+def system_binary(name: str) -> str | None:
+    """Absolute path of `name` in the system directories (PATH on Windows), or None."""
+    return shutil.which(name, path=None if os.name == "nt" else SYSTEM_BIN_PATH)
+
+
+def bin_search_path() -> str:
+    """Where `system_binary` looks, for error messages."""
+    return "PATH" if os.name == "nt" else SYSTEM_BIN_PATH
+
 
 def run_git(
     repo: str | Path,
@@ -132,7 +147,15 @@ def run_git(
     if env is not None:
         proc_env.update(env)
 
-    cmd = ["git", *GIT_SAFETY_ARGS, "-C", str(repo), *args]
+    git = system_binary("git")
+    if git is None:
+        raise LcbError(
+            f"git executable not found in {bin_search_path()}",
+            EXIT_MISSING_BINARY,
+            code="missing_binary",
+            details={"binary": "git", "searched": bin_search_path()},
+        )
+    cmd = [git, *GIT_SAFETY_ARGS, "-C", str(repo), *args]
     try:
         proc = subprocess.run(
             cmd,
@@ -145,10 +168,10 @@ def run_git(
         )
     except FileNotFoundError as exc:
         raise LcbError(
-            "git executable not found in PATH",
+            f"git executable could not run from {git}",
             EXIT_MISSING_BINARY,
             code="missing_binary",
-            details={"binary": "git"},
+            details={"binary": "git", "searched": bin_search_path()},
         ) from exc
 
     if check and proc.returncode != 0:

@@ -24,4 +24,4 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P1.U4 verify runs only freshly compiled bytecode
 - [x] P1.U5 uv run wrappers and base test patterns
 - [x] P1.U6 Signed approval in CI; approval ids bind stop criteria
-- [ ] P1.U7 Fail closed on a bad hook environment; docs
+- [x] P1.U7 Fail closed on a bad hook environment; docs

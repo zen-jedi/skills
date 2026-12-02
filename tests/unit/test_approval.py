@@ -186,6 +186,22 @@ def test_tampered_scope_voids_the_approval(tmp_path: Path, run_lcb: Runner) -> N
     assert _write(run_lcb, repo, TARGET) == "deny"
 
 
+def test_tag_for_the_triage_cannot_release_a_tampered_scope(tmp_path: Path, run_lcb: Runner) -> None:
+    """A tampered stop keeps the recorded base_ref, targets and stop criteria; the tag a human signed for the
+    triage that lifted the original stop must not also release the tampered state without a fresh look."""
+    human = _keypair(tmp_path, "human")
+    repo = _repo(tmp_path, human)
+    _approved(run_lcb, repo, human, tag="lcb-approve/triage")
+    shutil.rmtree(repo / ".lcb")
+    rc, shown = _lcb(run_lcb, repo, "scope", "show")
+    assert rc == EXIT_OK and shown.get("tampered"), shown
+    rc, out = _lcb(run_lcb, repo, "scope", "release", "--approval", "lcb-approve/triage")
+    assert (rc, out.get("code")) == (EXIT_POLICY_FAIL, "approval_invalid"), out
+    _sign(repo, human, "lcb-approve/tampered", shown["approval_request"]["message"])
+    rc, out = _lcb(run_lcb, repo, "scope", "release", "--approval", "lcb-approve/tampered")
+    assert rc == EXIT_OK and out["released"], out
+
+
 def test_moved_tag_revokes_the_approval(tmp_path: Path, run_lcb: Runner) -> None:
     human = _keypair(tmp_path, "human")
     repo = _repo(tmp_path, human)
@@ -451,6 +467,10 @@ def test_scope_show_gives_the_recorded_stops_request(tmp_path: Path, run_lcb: Ru
     assert rc == EXIT_STOP_FOR_HUMAN, stopped
     rc, out = _lcb(run_lcb, repo, "scope", "release")
     assert out["code"] == "approval_required" and "scope show`" in out["error"], out
+    payload = json.dumps({"cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": "echo x > src/app.py"}})
+    res = run_lcb("--repo", str(repo), "guard", "--mode", "hook-zcode-pretool", stdin=payload)
+    reason = json.loads(res.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "scope show`" in reason and "triage --dry-run" not in reason, reason
     _rc, bare = _lcb(run_lcb, repo, "triage", "--targets", TARGET, "--dry-run")
     assert bare["approval_request"]["id"] != stopped["approval_request"]["id"]
     rc, shown = _lcb(run_lcb, repo, "scope", "show")

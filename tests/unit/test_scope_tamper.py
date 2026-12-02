@@ -216,9 +216,11 @@ def test_release_without_approval_names_the_recorded_request(tmp_path: Path, run
     shutil.rmtree(repo / ".lcb")
     rc, out = _lcb(run_lcb, repo, "scope", "release")
     assert rc == EXIT_STOP_FOR_HUMAN and out["code"] == "scope_state_tampered", out
-    assert triaged["approval_request"]["id"] in out["error"] and "scope release --approval" in out["error"]
     rc, shown = _lcb(run_lcb, repo, "scope", "show")
-    assert rc == EXIT_OK and shown["approval_request"]["id"] == triaged["approval_request"]["id"], shown
+    tampered_id = shown["approval_request"]["id"]
+    assert rc == EXIT_OK and tampered_id in out["error"] and "scope release --approval" in out["error"], out
+    # The recorded request plus the tampered marker: a tag signed for the original stop cannot release it.
+    assert tampered_id != triaged["approval_request"]["id"], shown
 
 
 def test_verify_refuses_a_symlinked_receipt_before_running(tmp_path: Path, run_lcb: Runner) -> None:

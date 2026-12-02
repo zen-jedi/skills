@@ -8,6 +8,7 @@ The commands named in `excludedCommands` run outside the sandbox, so they must b
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shlex
 from pathlib import Path
@@ -225,6 +226,65 @@ def require_safe_git_config(directory: str | Path) -> None:
         details={"keys": [key for _o, key in unsafe], "origins": [o for o, _k in unsafe], "reason": reason,
                  "next": hint},
     )
+
+
+# What marks a directory as the root of an lcb-managed repository, seen without running git.
+_LCB_ROOT_MARKERS = (".lcb-policy.json", ".lcb", os.path.join(".git", "lcb"))
+
+
+def inside_an_lcb_worktree(path: Path) -> bool:
+    """True when the work tree around `path` (the nearest directory above holding `.git`) uses lcb: it has
+    `.lcb-policy.json` or `.lcb/` at its top, or triage's record in `.git/lcb`. Looked up without running git."""
+    try:
+        start = path.resolve()
+    except OSError:
+        return False
+    top = next((d for d in (start, *start.parents) if (d / ".git").exists()), None)
+    if top is None:
+        return False
+    return any(p.exists() for p in (top / ".lcb-policy.json", top / ".lcb", top / ".git" / "lcb"))
+
+
+def project_not_a_repo(project_dir: str, cwd: Path) -> LcbError:
+    reason = (
+        f"Claude Code's project directory ({project_dir}) is not in a git repository, but the working directory "
+        f"({cwd}) is; lcb guards only the project's repository and never runs git elsewhere"
+    )
+    hint = "stop and ask a human to start Claude Code at the root of the repository you are working in"
+    return LcbError(f"{reason}. Next: {hint}.", EXIT_POLICY_FAIL, code="project_not_a_repo",
+                    details={"reason": reason, "next": hint})
+
+
+def lcb_root_above(project_dir: str) -> Path | None:
+    """The nearest directory strictly above `project_dir` that holds an lcb marker (file system only)."""
+    try:
+        start = Path(project_dir).resolve()
+    except (OSError, RuntimeError):
+        return None
+    for d in start.parents:
+        if any(os.path.lexists(d / marker) for marker in _LCB_ROOT_MARKERS):
+            return d
+    return None
+
+
+def require_project_at_lcb_root(project_dir: str | None) -> None:
+    """Claude Code's project directory below an lcb-managed root fails closed (`project_below_lcb_root`).
+
+    Started in a subdirectory, the sandboxed agent can `git init` (or plant a `.git`) there, and the hooks
+    would then run git in a repository the agent made. Only the file system is consulted, never git.
+    """
+    if not project_dir:
+        return
+    root = lcb_root_above(project_dir)
+    if root is None:
+        return
+    reason = (
+        f"Claude Code was started in {project_dir}, below the lcb-managed repository {root}; lcb guards a "
+        "session only when it starts at the repository root, so every edit is denied"
+    )
+    hint = f"stop and ask a human to restart Claude Code in {root}"
+    raise LcbError(f"{reason}. Next: {hint}.", EXIT_POLICY_FAIL, code="project_below_lcb_root",
+                   details={"reason": reason, "next": hint, "root": str(root)})
 
 
 def _lcb_code_dir(root: Path, script: Path) -> Path:

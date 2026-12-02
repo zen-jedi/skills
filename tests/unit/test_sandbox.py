@@ -564,3 +564,51 @@ def test_claude_hooks_fail_closed_when_the_project_has_no_repo(tmp_path: Path, r
         out = _project_hook(run_lcb, project, other, "hook-claude-stop", {})
         assert out.get("decision") == "block", (marker, out)
         (other / marker).rmdir()
+
+
+# --- P1.U7: a Claude Code session must start at the lcb-managed root -----------------------------------
+
+
+def test_claude_session_below_an_lcb_root_fails_closed(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    write = {"tool_name": "Write", "tool_input": {"file_path": "src/app.py", "content": "x"}}
+    # At the root nothing changes: an in-scope-free write gets no objection.
+    assert _project_hook(run_lcb, repo, repo, "hook-claude-pretool", write) == {}
+    sub = repo / "src"
+    out = _project_hook(run_lcb, sub, sub, "hook-claude-pretool", write)
+    spec = out["hookSpecificOutput"]
+    assert spec["permissionDecision"] == "deny", out
+    assert f"restart Claude Code in {repo.resolve()}" in spec["permissionDecisionReason"], out
+    stop = _project_hook(run_lcb, sub, sub, "hook-claude-stop", {})
+    assert stop.get("decision") == "block" and str(repo.resolve()) in stop["reason"], stop
+    # Other harnesses' modes ignore $CLAUDE_PROJECT_DIR.
+    assert _project_hook(run_lcb, sub, sub, "hook-zcode-pretool", write)["hookSpecificOutput"]["permissionDecision"] \
+        == "allow"
+
+
+def test_lcb_root_markers_are_found_without_git(tmp_path: Path) -> None:
+    plain = init_git_repo(tmp_path / "plain", files={"a/b.txt": "x\n"})
+    assert sandbox.lcb_root_above(str(plain / "a")) is None  # a repository that does not use lcb
+    (plain / ".git" / "lcb").mkdir()  # triage's record alone marks the root
+    assert sandbox.lcb_root_above(str(plain / "a")) == plain.resolve()
+    assert sandbox.lcb_root_above(str(plain)) is None  # the root itself is not below one
+    loose = tmp_path / "loose"
+    (loose / "deep").mkdir(parents=True)
+    (loose / ".lcb").mkdir()  # no .git needed: the file system alone decides
+    assert sandbox.lcb_root_above(str(loose / "deep")) == loose.resolve()
+    with pytest.raises(LcbError) as exc:
+        sandbox.require_project_at_lcb_root(str(loose / "deep"))
+    assert exc.value.code == "project_below_lcb_root"
+    sandbox.require_project_at_lcb_root(None)
+    sandbox.require_project_at_lcb_root(str(loose))
+
+
+def test_missing_cwd_is_judged_against_the_repo(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    gone = repo / "deleted"
+    for mode in ("hook-claude-pretool", "hook-zcode-pretool"):
+        payload = {"cwd": str(gone), "tool_name": "Write",
+                   "tool_input": {"file_path": "migrations/001.sql", "content": "x"}}
+        res = run_lcb("--repo", str(repo), "guard", "--mode", mode, cwd=repo, stdin=json.dumps(payload))
+        spec = json.loads(res.stdout)["hookSpecificOutput"]
+        assert spec["permissionDecision"] == "deny" and "protected path" in spec["permissionDecisionReason"], spec

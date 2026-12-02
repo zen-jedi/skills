@@ -438,3 +438,36 @@ assert.equal(realPrompts.length, 1);
 
     res = subprocess.run([node_bin, str(node_script)], capture_output=True, text=True, check=False)
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+
+def test_opencode_plugin_guards_a_policy_without_a_scope(tmp_path: Path) -> None:
+    """P1.U7: a committed `.lcb-policy.json` alone makes the OpenCode adapter run the guard."""
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary not available on host")
+    policy = {"schema_version": "1.0", "verify_commands": [["pytest"]], "ci_commands": [["pytest"]],
+              "protected_paths": ["migrations/**"], "locked_tests": [], "approvers": []}
+    repo = init_git_repo(tmp_path / "oc-policy-repo", files={
+        ".lcb-policy.json": json.dumps(policy) + "\n",
+        "migrations/001.sql": "create table t (id int);\n",
+        "src/app.py": "x = 1\n",
+    })
+    assert not (repo / ".lcb").exists()
+    plugin_uri = (REPO_ROOT / "adapters" / "opencode" / "index.mjs").as_uri()
+    node_script = tmp_path / "oc_policy.mjs"
+    node_script.write_text(
+        f"""
+import assert from "node:assert/strict";
+const mod = await import({json.dumps(plugin_uri)});
+const repoRoot = {json.dumps(str(repo))};
+const hooks = await mod.default({{ directory: repoRoot, worktree: repoRoot, client: {{ session: {{ prompt: async () => {{}} }} }} }});
+await hooks["tool.execute.before"]({{ tool: "write", sessionID: "s", callID: "c1" }}, {{ args: {{ filePath: "src/app.py", content: "x" }} }});
+await assert.rejects(
+  () => hooks["tool.execute.before"]({{ tool: "write", sessionID: "s", callID: "c2" }}, {{ args: {{ filePath: "migrations/001.sql", content: "x" }} }}),
+  /protected path/
+);
+""",
+        encoding="utf-8",
+    )
+    res = subprocess.run([node_bin, str(node_script)], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"

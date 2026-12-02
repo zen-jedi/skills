@@ -49,9 +49,10 @@ function scopeRecordDir(dir) {
   }
 }
 
-// A scope is active when `.lcb/scope.json` exists, or when triage recorded one under `<git-dir>/lcb/`
-// (then a missing or replaced scope file is a stop the guard must see, not "no scope").
-function hasActiveScope(startDir) {
+// The guard runs when the repository uses lcb: a committed `.lcb-policy.json` at its top (enforced
+// without any scope), `.lcb/scope.json`, or triage's record under `<git-dir>/lcb/` (then a missing or
+// replaced scope file is a stop the guard must see, not "no scope").
+function isGuarded(startDir) {
   if (!startDir || typeof startDir !== "string") {
     return false;
   }
@@ -61,6 +62,9 @@ function hasActiveScope(startDir) {
       return true;
     }
     if (existsSync(join(cur, ".git"))) {
+      if (lexists(join(cur, ".lcb-policy.json"))) {
+        return true;
+      }
       const record = scopeRecordDir(cur);
       return record !== null && lexists(record);
     }
@@ -158,7 +162,7 @@ export default async function lcbOpenCodePlugin(ctx = {}, options = {}) {
         return;
       }
       const cwd = ctx?.directory || ctx?.worktree || process.cwd();
-      if (!hasActiveScope(cwd)) {
+      if (!isGuarded(cwd)) {
         return;
       }
       const res = runGuard(cliPath, "hook-opencode-pretool", {
@@ -182,7 +186,7 @@ export default async function lcbOpenCodePlugin(ctx = {}, options = {}) {
         return;
       }
       const cwd = ctx?.directory || ctx?.worktree || baseCwd;
-      if (!hasActiveScope(cwd)) {
+      if (!isGuarded(cwd)) {
         return;
       }
       const sessionID = event?.properties?.sessionID || event?.sessionID || "default";
