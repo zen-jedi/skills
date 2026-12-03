@@ -488,6 +488,13 @@ def test_pack_zcode_dir_zip_parity_and_target_all_preserves_gemini_hooks(
         "--allow-unverified",
     )
     assert all_res.returncode == EXIT_OK, all_res.stdout
+    # An unverified target packed with --allow-unverified records unverified status.
+    all_payload = json.loads(all_res.stdout)
+    assert all_payload["verification_status"] == "unverified"
+    assert all_payload["unverified"] is True
+    all_manifest = json.loads((all_dir / "pack_manifest.json").read_text(encoding="utf-8"))
+    assert all_manifest["verification_status"] == "unverified"
+    assert all_manifest["unverified"] is True
     all_zc_plugin = json.loads((all_dir / ".zcode-plugin" / "plugin.json").read_text(encoding="utf-8"))
     assert all_zc_plugin["hooks"] == "./adapters/zcode/hooks/hooks.json"
     all_zc_hooks = json.loads((all_dir / "adapters" / "zcode" / "hooks" / "hooks.json").read_text(encoding="utf-8"))
