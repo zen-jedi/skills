@@ -449,13 +449,40 @@ def _refuse_lcb_path(root: Path, lcb_dir: Path) -> LcbError:
     )
 
 
+def _refuse_lcb_mode(root: Path, lcb_dir: Path, mode: int | None) -> LcbError:
+    shown = "unknown" if mode is None else f"{mode:04o}"
+    return _refuse(
+        f"lcb created {lcb_dir} but could not give it mode 0755 (it is {shown}), so a sandboxed `verify` might "
+        "not be able to use it. Next: a human checks the file system (ACLs, mount options), sets the directory "
+        "to 0755 or removes it, then run `sandbox-profile --harness claude` again.",
+        "invalid_path",
+        path=".lcb",
+        repo_root=str(root),
+    )
+
+
+def _mkdir_0755(lcb_dir: Path) -> None:
+    """`os.mkdir(lcb_dir, 0o755)` under umask 022, so the owner can always open what it just created.
+
+    `os.umask` is process-wide; it is restored at once, before anything else runs.
+    """
+    old = os.umask(0o022)
+    try:
+        os.mkdir(lcb_dir, 0o755)
+    finally:
+        os.umask(old)
+
+
 def _ensure_lcb_dir(root: Path) -> None:
     """Create a missing `<repo>/.lcb` empty (0755); leave a real directory alone; refuse anything else.
 
     While `.lcb/` is missing, Claude Code's sandbox mounts an empty read-only directory there (its denied
     `.lcb/scope.json` lives under it), so a sandboxed `verify` could not write its receipt before `triage`.
     Checked with `lstat` only: a symlink is never followed. `os.mkdir` creates nothing through a planted link,
-    and if something appears between the check and the mkdir it is checked again the same way.
+    and if something appears between the check and the mkdir it is checked again the same way. The new
+    directory is created under umask 022 and set to 0755 through an `O_NOFOLLOW` descriptor, only when that
+    descriptor is the directory the mkdir made (same device and inode, owned by us); a directory that cannot
+    be made 0755 is refused.
     """
     lcb_dir = root / ".lcb"
     for _ in range(2):
@@ -463,16 +490,37 @@ def _ensure_lcb_dir(root: Path) -> None:
             st = os.lstat(lcb_dir)
         except FileNotFoundError:
             try:
-                os.mkdir(lcb_dir, 0o755)
+                _mkdir_0755(lcb_dir)
             except FileExistsError:
                 continue  # raced: whatever is there now gets the same lstat check
-            # 0755 whatever the umask; through an O_NOFOLLOW descriptor, so a swapped-in link is not followed.
+            try:
+                made = os.lstat(lcb_dir)
+            except FileNotFoundError:
+                continue  # removed right after the mkdir: check again
+            if not stat.S_ISDIR(made.st_mode) or made.st_uid != os.geteuid():
+                continue  # replaced right after the mkdir: the lstat check decides, nothing is chmod-ed
             try:
                 fd = os.open(lcb_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             except OSError:
-                continue  # replaced right after the mkdir: check it again
+                try:
+                    now = os.lstat(lcb_dir)
+                except FileNotFoundError:
+                    continue
+                if (now.st_dev, now.st_ino) != (made.st_dev, made.st_ino):
+                    continue  # replaced: check again
+                raise _refuse_lcb_mode(root, lcb_dir, stat.S_IMODE(now.st_mode)) from None
             try:
-                os.fchmod(fd, 0o755)
+                opened = os.fstat(fd)
+                if (opened.st_dev, opened.st_ino) != (made.st_dev, made.st_ino):
+                    continue  # someone else's directory: never chmod it; the lstat check decides
+                if stat.S_IMODE(opened.st_mode) != 0o755:
+                    try:
+                        os.fchmod(fd, 0o755)
+                    except OSError:
+                        pass
+                    opened = os.fstat(fd)
+                if stat.S_IMODE(opened.st_mode) != 0o755:
+                    raise _refuse_lcb_mode(root, lcb_dir, stat.S_IMODE(opened.st_mode))
             finally:
                 os.close(fd)
             return

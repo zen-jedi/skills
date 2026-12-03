@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -746,6 +747,56 @@ def test_profile_creates_lcb_dir_0755_whatever_the_umask(tmp_path: Path) -> None
         os.umask(old)
     st = os.lstat(repo / ".lcb")
     assert (st.st_mode & 0o777) == 0o755 and list((repo / ".lcb").iterdir()) == []
+
+
+@pytest.mark.parametrize("umask", [0o477, 0o777])
+def test_lcb_dir_is_0755_even_when_the_umask_hides_it_from_its_owner(tmp_path: Path, umask: int) -> None:
+    repo = _repo(tmp_path)
+    old = os.umask(umask)
+    try:
+        sandbox.build_profile(repo)
+        assert os.umask(umask) == umask  # restored after the mkdir
+    finally:
+        os.umask(old)
+    st = os.lstat(repo / ".lcb")
+    assert stat.S_ISDIR(st.st_mode) and (st.st_mode & 0o7777) == 0o755
+    assert list((repo / ".lcb").iterdir()) == []
+
+
+def test_lcb_dir_that_cannot_be_made_0755_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _repo(tmp_path)
+    real_mkdir = os.mkdir
+
+    def mkdir_0700(path: Any, mode: int = 0o777) -> None:
+        real_mkdir(path, mode)
+        os.chmod(path, 0o700)
+
+    monkeypatch.setattr(sandbox.os, "mkdir", mkdir_0700)
+    monkeypatch.setattr(sandbox.os, "fchmod", lambda fd, mode: None)
+    with pytest.raises(LcbError) as exc:
+        sandbox.build_profile(repo)
+    assert exc.value.code == "invalid_path" and "0700" in str(exc.value)
+
+
+def test_lcb_dir_swapped_after_the_mkdir_is_not_chmodded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A directory put in place of the new one between the mkdir and the open keeps its mode."""
+    repo = _repo(tmp_path)
+    real_open = os.open
+    swapped: list[bool] = []
+
+    def swapping_open(path: Any, flags: int, *args: Any) -> int:
+        if Path(path) == repo / ".lcb" and not swapped:
+            swapped.append(True)
+            os.rename(path, repo / "lcb-ours")  # kept, so the new directory cannot reuse its inode
+            os.mkdir(path, 0o700)
+            (Path(path) / "theirs").write_text("t\n", encoding="utf-8")
+        return real_open(path, flags, *args)
+
+    monkeypatch.setattr(sandbox.os, "open", swapping_open)
+    sandbox.build_profile(repo)
+    st = os.lstat(repo / ".lcb")
+    assert swapped and (st.st_mode & 0o777) == 0o700
+    assert (repo / ".lcb" / "theirs").read_text(encoding="utf-8") == "t\n"
 
 
 def test_lcb_dir_raced_into_a_symlink_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
