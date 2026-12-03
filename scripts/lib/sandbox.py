@@ -26,7 +26,7 @@ from .git_ops import (
     worktree_index_dir,
 )
 from .policy import POLICY_PATH, read_policy_at
-from .triage import SCOPE_REL, _normalize_rel
+from .triage import SCOPE_REL, _matches_glob, _normalize_rel
 
 # Subcommands that write the state the profile denies; they run outside the sandbox.
 EXCLUDED_SUBCOMMANDS = ("triage", "scope")
@@ -369,8 +369,80 @@ def _policy_rules(pattern: str) -> list[str]:
     return [f"Edit(./{norm})", f"Edit(./{norm}/**)"]  # a literal path also covers everything below it
 
 
+_WILDCARDS = "*?["
+# A tracked path with one of these gets no exact rule: Claude Code would read it as a pattern or misparse it.
+_UNSAFE_RULE_PATH_RE = re.compile(r"[*?\[\]()\\\x00-\x1f\x7f]")
+GLOB_WARNING = "glob_not_enforced_by_sandbox"
+
+
+def is_policy_glob(pattern: str) -> bool:
+    """True for a glob entry; False for a directory pattern (`dir/`, `dir/**`, `**`) or an exact path."""
+    norm = _normalize_rel(pattern).lstrip("/")
+    if not any(ch in norm for ch in _WILDCARDS):
+        return False
+    if norm == "**":
+        return False
+    return not (norm.endswith("/**") and not any(ch in norm[:-3] for ch in _WILDCARDS))
+
+
+def _tracked_at_head(root: Path) -> list[str]:
+    """Every path tracked at `HEAD` (`ls-tree -r`, symlinks included), never the working tree or the index."""
+    res = run_git(root, ["-c", "core.quotePath=false", "ls-tree", "-r", "-z", "--name-only", "HEAD"])
+    if res.returncode != 0:
+        raise _refuse(
+            f"git ls-tree HEAD failed ({res.stderr.strip()[:200]}), so the policy's globs cannot be expanded. "
+            "Next: stop and ask a human to check the repository with `git ls-tree -r HEAD`.",
+            "git_failed",
+        )
+    return [p for p in res.stdout.split("\0") if p]
+
+
+def _glob_warning(key: str, pattern: str, expanded: list[str], unexpanded: list[str]) -> dict[str, Any]:
+    message = (
+        f"The {key} entry {pattern!r} is a glob, which the OS sandbox does not enforce. The profile denies the "
+        f"{len(expanded)} file(s) tracked at HEAD that it matches by exact path; a matching file created after "
+        "this profile was printed, or not tracked at HEAD, is protected only by Claude Code's permission parser "
+        "(Edit tools, literal redirects) and by CI, not by the OS sandbox. Reprint and merge the profile after "
+        "such a file is committed."
+    )
+    if unexpanded:
+        message += (
+            f" These matching paths got no exact rule because Claude Code would read them as patterns: "
+            f"{', '.join(unexpanded)}."
+        )
+    if not expanded and not unexpanded:
+        message += " Right now no tracked file at HEAD matches it, so the OS sandbox covers nothing for this entry."
+    return {"code": GLOB_WARNING, "policy_key": key, "pattern": pattern, "expanded": expanded,
+            "unexpanded": unexpanded, "message": message}
+
+
+def _expand_globs(root: Path, policy: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
+    """Exact `Edit(./<path>)` rules for the files tracked at HEAD each policy glob matches, and one warning
+    per (policy key, glob)."""
+    globs = {(key, pattern) for key in ("protected_paths", "locked_tests") for pattern in policy[key]
+             if is_policy_glob(pattern)}
+    if not globs:
+        return [], []
+    tracked = _tracked_at_head(root)
+    rules: list[str] = []
+    warnings: list[dict[str, Any]] = []
+    for key, pattern in sorted(globs):
+        norm = _normalize_rel(pattern).lstrip("/")
+        matched = sorted(p for p in tracked if _matches_glob(p, norm))
+        expanded = [p for p in matched if not _UNSAFE_RULE_PATH_RE.search(p)]
+        unexpanded = [p for p in matched if _UNSAFE_RULE_PATH_RE.search(p)]
+        rules.extend(f"Edit(./{p})" for p in expanded)
+        warnings.append(_glob_warning(key, pattern, expanded, unexpanded))
+    return rules, warnings
+
+
 def build_profile(root: Path) -> dict[str, Any]:
     """The `settings` object for `.claude/settings.json`. Every deny path comes from the policy at HEAD."""
+    return build_profile_and_warnings(root)[0]
+
+
+def build_profile_and_warnings(root: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """`settings` plus the profile's `warnings` (one per policy glob, sorted by policy key and pattern)."""
     script = lcb_script()
     if script.is_relative_to(root):
         raise _refuse(
@@ -405,6 +477,9 @@ def build_profile(root: Path) -> dict[str, Any]:
     deny: list[str] = []
     for pattern in [*policy["protected_paths"], *policy["locked_tests"]]:
         deny.extend(_policy_rules(pattern))
+    # The Linux sandbox enforces only directory and exact-path rules: add one per tracked file a glob matches.
+    glob_rules, warnings = _expand_globs(root, policy)
+    deny.extend(glob_rules)
     state_dir = git_state_dir(root)
     deny.extend([f"Edit(./{POLICY_PATH})", f"Edit(./{SCOPE_REL})", _edit_tree_rule(root, state_dir)])
     # The hooks and the excluded commands run git outside the sandbox; its config must stay as the human left it.
@@ -412,7 +487,7 @@ def build_profile(root: Path) -> dict[str, Any]:
     # lcb's own code: the excluded commands (and the plugin's hooks) run it outside the sandbox.
     deny.append(_edit_tree_rule(root, _lcb_code_dir(root, script)))
     prefix = lcb_prefix(root)  # pins the repository: `ambiguous_repo` refuses a second --repo
-    return {
+    settings = {
         "sandbox": {
             "enabled": True,
             "allowUnsandboxedCommands": False,
@@ -421,11 +496,13 @@ def build_profile(root: Path) -> dict[str, Any]:
         },
         "permissions": {"deny": list(dict.fromkeys(deny))},
     }
+    return settings, warnings
 
 
 def _handle_sandbox_profile(args: argparse.Namespace) -> int:
     root = repo_root(args.repo)
-    json_emit({"ok": True, "settings": build_profile(root)}, pretty=bool(getattr(args, "pretty", False)))
+    settings, warnings = build_profile_and_warnings(root)
+    json_emit({"ok": True, "settings": settings, "warnings": warnings}, pretty=bool(getattr(args, "pretty", False)))
     return EXIT_OK
 
 

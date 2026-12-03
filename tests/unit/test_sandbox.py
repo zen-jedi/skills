@@ -100,6 +100,43 @@ def test_refuses_an_lcb_path_that_is_not_a_literal_prefix(
 
 
 @pytest.mark.parametrize(
+    ("pattern", "is_glob"),
+    [
+        ("migrations/", False), ("migrations/**", False), ("./migrations/**", False), ("**", False),
+        ("db/schema.sql", False), ("*.sql", True), ("db/*.sql", True), ("tests/**/test_*.py", True),
+        ("db/*/migrations/**", True), ("db/[ab].sql", True), ("db/?.sql", True), ("**/x.py", True),
+    ],
+)
+def test_policy_pattern_kinds(pattern: str, is_glob: bool) -> None:
+    assert sandbox.is_policy_glob(pattern) is is_glob
+
+
+def test_glob_expansion_dedupes_and_skips_unsafe_paths(tmp_path: Path) -> None:
+    policy = {**POLICY, "protected_paths": ["db/*.sql", "db/a*.sql", "db/*.sql"], "locked_tests": ["db/*.sql"]}
+    files = {".lcb-policy.json": json.dumps(policy) + "\n", "db/a.sql": "1\n", "db/b(1).sql": "2\n",
+             "db/e]f.sql": "3\n", "db/x.txt": "4\n"}
+    repo = init_git_repo(tmp_path / "repo", files=files)
+    settings, warnings = sandbox.build_profile_and_warnings(repo)
+    deny = settings["permissions"]["deny"]
+    assert deny.count("Edit(./db/a.sql)") == 1 and "Edit(./db/*.sql)" in deny
+    assert not [r for r in deny if "b(1)" in r or "e]f" in r or "x.txt" in r], deny
+    assert [(w["policy_key"], w["pattern"]) for w in warnings] == [
+        ("locked_tests", "db/*.sql"), ("protected_paths", "db/*.sql"), ("protected_paths", "db/a*.sql")]
+    assert warnings[0]["expanded"] == ["db/a.sql"] and warnings[0]["unexpanded"] == ["db/b(1).sql", "db/e]f.sql"]
+    assert "warnings" not in settings
+
+
+def test_glob_expansion_includes_tracked_symlinks(tmp_path: Path) -> None:
+    policy = {**POLICY, "protected_paths": ["db/*.sql"]}
+    repo = init_git_repo(tmp_path / "repo", files={".lcb-policy.json": json.dumps(policy) + "\n", "db/a.sql": "1\n"})
+    (repo / "db" / "link.sql").symlink_to("a.sql")
+    git_run(repo, "add", "db/link.sql")
+    git_run(repo, "commit", "-q", "-m", "link")
+    _settings, warnings = sandbox.build_profile_and_warnings(repo)
+    assert warnings[0]["expanded"] == ["db/a.sql", "db/link.sql"]
+
+
+@pytest.mark.parametrize(
     ("text", "expected"),
     [
         ("run `lcb.py scope show`", f"run `{PREFIX} scope show`"),
