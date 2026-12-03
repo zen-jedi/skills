@@ -23,9 +23,9 @@ from .git_ops import (
     EXIT_STOP_FOR_HUMAN,
     WORKTREE_RECORDS,
     LcbError,
-    git_can_store,
     git_state_dir,
     head_sha,
+    is_sandbox_placeholder,
     is_test_path,
     json_emit,
     read_regular_file,
@@ -205,7 +205,7 @@ def _list_repo_and_untracked_files(
     if res_untracked.returncode == 0 and res_untracked.stdout:
         for item in res_untracked.stdout.split("\0"):
             norm = _normalize_rel(item)
-            if norm and not _is_lcb_path(norm) and git_can_store(root, item):  # not a sandbox placeholder
+            if norm and not _is_lcb_path(norm) and not is_sandbox_placeholder(root, item):
                 found.add(norm)
                 untracked.add(norm)
     if resolved_base and resolved_base != current_head:
@@ -442,8 +442,8 @@ def _dirty_status_paths(root: Path, *, untracked: bool = True) -> list[str]:
             idx += 1
             if orig and not _is_lcb_path(orig):
                 dirty.append(orig)
-        if status_code == "??" and not git_can_store(root, path_part):
-            continue  # an untracked sandbox placeholder git cannot store (`git_ops.git_can_store`)
+        if status_code == "??" and is_sandbox_placeholder(root, path_part):
+            continue  # an untracked sandbox placeholder (`git_ops.is_sandbox_placeholder`)
         if norm and not _is_lcb_path(norm):
             dirty.append(norm)
     return dirty

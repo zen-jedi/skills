@@ -1,10 +1,12 @@
-"""P1.U3: inside the Linux sandbox a denied path that does not exist is a character device (`/dev/null` bound over
-an empty file). git lists it as untracked but cannot add it, so every untracked list lcb builds, and the tree hash,
-leave it out. The acceptance test binds /dev/null for real and skips without user namespaces; this one fakes
-`lstat` so it runs everywhere."""
+"""P1.U3 / P2.U3: inside the Linux sandbox a denied path that does not exist is a character device (`/dev/null`
+bound over an empty file). git lists it as untracked but cannot add it, so every untracked list lcb builds, and the
+tree hash, leave it out. Any other special file stays a change, and the tree hash (and `verify`) refuse it with
+`unstorable_path`. The acceptance tests bind for real and skip without user namespaces; these fake `lstat` so they
+run everywhere."""
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 from pathlib import Path
@@ -13,8 +15,14 @@ import pytest
 
 from conftest import init_git_repo
 from lib import git_ops, guard, triage
+from lib.git_ops import LcbError
 
-_CHAR_DEVICE = os.stat_result((stat.S_IFCHR | 0o666, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+# P2.U3: a placeholder carries /dev/null's `st_rdev`; any other character device is not one.
+_CHAR_DEVICE = os.stat_result((stat.S_IFCHR | 0o666, 0, 0, 1, 0, 0, 0, 0, 0, 0), {"st_rdev": os.stat(os.devnull).st_rdev})
+_OTHER_CHAR_DEVICE = os.stat_result(
+    (stat.S_IFCHR | 0o666, 0, 0, 1, 0, 0, 0, 0, 0, 0), {"st_rdev": os.stat(os.devnull).st_rdev + 1}
+)
+_FIFO = os.stat_result((stat.S_IFIFO | 0o644, 0, 0, 1, 0, 0, 0, 0, 0, 0))
 
 
 def _repo(tmp_path: Path) -> Path:
@@ -92,3 +100,89 @@ def test_a_non_utf8_name_cannot_be_hidden_behind_a_fifo(tmp_path: Path) -> None:
     assert git_ops.git_can_store(repo, "src/\ufffd.py")
     assert "src/\ufffd.py" in guard._collect_working_changes(repo)
     assert "src/\ufffd.py" in triage._dirty_status_paths(repo)
+
+
+@pytest.mark.parametrize("fake", [_OTHER_CHAR_DEVICE, _FIFO], ids=["other-char-device", "fifo"])
+def test_any_other_special_file_stays_a_change_and_refuses_the_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake: os.stat_result
+) -> None:
+    repo = _repo(tmp_path)
+    path = repo / "data.txt"
+    path.touch()  # git lists it (a regular file on disk), as it lists a special file bound over one
+    real = os.lstat
+    monkeypatch.setattr(os, "lstat", lambda p, *a, **k: fake if Path(p) == path else real(p, *a, **k))
+    assert not git_ops.is_sandbox_placeholder(repo, "data.txt") and git_ops.is_unstorable(repo, "data.txt")
+    assert triage._dirty_status_paths(repo) == ["data.txt"]
+    assert guard._collect_working_changes(repo) == {"data.txt"}
+    _files, untracked = triage._list_repo_and_untracked_files(repo, None)
+    assert untracked == ["data.txt"]
+    with pytest.raises(LcbError) as exc:
+        git_ops.compute_tree_hash(repo)
+    assert exc.value.code == "unstorable_path" and exc.value.exit_code == 3
+    assert exc.value.details["paths"] == ["data.txt"]
+    assert [v["code"] for v in exc.value.details["violations"]] == ["unstorable_path"]
+    assert "Next: remove" in exc.value.message
+
+
+def test_a_fffd_name_is_never_a_placeholder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _repo(tmp_path)
+    monkeypatch.setattr(os, "lstat", lambda p, *a, **k: _CHAR_DEVICE)
+    assert not git_ops.is_sandbox_placeholder(repo, "src/\ufffd.py")
+    assert not git_ops.is_unstorable(repo, "src/\ufffd.py")  # handed to git, as in phase 1
+
+
+def test_the_tree_walk_finds_what_git_never_lists(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    (repo / ".gitignore").write_text("build/\n*.log\n!keep.log\n", encoding="utf-8")
+    os.mkfifo(repo / "src" / "pipe")  # git never lists a FIFO created in place
+    (repo / "build").mkdir()
+    os.mkfifo(repo / "build" / "pipe")  # ignored
+    os.mkfifo(repo / "x.log")  # ignored
+    os.mkfifo(repo / "keep.log")  # re-included by `!keep.log`
+    for skipped in (".lcb", ".venv"):
+        (repo / skipped).mkdir()
+        os.mkfifo(repo / skipped / "pipe")
+    (repo / ".venv" / "pyvenv.cfg").write_text("home = /usr\n", encoding="utf-8")
+    (repo / "-dash").mkdir()
+    os.mkfifo(repo / "-dash" / "p")  # a leading dash is a path, not an option
+    assert git_ops.unstorable_in_tree(repo) == ["-dash/p", "keep.log", "src/pipe"]
+
+
+def test_the_tree_walk_leaves_a_placeholder_out(placeholder: tuple[Path, Path]) -> None:
+    repo, _path = placeholder
+    assert git_ops.unstorable_in_tree(repo) == []
+
+
+def test_pathspec_magic_in_a_walked_name_cannot_make_it_ignored(tmp_path: Path) -> None:
+    # Sent bare, git reads `:x` and `:/x` as pathspec magic for `x`, which `/x` (and info/exclude) ignores.
+    repo = _repo(tmp_path)
+    (repo / ".gitignore").write_text("/x\n*.log\n", encoding="utf-8")
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    (repo / ".git" / "info" / "exclude").write_text("/y\n", encoding="utf-8")
+    os.mkfifo(repo / ":x")
+    (repo / ":").mkdir()
+    os.mkfifo(repo / ":" / "x")
+    os.mkfifo(repo / ":y")
+    os.mkfifo(repo / "x")  # an ordinary ignored FIFO is still dropped
+    os.mkfifo(repo / "pipe.log")
+    assert git_ops.unstorable_in_tree(repo) == [":/x", ":x", ":y"]
+
+
+def test_a_non_utf8_name_is_never_ignored(tmp_path: Path) -> None:
+    # It would reach git as `?x`, which `[?]x` ignores.
+    repo = _repo(tmp_path)
+    (repo / ".gitignore").write_text("[?]x\n", encoding="utf-8")
+    os.mkfifo(os.path.join(os.fsencode(repo), b"\xffx"))
+    os.mkfifo(repo / "?x")  # a real `?x` is still ignored
+    assert git_ops.unstorable_in_tree(repo) == ["\udcffx"]
+
+
+def test_verify_refuses_a_non_utf8_fifo_with_json(tmp_path: Path, run_lcb) -> None:  # type: ignore[no-untyped-def]
+    repo = _repo(tmp_path)
+    os.mkfifo(os.path.join(os.fsencode(repo), b"\xfey"))
+    res = run_lcb("--repo", str(repo), "verify", "--", "true")
+    assert res.returncode == 3, res.stderr
+    payload = json.loads(res.stdout)
+    assert payload["code"] == "unstorable_path"
+    assert payload["details"]["paths"] == ["\\xfey"]
+    assert not (repo / ".lcb" / "verify_receipt.json").exists()

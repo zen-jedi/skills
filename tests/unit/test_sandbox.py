@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -13,6 +15,7 @@ import pytest
 from lcb_worktree import lcb_worktree
 
 from conftest import git_run, init_git_repo
+from lib import policy as policy_mod
 from lib import sandbox
 from lib.git_ops import LcbError
 
@@ -97,6 +100,80 @@ def test_refuses_an_lcb_path_that_is_not_a_literal_prefix(
     with pytest.raises(LcbError) as exc:
         sandbox.build_profile(_repo(tmp_path))
     assert exc.value.code == "unsafe_lcb_path"
+
+
+@pytest.mark.parametrize(
+    ("pattern", "is_glob"),
+    [
+        ("migrations/", False), ("migrations/**", False), ("./migrations/**", False), ("**", False),
+        ("db/schema.sql", False), ("*.sql", True), ("db/*.sql", True), ("tests/**/test_*.py", True),
+        ("db/*/migrations/**", True), ("db/[ab].sql", True), ("db/?.sql", True), ("**/x.py", True),
+    ],
+)
+def test_policy_pattern_kinds(pattern: str, is_glob: bool) -> None:
+    assert sandbox.is_policy_glob(pattern) is is_glob
+
+
+def test_glob_expansion_dedupes_and_skips_unsafe_paths(tmp_path: Path) -> None:
+    policy = {**POLICY, "protected_paths": ["db/*.sql", "db/a*.sql", "db/*.sql"], "locked_tests": ["db/*.sql"]}
+    files = {".lcb-policy.json": json.dumps(policy) + "\n", "db/a.sql": "1\n", "db/b(1).sql": "2\n",
+             "db/e]f.sql": "3\n", "db/x.txt": "4\n"}
+    repo = init_git_repo(tmp_path / "repo", files=files)
+    settings, warnings = sandbox.build_profile_and_warnings(repo)
+    deny = settings["permissions"]["deny"]
+    assert deny.count("Edit(./db/a.sql)") == 1 and "Edit(./db/*.sql)" in deny
+    assert not [r for r in deny if "b(1)" in r or "e]f" in r or "x.txt" in r], deny
+    assert [(w["policy_key"], w["pattern"]) for w in warnings] == [
+        ("locked_tests", "db/*.sql"), ("protected_paths", "db/*.sql"), ("protected_paths", "db/a*.sql")]
+    assert warnings[0]["expanded"] == ["db/a.sql"] and warnings[0]["unexpanded"] == ["db/b(1).sql", "db/e]f.sql"]
+    assert "warnings" not in settings
+
+
+def test_glob_expansion_includes_tracked_symlinks(tmp_path: Path) -> None:
+    policy = {**POLICY, "protected_paths": ["db/*.sql"]}
+    repo = init_git_repo(tmp_path / "repo", files={".lcb-policy.json": json.dumps(policy) + "\n", "db/a.sql": "1\n"})
+    (repo / "db" / "link.sql").symlink_to("a.sql")
+    git_run(repo, "add", "db/link.sql")
+    git_run(repo, "commit", "-q", "-m", "link")
+    _settings, warnings = sandbox.build_profile_and_warnings(repo)
+    assert warnings[0]["expanded"] == ["db/a.sql", "db/link.sql"]
+
+
+def test_glob_expansion_matches_the_glob_as_the_hooks_do(tmp_path: Path) -> None:
+    # `db/*/` is `db/*/**` for the hooks: files under `db/<x>/` match, a file named `db/x` does not.
+    policy = {**POLICY, "protected_paths": ["db/*/"]}
+    files = {".lcb-policy.json": json.dumps(policy) + "\n", "db/a/1.sql": "1\n", "db/b/c/2.sql": "2\n",
+             "db/x": "3\n"}
+    repo = init_git_repo(tmp_path / "repo", files=files)
+    settings, warnings = sandbox.build_profile_and_warnings(repo)
+    hooks = sorted(p for p in files if p.startswith("db/") and policy_mod._protected_match(p, policy))
+    assert hooks == ["db/a/1.sql", "db/b/c/2.sql"]
+    assert warnings[0]["expanded"] == hooks and warnings[0]["unexpanded"] == []
+    assert "Edit(./db/x)" not in settings["permissions"]["deny"]
+    assert "no tracked file" not in warnings[0]["message"]
+
+
+def test_glob_warning_quotes_the_pattern_as_written(tmp_path: Path) -> None:
+    policy = {**POLICY, "protected_paths": ["db\\*.sql"]}
+    repo = init_git_repo(tmp_path / "repo", files={".lcb-policy.json": json.dumps(policy) + "\n", "db/a.sql": "1\n"})
+    _settings, warnings = sandbox.build_profile_and_warnings(repo)
+    assert warnings[0]["pattern"] == "db\\*.sql" and warnings[0]["expanded"] == ["db/a.sql"]
+    assert "'db\\*.sql'" in warnings[0]["message"] and "\\\\" not in warnings[0]["message"]
+
+
+def test_glob_expansion_gives_no_rule_to_a_name_that_is_not_utf8(tmp_path: Path) -> None:
+    policy = {**POLICY, "protected_paths": ["db/*.sql"]}
+    repo = init_git_repo(tmp_path / "repo", files={".lcb-policy.json": json.dumps(policy) + "\n", "db/a.sql": "1\n"})
+    try:
+        with open(os.fsencode(repo) + b"/db/\xff.sql", "wb") as fh:
+            fh.write(b"2\n")
+    except OSError:
+        pytest.skip("the filesystem refuses a name that is not UTF-8")
+    subprocess.run([b"git", b"-C", os.fsencode(repo), b"add", b"db/\xff.sql"], check=True)
+    git_run(repo, "commit", "-q", "-m", "bytes")
+    settings, warnings = sandbox.build_profile_and_warnings(repo)
+    assert warnings[0]["expanded"] == ["db/a.sql"] and warnings[0]["unexpanded"] == ["db/\ufffd.sql"]
+    assert not [r for r in settings["permissions"]["deny"] if "\ufffd" in r]
 
 
 @pytest.mark.parametrize(
@@ -659,3 +736,98 @@ def test_missing_cwd_is_judged_against_the_repo(tmp_path: Path, run_lcb: Runner)
         res = run_lcb("--repo", str(repo), "guard", "--mode", mode, cwd=repo, stdin=json.dumps(payload))
         spec = json.loads(res.stdout)["hookSpecificOutput"]
         assert spec["permissionDecision"] == "deny" and "protected path" in spec["permissionDecisionReason"], spec
+
+
+def test_profile_creates_lcb_dir_0755_whatever_the_umask(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    old = os.umask(0o077)
+    try:
+        sandbox.build_profile(repo)
+    finally:
+        os.umask(old)
+    st = os.lstat(repo / ".lcb")
+    assert (st.st_mode & 0o777) == 0o755 and list((repo / ".lcb").iterdir()) == []
+
+
+@pytest.mark.parametrize("umask", [0o477, 0o777])
+def test_lcb_dir_is_0755_even_when_the_umask_hides_it_from_its_owner(tmp_path: Path, umask: int) -> None:
+    repo = _repo(tmp_path)
+    old = os.umask(umask)
+    try:
+        sandbox.build_profile(repo)
+        assert os.umask(umask) == umask  # restored after the mkdir
+    finally:
+        os.umask(old)
+    st = os.lstat(repo / ".lcb")
+    assert stat.S_ISDIR(st.st_mode) and (st.st_mode & 0o7777) == 0o755
+    assert list((repo / ".lcb").iterdir()) == []
+
+
+def test_lcb_dir_that_cannot_be_made_0755_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _repo(tmp_path)
+    real_mkdir = os.mkdir
+
+    def mkdir_0700(path: Any, mode: int = 0o777) -> None:
+        real_mkdir(path, mode)
+        os.chmod(path, 0o700)
+
+    monkeypatch.setattr(sandbox.os, "mkdir", mkdir_0700)
+    monkeypatch.setattr(sandbox.os, "fchmod", lambda fd, mode: None)
+    with pytest.raises(LcbError) as exc:
+        sandbox.build_profile(repo)
+    assert exc.value.code == "invalid_path" and "0700" in str(exc.value)
+
+
+def test_lcb_dir_swapped_after_the_mkdir_is_not_chmodded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A directory put in place of the new one between the mkdir and the open keeps its mode."""
+    repo = _repo(tmp_path)
+    real_open = os.open
+    swapped: list[bool] = []
+
+    def swapping_open(path: Any, flags: int, *args: Any) -> int:
+        if Path(path) == repo / ".lcb" and not swapped:
+            swapped.append(True)
+            os.rename(path, repo / "lcb-ours")  # kept, so the new directory cannot reuse its inode
+            os.mkdir(path, 0o700)
+            (Path(path) / "theirs").write_text("t\n", encoding="utf-8")
+        return real_open(path, flags, *args)
+
+    monkeypatch.setattr(sandbox.os, "open", swapping_open)
+    sandbox.build_profile(repo)
+    st = os.lstat(repo / ".lcb")
+    assert swapped and (st.st_mode & 0o777) == 0o700
+    assert (repo / ".lcb" / "theirs").read_text(encoding="utf-8") == "t\n"
+
+
+def test_lcb_dir_raced_into_a_symlink_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A link planted between the lstat and the mkdir is checked again, never followed."""
+    repo = _repo(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    real_mkdir = os.mkdir
+
+    def racing_mkdir(path: Any, mode: int = 0o777) -> None:
+        if Path(path) == repo / ".lcb":
+            os.symlink(elsewhere, path)
+        real_mkdir(path, mode)
+
+    monkeypatch.setattr(sandbox.os, "mkdir", racing_mkdir)
+    with pytest.raises(LcbError) as exc:
+        sandbox.build_profile(repo)
+    assert exc.value.code == "invalid_path"
+    assert (repo / ".lcb").is_symlink() and list(elsewhere.iterdir()) == []
+
+
+def test_lcb_dir_raced_into_a_directory_is_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _repo(tmp_path)
+    real_mkdir = os.mkdir
+
+    def racing_mkdir(path: Any, mode: int = 0o777) -> None:
+        if Path(path) == repo / ".lcb" and not os.path.lexists(path):
+            real_mkdir(path, 0o700)
+            (Path(path) / "keep").write_text("k\n", encoding="utf-8")
+        real_mkdir(path, mode)
+
+    monkeypatch.setattr(sandbox.os, "mkdir", racing_mkdir)
+    sandbox.build_profile(repo)
+    assert (repo / ".lcb" / "keep").read_text(encoding="utf-8") == "k\n"

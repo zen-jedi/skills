@@ -14,6 +14,8 @@ from typing import Any
 from .git_ops import (
     EXIT_CLI_ERROR,
     EXIT_POLICY_FAIL,
+    GIT_ENV_UNSET,
+    GIT_GRAFT_ENV,
     GIT_SAFETY_ARGS,
     LcbError,
     bin_search_path,
@@ -26,7 +28,7 @@ APPROVAL_PREFIX = "lcb-approve"
 _SSH_SIG_BEGIN = "-----BEGIN SSH SIGNATURE-----"
 _OTHER_SIG_BEGINS = ("-----BEGIN PGP SIGNATURE-----", "-----BEGIN PGP MESSAGE-----", "-----BEGIN SIGNED MESSAGE-----")
 # Ambient git config or repo redirection from the environment must not change how a signature is checked.
-_GIT_ENV_DROP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG")
+_GIT_ENV_DROP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG", *GIT_ENV_UNSET)
 
 
 def approval_id(base_ref: str, targets: Iterable[str], stop_criteria: Iterable[str], *, tampered: bool = False) -> str:
@@ -205,6 +207,7 @@ def _verify_signature(root: Path, sha: str, approvers: list[str], tag: str, expe
         raise _invalid(tag, "the policy lists no approvers", expected_id)
     env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_DROP and not k.startswith("GIT_CONFIG_")}
     env["GIT_NO_LAZY_FETCH"] = "1"
+    env.update(GIT_GRAFT_ENV)
     with tempfile.TemporaryDirectory(prefix="lcb-approvers-") as tmp:
         signers = Path(tmp) / "allowed_signers"
         signers.write_text("\n".join(lines) + "\n", encoding="utf-8")

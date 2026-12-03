@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .approval import apply_ci_approval
-from .git_ops import EXIT_CLI_ERROR, LcbError, head_sha, run_git
+from .git_ops import EXIT_CLI_ERROR, LcbError, head_sha, run_git, without_graft_env
 from .junit import (
     PROBE_ENV,
     PYTEST_COLLECT_DEFAULTS,
@@ -63,28 +63,46 @@ def _resolve_commit_sha(root: Path, ref: str) -> str | None:
 _PYTEST_ENV_OVERRIDES = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
 
 
+# Environment variable -> mkdtemp prefix for every cache directory `_fresh_pycache` sets. The tools'
+# own caches would otherwise be read from (and written into) the tree: a planted `.ruff_cache` or
+# `.mypy_cache` entry can suppress a finding. Each variable beats the tool's config-file setting;
+# only a `--cache-dir` in the argv (a reviewed `verify_commands`/`ci_commands` entry) wins over it.
+_FRESH_CACHE_DIRS = (
+    ("PYTHONPYCACHEPREFIX", "lcb-pycache-"),
+    ("RUFF_CACHE_DIR", "lcb-ruff-cache-"),
+    ("MYPY_CACHE_DIR", "lcb-mypy-cache-"),
+)
+
+
 @contextmanager
 def _fresh_pycache(root: Path, env: dict[str, str]) -> Iterator[str]:
-    """Point `PYTHONPYCACHEPREFIX` in `env` at a new empty directory outside `root`; yield it.
+    """Point `PYTHONPYCACHEPREFIX`, `RUFF_CACHE_DIR` and `MYPY_CACHE_DIR` in `env` (overriding any
+    inherited value) at new empty directories outside `root`, removed afterwards; yield the bytecode one.
 
     Python then reads and writes bytecode only there, so a stale `.pyc` in the tree can never
-    stand in for its source, and the run leaves no bytecode in the tree. `-E`/`-I` ignore the
-    variable, so `_pycache_argv` also passes the directory as `-X pycache_prefix`.
+    stand in for its source, and ruff and mypy never read a cache from the tree or write one into it.
+    The argv is not inspected, so wrapped runners (`uv run ruff ...`) get them too. `-E`/`-I` ignore
+    `PYTHONPYCACHEPREFIX`, so `_pycache_argv` also passes that directory as `-X pycache_prefix`.
     """
-    tmp = Path(tempfile.mkdtemp(prefix="lcb-pycache-")).resolve()
+    made: list[Path] = []
     try:
-        if tmp == root.resolve() or root.resolve() in tmp.parents:
-            raise LcbError(
-                f"Temporary directory {tmp} is inside the repository; bytecode must be written outside it. "
-                "Next: set TMPDIR to a directory outside the repository and rerun.",
-                EXIT_CLI_ERROR,
-                code="invalid_tmpdir",
-                details={"tmpdir": str(tmp)},
-            )
-        env["PYTHONPYCACHEPREFIX"] = str(tmp)
-        yield str(tmp)
+        resolved_root = root.resolve()
+        for key, prefix in _FRESH_CACHE_DIRS:
+            tmp = Path(tempfile.mkdtemp(prefix=prefix)).resolve()
+            made.append(tmp)
+            if tmp == resolved_root or resolved_root in tmp.parents:
+                raise LcbError(
+                    f"Temporary directory {tmp} is inside the repository; bytecode and tool caches must be "
+                    "written outside it. Next: set TMPDIR to a directory outside the repository and rerun.",
+                    EXIT_CLI_ERROR,
+                    code="invalid_tmpdir",
+                    details={"tmpdir": str(tmp)},
+                )
+            env[key] = str(tmp)
+        yield str(made[0])
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        for tmp in made:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _pycache_argv(argv: list[str], prefix: str) -> list[str]:
@@ -393,7 +411,7 @@ def _run_ci_commands(
                 }
             )
     expected = _expected_locked_tests(root, base_sha, policy, patterns)
-    base_env = os.environ.copy()
+    base_env = without_graft_env(os.environ.copy())
     for key in (PROBE_ENV, "GIT_NO_REPLACE_OBJECTS"):
         base_env.pop(key, None)
     base_env.update(dict.fromkeys(_PYTEST_ENV_OVERRIDES, ""))  # empty, so `uv run --env-file` cannot set them

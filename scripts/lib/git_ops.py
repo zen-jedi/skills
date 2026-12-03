@@ -111,8 +111,20 @@ def json_emit(
 
 
 # Passed to every git call: lcb runs outside the sandbox (hooks, `triage`, `scope`), so repository config
-# must not make git run a program. `-c` outranks every config file.
-GIT_SAFETY_ARGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+# must not make git run a program. `-c` outranks every config file. The last pair only silences the hint git
+# prints for the empty graft file every call reads (`GIT_GRAFT_ENV`).
+GIT_SAFETY_ARGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                   "-c", "advice.graftFileDeprecated=false")
+
+# Set on every git process lcb starts, over any caller's value: git takes its graft file from here, so a planted
+# `<git-dir>/info/grafts` (or a `GIT_GRAFT_FILE` in lcb's own environment) changes no parent lcb sees. `/dev/null`
+# always reads as empty, where a missing path could be created later. Commands lcb runs for the human
+# (`verify_commands`, `ci_commands`) do not get it (`without_graft_env`).
+GIT_GRAFT_ENV = {"GIT_GRAFT_FILE": os.devnull}
+
+# Removed from the environment of every git process lcb starts: git reads `GIT_SHALLOW_FILE` in place of
+# `<git-dir>/shallow`, so a caller's value would cut history short without the file `check_shallow` looks for.
+GIT_ENV_UNSET = ("GIT_SHALLOW_FILE",)
 
 # lcb runs `git` and `ssh-keygen` from fixed system directories, never from the caller's PATH: a fake
 # binary earlier on PATH could answer anything (a "not a repository", a good signature). Windows keeps
@@ -268,6 +280,20 @@ def git_dirs(path: str | Path) -> tuple[Path, Path, Path] | None:
 
 # Every (git dir, common dir) this process ran git in; `recheck_git_dirs` checks them again at the end.
 _CHECKED_GIT_DIRS: dict[tuple[Path, Path], None] = {}
+# `guard --mode ci` only: CI checkouts are commonly shallow, and the agent cannot plant files in one.
+_ALLOW_SHALLOW = [False]
+
+
+def allow_shallow(allowed: bool = True) -> None:
+    """Let this invocation run git in a shallow repository (`guard --mode ci`); `forget_git_dirs` resets it."""
+    _ALLOW_SHALLOW[0] = allowed
+
+
+def without_graft_env(env: dict[str, str]) -> dict[str, str]:
+    """`env` without `GIT_GRAFT_ENV`'s keys, for the commands lcb runs on the human's behalf (`verify`, CI)."""
+    for key in GIT_GRAFT_ENV:
+        env.pop(key, None)
+    return env
 
 
 def _commondir_problem(own: Path, common: Path) -> str | None:
@@ -296,10 +322,40 @@ def _commondir_problem(own: Path, common: Path) -> str | None:
     return None
 
 
+def _shallow_file(own: Path, common: Path) -> str | None:
+    """The first `shallow` entry (of any type) in the git dir or the common dir; None when there is none."""
+    for d in dict.fromkeys((own, common)):
+        if os.path.lexists(d / "shallow"):
+            return str(d / "shallow")
+    return None
+
+
+def check_shallow(own: Path, common: Path) -> None:
+    """Refuse (exit 3 `unexpected_shallow`) a `shallow` file outside `guard --mode ci`.
+
+    Git has no stable switch to ignore `<git-dir>/shallow`, and an agent that plants one cuts history short:
+    `HEAD~1`, `merge-base` and the policy at a base could then be missing or read from the wrong commit.
+    """
+    path = None if _ALLOW_SHALLOW[0] else _shallow_file(own, common)
+    if path is None:
+        return
+    reason = (f"unexpected_shallow: {path} exists; git treats the commits it names as having no parents, so the "
+              "history lcb reads (HEAD~1, merge-base, the policy at a base) could be cut short")
+    hint = (
+        f"stop and ask a human to check how {path} got there: for a clone that really is shallow, run "
+        "`git fetch --unshallow`; otherwise remove the file. Then run the lcb command again"
+    )
+    violation = {"code": "unexpected_shallow", "message": reason, "path": path, "next": hint}
+    raise LcbError(f"{reason}. Next: {hint}.", EXIT_POLICY_FAIL, code="unexpected_shallow",
+                   details={"path": path, "reason": reason, "next": hint, "violations": [violation]})
+
+
 def check_commondir(own: Path, common: Path) -> None:
-    """Refuse (exit 3 `unexpected_commondir`) a `commondir` that could redirect git's refs; else remember the pair."""
+    """Refuse (exit 3 `unexpected_commondir`) a `commondir` that could redirect git's refs, and (outside
+    `guard --mode ci`, exit 3 `unexpected_shallow`) a `shallow` file; else remember the pair."""
     problem = _commondir_problem(own, common)
     if problem is None:
+        check_shallow(own, common)
         _CHECKED_GIT_DIRS[(own, common)] = None
         return
     path = str(own / "commondir")
@@ -324,6 +380,7 @@ def recheck_git_dirs() -> None:
 def forget_git_dirs() -> None:
     """Start a new lcb invocation (in-process callers run several)."""
     _CHECKED_GIT_DIRS.clear()
+    _ALLOW_SHALLOW[0] = False
 
 
 def run_git(
@@ -331,13 +388,16 @@ def run_git(
     args: Sequence[str],
     env: Mapping[str, str] | None = None,
     check: bool = False,
+    stdin: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run git against ``repo`` via ``git -C <repo>`` without mutating ambient env.
 
     Unless `env` names `GIT_DIR`, git gets `GIT_DIR`, `GIT_COMMON_DIR` and `GIT_WORK_TREE` from `git_dirs`, so
     it never follows a `.git` file the agent can rewrite (`foreign_git_dir` when they cannot be found that way).
     Git still reads refs through `<git dir>/commondir`, so `check_commondir` runs before every call
-    (`unexpected_commondir`). An ambient value (e.g. from a parent git hook) is never used.
+    (`unexpected_commondir`, and `unexpected_shallow` outside `guard --mode ci`). An ambient value (e.g. from a
+    parent git hook) is never used. `GIT_GRAFT_ENV` is set last, over `env` and the caller's environment, and
+    `GIT_ENV_UNSET` (`GIT_SHALLOW_FILE`) is removed from both.
     """
     proc_env = os.environ.copy()
     for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"):
@@ -352,6 +412,9 @@ def run_git(
     proc_env.setdefault("GIT_NO_LAZY_FETCH", "1")
     if env is not None:
         proc_env.update(env)
+    proc_env.update(GIT_GRAFT_ENV)
+    for key in GIT_ENV_UNSET:
+        proc_env.pop(key, None)
 
     git = system_binary("git")
     if git is None:
@@ -366,6 +429,7 @@ def run_git(
         proc = subprocess.run(
             cmd,
             env=proc_env,
+            input=stdin,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -447,11 +511,9 @@ def resolve_git_index(repo: str | Path) -> Path | None:
 def git_can_store(root: Path, rel: str) -> bool:
     """Whether git can store `root/rel`: a regular file, a symlink or a directory (e.g. a nested repository).
 
-    Inside the Linux sandbox a denied path that does not exist is a character device (`/dev/null` bound over an
-    empty file, e.g. `.bash_profile`): git lists it as untracked, but `git add` fails on it. Every untracked list
-    lcb builds leaves such a path out. A path that is gone counts as storable; git decides then. So does a name
-    with U+FFFD: `run_git` decodes git's output with `errors="replace"`, so it may name another file (an agent's
-    FIFO called `x\ufffd.py` must not hide the untracked `x\xff.py` git listed).
+    A path that is gone counts as storable; git decides then. So does a name with U+FFFD: `run_git` decodes
+    git's output with `errors="replace"`, so it may name another file (an agent's FIFO called `x\ufffd.py` must
+    not hide the untracked `x\xff.py` git listed).
     """
     if "\ufffd" in rel:
         return True
@@ -462,6 +524,99 @@ def git_can_store(root: Path, rel: str) -> bool:
     return stat.S_ISREG(mode) or stat.S_ISLNK(mode) or stat.S_ISDIR(mode)
 
 
+def is_sandbox_placeholder(root: Path, rel: str) -> bool:
+    """Whether `root/rel` is a sandbox placeholder: its `lstat` is a character device with `/dev/null`'s `st_rdev`.
+
+    Inside the Linux sandbox a denied path that does not exist is `/dev/null` bound over an empty file (e.g.
+    `.bash_profile`): git lists it as untracked, but `git add` fails on it. Nothing else counts: not another
+    character device (`/dev/zero`, a tty), a FIFO, a socket or a block device, and not a name with U+FFFD
+    (see `git_can_store`). Every untracked list lcb builds, and the tree hash, leave a placeholder out.
+    """
+    if "\ufffd" in rel:
+        return False
+    try:
+        st = os.lstat(Path(root) / rel)
+        null_rdev = os.stat(os.devnull).st_rdev
+    except OSError:
+        return False
+    return stat.S_ISCHR(st.st_mode) and st.st_rdev == null_rdev
+
+
+def is_unstorable(root: Path, rel: str) -> bool:
+    """Whether git cannot store `root/rel` (`git_can_store`) and it is not a sandbox placeholder."""
+    return not git_can_store(root, rel) and not is_sandbox_placeholder(root, rel)
+
+
+def unstorable_error(paths: Sequence[str]) -> LcbError:
+    """Exit 3 `unstorable_path`: git cannot store these paths, so no tree hash binds what the tests read."""
+    paths = sorted({_display_path(rel) for rel in paths})  # a non-UTF-8 name must not break the JSON output
+    shown = ", ".join(paths[:5]) + (f" and {len(paths) - 5} more" if len(paths) > 5 else "")
+    hint = (
+        "remove these files (they are not regular files, symlinks or directories: git cannot store them, and "
+        "the tests must not read them), then run the lcb command again"
+    )
+    reason = f"unstorable_path: git cannot store {shown}, so the tree hash cannot bind it"
+    violations = [
+        {"code": "unstorable_path", "path": rel, "message": f"'{rel}' is not a regular file, a symlink or a "
+         "directory; git cannot store it", "next": hint}
+        for rel in paths
+    ]
+    return LcbError(f"{reason}. Next: {hint}.", EXIT_POLICY_FAIL, code="unstorable_path",
+                    details={"paths": paths, "next": hint, "violations": violations})
+
+
+def _ignored(root: Path, paths: list[str]) -> set[str]:
+    """The paths `git check-ignore` reports as ignored (a `!` pattern re-includes). Each name goes to git as
+    `:(top)<name>`, so pathspec magic in the name (`:x`, `:/x`) is never applied (check-ignore rejects `literal`;
+    it never expands globs). Results are read by position, never by decoded name; a git failure reports none, so
+    the caller refuses them all (fail closed). A name that is not UTF-8 would reach git lossily (`run_git` encodes
+    with `errors="replace"`), so it is never sent and never ignored."""
+    sent = [rel for rel in paths if _utf8_clean(rel)]
+    if not sent:
+        return set()
+    res = run_git(root, ["check-ignore", "-v", "-n", "-z", "--stdin"], stdin="".join(f":(top){p}\0" for p in sent))
+    fields = res.stdout.split("\0")
+    if res.returncode not in (0, 1) or len(fields) < 4 * len(sent):
+        return set()
+    return {
+        rel for j, rel in enumerate(sent) if fields[4 * j] and not fields[4 * j + 2].startswith("!")
+    }
+
+
+def _utf8_clean(name: str) -> bool:
+    """Whether `name` encodes to UTF-8 as is (no surrogate-escaped bytes from a non-UTF-8 file name)."""
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _display_path(name: str) -> str:
+    """`name` safe for JSON on a UTF-8 stream: bytes that are not UTF-8 become `\\xNN` (e.g. `\\xffx`)."""
+    return name.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+
+
+def unstorable_in_tree(root: Path) -> list[str]:
+    """Every unstorable path in the work tree that git does not ignore, sorted, including FIFOs and sockets git
+    never lists. `.git`, `.lcb/` and virtualenvs (`pyvenv.cfg`) are skipped, as `_sourceless_bytecode` does."""
+    found: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            d for d in dirnames
+            if d != ".git" and not (d == ".lcb" and Path(dirpath) == Path(root))
+            and not Path(dirpath, d, "pyvenv.cfg").is_file()
+        ]
+        for name in filenames:
+            rel = Path(dirpath, name).relative_to(root).as_posix()
+            if is_unstorable(root, rel):
+                found.append(rel)
+    if not found:
+        return []
+    ignored = _ignored(root, found)
+    return sorted(rel for rel in found if rel not in ignored)
+
+
 def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
     """Compute working-tree OID without mutating the repository's real git index.
 
@@ -469,7 +624,9 @@ def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
     uses an absent temp path for unborn repos so Git creates a valid index
     without a 0-byte index error), stages all tracked/untracked non-ignored
     files (excluding ``.lcb`` when ``exclude_lcb=True``, and untracked files inside tool cache
-    directories, see ``is_tool_cache_file``), and runs ``git write-tree``.
+    directories, see ``is_tool_cache_file``), and runs ``git write-tree``. An untracked sandbox placeholder
+    is left out; any other untracked path git lists but cannot store refuses the hash (exit 3
+    ``unstorable_path``, ``unstorable_error``).
     """
     root = repo_root(repo)
     real_index = resolve_git_index(root)
@@ -494,10 +651,14 @@ def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
             if rel
         ]
         caches = [rel for rel in untracked if is_tool_cache_file(rel)]
-        unstorable = [rel for rel in untracked if not git_can_store(root, rel)]
-        if unstorable:  # never handed to `git add`, which fails on them ("can only add regular files")
+        # Only a sandbox placeholder is left out; anything else git cannot store refuses the hash.
+        unstorable = [rel for rel in untracked if is_unstorable(root, rel)]
+        if unstorable:
+            raise unstorable_error(unstorable)
+        placeholders = [rel for rel in untracked if is_sandbox_placeholder(root, rel)]
+        if placeholders:  # never handed to `git add`, which fails on them ("can only add regular files")
             add_spec = Path(tmpdir) / "add-pathspec"
-            specs = [*add_args[3:], *(f":(exclude,literal){rel}" for rel in unstorable)]
+            specs = [*add_args[3:], *(f":(exclude,literal){rel}" for rel in placeholders)]
             add_spec.write_text("".join(f"{spec}\0" for spec in specs), encoding="utf-8")
             add_args = ["add", "-A", f"--pathspec-from-file={add_spec}", "--pathspec-file-nul"]
         run_git(root, add_args, env=git_env, check=True)

@@ -37,9 +37,9 @@ from .git_ops import (
     EXIT_STOP_FOR_HUMAN,
     LcbError,
     compute_tree_hash,
-    git_can_store,
     git_state_dir,
     head_sha,
+    is_sandbox_placeholder,
     is_test_path,
     is_tool_cache_file,
     json_emit,
@@ -47,6 +47,9 @@ from .git_ops import (
     realpath_in_repo,
     repo_root,
     run_git,
+    unstorable_error,
+    unstorable_in_tree,
+    without_graft_env,
     write_state_file,
 )
 from .junit import (
@@ -300,8 +303,8 @@ def _git_nul_paths(root: Path, args: list[str], *, skip_tool_caches: bool = Fals
     paths: set[str] = set()
     for raw in res.stdout.split("\0") if res.returncode == 0 else []:
         # Classify git's own `/`-separated path: normalizing first would turn `x\.mypy_cache/` into a cache dir.
-        # Untracked lists also skip what git cannot store (a sandbox placeholder, `git_can_store`).
-        if skip_tool_caches and (is_tool_cache_file(raw) or not git_can_store(root, raw)):
+        # Untracked lists also skip a sandbox placeholder; any other special file stays a change.
+        if skip_tool_caches and (is_tool_cache_file(raw) or is_sandbox_placeholder(root, raw)):
             continue
         norm = _normalize_rel(raw)
         if norm and not _is_lcb_path(norm):
@@ -627,7 +630,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
     ref = policy_ref(active_scope or None)
     policy = read_policy_at(root, ref)
     require_verify_command(cmd_list, policy, ref)
-    run_env = os.environ.copy()
+    run_env = without_graft_env(os.environ.copy())
     env_removed: list[str] = []
     if policy is not None:
         env_removed = [k for k in _PYTEST_ENV_OVERRIDES if k in run_env]
@@ -642,6 +645,9 @@ def _handle_verify(args: argparse.Namespace) -> int:
             code="sourceless_bytecode",
             details={"paths": sourceless},
         )
+    unstorable = unstorable_in_tree(root)  # FIFOs and sockets git never lists, too; the hash refuses the rest
+    if unstorable:
+        raise unstorable_error(unstorable)
     pre_tree_hash = compute_tree_hash(root, exclude_lcb=True)
     current_head = head_sha(root)
     started_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")

@@ -11,6 +11,7 @@ import argparse
 import os
 import re
 import shlex
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +27,7 @@ from .git_ops import (
     worktree_index_dir,
 )
 from .policy import POLICY_PATH, read_policy_at
-from .triage import SCOPE_REL, _normalize_rel
+from .triage import SCOPE_REL, _matches_glob, _normalize_rel
 
 # Subcommands that write the state the profile denies; they run outside the sandbox.
 EXCLUDED_SUBCOMMANDS = ("triage", "scope")
@@ -369,8 +370,173 @@ def _policy_rules(pattern: str) -> list[str]:
     return [f"Edit(./{norm})", f"Edit(./{norm}/**)"]  # a literal path also covers everything below it
 
 
+_WILDCARDS = "*?["
+# A tracked path with one of these gets no exact rule: Claude Code would read it as a pattern or misparse it.
+# U+FFFD stands for a name that is not UTF-8 (`run_git` decodes with errors="replace"): a rule would name another path.
+_UNSAFE_RULE_PATH_RE = re.compile(r"[*?\[\]()\\\x00-\x1f\x7f\ufffd]")
+GLOB_WARNING = "glob_not_enforced_by_sandbox"
+
+
+def is_policy_glob(pattern: str) -> bool:
+    """True for a glob entry; False for a directory pattern (`dir/`, `dir/**`, `**`) or an exact path."""
+    norm = _normalize_rel(pattern).lstrip("/")
+    if not any(ch in norm for ch in _WILDCARDS):
+        return False
+    if norm == "**":
+        return False
+    return not (norm.endswith("/**") and not any(ch in norm[:-3] for ch in _WILDCARDS))
+
+
+def _tracked_at_head(root: Path) -> list[str]:
+    """Every path tracked at `HEAD` (`ls-tree -r`, symlinks included), never the working tree or the index."""
+    res = run_git(root, ["-c", "core.quotePath=false", "ls-tree", "-r", "-z", "--name-only", "HEAD"])
+    if res.returncode != 0:
+        raise _refuse(
+            f"git ls-tree HEAD failed ({res.stderr.strip()[:200]}), so the policy's globs cannot be expanded. "
+            "Next: stop and ask a human to check the repository with `git ls-tree -r HEAD`.",
+            "git_failed",
+        )
+    return [p for p in res.stdout.split("\0") if p]
+
+
+def _glob_warning(key: str, pattern: str, expanded: list[str], unexpanded: list[str]) -> dict[str, Any]:
+    message = (
+        f"The {key} entry '{pattern}' is a glob, which the OS sandbox does not enforce. The profile denies the "
+        f"{len(expanded)} file(s) tracked at HEAD that it matches by exact path; a matching file created after "
+        "this profile was printed, or not tracked at HEAD, is protected only by Claude Code's permission parser "
+        "(Edit tools, literal redirects) and by CI, not by the OS sandbox. Reprint and merge the profile after "
+        "such a file is committed."
+    )
+    if unexpanded:
+        message += (
+            f" These matching paths got no exact rule because Claude Code would read them as patterns, or their "
+            "names are not UTF-8 (shown with U+FFFD): "
+            f"{', '.join(unexpanded)}."
+        )
+    if not expanded and not unexpanded:
+        message += " Right now no tracked file at HEAD matches it, so the OS sandbox covers nothing for this entry."
+    return {"code": GLOB_WARNING, "policy_key": key, "pattern": pattern, "expanded": expanded,
+            "unexpanded": unexpanded, "message": message}
+
+
+def _expand_globs(root: Path, policy: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
+    """Exact `Edit(./<path>)` rules for the files tracked at HEAD each policy glob matches, and one warning
+    per (policy key, glob)."""
+    globs = {(key, pattern) for key in ("protected_paths", "locked_tests") for pattern in policy[key]
+             if is_policy_glob(pattern)}
+    if not globs:
+        return [], []
+    tracked = _tracked_at_head(root)
+    rules: list[str] = []
+    warnings: list[dict[str, Any]] = []
+    for key, pattern in sorted(globs):
+        matched = sorted(p for p in tracked if _matches_glob(p, pattern))  # the glob as written, as the hooks match it
+        expanded = [p for p in matched if not _UNSAFE_RULE_PATH_RE.search(p)]
+        unexpanded = [p for p in matched if _UNSAFE_RULE_PATH_RE.search(p)]
+        rules.extend(f"Edit(./{p})" for p in expanded)
+        warnings.append(_glob_warning(key, pattern, expanded, unexpanded))
+    return rules, warnings
+
+
+def _refuse_lcb_path(root: Path, lcb_dir: Path) -> LcbError:
+    return _refuse(
+        f"{lcb_dir} exists but is not a directory (a symlink or another file). lcb keeps its state in a real "
+        "`.lcb/` directory and does not follow or replace what is there. Next: a human removes that path, then "
+        "run `sandbox-profile --harness claude` again.",
+        "invalid_path",
+        path=".lcb",
+        repo_root=str(root),
+    )
+
+
+def _refuse_lcb_mode(root: Path, lcb_dir: Path, mode: int | None) -> LcbError:
+    shown = "unknown" if mode is None else f"{mode:04o}"
+    return _refuse(
+        f"lcb created {lcb_dir} but could not give it mode 0755 (it is {shown}), so a sandboxed `verify` might "
+        "not be able to use it. Next: a human checks the file system (ACLs, mount options), sets the directory "
+        "to 0755 or removes it, then run `sandbox-profile --harness claude` again.",
+        "invalid_path",
+        path=".lcb",
+        repo_root=str(root),
+    )
+
+
+def _mkdir_0755(lcb_dir: Path) -> None:
+    """`os.mkdir(lcb_dir, 0o755)` under umask 022, so the owner can always open what it just created.
+
+    `os.umask` is process-wide; it is restored at once, before anything else runs.
+    """
+    old = os.umask(0o022)
+    try:
+        os.mkdir(lcb_dir, 0o755)
+    finally:
+        os.umask(old)
+
+
+def _ensure_lcb_dir(root: Path) -> None:
+    """Create a missing `<repo>/.lcb` empty (0755); leave a real directory alone; refuse anything else.
+
+    While `.lcb/` is missing, Claude Code's sandbox mounts an empty read-only directory there (its denied
+    `.lcb/scope.json` lives under it), so a sandboxed `verify` could not write its receipt before `triage`.
+    Checked with `lstat` only: a symlink is never followed. `os.mkdir` creates nothing through a planted link,
+    and if something appears between the check and the mkdir it is checked again the same way. The new
+    directory is created under umask 022 and set to 0755 through an `O_NOFOLLOW` descriptor, only when that
+    descriptor is the directory the mkdir made (same device and inode, owned by us); a directory that cannot
+    be made 0755 is refused.
+    """
+    lcb_dir = root / ".lcb"
+    for _ in range(2):
+        try:
+            st = os.lstat(lcb_dir)
+        except FileNotFoundError:
+            try:
+                _mkdir_0755(lcb_dir)
+            except FileExistsError:
+                continue  # raced: whatever is there now gets the same lstat check
+            try:
+                made = os.lstat(lcb_dir)
+            except FileNotFoundError:
+                continue  # removed right after the mkdir: check again
+            if not stat.S_ISDIR(made.st_mode) or made.st_uid != os.geteuid():
+                continue  # replaced right after the mkdir: the lstat check decides, nothing is chmod-ed
+            try:
+                fd = os.open(lcb_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except OSError:
+                try:
+                    now = os.lstat(lcb_dir)
+                except FileNotFoundError:
+                    continue
+                if (now.st_dev, now.st_ino) != (made.st_dev, made.st_ino):
+                    continue  # replaced: check again
+                raise _refuse_lcb_mode(root, lcb_dir, stat.S_IMODE(now.st_mode)) from None
+            try:
+                opened = os.fstat(fd)
+                if (opened.st_dev, opened.st_ino) != (made.st_dev, made.st_ino):
+                    continue  # someone else's directory: never chmod it; the lstat check decides
+                if stat.S_IMODE(opened.st_mode) != 0o755:
+                    try:
+                        os.fchmod(fd, 0o755)
+                    except OSError:
+                        pass
+                    opened = os.fstat(fd)
+                if stat.S_IMODE(opened.st_mode) != 0o755:
+                    raise _refuse_lcb_mode(root, lcb_dir, stat.S_IMODE(opened.st_mode))
+            finally:
+                os.close(fd)
+            return
+        if stat.S_ISDIR(st.st_mode):
+            return
+        raise _refuse_lcb_path(root, lcb_dir)
+    raise _refuse_lcb_path(root, lcb_dir)
+
+
 def build_profile(root: Path) -> dict[str, Any]:
     """The `settings` object for `.claude/settings.json`. Every deny path comes from the policy at HEAD."""
+    return build_profile_and_warnings(root)[0]
+
+
+def build_profile_and_warnings(root: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """`settings` plus the profile's `warnings` (one per policy glob, sorted by policy key and pattern)."""
     script = lcb_script()
     if script.is_relative_to(root):
         raise _refuse(
@@ -402,9 +568,13 @@ def build_profile(root: Path) -> dict[str, Any]:
             f"{POLICY_PATH} in a reviewed commit, then run `sandbox-profile --harness claude` again.",
             "missing_policy",
         )
+    _ensure_lcb_dir(root)
     deny: list[str] = []
     for pattern in [*policy["protected_paths"], *policy["locked_tests"]]:
         deny.extend(_policy_rules(pattern))
+    # The Linux sandbox enforces only directory and exact-path rules: add one per tracked file a glob matches.
+    glob_rules, warnings = _expand_globs(root, policy)
+    deny.extend(glob_rules)
     state_dir = git_state_dir(root)
     deny.extend([f"Edit(./{POLICY_PATH})", f"Edit(./{SCOPE_REL})", _edit_tree_rule(root, state_dir)])
     # The hooks and the excluded commands run git outside the sandbox; its config must stay as the human left it.
@@ -412,7 +582,7 @@ def build_profile(root: Path) -> dict[str, Any]:
     # lcb's own code: the excluded commands (and the plugin's hooks) run it outside the sandbox.
     deny.append(_edit_tree_rule(root, _lcb_code_dir(root, script)))
     prefix = lcb_prefix(root)  # pins the repository: `ambiguous_repo` refuses a second --repo
-    return {
+    settings = {
         "sandbox": {
             "enabled": True,
             "allowUnsandboxedCommands": False,
@@ -421,11 +591,13 @@ def build_profile(root: Path) -> dict[str, Any]:
         },
         "permissions": {"deny": list(dict.fromkeys(deny))},
     }
+    return settings, warnings
 
 
 def _handle_sandbox_profile(args: argparse.Namespace) -> int:
     root = repo_root(args.repo)
-    json_emit({"ok": True, "settings": build_profile(root)}, pretty=bool(getattr(args, "pretty", False)))
+    settings, warnings = build_profile_and_warnings(root)
+    json_emit({"ok": True, "settings": settings, "warnings": warnings}, pretty=bool(getattr(args, "pretty", False)))
     return EXIT_OK
 
 
