@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from collections.abc import Callable
@@ -13,6 +14,7 @@ import pytest
 from lcb_worktree import lcb_worktree
 
 from conftest import git_run, init_git_repo
+from lib import policy as policy_mod
 from lib import sandbox
 from lib.git_ops import LcbError
 
@@ -134,6 +136,43 @@ def test_glob_expansion_includes_tracked_symlinks(tmp_path: Path) -> None:
     git_run(repo, "commit", "-q", "-m", "link")
     _settings, warnings = sandbox.build_profile_and_warnings(repo)
     assert warnings[0]["expanded"] == ["db/a.sql", "db/link.sql"]
+
+
+def test_glob_expansion_matches_the_glob_as_the_hooks_do(tmp_path: Path) -> None:
+    # `db/*/` is `db/*/**` for the hooks: files under `db/<x>/` match, a file named `db/x` does not.
+    policy = {**POLICY, "protected_paths": ["db/*/"]}
+    files = {".lcb-policy.json": json.dumps(policy) + "\n", "db/a/1.sql": "1\n", "db/b/c/2.sql": "2\n",
+             "db/x": "3\n"}
+    repo = init_git_repo(tmp_path / "repo", files=files)
+    settings, warnings = sandbox.build_profile_and_warnings(repo)
+    hooks = sorted(p for p in files if p.startswith("db/") and policy_mod._protected_match(p, policy))
+    assert hooks == ["db/a/1.sql", "db/b/c/2.sql"]
+    assert warnings[0]["expanded"] == hooks and warnings[0]["unexpanded"] == []
+    assert "Edit(./db/x)" not in settings["permissions"]["deny"]
+    assert "no tracked file" not in warnings[0]["message"]
+
+
+def test_glob_warning_quotes_the_pattern_as_written(tmp_path: Path) -> None:
+    policy = {**POLICY, "protected_paths": ["db\\*.sql"]}
+    repo = init_git_repo(tmp_path / "repo", files={".lcb-policy.json": json.dumps(policy) + "\n", "db/a.sql": "1\n"})
+    _settings, warnings = sandbox.build_profile_and_warnings(repo)
+    assert warnings[0]["pattern"] == "db\\*.sql" and warnings[0]["expanded"] == ["db/a.sql"]
+    assert "'db\\*.sql'" in warnings[0]["message"] and "\\\\" not in warnings[0]["message"]
+
+
+def test_glob_expansion_gives_no_rule_to_a_name_that_is_not_utf8(tmp_path: Path) -> None:
+    policy = {**POLICY, "protected_paths": ["db/*.sql"]}
+    repo = init_git_repo(tmp_path / "repo", files={".lcb-policy.json": json.dumps(policy) + "\n", "db/a.sql": "1\n"})
+    try:
+        with open(os.fsencode(repo) + b"/db/\xff.sql", "wb") as fh:
+            fh.write(b"2\n")
+    except OSError:
+        pytest.skip("the filesystem refuses a name that is not UTF-8")
+    subprocess.run([b"git", b"-C", os.fsencode(repo), b"add", b"db/\xff.sql"], check=True)
+    git_run(repo, "commit", "-q", "-m", "bytes")
+    settings, warnings = sandbox.build_profile_and_warnings(repo)
+    assert warnings[0]["expanded"] == ["db/a.sql"] and warnings[0]["unexpanded"] == ["db/\ufffd.sql"]
+    assert not [r for r in settings["permissions"]["deny"] if "\ufffd" in r]
 
 
 @pytest.mark.parametrize(

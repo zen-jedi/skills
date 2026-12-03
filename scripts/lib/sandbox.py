@@ -371,7 +371,8 @@ def _policy_rules(pattern: str) -> list[str]:
 
 _WILDCARDS = "*?["
 # A tracked path with one of these gets no exact rule: Claude Code would read it as a pattern or misparse it.
-_UNSAFE_RULE_PATH_RE = re.compile(r"[*?\[\]()\\\x00-\x1f\x7f]")
+# U+FFFD stands for a name that is not UTF-8 (`run_git` decodes with errors="replace"): a rule would name another path.
+_UNSAFE_RULE_PATH_RE = re.compile(r"[*?\[\]()\\\x00-\x1f\x7f\ufffd]")
 GLOB_WARNING = "glob_not_enforced_by_sandbox"
 
 
@@ -399,7 +400,7 @@ def _tracked_at_head(root: Path) -> list[str]:
 
 def _glob_warning(key: str, pattern: str, expanded: list[str], unexpanded: list[str]) -> dict[str, Any]:
     message = (
-        f"The {key} entry {pattern!r} is a glob, which the OS sandbox does not enforce. The profile denies the "
+        f"The {key} entry '{pattern}' is a glob, which the OS sandbox does not enforce. The profile denies the "
         f"{len(expanded)} file(s) tracked at HEAD that it matches by exact path; a matching file created after "
         "this profile was printed, or not tracked at HEAD, is protected only by Claude Code's permission parser "
         "(Edit tools, literal redirects) and by CI, not by the OS sandbox. Reprint and merge the profile after "
@@ -407,7 +408,8 @@ def _glob_warning(key: str, pattern: str, expanded: list[str], unexpanded: list[
     )
     if unexpanded:
         message += (
-            f" These matching paths got no exact rule because Claude Code would read them as patterns: "
+            f" These matching paths got no exact rule because Claude Code would read them as patterns, or their "
+            "names are not UTF-8 (shown with U+FFFD): "
             f"{', '.join(unexpanded)}."
         )
     if not expanded and not unexpanded:
@@ -427,8 +429,7 @@ def _expand_globs(root: Path, policy: dict[str, Any]) -> tuple[list[str], list[d
     rules: list[str] = []
     warnings: list[dict[str, Any]] = []
     for key, pattern in sorted(globs):
-        norm = _normalize_rel(pattern).lstrip("/")
-        matched = sorted(p for p in tracked if _matches_glob(p, norm))
+        matched = sorted(p for p in tracked if _matches_glob(p, pattern))  # the glob as written, as the hooks match it
         expanded = [p for p in matched if not _UNSAFE_RULE_PATH_RE.search(p)]
         unexpanded = [p for p in matched if _UNSAFE_RULE_PATH_RE.search(p)]
         rules.extend(f"Edit(./{p})" for p in expanded)
