@@ -388,6 +388,7 @@ def run_git(
     args: Sequence[str],
     env: Mapping[str, str] | None = None,
     check: bool = False,
+    stdin: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run git against ``repo`` via ``git -C <repo>`` without mutating ambient env.
 
@@ -428,6 +429,7 @@ def run_git(
         proc = subprocess.run(
             cmd,
             env=proc_env,
+            input=stdin,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -509,11 +511,9 @@ def resolve_git_index(repo: str | Path) -> Path | None:
 def git_can_store(root: Path, rel: str) -> bool:
     """Whether git can store `root/rel`: a regular file, a symlink or a directory (e.g. a nested repository).
 
-    Inside the Linux sandbox a denied path that does not exist is a character device (`/dev/null` bound over an
-    empty file, e.g. `.bash_profile`): git lists it as untracked, but `git add` fails on it. Every untracked list
-    lcb builds leaves such a path out. A path that is gone counts as storable; git decides then. So does a name
-    with U+FFFD: `run_git` decodes git's output with `errors="replace"`, so it may name another file (an agent's
-    FIFO called `x\ufffd.py` must not hide the untracked `x\xff.py` git listed).
+    A path that is gone counts as storable; git decides then. So does a name with U+FFFD: `run_git` decodes
+    git's output with `errors="replace"`, so it may name another file (an agent's FIFO called `x\ufffd.py` must
+    not hide the untracked `x\xff.py` git listed).
     """
     if "\ufffd" in rel:
         return True
@@ -524,6 +524,80 @@ def git_can_store(root: Path, rel: str) -> bool:
     return stat.S_ISREG(mode) or stat.S_ISLNK(mode) or stat.S_ISDIR(mode)
 
 
+def is_sandbox_placeholder(root: Path, rel: str) -> bool:
+    """Whether `root/rel` is a sandbox placeholder: its `lstat` is a character device with `/dev/null`'s `st_rdev`.
+
+    Inside the Linux sandbox a denied path that does not exist is `/dev/null` bound over an empty file (e.g.
+    `.bash_profile`): git lists it as untracked, but `git add` fails on it. Nothing else counts: not another
+    character device (`/dev/zero`, a tty), a FIFO, a socket or a block device, and not a name with U+FFFD
+    (see `git_can_store`). Every untracked list lcb builds, and the tree hash, leave a placeholder out.
+    """
+    if "\ufffd" in rel:
+        return False
+    try:
+        st = os.lstat(Path(root) / rel)
+        null_rdev = os.stat(os.devnull).st_rdev
+    except OSError:
+        return False
+    return stat.S_ISCHR(st.st_mode) and st.st_rdev == null_rdev
+
+
+def is_unstorable(root: Path, rel: str) -> bool:
+    """Whether git cannot store `root/rel` (`git_can_store`) and it is not a sandbox placeholder."""
+    return not git_can_store(root, rel) and not is_sandbox_placeholder(root, rel)
+
+
+def unstorable_error(paths: Sequence[str]) -> LcbError:
+    """Exit 3 `unstorable_path`: git cannot store these paths, so no tree hash binds what the tests read."""
+    paths = sorted(set(paths))
+    shown = ", ".join(paths[:5]) + (f" and {len(paths) - 5} more" if len(paths) > 5 else "")
+    hint = (
+        "remove these files (they are not regular files, symlinks or directories: git cannot store them, and "
+        "the tests must not read them), then run the lcb command again"
+    )
+    reason = f"unstorable_path: git cannot store {shown}, so the tree hash cannot bind it"
+    violations = [
+        {"code": "unstorable_path", "path": rel, "message": f"'{rel}' is not a regular file, a symlink or a "
+         "directory; git cannot store it", "next": hint}
+        for rel in paths
+    ]
+    return LcbError(f"{reason}. Next: {hint}.", EXIT_POLICY_FAIL, code="unstorable_path",
+                    details={"paths": paths, "next": hint, "violations": violations})
+
+
+def _ignored(root: Path, paths: list[str]) -> set[str]:
+    """The paths `git check-ignore` reports as ignored (a `!` pattern re-includes). Results are read by position,
+    never by decoded name; a git failure reports none, so the caller refuses them all (fail closed). A name that
+    is not UTF-8 reaches git lossily (`?`), as `run_git` encodes with `errors="replace"`."""
+    res = run_git(root, ["check-ignore", "-v", "-n", "-z", "--stdin"], stdin="".join(f"{p}\0" for p in paths))
+    fields = res.stdout.split("\0")
+    if res.returncode not in (0, 1) or len(fields) < 4 * len(paths):
+        return set()
+    return {
+        rel for j, rel in enumerate(paths) if fields[4 * j] and not fields[4 * j + 2].startswith("!")
+    }
+
+
+def unstorable_in_tree(root: Path) -> list[str]:
+    """Every unstorable path in the work tree that git does not ignore, sorted, including FIFOs and sockets git
+    never lists. `.git`, `.lcb/` and virtualenvs (`pyvenv.cfg`) are skipped, as `_sourceless_bytecode` does."""
+    found: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            d for d in dirnames
+            if d != ".git" and not (d == ".lcb" and Path(dirpath) == Path(root))
+            and not Path(dirpath, d, "pyvenv.cfg").is_file()
+        ]
+        for name in filenames:
+            rel = Path(dirpath, name).relative_to(root).as_posix()
+            if is_unstorable(root, rel):
+                found.append(rel)
+    if not found:
+        return []
+    ignored = _ignored(root, found)
+    return sorted(rel for rel in found if rel not in ignored)
+
+
 def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
     """Compute working-tree OID without mutating the repository's real git index.
 
@@ -531,7 +605,9 @@ def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
     uses an absent temp path for unborn repos so Git creates a valid index
     without a 0-byte index error), stages all tracked/untracked non-ignored
     files (excluding ``.lcb`` when ``exclude_lcb=True``, and untracked files inside tool cache
-    directories, see ``is_tool_cache_file``), and runs ``git write-tree``.
+    directories, see ``is_tool_cache_file``), and runs ``git write-tree``. An untracked sandbox placeholder
+    is left out; any other untracked path git lists but cannot store refuses the hash (exit 3
+    ``unstorable_path``, ``unstorable_error``).
     """
     root = repo_root(repo)
     real_index = resolve_git_index(root)
@@ -556,10 +632,14 @@ def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
             if rel
         ]
         caches = [rel for rel in untracked if is_tool_cache_file(rel)]
-        unstorable = [rel for rel in untracked if not git_can_store(root, rel)]
-        if unstorable:  # never handed to `git add`, which fails on them ("can only add regular files")
+        # Only a sandbox placeholder is left out; anything else git cannot store refuses the hash.
+        unstorable = [rel for rel in untracked if is_unstorable(root, rel)]
+        if unstorable:
+            raise unstorable_error(unstorable)
+        placeholders = [rel for rel in untracked if is_sandbox_placeholder(root, rel)]
+        if placeholders:  # never handed to `git add`, which fails on them ("can only add regular files")
             add_spec = Path(tmpdir) / "add-pathspec"
-            specs = [*add_args[3:], *(f":(exclude,literal){rel}" for rel in unstorable)]
+            specs = [*add_args[3:], *(f":(exclude,literal){rel}" for rel in placeholders)]
             add_spec.write_text("".join(f"{spec}\0" for spec in specs), encoding="utf-8")
             add_args = ["add", "-A", f"--pathspec-from-file={add_spec}", "--pathspec-file-nul"]
         run_git(root, add_args, env=git_env, check=True)
