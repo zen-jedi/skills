@@ -148,7 +148,8 @@ def main() -> None:
             for p in (ROOT / "tests").iterdir()
             if (p.is_dir() and p.name not in {"acceptance", "__pycache__"}) or p.name.startswith("test_")
         )
-        xdist = ["-n", "auto"] if importlib.util.find_spec("xdist") else []
+        probe = run([sys.executable, "-c", "import xdist"], env=env)
+        xdist = ["-n", "auto"] if probe.returncode == 0 else []
         cmd = [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *xdist, *base, *acceptance]
         res = run(cmd, env=env)
     if res.returncode != 0:

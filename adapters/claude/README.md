@@ -1,6 +1,6 @@
 # Claude Code Adapter
 
-Status: **UNVERIFIED**. The hooks are tested against Claude Code hook payloads, but no one has loaded the plugin in a live Claude Code session yet, so `pack --target claude` still requires `--allow-unverified`.
+Status: **verified**. The phase 1 human checks passed live with Claude Code v2.1.335 on Linux (bubblewrap sandbox): the plugin loads and passes `claude plugin validate --strict`, the PreToolUse hook denies protected writes, `/sandbox` shows the profile, and sandboxed Bash writes to denied paths fail. `pack --target claude` no longer needs `--allow-unverified`.
 
 - `.claude-plugin/plugin.json` is the plugin manifest; it references the canonical `./skills/`.
 - `hooks/hooks.json` registers two `command` hooks that run the bundled `scripts/lcb.py`:
@@ -14,7 +14,7 @@ Status: **UNVERIFIED**. The hooks are tested against Claude Code hook payloads, 
 ## Build and load
 
 ```sh
-python3 scripts/lcb.py --repo . pack --target claude --format dir --output /tmp/lcb-claude --allow-unverified
+python3 scripts/lcb.py --repo . pack --target claude --format dir --output /tmp/lcb-claude
 claude --plugin-dir /tmp/lcb-claude
 ```
 
@@ -44,6 +44,8 @@ The hooks parse shell commands, and a command can always spell a path in a way t
    ```
 
    The deny list is read from the policy at `HEAD`. Print and merge the profile again after a reviewed commit changes `protected_paths` or `locked_tests`, or after moving lcb.
+
+   Commit `.claude/settings.json` before running `triage`. The sandbox denies that file to the agent, but an uncommitted change to it during an active scope is still a change outside the scope, so the Stop hook blocks with `out_of_scope: .claude/settings.json`. Re-merging the profile while a scope is active shows up the same way; after the scope is released, commit the merged file.
 4. Restart Claude Code and run `/sandbox`. It should show the sandbox enabled, with the two `excludedCommands` and the denied paths. In a session, `echo x > migrations/x.sql` (any protected path) must fail with a permission error from the sandbox, not from the hook.
 
 What the profile does:

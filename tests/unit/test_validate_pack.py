@@ -293,14 +293,14 @@ def test_pack_unverified_gate_overwrite_refusal_and_allowlist(run_lcb, tmp_path:
     (repo / "adapters" / "antigravity" / "hooks.json").write_text('{"lcb":{}}\n', encoding="utf-8")
 
     # Unverified targets fail without --allow-unverified.
-    for target in ("claude", "codex", "all"):
+    for target in ("codex", "all"):
         out = tmp_path / f"fail-{target}"
         res = run_lcb("--repo", str(repo), "pack", "--target", target, "--output", str(out))
         assert res.returncode == EXIT_POLICY_FAIL
         assert json.loads(res.stdout)["code"] == "unverified_target"
         assert not out.exists()
 
-    # Claude succeeds with --allow-unverified and records unverified status.
+    # Claude is verified: it packs without --allow-unverified and records probed status.
     (repo / "adapters" / "claude" / ".claude-plugin").mkdir(parents=True)
     (repo / "adapters" / "claude" / ".claude-plugin" / "plugin.json").write_text(
         '{"name":"lcb-sample","version":"0.1.0","skills":"./skills/"}\n',
@@ -315,16 +315,26 @@ def test_pack_unverified_gate_overwrite_refusal_and_allowlist(run_lcb, tmp_path:
         "claude",
         "--output",
         str(cl_out),
-        "--allow-unverified",
     )
     assert cl_res.returncode == EXIT_OK, cl_res.stdout
     cl_payload = json.loads(cl_res.stdout)
-    assert cl_payload["unverified"] is True
-    assert cl_payload["verification_status"] == "unverified"
+    assert cl_payload["unverified"] is False
+    assert cl_payload["verification_status"] == "probed"
+    assert cl_payload["allow_unverified"] is False
     assert (cl_out / ".claude-plugin" / "plugin.json").is_file()
     cl_manifest = json.loads((cl_out / "pack_manifest.json").read_text(encoding="utf-8"))
-    assert cl_manifest["verification_status"] == "unverified"
-    assert cl_manifest["unverified"] is True
+    assert cl_manifest["verification_status"] == "probed"
+    assert cl_manifest["unverified"] is False
+
+    # Passing --allow-unverified to a verified target is still accepted and changes no status.
+    cl_flag_out = tmp_path / "claude-bundle-flag"
+    cl_flag_res = run_lcb(
+        "--repo", str(repo), "pack", "--target", "claude", "--output", str(cl_flag_out), "--allow-unverified"
+    )
+    assert cl_flag_res.returncode == EXIT_OK, cl_flag_res.stdout
+    cl_flag_payload = json.loads(cl_flag_res.stdout)
+    assert cl_flag_payload["unverified"] is False
+    assert cl_flag_payload["verification_status"] == "probed"
 
     # Antigravity stages hooks.json -> bundle root and enforces allowlist/exclusions.
     ag_out = tmp_path / "agy-bundle"
@@ -478,6 +488,13 @@ def test_pack_zcode_dir_zip_parity_and_target_all_preserves_gemini_hooks(
         "--allow-unverified",
     )
     assert all_res.returncode == EXIT_OK, all_res.stdout
+    # An unverified target packed with --allow-unverified records unverified status.
+    all_payload = json.loads(all_res.stdout)
+    assert all_payload["verification_status"] == "unverified"
+    assert all_payload["unverified"] is True
+    all_manifest = json.loads((all_dir / "pack_manifest.json").read_text(encoding="utf-8"))
+    assert all_manifest["verification_status"] == "unverified"
+    assert all_manifest["unverified"] is True
     all_zc_plugin = json.loads((all_dir / ".zcode-plugin" / "plugin.json").read_text(encoding="utf-8"))
     assert all_zc_plugin["hooks"] == "./adapters/zcode/hooks/hooks.json"
     all_zc_hooks = json.loads((all_dir / "adapters" / "zcode" / "hooks" / "hooks.json").read_text(encoding="utf-8"))

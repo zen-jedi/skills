@@ -3,25 +3,32 @@
 from __future__ import annotations
 
 import argparse
-import ast
 import io
 import json
 import os
 import re
 import shlex
-import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import time
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext, suppress
+from collections.abc import Callable
+from contextlib import nullcontext, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .approval import apply_ci_approval, approved_targets, request_for_id, scope_request_id, verify_approval
+from .approval import approved_targets, request_for_id, scope_request_id, verify_approval
+from .ci_guard import (
+    _PYTEST_ENV_OVERRIDES,
+    _ci_base,
+    _evaluate_ci_policy,
+    _fresh_pycache,
+    _pycache_argv,
+    _resolve_commit_sha,
+    _sourceless_bytecode,
+)
+from .ci_guard import _static_tests as _static_tests  # re-exported for tests/unit/test_ci_policy.py
 from .git_ops import (
     EXIT_CLI_ERROR,
     EXIT_MISSING_BINARY,
@@ -43,31 +50,14 @@ from .git_ops import (
     write_state_file,
 )
 from .junit import (
-    PROBE_ENV,
-    PYTEST_COLLECT_DEFAULTS,
     JUnitReportError,
-    Probe,
-    PytestConfigError,
-    base_pytest_patterns,
-    case_is_test,
-    ci_report_args,
-    executed_cases,
     executed_tests,
     fresh_report_path,
     is_pytest_command,
-    node_id_for,
-    node_id_is,
-    pytest_file_matches,
-    pytest_name_matches,
-    pytest_runner,
-    read_probe,
     report_args,
-    split_node_id,
     with_pytest_flags,
-    write_probe,
 )
 from .policy import (
-    POLICY_PATH,
     is_policy_path,
     policy_ref,
     protected_write_reason,
@@ -303,14 +293,6 @@ def _state_rel(root: Path, raw: str) -> str:
             details={"path": raw},
         )
     return rel
-
-
-def _resolve_commit_sha(root: Path, ref: str) -> str | None:
-    res = run_git(root, ["rev-parse", "--verify", f"{ref}^{{commit}}"])
-    if res.returncode != 0:
-        return None
-    sha = res.stdout.strip()
-    return sha or None
 
 
 def _git_nul_paths(root: Path, args: list[str], *, skip_tool_caches: bool = False) -> set[str]:
@@ -613,56 +595,6 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
         result["approval"] = approval
     json_emit(result, pretty=bool(getattr(args, "pretty", False)))
     return EXIT_OK
-
-
-# Environment that changes what pytest runs without showing in argv; set empty under a policy. Empty,
-# not removed: `uv run` fills unset variables from `--env-file`/`UV_ENV_FILE` (`.env` in the tree) but
-# keeps set ones, and pytest ignores both when empty.
-_PYTEST_ENV_OVERRIDES = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
-
-
-@contextmanager
-def _fresh_pycache(root: Path, env: dict[str, str]) -> Iterator[str]:
-    """Point `PYTHONPYCACHEPREFIX` in `env` at a new empty directory outside `root`; yield it.
-
-    Python then reads and writes bytecode only there, so a stale `.pyc` in the tree can never
-    stand in for its source, and the run leaves no bytecode in the tree. `-E`/`-I` ignore the
-    variable, so `_pycache_argv` also passes the directory as `-X pycache_prefix`.
-    """
-    tmp = Path(tempfile.mkdtemp(prefix="lcb-pycache-")).resolve()
-    try:
-        if tmp == root.resolve() or root.resolve() in tmp.parents:
-            raise LcbError(
-                f"Temporary directory {tmp} is inside the repository; bytecode must be written outside it. "
-                "Next: set TMPDIR to a directory outside the repository and rerun.",
-                EXIT_CLI_ERROR,
-                code="invalid_tmpdir",
-                details={"tmpdir": str(tmp)},
-            )
-        env["PYTHONPYCACHEPREFIX"] = str(tmp)
-        yield str(tmp)
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-
-
-def _pycache_argv(argv: list[str], prefix: str) -> list[str]:
-    """`<python> ...` (also under `uv run`) gets `-X pycache_prefix=<prefix>` right after the executable;
-    `-X` options hold under `-E`/`-I`."""
-    python = pytest_runner(argv)[0]
-    if python is None:
-        return argv
-    return [*argv[: python + 1], "-X", f"pycache_prefix={prefix}", *argv[python + 1 :]]
-
-
-def _sourceless_bytecode(root: Path) -> list[str]:
-    """`.pyc` files outside `__pycache__`: Python imports them without any source (`pkg/__init__.pyc`
-    shadows `pkg.py`), whatever the cache prefix. `.git` and virtualenvs (`pyvenv.cfg`) are skipped."""
-    found: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d != ".git" and not (Path(dirpath, d, "pyvenv.cfg")).is_file()]
-        if Path(dirpath).name != "__pycache__":
-            found += [Path(dirpath, f).relative_to(root).as_posix() for f in filenames if f.lower().endswith(".pyc")]
-    return sorted(found)
 
 
 def _handle_verify(args: argparse.Namespace) -> int:
@@ -1050,440 +982,6 @@ def _evaluate_ci_without_scope(
         },
         EXIT_OK if ok else EXIT_POLICY_FAIL,
     )
-
-
-# Locked tests named in one violation message before it says "and N more".
-_MISSING_SHOWN = 5
-
-
-def _git_z_list(root: Path, args: list[str], what: str) -> list[str]:
-    """NUL-separated paths from a git plumbing command; any git failure is an error (fail closed)."""
-    res = run_git(root, ["-c", "core.quotePath=false", *args])
-    if res.returncode != 0:
-        raise LcbError(
-            f"git failed while listing {what}: {res.stderr.strip()}",
-            EXIT_CLI_ERROR,
-            code="git_error",
-            details={"args": args},
-        )
-    return [_normalize_rel(raw) for raw in res.stdout.split("\0") if raw]
-
-
-def _ci_changed_paths(root: Path, base_sha: str | None) -> list[str]:
-    """Every path whose tree entry differs between `base_sha` and HEAD, plus uncommitted tracked changes.
-
-    Plumbing `diff-tree` ignores `diff.*` config, and `--no-renames` lists both sides of a move, so a
-    rename, deletion, mode-only change or file-to-symlink swap each name the path they touch.
-    Tracked working-tree edits count (an install step may rewrite a checked-out file before the
-    oracle runs); untracked files such as build leftovers are not part of the change.
-    """
-    changed = _ci_uncommitted_paths(root)
-    cur = head_sha(root)
-    if base_sha and cur and base_sha != cur:
-        changed.update(
-            _git_z_list(root, ["diff-tree", "-r", "-z", "--no-renames", "--name-only", base_sha, cur], "changed paths")
-        )
-    return sorted(changed)
-
-
-def _ci_uncommitted_paths(root: Path) -> set[str]:
-    """Tracked paths whose index or working-tree copy differs from HEAD."""
-    changed: set[str] = set()
-    if head_sha(root) is None:
-        return changed
-    for args in (["diff-index", "--cached", "--name-only", "-z", "HEAD"], ["diff-files", "--name-only", "-z"]):
-        changed.update(_git_z_list(root, args, "uncommitted changes"))
-    return changed
-
-
-def _ci_policy_violations(changed: list[str], policy: dict[str, Any], ref_label: str) -> list[dict[str, Any]]:
-    violations: list[dict[str, Any]] = []
-    for rel in changed:
-        if rel == POLICY_PATH:
-            violations.append(
-                {
-                    "code": "policy_modified",
-                    "message": f"'{POLICY_PATH}' changed since {ref_label}; CI keeps enforcing the base policy. "
-                    "Next: keep the policy change out of this change and let a human make it.",
-                    "path": rel,
-                }
-            )
-        locked = next((pat for pat in policy["locked_tests"] if _matches_glob(rel, pat)), None)
-        if locked is not None:
-            violations.append(
-                {
-                    "code": "locked_test_modified",
-                    "message": f"Locked test '{rel}' changed since {ref_label} (policy locked_tests: '{locked}'). "
-                    "Next: restore it from the base commit (git checkout <base> -- <path>) and fix the code instead.",
-                    "path": rel,
-                }
-            )
-        protected = next((pat for pat in policy["protected_paths"] if _matches_glob(rel, pat)), None)
-        if protected is not None:
-            violations.append(
-                {
-                    "code": "protected_path_modified",
-                    "message": f"Protected path '{rel}' changed since {ref_label} (policy protected_paths: "
-                    f"'{protected}'). Next: restore it, or have a human make this change in a reviewed commit.",
-                    "path": rel,
-                }
-            )
-    return violations
-
-
-def _is_fixture_def(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    for deco in node.decorator_list:
-        target = deco.func if isinstance(deco, ast.Call) else deco
-        name = target.attr if isinstance(target, ast.Attribute) else getattr(target, "id", "")
-        if name == "fixture":
-            return True
-    return False
-
-
-def _sets_test_false(body: list[ast.stmt]) -> bool:
-    return any(
-        isinstance(stmt, ast.Assign)
-        and any(isinstance(t, ast.Name) and t.id == "__test__" for t in stmt.targets)
-        and isinstance(stmt.value, ast.Constant)
-        and not stmt.value.value
-        for stmt in body
-    )
-
-
-def _module_disables_collection(source: str) -> bool:
-    """True when the module sets `__test__ = False` at top level (pytest then collects nothing from it)."""
-    try:
-        return _sets_test_false(ast.parse(source).body)
-    except (SyntaxError, ValueError):
-        return False
-
-
-def _static_tests(
-    source: str,
-    classes: tuple[str, ...] = PYTEST_COLLECT_DEFAULTS["python_classes"],
-    functions: tuple[str, ...] = PYTEST_COLLECT_DEFAULTS["python_functions"],
-) -> set[tuple[tuple[str, ...], str]]:
-    """`(classes, function)` of the tests pytest collects from a module, read without running it.
-
-    Top-level functions matching `functions` (`python_functions`, default `test`) and such methods defined
-    in classes matching `classes` (`python_classes`, default `Test`; nested too) that have no
-    `__init__`/`__new__`; fixtures and `__test__ = False` are skipped. Tests pytest finds another way
-    (unittest classes not named `Test*`, inherited methods, assignment, `if`/`try` blocks) are not
-    listed; a locked file with none listed still needs one executed test (`_locked_test_violations`).
-    """
-    try:
-        tree = ast.parse(source)
-    except (SyntaxError, ValueError):
-        return set()
-    if _sets_test_false(tree.body):
-        return set()
-    found: set[tuple[tuple[str, ...], str]] = set()
-    funcs = (ast.FunctionDef, ast.AsyncFunctionDef)
-
-    def walk(body: list[ast.stmt], outer: tuple[str, ...]) -> None:
-        for stmt in body:
-            if isinstance(stmt, funcs) and pytest_name_matches(stmt.name, functions) and not _is_fixture_def(stmt):
-                found.add((outer, stmt.name))
-            elif isinstance(stmt, ast.ClassDef) and pytest_name_matches(stmt.name, classes):
-                if _sets_test_false(stmt.body) or any(
-                    isinstance(m, funcs) and m.name in ("__init__", "__new__") for m in stmt.body
-                ):
-                    continue
-                walk(stmt.body, (*outer, stmt.name))
-
-    walk(tree.body, ())
-    return found
-
-
-def _expected_locked_tests(
-    root: Path, base_sha: str, policy: dict[str, Any], patterns: dict[str, tuple[str, ...]]
-) -> dict[str, set[tuple[tuple[str, ...], str]]]:
-    """Every locked test file at the base commit mapped to the tests `ast` lists there.
-
-    `patterns` are the base commit's `python_files`/`python_classes`/`python_functions`
-    (`base_pytest_patterns`): they decide which locked files are test files and which tests they hold.
-    Read from the base commit, not the working tree, so the change under review cannot shrink the list.
-    A file is kept even when nothing is listed (unparsable, a symlink, tests pytest finds another way),
-    unless its base copy sets module-level `__test__ = False`, so pytest collects nothing from it by design.
-    """
-    if not policy["locked_tests"]:
-        return {}
-    files = _git_z_list(root, ["ls-tree", "-r", "-z", "--name-only", base_sha], "base files")
-    expected: dict[str, set[tuple[tuple[str, ...], str]]] = {}
-    for rel in files:
-        if not any(_matches_glob(rel, pat) for pat in policy["locked_tests"]):
-            continue
-        # pytest only collects `.py` files by `python_files` (a pattern such as `test_*` names data files too).
-        if not rel.endswith(".py") or not pytest_file_matches(root.resolve() / rel, patterns["python_files"]):
-            continue
-        blob = run_git(root, ["cat-file", "blob", f"{base_sha}:{rel}"])
-        if blob.returncode == 0 and _module_disables_collection(blob.stdout):
-            continue
-        listed = _static_tests(blob.stdout, patterns["python_classes"], patterns["python_functions"])
-        expected[rel] = listed if blob.returncode == 0 else set()
-    return expected
-
-
-def _python_ignores_pythonpath(argv: list[str]) -> bool:
-    """True for `<python> -I/-E ... -m pytest` (also under `uv run`): lcb's probe on PYTHONPATH cannot load there."""
-    python = pytest_runner(argv)[0]
-    if python is None:
-        return False
-    i = python + 1
-    while i < len(argv):
-        arg = argv[i]
-        if arg in ("-W", "-X", "--check-hash-based-pycs"):
-            i += 2
-            continue
-        if not arg.startswith("-") or arg.startswith("--"):
-            return False
-        flags = arg[1 : arg.index("m")] if "m" in arg else arg[1:]
-        if "I" in flags or "E" in flags:
-            return True
-        if "m" in arg:
-            return False
-        i += 1
-    return False
-
-
-def _executed_in_file(rel: str, executed: set[str]) -> list[tuple[tuple[str, ...], str]]:
-    """`(classes, function)` of each executed node id in module file `rel`."""
-    found = []
-    for nid in executed:
-        parsed = split_node_id(nid)
-        if parsed is not None and parsed[0] == rel:
-            found.append(parsed[1:])
-    return found
-
-
-def _locked_test_violations(
-    expected: dict[str, set[tuple[tuple[str, ...], str]]],
-    reported: set[str],
-    executed: set[str],
-    cases: set[tuple[str, str, str]],
-    probe_errors: list[str],
-) -> list[dict[str, Any]]:
-    """`locked_tests_not_run` for each locked file with a missing test or no executed test.
-
-    Missing: no pytest report at all for a test the base file defines (deselected or not collected).
-    Executed: the probe saw its call phase run unskipped and the JUnit report agrees. A file whose
-    tests `ast` cannot list needs one such test from that file, whatever its name.
-    """
-    violations: list[dict[str, Any]] = []
-    for rel in sorted(expected):
-        tests = sorted(expected[rel])
-        if probe_errors:
-            violations.append(
-                {
-                    "code": "locked_tests_not_run",
-                    "message": f"Cannot tell whether locked tests in '{rel}' ran: {'; '.join(probe_errors)}. "
-                    "Next: remove what stops or imitates lcb's probe plugin (python -I/-E ignores PYTHONPATH; use -P).",
-                    "path": rel,
-                }
-            )
-            continue
-        missing = [
-            node_id_for(rel, classes, func)
-            for classes, func in tests
-            if not any(node_id_is(nid, node_id_for(rel, classes, func)) for nid in reported)
-        ]
-        ran = any(
-            any(node_id_is(nid, node_id_for(rel, classes, func)) for nid in executed)
-            and any(case_is_test(case, rel, classes, func) for case in cases)
-            for classes, func in (tests or _executed_in_file(rel, executed))
-        )
-        if not missing and ran:
-            continue
-        if missing:
-            shown = ", ".join(missing[:_MISSING_SHOWN])
-            more = f" and {len(missing) - _MISSING_SHOWN} more" if len(missing) > _MISSING_SHOWN else ""
-            why = f"{len(missing)} of its {len(tests)} tests never reached pytest's reports ({shown}{more})"
-        else:
-            why = "none of its tests executed (all skipped, xfailed or errored before the call)"
-        violations.append(
-            {
-                "code": "locked_tests_not_run",
-                "message": f"Locked test file '{rel}': {why}. Deselection by conftest.py, -k, -m, --deselect, "
-                "--ignore or addopts in pytest config does this. Next: remove what deselects or skips it.",
-                "path": rel,
-                "missing_tests": missing,
-            }
-        )
-    return violations
-
-
-def _run_ci_commands(
-    root: Path, policy: dict[str, Any], base_sha: str
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Run every `ci_commands` entry; report `verify_failed` and `locked_tests_not_run`.
-
-    Once the first entry runs, the change's code controls the checkout and `.git` (replace refs,
-    `core.fsmonitor`, textconv, hooks), so everything read from git is read before it and no git
-    call follows it.
-    """
-    violations: list[dict[str, Any]] = []
-    patterns = dict(PYTEST_COLLECT_DEFAULTS)
-    if policy["locked_tests"]:
-        try:
-            patterns = base_pytest_patterns(root, base_sha)
-        except PytestConfigError as exc:
-            violations.append(
-                {
-                    "code": "locked_tests_not_run",
-                    "message": f"Cannot read the base commit's pytest configuration ({exc}), so lcb cannot tell "
-                    "which locked files are test files (python_files/python_classes/python_functions); "
-                    "pytest's defaults were checked instead. Next: a human fixes the configuration in a "
-                    "reviewed commit.",
-                    "path": None,
-                }
-            )
-    expected = _expected_locked_tests(root, base_sha, policy, patterns)
-    base_env = os.environ.copy()
-    for key in (PROBE_ENV, "GIT_NO_REPLACE_OBJECTS"):
-        base_env.pop(key, None)
-    base_env.update(dict.fromkeys(_PYTEST_ENV_OVERRIDES, ""))  # empty, so `uv run --env-file` cannot set them
-    results: list[dict[str, Any]] = []
-    cases: set[tuple[str, str, str]] = set()
-    reported: set[str] = set()
-    executed: set[str] = set()
-    probe_errors: list[str] = []
-    ran_pytest = False
-    for rel in _sourceless_bytecode(root):
-        violations.append({"code": "sourceless_bytecode", "path": rel, "message": f"'{rel}' is bytecode outside "
-                           "__pycache__; Python runs it instead of any source. Next: delete it with `git rm`."})
-    for argv in policy["ci_commands"]:
-        is_pytest = is_pytest_command(argv)
-        ran_pytest = ran_pytest or is_pytest
-        tests_executed: int | None = None
-        report_error: str | None = None
-        env = dict(base_env)
-        with _fresh_pycache(root, env) as pycache, fresh_report_path(root) if is_pytest else nullcontext() as report:
-            run_argv = list(argv)
-            probe: Probe | None = None
-            if report is not None:
-                probe = write_probe(report.parent)
-                run_argv = with_pytest_flags(argv, ci_report_args(report, root, probe.module))
-                env[PROBE_ENV] = str(probe.out)
-                env["PYTHONPATH"] = os.pathsep.join(p for p in (str(report.parent), env.get("PYTHONPATH")) if p)
-            try:
-                proc = subprocess.run(
-                    _pycache_argv(run_argv, pycache),
-                    cwd=str(root),
-                    env=env,
-                    shell=False,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                )
-                exit_code, output = proc.returncode, (proc.stdout or "") + (proc.stderr or "")
-            except OSError as exc:
-                exit_code, output = 127, f"cannot run {argv[0]}: {exc}"
-            if report is not None and probe is not None:
-                try:
-                    tests_executed = executed_tests(report)
-                    cases |= executed_cases(report)
-                except JUnitReportError as exc:
-                    report_error = str(exc)
-                try:
-                    run_reported, run_executed = read_probe(probe)
-                    reported |= run_reported
-                    executed |= run_executed
-                except JUnitReportError as exc:
-                    hint = " (python -I/-E ignores PYTHONPATH)" if _python_ignores_pythonpath(argv) else ""
-                    probe_errors.append(f"{argv}: {exc}{hint}")
-        results.append(
-            {
-                "cmd": list(argv),
-                "exit_code": exit_code,
-                "tests_executed": tests_executed,
-                "test_report_error": report_error,
-                "output_tail": output[-2000:],
-            }
-        )
-        if exit_code != 0:
-            why = f"exited {exit_code}"
-        elif is_pytest and report_error is not None:
-            why = f"left no usable JUnit report ({report_error})"
-        elif is_pytest and tests_executed == 0:
-            why = "executed no test (empty oracle)"
-        else:
-            continue
-        violations.append(
-            {
-                "code": "verify_failed",
-                "message": f"ci_commands entry {argv} {why}. Next: run it locally, fix the code until it passes.",
-                "path": None,
-                "cmd": list(argv),
-                "exit_code": exit_code,
-                "tests_executed": tests_executed,
-            }
-        )
-
-    if policy["locked_tests"] and not ran_pytest:
-        violations.append(
-            {
-                "code": "locked_tests_not_run",
-                "message": "Policy has locked_tests but no ci_commands entry runs pytest, so none of them ran. "
-                "Next: a human adds a pytest command to ci_commands in a reviewed commit.",
-                "path": None,
-            }
-        )
-    elif ran_pytest:
-        violations.extend(_locked_test_violations(expected, reported, executed, cases, probe_errors))
-    return results, violations
-
-
-def _ci_base(
-    root: Path, base_ref_override: str | None
-) -> tuple[str | None, dict[str, Any] | None, list[dict[str, Any]]]:
-    """`(base_sha, policy at base or None, violations)` for CI; no base (no --base-ref, no HEAD~1) is legacy."""
-    violations: list[dict[str, Any]] = []
-    if base_ref_override is None:
-        base_sha = _resolve_commit_sha(root, "HEAD~1")
-        return base_sha, (read_policy_at(root, base_sha) if base_sha else None), violations
-    base_sha = _resolve_commit_sha(root, base_ref_override)
-    if base_sha is None:
-        raise LcbError(
-            f"Cannot resolve base_ref '{base_ref_override}' in repository",
-            EXIT_CLI_ERROR,
-            code="invalid_base_ref",
-            details={"base_ref": base_ref_override},
-        )
-    anc = run_git(root, ["merge-base", "--is-ancestor", base_sha, head_sha(root) or "HEAD"])
-    if anc.returncode != 0:
-        violations.append(
-            {
-                "code": "base_ref_not_ancestor",
-                "message": f"--base-ref {base_ref_override} ({base_sha}) is not an ancestor of HEAD"
-                + (f" (git: {anc.stderr.strip()})" if anc.returncode != 1 and anc.stderr.strip() else "")
-                + ", so its diff and policy do not describe this change. Next: pass the pull request's base "
-                "commit and fetch full history (actions/checkout fetch-depth: 0).",
-                "path": None,
-            }
-        )
-    return base_sha, read_policy_at(root, base_sha), violations
-
-
-def _evaluate_ci_policy(root: Path, base_ref_override: str | None, run_verify: bool) -> dict[str, Any]:
-    """CI checks against the policy committed at the base: changed paths, then (optionally) the oracle."""
-    base_sha, policy, violations = _ci_base(root, base_ref_override)
-    out: dict[str, Any] = {"policy_ref": None, "violations": violations}
-    if policy is None or base_sha is None:
-        if run_verify:
-            out["ci_commands"] = {"skipped": "no_policy"}
-        return out
-    out["policy_ref"] = base_sha
-    path_violations = _ci_policy_violations(_ci_changed_paths(root, base_sha), policy, base_ref_override or "HEAD~1")
-    # Tags are read here, before the first ci_commands entry runs the change's code.
-    violations.extend(apply_ci_approval(root, base_sha, policy, path_violations, out, _ci_uncommitted_paths))
-    if run_verify:
-        results, verify_violations = _run_ci_commands(root, policy, base_sha)
-        out["ci_commands"] = results
-        out["tests_executed"] = sum(r["tests_executed"] or 0 for r in results)
-        violations.extend(verify_violations)
-    return out
 
 
 def _safe_home() -> Path | None:
