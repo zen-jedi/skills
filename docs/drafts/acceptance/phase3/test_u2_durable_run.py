@@ -198,16 +198,33 @@ def test_worker_killed_after_its_commit_is_verified_and_integrated_once(tmp_path
     _commit_wave(repo, second, name="second.txt")
     _verify(repo)
     final = _run(repo, "resume")
-    assert final["status"] == "completed" and final["next"] == {"action": "done"}
+    assert final["status"] == "accepted" and final["next"] == {"action": "done"}
     assert set(final["run"]["completed"]) == {"first", "second"} and final["run"]["remaining_budget"] == 0
     assert final["stale_evidence"] == ["first"], "evidence for an older commit is reported as stale"
     assert h.git(repo, "rev-list", "--count", f"{initial['run']['base_sha']}..HEAD").stdout.strip() == "2"
     jsonschema.validate(final["run"], h.schema("run.schema.json"))
+    assert "status" not in final["run"], "the status is derived each time, never stored"
+
+    h.write(repo, "value", "changed after acceptance")
+    later = _run(repo, "status", rc=4)
+    assert (later["status"], later["reason"]) == ("waiting_for_input", "working_tree_changed"), (
+        "accepted only while the acceptance conditions hold")
+    h.write(repo, "value", "one")
+    assert _run(repo, "status")["status"] == "accepted"
+
+
+def test_a_budget_spent_before_any_evidence_fails_the_run(tmp_path: Path) -> None:
+    repo = h.make_repo(tmp_path)
+    out = _run(repo, "start", "--plan", str(_plan(tmp_path, budget=0)), rc=4)
+    assert (out["ok"], out["status"], out["reason"]) == (False, "failed", "budget_exhausted")
+    assert out["event"] == "started" and out["run"]["completed"] == {}
+    assert _run(repo, "resume", "--worker", "alice", rc=4)["status"] == "failed", "nothing can be claimed"
 
 
 def _crash(repo: Path, point: str, *args: str) -> None:
-    """Run one lcb command with the contract's crash hook (`LCB_CRASH_AT`), in its own process."""
-    proc = h.lcb_raw(repo, *args, extra_env={"LCB_CRASH_AT": point})
+    """Run one lcb command with the contract's crash hook (`LCB_CRASH_AT` plus `LCB_TEST_HOOKS=1`), in its own
+    process."""
+    proc = h.lcb_raw(repo, *args, extra_env={"LCB_CRASH_AT": point, "LCB_TEST_HOOKS": "1"})
     assert proc.returncode == -signal.SIGKILL, (proc.returncode, proc.stdout[-2000:], proc.stderr[-2000:])
 
 
@@ -256,10 +273,29 @@ def test_verify_killed_before_its_receipt_is_written(tmp_path: Path) -> None:
 
 def test_the_crash_hook_reaches_no_command_lcb_runs(tmp_path: Path) -> None:
     repo = h.make_repo(tmp_path)
-    probe = [h.PY, "-c", "import os, sys; sys.exit(1 if 'LCB_CRASH_AT' in os.environ else 0)"]
-    proc = h.lcb_raw(repo, "verify", "--", *probe, extra_env={"LCB_CRASH_AT": "run-before-publish"})
+    probe = [h.PY, "-c", "import os, sys; sys.exit(1 if {'LCB_CRASH_AT', 'LCB_TEST_HOOKS'} & set(os.environ) else 0)"]
+    hooks = {"LCB_CRASH_AT": "run-before-publish", "LCB_TEST_HOOKS": "1"}
+    proc = h.lcb_raw(repo, "verify", "--", *probe, extra_env=hooks)
     assert proc.returncode == 0, proc.stdout[-2000:]
-    assert h.lcb_raw(repo, "run", "status", extra_env={"LCB_CRASH_AT": "no-such-point"}).returncode == 2
+    unknown = {"LCB_CRASH_AT": "no-such-point", "LCB_TEST_HOOKS": "1"}
+    assert h.lcb_raw(repo, "run", "status", extra_env=unknown).returncode == 2
+
+
+@pytest.mark.parametrize("gate", [None, "0", "yes"])
+def test_the_crash_point_alone_does_nothing(tmp_path: Path, gate: str | None) -> None:
+    """Without `LCB_TEST_HOOKS=1`, `LCB_CRASH_AT` is ignored: nothing is killed and every step completes."""
+    hook = {"LCB_TEST_HOOKS": gate} if gate is not None else {}
+    repo, _ = _start(tmp_path)
+    token = _claim(repo)
+    wave = _commit_wave(repo, token)
+    proc = h.lcb_raw(repo, "verify", "--", *VERIFY, extra_env={"LCB_CRASH_AT": "verify-before-receipt", **hook})
+    assert proc.returncode == 0, (proc.returncode, proc.stdout[-2000:], proc.stderr[-2000:])
+    assert h.read_receipt(repo)["cmd"] == VERIFY, "the receipt is written"
+    before = _ref(repo)
+    proc = h.lcb_raw(repo, "run", "resume", extra_env={"LCB_CRASH_AT": "run-before-publish", **hook})
+    assert proc.returncode == 0, (proc.returncode, proc.stdout[-2000:], proc.stderr[-2000:])
+    assert json.loads(proc.stdout)["event"] == "integrated" and _ref(repo) != before
+    _one_wave_integrated(repo, wave, token)
 
 
 def test_racing_workers_get_one_claim_and_one_integration(tmp_path: Path) -> None:
@@ -291,12 +327,13 @@ def test_a_foreign_commit_or_another_branch_is_never_taken_for_the_wave(tmp_path
     token = _claim(repo)
     _commit_wave(repo, "not-the-issued-token")
     out = _run(repo, "resume", rc=4)
-    assert (out["ok"], out["status"], out["reason"]) == (False, "blocked", "head_diverged")
+    assert (out["ok"], out["status"], out["reason"]) == (False, "waiting_for_input", "head_diverged")
     assert out["run"]["completed"] == {} and out["run"]["integrated_sha"] == initial["run"]["base_sha"]
     assert out["run"]["stop_reason"] == "head_diverged"
     h.git(repo, "switch", "-q", "-c", "elsewhere", initial["run"]["base_sha"])
     out = _run(repo, "resume", rc=4)
     assert out["reason"] == "branch_changed" and out["run"]["claim"]["token"] == token
+    assert out["status"] == "waiting_for_input"
 
 
 def test_the_receipt_must_match_command_commit_and_live_tree(tmp_path: Path) -> None:
@@ -310,10 +347,11 @@ def test_the_receipt_must_match_command_commit_and_live_tree(tmp_path: Path) -> 
     assert _run(repo, "resume")["next"]["action"] == "verify"
     _verify(repo)
     h.write(repo, "value", "unverified")
-    assert _run(repo, "resume", rc=4)["reason"] == "working_tree_changed"
+    blocked = _run(repo, "resume", rc=4)
+    assert (blocked["reason"], blocked["status"]) == ("working_tree_changed", "waiting_for_input")
     h.write(repo, "value", "one")
     final = _run(repo, "resume", rc=4)
-    assert (final["reason"], final["status"]) == ("budget_exhausted", "partial")
+    assert (final["reason"], final["status"]) == ("budget_exhausted", "partial"), "work left, with evidence"
     assert "first" in final["run"]["completed"] and final["run"]["stop_reason"] == "budget_exhausted"
 
 
@@ -349,6 +387,7 @@ def test_an_active_scope_is_enforced_before_integration(tmp_path: Path) -> None:
     _verify(repo)
     blocked = _run(repo, "resume", rc=4)
     assert blocked["reason"] == "guard_blocked" and blocked["next"]["violations"], blocked
+    assert blocked["status"] == "waiting_for_input"
     assert blocked["run"]["completed"] == {}
 
 
@@ -369,7 +408,7 @@ def test_review_mode_needs_a_fresh_receipt_per_task_and_never_commits(tmp_path: 
         _verify(repo, oracle)
         out = _run(repo, "resume")
         assert out["event"] == "integrated"
-    assert out["status"] == "completed" and _head(repo) == initial["run"]["base_sha"]
+    assert out["status"] == "accepted" and _head(repo) == initial["run"]["base_sha"]
 
 
 def test_an_unborn_build_starts_with_the_root_commit(tmp_path: Path) -> None:

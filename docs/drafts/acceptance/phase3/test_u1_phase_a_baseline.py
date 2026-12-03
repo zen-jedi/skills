@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -146,6 +147,28 @@ def test_historical_baseline_keeps_its_recorded_facts() -> None:
     assert {task: _sha256(path) for task, path in BRIEFS.items()} == {
         k: v for k, v in HISTORICAL_DIGESTS.items() if k != "oracle"}
     assert _sha256(JUDGE) == HISTORICAL_DIGESTS["oracle"]
+
+
+def test_results_keep_each_suite_tied_to_its_briefs_and_judge() -> None:
+    """A changed brief or judge is a new suite with its own results file, never an edit of phase_a_v1."""
+    # Other files in results/ belong to older benchmarks; every Stage A file starts with `phase_a_`.
+    for path in sorted(BASELINE.parent.glob("phase_a_*")):
+        if path.name != BASELINE.name:
+            assert re.fullmatch(r"phase_a_\d{4}-\d{2}-\d{2}_[A-Za-z0-9._-]+\.jsonl", path.name), path.name
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if row["suite"] == "phase_a_v1":
+                assert row["brief_sha256"] == HISTORICAL_DIGESTS[row["task"]], (path.name, row["task"])
+                assert row["oracle_sha256"] == HISTORICAL_DIGESTS["oracle"], path.name
+
+
+def test_the_roadmap_the_spec_cites_lands_with_it() -> None:
+    roadmap = h.SCENARIOS.parents[1] / "docs" / "autonomy-roadmap.ru.md"
+    text = roadmap.read_text(encoding="utf-8")
+    assert "План реализации в порядке зависимостей" in text
+    assert "`running / waiting_for_input / partial / failed / accepted`" in text, "the run statuses U2 reports"
 
 
 def _report() -> dict[str, Any]:

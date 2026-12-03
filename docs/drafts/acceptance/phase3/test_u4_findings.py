@@ -14,6 +14,7 @@ from typing import Any
 import jsonschema
 import p3_helpers as h
 import pytest
+import yaml
 
 ENTRY = "api.py::submit"
 RULE = "Each distinct event ID changes its stream counter at most once"
@@ -358,6 +359,64 @@ def test_a_complete_published_result_is_reused_not_recomputed(tmp_path: Path, is
     assert {p.name: p.read_bytes() for p in dest.iterdir()} == saved
 
 
+def test_a_saved_partial_result_is_neither_reused_nor_replaced(tmp_path: Path) -> None:
+    repo, _ = h.queue_repo(tmp_path)
+    stale = _contract(tmp_path / "old.json", "0" * 40)  # same inputs every time; the result is `partial`
+    reviewer = _reviewer(tmp_path)
+    dest = tmp_path / "evidence"
+    first = _check(repo, dest, stale, reviewer, rc=3)
+    assert first["status"] == "partial"
+    saved = {p.name: p.read_bytes() for p in dest.iterdir()}
+    proc = h.lcb_raw(repo, "review", "check", "--ref", "HEAD", "--contract", str(stale), "--reviewer",
+                     str(reviewer), "--output", str(dest))
+    assert proc.returncode == 2 and json.loads(proc.stdout)["code"] == "invalid_review_options", proc.stdout[-2000:]
+    assert {p.name: p.read_bytes() for p in dest.iterdir()} == saved, "a partial result is left as it was"
+
+
+@pytest.mark.parametrize("command", ["check", "replay", "goldfish"])
+def test_a_shallow_clone_is_not_reviewed(tmp_path: Path, command: str) -> None:
+    """Review is not exempt from phase 2's shallow refusal: a truncated history would skew the map."""
+    repo, sha = h.queue_repo(tmp_path)
+    contract = _contract(tmp_path / "contract.json", sha)
+    (repo / ".git" / "shallow").write_text(sha + "\n", encoding="utf-8")
+    dest = tmp_path / "evidence"
+    argv = {
+        "check": ["review", "check", "--ref", sha, "--contract", str(contract), "--reviewer",
+                  str(_reviewer(tmp_path)), "--output", str(dest)],
+        "replay": ["review", "replay", "--ref", sha, "--contract", str(contract), "--case", "reads"],
+        "goldfish": ["goldfish", "pack", "--ref", sha],
+    }[command]
+    before = h.checkout_state(repo)
+    proc = h.lcb_raw(repo, *argv)
+    assert proc.returncode == 3, (proc.stdout[-2000:], proc.stderr[-2000:])
+    assert json.loads(proc.stdout)["code"] == "unexpected_shallow"
+    assert not dest.exists() and h.checkout_state(repo) == before
+
+
+def test_review_stays_sandboxed_and_the_profile_is_unchanged(tmp_path: Path) -> None:
+    """`review check` never leaves the sandbox to get its isolation; nesting failures are `isolation_unavailable`."""
+    repo = h.make_repo(tmp_path, with_policy=h.policy())
+    rc, out = h.profile(repo)
+    assert rc == 0, out
+    excluded = out["settings"]["sandbox"]["excludedCommands"]
+    assert sorted(e.rsplit(" ", 2)[1] for e in excluded) == ["scope", "triage"], excluded
+
+
+def test_ci_installs_and_probes_bubblewrap_before_the_tests() -> None:
+    workflow = yaml.safe_load((h.LCB_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["check"]["steps"]
+    runs = [str(step.get("run", "")) for step in steps]
+    names = [step.get("name") for step in steps]
+    install = next(i for i, r in enumerate(runs) if "apt-get install" in r and "bubblewrap" in r)
+    probe = next(i for i, r in enumerate(runs) if "if bwrap --unshare-all --ro-bind / / /bin/true" in r)
+    test = names.index("Test")
+    assert names.index("Validate") < install < probe < test, names
+    assert "GITHUB_STEP_SUMMARY" in runs[probe] and "::warning::" in runs[probe], "a skip is reported, not hidden"
+    assert not any("continue-on-error" in steps[i] for i in (install, probe))
+    assert "pytest" in runs[test] and " -rs " in runs[test], "skipped cases and their reasons are printed"
+    assert not any("sysctl" in r or "apparmor" in r.lower() for r in runs), "no kernel setting is changed"
+
+
 def test_the_shipped_queue_contract_is_pinned_to_the_stage_a_stand() -> None:
     baseline = h.SCENARIOS / "results" / "phase_a_baseline.jsonl"
     stand = {json.loads(line)["fixture_commit"] for line in baseline.read_text(encoding="utf-8").splitlines()
@@ -398,7 +457,7 @@ def test_a_review_run_survives_a_crash_after_the_report_is_published(tmp_path: P
     assert claimed["next"] == {"action": "verify", "task": "check", "argv": check}
     token = claimed["run"]["claim"]["token"]
 
-    crashed = verify(check, LCB_CRASH_AT="verify-before-receipt")
+    crashed = verify(check, LCB_CRASH_AT="verify-before-receipt", LCB_TEST_HOOKS="1")
     assert crashed.returncode == -signal.SIGKILL, crashed.stdout[-2000:]
     assert (dest / "report.json").is_file(), "review check had published its result"
     published = {p.name: p.read_bytes() for p in dest.iterdir()}
@@ -409,7 +468,7 @@ def test_a_review_run_survives_a_crash_after_the_report_is_published(tmp_path: P
     assert retried.returncode == 0, retried.stdout[-2000:]
     assert {p.name: p.read_bytes() for p in dest.iterdir()} == published, "the published result is reused"
     done = run("resume")
-    assert done["event"] == "integrated" and done["status"] == "completed"
+    assert done["event"] == "integrated" and done["status"] == "accepted"
     ref = h.git(repo, "rev-parse", done["journal_ref"]).stdout
     assert run("resume", "--token", token)["event"] == "already_integrated"
     assert h.git(repo, "rev-parse", done["journal_ref"]).stdout == ref, "integrated exactly once"

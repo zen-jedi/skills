@@ -4,7 +4,7 @@
 
 **Exit criterion.**
 - All files in `tests/acceptance/phase3/` pass, every Phase 3 line in `docs/PROGRESS.md` is ticked, the Stop hook is clean, and CI is green. Phase 0 to 2 acceptance keeps passing.
-- U4's acceptance file has been run once with **zero skips** on a host where `bwrap --unshare-all` works: the developer's Linux host, or a CI job that has unprivileged user namespaces. The U4 commit body records that run's collected, passed and skipped counts and the host. A green CI that skipped U4's isolated cases does not by itself meet this criterion.
+- U4's acceptance file has been run once with **zero skips** on a host where `bwrap --unshare-all` works: the developer's Linux host, or a CI job that has unprivileged user namespaces. The U4 commit body records that run's collected, passed and skipped counts and the host. CI installs bubblewrap and runs those cases where the runner allows it (U4, *CI*), but a green CI that skipped them does not by itself meet this criterion.
 - A human has done the checks under "Human checks for the exit".
 
 **Source.**
@@ -51,19 +51,19 @@ A dry-run merge of `804eb38` with `main` conflicts only in `scripts/lib/git_ops.
 The new commands inherit every rule phases 0 to 2 set for lcb's own git calls, and the acceptance tests check this:
 - `scripts/lcb.py` sets `GIT_NO_REPLACE_OBJECTS=1` for every command, so a replace ref changes neither a run's checkpoint nor a reviewed snapshot.
 - `GIT_GRAFT_FILE=/dev/null` applies, so a planted `info/grafts` cannot make a foreign commit look like a wave's direct child.
-- `run`, `review` and `goldfish pack --ref` refuse a `shallow` file with exit 3 `unexpected_shallow`, as every mode except `guard --mode ci` does (P2.U2).
+- `run`, `review` and `goldfish pack --ref` refuse a `shallow` file with exit 3 `unexpected_shallow`, as every mode except `guard --mode ci` does (P2.U2). Review is not exempt, although a repository to review often arrives as a shallow clone. `review start`, `review check`, `review replay` and `goldfish pack --ref` all refuse it, and nothing is written. The clone must be unshallowed first (`git fetch --unshallow`). A map built on a truncated history would report wrong `history_touches`.
 - The `unexpected_commondir` and `foreign_git_dir` refusals apply as well.
 
 The commands that `review check` and `review replay` run inside their namespace get a fixed environment. It contains none of these variables.
 
 ### Crash hook
 
-`LCB_CRASH_AT=<point>` in lcb's environment makes the lcb process kill itself with `SIGKILL` when it reaches that point. It is how the acceptance tests crash lcb from outside, each command in its own process. There are three points:
+`LCB_CRASH_AT=<point>` in lcb's environment makes the lcb process kill itself with `SIGKILL` when it reaches that point, but only when `LCB_TEST_HOOKS=1` is also set. Without `LCB_TEST_HOOKS=1` (unset, or any other value) lcb ignores `LCB_CRASH_AT` entirely, so a stray variable in a user's shell never kills a real run. The hook is how the acceptance tests crash lcb from outside, each command in its own process. There are three points:
 - `run-before-publish`: `run start` or `run resume` has decided to publish a checkpoint and has not yet run the `update-ref` transaction;
 - `run-after-publish`: the transaction succeeded, nothing has been printed;
 - `verify-before-receipt`: `verify`'s command has finished and the receipt is not yet written.
 
-Any other value, or a point the command never reaches, changes nothing. lcb removes `LCB_CRASH_AT` from the environment of every command it runs (`verify`, `guard --mode ci --run-verify`, and `review check`'s reviewer and probes), so a command under test never inherits it. The hook only lets a caller do earlier what it could always do (kill lcb); it grants nothing. Internal function names are not part of the contract: Codex's own unit test, which patches `lib.run._save` in-process, is ported as a unit test and may change with the code.
+Any other value, or a point the command never reaches, changes nothing. lcb removes both `LCB_CRASH_AT` and `LCB_TEST_HOOKS` from the environment of every command it runs (`verify`, `guard --mode ci --run-verify`, and `review check`'s reviewer and probes), so a command under test never inherits them. The hook only lets a caller do earlier what it could always do (kill lcb); it grants nothing. Internal function names are not part of the contract: Codex's own unit test, which patches `lib.run._save` in-process, is ported as a unit test and may change with the code.
 
 ### Exit codes
 
@@ -90,7 +90,7 @@ The exact-set inventory in `tests/unit/test_git_ops.py::test_scripts_stdlib_only
 **Closes.** Roadmap row A: "Зафиксировать эталон".
 
 **Contract.** The owner's untracked files land as they are:
-- `docs/autonomy-roadmap.ru.md`;
+- `docs/autonomy-roadmap.ru.md`, the roadmap this spec cites (rows A to D and the paragraph on run statuses). It lands in Russian, as written;
 - `tests/scenarios/README.md`;
 - `tests/scenarios/phase_a/` (`review.md`, `greenfield.md`, `oracle.py`, `queue/api.py`, `queue/delivery.py`, `queue/worker.py`);
 - `tests/scenarios/run_phase_a.py`;
@@ -117,10 +117,11 @@ They are changed only where `ruff check scripts tests`, `validate --strict`, the
   - on `review`, both model arms `completed` with `passed: true`. On `greenfield`, both model arms hit `timeout` with `passed: false` and no entry point. Both `sensors` rows are `completed` with `passed: false`;
   - every model row has the same requested and actual model (`gemini-4-neon-high`), the same host version (`1.5.23`), `budget_seconds: 180` and `attempts: 1`.
   - A `passed: true` row has only passing checks.
-- **New runs never overwrite it.** Any paired run made in phase 3 or later is stored in its own file, `tests/scenarios/results/phase_a_<YYYY-MM-DD>_<model>.jsonl`, next to the historical one. The README's reproduction commands say so. A changed brief or judge is a new suite version with its own results file, not an edit of the historical record.
+- **New runs never overwrite it.** Any paired run made in phase 3 or later is stored in its own file, `tests/scenarios/results/phase_a_<YYYY-MM-DD>_<model>.jsonl`, next to the historical one. The README's reproduction commands say so.
+- **The suite is frozen history.** `phase_a_v1` names exactly the briefs and judge recorded on `7a58142`. A changed brief or `oracle.py` is a new suite: a new `suite` value (`phase_a_v2`, and so on) that the runner prints, recorded in its own results file. It is never an edit of `phase_a_v1` or of the historical record. In every `tests/scenarios/results/phase_a_*` file, a `phase_a_v1` row carries the historical brief and judge digests, and every such file other than `phase_a_baseline.jsonl` is named `phase_a_<YYYY-MM-DD>_<model>.jsonl`.
 - The paid paired model runs (`--arm baseline` and `--arm cli`) are human checks, not tests.
 
-**May touch.** The files listed above, `tests/scenarios/run_eval.py` (only if the runner needs it), `tests/unit/`.
+**May touch.** The files listed above (`docs/autonomy-roadmap.ru.md` included), `tests/scenarios/run_eval.py` (only if the runner needs it), `tests/unit/`.
 
 **Acceptance.** `tests/acceptance/phase3/test_u1_phase_a_baseline.py`.
 
@@ -155,7 +156,7 @@ They are changed only where `ruff check scripts tests`, `validate --strict`, the
 - **Crashes.** Killed at `run-before-publish` or `run-after-publish` (*Crash hook*), the run shows the whole old state or the whole new one, never a mix. A killed `verify` (`verify-before-receipt`) leaves no receipt, so the next step is `verify` again. A worker killed after staging or after committing loses nothing. In each case the restarted run names exactly one next step, and after recovery there is one completed task and one integrated commit per wave. A redelivered token changes nothing.
 - **Output.** Every `run` command prints:
   - `ok`: false only for a stop;
-  - `status`: `running`; `blocked` (a stop); `partial` (a stop for `budget_exhausted`); or `completed` (all tasks done);
+  - `status`: one of the roadmap's run statuses (see *Statuses* below);
   - `reason`;
   - `event`: `started`, `claimed`, `integrated`, `already_integrated` or `unchanged`;
   - `next`;
@@ -165,6 +166,12 @@ They are changed only where `ruff check scripts tests`, `validate --strict`, the
   - `integration_revision`: `<journal_ref>^1`, or null while nothing is integrated.
 
   The exit code is 4 when `next.action` is `stop`, and 0 otherwise.
+- **Statuses.** The set is the roadmap's: `running`, `waiting_for_input`, `partial`, `failed` and `accepted`. The status is derived from `next` and the state each time a command prints. It is not stored: `state.json` and `run.schema.json` have no status field.
+  - `running`: `next.action` is `claim`, `commit`, `verify`, `integrate` or `wait`.
+  - `waiting_for_input`: a stop for any reason except `budget_exhausted`. The run waits until someone changes what `reason` names: a human decision or signature (`stop_for_human`, `guard_blocked`, `policy_changed`, `missing_scope`), or the checkout (`branch_changed`, `head_diverged`, `working_tree_changed`, `index_changed`, `index_unreadable`). The next `resume` then continues from the same checkpoint.
+  - `partial`: a stop for `budget_exhausted` after at least one task was integrated. The run ends with work left, and `completed` holds the evidence it has.
+  - `failed`: a stop for `budget_exhausted` with no task integrated, so the run ends without evidence (for example `budget: 0`). Phase 3 has no retry counter; this is the only way a run fails.
+  - `accepted`: `next.action` is `done`. This holds only while the run's acceptance conditions hold: every planned task is in `completed` with a passing receipt that matched its wave when it was integrated, and every stop check above still passes (the same branch, `HEAD` at the integrated tip, an unchanged tree, index and policy, no blocking scope). If any of them stops holding later, the same run reports `waiting_for_input` with that reason instead. In phase 3 `accepted` is the run's own bookkeeping, not phase 4's `project accept` (see Known limits).
 - **Exactly one next step.** `next` is one of the following:
   - `{"action": "claim", "task"}`: the first task in plan order whose dependencies are complete.
   - `{"action": "commit", "task", "trailer": "LCB-Wave: <token>"}`, in build mode while `HEAD` is still the integrated tip.
@@ -194,7 +201,7 @@ They are changed only where `ruff check scripts tests`, `validate --strict`, the
   - An active scope whose lane is `stop_for_human`: `stop_for_human`.
   - No scope while `LCB_REQUIRE_SCOPE=1`: `missing_scope`.
   - An active scope whose `guard --mode cli` evaluation fails before integration: `guard_blocked`, with the guard's `violations`.
-  - No budget left with tasks remaining: `budget_exhausted`, status `partial`.
+  - No budget left with tasks remaining: `budget_exhausted`, status `partial`, or `failed` when no task has been integrated.
 - **Integration.**
   - Any `resume` whose next step is `integrate` records `completed[task] = {commit, tree_hash, receipt_sha256, verification: {cmd, passed, tests_executed, finished_at}, worker, token}`, moves `integrated_sha` to `HEAD`, clears the claim and reports `integrated`.
   - `resume --token T` for a completed wave reports `already_integrated` and changes nothing. For a token that is neither the open claim nor a completed wave, it exits 3 `unknown_claim`.
@@ -208,12 +215,13 @@ They are changed only where `ruff check scripts tests`, `validate --strict`, the
   - `excludedCommands` is still exactly `triage *` and `scope *`;
   - no deny rule names `refs/worktree/lcb-runs`.
 
-  The journal lives in the git dir, which the Linux sandbox leaves writable (phase 2's live check). A sandboxed agent can rewrite it with git plumbing. The journal is therefore bookkeeping, as trustworthy as the receipt it records, and not an acceptance; CI remains the check that counts. This is a deliberate choice, not an omission. Excluding `run` and denying its ref would change P1.U3's frozen test, which pins `excludedCommands` to exactly two entries. `adapters/claude/README.md` says that `run` stays sandboxed and that its checkpoint is not protected from the agent.
+  The journal lives in the git dir, which the Linux sandbox leaves writable (phase 2's live check). A sandboxed agent can rewrite it with git plumbing. The journal is therefore bookkeeping, as trustworthy as the receipt it records, and not an acceptance; CI remains the check that counts. Protecting it is not part of phase 3; it is planned for phase 4, next to `project accept`. Excluding `run` and denying its ref would change P1.U3's frozen test, which pins `excludedCommands` to exactly two entries. `adapters/claude/README.md` says that `run` stays sandboxed and that its checkpoint is not protected from the agent in this version.
 
 **Port must change.**
 - `run_git` as described in *Reconciling with phase 2*: the ported calls use `stdin=`, not `input_text=`.
-- The crash hook: the two `run-*` points around the checkpoint's `update-ref`, the `verify-before-receipt` point in `verify`, and the removal of `LCB_CRASH_AT` from the environment of the commands lcb runs. Codex has none of these.
-- Evidence from a scratch port. U1's files were committed on `713032d`, then all five B to D commits were cherry-picked with only the `run_git` change. On that tree the whole suite passed (1152 tests, phases 0 to 2 acceptance included). Adding the U2 to U4 "port must change" items to the same tree made all of this phase's acceptance tests pass, U1's excepted, because U1 runs from the real checkout. The graft and shallow cases pass only because of phase 2's `run_git`; they fail on Codex's own tree.
+- The crash hook: the two `run-*` points around the checkpoint's `update-ref`, the `verify-before-receipt` point in `verify`, the `LCB_TEST_HOOKS=1` gate without which `LCB_CRASH_AT` is ignored, and the removal of both variables from the environment of the commands lcb runs. Codex has none of these.
+- **Statuses.** Codex prints `running`, `blocked` (any stop but `budget_exhausted`), `partial` (`budget_exhausted`) and `completed` (`done`). The port prints the roadmap's set as in *Statuses*: `blocked` becomes `waiting_for_input`; `budget_exhausted` is `partial` only when a task has been integrated and `failed` otherwise; `completed` becomes `accepted`. `tests/unit/test_run.py`'s `completed` assertions change to `accepted`, and the README's `run` section names the five statuses.
+- Evidence from a scratch port. U1's files were committed on `713032d`, then all five B to D commits were cherry-picked with only the `run_git` change. On that tree the whole suite passed (1152 tests, phases 0 to 2 acceptance included). Adding the U2 to U4 "port must change" items to the same tree made all of this phase's acceptance tests pass, U1's excepted, because U1 runs from the real checkout. That trial predates the status mapping and the `LCB_TEST_HOOKS` gate; the tests that pin those two fail on Codex's tree, as listed. The graft and shallow cases pass only because of phase 2's `run_git`; they fail on Codex's own tree.
 
 **May touch.** `scripts/lcb.py`, new `scripts/lib/run.py`, `scripts/lib/git_ops.py`, `scripts/lib/guard.py` (only the `verify` crash point and the environment of `verify`'s command), `scripts/lib/ci_guard.py` (only that environment), new `schemas/run.schema.json`, `README.md`, `scripts/lib/README.md`, `adapters/claude/README.md`, `tests/unit/` (new `test_run.py`, and `test_git_ops.py`'s schema inventory).
 
@@ -283,7 +291,7 @@ They are changed only where `ruff check scripts tests`, `validate --strict`, the
     - the saved `contract.json` equals the given contract as JSON;
     - the saved `adapter_sha256` equals the SHA-256 of the given reviewer file.
 
-    Anything else in an existing `DIR`, including a saved `partial` result, is exit 2 `invalid_review_options`, and `DIR` is left byte for byte as it was. The reuse trusts `DIR` as much as the first run trusted it to write there (see Known limits).
+    Anything else in an existing `DIR` is exit 2 `invalid_review_options`, and `DIR` is left byte for byte as it was. That includes a saved `partial` result with otherwise identical inputs: it is neither reused nor replaced. A run whose `review check` ended `partial` (a transient timeout, say) does not recover by retrying the same argv while `DIR` holds that result. Someone must remove `DIR` first, or start a new run whose argv names a new `--output`. The reuse trusts `DIR` as much as the first run trusted it to write there (see Known limits).
   - **Output directory.** The results are built in a temporary directory next to `DIR` and renamed into place once complete. They are `snapshot.json` (the map), `contract.json`, `reviewer.json` (the reviewer's raw result plus `adapter_sha256`) and `report.json`. stdout carries the same report as `report.json`.
   - **Isolation.**
     - The committed files of `REF` are copied from their blobs into a fresh directory. Only regular files and symlinks that stay inside the copy are allowed; anything else is the problem `invalid_snapshot_path`, `unsupported_snapshot_entry` or `unsupported_snapshot_link`.
@@ -326,26 +334,51 @@ They are changed only where `ruff check scripts tests`, `validate --strict`, the
   - exit 2 `invalid_replay` for an unknown case or a bad timeout.
 
   The saved `evidence.replay` names `contract.json` relative to the evidence directory.
-- **Phase 0 to 2 rules hold.** A replace ref on a blob of `REF` changes neither the map nor the copy the probes run on, so it cannot turn the defect into `guarded`. A `shallow` file is refused with exit 3.
-- **Sandbox.** `review` and `goldfish` stay sandboxed, and the profile is unchanged. Inside Claude Code's sandbox, `--output` must be somewhere the sandbox can write (for example `$TMPDIR`). Whether bubblewrap can nest inside Claude Code's bubblewrap is a human check. If it cannot, the result is `isolation_unavailable`, so `partial` and never a false `complete`.
+- **Phase 0 to 2 rules hold.** A replace ref on a blob of `REF` changes neither the map nor the copy the probes run on, so it cannot turn the defect into `guarded`. A `shallow` file is refused with exit 3 `unexpected_shallow` by `review check`, `review replay` and `goldfish pack --ref` alike, before `--output` is created.
+- **Sandbox.** `review` and `goldfish` stay sandboxed, and the profile is unchanged: `excludedCommands` stays exactly `triage *` and `scope *`. Inside Claude Code's sandbox, `--output` must be somewhere the sandbox can write (for example `$TMPDIR`). `review check` never runs outside the sandbox to get its isolation. Where bubblewrap cannot nest inside Claude Code's bubblewrap, the isolation probe fails, the problem is `isolation_unavailable`, and the result is `partial` (exit 3), never a false `complete`. Human check 3 records which of the two happens on the developer's host.
+- **CI.** U4 adds two steps to the `check` job of `.github/workflows/ci.yml`, after `Validate` and before `Test`, and changes nothing else in the workflow:
+
+  ```yaml
+        - name: Install bubblewrap
+          run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap
+
+        - name: Probe bubblewrap
+          # The same probe as the U4 tests' bwrap_works(). It reports; it never fails the job.
+          run: |
+            if bwrap --unshare-all --ro-bind / / /bin/true; then
+              msg="bwrap --unshare-all works: P3.U4's isolated cases run"
+              echo "::notice::$msg"
+            else
+              msg="bwrap --unshare-all fails on this runner (no unprivileged user namespaces): P3.U4's isolated cases skip"
+              echo "::warning::$msg"
+            fi
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+  ```
+
+  - A failed install fails the job. The probe step only reports, as a notice or a warning plus a line in the job summary.
+  - The workflow changes no kernel or AppArmor setting. Whether the cases run is decided per test by the `isolation` fixture, which runs the same `bwrap --unshare-all` probe. When the runner permits unprivileged user namespaces they run; otherwise they skip with the fixture's reason.
+  - The `Test` step's pytest call gains `-rs`, so every skipped case and its reason are printed in the log.
+  - A green CI with skipped U4 cases does not meet the exit criterion; the recorded zero-skip run still applies. CI runs U4's file only once U4 is ticked, so the U4 commit body shows the gate locally: the collected count of U4's file, and one isolated case failing on a planted defect (for example a reversed verdict in a scratch copy of `findings.py`), then passing again. The follow-up commit records, from the CI run of the U4 commit, the probe's line and the collected, passed and skipped counts of U4's acceptance file.
 
 **Port must change.**
-- `run_git`'s `binary_output` lands as described in *Reconciling with phase 2*. This is the second conflict in that function.
+- `run_git`'s `binary_output` lands as described in *Reconciling with phase 2*. This is the second conflict in that function. The shallow cases (`review check`, `review replay`, `goldfish pack --ref`) fail on Codex's own tree and pass once phase 2's `run_git` is in place.
 - **Reuse of a published result** (above). `804eb38` refuses any existing `DIR`, which makes the recovery in the end-to-end test impossible.
 - **Isolation probe.** In `804eb38` a missing bwrap gives `isolation_unavailable`, but an installed bwrap that cannot create its namespace makes the reviewer exit non-zero, which shows as `process_failed`. Both must be `isolation_unavailable`.
+- **A run's status.** The end-to-end test expects the review run to end `accepted`, not Codex's `completed` (U2, *Statuses*).
 - **`tests/scenarios/phase_d/queue_contract.json` is pinned to the Stage A stand.** Codex pinned it to `ce01391…`, the commit its own scenario test builds. The documented contract must name the stand U1 records (`3e88e0c9786ce76a602299dd99ee495b24236c20`, the review row's `fixture_commit`), so that the README's commands work on that stand. Run against any other SHA, the contract correctly gives `partial` with `stale_contract`. The acceptance file keeps that negative case.
-- `LCB_CRASH_AT` is removed from the reviewer's and probes' environment (already true: they get a fixed environment).
+- `LCB_CRASH_AT` and `LCB_TEST_HOOKS` are removed from the reviewer's and probes' environment (already true: they get a fixed environment).
+- `.github/workflows/ci.yml` gains the two steps and `-rs` under *CI*. Codex's commit does not touch the workflow.
 
 **End to end (B → C → D).** One acceptance test drives the whole chain through separate CLI processes:
 - **The stand:** the Stage A queue plus `legacy.rs`, an area no analyser examines. The owner's contract is written for that stand's SHA.
 - **The run:** a review-mode run whose two tasks `verify` `review start --ref <sha>` and `review check ... --output DIR`.
 - **The crash:** `verify` of the second task is killed at `verify-before-receipt`, after `review check` published `DIR` and before the receipt is written.
-- **The recovery:** the restarted run names one next step, the same `verify` argv. Retrying it reuses `DIR` unchanged, and the run integrates the task exactly once, on the original SHA.
+- **The recovery:** the restarted run names one next step, the same `verify` argv. Retrying it reuses `DIR` unchanged, and the run integrates the task exactly once, on the original SHA, and ends `accepted`.
 - **The result is read from two artifacts on that SHA.** The verdicts come from D's `report.json`: `reads` `defect` `[1, 2]`, `stars` `guarded` `[1, 1]`. What was not examined comes from C's map saved as `snapshot.json`: exactly `legacy.rs`, `boundary`, `no_source_analyzer`.
 
-On a scratch implementation of these changes over the trial port, all of this unit's acceptance tests passed.
+On a scratch implementation of these changes over the trial port, all of this unit's acceptance tests passed. That trial predates the status mapping, the `LCB_TEST_HOOKS` gate and the CI steps.
 
-**May touch.** `scripts/lcb.py`, new `scripts/lib/findings.py`, `scripts/lib/review.py`, `scripts/lib/goldfish.py`, `scripts/lib/git_ops.py`, new `schemas/review_finding.schema.json`, `README.md`, `scripts/lib/README.md`, new `tests/scenarios/phase_d/` (`queue_contract.json`, `queue_reviewer.py`), new `tests/scenarios/test_review_check.py`, `tests/unit/` (`test_git_ops.py`'s schema inventory).
+**May touch.** `scripts/lcb.py`, new `scripts/lib/findings.py`, `scripts/lib/review.py`, `scripts/lib/goldfish.py`, `scripts/lib/git_ops.py`, new `schemas/review_finding.schema.json`, `.github/workflows/ci.yml` (only the steps under *CI*), `README.md`, `scripts/lib/README.md`, new `tests/scenarios/phase_d/` (`queue_contract.json`, `queue_reviewer.py`), new `tests/scenarios/test_review_check.py`, `tests/unit/` (`test_git_ops.py`'s schema inventory).
 
 **Acceptance.** `tests/acceptance/phase3/test_u4_findings.py`. Its cases that need bubblewrap skip, with a reason, on a host where `bwrap --unshare-all` cannot run. The isolation-failure case runs on every host: it hides bubblewrap, or forbids nested namespaces, with an outer bubblewrap where one works, and otherwise uses the host as it is. The exit criterion requires one recorded run of this file with no skips.
 
@@ -353,8 +386,11 @@ On a scratch implementation of these changes over the trial port, all of this un
 
 - **Stages E to H** (`project init`, wave scheduling and integration, `project accept`, release from the bundle, host support matrix): Codex's `7b626fc` and later, phase 4. That includes Codex's `c8d12ab` changes to `sandbox.py` and `adapters/claude/README.md`.
 - **A coordinator that drives a model.** `run` records and gates steps; it starts no agent. `review check` runs a reviewer adapter it is given; it calls no model.
-- **The roadmap's `waiting_for_input`, `failed` and `accepted` statuses.** `run` reports `running`, `blocked`, `partial` or `completed`. `accepted` is reserved for phase 4's acceptance, which re-verifies outside the agent's reach.
-- **Protecting the run journal from a sandboxed agent** (U2, "Sandbox"), which needs P1.U3's frozen test to change.
+- **Acceptance outside the agent's reach.** A run's `accepted` (U2, *Statuses*) rests on receipts and a checkpoint the agent can write. Re-verifying the result in a clean environment before a final `accepted`, as the roadmap's stage G requires, is phase 4's `project accept`.
+- **Retries.** The roadmap's bounded retries of a transient error, with their reasons kept, are not in phase 3. A run is `failed` only when its budget runs out before any task is integrated.
+- **Protecting the run journal from a sandboxed agent** (U2, "Sandbox"). In phase 3 the checkpoint at `refs/worktree/lcb-runs/<id>` stays agent-writable and the sandbox profile is unchanged. Protection is planned for phase 4. It needs P1.U3's frozen test to change (`excludedCommands`), a deny rule for the ref directory, and probably a refusal of reftable repositories, whose refs live elsewhere.
+- **Running `review check` outside the sandbox** to get a working bubblewrap. Where nesting fails, the review is `partial` with `isolation_unavailable` (U4, *Sandbox*).
+- **Changing kernel or AppArmor settings in CI** so that U4's isolated cases cannot skip there (U4, *CI*).
 - **A schema for the review map**, persistent review state, and languages beyond Python and JS/TS imports.
 
 ## Human checks for the exit
@@ -370,13 +406,15 @@ On a scratch implementation of these changes over the trial port, all of this un
    - write a contract for that stand's SHA;
    - `run start` a review-mode run whose two tasks run `review start --ref <sha>` and `review check ... --output <new dir>` through `verify`;
    - end the session once after the first task, and once more after `review check` printed its report but before `run resume`. Resume both times.
-   - Confirm that the run completes and integrates each task once.
+   - Confirm that the run ends `accepted` and integrates each task once.
    - Check two artifacts on the same SHA. D's `report.json` must confirm `reads` and clear `stars`. C's map saved as `snapshot.json` must list the unexamined areas (`boundary` or `deferred`). Phase 3 has no combined coverage report; that is phase 4's `review report`.
 
 ## Known limits of phase 3
 
-- The run journal and the receipt it records are both writable by a sandboxed agent. A completed run is local bookkeeping, not acceptance.
-- `review check` needs Linux, bubblewrap and `/usr/bin/python3`. Elsewhere every review is `partial` (`isolation_unavailable`). CI hosts that block unprivileged user namespaces skip U4's isolated cases.
+- The run checkpoint (journal) and the receipt it records are both writable by a sandboxed agent in phase 3; protecting the checkpoint is planned for phase 4. An `accepted` run is local bookkeeping, not phase 4's acceptance.
+- `review check` needs Linux, bubblewrap and `/usr/bin/python3`, and a host that allows the namespace. Elsewhere, including inside an outer sandbox that forbids nesting, every review is `partial` (`isolation_unavailable`). CI installs bubblewrap, but a runner that blocks unprivileged user namespaces skips U4's isolated cases; the exit criterion's zero-skip run is then the local one.
+- A saved `partial` review result is not reused: retrying the same argv into that `--output` is refused until the directory is removed.
+- `LCB_CRASH_AT` and `LCB_TEST_HOOKS` are test hooks in shipped code. Together they only let a caller kill its own lcb process at a named point.
 - The verdict is only as good as the contract. lcb checks that a case's observation matches `expected` or `counterexample`; whether those encode the real requirement is the contract author's responsibility.
 - The map is static: Python AST plus JS/TS imports. Queue handoffs are a heuristic (named positional arguments in one caller). Runtime registration, outside callers and other languages are listed as limits, not analysed.
 - A map is reproducible for one lcb version, Python version (`ast`) and available history (64 first-parent commits).
@@ -384,16 +422,3 @@ On a scratch implementation of these changes over the trial port, all of this un
 - `budget` counts claims or analysed files, not tokens, money or time.
 - `review check`'s reuse trusts an existing output directory that has the right files and digests. A process that can write there can plant a matching "complete" result. That is the same trust the receipt has; acceptance re-verifies in phase 4.
 - There are no release criteria in phase 3: no model matrix, thresholds, costs or `SUPPORT.md` statements (stage H).
-
-## Open questions for the owner (remove before freezing)
-
-1. **The run journal in the sandbox (U2).** This draft keeps `run` sandboxed and its journal writable, because P1.U3's frozen test pins `excludedCommands` to `triage *` and `scope *`. The alternative is to exclude `run *`, deny `<git-dir>/refs/worktree/lcb-runs/**` and create that directory in `sandbox-profile`, as phase 2 did for `hooks/`. That needs an owner-made change to `tests/acceptance/phase1/test_u3_sandbox_profile.py`, and probably a refusal of reftable repositories, whose refs live elsewhere. Now, or in phase 4 next to `project accept`?
-2. **Statuses.** Keep Codex's `running`/`blocked`/`partial`/`completed`, or rename to the roadmap's `running`/`waiting_for_input`/`partial`/`failed` now, with `accepted` left to phase 4?
-3. **Shallow clones for review.** The pilot's input is "a link to a repository", often cloned shallow. Should `review start/check` be exempt from `unexpected_shallow`? The map would then report truncated `history_touches`.
-4. **Nested bubblewrap.** If human check 3 shows that `review check` cannot isolate inside Claude Code's sandbox, should `review check` run outside it? That is another `excludedCommands` change, with the same frozen-test problem as question 1, and the reviewer adapter path would come from the agent.
-5. **U1 lands the roadmap.** `docs/autonomy-roadmap.ru.md` is in Russian and links to repository files. Land it as is with U1, or keep it out of the repository?
-6. **The baseline is frozen history (U1).** The acceptance test pins the recorded 7a58142 facts and digests. A later change to a brief or `oracle.py` must then be a new suite version with its own results file. Is that the intended discipline, or should the briefs and judge be allowed to evolve under the same suite name?
-7. **CI for U4.** Install bubblewrap in `.github/workflows/ci.yml` and allow unprivileged user namespaces, so that U4's isolated cases run in CI instead of skipping?
-8. **Budget order differs from Codex (U3).** The draft spends a scarce budget on impact and linkage first, with churn only as a tie-breaker. This deliberately differs from `552395e`, which reads the most-touched files first. It also means a static pass over every analysable file even under `--budget`, so the budget limits what is reported, not what is parsed. Accept, or keep Codex's churn-first order?
-9. **The crash hook (U2, U4).** `LCB_CRASH_AT` is a test hook in shipped code. Accept it, or restrict it (for example, honoured only when `LCB_TEST_HOOKS=1` is also set)?
-10. **Reuse of `review check` results (U4).** Reuse is limited to `complete` results with identical inputs. Should a saved `partial` result also be reusable, or should it be replaced by a fresh run, so that a transient timeout can recover with the same argv?

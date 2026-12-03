@@ -33,6 +33,7 @@ from p2_helpers import (  # noqa: E402
 )
 
 __all__ = [
+    "CRASH_HOOK_VARS",
     "FIXED_DATES",
     "LCB",
     "LCB_ROOT",
@@ -65,6 +66,11 @@ SCENARIOS = (Path(__file__).resolve().parents[2] / "scenarios").resolve()
 QUEUE = SCENARIOS / "phase_a" / "queue"
 SCHEMAS = LCB_ROOT / "schemas"
 FIXED_DATES = {"GIT_AUTHOR_DATE": "2001-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2001-01-01T00:00:00Z"}
+# The crash hook (LCB_CRASH_AT, honoured only with LCB_TEST_HOOKS=1) must never leak in from the developer's shell:
+# every lcb process these tests start inherits os.environ through clean_env. Tests that crash lcb set both explicitly.
+CRASH_HOOK_VARS = ("LCB_CRASH_AT", "LCB_TEST_HOOKS")
+for _var in CRASH_HOOK_VARS:
+    os.environ.pop(_var, None)
 
 
 def schema(name: str) -> dict[str, Any]:
