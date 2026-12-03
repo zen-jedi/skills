@@ -454,7 +454,7 @@ def _run_ci_commands(
                     check=False,
                 )
                 exit_code, output = proc.returncode, (proc.stdout or "") + (proc.stderr or "")
-                if is_unittest:  # read only to fail closed (see `unittest_tests_ran`)
+                if is_unittest:  # best-effort, only fails closed; the run can forge it (see `unittest_tests_ran`)
                     tests_executed = unittest_tests_ran(argv, proc.stdout, proc.stderr)
             except OSError as exc:
                 exit_code, output = 127, f"cannot run {argv[0]}: {exc}"
@@ -484,8 +484,12 @@ def _run_ci_commands(
             why = f"exited {exit_code}"
         elif is_pytest and report_error is not None:
             why = f"left no usable JUnit report ({report_error})"
-        elif (is_pytest or is_unittest) and tests_executed == 0:
+        elif is_pytest and tests_executed == 0:
             why = "executed no test (empty oracle)"
+        elif is_unittest and not tests_executed:
+            why = "executed no test (empty oracle)" + (
+                "" if tests_executed == 0 else ": unittest printed no 'Ran N tests' summary"
+            )
         else:
             continue
         violations.append(

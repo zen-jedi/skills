@@ -1,5 +1,6 @@
 """A `python -m unittest` run that exits 0 after "Ran 0 tests" is an empty oracle (Python 3.11 does that;
-3.12+ exits 5). `verify` and `guard --mode ci --run-verify` read unittest's summary line only to fail closed.
+3.12+ exits 5), and so is one that exits 0 without any "Ran N tests" summary. `verify` and
+`guard --mode ci --run-verify` read unittest's summary lines only to fail closed (smallest count wins).
 
 `SHIM` gives any interpreter 3.11's exit code for an empty run, so the exit-0 path is exercised on every
 Python; a real `python3.11` on PATH is used as well when there is one.
@@ -64,12 +65,15 @@ def test_is_unittest_command(argv: list[str], expected: bool) -> None:
         ("", "Ran 1 test in 0.001s\n\nOK\n", 1),
         ("", "Ran 2 tests in 0.010s\n\nOK (skipped=2)\n", 2),
         ("Ran 0 tests in 0.000s\n\nOK\n", "", 0),  # only stdout carries a summary (custom stream)
-        ("Ran 7 tests in 0.1s\n", PY311_OUTPUT, 0),  # stderr, unittest's stream, wins
-        ("", "Ran 5 tests in 0.1s\nprinted by a test\n" + PY311_OUTPUT, 0),  # the last line counts
+        ("Ran 7 tests in 0.1s\n", PY311_OUTPUT, 0),  # both streams are read; the smallest count wins
+        ("", "Ran 5 tests in 0.1s\nprinted by a test\n" + PY311_OUTPUT, 0),  # a fake line before the real one
+        ("", PY311_OUTPUT + "Ran 5 tests in 0.1s\n", 0),  # a fake line after the real one (atexit)
+        (PY311_OUTPUT, "Ran 5 tests in 0.1s\n\nOK\n", 0),  # real summary on stdout, fake one on stderr
+        ("Ran 2 tests in 0.1s\n", "Ran 3 tests in 0.1s\n", 2),
         ("", "no summary at all\n", None),
     ],
 )
-def test_unittest_tests_ran_parses_the_last_summary_line(stdout: str, stderr: str, expected: int | None) -> None:
+def test_unittest_tests_ran_takes_the_smallest_summary_count(stdout: str, stderr: str, expected: int | None) -> None:
     assert unittest_tests_ran(["python3", "-m", "unittest", "discover"], stdout, stderr) == expected
 
 
@@ -155,3 +159,57 @@ def test_ci_run_verify_unittest_run_with_tests_passes(tmp_path: Path, run_lcb: R
     assert rc == 0, out
     assert not [v for v in out["violations"] if v["code"] == "verify_failed"]
     assert out["tests_executed"] == 1
+
+
+# Test modules with no test that tamper with unittest's summary at import (on top of `SHIM`'s exit 0):
+# (a) an atexit hook prints a fake nonzero summary after the real "Ran 0";
+# (b) the real summary goes to stdout and a fake nonzero one to the original stderr;
+# (c) the real summary goes nowhere (no "Ran N tests" line at all).
+TAMPER = {
+    "atexit_fake_after_real": SHIM + (
+        "import atexit\n\n"
+        "atexit.register(lambda: sys.__stderr__.write('Ran 5 tests in 0.001s\\n\\nOK\\n'))\n"
+    ),
+    "real_to_stdout_fake_to_stderr": SHIM + (
+        "sys.stderr = sys.stdout\n"
+        "sys.__stderr__.write('Ran 5 tests in 0.001s\\n\\nOK\\n')\n"
+    ),
+    "real_summary_hidden": SHIM + "import io\n\nsys.stderr = io.StringIO()\n",
+}
+
+
+@pytest.mark.parametrize("trick", sorted(TAMPER))
+@pytest.mark.parametrize("python", _interpreters())
+def test_verify_unittest_summary_tampering_is_empty_oracle(
+    tmp_path: Path, run_lcb: Runner, python: str, trick: str
+) -> None:
+    repo = _repo(tmp_path, {"test_trick.py": TAMPER[trick]})
+    rc, out, receipt = _verify(run_lcb, repo, python, "-m", "unittest", "discover")
+    assert receipt["exit_code"] == 0, receipt["output_tail"]
+    assert rc == 3, out
+    assert out["code"] == "empty_oracle" and "Next:" in out["error"], out
+    assert receipt["passed"] is False and receipt["tests_executed"] in (0, None), receipt
+    if trick == "real_summary_hidden":
+        assert receipt["tests_executed"] is None and "printed no 'Ran N tests' summary" in out["error"], out
+    else:
+        assert receipt["tests_executed"] == 0, receipt
+
+
+@pytest.mark.parametrize("trick", sorted(TAMPER))
+def test_ci_run_verify_unittest_summary_tampering_is_verify_failed(
+    tmp_path: Path, run_lcb: Runner, trick: str
+) -> None:
+    repo = _repo(tmp_path, {"test_trick.py": TAMPER[trick]}, CI_POLICY)
+    rc, out = _ci(run_lcb, repo)
+    assert rc == 3, out
+    [viol] = [v for v in out["violations"] if v["code"] == "verify_failed"]
+    assert viol["exit_code"] == 0 and viol["tests_executed"] in (0, None), viol
+    assert "executed no test (empty oracle)" in viol["message"], viol
+    assert out["tests_executed"] == 0, out
+
+
+def test_verify_unittest_empty_oracle_hint_names_unittest_not_pytest_flags(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path, {"test_py311_exit.py": SHIM})
+    rc, out, _ = _verify(run_lcb, repo, *UNITTEST)
+    assert rc == 3 and out["code"] == "empty_oracle", out
+    assert "--collect-only" not in out["error"] and "-p no:junitxml" not in out["error"], out

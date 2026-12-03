@@ -4,7 +4,7 @@ collection patterns of the base config, and the executed-test count from a JUnit
 Stdout is never used for the count: code under test controls it (`-s -p no:terminal` plus a printed
 summary line). The report path is fresh and lies outside the repository; a missing or malformed
 report is an error the caller must treat as a failed run. The one exception, `unittest_tests_ran`, reads
-`python -m unittest` output, and only to fail a run closed.
+`python -m unittest` output: a best-effort, fail-closed check, not a count the run cannot forge.
 """
 
 from __future__ import annotations
@@ -397,18 +397,20 @@ _UNITTEST_RAN_RE = re.compile(r"^Ran (\d+) tests? in \d+(?:\.\d+)?s\s*$", re.MUL
 
 
 def unittest_tests_ran(argv: list[str], stdout: str, stderr: str) -> int | None:
-    """Tests a `python -m unittest` run reports in its last `Ran N tests in ...s` line; None when `argv`
-    is not unittest or no such line was printed.
+    """The smallest count among all `Ran N tests in ...s` lines a `python -m unittest` run printed, on stdout
+    and stderr alike; None when `argv` is not unittest or no such line was printed (callers treat that as
+    no executed test when the run exits 0).
 
     Python 3.12+ exits 5 when no test ran; 3.11 prints "Ran 0 tests ... OK" and exits 0. Unlike pytest's
-    count (JUnit report, never stdout), this reads the output code under test controls. That is acceptable
-    only because callers use it to fail closed: a count of 0 turns a passing run into a failing one, and a
-    forged line can never turn a failing run into a passing one (the exit code still decides that).
+    count (a JUnit report lcb owns, never stdout), this reads output the code under test controls, so it
+    is a best-effort, fail-closed check: any "Ran 0" line wins over a fake nonzero one printed beside it
+    (an `atexit` hook, a swapped `sys.stderr`), and a missing summary is no count. Code in the run can still
+    hide the real summary and print a fake nonzero one, so the count is not one the run cannot forge.
     """
     if not is_unittest_command(argv):
         return None
-    found = _UNITTEST_RAN_RE.findall(stderr or "") or _UNITTEST_RAN_RE.findall(stdout or "")
-    return int(found[-1]) if found else None
+    found = _UNITTEST_RAN_RE.findall(stdout or "") + _UNITTEST_RAN_RE.findall(stderr or "")
+    return min(int(n) for n in found) if found else None
 
 
 # pytest's defaults for the settings that decide which files, classes and functions it collects.

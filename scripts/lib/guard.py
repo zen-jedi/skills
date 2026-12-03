@@ -690,7 +690,8 @@ def _handle_verify(args: argparse.Namespace) -> int:
                 tests_executed = executed_tests(report)
             except JUnitReportError as exc:
                 report_error = str(exc)
-    # unittest: its own summary line, read only to fail closed (see `unittest_tests_ran`).
+    # unittest: its own summary lines, a best-effort check that only fails runs closed; the run controls its
+    # output and can still forge a nonzero count (see `unittest_tests_ran`).
     is_unittest = is_unittest_command(cmd_list)
     if is_unittest:
         tests_executed = unittest_tests_ran(cmd_list, proc.stdout, proc.stderr)
@@ -706,7 +707,8 @@ def _handle_verify(args: argparse.Namespace) -> int:
     if report_error is not None:
         passed = False
     empty_oracle = proc.returncode == 0 and (
-        (is_pytest and (report_error is not None or tests_executed == 0)) or (is_unittest and tests_executed == 0)
+        (is_pytest and (report_error is not None or tests_executed == 0))
+        or (is_unittest and not tests_executed)  # 0, or no "Ran N tests" summary at all
     )
     if empty_oracle:
         passed = False
@@ -746,15 +748,26 @@ def _handle_verify(args: argparse.Namespace) -> int:
 
     if empty_oracle:
         if is_unittest:
-            why = "unittest reports that it ran 0 tests"
-        elif report_error is None:
-            why = "pytest's JUnit report shows no executed test (all skipped, xfail, or none collected)"
+            why = (
+                "unittest reports that it ran 0 tests"
+                if tests_executed == 0
+                else "unittest printed no 'Ran N tests' summary"
+            )
+            hint = (
+                "Next: run a command that executes at least one test (check the start directory, -p pattern "
+                "and -k filter), and leave unittest's summary on stderr."
+            )
         else:
-            why = f"pytest left no usable JUnit report ({report_error})"
+            if report_error is None:
+                why = "pytest's JUnit report shows no executed test (all skipped, xfail, or none collected)"
+            else:
+                why = f"pytest left no usable JUnit report ({report_error})"
+            hint = (
+                "Next: run a command that executes at least one test, without --collect-only, -p no:junitxml, "
+                "or a -k/-m filter that deselects everything."
+            )
         raise LcbError(
-            f"Empty oracle: the verification command exited 0 but {why}. "
-            "Next: run a command that executes at least one test, without --collect-only, -p no:junitxml, "
-            "or a -k/-m filter that deselects everything.",
+            f"Empty oracle: the verification command exited 0 but {why}. {hint}",
             EXIT_POLICY_FAIL,
             code="empty_oracle",
             details={
