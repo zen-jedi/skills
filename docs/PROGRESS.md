@@ -43,4 +43,4 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 ## Phase 4 (docs/specs/phase-4.md)
 
-- [ ] P4.U1 A sandbox placeholder is absent scope state
+- [x] P4.U1 A sandbox placeholder is absent scope state

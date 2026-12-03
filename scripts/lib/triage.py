@@ -1449,11 +1449,24 @@ def _parse_scope_bytes(data: bytes) -> dict[str, Any]:
 
 
 def _read_legacy_scope(root: Path) -> dict[str, Any] | None:
-    scope_file = realpath_in_repo(root, SCOPE_REL)
-    if not scope_file.exists():
+    """`.lcb/scope.json` with no record: None when absent or a sandbox placeholder (`is_sandbox_placeholder`),
+    `{}` when present but not a readable regular file (a device, FIFO or socket is never opened)."""
+    if is_sandbox_placeholder(root, SCOPE_REL):
         return None
+    scope_file = realpath_in_repo(root, SCOPE_REL)
     try:
-        return _parse_scope_bytes(scope_file.read_bytes())
+        if not stat.S_ISREG(scope_file.stat().st_mode):
+            return {}
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError:
+        return {}
+    try:
+        fd = os.open(scope_file, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return {}  # swapped for a non-file after the check above
+            return _parse_scope_bytes(handle.read())
     except OSError:
         return {}
 
@@ -1465,7 +1478,10 @@ _NOT_SCOPE_RECORD = frozenset({WORKTREE_RECORDS, "stop_block.json"})
 def _read_record(record_dir: Path) -> tuple[bool, bytes | None, str | None]:
     """(recorded, record bytes, problem). An existing record directory without its file is a missing
     record (tampered); only `clear_scope_record` removes the directory itself. A directory that holds only
-    `lcb worktree create`'s worktree records (and the Claude Stop record) has no scope recorded."""
+    `lcb worktree create`'s worktree records (and the Claude Stop record) has no scope recorded. A sandbox
+    placeholder (`is_sandbox_placeholder`) stands for a missing directory; any other non-directory is unusable."""
+    if is_sandbox_placeholder(record_dir.parent, record_dir.name):
+        return False, None, None
     try:
         mode = record_dir.lstat().st_mode
     except FileNotFoundError:
@@ -1541,6 +1557,7 @@ def scope_state(root: Path) -> ScopeState:
 
     Without a record `.lcb/scope.json` is read as before. With one, a missing, unreadable, symlinked or
     replaced scope file (or `.lcb` that is not a real directory), and an unusable record, fail closed.
+    A sandbox placeholder at `<git-dir>/lcb` is no record, and at `.lcb/scope.json` with no record no scope.
     """
     recorded, record_bytes, problem = _read_record(git_state_dir(root))
     if not recorded:
