@@ -31,5 +31,5 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P2.U1 Sandbox profile expands policy globs to tracked files
 - [x] P2.U2 Grafts never change what lcb reads; shallow repositories are refused outside CI
 - [x] P2.U3 Only sandbox placeholders leave the tree hash
-- [ ] P2.U4 sandbox-profile creates .lcb/
+- [x] P2.U4 sandbox-profile creates .lcb/
 - [ ] P2.U5 verify gives linters fresh caches

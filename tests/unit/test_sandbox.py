@@ -735,3 +735,48 @@ def test_missing_cwd_is_judged_against_the_repo(tmp_path: Path, run_lcb: Runner)
         res = run_lcb("--repo", str(repo), "guard", "--mode", mode, cwd=repo, stdin=json.dumps(payload))
         spec = json.loads(res.stdout)["hookSpecificOutput"]
         assert spec["permissionDecision"] == "deny" and "protected path" in spec["permissionDecisionReason"], spec
+
+
+def test_profile_creates_lcb_dir_0755_whatever_the_umask(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    old = os.umask(0o077)
+    try:
+        sandbox.build_profile(repo)
+    finally:
+        os.umask(old)
+    st = os.lstat(repo / ".lcb")
+    assert (st.st_mode & 0o777) == 0o755 and list((repo / ".lcb").iterdir()) == []
+
+
+def test_lcb_dir_raced_into_a_symlink_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A link planted between the lstat and the mkdir is checked again, never followed."""
+    repo = _repo(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    real_mkdir = os.mkdir
+
+    def racing_mkdir(path: Any, mode: int = 0o777) -> None:
+        if Path(path) == repo / ".lcb":
+            os.symlink(elsewhere, path)
+        real_mkdir(path, mode)
+
+    monkeypatch.setattr(sandbox.os, "mkdir", racing_mkdir)
+    with pytest.raises(LcbError) as exc:
+        sandbox.build_profile(repo)
+    assert exc.value.code == "invalid_path"
+    assert (repo / ".lcb").is_symlink() and list(elsewhere.iterdir()) == []
+
+
+def test_lcb_dir_raced_into_a_directory_is_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _repo(tmp_path)
+    real_mkdir = os.mkdir
+
+    def racing_mkdir(path: Any, mode: int = 0o777) -> None:
+        if Path(path) == repo / ".lcb" and not os.path.lexists(path):
+            real_mkdir(path, 0o700)
+            (Path(path) / "keep").write_text("k\n", encoding="utf-8")
+        real_mkdir(path, mode)
+
+    monkeypatch.setattr(sandbox.os, "mkdir", racing_mkdir)
+    sandbox.build_profile(repo)
+    assert (repo / ".lcb" / "keep").read_text(encoding="utf-8") == "k\n"

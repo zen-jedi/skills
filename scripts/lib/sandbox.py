@@ -11,6 +11,7 @@ import argparse
 import os
 import re
 import shlex
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -437,6 +438,50 @@ def _expand_globs(root: Path, policy: dict[str, Any]) -> tuple[list[str], list[d
     return rules, warnings
 
 
+def _refuse_lcb_path(root: Path, lcb_dir: Path) -> LcbError:
+    return _refuse(
+        f"{lcb_dir} exists but is not a directory (a symlink or another file). lcb keeps its state in a real "
+        "`.lcb/` directory and does not follow or replace what is there. Next: a human removes that path, then "
+        "run `sandbox-profile --harness claude` again.",
+        "invalid_path",
+        path=".lcb",
+        repo_root=str(root),
+    )
+
+
+def _ensure_lcb_dir(root: Path) -> None:
+    """Create a missing `<repo>/.lcb` empty (0755); leave a real directory alone; refuse anything else.
+
+    While `.lcb/` is missing, Claude Code's sandbox mounts an empty read-only directory there (its denied
+    `.lcb/scope.json` lives under it), so a sandboxed `verify` could not write its receipt before `triage`.
+    Checked with `lstat` only: a symlink is never followed. `os.mkdir` creates nothing through a planted link,
+    and if something appears between the check and the mkdir it is checked again the same way.
+    """
+    lcb_dir = root / ".lcb"
+    for _ in range(2):
+        try:
+            st = os.lstat(lcb_dir)
+        except FileNotFoundError:
+            try:
+                os.mkdir(lcb_dir, 0o755)
+            except FileExistsError:
+                continue  # raced: whatever is there now gets the same lstat check
+            # 0755 whatever the umask; through an O_NOFOLLOW descriptor, so a swapped-in link is not followed.
+            try:
+                fd = os.open(lcb_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except OSError:
+                continue  # replaced right after the mkdir: check it again
+            try:
+                os.fchmod(fd, 0o755)
+            finally:
+                os.close(fd)
+            return
+        if stat.S_ISDIR(st.st_mode):
+            return
+        raise _refuse_lcb_path(root, lcb_dir)
+    raise _refuse_lcb_path(root, lcb_dir)
+
+
 def build_profile(root: Path) -> dict[str, Any]:
     """The `settings` object for `.claude/settings.json`. Every deny path comes from the policy at HEAD."""
     return build_profile_and_warnings(root)[0]
@@ -475,6 +520,7 @@ def build_profile_and_warnings(root: Path) -> tuple[dict[str, Any], list[dict[st
             f"{POLICY_PATH} in a reviewed commit, then run `sandbox-profile --harness claude` again.",
             "missing_policy",
         )
+    _ensure_lcb_dir(root)
     deny: list[str] = []
     for pattern in [*policy["protected_paths"], *policy["locked_tests"]]:
         deny.extend(_policy_rules(pattern))
