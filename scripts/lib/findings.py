@@ -44,6 +44,11 @@ def _contract(path):
             ):
                 raise ValueError("invalid or duplicate case")
             seen.add(case["id"])
+            file, *symbols = case["component"].split("::")
+            if not file or len(symbols) > 1 or (symbols and not symbols[0]):
+                raise ValueError("component must be path or path::symbol")
+            if "entry" in case and not (isinstance(case["entry"], str) and case["entry"]):
+                raise ValueError("entry must be a non-empty string")
             if "forbid_edge" in case:
                 if "argv" in case or not _valid_edge(case["forbid_edge"]):
                     raise ValueError("invalid forbidden dependency")
@@ -71,6 +76,8 @@ def _copy_snapshot(root, sha, dest):
     # Archive attributes can omit files or substitute their contents. Read the blobs directly.
     entries = run_git(root, ["ls-tree", "-rz", sha], check=True, binary_output=True).stdout
     links = []
+    # Compare resolved links with the resolved copy: a temporary directory behind a symlink is still the copy.
+    dest = dest.resolve()
     for entry in entries.split(b"\0"):
         if not entry:
             continue
@@ -220,7 +227,10 @@ def _support(proposal, case, source, files, edges):
     component, *symbols = case["component"].split("::")
     if component not in cited_files:
         return None
-    if symbols and component.endswith((".py", ".pyi")):
+    if symbols:
+        # A named symbol must be located; a file whose symbols lcb cannot find gives no support.
+        if not component.endswith((".py", ".pyi")):
+            return None
         try:
             node = ast.parse((source / component).read_bytes())
             for symbol in symbols:
@@ -424,9 +434,13 @@ def _published(root, args, output, contract):
 
 def _check(args):
     root = repo_root(args.repo)
-    output = args.output.resolve()
+    # Resolve the parent only: a symlink (even a dangling one) at DIR itself must count as an existing DIR.
+    given = Path(os.path.abspath(args.output))
+    output = given.parent.resolve() / given.name
     if (
-        output.is_relative_to(root)
+        not given.name
+        or output.is_relative_to(root)
+        or args.output.resolve().is_relative_to(root)
         or not output.parent.is_dir()
         or not math.isfinite(args.timeout)
         or args.timeout <= 0

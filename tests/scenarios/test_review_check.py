@@ -1,7 +1,9 @@
 import json
+import os
 import shutil
 import subprocess
 import sys
+from collections import defaultdict
 from pathlib import Path
 
 import jsonschema
@@ -180,3 +182,106 @@ def test_unrecognized_output_and_failed_probe_are_inconclusive(tmp_path, sandbox
     assert [f["status"] for f in result["findings"]] == ["hypothesis", "hypothesis"]
     assert result["findings"][0]["cases"][0]["evidence"]["output"] == [0, 0]
     assert result["findings"][1]["cases"][0]["evidence"]["error"] == "process_failed"
+
+
+def test_named_symbol_must_be_located_for_support(tmp_path):
+    from lib.findings import _support
+
+    (tmp_path / "notes.md").write_text("# Notes\nbody\n")
+    (tmp_path / "mod.py").write_text("def present():\n    return 1\n")
+    files = {"notes.md", "mod.py"}
+    for component, citation in (("notes.md::section", "notes.md:2"), ("mod.py::absent", "mod.py:2")):
+        case = {"component": component}
+        assert _support({"citations": [citation]}, case, tmp_path, files, defaultdict(list)) is None, component
+    supported = _support({"citations": ["mod.py:2"]}, {"component": "mod.py::present"}, tmp_path, files, {})
+    assert supported == {"citations": [{"path": "mod.py", "line": 2, "text": "    return 1"}], "trace": []}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"component": "worker.py::"},
+        {"component": "::record_read"},
+        {"component": "worker.py::record_read::inner"},
+        {"entry": ""},
+        {"entry": 7},
+    ],
+)
+def test_component_and_entry_shapes_are_validated(tmp_path, change):
+    repo, sha = snapshot(tmp_path)
+    contract = change_contract(tmp_path / "input.json", sha, lambda cases: cases[0].update(change))
+    dest = tmp_path / "out"
+    refused = cli(
+        repo,
+        "review",
+        "check",
+        "--ref",
+        "HEAD",
+        "--contract",
+        contract,
+        "--reviewer",
+        FIXTURE / "queue_reviewer.py",
+        "--output",
+        dest,
+        rc=2,
+    )
+    assert refused["code"] == "invalid_review_contract" and not dest.exists()
+
+
+def test_dangling_symlink_output_counts_as_existing(tmp_path):
+    repo, sha = snapshot(tmp_path)
+    contract = change_contract(tmp_path / "input.json", sha)
+    target = tmp_path / "elsewhere"
+    link = tmp_path / "out"
+    link.symlink_to(target)
+    refused = cli(
+        repo,
+        "review",
+        "check",
+        "--ref",
+        "HEAD",
+        "--contract",
+        contract,
+        "--reviewer",
+        FIXTURE / "queue_reviewer.py",
+        "--output",
+        link,
+        rc=2,
+    )
+    assert refused["code"] == "invalid_review_options"
+    assert link.is_symlink() and not os.path.exists(target)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["input.json", "out", "project"]
+    # Inside the checkout through a symlinked parent is still refused.
+    (tmp_path / "alias").symlink_to(repo)
+    inside = cli(
+        repo,
+        "review",
+        "check",
+        "--ref",
+        "HEAD",
+        "--contract",
+        contract,
+        "--reviewer",
+        FIXTURE / "queue_reviewer.py",
+        "--output",
+        tmp_path / "alias/evidence",
+        rc=2,
+    )
+    assert inside["code"] == "invalid_review_options" and not (repo / "evidence").exists()
+
+
+def test_in_copy_links_accepted_under_symlinked_temp_dir(tmp_path):
+    from lib.findings import _copy_snapshot
+
+    repo, _ = snapshot(tmp_path)
+    (repo / "alias.py").symlink_to("worker.py")
+    git_run(repo, "add", "alias.py")
+    git_run(repo, "commit", "-qm", "Link")
+    sha = git_run(repo, "rev-parse", "HEAD").stdout.strip()
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "tmp-link").symlink_to(real)
+    dest = tmp_path / "tmp-link" / "copy"
+    dest.mkdir()
+    assert _copy_snapshot(repo, sha, dest) is None
+    assert (dest / "alias.py").read_bytes() == (repo / "worker.py").read_bytes()
