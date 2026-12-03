@@ -47,6 +47,7 @@ from .git_ops import (
     realpath_in_repo,
     repo_root,
     run_git,
+    without_graft_env,
     write_state_file,
 )
 from .junit import (
@@ -627,7 +628,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
     ref = policy_ref(active_scope or None)
     policy = read_policy_at(root, ref)
     require_verify_command(cmd_list, policy, ref)
-    run_env = os.environ.copy()
+    run_env = without_graft_env(os.environ.copy())
     env_removed: list[str] = []
     if policy is not None:
         env_removed = [k for k in _PYTEST_ENV_OVERRIDES if k in run_env]

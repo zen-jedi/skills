@@ -20,6 +20,7 @@ from lib.git_ops import (  # noqa: E402
     EXIT_CLI_ERROR,
     EXIT_INTERNAL,
     LcbError,
+    allow_shallow,
     diag,
     forget_git_dirs,
     json_emit,
@@ -137,6 +138,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 EXIT_CLI_ERROR,
                 code="missing_subcommand",
             )
+        # CI checkouts are commonly shallow and the agent cannot plant files in one; elsewhere a `shallow` file
+        # is refused before the first git call (`unexpected_shallow`).
+        allow_shallow(args.command == "guard" and getattr(args, "mode", None) == "ci")
         if args.command in sandbox.SAFE_CONFIG_COMMANDS:
             sandbox.require_safe_git_config(args.repo)  # before any other git call
         if args.command in sandbox.OWN_GIT_DIR_COMMANDS:

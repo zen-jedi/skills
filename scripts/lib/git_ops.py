@@ -111,8 +111,16 @@ def json_emit(
 
 
 # Passed to every git call: lcb runs outside the sandbox (hooks, `triage`, `scope`), so repository config
-# must not make git run a program. `-c` outranks every config file.
-GIT_SAFETY_ARGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+# must not make git run a program. `-c` outranks every config file. The last pair only silences the hint git
+# prints for the empty graft file every call reads (`GIT_GRAFT_ENV`).
+GIT_SAFETY_ARGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                   "-c", "advice.graftFileDeprecated=false")
+
+# Set on every git process lcb starts, over any caller's value: git takes its graft file from here, so a planted
+# `<git-dir>/info/grafts` (or a `GIT_GRAFT_FILE` in lcb's own environment) changes no parent lcb sees. `/dev/null`
+# always reads as empty, where a missing path could be created later. Commands lcb runs for the human
+# (`verify_commands`, `ci_commands`) do not get it (`without_graft_env`).
+GIT_GRAFT_ENV = {"GIT_GRAFT_FILE": os.devnull}
 
 # lcb runs `git` and `ssh-keygen` from fixed system directories, never from the caller's PATH: a fake
 # binary earlier on PATH could answer anything (a "not a repository", a good signature). Windows keeps
@@ -268,6 +276,20 @@ def git_dirs(path: str | Path) -> tuple[Path, Path, Path] | None:
 
 # Every (git dir, common dir) this process ran git in; `recheck_git_dirs` checks them again at the end.
 _CHECKED_GIT_DIRS: dict[tuple[Path, Path], None] = {}
+# `guard --mode ci` only: CI checkouts are commonly shallow, and the agent cannot plant files in one.
+_ALLOW_SHALLOW = [False]
+
+
+def allow_shallow(allowed: bool = True) -> None:
+    """Let this invocation run git in a shallow repository (`guard --mode ci`); `forget_git_dirs` resets it."""
+    _ALLOW_SHALLOW[0] = allowed
+
+
+def without_graft_env(env: dict[str, str]) -> dict[str, str]:
+    """`env` without `GIT_GRAFT_ENV`'s keys, for the commands lcb runs on the human's behalf (`verify`, CI)."""
+    for key in GIT_GRAFT_ENV:
+        env.pop(key, None)
+    return env
 
 
 def _commondir_problem(own: Path, common: Path) -> str | None:
@@ -296,10 +318,40 @@ def _commondir_problem(own: Path, common: Path) -> str | None:
     return None
 
 
+def _shallow_file(own: Path, common: Path) -> str | None:
+    """The first `shallow` entry (of any type) in the git dir or the common dir; None when there is none."""
+    for d in dict.fromkeys((own, common)):
+        if os.path.lexists(d / "shallow"):
+            return str(d / "shallow")
+    return None
+
+
+def check_shallow(own: Path, common: Path) -> None:
+    """Refuse (exit 3 `unexpected_shallow`) a `shallow` file outside `guard --mode ci`.
+
+    Git has no stable switch to ignore `<git-dir>/shallow`, and an agent that plants one cuts history short:
+    `HEAD~1`, `merge-base` and the policy at a base could then be missing or read from the wrong commit.
+    """
+    path = None if _ALLOW_SHALLOW[0] else _shallow_file(own, common)
+    if path is None:
+        return
+    reason = (f"unexpected_shallow: {path} exists; git treats the commits it names as having no parents, so the "
+              "history lcb reads (HEAD~1, merge-base, the policy at a base) could be cut short")
+    hint = (
+        f"stop and ask a human to check how {path} got there: for a clone that really is shallow, run "
+        "`git fetch --unshallow`; otherwise remove the file. Then run the lcb command again"
+    )
+    violation = {"code": "unexpected_shallow", "message": reason, "path": path, "next": hint}
+    raise LcbError(f"{reason}. Next: {hint}.", EXIT_POLICY_FAIL, code="unexpected_shallow",
+                   details={"path": path, "reason": reason, "next": hint, "violations": [violation]})
+
+
 def check_commondir(own: Path, common: Path) -> None:
-    """Refuse (exit 3 `unexpected_commondir`) a `commondir` that could redirect git's refs; else remember the pair."""
+    """Refuse (exit 3 `unexpected_commondir`) a `commondir` that could redirect git's refs, and (outside
+    `guard --mode ci`, exit 3 `unexpected_shallow`) a `shallow` file; else remember the pair."""
     problem = _commondir_problem(own, common)
     if problem is None:
+        check_shallow(own, common)
         _CHECKED_GIT_DIRS[(own, common)] = None
         return
     path = str(own / "commondir")
@@ -324,6 +376,7 @@ def recheck_git_dirs() -> None:
 def forget_git_dirs() -> None:
     """Start a new lcb invocation (in-process callers run several)."""
     _CHECKED_GIT_DIRS.clear()
+    _ALLOW_SHALLOW[0] = False
 
 
 def run_git(
@@ -337,7 +390,8 @@ def run_git(
     Unless `env` names `GIT_DIR`, git gets `GIT_DIR`, `GIT_COMMON_DIR` and `GIT_WORK_TREE` from `git_dirs`, so
     it never follows a `.git` file the agent can rewrite (`foreign_git_dir` when they cannot be found that way).
     Git still reads refs through `<git dir>/commondir`, so `check_commondir` runs before every call
-    (`unexpected_commondir`). An ambient value (e.g. from a parent git hook) is never used.
+    (`unexpected_commondir`, and `unexpected_shallow` outside `guard --mode ci`). An ambient value (e.g. from a
+    parent git hook) is never used. `GIT_GRAFT_ENV` is set last, over `env` and the caller's environment.
     """
     proc_env = os.environ.copy()
     for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"):
@@ -352,6 +406,7 @@ def run_git(
     proc_env.setdefault("GIT_NO_LAZY_FETCH", "1")
     if env is not None:
         proc_env.update(env)
+    proc_env.update(GIT_GRAFT_ENV)
 
     git = system_binary("git")
     if git is None:
