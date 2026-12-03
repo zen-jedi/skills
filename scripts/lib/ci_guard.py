@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .approval import apply_ci_approval
-from .git_ops import EXIT_CLI_ERROR, LcbError, head_sha, run_git, without_graft_env
+from .git_ops import EXIT_CLI_ERROR, LcbError, head_sha, run_git, without_crash_hook, without_graft_env
 from .junit import (
     PROBE_ENV,
     PYTEST_COLLECT_DEFAULTS,
@@ -35,6 +35,7 @@ from .junit import (
     executed_tests,
     fresh_report_path,
     is_pytest_command,
+    is_unittest_command,
     node_id_for,
     node_id_is,
     pytest_file_matches,
@@ -42,6 +43,7 @@ from .junit import (
     pytest_runner,
     read_probe,
     split_node_id,
+    unittest_tests_ran,
     with_pytest_flags,
     write_probe,
 )
@@ -411,7 +413,7 @@ def _run_ci_commands(
                 }
             )
     expected = _expected_locked_tests(root, base_sha, policy, patterns)
-    base_env = without_graft_env(os.environ.copy())
+    base_env = without_crash_hook(without_graft_env(os.environ.copy()))
     for key in (PROBE_ENV, "GIT_NO_REPLACE_OBJECTS"):
         base_env.pop(key, None)
     base_env.update(dict.fromkeys(_PYTEST_ENV_OVERRIDES, ""))  # empty, so `uv run --env-file` cannot set them
@@ -426,6 +428,7 @@ def _run_ci_commands(
                            "__pycache__; Python runs it instead of any source. Next: delete it with `git rm`."})
     for argv in policy["ci_commands"]:
         is_pytest = is_pytest_command(argv)
+        is_unittest = is_unittest_command(argv)
         ran_pytest = ran_pytest or is_pytest
         tests_executed: int | None = None
         report_error: str | None = None
@@ -451,6 +454,8 @@ def _run_ci_commands(
                     check=False,
                 )
                 exit_code, output = proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+                if is_unittest:  # best-effort, only fails closed; the run can forge it (see `unittest_tests_ran`)
+                    tests_executed = unittest_tests_ran(argv, proc.stdout, proc.stderr)
             except OSError as exc:
                 exit_code, output = 127, f"cannot run {argv[0]}: {exc}"
             if report is not None and probe is not None:
@@ -481,6 +486,10 @@ def _run_ci_commands(
             why = f"left no usable JUnit report ({report_error})"
         elif is_pytest and tests_executed == 0:
             why = "executed no test (empty oracle)"
+        elif is_unittest and not tests_executed:
+            why = "executed no test (empty oracle)" + (
+                "" if tests_executed == 0 else ": unittest printed no 'Ran N tests' summary"
+            )
         else:
             continue
         violations.append(

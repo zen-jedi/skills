@@ -69,6 +69,77 @@ python3 scripts/lcb.py pack --target opencode --format dir --output /tmp/lcb-oc
 
 Global flags `--repo <path>` and `--pretty` work both before and after any subcommand.
 
+### Resume a verified wave
+
+`run start` takes a JSON plan. Keep the plan outside the checkout or commit it before claiming work. The example uses an existing project test.
+
+```json
+{
+  "goal": "Deliver the importer and its CLI",
+  "mode": "build",
+  "budget": 2,
+  "tasks": [
+    {"id": "importer", "verify": ["python3", "-m", "pytest", "tests/test_importer.py"]},
+    {"id": "cli", "depends_on": ["importer"], "verify": ["python3", "-m", "pytest", "tests/test_cli.py"]}
+  ]
+}
+```
+
+```sh
+python3 scripts/lcb.py run start --plan ../plan.json
+python3 scripts/lcb.py run resume --worker alice
+python3 scripts/lcb.py run status
+```
+
+Only the caller receiving `event=claimed` starts new work. Its response contains the task, a token and the exact `LCB-Wave` trailer. Retain the same worker name across restarts. Finish the wave on the run's branch as a single direct descendant of the previous wave and include the trailer in its commit message. For an unborn build this is the root commit. Normal repository commit and policy checks apply.
+
+```sh
+wave_token=$(python3 scripts/lcb.py run status | python3 -c 'import json, sys; print(json.load(sys.stdin)["run"]["claim"]["token"])')
+git commit -m "Implement importer" -m "LCB-Wave: $wave_token"
+python3 scripts/lcb.py run resume
+python3 scripts/lcb.py verify -- python3 -m pytest tests/test_importer.py
+python3 scripts/lcb.py run resume --token "$wave_token"
+```
+
+After the commit, `resume` asks for verification of that SHA or integrates an already verified result. Integration advances the run's private checkpoint. A redelivered token returns `already_integrated`, including after another worker claims the next task. A competing writer that loses the Git ref comparison receives `run_changed` (exit 3) and can retry. An unrelated commit, branch or committed policy change stops progress (exit 4) with the original claim intact.
+
+Use `mode: review` to verify tasks on a fixed commit without producing a wave commit. Each claim consumes one budget unit and needs a fresh local receipt for its own command. `budget` defaults to the task count. The `completed` field means the listed waves were verified on their recorded commits. `stale_evidence` lists historical proofs that do not describe the current HEAD and working tree.
+
+Every `run` command prints a `status`, derived from `next` and the state each time and never stored in the checkpoint:
+
+- `running`: the next step is `claim`, `commit`, `verify`, `integrate` or `wait`.
+- `waiting_for_input`: a stop (exit 4) for any reason but `budget_exhausted`, such as `head_diverged`, `working_tree_changed`, `policy_changed` or `guard_blocked`. Fix what `reason` names, and the next `resume` continues from the same checkpoint.
+- `partial`: the budget is spent with tasks left after at least one task was integrated (exit 4).
+- `failed`: the budget is spent before any task was integrated, for example `budget: 0` (exit 4).
+- `accepted`: every planned task is integrated with a matching receipt and the checkout still matches the integrated tip. If that stops holding, the same run reports `waiting_for_input`. This is the run's own bookkeeping, not an acceptance; CI remains the check that counts.
+
+The checkpoint under `refs/worktree/lcb-runs/<id>` belongs to this worktree. Each publication records the normalized plan, policy version, owner, remaining claims and evidence in a single Git journal commit. Its first parent pins the integrated source revision once one exists. The target branch and other worktrees keep their own refs and indexes. Use `--id NAME` on all three commands for a separate run. [Run and plan schema](schemas/run.schema.json)
+
+### Map a snapshot for review
+
+`python3 scripts/lcb.py --repo /path/to/project review start --ref HEAD` prints a JSON map. Save the returned `sha` and pass it to `--ref` to reproduce the map with the same LCB version, Python runtime and available Git history. Output goes to stdout. For a limited survey, add `--budget 20`. The budget counts the supported source files (Python, JavaScript and TypeScript within the size limit) whose evidence the map reports, parse failures included. The inventory still names every tracked path, and `remaining` lists files deferred by the budget. Deferred files carry no evidence, and edges found in them are left out.
+
+Each area carries its Git object ID, package, status, reason, and incoming consumers found in the snapshot. The Python analyzer records candidate calls, literal handler registrations, dynamic dispatch, and queue handoffs with source lines. A handoff links two called functions when their queue operations use positional parameters and the caller passes the same named argument. Runtime routing, mutable registrations and outside callers require further investigation. JavaScript and TypeScript files have import-level coverage, including committed relative dependencies. Other languages, submodules, symlinks and sources larger than 1 MiB have explicit coverage boundaries.
+
+Every area's `priority` comes from a static pass over the whole snapshot, whatever the budget: impact signals (entrypoint, queue, dynamic dispatch, registry, storage), distinct neighbouring files and uncertainty. Churn is not part of it. Areas are sorted by descending priority, then by descending touches within the last 64 first-parent commits, then by path, and the budget is spent in that order. A scarce budget therefore reads a cold handler on the critical chain before a frequently edited file with no signals. To reproduce the delivery-chain check, run `python -m pytest -q tests/scenarios/test_review_start.py`.
+
+### Independently check findings
+
+`goldfish pack --ref HEAD` emits the Stage C snapshot map on stdout and works in a repository without a scope. Give a trusted reviewer adapter and a contract pinned to that map's SHA to `review check`. The output directory must be outside the reviewed checkout and must not exist yet, with one exception: when it already holds a complete result for the same resolved SHA, contract and reviewer file, `review check` prints the saved report and writes nothing, so a run that died after publishing can retry the same argv. A saved `partial` result is neither reused nor replaced; remove the directory or name a new one.
+
+```sh
+python3 scripts/lcb.py --repo "$project" review check --ref HEAD \
+  --contract "$contract" --reviewer "$reviewer" --timeout 30 --output "$evidence"
+python3 scripts/lcb.py --repo "$project" review replay --ref "$sha" \
+  --contract "$evidence/contract.json" --case reads
+```
+
+Each contract case names a component, claim, impact, contractual requirement and suspected cause. A runtime case supplies argv and two JSON observations: expected behavior and a specific counterexample. A dependency rule supplies `forbid_edge` with a source, target and edge kind. Optional `entry` requires a connected trace from that symbol to the component. See the [delivery contract](tests/scenarios/phase_d/queue_contract.json) and its [standalone reviewer](tests/scenarios/phase_d/queue_reviewer.py). That contract is pinned to the Stage A review stand (`3e88e0c9786ce76a602299dd99ee495b24236c20`, the `fixture_commit` in `tests/scenarios/results/phase_a_baseline.jsonl`); run against any other SHA it correctly gives `partial` with `stale_contract`. Like every other command, `review check`, `review replay` and `goldfish pack --ref` refuse a shallow clone (exit 3 `unexpected_shallow`) before anything is written; run `git fetch --unshallow` first.
+
+On Linux the adapter runs under the system Python in a fresh Bubblewrap namespace with a read-only copy of committed files, a private temporary directory and no network. It reads a JSON request containing the map and the case identifiers, components and contracts. Its stdout supplies the snapshot SHA and proposals with a case ID, file:line citations and optional map edges in traversal order. LCB validates their sources, checks the cross-component chain and independently executes the trusted contract commands in fresh namespaces. Before the reviewer runs, LCB starts a no-op in the same kind of namespace: if Bubblewrap is missing or cannot create it (for example inside an outer sandbox that forbids nesting), the review is partial with `isolation_unavailable` and nothing runs. Each process has its own timeout. The result directory preserves the contract, snapshot, reviewer output with adapter digest, and final findings.
+
+`guarded` means the replay matched the expected observation for that case. A reproduced counterexample or witnessed forbidden dependency yields `defect`. Missing support, an unexpected observation, a stale SHA or an unavailable reviewer leaves the review partial. Findings sharing a contract and cause retain each case and its evidence under one finding. `review check` exits 0 for a completed review, including one that found a defect, and 3 for a partial review. The saved `review replay` command exits 3 for the reproduced defect, 0 for the expected observation and 4 for an inconclusive run. Its `contract.json` argument is relative to the evidence directory.
+
 ### Exit Codes
 
 | Code | Meaning |

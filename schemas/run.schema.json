@@ -1,0 +1,284 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lcb.local/schemas/run.schema.json",
+  "title": "LCB run checkpoint (state.json in the per-worktree journal)",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "run_id": {
+      "$ref": "#/$defs/id"
+    },
+    "branch": {
+      "type": "string",
+      "pattern": "^refs/heads/"
+    },
+    "base_sha": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/oid"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "integrated_sha": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/oid"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "plan": {
+      "$ref": "#/$defs/plan"
+    },
+    "plan_version": {
+      "$ref": "#/$defs/digest"
+    },
+    "policy_version": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/digest"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "remaining_budget": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "claim": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/claim"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "completed": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/proof"
+      }
+    },
+    "stop_reason": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "schema_version",
+    "run_id",
+    "branch",
+    "base_sha",
+    "integrated_sha",
+    "plan",
+    "plan_version",
+    "policy_version",
+    "remaining_budget",
+    "claim",
+    "completed",
+    "stop_reason"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "oid": {
+      "type": "string",
+      "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "token": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "plan": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "enum": [
+            "build",
+            "review"
+          ]
+        },
+        "goal": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "budget": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tasks": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/task"
+          }
+        }
+      },
+      "required": [
+        "goal",
+        "mode",
+        "tasks"
+      ],
+      "additionalProperties": false
+    },
+    "task": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "depends_on": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "uniqueItems": true
+        },
+        "verify": {
+          "type": "array",
+          "minItems": 1,
+          "prefixItems": [
+            {
+              "type": "string",
+              "minLength": 1
+            }
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "verify"
+      ],
+      "additionalProperties": false
+    },
+    "claim": {
+      "type": "object",
+      "properties": {
+        "task": {
+          "$ref": "#/$defs/id"
+        },
+        "worker": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "token": {
+          "$ref": "#/$defs/token"
+        },
+        "prior_receipt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/digest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "task",
+        "worker",
+        "token",
+        "prior_receipt"
+      ],
+      "additionalProperties": false
+    },
+    "proof": {
+      "type": "object",
+      "properties": {
+        "commit": {
+          "$ref": "#/$defs/oid"
+        },
+        "tree_hash": {
+          "$ref": "#/$defs/oid"
+        },
+        "receipt_sha256": {
+          "$ref": "#/$defs/digest"
+        },
+        "worker": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "token": {
+          "$ref": "#/$defs/token"
+        },
+        "verification": {
+          "type": "object",
+          "properties": {
+            "cmd": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "passed": {
+              "const": true
+            },
+            "tests_executed": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "finished_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "cmd",
+            "passed",
+            "tests_executed",
+            "finished_at"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "commit",
+        "tree_hash",
+        "receipt_sha256",
+        "worker",
+        "token",
+        "verification"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

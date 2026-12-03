@@ -37,6 +37,7 @@ from .git_ops import (
     EXIT_STOP_FOR_HUMAN,
     LcbError,
     compute_tree_hash,
+    crash_point,
     git_state_dir,
     head_sha,
     is_sandbox_placeholder,
@@ -49,6 +50,7 @@ from .git_ops import (
     run_git,
     unstorable_error,
     unstorable_in_tree,
+    without_crash_hook,
     without_graft_env,
     write_state_file,
 )
@@ -57,7 +59,9 @@ from .junit import (
     executed_tests,
     fresh_report_path,
     is_pytest_command,
+    is_unittest_command,
     report_args,
+    unittest_tests_ran,
     with_pytest_flags,
 )
 from .policy import (
@@ -630,7 +634,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
     ref = policy_ref(active_scope or None)
     policy = read_policy_at(root, ref)
     require_verify_command(cmd_list, policy, ref)
-    run_env = without_graft_env(os.environ.copy())
+    run_env = without_crash_hook(without_graft_env(os.environ.copy()))
     env_removed: list[str] = []
     if policy is not None:
         env_removed = [k for k in _PYTEST_ENV_OVERRIDES if k in run_env]
@@ -686,6 +690,11 @@ def _handle_verify(args: argparse.Namespace) -> int:
                 tests_executed = executed_tests(report)
             except JUnitReportError as exc:
                 report_error = str(exc)
+    # unittest: its own summary lines, a best-effort check that only fails runs closed; the run controls its
+    # output and can still forge a nonzero count (see `unittest_tests_ran`).
+    is_unittest = is_unittest_command(cmd_list)
+    if is_unittest:
+        tests_executed = unittest_tests_ran(cmd_list, proc.stdout, proc.stderr)
 
     duration_ms = round((time.monotonic() - t0) * 1000.0, 3)
     finished_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -697,7 +706,10 @@ def _handle_verify(args: argparse.Namespace) -> int:
     # A missing or unreadable report fails closed (and is an empty oracle when the command exited 0).
     if report_error is not None:
         passed = False
-    empty_oracle = proc.returncode == 0 and is_pytest and (report_error is not None or tests_executed == 0)
+    empty_oracle = proc.returncode == 0 and (
+        (is_pytest and (report_error is not None or tests_executed == 0))
+        or (is_unittest and not tests_executed)  # 0, or no "Ran N tests" summary at all
+    )
     if empty_oracle:
         passed = False
 
@@ -731,17 +743,31 @@ def _handle_verify(args: argparse.Namespace) -> int:
         "output_tail": output_tail,
     }
 
+    crash_point("verify-before-receipt")
     write_state_file(root, receipt_rel, json.dumps(receipt, indent=2) + "\n")
 
     if empty_oracle:
-        if report_error is None:
-            why = "its JUnit report shows no executed test (all skipped, xfail, or none collected)"
+        if is_unittest:
+            why = (
+                "unittest reports that it ran 0 tests (skipped tests and expected failures not counted)"
+                if tests_executed == 0
+                else "unittest printed no 'Ran N tests' summary"
+            )
+            hint = (
+                "Next: run a command that executes at least one test (check the start directory, -p pattern "
+                "and -k filter), and leave unittest's summary on stderr."
+            )
         else:
-            why = f"left no usable JUnit report ({report_error})"
+            if report_error is None:
+                why = "pytest's JUnit report shows no executed test (all skipped, xfail, or none collected)"
+            else:
+                why = f"pytest left no usable JUnit report ({report_error})"
+            hint = (
+                "Next: run a command that executes at least one test, without --collect-only, -p no:junitxml, "
+                "or a -k/-m filter that deselects everything."
+            )
         raise LcbError(
-            f"Empty oracle: the verification command exited 0 but pytest {why}. "
-            "Next: run a command that executes at least one test, without --collect-only, -p no:junitxml, "
-            "or a -k/-m filter that deselects everything.",
+            f"Empty oracle: the verification command exited 0 but {why}. {hint}",
             EXIT_POLICY_FAIL,
             code="empty_oracle",
             details={

@@ -3,7 +3,8 @@ collection patterns of the base config, and the executed-test count from a JUnit
 
 Stdout is never used for the count: code under test controls it (`-s -p no:terminal` plus a printed
 summary line). The report path is fresh and lies outside the repository; a missing or malformed
-report is an error the caller must treat as a failed run.
+report is an error the caller must treat as a failed run. The one exception, `unittest_tests_ran`, reads
+`python -m unittest` output: a best-effort, fail-closed check, not a count the run cannot forge.
 """
 
 from __future__ import annotations
@@ -327,16 +328,16 @@ def uv_run_command(argv: list[str]) -> tuple[int, bool] | None:
     return None
 
 
-def _python_m_pytest_args(argv: list[str], python: int) -> int | None:
-    """Index of pytest's first argument in `<python> [-flags] -m pytest ...` at `python`, else None."""
+def _python_m_pytest_args(argv: list[str], python: int, module: str = "pytest") -> int | None:
+    """Index of `module`'s first argument in `<python> [-flags] -m <module> ...` at `python`, else None."""
     i = python + 1
     while i < len(argv):
         arg = argv[i]
         bundled = _PYTHON_BUNDLED_M_RE.match(arg)
         if bundled:
             if bundled.group(1):
-                return i + 1 if bundled.group(1) == "pytest" else None
-            return i + 2 if i + 1 < len(argv) and argv[i + 1] == "pytest" else None
+                return i + 1 if bundled.group(1) == module else None
+            return i + 2 if i + 1 < len(argv) and argv[i + 1] == module else None
         if arg in ("-W", "-X", "--check-hash-based-pycs"):
             i += 2
             continue
@@ -376,6 +377,65 @@ def is_pytest_command(argv: list[str]) -> bool:
     """True for `pytest ...`, `py.test ...` and `<python> [-flags] -m pytest ...`, each also under
     `uv run [uv options]`, and for `uv run [uv options] -m pytest ...`."""
     return pytest_runner(argv)[1] is not None
+
+
+def is_unittest_command(argv: list[str]) -> bool:
+    """True for `<python> [-flags] -m unittest ...` (any interpreter path), also under `uv run [uv options]`,
+    and for `uv run [uv options] -m unittest ...`."""
+    start, module = uv_run_command(argv) or (0, False)
+    if start >= len(argv):
+        return False
+    if module:
+        return argv[start] == "unittest"
+    if not _PYTHON_EXE_RE.match(Path(argv[start]).name):
+        return False
+    return _python_m_pytest_args(argv, start, "unittest") is not None
+
+
+# unittest's closing summary line (`TextTestResult.printErrors` + `TextTestRunner.run`): "Ran 1 test in 0.000s".
+_UNITTEST_RAN_RE = re.compile(r"^Ran (\d+) tests? in \d+(?:\.\d+)?s\s*$", re.MULTILINE)
+# Its result line after that: "OK", "FAILED (failures=1)", "OK (skipped=2, expected failures=1)".
+_UNITTEST_RESULT_RE = re.compile(r"^(?:OK|FAILED|NO TESTS RAN) \(([^)\n]*)\)\s*$", re.MULTILINE)
+
+
+def _unittest_not_executed(text: str) -> tuple[int, int]:
+    """The largest `skipped=` and `expected failures=` values on any unittest result line in `text`."""
+    skipped = expected = 0
+    for inner in _UNITTEST_RESULT_RE.findall(text):
+        for part in inner.split(","):
+            key, _, val = part.strip().partition("=")
+            if val.isdigit():
+                if key == "skipped":
+                    skipped = max(skipped, int(val))
+                elif key == "expected failures":
+                    expected = max(expected, int(val))
+    return skipped, expected
+
+
+def unittest_tests_ran(argv: list[str], stdout: str, stderr: str) -> int | None:
+    """Tests a `python -m unittest` run executed: the smallest `Ran N tests in ...s` count on stdout and
+    stderr alike, minus the largest `skipped=` and the largest `expected failures=` values on any of its
+    result lines (`OK (...)` / `FAILED (...)`), floored at 0 (pytest's `tests - skipped` rule, where xfail
+    counts as skipped). None when `argv` is not unittest or no `Ran N tests` line was printed (callers
+    treat that as no executed test when the run exits 0).
+
+    Python 3.12+ exits 5 when no test ran; 3.11 prints "Ran 0 tests ... OK" and exits 0, and every Python
+    exits 0 when all tests are skipped ("Ran 2 tests ... OK (skipped=2)"). Unlike pytest's count (a JUnit
+    report lcb owns, never stdout), this reads output the code under test controls, so it is a best-effort,
+    fail-closed check: each extra or fake line can only lower the count (a "Ran 0" wins over a fake nonzero
+    one printed by an `atexit` hook or a swapped `sys.stderr`; a larger fake `skipped=` subtracts more), and
+    a missing summary is no count. Code in the run can still hide the real summary and print a fake nonzero
+    one, so the count is not one the run cannot forge.
+    """
+    if not is_unittest_command(argv):
+        return None
+    found = _UNITTEST_RAN_RE.findall(stdout or "") + _UNITTEST_RAN_RE.findall(stderr or "")
+    if not found:
+        return None
+    out_skipped, out_expected = _unittest_not_executed(stdout or "")
+    err_skipped, err_expected = _unittest_not_executed(stderr or "")
+    ran = min(int(n) for n in found)
+    return max(0, ran - max(out_skipped, err_skipped) - max(out_expected, err_expected))
 
 
 # pytest's defaults for the settings that decide which files, classes and functions it collects.

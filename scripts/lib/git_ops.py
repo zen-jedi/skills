@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -289,6 +290,26 @@ def allow_shallow(allowed: bool = True) -> None:
     _ALLOW_SHALLOW[0] = allowed
 
 
+# The test-only crash hook: with `LCB_TEST_HOOKS=1`, `LCB_CRASH_AT=<point>` makes lcb kill itself with SIGKILL
+# at that point (`crash_point`). Without the gate it is ignored. Commands lcb runs never see either variable
+# (`without_crash_hook`).
+CRASH_HOOK_ENV = ("LCB_CRASH_AT", "LCB_TEST_HOOKS")
+
+
+def crash_point(name: str) -> None:
+    """Kill this process with SIGKILL when the crash hook names `name` (`run-before-publish`,
+    `run-after-publish`, `verify-before-receipt`); otherwise do nothing."""
+    if os.environ.get("LCB_TEST_HOOKS") == "1" and os.environ.get("LCB_CRASH_AT") == name:
+        os.kill(os.getpid(), signal.SIGKILL)
+
+
+def without_crash_hook(env: dict[str, str]) -> dict[str, str]:
+    """`env` without `CRASH_HOOK_ENV`, for every command lcb runs, so a command under test never inherits it."""
+    for key in CRASH_HOOK_ENV:
+        env.pop(key, None)
+    return env
+
+
 def without_graft_env(env: dict[str, str]) -> dict[str, str]:
     """`env` without `GIT_GRAFT_ENV`'s keys, for the commands lcb runs on the human's behalf (`verify`, CI)."""
     for key in GIT_GRAFT_ENV:
@@ -389,7 +410,9 @@ def run_git(
     env: Mapping[str, str] | None = None,
     check: bool = False,
     stdin: str | None = None,
-) -> subprocess.CompletedProcess[str]:
+    *,
+    binary_output: bool = False,
+) -> subprocess.CompletedProcess[Any]:
     """Run git against ``repo`` via ``git -C <repo>`` without mutating ambient env.
 
     Unless `env` names `GIT_DIR`, git gets `GIT_DIR`, `GIT_COMMON_DIR` and `GIT_WORK_TREE` from `git_dirs`, so
@@ -398,6 +421,8 @@ def run_git(
     (`unexpected_commondir`, and `unexpected_shallow` outside `guard --mode ci`). An ambient value (e.g. from a
     parent git hook) is never used. `GIT_GRAFT_ENV` is set last, over `env` and the caller's environment, and
     `GIT_ENV_UNSET` (`GIT_SHALLOW_FILE`) is removed from both.
+
+    With `binary_output`, `stdin` is written as UTF-8 and stdout and stderr stay bytes.
     """
     proc_env = os.environ.copy()
     for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"):
@@ -429,11 +454,11 @@ def run_git(
         proc = subprocess.run(
             cmd,
             env=proc_env,
-            input=stdin,
+            input=stdin.encode("utf-8") if binary_output and stdin is not None else stdin,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            text=not binary_output,
+            encoding=None if binary_output else "utf-8",
+            errors=None if binary_output else "replace",
             check=False,
         )
     except FileNotFoundError as exc:
@@ -445,14 +470,15 @@ def run_git(
         ) from exc
 
     if check and proc.returncode != 0:
+        stderr = proc.stderr.decode("utf-8", errors="replace") if binary_output else proc.stderr
         raise LcbError(
-            f"git {' '.join(args)} failed (exit {proc.returncode}): {proc.stderr.strip()}",
+            f"git {' '.join(args)} failed (exit {proc.returncode}): {stderr.strip()}",
             EXIT_INTERNAL,
             code="git_error",
             details={
                 "args": list(args),
                 "returncode": proc.returncode,
-                "stderr": proc.stderr.strip(),
+                "stderr": stderr.strip(),
             },
         )
     return proc

@@ -153,6 +153,11 @@ def _write_bundle(root: Path, bundle: dict[str, Any]) -> Path:
 
 def _handle_goldfish_pack(args: argparse.Namespace) -> int:
     root = repo_root(args.repo)
+    if getattr(args, "ref", None) is not None:
+        from .review import snapshot_map
+
+        json_emit(snapshot_map(root, args.ref), pretty=args.pretty)
+        return EXIT_OK
     scope = _active_scope(root)
     base_ref = str(scope["base_ref"]).strip()
     diff_paths = sorted(_collect_working_changes(root) | _collect_diff_changes(root, base_ref))
@@ -181,4 +186,5 @@ def register_subparsers(subparsers: Any) -> None:
         "pack",
         help=f"Write {BUNDLE_REL} from the active scope and git (no conversation text)",
     )
+    pack.add_argument("--ref", help="Emit a fresh-context snapshot map on stdout")
     pack.set_defaults(func=_handle_goldfish_pack)
