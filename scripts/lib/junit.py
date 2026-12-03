@@ -3,7 +3,8 @@ collection patterns of the base config, and the executed-test count from a JUnit
 
 Stdout is never used for the count: code under test controls it (`-s -p no:terminal` plus a printed
 summary line). The report path is fresh and lies outside the repository; a missing or malformed
-report is an error the caller must treat as a failed run.
+report is an error the caller must treat as a failed run. The one exception, `unittest_tests_ran`, reads
+`python -m unittest` output, and only to fail a run closed.
 """
 
 from __future__ import annotations
@@ -327,16 +328,16 @@ def uv_run_command(argv: list[str]) -> tuple[int, bool] | None:
     return None
 
 
-def _python_m_pytest_args(argv: list[str], python: int) -> int | None:
-    """Index of pytest's first argument in `<python> [-flags] -m pytest ...` at `python`, else None."""
+def _python_m_pytest_args(argv: list[str], python: int, module: str = "pytest") -> int | None:
+    """Index of `module`'s first argument in `<python> [-flags] -m <module> ...` at `python`, else None."""
     i = python + 1
     while i < len(argv):
         arg = argv[i]
         bundled = _PYTHON_BUNDLED_M_RE.match(arg)
         if bundled:
             if bundled.group(1):
-                return i + 1 if bundled.group(1) == "pytest" else None
-            return i + 2 if i + 1 < len(argv) and argv[i + 1] == "pytest" else None
+                return i + 1 if bundled.group(1) == module else None
+            return i + 2 if i + 1 < len(argv) and argv[i + 1] == module else None
         if arg in ("-W", "-X", "--check-hash-based-pycs"):
             i += 2
             continue
@@ -376,6 +377,38 @@ def is_pytest_command(argv: list[str]) -> bool:
     """True for `pytest ...`, `py.test ...` and `<python> [-flags] -m pytest ...`, each also under
     `uv run [uv options]`, and for `uv run [uv options] -m pytest ...`."""
     return pytest_runner(argv)[1] is not None
+
+
+def is_unittest_command(argv: list[str]) -> bool:
+    """True for `<python> [-flags] -m unittest ...` (any interpreter path), also under `uv run [uv options]`,
+    and for `uv run [uv options] -m unittest ...`."""
+    start, module = uv_run_command(argv) or (0, False)
+    if start >= len(argv):
+        return False
+    if module:
+        return argv[start] == "unittest"
+    if not _PYTHON_EXE_RE.match(Path(argv[start]).name):
+        return False
+    return _python_m_pytest_args(argv, start, "unittest") is not None
+
+
+# unittest's closing summary line (`TextTestResult.printErrors` + `TextTestRunner.run`): "Ran 1 test in 0.000s".
+_UNITTEST_RAN_RE = re.compile(r"^Ran (\d+) tests? in \d+(?:\.\d+)?s\s*$", re.MULTILINE)
+
+
+def unittest_tests_ran(argv: list[str], stdout: str, stderr: str) -> int | None:
+    """Tests a `python -m unittest` run reports in its last `Ran N tests in ...s` line; None when `argv`
+    is not unittest or no such line was printed.
+
+    Python 3.12+ exits 5 when no test ran; 3.11 prints "Ran 0 tests ... OK" and exits 0. Unlike pytest's
+    count (JUnit report, never stdout), this reads the output code under test controls. That is acceptable
+    only because callers use it to fail closed: a count of 0 turns a passing run into a failing one, and a
+    forged line can never turn a failing run into a passing one (the exit code still decides that).
+    """
+    if not is_unittest_command(argv):
+        return None
+    found = _UNITTEST_RAN_RE.findall(stderr or "") or _UNITTEST_RAN_RE.findall(stdout or "")
+    return int(found[-1]) if found else None
 
 
 # pytest's defaults for the settings that decide which files, classes and functions it collects.

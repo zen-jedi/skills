@@ -59,7 +59,9 @@ from .junit import (
     executed_tests,
     fresh_report_path,
     is_pytest_command,
+    is_unittest_command,
     report_args,
+    unittest_tests_ran,
     with_pytest_flags,
 )
 from .policy import (
@@ -688,6 +690,10 @@ def _handle_verify(args: argparse.Namespace) -> int:
                 tests_executed = executed_tests(report)
             except JUnitReportError as exc:
                 report_error = str(exc)
+    # unittest: its own summary line, read only to fail closed (see `unittest_tests_ran`).
+    is_unittest = is_unittest_command(cmd_list)
+    if is_unittest:
+        tests_executed = unittest_tests_ran(cmd_list, proc.stdout, proc.stderr)
 
     duration_ms = round((time.monotonic() - t0) * 1000.0, 3)
     finished_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -699,7 +705,9 @@ def _handle_verify(args: argparse.Namespace) -> int:
     # A missing or unreadable report fails closed (and is an empty oracle when the command exited 0).
     if report_error is not None:
         passed = False
-    empty_oracle = proc.returncode == 0 and is_pytest and (report_error is not None or tests_executed == 0)
+    empty_oracle = proc.returncode == 0 and (
+        (is_pytest and (report_error is not None or tests_executed == 0)) or (is_unittest and tests_executed == 0)
+    )
     if empty_oracle:
         passed = False
 
@@ -737,12 +745,14 @@ def _handle_verify(args: argparse.Namespace) -> int:
     write_state_file(root, receipt_rel, json.dumps(receipt, indent=2) + "\n")
 
     if empty_oracle:
-        if report_error is None:
-            why = "its JUnit report shows no executed test (all skipped, xfail, or none collected)"
+        if is_unittest:
+            why = "unittest reports that it ran 0 tests"
+        elif report_error is None:
+            why = "pytest's JUnit report shows no executed test (all skipped, xfail, or none collected)"
         else:
-            why = f"left no usable JUnit report ({report_error})"
+            why = f"pytest left no usable JUnit report ({report_error})"
         raise LcbError(
-            f"Empty oracle: the verification command exited 0 but pytest {why}. "
+            f"Empty oracle: the verification command exited 0 but {why}. "
             "Next: run a command that executes at least one test, without --collect-only, -p no:junitxml, "
             "or a -k/-m filter that deselects everything.",
             EXIT_POLICY_FAIL,

@@ -35,6 +35,7 @@ from .junit import (
     executed_tests,
     fresh_report_path,
     is_pytest_command,
+    is_unittest_command,
     node_id_for,
     node_id_is,
     pytest_file_matches,
@@ -42,6 +43,7 @@ from .junit import (
     pytest_runner,
     read_probe,
     split_node_id,
+    unittest_tests_ran,
     with_pytest_flags,
     write_probe,
 )
@@ -426,6 +428,7 @@ def _run_ci_commands(
                            "__pycache__; Python runs it instead of any source. Next: delete it with `git rm`."})
     for argv in policy["ci_commands"]:
         is_pytest = is_pytest_command(argv)
+        is_unittest = is_unittest_command(argv)
         ran_pytest = ran_pytest or is_pytest
         tests_executed: int | None = None
         report_error: str | None = None
@@ -451,6 +454,8 @@ def _run_ci_commands(
                     check=False,
                 )
                 exit_code, output = proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+                if is_unittest:  # read only to fail closed (see `unittest_tests_ran`)
+                    tests_executed = unittest_tests_ran(argv, proc.stdout, proc.stderr)
             except OSError as exc:
                 exit_code, output = 127, f"cannot run {argv[0]}: {exc}"
             if report is not None and probe is not None:
@@ -479,7 +484,7 @@ def _run_ci_commands(
             why = f"exited {exit_code}"
         elif is_pytest and report_error is not None:
             why = f"left no usable JUnit report ({report_error})"
-        elif is_pytest and tests_executed == 0:
+        elif (is_pytest or is_unittest) and tests_executed == 0:
             why = "executed no test (empty oracle)"
         else:
             continue
