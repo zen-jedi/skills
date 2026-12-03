@@ -549,7 +549,7 @@ def is_unstorable(root: Path, rel: str) -> bool:
 
 def unstorable_error(paths: Sequence[str]) -> LcbError:
     """Exit 3 `unstorable_path`: git cannot store these paths, so no tree hash binds what the tests read."""
-    paths = sorted(set(paths))
+    paths = sorted({_display_path(rel) for rel in paths})  # a non-UTF-8 name must not break the JSON output
     shown = ", ".join(paths[:5]) + (f" and {len(paths) - 5} more" if len(paths) > 5 else "")
     hint = (
         "remove these files (they are not regular files, symlinks or directories: git cannot store them, and "
@@ -566,16 +566,35 @@ def unstorable_error(paths: Sequence[str]) -> LcbError:
 
 
 def _ignored(root: Path, paths: list[str]) -> set[str]:
-    """The paths `git check-ignore` reports as ignored (a `!` pattern re-includes). Results are read by position,
-    never by decoded name; a git failure reports none, so the caller refuses them all (fail closed). A name that
-    is not UTF-8 reaches git lossily (`?`), as `run_git` encodes with `errors="replace"`."""
-    res = run_git(root, ["check-ignore", "-v", "-n", "-z", "--stdin"], stdin="".join(f"{p}\0" for p in paths))
+    """The paths `git check-ignore` reports as ignored (a `!` pattern re-includes). Each name goes to git as
+    `:(top)<name>`, so pathspec magic in the name (`:x`, `:/x`) is never applied (check-ignore rejects `literal`;
+    it never expands globs). Results are read by position, never by decoded name; a git failure reports none, so
+    the caller refuses them all (fail closed). A name that is not UTF-8 would reach git lossily (`run_git` encodes
+    with `errors="replace"`), so it is never sent and never ignored."""
+    sent = [rel for rel in paths if _utf8_clean(rel)]
+    if not sent:
+        return set()
+    res = run_git(root, ["check-ignore", "-v", "-n", "-z", "--stdin"], stdin="".join(f":(top){p}\0" for p in sent))
     fields = res.stdout.split("\0")
-    if res.returncode not in (0, 1) or len(fields) < 4 * len(paths):
+    if res.returncode not in (0, 1) or len(fields) < 4 * len(sent):
         return set()
     return {
-        rel for j, rel in enumerate(paths) if fields[4 * j] and not fields[4 * j + 2].startswith("!")
+        rel for j, rel in enumerate(sent) if fields[4 * j] and not fields[4 * j + 2].startswith("!")
     }
+
+
+def _utf8_clean(name: str) -> bool:
+    """Whether `name` encodes to UTF-8 as is (no surrogate-escaped bytes from a non-UTF-8 file name)."""
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _display_path(name: str) -> str:
+    """`name` safe for JSON on a UTF-8 stream: bytes that are not UTF-8 become `\\xNN` (e.g. `\\xffx`)."""
+    return name.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
 
 
 def unstorable_in_tree(root: Path) -> list[str]:

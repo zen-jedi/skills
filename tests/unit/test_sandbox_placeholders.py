@@ -6,6 +6,7 @@ run everywhere."""
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 from pathlib import Path
@@ -150,3 +151,38 @@ def test_the_tree_walk_finds_what_git_never_lists(tmp_path: Path) -> None:
 def test_the_tree_walk_leaves_a_placeholder_out(placeholder: tuple[Path, Path]) -> None:
     repo, _path = placeholder
     assert git_ops.unstorable_in_tree(repo) == []
+
+
+def test_pathspec_magic_in_a_walked_name_cannot_make_it_ignored(tmp_path: Path) -> None:
+    # Sent bare, git reads `:x` and `:/x` as pathspec magic for `x`, which `/x` (and info/exclude) ignores.
+    repo = _repo(tmp_path)
+    (repo / ".gitignore").write_text("/x\n*.log\n", encoding="utf-8")
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    (repo / ".git" / "info" / "exclude").write_text("/y\n", encoding="utf-8")
+    os.mkfifo(repo / ":x")
+    (repo / ":").mkdir()
+    os.mkfifo(repo / ":" / "x")
+    os.mkfifo(repo / ":y")
+    os.mkfifo(repo / "x")  # an ordinary ignored FIFO is still dropped
+    os.mkfifo(repo / "pipe.log")
+    assert git_ops.unstorable_in_tree(repo) == [":/x", ":x", ":y"]
+
+
+def test_a_non_utf8_name_is_never_ignored(tmp_path: Path) -> None:
+    # It would reach git as `?x`, which `[?]x` ignores.
+    repo = _repo(tmp_path)
+    (repo / ".gitignore").write_text("[?]x\n", encoding="utf-8")
+    os.mkfifo(os.path.join(os.fsencode(repo), b"\xffx"))
+    os.mkfifo(repo / "?x")  # a real `?x` is still ignored
+    assert git_ops.unstorable_in_tree(repo) == ["\udcffx"]
+
+
+def test_verify_refuses_a_non_utf8_fifo_with_json(tmp_path: Path, run_lcb) -> None:  # type: ignore[no-untyped-def]
+    repo = _repo(tmp_path)
+    os.mkfifo(os.path.join(os.fsencode(repo), b"\xfey"))
+    res = run_lcb("--repo", str(repo), "verify", "--", "true")
+    assert res.returncode == 3, res.stderr
+    payload = json.loads(res.stdout)
+    assert payload["code"] == "unstorable_path"
+    assert payload["details"]["paths"] == ["\\xfey"]
+    assert not (repo / ".lcb" / "verify_receipt.json").exists()
