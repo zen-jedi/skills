@@ -285,3 +285,57 @@ def test_in_copy_links_accepted_under_symlinked_temp_dir(tmp_path):
     dest.mkdir()
     assert _copy_snapshot(repo, sha, dest) is None
     assert (dest / "alias.py").read_bytes() == (repo / "worker.py").read_bytes()
+
+
+def test_output_dot_dot_follows_the_symlink_like_the_kernel(tmp_path):
+    repo, sha = snapshot(tmp_path)
+    contract = change_contract(tmp_path / "input.json", "0" * 40)
+    (tmp_path / "real" / "target").mkdir(parents=True)
+    (tmp_path / "links").mkdir()
+    (tmp_path / "links" / "link").symlink_to(tmp_path / "real" / "target")
+    given = tmp_path / "links" / "link" / ".." / "out"
+    stale = check(repo, given, contract, rc=3)
+    assert "stale_contract" in stale["problems"]
+    assert (tmp_path / "real" / "out" / "report.json").is_file()
+    assert not (tmp_path / "links" / "out").exists() and not (tmp_path / "out").exists()
+    # The existence check looks at the kernel path too: the partial result there is neither reused nor replaced.
+    again = cli(
+        repo,
+        "review",
+        "check",
+        "--ref",
+        "HEAD",
+        "--contract",
+        contract,
+        "--reviewer",
+        FIXTURE / "queue_reviewer.py",
+        "--output",
+        given,
+        rc=2,
+    )
+    assert again["code"] == "invalid_review_options" and not (tmp_path / "out").exists()
+    assert json.loads((tmp_path / "real" / "out" / "report.json").read_text()) == stale
+
+
+@pytest.mark.parametrize("output", ["loop", "loop/out"])
+def test_symlink_loop_output_is_refused(tmp_path, output):
+    repo, sha = snapshot(tmp_path)
+    contract = change_contract(tmp_path / "input.json", sha)
+    (tmp_path / "loop").symlink_to(tmp_path / "loop")
+    refused = cli(
+        repo,
+        "review",
+        "check",
+        "--ref",
+        "HEAD",
+        "--contract",
+        contract,
+        "--reviewer",
+        FIXTURE / "queue_reviewer.py",
+        "--output",
+        tmp_path / output,
+        rc=2,
+    )
+    assert refused["code"] == "invalid_review_options"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["input.json", "loop", "project"]
+    assert (tmp_path / "loop").readlink() == tmp_path / "loop"

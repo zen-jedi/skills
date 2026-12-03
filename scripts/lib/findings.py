@@ -435,16 +435,16 @@ def _published(root, args, output, contract):
 def _check(args):
     root = repo_root(args.repo)
     # Resolve the parent only: a symlink (even a dangling one) at DIR itself must count as an existing DIR.
-    given = Path(os.path.abspath(args.output))
-    output = given.parent.resolve() / given.name
-    if (
-        not given.name
-        or output.is_relative_to(root)
-        or args.output.resolve().is_relative_to(root)
-        or not output.parent.is_dir()
-        or not math.isfinite(args.timeout)
-        or args.timeout <= 0
-    ):
+    # Never normalize `..` textually: `link/../x` names x next to link's target, as the kernel resolves it.
+    given = args.output if args.output.is_absolute() else Path.cwd() / args.output
+    if given.name in ("", ".", ".."):
+        raise _invalid_options("Use an output directory path that ends in a new directory name")
+    try:
+        output = given.parent.resolve() / given.name
+        inside = output.is_relative_to(root) or given.resolve().is_relative_to(root)
+    except (OSError, RuntimeError):  # A symlink loop raises RuntimeError on Python < 3.13.
+        raise _invalid_options("The output directory path cannot be resolved") from None
+    if inside or not output.parent.is_dir() or not math.isfinite(args.timeout) or args.timeout <= 0:
         raise _invalid_options("Use an output directory outside the checkout and a positive finite timeout")
     contract = _contract(args.contract)
     if os.path.lexists(output):
