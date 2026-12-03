@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -12,13 +15,16 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-from lib import goldfish, ground, guard, pack, triage, worktree  # noqa: E402
+from lib import goldfish, ground, guard, pack, sandbox, triage, worktree  # noqa: E402
 from lib.git_ops import (  # noqa: E402
     EXIT_CLI_ERROR,
     EXIT_INTERNAL,
     LcbError,
     diag,
+    forget_git_dirs,
     json_emit,
+    recheck_git_dirs,
+    repo_root,
 )
 
 
@@ -72,7 +78,7 @@ def build_parser() -> LcbArgumentParser:
         parser_class=LcbArgumentParser,
     )
 
-    for module in (triage, guard, ground, worktree, pack, goldfish):
+    for module in (triage, guard, ground, worktree, pack, goldfish, sandbox):
         module.register_subparsers(subparsers)
 
     _attach_global_options(parser, is_root=True)
@@ -88,14 +94,40 @@ def _detect_pretty_flag(argv: Sequence[str]) -> bool:
     return "--pretty" in argv[:cutoff]
 
 
+def _run_rechecked(args: argparse.Namespace, pretty: bool) -> int:
+    """Run the handler, holding its stdout until every git dir it ran git in passes `recheck_git_dirs` again
+    after its last git read: a `commondir` planted meanwhile refuses the result (`unexpected_commondir`)."""
+    held = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(held):
+            rc = int(args.func(args))
+    except BaseException:
+        sys.stdout.write(held.getvalue())
+        raise
+    try:
+        recheck_git_dirs()
+    except LcbError as exc:
+        if args.command == "guard" and str(getattr(args, "mode", "")).startswith("hook-"):
+            json_emit(guard._hook_failure(args.mode, exc), pretty=pretty)  # deny / block, as for any hook error
+            return 0
+        raise
+    sys.stdout.write(held.getvalue())
+    return rc
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the LCB CLI and emit JSON results or structured JSON errors."""
     argv_list = list(sys.argv[1:] if argv is None else argv)
     pretty = _detect_pretty_flag(argv_list)
+    # Every git call inherits this: a replace ref must not change what a commit (and its policy) contains.
+    os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
+    forget_git_dirs()
 
     try:
+        sandbox.require_single_repo(argv_list)
         parser = build_parser()
         args = parser.parse_args(argv_list)
+        sandbox.require_parsed_repo(argv_list, str(getattr(args, "repo", ".")))
         pretty = bool(getattr(args, "pretty", pretty))
 
         handler = getattr(args, "func", None)
@@ -105,9 +137,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 EXIT_CLI_ERROR,
                 code="missing_subcommand",
             )
-        return int(handler(args))
+        if args.command in sandbox.SAFE_CONFIG_COMMANDS:
+            sandbox.require_safe_git_config(args.repo)  # before any other git call
+        if args.command in sandbox.OWN_GIT_DIR_COMMANDS:
+            sandbox.require_own_git_dir(args.repo)
+        if not str(getattr(args, "mode", "")).startswith("hook-"):  # hook modes find their repo in guard.py
+            try:
+                sandbox.set_hint_root(repo_root(args.repo))
+            except LcbError:
+                pass  # the handler reports the bad path
+        return _run_rechecked(args, pretty)
     except LcbError as exc:
-        json_emit(exc.to_dict(), pretty=pretty)
+        payload = exc.to_dict()
+        payload["error"] = sandbox.name_lcb_commands(str(payload["error"]))
+        json_emit(payload, pretty=pretty)
         return exc.exit_code
     except Exception as exc:  # pragma: no cover - defensive fallback
         diag(f"lcb internal error: {exc}")
@@ -121,6 +164,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             pretty=pretty,
         )
         return EXIT_INTERNAL
+    finally:
+        forget_git_dirs()  # the recheck covers one invocation; in-process callers run several
 
 
 if __name__ == "__main__":

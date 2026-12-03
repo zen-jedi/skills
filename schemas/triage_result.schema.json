@@ -137,7 +137,7 @@
           "pattern": "^lcb-approve [0-9a-f]{16,}$"
         }
       },
-      "description": "Present when lane is stop_for_human: a policy approver signs an annotated tag whose first message line is `message`."
+      "description": "Present when lane is stop_for_human: a policy approver signs an annotated tag whose first message line is `message`. The id binds base_ref, the sorted targets and the sorted stop_criteria_triggered."
     },
     "approval": {
       "type": "object",

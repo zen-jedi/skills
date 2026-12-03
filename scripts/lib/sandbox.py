@@ -1,0 +1,438 @@
+"""`sandbox-profile`: Claude Code sandbox settings that turn the policy into OS-level write denials.
+
+The commands named in `excludedCommands` run outside the sandbox, so they must be this exact, non-editable
+`lcb.py`. Every hint that tells the agent to run an lcb command names it with the same prefix
+(`name_lcb_commands`), so the agent never guesses among installed copies.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shlex
+from pathlib import Path
+from typing import Any
+
+from .git_ops import (
+    EXIT_OK,
+    EXIT_POLICY_FAIL,
+    LcbError,
+    git_dirs,
+    git_state_dir,
+    json_emit,
+    repo_root,
+    run_git,
+    worktree_index_dir,
+)
+from .policy import POLICY_PATH, read_policy_at
+from .triage import SCOPE_REL, _normalize_rel
+
+# Subcommands that write the state the profile denies; they run outside the sandbox.
+EXCLUDED_SUBCOMMANDS = ("triage", "scope")
+# Repository-level git config keys that cannot make git run a program (git lowercases section and key names).
+# Beyond the spec's minimum: `branch.*.vscode-merge-base`, a ref name VS Code writes into every repo it opens.
+# `core.hookspath` is safe only because every git call forces `-c core.hooksPath=/dev/null`.
+_SAFE_GIT_KEYS = frozenset({
+    "core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates", "core.ignorecase",
+    "core.precomposeunicode", "core.symlinks", "core.autocrlf", "core.eol", "core.hookspath",
+    "commit.gpgsign", "tag.gpgsign", "gpg.format", "init.defaultbranch", "pull.rebase",
+})
+_SAFE_GIT_KEY_RE = re.compile(
+    r"^(?:user\.[^.]+|extensions\.[^.]+|remote\..+\.(?:url|pushurl|fetch)|branch\..+\.(?:remote|merge|rebase|vscode-merge-base))$"
+)
+# Commands that refuse git config outside the allowlist before any other git call (hook modes: `guard.py`).
+SAFE_CONFIG_COMMANDS = EXCLUDED_SUBCOMMANDS
+# Commands that must see the repository's own git dir: the excluded ones, and the profile that names their paths.
+OWN_GIT_DIR_COMMANDS = (*EXCLUDED_SUBCOMMANDS, "sandbox-profile")
+# Characters an lcb path may contain: anything else would need shell quoting (and then never match the
+# excluded prefix) or is a wildcard in the `excludedCommands` pattern itself.
+_SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9_./@+,:=%-]+$")
+_SUBCOMMANDS = "triage|scope|verify|guard|goldfish|ground|worktree|pack|validate|sandbox-profile"
+# A backticked lcb command: `lcb.py [--repo X] ...`, `<python> <path>/lcb.py [--repo X] ...`, or a bare
+# `<subcommand> ...`.
+_LCB_CMD_RE = re.compile(
+    rf"`(?:(?:python3?\s+)?(?:\S*/)?lcb\.py(?=[\s`])\s*(?:--repo(?:=|\s+)\S+\s*)?|(?=(?:{_SUBCOMMANDS})[\s`]))"
+)
+# Every spelling argparse accepts for `--repo` (it expands unambiguous prefixes), with or without `=value`.
+_REPO_OPTION_RE = re.compile(r"^--r(?:e(?:p(?:o)?)?)?(?:=.*)?$", re.DOTALL)
+# The repository this process works on, once known; hints name it after `--repo`.
+_hint_root: Path | None = None
+
+
+def lcb_script() -> Path:
+    """Absolute physical path of the `lcb.py` this process runs."""
+    return (Path(__file__).resolve().parents[1] / "lcb.py").resolve()
+
+
+def set_hint_root(root: Path | None) -> None:
+    """Record the repository root hints name (`--repo <root>`); the first one recorded wins."""
+    global _hint_root
+    if _hint_root is None and root is not None:
+        _hint_root = root
+
+
+def lcb_prefix(root: Path | None = None) -> str:
+    """The prefix of every hint and `excludedCommands` entry: `python3 <abs lcb.py> --repo <abs root>`.
+
+    Without a known root (not in a repository) it is `python3 <abs lcb.py>`.
+    """
+    root = root or _hint_root
+    return f"python3 {lcb_script()}" + (f" --repo {root}" if root is not None else "")
+
+
+def name_lcb_commands(text: str) -> str:
+    """Rewrite every backticked lcb command in `text` to start with `lcb_prefix()` (idempotent)."""
+    prefix = lcb_prefix()
+    return _LCB_CMD_RE.sub(lambda _m: f"`{prefix} ", text).replace(f"`{prefix} `", f"`{prefix}`")
+
+
+def _lcb_options(argv: list[str]) -> list[str]:
+    """argv up to `verify`'s `--`, after which its own command follows; all of it for every other command.
+
+    A `--` elsewhere (`scope -- release --repo X`) is not an end of options: Python 3.13+ argparse strips it
+    in front of a nested subcommand and still parses what follows.
+    """
+    if "--" in argv:
+        cut = argv.index("--")
+        if "verify" in argv[:cut]:
+            return argv[:cut]
+    return argv
+
+
+def _first_repo_value(argv: list[str]) -> str | None:
+    """The value of the first repository option in lcb's own options, or None when there is none."""
+    argv = _lcb_options(argv)
+    for i, arg in enumerate(argv):
+        if _REPO_OPTION_RE.match(arg):
+            if "=" in arg:
+                return arg.split("=", 1)[1]
+            return argv[i + 1] if i + 1 < len(argv) else None
+    return None
+
+
+def require_parsed_repo(argv: list[str], parsed_repo: str) -> None:
+    """Exit 3 `ambiguous_repo` unless argparse ended up with the first `--repo` of argv (or the default).
+
+    Counting tokens is not enough: since Python 3.13 argparse strips a `--` in front of a nested subcommand,
+    so `scope -- release --repo X` reaches the `release` parser with `--repo X`.
+    """
+    first = _first_repo_value(argv)
+    if parsed_repo != (first if first is not None else "."):
+        raise _refuse(
+            f"The repository resolved to {parsed_repo!r}, not the first --repo ({first!r}); lcb takes exactly one "
+            "--repo. Next: copy the lcb command from the hint as written and add no --repo of your own.",
+            "ambiguous_repo",
+            repo_options=[a for a in argv if _REPO_OPTION_RE.match(a)],
+        )
+
+
+def require_single_repo(argv: list[str]) -> None:
+    """Exit 3 `ambiguous_repo` when lcb's own options name the repository more than once.
+
+    The excluded commands pin `--repo <root>` before the subcommand; argparse keeps the last `--repo`, so a
+    second one appended after the pattern's `*` would move an unsandboxed run to another repository.
+    """
+    repos = [a for a in _lcb_options(argv) if _REPO_OPTION_RE.match(a)]
+    if len(repos) > 1:
+        raise _refuse(
+            f"The repository is named {len(repos)} times ({', '.join(repos)}); lcb takes exactly one --repo. "
+            "Next: copy the lcb command from the hint as written and add no --repo of your own.",
+            "ambiguous_repo",
+            repo_options=repos,
+        )
+
+
+def _refuse(message: str, code: str, **details: Any) -> LcbError:
+    return LcbError(message, EXIT_POLICY_FAIL, code=code, details=details)
+
+
+def require_own_git_dir(repo: str | Path) -> None:
+    """Refuse a work tree whose git dir is not its own (`foreign_git_dir`).
+
+    The excluded commands run unsandboxed and delete state in both the work tree and the git dir. A gitfile
+    pointing at another repository's git dir, or a git dir whose `core.worktree` names another work tree,
+    would let them act on state the sandbox denies. Allowed: `<top>/.git` is that directory, or `<top>/.git`
+    is a gitfile for a linked worktree whose `gitdir` backlink names `<top>/.git`.
+    """
+    root = repo_root(repo)
+    res = run_git(root, ["rev-parse", "--absolute-git-dir"])
+    git_dir = Path(res.stdout.strip()).resolve() if res.returncode == 0 and res.stdout.strip() else None
+    dot_git = root / ".git"
+    if git_dir is not None and not dot_git.is_symlink():
+        if dot_git.is_dir() and dot_git.resolve() == git_dir:
+            return
+        try:
+            backlink = (git_dir / "gitdir").read_text(encoding="utf-8").strip()
+        except OSError:
+            backlink = ""
+        if dot_git.is_file() and backlink and Path(backlink).resolve() == dot_git.resolve():
+            return
+    raise _refuse(
+        f"The git dir of {root} ({git_dir}) is not that work tree's own .git. lcb's state commands run outside "
+        "the sandbox, so they only act on a repository whose .git belongs to it. Next: run the command from "
+        "the repository itself (or a linked worktree made with `git worktree add`), without --repo pointing "
+        "elsewhere.",
+        "foreign_git_dir",
+        repo_root=str(root),
+        git_dir=str(git_dir) if git_dir else None,
+    )
+
+
+def _repo_relative(directory: str | Path, origin: str) -> str:
+    """A config file inside the work tree of `directory` as a path from its root (the hints run from there).
+
+    Git names it absolutely since lcb passes an absolute `GIT_DIR` (`git_ops.git_dirs`)."""
+    dirs = git_dirs(directory)
+    if dirs is None or not os.path.isabs(origin) or not Path(origin).is_relative_to(dirs[0]):
+        return origin
+    return Path(origin).relative_to(dirs[0]).as_posix()
+
+
+def unsafe_git_config(directory: str | Path) -> list[tuple[str, str]]:
+    """(origin, key) of every local or worktree git config key outside the allowlist, includes followed.
+
+    `include.path`/`includeIf.*.path` are themselves refused: an included file may sit where the sandboxed
+    agent can write it after this check.
+    """
+    res = run_git(directory, ["config", "--list", "--show-scope", "--show-origin", "--includes", "-z"])
+    if res.returncode != 0:
+        raise _refuse(
+            f"git cannot read the git config of {directory} ({res.stderr.strip()[:200]}); lcb runs git outside the "
+            "sandbox and only after checking that config. Next: stop and ask a human to fix the config "
+            "(`git config --list --show-origin` shows the error).",
+            "unsafe_git_config",
+            keys=[],
+            origins=[],
+            reason=f"git cannot read the git config of {directory} ({res.stderr.strip()[:200]})",
+            next="stop and ask a human to fix the config (`git config --list --show-origin` shows the error)",
+        )
+    fields = res.stdout.split("\0")
+    unsafe: list[tuple[str, str]] = []
+    for i in range(0, len(fields) - 2, 3):
+        scope, origin, entry = fields[i], fields[i + 1], fields[i + 2]
+        if scope not in ("local", "worktree"):
+            continue
+        key = entry.split("\n", 1)[0]
+        if key not in _SAFE_GIT_KEYS and not _SAFE_GIT_KEY_RE.match(key):
+            unsafe.append((_repo_relative(directory, origin.removeprefix("file:")), key))
+    return list(dict.fromkeys(unsafe))
+
+
+def require_safe_git_config(directory: str | Path) -> None:
+    """Exit 3 `unsafe_git_config` when the repository at `directory` has git config that can run a program.
+
+    A missing `directory` has no config to check; the command then fails on the path itself.
+    """
+    if not Path(directory).exists():
+        return
+    unsafe = unsafe_git_config(directory)
+    if not unsafe:
+        return
+    keys = ", ".join(f"`{key}` ({origin})" for origin, key in unsafe)
+    reason = (
+        f"Git config of {directory} sets {keys}, which can make git run a program; lcb runs git outside the "
+        "sandbox (hooks, triage and scope), so it refuses this repository"
+    )
+    fixes = "; ".join(f"`git config --file {shlex.quote(o)} --unset-all {shlex.quote(k)}`" for o, k in unsafe)
+    hint = (
+        f"stop and ask a human to check how {'they' if len(unsafe) > 1 else 'it'} got there and remove "
+        f"{'them' if len(unsafe) > 1 else 'it'} from the repository root: {fixes}"
+    )
+    raise LcbError(
+        f"{reason}. Next: {hint}.",
+        EXIT_POLICY_FAIL,
+        code="unsafe_git_config",
+        details={"keys": [key for _o, key in unsafe], "origins": [o for o, _k in unsafe], "reason": reason,
+                 "next": hint},
+    )
+
+
+# What marks a directory as the root of an lcb-managed repository, seen without running git.
+_LCB_ROOT_MARKERS = (".lcb-policy.json", ".lcb", os.path.join(".git", "lcb"))
+
+
+def inside_an_lcb_worktree(path: Path) -> bool:
+    """True when the work tree around `path` (the nearest directory above holding `.git`) uses lcb: it has
+    `.lcb-policy.json` or `.lcb/` at its top, or triage's record in `.git/lcb`. Looked up without running git."""
+    try:
+        start = path.resolve()
+    except OSError:
+        return False
+    top = next((d for d in (start, *start.parents) if (d / ".git").exists()), None)
+    if top is None:
+        return False
+    return any(p.exists() for p in (top / ".lcb-policy.json", top / ".lcb", top / ".git" / "lcb"))
+
+
+def project_not_a_repo(project_dir: str, cwd: Path) -> LcbError:
+    reason = (
+        f"Claude Code's project directory ({project_dir}) is not in a git repository, but the working directory "
+        f"({cwd}) is; lcb guards only the project's repository and never runs git elsewhere"
+    )
+    hint = "stop and ask a human to start Claude Code at the root of the repository you are working in"
+    return LcbError(f"{reason}. Next: {hint}.", EXIT_POLICY_FAIL, code="project_not_a_repo",
+                    details={"reason": reason, "next": hint})
+
+
+def lcb_root_above(project_dir: str) -> Path | None:
+    """The nearest directory strictly above `project_dir` that holds an lcb marker (file system only)."""
+    try:
+        start = Path(project_dir).resolve()
+    except (OSError, RuntimeError):
+        return None
+    for d in start.parents:
+        if any(os.path.lexists(d / marker) for marker in _LCB_ROOT_MARKERS):
+            return d
+    return None
+
+
+def require_project_at_lcb_root(project_dir: str | None) -> None:
+    """Claude Code's project directory below an lcb-managed root fails closed (`project_below_lcb_root`).
+
+    Started in a subdirectory, the sandboxed agent can `git init` (or plant a `.git`) there, and the hooks
+    would then run git in a repository the agent made. Only the file system is consulted, never git.
+    """
+    if not project_dir:
+        return
+    root = lcb_root_above(project_dir)
+    if root is None:
+        return
+    reason = (
+        f"Claude Code was started in {project_dir}, below the lcb-managed repository {root}; lcb guards a "
+        "session only when it starts at the repository root, so every edit is denied"
+    )
+    hint = f"stop and ask a human to restart Claude Code in {root}"
+    raise LcbError(f"{reason}. Next: {hint}.", EXIT_POLICY_FAIL, code="project_below_lcb_root",
+                   details={"reason": reason, "next": hint, "root": str(root)})
+
+
+def _lcb_code_dir(root: Path, script: Path) -> Path:
+    """What the agent must not edit: the plugin bundle (hooks too) when the repo is outside it, else `scripts/`."""
+    bundle = script.parent.parent
+    if script.parent.name == "scripts" and bundle != Path(bundle.anchor) and not root.is_relative_to(bundle):
+        return bundle
+    return script.parent
+
+
+def _edit_rule(root: Path, path: Path) -> str:
+    """`Edit(./<rel>)` inside the repo, `Edit(//<abs>)` outside it."""
+    if path.is_relative_to(root):
+        return f"Edit(./{path.relative_to(root).as_posix()})"
+    return f"Edit(/{path.as_posix()})"
+
+
+def _git_config_rules(root: Path, git_dir: Path) -> list[str]:
+    """Deny the config and hooks of the work tree's git dir and, for a linked worktree, of the common dir."""
+    res = run_git(root, ["rev-parse", "--git-common-dir"])
+    raw = res.stdout.strip()
+    common = (root / raw).resolve() if res.returncode == 0 and raw else git_dir
+    rules: list[str] = []
+    # Git runs hooks from the common dir: create a missing one empty, as `git init` does, so its deny stays and
+    # the agent cannot plant a hook that a human's own git later runs outside the sandbox.
+    if not os.path.lexists(common / "hooks"):
+        (common / "hooks").mkdir(mode=0o755)
+    # Only paths that exist now: Linux's sandbox blocks a missing denied path by planting an unreadable file
+    # there, which breaks every git command inside it. lcb never needs a missing `commondir` or `gitdir`
+    # denied, since it pins its git dirs through GIT_DIR/GIT_COMMON_DIR (`git_ops.git_dirs`).
+    for d in dict.fromkeys([git_dir, common]):
+        rules += [_edit_rule(root, d / n) for n in ("config", "config.worktree", "commondir", "gitdir")
+                  if os.path.lexists(d / n)]
+        if os.path.lexists(d / "hooks"):
+            rules.append(_edit_tree_rule(root, d / "hooks"))
+    if (root / ".git").is_file():  # a linked worktree's gitfile names its git dir
+        rules.append(_edit_rule(root, root / ".git"))
+        # Its git dir comes from `lcb worktree create`'s record and index (`git_ops.git_dirs`); both exist here.
+        for record_dir in (common / "lcb", worktree_index_dir()):
+            if record_dir is not None and os.path.lexists(record_dir):
+                rules.append(_edit_tree_rule(root, record_dir))
+    return rules
+
+
+def _edit_tree_rule(root: Path, path: Path) -> str:
+    """`Edit(./<rel>/**)` inside the repo, `Edit(//<abs>/**)` outside it (e.g. a linked worktree's git dir)."""
+    if path.is_relative_to(root):
+        return f"Edit(./{path.relative_to(root).as_posix()}/**)"
+    return f"Edit(/{path.as_posix()}/**)"
+
+
+def _policy_rules(pattern: str) -> list[str]:
+    """Claude Code `Edit` rules matching what lcb's `_matches_glob(pattern)` matches (anchored at the repo)."""
+    trailing = pattern.replace("\\", "/").endswith("/")
+    norm = _normalize_rel(pattern).lstrip("/")
+    if not norm:
+        return ["Edit(./**)"]
+    if trailing:
+        return [f"Edit(./{norm}/**)"]
+    if any(ch in norm for ch in "*?["):
+        return [f"Edit(./{norm})"]
+    return [f"Edit(./{norm})", f"Edit(./{norm}/**)"]  # a literal path also covers everything below it
+
+
+def build_profile(root: Path) -> dict[str, Any]:
+    """The `settings` object for `.claude/settings.json`. Every deny path comes from the policy at HEAD."""
+    script = lcb_script()
+    if script.is_relative_to(root):
+        raise _refuse(
+            f"The running lcb.py ({script}) is inside the repository {root}. Commands excluded from the sandbox "
+            "would run a script the agent can edit. Next: install lcb outside the repository (for example the "
+            "Claude Code plugin) and run sandbox-profile with that copy.",
+            "lcb_inside_repo",
+            lcb=str(script),
+            repo_root=str(root),
+        )
+    if not _SAFE_PATH_RE.match(str(script)) or ".." in script.parts:
+        raise _refuse(
+            f"The path of the running lcb.py ({script}) has characters that need shell quoting or act as "
+            "wildcards in excludedCommands. Next: install lcb under a path of letters, digits and `._-/`.",
+            "unsafe_lcb_path",
+            lcb=str(script),
+        )
+    if not _SAFE_PATH_RE.match(str(root)) or ".." in root.parts:
+        raise _refuse(
+            f"The repository path ({root}) has characters that need shell quoting or act as wildcards in "
+            "excludedCommands. Next: move the repository under a path of letters, digits and `._-/`.",
+            "unsafe_repo_path",
+            repo_root=str(root),
+        )
+    policy = read_policy_at(root, "HEAD")
+    if policy is None:
+        raise _refuse(
+            f"No {POLICY_PATH} is committed at HEAD, so there is nothing to deny. Next: a human commits a "
+            f"{POLICY_PATH} in a reviewed commit, then run `sandbox-profile --harness claude` again.",
+            "missing_policy",
+        )
+    deny: list[str] = []
+    for pattern in [*policy["protected_paths"], *policy["locked_tests"]]:
+        deny.extend(_policy_rules(pattern))
+    state_dir = git_state_dir(root)
+    deny.extend([f"Edit(./{POLICY_PATH})", f"Edit(./{SCOPE_REL})", _edit_tree_rule(root, state_dir)])
+    # The hooks and the excluded commands run git outside the sandbox; its config must stay as the human left it.
+    deny.extend(_git_config_rules(root, state_dir.parent))
+    # lcb's own code: the excluded commands (and the plugin's hooks) run it outside the sandbox.
+    deny.append(_edit_tree_rule(root, _lcb_code_dir(root, script)))
+    prefix = lcb_prefix(root)  # pins the repository: `ambiguous_repo` refuses a second --repo
+    return {
+        "sandbox": {
+            "enabled": True,
+            "allowUnsandboxedCommands": False,
+            "failIfUnavailable": True,
+            "excludedCommands": [f"{prefix} {sub} *" for sub in EXCLUDED_SUBCOMMANDS],
+        },
+        "permissions": {"deny": list(dict.fromkeys(deny))},
+    }
+
+
+def _handle_sandbox_profile(args: argparse.Namespace) -> int:
+    root = repo_root(args.repo)
+    json_emit({"ok": True, "settings": build_profile(root)}, pretty=bool(getattr(args, "pretty", False)))
+    return EXIT_OK
+
+
+def register_subparsers(subparsers: Any) -> None:
+    parser = subparsers.add_parser(
+        "sandbox-profile",
+        help="Print Claude Code sandbox settings that deny writes to the policy's protected and locked paths",
+    )
+    parser.add_argument("--harness", choices=["claude"], required=True, help="Harness to emit settings for")
+    parser.set_defaults(func=_handle_sandbox_profile)

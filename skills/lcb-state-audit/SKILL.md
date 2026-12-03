@@ -15,11 +15,11 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
 
 ## Fast Inner-Loop Procedure
 
-1. **Trace & Ground Citations:** Read all coupled lifecycle/handler files; audit both synchronous transitions and async interleavings (in-flight promises settling after clear/release/re-register, stale owners/generations). Record repo-relative `path/to/file:line` chains and ground citations via `lcb.py --repo . ground --citations <path:line...>`.
-2. **Audit Guarded Handlers First:** Inspect sibling handlers (readiness, result, turn-end, and session/abort cleanup) before claiming missing guards. Place every handler whose existing guard holds into `Leave As-Is`.
-3. **Standalone Focused Repro (`<3s`):** Write a **new** isolated unit repro spec with minimal stubs (do not mutate heavy e2e/composition suites). Run ONLY that repro to confirm RED pre-fix. **NEVER** re-run slow suites in inner loops.
+1. **Trace & Ground Citations:** Read all coupled lifecycle/handler files; audit synchronous transitions and async interleavings (in-flight promises settling after clear/release/re-register, stale owners/generations). Record repo-relative `path/to/file:line` chains and ground citations via `lcb.py --repo . ground --citations <path:line...>`.
+2. **Audit Guarded Handlers First:** Inspect sibling handlers (readiness, result, turn-end, and session/abort cleanup) before claiming missing guards. List every handler whose guard holds under `Leave As-Is`.
+3. **Standalone Focused Repro (`<3s`):** Write a **new** isolated unit repro with minimal stubs (never mutate heavy e2e/composition suites). Run ONLY that repro to confirm RED pre-fix. **NEVER** re-run slow suites in inner loops.
 4. **Surgical Fix & Green Check:** Patch only the confirmed race/desync, confirm the focused repro turns GREEN (`<3s`), and lock the repro path in `.lcb/scope.json` when using scope guards.
-5. **Single Final Verification:** Run typecheck, repo linter (source + tests), and full package composition/integration suites **ONCE** via `lcb.py --repo . verify -- <cmd> && lcb.py --repo . guard` — fix any lint/test errors before finishing.
+5. **Single Final Verification:** Run typecheck, repo linter (source + tests), and full package composition/integration suites **ONCE** via `lcb.py --repo . verify -- <cmd> && lcb.py --repo . guard`, fixing lint/test errors. A wrapped command must be in `verify_commands` and skips the empty-oracle check.
 
 ## Tier 1 Goldfish Replay Verifier (Fail-Closed)
 

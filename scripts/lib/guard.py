@@ -4,23 +4,24 @@ from __future__ import annotations
 
 import argparse
 import ast
-import glob
+import io
 import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
-from contextlib import nullcontext
-from datetime import datetime, timezone
-from fnmatch import fnmatchcase
-from functools import lru_cache
-from pathlib import Path, PurePosixPath
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext, suppress
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
-from .approval import approval_id, approved_targets, verify_approval
+from .approval import apply_ci_approval, approved_targets, request_for_id, scope_request_id, verify_approval
 from .git_ops import (
     EXIT_CLI_ERROR,
     EXIT_MISSING_BINARY,
@@ -29,11 +30,13 @@ from .git_ops import (
     EXIT_STOP_FOR_HUMAN,
     LcbError,
     compute_tree_hash,
+    git_can_store,
     git_state_dir,
     head_sha,
     is_test_path,
     is_tool_cache_file,
     json_emit,
+    read_regular_file,
     realpath_in_repo,
     repo_root,
     run_git,
@@ -41,30 +44,53 @@ from .git_ops import (
 )
 from .junit import (
     PROBE_ENV,
+    PYTEST_COLLECT_DEFAULTS,
     JUnitReportError,
     Probe,
+    PytestConfigError,
+    base_pytest_patterns,
     case_is_test,
     ci_report_args,
     executed_cases,
     executed_tests,
     fresh_report_path,
+    is_pytest_command,
     node_id_for,
     node_id_is,
+    pytest_file_matches,
+    pytest_name_matches,
+    pytest_runner,
     read_probe,
+    report_args,
     split_node_id,
-    with_report,
+    with_pytest_flags,
     write_probe,
 )
 from .policy import (
     POLICY_PATH,
-    inline_write_regex,
     is_policy_path,
     policy_ref,
-    protected_tracked_files,
     protected_write_reason,
     read_policy_at,
-    relative_target_may_hit,
     require_verify_command,
+)
+from .sandbox import (
+    inside_an_lcb_worktree,
+    name_lcb_commands,
+    project_not_a_repo,
+    require_project_at_lcb_root,
+    require_safe_git_config,
+    set_hint_root,
+)
+from .shell_guard import (
+    _NEXT_LCB_STATE,
+    _check_run_command,
+    _hits_git_dir,
+    _hits_lcb_state,
+    _record_hint,
+    _resolve_hook_target_rel,
+    _stop_lane_denial,
+    _with_next,
 )
 from .triage import (
     RELEASABLE_LANES,
@@ -102,13 +128,6 @@ _APPLY_PATCH_TEXT_KEYS = ("patchText", "patch", "input", "diff", "patch_text", "
 _APPLY_PATCH_HEADER_RE = re.compile(r"^\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to):\s*(.+?)\s*$")
 _UNIFIED_DIFF_HEADER_RE = re.compile(r"^(?:\+\+\+|---)\s+(.+?)\s*$")
 _REQUIRED_SCOPE_KEYS = ("lane", "allowed_paths", "locked_test_paths", "max_nontest_files", "base_ref")
-_SHELL_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\||\n)\s*")
-_REDIRECT_RE = re.compile(r"(?:^|\s)(?:\d+|&)?>>?\|?\s*([^\s;&|]+)")
-_INLINE_LCB_WRITE_RE = re.compile(
-    r"(?:\bopen\s*\([^)]*\.lcb|\bwrite(?:File|Text|Bytes)|unlink|rmtree|remove|rmSync|rmdir|truncate|rename)[^;\n]*\.lcb"
-    r"|\.lcb[^;\n]*(?:open\s*\(|write|unlink|rmtree|remove|rmSync|rmdir|truncate|rename)",
-    re.IGNORECASE,
-)
 _PROJECT_MEMORY_ROOTS = (
     (".zcode", "cli", "memories", "projects"),
     (".zcode", "memories", "projects"),
@@ -125,17 +144,8 @@ _EXTERNAL_WRITE_ENV_VAR = "LCB_ALLOW_EXTERNAL_WRITE_PATHS"
 # The quirks log: writable under any active scope except `stop_for_human`, and not counted toward the cap.
 QUIRKS_REL = "QUIRKS.md"
 
-# "Next:" hints. Every hook deny reason ends with one (`_with_next`); emitters add `_NEXT_GENERIC` if a
-# reason has none.
-_NEXT_LCB_STATE = (
-    "change LCB state only through lcb.py (`triage`, `scope lock-tests`, `scope release`, `verify`, "
-    "`goldfish pack`)."
-)
-_NEXT_STOP = (
-    "stop editing and ask a human to review the stop: they sign the approval_request from "
-    "`lcb.py triage --dry-run` (`git tag -s -m \"lcb-approve <id>\" <tag>`), then run "
-    "`lcb.py triage --approval <tag>`, or `lcb.py scope release --approval <tag>`."
-)
+# "Next:" hints. Every hook deny reason ends with one (`_with_next`, in shell_guard.py with the hints the
+# shell denials use); emitters add `_NEXT_GENERIC` if a reason has none.
 _NEXT_PAYLOAD = (
     "the harness sent a hook payload the guard cannot read; check that the adapter's hooks.json passes the "
     "tool call JSON on stdin (see adapters/README.md), then retry the tool call."
@@ -145,37 +155,10 @@ _NEXT_BROKEN_STATE = (
     "is released with `lcb.py scope release --approval <tag>`, and a broken .lcb-policy.json or base_ref is "
     "fixed by a human in a reviewed commit."
 )
-_NEXT_EDIT_TOOLS = "make the change with the file edit tools (Write/Edit), whose target paths the guard can check."
-_NEXT_LITERAL_CD = (
-    "use a literal directory (`cd src && ...`) or a repo-relative or absolute path, so the guard can see "
-    "the target."
-)
-_NEXT_NO_BYPASS = "run the git command without the bypass and fix what the git hooks report."
 _NEXT_GENERIC = (
     "run `lcb.py guard` to see the active scope's checks; keep the call within the scope, or record what you "
     "need in QUIRKS.md for a human."
 )
-
-
-class _Hinted(str):
-    """A deny reason that already ends with a code-written "Next:" hint."""
-
-
-def _with_next(reason: str, hint: str) -> str:
-    """`reason` followed by "Next: <hint>", unless `_with_next` already added one.
-
-    The reason may quote agent-controlled text (a path, an error), so "Next:" inside it does not count.
-    """
-    if isinstance(reason, _Hinted):
-        return reason
-    return _Hinted(f"{reason.rstrip().rstrip('.')}. Next: {hint}")
-
-
-def _record_hint(scope: dict[str, Any] | None) -> str:
-    """Where the agent writes down work it may not do: QUIRKS.md, except when the scope stopped for a human."""
-    if scope is not None and scope.get("lane") == "stop_for_human":
-        return "report it to a human; the scope stopped for human review"
-    return "record it in QUIRKS.md"
 
 
 def _quirks_exempt(root: Path, scope: dict[str, Any]) -> bool:
@@ -332,12 +315,11 @@ def _resolve_commit_sha(root: Path, ref: str) -> str | None:
 
 def _git_nul_paths(root: Path, args: list[str], *, skip_tool_caches: bool = False) -> set[str]:
     res = run_git(root, ["-c", "core.quotePath=false", *args])
-    if res.returncode != 0 or not res.stdout:
-        return set()
     paths: set[str] = set()
-    for raw in res.stdout.split("\0"):
+    for raw in res.stdout.split("\0") if res.returncode == 0 else []:
         # Classify git's own `/`-separated path: normalizing first would turn `x\.mypy_cache/` into a cache dir.
-        if skip_tool_caches and is_tool_cache_file(raw):
+        # Untracked lists also skip what git cannot store (a sandbox placeholder, `git_can_store`).
+        if skip_tool_caches and (is_tool_cache_file(raw) or not git_can_store(root, raw)):
             continue
         norm = _normalize_rel(raw)
         if norm and not _is_lcb_path(norm):
@@ -468,6 +450,7 @@ def _locked_files_changed_between(root: Path, scope: dict[str, Any], new_sha: st
 
 def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
     root = repo_root(args.repo)
+    _state_rel(root, args.scope)  # `scope` runs outside the sandbox: it touches state only under .lcb/
     scope_file = realpath_in_repo(root, args.scope)
     state = scope_state(root)
     is_active_scope = scope_file == root / SCOPE_REL
@@ -495,7 +478,7 @@ def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
             raise LcbError(
                 f"Cannot move locked_tests_base_ref to {sha}: {reason}. A new base must keep every locked "
                 "file byte-identical; revert the locked files, or release the scope with `scope release` "
-                "and triage again.",
+                "and run `triage` again.",
                 EXIT_POLICY_FAIL,
                 code="scope_widening_blocked",
                 details={"ref": sha, "changed_locked_files": moved or []},
@@ -536,6 +519,7 @@ def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
 
 def _handle_scope_show(args: argparse.Namespace) -> int:
     root = repo_root(args.repo)
+    _state_rel(root, args.scope)  # `scope` runs outside the sandbox: it touches state only under .lcb/
     scope_file = realpath_in_repo(root, args.scope)
     scope = _active_guard_scope(root, scope_file) if scope_file == root / SCOPE_REL else None
     if scope is None:
@@ -543,14 +527,11 @@ def _handle_scope_show(args: argparse.Namespace) -> int:
     result: dict[str, Any] = {"ok": True, "scope_path": _rel_display(root, scope_file), "scope": scope}
     if scope.get("tampered"):
         result["tampered"] = scope["tampered"]
-        result["next"] = tamper_next_step(scope)
-        if scope.get("targets") is not None:
-            from .approval import approval_request
-
-            try:
-                result["approval_request"] = approval_request(str(scope["base_ref"]), scope["targets"])
-            except (TypeError, ValueError):
-                pass
+        result["next"] = name_lcb_commands(tamper_next_step(scope))
+    # The recorded stop's own request (base_ref, targets, stop criteria): what a human signs to lift it.
+    request_id = scope_request_id(scope) if scope.get("lane") == "stop_for_human" else ""
+    if request_id:
+        result["approval_request"] = request_for_id(request_id)
     json_emit(result, pretty=bool(getattr(args, "pretty", False)))
     return EXIT_OK
 
@@ -581,14 +562,6 @@ def _hidden_tracked_changes(root: Path) -> list[str]:
     return hidden
 
 
-def _scope_request_id(scope: dict[str, Any]) -> str:
-    """The approval id of the request that created `scope` (its base_ref and targets); "" when unknown."""
-    base, targets = scope.get("base_ref"), scope.get("targets")
-    if not isinstance(base, str) or not isinstance(targets, list) or not all(isinstance(t, str) for t in targets):
-        return ""
-    return approval_id(base, targets)
-
-
 def _handle_scope_release(args: argparse.Namespace) -> int:
     """Delete the active scope and its receipt: from a releasable lane, or with a verified human approval
     for the scope's request, and only on a clean tracked tree."""
@@ -603,13 +576,13 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
             if args.approval is None:
                 raise LcbError(
                     f"The active scope ({SCOPE_REL}, lane {lane!r}) stopped for a human; releasing it requires "
-                    "a human approval. Next: a human signs the approval_request from `triage --dry-run` "
+                    "a human approval. Next: a human signs the approval_request from `scope show` "
                     "(`git tag -s -m \"lcb-approve <id>\" <tag>`), then run `scope release --approval <tag>`.",
                     EXIT_STOP_FOR_HUMAN,
                     code="approval_required",
                     details={"lane": lane, "scope_path": SCOPE_REL},
                 )
-            request_id = _scope_request_id(scope)
+            request_id = scope_request_id(scope)
             if not request_id and scope.get("tampered"):
                 raise _tamper_error(scope)
             approval = verify_approval(root, read_policy_at(root, policy_ref(scope)), args.approval, request_id)
@@ -642,36 +615,54 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-_PYTHON_EXE_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?w?(?:\.exe)?$", re.IGNORECASE)
-# `python -<flags>m <module>`: flags that take no argument may be bundled before `m`.
-_PYTHON_BUNDLED_M_RE = re.compile(r"^-[bBdEhiIOPqRsSuvx]*m(.*)$")
-# Environment that changes what pytest runs without showing in argv; dropped under a policy.
+# Environment that changes what pytest runs without showing in argv; set empty under a policy. Empty,
+# not removed: `uv run` fills unset variables from `--env-file`/`UV_ENV_FILE` (`.env` in the tree) but
+# keeps set ones, and pytest ignores both when empty.
 _PYTEST_ENV_OVERRIDES = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
 
 
-def _is_pytest_command(argv: list[str]) -> bool:
-    """True for `pytest ...`, `py.test ...` and `<python> [-flags] -m pytest ...`."""
-    if not argv:
-        return False
-    exe = Path(argv[0]).name
-    if exe.lower() in ("pytest", "py.test", "pytest.exe", "py.test.exe"):
-        return True
-    if not _PYTHON_EXE_RE.match(exe):
-        return False
-    i = 1
-    while i < len(argv):
-        arg = argv[i]
-        bundled = _PYTHON_BUNDLED_M_RE.match(arg)
-        if bundled:
-            module = bundled.group(1) or (argv[i + 1] if i + 1 < len(argv) else "")
-            return module == "pytest"
-        if arg in ("-W", "-X", "--check-hash-based-pycs"):
-            i += 2
-            continue
-        if not arg.startswith("-") or arg == "-" or arg.startswith("-c"):
-            return False
-        i += 1
-    return False
+@contextmanager
+def _fresh_pycache(root: Path, env: dict[str, str]) -> Iterator[str]:
+    """Point `PYTHONPYCACHEPREFIX` in `env` at a new empty directory outside `root`; yield it.
+
+    Python then reads and writes bytecode only there, so a stale `.pyc` in the tree can never
+    stand in for its source, and the run leaves no bytecode in the tree. `-E`/`-I` ignore the
+    variable, so `_pycache_argv` also passes the directory as `-X pycache_prefix`.
+    """
+    tmp = Path(tempfile.mkdtemp(prefix="lcb-pycache-")).resolve()
+    try:
+        if tmp == root.resolve() or root.resolve() in tmp.parents:
+            raise LcbError(
+                f"Temporary directory {tmp} is inside the repository; bytecode must be written outside it. "
+                "Next: set TMPDIR to a directory outside the repository and rerun.",
+                EXIT_CLI_ERROR,
+                code="invalid_tmpdir",
+                details={"tmpdir": str(tmp)},
+            )
+        env["PYTHONPYCACHEPREFIX"] = str(tmp)
+        yield str(tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _pycache_argv(argv: list[str], prefix: str) -> list[str]:
+    """`<python> ...` (also under `uv run`) gets `-X pycache_prefix=<prefix>` right after the executable;
+    `-X` options hold under `-E`/`-I`."""
+    python = pytest_runner(argv)[0]
+    if python is None:
+        return argv
+    return [*argv[: python + 1], "-X", f"pycache_prefix={prefix}", *argv[python + 1 :]]
+
+
+def _sourceless_bytecode(root: Path) -> list[str]:
+    """`.pyc` files outside `__pycache__`: Python imports them without any source (`pkg/__init__.pyc`
+    shadows `pkg.py`), whatever the cache prefix. `.git` and virtualenvs (`pyvenv.cfg`) are skipped."""
+    found: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d != ".git" and not (Path(dirpath, d, "pyvenv.cfg")).is_file()]
+        if Path(dirpath).name != "__pycache__":
+            found += [Path(dirpath, f).relative_to(root).as_posix() for f in filenames if f.lower().endswith(".pyc")]
+    return sorted(found)
 
 
 def _handle_verify(args: argparse.Namespace) -> int:
@@ -681,7 +672,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
     if (root / receipt_rel).is_symlink():  # refuse before running anything; the writer re-checks
         raise LcbError(
             f"{receipt_rel} is a symlink; lcb never writes its state through one. Next: remove the link with "
-            "`lcb.py scope release` or ask a human, then run verify again.",
+            "`lcb.py scope release` or ask a human, then run `verify` again.",
             EXIT_POLICY_FAIL,
             code="invalid_path",
             details={"path": receipt_rel},
@@ -708,21 +699,31 @@ def _handle_verify(args: argparse.Namespace) -> int:
     env_removed: list[str] = []
     if policy is not None:
         env_removed = [k for k in _PYTEST_ENV_OVERRIDES if k in run_env]
-        for key in env_removed:
-            run_env.pop(key)
+        run_env.update(dict.fromkeys(_PYTEST_ENV_OVERRIDES, ""))
 
+    sourceless = _sourceless_bytecode(root)
+    if sourceless:
+        raise LcbError(
+            f"Bytecode without its source would run instead of the code in the tree: {', '.join(sourceless[:5])}. "
+            "Next: delete these .pyc files (`git rm` if tracked), then run `verify` again.",
+            EXIT_POLICY_FAIL,
+            code="sourceless_bytecode",
+            details={"paths": sourceless},
+        )
     pre_tree_hash = compute_tree_hash(root, exclude_lcb=True)
     current_head = head_sha(root)
-    started_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    started_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     t0 = time.monotonic()
 
     # pytest: count executed tests from a JUnit report lcb owns, never from stdout (test code controls it).
-    is_pytest = _is_pytest_command(cmd_list)
+    is_pytest = is_pytest_command(cmd_list)
     tests_executed: int | None = None
     report_error: str | None = None
-    # Only pytest gets a report directory, so TMPDIR cannot affect other runners.
-    with fresh_report_path(root) if is_pytest else nullcontext() as report:
-        run_argv = with_report(cmd_list, report) if report is not None else cmd_list
+    # Every runner gets a fresh bytecode directory outside the tree; only pytest also gets a report directory.
+    with _fresh_pycache(root, run_env) as pycache, fresh_report_path(root) if is_pytest else nullcontext() as report:
+        run_argv = _pycache_argv(
+            with_pytest_flags(cmd_list, report_args(report)) if report is not None else cmd_list, pycache
+        )
         try:
             proc = subprocess.run(
                 run_argv,
@@ -749,7 +750,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
                 report_error = str(exc)
 
     duration_ms = round((time.monotonic() - t0) * 1000.0, 3)
-    finished_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    finished_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     post_tree_hash = compute_tree_hash(root, exclude_lcb=True)
     tree_mutated = post_tree_hash != pre_tree_hash
     passed = (proc.returncode == 0) and (not tree_mutated or bool(args.allow_tree_mutation))
@@ -891,7 +892,7 @@ def _evaluate_guard(
                 "message": f"LCB scope state was removed or replaced ({scope['tampered']}); the scope stopped "
                 "for a human and blocks all edits",
                 "path": SCOPE_REL,
-                "next": tamper_next_step(scope),
+                "next": name_lcb_commands(tamper_next_step(scope)),
             }
         )
     elif scope.get("lane") == "stop_for_human":
@@ -1051,8 +1052,6 @@ def _evaluate_ci_without_scope(
     )
 
 
-# pytest's default `python_files`: the locked files `locked_tests_not_run` expects tests from.
-_PYTEST_FILE_PATTERNS = ("test_*.py", "*_test.py")
 # Locked tests named in one violation message before it says "and N more".
 _MISSING_SHOWN = 5
 
@@ -1078,16 +1077,23 @@ def _ci_changed_paths(root: Path, base_sha: str | None) -> list[str]:
     Tracked working-tree edits count (an install step may rewrite a checked-out file before the
     oracle runs); untracked files such as build leftovers are not part of the change.
     """
-    changed: set[str] = set()
-    for args in (["diff-index", "--cached", "--name-only", "-z", "HEAD"], ["diff-files", "--name-only", "-z"]):
-        if head_sha(root) is not None:
-            changed.update(_git_z_list(root, args, "uncommitted changes"))
+    changed = _ci_uncommitted_paths(root)
     cur = head_sha(root)
     if base_sha and cur and base_sha != cur:
         changed.update(
             _git_z_list(root, ["diff-tree", "-r", "-z", "--no-renames", "--name-only", base_sha, cur], "changed paths")
         )
     return sorted(changed)
+
+
+def _ci_uncommitted_paths(root: Path) -> set[str]:
+    """Tracked paths whose index or working-tree copy differs from HEAD."""
+    changed: set[str] = set()
+    if head_sha(root) is None:
+        return changed
+    for args in (["diff-index", "--cached", "--name-only", "-z", "HEAD"], ["diff-files", "--name-only", "-z"]):
+        changed.update(_git_z_list(root, args, "uncommitted changes"))
+    return changed
 
 
 def _ci_policy_violations(changed: list[str], policy: dict[str, Any], ref_label: str) -> list[dict[str, Any]]:
@@ -1098,8 +1104,7 @@ def _ci_policy_violations(changed: list[str], policy: dict[str, Any], ref_label:
                 {
                     "code": "policy_modified",
                     "message": f"'{POLICY_PATH}' changed since {ref_label}; CI keeps enforcing the base policy. "
-                    "Next: keep the policy change out of this change; a human reviews it on its own and merges "
-                    "it past this check.",
+                    "Next: keep the policy change out of this change and let a human make it.",
                     "path": rel,
                 }
             )
@@ -1153,11 +1158,16 @@ def _module_disables_collection(source: str) -> bool:
         return False
 
 
-def _static_tests(source: str) -> set[tuple[tuple[str, ...], str]]:
-    """`(classes, function)` of the tests pytest collects from a module by default, read without running it.
+def _static_tests(
+    source: str,
+    classes: tuple[str, ...] = PYTEST_COLLECT_DEFAULTS["python_classes"],
+    functions: tuple[str, ...] = PYTEST_COLLECT_DEFAULTS["python_functions"],
+) -> set[tuple[tuple[str, ...], str]]:
+    """`(classes, function)` of the tests pytest collects from a module, read without running it.
 
-    Top-level `test*` functions and `test*` methods defined in `Test*` classes (nested too) that have
-    no `__init__`/`__new__`; fixtures and `__test__ = False` are skipped. Tests pytest finds another way
+    Top-level functions matching `functions` (`python_functions`, default `test`) and such methods defined
+    in classes matching `classes` (`python_classes`, default `Test`; nested too) that have no
+    `__init__`/`__new__`; fixtures and `__test__ = False` are skipped. Tests pytest finds another way
     (unittest classes not named `Test*`, inherited methods, assignment, `if`/`try` blocks) are not
     listed; a locked file with none listed still needs one executed test (`_locked_test_violations`).
     """
@@ -1170,26 +1180,28 @@ def _static_tests(source: str) -> set[tuple[tuple[str, ...], str]]:
     found: set[tuple[tuple[str, ...], str]] = set()
     funcs = (ast.FunctionDef, ast.AsyncFunctionDef)
 
-    def walk(body: list[ast.stmt], classes: tuple[str, ...]) -> None:
+    def walk(body: list[ast.stmt], outer: tuple[str, ...]) -> None:
         for stmt in body:
-            if isinstance(stmt, funcs) and stmt.name.startswith("test") and not _is_fixture_def(stmt):
-                found.add((classes, stmt.name))
-            elif isinstance(stmt, ast.ClassDef) and stmt.name.startswith("Test"):
+            if isinstance(stmt, funcs) and pytest_name_matches(stmt.name, functions) and not _is_fixture_def(stmt):
+                found.add((outer, stmt.name))
+            elif isinstance(stmt, ast.ClassDef) and pytest_name_matches(stmt.name, classes):
                 if _sets_test_false(stmt.body) or any(
                     isinstance(m, funcs) and m.name in ("__init__", "__new__") for m in stmt.body
                 ):
                     continue
-                walk(stmt.body, (*classes, stmt.name))
+                walk(stmt.body, (*outer, stmt.name))
 
     walk(tree.body, ())
     return found
 
 
 def _expected_locked_tests(
-    root: Path, base_sha: str, policy: dict[str, Any]
+    root: Path, base_sha: str, policy: dict[str, Any], patterns: dict[str, tuple[str, ...]]
 ) -> dict[str, set[tuple[tuple[str, ...], str]]]:
-    """Every locked file at the base commit (default pytest file names) mapped to the tests `ast` lists there.
+    """Every locked test file at the base commit mapped to the tests `ast` lists there.
 
+    `patterns` are the base commit's `python_files`/`python_classes`/`python_functions`
+    (`base_pytest_patterns`): they decide which locked files are test files and which tests they hold.
     Read from the base commit, not the working tree, so the change under review cannot shrink the list.
     A file is kept even when nothing is listed (unparsable, a symlink, tests pytest finds another way),
     unless its base copy sets module-level `__test__ = False`, so pytest collects nothing from it by design.
@@ -1201,20 +1213,23 @@ def _expected_locked_tests(
     for rel in files:
         if not any(_matches_glob(rel, pat) for pat in policy["locked_tests"]):
             continue
-        if not any(fnmatchcase(PurePosixPath(rel).name, pat) for pat in _PYTEST_FILE_PATTERNS):
+        # pytest only collects `.py` files by `python_files` (a pattern such as `test_*` names data files too).
+        if not rel.endswith(".py") or not pytest_file_matches(root.resolve() / rel, patterns["python_files"]):
             continue
         blob = run_git(root, ["cat-file", "blob", f"{base_sha}:{rel}"])
         if blob.returncode == 0 and _module_disables_collection(blob.stdout):
             continue
-        expected[rel] = _static_tests(blob.stdout) if blob.returncode == 0 else set()
+        listed = _static_tests(blob.stdout, patterns["python_classes"], patterns["python_functions"])
+        expected[rel] = listed if blob.returncode == 0 else set()
     return expected
 
 
 def _python_ignores_pythonpath(argv: list[str]) -> bool:
-    """True for `<python> -I/-E ... -m pytest`: lcb's probe on PYTHONPATH cannot load there."""
-    if not argv or not _PYTHON_EXE_RE.match(Path(argv[0]).name):
+    """True for `<python> -I/-E ... -m pytest` (also under `uv run`): lcb's probe on PYTHONPATH cannot load there."""
+    python = pytest_runner(argv)[0]
+    if python is None:
         return False
-    i = 1
+    i = python + 1
     while i < len(argv):
         arg = argv[i]
         if arg in ("-W", "-X", "--check-hash-based-pycs"):
@@ -1306,34 +1321,53 @@ def _run_ci_commands(
     `core.fsmonitor`, textconv, hooks), so everything read from git is read before it and no git
     call follows it.
     """
-    expected = _expected_locked_tests(root, base_sha, policy)
-    base_env = os.environ.copy()
-    for key in (*_PYTEST_ENV_OVERRIDES, PROBE_ENV, "GIT_NO_REPLACE_OBJECTS"):
-        base_env.pop(key, None)
-    results: list[dict[str, Any]] = []
     violations: list[dict[str, Any]] = []
+    patterns = dict(PYTEST_COLLECT_DEFAULTS)
+    if policy["locked_tests"]:
+        try:
+            patterns = base_pytest_patterns(root, base_sha)
+        except PytestConfigError as exc:
+            violations.append(
+                {
+                    "code": "locked_tests_not_run",
+                    "message": f"Cannot read the base commit's pytest configuration ({exc}), so lcb cannot tell "
+                    "which locked files are test files (python_files/python_classes/python_functions); "
+                    "pytest's defaults were checked instead. Next: a human fixes the configuration in a "
+                    "reviewed commit.",
+                    "path": None,
+                }
+            )
+    expected = _expected_locked_tests(root, base_sha, policy, patterns)
+    base_env = os.environ.copy()
+    for key in (PROBE_ENV, "GIT_NO_REPLACE_OBJECTS"):
+        base_env.pop(key, None)
+    base_env.update(dict.fromkeys(_PYTEST_ENV_OVERRIDES, ""))  # empty, so `uv run --env-file` cannot set them
+    results: list[dict[str, Any]] = []
     cases: set[tuple[str, str, str]] = set()
     reported: set[str] = set()
     executed: set[str] = set()
     probe_errors: list[str] = []
     ran_pytest = False
+    for rel in _sourceless_bytecode(root):
+        violations.append({"code": "sourceless_bytecode", "path": rel, "message": f"'{rel}' is bytecode outside "
+                           "__pycache__; Python runs it instead of any source. Next: delete it with `git rm`."})
     for argv in policy["ci_commands"]:
-        is_pytest = _is_pytest_command(argv)
+        is_pytest = is_pytest_command(argv)
         ran_pytest = ran_pytest or is_pytest
         tests_executed: int | None = None
         report_error: str | None = None
         env = dict(base_env)
-        with fresh_report_path(root) if is_pytest else nullcontext() as report:
+        with _fresh_pycache(root, env) as pycache, fresh_report_path(root) if is_pytest else nullcontext() as report:
             run_argv = list(argv)
             probe: Probe | None = None
             if report is not None:
                 probe = write_probe(report.parent)
-                run_argv = [*argv, *ci_report_args(report, root, probe.module)]
+                run_argv = with_pytest_flags(argv, ci_report_args(report, root, probe.module))
                 env[PROBE_ENV] = str(probe.out)
                 env["PYTHONPATH"] = os.pathsep.join(p for p in (str(report.parent), env.get("PYTHONPATH")) if p)
             try:
                 proc = subprocess.run(
-                    run_argv,
+                    _pycache_argv(run_argv, pycache),
                     cwd=str(root),
                     env=env,
                     shell=False,
@@ -1441,35 +1475,15 @@ def _evaluate_ci_policy(root: Path, base_ref_override: str | None, run_verify: b
             out["ci_commands"] = {"skipped": "no_policy"}
         return out
     out["policy_ref"] = base_sha
-    violations.extend(_ci_policy_violations(_ci_changed_paths(root, base_sha), policy, base_ref_override or "HEAD~1"))
+    path_violations = _ci_policy_violations(_ci_changed_paths(root, base_sha), policy, base_ref_override or "HEAD~1")
+    # Tags are read here, before the first ci_commands entry runs the change's code.
+    violations.extend(apply_ci_approval(root, base_sha, policy, path_violations, out, _ci_uncommitted_paths))
     if run_verify:
         results, verify_violations = _run_ci_commands(root, policy, base_sha)
         out["ci_commands"] = results
         out["tests_executed"] = sum(r["tests_executed"] or 0 for r in results)
         violations.extend(verify_violations)
     return out
-
-
-def _resolve_hook_target_rel(root: Path, base_cwd: Path, raw_target: str) -> tuple[str | None, str | None]:
-    """Resolve hook target path relative to base_cwd inside root.
-
-    Returns (relpath_or_none, error_reason_or_none). Special harmless devices like /dev/null
-    or /tmp/ paths (not containing '..') return (None, None) when allowed for shell redirects.
-    """
-    cleaned = raw_target.strip().strip("\"'")
-    if not cleaned or cleaned in ("/dev/null", "/dev/stderr", "/dev/stdout") or cleaned.startswith("&"):
-        return None, None
-    candidate = Path(cleaned)
-    if candidate.is_absolute():
-        target_arg = str(candidate)
-    else:
-        target_arg = str(base_cwd / candidate)
-    try:
-        resolved = realpath_in_repo(root, target_arg)
-    except LcbError as exc:
-        return None, exc.message
-    rel = _normalize_rel(resolved.relative_to(root).as_posix()) if resolved != root else "."
-    return rel, None
 
 
 def _safe_home() -> Path | None:
@@ -1690,881 +1704,6 @@ def _approved_protected_write(
     return norm in approved_targets(root, scope, policy)
 
 
-_GIT_VALUE_OPTS = frozenset(
-    {
-        "-C",
-        "-c",
-        "--git-dir",
-        "--work-tree",
-        "--namespace",
-        "--super-prefix",
-        "--config-env",
-        "--list-cmds",
-    }
-)
-_GIT_ATTACHED_VAL_PREFIXES = (
-    "--git-dir=",
-    "--work-tree=",
-    "--namespace=",
-    "--super-prefix=",
-    "--config-env=",
-    "--exec-path=",
-    "--list-cmds=",
-)
-
-
-def _parse_git_invocation(
-    tokens: list[str],
-) -> tuple[list[str], list[tuple[str, str]], str | None, list[str]]:
-    """Parse git global options to extract -C dirs, global opts, subcommand, and sub_args."""
-    c_dirs: list[str] = []
-    global_opts: list[tuple[str, str]] = []
-    idx = 1
-    while idx < len(tokens):
-        tok = tokens[idx]
-        if tok == "--":
-            idx += 1
-            break
-        if tok in _GIT_VALUE_OPTS:
-            val = tokens[idx + 1] if idx + 1 < len(tokens) else ""
-            global_opts.append((tok, val))
-            if tok == "-C" and val:
-                c_dirs.append(val)
-            idx += 2
-            continue
-        if tok.startswith("-C") and len(tok) > 2:
-            val = tok[2:]
-            global_opts.append(("-C", val))
-            c_dirs.append(val)
-            idx += 1
-            continue
-        if tok.startswith("-c") and len(tok) > 2:
-            val = tok[2:]
-            global_opts.append(("-c", val))
-            idx += 1
-            continue
-        if any(tok.startswith(prefix) for prefix in _GIT_ATTACHED_VAL_PREFIXES):
-            opt_name, opt_val = tok.split("=", 1)
-            global_opts.append((opt_name, opt_val))
-            idx += 1
-            continue
-        if tok.startswith("-"):
-            global_opts.append((tok, ""))
-            idx += 1
-            continue
-        return c_dirs, global_opts, tok, tokens[idx + 1 :]
-    if idx < len(tokens):
-        return c_dirs, global_opts, tokens[idx], tokens[idx + 1 :]
-    return c_dirs, global_opts, None, []
-
-
-def _extract_shell_write_targets(segment: str) -> tuple[list[str], bool]:
-    """Return (candidate_write_paths, has_mutating_command) for a single shell pipeline segment."""
-    targets: list[str] = []
-    mutating = False
-
-    for match in _REDIRECT_RE.finditer(segment):
-        targets.append(match.group(1))
-        mutating = True
-
-    cleaned_seg = _REDIRECT_RE.sub(" ", segment).strip()
-    if not cleaned_seg:
-        return targets, mutating
-
-    try:
-        tokens = shlex.split(cleaned_seg)
-    except ValueError:
-        tokens = cleaned_seg.split()
-    if not tokens:
-        return targets, mutating
-
-    tokens = _strip_env_prefix(tokens)
-    if not tokens:
-        return targets, mutating
-
-    cmd = Path(tokens[0]).name
-    rest = tokens[1:]
-
-    if cmd == "tee":
-        mutating = True
-        targets.extend(arg for arg in rest if not arg.startswith("-"))
-    elif cmd == "sed":
-        has_inplace = any(
-            arg == "--in-place" or arg.startswith("--in-place=") or (arg.startswith("-") and not arg.startswith("--") and "i" in arg[1:])
-            for arg in rest
-        )
-        if has_inplace:
-            mutating = True
-            non_flags: list[str] = []
-            skip_next = False
-            has_expr_flag = False
-            for arg in rest:
-                if skip_next:
-                    skip_next = False
-                    continue
-                if arg in ("-e", "-f", "--expression", "--file"):
-                    has_expr_flag = True
-                    skip_next = True
-                    continue
-                if arg.startswith("-"):
-                    continue
-                non_flags.append(arg)
-            # Without -e/-f, the first positional argument is the sed script expression.
-            file_args = non_flags if has_expr_flag else non_flags[1:]
-            targets.extend(file_args)
-    elif cmd in ("rm", "touch", "truncate", "unlink", "rmdir", "shred"):
-        mutating = True
-        targets.extend(arg for arg in rest if not arg.startswith("-"))
-    elif cmd == "ln":
-        mutating = True
-        pos: list[str] = []
-        skip_next = False
-        target_dir: str | None = None
-        for idx, arg in enumerate(rest):
-            if skip_next:
-                skip_next = False
-                continue
-            if arg in ("-t", "--target-directory"):
-                target_dir = rest[idx + 1] if idx + 1 < len(rest) else None
-                skip_next = True
-            elif arg.startswith("--target-directory="):
-                target_dir = arg.split("=", 1)[1]
-            elif arg in ("-S", "--suffix"):
-                skip_next = True
-            elif not arg.startswith("-") or arg == "-":
-                pos.append(arg)
-        symbolic = any(a in ("-s", "--symbolic") or (a.startswith("-") and not a.startswith("--") and "s" in a[1:]) for a in rest)
-        if target_dir is not None:
-            targets.append(target_dir)
-        elif len(pos) >= 2:
-            targets.append(pos[-1])
-        elif pos:
-            targets.append(Path(pos[0]).name)  # `ln -s x/y` creates ./y
-        if not symbolic:
-            # A hard link makes the source writable through the new name.
-            targets.extend(pos if target_dir is not None else pos[:-1])
-    elif cmd == "rsync":
-        mutating = True
-        pos = [arg for arg in rest if not arg.startswith("-")]
-        if pos:
-            targets.append(pos[-1])
-    elif cmd == "find":
-        if _find_is_destructive(rest):
-            mutating = True
-        for idx, arg in enumerate(rest):
-            if arg in _FIND_WRITE_ACTIONS and idx + 1 < len(rest):
-                mutating = True
-                targets.append(rest[idx + 1])
-    elif cmd == "xargs":
-        if _xargs_command(rest) not in _READ_ONLY_CMDS:
-            mutating = True
-    elif cmd == "mv":
-        mutating = True
-        pos = [arg for arg in rest if not arg.startswith("-")]
-        targets.extend(pos)
-    elif cmd in ("cp", "install"):
-        mutating = True
-        pos = [arg for arg in rest if not arg.startswith("-")]
-        if pos:
-            targets.append(pos[-1])
-    elif cmd == "dd":
-        mutating = True
-        for arg in rest:
-            if arg.startswith("of="):
-                targets.append(arg[3:])
-    elif cmd == "patch":
-        if "--dry-run" not in rest:
-            mutating = True
-    elif cmd == "git" and rest:
-        _c_dirs, _global_opts, sub, sub_rest = _parse_git_invocation(tokens)
-        if sub in ("mv", "rm", "restore"):
-            mutating = True
-            targets.extend(arg for arg in sub_rest if not arg.startswith("-") and arg != "--")
-        elif sub == "checkout":
-            mutating = True
-            if "--" in sub_rest:
-                dash_idx = sub_rest.index("--")
-                targets.extend(arg for arg in sub_rest[dash_idx + 1 :] if arg)
-        elif sub in ("commit", "push", "reset", "clean", "apply", "am"):
-            mutating = True
-
-    return targets, mutating
-
-
-def _strip_env_prefix(tokens: list[str]) -> list[str]:
-    idx = 0
-    while idx < len(tokens) and "=" in tokens[idx] and not tokens[idx].startswith("-"):
-        name_part = tokens[idx].split("=", 1)[0]
-        if name_part.isidentifier():
-            idx += 1
-        else:
-            break
-    return tokens[idx:]
-
-
-def _patch_like_command(tokens: list[str]) -> str | None:
-    """Name of a patch-applying command whose target files cannot be read from argv, else None."""
-    if not tokens:
-        return None
-    cmd = Path(tokens[0]).name
-    if cmd == "patch" and "--dry-run" not in tokens[1:]:
-        return "patch"
-    if cmd == "git":
-        _c, _g, sub, sub_args = _parse_git_invocation(tokens)
-        if sub == "am":
-            return "git am"
-        if sub == "apply" and not any(a in ("--check", "--stat", "--numstat", "--summary") for a in sub_args):
-            return "git apply"
-    return None
-
-
-@lru_cache(maxsize=16)
-def _lcb_state_dirs(root: Path) -> tuple[Path, ...]:
-    """`.lcb/` and `<git-dir>/lcb/`: the state the hooks keep every tool away from."""
-    dirs = [root / ".lcb"]
-    try:
-        dirs.append(git_state_dir(root))
-    except LcbError:
-        pass
-    return tuple(dirs)
-
-
-@lru_cache(maxsize=16)
-def _git_dirs(root: Path) -> tuple[Path, ...]:
-    """`<root>/.git` (a directory, or a worktree's gitlink file), the absolute git dir and the common dir."""
-    dirs = {root / ".git"}
-    for flag in ("--absolute-git-dir", "--git-common-dir"):
-        res = run_git(root, ["rev-parse", "--path-format=absolute", flag] if flag != "--absolute-git-dir" else
-                      ["rev-parse", flag])  # fmt: skip
-        if res.returncode == 0 and res.stdout.strip():
-            dirs.add(Path(res.stdout.strip()).resolve())
-    return tuple(sorted(dirs))
-
-
-def _hits_git_dir(root: Path, base_cwd: Path, raw_target: str) -> bool:
-    """True when a target is the git dir (or the `.git` gitlink) or inside it."""
-    cleaned = raw_target.strip().strip("\"'")
-    if not cleaned or cleaned.startswith("&"):
-        return False
-    lexical = Path(os.path.normpath(Path(cleaned) if Path(cleaned).is_absolute() else base_cwd / cleaned))
-    forms = {lexical}
-    try:
-        forms.add(lexical.parent.resolve() / lexical.name if lexical.name else lexical.resolve())
-        forms.add(lexical.resolve())
-    except (OSError, RuntimeError):
-        pass
-    gits = _git_dirs(root)
-    git_ids = {fid for g in gits if (fid := _file_id(g)) is not None}
-    for form in forms:
-        if any(form == g or form.is_relative_to(g) for g in gits):
-            return True
-        if git_ids and any(_file_id(q) in git_ids for q in (form, *form.parents)):
-            return True
-    return False
-
-
-def _file_id(path: Path) -> tuple[int, int] | None:
-    try:
-        st = path.lstat()
-    except (OSError, ValueError):
-        return None
-    return st.st_dev, st.st_ino
-
-
-def _hits_lcb_state(root: Path, base_cwd: Path, raw_target: str, *, ancestors: bool) -> bool:
-    """True when a target is LCB state (`.lcb/`, `<git-dir>/lcb/`) or inside it; with `ancestors`, also
-    when it contains that state, for commands that delete or move a whole tree (`rm -rf .git`, `find .`).
-
-    The target is compared as written (a link itself), with its parent resolved, fully resolved, and by
-    inode, so another spelling (`x/../.lcb`, a symlinked directory, other letter case on a
-    case-insensitive filesystem) still matches.
-    """
-    cleaned = raw_target.strip().strip("\"'")
-    if not cleaned or cleaned.startswith("&") or cleaned in ("/dev/null", "/dev/stdout", "/dev/stderr"):
-        return False
-    cand = Path(cleaned) if Path(cleaned).is_absolute() else base_cwd / cleaned
-    lexical = Path(os.path.normpath(cand))
-    forms = {lexical}
-    try:
-        forms.add(lexical.parent.resolve() / lexical.name if lexical.name else lexical.resolve())
-        forms.add(lexical.resolve())
-    except (OSError, RuntimeError):
-        pass
-    states = _lcb_state_dirs(root)
-    state_ids = {fid for s in states if (fid := _file_id(s)) is not None}
-    above_ids = {fid for s in states for a in s.parents if (fid := _file_id(a)) is not None} if ancestors else set()
-    for form in forms:
-        if any(form == s or form.is_relative_to(s) or (ancestors and s.is_relative_to(form)) for s in states):
-            return True
-        if state_ids and any(_file_id(q) in state_ids for q in (form, *form.parents)):
-            return True
-        if ancestors and _file_id(form) in above_ids:
-            return True
-    return False
-
-
-# Commands that remove or move their operands; with a scope active, an operand that holds LCB state
-# (`.lcb/`, `<git-dir>/lcb/`, or a directory above them) is denied.
-_REMOVAL_CMDS = frozenset({"rm", "rmdir", "unlink", "shred", "mv", "trash", "trash-put"})
-# Commands that read files and run nothing else; used to tell a read of LCB state from a change to it.
-_READ_ONLY_CMDS = frozenset(
-    {
-        "cat", "head", "tail", "less", "more", "ls", "stat", "wc", "jq", "grep", "egrep", "fgrep", "diff",
-        "cmp", "sha1sum", "sha256sum", "md5sum", "readlink", "realpath", "test", "[", "echo", "printf",
-        "true", "pwd", "du", "basename", "dirname", "cd",
-    }
-)  # fmt: skip
-# git subcommands that cannot remove untracked or ignored files.
-_STATE_SAFE_GIT = frozenset({"status", "log", "diff", "show", "rev-parse", "ls-files", "check-ignore", "cat-file",
-                             "ls-tree", "commit", "add"})  # fmt: skip
-_FIND_EXEC_ACTIONS = ("-exec", "-execdir", "-ok", "-okdir")
-_FIND_WRITE_ACTIONS = ("-fprint", "-fprint0", "-fprintf", "-fls")
-_XARGS_VALUE_OPTS = frozenset({"-I", "-n", "-P", "-d", "-E", "-L", "-s", "-a"})
-_LCB_DIR_MENTION_RE = re.compile(r"(?<![\w.-])\.lcb(?![\w-])", re.IGNORECASE)
-_LCB_WORD_RE = re.compile(r"(?<![\w.-])lcb(?![\w.-])", re.IGNORECASE)
-_GIT_DIR_MENTION_RE = re.compile(
-    r"(?<![\w.-])\.git(?![\w-])|\bGIT_DIR\b|--(?:absolute-)?git-(?:dir|path|common-dir)\b", re.IGNORECASE
-)
-_NEXT_STATE_SHELL = (
-    "leave .lcb/ and <git-dir>/lcb/ alone and change LCB state only through lcb.py (`triage`, `scope "
-    "lock-tests`, `scope release`, `verify`, `goldfish pack`); read it with `lcb.py scope show`, or delete "
-    "specific files with `rm <path>` below the repository root."
-)
-
-
-_BRACE_RE = re.compile(r"\{([^{}]*,[^{}]*)\}")
-
-
-def _brace_expand(word: str, limit: int = 64) -> list[str]:
-    """Shell brace expansion of `{a,b}` lists (nested too; quoting ignored, so it may over-expand).
-    Ranges (`{a..c}`) are not expanded. Past `limit` words the rest are returned unexpanded."""
-    done: list[str] = []
-    todo = [word]
-    while todo and len(done) + len(todo) <= limit:
-        cur = todo.pop()
-        match = _BRACE_RE.search(cur)
-        if match is None:
-            done.append(cur)
-            continue
-        todo.extend(cur[: match.start()] + alt + cur[match.end() :] for alt in match.group(1).split(","))
-    return done + todo
-
-
-def _find_is_destructive(args: list[str]) -> bool:
-    """`find` deletes, or runs a command that is not a plain reader, on what it finds."""
-    for idx, arg in enumerate(args):
-        if arg == "-delete":
-            return True
-        if arg in _FIND_EXEC_ACTIONS:
-            nxt = args[idx + 1] if idx + 1 < len(args) else ""
-            if Path(nxt).name not in _READ_ONLY_CMDS - {"cd"}:
-                return True
-    return False
-
-
-def _find_start_points(args: list[str]) -> list[str]:
-    starts: list[str] = []
-    skip = False
-    for arg in args:
-        if skip:
-            skip = False
-            continue
-        if arg in ("-H", "-L", "-P") or arg.startswith("-O"):
-            continue
-        if arg == "-D":
-            skip = True
-            continue
-        if arg.startswith("-") or arg in ("(", "!", ")", "\\(", "\\)"):
-            break
-        starts.append(arg)
-    return starts or ["."]
-
-
-def _xargs_command(args: list[str]) -> str:
-    skip = False
-    for arg in args:
-        if skip:
-            skip = False
-            continue
-        if arg in _XARGS_VALUE_OPTS:
-            skip = True
-            continue
-        if arg.startswith("-"):
-            continue
-        return Path(arg).name
-    return "echo"
-
-
-def _is_lcb_cli(tokens: list[str]) -> bool:
-    """argv runs lcb itself (`lcb.py ...` or `<python> [flags] .../lcb.py ...`)."""
-    name = Path(tokens[0]).name
-    if name == "lcb.py":
-        return True
-    if _PYTHON_EXE_RE.match(name):
-        first = next((t for t in tokens[1:] if not t.startswith("-")), "")
-        return Path(first).name == "lcb.py" and "-c" not in tokens[1:] and "-m" not in tokens[1:]
-    return False
-
-
-def _mentions_lcb_state(root: Path, cmd_line: str) -> bool:
-    """The command names `.lcb`, or both the git dir (`.git`, `$GIT_DIR`, `rev-parse --git-dir`, its
-    absolute path) and `lcb`: a candidate for reaching LCB state through a variable, `$(...)`, `xargs`
-    or a script the guard cannot follow."""
-    if "{" in cmd_line:
-        cmd_line = " ".join([cmd_line, *(w for tok in cmd_line.split() if "{" in tok for w in _brace_expand(tok))])
-    if _LCB_DIR_MENTION_RE.search(cmd_line):
-        return True
-    if not _LCB_WORD_RE.search(cmd_line):
-        return False
-    if _GIT_DIR_MENTION_RE.search(cmd_line):
-        return True
-    return any(str(state.parent) in cmd_line for state in _lcb_state_dirs(root)[1:])
-
-
-def _command_is_read_only(cmd_line: str) -> bool:
-    """Every segment only reads (a plain reader, a non-destructive `find`, a safe git subcommand, or lcb
-    itself), without command substitution, variable assignments, or redirects to files."""
-    if any(tok in cmd_line for tok in ("$(", "`", "<(", ">(")):
-        return False
-    for seg in (s.strip() for s in _SHELL_SPLIT_RE.split(cmd_line) if s.strip()):
-        for match in _REDIRECT_RE.finditer(seg):
-            if not (match.group(1).startswith("&") or match.group(1) in ("/dev/null", "/dev/stdout", "/dev/stderr")):
-                return False
-        try:
-            tokens = shlex.split(_REDIRECT_RE.sub(" ", seg))
-        except ValueError:
-            return False
-        stripped = _strip_env_prefix(tokens)
-        if not stripped or len(stripped) != len(tokens):
-            return False
-        name = Path(stripped[0]).name
-        if name in _READ_ONLY_CMDS or _is_lcb_cli(stripped):
-            continue
-        if name == "find" and not _find_is_destructive(stripped[1:]) and not any(
-            a in _FIND_WRITE_ACTIONS for a in stripped[1:]
-        ):
-            continue
-        if name == "git":
-            _c, global_opts, sub, _args = _parse_git_invocation(stripped)
-            if sub in _STATE_SAFE_GIT and not global_opts:
-                continue
-        return False
-    return True
-
-
-_ARCHIVE_EXTRACTORS = frozenset({"tar", "bsdtar", "gtar", "unzip", "cpio", "7z", "7za"})
-_COPY_CMDS = frozenset({"cp", "rsync", "install"})
-_DYNAMIC_PATH_CHARS = ("$", "`", "~")
-
-
-def _archive_destination(cmd: str, rest: list[str]) -> str | None:
-    """Directory an archive command extracts into ("." when not given), or None when it does not extract."""
-    if cmd in ("tar", "bsdtar", "gtar"):
-        first = rest[0] if rest else ""
-        extracting = any(a in ("--extract", "--get") or (a.startswith("-") and not a.startswith("--") and "x" in a)
-                         for a in rest) or (bool(first) and not first.startswith("-") and "x" in first)  # fmt: skip
-        if not extracting:
-            return None
-        for idx, arg in enumerate(rest):
-            if arg in ("-C", "--directory") and idx + 1 < len(rest):
-                return rest[idx + 1]
-            if arg.startswith("--directory="):
-                return arg.split("=", 1)[1]
-        return "."
-    if cmd == "unzip":
-        for idx, arg in enumerate(rest):
-            if arg == "-d" and idx + 1 < len(rest):
-                return rest[idx + 1]
-        return "."
-    if cmd == "cpio":
-        return "." if any(a in ("-i", "--extract") or (a.startswith("-") and not a.startswith("--") and "i" in a)
-                          for a in rest) else None  # fmt: skip
-    if cmd in ("7z", "7za"):
-        if not rest or rest[0] not in ("x", "e"):
-            return None
-        return next((a[2:] for a in rest if a.startswith("-o") and len(a) > 2), ".")
-    return None
-
-
-def _git_state_denial(sub: str | None, sub_args: list[str]) -> str | None:
-    """git subcommands that remove untracked or ignored files, or move or replace the git dir."""
-    shorts = "".join(a[1:] for a in sub_args if a.startswith("-") and not a.startswith("--"))
-    if sub == "clean":
-        return _with_next(
-            "Blocked git clean while an LCB scope is active: it deletes untracked and ignored files, LCB state "
-            "included",
-            "delete specific untracked files with `rm <path>`.",
-        )
-    if sub == "stash" and (
-        any(a in ("--all", "--include-untracked") for a in sub_args) or "a" in shorts or "u" in shorts
-    ):
-        return _with_next(
-            "Blocked git stash of untracked or ignored files while an LCB scope is active: it removes them, LCB "
-            "state included",
-            "stash tracked changes only (`git stash` without -u/-a).",
-        )
-    if sub == "worktree" and sub_args[:1] and sub_args[0] in ("remove", "move"):
-        return _with_next(
-            f"Blocked git worktree {sub_args[0]} while an LCB scope is active: it deletes or moves a worktree's "
-            ".lcb/ and its record",
-            "ask a human to remove or move worktrees.",
-        )
-    if sub == "init":
-        return _with_next("Blocked git init while an LCB scope is active: it can move the git dir",
-                          "ask a human.")  # fmt: skip
-    if sub == "config" and any(k in a.lower() for a in sub_args for k in ("core.bare", "core.worktree")):
-        return _with_next(
-            "Blocked git config core.bare/core.worktree while an LCB scope is active: it changes where the guard "
-            "finds the repository",
-            "ask a human.",
-        )
-    return None
-
-
-def _lcb_state_segment_denial(
-    root: Path, seg_cwd: Path, tokens: list[str], sub: str | None, sub_args: list[str]
-) -> str | None:
-    """Deny one shell segment that would remove, move or replace LCB state (only called under a scope)."""
-    if not tokens:
-        return None
-    cmd, rest = Path(tokens[0]).name, tokens[1:]
-    operands: list[str] = []
-    if cmd in _REMOVAL_CMDS:
-        operands = [a for a in rest if not a.startswith("-")]
-    elif cmd == "find" and _find_is_destructive(rest):
-        if any(a in ("-L", "-follow") for a in rest):
-            return _with_next(
-                "Blocked destructive `find -L`/`-follow` while an LCB scope is active: it follows symlinks, so its "
-                "start points do not show what it deletes",
-                "run find without -L, on a literal directory below the repository root.",
-            )
-        operands = _find_start_points(rest)
-    elif cmd in ("xargs", "parallel") and (
-        _xargs_command(rest) in _REMOVAL_CMDS or _xargs_command(rest) in ("find", "ln", "cp", "rsync", "tar")
-    ):
-        return _with_next(
-            f"Blocked `{cmd} {_xargs_command(rest)}` while an LCB scope is active: the paths it changes come from "
-            "stdin, so the guard cannot see whether they include .lcb/ or <git-dir>/lcb/",
-            "run the command on literal paths, whose targets the guard can check.",
-        )
-    elif cmd == "git":
-        denial = _git_state_denial(sub, sub_args)
-        if denial is not None:
-            return denial
-    elif cmd in _ARCHIVE_EXTRACTORS:
-        dest = _archive_destination(cmd, rest)
-        if dest is not None:
-            operands = [dest]
-    elif cmd in _COPY_CMDS and (cmd == "rsync" or any(
-        a in ("--recursive", "--archive") or (a.startswith("-") and not a.startswith("--") and set(a[1:]) & set("rRa"))
-        for a in rest
-    )):  # fmt: skip
-        pos = [a for a in rest if not a.startswith("-")]
-        operands = pos[-1:]  # a recursive copy into a directory above the state can replace it
-    for operand in operands:
-        if any(ch in operand for ch in _DYNAMIC_PATH_CHARS):
-            return _with_next(
-                f"Blocked `{cmd}` on '{operand}' while an LCB scope is active: the path depends on a variable or "
-                "expansion, so the guard cannot see whether it holds LCB state",
-                "use a literal path below the repository root.",
-            )
-    for operand in operands:
-        expanded = _brace_expand(operand)
-        for word in list(expanded):
-            if any(ch in word for ch in "*?["):
-                pattern = Path(word) if Path(word).is_absolute() else seg_cwd / word
-                expanded += sorted(glob.glob(str(pattern), recursive=True))  # shell rules: `*` skips dotfiles
-        if any(
-            _hits_lcb_state(root, seg_cwd, item, ancestors=True) or _hits_git_dir(root, seg_cwd, item) for item in expanded
-        ):
-            return _with_next(
-                f"Blocked `{cmd}` on '{operand}': it would remove or move LCB state (.lcb/ or <git-dir>/lcb/)",
-                _NEXT_STATE_SHELL,
-            )
-    return None
-
-
-_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "busybox"})
-# Prefix commands that run the rest of argv as a command, with the options that take a value.
-_PREFIX_CMDS: dict[str, frozenset[str]] = {
-    "env": frozenset({"-u", "--unset", "-C", "--chdir"}),
-    "command": frozenset(),
-    "exec": frozenset({"-a"}),
-    "nohup": frozenset(),
-    "setsid": frozenset(),
-    "time": frozenset({"-f", "-o"}),
-    "nice": frozenset({"-n", "--adjustment"}),
-    "ionice": frozenset({"-c", "-n", "-p"}),
-    "stdbuf": frozenset({"-i", "-o", "-e"}),
-    "timeout": frozenset({"-s", "--signal", "-k", "--kill-after"}),
-    "sudo": frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"}),
-    "doas": frozenset({"-u", "-C"}),
-    "chronic": frozenset(),
-    "unbuffer": frozenset(),
-}
-
-
-def _unwrap_command(tokens: list[str]) -> tuple[list[str] | None, str | None]:
-    """(inner argv, inner script) of a wrapper: `env/nice/timeout/sudo/... cmd`, `bash -c '<script>'`,
-    `env -S '<cmd>'`, `eval <words>`. (None, None) when `tokens` is not a wrapper."""
-    if not tokens:
-        return None, None
-    name = Path(tokens[0]).name
-    rest = tokens[1:]
-    if name == "eval":
-        return None, " ".join(rest)
-    if name in _SHELLS:
-        if name == "busybox" and rest and rest[0] in _SHELLS:
-            rest = rest[1:]
-        for idx, arg in enumerate(rest):
-            if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]:
-                return None, rest[idx + 1] if idx + 1 < len(rest) else ""
-            if not arg.startswith("-") and not arg.startswith("+"):
-                break  # a script file: its contents are not visible
-        return None, None
-    value_opts = _PREFIX_CMDS.get(name)
-    if value_opts is None:
-        return None, None
-    idx = 0
-    while idx < len(rest):
-        arg = rest[idx]
-        if name == "env" and arg in ("-S", "--split-string") and idx + 1 < len(rest):
-            return None, " ".join(rest[idx + 1 :])
-        if name == "env" and arg.startswith("--split-string="):
-            return None, " ".join([arg.split("=", 1)[1], *rest[idx + 1 :]])
-        if arg in value_opts:
-            idx += 2
-            continue
-        if arg.startswith("-") or (name == "env" and "=" in arg and arg.split("=", 1)[0].isidentifier()):
-            idx += 1
-            continue
-        break
-    inner = rest[idx:]
-    if name == "timeout" and inner:
-        inner = inner[1:]  # the duration
-    return (inner or None), None
-
-
-def _stop_lane_denial(scope: dict[str, Any], what: str) -> str:
-    if scope.get("tampered"):
-        return _with_next(
-            f"LCB scope state was removed or replaced ({scope['tampered']}); the scope stopped for a human and "
-            f"{what} are blocked",
-            tamper_next_step(scope),
-        )
-    return _with_next(f"LCB scope lane is stop_for_human; {what} are blocked", _NEXT_STOP)
-
-
-def _check_run_command(
-    root: Path,
-    base_cwd: Path,
-    scope: dict[str, Any] | None,
-    cmd_line: str,
-    existing_nontest: set[str],
-    policy: dict[str, Any] | None = None,
-    _depth: int = 0,
-) -> str | None:
-    """Validate a run_command CommandLine against the committed policy and active LCB scope lock.
-
-    With `scope=None` only write targets are checked, and only against the policy.
-    """
-    if not cmd_line.strip():
-        return None
-
-    if policy is not None and inline_write_regex(policy).search(cmd_line):
-        return _with_next(
-            "Blocked inline command attempting to write a protected path (LCB policy protected_paths or "
-            ".lcb-policy.json)",
-            f"leave protected files unchanged and {_record_hint(scope)}; write other files with an edit tool "
-            "or a shell redirect, whose target the guard can see.",
-        )
-
-    # Check inline script `.lcb` tampering.
-    if (scope is not None or policy is not None) and _INLINE_LCB_WRITE_RE.search(cmd_line):
-        return _with_next("Blocked inline command attempting to modify .lcb/ state", _NEXT_LCB_STATE)
-    # Variables, `$(...)`, `xargs` and scripts hide their targets; a command that names LCB state must
-    # only read.
-    if scope is not None and _mentions_lcb_state(root, cmd_line) and not _command_is_read_only(cmd_line):
-        return _with_next(
-            "Blocked command that names LCB state (.lcb/ or <git-dir>/lcb/) and does more than read it",
-            _NEXT_STATE_SHELL,
-        )
-
-    protected_files: list[str] | None = None
-
-    cur_cwd = base_cwd
-    cwd_uncertain = False
-    prospective_nontest = set(existing_nontest)
-
-    segments = [seg.strip() for seg in _SHELL_SPLIT_RE.split(cmd_line) if seg.strip()]
-    for seg in segments:
-        try:
-            raw_tokens = shlex.split(seg)
-        except ValueError:
-            raw_tokens = seg.split()
-        tokens = _strip_env_prefix(raw_tokens)
-        cmd = Path(tokens[0]).name if tokens else ""
-        rest = tokens[1:] if tokens else []
-
-        write_targets, is_mutating = _extract_shell_write_targets(seg)
-
-        # A wrapper runs another command: check that command (or script) as its own command line.
-        inner_argv, inner_script = _unwrap_command(tokens)
-        if inner_script is not None or inner_argv is not None:
-            inner_line = inner_script if inner_script is not None else shlex.join(inner_argv or [])
-            if _depth >= 4:
-                return _with_next("Blocked deeply nested wrapper commands", "run the inner command directly.")
-            inner_denial = _check_run_command(
-                root, cur_cwd, scope, inner_line, existing_nontest, policy, _depth=_depth + 1
-            )
-            if inner_denial is not None:
-                return inner_denial
-
-        # Update tracked working directory for cd / pushd / popd before enforcing writes.
-        if cmd == "cd":
-            pos = [arg for arg in rest if arg != "--" and not arg.startswith("-")]
-            if len(pos) == 1:
-                dest = pos[0]
-                if any(ch in dest for ch in ("$", "`", "~")):
-                    cwd_uncertain = True
-                else:
-                    cand = Path(dest) if Path(dest).is_absolute() else (cur_cwd / dest)
-                    cur_cwd = cand.resolve(strict=False)
-                    cwd_uncertain = False
-            elif len(pos) == 0:
-                cwd_uncertain = True
-            else:
-                cwd_uncertain = True
-            # Note: `cd -` has '-' skipped by startswith("-"), giving len(pos) == 0 -> uncertain.
-            if not write_targets:
-                continue
-        elif cmd in ("pushd", "popd"):
-            cwd_uncertain = True
-            if not write_targets:
-                continue
-
-        seg_cwd = cur_cwd
-        if cmd == "git":
-            c_dirs, global_opts, sub, sub_args = _parse_git_invocation(tokens)
-            for c_dir in c_dirs:
-                cand_c = Path(c_dir) if Path(c_dir).is_absolute() else (seg_cwd / c_dir)
-                seg_cwd = cand_c.resolve(strict=False)
-            # Bypass checks apply only under a scope lock; policy-only mode checks write targets below.
-            if scope is not None:
-                for opt_name, opt_val in global_opts:
-                    if opt_name == "-c" and "core.hookspath" in opt_val.lower():
-                        return _with_next(
-                            "Blocked git -c core.hooksPath override while LCB scope lock is active", _NEXT_NO_BYPASS
-                        )
-
-                if sub in ("commit", "push") and "--no-verify" in sub_args:
-                    return _with_next("Blocked git --no-verify while LCB scope lock is active", _NEXT_NO_BYPASS)
-                if sub == "commit" and any(
-                    a == "-n" or (a.startswith("-") and not a.startswith("--") and "n" in a[1:])
-                    for a in sub_args
-                ):
-                    return _with_next(
-                        "Blocked git commit -n (--no-verify) while LCB scope lock is active", _NEXT_NO_BYPASS
-                    )
-                if sub == "push":
-                    if any(
-                        a in ("-f", "--force", "--force-with-lease", "--force-if-includes")
-                        or (a.startswith("-") and not a.startswith("--") and "f" in a[1:])
-                        or a.startswith("+")
-                        for a in sub_args
-                    ):
-                        return _with_next(
-                            "Blocked force push while LCB scope lock is active",
-                            "push without force; if history must be rewritten, ask a human.",
-                        )
-                if sub == "config" and any("core.hookspath" in a.lower() for a in sub_args):
-                    return _with_next(
-                        "Blocked git config core.hooksPath modification while LCB scope lock is active",
-                        _NEXT_NO_BYPASS,
-                    )
-                if sub == "apply" and not any(
-                    a in ("--check", "--stat", "--numstat", "--summary") for a in sub_args
-                ):
-                    return _with_next("Blocked git apply while LCB scope lock is active", _NEXT_EDIT_TOOLS)
-                if sub == "am":
-                    return _with_next("Blocked git am while LCB scope lock is active", _NEXT_EDIT_TOOLS)
-        if scope is not None:
-            git_sub, git_args = (_parse_git_invocation(tokens)[2:] if cmd == "git" else (None, []))
-            state_denial = _lcb_state_segment_denial(root, seg_cwd, tokens, git_sub, git_args)
-            if state_denial is not None:
-                return state_denial
-
-        if scope is None and policy is not None:
-            # Policy-only mode: no scope lock, but protected paths must stay untouched.
-            patch_like = _patch_like_command(tokens)
-            if patch_like is not None:
-                return _with_next(
-                    f"Blocked {patch_like}: the files it changes are unknown and the LCB policy has protected paths",
-                    _NEXT_EDIT_TOOLS,
-                )
-            if cwd_uncertain and write_targets:
-                if protected_files is None:
-                    protected_files = protected_tracked_files(root, policy)
-                for target in write_targets:
-                    if not Path(target.strip("\"'")).is_absolute() and relative_target_may_hit(target, protected_files):
-                        return _with_next(
-                            f"Blocked write to '{target}' after dynamic cd/pushd/popd: it may resolve to a "
-                            "protected path (LCB policy protected_paths)",
-                            _NEXT_LITERAL_CD,
-                        )
-
-        if scope is not None:
-            if cmd == "patch" and "--dry-run" not in rest:
-                return _with_next("Blocked shell patch command while LCB scope lock is active", _NEXT_EDIT_TOOLS)
-            if cwd_uncertain and (write_targets or is_mutating):
-                return _with_next(
-                    "Blocked mutating command after dynamic cd/pushd/popd while LCB scope lock is active",
-                    _NEXT_LITERAL_CD,
-                )
-            if scope.get("lane") == "stop_for_human" and is_mutating:
-                return _stop_lane_denial(scope, "mutating shell commands")
-
-        for target in (word for raw in write_targets for word in _brace_expand(raw)):
-            has_glob = any(ch in target for ch in ("*", "?", "["))
-            if has_glob:
-                pat_path = Path(target) if Path(target).is_absolute() else (seg_cwd / target)
-                matches = sorted(glob.glob(str(pat_path), recursive=True))
-                if matches:
-                    for match_path in matches:
-                        denial = _check_proposed_write(
-                            root,
-                            seg_cwd,
-                            scope,
-                            match_path,
-                            prospective_nontest,
-                            allow_outside_tmp=True,
-                            policy=policy,
-                        )
-                        if denial is not None:
-                            return denial
-                        rel, _err = _resolve_hook_target_rel(root, seg_cwd, match_path)
-                        if rel is not None and not is_test_path(rel):
-                            prospective_nontest.add(rel)
-                    continue
-
-            denial = _check_proposed_write(
-                root,
-                seg_cwd,
-                scope,
-                target,
-                prospective_nontest,
-                allow_outside_tmp=True,
-                policy=policy,
-            )
-            if denial is not None:
-                return denial
-            rel, _err = _resolve_hook_target_rel(root, seg_cwd, target)
-            if rel is not None and not is_test_path(rel):
-                prospective_nontest.add(rel)
-
-    return None
-
-
 def _read_hook_stdin() -> tuple[dict[str, Any], str | None]:
     raw = sys.stdin.read()
     if not raw.strip():
@@ -2578,16 +1717,33 @@ def _read_hook_stdin() -> tuple[dict[str, Any], str | None]:
     return parsed, None
 
 
+def _claude_project_dir(mode: str) -> str | None:
+    """`$CLAUDE_PROJECT_DIR` for the Claude Code modes: their repository, wherever the payload's `cwd` is."""
+    project = os.environ.get("CLAUDE_PROJECT_DIR") if mode.startswith("hook-claude-") else None
+    return project or None
+
+
 def _resolve_hook_repo_and_scope(
     cwd_raw: str | None,
     fallback_repo: str,
     scope_arg: str,
+    project_dir: str | None = None,
 ) -> tuple[Path | None, Path | None, Path]:
-    base_dir = Path(cwd_raw) if cwd_raw else Path(fallback_repo)
+    """(root, scope file, directory relative paths resolve from).
+
+    With `project_dir` the root is that directory's repository and the payload's `cwd` only resolves relative
+    paths: git never runs in a repository the agent may have made (a nested one under `cwd`).
+    """
+    base_dir = Path(cwd_raw) if cwd_raw else Path(project_dir or fallback_repo)
+    if not base_dir.exists():  # a deleted or misspelled cwd is judged against the hook's repo, not allowed
+        base_dir = Path(project_dir or fallback_repo)
     try:
-        root = repo_root(base_dir)
+        root = repo_root(project_dir if project_dir else base_dir)
     except LcbError:
+        if project_dir and inside_an_lcb_worktree(base_dir):
+            raise project_not_a_repo(project_dir, base_dir) from None
         return None, None, base_dir
+    set_hint_root(root)
     scope_file = _guard_path(root, scope_arg)
     # A missing scope file is still an active (stopped) scope while triage's record exists.
     if not scope_file.is_file() and not scope_state(root).recorded:
@@ -2620,8 +1776,8 @@ def _missing_tool_reason(scope: dict[str, Any] | None) -> str:
 
 
 def _deny_reason(reason: str) -> str:
-    """Final form of every pretool deny reason: it always says what to do next."""
-    return _with_next(reason, _NEXT_GENERIC)
+    """Final form of every pretool deny reason: it always says what to do next, naming lcb exactly."""
+    return name_lcb_commands(_with_next(reason, _NEXT_GENERIC))
 
 
 def _stdin_error_reason(err: str) -> str:
@@ -2649,9 +1805,9 @@ def _unknown_patch_targets_reason(kind: str, tool_name: str) -> str:
 
 # What resolves each stop-hook violation, by code.
 _STOP_NEXT = {
-    "stop_for_human": "ask a human to review the stop (`lcb.py triage --dry-run` shows the approval_request)",
-    "out_of_scope": "revert files outside allowed_paths, or release the scope and triage again with them in "
-    "--allowed-paths",
+    "stop_for_human": "ask a human to review the stop (`lcb.py scope show` shows the approval_request)",
+    "out_of_scope": "revert files outside allowed_paths, or run `scope release` and `triage --allowed-paths ...` "
+    "with them listed",
     "locked_test_modified": "restore locked tests (`git checkout <locked base> -- <path>`) and fix the code instead",
     "nontest_file_cap_exceeded": "revert non-test files until the wave is within the cap; log the rest in QUIRKS.md",
     "dirty_working_tree": "commit or revert uncommitted changes before pushing",
@@ -2668,11 +1824,11 @@ def _stop_reason(violations: list[dict[str, Any]]) -> str:
             hint = str(v["next"]).rstrip(".")
         if hint not in hints:
             hints.append(hint)
-    return f"LCB guard blocked stop: {summary}. Next: {'; '.join(hints)}."
+    return name_lcb_commands(f"LCB guard blocked stop: {summary}. Next: {'; '.join(hints)}.")
 
 
 def _stop_error_reason(message: str, hint: str = _NEXT_BROKEN_STATE) -> str:
-    return _with_next(f"LCB guard check failed: {message}", hint)
+    return name_lcb_commands(_with_next(f"LCB guard check failed: {message}", hint))
 
 
 def _handle_hook_pretool(args: argparse.Namespace) -> int:
@@ -2750,7 +1906,7 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
             if isinstance(val, str) and val.strip():
                 cmd_line = val
                 break
-        denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest, policy)
+        denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest, policy, check_write=_check_proposed_write)
 
     if denial is not None:
         json_emit(_plain_deny(denial), pretty=bool(getattr(args, "pretty", False)))
@@ -2887,31 +2043,54 @@ def _zcode_pretool_deny(reason: str) -> dict[str, Any]:
     }
 
 
+def _claude_pretool_deny(reason: str) -> dict[str, Any]:
+    """Claude Code deny: `continue: false` would end the turn, and a top-level `reason` is ignored."""
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": _deny_reason(reason),
+        }
+    }
+
+
+def _pretool_output(mode: str) -> tuple[Callable[[], dict[str, Any]], Callable[[str], dict[str, Any]]]:
+    """(allow, deny) builders. Claude Code: no objection prints `{}`, since `"allow"` skips its permission prompt."""
+    if mode == "hook-claude-pretool":
+        return dict, _claude_pretool_deny
+    return _zcode_pretool_allow, _zcode_pretool_deny
+
+
 def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
     pretty = bool(getattr(args, "pretty", False))
+    allow, deny = _pretool_output(args.mode)
     payload, stdin_err = _read_hook_stdin()
     if stdin_err is not None:
-        json_emit(_zcode_pretool_deny(_stdin_error_reason(stdin_err)), pretty=pretty)
+        json_emit(deny(_stdin_error_reason(stdin_err)), pretty=pretty)
         return EXIT_OK
 
     cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     try:
-        root, scope_file, base_cwd = _resolve_hook_repo_and_scope(cwd_raw, args.repo, args.scope)
+        root, scope_file, base_cwd = _resolve_hook_repo_and_scope(
+            cwd_raw, args.repo, args.scope, _claude_project_dir(args.mode)
+        )
     except LcbError as exc:
-        json_emit(_zcode_pretool_deny(_state_error_reason(exc)), pretty=pretty)
+        if exc.code == "project_not_a_repo":
+            raise  # `_hook_failure` gives its own one-hint reason
+        json_emit(deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
 
     if root is None:
-        json_emit(_zcode_pretool_allow(), pretty=pretty)
+        json_emit(allow(), pretty=pretty)
         return EXIT_OK
 
     try:
         scope, policy = _load_hook_scope_and_policy(root, scope_file)
     except LcbError as exc:
-        json_emit(_zcode_pretool_deny(_state_error_reason(exc)), pretty=pretty)
+        json_emit(deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
     if scope is None and policy is None:
-        json_emit(_zcode_pretool_allow(), pretty=pretty)
+        json_emit(allow(), pretty=pretty)
         return EXIT_OK
 
     tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
@@ -2921,7 +2100,7 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
     if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
         raw_tool_name = tool_call.get("name")
     if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
-        json_emit(_zcode_pretool_deny(_missing_tool_reason(scope)), pretty=pretty)
+        json_emit(deny(_missing_tool_reason(scope)), pretty=pretty)
         return EXIT_OK
     tool_name = raw_tool_name.strip().lower()
 
@@ -2935,7 +2114,7 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
     try:
         existing_nontest = _hook_existing_nontest(root, scope, args.base_ref)
     except LcbError as exc:
-        json_emit(_zcode_pretool_deny(_state_error_reason(exc)), pretty=pretty)
+        json_emit(deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
 
     denial: str | None = None
@@ -2989,13 +2168,52 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
             if isinstance(val, str) and val.strip():
                 cmd_line = val
                 break
-        denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest, policy)
+        denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest, policy, check_write=_check_proposed_write)
 
     if denial is not None:
-        json_emit(_zcode_pretool_deny(denial), pretty=pretty)
+        json_emit(deny(denial), pretty=pretty)
     else:
-        json_emit(_zcode_pretool_allow(), pretty=pretty)
+        json_emit(allow(), pretty=pretty)
     return EXIT_OK
+
+
+_HUMAN_ONLY_CODES = frozenset({"stop_for_human", "scope_state_tampered"})
+
+
+def _only_a_human_can_help(violations: list[dict[str, Any]]) -> bool:
+    """A human-only stop: the first block already said to ask a human, and the agent can clear nothing else."""
+    codes = {v.get("code") for v in violations}
+    return bool(codes & _HUMAN_ONLY_CODES) and codes <= _HUMAN_ONLY_CODES | {"stale_or_missing_verify_receipt"}
+
+
+_STOP_BLOCK = "stop_block.json"  # in <git-dir>/lcb/, never created by lcb (without scope.json it reads as tampered)
+
+
+def _stop_tree(root: Path) -> str | None:
+    try:
+        return f"{head_sha(root)} {compute_tree_hash(root)}"  # tracked + untracked non-ignored, .lcb excluded
+    except (LcbError, OSError):
+        return None
+
+
+def _swap_stop_record(root: Path, tree: str | None) -> str | None:
+    """Replace lcb's Claude Stop record with `tree` (None or a failed write removes it); return the old one."""
+    try:
+        record = git_state_dir(root) / _STOP_BLOCK
+        if not stat.S_ISDIR(record.parent.lstat().st_mode):
+            return None
+    except (LcbError, OSError):
+        return None
+    old = None
+    with suppress(OSError, UnicodeDecodeError):
+        old = read_regular_file(record).decode()
+    with suppress(LcbError, OSError):
+        if tree is not None:
+            write_state_file(record.parent, _STOP_BLOCK, tree)  # no mkdir: the directory is the base
+            return old
+    with suppress(OSError):
+        record.unlink()  # a symlink is unlinked, never followed
+    return old
 
 
 def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
@@ -3007,14 +2225,19 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
             pretty=pretty,
         )
         return EXIT_OK
-    if payload.get("stop_hook_active") is True or payload.get("stopHookActive") is True:
+    repeat_stop = payload.get("stop_hook_active") is True or payload.get("stopHookActive") is True
+    if args.mode != "hook-claude-stop" and repeat_stop:
         json_emit({}, pretty=pretty)
         return EXIT_OK
 
     cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     try:
-        root, scope_file, _base_cwd = _resolve_hook_repo_and_scope(cwd_raw, args.repo, args.scope)
+        root, scope_file, _base_cwd = _resolve_hook_repo_and_scope(
+            cwd_raw, args.repo, args.scope, _claude_project_dir(args.mode)
+        )
     except LcbError as exc:
+        if exc.code == "project_not_a_repo":
+            raise  # `_hook_failure` gives its own one-hint reason
         json_emit(
             {"decision": "block", "reason": _stop_error_reason(exc.message)},
             pretty=pretty,
@@ -3024,6 +2247,13 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
     if root is None or scope_file is None:
         json_emit({}, pretty=pretty)
         return EXIT_OK
+
+    tree = _stop_tree(root) if args.mode == "hook-claude-stop" and repeat_stop else None
+    if tree is not None and _swap_stop_record(root, tree) == tree:  # unchanged since lcb's own Claude block
+        json_emit({}, pretty=pretty)
+        return EXIT_OK
+    if args.mode == "hook-claude-stop":
+        _swap_stop_record(root, None)  # the guard runs: only a block on violations below records a tree
 
     try:
         report, code = _evaluate_guard(
@@ -3041,10 +2271,12 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
         )
         return EXIT_OK
 
-    if code == EXIT_OK:
+    if code == EXIT_OK or (repeat_stop and _only_a_human_can_help(report["violations"])):
         json_emit({}, pretty=pretty)
         return EXIT_OK
 
+    if args.mode == "hook-claude-stop":
+        _swap_stop_record(root, tree or _stop_tree(root))
     json_emit(
         {"decision": "block", "reason": _stop_reason(report["violations"])},
         pretty=pretty,
@@ -3207,7 +2439,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
             wd = raw_workdir.strip()
             wd_path = Path(wd) if Path(wd).is_absolute() else (base_cwd / wd)
             bash_cwd = wd_path.resolve(strict=False)
-        denial = _check_run_command(root, bash_cwd, scope, cmd_line, existing_nontest, policy)
+        denial = _check_run_command(root, bash_cwd, scope, cmd_line, existing_nontest, policy, check_write=_check_proposed_write)
 
     if denial is not None:
         json_emit(_plain_deny(denial), pretty=pretty)
@@ -3277,6 +2509,9 @@ def _handle_hook_opencode_stop(args: argparse.Namespace) -> int:
 _HOOK_HANDLERS = {
     "hook-pretool": _handle_hook_pretool,
     "hook-stop": _handle_hook_stop,
+    # Claude Code and ZCode share the hook payload and the decisions; the Claude modes print Claude Code output.
+    "hook-claude-pretool": _handle_hook_zcode_pretool,
+    "hook-claude-stop": _handle_hook_zcode_stop,
     "hook-zcode-pretool": _handle_hook_zcode_pretool,
     "hook-zcode-stop": _handle_hook_zcode_stop,
     "hook-opencode-pretool": _handle_hook_opencode_pretool,
@@ -3284,18 +2519,40 @@ _HOOK_HANDLERS = {
 }
 
 
+def _hook_config_dir(raw: str, fallback_repo: str, mode: str) -> str:
+    """The directory whose repository the hook will run git in (as `_resolve_hook_repo_and_scope`)."""
+    project = _claude_project_dir(mode)
+    if project:
+        return project
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        payload = {}
+    cwd = payload.get("cwd") if isinstance(payload, dict) else None
+    base = Path(cwd) if isinstance(cwd, str) and cwd else Path(fallback_repo)
+    # As `_resolve_hook_repo_and_scope`: a file's directory; a missing `cwd` falls back to `--repo`.
+    if not base.exists():
+        base = Path(fallback_repo)
+    return str(base.parent if base.is_file() else base)
+
+
 def _hook_failure(mode: str, exc: Exception) -> dict[str, Any]:
     """Fail-closed hook output for an unexpected error: harnesses treat a crashed hook as "allow"."""
     message = exc.message if isinstance(exc, LcbError) else f"{type(exc).__name__}: {exc}"
-    reason = _with_next(
-        f"LCB guard failed: {message}",
-        "retry the tool call; if it fails again, run `lcb.py guard` and report the error to a human.",
-    )
+    if isinstance(exc, LcbError) and "reason" in exc.details and "next" in exc.details:  # a refusal for a human
+        reason = _with_next(str(exc.details["reason"]), str(exc.details["next"]))
+    else:
+        reason = _with_next(
+            f"LCB guard failed: {message}",
+            "retry the tool call; if it fails again, run `lcb.py guard` and report the error to a human.",
+        )
+    if mode == "hook-claude-pretool":
+        return _claude_pretool_deny(reason)
     if mode == "hook-zcode-pretool":
         return _zcode_pretool_deny(reason)
     if mode.endswith("-pretool"):
         return _plain_deny(reason)
-    return {"decision": "continue" if mode == "hook-stop" else "block", "reason": reason}
+    return {"decision": "continue" if mode == "hook-stop" else "block", "reason": name_lcb_commands(reason)}
 
 
 def _handle_guard(args: argparse.Namespace) -> int:
@@ -3304,6 +2561,10 @@ def _handle_guard(args: argparse.Namespace) -> int:
     hook = _HOOK_HANDLERS.get(args.mode)
     if hook is not None:
         try:
+            raw = sys.stdin.read()
+            sys.stdin = io.StringIO(raw)  # the handler reads the same payload
+            require_project_at_lcb_root(_claude_project_dir(args.mode))  # file system only, before any git
+            require_safe_git_config(_hook_config_dir(raw, args.repo, args.mode))  # before any other git call
             return hook(args)
         except Exception as exc:  # noqa: BLE001 - any crash must still deny, with a Next: hint
             json_emit(_hook_failure(args.mode, exc), pretty=bool(getattr(args, "pretty", False)))
@@ -3416,6 +2677,8 @@ def register_subparsers(subparsers: Any) -> None:
             "ci",
             "hook-pretool",
             "hook-stop",
+            "hook-claude-pretool",
+            "hook-claude-stop",
             "hook-zcode-pretool",
             "hook-zcode-stop",
             "hook-opencode-pretool",

@@ -69,7 +69,9 @@ def test_worktree_create_positional_and_flag_and_status(run_lcb, tmp_path: Path)
     assert len(json.loads(st_one.stdout)["worktrees"]) == 1
 
 
-def test_worktree_land_check_and_safe_remove(run_lcb, tmp_path: Path) -> None:
+def test_worktree_land_check_and_safe_remove(run_lcb, tmp_path: Path, clean_home: Path, monkeypatch) -> None:
+    # This process computes the worktree's tree hash below: it must see the worktree index `run_lcb` writes (P1.U3).
+    monkeypatch.setenv("HOME", str(clean_home))
     repo = init_git_repo(tmp_path / "land-repo", files={"README.md": "# test\n", "src/mod.py": "v = 1\n"})
 
     # Create worktree via CLI

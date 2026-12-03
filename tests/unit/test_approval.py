@@ -13,8 +13,9 @@ from typing import Any
 import pytest
 
 from conftest import git_run, init_git_repo
-from lib.approval import approval_id
-from lib.git_ops import EXIT_OK, EXIT_POLICY_FAIL, EXIT_STOP_FOR_HUMAN
+from lib.approval import approval_id, verify_approval
+from lib.git_ops import EXIT_OK, EXIT_POLICY_FAIL, EXIT_STOP_FOR_HUMAN, LcbError
+from lib.policy import read_policy_at
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 SCOPE = Path(".lcb") / "scope.json"
@@ -92,12 +93,17 @@ def _approved(run_lcb: Runner, repo: Path, human: Path, tag: str = "lcb-approve/
     return out
 
 
-def test_approval_id_binds_base_and_sorted_targets() -> None:
-    base = "a" * 40
-    assert approval_id(base, ["b", "a"]) == approval_id(base, ["a", "b", "./a"])
-    assert approval_id(base, ["a"]) != approval_id(base, ["a", "b"])
-    assert approval_id(base, ["a"]) != approval_id("b" * 40, ["a"])
-    assert len(approval_id(base, ["a"])) >= 16
+def test_approval_id_binds_base_sorted_targets_and_stop_criteria() -> None:
+    base, stop = "a" * 40, ["missing_oracle"]
+    assert approval_id(base, ["b", "a"], stop) == approval_id(base, ["a", "b", "./a"], stop)
+    assert approval_id(base, ["a"], stop) != approval_id(base, ["a", "b"], stop)
+    assert approval_id(base, ["a"], stop) != approval_id("b" * 40, ["a"], stop)
+    assert approval_id(base, ["a"], ["x", "y"]) == approval_id(base, ["a"], ["y", "x", "x"])
+    assert approval_id(base, ["a"], stop) != approval_id(base, ["a"], [*stop, "mixed_tidy_and_fix"])
+    assert approval_id(base, ["a"], stop) != approval_id(base, ["a"], [])
+    # Targets and criteria are kept apart: moving a name from one list to the other changes the id.
+    assert approval_id(base, ["a", "x"], []) != approval_id(base, ["a"], ["x"])
+    assert len(approval_id(base, ["a"], stop)) >= 16
 
 
 def test_stop_result_and_scope_carry_the_request(tmp_path: Path, run_lcb: Runner) -> None:
@@ -107,7 +113,7 @@ def test_stop_result_and_scope_carry_the_request(tmp_path: Path, run_lcb: Runner
     req = out["approval_request"]
     assert req["message"] == f"lcb-approve {req['id']}"
     scope = json.loads((repo / SCOPE).read_text(encoding="utf-8"))
-    assert req["id"] == approval_id(scope["base_ref"], scope["targets"])
+    assert req["id"] == approval_id(scope["base_ref"], scope["targets"], scope["stop_criteria_triggered"])
 
 
 @pytest.mark.parametrize("attack", ["allowed_signers", "ssh_program"])
@@ -117,6 +123,7 @@ def test_repo_config_cannot_make_an_agent_signature_valid(tmp_path: Path, run_lc
     repo = _repo(tmp_path, human)
     rc, out = _triage(run_lcb, repo)
     assert rc == EXIT_STOP_FOR_HUMAN, out
+    request_id = out["approval_request"]["id"]
     _sign(repo, agent, "lcb-approve/rogue", out["approval_request"]["message"])
     if attack == "allowed_signers":
         rogue = tmp_path / "rogue_signers"
@@ -136,8 +143,13 @@ def test_repo_config_cannot_make_an_agent_signature_valid(tmp_path: Path, run_lc
     assert plain.returncode == 0, f"the attack must fool plain git: {plain.stderr}"
     before = (repo / SCOPE).read_bytes()
     rc, out = _triage(run_lcb, repo, "--approval", "lcb-approve/rogue")
-    assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "approval_invalid"), out
+    # P1.U3: the rogue key is outside the git config allowlist, so triage refuses before verify-tag runs.
+    assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "unsafe_git_config"), out
     assert (repo / SCOPE).read_bytes() == before
+    # approval.py's own -c overrides must still beat the repo config on their own.
+    with pytest.raises(LcbError) as exc:
+        verify_approval(repo, read_policy_at(repo, "HEAD"), "lcb-approve/rogue", request_id)
+    assert exc.value.code == "approval_invalid", exc.value.message
 
 
 def test_lightweight_and_missing_tags_are_invalid(tmp_path: Path, run_lcb: Runner) -> None:
@@ -174,6 +186,22 @@ def test_tampered_scope_voids_the_approval(tmp_path: Path, run_lcb: Runner) -> N
     assert _write(run_lcb, repo, TARGET) == "deny"
 
 
+def test_tag_for_the_triage_cannot_release_a_tampered_scope(tmp_path: Path, run_lcb: Runner) -> None:
+    """A tampered stop keeps the recorded base_ref, targets and stop criteria; the tag a human signed for the
+    triage that lifted the original stop must not also release the tampered state without a fresh look."""
+    human = _keypair(tmp_path, "human")
+    repo = _repo(tmp_path, human)
+    _approved(run_lcb, repo, human, tag="lcb-approve/triage")
+    shutil.rmtree(repo / ".lcb")
+    rc, shown = _lcb(run_lcb, repo, "scope", "show")
+    assert rc == EXIT_OK and shown.get("tampered"), shown
+    rc, out = _lcb(run_lcb, repo, "scope", "release", "--approval", "lcb-approve/triage")
+    assert (rc, out.get("code")) == (EXIT_POLICY_FAIL, "approval_invalid"), out
+    _sign(repo, human, "lcb-approve/tampered", shown["approval_request"]["message"])
+    rc, out = _lcb(run_lcb, repo, "scope", "release", "--approval", "lcb-approve/tampered")
+    assert rc == EXIT_OK and out["released"], out
+
+
 def test_moved_tag_revokes_the_approval(tmp_path: Path, run_lcb: Runner) -> None:
     human = _keypair(tmp_path, "human")
     repo = _repo(tmp_path, human)
@@ -187,7 +215,7 @@ def test_policy_file_target_is_never_unlocked(tmp_path: Path, run_lcb: Runner) -
     human = _keypair(tmp_path, "human")
     repo = _repo(tmp_path, human)
     rc, out = _triage(run_lcb, repo, "--dry-run", targets=(".lcb-policy.json",))
-    req_id = approval_id(out["base_ref"], out["targets"])
+    req_id = approval_id(out["base_ref"], out["targets"], out["stop_criteria_triggered"])
     _sign(repo, human, "lcb-approve/policy", f"lcb-approve {req_id}")
     rc, out = _triage(run_lcb, repo, "--approval", "lcb-approve/policy", targets=(".lcb-policy.json",))
     assert rc == EXIT_OK, out
@@ -204,7 +232,7 @@ def test_release_rejects_invalid_approval(tmp_path: Path, run_lcb: Runner, case:
     if case == "agent":
         _sign(repo, agent, "lcb-approve/r", out["approval_request"]["message"])
     else:
-        other = approval_id(out["base_ref"], ["migrations/002.sql"])
+        other = approval_id(out["base_ref"], ["migrations/002.sql"], out["stop_criteria_triggered"])
         _sign(repo, human, "lcb-approve/r", f"lcb-approve {other}")
     before = (repo / SCOPE).read_bytes()
     rc, out = _lcb(run_lcb, repo, "scope", "release", "--approval", "lcb-approve/r")
@@ -243,7 +271,7 @@ def test_tag_for_another_request_cannot_lift_a_stop(tmp_path: Path, run_lcb: Run
     repo = _repo(tmp_path, human)
     rc, out = _triage(run_lcb, repo, targets=("migrations/002.sql",))
     assert rc == EXIT_STOP_FOR_HUMAN, out
-    _sign(repo, human, "lcb-approve/old", f"lcb-approve {approval_id(out['base_ref'], [TARGET])}")
+    _sign(repo, human, "lcb-approve/old", f"lcb-approve {approval_id(out['base_ref'], [TARGET], out['stop_criteria_triggered'])}")
     before = (repo / SCOPE).read_bytes()
     rc, out = _triage(run_lcb, repo, "--approval", "lcb-approve/old", "--allowed-paths", "migrations/002.sql")
     assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "approval_invalid"), out
@@ -428,3 +456,25 @@ def test_global_user_and_env_config_cannot_trust_a_non_approver(
               f"code={out.get('code')} reason={out.get('details', {}).get('reason')!r}")
         assert (res.returncode, out.get("code")) == (EXIT_POLICY_FAIL, "approval_invalid"), out
         assert (repo / SCOPE).read_bytes() == before
+
+
+def test_scope_show_gives_the_recorded_stops_request(tmp_path: Path, run_lcb: Runner) -> None:
+    """The hints send the human to `scope show`: a bare `triage --dry-run` drops --verification-cmd, adds
+    missing_oracle, and so shows another id than the stop that was recorded."""
+    human = _keypair(tmp_path, "human")
+    repo = _repo(tmp_path, human)
+    rc, stopped = _triage(run_lcb, repo)
+    assert rc == EXIT_STOP_FOR_HUMAN, stopped
+    rc, out = _lcb(run_lcb, repo, "scope", "release")
+    assert out["code"] == "approval_required" and "scope show`" in out["error"], out
+    payload = json.dumps({"cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": "echo x > src/app.py"}})
+    res = run_lcb("--repo", str(repo), "guard", "--mode", "hook-zcode-pretool", stdin=payload)
+    reason = json.loads(res.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "scope show`" in reason and "triage --dry-run" not in reason, reason
+    _rc, bare = _lcb(run_lcb, repo, "triage", "--targets", TARGET, "--dry-run")
+    assert bare["approval_request"]["id"] != stopped["approval_request"]["id"]
+    rc, shown = _lcb(run_lcb, repo, "scope", "show")
+    assert rc == EXIT_OK and shown["approval_request"] == stopped["approval_request"], shown
+    _sign(repo, human, "lcb-approve/shown", shown["approval_request"]["message"])
+    rc, out = _lcb(run_lcb, repo, "scope", "release", "--approval", "lcb-approve/shown")
+    assert rc == EXIT_OK and out["approval"]["tag"] == "lcb-approve/shown", out

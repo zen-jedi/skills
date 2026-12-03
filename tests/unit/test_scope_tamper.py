@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from lcb_worktree import lcb_worktree
 
 from conftest import git_run, init_git_repo
 from lib.git_ops import EXIT_OK, EXIT_STOP_FOR_HUMAN, LcbError, read_regular_file, write_state_file
@@ -216,9 +217,11 @@ def test_release_without_approval_names_the_recorded_request(tmp_path: Path, run
     shutil.rmtree(repo / ".lcb")
     rc, out = _lcb(run_lcb, repo, "scope", "release")
     assert rc == EXIT_STOP_FOR_HUMAN and out["code"] == "scope_state_tampered", out
-    assert triaged["approval_request"]["id"] in out["error"] and "scope release --approval" in out["error"]
     rc, shown = _lcb(run_lcb, repo, "scope", "show")
-    assert rc == EXIT_OK and shown["approval_request"]["id"] == triaged["approval_request"]["id"], shown
+    tampered_id = shown["approval_request"]["id"]
+    assert rc == EXIT_OK and tampered_id in out["error"] and "scope release --approval" in out["error"], out
+    # The recorded request plus the tampered marker: a tag signed for the original stop cannot release it.
+    assert tampered_id != triaged["approval_request"]["id"], shown
 
 
 def test_verify_refuses_a_symlinked_receipt_before_running(tmp_path: Path, run_lcb: Runner) -> None:
@@ -319,3 +322,9 @@ def test_lcb_writes_state_files_only_under_lcb(tmp_path: Path, run_lcb: Runner) 
     rc, out = _lcb(run_lcb, repo, "verify", "--receipt", ".git/config", "--", "pytest")
     assert rc != EXIT_OK and out["code"] == "invalid_path", out
     assert (repo / ".git" / "config").read_bytes() == before
+
+
+@pytest.fixture
+def temp_worktree(temp_repo: Path, clean_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Overrides the shared fixture with a worktree lcb accepts (P1.U3, see `lcb_worktree`)."""
+    return lcb_worktree(monkeypatch, clean_home, temp_repo, "feature")

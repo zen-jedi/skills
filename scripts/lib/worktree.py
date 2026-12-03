@@ -15,10 +15,15 @@ from .git_ops import (
     EXIT_POLICY_FAIL,
     LcbError,
     compute_tree_hash,
+    forget_worktree,
+    git_dirs,
     head_sha,
     json_emit,
+    read_regular_file,
+    record_worktree,
     repo_root,
     run_git,
+    worktree_index_dir,
 )
 
 
@@ -307,6 +312,58 @@ def _evaluate_land_check(caller_repo: Path, raw_path: str, into_ref: str) -> dic
     }
 
 
+def _common_git_dir(main_root: Path) -> Path:
+    dirs = git_dirs(main_root)
+    if dirs is None:
+        raise LcbError(f"Not a git repository: {main_root}", EXIT_CLI_ERROR, code="not_a_git_repo")
+    return dirs[2]
+
+
+def _record_new_worktree(main_root: Path, wt_path: Path) -> None:
+    """Record the worktree `git worktree add` just made, so lcb can find its git dir without reading its `.git`.
+
+    Its admin dir is the one under `<common>/worktrees/` whose `gitdir` git has just written as `<wt>/.git`.
+    """
+    common, top = _common_git_dir(main_root), wt_path.resolve()
+    admins = []
+    for admin in sorted((common / "worktrees").iterdir()) if (common / "worktrees").is_dir() else []:
+        try:
+            backlink = Path(read_regular_file(admin / "gitdir").decode("utf-8").strip())
+        except (OSError, UnicodeDecodeError):
+            continue
+        if backlink.is_absolute() and backlink.resolve() == top / ".git":
+            admins.append(admin.resolve())
+    if len(admins) != 1:
+        raise LcbError(
+            f"Cannot tell which git dir under {common / 'worktrees'} belongs to the new worktree {top} "
+            f"({len(admins)} name it); it is not recorded, so lcb refuses it. Next: ask a human to check "
+            f"{common / 'worktrees'}, run `git worktree remove {top}`, and create it again.",
+            EXIT_POLICY_FAIL,
+            code="worktree_record_failed",
+            details={"path": str(top), "candidates": [str(a) for a in admins]},
+        )
+    record_worktree(top, admins[0], common)
+
+
+def _undo_create(main_root: Path, wt_path: Path, branch: str, exc: Exception) -> None:
+    """Remove a worktree that could not be recorded (lcb would refuse it), and its new branch; then fail."""
+    removed = run_git(main_root, ["worktree", "remove", str(wt_path)]).returncode == 0
+    removed = removed and run_git(main_root, ["branch", "-D", branch]).returncode == 0
+    why = exc.message if isinstance(exc, LcbError) else f"{type(exc).__name__}: {exc}"
+    hint = (
+        "fix the cause and run `lcb.py worktree create` again"
+        if removed
+        else f"ask a human to run `git worktree remove {wt_path}` and `git branch -D {branch}`, then create it again"
+    )
+    raise LcbError(
+        f"Could not record the new worktree {wt_path} ({why}); lcb refuses an unrecorded worktree, so "
+        f"{'it was removed again' if removed else 'it is unusable'}. Next: {hint}.",
+        EXIT_POLICY_FAIL,
+        code="worktree_record_failed",
+        details={"path": str(wt_path), "branch": branch, "rolled_back": removed},
+    ) from exc
+
+
 def handle_worktree_create(args: argparse.Namespace) -> int:
     """Create an isolated worktree on branch ``lcb/<slug>``."""
     caller_repo = repo_root(getattr(args, "repo", "."))
@@ -384,6 +441,12 @@ def handle_worktree_create(args: argparse.Namespace) -> int:
             details={"path": str(wt_path)},
         )
 
+    if worktree_index_dir() is None:  # before anything is made: an unrecorded worktree is refused everywhere
+        raise LcbError(
+            "HOME is not an absolute path, so lcb cannot record a worktree. Next: run it with HOME set.",
+            EXIT_CLI_ERROR,
+            code="no_worktree_index",
+        )
     wt_path.parent.mkdir(parents=True, exist_ok=True)
     add_res = run_git(main_root, ["worktree", "add", "-b", branch, str(wt_path), base_sha])
     if add_res.returncode != 0:
@@ -393,6 +456,11 @@ def handle_worktree_create(args: argparse.Namespace) -> int:
             code="worktree_create_failed",
             details={"branch": branch, "path": str(wt_path), "stderr": add_res.stderr.strip()},
         )
+
+    try:
+        _record_new_worktree(main_root, wt_path)
+    except (LcbError, OSError) as exc:
+        _undo_create(main_root, wt_path, branch, exc)
 
     payload = {
         "schema_version": "1.0",
@@ -528,7 +596,10 @@ def handle_worktree_remove(args: argparse.Namespace) -> int:
         shutil.rmtree(lcb_dir)
         lcb_cleaned = True
 
+    common = _common_git_dir(main_root)
     rm_res = run_git(main_root, ["worktree", "remove", str(wt_path)])
+    if rm_res.returncode == 0:
+        forget_worktree(wt_path.resolve(), common)
     if rm_res.returncode != 0:
         json_emit(
             {

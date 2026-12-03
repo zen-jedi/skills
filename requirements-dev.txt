@@ -3,3 +3,5 @@ pytest>=8
 jsonschema>=4.18
 pyyaml>=6
 ruff==0.17.6
+# Runs the real-uv tests in tests/unit/test_runners.py (they skip without it).
+uv==0.13.10

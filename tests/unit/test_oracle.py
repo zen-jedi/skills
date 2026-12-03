@@ -17,7 +17,7 @@ import pytest
 
 from conftest import SCHEMAS_DIR, git_run, init_git_repo
 from lib.git_ops import LcbError
-from lib.guard import _is_pytest_command
+from lib.junit import is_pytest_command
 from lib.policy import POLICY_PATH, require_verify_command, verify_command_allowed
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
@@ -76,13 +76,14 @@ def _receipt(repo: Path) -> dict[str, Any]:
         (["python3", "-m", "unittest"], False),
         (["python3", "-c", "import pytest; pytest.main()"], False),
         (["python3", "run_tests.py"], False),
-        (["uv", "run", "pytest"], False),
+        (["uv", "run", "pytest"], True),
+        (["tox", "-e", "py"], False),
         (["true"], False),
         ([], False),
     ],
 )
 def test_is_pytest_command(argv: list[str], expected: bool) -> None:
-    assert _is_pytest_command(argv) is expected
+    assert is_pytest_command(argv) is expected
 
 
 def test_verify_command_prefix_matching() -> None:
@@ -242,13 +243,15 @@ def test_tmpdir_inside_repo_is_refused(tmp_path: Path, run_lcb: Runner) -> None:
     assert out["code"] == "invalid_tmpdir" and "Next:" in out["error"]
     assert list(inside.iterdir()) == []
     assert not (repo / ".lcb" / "verify_receipt.json").exists()
-    # Runners other than pytest need no report, so TMPDIR does not stop them from running.
+    # P1.U4: every runner, pytest or not, needs a bytecode cache outside the tree, so TMPDIR stops it too.
     legacy = _repo(tmp_path / "legacy")
     (legacy / "tmp").mkdir()
     res = run_lcb("--repo", str(legacy), "verify", "--", PY, "-c", "pass", env={"TMPDIR": str(legacy / "tmp")})
+    assert res.returncode == 2, res.stdout
     out = json.loads(res.stdout)
-    assert "code" not in out, out
-    assert _receipt(legacy)["exit_code"] == 0
+    assert out["code"] == "invalid_tmpdir" and "Next:" in out["error"]
+    assert list((legacy / "tmp").iterdir()) == []
+    assert not (legacy / ".lcb" / "verify_receipt.json").exists()
 
 
 def test_all_deselected_fails_via_pytest_exit_code(tmp_path: Path, run_lcb: Runner) -> None:

@@ -109,6 +109,35 @@
         }
       ]
     },
+    "approval_request": {
+      "$comment": "ci mode: present when policy_modified or protected_path_modified is reported (before any waiver).",
+      "type": "object",
+      "required": ["id", "message"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "message": { "type": "string", "pattern": "^lcb-approve [0-9a-f]{64}$" }
+      }
+    },
+    "approval": {
+      "$comment": "ci mode: the tag signed by a base-policy approver that waived policy_modified and protected_path_modified.",
+      "type": "object",
+      "required": ["tag", "id", "tag_object", "paths"],
+      "properties": {
+        "tag": { "type": "string" },
+        "id": { "type": "string" },
+        "tag_object": { "type": "string" },
+        "paths": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "approval_rejected": {
+      "$comment": "ci mode: tags that carry the request id but do not approve this diff, with the reason.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["tag", "reason"],
+        "properties": { "tag": { "type": "string" }, "reason": { "type": "string" } }
+      }
+    },
     "tests_executed": {
       "$comment": "ci mode with --run-verify and a policy: executed tests summed over ci_commands pytest runs.",
       "type": "integer",

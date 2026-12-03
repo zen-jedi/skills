@@ -5,10 +5,12 @@ from __future__ import annotations
 import ast
 import io
 import json
+import os
 import sys
 from pathlib import Path
 
 import pytest
+from lcb_worktree import lcb_worktree
 
 import lcb
 from conftest import REPO_ROOT, SCHEMAS_DIR, SCRIPTS_DIR, git_run
@@ -367,3 +369,29 @@ def test_scripts_stdlib_only_and_manifest_schemas() -> None:
     for schema_path in SCHEMAS_DIR.glob("*.json"):
         data = json.loads(schema_path.read_text(encoding="utf-8"))
         assert data["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+
+
+def test_git_comes_from_system_directories_not_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1.U7: a fake `git` earlier on PATH is never run; a missing system git is `missing_binary`."""
+    from lib import git_ops
+
+    repo = tmp_path / "r"
+    git_run(tmp_path, "init", "-q", str(repo))
+    fake_dir = tmp_path / "fake"
+    fake_dir.mkdir()
+    marker = tmp_path / "fake-ran"
+    (fake_dir / "git").write_text(f"#!/bin/sh\ntouch {marker}\nexit 128\n", encoding="utf-8")
+    (fake_dir / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_dir}{os.pathsep}{os.environ['PATH']}")
+    assert git_ops.repo_root(repo) == repo.resolve()
+    assert not marker.exists()
+    monkeypatch.setattr(git_ops, "SYSTEM_BIN_PATH", str(fake_dir / "nothing-here"))
+    with pytest.raises(LcbError) as exc:
+        git_ops.run_git(repo, ["status"])
+    assert (exc.value.code, exc.value.exit_code) == ("missing_binary", EXIT_MISSING_BINARY)
+
+
+@pytest.fixture
+def temp_worktree(temp_repo: Path, clean_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Overrides the shared fixture with a worktree lcb accepts (P1.U3, see `lcb_worktree`)."""
+    return lcb_worktree(monkeypatch, clean_home, temp_repo, "feature")

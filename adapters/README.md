@@ -12,4 +12,4 @@
 - `gemini`: [`./gemini/README.md`](./gemini/README.md) — Thin Gemini CLI extension manifest (`./gemini/gemini-extension.json`) and `BeforeTool` hook config (`./gemini/hooks/hooks.json`).
 - `claude`: [`./claude/README.md`](./claude/README.md) — UNVERIFIED thin schema-only stub (`./claude/.claude-plugin/plugin.json`).
 - `antigravity`: [`./antigravity/hooks.json`](./antigravity/hooks.json) — Antigravity `PreToolUse` and `Stop` hook config invoking `./scripts/lcb.py guard --mode hook-pretool` and `hook-stop`.
-- `github-actions`: [`./github-actions/lcb-guard.yml`](./github-actions/lcb-guard.yml) — CI workflow executing `guard --mode ci --no-require-verify` and diff-scoped `ground --diff ... --check-links`.
+- `github-actions`: [`./github-actions/lcb-guard.yml`](./github-actions/lcb-guard.yml) — CI workflow executing the base commit's `guard --mode ci --run-verify` and diff-scoped `ground --diff ... --check-links`.

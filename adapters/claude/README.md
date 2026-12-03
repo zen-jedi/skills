@@ -1,7 +1,56 @@
-# Claude Adapter (UNVERIFIED Thin Schema-Only Stub)
+# Claude Code Adapter
 
-Status: **UNVERIFIED** (`claude` CLI is not installed on the verification host; packaging requires `--allow-unverified`).
+Status: **UNVERIFIED**. The hooks are tested against Claude Code hook payloads, but no one has loaded the plugin in a live Claude Code session yet, so `pack --target claude` still requires `--allow-unverified`.
 
-- `.claude-plugin/plugin.json` is a thin manifest referencing canonical `./skills/`.
-- All workflow sensors execute via `python3 scripts/lcb.py`.
+- `.claude-plugin/plugin.json` is the plugin manifest; it references the canonical `./skills/`.
+- `hooks/hooks.json` registers two `command` hooks that run the bundled `scripts/lcb.py`:
+  - `PreToolUse` on `Write|Edit|MultiEdit|NotebookEdit|Bash`: `guard --mode hook-claude-pretool`. It denies writes outside the active scope, to locked tests, to `protected_paths` and to LCB state.
+  - `Stop`: `guard --mode hook-claude-stop`. It blocks a stop while the scope, cap or verify receipt check fails, also when `stop_hook_active` is set. The one exception: a repeat stop (`stop_hook_active`) is let through only when the remaining violations are `stop_for_human` or `scope_state_tampered`, plus at most a stale verify receipt, since only a human can clear those. Claude Code's own cap on consecutive Stop blocks ends a loop.
+- The two modes reach the same decisions as `hook-zcode-pretool`/`hook-zcode-stop`, but print Claude Code output:
+  - a deny is only `hookSpecificOutput` with `permissionDecision: "deny"` and a reason ending in `Next: ...`, so Claude reads the reason and keeps working (no `continue: false`, which would end the turn);
+  - with no objection the hook prints `{}` and never `permissionDecision: "allow"`, so Claude Code's own permission rules and prompts still apply. `lcb` only takes permission away.
 - Zero `SKILL.md` files or duplicated skill prose are stored under `adapters/claude/`.
+
+## Build and load
+
+```sh
+python3 scripts/lcb.py --repo . pack --target claude --format dir --output /tmp/lcb-claude --allow-unverified
+claude --plugin-dir /tmp/lcb-claude
+```
+
+The bundle root holds `.claude-plugin/plugin.json`, `hooks/hooks.json`, `scripts/` and `skills/`. Claude Code finds `hooks/hooks.json` at the plugin root without a manifest entry. Prefer `--target claude`. An `all` bundle also loads, because Claude Code merges the root `hooks/hooks.json` (Gemini's) with the manifest's `./adapters/claude/hooks/hooks.json`, but it ignores Gemini's `BeforeTool` event with a warning, so `claude plugin validate --strict` fails on it.
+
+Check a bundle with `claude plugin validate --strict /tmp/lcb-claude`.
+
+## Sandbox profile
+
+The hooks parse shell commands, and a command can always spell a path in a way the parser misses. The Claude Code sandbox turns the policy into OS-level write denials instead, so how a Bash command names its target no longer matters.
+
+1. Install the sandbox dependencies. On Linux (Debian/Ubuntu): `sudo apt-get install bubblewrap socat`. On Fedora: `sudo dnf install bubblewrap socat`. macOS needs nothing extra.
+2. Print the profile with the copy of lcb that Claude Code will run, which must live outside the repository (for a plugin install, the bundle's `scripts/lcb.py`):
+
+   ```sh
+   python3 /abs/path/to/lcb/scripts/lcb.py --repo . sandbox-profile --harness claude --pretty
+   ```
+
+   It exits 3 with `missing_policy` when no `.lcb-policy.json` is committed at `HEAD`, `lcb_inside_repo` when that `lcb.py` is inside the repository, `foreign_git_dir` when lcb cannot find the repository's git dir without reading its `.git` file (accepted: a real `.git` directory, or a linked worktree made by `lcb worktree create`, which records it; a worktree made with plain `git worktree add` is refused; every lcb command applies the same rule), and `unsafe_lcb_path` when its path has spaces, quotes, wildcards or other characters that need shell quoting.
+3. Merge `settings` into `.claude/settings.json`: replace the `sandbox` block, and append the `permissions.deny` entries to any existing `deny` list (keep your own rules). For example, with `jq`:
+
+   ```sh
+   python3 /abs/path/to/lcb/scripts/lcb.py --repo . sandbox-profile --harness claude > /tmp/lcb-profile.json
+   jq -s '.[0] * {sandbox: .[1].settings.sandbox}
+          | .permissions.deny = ((.[0].permissions.deny // []) + .[1].settings.permissions.deny | unique)' \
+     .claude/settings.json /tmp/lcb-profile.json > /tmp/settings.json && mv /tmp/settings.json .claude/settings.json
+   ```
+
+   The deny list is read from the policy at `HEAD`. Print and merge the profile again after a reviewed commit changes `protected_paths` or `locked_tests`, or after moving lcb.
+4. Restart Claude Code and run `/sandbox`. It should show the sandbox enabled, with the two `excludedCommands` and the denied paths. In a session, `echo x > migrations/x.sql` (any protected path) must fail with a permission error from the sandbox, not from the hook.
+
+What the profile does:
+
+- `failIfUnavailable: true` and `allowUnsandboxedCommands: false`: no Bash command runs unsandboxed because the sandbox is missing or because Claude retried it with the sandbox off.
+- `permissions.deny` has one `Edit(...)` rule per `protected_paths` and `locked_tests` entry, plus `.lcb-policy.json`, `.lcb/scope.json`, `<git-dir>/lcb/**`, the git dir's `config`, `config.worktree`, `hooks/**`, `commondir` and `gitdir` where they exist when the profile is generated (a missing `hooks/` is created first, as `git init` does, so its deny stays) (also the shared git dir's and the `.git` gitfile, in a linked worktree; a missing denied path would make the Linux sandbox plant an unreadable file there and break git), and the lcb bundle that printed it (its `scripts/` and plugin hooks run outside the sandbox). Claude Code applies `Edit` deny rules to the Edit tools and as write denials for every sandboxed Bash process.
+- `excludedCommands` lists `python3 <abs lcb.py> --repo <abs repo> triage *` and `python3 <abs lcb.py> --repo <abs repo> scope *`, so an unsandboxed run only ever acts on this repository: lcb refuses a second `--repo` in any spelling (exit 3 `ambiguous_repo`). They write the state that is denied to everything else, so they must run outside the sandbox. They still go through Claude Code's permission prompt. Claude Code keeps a call sandboxed when it chains another command, adds a `cd`, or contains `$(...)`. `verify`, `guard` and `goldfish` stay sandboxed. Every lcb hint names commands with exactly this prefix, so copy them as written.
+- Hooks, `triage` and `scope` run git outside the sandbox, so they refuse a repository whose local or worktree git config has a key that can make git run a program (`core.fsmonitor`, `filter.*`, `diff.*.textconv`, `core.sshCommand`, `include.path`, ...): the CLI exits 3 `unsafe_git_config`, hooks deny and Stop blocks, each naming the `git config --unset-all` a human runs. Every git call lcb makes also forces `core.fsmonitor=false` and `core.hooksPath=/dev/null`. See `scripts/lib/README.md` for the allowlist.
+- Git reads refs through `<git-dir>/commondir` whatever `GIT_COMMON_DIR` says, so a `commondir` in the main `.git`, or a linked worktree's that does not name the main git dir, is refused before lcb's first git call and again after its last: the CLI exits 3 `unexpected_commondir`, hooks deny and Stop blocks with a reason that starts `unexpected_commondir:`, telling a human to inspect and remove the file.
+- The hooks (`hook-claude-*`) take the repository from `$CLAUDE_PROJECT_DIR`, which Claude Code sets for hooks; the payload's `cwd` only resolves relative paths, so a repository the agent creates below the project root (a nested `.git`) is never where lcb runs git. Start Claude Code at the repository root: started in a subdirectory, the agent could `git init` that directory itself. When the project directory is in no repository but the working directory is in one that uses lcb (`.lcb-policy.json` or `.lcb/` at its top), the hooks deny and block (`project_not_a_repo`).

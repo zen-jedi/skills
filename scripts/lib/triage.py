@@ -11,7 +11,7 @@ import shutil
 import stat
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -21,13 +21,16 @@ from .git_ops import (
     EXIT_OK,
     EXIT_POLICY_FAIL,
     EXIT_STOP_FOR_HUMAN,
+    WORKTREE_RECORDS,
     LcbError,
+    git_can_store,
     git_state_dir,
     head_sha,
     is_test_path,
     json_emit,
     read_regular_file,
     realpath_in_repo,
+    recheck_git_dirs,
     repo_root,
     run_git,
     write_state_file,
@@ -101,7 +104,7 @@ _TS_BRANCH_RE = re.compile(
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _normalize_rel(rel: str) -> str:
@@ -202,7 +205,7 @@ def _list_repo_and_untracked_files(
     if res_untracked.returncode == 0 and res_untracked.stdout:
         for item in res_untracked.stdout.split("\0"):
             norm = _normalize_rel(item)
-            if norm and not _is_lcb_path(norm):
+            if norm and not _is_lcb_path(norm) and git_can_store(root, item):  # not a sandbox placeholder
                 found.add(norm)
                 untracked.add(norm)
     if resolved_base and resolved_base != current_head:
@@ -416,9 +419,9 @@ def _dirty_status_paths(root: Path, *, untracked: bool = True) -> list[str]:
 
     With `untracked=False`, only tracked files that differ from HEAD (staged or not) are returned.
     """
+    # Untracked files one by one (`all`): a `dir/` entry would hide whether it holds only sandbox placeholders.
     cmd = ["-c", "core.quotePath=false", "status", "--porcelain", "-z"]
-    if not untracked:
-        cmd.append("--untracked-files=no")
+    cmd.append("--untracked-files=all" if untracked else "--untracked-files=no")
     res = run_git(root, cmd, check=True)
     raw = res.stdout
     if not raw:
@@ -439,6 +442,8 @@ def _dirty_status_paths(root: Path, *, untracked: bool = True) -> list[str]:
             idx += 1
             if orig and not _is_lcb_path(orig):
                 dirty.append(orig)
+        if status_code == "??" and not git_can_store(root, path_part):
+            continue  # an untracked sandbox placeholder git cannot store (`git_ops.git_can_store`)
         if norm and not _is_lcb_path(norm):
             dirty.append(norm)
     return dirty
@@ -1453,9 +1458,14 @@ def _read_legacy_scope(root: Path) -> dict[str, Any] | None:
         return {}
 
 
+# Kept in `<git-dir>/lcb/` beside the scope record, and not part of it.
+_NOT_SCOPE_RECORD = frozenset({WORKTREE_RECORDS, "stop_block.json"})
+
+
 def _read_record(record_dir: Path) -> tuple[bool, bytes | None, str | None]:
     """(recorded, record bytes, problem). An existing record directory without its file is a missing
-    record (tampered); only `clear_scope_record` removes the directory itself."""
+    record (tampered); only `clear_scope_record` removes the directory itself. A directory that holds only
+    `lcb worktree create`'s worktree records (and the Claude Stop record) has no scope recorded."""
     try:
         mode = record_dir.lstat().st_mode
     except FileNotFoundError:
@@ -1465,6 +1475,12 @@ def _read_record(record_dir: Path) -> tuple[bool, bytes | None, str | None]:
     if not stat.S_ISDIR(mode):
         return True, None, f"the scope record directory {record_dir} is a symlink or not a directory"
     record_file = record_dir / RECORD_FILE
+    try:
+        entries = set(os.listdir(record_dir))
+    except OSError as exc:
+        return True, None, f"the scope record {record_dir} cannot be read ({exc})"
+    if WORKTREE_RECORDS in entries and entries <= _NOT_SCOPE_RECORD:
+        return False, None, None
     try:
         return True, read_regular_file(record_file), None
     except FileNotFoundError:
@@ -1500,7 +1516,8 @@ def _current_scope_problem(root: Path, recorded: bytes) -> str | None:
 
 def _stopped_copy(root: Path, recorded: dict[str, Any] | None, why: str) -> dict[str, Any]:
     """A `stop_for_human` scope built from the recorded copy: it allows nothing and keeps the
-    recorded base_ref and targets, so a release approval is computed from what triage recorded."""
+    recorded base_ref, targets and stop criteria, so a release approval is computed from what triage
+    recorded."""
     scope = dict(recorded or {})
     scope.pop("approval", None)
     locked = scope.get("locked_test_paths")
@@ -1539,21 +1556,21 @@ def scope_state(root: Path) -> ScopeState:
 def tamper_next_step(scope: dict[str, Any]) -> str:
     """The way out of a tampered (`stop_for_human`) scope: a human-approved `scope release`.
 
-    The approval id is computed from the recorded copy's base_ref and targets.
+    The approval id is computed from the recorded copy's base_ref, targets and stop criteria.
     """
-    from .approval import approval_id  # local import: approval imports this module
+    from .approval import scope_request_id  # local import: approval imports this module
 
-    base, targets = scope.get("base_ref"), scope.get("targets")
-    if isinstance(base, str) and isinstance(targets, list) and all(isinstance(t, str) for t in targets):
+    request_id = scope_request_id(scope)
+    if request_id:
         return (
             "stop editing and ask a human: they check what changed .lcb/, sign the recorded scope's request "
-            f"(`git tag -s -m \"lcb-approve {approval_id(base, targets)}\" <tag>`), then run "
+            f"(`git tag -s -m \"lcb-approve {request_id}\" <tag>`), then run "
             "`lcb.py scope release --approval <tag>`."
         )
     return (
         "stop editing and ask a human: the record under <git-dir>/lcb/ is unusable, so "
         "`lcb.py scope release --approval <tag>` has no request to approve; they inspect it, remove "
-        "<git-dir>/lcb/ and .lcb/ by hand, and triage again."
+        "<git-dir>/lcb/ and .lcb/ by hand, and run `triage` again."
     )
 
 
@@ -1577,16 +1594,28 @@ def write_scope(root: Path, text: str, *, record: bool) -> Path:
 
 
 def clear_scope_record(root: Path) -> None:
-    """Remove `<git-dir>/lcb/` (a symlink there is unlinked, never followed)."""
+    """Remove the scope record in `<git-dir>/lcb/` (a symlink there is unlinked, never followed).
+
+    `lcb worktree create`'s worktree records stay; the directory goes when nothing else is left in it.
+    """
+    recheck_git_dirs()  # never lift a scope on git reads a planted `commondir` redirected
     record_dir = git_state_dir(root)
     try:
         mode = record_dir.lstat().st_mode
     except FileNotFoundError:
         return
-    if stat.S_ISDIR(mode):
-        shutil.rmtree(record_dir)
-    else:
+    if not stat.S_ISDIR(mode):
         record_dir.unlink()
+        return
+    for entry in os.scandir(record_dir):
+        if entry.name == WORKTREE_RECORDS and entry.is_dir(follow_symlinks=False):
+            continue
+        if entry.is_dir(follow_symlinks=False):
+            shutil.rmtree(entry.path)
+        else:
+            os.unlink(entry.path)
+    if not os.listdir(record_dir):
+        record_dir.rmdir()
 
 
 def _guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[str, Any] | None:
@@ -1630,8 +1659,9 @@ def _guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[s
             )
         raise LcbError(
             f"The active scope ({SCOPE_REL}, lane {lane!r}) is locked; re-running triage cannot lift it. "
-            "Next: a human signs the approval_request from `triage --dry-run` (`git tag -s -m "
-            "\"lcb-approve <id>\" <tag>`), then run triage again with --approval <tag>.",
+            "Next: a human signs the approval_request from `scope show` (`git tag -s -m "
+            "\"lcb-approve <id>\" <tag>`), then run `triage --approval <tag>` with the same targets and options, "
+            "so the same stop criteria fire.",
             EXIT_POLICY_FAIL,
             code="scope_locked",
             details={"lane": lane, "scope_path": SCOPE_REL},
@@ -1713,20 +1743,19 @@ def _require_current_request(
     root: Path, tag: str, request_id: str, scope_base_ref: str, stopped_scope: dict[str, Any] | None
 ) -> None:
     """Raise `approval_invalid` unless `request_id` is the current request: based on HEAD and, when a
-    `stop_for_human` scope is being replaced, equal to that scope's own request (its base_ref and targets).
+    `stop_for_human` scope is being replaced, equal to that scope's own request (its base_ref, targets
+    and stop criteria).
 
     Stops a tag signed for an older base or another target set from lifting an unrelated stop.
     """
-    from .approval import approval_id  # local import: approval imports this module
+    from .approval import scope_request_id  # local import: approval imports this module
 
     why = None
     if scope_base_ref != head_sha(root):
         why = "an approval applies only to a triage based on the current HEAD (omit --base-ref)"
-    elif stopped_scope is not None:
-        base, targets = stopped_scope.get("base_ref"), stopped_scope.get("targets")
-        valid = isinstance(base, str) and isinstance(targets, list) and all(isinstance(t, str) for t in targets)
-        if not valid or approval_id(base, targets) != request_id:
-            why = "it is not for the stopped scope's request; triage the same --targets the stop recorded"
+    elif stopped_scope is not None and scope_request_id(stopped_scope) != request_id:
+        why = ("it is not for the stopped scope's request; run `triage --targets <targets>` with the targets the "
+               "stop recorded, under the same stop criteria")
     if why is not None:
         raise LcbError(
             f"Approval tag {tag!r} is not valid: {why}.",
@@ -1773,12 +1802,7 @@ def _handle_triage(args: argparse.Namespace) -> int:
 
     # Equal to HEAD's policy unless --dry-run skipped the match check; either one turns legacy mode off.
     policy = _read_policy_at(root, scope_base_ref) or _read_policy_at(root, "HEAD")
-    request = approval_request(scope_base_ref, target_files)
-    approval = None
     replacing_stop = active_scope is not None and active_scope.get("lane") == "stop_for_human"
-    if args.approval is not None:
-        _require_current_request(root, args.approval, request["id"], scope_base_ref, active_scope if replacing_stop else None)
-        approval = verify_approval(root, policy, args.approval, request["id"])
     allow_public_api = bool(args.allow_public_api) and policy is None
     if args.allow_public_api and policy is not None:
         warnings.append(
@@ -1861,6 +1885,13 @@ def _handle_triage(args: argparse.Namespace) -> int:
         stop_criteria.append("pre_pmf")
         hard_stop = True
 
+    # The request binds the triggered stop criteria, so a signature approves exactly the stop shown.
+    request = approval_request(scope_base_ref, target_files, stop_criteria)
+    approval = None
+    if args.approval is not None:
+        _require_current_request(root, args.approval, request["id"], scope_base_ref, active_scope if replacing_stop else None)
+        approval = verify_approval(root, policy, args.approval, request["id"])
+
     # Compute impacted non-test files (targets + temporal coupling non-test partners).
     impacted_nontest: list[str] = []
     seen_nt: set[str] = set()
@@ -1941,7 +1972,7 @@ def _handle_triage(args: argparse.Namespace) -> int:
             raise LcbError(
                 "Re-running triage would loosen the active scope (" + "; ".join(loosened) + "). It may only "
                 "add locked tests, lower max_nontest_files, or set a verification_cmd where there was none. "
-                "Release the scope on a clean tree with `scope release`, then triage again.",
+                "Release the scope on a clean tree with `scope release`, then run `triage` again.",
                 EXIT_POLICY_FAIL,
                 code="scope_widening_blocked",
                 details={"loosened": loosened},
@@ -1954,7 +1985,7 @@ def _handle_triage(args: argparse.Namespace) -> int:
             raise LcbError(
                 f"allowed_paths {widening} widen the active scope {active_scope['allowed_paths']}; "
                 "re-running triage may only keep or narrow it. Release the scope on a clean tree with "
-                "`scope release`, then triage again.",
+                "`scope release`, then run `triage` again.",
                 EXIT_POLICY_FAIL,
                 code="scope_widening_blocked",
                 details={"widening": widening, "current_allowed_paths": active_scope["allowed_paths"]},

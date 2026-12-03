@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -82,6 +83,8 @@ class LcbError(Exception):
         }
         if self.details:
             payload["details"] = self.details
+        if "violations" in self.details:  # a refusal reads like the guard's own violations
+            payload["violations"] = self.details["violations"]
         return payload
 
 
@@ -107,24 +110,258 @@ def json_emit(
     out.flush()
 
 
+# Passed to every git call: lcb runs outside the sandbox (hooks, `triage`, `scope`), so repository config
+# must not make git run a program. `-c` outranks every config file.
+GIT_SAFETY_ARGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+
+# lcb runs `git` and `ssh-keygen` from fixed system directories, never from the caller's PATH: a fake
+# binary earlier on PATH could answer anything (a "not a repository", a good signature). Windows keeps
+# the PATH lookup.
+SYSTEM_BIN_PATH = os.pathsep.join(("/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"))
+
+
+def system_binary(name: str) -> str | None:
+    """Absolute path of `name` in the system directories (PATH on Windows), or None."""
+    return shutil.which(name, path=None if os.name == "nt" else SYSTEM_BIN_PATH)
+
+
+def bin_search_path() -> str:
+    """Where `system_binary` looks, for error messages."""
+    return "PATH" if os.name == "nt" else SYSTEM_BIN_PATH
+
+
+WORKTREE_RECORDS = "worktrees"  # `<common dir>/lcb/worktrees/<key>.json`: each worktree `lcb worktree create` made
+
+
+def _foreign_git_dir(top: Path, why: str) -> LcbError:
+    reason = f"lcb cannot tell which git dir belongs to {top}: {why}"
+    hint = (
+        "work in the main repository, or in a worktree made by `lcb.py worktree create <name>` (lcb recognises a "
+        "linked worktree only from the record that command writes, never from the .git file the agent can rewrite)"
+    )
+    return LcbError(f"{reason}. Next: {hint}.", EXIT_POLICY_FAIL, code="foreign_git_dir",
+                    details={"repo_root": str(top), "reason": reason, "next": hint})
+
+
+def _is_real_dir(path: Path) -> bool:
+    try:
+        return stat.S_ISDIR(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
+def _looks_like_a_git_dir(path: Path) -> bool:
+    """What git's discovery requires of a `.git` directory before using it: `HEAD`, `objects/` and `refs/`."""
+    return (path / "HEAD").is_file() and _is_real_dir(path / "objects") and _is_real_dir(path / "refs")
+
+
+def worktree_index_dir() -> Path | None:
+    """`$HOME/.local/state/lcb/worktrees`: where `lcb worktree create` notes which main git dir holds a worktree's
+    record. It is outside every repository, so an agent sandboxed to its project cannot add to it."""
+    home = os.environ.get("HOME", "")
+    return Path(home) / ".local" / "state" / "lcb" / "worktrees" if os.path.isabs(home) else None
+
+
+def worktree_key(top: Path) -> str:
+    """File name (without `.json`) of the index entry and the record for the worktree at `top` (resolved)."""
+    return hashlib.sha256(str(top).encode("utf-8")).hexdigest()[:32]
+
+
+def _read_json_file(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(read_regular_file(path).decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _recorded_worktree_git_dirs(top: Path) -> tuple[Path, Path]:
+    """(git dir, common dir) of a linked worktree `lcb worktree create` recorded; its `.git` file is never read.
+
+    The per-user index entry names the main git dir; that git dir's `lcb/worktrees` record must name the same
+    path and its admin dir `<common>/worktrees/<id>`, whose `gitdir` must name `top/.git` back (only checked:
+    a rewritten one makes lcb refuse, never choose another directory). Anything else is `foreign_git_dir`.
+    """
+    key, index = worktree_key(top), worktree_index_dir()
+    entry = _read_json_file(index / f"{key}.json") if index is not None else None
+    raw_common = entry.get("git_common_dir") if entry and entry.get("path") == str(top) else None
+    common = Path(raw_common) if isinstance(raw_common, str) and os.path.isabs(raw_common) else None
+    if common is None or not (_is_real_dir(common) and _looks_like_a_git_dir(common) and _is_real_dir(common / "lcb")):
+        raise _foreign_git_dir(top, "its .git is a file (a linked worktree), which lcb never reads, and "
+                                    "`lcb worktree create` has no record of it")
+    record = _read_json_file(common / "lcb" / WORKTREE_RECORDS / f"{key}.json")
+    raw_own = record.get("git_dir") if record and record.get("path") == str(top) else None
+    own = Path(raw_own) if isinstance(raw_own, str) else None
+    if own is None or own != common / "worktrees" / own.name or not _is_real_dir(own):
+        raise _foreign_git_dir(top, f"the worktree record under {common / 'lcb'} does not name its git dir")
+    if record.get("git_dir_id") != _dir_id(own):  # a plain `git worktree add` reusing the name gets a new dir
+        raise _foreign_git_dir(top, f"{own} is not the git dir `lcb worktree create` recorded for it")
+    try:
+        backlink = Path(read_regular_file(own / "gitdir").decode("utf-8").strip())
+    except (OSError, UnicodeDecodeError):
+        backlink = None
+    if backlink is None or not backlink.is_absolute() or backlink.resolve() != top / ".git":
+        raise _foreign_git_dir(top, f"{own / 'gitdir'} does not name {top / '.git'}")
+    return own, common
+
+
+def _dir_id(path: Path) -> str | None:
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    return f"{st.st_dev}:{st.st_ino}"
+
+
+def record_worktree(top: Path, own: Path, common: Path) -> None:
+    """Record a worktree `lcb worktree create` just made: under `<common>/lcb/worktrees` and in the index."""
+    index = worktree_index_dir()
+    if index is None:
+        raise LcbError("HOME is not an absolute path, so lcb cannot record the worktree it made", EXIT_CLI_ERROR,
+                       code="no_worktree_index", details={"path": str(top)})
+    key = worktree_key(top)
+    write_state_file(common, f"lcb/{WORKTREE_RECORDS}/{key}.json",
+                     json.dumps({"path": str(top), "git_dir": str(own), "git_dir_id": _dir_id(own)},
+                                sort_keys=True) + "\n")
+    index.mkdir(parents=True, exist_ok=True)
+    write_state_file(index, f"{key}.json", json.dumps({"path": str(top), "git_common_dir": str(common)},
+                                                      sort_keys=True) + "\n")
+
+
+def forget_worktree(top: Path, common: Path) -> None:
+    """Drop the record and index entry of a removed worktree. Best effort: a record left behind matches no
+    later worktree at that path, since it names the removed git dir's identity (`git_dir_id`)."""
+    index, key = worktree_index_dir(), worktree_key(top)
+    for path in (common / "lcb" / WORKTREE_RECORDS / f"{key}.json", *([index / f"{key}.json"] if index else [])):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def git_dirs(path: str | Path) -> tuple[Path, Path, Path] | None:
+    """(work tree, git dir, common dir) of the repository around `path`, without reading a file the agent can write.
+
+    The work tree is the nearest directory at or above `path` (resolved) holding `.git`. A real `.git`
+    directory is both git dirs; a `commondir` planted in it is never followed (`check_commondir`). A `.git`
+    file is never read either: only a worktree `lcb worktree create` recorded is recognised
+    (`_recorded_worktree_git_dirs`). Any other `.git` raises `foreign_git_dir`; None when there is no `.git`.
+    """
+    start = Path(path).resolve()
+    for top in (start, *start.parents):
+        dot_git = top / ".git"
+        try:
+            mode = dot_git.lstat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            raise _foreign_git_dir(top, f"{dot_git} cannot be read ({exc})") from exc
+        if stat.S_ISDIR(mode):
+            if not _looks_like_a_git_dir(dot_git):
+                continue  # as git's own discovery: an empty `src/.git` must not hide the repository above
+            return top, dot_git, dot_git
+        if not stat.S_ISREG(mode):
+            raise _foreign_git_dir(top, f"{dot_git} is a symlink or not a regular file")
+        return (top, *_recorded_worktree_git_dirs(top))
+    return None
+
+
+# Every (git dir, common dir) this process ran git in; `recheck_git_dirs` checks them again at the end.
+_CHECKED_GIT_DIRS: dict[tuple[Path, Path], None] = {}
+
+
+def _commondir_problem(own: Path, common: Path) -> str | None:
+    """Why `own/commondir` could send git's ref reads to another repository; None when it cannot.
+
+    Git reads refs through `<git dir>/commondir` even when `GIT_COMMON_DIR` is set. Git never writes one in a
+    main git dir, and a linked worktree's must resolve to the main git dir.
+    """
+    path = own / "commondir"
+    try:
+        if not stat.S_ISDIR(own.lstat().st_mode):
+            return f"{own} is no longer a directory"
+    except FileNotFoundError:
+        return None  # removed (e.g. by `worktree remove`): nothing left for git to follow
+    except OSError as exc:
+        return f"{own} cannot be read ({exc})"
+    if own == common:
+        return f"{path} exists, but git never writes one in a main git dir" if os.path.lexists(path) else None
+    try:
+        raw = read_regular_file(path).decode("utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"{path} is not a readable regular file ({exc})"
+    target = Path(raw) if Path(raw).is_absolute() else own / raw
+    if not raw or target.resolve() != common.resolve():
+        return f"{path} names {raw!r}, not the main git dir {common}"
+    return None
+
+
+def check_commondir(own: Path, common: Path) -> None:
+    """Refuse (exit 3 `unexpected_commondir`) a `commondir` that could redirect git's refs; else remember the pair."""
+    problem = _commondir_problem(own, common)
+    if problem is None:
+        _CHECKED_GIT_DIRS[(own, common)] = None
+        return
+    path = str(own / "commondir")
+    reason = (f"unexpected_commondir: {problem}; git follows it to read refs, so HEAD and the policy could come "
+              "from another repository")
+    hint = (
+        f"stop and ask a human to inspect {path} and remove it (in a linked worktree's git dir, write `../..` "
+        "back instead, as `git worktree add` does), then run the lcb command again"
+    )
+    violation = {"code": "unexpected_commondir", "message": reason, "path": path, "next": hint}
+    raise LcbError(f"{reason}. Next: {hint}.", EXIT_POLICY_FAIL, code="unexpected_commondir",
+                   details={"path": path, "reason": reason, "next": hint, "violations": [violation]})
+
+
+def recheck_git_dirs() -> None:
+    """Check every git dir this process ran git in once more: a `commondir` planted after the first check, while
+    git was reading, still refuses the result."""
+    for own, common in list(_CHECKED_GIT_DIRS):
+        check_commondir(own, common)
+
+
+def forget_git_dirs() -> None:
+    """Start a new lcb invocation (in-process callers run several)."""
+    _CHECKED_GIT_DIRS.clear()
+
+
 def run_git(
     repo: str | Path,
     args: Sequence[str],
     env: Mapping[str, str] | None = None,
     check: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    """Run git against ``repo`` via ``git -C <repo>`` without mutating ambient env."""
+    """Run git against ``repo`` via ``git -C <repo>`` without mutating ambient env.
+
+    Unless `env` names `GIT_DIR`, git gets `GIT_DIR`, `GIT_COMMON_DIR` and `GIT_WORK_TREE` from `git_dirs`, so
+    it never follows a `.git` file the agent can rewrite (`foreign_git_dir` when they cannot be found that way).
+    Git still reads refs through `<git dir>/commondir`, so `check_commondir` runs before every call
+    (`unexpected_commondir`). An ambient value (e.g. from a parent git hook) is never used.
+    """
     proc_env = os.environ.copy()
-    # Prevent an ambient GIT_DIR/GIT_WORK_TREE (e.g. from a parent git hook) from
-    # hijacking `-C <repo>` unless explicitly supplied in `env`.
-    if env is None or "GIT_DIR" not in env:
-        proc_env.pop("GIT_DIR", None)
-    if env is None or "GIT_WORK_TREE" not in env:
-        proc_env.pop("GIT_WORK_TREE", None)
+    for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"):
+        if env is None or key not in env:
+            proc_env.pop(key, None)
+    dirs = git_dirs(repo) if env is None or "GIT_DIR" not in env else None
+    if dirs is not None:
+        check_commondir(dirs[1], dirs[2])
+        proc_env.update(GIT_WORK_TREE=str(dirs[0]), GIT_DIR=str(dirs[1]), GIT_COMMON_DIR=str(dirs[2]))
+    # An allowlisted `extensions.partialClone` would make a read of a missing object fetch through a remote
+    # helper taken from PATH. Git >= 2.44 honours this; lcb never needs a lazy fetch.
+    proc_env.setdefault("GIT_NO_LAZY_FETCH", "1")
     if env is not None:
         proc_env.update(env)
 
-    cmd = ["git", "-C", str(repo), *args]
+    git = system_binary("git")
+    if git is None:
+        raise LcbError(
+            f"git executable not found in {bin_search_path()}",
+            EXIT_MISSING_BINARY,
+            code="missing_binary",
+            details={"binary": "git", "searched": bin_search_path()},
+        )
+    cmd = [git, *GIT_SAFETY_ARGS, "-C", str(repo), *args]
     try:
         proc = subprocess.run(
             cmd,
@@ -137,10 +374,10 @@ def run_git(
         )
     except FileNotFoundError as exc:
         raise LcbError(
-            "git executable not found in PATH",
+            f"git executable could not run from {git}",
             EXIT_MISSING_BINARY,
             code="missing_binary",
-            details={"binary": "git"},
+            details={"binary": "git", "searched": bin_search_path()},
         ) from exc
 
     if check and proc.returncode != 0:
@@ -207,6 +444,24 @@ def resolve_git_index(repo: str | Path) -> Path | None:
     return resolved if resolved.exists() else None
 
 
+def git_can_store(root: Path, rel: str) -> bool:
+    """Whether git can store `root/rel`: a regular file, a symlink or a directory (e.g. a nested repository).
+
+    Inside the Linux sandbox a denied path that does not exist is a character device (`/dev/null` bound over an
+    empty file, e.g. `.bash_profile`): git lists it as untracked, but `git add` fails on it. Every untracked list
+    lcb builds leaves such a path out. A path that is gone counts as storable; git decides then. So does a name
+    with U+FFFD: `run_git` decodes git's output with `errors="replace"`, so it may name another file (an agent's
+    FIFO called `x\ufffd.py` must not hide the untracked `x\xff.py` git listed).
+    """
+    if "\ufffd" in rel:
+        return True
+    try:
+        mode = os.lstat(Path(root) / rel).st_mode
+    except OSError:
+        return True
+    return stat.S_ISREG(mode) or stat.S_ISLNK(mode) or stat.S_ISDIR(mode)
+
+
 def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
     """Compute working-tree OID without mutating the repository's real git index.
 
@@ -231,13 +486,20 @@ def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
         if exclude_lcb and run_git(root, ["check-ignore", "-q", ".lcb"]).returncode != 0:
             add_args.append(":!.lcb")
         # Untracked files are listed against the real index, before `add` stages them.
-        caches = [
+        untracked = [
             rel
             for rel in run_git(
                 root, ["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "-z"], check=True
             ).stdout.split("\0")
-            if rel and is_tool_cache_file(rel)
+            if rel
         ]
+        caches = [rel for rel in untracked if is_tool_cache_file(rel)]
+        unstorable = [rel for rel in untracked if not git_can_store(root, rel)]
+        if unstorable:  # never handed to `git add`, which fails on them ("can only add regular files")
+            add_spec = Path(tmpdir) / "add-pathspec"
+            specs = [*add_args[3:], *(f":(exclude,literal){rel}" for rel in unstorable)]
+            add_spec.write_text("".join(f"{spec}\0" for spec in specs), encoding="utf-8")
+            add_args = ["add", "-A", f"--pathspec-from-file={add_spec}", "--pathspec-file-nul"]
         run_git(root, add_args, env=git_env, check=True)
         if caches:
             spec_file = Path(tmpdir) / "tool-caches"
@@ -354,6 +616,7 @@ def write_state_file(base: Path, rel: str, text: str) -> Path:
     directory and renamed over the target, so a link planted at the last moment is replaced, never
     followed. With `dir_fd` support (POSIX) each directory is opened with `O_NOFOLLOW`.
     """
+    recheck_git_dirs()  # state computed from git reads is never written after a planted `commondir`
     parts = PurePosixPath(rel).parts
     if not parts or any(p in ("", ".", "..", "/") for p in parts):
         raise LcbError(f"Invalid state path: {rel}", EXIT_CLI_ERROR, code="invalid_path", details={"path": rel})
