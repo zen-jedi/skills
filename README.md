@@ -115,6 +115,14 @@ Every `run` command prints a `status`, derived from `next` and the state each ti
 
 The checkpoint under `refs/worktree/lcb-runs/<id>` belongs to this worktree. Each publication records the normalized plan, policy version, owner, remaining claims and evidence in a single Git journal commit. Its first parent pins the integrated source revision once one exists. The target branch and other worktrees keep their own refs and indexes. Use `--id NAME` on all three commands for a separate run. [Run and plan schema](schemas/run.schema.json)
 
+### Map a snapshot for review
+
+`python3 scripts/lcb.py --repo /path/to/project review start --ref HEAD` prints a JSON map. Save the returned `sha` and pass it to `--ref` to reproduce the map with the same LCB version, Python runtime and available Git history. Output goes to stdout. For a limited survey, add `--budget 20`. The budget counts the supported source files (Python, JavaScript and TypeScript within the size limit) whose evidence the map reports, parse failures included. The inventory still names every tracked path, and `remaining` lists files deferred by the budget. Deferred files carry no evidence, and edges found in them are left out.
+
+Each area carries its Git object ID, package, status, reason, and incoming consumers found in the snapshot. The Python analyzer records candidate calls, literal handler registrations, dynamic dispatch, and queue handoffs with source lines. A handoff links two called functions when their queue operations use positional parameters and the caller passes the same named argument. Runtime routing, mutable registrations and outside callers require further investigation. JavaScript and TypeScript files have import-level coverage, including committed relative dependencies. Other languages, submodules, symlinks and sources larger than 1 MiB have explicit coverage boundaries.
+
+Every area's `priority` comes from a static pass over the whole snapshot, whatever the budget: impact signals (entrypoint, queue, dynamic dispatch, registry, storage), distinct neighbouring files and uncertainty. Churn is not part of it. Areas are sorted by descending priority, then by descending touches within the last 64 first-parent commits, then by path, and the budget is spent in that order. A scarce budget therefore reads a cold handler on the critical chain before a frequently edited file with no signals. To reproduce the delivery-chain check, run `python -m pytest -q tests/scenarios/test_review_start.py`.
+
 ### Exit Codes
 
 | Code | Meaning |
