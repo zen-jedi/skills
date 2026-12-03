@@ -60,7 +60,7 @@ def test_repo_adapters_are_thin_and_contain_zero_copied_skills() -> None:
     assert "${CLAUDE_PLUGIN_ROOT}/scripts/lcb.py" in zc_stop["args"]
     assert "hook-zcode-stop" in zc_stop["args"]
 
-    # Claude plugin: manifest plus command hooks on hook-claude-*; still UNVERIFIED in adapter docs.
+    # Claude plugin: manifest plus command hooks on hook-claude-*; verified live, so the docs drop UNVERIFIED.
     cl_manifest = json.loads(
         (adapters_dir / "claude" / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")
     )
@@ -80,7 +80,8 @@ def test_repo_adapters_are_thin_and_contain_zero_copied_skills() -> None:
     assert cl_stop["type"] == "command"
     assert cl_stop["command"] == 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/lcb.py" guard --mode hook-claude-stop'
     cl_readme = (adapters_dir / "claude" / "README.md").read_text(encoding="utf-8")
-    assert "UNVERIFIED" in cl_readme
+    assert "UNVERIFIED" not in cl_readme
+    assert "v2.1.335" in cl_readme
 
 
 def test_validate_rejects_forked_skill_md_and_duplicated_prose_in_adapters(
@@ -198,12 +199,11 @@ def test_pack_stages_all_adapters_preserving_canonical_skill_hashes(
     assert list((zc_out / "adapters").rglob("SKILL.md")) == []
 
     cl_out = tmp_path / "dist-claude"
-    assert run_lcb("--repo", str(repo), "pack", "--target", "claude", "--output", str(cl_out)).returncode != EXIT_OK
-    cl_res = run_lcb(
-        "--repo", str(repo), "pack", "--target", "claude", "--output", str(cl_out), "--allow-unverified"
-    )
+    cl_res = run_lcb("--repo", str(repo), "pack", "--target", "claude", "--output", str(cl_out))
     assert cl_res.returncode == EXIT_OK, cl_res.stdout
-    assert json.loads(cl_res.stdout)["unverified"] is True
+    cl_payload = json.loads(cl_res.stdout)
+    assert cl_payload["unverified"] is False
+    assert cl_payload["verification_status"] == "probed"
     assert (cl_out / ".claude-plugin" / "plugin.json").read_bytes() == (
         repo / "adapters" / "claude" / ".claude-plugin" / "plugin.json"
     ).read_bytes()

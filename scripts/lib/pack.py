@@ -74,8 +74,8 @@ _EXCLUDED_BUNDLE_SEGMENTS = frozenset(
     {"tests", "dist", ".lcb", ".git", "__pycache__", ".pytest_cache", ".venv", "node_modules"}
 )
 
-_PROBED_TARGETS = frozenset({"bare", "antigravity", "gemini", "opencode", "zcode"})
-_UNVERIFIED_TARGETS = frozenset({"claude", "codex", "all"})
+_PROBED_TARGETS = frozenset({"bare", "antigravity", "gemini", "opencode", "zcode", "claude"})
+_UNVERIFIED_TARGETS = frozenset({"codex", "all"})
 
 # Known installed skill names across local host plugins/builtins for optional collision guard.
 BUILTIN_COLLISION_SKILLS = frozenset(
