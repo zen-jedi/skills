@@ -83,6 +83,35 @@ def test_a_planted_graft_changes_no_parent_run_git_sees(tmp_path: Path) -> None:
     assert res.stdout.strip() == parent and "graft" not in res.stderr, res
 
 
+def test_a_callers_shallow_file_changes_nothing_run_git_sees(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _repo(tmp_path)
+    (repo / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "commit", "-qam", "two"], check=True, capture_output=True)
+    parent = git_ops.run_git(repo, ["rev-parse", "HEAD~1"], check=True).stdout.strip()
+    head = git_ops.run_git(repo, ["rev-parse", "HEAD"], check=True).stdout.strip()
+    shallow = tmp_path / "shallow"
+    shallow.write_text(f"{head}\n", encoding="utf-8")  # HEAD as a shallow boundary: no parents
+    plain = subprocess.run(["git", "-C", str(repo), "rev-list", "--count", "HEAD"], capture_output=True, text=True,
+                           env={**os.environ, "GIT_SHALLOW_FILE": str(shallow)}, check=True)
+    assert plain.stdout.strip() == "1"  # git itself honours the variable
+    monkeypatch.setenv("GIT_SHALLOW_FILE", str(shallow))
+    seen = _spy(monkeypatch, git_ops)
+    assert git_ops.run_git(repo, ["rev-list", "--count", "HEAD"], check=True).stdout.strip() == "2"
+    assert git_ops.run_git(repo, ["rev-parse", "HEAD~1"], check=True).stdout.strip() == parent
+    git_ops.run_git(repo, ["rev-parse", "HEAD"], env={"GIT_SHALLOW_FILE": str(shallow)})
+    assert all("GIT_SHALLOW_FILE" not in env for _, env in seen)  # neither from the caller nor from `env`
+
+
+def test_approval_verify_tag_drops_a_shallow_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lib import approval
+
+    seen = _spy(monkeypatch, approval, fake=True)
+    monkeypatch.setenv("GIT_SHALLOW_FILE", str(tmp_path / "shallow"))
+    with pytest.raises(LcbError):
+        approval._verify_signature(tmp_path, "0" * 40, ["h@x ssh-ed25519 AAAA"], "t", "id")
+    assert "GIT_SHALLOW_FILE" not in seen[-1][1]
+
+
 def test_verify_commands_do_not_get_a_graft_file(tmp_path: Path, run_lcb: Runner) -> None:
     repo = _repo(tmp_path)
     out_file = tmp_path / "env.txt"

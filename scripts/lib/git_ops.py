@@ -122,6 +122,10 @@ GIT_SAFETY_ARGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null
 # (`verify_commands`, `ci_commands`) do not get it (`without_graft_env`).
 GIT_GRAFT_ENV = {"GIT_GRAFT_FILE": os.devnull}
 
+# Removed from the environment of every git process lcb starts: git reads `GIT_SHALLOW_FILE` in place of
+# `<git-dir>/shallow`, so a caller's value would cut history short without the file `check_shallow` looks for.
+GIT_ENV_UNSET = ("GIT_SHALLOW_FILE",)
+
 # lcb runs `git` and `ssh-keygen` from fixed system directories, never from the caller's PATH: a fake
 # binary earlier on PATH could answer anything (a "not a repository", a good signature). Windows keeps
 # the PATH lookup.
@@ -391,7 +395,8 @@ def run_git(
     it never follows a `.git` file the agent can rewrite (`foreign_git_dir` when they cannot be found that way).
     Git still reads refs through `<git dir>/commondir`, so `check_commondir` runs before every call
     (`unexpected_commondir`, and `unexpected_shallow` outside `guard --mode ci`). An ambient value (e.g. from a
-    parent git hook) is never used. `GIT_GRAFT_ENV` is set last, over `env` and the caller's environment.
+    parent git hook) is never used. `GIT_GRAFT_ENV` is set last, over `env` and the caller's environment, and
+    `GIT_ENV_UNSET` (`GIT_SHALLOW_FILE`) is removed from both.
     """
     proc_env = os.environ.copy()
     for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"):
@@ -407,6 +412,8 @@ def run_git(
     if env is not None:
         proc_env.update(env)
     proc_env.update(GIT_GRAFT_ENV)
+    for key in GIT_ENV_UNSET:
+        proc_env.pop(key, None)
 
     git = system_binary("git")
     if git is None:
