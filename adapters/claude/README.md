@@ -44,6 +44,8 @@ The hooks parse shell commands, and a command can always spell a path in a way t
    ```
 
    The deny list is read from the policy at `HEAD`. Print and merge the profile again after a reviewed commit changes `protected_paths` or `locked_tests`, or after moving lcb.
+
+   Commit `.claude/settings.json` before running `triage`. The sandbox denies that file to the agent, but an uncommitted change to it during an active scope is still a change outside the scope, so the Stop hook blocks with `out_of_scope: .claude/settings.json`. Re-merging the profile while a scope is active shows up the same way; after the scope is released, commit the merged file.
 4. Restart Claude Code and run `/sandbox`. It should show the sandbox enabled, with the two `excludedCommands` and the denied paths. In a session, `echo x > migrations/x.sql` (any protected path) must fail with a permission error from the sandbox, not from the hook.
 
 What the profile does:
