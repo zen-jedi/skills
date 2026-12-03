@@ -126,3 +126,4 @@ One line each: date, unit, what, why it was not done now.
 - 2026-12-03 P3.U2 review: `LCB_CRASH_AT`/`LCB_TEST_HOOKS` still reach `tsc` (scripts/lib/ground.py) and `ssh-keygen` (scripts/lib/approval.py); the spec's list leaves them out, but "every command it runs" read literally would include them.
 - 2026-12-03 P3.U2 review: run `_save` checks the observed branch tip in the update-ref transaction but not that HEAD is still on that branch (spec asks only for the branch check).
 - 2026-12-03 P3.U2 review: a loaded run `state.json` is checked only for `schema_version`, not against run.schema.json, so a hand-edited checkpoint fails with an internal error instead of a clean refusal.
+- 2026-12-03 P3.U4: the U4 commit was not pushed, so no CI run exists yet; once CI runs it, record in a follow-up commit the 'Probe bubblewrap' line and the collected/passed/skipped counts of tests/acceptance/phase3/test_u4_findings.py (spec P3.U4, *CI*).

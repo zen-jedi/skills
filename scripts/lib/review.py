@@ -295,11 +295,11 @@ def _analyse(root, path, oid, files, packages, area):
     return scan.edges
 
 
-def _review(args):
-    root = repo_root(args.repo)
-    if args.budget is not None and args.budget < 0:
+def snapshot_map(root, ref, budget=None):
+    """Map the committed snapshot `ref` resolves to; `review start`, `goldfish pack --ref` and `review check` share it."""
+    if budget is not None and budget < 0:
         raise LcbError("Budget must be nonnegative", EXIT_CLI_ERROR, code="invalid_review_budget")
-    sha, entries, history = _snapshot(root, args.ref)
+    sha, entries, history = _snapshot(root, ref)
     files = set(entries)
     manifests = _collect_manifest_dirs(list(files))
     packages = {p: _find_package_root(root, p, manifest_dirs=manifests) for p in files}
@@ -361,7 +361,7 @@ def _review(args):
     for area in ordered:
         if area["path"] not in analysable:
             continue
-        if args.budget is None or inspected < args.budget:
+        if budget is None or inspected < budget:
             inspected += 1
         else:
             area.update(status="deferred", reason="budget_exhausted", evidence=[])
@@ -376,29 +376,32 @@ def _review(args):
     for area in ordered:
         area["consumers"] = sorted(consumers[area["path"]])
 
-    json_emit(
-        dict(
-            ok=True,
-            schema_version="1.0",
-            sha=sha,
-            status="partial" if remaining else "inventoried",
-            budget=args.budget,
-            inspected=inspected,
-            remaining=remaining,
-            packages=sorted(roots),
-            areas=ordered,
-            edges=sorted(edges, key=lambda e: (e["path"], e["line"], e["kind"], e["target"])),
-        ),
-        pretty=args.pretty,
+    return dict(
+        ok=True,
+        schema_version="1.0",
+        sha=sha,
+        status="partial" if remaining else "inventoried",
+        budget=budget,
+        inspected=inspected,
+        remaining=remaining,
+        packages=sorted(roots),
+        areas=ordered,
+        edges=sorted(edges, key=lambda e: (e["path"], e["line"], e["kind"], e["target"])),
     )
+
+
+def _review(args):
+    json_emit(snapshot_map(repo_root(args.repo), args.ref, args.budget), pretty=args.pretty)
     return 0
 
 
 def register_subparsers(subparsers):
     parser = subparsers.add_parser("review", help="Survey a committed snapshot")
-    start = parser.add_subparsers(dest="operation", required=True).add_parser(
-        "start", help="Map review areas and edges"
-    )
+    actions = parser.add_subparsers(dest="operation", required=True)
+    from .findings import register_check
+
+    register_check(actions)
+    start = actions.add_parser("start", help="Map review areas and edges")
     start.add_argument("--ref", required=True, help="Git revision to resolve once")
     start.add_argument("--budget", type=int, help="Maximum source files to inspect")
     start.set_defaults(func=_review)

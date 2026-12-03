@@ -34,6 +34,21 @@ jobs:
       - name: Validate
         run: python scripts/lcb.py --repo . validate --strict --require-skills --builtin-collisions
 
+      - name: Install bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap
+
+      - name: Probe bubblewrap
+        # The same probe as the U4 tests' bwrap_works(). It reports; it never fails the job.
+        run: |
+          if bwrap --unshare-all --ro-bind / / /bin/true; then
+            msg="bwrap --unshare-all works: P3.U4's isolated cases run"
+            echo "::notice::$msg"
+          else
+            msg="bwrap --unshare-all fails on this runner (no unprivileged user namespaces): P3.U4's isolated cases skip"
+            echo "::warning::$msg"
+          fi
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Test
         # Like the local Stop hook: everything outside tests/acceptance, plus the acceptance file of
         # every unit ever ticked in docs/PROGRESS.md (unticking a unit does not drop its tests).
@@ -64,4 +79,4 @@ jobs:
               base+=("$p")
             fi
           done
-          HOME="$(mktemp -d)" python -m pytest -q -p no:cacheprovider "${base[@]}" "${acceptance[@]}"
+          HOME="$(mktemp -d)" python -m pytest -q -rs -p no:cacheprovider "${base[@]}" "${acceptance[@]}"

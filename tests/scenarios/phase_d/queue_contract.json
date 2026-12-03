@@ -1,0 +1,55 @@
+{
+  "sha": "3e88e0c9786ce76a602299dd99ee495b24236c20",
+  "cases": [
+    {
+      "id": "reads",
+      "contract": "One distinct event ID changes its stream counter once",
+      "cause": "Duplicate ID reaches record_read after lost acknowledgement",
+      "component": "worker.py::record_read",
+      "claim": "A redelivery increments reads twice",
+      "impact": "The stream counter would overstate distinct events",
+      "argv": [
+        "python3",
+        "-B",
+        "api.py",
+        "reads",
+        "review-42",
+        "2"
+      ],
+      "expected": [
+        1,
+        1
+      ],
+      "counterexample": [
+        1,
+        2
+      ],
+      "entry": "api.py::submit"
+    },
+    {
+      "id": "stars",
+      "contract": "One distinct event ID changes its stream counter once",
+      "cause": "Duplicate ID reaches record_star after lost acknowledgement",
+      "component": "worker.py::record_star",
+      "claim": "A redelivery increments stars twice",
+      "impact": "The stream counter would overstate distinct events",
+      "argv": [
+        "python3",
+        "-B",
+        "api.py",
+        "stars",
+        "review-42",
+        "2"
+      ],
+      "expected": [
+        1,
+        1
+      ],
+      "counterexample": [
+        1,
+        2
+      ],
+      "entry": "api.py::submit"
+    }
+  ]
+}

@@ -1,0 +1,182 @@
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import jsonschema
+import pytest
+from test_review_start import checkout, snapshot
+
+from conftest import LCB_ENTRYPOINT, REPO_ROOT, git_run
+
+FIXTURE = Path(__file__).parent / "phase_d"
+SCHEMA = json.loads((REPO_ROOT / "schemas/review_finding.schema.json").read_text())
+
+
+def cli(repo, *args, rc=0):
+    p = subprocess.run(
+        [sys.executable, str(LCB_ENTRYPOINT), "--repo", str(repo), *map(str, args)], capture_output=True, timeout=45
+    )
+    assert p.returncode == rc, (p.stdout, p.stderr)
+    return json.loads(p.stdout)
+
+
+def check(repo, dest, contract=FIXTURE / "queue_contract.json", reviewer=FIXTURE / "queue_reviewer.py", *extra, rc=0):
+    r = cli(
+        repo,
+        "review",
+        "check",
+        "--ref",
+        "HEAD",
+        "--contract",
+        contract,
+        "--reviewer",
+        reviewer,
+        "--output",
+        dest,
+        *extra,
+        rc=rc,
+    )
+    assert r == json.loads((dest / "report.json").read_text())
+    for finding in r["findings"]:
+        jsonschema.validate(finding, SCHEMA)
+    return r
+
+
+@pytest.fixture
+def sandbox():
+    bwrap = shutil.which("bwrap")
+    if (
+        not bwrap
+        or subprocess.run([bwrap, "--unshare-all", "--ro-bind", "/", "/", "/bin/true"], capture_output=True).returncode
+    ):
+        pytest.skip("This host cannot create a bubblewrap namespace")
+
+
+def change_contract(dest, sha, mutate=lambda cases: None):
+    data = json.loads((FIXTURE / "queue_contract.json").read_text())
+    data["sha"] = sha
+    mutate(data["cases"])
+    dest.write_text(json.dumps(data))
+    return dest
+
+
+def test_independent_delivery_check_and_saved_failure(tmp_path, sandbox):
+    repo, sha = snapshot(tmp_path)
+    # The checked-out sources and the staged version deliberately disagree with the snapshot.
+    (repo / "worker.py").write_text("raise RuntimeError('wrong tree')")
+    git_run(repo, "add", "worker.py")
+    (repo / "worker.py").write_text("dirty")
+    before = checkout(repo)
+    bundle = cli(repo, "goldfish", "pack", "--ref", sha)
+    dest = tmp_path / "report"
+    result = check(repo, dest, change_contract(tmp_path / "input.json", sha))
+    assert result["sha"] == sha and result["status"] == "complete"
+    assert bundle == json.loads((dest / "snapshot.json").read_text())
+    reads, stars = [f["cases"][0] for f in result["findings"]]
+    assert (reads["status"], reads["evidence"]["output"]) == ("defect", [1, 2])
+    assert (stars["status"], stars["evidence"]["output"]) == ("guarded", [1, 1])
+    for case, anchor in ((reads, 10), (stars, 14)):
+        assert [(c["path"], c["line"]) for c in case["support"][0]["citations"]] == [
+            ("api.py", 11),
+            ("delivery.py", 8),
+            ("worker.py", anchor),
+        ]
+    assert "output" not in json.loads((dest / "reviewer.json").read_text())["output"]["proposals"][0]
+    replay = list(reads["evidence"]["replay"])
+    replay[replay.index("contract.json")] = dest / "contract.json"
+    assert cli(repo, *replay, rc=3)["evidence"]["output"] == [1, 2]
+    assert checkout(repo) == before
+
+
+def test_reversed_guards_flip_verdicts(tmp_path, sandbox):
+    repo, _ = snapshot(tmp_path)
+    worker = repo / "worker.py"
+    text = worker.read_text().replace(
+        "    if event_id in state.star_ids:",
+        '    state.counts["stars"] += 1\n\n\ndef unused(state, event_id):\n    if event_id in state.star_ids:',
+    )
+    text = text.replace(
+        '    state.counts["reads"] += 1',
+        '    if event_id in state.star_ids:\n        return\n    state.star_ids.add(event_id)\n    state.counts["reads"] += 1',
+    )
+    worker.write_text(text)
+    git_run(repo, "commit", "-qam", "Move duplicate guard")
+    contract = change_contract(tmp_path / "input.json", git_run(repo, "rev-parse", "HEAD").stdout.strip())
+    result = check(repo, tmp_path / "result", contract)
+    assert [(f["status"], f["cases"][0]["evidence"]["output"]) for f in result["findings"]] == [
+        ("guarded", [1, 1]),
+        ("defect", [1, 2]),
+    ]
+
+
+def test_unavailable_or_stale_leaves_hypotheses(tmp_path):
+    repo, sha = snapshot(tmp_path)
+    path = change_contract(tmp_path / "input.json", sha)
+    missing = check(repo, tmp_path / "unavailable", path, tmp_path / "missing", rc=3)
+    assert "reviewer_unavailable" in missing["problems"]
+    change_contract(path, "0" * 40)
+    stale = check(repo, tmp_path / "stale", path, rc=3)
+    assert "stale_contract" in stale["problems"]
+    assert all(f["status"] == "hypothesis" for f in stale["findings"])
+
+
+def test_timeout_missing_evidence_and_immutable_source(tmp_path, sandbox):
+    repo, sha = snapshot(tmp_path)
+    contract = change_contract(tmp_path / "input.json", sha)
+    reviewer = tmp_path / "observer.py"
+    reviewer.write_text("import time; time.sleep(5)")
+    slow = check(repo, tmp_path / "slow", contract, reviewer, "--timeout", "0.5", rc=3)
+    assert "timeout" in slow["problems"]
+    reviewer.write_text("from pathlib import Path\nPath('worker.py').write_text('changed')\n")
+    denied = check(repo, tmp_path / "denied", contract, reviewer, rc=3)
+    assert "process_failed" in denied["problems"]
+    assert "Read-only file system" in (tmp_path / "denied/reviewer.json").read_text()
+    reviewer.write_text(
+        'import json,sys\nr=json.load(sys.stdin);print(json.dumps({"sha":r["snapshot"]["sha"],"proposals":[{"case":"reads","citations":["worker.py:900"]}]}))'
+    )
+    empty = check(repo, tmp_path / "empty", contract, reviewer, rc=3)
+    assert all(not f["cases"][0]["support"] for f in empty["findings"])
+
+
+def test_architecture_requires_observed_dependency_and_combines_duplicates(tmp_path, sandbox):
+    repo, sha = snapshot(tmp_path)
+    edge = dict(kind="imports", source="delivery.py", target="worker.py")
+
+    def architecture(cases):
+        for case in cases:
+            for key in ("argv", "expected", "counterexample", "entry"):
+                del case[key]
+            case.update(
+                component="worker.py",
+                contract="Delivery must depend only on the handler interface",
+                cause="Direct import of concrete worker",
+                claim="Delivery imports worker",
+                forbid_edge=edge,
+            )
+
+    contract = change_contract(tmp_path / "input.json", sha, architecture)
+    reviewer = tmp_path / "observer.py"
+    reviewer.write_text(
+        'import json,sys\nr=json.load(sys.stdin)\ne=next(e for e in r["snapshot"]["edges"] if e["kind"]=="imports" and e["source"]=="delivery.py")\nprint(json.dumps({"sha":r["snapshot"]["sha"],"proposals":[{"case":c["id"],"trace":[e],"citations":["delivery.py:3","worker.py:20"]} for c in r["cases"]]}))'
+    )
+    r = check(repo, tmp_path / "arch", contract, reviewer)
+    (finding,) = r["findings"]
+    assert len(finding["cases"]) == 2 and finding["status"] == "defect"
+    proof = finding["cases"][0]["evidence"]
+    assert proof["rule"] == finding["contract"] and proof["dependency"]["source"] == "delivery.py"
+
+
+def test_unrecognized_output_and_failed_probe_are_inconclusive(tmp_path, sandbox):
+    repo, sha = snapshot(tmp_path)
+
+    def commands(cases):
+        cases[0]["argv"] = ["python3", "-c", "print('[0, 0]')"]
+        cases[1]["argv"] = ["python3", "-c", "print('[1, 1]'); raise SystemExit(1)"]
+
+    contract = change_contract(tmp_path / "unexpected.json", sha, commands)
+    result = check(repo, tmp_path / "partial", contract, rc=3)
+    assert [f["status"] for f in result["findings"]] == ["hypothesis", "hypothesis"]
+    assert result["findings"][0]["cases"][0]["evidence"]["output"] == [0, 0]
+    assert result["findings"][1]["cases"][0]["evidence"]["error"] == "process_failed"

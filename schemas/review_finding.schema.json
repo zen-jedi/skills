@@ -1,0 +1,184 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lcb.local/schemas/review_finding.schema.json",
+  "title": "Evidence for findings with a common contract and cause",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "sha",
+    "contract",
+    "cause",
+    "status",
+    "cases"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "sha": {
+      "type": "string",
+      "pattern": "^([a-f0-9]{40}|[a-f0-9]{64})$"
+    },
+    "contract": {
+      "type": "string",
+      "minLength": 1
+    },
+    "cause": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "$ref": "#/$defs/status"
+    },
+    "cases": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "component",
+          "claim",
+          "impact",
+          "status",
+          "support",
+          "evidence"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "component": {
+            "type": "string"
+          },
+          "claim": {
+            "type": "string"
+          },
+          "impact": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/$defs/status"
+          },
+          "support": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "citations",
+                "trace"
+              ],
+              "properties": {
+                "citations": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "path",
+                      "line",
+                      "text"
+                    ],
+                    "properties": {
+                      "path": {
+                        "type": "string"
+                      },
+                      "line": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "text": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "trace": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "source",
+                      "target",
+                      "kind",
+                      "path",
+                      "line"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "evidence": {
+            "type": "object",
+            "minProperties": 1
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "status": {
+                  "enum": [
+                    "defect",
+                    "guarded"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "support": {
+                  "minItems": 1
+                },
+                "evidence": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "argv",
+                        "exit_code",
+                        "output",
+                        "expected",
+                        "counterexample"
+                      ],
+                      "properties": {
+                        "exit_code": {
+                          "const": 0
+                        }
+                      }
+                    },
+                    {
+                      "required": [
+                        "rule",
+                        "dependency"
+                      ],
+                      "properties": {
+                        "dependency": {
+                          "type": "object",
+                          "required": [
+                            "source",
+                            "target",
+                            "kind"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "status": {
+      "enum": [
+        "hypothesis",
+        "defect",
+        "guarded"
+      ]
+    }
+  }
+}
