@@ -133,7 +133,7 @@ Inside the Linux sandbox, a denied path that does not exist shows up as `/dev/nu
 - `RUFF_CACHE_DIR` set to a fresh empty directory outside the repository;
 - `MYPY_CACHE_DIR` set to another fresh empty directory outside the repository.
 
-They sit next to P1.U4's `PYTHONPYCACHEPREFIX`, and lcb removes them all when the command ends. A cache in the tree is therefore never read, and none is written into it. `invalid_tmpdir` applies to these directories as it does to the bytecode one. lcb does not inspect the argv, so the variables also reach wrapped runners (`uv run ruff ...`). A cache directory named on the command line (a `verify_commands` entry with `--cache-dir`) wins, but that entry is a human-reviewed policy. A cache directory set in the change's own `pyproject.toml`/`mypy.ini` shows in the diff (see Known limits).
+They sit next to P1.U4's `PYTHONPYCACHEPREFIX`, and lcb removes them all when the command ends. A cache in the tree is therefore never read, and none is written into it. `invalid_tmpdir` applies to these directories as it does to the bytecode one. lcb does not inspect the argv, so the variables also reach wrapped runners (`uv run ruff ...`). A cache directory named on the command line (a `verify_commands` entry with `--cache-dir`) wins, but that entry is a human-reviewed policy. `MYPY_CACHE_DIR` takes precedence over `cache_dir` in the repository's mypy config (checked with mypy on 2026-12-03). A `cache-dir` set in the change's own ruff config shows in the diff (see Known limits).
 
 **May touch.** `scripts/lib/ci_guard.py`, `scripts/lib/guard.py`, `scripts/lib/README.md`, `SUPPORT.md`, `tests/unit/`.
 
@@ -147,7 +147,7 @@ They sit next to P1.U4's `PYTHONPYCACHEPREFIX`, and lcb removes them all when th
 - **Placeholder handling outside the tree hash** (FOLLOWUPS "`ground.py` ... lists untracked files" and "`worktree._count_dirty_excluding_lcb`"): these are false blocks, not holes. They could reuse U3's placeholder test later.
 - **`approval.py:_verify_signature` git-dir discovery in linked worktrees** (FOLLOWUPS "P1.U3 (fix): `approval.py:_verify_signature` runs `git verify-tag` with git's own discovery"): U2 touches that call only for `GIT_GRAFT_FILE`.
 - **Non-Claude hook modes with a `cwd` outside every repository**, the hook-replay `compare` path noise, the Stop record without a scope, submodule work trees (`foreign_git_dir`), `goldfish.py`'s prose hint, `schemas/guard_result.schema.json` modes, and the shell-parsing and pytest-model gaps (B4.x, B6.x, B8.x): these stay as recorded in FOLLOWUPS.
-- **A read-only `.git` inside the sandbox** (FOLLOWUPS "Claude Code mounts the whole `.git` read-only"): this is not yet confirmed for `verify`. See the human checks and the open question below.
+- **A read-only `.git` inside the sandbox** (FOLLOWUPS "Claude Code mounts the whole `.git` read-only"): checked live on 2026-12-03, a sandboxed `git add` of a new file wrote its object and staged it. `compute_tree_hash` therefore needs no temporary object directory.
 
 ## Human checks for the exit
 
@@ -155,20 +155,13 @@ In a throwaway repository, with a fresh `pack --target claude` bundle and Claude
 
 1. Use a policy with `protected_paths: ["*.sql"]` and a committed `root.sql`. Print and merge the profile, and confirm that `warnings` names `*.sql`. Inside the sandbox, `python3 -c "open('root.sql','w')"` must fail with `Read-only file system`. The same write to a new `new.sql` succeeds, which is the warned limit.
 2. Plant `.git/info/grafts` that gives `HEAD` a fake parent, then run `python3 <lcb> --repo . guard --mode ci` (no `--base-ref`). The protected change in `HEAD` must still be reported. Plant `.git/shallow` and confirm that the hooks deny with `unexpected_shallow`.
-3. On a fresh clone (no `.lcb/`), print the profile and confirm that `.lcb/` now exists and `git status` is unchanged. Start Claude Code and run a sandboxed `python3 <lcb> --repo . verify -- <policy pytest command>` before any `triage`. The receipt must be written. Repeat it with an uncommitted edit to a source file (a new blob), which also shows whether `git add` inside `compute_tree_hash` can write objects under a read-only `.git`.
+3. On a fresh clone (no `.lcb/`), print the profile and confirm that `.lcb/` now exists and `git status` is unchanged. Start Claude Code and run a sandboxed `python3 <lcb> --repo . verify -- <policy pytest command>` before any `triage`. The receipt must be written. Repeat it with an uncommitted edit to a source file (a new blob); the receipt must again be written.
 
 ## Known limits of phase 2
 
 - A file created after the profile was printed that matches a glob, but not a directory pattern, is still not enforced by the Linux sandbox. Claude Code's permission parser and CI cover it, and the profile warns about it.
 - The glob expansion lists files tracked at `HEAD`. Large matches give long deny lists, and a renamed file needs a reprinted profile.
-- lcb ignores grafts, but the human's own git still follows a planted `info/grafts`. Under the Claude Code sandbox `.git` is read-only to the agent. Other harnesses rely on CI, which uses a fresh checkout.
+- lcb ignores grafts, but the human's own git still follows a planted `info/grafts`. Whether the Claude Code sandbox lets the agent write `.git/info/` has not been checked. Other harnesses rely on CI, which uses a fresh checkout.
 - A legitimately shallow local clone is refused outside CI until it is unshallowed.
 - The tree hash binds only what git can store. Code under test can still read ignored files and files outside the repository, which no hash covers. CI re-runs the oracle from a clean checkout.
-- `MYPY_CACHE_DIR` is overridden by `--cache-dir` on the command line, and a change can set `cache_dir` in its own mypy config. That is visible in the diff, and CI starts with no cache.
-
-## Open questions for the owner (remove before freezing)
-
-1. **A read-only `.git` in the sandbox.** If human check 3 shows that a sandboxed `verify` fails in `compute_tree_hash` because `git add` cannot write objects, U4 alone does not give a working sandboxed `verify`. A further bullet would then be needed: the tree hash writes objects into a fresh temporary object directory (`GIT_OBJECT_DIRECTORY`, with the real one as `GIT_ALTERNATE_OBJECT_DIRECTORIES`). Add it to U4 now, or wait for the live check?
-2. **Unexpandable file names (U1).** A tracked file whose name contains `*?[]()\` is only listed under `unexpanded`. The alternative is to refuse the profile (exit 3) until the file is renamed or the policy names it with a directory pattern. Warning was chosen so that one odd name does not block the whole profile.
-3. **Shallow refusal scope (U2).** Every mode except `guard --mode ci` refuses, including `guard --mode pre-commit`/`pre-push` and `pack`/`validate`. Should the human-run git-hook modes be exempt as well?
-4. **U3's walk.** `verify` walks the whole work tree, as the sourceless-bytecode check already does, and asks `git check-ignore` only about the special files it finds. A FIFO or socket in a non-ignored tool directory (for example a dev server's socket in the repo root) then blocks `verify` until it is removed or ignored.
+- A cache directory named on the command line (`--cache-dir`) wins over the environment, but that is a human-reviewed `verify_commands` entry. Whether `RUFF_CACHE_DIR` beats a `cache-dir` in the change's own ruff config has not been checked; such a setting is visible in the diff, and CI starts with no cache.
