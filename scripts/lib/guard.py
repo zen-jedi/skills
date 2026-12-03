@@ -749,7 +749,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
     if empty_oracle:
         if is_unittest:
             why = (
-                "unittest reports that it ran 0 tests"
+                "unittest reports that it ran 0 tests (skipped tests and expected failures not counted)"
                 if tests_executed == 0
                 else "unittest printed no 'Ran N tests' summary"
             )

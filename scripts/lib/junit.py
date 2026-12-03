@@ -394,23 +394,48 @@ def is_unittest_command(argv: list[str]) -> bool:
 
 # unittest's closing summary line (`TextTestResult.printErrors` + `TextTestRunner.run`): "Ran 1 test in 0.000s".
 _UNITTEST_RAN_RE = re.compile(r"^Ran (\d+) tests? in \d+(?:\.\d+)?s\s*$", re.MULTILINE)
+# Its result line after that: "OK", "FAILED (failures=1)", "OK (skipped=2, expected failures=1)".
+_UNITTEST_RESULT_RE = re.compile(r"^(?:OK|FAILED|NO TESTS RAN) \(([^)\n]*)\)\s*$", re.MULTILINE)
+
+
+def _unittest_not_executed(text: str) -> tuple[int, int]:
+    """The largest `skipped=` and `expected failures=` values on any unittest result line in `text`."""
+    skipped = expected = 0
+    for inner in _UNITTEST_RESULT_RE.findall(text):
+        for part in inner.split(","):
+            key, _, val = part.strip().partition("=")
+            if val.isdigit():
+                if key == "skipped":
+                    skipped = max(skipped, int(val))
+                elif key == "expected failures":
+                    expected = max(expected, int(val))
+    return skipped, expected
 
 
 def unittest_tests_ran(argv: list[str], stdout: str, stderr: str) -> int | None:
-    """The smallest count among all `Ran N tests in ...s` lines a `python -m unittest` run printed, on stdout
-    and stderr alike; None when `argv` is not unittest or no such line was printed (callers treat that as
-    no executed test when the run exits 0).
+    """Tests a `python -m unittest` run executed: the smallest `Ran N tests in ...s` count on stdout and
+    stderr alike, minus the largest `skipped=` and the largest `expected failures=` values on any of its
+    result lines (`OK (...)` / `FAILED (...)`), floored at 0 (pytest's `tests - skipped` rule, where xfail
+    counts as skipped). None when `argv` is not unittest or no `Ran N tests` line was printed (callers
+    treat that as no executed test when the run exits 0).
 
-    Python 3.12+ exits 5 when no test ran; 3.11 prints "Ran 0 tests ... OK" and exits 0. Unlike pytest's
-    count (a JUnit report lcb owns, never stdout), this reads output the code under test controls, so it
-    is a best-effort, fail-closed check: any "Ran 0" line wins over a fake nonzero one printed beside it
-    (an `atexit` hook, a swapped `sys.stderr`), and a missing summary is no count. Code in the run can still
-    hide the real summary and print a fake nonzero one, so the count is not one the run cannot forge.
+    Python 3.12+ exits 5 when no test ran; 3.11 prints "Ran 0 tests ... OK" and exits 0, and every Python
+    exits 0 when all tests are skipped ("Ran 2 tests ... OK (skipped=2)"). Unlike pytest's count (a JUnit
+    report lcb owns, never stdout), this reads output the code under test controls, so it is a best-effort,
+    fail-closed check: each extra or fake line can only lower the count (a "Ran 0" wins over a fake nonzero
+    one printed by an `atexit` hook or a swapped `sys.stderr`; a larger fake `skipped=` subtracts more), and
+    a missing summary is no count. Code in the run can still hide the real summary and print a fake nonzero
+    one, so the count is not one the run cannot forge.
     """
     if not is_unittest_command(argv):
         return None
     found = _UNITTEST_RAN_RE.findall(stdout or "") + _UNITTEST_RAN_RE.findall(stderr or "")
-    return min(int(n) for n in found) if found else None
+    if not found:
+        return None
+    out_skipped, out_expected = _unittest_not_executed(stdout or "")
+    err_skipped, err_expected = _unittest_not_executed(stderr or "")
+    ran = min(int(n) for n in found)
+    return max(0, ran - max(out_skipped, err_skipped) - max(out_expected, err_expected))
 
 
 # pytest's defaults for the settings that decide which files, classes and functions it collects.

@@ -1,6 +1,7 @@
 """A `python -m unittest` run that exits 0 after "Ran 0 tests" is an empty oracle (Python 3.11 does that;
 3.12+ exits 5), and so is one that exits 0 without any "Ran N tests" summary. `verify` and
-`guard --mode ci --run-verify` read unittest's summary lines only to fail closed (smallest count wins).
+`guard --mode ci --run-verify` read unittest's summary lines only to fail closed (smallest count wins,
+minus the largest `skipped=` and `expected failures=`, so an all-skipped run is an empty oracle too).
 
 `SHIM` gives any interpreter 3.11's exit code for an empty run, so the exit-0 path is exercised on every
 Python; a real `python3.11` on PATH is used as well when there is one.
@@ -63,7 +64,17 @@ def test_is_unittest_command(argv: list[str], expected: bool) -> None:
         ("", PY312_OUTPUT, 0),
         ("", "..\n" + PY311_OUTPUT.replace("Ran 0 tests in 0.000s", "Ran 3 tests in 0.012s"), 3),
         ("", "Ran 1 test in 0.001s\n\nOK\n", 1),
-        ("", "Ran 2 tests in 0.010s\n\nOK (skipped=2)\n", 2),
+        ("", "Ran 2 tests in 0.010s\n\nOK (skipped=2)\n", 0),  # skipped tests did not execute (was 2)
+        ("", "Ran 3 tests in 0.010s\n\nOK (skipped=1)\n", 2),
+        ("", "Ran 4 tests in 0.010s\n\nOK (skipped=2, expected failures=1)\n", 1),
+        ("", "Ran 2 tests in 0.010s\n\nOK (expected failures=2)\n", 0),
+        ("", "Ran 3 tests in 0.010s\n\nFAILED (failures=1, skipped=1)\n", 2),
+        ("", "Ran 3 tests in 0.010s\n\nOK (unexpected successes=1)\n", 3),  # unexpected successes ran
+        ("", "Ran 2 tests in 0.010s\n\nOK (skipped=5)\n", 0),  # floored at 0
+        ("", "Ran 1 test in 0.010s\n\nNO TESTS RAN (skipped=1)\n", 0),
+        ("", "Ran 5 tests in 0.1s\n\nOK (skipped=1)\nOK (skipped=3)\n", 2),  # the largest skipped= wins
+        ("Ran 5 tests in 0.1s\n\nOK (expected failures=2)\n", "OK (skipped=1)\n", 2),  # across both streams
+        ("", "Ran 5 tests in 0.1s\n\nOK\nprinted: skipped=4, expected failures=4\n", 5),  # not a result line
         ("Ran 0 tests in 0.000s\n\nOK\n", "", 0),  # only stdout carries a summary (custom stream)
         ("Ran 7 tests in 0.1s\n", PY311_OUTPUT, 0),  # both streams are read; the smallest count wins
         ("", "Ran 5 tests in 0.1s\nprinted by a test\n" + PY311_OUTPUT, 0),  # a fake line before the real one
@@ -206,6 +217,64 @@ def test_ci_run_verify_unittest_summary_tampering_is_verify_failed(
     assert viol["exit_code"] == 0 and viol["tests_executed"] in (0, None), viol
     assert "executed no test (empty oracle)" in viol["message"], viol
     assert out["tests_executed"] == 0, out
+
+
+# Every test skipped or an expected failure: unittest exits 0 on every Python ("OK (skipped=N)"), no `SHIM`.
+ALL_SKIPPED = (
+    "import unittest\n\n\nclass T(unittest.TestCase):\n"
+    "    @unittest.skip('off')\n    def test_a(self):\n        pass\n\n"
+    "    @unittest.skip('off')\n    def test_b(self):\n        pass\n\n"
+    "    @unittest.expectedFailure\n    def test_c(self):\n        self.fail()\n"
+)
+# Two executed tests beside one skipped test and one expected failure.
+PARTLY_SKIPPED = ALL_SKIPPED + (
+    "\n    def test_d(self):\n        pass\n\n    def test_e(self):\n        pass\n"
+)
+
+
+@pytest.mark.parametrize("python", _interpreters())
+def test_verify_all_skipped_unittest_run_is_empty_oracle(tmp_path: Path, run_lcb: Runner, python: str) -> None:
+    repo = _repo(tmp_path, {"test_skipped.py": ALL_SKIPPED})
+    rc, out, receipt = _verify(run_lcb, repo, python, "-m", "unittest", "discover")
+    assert receipt["exit_code"] == 0, receipt["output_tail"]
+    assert "Ran 3 tests" in receipt["output_tail"] and "skipped=2" in receipt["output_tail"], receipt
+    assert rc == 3, out
+    assert out["code"] == "empty_oracle" and "ran 0 tests" in out["error"], out
+    assert out["details"]["tests_executed"] == 0
+    assert receipt["passed"] is False and receipt["tests_executed"] == 0, receipt
+
+
+@pytest.mark.parametrize("python", _interpreters())
+def test_verify_partly_skipped_unittest_run_counts_only_executed_tests(
+    tmp_path: Path, run_lcb: Runner, python: str
+) -> None:
+    repo = _repo(tmp_path, {"test_skipped.py": PARTLY_SKIPPED})
+    rc, out, receipt = _verify(run_lcb, repo, python, "-m", "unittest", "discover")
+    assert "Ran 5 tests" in receipt["output_tail"], receipt
+    assert rc == 0, out
+    assert receipt["passed"] is True and receipt["tests_executed"] == 2, receipt  # 5 ran - 2 skipped - 1 xfail
+
+
+@pytest.mark.parametrize("python", _interpreters())
+def test_ci_run_verify_all_skipped_unittest_run_is_verify_failed(tmp_path: Path, run_lcb: Runner, python: str) -> None:
+    cmd = [python, "-m", "unittest", "discover"]
+    repo = _repo(tmp_path, {"test_skipped.py": ALL_SKIPPED}, {"verify_commands": [cmd], "ci_commands": [cmd]})
+    rc, out = _ci(run_lcb, repo)
+    assert rc == 3, out
+    [viol] = [v for v in out["violations"] if v["code"] == "verify_failed"]
+    assert viol["exit_code"] == 0 and viol["tests_executed"] == 0, viol
+    assert "executed no test (empty oracle)" in viol["message"], viol
+    assert out["tests_executed"] == 0, out
+
+
+def test_ci_run_verify_partly_skipped_unittest_run_passes_with_the_executed_count(
+    tmp_path: Path, run_lcb: Runner
+) -> None:
+    repo = _repo(tmp_path, {"test_skipped.py": PARTLY_SKIPPED}, CI_POLICY)
+    rc, out = _ci(run_lcb, repo)
+    assert rc == 0, out
+    assert not [v for v in out["violations"] if v["code"] == "verify_failed"]
+    assert out["tests_executed"] == 2, out
 
 
 def test_verify_unittest_empty_oracle_hint_names_unittest_not_pytest_flags(tmp_path: Path, run_lcb: Runner) -> None:
