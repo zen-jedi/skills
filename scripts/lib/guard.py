@@ -37,6 +37,7 @@ from .git_ops import (
     EXIT_STOP_FOR_HUMAN,
     LcbError,
     compute_tree_hash,
+    crash_point,
     git_state_dir,
     head_sha,
     is_sandbox_placeholder,
@@ -49,6 +50,7 @@ from .git_ops import (
     run_git,
     unstorable_error,
     unstorable_in_tree,
+    without_crash_hook,
     without_graft_env,
     write_state_file,
 )
@@ -630,7 +632,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
     ref = policy_ref(active_scope or None)
     policy = read_policy_at(root, ref)
     require_verify_command(cmd_list, policy, ref)
-    run_env = without_graft_env(os.environ.copy())
+    run_env = without_crash_hook(without_graft_env(os.environ.copy()))
     env_removed: list[str] = []
     if policy is not None:
         env_removed = [k for k in _PYTEST_ENV_OVERRIDES if k in run_env]
@@ -731,6 +733,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
         "output_tail": output_tail,
     }
 
+    crash_point("verify-before-receipt")
     write_state_file(root, receipt_rel, json.dumps(receipt, indent=2) + "\n")
 
     if empty_oracle:

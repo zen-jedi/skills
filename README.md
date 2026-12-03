@@ -69,6 +69,52 @@ python3 scripts/lcb.py pack --target opencode --format dir --output /tmp/lcb-oc
 
 Global flags `--repo <path>` and `--pretty` work both before and after any subcommand.
 
+### Resume a verified wave
+
+`run start` takes a JSON plan. Keep the plan outside the checkout or commit it before claiming work. The example uses an existing project test.
+
+```json
+{
+  "goal": "Deliver the importer and its CLI",
+  "mode": "build",
+  "budget": 2,
+  "tasks": [
+    {"id": "importer", "verify": ["python3", "-m", "pytest", "tests/test_importer.py"]},
+    {"id": "cli", "depends_on": ["importer"], "verify": ["python3", "-m", "pytest", "tests/test_cli.py"]}
+  ]
+}
+```
+
+```sh
+python3 scripts/lcb.py run start --plan ../plan.json
+python3 scripts/lcb.py run resume --worker alice
+python3 scripts/lcb.py run status
+```
+
+Only the caller receiving `event=claimed` starts new work. Its response contains the task, a token and the exact `LCB-Wave` trailer. Retain the same worker name across restarts. Finish the wave on the run's branch as a single direct descendant of the previous wave and include the trailer in its commit message. For an unborn build this is the root commit. Normal repository commit and policy checks apply.
+
+```sh
+wave_token=$(python3 scripts/lcb.py run status | python3 -c 'import json, sys; print(json.load(sys.stdin)["run"]["claim"]["token"])')
+git commit -m "Implement importer" -m "LCB-Wave: $wave_token"
+python3 scripts/lcb.py run resume
+python3 scripts/lcb.py verify -- python3 -m pytest tests/test_importer.py
+python3 scripts/lcb.py run resume --token "$wave_token"
+```
+
+After the commit, `resume` asks for verification of that SHA or integrates an already verified result. Integration advances the run's private checkpoint. A redelivered token returns `already_integrated`, including after another worker claims the next task. A competing writer that loses the Git ref comparison receives `run_changed` (exit 3) and can retry. An unrelated commit, branch or committed policy change stops progress (exit 4) with the original claim intact.
+
+Use `mode: review` to verify tasks on a fixed commit without producing a wave commit. Each claim consumes one budget unit and needs a fresh local receipt for its own command. `budget` defaults to the task count. The `completed` field means the listed waves were verified on their recorded commits. `stale_evidence` lists historical proofs that do not describe the current HEAD and working tree.
+
+Every `run` command prints a `status`, derived from `next` and the state each time and never stored in the checkpoint:
+
+- `running`: the next step is `claim`, `commit`, `verify`, `integrate` or `wait`.
+- `waiting_for_input`: a stop (exit 4) for any reason but `budget_exhausted`, such as `head_diverged`, `working_tree_changed`, `policy_changed` or `guard_blocked`. Fix what `reason` names, and the next `resume` continues from the same checkpoint.
+- `partial`: the budget is spent with tasks left after at least one task was integrated (exit 4).
+- `failed`: the budget is spent before any task was integrated, for example `budget: 0` (exit 4).
+- `accepted`: every planned task is integrated with a matching receipt and the checkout still matches the integrated tip. If that stops holding, the same run reports `waiting_for_input`. This is the run's own bookkeeping, not an acceptance; CI remains the check that counts.
+
+The checkpoint under `refs/worktree/lcb-runs/<id>` belongs to this worktree. Each publication records the normalized plan, policy version, owner, remaining claims and evidence in a single Git journal commit. Its first parent pins the integrated source revision once one exists. The target branch and other worktrees keep their own refs and indexes. Use `--id NAME` on all three commands for a separate run. [Run and plan schema](schemas/run.schema.json)
+
 ### Exit Codes
 
 | Code | Meaning |

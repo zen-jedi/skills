@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .approval import apply_ci_approval
-from .git_ops import EXIT_CLI_ERROR, LcbError, head_sha, run_git, without_graft_env
+from .git_ops import EXIT_CLI_ERROR, LcbError, head_sha, run_git, without_crash_hook, without_graft_env
 from .junit import (
     PROBE_ENV,
     PYTEST_COLLECT_DEFAULTS,
@@ -411,7 +411,7 @@ def _run_ci_commands(
                 }
             )
     expected = _expected_locked_tests(root, base_sha, policy, patterns)
-    base_env = without_graft_env(os.environ.copy())
+    base_env = without_crash_hook(without_graft_env(os.environ.copy()))
     for key in (PROBE_ENV, "GIT_NO_REPLACE_OBJECTS"):
         base_env.pop(key, None)
     base_env.update(dict.fromkeys(_PYTEST_ENV_OVERRIDES, ""))  # empty, so `uv run --env-file` cannot set them
