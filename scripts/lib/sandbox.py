@@ -553,21 +553,41 @@ def _refuse_ref_dir(root: Path, path: Path, why: str) -> LcbError:
     )
 
 
-def _open_or_make_dir(root: Path, path: Path) -> int:
-    """An `O_NOFOLLOW` descriptor of the directory `path`, created 0755 (`_mkdir_0755`) when missing.
+# The ref-dir walk's `dir_fd` calls, bound at import: it opens each component relative to its parent's descriptor,
+# and needs these exact functions (unit tests replace `os.open`/`os.mkdir` with path-only fakes for `.lcb`).
+_open_at = os.open
+_mkdir_at = os.mkdir
+_lstat_at = os.lstat
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
 
-    Checked with `lstat` first and opened with `O_NOFOLLOW`, so a symlink is never followed. A new directory is
-    set to 0755 whatever the umask, only when the descriptor is the one the mkdir made; an existing one is left as
-    it is. Anything else (a symlink, a file, a directory that cannot be made 0755) is refused, never replaced.
+
+def _mkdir_0755_at(name: str, parent_fd: int) -> None:
+    """`mkdir(name, 0o755)` in the directory `parent_fd` holds, under umask 022 (restored at once)."""
+    old = os.umask(0o022)
+    try:
+        _mkdir_at(name, 0o755, dir_fd=parent_fd)
+    finally:
+        os.umask(old)
+
+
+def _open_or_make_dir(root: Path, path: Path, parent_fd: int) -> int:
+    """An `O_NOFOLLOW` descriptor of the directory `path`, created 0755 (`_mkdir_0755_at`) when missing.
+
+    Every step names only `path.name` relative to `parent_fd`, the held descriptor of its parent, so no component
+    is ever resolved again by path: checked with `lstat` first and opened with `O_NOFOLLOW`, a symlink is never
+    followed, here or above. A new directory is set to 0755 whatever the umask, only when the descriptor is the one
+    the mkdir made; an existing one is left as it is. Anything else (a symlink, a file, a directory that cannot be
+    made 0755) is refused, never replaced.
     """
+    name = path.name
     for _ in range(2):
         made = None
         try:
-            st = os.lstat(path)
+            st = _lstat_at(name, dir_fd=parent_fd)
         except FileNotFoundError:
             try:
-                _mkdir_0755(path)
-                made = os.lstat(path)
+                _mkdir_0755_at(name, parent_fd)
+                made = _lstat_at(name, dir_fd=parent_fd)
             except FileExistsError:
                 continue  # raced: whatever is there now gets the same check
             except FileNotFoundError:
@@ -576,7 +596,7 @@ def _open_or_make_dir(root: Path, path: Path) -> int:
             if not stat.S_ISDIR(st.st_mode):
                 raise _refuse_ref_dir(root, path, "exists but is not a directory (a symlink or another file)")
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fd = _open_at(name, _DIR_FLAGS | os.O_NOFOLLOW, dir_fd=parent_fd)
         except FileNotFoundError:
             continue
         except OSError as exc:
@@ -604,23 +624,30 @@ def ensure_ref_dirs(root: Path, git_dir: Path) -> None:
     """Create each missing directory of `REF_DIRS` under `git_dir` (0755); refuse a symlink or a non-directory.
 
     Linux's sandbox plants a placeholder at a denied path that does not exist, which inside the ref store makes
-    `git gc` fail and breaks later journal writes; the denied directories therefore exist before it starts. Once
-    all are open, each path must still be the directory its descriptor holds, so a parent swapped for a symlink
-    during the walk is refused too.
+    `git gc` fail and breaks later journal writes; the denied directories therefore exist before it starts. The
+    walk starts from a held descriptor of `git_dir` and opens each component relative to its parent's descriptor
+    (`_open_or_make_dir`), so a parent swapped for a symlink mid-walk is never followed and nothing is created
+    where it points. Once all are open, each name must still be, in its parent, the directory its descriptor holds,
+    so such a swap is refused too.
     """
-    fds: dict[Path, int] = {}
+    fds: dict[str, int] = {}
     try:
+        try:
+            fds[""] = _open_at(str(git_dir), _DIR_FLAGS)
+        except OSError as exc:
+            raise _refuse_ref_dir(root, git_dir, f"cannot be opened ({exc.strerror})") from None
         for rel in REF_DIRS:
-            path = git_dir / rel
-            fds[path] = _open_or_make_dir(root, path)
-        for path, fd in fds.items():
-            opened = os.fstat(fd)
+            parent = rel.rpartition("/")[0]
+            fds[rel] = _open_or_make_dir(root, git_dir / rel, fds[parent])
+        for rel in REF_DIRS:
+            parent, _, name = rel.rpartition("/")
+            opened = os.fstat(fds[rel])
             try:
-                now = os.lstat(path)
+                now = _lstat_at(name, dir_fd=fds[parent])
             except OSError:
                 now = None
             if now is None or (now.st_dev, now.st_ino) != (opened.st_dev, opened.st_ino):
-                raise _refuse_ref_dir(root, path, "changed while lcb created lcb's ref directories")
+                raise _refuse_ref_dir(root, git_dir / rel, "changed while lcb created lcb's ref directories")
     finally:
         for fd in fds.values():
             os.close(fd)

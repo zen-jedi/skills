@@ -813,6 +813,34 @@ def test_lcb_dir_swapped_after_the_mkdir_is_not_chmodded(tmp_path: Path, monkeyp
     assert (repo / ".lcb" / "theirs").read_text(encoding="utf-8") == "t\n"
 
 
+def test_ref_dir_parent_swapped_for_a_symlink_is_not_followed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`refs/worktree` replaced by a link right after it is opened: the walk keeps its descriptor, creates nothing
+    where the link points, and refuses the swap."""
+    repo = _repo(tmp_path)
+    worktree = repo / ".git" / "refs" / "worktree"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    real_open = sandbox._open_at
+    swapped: list[bool] = []
+
+    def swapping_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        fd = real_open(path, flags, *args, **kwargs)
+        if path == "worktree" and "dir_fd" in kwargs and not swapped:
+            swapped.append(True)
+            os.rename(worktree, worktree.with_name("worktree-held"))
+            os.symlink(elsewhere, worktree)
+        return fd
+
+    monkeypatch.setattr(sandbox, "_open_at", swapping_open)
+    with pytest.raises(LcbError) as exc:
+        sandbox.build_profile(repo)
+    assert swapped and exc.value.code == "invalid_path"
+    assert os.listdir(elsewhere) == []
+    assert worktree.is_symlink() and os.readlink(worktree) == str(elsewhere)
+
+
 def test_lcb_dir_raced_into_a_symlink_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A link planted between the lstat and the mkdir is checked again, never followed."""
     repo = _repo(tmp_path)
