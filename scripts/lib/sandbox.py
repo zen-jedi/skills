@@ -58,7 +58,7 @@ OWN_GIT_DIR_COMMANDS = (*SAFE_CONFIG_COMMANDS, "sandbox-profile")
 # Characters an lcb path may contain: anything else would need shell quoting (and then never match the
 # excluded prefix) or is a wildcard in the `excludedCommands` pattern itself.
 _SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9_./@+,:=%-]+$")
-_SUBCOMMANDS = "triage|scope|verify|guard|goldfish|ground|worktree|pack|validate|sandbox-profile"
+_SUBCOMMANDS = "triage|scope|verify|guard|goldfish|ground|worktree|pack|validate|sandbox-profile|run|project|review"
 # A backticked lcb command: `lcb.py [--repo X] ...`, `<python> <path>/lcb.py [--repo X] ...`, or a bare
 # `<subcommand> ...`.
 _LCB_CMD_RE = re.compile(

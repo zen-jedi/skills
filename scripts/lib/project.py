@@ -19,6 +19,8 @@ from .git_ops import (
     LcbError,
     git_dirs,
     json_emit,
+    parse_argument_json,
+    read_argument_file,
     repo_root,
     require_files_ref_storage,
     run_git,
@@ -86,12 +88,13 @@ def storage_format(contract):
 
 def _requirements(brief):
     template = (RESOURCES / "brief.md").read_text(encoding="utf-8").strip()
+    # `project build` runs from a host shell: the brief is read as an argument file, and no error echoes it.
+    text = read_argument_file(brief, what="project brief", code="invalid_project_brief").strip() if brief else template
     try:
-        text = brief.read_text(encoding="utf-8").strip() if brief else template
         storage = None
         goal = GOAL
         if text != template:
-            data = json.loads(text)
+            data = parse_argument_json(text, brief, what="project brief", code="invalid_project_brief")
             if (
                 not isinstance(data, dict)
                 or data.keys() - {"profile", "goal", "mandatory", "storage_format"}
@@ -122,7 +125,7 @@ def _requirements(brief):
                         code="conflicting_requirement",
                         details={"criterion": key, "profile_value": expected, "requested": value},
                     )
-    except (OSError, ValueError) as exc:
+    except ValueError as exc:
         raise LcbError(
             f"Use the supplied records CLI brief or a structured {PROFILE} brief: {exc}",
             EXIT_CLI_ERROR,

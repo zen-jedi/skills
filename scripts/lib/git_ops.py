@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -975,3 +976,91 @@ def read_regular_file(path: Path) -> bytes:
         return b"".join(chunks)
     finally:
         os.close(fd)
+
+
+# The largest argument file (`run start --plan`, `project ... --brief`) lcb reads.
+ARGUMENT_FILE_LIMIT = 1 << 20
+
+
+def read_argument_file(path: Path, *, what: str, code: str, limit: int = ARGUMENT_FILE_LIMIT) -> str:
+    """UTF-8 text of an argument file a command outside the sandbox reads (exit 2 `code` otherwise).
+
+    `lstat` must show a regular file with one link and at most `limit` bytes; it is opened with
+    `O_NOFOLLOW | O_NONBLOCK` and checked again with `fstat`, so a symlink, FIFO, device, directory or hard
+    link is refused and nothing blocks. The error names the path and the reason, never a byte of the file.
+    """
+
+    def refuse(reason: str) -> LcbError:
+        return LcbError(f"Cannot read {what} {path}: {reason}.", EXIT_CLI_ERROR, code=code)
+
+    def check(st: os.stat_result) -> None:
+        if stat.S_ISLNK(st.st_mode):
+            raise refuse("it is a symlink")
+        if not stat.S_ISREG(st.st_mode):
+            raise refuse("it is not a regular file")
+        if st.st_nlink != 1:
+            raise refuse(f"it has {st.st_nlink} links")
+        if st.st_size > limit:
+            raise refuse(f"it is larger than {limit} bytes")
+
+    try:
+        before = os.lstat(path)
+        check(before)
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_CLOEXEC", 0))
+    except OSError as exc:
+        raise refuse(exc.strerror or type(exc).__name__) from None
+    try:
+        st = os.fstat(fd)
+        check(st)
+        if (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
+            raise refuse("it was replaced while it was opened")
+        chunks, size = [], 0
+        while size <= limit:
+            chunk = os.read(fd, min(1 << 16, limit + 1 - size))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+    except OSError as exc:
+        raise refuse(exc.strerror or type(exc).__name__) from None
+    finally:
+        os.close(fd)
+    if size > limit:
+        raise refuse(f"it is larger than {limit} bytes")
+    try:
+        return b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise refuse(f"it is not UTF-8 text (at byte offset {exc.start})") from None
+
+
+def parse_argument_json(text: str, path: Path, *, what: str, code: str) -> Any:
+    """`json.loads(text)` of an argument file; a parse error names the path and position, never the content."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        reason = f"it is not JSON ({exc.msg} at line {exc.lineno} column {exc.colno})"
+    except (ValueError, RecursionError):
+        reason = "it is not JSON lcb can parse"
+    raise LcbError(f"Cannot read {what} {path}: {reason}.", EXIT_CLI_ERROR, code=code)
+
+
+def ref_write_denied(root: Path, ref: str) -> str | None:
+    """Why this process cannot write loose `ref` of `root`'s worktree (`Read-only file system`, as under the
+    sandbox's deny, or `Permission denied`); None when its nearest existing directory is writable."""
+    dirs = git_dirs(root)
+    if dirs is None:
+        return None
+    own = dirs[1]
+    directory = own.joinpath(*ref.split("/")[:-1])
+    while directory != own and not directory.is_dir():
+        directory = directory.parent
+    try:
+        if os.statvfs(directory).f_flag & os.ST_RDONLY:
+            return os.strerror(errno.EROFS)
+        effective = os.access in os.supports_effective_ids
+        if not os.access(directory, os.W_OK | os.X_OK, effective_ids=effective):
+            return os.strerror(errno.EACCES)
+    except OSError:
+        return None
+    return None
