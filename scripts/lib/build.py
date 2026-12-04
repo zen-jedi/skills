@@ -15,7 +15,7 @@ from pathlib import Path
 
 from . import findings, opencode, project, release, run
 from .git_ops import EXIT_CLI_ERROR, LcbError, compute_tree_hash, crash_point, git_dirs, head_sha, run_git
-from .sandbox import lcb_prefix, require_safe_git_config, set_hint_root
+from .sandbox import require_safe_git_config, set_hint_root
 
 PERSIST = ("persist_sorted", "fresh_store", "independent_stores")
 FILES = {"persist": ("records.py", "storage.py"), "validate": ("storage.py",)}
@@ -308,7 +308,8 @@ def _command(root, args):
     argv = ["project", "build", "--id", args.id, "--server", args.server, "--max-attempts", str(args.max_attempts)]
     if args.brief:
         argv += ["--brief", os.path.abspath(args.brief)]
-    return f"{lcb_prefix(root)} {shlex.join(argv)}"
+    prefix = run.command_prefix(root)
+    return f"{prefix} {shlex.join(argv)}" if prefix else None
 
 
 def _build(args):

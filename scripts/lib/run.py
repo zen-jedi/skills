@@ -34,7 +34,7 @@ from .git_ops import (
 )
 from .guard import _evaluate_guard
 from .policy import read_policy_at, require_verify_command
-from .sandbox import lcb_prefix
+from .sandbox import _SAFE_PATH_RE, lcb_prefix, lcb_script
 from .triage import read_active_scope
 
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -69,13 +69,27 @@ class JournalDenied(LcbError):
 HOSTED_ACTIONS = ("claim", "prepare", "dispatch", "verify", "integrate", "check_candidate", "land")
 
 
-def drive_command(root: Path, run_id: str) -> str:
-    return f"{lcb_prefix(root)} run drive --id {shlex.quote(run_id)}"
+def command_prefix(root: Path) -> str | None:
+    """`lcb_prefix(root)` when lcb's path and the repository's are safe to paste unquoted, else None.
+
+    Only such paths can get a sandbox profile (`unsafe_lcb_path`, `unsafe_repo_path`), so a command built from any
+    other prefix could never match `excludedCommands`, and copied into a shell it could split or run more."""
+    for path in (Path(lcb_script()), Path(root)):
+        if not _SAFE_PATH_RE.match(str(path)) or ".." in path.parts:
+            return None
+    return lcb_prefix(root)
+
+
+def drive_command(root: Path, run_id: str) -> str | None:
+    prefix = command_prefix(root)
+    return f"{prefix} run drive --id {shlex.quote(run_id)}" if prefix else None
 
 
 def next_command(root: Path, run_id: str, state: dict, step: dict, worker: str | None = None) -> str | None:
     """The shell command for `step`, when every input is known; never stored and never inside `next`."""
-    prefix = lcb_prefix(root)
+    prefix = command_prefix(root)
+    if prefix is None:
+        return None
     action = step["action"]
     if "opencode" in state["plan"]:
         # Wins over the manual rules: a hosted verification needs the saved reply on stdin.
@@ -397,11 +411,13 @@ def transition(args: argparse.Namespace, *, plan_data=None):
     tree = compute_tree_hash(root)
     step = _next(root, state, head, branch, tree)
     # The command that repeats this one, computed before the step changes the state: a denied write names it.
-    # A manual verification is not one: `verify` stays in the sandbox.
-    retry = None
+    # A manual verification is not one (`verify` stays in the sandbox): then it is `run resume --id` itself.
+    retry, hosted = None, "opencode" in state["plan"]
     if args.operation == "resume":
-        if step["action"] in ("claim", "integrate") or "opencode" in state["plan"]:
+        if step["action"] in ("claim", "integrate") or hosted:
             retry = next_command(root, args.id, state, step, args.worker)
+        elif (prefix := command_prefix(root)) is not None:
+            retry = f"{prefix} run resume --id {shlex.quote(args.id)}"
         claim = state["claim"]
         token = args.token
         if token and any(wave["token"] == token for wave in state["completed"].values()):
@@ -445,7 +461,7 @@ def transition(args: argparse.Namespace, *, plan_data=None):
         try:
             _save(root, ref, old, state, branch, head)
         except JournalDenied as exc:
-            raise JournalDenied(exc.reason, retry) from None
+            raise JournalDenied(exc.reason, retry, host_shell=hosted) from None
     return {
         "ok": step["action"] != "stop",
         "status": _status(step, state),
