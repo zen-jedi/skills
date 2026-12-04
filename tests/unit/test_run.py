@@ -6,11 +6,15 @@ import shlex
 import signal
 import subprocess
 import sys
+from datetime import datetime
+from types import SimpleNamespace
 
 import jsonschema
 import pytest
 
+import lcb
 from conftest import REPO_ROOT, git_run, init_git_repo
+from lib import guard
 
 VERIFY = [sys.executable, "-c", "from pathlib import Path; assert Path('value').read_text() == 'one'"]
 
@@ -267,6 +271,44 @@ def test_review_requires_a_new_receipt_for_each_task(tmp_path):
         assert response["event"] == "integrated"
     assert response["status"] == "accepted"
     assert git_run(repo, "rev-parse", "HEAD").stdout.strip() == initial["run"]["base_sha"]
+
+
+def test_review_distinguishes_verifications_with_identical_clocks(tmp_path, monkeypatch):
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return cls(2026, 12, 4, tzinfo=tz)
+
+    monkeypatch.setattr(guard, "datetime", FixedClock)
+    monkeypatch.setattr(guard, "time", SimpleNamespace(monotonic=lambda: 1.0))
+    repo = init_git_repo(tmp_path / "repo")
+    oracle = [sys.executable, "-V"]
+    plan = tmp_path / "plan.json"
+    plan.write_text(
+        json.dumps(
+            {
+                "goal": "Check one snapshot twice",
+                "mode": "review",
+                "tasks": [{"id": name, "verify": oracle} for name in ("first", "second")],
+            }
+        )
+    )
+    cli(repo, "run", "start", "--plan", str(plan))
+    path = repo / ".lcb/verify_receipt.json"
+    receipts = []
+    for task in ("first", "second"):
+        claim(repo)
+        # The previous task's receipt is still on disk when the second task is claimed.
+        assert cli(repo, "run", "resume")["next"] == {"action": "verify", "task": task, "argv": oracle}
+        assert lcb.main(["--repo", str(repo), "verify", "--", *oracle]) == 0
+        receipts.append(json.loads(path.read_bytes()))
+        result = cli(repo, "run", "resume")
+        assert result["event"] == "integrated"
+
+    assert result["status"] == "accepted"
+    first, second = receipts
+    assert first.pop("receipt_id") != second.pop("receipt_id")
+    assert first == second
 
 
 def test_first_commit_of_an_unborn_build(tmp_path):

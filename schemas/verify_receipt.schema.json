@@ -21,6 +21,11 @@
       "type": "string",
       "const": "1.0"
     },
+    "receipt_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$",
+      "description": "Random identifier generated for each verification. Older receipts may omit it."
+    },
     "cmd": {
       "type": ["array", "string"],
       "items": {
