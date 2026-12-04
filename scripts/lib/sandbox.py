@@ -267,11 +267,15 @@ def inside_an_lcb_worktree(path: Path) -> bool:
 
 
 def project_not_a_repo(project_dir: str, cwd: Path) -> LcbError:
-    reason = (
-        f"Claude Code's project directory ({project_dir}) is not in a git repository, but the working directory "
-        f"({cwd}) is; lcb guards only the project's repository and never runs git elsewhere"
-    )
-    hint = "stop and ask a human to start Claude Code at the root of the repository you are working in"
+    if os.path.lexists(Path(project_dir) / ".git"):
+        reason = f"Git cannot open .git in Claude Code's project directory ({project_dir})"
+        hint = "the repository's git dir is unreadable; a human inspects and repairs .git"
+    else:
+        reason = (
+            f"Claude Code's project directory ({project_dir}) is not in a git repository, but the working directory "
+            f"({cwd}) is; lcb guards only the project's repository and never runs git elsewhere"
+        )
+        hint = "stop and ask a human to start Claude Code at the root of the repository you are working in"
     return LcbError(f"{reason}. Next: {hint}.", EXIT_POLICY_FAIL, code="project_not_a_repo",
                     details={"reason": reason, "next": hint})
 

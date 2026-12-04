@@ -615,6 +615,7 @@ def test_profile_pins_the_repo_and_refuses_an_unquotable_one(tmp_path: Path) -> 
 def _project_hook(run_lcb: Runner, project: Path, cwd: Path, mode: str, payload: dict[str, Any]) -> dict[str, Any]:
     env = {"CLAUDE_PROJECT_DIR": str(project)}
     res = run_lcb("guard", "--mode", mode, cwd=cwd, env=env, stdin=json.dumps({"cwd": str(cwd), **payload}))
+    assert res.returncode == 0, (res.stdout, res.stderr)
     return json.loads(res.stdout) if res.stdout.strip() else {}
 
 
@@ -675,6 +676,7 @@ def test_claude_hooks_fail_closed_when_the_project_has_no_repo(tmp_path: Path, r
     assert "not in a git repository" in reason and reason.count("Next:") == 1, reason
     out = _project_hook(run_lcb, project, repo, "hook-claude-stop", {})
     assert out.get("decision") == "block" and "start Claude Code at the root" in out["reason"], out
+    assert _project_hook(run_lcb, project, repo, "hook-claude-stop", {"stop_hook_active": True}) == {}
     # Outside any repository, or in a repository that does not use lcb, the hook stays out of the way.
     plain = tmp_path / "plain"
     plain.mkdir()
@@ -688,6 +690,16 @@ def test_claude_hooks_fail_closed_when_the_project_has_no_repo(tmp_path: Path, r
         out = _project_hook(run_lcb, project, other, "hook-claude-stop", {})
         assert out.get("decision") == "block", (marker, out)
         (other / marker).rmdir()
+
+
+def test_claude_stop_reports_unreadable_git_dir_once(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    (repo / ".git" / "refs").rename(repo / ".git" / "refs.saved")
+    first = _project_hook(run_lcb, repo, repo, "hook-claude-stop", {"stop_hook_active": False})
+    assert first["decision"] == "block"
+    assert "the repository's git dir is unreadable; a human inspects and repairs .git" in first["reason"]
+    assert "start Claude Code" not in first["reason"] and first["reason"].count("Next:") == 1
+    assert _project_hook(run_lcb, repo, repo, "hook-claude-stop", {"stop_hook_active": True}) == {}
 
 
 # --- P1.U7: a Claude Code session must start at the lcb-managed root -----------------------------------
@@ -705,6 +717,7 @@ def test_claude_session_below_an_lcb_root_fails_closed(tmp_path: Path, run_lcb: 
     assert f"restart Claude Code in {repo.resolve()}" in spec["permissionDecisionReason"], out
     stop = _project_hook(run_lcb, sub, sub, "hook-claude-stop", {})
     assert stop.get("decision") == "block" and str(repo.resolve()) in stop["reason"], stop
+    assert _project_hook(run_lcb, sub, sub, "hook-claude-stop", {"stop_hook_active": True}) == stop
     # Other harnesses' modes ignore $CLAUDE_PROJECT_DIR.
     assert _project_hook(run_lcb, sub, sub, "hook-zcode-pretool", write)["hookSpecificOutput"]["permissionDecision"] \
         == "allow"
