@@ -8,6 +8,8 @@ The commands named in `excludedCommands` run outside the sandbox, so they must b
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
 import os
 import re
 import shlex
@@ -23,14 +25,20 @@ from .git_ops import (
     git_state_dir,
     json_emit,
     repo_root,
+    require_files_ref_storage,
     run_git,
     worktree_index_dir,
 )
 from .policy import POLICY_PATH, read_policy_at
 from .triage import SCOPE_REL, _matches_glob, _normalize_rel
 
-# Subcommands that write the state the profile denies; they run outside the sandbox.
-EXCLUDED_SUBCOMMANDS = ("triage", "scope")
+# Subcommands that write the state the profile denies; they run outside the sandbox. `run drive` is not one: it
+# runs the plan's verifiers, agent-written code. Nor is `project`: `project build` runs from a host shell.
+EXCLUDED_SUBCOMMANDS = ("triage", "scope", "run start", "run resume")
+# lcb's refs, per worktree and never packed by git: the profile creates these directories under the git dir and
+# denies the last two (its journals and the project base ref).
+REF_DIRS = ("refs", "refs/worktree", "refs/worktree/lcb-runs", "refs/worktree/lcb-project")
+DENIED_REF_DIRS = REF_DIRS[2:]
 # Repository-level git config keys that cannot make git run a program (git lowercases section and key names).
 # Beyond the spec's minimum: `branch.*.vscode-merge-base`, a ref name VS Code writes into every repo it opens.
 # `core.hookspath` is safe only because every git call forces `-c core.hooksPath=/dev/null`.
@@ -42,14 +50,15 @@ _SAFE_GIT_KEYS = frozenset({
 _SAFE_GIT_KEY_RE = re.compile(
     r"^(?:user\.[^.]+|extensions\.[^.]+|remote\..+\.(?:url|pushurl|fetch)|branch\..+\.(?:remote|merge|rebase|vscode-merge-base))$"
 )
-# Commands that refuse git config outside the allowlist before any other git call (hook modes: `guard.py`).
-SAFE_CONFIG_COMMANDS = EXCLUDED_SUBCOMMANDS
-# Commands that must see the repository's own git dir: the excluded ones, and the profile that names their paths.
-OWN_GIT_DIR_COMMANDS = (*EXCLUDED_SUBCOMMANDS, "sandbox-profile")
+# Commands that refuse git config outside the allowlist before any other git call (hook modes: `guard.py`): the
+# excluded ones and `project`, whose `build` writes the journal from a host shell.
+SAFE_CONFIG_COMMANDS = ("triage", "scope", "run", "project")
+# Commands that must see the repository's own git dir: those, and the profile that names their paths.
+OWN_GIT_DIR_COMMANDS = (*SAFE_CONFIG_COMMANDS, "sandbox-profile")
 # Characters an lcb path may contain: anything else would need shell quoting (and then never match the
 # excluded prefix) or is a wildcard in the `excludedCommands` pattern itself.
 _SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9_./@+,:=%-]+$")
-_SUBCOMMANDS = "triage|scope|verify|guard|goldfish|ground|worktree|pack|validate|sandbox-profile"
+_SUBCOMMANDS = "triage|scope|verify|guard|goldfish|ground|worktree|pack|validate|sandbox-profile|run|project|review"
 # A backticked lcb command: `lcb.py [--repo X] ...`, `<python> <path>/lcb.py [--repo X] ...`, or a bare
 # `<subcommand> ...`.
 _LCB_CMD_RE = re.compile(
@@ -534,6 +543,117 @@ def _ensure_lcb_dir(root: Path) -> None:
     raise _refuse_lcb_path(root, lcb_dir)
 
 
+def _refuse_ref_dir(root: Path, path: Path, why: str) -> LcbError:
+    return _refuse(
+        f"{path} {why}. lcb keeps its refs in real directories there, which the profile denies, and does not "
+        "follow or replace what is there. Next: stop and ask a human to check how it got there and remove it, "
+        "then run `sandbox-profile --harness claude` again.",
+        "invalid_path",
+        path=str(path),
+        repo_root=str(root),
+    )
+
+
+# The ref-dir walk's `dir_fd` calls, bound at import: it opens each component relative to its parent's descriptor,
+# and needs these exact functions (unit tests replace `os.open`/`os.mkdir` with path-only fakes for `.lcb`).
+_open_at = os.open
+_mkdir_at = os.mkdir
+_lstat_at = os.lstat
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+
+
+def _mkdir_0755_at(name: str, parent_fd: int) -> None:
+    """`mkdir(name, 0o755)` in the directory `parent_fd` holds, under umask 022 (restored at once)."""
+    old = os.umask(0o022)
+    try:
+        _mkdir_at(name, 0o755, dir_fd=parent_fd)
+    finally:
+        os.umask(old)
+
+
+def _open_or_make_dir(root: Path, path: Path, parent_fd: int) -> int:
+    """An `O_NOFOLLOW` descriptor of the directory `path`, created 0755 (`_mkdir_0755_at`) when missing.
+
+    Every step names only `path.name` relative to `parent_fd`, the held descriptor of its parent, so no component
+    is ever resolved again by path: checked with `lstat` first and opened with `O_NOFOLLOW`, a symlink is never
+    followed, here or above. A new directory is set to 0755 whatever the umask, only when the descriptor is the one
+    the mkdir made; an existing one is left as it is. Anything else (a symlink, a file, a directory that cannot be
+    made 0755) is refused, never replaced.
+    """
+    name = path.name
+    for _ in range(2):
+        made = None
+        try:
+            st = _lstat_at(name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            try:
+                _mkdir_0755_at(name, parent_fd)
+                made = _lstat_at(name, dir_fd=parent_fd)
+            except FileExistsError:
+                continue  # raced: whatever is there now gets the same check
+            except FileNotFoundError:
+                continue  # removed right after the mkdir: check again
+        else:
+            if not stat.S_ISDIR(st.st_mode):
+                raise _refuse_ref_dir(root, path, "exists but is not a directory (a symlink or another file)")
+        try:
+            fd = _open_at(name, _DIR_FLAGS | os.O_NOFOLLOW, dir_fd=parent_fd)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise _refuse_ref_dir(root, path, "exists but is not a directory (a symlink or another file)") from None
+            raise _refuse_ref_dir(root, path, f"cannot be opened ({exc.strerror})") from None
+        try:
+            opened = os.fstat(fd)
+            if made is not None and (opened.st_dev, opened.st_ino) == (made.st_dev, made.st_ino):
+                if stat.S_IMODE(opened.st_mode) != 0o755:
+                    with contextlib.suppress(OSError):
+                        os.fchmod(fd, 0o755)
+                    opened = os.fstat(fd)
+                if stat.S_IMODE(opened.st_mode) != 0o755:
+                    mode = stat.S_IMODE(opened.st_mode)
+                    raise _refuse_ref_dir(root, path, f"was created but cannot be given mode 0755 (it is {mode:04o})")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+    raise _refuse_ref_dir(root, path, "keeps changing while lcb creates it")
+
+
+def ensure_ref_dirs(root: Path, git_dir: Path) -> None:
+    """Create each missing directory of `REF_DIRS` under `git_dir` (0755); refuse a symlink or a non-directory.
+
+    Linux's sandbox plants a placeholder at a denied path that does not exist, which inside the ref store makes
+    `git gc` fail and breaks later journal writes; the denied directories therefore exist before it starts. The
+    walk starts from a held descriptor of `git_dir` and opens each component relative to its parent's descriptor
+    (`_open_or_make_dir`), so a parent swapped for a symlink mid-walk is never followed and nothing is created
+    where it points. Once all are open, each name must still be, in its parent, the directory its descriptor holds,
+    so such a swap is refused too.
+    """
+    fds: dict[str, int] = {}
+    try:
+        try:
+            fds[""] = _open_at(str(git_dir), _DIR_FLAGS)
+        except OSError as exc:
+            raise _refuse_ref_dir(root, git_dir, f"cannot be opened ({exc.strerror})") from None
+        for rel in REF_DIRS:
+            parent = rel.rpartition("/")[0]
+            fds[rel] = _open_or_make_dir(root, git_dir / rel, fds[parent])
+        for rel in REF_DIRS:
+            parent, _, name = rel.rpartition("/")
+            opened = os.fstat(fds[rel])
+            try:
+                now = _lstat_at(name, dir_fd=fds[parent])
+            except OSError:
+                now = None
+            if now is None or (now.st_dev, now.st_ino) != (opened.st_dev, opened.st_ino):
+                raise _refuse_ref_dir(root, git_dir / rel, "changed while lcb created lcb's ref directories")
+    finally:
+        for fd in fds.values():
+            os.close(fd)
+
+
 def build_profile(root: Path) -> dict[str, Any]:
     """The `settings` object for `.claude/settings.json`. Every deny path comes from the policy at HEAD."""
     return build_profile_and_warnings(root)[0]
@@ -541,6 +661,7 @@ def build_profile(root: Path) -> dict[str, Any]:
 
 def build_profile_and_warnings(root: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """`settings` plus the profile's `warnings` (one per policy glob, sorted by policy key and pattern)."""
+    require_files_ref_storage(root)
     script = lcb_script()
     if script.is_relative_to(root):
         raise _refuse(
@@ -572,17 +693,21 @@ def build_profile_and_warnings(root: Path) -> tuple[dict[str, Any], list[dict[st
             f"{POLICY_PATH} in a reviewed commit, then run `sandbox-profile --harness claude` again.",
             "missing_policy",
         )
+    state_dir = git_state_dir(root)
+    git_dir = state_dir.parent
     _ensure_lcb_dir(root)
+    ensure_ref_dirs(root, git_dir)
     deny: list[str] = []
     for pattern in [*policy["protected_paths"], *policy["locked_tests"]]:
         deny.extend(_policy_rules(pattern))
     # The Linux sandbox enforces only directory and exact-path rules: add one per tracked file a glob matches.
     glob_rules, warnings = _expand_globs(root, policy)
     deny.extend(glob_rules)
-    state_dir = git_state_dir(root)
     deny.extend([f"Edit(./{POLICY_PATH})", f"Edit(./{SCOPE_REL})", _edit_tree_rule(root, state_dir)])
+    # lcb's refs: only `run start` and `run resume` (excluded) and host-side `run drive` and `project` write them.
+    deny.extend(_edit_tree_rule(root, git_dir / rel) for rel in DENIED_REF_DIRS)
     # The hooks and the excluded commands run git outside the sandbox; its config must stay as the human left it.
-    deny.extend(_git_config_rules(root, state_dir.parent))
+    deny.extend(_git_config_rules(root, git_dir))
     # lcb's own code: the excluded commands (and the plugin's hooks) run it outside the sandbox.
     deny.append(_edit_tree_rule(root, _lcb_code_dir(root, script)))
     prefix = lcb_prefix(root)  # pins the repository: `ambiguous_repo` refuses a second --repo

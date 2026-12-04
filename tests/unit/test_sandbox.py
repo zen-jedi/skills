@@ -605,7 +605,8 @@ def test_double_dash_before_a_scope_subcommand_cannot_redirect(tmp_path: Path, r
 def test_profile_pins_the_repo_and_refuses_an_unquotable_one(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     excluded = sandbox.build_profile(repo)["sandbox"]["excludedCommands"]
-    assert excluded == [f"python3 {sandbox.lcb_script()} --repo {repo} {sub} *" for sub in ("triage", "scope")]
+    assert excluded == [f"python3 {sandbox.lcb_script()} --repo {repo} {sub} *"
+                        for sub in ("triage", "scope", "run start", "run resume")]
     spaced = init_git_repo(tmp_path / "my repo", files={".lcb-policy.json": json.dumps(POLICY) + "\n"})
     with pytest.raises(LcbError) as exc:
         sandbox.build_profile(spaced)
@@ -810,6 +811,34 @@ def test_lcb_dir_swapped_after_the_mkdir_is_not_chmodded(tmp_path: Path, monkeyp
     st = os.lstat(repo / ".lcb")
     assert swapped and (st.st_mode & 0o777) == 0o700
     assert (repo / ".lcb" / "theirs").read_text(encoding="utf-8") == "t\n"
+
+
+def test_ref_dir_parent_swapped_for_a_symlink_is_not_followed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`refs/worktree` replaced by a link right after it is opened: the walk keeps its descriptor, creates nothing
+    where the link points, and refuses the swap."""
+    repo = _repo(tmp_path)
+    worktree = repo / ".git" / "refs" / "worktree"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    real_open = sandbox._open_at
+    swapped: list[bool] = []
+
+    def swapping_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        fd = real_open(path, flags, *args, **kwargs)
+        if path == "worktree" and "dir_fd" in kwargs and not swapped:
+            swapped.append(True)
+            os.rename(worktree, worktree.with_name("worktree-held"))
+            os.symlink(elsewhere, worktree)
+        return fd
+
+    monkeypatch.setattr(sandbox, "_open_at", swapping_open)
+    with pytest.raises(LcbError) as exc:
+        sandbox.build_profile(repo)
+    assert swapped and exc.value.code == "invalid_path"
+    assert os.listdir(elsewhere) == []
+    assert worktree.is_symlink() and os.readlink(worktree) == str(elsewhere)
 
 
 def test_lcb_dir_raced_into_a_symlink_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

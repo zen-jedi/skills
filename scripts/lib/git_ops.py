@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import stat
@@ -12,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from enum import IntEnum
 from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
@@ -484,6 +487,82 @@ def run_git(
     return proc
 
 
+def require_files_ref_storage(repo: str | Path) -> None:
+    """Only files-backed repositories keep the protected refs in their own directories."""
+    if git_dirs(repo) is None:
+        return
+    result = run_git(repo, ["config", "--local", "--get", "extensions.refStorage"])
+    if result.returncode == 1:
+        return  # No extension: Git uses loose and packed files.
+    storage = result.stdout.removesuffix("\n") if result.returncode == 0 else "unknown"
+    if storage.lower() != "files":
+        raise LcbError(f"LCB needs files-backed refs. This repository reports {storage!r}.",
+                       EXIT_POLICY_FAIL, code="unsupported_ref_storage", details={"ref_storage": storage})
+
+
+@contextmanager
+def _open_ref_file(common: Path, rel: Path):
+    """Open an existing regular file below the common Git dir without following links."""
+    with ExitStack() as stack:
+        if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
+            directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            fd = os.open(common, directory)
+            stack.callback(os.close, fd)
+            for part in rel.parts[:-1]:
+                fd = os.open(part, directory, dir_fd=fd)
+                stack.callback(os.close, fd)
+            leaf = os.open(rel.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        else:  # Platforms without directory descriptors.
+            path = common
+            for part in rel.parts[:-1]:
+                path /= part
+                if not stat.S_ISDIR(path.lstat().st_mode):
+                    raise OSError(f"{path} is not a real directory")
+            path /= rel.name
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise OSError(f"{path} is not a regular file")
+            leaf = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        stack.callback(os.close, leaf)
+        if not stat.S_ISREG(os.fstat(leaf).st_mode):
+            raise OSError(f"{rel} is not a regular file")
+        yield stack.enter_context(os.fdopen(leaf, "rb", closefd=False))
+
+
+def trusted_ref(root: Path, name: str) -> str | None:
+    """Read an LCB ref in this worktree. Git's packed fallback is never authoritative."""
+    dirs = git_dirs(root)
+    if dirs is None:
+        raise LcbError(f"Cannot locate the Git directory of {root}", EXIT_POLICY_FAIL, code="run_ref_error")
+    _, own, common = dirs
+    try:
+        try:
+            with _open_ref_file(common, Path("packed-refs")) as packed:
+                refname = name.encode("ascii")
+                for line in packed:
+                    if line.startswith((b"#", b"^")):
+                        continue
+                    fields = line.split()
+                    if len(fields) == 2 and fields[1] == refname:
+                        raise LcbError(f"LCB does not adopt a packed value for {name}. Stop and ask a human.",
+                                       EXIT_POLICY_FAIL, code="run_changed")
+        except FileNotFoundError:
+            pass
+        with _open_ref_file(common, own.relative_to(common) / name) as loose:
+            value = loose.read(66)  # SHA-256, newline and one byte to detect trailing data.
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise LcbError(f"Cannot read {name} through regular ref files: {exc}. Stop and ask a human.",
+                       EXIT_POLICY_FAIL, code="run_changed") from exc
+    algorithm = run_git(root, ["rev-parse", "--show-object-format"], check=True).stdout.strip()
+    width = {"sha1": 40, "sha256": 64}.get(algorithm)
+    oid = value.removesuffix(b"\n")
+    if len(oid) != width or not re.fullmatch(rb"[0-9a-fA-F]+", oid):
+        raise LcbError(f"{name} must hold a direct {algorithm} object ID. Stop and ask a human.",
+                       EXIT_POLICY_FAIL, code="run_changed")
+    return oid.decode("ascii").lower()
+
+
 def repo_root(path: str | Path = ".") -> Path:
     """Resolve the physical top-level directory of the git repository or worktree."""
     candidate = Path(path)
@@ -897,3 +976,91 @@ def read_regular_file(path: Path) -> bytes:
         return b"".join(chunks)
     finally:
         os.close(fd)
+
+
+# The largest argument file (`run start --plan`, `project ... --brief`) lcb reads.
+ARGUMENT_FILE_LIMIT = 1 << 20
+
+
+def read_argument_file(path: Path, *, what: str, code: str, limit: int = ARGUMENT_FILE_LIMIT) -> str:
+    """UTF-8 text of an argument file a command outside the sandbox reads (exit 2 `code` otherwise).
+
+    `lstat` must show a regular file with one link and at most `limit` bytes; it is opened with
+    `O_NOFOLLOW | O_NONBLOCK` and checked again with `fstat`, so a symlink, FIFO, device, directory or hard
+    link is refused and nothing blocks. The error names the path and the reason, never a byte of the file.
+    """
+
+    def refuse(reason: str) -> LcbError:
+        return LcbError(f"Cannot read {what} {path}: {reason}.", EXIT_CLI_ERROR, code=code)
+
+    def check(st: os.stat_result) -> None:
+        if stat.S_ISLNK(st.st_mode):
+            raise refuse("it is a symlink")
+        if not stat.S_ISREG(st.st_mode):
+            raise refuse("it is not a regular file")
+        if st.st_nlink != 1:
+            raise refuse(f"it has {st.st_nlink} links")
+        if st.st_size > limit:
+            raise refuse(f"it is larger than {limit} bytes")
+
+    try:
+        before = os.lstat(path)
+        check(before)
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_CLOEXEC", 0))
+    except OSError as exc:
+        raise refuse(exc.strerror or type(exc).__name__) from None
+    try:
+        st = os.fstat(fd)
+        check(st)
+        if (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
+            raise refuse("it was replaced while it was opened")
+        chunks, size = [], 0
+        while size <= limit:
+            chunk = os.read(fd, min(1 << 16, limit + 1 - size))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+    except OSError as exc:
+        raise refuse(exc.strerror or type(exc).__name__) from None
+    finally:
+        os.close(fd)
+    if size > limit:
+        raise refuse(f"it is larger than {limit} bytes")
+    try:
+        return b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise refuse(f"it is not UTF-8 text (at byte offset {exc.start})") from None
+
+
+def parse_argument_json(text: str, path: Path, *, what: str, code: str) -> Any:
+    """`json.loads(text)` of an argument file; a parse error names the path and position, never the content."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        reason = f"it is not JSON ({exc.msg} at line {exc.lineno} column {exc.colno})"
+    except (ValueError, RecursionError):
+        reason = "it is not JSON lcb can parse"
+    raise LcbError(f"Cannot read {what} {path}: {reason}.", EXIT_CLI_ERROR, code=code)
+
+
+def ref_write_denied(root: Path, ref: str) -> str | None:
+    """Why this process cannot write loose `ref` of `root`'s worktree (`Read-only file system`, as under the
+    sandbox's deny, or `Permission denied`); None when its nearest existing directory is writable."""
+    dirs = git_dirs(root)
+    if dirs is None:
+        return None
+    own = dirs[1]
+    directory = own.joinpath(*ref.split("/")[:-1])
+    while directory != own and not directory.is_dir():
+        directory = directory.parent
+    try:
+        if os.statvfs(directory).f_flag & os.ST_RDONLY:
+            return os.strerror(errno.EROFS)
+        effective = os.access in os.supports_effective_ids
+        if not os.access(directory, os.W_OK | os.X_OK, effective_ids=effective):
+            return os.strerror(errno.EACCES)
+    except OSError:
+        return None
+    return None

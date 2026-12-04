@@ -8,13 +8,14 @@ import json
 import os
 import re
 import secrets
+import shlex
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
 from . import findings, opencode, project, release, run
 from .git_ops import EXIT_CLI_ERROR, LcbError, compute_tree_hash, crash_point, git_dirs, head_sha, run_git
-from .sandbox import require_safe_git_config
+from .sandbox import require_safe_git_config, set_hint_root
 
 PERSIST = ("persist_sorted", "fresh_store", "independent_stores")
 FILES = {"persist": ("records.py", "storage.py"), "validate": ("storage.py",)}
@@ -302,7 +303,25 @@ def land(root, state):
     state.update(integrated_sha=revision, claim=None, stop_reason=None)
 
 
+def _command(root, args):
+    """The `project build` command that repeats this one (from a host shell)."""
+    argv = ["project", "build", "--id", args.id, "--server", args.server, "--max-attempts", str(args.max_attempts)]
+    if args.brief:
+        argv += ["--brief", os.path.abspath(args.brief)]
+    prefix = run.command_prefix(root)
+    return f"{prefix} {shlex.join(argv)}" if prefix else None
+
+
 def _build(args):
+    try:
+        return _build_or_resume(args)
+    except run.JournalDenied as exc:  # a sandboxed build: its journal writes belong to a host shell
+        root = Path(args.repo).resolve()
+        set_hint_root(root)  # a new project had no root when lcb started; its hint names this one
+        raise run.JournalDenied(exc.reason, _command(root, args), host_shell=True) from None
+
+
+def _build_or_resume(args):
     import fcntl
 
     from .coordinator import drive
@@ -333,6 +352,7 @@ def _build(args):
             project._bootstrap(root, contract)
             run.transition(argparse.Namespace(repo=root, id=args.id, operation="start"), plan_data=spec)
         else:
+            project.project_base(root)  # A resumed build skips bootstrap but still requires a migrated base.
             status = run.transition(argparse.Namespace(repo=root, id=args.id, operation="status"))
             if status["run"]["plan"] != spec or contract_at(root, status["run"]["base_sha"]) != contract:
                 raise run._error("build_inputs_changed", "Resume with the original brief and host options.")

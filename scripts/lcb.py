@@ -30,6 +30,7 @@ from lib.git_ops import (  # noqa: E402
     json_emit,
     recheck_git_dirs,
     repo_root,
+    require_files_ref_storage,
 )
 
 
@@ -145,10 +146,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         # CI checkouts are commonly shallow and the agent cannot plant files in one; elsewhere a `shallow` file
         # is refused before the first git call (`unexpected_shallow`).
         allow_shallow(args.command == "guard" and getattr(args, "mode", None) == "ci")
-        if args.command in sandbox.SAFE_CONFIG_COMMANDS:
+        # `project init` and `project build` create a new project: with no `.git` yet there is nothing to check.
+        new_project = (args.command == "project" and getattr(args, "operation", None) in ("init", "build")
+                       and not os.path.lexists(Path(args.repo) / ".git"))
+        if args.command in sandbox.SAFE_CONFIG_COMMANDS and not new_project:
             sandbox.require_safe_git_config(args.repo)  # before any other git call
-        if args.command in sandbox.OWN_GIT_DIR_COMMANDS:
+        if args.command in sandbox.OWN_GIT_DIR_COMMANDS and not new_project:
             sandbox.require_own_git_dir(args.repo)
+        if args.command in ("run", "project") and not new_project:
+            require_files_ref_storage(args.repo)
         if not str(getattr(args, "mode", "")).startswith("hook-"):  # hook modes find their repo in guard.py
             try:
                 sandbox.set_hint_root(repo_root(args.repo))

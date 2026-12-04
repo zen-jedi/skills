@@ -19,14 +19,19 @@ from .git_ops import (
     LcbError,
     git_dirs,
     json_emit,
+    parse_argument_json,
+    read_argument_file,
     repo_root,
+    require_files_ref_storage,
     run_git,
+    trusted_ref,
 )
 from .policy import POLICY_PATH
 
 PROFILE = "records-cli-v1"
 RESOURCES = Path(__file__).resolve().parents[2] / "profiles" / PROFILE
-BASE_REF = "refs/lcb/project-base"
+# Per worktree, so git never packs it and the profile can deny its directory (`sandbox.DENIED_REF_DIRS`).
+BASE_REF = "refs/worktree/lcb-project/base"
 PUBLIC_TEST = ["python3", "-B", "-m", "unittest", "discover", "-s", "tests"]
 REQUIREMENTS = {
     "persist_sorted": "Persist imported records and list only id and value in ascending id order.",
@@ -83,12 +88,13 @@ def storage_format(contract):
 
 def _requirements(brief):
     template = (RESOURCES / "brief.md").read_text(encoding="utf-8").strip()
+    # `project build` runs from a host shell: the brief is read as an argument file, and no error echoes it.
+    text = read_argument_file(brief, what="project brief", code="invalid_project_brief").strip() if brief else template
     try:
-        text = brief.read_text(encoding="utf-8").strip() if brief else template
         storage = None
         goal = GOAL
         if text != template:
-            data = json.loads(text)
+            data = parse_argument_json(text, brief, what="project brief", code="invalid_project_brief")
             if (
                 not isinstance(data, dict)
                 or data.keys() - {"profile", "goal", "mandatory", "storage_format"}
@@ -119,7 +125,7 @@ def _requirements(brief):
                         code="conflicting_requirement",
                         details={"criterion": key, "profile_value": expected, "requested": value},
                     )
-    except (OSError, ValueError) as exc:
+    except ValueError as exc:
         raise LcbError(
             f"Use the supplied records CLI brief or a structured {PROFILE} brief: {exc}",
             EXIT_CLI_ERROR,
@@ -167,6 +173,18 @@ def _busy(message):
     return LcbError(message, EXIT_POLICY_FAIL, code="project_not_empty")
 
 
+def project_base(root):
+    base = trusted_ref(root, BASE_REF)
+    legacy = "refs/lcb/project-base"
+    if base is None and run_git(root, ["show-ref", "--verify", "--quiet", legacy]).returncode == 0:
+        # Shown to a human, never adopted: packed or loose, the value only fills in the command they check and run.
+        sha = run_git(root, ["rev-parse", "--verify", "--quiet", legacy]).stdout.strip() or "<sha>"
+        raise LcbError(f"{legacy} holds {sha}. Ask a human to check that value on the host, then run "
+                       f'git update-ref {BASE_REF} {sha} "" and git update-ref -d {legacy}.',
+                       EXIT_POLICY_FAIL, code="legacy_project_base", details={"legacy_sha": sha})
+    return base
+
+
 def _bootstrap(root, contract):
     # Hash the trusted files directly, so clean filters and workstation identity
     # cannot affect the baseline. The private ref also identifies our own interrupted init.
@@ -184,16 +202,15 @@ def _bootstrap(root, contract):
         run_git(
             root,
             ["init", "--initial-branch=main", "--template=", "--object-format=sha1"],
-            env={"GIT_DIR": str(dotgit), "GIT_WORK_TREE": str(root)},
+            env={"GIT_DIR": str(dotgit), "GIT_WORK_TREE": str(root), "GIT_DEFAULT_REF_FORMAT": "files"},
             check=True,
         )
+        require_files_ref_storage(root)
     if git_dirs(root) != (root, dotgit, dotgit):
         raise _busy("Unrecognized project Git directory")
 
-    def ref(name):
-        return run_git(root, ["rev-parse", "--verify", "--quiet", name]).stdout.strip()
-
-    previous, head = ref(BASE_REF), ref("HEAD")
+    previous = project_base(root)
+    head = run_git(root, ["rev-parse", "--verify", "--quiet", "HEAD"]).stdout.strip()
     branch = run_git(root, ["symbolic-ref", "-q", "HEAD"]).stdout.strip()
     if not branch.startswith("refs/heads/") or (head and head != previous) or (not previous and names):
         raise _busy("Target must be empty or the original project baseline")

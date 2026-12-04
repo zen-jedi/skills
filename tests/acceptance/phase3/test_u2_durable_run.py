@@ -479,10 +479,15 @@ def test_a_replace_ref_cannot_forge_the_checkpoint(tmp_path: Path) -> None:
     assert seen["claim"]["token"] == token and seen["remaining_budget"] == 1
 
 
-def test_run_stays_sandboxed_and_the_profile_is_unchanged(tmp_path: Path) -> None:
+def test_run_start_and_resume_leave_the_sandbox_and_the_journal_is_denied(tmp_path: Path) -> None:
+    """P6.U1: `run start` and `run resume` are excluded like `triage` and `scope`; no other `run` command is (`run
+    drive` runs the plan's commands through `verify`). The sandbox may not write the journal's directory."""
     repo = h.make_repo(tmp_path, with_policy=h.policy())
     rc, out = h.profile(repo)
     assert rc == 0, out
     excluded = out["settings"]["sandbox"]["excludedCommands"]
-    assert sorted(e.rsplit(" ", 2)[1] for e in excluded) == ["scope", "triage"], excluded
-    assert not any("lcb-runs" in rule for rule in h.deny_rules(out)), "the journal ref is not a denied path"
+    prefix = f"python3 {h.LCB.resolve()} --repo {repo.resolve()}"
+    runs = [e for e in excluded if e.startswith(f"{prefix} run ")]
+    assert runs == [f"{prefix} run start *", f"{prefix} run resume *"], excluded
+    assert "Edit(./.git/refs/worktree/lcb-runs/**)" in h.deny_rules(out), h.deny_rules(out)
+    assert (repo / ".git" / "refs" / "worktree" / "lcb-runs").is_dir(), "created, so no placeholder is planted"

@@ -15,7 +15,7 @@ from . import build, opencode, run
 from .git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_STOP_FOR_HUMAN, LcbError, crash_point, git_dirs, json_emit, repo_root
 
 
-def _verify_reply(root, task, attempt, lock_fd):
+def _verify_reply(root, run_id, task, attempt, lock_fd):
     # The normal verifier enforces the pinned policy and binds stdin to its receipt.
     check = subprocess.run(
         [
@@ -28,22 +28,27 @@ def _verify_reply(root, task, attempt, lock_fd):
             "--",
             *task["verify"],
         ],
-        input=attempt["text"],
+        input=attempt["text"].encode("utf-8"),
         capture_output=True,
-        text=True,
-        encoding="utf-8",
         cwd=root,
         pass_fds=(lock_fd,),  # Keep other drivers out if this coordinator dies before the receipt is written.
     )
-    if check.returncode == 0:
-        return True
     if check.returncode < 0:
         raise LcbError(
-            "Verifier interrupted. Repeat run drive to recover its receipt or recheck the saved reply.",
+            f"Verifier interrupted. Repeat `run drive --id {run_id}` to recover its receipt or recheck the saved "
+            "reply.",
             EXIT_STOP_FOR_HUMAN,
             code="verifier_interrupted",
         )
-    verification = json.loads(check.stdout)
+    try:
+        verification = json.loads(check.stdout.decode("utf-8"))
+    except (ValueError, RecursionError):
+        verification = None
+    if not isinstance(verification, dict):
+        attempt.update(status="blocked", reason="verification_blocked")
+        return False
+    if check.returncode == 0 and verification.get("passed") is True:
+        return True
     if verification.get("passed") is False and verification.get("tree_mutated") is False:
         attempt.update(status="rejected", reason="reply_rejected", verification=verification)
     else:
@@ -161,7 +166,7 @@ def _drive(args, root, lock_fd):
             crash_point("opencode-after-integration")
             continue
         elif action == "verify":
-            if _verify_reply(root, task, attempts[-1], lock_fd):
+            if _verify_reply(root, args.id, task, attempts[-1], lock_fd):
                 continue
         else:
             raise run._error("unexpected_host_step", f"Cannot drive {action}.")
@@ -188,7 +193,10 @@ def drive(args):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise LcbError("Another coordinator is active.", EXIT_STOP_FOR_HUMAN, code="coordinator_busy") from exc
-        result = _drive(args, root, fd)
+        try:
+            result = _drive(args, root, fd)
+        except run.JournalDenied as exc:  # a sandboxed drive: its journal writes belong to a host shell
+            raise run.JournalDenied(exc.reason, run.drive_command(root, args.id), host_shell=True) from None
     finally:
         os.close(fd)
     json_emit(result, pretty=args.pretty)

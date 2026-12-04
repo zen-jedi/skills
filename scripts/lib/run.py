@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import uuid
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
@@ -23,12 +24,17 @@ from .git_ops import (
     crash_point,
     head_sha,
     json_emit,
+    parse_argument_json,
+    read_argument_file,
     read_regular_file,
+    ref_write_denied,
     repo_root,
     run_git,
+    trusted_ref,
 )
 from .guard import _evaluate_guard
 from .policy import read_policy_at, require_verify_command
+from .sandbox import _SAFE_PATH_RE, lcb_prefix, lcb_script
 from .triage import read_active_scope
 
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -47,13 +53,60 @@ def _error(code: str, message: str) -> LcbError:
     return LcbError(message, EXIT_POLICY_FAIL, code=code)
 
 
-def _plan(path: Path) -> dict:
-    try:
-        plan = json.loads(path.read_text(encoding="utf-8"))
-    except (ValueError, OSError) as exc:
-        raise LcbError(f"Cannot read run plan: {exc}", EXIT_CLI_ERROR, code="invalid_run_plan") from exc
+class JournalDenied(LcbError):
+    """Writing the journal failed with EROFS or EACCES: the sandbox's deny (or a host directory lcb cannot write),
+    not a lost compare-and-swap. `command` is the command to repeat outside the sandbox, when it is known."""
 
-    return _validate_plan(plan)
+    def __init__(self, reason: str, command: str | None = None, *, host_shell: bool = False) -> None:
+        where = "from a host shell, outside the sandbox" if host_shell else "outside the sandbox"
+        then = f"Run `{command}` {where}." if command else f"Run lcb's journal commands {where}."
+        super().__init__(f"Cannot write the run journal here ({reason}). {then}", EXIT_POLICY_FAIL,
+                         code="journal_denied")
+        self.reason = reason
+
+
+# Every actionable step of hosted work: `run drive` performs it, from a host shell.
+HOSTED_ACTIONS = ("claim", "prepare", "dispatch", "verify", "integrate", "check_candidate", "land")
+
+
+def command_prefix(root: Path) -> str | None:
+    """`lcb_prefix(root)` when lcb's path and the repository's are safe to paste unquoted, else None.
+
+    Only such paths can get a sandbox profile (`unsafe_lcb_path`, `unsafe_repo_path`), so a command built from any
+    other prefix could never match `excludedCommands`, and copied into a shell it could split or run more."""
+    for path in (Path(lcb_script()), Path(root)):
+        if not _SAFE_PATH_RE.match(str(path)) or ".." in path.parts:
+            return None
+    return lcb_prefix(root)
+
+
+def drive_command(root: Path, run_id: str) -> str | None:
+    prefix = command_prefix(root)
+    return f"{prefix} run drive --id {shlex.quote(run_id)}" if prefix else None
+
+
+def next_command(root: Path, run_id: str, state: dict, step: dict, worker: str | None = None) -> str | None:
+    """The shell command for `step`, when every input is known; never stored and never inside `next`."""
+    prefix = command_prefix(root)
+    if prefix is None:
+        return None
+    action = step["action"]
+    if "opencode" in state["plan"]:
+        # Wins over the manual rules: a hosted verification needs the saved reply on stdin.
+        return drive_command(root, run_id) if action in HOSTED_ACTIONS else None
+    if action == "claim" and worker:
+        return f"{prefix} run resume --id {shlex.quote(run_id)} --worker {shlex.quote(worker)}"
+    if action == "integrate" and state["claim"]:
+        return f"{prefix} run resume --id {shlex.quote(run_id)} --token {shlex.quote(state['claim']['token'])}"
+    if action == "verify":
+        return f"{prefix} verify -- {shlex.join(step['argv'])}"
+    return None
+
+
+def _plan(path: Path) -> dict:
+    # `run start` runs outside the sandbox: the plan is read as an argument file, and no error echoes it.
+    text = read_argument_file(path, what="run plan", code="invalid_run_plan")
+    return _validate_plan(parse_argument_json(text, path, what="run plan", code="invalid_run_plan"))
 
 
 def _validate_plan(plan):
@@ -123,12 +176,7 @@ def _validate_plan(plan):
 
 
 def _ref(root: Path, name: str) -> str | None:
-    result = run_git(root, ["rev-parse", "--verify", "--quiet", name])
-    if result.returncode == 1:
-        return None
-    if result.returncode:
-        raise _error("run_ref_error", f"Cannot read {name}: {result.stderr.strip()}")
-    return result.stdout.strip()
+    return trusted_ref(root, name)
 
 
 def _branch(root: Path) -> str | None:
@@ -161,7 +209,12 @@ def _save(root, ref, old, state, branch, observed_head):
     crash_point("run-before-publish")
     result = run_git(root, ["update-ref", "--stdin"], stdin=commands)
     if result.returncode:
-        raise _error("run_changed", f"Run or Git ref changed. Read status and retry. {result.stderr.strip()}")
+        denied = ref_write_denied(root, ref)
+        if denied:
+            raise JournalDenied(denied)
+        name = ref.rsplit("/", 1)[-1]
+        raise _error("run_changed", f"Run or Git ref changed. Read `run status --id {name}` and retry. "
+                                    f"{result.stderr.strip()}")
     crash_point("run-after-publish")
 
 
@@ -321,7 +374,7 @@ def transition(args: argparse.Namespace, *, plan_data=None):
     event = "unchanged"
     if args.operation == "start":
         if old:
-            raise _error("run_exists", "This run already exists. Resume it or use a new --id.")
+            raise _error("run_exists", f"This run already exists. Read `run status --id {args.id}` or use a new --id.")
         if not branch or not branch.startswith("refs/heads/"):
             raise _error("run_requires_branch", "Start a run on a local branch.")
         plan = _plan(args.plan) if plan_data is None else _validate_plan(plan_data)
@@ -357,7 +410,14 @@ def transition(args: argparse.Namespace, *, plan_data=None):
             raise _error("unsupported_run_version", "Unsupported run state version.")
     tree = compute_tree_hash(root)
     step = _next(root, state, head, branch, tree)
+    # The command that repeats this one, computed before the step changes the state: a denied write names it.
+    # A manual verification is not one (`verify` stays in the sandbox): then it is `run resume --id` itself.
+    retry, hosted = None, "opencode" in state["plan"]
     if args.operation == "resume":
+        if step["action"] in ("claim", "integrate") or hosted:
+            retry = next_command(root, args.id, state, step, args.worker)
+        elif (prefix := command_prefix(root)) is not None:
+            retry = f"{prefix} run resume --id {shlex.quote(args.id)}"
         claim = state["claim"]
         token = args.token
         if token and any(wave["token"] == token for wave in state["completed"].values()):
@@ -366,7 +426,8 @@ def transition(args: argparse.Namespace, *, plan_data=None):
             raise _error("unknown_claim", "The token does not identify the active or a completed wave.")
         elif step["action"] == "claim" and args.worker:
             if "opencode" in state["plan"] and args.worker != opencode.WORKER:
-                raise _error("wrong_worker", "Use run drive for an OpenCode review.")
+                raise _error("wrong_worker", f"An OpenCode run is driven by `run drive --id {args.id}`, "
+                                             "from a host shell.")
             state["claim"] = {
                 "task": step["task"],
                 "worker": args.worker,
@@ -397,7 +458,10 @@ def transition(args: argparse.Namespace, *, plan_data=None):
     reason = step.get("reason")
     if args.operation != "status" and (event in ("started", "claimed", "integrated") or state["stop_reason"] != reason):
         state["stop_reason"] = reason
-        _save(root, ref, old, state, branch, head)
+        try:
+            _save(root, ref, old, state, branch, head)
+        except JournalDenied as exc:
+            raise JournalDenied(exc.reason, retry, host_shell=hosted) from None
     return {
         "ok": step["action"] != "stop",
         "status": _status(step, state),
@@ -415,6 +479,11 @@ def transition(args: argparse.Namespace, *, plan_data=None):
 
 def _handle(args: argparse.Namespace) -> int:
     result = transition(args)
+    if args.operation in ("status", "resume"):
+        command = next_command(repo_root(args.repo), args.id, result["run"], result["next"],
+                               getattr(args, "worker", None))
+        if command:
+            result["next_command"] = command
     json_emit(result, pretty=args.pretty)
     return EXIT_OK if result["ok"] else EXIT_STOP_FOR_HUMAN
 

@@ -180,7 +180,7 @@ lcb.main(sys.argv[1:])
         ]
     )
     assert result.returncode == -9
-    prepared = git_run(repo, "rev-parse", "refs/lcb/project-base").stdout.strip()
+    prepared = git_run(repo, "rev-parse", "refs/worktree/lcb-project/base").stdout.strip()
     assert git_run(repo, "rev-parse", "--verify", "HEAD", check=False).returncode != 0
     result = init(repo, rc=5, no_runner=True)
     assert result["sha"] == prepared and git_run(repo, "status", "--porcelain").stdout == ""

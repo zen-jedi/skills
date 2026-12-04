@@ -394,12 +394,17 @@ def test_a_shallow_clone_is_not_reviewed(tmp_path: Path, command: str) -> None:
 
 
 def test_review_stays_sandboxed_and_the_profile_is_unchanged(tmp_path: Path) -> None:
-    """`review check` never leaves the sandbox to get its isolation; nesting failures are `isolation_unavailable`."""
+    """`review check` never leaves the sandbox to get its isolation; nesting failures are `isolation_unavailable`.
+    The excluded commands are the state writers only (P6.U1 adds `run start` and `run resume`)."""
     repo = h.make_repo(tmp_path, with_policy=h.policy())
     rc, out = h.profile(repo)
     assert rc == 0, out
     excluded = out["settings"]["sandbox"]["excludedCommands"]
-    assert sorted(e.rsplit(" ", 2)[1] for e in excluded) == ["scope", "triage"], excluded
+    prefix = f"python3 {h.LCB.resolve()} --repo {repo.resolve()} "
+    assert all(e.startswith(prefix) and e.endswith(" *") for e in excluded), excluded
+    commands = [e.removeprefix(prefix).removesuffix(" *") for e in excluded]
+    assert commands == ["triage", "scope", "run start", "run resume"], excluded
+    assert not any(c.startswith("review") for c in commands), excluded
 
 
 def test_ci_installs_and_probes_bubblewrap_before_the_tests() -> None:

@@ -621,7 +621,12 @@ def _handle_verify(args: argparse.Namespace) -> int:
     # Validate --scope path safety if passed; scope does not have to exist for standalone verify.
     realpath_in_repo(root, args.scope)
 
-    reply = sys.stdin.buffer.read().decode("utf-8") if getattr(args, "reply_stdin", False) else None
+    reply = None
+    if getattr(args, "reply_stdin", False):
+        try:
+            reply = sys.stdin.buffer.read().decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise LcbError("Expected a UTF-8 reply on stdin.", EXIT_CLI_ERROR, code="invalid_reply") from exc
     cmd_list = list(args.cmd or [])
     if cmd_list and cmd_list[0] == "--":
         cmd_list = cmd_list[1:]
