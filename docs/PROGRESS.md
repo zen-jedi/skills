@@ -40,3 +40,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P3.U2 run start/status/resume keep a crash-safe record of verified waves
 - [x] P3.U3 review start --ref maps one committed snapshot
 - [x] P3.U4 Findings are checked independently on an isolated copy of the snapshot
+
+## Phase 4 (docs/specs/phase-4.md)
+
+- [x] P4.U1 A sandbox placeholder is absent scope state
