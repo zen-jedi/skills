@@ -1,0 +1,80 @@
+{
+  "id": "packet-structured",
+  "body": {
+    "chat_template_kwargs": {
+      "reasoning_effort": "low"
+    },
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "review_ballot",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "properties": {
+            "packet": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{16}$"
+            },
+            "accept": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^(PUBLIC|[PRW][1-9][0-9]*)$"
+              }
+            },
+            "omit": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^P[1-9][0-9]*$"
+              }
+            },
+            "gaps": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "extra": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "component": {
+                    "type": "string"
+                  },
+                  "line": {
+                    "type": "integer"
+                  },
+                  "behavior": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "enum": [
+                      "defect",
+                      "guarded"
+                    ]
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "component",
+                  "line",
+                  "behavior",
+                  "status"
+                ]
+              }
+            }
+          },
+          "required": [
+            "packet",
+            "accept",
+            "gaps"
+          ],
+          "additionalProperties": false
+        }
+      }
+    }
+  }
+}

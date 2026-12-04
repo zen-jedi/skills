@@ -1,0 +1,48 @@
+[
+  {
+    "project": "boltons",
+    "program": "import sys,json\nsys.path.insert(0,'/snapshot')\nfrom boltons.strutils import under2camel, indent\nfrom types import ModuleType\nfunctions = ['complex_tokenizer', 'complex__tokenizer', 'complex_tokenizerx']\nnames = [under2camel(n) for n in functions]\nmodule = ModuleType('example')\nfor generated, original in zip(names, functions):\n    setattr(module, generated, type(generated, (), {'original': original}))\ncalls = []\ndef deny(line):\n    calls.append(line)\n    return False\nresult = indent('abc', ' ', key=deny)\nprint(json.dumps({'names':names, 'lookups':[getattr(module,n).original for n in names], 'indent': result, 'predicate_calls':len(calls)}))",
+    "snapshot_result": {
+      "names": [
+        "ComplexTokenizer",
+        "ComplexTokenizer",
+        "ComplexTokenizerx"
+      ],
+      "lookups": [
+        "complex__tokenizer",
+        "complex__tokenizer",
+        "complex_tokenizerx"
+      ],
+      "indent": " abc",
+      "predicate_calls": 0
+    },
+    "pristine_result": {
+      "names": [
+        "ComplexTokenizer",
+        "Complex_Tokenizer",
+        "ComplexTokenizerx"
+      ],
+      "lookups": [
+        "complex_tokenizer",
+        "complex__tokenizer",
+        "complex_tokenizerx"
+      ],
+      "indent": "abc",
+      "predicate_calls": 1
+    }
+  },
+  {
+    "project": "more",
+    "program": "import sys,json\nsys.path.insert(0,'/snapshot')\nfrom more_itertools import ncycles, polynomial_derivative, polynomial_eval\nprint(json.dumps({'repeat_empty':list(ncycles([],3)), 'constant_derivative':polynomial_derivative([1]), 'value_at_unity':polynomial_eval([1,-4,-17,60],1)}))",
+    "snapshot_result": {
+      "repeat_empty": [],
+      "constant_derivative": [],
+      "value_at_unity": 40
+    },
+    "pristine_result": {
+      "repeat_empty": [],
+      "constant_derivative": [],
+      "value_at_unity": 40
+    }
+  }
+]

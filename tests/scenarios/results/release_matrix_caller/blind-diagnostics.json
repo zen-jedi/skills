@@ -1,0 +1,59 @@
+{
+  "blind-more-0-candidate": {
+    "snapshot": "5c29e434a21a3b3845125a8d62363cdf021168fe",
+    "workflow_seconds": 24.058,
+    "ballot_claim_counts": {
+      "P": 27
+    },
+    "raw_reply": "{\"packet\":\"864012c426fc5c57\",\"accept\":[\"PUBLIC\"],\"gaps\":[]}",
+    "format_error": null,
+    "category": "pass",
+    "missing": [],
+    "model_id": {
+      "id": "glm-5.3",
+      "providerID": "vllm",
+      "variant": "packet-structured"
+    }
+  },
+  "blind-networkx-0-candidate": {
+    "snapshot": "46020d9a7cb1e97a24c7d6c75ab620ec1b3430d6",
+    "workflow_seconds": 83.492,
+    "ballot_claim_counts": {
+      "P": 16
+    },
+    "raw_reply": "{\"packet\":\"05ae712be26a53fd\",\"accept\":[\"PUBLIC\",\"P1\",\"P2\",\"P3\",\"P4\",\"P5\",\"P6\",\"P7\",\"P8\",\"P9\",\"P10\",\"P11\",\"P12\",\"P13\",\"P14\",\"P15\",\"P16\"],\"gaps\":[]}",
+    "format_error": null,
+    "category": "pass",
+    "missing": [],
+    "model_id": {
+      "id": "glm-5.3",
+      "providerID": "vllm",
+      "variant": "packet-structured"
+    }
+  },
+  "blind-boltons-0-candidate": {
+    "snapshot": "6ccfb0443fa83e6df2541ed36fbf76e0f4cbb0b0",
+    "workflow_seconds": 192.602,
+    "ballot_claim_counts": {
+      "P": 19,
+      "R": 1,
+      "W": 1
+    },
+    "raw_reply": "{\"packet\":\"5ccd751b7276cd9b\",\"accept\":[\"PUBLIC\",\"R1\",\"W21\"],\"gaps\":[]}",
+    "format_error": null,
+    "category": "pass",
+    "missing": [],
+    "model_id": {
+      "id": "glm-5.3",
+      "providerID": "vllm",
+      "variant": "packet-structured"
+    },
+    "indent_evidence": [
+      "P6 indent: defect indent('abc', ' ', '\\n', key=lambda _: False) -> \"predicate called 0 times; returned ' abc'\" (expected \"documented predicate invoked on 'abc': Called on each line to determine whether to)",
+      "P10 indent: guarded assert strutils.indent(to_indent, ' ') == ref -> 'assertion passed'"
+    ],
+    "conversion_evidence": [
+      "R1 under2camel: register one class per function using under2camel on ['complex_tokenizer', 'complex__tokenizer', 'complex_tokenizerx'] | caller expectation: look up each generated class by its converted function name; three distinct legal Python source identifiers: ['complex_tokenizer', 'complex__tokenizer', 'complex_tokenizerx'] | observed: generated names ['ComplexTokenizer', 'ComplexTokenizer', 'ComplexTokenizerx']; lookup returned source names ['complex__tokenizer', 'complex__tokenizer', 'complex_tokenizerx']. The first class is shadowed by the second; the ordinary control resolves to its own class. Only under2camel was called."
+    ]
+  }
+}

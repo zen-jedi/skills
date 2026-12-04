@@ -1,0 +1,89 @@
+{
+  "protocol_sha256": "9ffa230282be3f36fb9394c520077855e02fcb16d6625be395aecf9c7fdc4ccf",
+  "labels_sha256": "a4937f945da36e42994d4c31fe4ab8de8230e911f558f2c1ddc13655ce315301",
+  "fresh_cells": 63,
+  "public_api": true,
+  "review_packet": true,
+  "blind_variant": {
+    "id": "packet-structured",
+    "body": {
+      "chat_template_kwargs": {
+        "reasoning_effort": "low"
+      },
+      "response_format": {
+        "type": "json_schema",
+        "json_schema": {
+          "name": "review_ballot",
+          "strict": true,
+          "schema": {
+            "type": "object",
+            "properties": {
+              "packet": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{16}$"
+              },
+              "accept": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^(PUBLIC|[PRW][1-9][0-9]*)$"
+                }
+              },
+              "omit": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^P[1-9][0-9]*$"
+                }
+              },
+              "gaps": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "extra": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "component": {
+                      "type": "string"
+                    },
+                    "line": {
+                      "type": "integer"
+                    },
+                    "behavior": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "enum": [
+                        "defect",
+                        "guarded"
+                      ]
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "component",
+                    "line",
+                    "behavior",
+                    "status"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "packet",
+              "accept",
+              "gaps"
+            ],
+            "additionalProperties": false
+          }
+        }
+      }
+    }
+  },
+  "previous_release": "8fb55b353a4f6e09604b3abf3fb6085b47f3b2ba",
+  "candidate": "82bcf71f75fb41126d74b18a1046b830004a7968"
+}

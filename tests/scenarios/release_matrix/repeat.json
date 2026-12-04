@@ -1,0 +1,9 @@
+{
+  "protocol_sha256": "9ffa230282be3f36fb9394c520077855e02fcb16d6625be395aecf9c7fdc4ccf",
+  "candidate": "e5002ad7576da83f14e5441ceaa3d8d1cc957f0b",
+  "previous_release": "a906f46",
+  "labels_sha256": "a4937f945da36e42994d4c31fe4ab8de8230e911f558f2c1ddc13655ce315301",
+  "fixture": "Previously corrected case IDs from the first scored cell. All 63 cells are fresh. Freeze model, limits, SHA, seeds, acceptance and lanes from protocol.json.",
+  "discovery_scope": "public-api",
+  "aborted_candidate": "0403a46d78dfcac292fe389439c3dd562c287482"
+}

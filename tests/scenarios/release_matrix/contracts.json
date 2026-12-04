@@ -1,0 +1,18 @@
+{
+  "protocol_sha256": "9ffa230282be3f36fb9394c520077855e02fcb16d6625be395aecf9c7fdc4ccf",
+  "labels_sha256": "a4937f945da36e42994d4c31fe4ab8de8230e911f558f2c1ddc13655ce315301",
+  "fresh_cells": 63,
+  "public_api": true,
+  "review_packet": true,
+  "blind_variant": {
+    "id": "packet-low",
+    "body": {
+      "chat_template_kwargs": {
+        "reasoning_effort": "low"
+      }
+    }
+  },
+  "previous_release": "d34eb3c01ab63aacc5ac90447f52acf6f2801b9e",
+  "candidate": "53ce4fa9dd14dfc60b6d5079a4da6e1e43e20695",
+  "first_candidate": "28ba2055e8196de9850e4e063d9217f4cc879278"
+}

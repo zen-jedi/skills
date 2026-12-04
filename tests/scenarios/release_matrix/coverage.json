@@ -1,0 +1,12 @@
+{
+  "protocol_sha256": "9ffa230282be3f36fb9394c520077855e02fcb16d6625be395aecf9c7fdc4ccf",
+  "labels_sha256": "a4937f945da36e42994d4c31fe4ab8de8230e911f558f2c1ddc13655ce315301",
+  "candidate": "53f543770f335d00797b096264961f9794a21b81",
+  "previous_release": "c7bd988",
+  "fresh_cells": 63,
+  "public_api": true,
+  "review_packet": true,
+  "pilot_candidate": "08b35989425c144d6745418b263d498893a53226",
+  "context_pilot_candidate": "c5a1adc959b287592c43c01a181d449fdfb657af",
+  "stream_pilot_candidate": "9ad1a35fe89834571a2e7d2d510ff13bc25b63d5"
+}

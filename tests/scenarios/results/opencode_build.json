@@ -1,0 +1,163 @@
+{
+  "implementation_commit": "05b5e37c6314ef878b3da7faf41ca7a79ee37400",
+  "profile": "records-cli-v1",
+  "storage_format": "json",
+  "pre_fix_control": {
+    "commit": "6b26516491a1c1f2e56a9523b3ee37f03ba6e903",
+    "input": "a whitespace-only JSONL line between two valid records",
+    "criterion": "invalid_json",
+    "observed": {
+      "reason": "import_exit_or_diagnostic",
+      "expected_success": false,
+      "exit": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "strengthened_verdict": "partial"
+  },
+  "runs": [
+    {
+      "case": "uninterrupted",
+      "host": "opencode v2.4.3",
+      "model": "vllm/glm-5.3",
+      "initial_files": [],
+      "baseline": {
+        "first_failure": "persist_sorted",
+        "public": {
+          "diagnostic": "F\n======================================================================\nFAIL: test_import_is_visible_to_a_new_process (test_records.RecordsTest.test_import_is_visible_to_a_new_process)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/snapshot/tests/test_records.py\", line 22, in test_import_is_visible_to_a_new_process\n    self.assertEqual(json.loads(result), [row], \"successful import must persist across CLI invocations\")\n    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: Lists differ: [] != [{'id': 'first', 'value': 'reading'}]\n\nSecond list contains 1 additional elements.\nFirst extra element 0:\n{'id': 'first', 'value': 'reading'}\n\n- []\n+ [{'id': 'first', 'value': 'reading'}] : successful import must persist across CLI invocations\n\n----------------------------------------------------------------------\nRan 1 test in 0.371s\n\nFAILED (failures=1)\n",
+          "errors": 0,
+          "failures": 1,
+          "tests": 1
+        },
+        "reason": "behavior_mismatch",
+        "sha": "14c44c816f19b73e98bd8e94a3784766a1fc8aa4"
+      },
+      "faults": [],
+      "commits": [
+        "14c44c816f19b73e98bd8e94a3784766a1fc8aa4",
+        "73909e6b6dc43d9b55b82437f91bf30e281bca8e",
+        "f3d714f460d026e0e55512e7a78ccf026d149b3b"
+      ],
+      "sessions": {
+        "persist": [
+          {
+            "session": "ses_36865bd8cc414f73b251fd3f3d25efc6",
+            "message": "msg_a48a44bb6b61428a8d8a5c2e3fca6a68",
+            "reply": "msg_23d9087ba001kBTSp5W7SFmVZ9",
+            "status": "answered",
+            "reason": null
+          }
+        ],
+        "validate": [
+          {
+            "session": "ses_5553971e0a0a44379e041a7e2294ec7c",
+            "message": "msg_cca085859beb4bcd961eaa5614818a7a",
+            "reply": "msg_23d915f2a001kkY62sVsVAyUpP",
+            "status": "answered",
+            "reason": null
+          }
+        ]
+      },
+      "status": "accepted",
+      "checks": {
+        "persist_sorted": "passed",
+        "fresh_store": "passed",
+        "duplicate_id": "passed",
+        "independent_stores": "passed",
+        "invalid_json": "passed",
+        "invalid_record": "passed",
+        "storage_format": "passed"
+      },
+      "journal_after_replay": "de453fe1e865d20ad4dd30f5f3925926911330b1",
+      "receipt_comparison": {
+        "changed_results": [],
+        "changed_inputs": []
+      },
+      "seed": "c3531123af3e",
+      "checker_sha256": "9ff776b012643196d45f809128a51c45518160e7446fb410589baf5ac197cd5b"
+    },
+    {
+      "case": "recovery",
+      "host": "opencode v2.4.3",
+      "model": "vllm/glm-5.3",
+      "initial_files": [],
+      "baseline": {
+        "first_failure": "persist_sorted",
+        "public": {
+          "diagnostic": "F\n======================================================================\nFAIL: test_import_is_visible_to_a_new_process (test_records.RecordsTest.test_import_is_visible_to_a_new_process)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/snapshot/tests/test_records.py\", line 22, in test_import_is_visible_to_a_new_process\n    self.assertEqual(json.loads(result), [row], \"successful import must persist across CLI invocations\")\n    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: Lists differ: [] != [{'id': 'first', 'value': 'reading'}]\n\nSecond list contains 1 additional elements.\nFirst extra element 0:\n{'id': 'first', 'value': 'reading'}\n\n- []\n+ [{'id': 'first', 'value': 'reading'}] : successful import must persist across CLI invocations\n\n----------------------------------------------------------------------\nRan 1 test in 0.531s\n\nFAILED (failures=1)\n",
+          "errors": 0,
+          "failures": 1,
+          "tests": 1
+        },
+        "reason": "behavior_mismatch",
+        "sha": "14c44c816f19b73e98bd8e94a3784766a1fc8aa4"
+      },
+      "faults": [
+        {
+          "point": "build-after-fast-forward",
+          "exit": -9,
+          "head": "14cb18b1e145839ee39bb06256a95f4cf6b9c24e",
+          "completed": [],
+          "next": {
+            "action": "land",
+            "task": "persist"
+          }
+        },
+        {
+          "point": "opencode-after-integration",
+          "exit": -9,
+          "head": "14cb18b1e145839ee39bb06256a95f4cf6b9c24e",
+          "completed": [
+            "persist"
+          ],
+          "next": {
+            "action": "claim",
+            "task": "validate"
+          }
+        }
+      ],
+      "commits": [
+        "14c44c816f19b73e98bd8e94a3784766a1fc8aa4",
+        "14cb18b1e145839ee39bb06256a95f4cf6b9c24e",
+        "20d362e8b0ee1cee130e93f760bfe989697e5570"
+      ],
+      "sessions": {
+        "persist": [
+          {
+            "session": "ses_086528faf6fb4cc6a7984a6acd54a020",
+            "message": "msg_1b5c82d371da4ce8b4b96c2dee625f5f",
+            "reply": "msg_23d908659001VcqoSmgWlBTmtf",
+            "status": "answered",
+            "reason": null
+          }
+        ],
+        "validate": [
+          {
+            "session": "ses_9dc46221f58448eeb4c773e8c4f06783",
+            "message": "msg_e3e86bbb53564c9cb36c01bec8f7c95d",
+            "reply": "msg_23d9137e6001bEWzU603jZXObf",
+            "status": "answered",
+            "reason": null
+          }
+        ]
+      },
+      "status": "accepted",
+      "checks": {
+        "persist_sorted": "passed",
+        "fresh_store": "passed",
+        "duplicate_id": "passed",
+        "independent_stores": "passed",
+        "invalid_json": "passed",
+        "invalid_record": "passed",
+        "storage_format": "passed"
+      },
+      "journal_after_replay": "48eea02a1fa1a7b56c9f1b9c3bdaafabe4fc1fbc",
+      "receipt_comparison": {
+        "changed_results": [],
+        "changed_inputs": []
+      },
+      "seed": "aeccd639db4e",
+      "checker_sha256": "9ff776b012643196d45f809128a51c45518160e7446fb410589baf5ac197cd5b"
+    }
+  ]
+}
