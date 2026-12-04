@@ -434,5 +434,8 @@ def register_subparsers(subparsers):
     check.add_argument("--brief", type=Path, help="Owner brief (defaults to the installed records CLI brief)")
     check.add_argument("--ref", default="HEAD")
     check.add_argument("--seed", help="Repeat a previous check's generated record IDs")
+    from .release import register_accept
+
+    register_accept(actions)
     for command in (init, check):
         command.set_defaults(func=_handle)
