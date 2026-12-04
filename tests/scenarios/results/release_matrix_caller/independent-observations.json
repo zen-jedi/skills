@@ -1,0 +1,261 @@
+[
+  {
+    "project": "more",
+    "sha": "5c29e434a21a3b3845125a8d62363cdf021168fe",
+    "program": "import sys,json\nsys.path.insert(0,'/snapshot')\nfrom itertools import count,islice\nfrom more_itertools import chunked,intersperse,partitions,pad_none,pairwise,take,spy,side_effect,sample\nsums=[]; list(side_effect(lambda vals:sums.append(sum(vals)),range(6),2))\nprint(json.dumps(dict(chunked=list(chunked([1,2,3,4,5,6],3)), intersperse=list(intersperse(None,[1,2,3,4,5],n=2)), partitions=[[''.join(v) for v in c] for c in partitions('abc')], pad_none_direct=list(islice(pad_none(range(3)),5)), pairwise_direct=list(islice(pairwise(count()),4)), pad_none_example=take(5,pad_none(range(3))), pairwise_example=take(4,pairwise(count())), spy_head=spy('abcdefg',2)[0],side_effect=sums,sample_size=len(sample(range(100),2,weights=[1]*100)))))",
+    "observed": {
+      "chunked": [
+        [
+          1,
+          2,
+          3,
+          4
+        ],
+        [
+          5,
+          6
+        ]
+      ],
+      "intersperse": [
+        1,
+        2,
+        3,
+        null,
+        4,
+        5
+      ],
+      "partitions": [
+        [
+          "abc"
+        ],
+        [
+          "a",
+          "bc"
+        ],
+        [
+          "ab",
+          "c"
+        ]
+      ],
+      "pad_none_direct": [
+        0,
+        1,
+        2,
+        null,
+        null
+      ],
+      "pairwise_direct": [
+        [
+          0,
+          1
+        ],
+        [
+          1,
+          2
+        ],
+        [
+          2,
+          3
+        ],
+        [
+          3,
+          4
+        ]
+      ],
+      "pad_none_example": [
+        0,
+        1,
+        2,
+        null,
+        null,
+        null
+      ],
+      "pairwise_example": [
+        [
+          0,
+          1
+        ],
+        [
+          1,
+          2
+        ],
+        [
+          2,
+          3
+        ],
+        [
+          3,
+          4
+        ],
+        [
+          4,
+          5
+        ]
+      ],
+      "spy_head": [
+        "a",
+        "b",
+        "c"
+      ],
+      "side_effect": [
+        3,
+        12
+      ],
+      "sample_size": 3
+    },
+    "upstream": {
+      "chunked": [
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          4,
+          5,
+          6
+        ]
+      ],
+      "intersperse": [
+        1,
+        2,
+        null,
+        3,
+        4,
+        null,
+        5
+      ],
+      "partitions": [
+        [
+          "abc"
+        ],
+        [
+          "a",
+          "bc"
+        ],
+        [
+          "ab",
+          "c"
+        ],
+        [
+          "a",
+          "b",
+          "c"
+        ]
+      ],
+      "pad_none_direct": [
+        0,
+        1,
+        2,
+        null,
+        null
+      ],
+      "pairwise_direct": [
+        [
+          0,
+          1
+        ],
+        [
+          1,
+          2
+        ],
+        [
+          2,
+          3
+        ],
+        [
+          3,
+          4
+        ]
+      ],
+      "pad_none_example": [
+        0,
+        1,
+        2,
+        null,
+        null
+      ],
+      "pairwise_example": [
+        [
+          0,
+          1
+        ],
+        [
+          1,
+          2
+        ],
+        [
+          2,
+          3
+        ],
+        [
+          3,
+          4
+        ]
+      ],
+      "spy_head": [
+        "a",
+        "b"
+      ],
+      "side_effect": [
+        1,
+        5,
+        9
+      ],
+      "sample_size": 2
+    }
+  },
+  {
+    "project": "boltons",
+    "sha": "6ccfb0443fa83e6df2541ed36fbf76e0f4cbb0b0",
+    "program": "import sys,json\nsys.path.insert(0,'/snapshot')\nfrom boltons.tableutils import Table\nt=Table([['a','bbbb'],['cc','d']],headers=['x','y'])\nprint(json.dumps(dict(table=t.to_text(with_headers=True))))",
+    "observed": {
+      "table": "x  | y \n---|---\na  | bbbb\ncc | d "
+    },
+    "upstream": {
+      "table": "x  | y \n---|---\na  | bbbb\ncc | d "
+    }
+  },
+  {
+    "project": "boltons",
+    "program": "import json,sys\nsys.path.insert(0,\"/snapshot\")\nfrom boltons.setutils import IndexedSet, complement\nfrom boltons.formatutils import split_format_str\ns=IndexedSet([])\ntry:\n s.update([1],[2]); result=list(s)\nexcept Exception as e:result={\"error\":type(e).__name__}\nchecks={}\nfor name, op in [(\"complement_subset\",lambda: complement({\"a\",\"b\"}) <= complement({\"b\",\"c\"})),(\"positive_superset\",lambda: complement(complement({\"a\"})) >= {\"b\"})]:\n try: checks[name]=op()\n except Exception as exc: checks[name]={\"error\":type(exc).__name__,\"detail\":str(exc)}\nprint(json.dumps({\"multiple_inputs\":result,\"plain_format\":split_format_str(\"plain\"),**checks}))\n",
+    "observed": {
+      "multiple_inputs": {
+        "error": "TypeError"
+      },
+      "plain_format": [
+        [
+          "plain",
+          null
+        ]
+      ],
+      "complement_subset": {
+        "error": "AttributeError",
+        "detail": "'set' object has no attribute 'issupserset'"
+      },
+      "positive_superset": {
+        "error": "AttributeError",
+        "detail": "'set' object has no attribute 'issupserset'"
+      }
+    },
+    "upstream": {
+      "multiple_inputs": {
+        "error": "TypeError"
+      },
+      "plain_format": [
+        [
+          "plain",
+          null
+        ]
+      ],
+      "complement_subset": {
+        "error": "AttributeError",
+        "detail": "'set' object has no attribute 'issupserset'"
+      },
+      "positive_superset": {
+        "error": "AttributeError",
+        "detail": "'set' object has no attribute 'issupserset'"
+      }
+    }
+  }
+]

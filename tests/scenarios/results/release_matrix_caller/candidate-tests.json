@@ -1,0 +1,21 @@
+{
+  "candidate": "77f9d5aa077b9e4f10bb4dbca3a00ca53e882ea2",
+  "suite": {
+    "errors": "0",
+    "failures": "0",
+    "skipped": "0",
+    "tests": "1356",
+    "time": "1374.593"
+  },
+  "validate_strict": true,
+  "matrix_integrity": [
+    "blind-boltons-0-candidate 6ccfb0443 replayed",
+    "blind-more-0-candidate 5c29e434a replayed",
+    "blind-networkx-0-candidate 46020d9a7 replayed",
+    "named-boltons-0-candidate 6ccfb0443 replayed",
+    "named-more-0-candidate 5c29e434a replayed",
+    "named-networkx-0-candidate 46020d9a7 replayed",
+    "63 fresh rows, identical held-out labels, unique sessions and matching submission digests",
+    "All reported assistant steps use the assigned inference variant"
+  ]
+}

@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lcb.local/schemas/release_receipt.schema.json",
+  "title": "LCB final project or review verdict",
+  "type": "object",
+  "required": ["schema_version", "route", "artifact", "checker_sha256", "checker_files", "inputs", "results", "replay", "problems", "status"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "route": {"enum": ["project", "review"]},
+    "artifact": {
+      "type": "object", "required": ["commit", "tree"],
+      "properties": {"commit": {"$ref":"#/$defs/git"}, "tree": {"$ref":"#/$defs/git"}}
+    },
+    "inputs": {"type": "object"},
+    "checker_sha256": {"$ref": "#/$defs/hash"},
+    "checker_files": {"type": "object", "minProperties": 1, "additionalProperties": {"$ref": "#/$defs/hash"}},
+    "results": {
+      "type": "object", "additionalProperties": {
+        "type": "object", "required": ["requirement_sha256", "evidence_sha256", "outcome"],
+        "properties": {
+          "requirement_sha256": {"$ref": "#/$defs/hash"},
+          "evidence_sha256": {"$ref": "#/$defs/hash"},
+          "outcome": {"enum": ["passed", "failed", "guarded", "defect", "hypothesis"]}
+        }
+      }
+    },
+    "replay": {"type": "array", "minItems": 2, "items": {"type": "string"}},
+    "problems": {"type": "array", "items": {"type": "string"}},
+    "status": {"enum": ["accepted", "partial"]}
+  },
+  "allOf": [{
+    "if": {"properties": {"status": {"const": "accepted"}}},
+    "then": {"required":["observation"], "properties": {"results": {"minProperties": 1}, "problems": {"maxItems": 0}}}
+  }],
+  "$defs": {
+    "git": {"type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"},
+    "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}

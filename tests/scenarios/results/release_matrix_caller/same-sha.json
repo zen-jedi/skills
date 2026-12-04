@@ -1,0 +1,90 @@
+[
+  {
+    "mode": "live matrix, cold",
+    "seconds": 83.492,
+    "sha": "46020d9a7cb1e97a24c7d6c75ab620ec1b3430d6",
+    "packet_sha256": "05ae712be26a53fd0775640087acfc76c4d85cfa753ecf7ca024ac0120feecaa",
+    "prompt_sha256": "5df5877f6b4b0a245efb52f2cb62a7344ceba2e856c0bf9e159c77778e6f693f",
+    "options": 16,
+    "probe_diagnostics": {
+      "unresolved_import": 559,
+      "no_executable_docstring": 459,
+      "dynamic_dispatch": 14,
+      "budget_exhausted": 192,
+      "external_consumers_unknown": 1,
+      "no_source_analyzer": 269,
+      "imports_only": 2,
+      "example_error": 22,
+      "no_observed_public_oracle": 2,
+      "paired_tests_unavailable": 1,
+      "observations_outside_packet": 43,
+      "boundary_samples_outside_packet": 48
+    }
+  },
+  {
+    "mode": "independent cold",
+    "seconds": 77.319,
+    "sha": "46020d9a7cb1e97a24c7d6c75ab620ec1b3430d6",
+    "packet_sha256": "05ae712be26a53fd0775640087acfc76c4d85cfa753ecf7ca024ac0120feecaa",
+    "prompt_sha256": "5df5877f6b4b0a245efb52f2cb62a7344ceba2e856c0bf9e159c77778e6f693f",
+    "options": 16,
+    "probe_diagnostics": {
+      "unresolved_import": 559,
+      "no_executable_docstring": 459,
+      "dynamic_dispatch": 14,
+      "budget_exhausted": 192,
+      "external_consumers_unknown": 1,
+      "no_source_analyzer": 269,
+      "imports_only": 2,
+      "example_error": 22,
+      "no_observed_public_oracle": 2,
+      "paired_tests_unavailable": 1,
+      "observations_outside_packet": 43,
+      "boundary_samples_outside_packet": 48
+    }
+  },
+  {
+    "mode": "publish seal",
+    "seconds": 83.251,
+    "sha": "46020d9a7cb1e97a24c7d6c75ab620ec1b3430d6",
+    "packet_sha256": "05ae712be26a53fd0775640087acfc76c4d85cfa753ecf7ca024ac0120feecaa",
+    "prompt_sha256": "5df5877f6b4b0a245efb52f2cb62a7344ceba2e856c0bf9e159c77778e6f693f",
+    "options": 16,
+    "probe_diagnostics": {
+      "unresolved_import": 559,
+      "no_executable_docstring": 459,
+      "dynamic_dispatch": 14,
+      "budget_exhausted": 192,
+      "external_consumers_unknown": 1,
+      "no_source_analyzer": 269,
+      "imports_only": 2,
+      "example_error": 22,
+      "no_observed_public_oracle": 2,
+      "paired_tests_unavailable": 1,
+      "observations_outside_packet": 43,
+      "boundary_samples_outside_packet": 48
+    }
+  },
+  {
+    "mode": "fresh process, verified seal",
+    "seconds": 1.132,
+    "sha": "46020d9a7cb1e97a24c7d6c75ab620ec1b3430d6",
+    "packet_sha256": "05ae712be26a53fd0775640087acfc76c4d85cfa753ecf7ca024ac0120feecaa",
+    "prompt_sha256": "5df5877f6b4b0a245efb52f2cb62a7344ceba2e856c0bf9e159c77778e6f693f",
+    "options": 16,
+    "probe_diagnostics": {
+      "unresolved_import": 559,
+      "no_executable_docstring": 459,
+      "dynamic_dispatch": 14,
+      "budget_exhausted": 192,
+      "external_consumers_unknown": 1,
+      "no_source_analyzer": 269,
+      "imports_only": 2,
+      "example_error": 22,
+      "no_observed_public_oracle": 2,
+      "paired_tests_unavailable": 1,
+      "observations_outside_packet": 43,
+      "boundary_samples_outside_packet": 48
+    }
+  }
+]

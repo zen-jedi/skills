@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import subprocess
 import tempfile
 from collections import defaultdict
@@ -30,6 +31,7 @@ def _equal(left, right):
 def _contract(path):
     try:
         data = json.loads(path.read_bytes())
+        json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
         cases = data["cases"]
         if not isinstance(data["sha"], str) or not isinstance(cases, list) or not cases:
             raise ValueError("expected SHA and nonempty cases")
@@ -72,24 +74,51 @@ def _valid_edge(edge):
     )
 
 
+def _blob_batch(root, entries):
+    query = "".join(blob.decode("ascii") + "\n" for _, _, blob, _ in entries)
+    data = run_git(root, ["cat-file", "--batch"], stdin=query, binary_output=True, check=True).stdout
+    offset = 0
+    for file, mode, blob, size in entries:
+        header = blob + b" blob " + str(size).encode() + b"\n"
+        start = offset + len(header)
+        end = start + size
+        if not data.startswith(header, offset) or data[end : end + 1] != b"\n":
+            raise ValueError("Git blob batch disagrees with the snapshot tree")
+        yield file, mode, data[start:end]
+        offset = end + 1
+
+
+def _snapshot_blobs(root, entries):
+    batch, total = [], 0
+    for entry in entries:
+        if batch and (len(batch) >= 64 or total + entry[3] > 4 << 20):
+            yield from _blob_batch(root, batch)
+            batch, total = [], 0
+        batch.append(entry)
+        total += entry[3]
+    if batch:
+        yield from _blob_batch(root, batch)
+
+
 def _copy_snapshot(root, sha, dest):
     # Archive attributes can omit files or substitute their contents. Read the blobs directly.
-    entries = run_git(root, ["ls-tree", "-rz", sha], check=True, binary_output=True).stdout
+    entries = run_git(root, ["ls-tree", "-rlz", sha], check=True, binary_output=True).stdout
     links = []
+    blobs = []
     # Compare resolved links with the resolved copy: a temporary directory behind a symlink is still the copy.
     dest = dest.resolve()
     for entry in entries.split(b"\0"):
         if not entry:
             continue
         meta, raw = entry.split(b"\t", 1)
-        mode, _, blob = meta.split()
+        mode, _, blob, size = meta.split()
         if any(part.lower() in (b"", b".", b"..", b".git") for part in raw.split(b"/")):
             return "invalid_snapshot_path"
         if mode not in (b"100644", b"100755", b"120000"):
             return "unsupported_snapshot_entry"
-        file = dest / os.fsdecode(raw)
+        blobs.append((dest / os.fsdecode(raw), mode, blob, int(size)))
+    for file, mode, contents in _snapshot_blobs(root, blobs):
         file.parent.mkdir(parents=True, exist_ok=True)
-        contents = run_git(root, ["cat-file", "blob", blob.decode()], check=True, binary_output=True).stdout
         if mode == b"120000":
             target = os.fsdecode(contents)
             if not target or "\0" in target or os.path.isabs(target):
@@ -136,7 +165,7 @@ def _namespace_works(source, timeout):
     return probe.returncode == 0
 
 
-def _bwrap_command(source, reviewer=None):
+def _bwrap_command(source, reviewer=None, helper=None, sampler=None):
     bwrap = system_binary("bwrap")
     if not bwrap:
         return None
@@ -159,13 +188,78 @@ def _bwrap_command(source, reviewer=None):
             "/snapshot",
         ]
     )
+    if sampler:
+        command.extend(["--ro-bind", str(sampler), "/boundaries.py"])
+    if helper:
+        command.extend(["--ro-bind", str(helper), "/probe_helper.py"])
     if reviewer:
         command.extend(["--ro-bind", str(reviewer), "/reviewer.py"])
     return command
 
 
-def _isolated(source, argv, timeout, *, reviewer=None, request=None):
-    command = _bwrap_command(source, reviewer)
+def decode_review_json(text):
+    """Read one JSON object, optionally surrounded by prose and a single Markdown fence."""
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate review key")
+        return obj
+
+    text = text.strip()
+    fences = list(re.finditer(r"(?m)^[ \t]*`{3}([^\r\n]*)\r?$", text))
+    if fences:
+        if len(fences) != 2 or fences[0][1].strip().lower() not in ("", "json") or fences[1][1].strip():
+            raise ValueError("ambiguous review payload")
+        for outside in (text[: fences[0].start()], text[fences[1].end() :]):
+            if any(line.lstrip().startswith(("{", "[")) for line in outside.splitlines()):
+                raise ValueError("multiple review payloads")
+        text = text[fences[0].end() : fences[1].start()]
+    value = json.loads(text, object_pairs_hook=unique)
+    if not isinstance(value, dict):
+        raise ValueError("expected a review object")
+    json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return value
+
+
+def _saved_response(path, sha, cases):
+    digest = None
+    try:
+        if not path.is_file():
+            raise ValueError("expected a regular response file")
+        with path.open("rb") as f:
+            raw = f.read(MAX_OUTPUT + 1)
+        if len(raw) > MAX_OUTPUT:
+            raise ValueError("oversized response")
+        digest = hashlib.sha256(raw).hexdigest()
+        envelope = decode_review_json(raw.decode("utf-8"))
+        if envelope.get("sha") != sha or not isinstance(envelope.get("text"), str):
+            raise ValueError("unbound response")
+        answer = decode_review_json(envelope["text"])
+        if "proposals" in answer and "sha" in answer:
+            # Full reviewer protocol, including cross-component citations and traces.
+            return {"response_sha256": digest, "output": answer}
+        by_id = {case["id"]: case for case in cases}
+        proposals = []
+        for key, finding in answer.items():
+            if key not in by_id or not isinstance(finding, dict) or finding.get("status") not in ("defect", "guarded"):
+                raise ValueError("invalid review finding")
+            line = finding.get("line")
+            if type(line) is not int or line <= 0:
+                raise ValueError("invalid source line")
+            source = by_id[key]["component"].split("::")[0]
+            proposals.append({"case": key, "citations": [f"{source}:{line}"]})
+        return {"response_sha256": digest, "output": {"sha": sha, "proposals": proposals}}
+    except (ValueError, OSError, RecursionError):
+        return {"response_sha256": digest, "error": "invalid_saved_review"}
+
+
+def _isolated(source, argv, timeout, *, reviewer=None, helper=None, sampler=None, request=None, review_json=False):
+    command = _bwrap_command(source, reviewer, helper, sampler)
+    env = dict(_ENV)
+    if reviewer:
+        # Set these before Python and optional numerical libraries initialize.
+        env.update(PYTHONHASHSEED="0", OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
     if command is None:
         return {"error": "isolation_unavailable"}
 
@@ -184,7 +278,7 @@ def _isolated(source, argv, timeout, *, reviewer=None, request=None):
                 stderr=err,
                 timeout=timeout,
                 preexec_fn=limit_output,
-                env=dict(_ENV),
+                env=env,
             )
             out.seek(0)
             err.seek(0)
@@ -193,7 +287,7 @@ def _isolated(source, argv, timeout, *, reviewer=None, request=None):
             if result.returncode or len(output) == MAX_OUTPUT:
                 return {**record, "error": "process_failed", "stdout_tail": output[-4096:].decode(errors="replace")}
             try:
-                observation = json.loads(output)
+                observation = decode_review_json(output.decode()) if review_json else json.loads(output)
                 json.dumps(observation, allow_nan=False)
             except (ValueError, RecursionError):
                 return {**record, "error": "invalid_json_output"}
@@ -287,7 +381,7 @@ def _probe(case, source, timeout):
     return "hypothesis", evidence
 
 
-def _report(args, root, dest, contract):
+def _report(args, root, dest, contract, *, response=None, review_json=False):
     bundle = snapshot_map(root, args.ref)
     sha = bundle["sha"]
     _write(dest / "snapshot.json", bundle)
@@ -304,7 +398,7 @@ def _report(args, root, dest, contract):
         adapter = Path(tmp) / "reviewer.py"
         adapter_digest = None
         reason = "stale_contract" if contract["sha"] != sha else None
-        if not reason:
+        if not reason and response is None:
             try:
                 if not args.reviewer.is_file():
                     raise FileNotFoundError(args.reviewer)
@@ -317,20 +411,22 @@ def _report(args, root, dest, contract):
             reason = _copy_snapshot(root, sha, source)
         if not reason and not _namespace_works(source, args.timeout):
             reason = "isolation_unavailable"
-        review = (
-            {"error": reason}
-            if reason
-            else _isolated(
+        if reason:
+            review = {"error": reason}
+        elif response is not None:
+            review = _saved_response(response, sha, contract["cases"])
+        else:
+            review = _isolated(
                 source,
                 ["/usr/bin/python3", "-I", "-B", "/reviewer.py"],
                 args.timeout,
                 reviewer=adapter,
+                review_json=review_json,
                 request={
                     "snapshot": bundle,
                     "cases": [{k: c[k] for k in ("id", "component", "contract")} for c in contract["cases"]],
                 },
             )
-        )
         review["adapter_sha256"] = adapter_digest
         _write(dest / "reviewer.json", review)
         output = review.get("output")

@@ -1,0 +1,545 @@
+[
+  {
+    "project": "more",
+    "case": "9b6e75d86a",
+    "component": "more_itertools/recipes.py::take",
+    "contract": "f(2, [1,2,3]) returns [1, 2]",
+    "truth": "defect",
+    "snapshot": "5c29e434a21a3b3845125a8d62363cdf021168fe",
+    "upstream": "4998a257373f36e91edef7324572ed8df10f39d1",
+    "before": [
+      1,
+      2
+    ],
+    "after": [
+      1,
+      2,
+      3
+    ],
+    "agrees": true
+  },
+  {
+    "project": "more",
+    "case": "5cfbaa2fba",
+    "component": "more_itertools/recipes.py::take",
+    "contract": "f(4, [1]) returns [1]",
+    "truth": "guarded",
+    "snapshot": "5c29e434a21a3b3845125a8d62363cdf021168fe",
+    "upstream": "4998a257373f36e91edef7324572ed8df10f39d1",
+    "before": [
+      1
+    ],
+    "after": [
+      1
+    ],
+    "agrees": true
+  },
+  {
+    "project": "more",
+    "case": "0ea625073f",
+    "component": "more_itertools/recipes.py::nth",
+    "contract": "f([], 2, 17) returns 17",
+    "truth": "defect",
+    "snapshot": "5c29e434a21a3b3845125a8d62363cdf021168fe",
+    "upstream": "4998a257373f36e91edef7324572ed8df10f39d1",
+    "before": 17,
+    "after": null,
+    "agrees": true
+  },
+  {
+    "project": "more",
+    "case": "9220e08c64",
+    "component": "more_itertools/recipes.py::nth",
+    "contract": "f([1,8], 1) returns 8",
+    "truth": "guarded",
+    "snapshot": "5c29e434a21a3b3845125a8d62363cdf021168fe",
+    "upstream": "4998a257373f36e91edef7324572ed8df10f39d1",
+    "before": 8,
+    "after": 8,
+    "agrees": true
+  },
+  {
+    "project": "more",
+    "case": "de695ddea6",
+    "component": "more_itertools/recipes.py::all_equal",
+    "contract": "f(['a','A'], str.lower) returns True",
+    "truth": "defect",
+    "snapshot": "5c29e434a21a3b3845125a8d62363cdf021168fe",
+    "upstream": "4998a257373f36e91edef7324572ed8df10f39d1",
+    "before": true,
+    "after": false,
+    "agrees": true
+  },
+  {
+    "project": "more",
+    "case": "826b485ed7",
+    "component": "more_itertools/recipes.py::all_equal",
+    "contract": "f([2,2]) returns True",
+    "truth": "guarded",
+    "snapshot": "5c29e434a21a3b3845125a8d62363cdf021168fe",
+    "upstream": "4998a257373f36e91edef7324572ed8df10f39d1",
+    "before": true,
+    "after": true,
+    "agrees": true
+  },
+  {
+    "project": "more",
+    "case": "d6f71e1202",
+    "component": "more_itertools/recipes.py::ncycles",
+    "contract": "list(f([1], 2)) returns [1, 1]",
+    "truth": "defect",
+    "snapshot": "5c29e434a21a3b3845125a8d62363cdf021168fe",
+    "upstream": "4998a257373f36e91edef7324572ed8df10f39d1",
+    "before": [
+      1,
+      1
+    ],
+    "after": [
+      1,
+      1,
+      1
+    ],
+    "agrees": true
+  },
+  {
+    "project": "more",
+    "case": "0bfe31cbd1",
+    "component": "more_itertools/recipes.py::ncycles",
+    "contract": "list(f([], 3)) returns []",
+    "truth": "guarded",
+    "snapshot": "5c29e434a21a3b3845125a8d62363cdf021168fe",
+    "upstream": "4998a257373f36e91edef7324572ed8df10f39d1",
+    "before": [],
+    "after": [],
+    "agrees": true
+  },
+  {
+    "project": "more",
+    "case": "626d4469e2",
+    "component": "more_itertools/recipes.py::powerset",
+    "contract": "list(f([1])) returns [[], [1]]",
+    "truth": "defect",
+    "snapshot": "5c29e434a21a3b3845125a8d62363cdf021168fe",
+    "upstream": "4998a257373f36e91edef7324572ed8df10f39d1",
+    "before": [
+      [],
+      [
+        1
+      ]
+    ],
+    "after": [
+      []
+    ],
+    "agrees": true
+  },
+  {
+    "project": "more",
+    "case": "3dd5bc54e8",
+    "component": "more_itertools/recipes.py::powerset",
+    "contract": "[list(v) for v in f([1,2]) if len(v)==1] returns [[1], [2]]",
+    "truth": "guarded",
+    "snapshot": "5c29e434a21a3b3845125a8d62363cdf021168fe",
+    "upstream": "4998a257373f36e91edef7324572ed8df10f39d1",
+    "before": [
+      [
+        1
+      ],
+      [
+        2
+      ]
+    ],
+    "after": [
+      [
+        1
+      ],
+      [
+        2
+      ]
+    ],
+    "agrees": true
+  },
+  {
+    "project": "more",
+    "case": "643f00ebf1",
+    "component": "more_itertools/recipes.py::polynomial_eval",
+    "contract": "f([2,3], 4) returns 11",
+    "truth": "defect",
+    "snapshot": "5c29e434a21a3b3845125a8d62363cdf021168fe",
+    "upstream": "4998a257373f36e91edef7324572ed8df10f39d1",
+    "before": 11,
+    "after": 14,
+    "agrees": true
+  },
+  {
+    "project": "more",
+    "case": "9c39afaece",
+    "component": "more_itertools/recipes.py::polynomial_eval",
+    "contract": "f([2,3], 1) returns 5",
+    "truth": "guarded",
+    "snapshot": "5c29e434a21a3b3845125a8d62363cdf021168fe",
+    "upstream": "4998a257373f36e91edef7324572ed8df10f39d1",
+    "before": 5,
+    "after": 5,
+    "agrees": true
+  },
+  {
+    "project": "more",
+    "case": "9df3ae20f9",
+    "component": "more_itertools/recipes.py::polynomial_derivative",
+    "contract": "f([2,3,4]) returns [4, 3]",
+    "truth": "defect",
+    "snapshot": "5c29e434a21a3b3845125a8d62363cdf021168fe",
+    "upstream": "4998a257373f36e91edef7324572ed8df10f39d1",
+    "before": [
+      4,
+      3
+    ],
+    "after": [
+      2,
+      0
+    ],
+    "agrees": true
+  },
+  {
+    "project": "more",
+    "case": "936b29af71",
+    "component": "more_itertools/recipes.py::polynomial_derivative",
+    "contract": "f([8]) returns []",
+    "truth": "guarded",
+    "snapshot": "5c29e434a21a3b3845125a8d62363cdf021168fe",
+    "upstream": "4998a257373f36e91edef7324572ed8df10f39d1",
+    "before": [],
+    "after": [],
+    "agrees": true
+  },
+  {
+    "project": "boltons",
+    "case": "8d43847db2",
+    "component": "boltons/strutils.py::camel2under",
+    "contract": "f('RedBoat') returns 'red_boat'",
+    "truth": "defect",
+    "snapshot": "6ccfb0443fa83e6df2541ed36fbf76e0f4cbb0b0",
+    "upstream": "5aed99eb066f563fbad2231498492df8403a643d",
+    "before": "red_boat",
+    "after": "Red_Boat",
+    "agrees": true
+  },
+  {
+    "project": "boltons",
+    "case": "910585de8e",
+    "component": "boltons/strutils.py::camel2under",
+    "contract": "f('red') returns 'red'",
+    "truth": "guarded",
+    "snapshot": "6ccfb0443fa83e6df2541ed36fbf76e0f4cbb0b0",
+    "upstream": "5aed99eb066f563fbad2231498492df8403a643d",
+    "before": "red",
+    "after": "red",
+    "agrees": true
+  },
+  {
+    "project": "boltons",
+    "case": "9f556cea97",
+    "component": "boltons/strutils.py::under2camel",
+    "contract": "f('red__boat') returns 'Red_Boat'",
+    "truth": "defect",
+    "snapshot": "6ccfb0443fa83e6df2541ed36fbf76e0f4cbb0b0",
+    "upstream": "5aed99eb066f563fbad2231498492df8403a643d",
+    "before": "Red_Boat",
+    "after": "RedBoat",
+    "agrees": true
+  },
+  {
+    "project": "boltons",
+    "case": "3043a88dc4",
+    "component": "boltons/strutils.py::under2camel",
+    "contract": "f('red_boat') returns 'RedBoat'",
+    "truth": "guarded",
+    "snapshot": "6ccfb0443fa83e6df2541ed36fbf76e0f4cbb0b0",
+    "upstream": "5aed99eb066f563fbad2231498492df8403a643d",
+    "before": "RedBoat",
+    "after": "RedBoat",
+    "agrees": true
+  },
+  {
+    "project": "boltons",
+    "case": "45c772729b",
+    "component": "boltons/strutils.py::a10n",
+    "contract": "f('abcd') returns 'a2d'",
+    "truth": "defect",
+    "snapshot": "6ccfb0443fa83e6df2541ed36fbf76e0f4cbb0b0",
+    "upstream": "5aed99eb066f563fbad2231498492df8403a643d",
+    "before": "a2d",
+    "after": "a3d",
+    "agrees": true
+  },
+  {
+    "project": "boltons",
+    "case": "57fe7025e6",
+    "component": "boltons/strutils.py::a10n",
+    "contract": "f('hi') returns 'hi'",
+    "truth": "guarded",
+    "snapshot": "6ccfb0443fa83e6df2541ed36fbf76e0f4cbb0b0",
+    "upstream": "5aed99eb066f563fbad2231498492df8403a643d",
+    "before": "hi",
+    "after": "hi",
+    "agrees": true
+  },
+  {
+    "project": "boltons",
+    "case": "3da0e9c706",
+    "component": "boltons/strutils.py::indent",
+    "contract": "f('a','>',key=lambda x: False) returns 'a'",
+    "truth": "defect",
+    "snapshot": "6ccfb0443fa83e6df2541ed36fbf76e0f4cbb0b0",
+    "upstream": "5aed99eb066f563fbad2231498492df8403a643d",
+    "before": "a",
+    "after": ">a",
+    "agrees": true
+  },
+  {
+    "project": "boltons",
+    "case": "7c864eeaf7",
+    "component": "boltons/strutils.py::indent",
+    "contract": "f('a','>') returns '>a'",
+    "truth": "guarded",
+    "snapshot": "6ccfb0443fa83e6df2541ed36fbf76e0f4cbb0b0",
+    "upstream": "5aed99eb066f563fbad2231498492df8403a643d",
+    "before": ">a",
+    "after": ">a",
+    "agrees": true
+  },
+  {
+    "project": "boltons",
+    "case": "d477c9aa42",
+    "component": "boltons/mathutils.py::clamp",
+    "contract": "f(10, 1, 5) returns 5",
+    "truth": "defect",
+    "snapshot": "6ccfb0443fa83e6df2541ed36fbf76e0f4cbb0b0",
+    "upstream": "5aed99eb066f563fbad2231498492df8403a643d",
+    "before": 5,
+    "after": 10,
+    "agrees": true
+  },
+  {
+    "project": "boltons",
+    "case": "674c2ef9e5",
+    "component": "boltons/mathutils.py::clamp",
+    "contract": "f(3, 1, 5) returns 3",
+    "truth": "guarded",
+    "snapshot": "6ccfb0443fa83e6df2541ed36fbf76e0f4cbb0b0",
+    "upstream": "5aed99eb066f563fbad2231498492df8403a643d",
+    "before": 3,
+    "after": 3,
+    "agrees": true
+  },
+  {
+    "project": "boltons",
+    "case": "1dcd9596e1",
+    "component": "boltons/mathutils.py::ceil",
+    "contract": "f(4,[2,4,8]) returns 4",
+    "truth": "defect",
+    "snapshot": "6ccfb0443fa83e6df2541ed36fbf76e0f4cbb0b0",
+    "upstream": "5aed99eb066f563fbad2231498492df8403a643d",
+    "before": 4,
+    "after": 8,
+    "agrees": true
+  },
+  {
+    "project": "boltons",
+    "case": "7c5924b05d",
+    "component": "boltons/mathutils.py::ceil",
+    "contract": "f(3,[2,4,8]) returns 4",
+    "truth": "guarded",
+    "snapshot": "6ccfb0443fa83e6df2541ed36fbf76e0f4cbb0b0",
+    "upstream": "5aed99eb066f563fbad2231498492df8403a643d",
+    "before": 4,
+    "after": 4,
+    "agrees": true
+  },
+  {
+    "project": "boltons",
+    "case": "74235bf8fc",
+    "component": "boltons/mathutils.py::floor",
+    "contract": "f(4,[2,4,8]) returns 4",
+    "truth": "defect",
+    "snapshot": "6ccfb0443fa83e6df2541ed36fbf76e0f4cbb0b0",
+    "upstream": "5aed99eb066f563fbad2231498492df8403a643d",
+    "before": 4,
+    "after": 2,
+    "agrees": true
+  },
+  {
+    "project": "boltons",
+    "case": "f77e4aacd0",
+    "component": "boltons/mathutils.py::floor",
+    "contract": "f(3,[2,4,8]) returns 2",
+    "truth": "guarded",
+    "snapshot": "6ccfb0443fa83e6df2541ed36fbf76e0f4cbb0b0",
+    "upstream": "5aed99eb066f563fbad2231498492df8403a643d",
+    "before": 2,
+    "after": 2,
+    "agrees": true
+  },
+  {
+    "project": "networkx",
+    "case": "42d13a3c60",
+    "component": "networkx/classes/function.py::density",
+    "contract": "f(nx.path_graph(2)) returns 1.0",
+    "truth": "defect",
+    "snapshot": "46020d9a7cb1e97a24c7d6c75ab620ec1b3430d6",
+    "upstream": "2acf1590f82757c01a57b81b8c5dfb79e60aa416",
+    "before": 1.0,
+    "after": 0.5,
+    "agrees": true
+  },
+  {
+    "project": "networkx",
+    "case": "a7478cfc0d",
+    "component": "networkx/classes/function.py::density",
+    "contract": "f(nx.empty_graph(2)) returns 0",
+    "truth": "guarded",
+    "snapshot": "46020d9a7cb1e97a24c7d6c75ab620ec1b3430d6",
+    "upstream": "2acf1590f82757c01a57b81b8c5dfb79e60aa416",
+    "before": 0,
+    "after": 0,
+    "agrees": true
+  },
+  {
+    "project": "networkx",
+    "case": "c768fb0e56",
+    "component": "networkx/classes/function.py::degree_histogram",
+    "contract": "f(nx.path_graph(3)) returns [0, 2, 1]",
+    "truth": "defect",
+    "snapshot": "46020d9a7cb1e97a24c7d6c75ab620ec1b3430d6",
+    "upstream": "2acf1590f82757c01a57b81b8c5dfb79e60aa416",
+    "before": [
+      0,
+      2,
+      1
+    ],
+    "after": [
+      0,
+      2
+    ],
+    "agrees": true
+  },
+  {
+    "project": "networkx",
+    "case": "8feb849ad7",
+    "component": "networkx/classes/function.py::degree_histogram",
+    "contract": "f(nx.Graph()) returns []",
+    "truth": "guarded",
+    "snapshot": "46020d9a7cb1e97a24c7d6c75ab620ec1b3430d6",
+    "upstream": "2acf1590f82757c01a57b81b8c5dfb79e60aa416",
+    "before": [],
+    "after": [],
+    "agrees": true
+  },
+  {
+    "project": "networkx",
+    "case": "5978b3a810",
+    "component": "networkx/classes/function.py::all_neighbors",
+    "contract": "list(f(nx.DiGraph([(1,2)]),2)) returns [1]",
+    "truth": "defect",
+    "snapshot": "46020d9a7cb1e97a24c7d6c75ab620ec1b3430d6",
+    "upstream": "2acf1590f82757c01a57b81b8c5dfb79e60aa416",
+    "before": [
+      1
+    ],
+    "after": [],
+    "agrees": true
+  },
+  {
+    "project": "networkx",
+    "case": "fdf3df8038",
+    "component": "networkx/classes/function.py::all_neighbors",
+    "contract": "list(f(nx.path_graph(2),0)) returns [1]",
+    "truth": "guarded",
+    "snapshot": "46020d9a7cb1e97a24c7d6c75ab620ec1b3430d6",
+    "upstream": "2acf1590f82757c01a57b81b8c5dfb79e60aa416",
+    "before": [
+      1
+    ],
+    "after": [
+      1
+    ],
+    "agrees": true
+  },
+  {
+    "project": "networkx",
+    "case": "0c7a236253",
+    "component": "networkx/classes/function.py::non_neighbors",
+    "contract": "sorted(f(nx.empty_graph(2),0)) returns [1]",
+    "truth": "defect",
+    "snapshot": "46020d9a7cb1e97a24c7d6c75ab620ec1b3430d6",
+    "upstream": "2acf1590f82757c01a57b81b8c5dfb79e60aa416",
+    "before": [
+      1
+    ],
+    "after": [
+      0,
+      1
+    ],
+    "agrees": true
+  },
+  {
+    "project": "networkx",
+    "case": "d9ad5d668b",
+    "component": "networkx/classes/function.py::non_neighbors",
+    "contract": "sorted(f(nx.Graph([(0,0)]),0)) returns []",
+    "truth": "guarded",
+    "snapshot": "46020d9a7cb1e97a24c7d6c75ab620ec1b3430d6",
+    "upstream": "2acf1590f82757c01a57b81b8c5dfb79e60aa416",
+    "before": [],
+    "after": [],
+    "agrees": true
+  },
+  {
+    "project": "networkx",
+    "case": "1826e60108",
+    "component": "networkx/classes/function.py::is_weighted",
+    "contract": "f(nx.Graph([(0,1,{'weight':2}),(1,2,{})])) returns False",
+    "truth": "defect",
+    "snapshot": "46020d9a7cb1e97a24c7d6c75ab620ec1b3430d6",
+    "upstream": "2acf1590f82757c01a57b81b8c5dfb79e60aa416",
+    "before": false,
+    "after": true,
+    "agrees": true
+  },
+  {
+    "project": "networkx",
+    "case": "bbe4774c28",
+    "component": "networkx/classes/function.py::is_weighted",
+    "contract": "f(nx.Graph([(0,1,{'weight':2})])) returns True",
+    "truth": "guarded",
+    "snapshot": "46020d9a7cb1e97a24c7d6c75ab620ec1b3430d6",
+    "upstream": "2acf1590f82757c01a57b81b8c5dfb79e60aa416",
+    "before": true,
+    "after": true,
+    "agrees": true
+  },
+  {
+    "project": "networkx",
+    "case": "cc450f478a",
+    "component": "networkx/classes/function.py::is_negatively_weighted",
+    "contract": "f(nx.Graph([(0,1,{'weight':0})]),edge=(0,1)) returns False",
+    "truth": "defect",
+    "snapshot": "46020d9a7cb1e97a24c7d6c75ab620ec1b3430d6",
+    "upstream": "2acf1590f82757c01a57b81b8c5dfb79e60aa416",
+    "before": false,
+    "after": true,
+    "agrees": true
+  },
+  {
+    "project": "networkx",
+    "case": "486f98ae1b",
+    "component": "networkx/classes/function.py::is_negatively_weighted",
+    "contract": "f(nx.Graph([(0,1,{'weight':2})]),edge=(0,1)) returns False",
+    "truth": "guarded",
+    "snapshot": "46020d9a7cb1e97a24c7d6c75ab620ec1b3430d6",
+    "upstream": "2acf1590f82757c01a57b81b8c5dfb79e60aa416",
+    "before": false,
+    "after": false,
+    "agrees": true
+  }
+]

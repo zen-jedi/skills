@@ -1,0 +1,231 @@
+"""Run documented Python examples and observe package boundaries. Executed only in the review namespace."""
+
+import ast
+import concurrent.futures
+import contextlib
+import doctest
+import importlib
+import io
+import json
+import random
+import resource
+import runpy
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path("/snapshot")
+
+
+class Observer(doctest.DocTestRunner):
+    """Record only calls made during the example whose output is being judged."""
+
+    def __init__(self, local, sampler=None):
+        super().__init__(verbose=True, optionflags=0 if local else doctest.FAIL_FAST)
+        self.sampler = sampler
+        self.local = local
+        self.called = set()
+        self.rows = []
+        self.edges = set()
+        self.assignment = None
+        self.prior_expression = ""
+
+    def profile(self, frame, event, arg):
+        parent = frame.f_back
+        if event != "call" or parent is None:
+            return
+        a, b = parent.f_code.co_filename, frame.f_code.co_filename
+        if self.sampler and b == self.sampler.path:
+            self.sampler.capture(frame)
+        if self.local and b.startswith("/snapshot/"):
+            self.called.add((b, frame.f_code.co_qualname))
+        if not (a.startswith("/snapshot/") and b.startswith("/snapshot/")):
+            return
+        if parent.f_globals.get("__package__") == frame.f_globals.get("__package__"):
+            return
+        self.edges.add(
+            (a.removeprefix("/snapshot/"), parent.f_lineno, b.removeprefix("/snapshot/"), frame.f_code.co_firstlineno)
+        )
+
+    def report_start(self, out, test, example):
+        self.edges.clear()
+        self.called.clear()
+        self.prior_expression = ""
+        if self.assignment:
+            variable, expression, called = self.assignment
+            if example.source.strip() == variable:
+                self.called.update(called)
+                self.prior_expression = expression + "\n"
+            self.assignment = None
+        sys.setprofile(self.profile)
+
+    def record(self, test, example, status, observed):
+        self.rows.append(
+            {
+                "line": test.lineno + example.lineno + 1,
+                "name": test.name,
+                "expression": self.prior_expression + example.source.rstrip(),
+                "expected": example.want.rstrip(),
+                "observed": observed.rstrip(),
+                "status": status,
+                "edges": sorted(self.edges),
+            }
+        )
+
+    def report_success(self, out, test, example, got):
+        sys.setprofile(None)
+        if example.want and self.localized(test, self.prior_expression + example.source):
+            self.record(test, example, "guarded", got)
+        elif not example.want and self._called_owner(test):
+            # Doctests often assign the return value, then display it on the next line.
+            statements = ast.parse(example.source).body
+            if len(statements) == 1 and isinstance(statements[0], ast.Assign):
+                targets = statements[0].targets
+                if len(targets) == 1 and isinstance(targets[0], ast.Name) and isinstance(statements[0].value, ast.Call):
+                    self.assignment = targets[0].id, example.source.rstrip(), set(self.called)
+
+    def _called_owner(self, test):
+        return self.local and any(
+            path == test.filename and test.name.endswith("." + qualname) for path, qualname in self.called
+        )
+
+    def localized(self, test, expression):
+        if not self.local:
+            return bool(self.edges)
+        if not self._called_owner(test):
+            return False
+        # A mismatch in project_wrapper(subject(...)) does not localize to the
+        # documented subject. Accept transparent builtin materializers only.
+        body = ast.parse(expression)
+        parents = {id(child): node for node in ast.walk(body) for child in ast.iter_child_nodes(node)}
+        name = test.name.rsplit(".", 1)[-1]
+        for call in ast.walk(body):
+            if not isinstance(call, ast.Call) or getattr(call.func, "id", getattr(call.func, "attr", "")) != name:
+                continue
+            current = call
+            while (current := parents.get(id(current))) is not None:
+                if isinstance(current, ast.Call) and not (
+                    isinstance(current.func, ast.Name)
+                    and current.func.id in {"list", "tuple", "sorted", "set", "len", "print"}
+                    and current.func.id not in test.globs
+                ):
+                    break
+            else:
+                return True
+        return False
+
+    def report_failure(self, out, test, example, got):
+        sys.setprofile(None)
+        self.record(
+            test,
+            example,
+            "defect"
+            if self.localized(test, self.prior_expression + example.source) and example.want
+            else "unconfirmed_mismatch",
+            got,
+        )
+
+    def report_unexpected_exception(self, out, test, example, exc_info):
+        sys.setprofile(None)
+        self.record(test, example, "example_error", exc_info[0].__name__)
+
+
+def collect_stream(argv, request, deadline, timeout_reason):
+    # Child processes emit complete JSON records as they finish. Keep the completed
+    # records even if the sibling stream or a later test consumes the deadline.
+    try:
+        proc = subprocess.run(
+            argv, input=json.dumps(request).encode(), capture_output=True, timeout=max(0, deadline - time.monotonic())
+        )
+        data, finished = proc.stdout, proc.returncode == 0
+    except subprocess.TimeoutExpired as exc:
+        data, finished = exc.stdout or b"", False
+    rows, gaps = [], []
+    for line in data.splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if isinstance(event, dict):
+            if event.get("error"):
+                gaps.append({"reason": str(event["error"])})
+            rows.extend(event.get("examples", []))
+            gaps.extend(event.get("gaps", []))
+    if not finished:
+        gaps.append({"reason": timeout_reason})
+    return rows, gaps
+
+
+def paired_observations(request):
+    # Both observers share the same wall clock and namespace. The parent can
+    # return a finished public assertion when the doctest stream times out.
+    deadline = request.get("deadline", time.monotonic() + request["timeout"]) - 0.7
+    test = {"path": str(ROOT / request["path"]), "test": request["test"], "boundary": request.get("boundary", False)}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        docs = pool.submit(
+            collect_stream, [sys.executable, "-s", "-P", "-B", __file__, "--docs"], request, deadline, "doctest_incomplete"
+        )
+        tests = pool.submit(
+            collect_stream, [sys.executable, "-s", "-P", "-B", "/probe_helper.py"], test, deadline, "paired_tests_unavailable"
+        )
+        examples, gaps = docs.result()
+        verified, skipped = tests.result()
+    return {"examples": examples + verified, "gaps": gaps + skipped}
+
+
+def inspect(request, stream=None):
+    path = ROOT / request["path"]
+    parent = path.parent
+    while (parent / "__init__.py").is_file() and parent != ROOT:
+        parent = parent.parent
+    parts = list(path.relative_to(parent).with_suffix("").parts)
+    if parts[-1] == "__init__":
+        parts.pop()
+    if not parts or not all(p.isidentifier() for p in parts):
+        return {"error": "unsupported_module_layout"}
+    sys.path.insert(0, str(parent))
+    module = importlib.import_module(".".join(parts))
+    if Path(module.__file__).resolve() != path:
+        return {"error": "module_origin_mismatch"}
+    examples, gaps = [], []
+    sampler = runpy.run_path("/boundaries.py")["Sampler"](path) if request.get("boundary") else None
+    for test in doctest.DocTestFinder().find(module):
+        if not test.examples or Path(test.filename).resolve() != path:
+            continue
+        if test.lineno is None:
+            gaps.append({"name": test.name, "reason": "unknown_source_line"})
+            continue
+        observer = Observer(request.get("local", False), sampler)
+        try:
+            result = observer.run(test, out=lambda _: None)
+        finally:
+            sys.setprofile(None)
+        if sampler and observer.rows:
+            name = test.name.rsplit(".", 1)[-1]
+            if name in sampler.focus or any(row["status"] == "defect" for row in observer.rows):
+                observer.rows.extend(sampler.collect(name))
+        if stream is None:
+            examples.extend(observer.rows)
+        elif observer.rows:
+            print(json.dumps({"examples": observer.rows}), file=stream, flush=True)
+        if result.attempted < len(test.examples):
+            gaps.append({"name": test.name, "reason": "skipped_or_unreached_examples"})
+    return {"examples": examples, "gaps": gaps}
+
+
+if __name__ == "__main__":
+    random.seed(0)
+    resource.setrlimit(resource.RLIMIT_AS, (512 << 20, 512 << 20))
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            request = json.load(sys.stdin)
+            if sys.argv[1:] == ["--docs"]:
+                report = inspect(request, sys.__stdout__)
+            elif request.get("test"):
+                report = paired_observations(request)
+            else:
+                report = inspect(request)
+    except Exception as exc:
+        report = {"error": "probe_error", "detail": type(exc).__name__ + ": " + str(exc)[:300]}
+    print(json.dumps(report, allow_nan=False))

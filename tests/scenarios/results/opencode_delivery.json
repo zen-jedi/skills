@@ -1,0 +1,137 @@
+{
+  "runs": [
+    {
+      "case": "interrupt",
+      "base_sha": "007e55d7b80c319d2b4e7f1e3d8b8065fcf75cb8",
+      "status": "accepted",
+      "fault": {
+        "checkpoint": "opencode-after-submit",
+        "first_driver_exit": -9,
+        "interrupt": {
+          "interrupted": true
+        }
+      },
+      "sessions": [
+        {
+          "session": "ses_8b7dc1b8731e416daa6f2bf43ee3877a",
+          "user_messages": [
+            "msg_93ee70bab5614135b4679a7a930cf163"
+          ],
+          "terminal_answers": [],
+          "model_steps": 0,
+          "outcome": "interrupted"
+        },
+        {
+          "session": "ses_e93b4bf0458f44e5b7f152e1ba7c460b",
+          "user_messages": [
+            "msg_49c2b00d07cc48aa8286b1c2f848718e"
+          ],
+          "terminal_answers": [
+            "msg_23d7facb20014HY6NL0k4TjL9P"
+          ],
+          "model_steps": 2,
+          "outcome": "succeeded"
+        }
+      ],
+      "answer": "73",
+      "verification_exit": 0,
+      "integration_checkpoints": [
+        "772141148bf82f622f4e3a323a399d7adf51772c"
+      ],
+      "model": "vllm/glm-5.3",
+      "integrated_tasks": [
+        "inventory"
+      ],
+      "token_replay": "already_integrated",
+      "journal_after_drive_and_replay": "772141148bf82f622f4e3a323a399d7adf51772c",
+      "receipt_sha256": "e630d5e75f8dfd3d677eda37922184e3b19fb75ba5527d1c6cc20d3c96543a9a",
+      "opencode_cli": "opencode v2.4.3"
+    },
+    {
+      "case": "lost-reply",
+      "base_sha": "007e55d7b80c319d2b4e7f1e3d8b8065fcf75cb8",
+      "status": "accepted",
+      "fault": {
+        "checkpoint": "opencode-before-record-reply",
+        "first_driver_exit": -9,
+        "remote_reply_before_recovery": "msg_23d7fac2f001m3ovPEJYUMvwma"
+      },
+      "sessions": [
+        {
+          "session": "ses_ab601021395f41e9851873f453ccd9ec",
+          "user_messages": [
+            "msg_0faaa50587fe4a73b70fb7d4119d02ce"
+          ],
+          "terminal_answers": [
+            "msg_23d7fac2f001m3ovPEJYUMvwma"
+          ],
+          "model_steps": 3,
+          "outcome": "succeeded"
+        }
+      ],
+      "answer": "73",
+      "verification_exit": 0,
+      "integration_checkpoints": [
+        "6e3171915b132572d81d00eeadb0e7d674316eac"
+      ],
+      "model": "vllm/glm-5.3",
+      "integrated_tasks": [
+        "inventory"
+      ],
+      "token_replay": "already_integrated",
+      "journal_after_drive_and_replay": "6e3171915b132572d81d00eeadb0e7d674316eac",
+      "receipt_sha256": "34629029ac1aa9054a1e01a99c95d5ab8838d57f129fe5c11846a5bb417bac3f",
+      "opencode_cli": "opencode v2.4.3"
+    },
+    {
+      "case": "redelivery",
+      "base_sha": "007e55d7b80c319d2b4e7f1e3d8b8065fcf75cb8",
+      "status": "accepted",
+      "fault": {
+        "checkpoint": "opencode-after-submit",
+        "first_driver_exit": -9,
+        "redelivered_message": "msg_6f1e7ed26fd34edb959e01cf818273df"
+      },
+      "sessions": [
+        {
+          "session": "ses_5982311a4dc946dab4c9ae566ca7a63f",
+          "user_messages": [
+            "msg_6f1e7ed26fd34edb959e01cf818273df"
+          ],
+          "terminal_answers": [
+            "msg_23d7fabb70014Je97IDPuVEFt5"
+          ],
+          "model_steps": 3,
+          "outcome": "succeeded"
+        }
+      ],
+      "answer": "73",
+      "verification_exit": 0,
+      "integration_checkpoints": [
+        "f38c5a4816ea29a046d3fb63e681bbc378598b74"
+      ],
+      "model": "vllm/glm-5.3",
+      "integrated_tasks": [
+        "inventory"
+      ],
+      "token_replay": "already_integrated",
+      "journal_after_drive_and_replay": "f38c5a4816ea29a046d3fb63e681bbc378598b74",
+      "receipt_sha256": "2636e81c5e6806723aa64d50e6c9fbc4d5aa42ce6b3ae1a5a76d0df5629def78",
+      "opencode_cli": "opencode v2.4.3"
+    }
+  ],
+  "earlier_format_failure": {
+    "case": "redelivery",
+    "session": "ses_942a4a2d332043c9bf6eb165d02f67f2",
+    "user_messages": [
+      "msg_03fb71bbdd8a44bbbffb3ed30e5548be"
+    ],
+    "reply_id": "msg_23d7cd609001yjGx6o4y1tC21o",
+    "text": "17 + 31 + 25 = 73",
+    "drive_exit": 4,
+    "reason": "reply_rejected",
+    "expected": "73",
+    "integrated_tasks": []
+  },
+  "implementation_commit": "b1ed0e1"
+}

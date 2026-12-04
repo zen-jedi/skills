@@ -1,0 +1,218 @@
+[
+  {
+    "release": "coverage",
+    "cell": "blind-boltons-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  },
+  {
+    "release": "coverage",
+    "cell": "blind-more-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  },
+  {
+    "release": "coverage",
+    "cell": "blind-networkx-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  },
+  {
+    "release": "coverage",
+    "cell": "named-boltons-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  },
+  {
+    "release": "coverage",
+    "cell": "named-more-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  },
+  {
+    "release": "coverage",
+    "cell": "named-networkx-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  },
+  {
+    "release": "complete",
+    "cell": "blind-boltons-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  },
+  {
+    "release": "complete",
+    "cell": "blind-more-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": null
+  },
+  {
+    "release": "complete",
+    "cell": "blind-networkx-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": null
+  },
+  {
+    "release": "complete",
+    "cell": "named-boltons-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": null
+  },
+  {
+    "release": "complete",
+    "cell": "named-more-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  },
+  {
+    "release": "complete",
+    "cell": "named-networkx-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  },
+  {
+    "release": "ballot",
+    "cell": "blind-boltons-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  },
+  {
+    "release": "ballot",
+    "cell": "blind-more-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": null
+  },
+  {
+    "release": "ballot",
+    "cell": "blind-networkx-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": null
+  },
+  {
+    "release": "ballot",
+    "cell": "named-boltons-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  },
+  {
+    "release": "ballot",
+    "cell": "named-more-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  },
+  {
+    "release": "ballot",
+    "cell": "named-networkx-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  },
+  {
+    "release": "contracts",
+    "cell": "blind-boltons-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  },
+  {
+    "release": "contracts",
+    "cell": "blind-more-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": null
+  },
+  {
+    "release": "contracts",
+    "cell": "blind-networkx-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  },
+  {
+    "release": "contracts",
+    "cell": "named-boltons-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  },
+  {
+    "release": "contracts",
+    "cell": "named-more-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": null
+  },
+  {
+    "release": "contracts",
+    "cell": "named-networkx-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  },
+  {
+    "release": "transcript",
+    "cell": "blind-boltons-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": null
+  },
+  {
+    "release": "transcript",
+    "cell": "blind-more-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  },
+  {
+    "release": "transcript",
+    "cell": "blind-networkx-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  },
+  {
+    "release": "transcript",
+    "cell": "named-boltons-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": null
+  },
+  {
+    "release": "transcript",
+    "cell": "named-more-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  },
+  {
+    "release": "transcript",
+    "cell": "named-networkx-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": null
+  },
+  {
+    "release": "stable",
+    "cell": "blind-boltons-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  },
+  {
+    "release": "stable",
+    "cell": "blind-more-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": null
+  },
+  {
+    "release": "stable",
+    "cell": "blind-networkx-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  },
+  {
+    "release": "stable",
+    "cell": "named-boltons-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": null
+  },
+  {
+    "release": "stable",
+    "cell": "named-more-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": null
+  },
+  {
+    "release": "stable",
+    "cell": "named-networkx-0-candidate",
+    "prompt_unchanged": true,
+    "accepted_answer_replayed": true
+  }
+]

@@ -1,0 +1,22 @@
+"""Public first red test, runnable with Python's unittest in a clean checkout."""
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+class RecordsTest(unittest.TestCase):
+    def test_import_is_visible_to_a_new_process(self):
+        entry = Path(__file__).resolve().parents[1] / "records.py"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            command = [sys.executable, "-B", str(entry), "--store", str(root / "store")]
+            row = {"id": "first", "value": "reading"}
+            source = root / "input.jsonl"
+            source.write_text(json.dumps(row) + "\n", encoding="utf-8")
+            subprocess.run([*command, "import", str(source)], check=True)
+            result = subprocess.check_output([*command, "list"], text=True)
+            self.assertEqual(json.loads(result), [row], "successful import must persist across CLI invocations")

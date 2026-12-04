@@ -1,0 +1,14 @@
+{
+  "sha": "46020d9a7cb1e97a24c7d6c75ab620ec1b3430d6",
+  "new_clone": true,
+  "has_coordinator_journal": false,
+  "cpu_affinity": [
+    2,
+    3
+  ],
+  "expected_id": "05ae712be26a53fd",
+  "seconds": 1.139,
+  "exit_code": 0,
+  "identical_packet": true,
+  "identical_prompt": true
+}

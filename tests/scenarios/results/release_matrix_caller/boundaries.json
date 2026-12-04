@@ -1,0 +1,36 @@
+[
+  {
+    "project": "more",
+    "snapshot": "5c29e434a21a3b3845125a8d62363cdf021168fe",
+    "upstream": "4998a257373f36e91edef7324572ed8df10f39d1",
+    "claims": []
+  },
+  {
+    "project": "boltons",
+    "snapshot": "6ccfb0443fa83e6df2541ed36fbf76e0f4cbb0b0",
+    "upstream": "5aed99eb066f563fbad2231498492df8403a643d",
+    "claims": [
+      {
+        "component": "boltons/strutils.py::camel2under",
+        "indexes": [
+          20
+        ],
+        "expression": "camel2under('basicparsetest')",
+        "observed": "basicparsetest",
+        "actual": {
+          "value": "basicparsetest"
+        },
+        "upstream": {
+          "value": "basicparsetest"
+        },
+        "agrees": true
+      }
+    ]
+  },
+  {
+    "project": "networkx",
+    "snapshot": "46020d9a7cb1e97a24c7d6c75ab620ec1b3430d6",
+    "upstream": "2acf1590f82757c01a57b81b8c5dfb79e60aa416",
+    "claims": []
+  }
+]

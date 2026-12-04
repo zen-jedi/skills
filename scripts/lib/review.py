@@ -270,7 +270,65 @@ def _js_imports(path, source, files, area):
             area["evidence"].append(dict(kind="unresolved_import", owner=path, line=line, detail=spec))
 
 
-def _analyse(root, path, oid, files, packages, area):
+def _example_inventory(module, source):
+    """Find executable docs and static leads. Neither an unused input nor a no-op proves a defect."""
+    lines = source.splitlines()
+    documented = False
+    leads = []
+    for node in ast.walk(module):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Module)):
+            continue
+        doc = ast.get_docstring(node) or ""
+        documented |= any(line.lstrip().startswith(">>> ") for line in doc.splitlines())
+        if not doc or not isinstance(node, ast.FunctionDef) or node.name.startswith("_"):
+            continue
+        body = [stmt for stmt in node.body if not isinstance(stmt, ast.Expr)]
+        if not body or not any(isinstance(stmt, (ast.Return, ast.Yield, ast.YieldFrom)) for stmt in ast.walk(node)):
+            continue
+        # A parameter checked solely by an early error guard does not influence the successful result.
+        work = [
+            stmt
+            for stmt in body
+            if not (
+                isinstance(stmt, ast.If)
+                and not stmt.orelse
+                and all(isinstance(child, ast.Raise) for child in stmt.body)
+            )
+        ]
+        refs = {item.id for stmt in work for item in ast.walk(stmt) if isinstance(item, ast.Name)}
+        args = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
+        unused = [
+            a.arg for a in args if a.arg not in refs and a.arg not in ("self", "cls") and not a.arg.startswith("_")
+        ]
+        identities = [
+            item
+            for stmt in work
+            for item in ast.walk(stmt)
+            if isinstance(item, ast.AugAssign)
+            and isinstance(item.value, ast.Constant)
+            and (
+                (isinstance(item.op, ast.Mult) and item.value.value == 1)
+                or (isinstance(item.op, (ast.Add, ast.Sub)) and item.value.value == 0)
+            )
+        ]
+        if not identities and not unused:
+            continue
+        line = identities[0].lineno if identities else node.lineno
+        rank = 3 if identities else 2 if len(work) <= 5 else 1
+        leads.append(
+            {
+                "rank": rank,
+                "name": node.name,
+                "line": line,
+                "contract": doc[:320],
+                "inspect": "identity update" if identities else "unused on success: " + ", ".join(unused),
+                "source": "\n".join(lines[work[0].lineno - 1 : node.end_lineno])[:750] if work else "",
+            }
+        )
+    return documented, sorted(leads, key=lambda lead: -lead["rank"])[:4]
+
+
+def _analyse(root, path, oid, files, packages, area, *, discovery=False):
     """Read one supported source file from the snapshot; return its edges."""
     name = PurePosixPath(path)
     source = run_git(root, ["cat-file", "blob", oid], check=True).stdout
@@ -281,6 +339,8 @@ def _analyse(root, path, oid, files, packages, area):
         return list(_js_imports(path, source, files, area))
     try:
         module = ast.parse(source, filename=path)
+        if discovery:
+            area["documented_examples"], area["example_leads"] = _example_inventory(module, source)
         # Search this package and the directory of a directly invoked script.
         search_roots = {packages[path]}
         if str(name.parent / "__init__.py") not in files:
@@ -295,7 +355,7 @@ def _analyse(root, path, oid, files, packages, area):
     return scan.edges
 
 
-def snapshot_map(root, ref, budget=None):
+def snapshot_map(root, ref, budget=None, *, analyse=_analyse):
     """Map the committed snapshot `ref` resolves to; `review start`, `goldfish pack --ref` and `review check` share it."""
     if budget is not None and budget < 0:
         raise LcbError("Budget must be nonnegative", EXIT_CLI_ERROR, code="invalid_review_budget")
@@ -336,7 +396,7 @@ def snapshot_map(root, ref, budget=None):
             area.update(status="boundary", reason="source_size_limit")
         else:
             analysable.add(path)
-            edges.extend(_analyse(root, path, oid, files, packages, area))
+            edges.extend(analyse(root, path, oid, files, packages, area))
 
     edges.extend(_queue_handoffs(areas, edges))
     adjacent = defaultdict(set)
@@ -398,9 +458,15 @@ def _review(args):
 def register_subparsers(subparsers):
     parser = subparsers.add_parser("review", help="Survey a committed snapshot")
     actions = parser.add_subparsers(dest="operation", required=True)
+    from .discovery import register_discover
     from .findings import register_check
+    from .release import register_report
+    from .review_packet import register as register_packet
 
+    register_packet(actions)
+    register_discover(actions)
     register_check(actions)
+    register_report(actions)
     start = actions.add_parser("start", help="Map review areas and edges")
     start.add_argument("--ref", required=True, help="Git revision to resolve once")
     start.add_argument("--budget", type=int, help="Maximum source files to inspect")

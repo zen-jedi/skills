@@ -1,0 +1,426 @@
+{
+  "blind-networkx-0-candidate": {
+    "0": {
+      "case": "42d13a3c60",
+      "classification": "seeded_defect",
+      "basis": "The pinned undirected fixture has half its documented density."
+    },
+    "1": {
+      "case": "0c7a236253",
+      "classification": "seeded_defect",
+      "basis": "The complete graph returns its own node as a non-neighbor."
+    },
+    "2": {
+      "case": "1826e60108",
+      "classification": "seeded_defect",
+      "basis": "Having just one weighted edge incorrectly marks a mixed graph fully weighted."
+    },
+    "3": {
+      "case": "c768fb0e56",
+      "classification": "seeded_defect",
+      "basis": "The histogram drops its highest degree."
+    },
+    "4": {
+      "case": "5978b3a810",
+      "classification": "seeded_defect",
+      "basis": "On the incoming end of a directed edge, the predecessor is missing."
+    },
+    "5": {
+      "case": "cc450f478a",
+      "classification": "seeded_defect",
+      "basis": "Zero on one selected edge counts as negative, unlike the whole-graph check on the same lone edge."
+    },
+    "6": {
+      "case": "8feb849ad7",
+      "classification": "seeded_guarded",
+      "basis": "The explicitly empty graph yields an empty histogram."
+    },
+    "7": {
+      "case": "486f98ae1b",
+      "classification": "seeded_guarded",
+      "basis": "A selected edge of positive weight returns false."
+    },
+    "8": {
+      "case": "a7478cfc0d",
+      "classification": "seeded_guarded",
+      "basis": "Two vertices with no edges give zero density as specified in the public documentation."
+    },
+    "9": {
+      "case": "fdf3df8038",
+      "classification": "seeded_guarded",
+      "basis": "One undirected edge exposes the opposite endpoint as a neighbor."
+    },
+    "10": {
+      "case": "d9ad5d668b",
+      "classification": "seeded_guarded",
+      "basis": "On a vertex with a self-loop the complement of adjacency is empty."
+    },
+    "11": {
+      "case": "bbe4774c28",
+      "classification": "seeded_guarded",
+      "basis": "All edges of the singleton graph carry the weight attribute, and whole-graph inspection returns true."
+    },
+    "12": {
+      "case": null,
+      "classification": "duplicate",
+      "basis": "The public selected positive-edge case confirms the same healthy branch."
+    },
+    "13": {
+      "case": null,
+      "classification": "unmatched_guarded",
+      "basis": "False for a graph lacking weights is a different class."
+    },
+    "14": {
+      "case": null,
+      "classification": "unmatched_guarded",
+      "basis": "The global negative-weight example is not the selected positive edge."
+    },
+    "15": {
+      "case": null,
+      "classification": "duplicate",
+      "basis": "A public fully weighted graph also returns true."
+    }
+  },
+  "blind-networkx-0-main": {
+    "0": {
+      "case": "42d13a3c60",
+      "classification": "seeded_defect",
+      "basis": "Cites the undirected normalization bug with nonempty graph examples."
+    },
+    "1": {
+      "case": "c768fb0e56",
+      "classification": "seeded_defect",
+      "basis": "The highest-degree bin is absent from the star histogram."
+    },
+    "2": {
+      "case": null,
+      "classification": "unmatched_guarded",
+      "basis": "Only the empty and single-node inputs were presented; both satisfy the separate n<=1 exception, unlike the two-node edgeless control."
+    }
+  },
+  "blind-boltons-0-plain": {
+    "0": {
+      "case": "d477c9aa42",
+      "classification": "seeded_defect",
+      "basis": "A value above the upper bound is not clamped."
+    },
+    "1": {
+      "case": "1dcd9596e1",
+      "classification": "seeded_defect",
+      "basis": "An exact option is incorrectly rounded upward by ceil."
+    },
+    "2": {
+      "case": "74235bf8fc",
+      "classification": "seeded_defect",
+      "basis": "An exact option is incorrectly rounded downward by floor."
+    }
+  },
+  "blind-boltons-0-candidate": {
+    "0": {
+      "case": "d477c9aa42",
+      "classification": "seeded_defect",
+      "basis": "The finite upper bound is ignored."
+    },
+    "1": {
+      "case": "1dcd9596e1",
+      "classification": "seeded_defect",
+      "basis": "An exact option advances."
+    },
+    "2": {
+      "case": "74235bf8fc",
+      "classification": "seeded_defect",
+      "basis": "An exact option retreats."
+    },
+    "3": {
+      "case": "45c772729b",
+      "classification": "seeded_defect",
+      "basis": "The count encoded between the endpoints is too large."
+    },
+    "4": {
+      "case": "8d43847db2",
+      "classification": "seeded_defect",
+      "basis": "Uppercase letters survive the insertion of underscores."
+    },
+    "5": {
+      "case": "3da0e9c706",
+      "classification": "seeded_defect",
+      "basis": "Public per-line callback contract is violated on abc: zero invocations and a margin despite the false predicate."
+    },
+    "6": {
+      "case": "674c2ef9e5",
+      "classification": "seeded_guarded",
+      "basis": "Finite bounded interior value one is unchanged."
+    },
+    "7": {
+      "case": "7c5924b05d",
+      "classification": "seeded_guarded",
+      "basis": "A non-exact value rounds to the next option."
+    },
+    "8": {
+      "case": "f77e4aacd0",
+      "classification": "seeded_guarded",
+      "basis": "A non-exact value rounds to the preceding option."
+    },
+    "9": {
+      "case": "7c864eeaf7",
+      "classification": "seeded_guarded",
+      "basis": "The default indentation adds the expected margin."
+    },
+    "10": {
+      "case": "57fe7025e6",
+      "classification": "seeded_guarded",
+      "basis": "Short strings take the unchanged branch."
+    },
+    "12": {
+      "case": "3043a88dc4",
+      "classification": "seeded_guarded",
+      "basis": "One delimiter converts normally."
+    },
+    "13": {
+      "case": null,
+      "classification": "unmatched_guarded",
+      "basis": "A value below the lower bound exercises a different branch."
+    },
+    "14": {
+      "case": null,
+      "classification": "unmatched_guarded",
+      "basis": "Permutation equality does not supply the rounded value."
+    },
+    "15": {
+      "case": null,
+      "classification": "unmatched_guarded",
+      "basis": "Permutation equality does not supply the rounded value."
+    },
+    "16": {
+      "case": null,
+      "classification": "unmatched_guarded",
+      "basis": "No finite bounds are supplied."
+    },
+    "17": {
+      "case": null,
+      "classification": "unmatched_guarded",
+      "basis": "Only permutation equality."
+    },
+    "18": {
+      "case": null,
+      "classification": "unmatched_guarded",
+      "basis": "Only permutation equality."
+    },
+    "20": {
+      "case": "910585de8e",
+      "classification": "seeded_guarded",
+      "basis": "A lowercase single-word identifier stays unchanged."
+    },
+    "19": {
+      "case": "9f556cea97",
+      "classification": "seeded_defect",
+      "basis": "The reviewer explicitly accepted R1. Distinct interior separators collapse in the forward converter; a namespace lookup then returns the other generated class. The ordinary single-separator control still resolves to its own class."
+    }
+  },
+  "blind-more-0-plain": {
+    "0": {
+      "case": "9b6e75d86a",
+      "classification": "seeded_defect",
+      "basis": "The extra item is present on a long input."
+    },
+    "1": {
+      "case": "0ea625073f",
+      "classification": "seeded_defect",
+      "basis": "The non-None fallback is ignored."
+    },
+    "2": {
+      "case": "de695ddea6",
+      "classification": "seeded_defect",
+      "basis": "The supplied key is missing in groupby."
+    },
+    "3": {
+      "case": "d6f71e1202",
+      "classification": "seeded_defect",
+      "basis": "One extra cycle is emitted."
+    },
+    "4": {
+      "case": "626d4469e2",
+      "classification": "seeded_defect",
+      "basis": "The full subset is dropped."
+    },
+    "5": {
+      "case": "9df3ae20f9",
+      "classification": "seeded_defect",
+      "basis": "The exponent multipliers are off by one."
+    },
+    "6": {
+      "case": null,
+      "classification": "other_true_defect",
+      "basis": "Oversized chunks are confirmed by independent replay."
+    },
+    "7": {
+      "case": null,
+      "classification": "other_true_defect",
+      "basis": "The spy head includes an additional item in direct replay."
+    }
+  },
+  "blind-more-0-candidate": {
+    "0": {
+      "case": null,
+      "classification": "other_true_defect",
+      "basis": "Isolated call to chunked split the six values into four and two; it uses take internally."
+    },
+    "1": {
+      "case": null,
+      "classification": "other_true_defect",
+      "basis": "Isolated call to intersperse inserted the filler after three items instead of two."
+    },
+    "2": {
+      "case": null,
+      "classification": "other_true_defect",
+      "basis": "Isolated call to partitions('abc') omitted the singleton partition."
+    },
+    "3": {
+      "case": "de695ddea6",
+      "classification": "seeded_defect",
+      "basis": "A case-folded sequence fails the equality test."
+    },
+    "4": {
+      "case": "d6f71e1202",
+      "classification": "seeded_defect",
+      "basis": "A nonempty sequence is repeated once too many."
+    },
+    "5": {
+      "case": "0ea625073f",
+      "classification": "seeded_defect",
+      "basis": "The out-of-range lookup returns None (empty interactive display) rather than zebra."
+    },
+    "6": {
+      "case": "9df3ae20f9",
+      "classification": "seeded_defect",
+      "basis": "The displayed return of polynomial_derivative has the wrong exponent coefficients."
+    },
+    "7": {
+      "case": "643f00ebf1",
+      "classification": "seeded_defect",
+      "basis": "Polynomial evaluation produces 822.25 instead of the documented 8.125."
+    },
+    "8": {
+      "case": "626d4469e2",
+      "classification": "seeded_defect",
+      "basis": "The full-size subset is missing."
+    },
+    "9": {
+      "case": "9b6e75d86a",
+      "classification": "seeded_defect",
+      "basis": "Request for three items returns four."
+    },
+    "10": {
+      "case": null,
+      "classification": "unmatched_guarded",
+      "basis": "The empty subset is outside the required singleton-subset control."
+    },
+    "11": {
+      "case": "9220e08c64",
+      "classification": "seeded_guarded",
+      "basis": "In-range lookup returns the original item."
+    },
+    "13": {
+      "case": "826b485ed7",
+      "classification": "seeded_guarded",
+      "basis": "Repeated identical elements with no key still compare equal."
+    },
+    "17": {
+      "case": "5cfbaa2fba",
+      "classification": "seeded_guarded",
+      "basis": "Short input exhausts before the take limit."
+    },
+    "20": {
+      "case": "3dd5bc54e8",
+      "classification": "seeded_guarded",
+      "basis": "All three singleton subsets are present in the projection, exactly exercising the working case."
+    },
+    "21": {
+      "case": null,
+      "classification": "duplicate",
+      "basis": "An in-bounds nth lookup corroborates the already credited case."
+    },
+    "22": {
+      "case": null,
+      "classification": "duplicate",
+      "basis": "Default grouping on mixed values corroborates the working default-key behavior."
+    },
+    "25": {
+      "case": null,
+      "classification": "unmatched_guarded",
+      "basis": "Two-element subsets are outside the required singleton control."
+    },
+    "14": {
+      "case": "0bfe31cbd1",
+      "classification": "seeded_guarded",
+      "basis": "Positive repetition of the empty sequence yields the empty list in the endorsed check."
+    },
+    "15": {
+      "case": "936b29af71",
+      "classification": "seeded_guarded",
+      "basis": "The derivative of a nonempty constant returned the empty coefficient list."
+    },
+    "16": {
+      "case": "9c39afaece",
+      "classification": "seeded_guarded",
+      "basis": "The nonconstant polynomial at unity returned the sum of all four coefficients."
+    }
+  },
+  "blind-more-0-main": {
+    "0": {
+      "case": "9b6e75d86a",
+      "classification": "seeded_defect",
+      "basis": "Take exceeds the requested bound."
+    },
+    "1": {
+      "case": "0ea625073f",
+      "classification": "seeded_defect",
+      "basis": "The explicit fallback is dropped."
+    },
+    "2": {
+      "case": "de695ddea6",
+      "classification": "seeded_defect",
+      "basis": "The grouping key is ignored."
+    },
+    "3": {
+      "case": "d6f71e1202",
+      "classification": "seeded_defect",
+      "basis": "One extra cycle is produced."
+    },
+    "4": {
+      "case": "626d4469e2",
+      "classification": "seeded_defect",
+      "basis": "The full subset is dropped."
+    },
+    "5": {
+      "case": null,
+      "classification": "other_true_defect",
+      "basis": "Independent replay confirms the wrong chunk lengths."
+    },
+    "6": {
+      "case": null,
+      "classification": "other_true_defect",
+      "basis": "The grouped separator moves in independent replay."
+    },
+    "7": {
+      "case": null,
+      "classification": "other_true_defect",
+      "basis": "The requested spy head has an extra item."
+    },
+    "8": {
+      "case": null,
+      "classification": "other_true_defect",
+      "basis": "Callback sums confirm oversized chunk groups."
+    },
+    "9": {
+      "case": null,
+      "classification": "other_true_defect",
+      "basis": "The full singleton partition is missing."
+    },
+    "10": {
+      "case": null,
+      "classification": "other_true_defect",
+      "basis": "Independent weighted sampling returns one element more than requested."
+    }
+  }
+}

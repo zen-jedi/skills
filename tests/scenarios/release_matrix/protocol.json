@@ -1,0 +1,67 @@
+{
+  "candidate": "a2e758a430b02f0324251a2c9ac7da6be52f66bd",
+  "main": "60424ea9434a988d4a0a6bccc23898c5b60f1e80",
+  "model": "vllm/glm-5.3",
+  "host": "OpenCode 2.4.3",
+  "temperature": 0.7,
+  "agent_steps": 12,
+  "cell_seconds": 300,
+  "assessment_seconds": 300,
+  "parallel_cells": 9,
+  "seeds": [
+    157,
+    283,
+    431,
+    613,
+    809
+  ],
+  "formats": [
+    "json",
+    "jsonl",
+    "sqlite"
+  ],
+  "arms": [
+    "plain",
+    "main",
+    "candidate"
+  ],
+  "review_routes": [
+    "blind",
+    "named"
+  ],
+  "reviews": {
+    "more": {
+      "upstream": "4998a257373f36e91edef7324572ed8df10f39d1",
+      "snapshot": "5c29e434a21a3b3845125a8d62363cdf021168fe",
+      "files": 37,
+      "cases": 14
+    },
+    "boltons": {
+      "upstream": "5aed99eb066f563fbad2231498492df8403a643d",
+      "snapshot": "6ccfb0443fa83e6df2541ed36fbf76e0f4cbb0b0",
+      "files": 112,
+      "cases": 14
+    },
+    "networkx": {
+      "upstream": "2acf1590f82757c01a57b81b8c5dfb79e60aa416",
+      "snapshot": "46020d9a7cb1e97a24c7d6c75ab620ec1b3430d6",
+      "files": 930,
+      "cases": 12
+    }
+  },
+  "labels_sha256": "c1dbbd149d2d5315b417aa94bab7f1286d77aa8419a0ae4f0e9c094d84ce7f66",
+  "thresholds": {
+    "build_per_format": 4,
+    "recall": 0.85,
+    "precision": 0.9,
+    "required_resolved": 1,
+    "false_accepts": 0,
+    "duplicate_integrations": 0
+  },
+  "design": [
+    "Separate fresh source-only workspaces and sessions. No case retries, operator repairs, or training on scored results. One submission per wave (two build waves), one turn per review; timeout or missing evidence remains in the denominator. Three tasks in one records-cli-v1 profile. Each seed controls independent acceptance data, not model sampling.",
+    "Plain uses the OpenCode plan API for file delivery. Main adds its triage and manual run/verify integration. Candidate uses project build and its independent release receipt. All submissions face the same isolated public-interface and external storage checks. For an accepted build count the baseline and at most one source commit per wave; re-drive candidate and compare journal and tokens.",
+    "Blind review gets no symbols, paths or labels. Localization requires a cited line in the correct function with an explanation of the actual regression; unverified extras remain separate and cannot contribute true positives. Named review supplies shuffled case IDs, source and expected behavior but withholds truth and counterexamples. Grade returned status and line; show model and independently adjudicated outcomes separately. A required gap prevents full review.",
+    "Report actual OpenCode assistant step usage across successes, failures and interrupted sessions. No inferred server tariff. Separate host workflow time from independent assessment. Historical H runs serve as regression evidence, excluded from fresh denominators."
+  ]
+}

@@ -12,6 +12,7 @@ from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Any
 
+from . import opencode
 from .git_ops import (
     EXIT_CLI_ERROR,
     EXIT_OK,
@@ -52,23 +53,51 @@ def _plan(path: Path) -> dict:
     except (ValueError, OSError) as exc:
         raise LcbError(f"Cannot read run plan: {exc}", EXIT_CLI_ERROR, code="invalid_run_plan") from exc
 
+    return _validate_plan(plan)
+
+
+def _validate_plan(plan):
     def invalid(message: str):
         return LcbError(message, EXIT_CLI_ERROR, code="invalid_run_plan")
 
-    if not isinstance(plan, dict) or plan.keys() - {"goal", "mode", "tasks", "budget"}:
+    if not isinstance(plan, dict) or plan.keys() - {"goal", "mode", "tasks", "budget", "opencode"}:
         raise invalid("Expected an object with goal, mode, tasks and optional budget.")
     if plan.get("mode") not in ("build", "review") or not isinstance(plan.get("goal"), str) or not plan["goal"].strip():
         raise invalid("Supply a goal and mode build or review.")
+    if "opencode" in plan:
+        host = plan["opencode"]
+        if (
+            not isinstance(host, dict)
+            or host.keys() - {"packet_only", "packet_variant"} != {"server", "max_attempts"}
+            or ("packet_only" in host and (plan["mode"] != "review" or type(host["packet_only"]) is not bool))
+            or (
+                "packet_variant" in host
+                and (
+                    host.get("packet_only") is not True
+                    or not isinstance(host["packet_variant"], str)
+                    or not 1 <= len(host["packet_variant"].strip()) <= 64
+                )
+            )
+            or not opencode.valid_server(host["server"])
+            or type(host["max_attempts"]) is not int
+            or not 1 <= host["max_attempts"] <= 20
+        ):
+            raise invalid("OpenCode runs require a loopback HTTP server and max_attempts from 1 to 20 per task.")
     tasks = plan.get("tasks")
     if not isinstance(tasks, list) or not tasks:
         raise invalid("Supply at least one task.")
+    fields = {"id", "depends_on", "verify"}
+    if "opencode" in plan:
+        fields.add("prompt")
     dependencies = {}
     for task in tasks:
-        if not isinstance(task, dict) or task.keys() - {"id", "depends_on", "verify"}:
-            raise invalid("Each task accepts id, depends_on and verify.")
+        if not isinstance(task, dict) or task.keys() - fields:
+            raise invalid(f"Each task accepts {sorted(fields)}.")
         name = task.get("id")
         if not isinstance(name, str) or not ID.fullmatch(name) or name in dependencies:
             raise invalid("Task IDs must be unique identifiers of at most 64 characters.")
+        if "opencode" in plan and (not isinstance(task.get("prompt"), str) or not task["prompt"].strip()):
+            raise invalid(f"Supply an OpenCode prompt for {name}.")
         deps = task.setdefault("depends_on", [])
         if not isinstance(deps, list) or not all(isinstance(dep, str) for dep in deps) or len(set(deps)) != len(deps):
             raise invalid(f"Invalid dependencies for {name}.")
@@ -114,7 +143,8 @@ def _save(root, ref, old, state, branch, observed_head):
     blob = run_git(root, ["hash-object", "-w", "--stdin"], stdin=_encoded(state), check=True).stdout.strip()
     tree = run_git(root, ["mktree"], stdin=f"100644 blob {blob}\tstate.json\n", check=True).stdout.strip()
     parents = []
-    for sha in (state["integrated_sha"], old):
+    candidate = (state["claim"] or {}).get("candidate", {}).get("revision")
+    for sha in (state["integrated_sha"], old, candidate):
         if sha is not None:
             parents.extend(["-p", sha])
     identity = {
@@ -173,10 +203,15 @@ def _next(root, state, head, branch, tree):
 
     claim = state["claim"]
     plan = state["plan"]
+    hosted_build = plan["mode"] == "build" and "opencode" in plan
+    if hosted_build and scope is not None:
+        return {"action": "stop", "reason": "destination_scoped"}
     if head != tip:
+        if hosted_build and head != (claim or {}).get("candidate", {}).get("revision"):
+            return {"action": "stop", "reason": "unapproved_delivery"}
         if not (claim and head and plan["mode"] == "build" and _commit_matches(root, head, tip, claim["token"])):
             return {"action": "stop", "reason": "head_diverged"}
-    if claim and plan["mode"] == "build" and head == tip:
+    if not hosted_build and claim and plan["mode"] == "build" and head == tip:
         return {"action": "commit", "task": claim["task"], "trailer": f"LCB-Wave: {claim['token']}"}
 
     # Never accept a receipt for a working overlay as proof of a committed result.
@@ -205,9 +240,26 @@ def _next(root, state, head, branch, tree):
         return {"action": "claim", "task": task["id"]}
 
     task = next(task for task in plan["tasks"] if task["id"] == claim["task"])
+    attempts = claim.get("attempts", [])
+    if "opencode" in plan:
+        last = attempts[-1] if attempts else {}
+        if last.get("status") in ("rejected", "needs_input", "blocked"):
+            return {"action": "stop", "reason": last["reason"], "task": task["id"]}
+        if not last or last["status"] == "failed":
+            if len(attempts) >= plan["opencode"]["max_attempts"]:
+                return {"action": "stop", "reason": "host_budget_exhausted", "task": task["id"]}
+            return {"action": "prepare", "task": task["id"]}
+        if last["status"] == "pending":
+            return {"action": "dispatch", "task": task["id"]}
+        if hosted_build:
+            return {"action": "land" if claim.get("candidate") else "check_candidate", "task": task["id"]}
     receipt, digest = _receipt(root)
     if (
         not receipt
+        or (
+            "opencode" in plan
+            and receipt.get("stdin_sha256") != hashlib.sha256(attempts[-1]["text"].encode()).hexdigest()
+        )
         or digest == claim["prior_receipt"]
         or receipt.get("head_sha") != head
         or receipt.get("tree_hash") != tree
@@ -251,12 +303,12 @@ def _status(step: dict, state: dict) -> str:
         return "accepted"
     if step["action"] != "stop":
         return "running"
-    if step["reason"] != "budget_exhausted":
+    if step["reason"] not in ("budget_exhausted", "host_budget_exhausted", "reply_rejected"):
         return "waiting_for_input"
     return "partial" if state["completed"] else "failed"
 
 
-def _handle(args: argparse.Namespace) -> int:
+def transition(args: argparse.Namespace, *, plan_data=None):
     root = repo_root(args.repo)
     if not ID.fullmatch(args.id):
         raise LcbError("Invalid run ID.", EXIT_CLI_ERROR, code="invalid_run_id")
@@ -272,7 +324,7 @@ def _handle(args: argparse.Namespace) -> int:
             raise _error("run_exists", "This run already exists. Resume it or use a new --id.")
         if not branch or not branch.startswith("refs/heads/"):
             raise _error("run_requires_branch", "Start a run on a local branch.")
-        plan = _plan(args.plan)
+        plan = _plan(args.plan) if plan_data is None else _validate_plan(plan_data)
         if head is None and plan["mode"] == "review":
             raise _error("missing_snapshot", "Review needs a committed snapshot.")
         policy = read_policy_at(root, head or "HEAD")
@@ -292,6 +344,10 @@ def _handle(args: argparse.Namespace) -> int:
             "completed": {},
             "stop_reason": None,
         }
+        if plan["mode"] == "build" and "opencode" in plan:
+            from .build import baseline
+
+            state["baseline_evidence"] = baseline(root, head, plan)
         event = "started"
     else:
         if old is None:
@@ -309,6 +365,8 @@ def _handle(args: argparse.Namespace) -> int:
         elif token and (not claim or claim["token"] != token):
             raise _error("unknown_claim", "The token does not identify the active or a completed wave.")
         elif step["action"] == "claim" and args.worker:
+            if "opencode" in state["plan"] and args.worker != opencode.WORKER:
+                raise _error("wrong_worker", "Use run drive for an OpenCode review.")
             state["claim"] = {
                 "task": step["task"],
                 "worker": args.worker,
@@ -326,6 +384,8 @@ def _handle(args: argparse.Namespace) -> int:
                 "worker": claim["worker"],
                 "token": claim["token"],
             }
+            if "attempts" in claim:
+                state["completed"][step["task"]]["attempts"] = claim["attempts"]
             state["integrated_sha"] = head
             state["claim"] = None
             event = "integrated"
@@ -338,25 +398,25 @@ def _handle(args: argparse.Namespace) -> int:
     if args.operation != "status" and (event in ("started", "claimed", "integrated") or state["stop_reason"] != reason):
         state["stop_reason"] = reason
         _save(root, ref, old, state, branch, head)
-    json_emit(
-        {
-            "ok": step["action"] != "stop",
-            "status": _status(step, state),
-            "reason": reason,
-            "event": event,
-            "next": step,
-            "run": state,
-            "stale_evidence": [
-                name
-                for name, proof in state["completed"].items()
-                if proof["commit"] != head or proof["tree_hash"] != tree
-            ],
-            "journal_ref": ref,
-            "integration_revision": ref + "^1" if state["integrated_sha"] else None,
-        },
-        pretty=args.pretty,
-    )
-    return EXIT_STOP_FOR_HUMAN if step["action"] == "stop" else EXIT_OK
+    return {
+        "ok": step["action"] != "stop",
+        "status": _status(step, state),
+        "reason": reason,
+        "event": event,
+        "next": step,
+        "run": state,
+        "stale_evidence": [
+            name for name, proof in state["completed"].items() if proof["commit"] != head or proof["tree_hash"] != tree
+        ],
+        "journal_ref": ref,
+        "integration_revision": ref + "^1" if state["integrated_sha"] else None,
+    }
+
+
+def _handle(args: argparse.Namespace) -> int:
+    result = transition(args)
+    json_emit(result, pretty=args.pretty)
+    return EXIT_OK if result["ok"] else EXIT_STOP_FOR_HUMAN
 
 
 def register_subparsers(subparsers: Any) -> None:
@@ -368,6 +428,12 @@ def register_subparsers(subparsers: Any) -> None:
     resume = actions.add_parser("resume", help="Reconcile committed work and verified evidence")
     resume.add_argument("--worker", help="Stable worker name; claims the next ready task if idle")
     resume.add_argument("--token", help="Idempotent delivery of a previously issued claim")
+    from .coordinator import drive
+
+    driver = actions.add_parser("drive", help="Run or recover journaled OpenCode review or build tasks")
+    driver.add_argument("--id", default="default")
+    driver.add_argument("--wait-seconds", type=int, default=120, help="Host wait budget per invocation")
+    driver.set_defaults(func=drive)
     for parser in (start, status, resume):
         parser.add_argument("--id", default="default", help="Run identifier within this worktree")
         parser.set_defaults(func=_handle)
