@@ -1271,8 +1271,10 @@ def _resolve_hook_repo_and_scope(
         base_dir = Path(project_dir or fallback_repo)
     try:
         root = repo_root(project_dir if project_dir else base_dir)
-    except LcbError:
+    except LcbError as exc:
         if project_dir and inside_an_lcb_worktree(base_dir):
+            if exc.code not in {"not_a_git_repo", "invalid_repo_path"}:
+                raise
             raise project_not_a_repo(project_dir, base_dir) from None
         return None, None, base_dir
     set_hint_root(root)
@@ -1769,6 +1771,9 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
         )
     except LcbError as exc:
         if exc.code == "project_not_a_repo":
+            if repeat_stop:
+                json_emit({}, pretty=pretty)
+                return EXIT_OK
             raise  # `_hook_failure` gives its own one-hint reason
         json_emit(
             {"decision": "block", "reason": _stop_error_reason(exc.message)},
