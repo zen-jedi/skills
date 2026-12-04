@@ -28,22 +28,26 @@ def _verify_reply(root, task, attempt, lock_fd):
             "--",
             *task["verify"],
         ],
-        input=attempt["text"],
+        input=attempt["text"].encode("utf-8"),
         capture_output=True,
-        text=True,
-        encoding="utf-8",
         cwd=root,
         pass_fds=(lock_fd,),  # Keep other drivers out if this coordinator dies before the receipt is written.
     )
-    if check.returncode == 0:
-        return True
     if check.returncode < 0:
         raise LcbError(
             "Verifier interrupted. Repeat run drive to recover its receipt or recheck the saved reply.",
             EXIT_STOP_FOR_HUMAN,
             code="verifier_interrupted",
         )
-    verification = json.loads(check.stdout)
+    try:
+        verification = json.loads(check.stdout.decode("utf-8"))
+    except (ValueError, RecursionError):
+        verification = None
+    if not isinstance(verification, dict):
+        attempt.update(status="blocked", reason="verification_blocked")
+        return False
+    if check.returncode == 0 and verification.get("passed") is True:
+        return True
     if verification.get("passed") is False and verification.get("tree_mutated") is False:
         attempt.update(status="rejected", reason="reply_rejected", verification=verification)
     else:

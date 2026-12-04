@@ -10,6 +10,8 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .git_ops import EXIT_POLICY_FAIL, LcbError
+
 MODEL = {"id": "glm-5.3", "providerID": "vllm"}
 WORKER = "opencode/vllm/glm-5.3"
 
@@ -37,14 +39,17 @@ class HostError(Exception):
 
 class OpenCode:
     def __init__(self, server, deadline):
-        self.url = urlsplit(server)
+        self.server = server
         self.deadline = deadline
 
     def request(self, method, path, body=None):
+        if not valid_server(self.server):
+            raise LcbError("Invalid OpenCode server in the run journal.", EXIT_POLICY_FAIL, code="run_changed")
+        url = urlsplit(self.server)
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise HostError("wait_timeout", transient=True)
-        conn = http.client.HTTPConnection(self.url.hostname, self.url.port, timeout=min(20, remaining))
+        conn = http.client.HTTPConnection(url.hostname, url.port, timeout=min(20, remaining))
         headers = {"Content-Type": "application/json"}
         password = os.environ.get("OPENCODE_SERVER_PASSWORD")
         if password:
@@ -58,6 +63,8 @@ class OpenCode:
                     f"opencode_http_{response.status}", response.status in (408, 429) or response.status >= 500
                 )
             return json.load(response)["data"]
+        except TimeoutError as exc:
+            raise HostError("wait_timeout", transient=True) from exc
         except (OSError, http.client.HTTPException) as exc:
             raise HostError(type(exc).__name__, transient=True) from exc
         except (ValueError, TypeError, KeyError) as exc:
