@@ -1,0 +1,315 @@
+diff --git a/scripts/lcb.py b/scripts/lcb.py
+index 60e2694..5b4017d 100755
+--- a/scripts/lcb.py
++++ b/scripts/lcb.py
+@@ -30,6 +30,7 @@ from lib.git_ops import (  # noqa: E402
+     json_emit,
+     recheck_git_dirs,
+     repo_root,
++    require_files_ref_storage,
+ )
+ 
+ 
+@@ -147,8 +148,13 @@ def main(argv: Sequence[str] | None = None) -> int:
+         allow_shallow(args.command == "guard" and getattr(args, "mode", None) == "ci")
+         if args.command in sandbox.SAFE_CONFIG_COMMANDS:
+             sandbox.require_safe_git_config(args.repo)  # before any other git call
+-        if args.command in sandbox.OWN_GIT_DIR_COMMANDS:
++        # `project init` and `project build` may target a directory that is not a repository yet.
++        new_project = args.command == "project" and getattr(args, "operation", None) in ("init", "build") and not (
++            os.path.lexists(os.path.join(args.repo, ".git")))
++        if args.command in sandbox.OWN_GIT_DIR_COMMANDS and not new_project:
+             sandbox.require_own_git_dir(args.repo)
++        if args.command in sandbox.FILES_REF_COMMANDS and not new_project:
++            require_files_ref_storage(args.repo)
+         if not str(getattr(args, "mode", "")).startswith("hook-"):  # hook modes find their repo in guard.py
+             try:
+                 sandbox.set_hint_root(repo_root(args.repo))
+diff --git a/scripts/lib/coordinator.py b/scripts/lib/coordinator.py
+index 5c851fe..bc0b9fc 100644
+--- a/scripts/lib/coordinator.py
++++ b/scripts/lib/coordinator.py
+@@ -39,7 +39,7 @@ def _verify_reply(root, task, attempt, lock_fd):
+         return True
+     if check.returncode < 0:
+         raise LcbError(
+-            "Verifier interrupted. Repeat run drive to recover its receipt or recheck the saved reply.",
++            "Verifier interrupted. Repeat `run drive` to recover its receipt or recheck the saved reply.",
+             EXIT_STOP_FOR_HUMAN,
+             code="verifier_interrupted",
+         )
+diff --git a/scripts/lib/git_ops.py b/scripts/lib/git_ops.py
+index d628c37..9c1f77d 100644
+--- a/scripts/lib/git_ops.py
++++ b/scripts/lib/git_ops.py
+@@ -897,3 +897,71 @@ def read_regular_file(path: Path) -> bytes:
+         return b"".join(chunks)
+     finally:
+         os.close(fd)
++
++
++# An argument file (`run start --plan`, `project ... --brief`) that `run` and `project` read outside the sandbox.
++ARGUMENT_FILE_LIMIT = 1 << 20
++
++
++def read_argument_file(path: Path, code: str, what: str) -> str:
++    """UTF-8 text of `path` if `lstat` shows a regular file of at most 1 MiB with one link; exit 2 `code` otherwise.
++
++    Opened without following a symlink and without blocking on a FIFO. The error names the path and why, never
++    a byte of the file."""
++    try:
++        st = os.lstat(path)
++        if not stat.S_ISREG(st.st_mode):
++            raise OSError("it is not a regular file")
++        if st.st_size > ARGUMENT_FILE_LIMIT:
++            raise OSError(f"it is larger than {ARGUMENT_FILE_LIMIT} bytes")
++        data = read_regular_file(path)
++        if len(data) > ARGUMENT_FILE_LIMIT:
++            raise OSError(f"it is larger than {ARGUMENT_FILE_LIMIT} bytes")
++    except OSError as exc:
++        why = exc.strerror if exc.strerror else str(exc).replace(str(path), "").strip(" :") or "unreadable"
++        raise LcbError(f"Cannot read the {what} {path}: {why}.", EXIT_CLI_ERROR, code=code,
++                       details={"path": str(path)}) from None
++    try:
++        return data.decode("utf-8")
++    except UnicodeDecodeError:
++        raise LcbError(f"The {what} {path} is not UTF-8 text.", EXIT_CLI_ERROR, code=code,
++                       details={"path": str(path)}) from None
++
++
++def require_files_ref_storage(repo: str | Path) -> None:
++    """Exit 3 `unsupported_ref_storage` unless the repository keeps its refs as files.
++
++    lcb's journal (`refs/worktree/lcb-runs/*`) and shared refs (`refs/lcb/*`) are protected by denying their
++    directories to the sandbox; reftable keeps every ref in the same table files, which no such rule can split.
++    A path with no repository (yet) passes: the command then fails or initialises it on its own terms."""
++    if git_dirs(repo) is None:
++        return
++    res = run_git(repo, ["config", "--local", "--get", "extensions.refStorage"])
++    value = res.stdout.strip().lower() if res.returncode == 0 else "files"
++    if value != "files":
++        raise LcbError(
++            f"The repository stores its refs as {value!r}, not as files; lcb protects its run journal and shared "
++            "refs by denying their directories to the sandbox, which only works with the files backend. Next: "
++            "use a repository created with `git init --ref-format=files` (or `git refs migrate --ref-format=files`).",
++            EXIT_POLICY_FAIL,
++            code="unsupported_ref_storage",
++            details={"ref_storage": value},
++        )
++
++
++def lcb_ref_is_loose(repo: str | Path, ref: str) -> bool:
++    """True when `ref` (`refs/worktree/...` or `refs/lcb/...`) exists as a loose file in the directory the profile
++    denies, reached through real directories only. A value git finds only in `packed-refs` (which the sandbox can
++    write) is not one lcb wrote there."""
++    dirs = git_dirs(repo)
++    if dirs is None:
++        return False
++    path = dirs[1] if ref.startswith("refs/worktree/") else dirs[2]
++    for part in ref.split("/")[:-1]:
++        path = path / part
++        if not _is_real_dir(path):
++            return False
++    try:
++        return stat.S_ISREG((path / ref.rsplit("/", 1)[1]).lstat().st_mode)
++    except OSError:
++        return False
+diff --git a/scripts/lib/project.py b/scripts/lib/project.py
+index f0bb593..4501c3f 100644
+--- a/scripts/lib/project.py
++++ b/scripts/lib/project.py
+@@ -19,7 +19,10 @@ from .git_ops import (
+     LcbError,
+     git_dirs,
+     json_emit,
++    lcb_ref_is_loose,
++    read_argument_file,
+     repo_root,
++    require_files_ref_storage,
+     run_git,
+ )
+ from .policy import POLICY_PATH
+@@ -84,7 +87,7 @@ def storage_format(contract):
+ def _requirements(brief):
+     template = (RESOURCES / "brief.md").read_text(encoding="utf-8").strip()
+     try:
+-        text = brief.read_text(encoding="utf-8").strip() if brief else template
++        text = read_argument_file(brief, "invalid_project_brief", "brief").strip() if brief else template
+         storage = None
+         goal = GOAL
+         if text != template:
+@@ -184,14 +187,20 @@ def _bootstrap(root, contract):
+         run_git(
+             root,
+             ["init", "--initial-branch=main", "--template=", "--object-format=sha1"],
+-            env={"GIT_DIR": str(dotgit), "GIT_WORK_TREE": str(root)},
++            env={"GIT_DIR": str(dotgit), "GIT_WORK_TREE": str(root), "GIT_DEFAULT_REF_FORMAT": "files"},
+             check=True,
+         )
+     if git_dirs(root) != (root, dotgit, dotgit):
+         raise _busy("Unrecognized project Git directory")
++    require_files_ref_storage(root)
+ 
+     def ref(name):
+-        return run_git(root, ["rev-parse", "--verify", "--quiet", name]).stdout.strip()
++        value = run_git(root, ["rev-parse", "--verify", "--quiet", name]).stdout.strip()
++        if value and name == BASE_REF and not lcb_ref_is_loose(root, name):
++            raise LcbError(f"{name} exists only in packed-refs, which the sandbox can write; lcb does not adopt it. "
++                           "Next: stop and ask a human to check how it got there.", EXIT_POLICY_FAIL,
++                           code="run_changed")
++        return value
+ 
+     previous, head = ref(BASE_REF), ref("HEAD")
+     branch = run_git(root, ["symbolic-ref", "-q", "HEAD"]).stdout.strip()
+diff --git a/scripts/lib/run.py b/scripts/lib/run.py
+index 09504f4..faf3c05 100644
+--- a/scripts/lib/run.py
++++ b/scripts/lib/run.py
+@@ -23,6 +23,8 @@ from .git_ops import (
+     crash_point,
+     head_sha,
+     json_emit,
++    lcb_ref_is_loose,
++    read_argument_file,
+     read_regular_file,
+     repo_root,
+     run_git,
+@@ -48,10 +50,11 @@ def _error(code: str, message: str) -> LcbError:
+ 
+ 
+ def _plan(path: Path) -> dict:
++    text = read_argument_file(path, "invalid_run_plan", "run plan")
+     try:
+-        plan = json.loads(path.read_text(encoding="utf-8"))
+-    except (ValueError, OSError) as exc:
+-        raise LcbError(f"Cannot read run plan: {exc}", EXIT_CLI_ERROR, code="invalid_run_plan") from exc
++        plan = json.loads(text)
++    except ValueError:
++        raise LcbError(f"The run plan {path} is not valid JSON.", EXIT_CLI_ERROR, code="invalid_run_plan") from None
+ 
+     return _validate_plan(plan)
+ 
+@@ -128,6 +131,10 @@ def _ref(root: Path, name: str) -> str | None:
+         return None
+     if result.returncode:
+         raise _error("run_ref_error", f"Cannot read {name}: {result.stderr.strip()}")
++    if name.startswith(("refs/worktree/lcb-runs/", "refs/lcb/")) and not lcb_ref_is_loose(root, name):
++        # Git never packs a per-worktree ref, and lcb writes its refs loose, where the sandbox cannot.
++        raise _error("run_changed", f"{name} exists only in packed-refs, which the sandbox can write; lcb does not "
++                     "adopt it. Next: stop and ask a human to check how it got there.")
+     return result.stdout.strip()
+ 
+ 
+@@ -366,7 +373,7 @@ def transition(args: argparse.Namespace, *, plan_data=None):
+             raise _error("unknown_claim", "The token does not identify the active or a completed wave.")
+         elif step["action"] == "claim" and args.worker:
+             if "opencode" in state["plan"] and args.worker != opencode.WORKER:
+-                raise _error("wrong_worker", "Use run drive for an OpenCode review.")
++                raise _error("wrong_worker", "Use `run drive` for an OpenCode review.")
+             state["claim"] = {
+                 "task": step["task"],
+                 "worker": args.worker,
+diff --git a/scripts/lib/sandbox.py b/scripts/lib/sandbox.py
+index 3ed47e9..8db01e5 100644
+--- a/scripts/lib/sandbox.py
++++ b/scripts/lib/sandbox.py
+@@ -23,14 +23,21 @@ from .git_ops import (
+     git_state_dir,
+     json_emit,
+     repo_root,
++    require_files_ref_storage,
+     run_git,
+     worktree_index_dir,
+ )
+ from .policy import POLICY_PATH, read_policy_at
+ from .triage import SCOPE_REL, _matches_glob, _normalize_rel
+ 
+-# Subcommands that write the state the profile denies; they run outside the sandbox.
+-EXCLUDED_SUBCOMMANDS = ("triage", "scope")
++# Commands that write the state the profile denies; they run outside the sandbox. `run start` and `run resume`
++# write the run journal (`refs/worktree/lcb-runs/*`) and run nothing from the plan. `run drive` (it runs `verify`,
++# so the plan's commands) and `project build` stay sandboxed and are run from a host shell.
++EXCLUDED_COMMANDS = ("triage", "scope", "run start", "run resume")
++# Top-level commands that, run outside the sandbox, refuse unsafe git config and a foreign git dir.
++EXCLUDED_SUBCOMMANDS = ("triage", "scope", "run", "project")
++# Commands that refuse a repository whose refs are not files (`unsupported_ref_storage`).
++FILES_REF_COMMANDS = ("run", "project", "sandbox-profile")
+ # Repository-level git config keys that cannot make git run a program (git lowercases section and key names).
+ # Beyond the spec's minimum: `branch.*.vscode-merge-base`, a ref name VS Code writes into every repo it opens.
+ # `core.hookspath` is safe only because every git call forces `-c core.hooksPath=/dev/null`.
+@@ -49,7 +56,7 @@ OWN_GIT_DIR_COMMANDS = (*EXCLUDED_SUBCOMMANDS, "sandbox-profile")
+ # Characters an lcb path may contain: anything else would need shell quoting (and then never match the
+ # excluded prefix) or is a wildcard in the `excludedCommands` pattern itself.
+ _SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9_./@+,:=%-]+$")
+-_SUBCOMMANDS = "triage|scope|verify|guard|goldfish|ground|worktree|pack|validate|sandbox-profile"
++_SUBCOMMANDS = "triage|scope|verify|guard|goldfish|ground|worktree|pack|validate|sandbox-profile|run|project|review"
+ # A backticked lcb command: `lcb.py [--repo X] ...`, `<python> <path>/lcb.py [--repo X] ...`, or a bare
+ # `<subcommand> ...`.
+ _LCB_CMD_RE = re.compile(
+@@ -350,6 +357,38 @@ def _git_config_rules(root: Path, git_dir: Path) -> list[str]:
+     return rules
+ 
+ 
++# The ref directories only lcb writes: the per-worktree run journal and the shared `refs/lcb`.
++_LCB_REF_DIRS = (("git", ("refs", "worktree", "lcb-runs")), ("common", ("refs", "lcb")))
++
++
++def _lcb_ref_rules(root: Path, git_dir: Path, common: Path) -> list[str]:
++    """Deny `<git-dir>/refs/worktree/lcb-runs/**` and `<common-dir>/refs/lcb/**`, creating each missing directory
++    0755 first (a missing denied path gets an unreadable placeholder that breaks `git gc`). Every component is
++    checked with `lstat`: a symlink or a file there is refused (`invalid_path`), never followed or replaced."""
++    rules = []
++    for which, parts in _LCB_REF_DIRS:
++        path = git_dir if which == "git" else common
++        for part in parts:
++            path = path / part
++            if not os.path.lexists(path):
++                try:
++                    _mkdir_0755(path)
++                except FileExistsError:
++                    pass  # raced: the lstat below decides
++            st = os.lstat(path)
++            if not stat.S_ISDIR(st.st_mode):
++                raise _refuse(
++                    f"{path} exists but is not a directory (a symlink or another file). lcb's refs live in real "
++                    "directories the sandbox denies. Next: a human removes that path, then run "
++                    "`sandbox-profile --harness claude` again.",
++                    "invalid_path",
++                    path=str(path),
++                    repo_root=str(root),
++                )
++        rules.append(_edit_tree_rule(root, path))
++    return rules
++
++
+ def _edit_tree_rule(root: Path, path: Path) -> str:
+     """`Edit(./<rel>/**)` inside the repo, `Edit(//<abs>/**)` outside it (e.g. a linked worktree's git dir)."""
+     if path.is_relative_to(root):
+@@ -568,6 +607,7 @@ def build_profile_and_warnings(root: Path) -> tuple[dict[str, Any], list[dict[st
+             f"{POLICY_PATH} in a reviewed commit, then run `sandbox-profile --harness claude` again.",
+             "missing_policy",
+         )
++    require_files_ref_storage(root)
+     _ensure_lcb_dir(root)
+     deny: list[str] = []
+     for pattern in [*policy["protected_paths"], *policy["locked_tests"]]:
+@@ -579,6 +619,10 @@ def build_profile_and_warnings(root: Path) -> tuple[dict[str, Any], list[dict[st
+     deny.extend([f"Edit(./{POLICY_PATH})", f"Edit(./{SCOPE_REL})", _edit_tree_rule(root, state_dir)])
+     # The hooks and the excluded commands run git outside the sandbox; its config must stay as the human left it.
+     deny.extend(_git_config_rules(root, state_dir.parent))
++    # Only `run` and `project`, outside the sandbox, write the run journal and `refs/lcb`.
++    res = run_git(root, ["rev-parse", "--git-common-dir"])
++    common = (root / res.stdout.strip()).resolve() if res.returncode == 0 and res.stdout.strip() else state_dir.parent
++    deny.extend(_lcb_ref_rules(root, state_dir.parent, common))
+     # lcb's own code: the excluded commands (and the plugin's hooks) run it outside the sandbox.
+     deny.append(_edit_tree_rule(root, _lcb_code_dir(root, script)))
+     prefix = lcb_prefix(root)  # pins the repository: `ambiguous_repo` refuses a second --repo
+@@ -587,7 +631,7 @@ def build_profile_and_warnings(root: Path) -> tuple[dict[str, Any], list[dict[st
+             "enabled": True,
+             "allowUnsandboxedCommands": False,
+             "failIfUnavailable": True,
+-            "excludedCommands": [f"{prefix} {sub} *" for sub in EXCLUDED_SUBCOMMANDS],
++            "excludedCommands": [f"{prefix} {sub} *" for sub in EXCLUDED_COMMANDS],
+         },
+         "permissions": {"deny": list(dict.fromkeys(deny))},
+     }
