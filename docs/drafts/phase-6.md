@@ -136,8 +136,8 @@ The human applies these replacements in the freeze commit. Each changes only the
    - a sandboxed `run drive` stops with `run_changed` before contacting OpenCode;
    - as in phase 4's check: commit with the trailer, `verify`, end the session, and in a new one integrate exactly once.
 
-## Open questions for the owner
+## Decisions (owner, 2026-12-04)
 
-1. **The base ref's new name.** The draft uses `refs/worktree/lcb-project/base`, in its own denied directory next to the journal's. The other choice is one deny rule for all of `refs/worktree/**`, with the base at `refs/worktree/lcb-project-base`: simpler, but it also takes any of the user's own per-worktree refs away from the sandbox.
-2. **Migration of phase 5 projects.** The draft refuses `refs/lcb/project-base` with `legacy_project_base` and names the two host commands. The other choice is that `project init`, run from the host, moves the ref itself.
-3. **U4 in this phase.** U4 (`run drive` checks) is separable from the journal work. The draft keeps it here, because the leaked password is only reachable through a rewritten journal.
+1. **The base ref's new name.** `refs/worktree/lcb-project/base`, in its own denied directory next to the journal's. One deny rule for all of `refs/worktree/**` was rejected: it would also take the user's own per-worktree refs away from the sandbox.
+2. **Phase 5 projects.** `refs/lcb/project-base` is refused with `legacy_project_base`, naming the two host commands. lcb does not move it itself, because it would adopt a value the sandbox could write.
+3. **U4 stays in phase 6.** The password leak it closes is reachable only through a rewritten journal.
