@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import secrets
 import shlex
 import stat
 import subprocess
@@ -724,6 +725,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
 
     receipt: dict[str, Any] = {
         "schema_version": "1.0",
+        "receipt_id": secrets.token_hex(16),
         "cmd": cmd_list,
         "exit_code": int(proc.returncode),
         "passed": bool(passed),
