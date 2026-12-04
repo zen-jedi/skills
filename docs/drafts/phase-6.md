@@ -4,7 +4,7 @@
 
 **Exit criterion.**
 - All files in `tests/acceptance/phase6/` pass, every Phase 6 line in `docs/PROGRESS.md` is ticked, the Stop hook is clean, and CI is green. Phase 0 to 5 acceptance keeps passing, with the four replaced frozen tests (*Frozen tests phase 6 replaces*).
-- The namespace cases of U1 and U2 have been run once with **zero skips** on a host where `unshare -rm` works. Each of those unit commits records the collected, passed and skipped counts.
+- Every namespace case in `tests/acceptance/phase6/` has been run once with **zero skips** on a host where `unshare -rm` works. Each unit commit whose acceptance file has such cases records the collected, passed and skipped counts.
 - A human has done the checks under "Human checks for the exit".
 
 **Source.**
@@ -20,14 +20,14 @@
   - F13: with the journal denied, a sandboxed `run drive` exits 3 `run_changed` at its first claim on a fresh unclaimed run, before it prepares a prompt or uses the network. A saved pending attempt is received from OpenCode before the next journal write, so on recovery the drive may reach the (validated, U4) server before it stops.
   - Argv probes: `run start` and `run resume` have no nested subparsers. Trailing words (`run resume drive`, `run resume -- run drive`, `run resume --id x drive`) exit 2 `cli_error`, so an `excludedCommands` prefix for them cannot reach `run drive`.
 - **The sandbox's parent binds.** Claude Code 2.1.336 on Linux binds each denied path's parent read-only before the work tree, so renaming `.git`, `.lcb` or another denied parent fails with `EBUSY` (checked with its captured bwrap mounts). Whether `.git/refs` and `.git/refs/worktree` get the same guard with this phase's profile is checked live (*Human checks*, 1).
-- **P5.U4's review** (`docs/FOLLOWUPS.md`, 2026-12-04): `run drive` reads `plan.opencode.server` from the journal without `opencode.valid_server`; `verify --reply-stdin` lets a `UnicodeDecodeError` escape; `coordinator._verify_reply` lets a `ValueError` from `json.loads` escape. Phase 5's record of a load-dependent failure adds a fourth: a socket timeout in `_receive` escapes as a raw `TimeoutError` instead of `wait_timeout`.
+- **P5.U4's review** (`docs/FOLLOWUPS.md`, 2026-12-04): `run drive` reads `plan.opencode.server` from the journal without `opencode.valid_server`; `verify --reply-stdin` lets a `UnicodeDecodeError` escape; `coordinator._verify_reply` lets a `ValueError` from `json.loads` escape. Phase 5's record of a load-dependent failure adds a fourth: a socket timeout is reported with the reason string `TimeoutError` (the exception's class name, wrapped by `OpenCode.request`) instead of `wait_timeout`, so a test that expects `wait_timeout` fails under load.
 
 ## Shared contracts
 
 ### What phase 6 protects, and what it does not
 
 - **Protected:** the integrity of a recorded run. Its plan, claims, tokens, completed waves, remaining budget and order change only through `run start` and `run resume` (outside the sandbox), `run drive` and `project build` (from a host shell), and `project init` (before a profile exists or from a host shell).
-- **Not protected:** the verify receipt. `.lcb/verify_receipt.json` stays writable from the sandbox, because `verify` runs the agent's tests and must stay sandboxed. A forged receipt can still lead `run resume` to integrate a wave. CI remains the check that counts, and `adapters/claude/README.md` says so.
+- **Not protected:** the verify receipt. `.lcb/verify_receipt.json` stays writable from the sandbox, because a manual `verify` through Claude's Bash tool runs the agent's tests and must stay under the profile. The verifier of a host-side `run drive` runs on the host instead (U1). Either way a passing receipt records the command's result; it does not by itself show where the command ran or how it was isolated. A forged receipt can still lead `run resume` to integrate a wave. CI remains the check that counts, and `adapters/claude/README.md` says so.
 - **Only the Claude Code profile changes.** Other harnesses have no sandbox profile; for them lcb's refs stay as writable as the rest of `.git`.
 
 ### lcb's refs
@@ -38,12 +38,12 @@
 | `refs/worktree/lcb-project/base` | `<git-dir>/refs/worktree/lcb-project/` (per worktree; replaces `refs/lcb/project-base`) | `project._bootstrap`, called by `project init` and a first-time `project build` |
 
 - Git never packs a per-worktree ref (F1), so both stay loose files in directories the profile denies. `refs/lcb/project-base` moves because `git gc` packs it, after which no deny rule protects it (F1, F12).
-- **Every lookup lcb trusts checks the loose file.** Every lookup used to trust a journal or the project base, existence checks included, accepts a value only when it is a direct object id read from a regular file reached through real directories (`lstat`, no symlink) inside the denied directory, and when `packed-refs` has no entry for that exact name. Git never packs these names (F1), so any packed entry for one is planted, whether or not a loose file exists and whatever its value: lcb stops with exit 3 `run_changed`, says that it does not adopt a packed value, and tells the agent to stop and ask a human. The readers today are `run._ref` (used by `run.transition`, the coordinator's compare-and-swap and `build`'s existence check), `project._bootstrap` and `build.contract_at`; each must use the trusted reader. Independent git audits (scenario drivers, matrix tooling, test helpers) and caller-selected `--ref` revisions keep their current meaning.
+- **Every lookup lcb trusts checks the loose file.** Every lookup used to trust a journal or the project base, existence checks included, accepts a value only when it is a direct object id (hex, the repository's hash length; not `ref: ...` and nothing else) read, at the time of the lookup, from a regular file reached through real directories (`lstat`, no symlink) inside the denied directory, and when `packed-refs` has no entry for that exact name. Git never packs these names (F1), so any packed entry for one is planted, whether or not a loose file exists and whatever its value: lcb stops with exit 3 `run_changed`, says that it does not adopt a packed value, and tells the agent to stop and ask a human. The readers today are `run._ref` (used by `run.transition`, the coordinator's compare-and-swap and `build`'s existence check), `project._bootstrap` and `build.contract_at`; each must use the trusted reader. Independent git audits (scenario drivers, matrix tooling, test helpers) and caller-selected `--ref` revisions keep their current meaning.
 - **`refs/lcb/project-base` is no longer read.** A project initialised before phase 6 has only that ref. On it, `project init` and `project build` exit 3 `legacy_project_base`. The message names the two host commands a human runs after checking the value: `git update-ref refs/worktree/lcb-project/base <sha> ""` and `git update-ref -d refs/lcb/project-base`.
 
 ### Reftable
 
-`run`, `project` and `sandbox-profile` refuse a repository whose refs are not files: exit 3 `unsupported_ref_storage`, with `details.ref_storage`. The check reads `git config --local extensions.refStorage`; a missing key means `files`. Reftable keeps every ref in the same table files, which no deny rule can split ref by ref (F10). `sandbox-profile` refuses before it creates `.lcb/` or any ref directory. `project init` creates its repository with `GIT_DEFAULT_REF_FORMAT=files`, so a global `init.defaultRefFormat=reftable` cannot make lcb create a reftable project, and checks the result. A path that is not a repository yet passes the check: the command then fails, or initialises it, on its own terms.
+`run`, `project` (every subcommand, `project accept` included) and `sandbox-profile` refuse a repository whose refs are not files: exit 3 `unsupported_ref_storage`, with `details.ref_storage`. The check reads `git config --local extensions.refStorage`; a missing key means `files`. Reftable keeps every ref in the same table files, which no deny rule can split ref by ref (F10). `sandbox-profile` refuses before it creates `.lcb/` or any ref directory. `project init` creates its repository with `GIT_DEFAULT_REF_FORMAT=files`, so a global `init.defaultRefFormat=reftable` cannot make lcb create a reftable project, and checks the result. A path that is not a repository yet passes the check: the command then fails, or initialises it, on its own terms.
 
 ### Exit codes
 
@@ -63,7 +63,7 @@ Unchanged values. New codes: `unsupported_ref_storage` (3), `legacy_project_base
 - **Linked worktrees** (made by `lcb worktree create`, the only kind lcb accepts): the profile denies that worktree's own two directories under `<common>/worktrees/<name>/`. Other worktrees' journals are out of scope; each worktree gets its own profile, as today.
 - **The base ref moves.** `project._bootstrap` (called by `project init` and a first-time `project build`) writes `refs/worktree/lcb-project/base` instead of `refs/lcb/project-base`, and `_bootstrap` and `build.contract_at` read it there (*lcb's refs*). A linked worktree does not inherit a base: a direct hosted-build `run start` there with no local base exits with `missing_project_baseline`, as a checkout without a baseline does today. Everything else about `project` is unchanged.
 - **Guards for the unsandboxed commands.** `run` and `project` join `triage` and `scope` in the commands that refuse unsafe git config (`unsafe_git_config`) and a foreign git dir (`foreign_git_dir`) before their first other git call. `project init` and `project build` on a directory with no `.git` skip both, so a new project can still be created.
-- **Docs.** `adapters/claude/README.md` says that `run start` and `run resume` leave the sandbox and why `run drive`, `run status` and `project` do not, which directories are denied and created, and the receipt caveat. It drops the sentence saying the checkpoint is not protected and updates the `/sandbox` check to four `excludedCommands`. `scripts/lib/README.md` names the new base ref.
+- **Docs.** `adapters/claude/README.md` says that `run start` and `run resume` leave the sandbox and why `run drive`, `run status` and `project` do not, which directories are denied and created, and the receipt caveat. It tells the two verify runs apart: a manual `verify` through Claude's Bash tool stays under the profile, while the verifier of a host-side `run drive` runs on the host, and a passing receipt does not show where a command ran. It drops the sentence saying the checkpoint is not protected and updates the `/sandbox` check to four `excludedCommands`. `scripts/lib/README.md` names the new base ref.
 
 **May touch.** `scripts/lib/sandbox.py`, `scripts/lib/project.py`, `scripts/lib/build.py`, `scripts/lcb.py`, `scripts/lib/git_ops.py`, `adapters/claude/README.md`, `scripts/lib/README.md`, `tests/unit/test_sandbox.py` (only the test that pins `excludedCommands`).
 
@@ -79,11 +79,11 @@ Without a namespace: the profile's four entries and two deny rules, the director
 **Contract.**
 - **Loose refs only** (*lcb's refs*). Any `packed-refs` entry for `refs/worktree/lcb-runs/<id>` or `refs/worktree/lcb-project/base` stops every trusted reader with `run_changed`: packed-only, and next to a loose file with an equal or a different value, including the value lcb would have written. With only the loose file lcb wrote, nothing changes.
 - **Legacy base.** A repository with only `refs/lcb/project-base` gets `legacy_project_base` from `project init` and `project build`, and the base ref is not created.
-- **Reftable** (*Reftable*): refused for `sandbox-profile`, `run start`, `run status`, `run resume`, `run drive`, `project init` (on an existing reftable repository), `project check` and `project build`. `project init` on a new directory creates a files repository even with `init.defaultRefFormat=reftable` in the global config.
+- **Reftable** (*Reftable*): refused for `sandbox-profile`, `run start`, `run status`, `run resume`, `run drive`, `project init` (on an existing reftable repository), `project check`, `project accept` and `project build`. `project init` on a new directory creates a files repository even with `init.defaultRefFormat=reftable` in the global config.
 
 **May touch.** `scripts/lib/git_ops.py`, `scripts/lib/run.py`, `scripts/lib/project.py`, `scripts/lib/build.py`, `scripts/lib/coordinator.py` (only its ref reads), `scripts/lib/sandbox.py` (only the reftable call), `scripts/lcb.py`, `scripts/lib/README.md`.
 
-**Acceptance.** `tests/acceptance/phase6/test_u2_trusted_refs.py`. The reftable cases skip, with a reason, where git is older than 2.45.
+**Acceptance.** `tests/acceptance/phase6/test_u2_trusted_refs.py`. Besides the packed cases, the journal and base readers refuse a loose file whose content is not a direct object id, and a symlink placed on the read path after the profile was generated. The reftable cases skip, with a reason, where git is older than 2.45.
 
 ### P6.U3 Commands that leave the sandbox read their inputs safely and name themselves
 
@@ -92,15 +92,15 @@ Without a namespace: the profile's four entries and two deny rules, the director
 - **Hints.** Every hint and `next` that names a `run` or `project` command uses `lcb_prefix()`, so a copied command matches `excludedCommands`. Backticked `run`, `project` and `review` commands in hints get the full prefix like the other subcommands.
 - **`next_command`.** The responses of `run status` and `run resume` gain an optional top-level field `next_command`, a shell-quoted command for the next step. It is emitted only when every input is known, and it is not inside `next`, not stored in the checkpoint and not in `schemas/run.schema.json` (which describes `state.json`):
   - a manual claim: `<prefix> run resume --id <id> --worker <worker>`, only when this call was given `--worker`;
-  - an integration: `<prefix> run resume --id <id> --token <token>`, with the active token;
+  - a manual integration: `<prefix> run resume --id <id> --token <token>`, with the active token;
   - a manual verification: `<prefix> verify -- <task verify>`;
-  - hosted work (an OpenCode review or a hosted build): `<prefix> run drive --id <id>`, for a host shell;
+  - every actionable step of hosted work (an OpenCode review or a hosted build: dispatch, verify, integrate): `<prefix> run drive --id <id>`, for a host shell. This rule wins over the two above: a hosted verification needs the saved reply on stdin, which a bare `verify -- ...` cannot supply;
   - omitted for `commit`, `wait`, `done` and a human stop.
 - **`journal_denied`.** When writing the journal fails with `EROFS` or `EACCES` (the sandbox's deny), `run` and `project build` exit 3 `journal_denied` instead of `run_changed`. The message says the command must run outside the sandbox and repeats `next_command` when there is one. `run drive` and `project build` say they run from a host shell.
 
 **May touch.** `scripts/lib/git_ops.py`, `scripts/lib/run.py`, `scripts/lib/project.py`, `scripts/lib/build.py`, `scripts/lib/coordinator.py`, `scripts/lib/sandbox.py` (only the hint rewriting), `adapters/claude/README.md`.
 
-**Acceptance.** `tests/acceptance/phase6/test_u3_inputs_and_hints.py`.
+**Acceptance.** `tests/acceptance/phase6/test_u3_inputs_and_hints.py`. `next_command` is checked in each state it covers, manual and hosted (hosted: dispatch, verify, integrate; absent after `done`). One namespace case recovers a pending hosted attempt across the sandbox: the host saves the attempt, a sandboxed `run drive` gets `journal_denied` with the journal and the pending attempt unchanged, and the host then completes the same session and message, with one prompt request and one integration in all.
 
 ### P6.U4 `run drive` re-checks what it reads back
 
@@ -127,9 +127,9 @@ The human applies these replacements in the freeze commit. Each changes only the
 
 ## Deliberately not in phase 6
 
-- **Protecting the receipt.** It needs `verify`'s result written by something the sandbox cannot reach, and `verify` must stay sandboxed.
+- **Protecting the receipt.** It needs a manual `verify`'s result written by something the sandbox cannot reach, while that `verify` must stay under the profile.
 - **Other harnesses.** Without a sandbox profile there is nothing to deny.
-- **`project accept --receipt`.** `project accept` stays sandboxed, so its argument file gets no new checks.
+- **`project accept --receipt`.** `project accept` stays sandboxed, so its argument file gets no new checks (it does get the reftable refusal).
 - **Codex work after `0be12d3`.**
 
 ## Human checks for the exit
@@ -138,7 +138,8 @@ The human applies these replacements in the freeze commit. Each changes only the
    - `/sandbox` lists four `excludedCommands`, and the deny list includes both ref directories;
    - through Claude's Bash tool, `git update-ref refs/worktree/lcb-runs/default HEAD` fails, and so do `mv .git/refs/worktree .git/refs/w2`, `mv .git/refs .git/r2` and `mv .git .git2`;
    - `printf '<sha> refs/worktree/lcb-runs/new\n' >> .git/packed-refs` succeeds, and `run status --id new` then stops with `run_changed`;
-   - `run start` and `run resume --worker w1`, copied from lcb's `next_command`, go through the permission prompt and update the journal; a hand-written `run resume` with `--repo .` stays sandboxed and gets `journal_denied`;
+   - `<prefix> run start --id default --plan <plan>` and `<prefix> run resume --id default --worker w1`, written out in full by the human (no response has a `next_command` for them yet), go through the permission prompt and update the journal; the same `run resume` with `--repo .` stays sandboxed and gets `journal_denied`;
+   - after the commit, the `verify` and then the `run resume --token` commands are copied from `next_command` as printed, and each matches as expected (`verify` sandboxed, `resume` through the permission prompt);
    - a sandboxed `run drive` on a fresh run stops with `journal_denied` before contacting OpenCode;
    - as in phase 4's check: commit with the trailer, `verify`, end the session, and in a new one integrate exactly once.
 
