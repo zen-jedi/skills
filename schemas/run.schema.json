@@ -82,6 +82,30 @@
           "type": "null"
         }
       ]
+    },
+    "baseline_evidence": {
+      "type": "object",
+      "required": [
+        "sha",
+        "public",
+        "first_failure",
+        "reason"
+      ],
+      "properties": {
+        "sha": {
+          "$ref": "#/$defs/oid"
+        },
+        "public": {
+          "type": "object"
+        },
+        "first_failure": {
+          "const": "persist_sorted"
+        },
+        "reason": {
+          "const": "behavior_mismatch"
+        }
+      },
+      "additionalProperties": false
     }
   },
   "required": [
@@ -140,6 +164,32 @@
           "items": {
             "$ref": "#/$defs/task"
           }
+        },
+        "opencode": {
+          "type": "object",
+          "properties": {
+            "packet_variant": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "packet_only": {
+              "type": "boolean"
+            },
+            "server": {
+              "type": "string"
+            },
+            "max_attempts": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20
+            }
+          },
+          "required": [
+            "server",
+            "max_attempts"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -147,7 +197,40 @@
         "mode",
         "tasks"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "opencode"
+            ]
+          },
+          "then": {
+            "properties": {
+              "tasks": {
+                "items": {
+                  "required": [
+                    "prompt"
+                  ]
+                }
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "tasks": {
+                "items": {
+                  "not": {
+                    "required": [
+                      "prompt"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
     },
     "task": {
       "type": "object",
@@ -174,6 +257,10 @@
           "items": {
             "type": "string"
           }
+        },
+        "prompt": {
+          "type": "string",
+          "pattern": "\\S"
         }
       },
       "required": [
@@ -205,6 +292,15 @@
               "type": "null"
             }
           ]
+        },
+        "attempts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/attempt"
+          }
+        },
+        "candidate": {
+          "$ref": "#/$defs/build_receipt"
         }
       },
       "required": [
@@ -268,6 +364,15 @@
             "finished_at"
           ],
           "additionalProperties": false
+        },
+        "attempts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/attempt"
+          }
+        },
+        "build_receipt": {
+          "$ref": "#/$defs/build_receipt"
         }
       },
       "required": [
@@ -278,6 +383,79 @@
         "token",
         "verification"
       ],
+      "additionalProperties": false
+    },
+    "attempt": {
+      "type": "object",
+      "properties": {
+        "session": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "last_wait": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "reply_id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "pending",
+            "failed",
+            "answered",
+            "rejected",
+            "blocked",
+            "needs_input"
+          ]
+        },
+        "error": {},
+        "tokens": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "verification": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "status",
+        "session",
+        "message",
+        "prompt"
+      ],
+      "additionalProperties": false
+    },
+    "build_receipt": {
+      "type": "object",
+      "required": [
+        "revision",
+        "public",
+        "observation"
+      ],
+      "properties": {
+        "revision": {
+          "$ref": "#/$defs/oid"
+        },
+        "public": {
+          "type": "object"
+        },
+        "observation": {
+          "type": "object"
+        }
+      },
       "additionalProperties": false
     }
   }

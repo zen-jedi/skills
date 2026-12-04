@@ -437,5 +437,8 @@ def register_subparsers(subparsers):
     from .release import register_accept
 
     register_accept(actions)
+    from .build import register_build
+
+    register_build(actions)
     for command in (init, check):
         command.set_defaults(func=_handle)

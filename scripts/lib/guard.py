@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -620,6 +621,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
     # Validate --scope path safety if passed; scope does not have to exist for standalone verify.
     realpath_in_repo(root, args.scope)
 
+    reply = sys.stdin.buffer.read().decode("utf-8") if getattr(args, "reply_stdin", False) else None
     cmd_list = list(args.cmd or [])
     if cmd_list and cmd_list[0] == "--":
         cmd_list = cmd_list[1:]
@@ -636,6 +638,8 @@ def _handle_verify(args: argparse.Namespace) -> int:
     policy = read_policy_at(root, ref)
     require_verify_command(cmd_list, policy, ref)
     run_env = without_crash_hook(without_graft_env(os.environ.copy()))
+    if reply is not None:
+        run_env.pop("OPENCODE_SERVER_PASSWORD", None)
     env_removed: list[str] = []
     if policy is not None:
         env_removed = [k for k in _PYTEST_ENV_OVERRIDES if k in run_env]
@@ -672,6 +676,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
                 run_argv,
                 cwd=str(root),
                 env=run_env,
+                input=reply,
                 shell=False,
                 capture_output=True,
                 text=True,
@@ -745,6 +750,8 @@ def _handle_verify(args: argparse.Namespace) -> int:
         "output_tail": output_tail,
     }
 
+    if reply is not None:
+        receipt["stdin_sha256"] = hashlib.sha256(reply.encode()).hexdigest()
     crash_point("verify-before-receipt")
     write_state_file(root, receipt_rel, json.dumps(receipt, indent=2) + "\n")
 
@@ -2184,6 +2191,7 @@ def register_subparsers(subparsers: Any) -> None:
         "verify",
         help="Run verification oracle and write hash-bound .lcb/verify_receipt.json",
     )
+    verify_parser.add_argument("--reply-stdin", action="store_true", help="Pass model reply on stdin and bind its digest to the receipt")
     verify_parser.add_argument("--scope", default=".lcb/scope.json", help="Path to scope.json")
     verify_parser.add_argument("--receipt", default=".lcb/verify_receipt.json", help="Path to verify_receipt.json")
     verify_parser.add_argument(
