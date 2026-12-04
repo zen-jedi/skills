@@ -311,12 +311,20 @@ def test_the_docs_describe_the_new_boundary() -> None:
     def said(*terms: str, any_of: tuple[str, ...] = ()) -> bool:
         return any(all(t in p for t in terms) and (not any_of or any(t in p for t in any_of)) for p in paragraphs)
 
-    assert said("`verify`", "Bash tool", any_of=("profile", "sandbox")), \
-        "a manual `verify` through Claude's Bash tool stays under the profile"
-    assert said("`run drive`", "verif", any_of=("on the host", "in the host", "host's environment")), \
-        "the verifier of a host-side `run drive` runs on the host"
-    assert said("receipt", "verif", any_of=("isolat", "where the command ran", "where it ran", "where verify ran")), \
-        "a passing receipt does not by itself show isolation or where the command ran"
+    flat = " ".join(adapter.split())
+    for sentence in (
+        "A manual `verify` through Claude's Bash tool runs under the profile.",
+        "The verifier of a host-side `run drive` runs on the host, not in the sandbox.",
+        "A passing receipt does not by itself show where the command ran or how it was isolated.",
+    ):
+        assert sentence in flat, f"the README states, verbatim: {sentence}"
+    claims = [
+        c for c in re.split(r"(?<=[.!?])\s+", flat)
+        if re.search(r"receipt", c, re.I) and re.search(r"isolat|sandboxed", c, re.I)
+        and re.search(r"\b(proves?|shows?|confirms?|guarantees?|establish(es)?|demonstrates?)\b", c, re.I)
+        and not re.search(r"\b(not|never|cannot|no)\b", c, re.I)
+    ]
+    assert not claims, f"no sentence may say a receipt shows isolation: {claims}"
     assert said("`project", "sandbox"), "why `project` stays sandboxed"
     assert "is not protected from the agent" not in adapter, "the sentence saying the checkpoint is not protected"
     assert "the two `excludedCommands`" not in adapter
