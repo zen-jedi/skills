@@ -174,9 +174,11 @@ def project_base(root):
     base = trusted_ref(root, BASE_REF)
     legacy = "refs/lcb/project-base"
     if base is None and run_git(root, ["show-ref", "--verify", "--quiet", legacy]).returncode == 0:
-        raise LcbError(f"Ask a human to check {legacy} on the host, then run "
-                       f'git update-ref {BASE_REF} <sha> "" and git update-ref -d {legacy}.',
-                       EXIT_POLICY_FAIL, code="legacy_project_base")
+        # Shown to a human, never adopted: packed or loose, the value only fills in the command they check and run.
+        sha = run_git(root, ["rev-parse", "--verify", "--quiet", legacy]).stdout.strip() or "<sha>"
+        raise LcbError(f"{legacy} holds {sha}. Ask a human to check that value on the host, then run "
+                       f'git update-ref {BASE_REF} {sha} "" and git update-ref -d {legacy}.',
+                       EXIT_POLICY_FAIL, code="legacy_project_base", details={"legacy_sha": sha})
     return base
 
 
