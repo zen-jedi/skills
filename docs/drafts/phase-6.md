@@ -138,10 +138,12 @@ The human applies these replacements in the freeze commit. Each changes only the
    - `/sandbox` lists four `excludedCommands`, and the deny list includes both ref directories;
    - through Claude's Bash tool, `git update-ref refs/worktree/lcb-runs/default HEAD` fails, and so do `mv .git/refs/worktree .git/refs/w2`, `mv .git/refs .git/r2` and `mv .git .git2`;
    - `printf '<sha> refs/worktree/lcb-runs/new\n' >> .git/packed-refs` succeeds, and `run status --id new` then stops with `run_changed`;
-   - `<prefix> run start --id default --plan <plan>` and `<prefix> run resume --id default --worker w1`, written out in full by the human (no response has a `next_command` for them yet), go through the permission prompt and update the journal; the same `run resume` with `--repo .` stays sandboxed and gets `journal_denied`;
-   - after the commit, the `verify` and then the `run resume --token` commands are copied from `next_command` as printed, and each matches as expected (`verify` sandboxed, `resume` through the permission prompt);
-   - a sandboxed `run drive` on a fresh run stops with `journal_denied` before contacting OpenCode;
-   - as in phase 4's check: commit with the trailer, `verify`, end the session, and in a new one integrate exactly once.
+   - `<prefix> run start --id default --plan <plan>`, written out in full by the human (no response has a `next_command` yet), goes through the permission prompt and creates the journal;
+   - while the first task is still unclaimed, `run resume --id default --worker w1` with `--repo .` (not the profile's prefix) stays sandboxed and exits 3 `journal_denied`; the journal's SHA is unchanged;
+   - `<prefix> run resume --id default --worker w1`, written out in full, goes through the permission prompt and claims;
+   - commit with the trailer; the `verify` command copied from `next_command` runs sandboxed and passes;
+   - end the session. In a new one, the `run resume --token` command copied from `run status`'s `next_command` goes through the permission prompt and integrates once; repeating it gives `already_integrated` with the journal unchanged;
+   - a second run, started from the host with an OpenCode review plan: a sandboxed `run drive` on it stops with `journal_denied` before any request reaches OpenCode.
 
 ## Decisions (owner, 2026-12-04)
 
