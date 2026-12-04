@@ -20,7 +20,9 @@ from .git_ops import (
     git_dirs,
     json_emit,
     repo_root,
+    require_files_ref_storage,
     run_git,
+    trusted_ref,
 )
 from .policy import POLICY_PATH
 
@@ -168,6 +170,16 @@ def _busy(message):
     return LcbError(message, EXIT_POLICY_FAIL, code="project_not_empty")
 
 
+def project_base(root):
+    base = trusted_ref(root, BASE_REF)
+    legacy = "refs/lcb/project-base"
+    if base is None and run_git(root, ["show-ref", "--verify", "--quiet", legacy]).returncode == 0:
+        raise LcbError(f"Ask a human to check {legacy} on the host, then run "
+                       f'git update-ref {BASE_REF} <sha> "" and git update-ref -d {legacy}.',
+                       EXIT_POLICY_FAIL, code="legacy_project_base")
+    return base
+
+
 def _bootstrap(root, contract):
     # Hash the trusted files directly, so clean filters and workstation identity
     # cannot affect the baseline. The private ref also identifies our own interrupted init.
@@ -185,16 +197,15 @@ def _bootstrap(root, contract):
         run_git(
             root,
             ["init", "--initial-branch=main", "--template=", "--object-format=sha1"],
-            env={"GIT_DIR": str(dotgit), "GIT_WORK_TREE": str(root)},
+            env={"GIT_DIR": str(dotgit), "GIT_WORK_TREE": str(root), "GIT_DEFAULT_REF_FORMAT": "files"},
             check=True,
         )
+        require_files_ref_storage(root)
     if git_dirs(root) != (root, dotgit, dotgit):
         raise _busy("Unrecognized project Git directory")
 
-    def ref(name):
-        return run_git(root, ["rev-parse", "--verify", "--quiet", name]).stdout.strip()
-
-    previous, head = ref(BASE_REF), ref("HEAD")
+    previous = project_base(root)
+    head = run_git(root, ["rev-parse", "--verify", "--quiet", "HEAD"]).stdout.strip()
     branch = run_git(root, ["symbolic-ref", "-q", "HEAD"]).stdout.strip()
     if not branch.startswith("refs/heads/") or (head and head != previous) or (not previous and names):
         raise _busy("Target must be empty or the original project baseline")

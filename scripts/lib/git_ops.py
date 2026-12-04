@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import stat
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from enum import IntEnum
 from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
@@ -482,6 +484,82 @@ def run_git(
             },
         )
     return proc
+
+
+def require_files_ref_storage(repo: str | Path) -> None:
+    """Only files-backed repositories keep the protected refs in their own directories."""
+    if git_dirs(repo) is None:
+        return
+    result = run_git(repo, ["config", "--local", "--get", "extensions.refStorage"])
+    if result.returncode == 1:
+        return  # No extension: Git uses loose and packed files.
+    storage = result.stdout.removesuffix("\n") if result.returncode == 0 else "unknown"
+    if storage.lower() != "files":
+        raise LcbError(f"LCB needs files-backed refs. This repository reports {storage!r}.",
+                       EXIT_POLICY_FAIL, code="unsupported_ref_storage", details={"ref_storage": storage})
+
+
+@contextmanager
+def _open_ref_file(common: Path, rel: Path):
+    """Open an existing regular file below the common Git dir without following links."""
+    with ExitStack() as stack:
+        if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
+            directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            fd = os.open(common, directory)
+            stack.callback(os.close, fd)
+            for part in rel.parts[:-1]:
+                fd = os.open(part, directory, dir_fd=fd)
+                stack.callback(os.close, fd)
+            leaf = os.open(rel.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        else:  # Platforms without directory descriptors.
+            path = common
+            for part in rel.parts[:-1]:
+                path /= part
+                if not stat.S_ISDIR(path.lstat().st_mode):
+                    raise OSError(f"{path} is not a real directory")
+            path /= rel.name
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise OSError(f"{path} is not a regular file")
+            leaf = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        stack.callback(os.close, leaf)
+        if not stat.S_ISREG(os.fstat(leaf).st_mode):
+            raise OSError(f"{rel} is not a regular file")
+        yield stack.enter_context(os.fdopen(leaf, "rb", closefd=False))
+
+
+def trusted_ref(root: Path, name: str) -> str | None:
+    """Read an LCB ref in this worktree. Git's packed fallback is never authoritative."""
+    dirs = git_dirs(root)
+    if dirs is None:
+        raise LcbError(f"Cannot locate the Git directory of {root}", EXIT_POLICY_FAIL, code="run_ref_error")
+    _, own, common = dirs
+    try:
+        try:
+            with _open_ref_file(common, Path("packed-refs")) as packed:
+                refname = name.encode("ascii")
+                for line in packed:
+                    if line.startswith((b"#", b"^")):
+                        continue
+                    fields = line.split()
+                    if len(fields) == 2 and fields[1] == refname:
+                        raise LcbError(f"LCB does not adopt a packed value for {name}. Stop and ask a human.",
+                                       EXIT_POLICY_FAIL, code="run_changed")
+        except FileNotFoundError:
+            pass
+        with _open_ref_file(common, own.relative_to(common) / name) as loose:
+            value = loose.read(66)  # SHA-256, newline and one byte to detect trailing data.
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise LcbError(f"Cannot read {name} through regular ref files: {exc}. Stop and ask a human.",
+                       EXIT_POLICY_FAIL, code="run_changed") from exc
+    algorithm = run_git(root, ["rev-parse", "--show-object-format"], check=True).stdout.strip()
+    width = {"sha1": 40, "sha256": 64}.get(algorithm)
+    oid = value.removesuffix(b"\n")
+    if len(oid) != width or not re.fullmatch(rb"[0-9a-fA-F]+", oid):
+        raise LcbError(f"{name} must hold a direct {algorithm} object ID. Stop and ask a human.",
+                       EXIT_POLICY_FAIL, code="run_changed")
+    return oid.decode("ascii").lower()
 
 
 def repo_root(path: str | Path = ".") -> Path:

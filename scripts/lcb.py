@@ -30,6 +30,7 @@ from lib.git_ops import (  # noqa: E402
     json_emit,
     recheck_git_dirs,
     repo_root,
+    require_files_ref_storage,
 )
 
 
@@ -152,6 +153,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             sandbox.require_safe_git_config(args.repo)  # before any other git call
         if args.command in sandbox.OWN_GIT_DIR_COMMANDS and not new_project:
             sandbox.require_own_git_dir(args.repo)
+        if args.command in ("run", "project") and not new_project:
+            require_files_ref_storage(args.repo)
         if not str(getattr(args, "mode", "")).startswith("hook-"):  # hook modes find their repo in guard.py
             try:
                 sandbox.set_hint_root(repo_root(args.repo))

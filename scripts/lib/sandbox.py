@@ -25,6 +25,7 @@ from .git_ops import (
     git_state_dir,
     json_emit,
     repo_root,
+    require_files_ref_storage,
     run_git,
     worktree_index_dir,
 )
@@ -660,6 +661,7 @@ def build_profile(root: Path) -> dict[str, Any]:
 
 def build_profile_and_warnings(root: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """`settings` plus the profile's `warnings` (one per policy glob, sorted by policy key and pattern)."""
+    require_files_ref_storage(root)
     script = lcb_script()
     if script.is_relative_to(root):
         raise _refuse(

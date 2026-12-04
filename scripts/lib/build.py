@@ -333,6 +333,7 @@ def _build(args):
             project._bootstrap(root, contract)
             run.transition(argparse.Namespace(repo=root, id=args.id, operation="start"), plan_data=spec)
         else:
+            project.project_base(root)  # A resumed build skips bootstrap but still requires a migrated base.
             status = run.transition(argparse.Namespace(repo=root, id=args.id, operation="status"))
             if status["run"]["plan"] != spec or contract_at(root, status["run"]["base_sha"]) != contract:
                 raise run._error("build_inputs_changed", "Resume with the original brief and host options.")

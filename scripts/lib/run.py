@@ -26,6 +26,7 @@ from .git_ops import (
     read_regular_file,
     repo_root,
     run_git,
+    trusted_ref,
 )
 from .guard import _evaluate_guard
 from .policy import read_policy_at, require_verify_command
@@ -123,12 +124,7 @@ def _validate_plan(plan):
 
 
 def _ref(root: Path, name: str) -> str | None:
-    result = run_git(root, ["rev-parse", "--verify", "--quiet", name])
-    if result.returncode == 1:
-        return None
-    if result.returncode:
-        raise _error("run_ref_error", f"Cannot read {name}: {result.stderr.strip()}")
-    return result.stdout.strip()
+    return trusted_ref(root, name)
 
 
 def _branch(root: Path) -> str | None:
