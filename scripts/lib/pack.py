@@ -1205,6 +1205,17 @@ def _collect_pack_entries(
             if py.is_file():
                 _add(_rel_posix(root, py), 0o644)
 
+    pytest_probe = "profiles/python-public-api/pytest_probe.py"
+    if (root / pytest_probe).is_file():
+        _add(pytest_probe, 0o644)
+
+    profile = "profiles/records-cli-v1"
+    if (root / profile).is_dir():
+        for name in (
+            "brief.md", "records.py", "dispatch.py.in", "test_records.py.in", "observer.py", "public_runner.py", "storage_reader.py"
+        ):
+            _add(f"{profile}/{name}", 0o644)
+
     schemas_dir = root / "schemas"
     if schemas_dir.is_dir():
         for sch in sorted(schemas_dir.glob("*.json"), key=lambda p: p.name.encode("utf-8")):

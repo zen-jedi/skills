@@ -1,0 +1,32 @@
+"""Command-line adapter for a records storage module."""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import storage
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--store", required=True, type=Path)
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("list")
+    commands.add_parser("import").add_argument("input", type=Path)
+    args = parser.parse_args()
+    try:
+        rows = storage.load(args.store)
+        if args.action == "list":
+            print(json.dumps(sorted(rows, key=lambda row: row["id"]), ensure_ascii=False))
+        else:
+            merged = storage.merge(rows, args.input.read_text(encoding="utf-8"))
+            storage.save(args.store, merged)
+    except (ValueError, OSError) as exc:
+        print(str(exc) or "Invalid input", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
