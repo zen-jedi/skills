@@ -26,7 +26,8 @@ from .policy import POLICY_PATH
 
 PROFILE = "records-cli-v1"
 RESOURCES = Path(__file__).resolve().parents[2] / "profiles" / PROFILE
-BASE_REF = "refs/lcb/project-base"
+# Per worktree, so git never packs it and the profile can deny its directory (`sandbox.DENIED_REF_DIRS`).
+BASE_REF = "refs/worktree/lcb-project/base"
 PUBLIC_TEST = ["python3", "-B", "-m", "unittest", "discover", "-s", "tests"]
 REQUIREMENTS = {
     "persist_sorted": "Persist imported records and list only id and value in ascending id order.",

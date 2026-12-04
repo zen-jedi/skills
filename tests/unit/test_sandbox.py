@@ -605,7 +605,8 @@ def test_double_dash_before_a_scope_subcommand_cannot_redirect(tmp_path: Path, r
 def test_profile_pins_the_repo_and_refuses_an_unquotable_one(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     excluded = sandbox.build_profile(repo)["sandbox"]["excludedCommands"]
-    assert excluded == [f"python3 {sandbox.lcb_script()} --repo {repo} {sub} *" for sub in ("triage", "scope")]
+    assert excluded == [f"python3 {sandbox.lcb_script()} --repo {repo} {sub} *"
+                        for sub in ("triage", "scope", "run start", "run resume")]
     spaced = init_git_repo(tmp_path / "my repo", files={".lcb-policy.json": json.dumps(POLICY) + "\n"})
     with pytest.raises(LcbError) as exc:
         sandbox.build_profile(spaced)
