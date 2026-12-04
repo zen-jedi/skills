@@ -41,7 +41,7 @@ def test_only_state_commands_leave_the_sandbox(tmp_path: Path) -> None:
     excluded = out["settings"]["sandbox"]["excludedCommands"]
     lcb_path = str(h.LCB.resolve())
     root = str(repo.resolve())
-    expected = [f"python3 {lcb_path} --repo {root} triage *", f"python3 {lcb_path} --repo {root} scope *"]
+    expected = [f"python3 {lcb_path} --repo {root} {sub} *" for sub in ("triage", "scope", "run start", "run resume")]
     assert sorted(excluded) == sorted(expected), excluded
 
 
