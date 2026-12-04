@@ -461,7 +461,9 @@ def register_subparsers(subparsers):
     from .discovery import register_discover
     from .findings import register_check
     from .release import register_report
+    from .review_packet import register as register_packet
 
+    register_packet(actions)
     register_discover(actions)
     register_check(actions)
     register_report(actions)

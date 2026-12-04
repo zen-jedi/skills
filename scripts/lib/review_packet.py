@@ -1,0 +1,855 @@
+"""Bind short review replies to public evidence at the reviewed commit."""
+
+import ast
+import doctest
+import hashlib
+import json
+import os
+import re
+import tempfile
+import textwrap
+from pathlib import Path, PurePosixPath
+
+from . import discovery
+from .findings import decode_review_json
+from .git_ops import EXIT_CLI_ERROR, LcbError, json_emit, repo_root, run_git
+from .review import MAX_SOURCE_BYTES, _snapshot
+
+
+def source_nodes(root, sha, path):
+    source = run_git(root, ["cat-file", "blob", f"{sha}:{path}"], check=True).stdout
+    return source.splitlines(), [
+        n for n in ast.parse(source).body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+
+
+def compact_body(node, lines):
+    body = node.body[1:] if ast.get_docstring(node) is not None else node.body
+    if not body:
+        return ""
+    start = body[0].lineno
+    source = textwrap.dedent("\n".join(lines[start - 1 : node.end_lineno]))
+    return "\n".join(f"{i}: {line}" for i, line in enumerate(source.splitlines(), start) if line.strip())
+
+
+def named(root, ref, cases):
+    sha, entries, _ = _snapshot(root, ref)
+    rows, bodies = [], {}
+    ids = set()
+    for case in cases:
+        key, component, contract = (case[k] for k in ("id", "component", "contract"))
+        path, name = component.split("::")
+        if not isinstance(key, str) or key in ids or not isinstance(contract, str) or path not in entries:
+            raise ValueError("Invalid or duplicate public case")
+        ids.add(key)
+        if component not in bodies:
+            mode, _, size = entries[path]
+            if mode not in ("100644", "100755") or size > MAX_SOURCE_BYTES:
+                raise ValueError("Expected a regular source blob")
+            lines, nodes = source_nodes(root, sha, path)
+            node = next((n for n in nodes if n.name == name), None)
+            if not node:
+                raise ValueError(f"Unknown function: {component}")
+            bodies[component] = {"first": node.lineno, "last": node.end_lineno, "code": compact_body(node, lines)}
+        rows.append([key, component, contract])
+    return {"mode": "named", "sha": sha, "cases": rows, "bodies": bodies}
+
+
+def _clues(root, report):
+    clues = []
+    implicated = {r["path"] for r in report["findings"] if r["status"] == "defect"}
+    paths = [p for p in report["selected"] if p in implicated] or report["selected"]
+    for path in paths:
+        lines, nodes = source_nodes(root, report["sha"], path)
+        for n in nodes:
+            doc = ast.get_docstring(n) or ""
+            if not doc or n.name.startswith("_"):
+                continue
+            body = compact_body(n, lines)
+            if len(body) > 1200:
+                continue
+            # Flag asymmetry across documented alternatives or numeric boundary checks.
+            # These are inspection leads. Confirmation requires a concrete behavioral claim.
+            text = doc.lower()
+            words = set(re.findall(r"[a-z]+", body.lower()))
+            pairs = re.findall(r"(\w+) as well as (\w+)|both (\w+) and (\w+)", text)
+            asymmetric = any(len({a for a in pair if a} & words) == 1 for pair in pairs)
+            checks = {
+                (ast.dump(c.comparators[0]), type(c.ops[0]))
+                for c in ast.walk(n)
+                if isinstance(c, ast.Compare) and len(c.ops) == 1 and isinstance(c.comparators[0], ast.Constant)
+            }
+            boundary = any(
+                (v, opposite) in checks
+                for v, op in checks
+                for strict, opposite in ((ast.Lt, ast.LtE), (ast.Gt, ast.GtE))
+                if op is strict
+            )
+            params = {a.arg for a in (*n.args.args, *n.args.kwonlyargs) if a.arg not in ("self", "cls")}
+            ignored = {k for k in params - {x.id for x in ast.walk(n) if isinstance(x, ast.Name)} if k in doc}
+            inverse = re.fullmatch(r"(\w+?)(2|_to_)(\w+)", n.name)
+            pair = inverse and inverse[3] + inverse[2] + inverse[1]
+            paired = pair and any(other.name == pair for other in nodes)
+            if asymmetric or boundary or ignored or paired:
+                clues.append({"component": path + "::" + n.name, "line": n.lineno, "contract": doc[:480], "code": body})
+    for lead in report["review_input"]["static_leads_to_verify"]:
+        if lead["path"] not in paths:
+            continue
+        component = lead["path"] + "::" + lead["name"]
+        if not any(c["component"] == component for c in clues):
+            clues.append(
+                {"component": component, "line": lead["line"], "contract": lead["contract"], "code": lead["source"]}
+            )
+    return clues[:20]
+
+
+def _same_literal(expected, observed):
+    if expected.startswith("Traceback (most recent call last):") and observed.startswith(
+        "Traceback (most recent call last):"
+    ):
+        want, got = expected.splitlines()[-1], observed.splitlines()[-1]
+        return doctest.OutputChecker().check_output(want, got, doctest.ELLIPSIS)
+    try:
+        trees = [ast.parse(value, mode="eval") for value in (expected, observed)]
+        for tree in trees:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and node.kind == "u":
+                    node.kind = None
+        return ast.dump(trees[0]) == ast.dump(trees[1])
+    except (ValueError, SyntaxError, TypeError, RecursionError):
+        return False
+
+
+def projected_controls(row, component):
+    # A documented expected collection also specifies its subcollections.
+    try:
+        expected, actual = (ast.literal_eval(row[k]) for k in ("expected", "observed"))
+    except (ValueError, SyntaxError, TypeError, RecursionError):
+        return []
+    if (
+        not isinstance(expected, list)
+        or not isinstance(actual, list)
+        or not all(isinstance(v, (list, tuple)) for v in expected + actual)
+    ):
+        return []
+    out = []
+    for size in sorted({len(v) for v in expected}):
+        subset = [v for v in expected if len(v) == size]
+        if subset and subset == [v for v in actual if len(v) == size]:
+            out.append(
+                {
+                    "component": component,
+                    "line": row["line"],
+                    "status": "guarded",
+                    "behavior": f"{row['expression']} restricted to entries of length {size}: expected and observed {subset!r}",
+                }
+            )
+    return out
+
+
+def representative_cases(samples, code):
+    cases = []
+    seen = set()
+    for expression, value in samples.items():
+        if expression.startswith("[v for v in"):
+            continue  # Subcollection oracles come from the documented expectation.
+        shape = expression
+        if "nodes=" in expression:
+            if "is_directed" not in code:
+                shape = shape.replace("DiGraph(", "Graph(")
+            shape = re.sub(r"(: )-?\d+(?=})", r"\1number", shape)
+        key = shape, value
+        if key not in seen:
+            seen.add(key)
+            cases.append((expression, value))
+    return cases[:8]
+
+
+def blind(root, report):
+    options, seen = [], set()
+    rows = sorted(
+        (r for r in report["findings"] if r["status"] in ("defect", "guarded")),
+        key=lambda r: (r["status"] != "defect", r.get("source") != "test"),
+    )
+    implicated = {(r["path"], r["name"].split(".")[-1]) for r in rows if r["status"] == "defect"}
+    rows.sort(key=lambda r: (r["status"] != "defect", (r["path"], r["name"].split(".")[-1]) not in implicated))
+    for r in rows:
+        path, name = r["path"], r["name"]
+        module = ".".join(PurePosixPath(path).with_suffix("").parts)
+        qualname = name.removeprefix(module + ".")
+        component = path + "::" + qualname
+        key = component, r["status"], r["expected"] if r["status"] == "guarded" else ""
+        if key in seen or name == module or not qualname:
+            continue
+        if r["status"] == "defect" and _same_literal(r["expected"], r["observed"]):
+            continue
+        if len(r["expression"]) > 650 or max(len(r["expected"]), len(r["observed"])) > 650:
+            continue
+        seen.add(key)
+        if r["status"] == "defect":
+            options.extend(projected_controls(r, component))
+        options.append(
+            {
+                "component": component,
+                "line": r["line"],
+                "status": r["status"],
+                "behavior": f"{r['expression']} | expected {r['expected']!r} | observed {r['observed']!r}",
+                **({"contract_probe": True} if r.get("contract_probe") else {}),
+                **({"test": r["test"], "test_line": r["test_line"]} if "test" in r else {}),
+            }
+        )
+    defects = [o for o in options if o["status"] == "defect"]
+    affected = {o["component"] for o in defects}
+    leads = [c for c in _clues(root, report) if c["component"] not in affected]
+    related = affected | {c["component"] for c in leads[:4]}
+    controls = [o for o in options if o["status"] == "guarded" and (not related or o["component"] in related)]
+    if not controls:
+        controls = [o for o in options if o["status"] == "guarded"][:2]
+    # Reserve space for controls on every affected API before adding more examples.
+    grouped = {o["component"]: [] for o in controls}
+    # Literal public examples give an actual expected value; e.g. a comparison
+    # between two permutations can pass even if both calls return a wrong value.
+    controls.sort(key=lambda o: (not o.get("contract_probe", False), "test" in o))
+    for o in controls:
+        grouped[o["component"]].append(o)
+    controls = [items[i] for i in range(3) for items in grouped.values() if len(items) > i]
+    selected = defects[:16] + controls[:28]
+    relations = [
+        {
+            "component": r["path"] + "::" + r["name"],
+            "line": r["line"],
+            "status": "defect",
+            "behavior": r["expression"]
+            + (
+                " | caller expectation: "
+                if r.get("relation_kind") == "caller"
+                else " | reversible conversion constraint: "
+            )
+            + r["expected"]
+            + " | observed: "
+            + r["observed"],
+        }
+        for r in report["findings"]
+        if r["status"] == "relation"
+    ]
+    coverage = dict(report["review_input"]["gap_counts"])
+    if len(options) > len(selected):
+        coverage["observations_outside_packet"] = len(options) - len(selected)
+    if len(leads) > 4:
+        coverage["static_leads_outside_packet"] = len(leads) - 4
+    topics = []
+    sources = {}
+    affected_names = {c.rsplit("::", 1)[-1] for c in affected}
+    targets = [o["component"] for o in defects[:16] + relations] + [c["component"] for c in leads[:4]]
+    for component in dict.fromkeys(targets):
+        path, name = component.split("::", 1)
+        if path not in sources:
+            sources[path] = source_nodes(root, report["sha"], path)
+        lines, nodes = sources[path]
+        node = next((n for n in nodes if n.name == name), None)
+        if node is None:
+            continue
+        calls = {v.id for v in ast.walk(node) if isinstance(v, ast.Name)}
+        if calls & (affected_names - {name}) and component in affected:
+            continue
+        samples = {}
+        for r in report["findings"]:
+            if r["path"] == path and r["status"] == "sample" and r["name"] == name:
+                samples[r["expression"]] = r["observed"]
+        # One sample per input shape from each independent replay is enough. The
+        # full observed value stays separate from its eventual semantic judgment.
+        cases = [(e, v) for e, v in representative_cases(samples, compact_body(node, lines)) if sample_priority(e)]
+        # Prefer independent positive controls over soliciting a second opinion on
+        # every sampled input. Explore functions that still lack a concrete control.
+        if any(o["component"] == component for o in selected if o["status"] == "guarded"):
+            cases = []
+        else:
+            cases = boundary_witnesses(cases)
+        if len(samples) > len(cases):
+            coverage["boundary_samples_outside_packet"] = (
+                coverage.get("boundary_samples_outside_packet", 0) + len(samples) - len(cases)
+            )
+        topics.append(
+            {
+                "component": component,
+                "line": node.lineno,
+                "contract": (ast.get_docstring(node) or "")[:450],
+                "code": compact_body(node, lines)[:800],
+                "samples": cases[:16],
+            }
+        )
+    return {
+        "mode": "blind",
+        "ballot_version": 5,
+        "sha": report["sha"],
+        "options": selected,
+        "topics": topics,
+        "relations": relations,
+        "clues": leads[:4],
+        "coverage": coverage,
+        "selected": report["selected"],
+    }
+
+
+def packet_id(packet):
+    return hashlib.sha256(json.dumps(packet, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
+
+
+def sample_priority(expression):
+    """Keep small, interpretable calls instead of many numeric perturbations of the same example."""
+    if "(nodes=" in expression:
+        return True
+    try:
+        call = ast.parse(expression, mode="eval").body
+        if not isinstance(call, ast.Call):
+            return False
+        args = [ast.literal_eval(a) for a in call.args]
+    except (ValueError, SyntaxError):
+        return False
+    # Use positive-domain integer probes and compact containers. A negative sentinel
+    # or an empty identifier often has no documented contract.
+    return all(not (isinstance(a, (int, float)) and a < 0) and not (isinstance(a, str) and not a) for a in args)
+
+
+def boundary_witnesses(cases):
+    """Prefer one small input per perturbed argument and neutral boundary."""
+    if not cases:
+        return []
+    try:
+        parsed = [ast.parse(expr, mode="eval").body for expr, _ in cases]
+        args = [list(map(ast.literal_eval, call.args)) for call in parsed]
+    except (AttributeError, SyntaxError, ValueError, TypeError):
+        return cases[:8]
+    seed = args[0]
+    selected = {}
+    for pair, arguments in zip(cases[1:], args[1:], strict=True):
+        changed = [(i, x) for i, x in enumerate(arguments) if i < len(seed) and x != seed[i]]
+        if len(changed) != 1 or len(arguments) != len(seed):
+            continue
+        i, value = changed[0]
+        if isinstance(value, (list, tuple)) and len(value) <= 1:
+            category = ("length", len(value))
+        elif type(value) in (int, float) and value in (0, 1):
+            category = ("scalar", value)
+        elif type(value) is str and value and value == value.lower():
+            category = ("lowercase",)
+        else:
+            continue
+        selected.setdefault((i, category), pair)
+    return list(selected.values())[:6] or cases[:2]
+
+
+def ballots(packet):
+    rows = {}
+    for i, entry in enumerate(packet["options"]):
+        rows[f"P{i + 1}"] = {k: entry[k] for k in ("component", "line", "behavior", "status")}
+    for i, entry in enumerate(packet["relations"]):
+        rows[f"R{i + 1}"] = entry
+    for t in packet["topics"]:
+        for expression, observed in t["samples"]:
+            key = f"W{len(rows) + 1}"
+            rows[key] = {
+                "component": t["component"],
+                "line": t["line"],
+                "status": "guarded",
+                "behavior": f"{expression} -> {observed} (replayed and judged correct)",
+            }
+    return rows
+
+
+def contract_prompt(packet):
+    rows = ballots(packet)
+    # Supply the observed mismatch as well as its triggering expression.
+    lines = [
+        "Review the independent repeated checks. Return one JSON object, no tools or prose.",
+        'Shape: {"packet":"' + packet_id(packet) + '","accept":["PUBLIC"],"gaps":[]}.',
+        "PUBLIC endorses all P checks. Exclude any unsupported P via omit. "
+        "Also add each R or W ID you endorse to accept. W means the reported output is correct. "
+        "R means the demonstrated loss of a representable value is a defect. "
+        "For an unendorsed R state its reason in gaps. Use IDs exactly as printed. "
+        "Additional findings, if any, go in extra with component, line, status and behavior.",
+    ]
+    if all(k.startswith("P") for k in rows):
+        lines[-1] = (
+            "Each P is a public assertion or documented contract replayed twice. The expected and observed "
+            "results determine its status. Endorse the transcript with PUBLIC, omitting any unsupported P IDs in omit. "
+            "There are no additional boundary decisions. Answer directly."
+        )
+    transcript = packet.get("ballot_version") in (3, 4, 5)
+    if transcript and packet["relations"]:
+        if packet.get("ballot_version") == 5 and any(
+            " | caller expectation: " in r["behavior"] for r in packet["relations"]
+        ):
+            lines.append(
+                "Caller trials register and look up distinct runtime objects using the API for its documented purpose. "
+                "Assess the concrete lookup outcome and its localization. An inferred use case may be supported "
+                "or disputed; record your decision for each trial."
+            )
+        else:
+            lines.append(
+                "For each paired API, consider the practical effect on its documented use. "
+                "Distinguish an observed collision, an inferred requirement and an explicit guarantee in your judgment."
+            )
+    for k, r in rows.items():
+        name = r["component"].split("::")[-1]
+        evidence = " ".join(r["behavior"].split())
+        if k.startswith("P"):
+            case, _, observation = evidence.partition(" | observed ")
+            case, _, expected = case.partition(" | expected ")
+            # Keep comparisons compact, without dumping assertion-debug traces.
+            observed = observation.split("\\n")[0][:84]
+            evidence = f"{r['status']} {case[:135]} -> {observed}"
+            if transcript and r["status"] == "defect" and expected:
+                evidence += " (expected " + expected.split("\\n")[0][:84] + ")"
+        elif k.startswith("W"):
+            evidence = evidence.removesuffix(" (replayed and judged correct)")
+        lines.append(f"{k} {name}: {evidence}")
+    related = {r["component"] for r in packet["relations"]} if transcript else set()
+    for t in packet["topics"]:
+        if t["samples"] or t["component"] in related:
+            doc = t["contract"]
+            if transcript:
+                # Include example setup and formulas that define argument conventions.
+                doc = " ".join(doc.split())[:380]
+            else:
+                doc = doc.split("\n\n")[0][:185]
+            lines.append(t["component"].split("::")[-1] + " contract: " + doc)
+    if packet.get("ballot_version") in (4, 5):
+        # The plan agent has no filesystem tools on this route. Supply the cited
+        # implementation alongside the executed relation and boundary evidence.
+        for t in packet["topics"]:
+            if t["samples"] or t["component"] in related:
+                lines.append(t["component"] + " implementation at this commit:\n" + t["code"])
+        lines.append(
+            "All permitted measurements are above. Submit the completed verdict now. "
+            "Accept only supported literal IDs; put residual uncertainty in gaps. "
+            "Evaluate a demonstrated functional loss in the stated use of each API, including name conversion. "
+            "Independent filesystem access is unavailable in this review."
+        )
+    return "\n".join(lines)
+
+
+def ballot_prompt(packet):
+    if packet.get("ballot_version") in (2, 3, 4, 5):
+        return contract_prompt(packet)
+    rows = ballots(packet)
+    lines = [
+        "One functional review. A single namespace binds each ID to its printed claim. No tools.",
+        'Return JSON only: {"packet":"' + packet_id(packet) + '","accept":["PUBLIC","R1","W..."],"gaps":[]}.',
+        "PUBLIC endorses the twice-replayed test and doc assertions below; optionally omit individual P IDs in omit. "
+        "For R, accept a real counterexample. For W, select every displayed correct result from the API contract; "
+        "skip incorrect or uncertain results. A function can both pass and fail on different inputs. "
+        "Copy literal IDs. Do not generate indexes or explanations. Gaps are strings.",
+        "Public assertions (D=mismatch, G=passed):",
+    ]
+    for k, r in rows.items():
+        if not k.startswith("P"):
+            continue
+        name = r["component"].split("::")[-1]
+        short = " ".join(r["behavior"].split()).split(" | ")[0][:110]
+        lines.append(f"{k} {r['status'][0].upper()} {name}: {short}")
+    for k, r in rows.items():
+        if k.startswith("R"):
+            lines.append(f"{k} {r['behavior']}")
+    # The full packet retains full source and observed values for replay. Present
+    # only the semantic decision the reviewer needs to make on each sample.
+    graphs = {}
+
+    def graph_alias(match):
+        return graphs.setdefault(match[0], "g" + str(len(graphs) + 1))
+
+    for t in packet["topics"]:
+        witnesses = [(k, r) for k, r in rows.items() if k.startswith("W") and r["component"] == t["component"]]
+        if not witnesses:
+            continue
+        name = t["component"].split("::")[-1]
+        lines.append(name + ": " + " ".join(t["contract"].split("\n\n")[0].split())[:160])
+        for k, r in witnesses:
+            claim = r["behavior"].removesuffix(" (replayed and judged correct)").removeprefix(name)
+            claim = re.sub(r"\b\w+\(nodes=\d+,edges=\[[^\]]*\](?:,\{[^}]*\})?\)", graph_alias, claim)
+            lines.append(f"{k} {claim}")
+    if graphs:
+        lines.extend(f"{v}={k}" for k, v in graphs.items())
+    return "\n".join(lines)
+
+
+def extra_findings(packet, extra, by_name):
+    if not isinstance(extra, list):
+        raise ValueError("Invalid extra findings")
+    findings = []
+    for item in extra:
+        if isinstance(item, list):
+            i, kind, behavior = item
+            if isinstance(i, str) and by_name.get(i):
+                topic = by_name[i]
+                if kind not in ("D", "G") or not isinstance(behavior, str) or not behavior.strip():
+                    raise ValueError("Invalid topic verdict")
+                findings.append(
+                    {
+                        "component": topic["component"],
+                        "line": topic["line"],
+                        "status": "defect" if kind == "D" else "guarded",
+                        "behavior": behavior,
+                    }
+                )
+                continue
+            if isinstance(i, str):
+                i = next((idx for idx, clue in enumerate(packet["clues"]) if clue["component"] == i), -1)
+            if type(i) is not int or not 0 <= i < len(packet["clues"]) or kind not in ("D", "G"):
+                raise ValueError("Unknown source clue")
+            clue = packet["clues"][i]
+            item = {
+                "component": clue["component"],
+                "line": clue["line"],
+                "status": "defect" if kind == "D" else "guarded",
+                "behavior": behavior,
+            }
+        if (
+            not isinstance(item, dict)
+            or item.get("status") not in ("defect", "guarded")
+            or type(item.get("line")) is not int
+            or item["line"] < 1
+            or not isinstance(item.get("component"), str)
+            or "::" not in item["component"]
+            or not isinstance(item.get("behavior"), str)
+            or not item["behavior"].strip()
+        ):
+            raise ValueError("Invalid new finding")
+        findings.append(item)
+    return findings
+
+
+def expand_ballot(packet, data):
+    accepts, omitted, gaps = data.get("accept"), data.get("omit", []), data.get("gaps", [])
+    if not all(isinstance(v, list) and all(isinstance(x, str) for x in v) for v in (accepts, omitted, gaps)):
+        raise ValueError("Expected literal ballot IDs and string gaps")
+    rows = ballots(packet)
+    public = [k for k in rows if k.startswith("P")]
+    if any(k not in public for k in omitted):
+        raise ValueError("Unknown public omission")
+    findings, unresolved = [], list(gaps)
+    keys = [k for k in public if k not in omitted] if "PUBLIC" in accepts else []
+    for k in dict.fromkeys([*keys, *accepts]):
+        if k == "PUBLIC" or k in omitted:
+            continue
+        if k not in rows:
+            unresolved.append(f"Unknown ballot ID: {k}")
+        elif rows[k] not in findings:
+            findings.append(rows[k])
+    if data.get("extra"):
+        by_name = {t["component"]: t for t in packet.get("topics", [])}
+        for t in packet.get("topics", []):
+            name = t["component"].split("::", 1)[1]
+            by_name[name] = t if name not in by_name else None
+        extra = data["extra"]
+        if packet.get("ballot_version") not in (3, 4, 5):
+            findings.extend(extra_findings(packet, extra, by_name))
+        elif not isinstance(extra, list):
+            unresolved.append("Invalid extra findings array")
+        else:
+            for index, item in enumerate(extra):
+                # A unique packet topic already binds a function to its source line.
+                if isinstance(item, dict) and isinstance(item.get("component"), str):
+                    topic = by_name.get(item["component"])
+                    if topic:
+                        item = {"line": topic["line"], **item, "component": topic["component"]}
+                try:
+                    findings.extend(extra_findings(packet, [item], by_name))
+                except (ValueError, TypeError):
+                    unresolved.append(f"Unbound extra finding {index + 1}: " + json.dumps(item, ensure_ascii=False))
+    return {"findings": findings, "gaps": unresolved}
+
+
+def prompt(packet):
+    if packet.get("ballot_version") in (1, 2, 3, 4, 5):
+        return ballot_prompt(packet)
+    if packet["mode"] == "named":
+        instruction = (
+            "Evaluate each public case using the supplied numbered implementations. "
+            'Return just JSON {"votes":[["D",line],["G",line],...]} in case order. '
+            "D=expected behavior fails, G=holds, ?=unknown. Cite a line in that function. "
+            "Evaluate each expression briefly and emit the votes."
+        )
+    elif "relations" in packet:
+        instruction = (
+            'Reply JSON {"keep":"all","relations":[],"working":{"symbol":[indexes]},"extra":[],"gaps":[]}. '
+            "Keep the verified public assertions; omit any unsupported index. Relations are twice-replayed paired-API counterexamples: "
+            "select indices that demonstrate a real loss of distinct representable inputs. "
+            "For working select the sample indices whose observed result is correct, including trivial boundary cases. "
+            'Only for remaining source clues add ["symbol","D","input, expected vs actual"] when the contract fails. '
+            "You can add a concrete G if a working branch is missing from the samples. "
+            "No reasoning text or redundant diagnoses. Answer directly."
+        )
+    elif "topics" in packet:
+        instruction = (
+            'Return JSON {"keep":"all","working":{"symbol":[sample indexes]},"extra":[["symbol","D or G","concrete input, expected and actual"]],"gaps":[]}. '
+            'Use keep="all" to endorse the twice-replayed public assertions (omit individual indexes if needed). '
+            "For EVERY affected function independently determine all working boundary behaviors from the contract and code. "
+            "Topic samples show real inputs and observed outputs, without an oracle. Select every distinct correct class in working, "
+            "using its exact symbol and zero-based sample indexes. A defect on one input never invalidates a different working input. "
+            "For any working class absent from samples, add a G with a concrete example. Include correct sub-results or projections "
+            "when only part of a collection is broken. Check branches, empty and singleton inputs, fixed points, optional arguments "
+            "and inverse transformations. In paired converters test whether distinct identifiers collide when delimiters repeat. "
+            "For static defects use D and distinguish expected vs actual. Leave unsupported claims as gaps. "
+            "Use exact symbols. Keep the answer compact."
+        )
+    else:
+        instruction = (
+            "The options have already been executed twice. Accept the reproduced observations with "
+            'keep="all", optionally excluding individual indexes in omit. A list of kept indexes is also valid. '
+            "For additional defects cite a clue by its exact component string. Skip ambiguous clues. "
+            "Respond concisely. No explanation is needed for observations you keep. "
+            'Reply JSON: {"keep":"all","omit":[],"extra":[["path.py::function","D","input: expected vs actual"]],'
+            '"gaps":["unverified area"]}. A full finding object in extra may identify another location.'
+        )
+    evidence = packet
+    if packet["mode"] == "blind":
+        evidence = {**packet, "options": [{"index": i, **item} for i, item in enumerate(packet["options"])]}
+    if "topics" in packet:
+        evidence = {k: v for k, v in evidence.items() if k not in ("selected", "clues", "topics")}
+        symbols = [t["component"].split("::", 1)[1] for t in packet["topics"]]
+        evidence["topics"] = [
+            {
+                "symbol": t["component"]
+                if symbols.count(t["component"].split("::", 1)[1]) > 1
+                else t["component"].split("::", 1)[1],
+                "contract": t["contract"],
+                "code": t["code"],
+                "samples": {str(i): expr + " -> " + value for i, (expr, value) in enumerate(t["samples"])},
+            }
+            for t in packet["topics"]
+        ]
+    if "relations" in packet:
+        graphs = {}
+
+        def compact(match):
+            graph = match[0]
+            if graph not in graphs:
+                graphs[graph] = f"g{len(graphs)}"
+            return graphs[graph]
+
+        evidence["options"] = [
+            [i, o["component"].rsplit("::", 1)[1], o["status"], o["behavior"].split("\\n +")[0][:240]]
+            for i, o in enumerate(packet["options"])
+        ]
+        evidence["relations"] = [
+            [i, r["component"].rsplit("::", 1)[1], r["behavior"]] for i, r in enumerate(packet["relations"])
+        ]
+        for t in evidence["topics"]:
+            t["contract"] = t["contract"].split("\n\n")[0][:180]
+            verified_symbols = {
+                o["component"].rsplit("::", 1)[-1] for o in packet["options"] if o["status"] == "defect"
+            }
+            t["source_clue"] = t["symbol"] not in verified_symbols
+            for idx, observation in t["samples"].items():
+                observation = observation.removeprefix(t["symbol"])
+                t["samples"][idx] = re.sub(r"\b\w+\(nodes=\d+,edges=\[[^\]]*\](?:,\{[^}]*\})?\)", compact, observation)
+        if graphs:
+            evidence["graphs"] = {v: k for k, v in graphs.items()}
+    return (
+        "Single-turn code review. All evidence is supplied below. Answer directly from the packet without tool calls. "
+        + f'Include "packet":"{packet_id(packet)}" in the response object. '
+        + instruction
+        + "\n"
+        + json.dumps(evidence, ensure_ascii=False, separators=(",", ":"))
+    )
+
+
+def journal_reply(packet, workflow, task_id):
+    run = workflow["run"]
+    if run["base_sha"] != packet["sha"] or run["plan"]["mode"] != "review":
+        raise ValueError("Run does not review this commit")
+    tasks = [t for t in run["plan"]["tasks"] if t["id"] == task_id]
+    expected = prompt(packet)
+    if len(tasks) != 1 or tasks[0]["prompt"] != expected:
+        raise ValueError("Run does not contain this review packet")
+    attempt = run["completed"][task_id]["attempts"][-1]
+    if attempt["status"] != "answered" or not attempt.get("reply_id") or not attempt["prompt"].endswith(expected):
+        raise ValueError("No completed answer for this packet")
+    return attempt["text"]
+
+
+def expand(packet, reply, *, from_journal=False):
+    data = decode_review_json(reply)
+    if ("packet" in data or not from_journal) and data.get("packet") != packet_id(packet):
+        raise ValueError("Reply belongs to a different review packet")
+    if packet.get("ballot_version") in (1, 2, 3, 4, 5):
+        return expand_ballot(packet, data)
+    if packet["mode"] == "named":
+        votes = data["votes"]
+        if not isinstance(votes, list) or len(votes) != len(packet["cases"]):
+            raise ValueError("Expected one vote per case")
+        result = {}
+        for (key, component, _), (kind, line) in zip(packet["cases"], votes, strict=True):
+            if kind == "?":
+                continue
+            body = packet["bodies"][component]
+            if kind not in ("D", "G") or type(line) is not int or not body["first"] <= line <= body["last"]:
+                raise ValueError("Invalid named vote")
+            result[key] = {"status": "defect" if kind == "D" else "guarded", "line": line}
+        return result
+    kept, extra, gaps = (data[k] for k in ("keep", "extra", "gaps"))
+    if kept == "all":
+        omitted = data.get("omit", [])
+        if not isinstance(omitted, list) or any(
+            type(i) is not int or not 0 <= i < len(packet["options"]) for i in omitted
+        ):
+            raise ValueError("Invalid evidence omission")
+        kept = [i for i in range(len(packet["options"])) if i not in omitted]
+    elif data.get("omit"):
+        raise ValueError("Use either a keep list or all with omissions")
+    if not all(isinstance(v, list) for v in (kept, extra, gaps)):
+        raise ValueError("Invalid blind review arrays")
+    # Some hosts encode a gap as a proposed vote. Preserve it as unresolved text.
+    gaps = [
+        "Unresolved: " + json.dumps(g, ensure_ascii=False)
+        if isinstance(g, list) and len(g) == 3 and all(isinstance(part, str) for part in g)
+        else g
+        for g in gaps
+    ]
+    if not all(isinstance(g, str) for g in gaps):
+        raise ValueError("Invalid blind review arrays")
+    findings = []
+    for i in kept:
+        if type(i) is not int or not 0 <= i < len(packet["options"]):
+            raise ValueError("Unknown evidence index")
+        item = {k: packet["options"][i][k] for k in ("component", "line", "status", "behavior")}
+        if item not in findings:
+            findings.append(item)
+    relations = data.get("relations", [])
+    if not isinstance(relations, list) or any(
+        type(i) is not int or not 0 <= i < len(packet.get("relations", [])) for i in relations
+    ):
+        raise ValueError("Unknown conversion relation")
+    findings.extend(packet["relations"][i] for i in dict.fromkeys(relations))
+    topics = packet.get("topics", [])
+    by_name = {}
+    for topic in topics:
+        by_name[topic["component"]] = topic
+        symbol = topic["component"].split("::", 1)[1]
+        by_name[symbol] = topic if symbol not in by_name else None
+    working = data.get("working", {})
+    if not isinstance(working, dict):
+        raise ValueError("Invalid boundary review")
+    for symbol, indexes in working.items():
+        topic = by_name.get(symbol)
+        if topic and indexes == "all":
+            indexes = list(range(len(topic["samples"])))
+        if not topic or not isinstance(indexes, list):
+            raise ValueError("Invalid boundary review")
+        for i in dict.fromkeys(indexes):
+            if type(i) is not int or not 0 <= i < len(topic["samples"]):
+                raise ValueError("Unknown boundary sample")
+            expression, observed = topic["samples"][i]
+            findings.append(
+                {
+                    "component": topic["component"],
+                    "line": topic["line"],
+                    "status": "guarded",
+                    "behavior": f"{expression} -> {observed} (replayed and judged correct)",
+                }
+            )
+    findings.extend(extra_findings(packet, extra, by_name))
+    return {"findings": findings, "gaps": gaps}
+
+
+def blind_envelope(root, args):
+    report = discovery.discover(args)
+    packet = blind(root, report)
+    # Replay timings and rejected observations are execution diagnostics. Bind
+    # the ballot to included claims and the explicitly uncovered source scope.
+    diagnostics = packet["coverage"]
+    if packet["options"]:
+        represented = {o["component"].split("::")[0] for o in packet["options"] + packet["relations"]}
+        packet["coverage"] = {
+            "modules_without_public_claims": sorted(set(packet["selected"]) - represented),
+            "budget_exhausted": diagnostics.get("budget_exhausted", 0),
+        }
+    return {"packet": packet, "prompt": prompt(packet), "probe_diagnostics": diagnostics}
+
+
+def sealed_envelope(root, args):
+    sha, _, _ = _snapshot(root, args.ref)
+    spec = {"sha": sha, "budget": args.budget, "timeout": args.timeout, "ballot_version": 5}
+    path = args.seal
+    if not path.exists():
+        args.ref = sha
+        envelope = blind_envelope(root, args)
+        data = {"spec": spec, "envelope": envelope, "sha256": discovery._hash([spec, envelope])}
+        if args.expect_id and args.expect_id != packet_id(envelope["packet"]):
+            raise ValueError("Cold review packet does not match the expected ID")
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w") as temp:
+            try:
+                json.dump(data, temp, allow_nan=False)
+                temp.flush()
+                os.fsync(temp.fileno())
+                try:
+                    os.link(temp.name, path)
+                except FileExistsError:
+                    pass  # Another caller published a complete seal first.
+            finally:
+                Path(temp.name).unlink(missing_ok=True)
+    saved = json.loads(path.read_bytes())
+    envelope = saved["envelope"]
+    if (
+        saved["spec"] != spec
+        or saved["sha256"] != discovery._hash([spec, envelope])
+        or envelope["packet"]["sha"] != sha
+        or envelope["prompt"] != prompt(envelope["packet"])
+    ):
+        raise ValueError("Review seal does not match the commit, settings or stored payload")
+    return envelope
+
+
+def packet_command(args):
+    root = repo_root(args.repo)
+    try:
+        if args.cases:
+            if args.seal:
+                raise ValueError("Sealing is supported only for blind packets")
+            packet = named(root, args.ref, json.loads(args.cases.read_text()))
+            envelope = {"packet": packet, "prompt": prompt(packet)}
+        elif args.seal:
+            envelope = sealed_envelope(root, args)
+        else:
+            envelope = blind_envelope(root, args)
+        if args.expect_id and packet_id(envelope["packet"]) != args.expect_id:
+            raise ValueError("Review packet does not match the expected ID")
+        json_emit(envelope, pretty=args.pretty)
+    except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+        raise LcbError(str(exc), EXIT_CLI_ERROR, code="invalid_review_packet") from exc
+    return 0
+
+
+def expand_command(args):
+    try:
+        packet = json.loads(args.packet.read_text())["packet"]
+        if args.run_result:
+            reply = journal_reply(packet, json.loads(args.run_result.read_text()), args.task)
+        else:
+            reply = args.reply.read_text()
+        result = expand(packet, reply, from_journal=bool(args.run_result))
+        json_emit({"sha": packet["sha"], "text": json.dumps(result, ensure_ascii=False)}, pretty=args.pretty)
+    except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+        raise LcbError(str(exc), EXIT_CLI_ERROR, code="invalid_packet_reply") from exc
+    return 0
+
+
+def register(actions):
+    cmd = actions.add_parser("packet", help="Prepare a single-turn functional review at a commit")
+    cmd.add_argument("--ref", required=True)
+    cmd.add_argument("--seal", type=Path, help="Publish or reuse an immutable blind packet for this SHA and budget")
+    cmd.add_argument("--expect-id", help="Fail if the generated or sealed packet differs from this packet ID")
+    cmd.add_argument("--cases", type=Path, help="Public named case briefs; omit for blind discovery")
+    cmd.add_argument("--budget", type=int, default=16)
+    cmd.add_argument("--timeout", type=float, default=15)
+    cmd.set_defaults(func=packet_command, scope="public-api", cache_dir=None, paired_tests=True)
+    cmd = actions.add_parser("expand", help="Resolve review votes against the packet used for the model turn")
+    cmd.add_argument("--packet", type=Path, required=True)
+    replies = cmd.add_mutually_exclusive_group(required=True)
+    replies.add_argument("--reply", type=Path)
+    replies.add_argument(
+        "--run-result", type=Path, help="Trusted coordinator result with the submitted prompt and reply"
+    )
+    cmd.add_argument("--task", default="audit", help="Completed review task in the coordinator result")
+    cmd.set_defaults(func=expand_command)

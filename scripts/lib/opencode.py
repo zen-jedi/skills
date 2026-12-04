@@ -1,0 +1,127 @@
+"""OpenCode 2.4 session API. Each attempt owns one immutable prompt in one session."""
+
+from __future__ import annotations
+
+import base64
+import http.client
+import json
+import os
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+MODEL = {"id": "glm-5.3", "providerID": "vllm"}
+WORKER = "opencode/vllm/glm-5.3"
+
+
+def valid_server(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        url = urlsplit(value)
+        return (
+            url.scheme == "http"
+            and url.hostname in ("127.0.0.1", "::1", "localhost")
+            and bool(url.port)
+            and not (url.username or url.password or url.query or url.fragment or url.path)
+        )
+    except ValueError:
+        return False
+
+
+class HostError(Exception):
+    def __init__(self, reason, transient=False):
+        super().__init__(reason)
+        self.transient = transient
+
+
+class OpenCode:
+    def __init__(self, server, deadline):
+        self.url = urlsplit(server)
+        self.deadline = deadline
+
+    def request(self, method, path, body=None):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise HostError("wait_timeout", transient=True)
+        conn = http.client.HTTPConnection(self.url.hostname, self.url.port, timeout=min(20, remaining))
+        headers = {"Content-Type": "application/json"}
+        password = os.environ.get("OPENCODE_SERVER_PASSWORD")
+        if password:
+            auth = os.environ.get("OPENCODE_SERVER_USERNAME", "opencode") + ":" + password
+            headers["Authorization"] = "Basic " + base64.b64encode(auth.encode()).decode()
+        try:
+            conn.request(method, "/api/session" + path, None if body is None else json.dumps(body), headers)
+            response = conn.getresponse()
+            if response.status != 200:
+                raise HostError(
+                    f"opencode_http_{response.status}", response.status in (408, 429) or response.status >= 500
+                )
+            return json.load(response)["data"]
+        except (OSError, http.client.HTTPException) as exc:
+            raise HostError(type(exc).__name__, transient=True) from exc
+        except (ValueError, TypeError, KeyError) as exc:
+            raise HostError("invalid_opencode_response") from exc
+        finally:
+            conn.close()
+
+    def ensure(self, root: Path, attempt):
+        sid = attempt["session"]
+        spec = {
+            "id": sid,
+            "agent": "plan",
+            "model": MODEL,
+            "location": {"directory": str(root)},
+            "permissions": [
+                {"action": "*", "resource": "*", "effect": "deny"},
+                *({"action": tool, "resource": "*", "effect": "allow"} for tool in ("read", "glob", "grep")),
+            ],
+        }
+        if attempt.get("packet_only"):
+            spec["permissions"] = [{"action": "*", "resource": "*", "effect": "deny"}]
+            if attempt.get("packet_variant"):
+                spec["model"] = {**MODEL, "variant": attempt["packet_variant"]}
+        info = self.request("POST", "", spec)
+        if (
+            info.get("id") != sid
+            or info.get("location") != spec["location"]
+            or info.get("agent") != "plan"
+            or info.get("permissions") != spec["permissions"]
+            or not self.right_model(info, attempt)
+        ):
+            raise HostError("opencode_session_mismatch")
+
+    @staticmethod
+    def right_model(message, attempt):
+        model = message.get("model") or {}
+        expected = {**MODEL, "variant": attempt["packet_variant"]} if attempt.get("packet_variant") else MODEL
+        return all(model.get(k) == v for k, v in expected.items())
+
+    def submit(self, attempt):
+        msg = {"id": attempt["message"], "text": attempt["prompt"]}
+        ack = self.request("POST", "/" + attempt["session"] + "/prompt", msg)
+        if ack.get("id") != msg["id"] or ack.get("sessionID") != attempt["session"]:
+            raise HostError("opencode_ack_mismatch")
+
+    def observe(self, attempt):
+        # Inspect newest first. A dedicated session has a single user turn. With many
+        # tool steps verify its original input separately from the terminal messages.
+        sid = "/" + attempt["session"]
+        messages = self.request("GET", sid + "/message?order=desc&limit=100")
+        users = self.request("GET", sid + "/message?type=user&limit=2")
+        if not users:
+            return "unsent", {}
+        if len(users) != 1 or (users[0]["id"], users[0]["text"]) != (attempt["message"], attempt["prompt"]):
+            raise HostError("opencode_turn_mismatch")
+        if not messages or messages[0]["type"] != "idle":
+            return "running", {}
+        terminal = messages[0]
+        if terminal["outcome"] != "succeeded":
+            return "failed", {"reason": terminal["outcome"], "error": terminal.get("error")}
+        reply = next((m for m in messages if m["type"] == "assistant"), None)
+        if not reply or not self.right_model(reply, attempt) or reply.get("finish") != "stop" or reply.get("error"):
+            raise HostError("opencode_incomplete_reply")
+        text = "".join(p["text"] for p in reply["content"] if p["type"] == "text")
+        if not text.strip():
+            raise HostError("opencode_empty_reply")
+        return "answered", {"text": text, "reply_id": reply["id"], "tokens": reply.get("tokens")}

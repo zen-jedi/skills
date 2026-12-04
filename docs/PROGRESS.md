@@ -49,6 +49,6 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 - [x] P5.U1 Records project: `project init` and `project check`
 - [x] P5.U2 Review discovery, report and `project accept`
-- [ ] P5.U3 Review packets: `review packet` and `review expand`
+- [x] P5.U3 Review packets: `review packet` and `review expand`
 - [ ] P5.U4 OpenCode drive and `project build`
 - [ ] P5.U5 The final qualification record
