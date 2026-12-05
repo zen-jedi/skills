@@ -42,7 +42,6 @@ from .git_ops import (
     crash_point,
     git_state_dir,
     head_sha,
-    is_sandbox_placeholder,
     is_test_path,
     is_tool_cache_file,
     json_emit,
@@ -52,6 +51,7 @@ from .git_ops import (
     run_git,
     unstorable_error,
     unstorable_in_tree,
+    untracked_placeholder_test,
     without_crash_hook,
     without_graft_env,
     write_state_file,
@@ -307,10 +307,11 @@ def _state_rel(root: Path, raw: str) -> str:
 def _git_nul_paths(root: Path, args: list[str], *, skip_tool_caches: bool = False) -> set[str]:
     res = run_git(root, ["-c", "core.quotePath=false", *args])
     paths: set[str] = set()
+    is_placeholder = untracked_placeholder_test(root)
     for raw in res.stdout.split("\0") if res.returncode == 0 else []:
         # Classify git's own `/`-separated path: normalizing first would turn `x\.mypy_cache/` into a cache dir.
         # Untracked lists also skip a sandbox placeholder; any other special file stays a change.
-        if skip_tool_caches and (is_tool_cache_file(raw) or is_sandbox_placeholder(root, raw, untracked=True)):
+        if skip_tool_caches and (is_tool_cache_file(raw) or is_placeholder(raw)):
             continue
         norm = _normalize_rel(raw)
         if norm and not _is_lcb_path(norm):

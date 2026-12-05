@@ -67,7 +67,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 ## Phase 7 (docs/specs/phase-7.md)
 
 - [x] P7.U1 `worktree land-check`, `worktree status` and `ground --diff` leave out the sandbox's mount points
-- [ ] P7.U2 One read of the policy per untracked listing
+- [x] P7.U2 One read of the policy per untracked listing
 - [ ] P7.U3 The Gemini hook and the OpenCode plugin let `guard` decide whether a scope is active
 - [ ] P7.U4 Text that is not valid Unicode gives one JSON answer with a code
 - [ ] P7.U5 A config read that fails is not a ref storage
