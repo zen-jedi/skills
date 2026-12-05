@@ -20,6 +20,7 @@ from .git_ops import (
     EXIT_OK,
     EXIT_POLICY_FAIL,
     LcbError,
+    is_sandbox_placeholder,
     realpath_in_repo,
     repo_root,
     run_git,
@@ -2085,7 +2086,7 @@ def _collect_diff_changes(
         for rel in untracked.stdout.split("\0"):
             if not rel or rel == ".lcb" or rel.startswith(".lcb/"):
                 continue
-            if rel not in seen:
+            if rel not in seen and not is_sandbox_placeholder(root, rel, untracked=True):
                 changes.append(("A", rel, None))
                 seen.add(rel)
     return changes, deleted

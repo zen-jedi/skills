@@ -18,6 +18,7 @@ from .git_ops import (
     forget_worktree,
     git_dirs,
     head_sha,
+    is_sandbox_placeholder,
     json_emit,
     read_regular_file,
     record_worktree,
@@ -121,7 +122,7 @@ def _is_lcb_relpath(rel: str) -> bool:
 
 def _count_dirty_excluding_lcb(wt_path: Path) -> int:
     """Count dirty working-tree/index entries in ``wt_path`` ignoring ``.lcb/**``."""
-    res = run_git(wt_path, ["status", "--porcelain", "-z"], check=True)
+    res = run_git(wt_path, ["status", "--porcelain", "-z", "--untracked-files=all"], check=True)
     tokens = res.stdout.split("\0")
     count = 0
     idx = 0
@@ -140,6 +141,8 @@ def _count_dirty_excluding_lcb(wt_path: Path) -> int:
                 path_b = tokens[idx]
                 idx += 1
         if _is_lcb_relpath(path_a) and (path_b is None or _is_lcb_relpath(path_b)):
+            continue
+        if status == "??" and is_sandbox_placeholder(wt_path, path_a, untracked=True):
             continue
         count += 1
     return count
