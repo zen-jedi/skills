@@ -326,6 +326,64 @@ In two control repositories, `<git-dir>/lcb` existed and the 23 paths were in `.
   A real untracked `.claude/settings.local.json` is `out_of_scope` for guard.
 - **The docs sentence**, verbatim.
 
+### P6.U8 On the host, the mount points of the paths lcb's profile denies are not changes
+
+**Closes.** Human check 2's failure on P6.U7 (`1e28296`, 2026-12-05).
+
+**Why.** Codex ran human check 2 for U6 and U7 with Claude Code 2.1.337 on Linux on the bundle of `1e28296` (evidence on the Codex host under `/var/tmp/lcb-p6-u7-live-*`). With the policy, and with a scope recorded beforehand, nothing stopped. In the repository with no policy at `HEAD`, a host `run status` during a sandboxed Bash command went from exit 0 `claim` to exit 4 `working_tree_changed`, and back once the command exited. The only added path was an empty untracked `.lcb-policy.json`: mode `0444`, one link, with `/dev/null` bound on it in the mount table. The profile denies that path whether or not it exists (`Edit(./.lcb-policy.json)`). A writing `triage` in the same window picked `stop_for_human` (`mixed_tidy_and_fix`). The journal's SHA never changed.
+
+Claude Code's 2.1.337 bundle leaves such a file only at a denied path whose parent directory exists. Where the parent is missing too, it makes the topmost missing directory an empty directory instead, which git does not list. The profile also denies each exact path the policy names (P1.U3: `protected_paths` and `locked_tests`, a directory pattern by its directory). One that does not exist yet, such as a declared `deploy/`, leaves the same empty file in a repository that has a policy. That case was not seen live; human check 2 records it.
+
+**Contract.**
+- **The paths.** `sandbox.profile_denied_paths(root)` returns the work-tree paths the profile denies by exact path, relative to the top of the repository:
+  - `.lcb-policy.json`;
+  - each entry of `protected_paths` and `locked_tests` in the policy at `HEAD` that is not a glob (`sandbox.is_policy_glob`), normalized as the profile normalizes it. `dir/` and `dir/**` give `dir`; `**` gives nothing;
+  - nothing for a glob entry: the profile denies a glob only by the tracked files it matches, which exist.
+
+  With no policy at `HEAD`, or one lcb cannot read, the set is `.lcb-policy.json` alone. The policy at `HEAD` when lcb looks decides, not the one the profile was printed from.
+- **The predicate.** An untracked path is also a host placeholder when both of these hold:
+  - it is exactly one of those paths. Not below one (`migrations/002.sql`), not beside one (`deploy.txt`, `config/secret.json.bak`) and not in a subdirectory (`src/.lcb-policy.json`);
+  - `lstat` gives a regular file of zero bytes with one link. The mode does not matter.
+
+  It is U7's predicate (`git_ops.is_sandbox_placeholder` for an untracked path), so every reader U7 lists sees the tree without these files: the tree hash, `triage`'s two untracked lists and guard's untracked list, and through them `run`, `verify` and its receipts, guard in every mode with the hooks, `goldfish pack`, `worktree land-check`'s freshness check and `triage`'s lane.
+- **Nothing else changes:**
+  - **Only untracked paths count.** An emptied tracked file at a policy path is still a change.
+  - **A glob match is still a change.** With `config/*.json` protected, an empty untracked `config/secret.json` counts.
+  - **Anything else is still a change.** That covers a non-empty file, a symlink and a hard-linked empty file.
+  - **A write there is still denied.** The file is left out as a change, not as a protected path: `hook-claude-pretool` still denies a `Write` to it.
+  - **A real file there is still reported.** `guard` still reports a non-empty file at a policy path.
+  - The profile `sandbox-profile` prints is unchanged.
+- **What this costs.** An empty untracked file at one of those paths is invisible to lcb on the host, whoever made it. Inside the sandbox the profile denies writes to every one of them; a host process can make one, and it has no content.
+- **Docs.** `scripts/lib/README.md` contains this sentence, verbatim: "The same holds for an empty untracked file at `.lcb-policy.json` or at a path the policy at `HEAD` protects or locks by exact path, which the profile denies; lcb reads it as absent."
+
+**May touch.**
+- `scripts/lib/sandbox.py`: the new `profile_denied_paths`, which may share code with `_policy_rules`.
+- `scripts/lib/git_ops.py`: the predicate. `sandbox` imports `git_ops`, so the predicate may import `sandbox` inside the function.
+- `scripts/lib/README.md`: the sentence.
+
+**Acceptance.** `tests/acceptance/phase6/test_u8_profile_placeholders.py`. Every case runs lcb as a plain host process. The host view is made with `touch` and `chmod`, in mode `0444` (as observed) and `0644`, and only where the parent directory exists. The fixture's policy protects `migrations/**` (which exists), `config/secret.json`, `LICENSE`, `deploy/` and `vendor/**`, and locks `tests/test_app.py` (which exists) and `tests/test_later.py`. Each case pins the answer it expects.
+- **No policy at `HEAD`: an empty `.lcb-policy.json` is not a change.**
+  - `run status` gives `running` with next step `claim`, and `run resume --worker` claims;
+  - `triage` picks `direct`, writes its scope and leaves the empty file with the same inode;
+  - with a scope and a fresh receipt, `run status` gives `claim` and `guard --mode cli` and `--mode ci` exit 0 with no violations;
+  - `hook-claude-stop` and `hook-zcode-stop` let the agent stop;
+  - **the fresh repository seen live.** With `.lcb-policy.json`, `.lcb/scope.json`, `<git-dir>/lcb` and the 22 paths of Claude Code's list at once, `run status` gives `claim`, `hook-claude-pretool` allows a source `Write` and `hook-claude-stop` lets the agent stop. Once all of them are gone, `run status` still gives `claim`.
+- **With the policy: an empty file at each of its five missing exact paths is not a change.**
+  - `run status` gives `claim`;
+  - with a recorded scope and a fresh receipt, `run status` gives `claim`, `guard --mode cli` and `--mode ci` exit 0 with no violations, and `scope show` reports no tampering;
+  - `hook-claude-stop` and `hook-zcode-stop` let the agent stop;
+  - `triage` picks `direct`;
+  - `hook-claude-pretool` still denies a `Write` to `config/secret.json`.
+- **Still changes.** `run status` stops with `working_tree_changed` for each of these:
+  - with no policy, a one-byte `.lcb-policy.json`, a symlink to an empty tracked file, a hard-linked empty file, and an empty `src/.lcb-policy.json`;
+  - with the policy, an empty `migrations/002.sql`, `deploy.txt`, `config/secret.json.bak` and `tests/test_other.py`;
+  - with `config/*.json` as the only protected path, an empty `config/secret.json`;
+  - an empty `LICENSE` after a later commit drops it from the policy;
+  - an emptied tracked `tests/test_app.py`.
+
+  A real `config/secret.json` is still a violation for `guard --mode cli`.
+- **The docs sentence**, verbatim.
+
 ## Evidence from a scratch implementation
 
 On a scratch clone of `main` at `e7617d6`, a change to 12 files (+328/−29) made every drafted test pass. The drafts collect 141 tests (U1 24, U2 54, U3 20, U4 43), and four more tests are replaced.
@@ -348,6 +406,11 @@ The scratch change is not part of this spec; each implementer writes their own.
 - **The acceptance file.** All 32 U7 tests pass with the change. On the unchanged code 20 of the 32 fail; the 12 that pass guard the unchanged behaviour.
 - **The rest of the suite.** With the change and without the replacements, exactly three existing tests fail, all of them pinning an empty file as something else: the phase 4 frozen case below and the two unit tests named in *May touch*. With the replacements, the whole suite passes in a standalone clone (`-n auto tests`, 1614 tests, 0 skips). Ruff and `validate --strict` are clean.
 - In a linked worktree four more tests fail, with or without the change, because lcb refuses a worktree it did not create (`foreign_git_dir`). That is why the clone is standalone.
+
+**P6.U8 evidence.** Live: see U8's *Why*. In the 2.1.337 bundle, the code that places a deny path's mount point binds `/dev/null` on an empty file when the path's parent exists, and an empty directory on its topmost missing ancestor when it does not. On a scratch clone of `phase6-u7-draft` at `7d8a145`:
+- **The change.** 26 lines in `sandbox.py`, `git_ops.py` and the README. `profile_denied_paths` reads the policy at `HEAD` with `read_policy_at` and keeps its literal entries. The predicate checks the new set after U7's list fails, so it reads the policy only for an empty single-link untracked file.
+- **The acceptance file.** All 27 U8 tests pass with the change. On the unchanged code 14 of the 27 fail; the 13 that pass guard the unchanged behaviour.
+- **The rest of the suite.** No existing test changes and none is replaced. The whole suite passes in a standalone clone (`-n auto tests`, 1641 tests, 0 skips). Ruff and `validate --strict` are clean.
 
 ## Frozen tests phase 6 replaces
 
@@ -382,14 +445,14 @@ The human applies these replacements in the freeze commit. Each changes only the
    - commit with the trailer; the `verify` command copied from `next_command` runs sandboxed and passes;
    - end the session. In a new one, the `run resume --token` command copied from `run status`'s `next_command` goes through the permission prompt and integrates once; repeating it gives `already_integrated` with the journal unchanged;
    - a second run, started from the host with an OpenCode review plan: a sandboxed `run drive` on it stops with `journal_denied` before any request reaches OpenCode.
-2. **P6.U6 and P6.U7 in a live sandbox.** Same setup, in a fresh repository with no scope. `<git-dir>/lcb` does not exist yet, and nothing in `.git/info/exclude` names Claude Code's protected paths (the control repositories in U7's *Why* had both, which hid the failure). While a sandboxed Bash command runs (it waits on a FIFO the host writes to):
-   - the host sees an empty `.lcb/scope.json`, an empty `<git-dir>/lcb` and untracked empty files at the protected paths that do not exist. Record which ones;
-   - a host `run status` gives the same step as before the command;
+2. **P6.U6, P6.U7 and P6.U8 in a live sandbox.** Same setup, in a fresh repository with no scope, once with a policy at `HEAD` and once without one. `<git-dir>/lcb` does not exist yet, and nothing in `.git/info/exclude` names Claude Code's protected paths (the control repositories in U7's *Why* had both, which hid the failure). The policy also protects two paths that do not exist: `deploy/`, whose parent exists, and `vendor/lib/x.py`, whose parent `vendor/` does not. While a sandboxed Bash command runs (it waits on a FIFO the host writes to):
+   - the host sees an empty `.lcb/scope.json`, an empty `<git-dir>/lcb` and untracked empty files at the protected paths that do not exist; without the policy also an empty `.lcb-policy.json`; with it an empty `deploy` and an empty directory `vendor/`. Record which ones;
+   - a host `run status` gives the same step as before the command, with and without the policy;
    - Claude Code's own hooks (`hook-claude-pretool` on a `Write`, `hook-claude-stop`) decide as they do without those files;
    - with a recorded scope from a writing `triage` before the command, the same window changes nothing: `run status` gives the same step, and `scope show` reports no tampering;
    - a host `triage`, once with the policy and once without it:
      - with the policy, during the window it exits 3 `scope_record_placeholder` and writes nothing. After the command exits, the same `triage` records a scope;
-     - without the policy, it writes its scope during the window. After the command exits, record whether `.lcb/scope.json` still exists, its lane, and what `run status` says (*Deliberately not in phase 6*).
+     - without the policy, it writes its scope during the window and picks the lane it picks without the command. After the command exits, record whether `.lcb/scope.json` still exists, its lane, and what `run status` says (*Deliberately not in phase 6*).
 
 ## Decisions (owner, 2026-12-04)
 
@@ -400,3 +463,4 @@ The human applies these replacements in the freeze commit. Each changes only the
 5. **P6.U6: any empty regular file, not only mode `0444`** (owner, 2026-12-05). With no record, a zero-byte regular `.lcb/scope.json` is no scope whatever its mode, so a later Claude Code that creates the mount point with another mode does not bring the false stops back. Requiring `0444` was rejected; it would also have left the phase 4 frozen test as it is. Documenting the transient stop without a code change was rejected, because the Stop hook and PreToolUse hooks fail in the same window.
 6. **P6.U7: the working-tree placeholders by a named list** (owner, 2026-12-05). An untracked empty single-link file counts as a placeholder only when its name is on Claude Code's list. Leaving out any empty `0444` untracked file was rejected: an agent could hide an empty file such as an `__init__.py` with `touch` and `chmod`. Writing the list into `.git/info/exclude` was rejected: lcb would be writing git configuration, and the list would still follow Claude Code's versions.
 7. **P6.U7: `<git-dir>/lcb` by the same rule as U6** (owner, 2026-12-05). An empty single-link file there is no record. Creating the directory ahead of time was rejected (*Deliberately not in phase 6*).
+8. **P6.U8: every exact path the profile denies** (owner, 2026-12-05). `.lcb-policy.json` and the policy's literal protected and locked paths, read from the policy at `HEAD`. lcb wrote that list itself, so it does not follow Claude Code's versions. Covering only `.lcb-policy.json`, the one path seen live, was rejected: a declared protected path that does not exist yet would bring the same false stop to a repository with a policy. Calling a profile with no committed policy unsupported was rejected too: `sandbox-profile` refuses to print one (`missing_policy`), but the setup arises whenever the policy is removed later, and `triage` and `run` still work there.
