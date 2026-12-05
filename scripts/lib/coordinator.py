@@ -153,6 +153,8 @@ def _drive(args, root, lock_fd):
                 outcome, data = _receive(plan["opencode"]["server"], root, dispatch, deadline)
             except opencode.HostError as exc:
                 outcome, data = "blocked", {"reason": str(exc)}
+                if exc.error is not None:
+                    data["error"] = exc.error
             if outcome == "pending":
                 attempt["last_wait"] = data["reason"]
                 result.update(ok=False, reason=data["reason"])
