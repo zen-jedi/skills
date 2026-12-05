@@ -257,8 +257,8 @@ def _active_guard_scope(root: Path, scope_path: Path) -> dict[str, Any] | None:
     state = scope_state(root)
     if state.tampered is not None:
         return state.scope
-    if state.recorded and scope_path == root / SCOPE_REL:
-        return _validate_scope(state.scope or {})
+    if scope_path == root / SCOPE_REL:
+        return None if state.scope is None else _validate_scope(state.scope)
     if not scope_path.is_file():
         return None
     return _load_and_validate_scope(scope_path)
@@ -594,6 +594,8 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
     else:
         for rel in (SCOPE_REL, ".lcb/verify_receipt.json"):
             path = root / rel  # unresolved on purpose: unlink a symlink itself, never its target
+            if rel == SCOPE_REL and scope is None and not path.is_symlink():
+                continue  # A host placeholder belongs to the running sandbox.
             if path.is_symlink() or path.is_file():
                 path.unlink()
                 removed.append(rel)
@@ -1292,7 +1294,11 @@ def _resolve_hook_repo_and_scope(
     set_hint_root(root)
     scope_file = _guard_path(root, scope_arg)
     # A missing scope file is still an active (stopped) scope while triage's record exists.
-    if not scope_file.is_file() and not scope_state(root).recorded:
+    if scope_file == root / SCOPE_REL:
+        missing = scope_state(root).scope is None
+    else:
+        missing = not scope_file.is_file() and not scope_state(root).recorded
+    if missing:
         return root, None, base_dir.resolve() if base_dir.exists() else root
     base_resolved = base_dir.resolve() if base_dir.exists() else root
     if not base_resolved.is_relative_to(root):

@@ -1449,7 +1449,7 @@ def _parse_scope_bytes(data: bytes) -> dict[str, Any]:
 
 
 def _read_legacy_scope(root: Path) -> dict[str, Any] | None:
-    """`.lcb/scope.json` with no record: None when absent or a sandbox placeholder (`is_sandbox_placeholder`),
+    """`.lcb/scope.json` with no record: None when absent or a sandbox or host placeholder,
     `{}` when present but not a readable regular file (a device, FIFO or socket is never opened)."""
     if is_sandbox_placeholder(root, SCOPE_REL):
         return None
@@ -1466,7 +1466,14 @@ def _read_legacy_scope(root: Path) -> dict[str, Any] | None:
         with os.fdopen(fd, "rb") as handle:
             if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
                 return {}  # swapped for a non-file after the check above
-            return _parse_scope_bytes(handle.read())
+            data = handle.read()
+            if not data:
+                # Check the lexical path after the read, while the descriptor still pins the inode.
+                current = (root / SCOPE_REL).lstat()
+                if (stat.S_ISREG(current.st_mode) and current.st_nlink == 1 and current.st_size == 0
+                        and os.path.samestat(current, os.fstat(handle.fileno()))):
+                    return None
+            return _parse_scope_bytes(data)
     except OSError:
         return {}
 

@@ -38,7 +38,7 @@ def _treat_as_placeholder(monkeypatch: pytest.MonkeyPatch, *paths: Path) -> None
 
 def test_a_placeholder_scope_file_without_a_record_is_no_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _repo(tmp_path)
-    (repo / SCOPE_REL).write_bytes(b"")  # read as `{}` unless it is a placeholder
+    (repo / SCOPE_REL).write_bytes(b"\n")  # unreadable unless it is a sandbox placeholder
     assert read_active_scope(repo) == {}
     _treat_as_placeholder(monkeypatch, repo / SCOPE_REL)
     assert scope_state(repo) == triage.ScopeState(None, False, None)
@@ -64,7 +64,7 @@ def test_a_placeholder_scope_file_under_a_record_stays_tampered(tmp_path: Path, 
     assert state.recorded and state.tampered and state.scope and state.scope["lane"] == "stop_for_human"
 
 
-@pytest.mark.parametrize("kind", ["fifo", "socket", "directory", "empty_file", "not_json", "json_list"])
+@pytest.mark.parametrize("kind", ["fifo", "socket", "directory", "newline", "not_json", "json_list"])
 def test_anything_else_at_the_scope_file_is_present_but_unreadable(tmp_path: Path, kind: str) -> None:
     repo = _repo(tmp_path)
     path = repo / SCOPE_REL
@@ -80,7 +80,7 @@ def test_anything_else_at_the_scope_file_is_present_but_unreadable(tmp_path: Pat
     elif kind == "directory":
         path.mkdir()
     else:
-        path.write_text({"empty_file": "", "not_json": "{not json", "json_list": "[]"}[kind], encoding="utf-8")
+        path.write_text({"newline": "\n", "not_json": "{not json", "json_list": "[]"}[kind], encoding="utf-8")
     assert scope_state(repo) == triage.ScopeState({}, False, None)
 
 

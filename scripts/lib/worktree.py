@@ -25,6 +25,7 @@ from .git_ops import (
     run_git,
     worktree_index_dir,
 )
+from .triage import read_active_scope
 
 
 def _resolve_git_dir_pair(wt_path: Path) -> tuple[Path, Path]:
@@ -178,16 +179,11 @@ def _verify_worktree_receipt(wt_path: Path) -> tuple[bool, bool, str | None]:
 
     Returns ``(scope_present, verify_fresh, failure_reason)``.
     """
-    scope_path = wt_path / ".lcb" / "scope.json"
-    if not scope_path.exists():
+    scope_data = read_active_scope(wt_path)
+    if scope_data is None:
         return False, True, None
-
-    try:
-        scope_data = json.loads(scope_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        return True, False, f"invalid_scope_json: {exc}"
-    if not isinstance(scope_data, dict):
-        return True, False, "invalid_scope_schema"
+    if not scope_data:
+        return True, False, "invalid_scope_json"
     if scope_data.get("lane") == "stop_for_human":
         return True, False, "scope_stop_for_human"
 

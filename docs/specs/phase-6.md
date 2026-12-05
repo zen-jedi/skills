@@ -3,7 +3,7 @@
 **Goal.** Only lcb, run outside the Claude Code sandbox, can change a run's recorded history. Today the git dir is writable from the sandbox, so an agent can move `refs/worktree/lcb-runs/<id>` with `git update-ref`, plant a fake journal in `packed-refs`, or rewrite `refs/lcb/project-base`. A rewritten journal can also send `OPENCODE_SERVER_PASSWORD` to a host the human never named, because `run drive` trusts the server address it reads back from the journal. Phase 6 denies lcb's refs to the sandbox, lets `run start` and `run resume` write them from outside it, makes lcb trust only refs it wrote, and closes the `run drive` defects found in P5.U4's review.
 
 **Exit criterion.**
-- All files in `tests/acceptance/phase6/` pass, every Phase 6 line in `docs/PROGRESS.md` is ticked, the Stop hook is clean, and CI is green. Phase 0 to 5 acceptance keeps passing, with the four replaced frozen tests (*Frozen tests phase 6 replaces*).
+- All files in `tests/acceptance/phase6/` pass, every Phase 6 line in `docs/PROGRESS.md` is ticked, the Stop hook is clean, and CI is green. Phase 0 to 5 acceptance keeps passing, with the replaced frozen tests (*Frozen tests phase 6 replaces*: four from U1–U4, one from U6).
 - Every namespace case in `tests/acceptance/phase6/` has been run once with **zero skips** on a host where `unshare -rm` works. Each unit commit whose acceptance file has such cases records the collected, passed and skipped counts.
 - A human has done the checks under "Human checks for the exit".
 
@@ -152,6 +152,88 @@ Without a namespace: the profile's four entries and two deny rules, the director
 - **The docs sentence**, verbatim, in both READMEs.
 - **The phase 5 scenario under simulated load.** The steps of the frozen wait-budget test, with the budget made to expire before the claim, give the attempt that test reads.
 
+### P6.U6 On the host, an empty `.lcb/scope.json` with no record is no scope
+
+**Closes.** The transient `stop_for_human` from phase 6's live check (`docs/FOLLOWUPS.md`, 2026-12-05).
+
+**Why.** Phase 4 assumed that only a process inside the sandbox ever sees a placeholder: "Hooks, `triage` and `scope` run outside the sandbox and never see one" (`docs/specs/phase-4.md`, *Shared contracts*). The live check disproves this for the host. Codex ran it twice with Claude Code 2.1.337 on Linux, with the bundle of `main@25fd844`, in a repository with no scope:
+- While a sandboxed Bash command runs, the host sees `.lcb/scope.json` as an empty regular file with mode `0444`. This is the mount point under the sandbox's `/dev/null` bind (F5 describes the same effect inside the ref store).
+- A host `run status` in that window returns `waiting_for_input`, `next: {action: stop, reason: stop_for_human}`, exit 4, with `run.stop_reason: null`.
+- Right after the command exits the file is gone, and the same `run status` returns `running`, exit 0 again. The journal's SHA does not change.
+- Without a `.lcb/` rule in `.gitignore`, `git status --untracked-files=all` on the host shows `?? .lcb/scope.json` for as long as the command runs.
+
+Every host-side reader of the scope trips on it in that window. Claude Code runs hooks on the host, so this includes a hook that fires while another tool's sandboxed command runs:
+- `triage._read_legacy_scope` reads a zero-byte regular file as `{}`, a present but unreadable scope (P4.U1). `run._next` stops on it, and so do `run start` and `project build`, which use it.
+- The guard's loader (`guard._active_guard_scope`) fails with `invalid_scope`. So the PreToolUse hooks decide differently, `guard` in `cli`, `pre-commit` and `ci` modes changes its answer, and the Stop hooks block with `Malformed scope.json JSON`.
+- `worktree land-check` (`worktree._verify_worktree_receipt`) parses the file on its own and fails with `invalid_scope_json`. That also blocks `worktree remove`.
+- `scope release` with no scope unlinks any regular file at `.lcb/scope.json`, so it would remove the sandbox's mount point.
+
+**Contract.**
+- **What counts.** A `.lcb/scope.json` with no scope record (`triage.scope_state`: `recorded` is false) is no scope, exactly as when it is absent, if all of these hold:
+  - lcb opened and read it successfully, and read zero bytes;
+  - after the read, `lstat` of `.lcb/scope.json` names that same file (device and inode). So it is not a symlink, and a file swapped in after the read does not count;
+  - that file is a regular file with one link.
+
+  Anything else stays as today. An open or read error stays a present but unreadable scope (`{}`).
+- **One decision, every reader.** These readers all take the decision from `triage.scope_state`:
+  - `run status`, `run resume`, `run drive`, `run start` and `project build` (through `run._next`);
+  - `guard` in every mode. That covers the PreToolUse and Stop hooks of the Claude Code (`hook-claude-*`) and zcode (`hook-zcode-*`) formats, `cli`, `pre-commit` and `ci`;
+  - `triage` and `goldfish pack`;
+  - `verify`'s choice of policy ref;
+  - `scope release`;
+  - `worktree land-check`, and so `worktree remove`.
+
+  With `LCB_REQUIRE_SCOPE=1`, `run` stops with `missing_scope`, as for an absent file. `scope show` and `scope lock-tests` act on a scope file and need one. For an empty file they keep today's exit 2.
+- **`worktree land-check` reads the scope through `scope_state`.** It no longer parses `.lcb/scope.json` on its own:
+  - no scope gives `scope_present: false`, as for an absent file;
+  - a tampered scope is the recorded copy turned `stop_for_human`. It gives `scope_present: true` and the reason `scope_stop_for_human`, and this includes a scope file deleted under a record, which `land-check` passed until now;
+  - a present but unreadable scope with no record gives `invalid_scope_json`;
+  - everything after the scope check (receipt and freshness) is unchanged.
+- **lcb leaves the empty file alone.** It never deletes or rewrites it. `scope release` with no scope reports `released: false`, removes the verify receipt as today, and leaves an empty file that is no scope in place (same inode). A writing `triage` replaces it atomically through `write_state_file`, as it would replace any scope file.
+- **What this guarantees, and what it does not.**
+  - Every scope lcb writes is a non-empty JSON object with one link (`triage.write_scope`).
+  - Inside the Claude Code sandbox the path is denied (`Edit(./.lcb/scope.json)`). When a scope exists the real file is bound read-only, and when none exists the sandbox sees `/dev/null`. So an agent in the sandbox can neither create nor empty the file.
+  - **A recorded scope** (a writing `triage` under a policy) stays protected: an empty scope file under a record differs from the record and is tampering, as in P0.U11.
+  - **An unrecorded scope** (`triage` with no policy writes no record) has nothing to compare against. A zero-byte file cannot be told apart from the placeholder, so emptying that scope on the host (a host process, a crash between truncate and write) reads as no scope. Deleting it on the host already lifts it with no trace, because P0.U11 protects only recorded scopes. The acceptance pins this limit.
+- **Nothing else changes:**
+  - Any other unreadable content with no record is still `{}` and still stops. That covers whitespace, `{}`, `null`, `[]`, malformed JSON and a NUL byte, as well as a symlink (even to an empty file), a hard-linked empty file, a FIFO, a socket, a directory or a device. Reading never blocks (P4.U1).
+  - The sandbox-side placeholder (`git_ops.is_sandbox_placeholder`, a `/dev/null` character device) reads as before.
+- **Other harnesses are out of scope.** Only Claude Code's Linux sandbox leaves this file on the host. The Gemini hook (`adapters/gemini/hooks/hooks.json`) and the OpenCode plugin (`adapters/opencode/index.mjs`) decide whether to call `guard` from whether the file exists, and they stay as they are. In a repository used by Claude Code and one of them at once, the other harness may see the file while a Claude Code sandboxed command runs; `docs/FOLLOWUPS.md` records this.
+- **Docs.** `scripts/lib/README.md` contains this sentence, verbatim: "Without a record, an empty `.lcb/scope.json` reads as no scope: on the host, Claude Code's Linux sandbox leaves an empty file there while a sandboxed command runs." The README also states the limit for an unrecorded scope.
+
+**May touch.**
+- `scripts/lib/triage.py`: the legacy scope read, and a helper other modules call.
+- `scripts/lib/guard.py`: how it loads the active scope (`_active_guard_scope` and the hooks' scope-file resolver), and `_handle_scope_release`'s removal of the scope file.
+- `scripts/lib/worktree.py`: only `_verify_worktree_receipt`'s scope check.
+- `scripts/lib/README.md`: the sentence above, the limit, and the P4.U1 sentence they qualify.
+- `tests/unit/test_scope_placeholders.py`: only the two tests that pin an empty file as `{}`, `test_a_placeholder_scope_file_without_a_record_is_no_scope` and the `empty_file` case of `test_anything_else_at_the_scope_file_is_present_but_unreadable`. Each now uses a one-byte `"\n"` file, which stays `{}`.
+
+**Acceptance.** `tests/acceptance/phase6/test_u6_host_scope_placeholder.py`. Every case runs lcb as a plain host process, except the regression guard for the sandbox-side placeholder, which skips with a reason when `unshare -rm` does not work. The host view is made with `touch` and `chmod`, in mode `0444` (as observed) and `0644`. Each case pins the answer it expects, not only that two answers agree.
+- **No scope.** With an empty file and no record:
+  - `run status` gives `running` with next step `claim` before, during and after (the live sequence), and `run resume --worker` claims;
+  - `LCB_REQUIRE_SCOPE=1` gives `missing_scope`;
+  - `guard --mode cli` and `goldfish pack` exit 2 `missing_scope`;
+  - `guard --mode pre-commit` passes with `skipped: no_scope`, and `guard --mode ci` passes with no violations;
+  - `hook-claude-pretool` and `hook-zcode-pretool` allow a `Write` to a source file and a test file, and deny one to `.lcb-policy.json` because the policy file is protected;
+  - `hook-claude-stop` and `hook-zcode-stop` let the agent stop (exit 0, empty output);
+  - `worktree land-check` gives `ok: true` and `scope_present: false`;
+  - a writing `triage` succeeds, and `scope show` then reports no tampering;
+  - `scope release` gives `released: false`, removes the receipt, and leaves the empty file with the same inode.
+- **Still stops.**
+  - Each unreadable content listed above stops `run status` with `stop_for_human`. So do a symlink to an empty file, a hard-linked empty file, and an empty file lcb cannot open (mode `0000`; skipped under euid 0).
+  - A FIFO does not block.
+  - When the reader is given an empty file while `.lcb/scope.json` names a real unrecorded scope, the result is that scope or `{}`, never no scope. The test redirects `os.open` in-process, which is what `read_regular_file` and `_read_legacy_scope` open with today.
+  - An empty scope file under a record, in either mode, gives four answers:
+    - `run` stops;
+    - `guard` reports `scope_state_tampered`;
+    - `scope show` reports `tampered`;
+    - `land-check` gives `scope_stop_for_human`.
+  - A scope file deleted under a record also gives `land-check` `scope_stop_for_human`.
+- **The guarantee and its limit.**
+  - A scope from a writing `triage` is non-empty, has one link and equals its record.
+  - With no policy, `triage` writes a non-empty scope and no record. Emptying it on the host then reads as no scope (`guard --mode cli` gives `missing_scope`).
+- **The docs sentence**, verbatim.
+
 ## Evidence from a scratch implementation
 
 On a scratch clone of `main` at `e7617d6`, a change to 12 files (+328/−29) made every drafted test pass. The drafts collect 141 tests (U1 24, U2 54, U3 20, U4 43), and four more tests are replaced.
@@ -163,6 +245,12 @@ The scratch change is not part of this spec; each implementer writes their own.
 
 **P6.U5 evidence.** On a scratch clone of `main` at `56959a5`, a 40-line change made all 18 U5 tests pass: the deadline check applies only before `dispatch`, plus the README sentence. On the unchanged code 10 of the 18 fail. The 8 that pass guard the unchanged behaviour. With the change, all of phase 6 and phase 5's OpenCode file pass (173 tests), and so does the whole suite (1548, 0 skips). The frozen `test_wait_budget_retains_the_same_attempt` was run 20 times under 64 busy loops on 32 cores: it passed 20 of 20 with the change, and failed 18 of 20 (`KeyError: 'attempts'`) without it.
 
+**P6.U6 evidence.** Live: see U6's *Why*. On a scratch clone of `main` at `25fd844`:
+- **The change.** About 50 lines in `triage.py`, `guard.py`, `worktree.py` and the README, plus the replacements below. The empty-file test compares `lstat` after the read with `fstat` of the opened file. A small `triage` helper tells `scope release` when the file is that placeholder. `land-check` calls `scope_state`.
+- **The acceptance file.** All 34 U6 tests pass with the change. On the unchanged code 20 of the 34 fail; the 14 that pass guard the unchanged behaviour.
+- **The rest of the suite.** With the change and without the replacements, exactly three existing tests fail, all of them pinning an empty file as `{}`: the phase 4 frozen case below and the two unit tests named in *May touch*. `tests/unit/test_worktree.py` passes unchanged. With the replacements, the whole suite passes (`-n auto tests`, 1582 tests, 0 skips).
+- **Codex's review of the first draft** (2026-12-05) added three things: `worktree land-check` as a reader, `scope release` keeping the file, and the limit for an unrecorded scope. It also pinned each expected answer, added the `hook-claude-*` modes, a test of the read-then-swap case, and the two-way human check.
+
 ## Frozen tests phase 6 replaces
 
 The human applies these replacements in the freeze commit. Each changes only the named test:
@@ -171,6 +259,7 @@ The human applies these replacements in the freeze commit. Each changes only the
 - `tests/acceptance/phase3/test_u2_durable_run.py::test_run_stays_sandboxed_and_the_profile_is_unchanged`: renamed `test_run_start_and_resume_leave_the_sandbox_and_the_journal_is_denied`. It asserts the two `run` entries, that no other `run` entry is excluded, the journal deny rule and that `refs/worktree/lcb-runs` exists.
 - `tests/acceptance/phase3/test_u4_findings.py::test_review_stays_sandboxed_and_the_profile_is_unchanged`: `review` still never leaves the sandbox; the excluded commands are the four above.
 - `tests/acceptance/phase5/test_u1_project.py`, the test that reads `refs/lcb/project-base`: it reads `refs/worktree/lcb-project/base`.
+- P6.U6: `tests/acceptance/phase4/test_u1_scope_placeholders.py::test_an_unreadable_scope_file_without_a_record_stops_and_never_blocks`. The `empty_file` case becomes `newline`, a one-byte `"\n"` file, which still stops. `fifo` and `not_json` are unchanged. The replaced file is `docs/drafts/acceptance/phase4/test_u1_scope_placeholders.py`. This also makes P4.U1's sentence "An empty or malformed regular file is still `{}`" read, after P6.U6, as "a malformed regular file, or an empty one under a record". P6.U6 records the change here; the phase 4 spec stays as frozen.
 
 ## Deliberately not in phase 6
 
@@ -178,6 +267,7 @@ The human applies these replacements in the freeze commit. Each changes only the
 - **Other harnesses.** Without a sandbox profile there is nothing to deny.
 - **`project accept --receipt`.** `project accept` stays sandboxed, so its argument file gets no new checks (it does get the reftable refusal).
 - **Codex work after `0be12d3`.**
+- **A scope written while a placeholder exists.** A host `triage` that runs while a sandboxed command runs replaces the empty file with a real scope. Whether Claude Code's cleanup then removes that file, or leaves it because it is no longer its own, is not known. With a record, a removed scope file stops the run as tampering (fail closed). Without a record, the scope would be lifted silently. P6.U6 changes neither case; the live check below records which one happens.
 
 ## Human checks for the exit
 
@@ -191,6 +281,16 @@ The human applies these replacements in the freeze commit. Each changes only the
    - commit with the trailer; the `verify` command copied from `next_command` runs sandboxed and passes;
    - end the session. In a new one, the `run resume --token` command copied from `run status`'s `next_command` goes through the permission prompt and integrates once; repeating it gives `already_integrated` with the journal unchanged;
    - a second run, started from the host with an OpenCode review plan: a sandboxed `run drive` on it stops with `journal_denied` before any request reaches OpenCode.
+2. **P6.U6 in a live sandbox.** Same setup, in a repository with no scope:
+   - while a sandboxed Bash command runs (it waits on a FIFO the host writes to), the host sees an empty `.lcb/scope.json`, and a host `run status` gives the same step as before the command;
+   - in the same window, Claude Code's own hooks (`hook-claude-pretool` on a `Write`, `hook-claude-stop`) decide as they do without the file;
+   - with a recorded scope from a writing `triage`, the same window changes nothing: the real file stays bound read-only, and `run status` and `scope show` report no tampering;
+   - a host `triage` during the window, run twice: once with the policy (a recorded scope) and once without it (no record). After the Bash command exits, record for each run:
+     - whether `.lcb/scope.json` and `<git-dir>/lcb/scope.json` exist;
+     - the scope's lane;
+     - what `run status` says.
+
+     With a record, a lost scope file must stop the run (*Deliberately not in phase 6*).
 
 ## Decisions (owner, 2026-12-04)
 
@@ -198,3 +298,4 @@ The human applies these replacements in the freeze commit. Each changes only the
 2. **Phase 5 projects.** `refs/lcb/project-base` is refused with `legacy_project_base`, naming the two host commands. lcb does not move it itself, because it would adopt a value the sandbox could write.
 3. **U4 stays in phase 6.** The password leak it closes is reachable only through a rewritten journal.
 4. **P6.U5 is added after the phase 6 merge** (owner, 2026-12-05). It is a product fix: the wait budget bounds only the wait for OpenCode. It is not a larger budget in the frozen phase 5 test, which would slow every run and still depend on load.
+5. **P6.U6: any empty regular file, not only mode `0444`** (owner, 2026-12-05). With no record, a zero-byte regular `.lcb/scope.json` is no scope whatever its mode, so a later Claude Code that creates the mount point with another mode does not bring the false stops back. Requiring `0444` was rejected; it would also have left the phase 4 frozen test as it is. Documenting the transient stop without a code change was rejected, because the Stop hook and PreToolUse hooks fail in the same window.
