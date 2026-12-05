@@ -629,22 +629,40 @@ def git_can_store(root: Path, rel: str) -> bool:
     return stat.S_ISREG(mode) or stat.S_ISLNK(mode) or stat.S_ISDIR(mode)
 
 
-def is_sandbox_placeholder(root: Path, rel: str) -> bool:
-    """Whether `root/rel` is a sandbox placeholder: its `lstat` is a character device with `/dev/null`'s `st_rdev`.
+# Paths relative to any working directory, from Claude Code 2.1.337.
+CLAUDE_PROTECTED_PATHS = frozenset({
+    ".gitconfig", ".gitmodules", ".bashrc", ".bash_profile", ".zshrc", ".zprofile",
+    ".profile", ".ripgreprc", ".mcp.json", ".vscode", ".idea",
+    ".claude/commands", ".claude/agents", ".claude/skills", ".claude/hooks", ".claude/settings.json",
+    ".claude/settings.local.json", ".claude/launch.json", ".claude/workflows", ".claude/routines",
+    ".claude/output-styles", ".claude/scheduled_tasks.json", ".claude/loop.md",
+})
 
-    Inside the Linux sandbox a denied path that does not exist is `/dev/null` bound over an empty file (e.g.
-    `.bash_profile`): git lists it as untracked, but `git add` fails on it. Nothing else counts: not another
-    character device (`/dev/zero`, a tty), a FIFO, a socket or a block device, and not a name with U+FFFD
-    (see `git_can_store`). Every untracked list lcb builds, and the tree hash, leave a placeholder out.
-    """
-    if "\ufffd" in rel:
+
+def is_empty_mount_point(st: os.stat_result) -> bool:
+    """Host-side mount point shape, from lstat. The caller checks the path and context."""
+    return stat.S_ISREG(st.st_mode) and st.st_size == 0 and st.st_nlink == 1
+
+
+def is_sandbox_placeholder(root: Path, rel: str, *, untracked: bool = False) -> bool:
+    """Recognise a /dev/null bind, or its empty host file at a protected untracked path."""
+    if "\ufffd" in rel:  # A lossy Git path is ambiguous (see git_can_store).
         return False
     try:
         st = os.lstat(Path(root) / rel)
-        null_rdev = os.stat(os.devnull).st_rdev
+        if stat.S_ISCHR(st.st_mode):
+            return st.st_rdev == os.stat(os.devnull).st_rdev
     except OSError:
         return False
-    return stat.S_ISCHR(st.st_mode) and st.st_rdev == null_rdev
+    if not untracked or not is_empty_mount_point(st):
+        return False
+    path = PurePosixPath(rel)
+    if path.name in CLAUDE_PROTECTED_PATHS or "/".join(path.parts[-2:]) in CLAUDE_PROTECTED_PATHS:
+        return True
+
+    from .sandbox import profile_denied_paths  # sandbox uses git_ops to read the committed policy
+
+    return rel in profile_denied_paths(root)
 
 
 def is_unstorable(root: Path, rel: str) -> bool:
@@ -760,7 +778,7 @@ def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
         unstorable = [rel for rel in untracked if is_unstorable(root, rel)]
         if unstorable:
             raise unstorable_error(unstorable)
-        placeholders = [rel for rel in untracked if is_sandbox_placeholder(root, rel)]
+        placeholders = [rel for rel in untracked if is_sandbox_placeholder(root, rel, untracked=True)]
         if placeholders:  # never handed to `git add`, which fails on them ("can only add regular files")
             add_spec = Path(tmpdir) / "add-pathspec"
             specs = [*add_args[3:], *(f":(exclude,literal){rel}" for rel in placeholders)]

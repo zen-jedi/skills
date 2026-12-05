@@ -310,7 +310,7 @@ def _git_nul_paths(root: Path, args: list[str], *, skip_tool_caches: bool = Fals
     for raw in res.stdout.split("\0") if res.returncode == 0 else []:
         # Classify git's own `/`-separated path: normalizing first would turn `x\.mypy_cache/` into a cache dir.
         # Untracked lists also skip a sandbox placeholder; any other special file stays a change.
-        if skip_tool_caches and (is_tool_cache_file(raw) or is_sandbox_placeholder(root, raw)):
+        if skip_tool_caches and (is_tool_cache_file(raw) or is_sandbox_placeholder(root, raw, untracked=True)):
             continue
         norm = _normalize_rel(raw)
         if norm and not _is_lcb_path(norm):

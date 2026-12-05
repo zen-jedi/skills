@@ -400,6 +400,24 @@ def is_policy_glob(pattern: str) -> bool:
     return not (norm.endswith("/**") and not any(ch in norm[:-3] for ch in _WILDCARDS))
 
 
+def profile_denied_paths(root: Path) -> set[str]:
+    """Exact work-tree paths denied at HEAD, including the policy file in a legacy repository."""
+    paths = {POLICY_PATH}
+    try:
+        policy = read_policy_at(root, "HEAD")
+    except (LcbError, OSError):
+        return paths
+    if policy is None:
+        return paths
+    for pattern in [*policy["protected_paths"], *policy["locked_tests"]]:
+        if is_policy_glob(pattern):
+            continue
+        norm = _normalize_rel(pattern).lstrip("/")
+        if norm and norm != "**":
+            paths.add(norm.removesuffix("/**"))
+    return paths
+
+
 def _tracked_at_head(root: Path) -> list[str]:
     """Every path tracked at `HEAD` (`ls-tree -r`, symlinks included), never the working tree or the index."""
     res = run_git(root, ["-c", "core.quotePath=false", "ls-tree", "-r", "-z", "--name-only", "HEAD"])

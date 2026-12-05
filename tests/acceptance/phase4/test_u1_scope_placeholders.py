@@ -82,7 +82,7 @@ def test_a_recorded_scope_with_a_placeholder_scope_file_stays_tampered(tmp_path:
     assert rc == 3 and "scope_state_tampered" in h.violation_codes(guarded), guarded
 
 
-@pytest.mark.parametrize("kind", ["dev_zero", "regular_file", "empty_directory"])
+@pytest.mark.parametrize("kind", ["dev_zero", "newline", "empty_directory"])
 def test_anything_else_at_the_record_is_still_tampering(tmp_path: Path, kind: str) -> None:
     repo = _repo(tmp_path)
     h.start_run(repo, tmp_path)
@@ -91,7 +91,7 @@ def test_anything_else_at_the_record_is_still_tampering(tmp_path: Path, kind: st
         run = h.lcb_with(repo, [record], "run", "status", source="/dev/zero")
         guard = h.lcb_with(repo, [record], "guard", "--mode", "cli", source="/dev/zero")
     else:
-        record.mkdir() if kind == "empty_directory" else record.touch()
+        record.mkdir() if kind == "empty_directory" else record.write_bytes(b"\n")
         run = h.lcb(repo, "run", "status")
         guard = h.lcb(repo, "guard", "--mode", "cli")
     assert run[1]["next"] == {"action": "stop", "reason": "stop_for_human"}, run
