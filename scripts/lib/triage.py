@@ -25,6 +25,7 @@ from .git_ops import (
     LcbError,
     git_state_dir,
     head_sha,
+    is_empty_mount_point,
     is_sandbox_placeholder,
     is_test_path,
     json_emit,
@@ -205,7 +206,7 @@ def _list_repo_and_untracked_files(
     if res_untracked.returncode == 0 and res_untracked.stdout:
         for item in res_untracked.stdout.split("\0"):
             norm = _normalize_rel(item)
-            if norm and not _is_lcb_path(norm) and not is_sandbox_placeholder(root, item):
+            if norm and not _is_lcb_path(norm) and not is_sandbox_placeholder(root, item, untracked=True):
                 found.add(norm)
                 untracked.add(norm)
     if resolved_base and resolved_base != current_head:
@@ -442,7 +443,7 @@ def _dirty_status_paths(root: Path, *, untracked: bool = True) -> list[str]:
             idx += 1
             if orig and not _is_lcb_path(orig):
                 dirty.append(orig)
-        if status_code == "??" and is_sandbox_placeholder(root, path_part):
+        if status_code == "??" and is_sandbox_placeholder(root, path_part, untracked=True):
             continue  # an untracked sandbox placeholder (`git_ops.is_sandbox_placeholder`)
         if norm and not _is_lcb_path(norm):
             dirty.append(norm)
@@ -1490,12 +1491,14 @@ def _read_record(record_dir: Path) -> tuple[bool, bytes | None, str | None]:
     if is_sandbox_placeholder(record_dir.parent, record_dir.name):
         return False, None, None
     try:
-        mode = record_dir.lstat().st_mode
+        st = record_dir.lstat()
     except FileNotFoundError:
         return False, None, None
     except OSError as exc:
         return True, None, f"the scope record {record_dir} cannot be read ({exc})"
-    if not stat.S_ISDIR(mode):
+    if is_empty_mount_point(st):
+        return False, None, None
+    if not stat.S_ISDIR(st.st_mode):
         return True, None, f"the scope record directory {record_dir} is a symlink or not a directory"
     record_file = record_dir / RECORD_FILE
     try:
@@ -1603,17 +1606,53 @@ def read_active_scope(root: Path) -> dict[str, Any] | None:
     return scope_state(root).scope
 
 
+def _reserve_scope_record_dir(record_dir: Path) -> bool:
+    """Reserve the directory before publishing the scope. Return whether we created it."""
+    while True:
+        recheck_git_dirs()
+        try:
+            record_dir.mkdir()
+            return True
+        except FileExistsError:
+            try:
+                st = record_dir.lstat()
+            except FileNotFoundError:
+                continue  # The sandbox released the mount point. Try to reserve the path again.
+        if stat.S_ISDIR(st.st_mode):
+            return False
+        if is_empty_mount_point(st):
+            raise LcbError(
+                f"The sandbox has a mount point at {record_dir}. "
+                "Next: run the same triage again after the sandboxed command ends.",
+                EXIT_POLICY_FAIL,
+                code="scope_record_placeholder",
+            )
+        raise LcbError(f"Not a real record directory: {record_dir}", EXIT_POLICY_FAIL, code="invalid_path")
+
+
 def write_scope(root: Path, text: str, *, record: bool) -> Path:
     """Write `.lcb/scope.json` (never through a symlink) and, when `record`, the copy under `<git-dir>/lcb/`.
 
     Without `record` a stale record is cleared, so it cannot stop the scope just written.
     """
-    path = write_state_file(root, SCOPE_REL, text)
-    if record:
-        record_dir = git_state_dir(root)
-        write_state_file(record_dir.parent, f"{record_dir.name}/{RECORD_FILE}", text)
-    else:
+    if not record:
+        path = write_state_file(root, SCOPE_REL, text)
         clear_scope_record(root)
+        return path
+
+    record_dir = git_state_dir(root)
+    created = _reserve_scope_record_dir(record_dir)
+    try:
+        path = write_state_file(root, SCOPE_REL, text)
+    except BaseException:
+        if created:
+            # An empty record directory would make a failed first publication look like tampering.
+            try:
+                record_dir.rmdir()
+            except OSError:
+                pass  # Keep state published by a concurrent writer.
+        raise
+    write_state_file(record_dir.parent, f"{record_dir.name}/{RECORD_FILE}", text)
     return path
 
 
@@ -1625,10 +1664,12 @@ def clear_scope_record(root: Path) -> None:
     recheck_git_dirs()  # never lift a scope on git reads a planted `commondir` redirected
     record_dir = git_state_dir(root)
     try:
-        mode = record_dir.lstat().st_mode
+        st = record_dir.lstat()
     except FileNotFoundError:
         return
-    if not stat.S_ISDIR(mode):
+    if is_empty_mount_point(st):
+        return
+    if not stat.S_ISDIR(st.st_mode):
         record_dir.unlink()
         return
     for entry in os.scandir(record_dir):

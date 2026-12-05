@@ -74,7 +74,7 @@ def test_untracked_lists_leave_a_placeholder_out(placeholder: tuple[Path, Path])
 
 def test_a_real_untracked_file_is_still_listed(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    (repo / ".bash_profile").touch()
+    (repo / ".bash_profile").write_text("export X=1\n", encoding="utf-8")
     assert triage._dirty_status_paths(repo) == [".bash_profile"]
     assert guard._collect_working_changes(repo) == {".bash_profile"}
 

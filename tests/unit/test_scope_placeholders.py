@@ -46,7 +46,7 @@ def test_a_placeholder_scope_file_without_a_record_is_no_scope(tmp_path: Path, m
 
 def test_a_placeholder_record_is_no_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _repo(tmp_path)
-    _record(repo).write_bytes(b"")  # a non-directory record is tampering unless it is a placeholder
+    _record(repo).write_bytes(b"\n")  # a nonempty regular file is an unusable record
     assert scope_state(repo).tampered
     _treat_as_placeholder(monkeypatch, _record(repo))
     assert scope_state(repo) == triage.ScopeState(None, False, None)
