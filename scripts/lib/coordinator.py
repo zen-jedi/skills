@@ -110,11 +110,12 @@ def _drive(args, root, lock_fd):
         result["remaining_tasks"] = [t["id"] for t in plan["tasks"] if t["id"] not in state["completed"]]
         if action in ("done", "stop"):
             return result
-        if time.monotonic() >= deadline:
+        # The budget bounds only the wait for OpenCode: local steps always run, so an expired call
+        # still advances the run and stops at the next dispatch without contacting the host.
+        if action == "dispatch" and time.monotonic() >= deadline:
             result.update(ok=False, reason="wait_timeout")
-            if action == "dispatch":
-                state["claim"]["attempts"][-1]["last_wait"] = result["reason"]
-                run._save(root, ref, old, state, state["branch"], state["integrated_sha"])
+            state["claim"]["attempts"][-1]["last_wait"] = result["reason"]
+            run._save(root, ref, old, state, state["branch"], state["integrated_sha"])
             return result
         if action in ("claim", "integrate"):
             resume_args.token = state["claim"]["token"] if action == "integrate" else None
