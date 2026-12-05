@@ -59,3 +59,4 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P6.U2 lcb trusts only refs it wrote
 - [x] P6.U3 Commands that leave the sandbox read their inputs safely and name themselves
 - [x] P6.U4 `run drive` re-checks what it reads back
+- [x] P6.U5 The drive's wait budget bounds only the wait for OpenCode

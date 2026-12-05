@@ -116,6 +116,42 @@ Without a namespace: the profile's four entries and two deny rules, the director
 
 **Acceptance.** `tests/acceptance/phase6/test_u4_drive_checks.py`. It needs loopback networking only, with no live OpenCode server or model. The timeout case injects a transport timeout; phase 5's fake server stays for session and message recovery. The UTF-8 case feeds malformed bytes to `verify --reply-stdin` directly.
 
+### P6.U5 The drive's wait budget bounds only the wait for OpenCode
+
+**Closes.** The load-dependent failure of the frozen `tests/acceptance/phase5/test_u4_opencode.py::test_wait_budget_retains_the_same_attempt` (`docs/FOLLOWUPS.md`, 2026-12-04 and 2026-12-05). It has failed four times in two days with `KeyError: 'attempts'`: in the Stop hook, in a unit run and in Codex's runs.
+
+**Why.** `coordinator._drive` checks `--wait-seconds` at the top of every loop step (`scripts/lib/coordinator.py:113` at `56959a5`), before the local steps `claim` and `prepare`. Under load, a short budget runs out while the drive is still claiming. The call then returns `wait_timeout` having recorded nothing: no claim progress, no attempt. Each later call with the same budget can lose the same race. A drive should always leave the run further on than it found it. The budget exists to bound waiting on a remote host.
+
+**Contract.**
+- **What the budget bounds.** `run drive --wait-seconds N` bounds only the wait for OpenCode, which is the `dispatch` step: session creation, prompt submission and polling for the reply (`_receive`). The deadline is checked only before a `dispatch` starts and inside `_receive`, as today.
+- **Local steps always run.** `claim`, `prepare`, `verify`, `integrate`, `check_candidate` and `land` run whether or not the deadline has passed. Each one advances the run's state.
+- **Where an expired call stops.** With the deadline passed, the drive keeps taking local steps until the next step is `dispatch`, `done` or `stop`.
+  - At `dispatch` it does not contact OpenCode. It records `last_wait: "wait_timeout"` on the current attempt, saves, and returns exactly what an expired dispatch returns today: exit 4, run status `running`, reason `wait_timeout`, and the attempt's session and message ids kept.
+  - So an expired call sends no prompt.
+  - A call always ends: every local step changes the journal or the verify receipt, and so the next step, and a run has finitely many tasks and attempts.
+- **`verify` is not cut short.** The budget does not bound the plan's verify commands. A slow `verify` that starts before the deadline runs to its end, and so does one that starts after it.
+- **Unchanged:**
+  - exit codes, `wait_timeout` and `last_wait`;
+  - the `1..86400` range of `--wait-seconds`;
+  - the coordinator lock;
+  - the journal writes and their compare-and-swap;
+  - lost-ack recovery;
+  - everything P6.U3 and P6.U4 added.
+
+- **Docs.** `scripts/lib/README.md` and `adapters/claude/README.md` each contain this sentence, verbatim: "`run drive --wait-seconds` bounds only the wait for OpenCode: claiming, preparing, verifying and integrating always run, and the plan's verify commands are never cut short."
+
+**May touch.** `scripts/lib/coordinator.py` (only `_drive`'s deadline check), `scripts/lib/README.md` and `adapters/claude/README.md` (the sentence above).
+
+**Acceptance.** `tests/acceptance/phase6/test_u5_drive_budget.py`. It uses phase 6's controlled clock (`p6_helpers.Clock`, `p6_helpers.drive`) and the fake OpenCode server, so no case depends on the machine's load:
+- **A budget spent before the claim.** The clock passes the deadline during the first status read. The drive still claims and prepares, then stops at `dispatch`: exit 4, `running`, `wait_timeout`, one attempt with a session, a message and `last_wait`, and zero prompt requests. A later drive completes the same session with exactly one prompt request.
+- **A budget spent while the reply arrives.** The clock passes the deadline inside `_receive` after the answer. The drive still verifies and integrates.
+  - In a one-task run it ends with exit 0, run status `accepted` and next step `done`.
+  - In a two-task run it integrates the first task, claims and prepares the second, and stops at its `dispatch` with no prompt request for it.
+- **A slow verify.** A verify command that moves the clock past the deadline completes, and its result is recorded.
+- **Build mode.** The deadline passes after the candidate reply. `check_candidate` and `land` still run. This case runs the real candidate checks and needs bubblewrap, like P6.U3's hosted-build test.
+- **The docs sentence**, verbatim, in both READMEs.
+- **The phase 5 scenario under simulated load.** The steps of the frozen wait-budget test, with the budget made to expire before the claim, give the attempt that test reads.
+
 ## Evidence from a scratch implementation
 
 On a scratch clone of `main` at `e7617d6`, a change to 12 files (+328/−29) made every drafted test pass. The drafts collect 141 tests (U1 24, U2 54, U3 20, U4 43), and four more tests are replaced.
@@ -124,6 +160,8 @@ On a scratch clone of `main` at `e7617d6`, a change to 12 files (+328/−29) mad
 - U3 and U4 passed three times in a row at a load average of up to about 139. The implementation must keep `run._save`'s signature: `tests/unit/test_run.py` replaces it with a positional-only function.
 
 The scratch change is not part of this spec; each implementer writes their own.
+
+**P6.U5 evidence.** On a scratch clone of `main` at `56959a5`, a 40-line change made all 18 U5 tests pass: the deadline check applies only before `dispatch`, plus the README sentence. On the unchanged code 10 of the 18 fail. The 8 that pass guard the unchanged behaviour. With the change, all of phase 6 and phase 5's OpenCode file pass (173 tests), and so does the whole suite (1548, 0 skips). The frozen `test_wait_budget_retains_the_same_attempt` was run 20 times under 64 busy loops on 32 cores: it passed 20 of 20 with the change, and failed 18 of 20 (`KeyError: 'attempts'`) without it.
 
 ## Frozen tests phase 6 replaces
 
@@ -159,3 +197,4 @@ The human applies these replacements in the freeze commit. Each changes only the
 1. **The base ref's new name.** `refs/worktree/lcb-project/base`, in its own denied directory next to the journal's. One deny rule for all of `refs/worktree/**` was rejected: it would also take the user's own per-worktree refs away from the sandbox.
 2. **Phase 5 projects.** `refs/lcb/project-base` is refused with `legacy_project_base`, naming the two host commands. lcb does not move it itself, because it would adopt a value the sandbox could write.
 3. **U4 stays in phase 6.** The password leak it closes is reachable only through a rewritten journal.
+4. **P6.U5 is added after the phase 6 merge** (owner, 2026-12-05). It is a product fix: the wait budget bounds only the wait for OpenCode. It is not a larger budget in the frozen phase 5 test, which would slow every run and still depend on load.
