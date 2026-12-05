@@ -62,3 +62,4 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P6.U5 The drive's wait budget bounds only the wait for OpenCode
 - [x] P6.U6 On the host, an empty `.lcb/scope.json` with no record is no scope
 - [x] P6.U7 On the host, the sandbox's other mount points are neither a record nor a change
+- [ ] P6.U8 On the host, the mount points of the paths lcb's profile denies are not changes
