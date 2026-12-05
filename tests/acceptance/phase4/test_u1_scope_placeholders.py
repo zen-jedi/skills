@@ -98,7 +98,7 @@ def test_anything_else_at_the_record_is_still_tampering(tmp_path: Path, kind: st
     assert guard[0] == 3 and "scope_state_tampered" in h.violation_codes(guard[1]), guard
 
 
-@pytest.mark.parametrize("kind", ["fifo", "empty_file", "not_json"])
+@pytest.mark.parametrize("kind", ["fifo", "newline", "not_json"])
 def test_an_unreadable_scope_file_without_a_record_stops_and_never_blocks(tmp_path: Path, kind: str) -> None:
     repo = h.make_repo(tmp_path, with_policy=h.policy())  # no namespace needed
     (repo / ".lcb").mkdir()
@@ -107,7 +107,7 @@ def test_an_unreadable_scope_file_without_a_record_stops_and_never_blocks(tmp_pa
     if kind == "fifo":
         os.mkfifo(scope)
     else:
-        scope.write_text("" if kind == "empty_file" else "{not json", encoding="utf-8")
+        scope.write_text("\n" if kind == "newline" else "{not json", encoding="utf-8")
     proc = h.lcb_timeout(repo, "run", "status")
     assert proc is not None, "reading a FIFO at .lcb/scope.json must never block"
     assert proc.returncode == 4 and '"reason":"stop_for_human"' in proc.stdout.replace(" ", ""), proc.stdout
