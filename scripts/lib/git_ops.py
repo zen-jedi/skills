@@ -657,7 +657,12 @@ def is_sandbox_placeholder(root: Path, rel: str, *, untracked: bool = False) -> 
     if not untracked or not is_empty_mount_point(st):
         return False
     path = PurePosixPath(rel)
-    return path.name in CLAUDE_PROTECTED_PATHS or "/".join(path.parts[-2:]) in CLAUDE_PROTECTED_PATHS
+    if path.name in CLAUDE_PROTECTED_PATHS or "/".join(path.parts[-2:]) in CLAUDE_PROTECTED_PATHS:
+        return True
+
+    from .sandbox import profile_denied_paths  # sandbox uses git_ops to read the committed policy
+
+    return rel in profile_denied_paths(root)
 
 
 def is_unstorable(root: Path, rel: str) -> bool:
