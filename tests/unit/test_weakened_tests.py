@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import subprocess
 import warnings
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -38,6 +40,25 @@ def test_a_copy_that_parses_but_nests_too_deep_to_walk_fails_closed(tmp_path: Pa
     deep = "def test_a():\n    assert " + "not " * 1500 + "1\n    assert compute() > 0\n"
     compile(deep, "test_a.py", "exec")  # Python itself runs this file
     (root / "tests" / "test_a.py").write_text(deep, encoding="utf-8")
+    with pytest.raises(LcbError) as caught:
+        audit_change(root, base, ["tests/test_a.py"], skip=lambda rel: False)
+    assert (caught.value.code, caught.value.exit_code) == ("test_audit_failed", EXIT_POLICY_FAIL)
+
+
+def test_a_recursion_error_from_the_parser_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # ast.parse turns the parse tree into Python objects, which compile() does not, so a RecursionError there says
+    # nothing about whether pytest can import the file: it must stop guard, not list the file as not parsing
+    root, base = _repo(tmp_path)
+    new = b"def test_a():\n    assert compute() == 3\n"
+    (root / "tests" / "test_a.py").write_bytes(new)
+    parse = ast.parse
+
+    def refuse(source: str | bytes, *args: Any, **kwargs: Any) -> ast.AST:  # only the new copy; pytest parses too
+        if source == new:
+            raise RecursionError("maximum recursion depth exceeded during ast construction")
+        return parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(ast, "parse", refuse)
     with pytest.raises(LcbError) as caught:
         audit_change(root, base, ["tests/test_a.py"], skip=lambda rel: False)
     assert (caught.value.code, caught.value.exit_code) == ("test_audit_failed", EXIT_POLICY_FAIL)

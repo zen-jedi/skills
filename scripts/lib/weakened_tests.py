@@ -376,13 +376,15 @@ def collect_tests(source: bytes | str) -> dict[str, Facts] | None:
     classes too), that is not a fixture. A later definition of the same name replaces an earlier one, as at
     import. Skips count the module's markers (`pytestmark`, skip calls outside functions and classes), each
     enclosing class's (decorators, `pytestmark`) and the function's own (decorators, skip calls in its body).
+    A RecursionError, from parsing or from the walk, is raised rather than read as a file that does not parse.
     """
     try:
         with warnings.catch_warnings():  # a SyntaxWarning is no failure, whatever `-W` or PYTHONWARNINGS says
             warnings.simplefilter("ignore")
             tree = ast.parse(source)
-    except (SyntaxError, ValueError, MemoryError, RecursionError):  # the parser's own nesting limits included
+    except (SyntaxError, ValueError, MemoryError):  # MemoryError: the parser's own stack limit, which compile() shares
         return None
+    # RecursionError (turning the tree into Python objects, which compile() skips) propagates: audit_change fails closed
     found: dict[str, Facts] = {}
     module_skips = _pytestmark(tree.body) + _skip_calls(_walk_scope(tree.body))
     names: list[tuple[frozenset[str], frozenset[str], frozenset[str]]] = []
@@ -608,7 +610,8 @@ def audit_change(
     then, and only with a test path to read) holds a test path, also `HEAD` with those paths read from the
     working tree, and reports a weakening in either. A path the snapshot has no regular file for has no tests.
     Other test files, and Python files whose base or new copy does not parse, are listed in `not_checked`. A
-    copy that parses but nests too deeply to walk raises `test_audit_failed` (exit 3) rather than pass unread."""
+    copy that nests too deeply for this process to turn into a tree or walk (a RecursionError, which compile()
+    may not share) raises `test_audit_failed` (exit 3) rather than pass unread."""
     if snapshot not in SNAPSHOTS:
         raise ValueError(snapshot)
     not_checked: list[dict[str, str]] = []
@@ -639,7 +642,7 @@ def audit_change(
             violations += [v for v in found if v not in violations]
             checked.update(seen)
             not_checked += [item for item in unusable if item not in not_checked]
-    except RecursionError as exc:  # a copy that parsed but nests deeper than this process walks: fail closed
+    except RecursionError as exc:  # a copy nests deeper than this process parses into a tree or walks: fail closed
         raise LcbError("A changed test file nests too deeply for guard to compare its tests with the base",
                        EXIT_POLICY_FAIL, code="test_audit_failed", details={"base": base}) from exc
     not_checked.sort(key=lambda item: item["path"])
