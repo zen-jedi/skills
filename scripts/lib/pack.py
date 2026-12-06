@@ -17,6 +17,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+from . import schema_check
 from .git_ops import (
     EXIT_CLI_ERROR,
     EXIT_OK,
@@ -1069,6 +1070,15 @@ def validate_repository(
 
     collision_names = _load_collision_names(root, collision_list, builtin_collisions)
     _check_symlinks_and_root_files(root, errors)
+    schema_path = "schemas/run.schema.json"
+    if (root / schema_path).exists():
+        try:
+            path = realpath_in_repo(root, schema_path)
+            schema_check.read_schema(path)
+        except (schema_check.SchemaError, LcbError) as exc:
+            location = exc.location if isinstance(exc, schema_check.SchemaError) else "#"
+            problem = str(exc) if isinstance(exc, schema_check.SchemaError) else f"# {exc}"
+            errors.append(_issue("run_schema_unsupported", f"{schema_path}: {problem}", schema_path, location=location))
     plugin_data = _validate_plugin_manifest(root, errors)
     skill_bodies = _validate_skills(
         root,
