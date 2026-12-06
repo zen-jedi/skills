@@ -272,10 +272,7 @@ TRIVIAL_ADD = {
     "assert literal": '    assert "add works"\n',
     "assert not None": "    assert not None\n",
     "assert 1 == 1": "    assert 1 == 1\n",
-    "same name ==": "    assert add == add\n",
     "same name is": "    assert add is add\n",
-    "same attribute ==": "    assert add.__name__ == add.__name__\n",
-    "same subscript <=": "    assert [3][0] <= [3][0]\n",
     "tuple display": '    assert (add(1, 2) == 4, "message")\n',
 }
 
@@ -292,9 +289,9 @@ TRIVIAL_EQ = {
     "assertTrue(1)": "        self.assertTrue(1)\n",
     "assertFalse(False)": "        self.assertFalse(False)\n",
     "assertEqual(4, 4)": "        self.assertEqual(4, 4)\n",
-    "assertEqual same name": "        self.assertEqual(add, add)\n",
     "assertIs same name": "        self.assertIs(add, add)\n",
-    "assertTrue(same name)": "        self.assertTrue(add == add)\n",
+    "assertTrue(same name is)": "        self.assertTrue(add is add)\n",
+    "assertEqual of equal constants": "        self.assertEqual('four', 'four')\n",
 }
 
 
@@ -329,12 +326,21 @@ PASSING = {
     "new test file without checks": {"tests/test_new.py": "def test_new():\n    pass\n"},
     "source only": {"src/calc.py": CALC + "\n\ndef sub(a, b):\n    return a - b\n"},
     # Not trivially true: a call may give a different value each time, `*` may unpack nothing, and a real
-    # comparison inside `assertTrue` is a real check.
+    # comparison inside `assertTrue`, `assertFalse` or `assertIs` is a real check.
     "same call on both sides ==": {REL: edit(ADD_REAL, "    assert add(1, 2) == add(1, 2)\n")},
     "same call on both sides >=": {REL: edit(ADD_REAL, "    assert add(1, 2) >= add(1, 2)\n")},
     "starred display": {REL: edit(ADD_REAL, "    assert [*filter(None, [add(1, 2) == 3])]\n")},
     "assertEqual same call": {REL: edit(EQ_REAL, "        self.assertEqual(add(2, 2), add(2, 2))\n")},
     "assertEqual to assertTrue(==)": {REL: edit(EQ_REAL, "        self.assertTrue(add(2, 2) == 4)\n")},
+    # Equal sides are not certainly true: a NaN is not equal to itself, and a property may return a new object.
+    "NaN compared with itself": {REL: edit(ADD_REAL, '    x = float("nan")\n    assert x == x\n')},
+    "same name ==": {REL: edit(ADD_REAL, "    result = add(1, 2)\n    assert result == result\n")},
+    "same attribute is": {REL: edit(ADD_REAL, "    assert add.__name__ is add.__name__\n")},
+    "same subscript <=": {REL: edit(ADD_REAL, "    values = [add(1, 2)]\n    assert values[0] <= values[0]\n")},
+    "assertEqual same name": {REL: edit(EQ_REAL, "        self.assertEqual(add, add)\n")},
+    "assertFalse(==)": {REL: edit(EQ_REAL, "        self.assertFalse(add(2, 2) == 5)\n")},
+    "assertFalse(!=)": {REL: edit(EQ_REAL, "        self.assertFalse(add(2, 2) != 4)\n")},
+    "assertIs with a real value": {REL: edit(EQ_REAL, "        self.assertIs(add(2, 2) == 4, True)\n")},
 }
 
 

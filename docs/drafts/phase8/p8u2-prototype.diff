@@ -1,18 +1,3 @@
-commit c6d93a41d57feab8605a36f68657f9f86854f647
-Author: dakaliyev <dakaliyev@tomorrow-school.ai>
-Date:   Sun Dec 6 15:04:34 2026 +0500
-
-    proto(p8.u2): host re-verify before integration (prototype, not for merge)
-    
-    `guard.run_verification` runs a verification without writing the receipt;
-    with `isolated` it runs under bwrap (read-only root, private TMPDIR tmpfs,
-    no network) and passes pytest an unlinked JUnit report. `run resume`
-    verifies on the host before integrating (`host_verification_failed`,
-    `isolation_unavailable`); `run drive` integrates on its own verifier's
-    receipt in memory. No existing test changes.
-    
-    Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-
 diff --git a/adapters/claude/README.md b/adapters/claude/README.md
 index ce5d32e..3ba55e8 100644
 --- a/adapters/claude/README.md
@@ -91,7 +76,7 @@ index 7e52d23..7eebf6c 100644
          else:
              raise run._error("unexpected_host_step", f"Cannot drive {action}.")
 diff --git a/scripts/lib/guard.py b/scripts/lib/guard.py
-index e06f7de..975c928 100644
+index e06f7de..3c2c384 100644
 --- a/scripts/lib/guard.py
 +++ b/scripts/lib/guard.py
 @@ -10,12 +10,14 @@ import os
@@ -111,7 +96,15 @@ index e06f7de..975c928 100644
  from datetime import UTC, datetime
  from pathlib import Path
  from typing import Any
-@@ -49,6 +51,7 @@ from .git_ops import (
+@@ -40,6 +42,7 @@ from .git_ops import (
+     LcbError,
+     compute_tree_hash,
+     crash_point,
++    git_dirs,
+     git_state_dir,
+     head_sha,
+     is_test_path,
+@@ -49,6 +52,7 @@ from .git_ops import (
      realpath_in_repo,
      repo_root,
      run_git,
@@ -119,7 +112,7 @@ index e06f7de..975c928 100644
      unstorable_error,
      unstorable_in_tree,
      untracked_placeholder_test,
-@@ -609,37 +612,62 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
+@@ -609,37 +613,143 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
      return EXIT_OK
  
  
@@ -137,9 +130,16 @@ index e06f7de..975c928 100644
 -        )
 -    # Validate --scope path safety if passed; scope does not have to exist for standalone verify.
 -    realpath_in_repo(root, args.scope)
-+# `run resume`'s own verification (P8.U2) runs in a Bubblewrap namespace: the whole file system read-only, a private
-+# tmpfs for TMPDIR and the byte-code and tool caches, no network, its own PID namespace, gone with lcb.
-+_NAMESPACE_CACHES = (("PYTHONPYCACHEPREFIX", "pycache"), ("RUFF_CACHE_DIR", "ruff-cache"), ("MYPY_CACHE_DIR", "mypy-cache"))
++# `run resume`'s own verification (P8.U2) runs in a Bubblewrap namespace that sees nothing of the host by default:
++# these system trees and /etc entries, the checkout, its git dirs and the verifier's own Python installation, all
++# read-only; a private tmpfs at /tmp; fresh /dev and /proc; no network, IPC or host PID; an allowlisted environment.
++_NS_TMP = "/tmp"
++_NS_SYSTEM = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32")
++_NS_ETC = ("alternatives", "ca-certificates", "group", "hosts", "ld.so.cache", "ld.so.conf", "ld.so.conf.d",
++           "localtime", "nsswitch.conf", "passwd", "pki", "ssl")
++_NS_ENV = ("PATH", "LANG", "LANGUAGE", "TZ")  # and every LC_* variable
++_NS_CACHES = {"PYTHONPYCACHEPREFIX": "/tmp/lcb-pycache", "RUFF_CACHE_DIR": "/tmp/lcb-ruff-cache",
++              "MYPY_CACHE_DIR": "/tmp/lcb-mypy-cache"}
  
 -    reply = None
 -    if getattr(args, "reply_stdin", False):
@@ -166,30 +166,103 @@ index e06f7de..975c928 100644
 +    )
 +
 +
-+def _host_namespace(root: Path, argv: list[str], private: str) -> list[str]:
++def _allowed_env(run_env: dict[str, str], **fixed: str) -> dict[str, str]:
++    """The environment a host verification gets: `_NS_ENV` and `LC_*` from lcb's, the pytest variables emptied,
++    then `fixed`. Everything else (tokens, sockets' addresses, PYTHONPATH, ...) is dropped."""
++    env = {k: v for k, v in run_env.items() if k in _NS_ENV or k.startswith("LC_")}
++    env.update(dict.fromkeys(_PYTEST_ENV_OVERRIDES, ""))
++    env.update(fixed)
++    return env
++
++
++def _verifier_executable(root: Path, cmd: list[str], path: str | None) -> Path:
++    """argv[0] as the namespace will run it, resolved on the host first so a missing one is `missing_binary`."""
++    name = cmd[0]
++    if "/" in name:
++        candidate = Path(name) if os.path.isabs(name) else root / name
++        found = str(candidate) if candidate.is_file() and os.access(candidate, os.X_OK) else None
++    else:
++        found = shutil.which(name, path=path)
++    if found is None:
++        raise LcbError(f"Verification executable not found: {name}", EXIT_MISSING_BINARY, code="missing_binary",
++                       details={"executable": name, "cmd": cmd})
++    return Path(os.path.abspath(found))
++
++
++def _python_trees(executable: Path) -> list[Path]:
++    """The installation an interpreter needs: its prefix and, for a virtualenv, the base `home` in `pyvenv.cfg`.
++    Only a directory that looks like a Python prefix counts, and never `/`, a home directory or one above it."""
++    homes = {Path(os.path.expanduser("~")).resolve()}
++    with suppress(KeyError, ImportError):
++        import pwd
++
++        homes.add(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve())
++    prefixes = [executable.parent.parent, executable.resolve().parent.parent]
++    cfg = executable.parent.parent / "pyvenv.cfg"
++    with suppress(OSError, UnicodeDecodeError):
++        for line in cfg.read_text(encoding="utf-8").splitlines():
++            key, _, value = line.partition("=")
++            if key.strip() == "home" and value.strip():
++                prefixes += [Path(value.strip()).parent, Path(value.strip()).resolve().parent]
++    trees = []
++    for prefix in dict.fromkeys(p.resolve() for p in prefixes):
++        if prefix == Path("/") or any(prefix == h or prefix in h.parents for h in homes):
++            continue
++        if (prefix / "pyvenv.cfg").is_file() or any((prefix / "lib").glob("python3*")):
++            trees.append(prefix)
++    return trees
++
++
++def _host_namespace(root: Path, argv: list[str], env: dict[str, str]) -> list[str]:
++    """The bwrap argv for `argv` (whose argv[0] is already absolute); probes the namespace with a no-op first."""
 +    bwrap = system_binary("bwrap")
 +    if bwrap is None:
 +        raise _isolation_unavailable("`bwrap` is not installed")
-+    command = [bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--ro-bind", "/", "/",
-+               "--dev", "/dev", "--proc", "/proc", "--tmpfs", private, "--chdir", str(root), "--"]
-+    probe = subprocess.run([*command, "true"], capture_output=True, check=False)
++    command = [bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
++               "--dev", "/dev", "--proc", "/proc", "--tmpfs", _NS_TMP]
++    covered = [Path(t) for t in _NS_SYSTEM]
++    for tree in _NS_SYSTEM:
++        if os.path.islink(tree):
++            command.extend(["--symlink", os.readlink(tree), tree])
++        elif os.path.isdir(tree):
++            command.extend(["--ro-bind", tree, tree])
++    for name in _NS_ETC:
++        entry = os.path.join("/etc", name)
++        if os.path.islink(entry):  # a link into /run stays dangling: /run is not there
++            command.extend(["--symlink", os.readlink(entry), entry])
++        elif os.path.exists(entry):
++            command.extend(["--ro-bind", entry, entry])
++    executable = Path(argv[0])
++    binds = [root, *(git_dirs(root) or ())[1:], *_python_trees(executable)]
++    for path in dict.fromkeys(Path(p) for p in binds):
++        if not any(path == c or c in path.parents for c in covered):
++            command.extend(["--ro-bind", str(path), str(path)])
++            covered.append(path)
++    if not any(c in executable.parents for c in covered):
++        command.extend(["--ro-bind", str(executable), str(executable)])
++    for key, value in env.items():
++        command.extend(["--setenv", key, value])
++    command.extend(["--chdir", str(root), "--"])
++    no_op = "/usr/bin/true" if os.path.exists("/usr/bin/true") else "/bin/true"
++    probe = subprocess.run([*command, no_op], env={}, stdin=subprocess.DEVNULL, capture_output=True, check=False)
 +    if probe.returncode:
 +        why = probe.stderr.decode(errors="replace").strip()[:200]
 +        raise _isolation_unavailable(f"`bwrap` cannot create the namespace here ({why})")
 +    return [*command, *argv]
 +
 +
-+@contextmanager
-+def _namespace_tmp(env: dict[str, str]) -> Iterator[str]:
-+    """An empty host directory that the namespace covers with its own tmpfs; yields the byte-code directory. TMPDIR
-+    and the caches point into it, so nothing outside the namespace can see or change what the run writes there."""
-+    private = Path(tempfile.mkdtemp(prefix="lcb-namespace-")).resolve()
++def _own_review_command(root: Path, cmd: list[str]) -> bool:
++    """`<this python> <this lcb.py> --repo <root> review ...`: lcb's own review, which runs candidate code only
++    through its own bwrap, so it runs as a host process (with the allowlisted environment) instead."""
++    if len(cmd) < 5 or cmd[2] != "--repo" or cmd[4] != "review":
++        return False
++    python = shutil.which(cmd[0])
 +    try:
-+        env["TMPDIR"] = str(private)
-+        env.update({key: str(private / name) for key, name in _NAMESPACE_CACHES})
-+        yield str(private / "pycache")
-+    finally:
-+        shutil.rmtree(private, ignore_errors=True)
++        return bool(python) and os.path.samefile(python, sys.executable) \
++            and os.path.samefile(cmd[1], Path(__file__).resolve().parents[1] / "lcb.py") \
++            and Path(cmd[3]).resolve() == root.resolve()
++    except OSError:
++        return False
 +
 +
 +@contextmanager
@@ -206,32 +279,55 @@ index e06f7de..975c928 100644
 +) -> tuple[dict[str, Any], bool]:
 +    """Run `cmd_list` as `verify` does and return its receipt and whether it is an empty oracle; write nothing.
 +
-+    `isolated` runs it in `_host_namespace` (`run resume`'s own verification, P8.U2): TMPDIR, byte-code and tool
-+    caches live in the namespace's private tmpfs, and pytest writes its JUnit report into a file with no name."""
++    `isolated` is `run resume`'s own verification (P8.U2): it runs in `_host_namespace` (lcb's own `review` as a
++    host process), with an allowlisted environment, stdin closed or the reply, and pytest writes its JUnit report
++    into a file with no name."""
      # The policy comes from git: the active scope's base_ref, else HEAD (unreadable scope -> HEAD).
      active_scope = read_active_scope(root)
      ref = policy_ref(active_scope or None)
-@@ -675,13 +703,18 @@ def _handle_verify(args: argparse.Namespace) -> int:
+@@ -675,22 +785,38 @@ def _handle_verify(args: argparse.Namespace) -> int:
      tests_executed: int | None = None
      report_error: str | None = None
      # Every runner gets a fresh bytecode directory outside the tree; only pytest also gets a report directory.
 -    with _fresh_pycache(root, run_env) as pycache, fresh_report_path(root) if is_pytest else nullcontext() as report:
-+    caches = _namespace_tmp(run_env) if isolated else _fresh_pycache(root, run_env)
++    namespace = isolated and not _own_review_command(root, cmd_list)
++    caches = nullcontext(_NS_CACHES["PYTHONPYCACHEPREFIX"]) if namespace else _fresh_pycache(root, run_env)
 +    reports = (_unlinked_report() if isolated else fresh_report_path(root)) if is_pytest else nullcontext()
 +    with caches as pycache, reports as report:
          run_argv = _pycache_argv(
              with_pytest_flags(cmd_list, report_args(report)) if report is not None else cmd_list, pycache
          )
++        launch: dict[str, Any] = {"env": run_env, "input": reply}
 +        if isolated:
-+            run_argv = _host_namespace(root, run_argv, run_env["TMPDIR"])
++            # Only fds 0-2 and the report's reach the run; stdin is the reply or /dev/null.
++            launch = {"pass_fds": (int(report.name),) if report is not None else (),  # /proc/self/fd/<n>
++                      **({"input": reply} if reply is not None else {"stdin": subprocess.DEVNULL})}
++            if namespace:
++                executable = _verifier_executable(root, cmd_list, run_env.get("PATH"))
++                env = _allowed_env(run_env, TMPDIR=_NS_TMP, HOME=_NS_TMP, **_NS_CACHES)
++                run_argv = _host_namespace(root, [str(executable), *run_argv[1:]], env)
++                launch["env"] = {}
++            else:
++                tmp = tempfile.gettempdir()
++                caches_env = {k: run_env[k] for k in _NS_CACHES if k in run_env}
++                launch["env"] = _allowed_env(run_env, TMPDIR=tmp, HOME=tmp, **caches_env)
          try:
              proc = subprocess.run(
                  run_argv,
-+                pass_fds=(int(report.name),) if isolated and report is not None else (),  # /proc/self/fd/<n>
                  cwd=str(root),
-                 env=run_env,
-                 input=reply,
-@@ -714,7 +747,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
+-                env=run_env,
+-                input=reply,
+                 shell=False,
+                 capture_output=True,
+                 text=True,
+                 encoding="utf-8",
+                 errors="replace",
+                 check=False,
++                **launch,
+             )
+         except FileNotFoundError as exc:
+             raise LcbError(
+@@ -714,7 +840,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
      finished_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
      post_tree_hash = compute_tree_hash(root, exclude_lcb=True)
      tree_mutated = post_tree_hash != pre_tree_hash
@@ -240,7 +336,7 @@ index e06f7de..975c928 100644
  
      # Empty oracle: a recognized runner that exits 0 without executing a test proves nothing.
      # A missing or unreadable report fails closed (and is an empty oracle when the command exited 0).
-@@ -746,7 +779,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
+@@ -746,7 +872,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
          "pre_tree_hash": pre_tree_hash,
          "post_tree_hash": post_tree_hash,
          "tree_mutated": bool(tree_mutated),
@@ -249,7 +345,7 @@ index e06f7de..975c928 100644
          "head_sha": current_head,
          "cwd": str(root),
          "started_at": started_at,
-@@ -757,9 +790,47 @@ def _handle_verify(args: argparse.Namespace) -> int:
+@@ -757,9 +883,47 @@ def _handle_verify(args: argparse.Namespace) -> int:
          "env_removed": env_removed,
          "output_tail": output_tail,
      }
@@ -298,7 +394,7 @@ index e06f7de..975c928 100644
      crash_point("verify-before-receipt")
      write_state_file(root, receipt_rel, json.dumps(receipt, indent=2) + "\n")
  
-@@ -797,12 +868,12 @@ def _handle_verify(args: argparse.Namespace) -> int:
+@@ -797,12 +961,12 @@ def _handle_verify(args: argparse.Namespace) -> int:
          )
  
      payload = {

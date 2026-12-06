@@ -40,15 +40,17 @@ IDENTITY = {"GIT_AUTHOR_NAME": "LCB", "GIT_AUTHOR_EMAIL": "lcb@localhost",
 SENTENCES = [
     "Every command that reads a run checkpoint (`run status`, `run resume`, `run drive` and a resumed "
     "`project build`) checks its `state.json` against `schemas/run.schema.json` with "
-    "`[scripts/lib/schema_check.py:first_failure]` before anything else; a checkpoint that is not one strict JSON "
+    "`[scripts/lib/schema_check.py:first_failure]` before it acts on that state; a checkpoint that is not one strict "
+    "JSON "
     "document in UTF-8, does not match, or names another run in `run_id` is exit 3 `invalid_run_state` with the JSON "
     "pointer of the first failure in `details.pointer`, and nothing is written.",
     "`[scripts/lib/schema_check.py:check_schema]` refuses a schema that uses any keyword outside "
     "`[scripts/lib/schema_check.py:KEYWORDS]` and `[scripts/lib/schema_check.py:ANNOTATIONS]` before it looks at "
     "a checkpoint: at load time that is exit 1 `run_schema_unsupported`, and `validate` reports the same code.",
-    "`run start` refuses a plan whose first checkpoint would not match (exit 2 `invalid_run_plan`), and "
-    "`[scripts/lib/run.py:_save]` refuses to save any other checkpoint that does not match (exit 3 "
-    "`unsavable_run_state`), so lcb never writes a checkpoint it would refuse to read.",
+    "`run start` refuses a plan whose first checkpoint would not read back (exit 2 `invalid_run_plan`), and "
+    "`[scripts/lib/run.py:_save]` reads the exact text of every other checkpoint back as a reader would and refuses "
+    "one that would not read back (exit 3 `unsavable_run_state`) before it writes any Git object, so lcb never "
+    "publishes a checkpoint it would refuse to read.",
 ]
 
 def _schema() -> dict[str, Any]:
@@ -59,6 +61,11 @@ def _git(repo: Path, *args: str, data: bytes | None = None, env: dict[str, str] 
     proc = subprocess.run(["git", "-C", str(repo), *args], input=data, capture_output=True, check=True,
                           env={**h.clean_env(repo.parent / "home"), **(env or {})})
     return proc.stdout.decode().strip()
+
+
+def _git_bytes(repo: Path, *args: str) -> bytes:
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=True,
+                          env=h.clean_env(repo.parent / "home")).stdout
 
 
 def _plant(repo: Path, data: bytes, *, name: str = "state.json") -> str:
@@ -343,15 +350,30 @@ def test_run_start_writes_only_a_checkpoint_run_status_reads(tmp_path: Path, var
     assert rc == 2 and out["code"] == "run_not_found", out
 
 
-def test_lcb_refuses_to_save_a_checkpoint_it_would_refuse_to_read(bases: dict[str, Path], tmp_path: Path) -> None:
-    """`run._save` checks the state before it writes a single object."""
+SAVE_CASES: list[tuple[str, Callable[[dict[str, Any]], Any], str, str | None, str]] = [
+    ("a schema failure", lambda s: s["claim"].update(worker=" "), "/claim/worker", "pattern",
+     "`/claim/worker` does not match \\S (pattern)"),
+    ("an infinite number", lambda s: s.update(remaining_budget=float("inf")), "", None,
+     "state.json holds Infinity, which is not JSON"),
+    ("a lone surrogate", lambda s: s["plan"].update(goal="x\ud800"), "", None, "state.json is not UTF-8 text (byte "),
+    ("another run", lambda s: s.update(run_id="other"), "/run_id", None, "`/run_id` names run other, not default"),
+]
+
+
+@pytest.mark.parametrize(("change", "pointer", "keyword", "problem"), [c[1:] for c in SAVE_CASES],
+                         ids=[c[0] for c in SAVE_CASES])
+def test_lcb_refuses_to_save_a_checkpoint_it_would_refuse_to_read(
+        bases: dict[str, Path], tmp_path: Path, change: Callable[[dict[str, Any]], Any], pointer: str,
+        keyword: str | None, problem: str) -> None:
+    """`run._save` reads back the exact text it would write to journal `default`, as `run status` would, before it
+    writes a single object; the problem is the one the reader would name."""
     from lib import run
     from lib.git_ops import LcbError, forget_git_dirs
 
     repo = _copy(bases, "build", tmp_path)
     old = h.rev(repo, h.JOURNAL)
     state = _state(repo)
-    state["claim"]["worker"] = " "
+    change(state)
     before = _written(repo)
     forget_git_dirs()
     try:
@@ -360,8 +382,52 @@ def test_lcb_refuses_to_save_a_checkpoint_it_would_refuse_to_read(bases: dict[st
     finally:
         forget_git_dirs()
     assert (exc.value.code, exc.value.exit_code) == ("unsavable_run_state", 3), exc.value
-    assert exc.value.details == {"pointer": "/claim/worker", "keyword": "pattern"}
+    assert exc.value.details == {"pointer": pointer, "keyword": keyword}
+    prefix = "lcb would save a run checkpoint that it would refuse to read: "
+    suffix = "; it saved nothing. Next: stop and report this as an lcb defect."
+    message = str(exc.value)
+    assert message.startswith(prefix + problem) and message.endswith(suffix), message
     assert _written(repo) == before
+
+
+def _huge_tokens(host: h.FakeOpenCode) -> None:
+    """Make the fake server's assistant message carry `"tokens": {"input": 1e400}`: valid JSON, read by Python as
+    infinity."""
+    def reply(self: Any, payload: Any) -> None:
+        for item in payload["data"] if isinstance(payload.get("data"), list) else []:
+            if item.get("type") == "assistant":
+                item["tokens"] = {"input": "HUGE"}
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(payload).replace('"HUGE"', "1e400").encode())
+
+    host.server.RequestHandlerClass.reply = reply  # type: ignore[attr-defined]
+
+
+def test_a_drive_stops_before_it_publishes_a_checkpoint_it_could_not_read(tmp_path: Path) -> None:
+    """OpenCode answers with `1e400` in `tokens`. `run drive` stops with `unsavable_run_state` instead of publishing
+    `Infinity`; the journal keeps the last checkpoint it published, and the next `run status` reads it."""
+    from lib import schema_check
+
+    host = h.FakeOpenCode()
+    _huge_tokens(host)
+    with host.running():
+        repo = h.make_repo(tmp_path, with_policy=h.review_policy())
+        rc, out = h.lcb(repo, "run", "start", "--plan", str(h.review_plan(tmp_path / "review.json", host.url)))
+        assert rc == 0, out
+        rc, out = h.drive(repo, "--wait-seconds", "20")
+        assert host.options["prompt_posts"] == 1, "the prompt reached the host"
+    assert (rc, out["code"], out["details"]) == (3, "unsavable_run_state", {"pointer": "", "keyword": None}), out
+    assert out["error"] == ("lcb would save a run checkpoint that it would refuse to read: state.json holds Infinity, "
+                            "which is not JSON; it saved nothing. Next: stop and report this as an lcb defect.")
+    for sha in _checkpoints(repo):
+        data = _git_bytes(repo, "show", f"{sha}:state.json")
+        assert b"Infinity" not in data, sha
+        jsonschema.validate(schema_check.load_json(data), _schema())
+    rc, out = h.lcb(repo, "run", "status")
+    assert rc in (0, 4) and "code" not in out, out
+    assert out["next"]["action"] == "dispatch" and out["run"]["claim"]["attempts"][-1]["status"] == "pending", out
+    assert "tokens" not in out["run"]["claim"]["attempts"][-1], out
 
 
 def test_a_checkpoint_of_another_run_is_refused(bases: dict[str, Path], tmp_path: Path) -> None:
@@ -417,6 +483,8 @@ DECODE_CASES: list[tuple[str, Callable[[dict[str, Any]], bytes], str]] = [
      "state.json holds NaN, which is not JSON"),
     ("Infinity", lambda s: json.dumps({**s, "remaining_budget": float("-inf")}).encode(),
      "state.json holds -Infinity, which is not JSON"),
+    ("a number beyond a double", lambda s: json.dumps({**s, "remaining_budget": "N"}).replace('"N"', "1e400").encode(),
+     "state.json holds a number beyond the range of a double"),
     ("a lone surrogate", lambda s: json.dumps({**s, "stop_reason": "x\ud800"}).encode(),
      "state.json holds a lone surrogate (U+D800), so it is not UTF-8 text"),
     ("deep nesting", lambda s: b"[" * 200_000 + b"]" * 200_000, "state.json nests too deeply"),
@@ -501,6 +569,15 @@ def test_run_start_on_an_existing_run_is_still_run_exists(bases: dict[str, Path]
     (tmp_path / "plan.json").write_text(json.dumps(h.PLAN), encoding="utf-8")
     rc, out = h.lcb(repo, "run", "start", "--plan", str(tmp_path / "plan.json"))
     assert rc == 3 and out["code"] == "run_exists", out
+    assert h.rev(repo, h.JOURNAL) == commit
+
+
+def test_json_white_space_around_the_document_still_reads(bases: dict[str, Path], tmp_path: Path) -> None:
+    """RFC 8259 allows space, tab, line feed and carriage return before and after the value."""
+    repo = _copy(bases, "build", tmp_path)
+    commit = _plant(repo, b" \t\r\n" + json.dumps(_state(repo), indent=1).encode() + b"\n \t\r")
+    rc, out = h.lcb(repo, "run", "status")
+    assert rc == 0 and "code" not in out and out["run"]["claim"]["task"] == "second", out
     assert h.rev(repo, h.JOURNAL) == commit
 
 

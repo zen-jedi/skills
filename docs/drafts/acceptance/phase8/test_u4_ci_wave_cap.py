@@ -22,11 +22,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "phase0"))
 from p0_helpers import LCB_ROOT, PYTEST_CMD, git, lcb, make_repo, policy, violation_codes, write  # noqa: E402
 
 SENTENCE = (
-    "Without a scope, `guard --mode ci` caps non-test files per wave: each path of the final change "
-    "counts against the cap of 10 of every wave commit that changed it (a commit with at most one parent "
-    "and exactly one `LCB-Wave` trailer, whose token is 32 lowercase hex digits and is on no other "
-    "commit), and every other path against one shared cap of 10; anyone can write the trailer, so this "
-    "bounds each wave's share of the final change, not the pull request."
+    "Without a scope, `guard --mode ci` caps non-test files per wave. A wave is a commit between the base "
+    "and `HEAD` with at most one parent and exactly one `LCB-Wave` trailer, whose token is 32 lowercase "
+    "hex digits and is the only `LCB-Wave` value of no other commit there; commits that share a token "
+    "this way are not waves. Each path left in the final change counts against the cap of 10 of every "
+    "wave whose commit changed it, and against one shared cap of 10 when a commit with at most one parent "
+    "that is not a wave changed it, when it has an uncommitted change, or when no commit with at most one "
+    "parent changed it; anyone can write the trailer, so this bounds each wave's share of the final "
+    "change, not the pull request."
 )
 REST = {"token": None, "commit": None}
 KEYS = {
@@ -582,9 +585,13 @@ def test_with_a_policy_the_waves_and_the_policy_both_apply(tmp_path: Path) -> No
     rc, out = ci(repo, sha)
     assert rc == 0 and out["violations"] == [] and out["policy_ref"] == sha, out
     assert out["waves"] == [wave(T1, c1, files("a", 6)), wave(T2, c2, files("b", 6)), rest([])]
-    commit(repo, ["migrations/002.sql"], T3)
+    c3 = commit(repo, ["migrations/002.sql"], T3)
     rc, out = ci(repo, sha)
     assert rc == 3 and violation_codes(out) == {"protected_path_modified"}, out
+    assert out["waves"][-1] == rest([]) and out["waves"][2]["commit"] == c3, out
+    out.pop("_stderr")
+    # The policy brings its approval keys and P8.U3 `test_audit`; this unit adds only `waves`.
+    assert KEYS <= set(out) and set(out) - KEYS <= {"approval_request", "approval", "approval_rejected", "test_audit"}
 
 
 def test_a_scope_keeps_one_cap_for_the_whole_diff(base: tuple[Path, str]) -> None:
@@ -625,6 +632,8 @@ def test_result_keys_and_schema(base: tuple[Path, str]) -> None:
     schema = json.loads((LCB_ROOT / "schemas" / "guard_result.schema.json").read_text(encoding="utf-8"))
     jsonschema.validate(out, schema)
     waves_schema = schema["properties"]["waves"]
+    count_schema = waves_schema["items"]["properties"]["nontest_count"]
+    assert count_schema.get("minimum") == 0 and not {"maximum", "exclusiveMaximum"} & set(count_schema), count_schema
     for broken in ([{"token": "x", "commit": None, "nontest_count": 0, "nontest_files": []}],
                    [{"token": None, "commit": None, "nontest_count": -1, "nontest_files": []}],
                    [{"token": None, "commit": None, "nontest_files": []}]):
@@ -632,13 +641,14 @@ def test_result_keys_and_schema(base: tuple[Path, str]) -> None:
             jsonschema.validate(broken, waves_schema)
 
 
+@pytest.mark.parametrize("n", [11, 12])
 @pytest.mark.parametrize("trailer", [T1, None], ids=["wave", "shared"])
-def test_over_cap_results_validate(base: tuple[Path, str], trailer: str | None) -> None:
+def test_over_cap_results_validate(base: tuple[Path, str], trailer: str | None, n: int) -> None:
     jsonschema = pytest.importorskip("jsonschema")
     repo, sha = base
-    commit(repo, files("a", 11), *([trailer] if trailer else []))
+    commit(repo, files("a", n), *([trailer] if trailer else []))
     rc, out = ci(repo, sha)
-    assert rc == 3 and [w["nontest_count"] for w in out["waves"]] == ([11, 0] if trailer else [11]), out
+    assert rc == 3 and [w["nontest_count"] for w in out["waves"]] == ([n, 0] if trailer else [n]), out
     out.pop("_stderr")
     schema = json.loads((LCB_ROOT / "schemas" / "guard_result.schema.json").read_text(encoding="utf-8"))
     jsonschema.validate(out, schema)

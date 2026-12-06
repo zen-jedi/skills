@@ -1,5 +1,5 @@
 diff --git a/scripts/lib/README.md b/scripts/lib/README.md
-index 9ce78c6..86f663b 100644
+index 9ce78c6..661e1d0 100644
 --- a/scripts/lib/README.md
 +++ b/scripts/lib/README.md
 @@ -42,7 +42,7 @@
@@ -7,7 +7,7 @@ index 9ce78c6..86f663b 100644
    - Extension constants & symbol extractors: `[scripts/lib/ground.py:PY_EXTENSIONS]`, `[scripts/lib/ground.py:TS_EXTENSIONS]`, `[scripts/lib/ground.py:TSX_EXTENSIONS]`, `[scripts/lib/ground.py:MD_EXTENSIONS]`, `[scripts/lib/ground.py:JSON_EXTENSIONS]`, `[scripts/lib/ground.py:SOURCE_EXTENSIONS]`, `[scripts/lib/ground.py:SymbolEntry]`, `[scripts/lib/ground.py:TsToken]`, `[scripts/lib/ground.py:_TsLexer]`, `[scripts/lib/ground.py:_TsParser]`, `[scripts/lib/ground.py:_extract_python_symbols]`, `[scripts/lib/ground.py:_extract_ts_symbols]`, `[scripts/lib/ground.py:_extract_markdown_headings]`, `[scripts/lib/ground.py:_extract_json_symbols]`, `[scripts/lib/ground.py:_extract_regex_fallback_symbols]`, `[scripts/lib/ground.py:_extract_symbols_for_text]`, `[scripts/lib/ground.py:_parse_citation]`, `[scripts/lib/ground.py:_ground_citation]`, `[scripts/lib/ground.py:_check_diff_drift]`, `[scripts/lib/ground.py:_check_markdown_links]`, and `tsc` runner helpers (`[scripts/lib/ground.py:_discover_tsc_projects]`, `[scripts/lib/ground.py:_run_tsc_projects]`).
  - **Trusted refs (`git_ops.py`):** Journal and project base lookups read a direct object ID from the per-worktree loose file. An exact entry in the common `packed-refs` file, even with the same ID, stops the lookup with `run_changed`. A project whose only base is the legacy `refs/lcb/project-base` needs host migration. `run`, `project` and `sandbox-profile` require files-backed ref storage, and new projects explicitly request it from Git. The check reads `extensions.refStorage` at the work tree's top, so a `--repo` below it that is missing or not a directory reads the same config; a config git cannot read is `unsafe_git_config`, never `unsupported_ref_storage`.
 -- **Durable runs (`run.py`):** `run start/status/resume` keep one checkpoint per worktree and id at `refs/worktree/lcb-runs/<id>`: a commit whose tree holds only `state.json` (`schemas/run.schema.json`), whose first parent is the integrated tip. `[scripts/lib/run.py:_next]` derives exactly one next step (`claim`, `commit`, `verify`, `integrate`, `wait`, `done` or `stop`) from the state, `HEAD`, the live tree, the index, the policy, the scope and `.lcb/verify_receipt.json`; `[scripts/lib/run.py:_status]` maps it to `running`, `waiting_for_input`, `partial`, `failed` or `accepted` each time (never stored). `[scripts/lib/run.py:_save]` publishes with one `git update-ref --stdin` transaction that verifies the branch and the old checkpoint (`run_changed` on a lost race). `run status` never writes.
-+- **Durable runs (`run.py`):** `run start/status/resume` keep one checkpoint per worktree and id at `refs/worktree/lcb-runs/<id>`: a commit whose tree holds only `state.json` (`schemas/run.schema.json`), whose first parent is the integrated tip. `[scripts/lib/run.py:_next]` derives exactly one next step (`claim`, `commit`, `verify`, `integrate`, `wait`, `done` or `stop`) from the state, `HEAD`, the live tree, the index, the policy, the scope and `.lcb/verify_receipt.json`; `[scripts/lib/run.py:_status]` maps it to `running`, `waiting_for_input`, `partial`, `failed` or `accepted` each time (never stored). `[scripts/lib/run.py:_save]` publishes with one `git update-ref --stdin` transaction that verifies the branch and the old checkpoint (`run_changed` on a lost race). `run status` never writes. Every command that reads a run checkpoint (`run status`, `run resume`, `run drive` and a resumed `project build`) checks its `state.json` against `schemas/run.schema.json` with `[scripts/lib/schema_check.py:first_failure]` before anything else; a checkpoint that is not one strict JSON document in UTF-8, does not match, or names another run in `run_id` is exit 3 `invalid_run_state` with the JSON pointer of the first failure in `details.pointer`, and nothing is written. `[scripts/lib/schema_check.py:check_schema]` refuses a schema that uses any keyword outside `[scripts/lib/schema_check.py:KEYWORDS]` and `[scripts/lib/schema_check.py:ANNOTATIONS]` before it looks at a checkpoint: at load time that is exit 1 `run_schema_unsupported`, and `validate` reports the same code. `run start` refuses a plan whose first checkpoint would not match (exit 2 `invalid_run_plan`), and `[scripts/lib/run.py:_save]` refuses to save any other checkpoint that does not match (exit 3 `unsavable_run_state`), so lcb never writes a checkpoint it would refuse to read.
++- **Durable runs (`run.py`):** `run start/status/resume` keep one checkpoint per worktree and id at `refs/worktree/lcb-runs/<id>`: a commit whose tree holds only `state.json` (`schemas/run.schema.json`), whose first parent is the integrated tip. `[scripts/lib/run.py:_next]` derives exactly one next step (`claim`, `commit`, `verify`, `integrate`, `wait`, `done` or `stop`) from the state, `HEAD`, the live tree, the index, the policy, the scope and `.lcb/verify_receipt.json`; `[scripts/lib/run.py:_status]` maps it to `running`, `waiting_for_input`, `partial`, `failed` or `accepted` each time (never stored). `[scripts/lib/run.py:_save]` publishes with one `git update-ref --stdin` transaction that verifies the branch and the old checkpoint (`run_changed` on a lost race). `run status` never writes. Every command that reads a run checkpoint (`run status`, `run resume`, `run drive` and a resumed `project build`) checks its `state.json` against `schemas/run.schema.json` with `[scripts/lib/schema_check.py:first_failure]` before it acts on that state; a checkpoint that is not one strict JSON document in UTF-8, does not match, or names another run in `run_id` is exit 3 `invalid_run_state` with the JSON pointer of the first failure in `details.pointer`, and nothing is written. `[scripts/lib/schema_check.py:check_schema]` refuses a schema that uses any keyword outside `[scripts/lib/schema_check.py:KEYWORDS]` and `[scripts/lib/schema_check.py:ANNOTATIONS]` before it looks at a checkpoint: at load time that is exit 1 `run_schema_unsupported`, and `validate` reports the same code. `run start` refuses a plan whose first checkpoint would not read back (exit 2 `invalid_run_plan`), and `[scripts/lib/run.py:_save]` reads the exact text of every other checkpoint back as a reader would and refuses one that would not read back (exit 3 `unsavable_run_state`) before it writes any Git object, so lcb never publishes a checkpoint it would refuse to read.
  - **Next commands, denied journal writes and argument files.** `run status` and `run resume` add `next_command`, the exact shell command for the next step, when `[scripts/lib/run.py:next_command]` can build one; it is printed only, never stored in the journal and never inside `next`. For an OpenCode plan it is `run drive --id <id>` for every step in `[scripts/lib/run.py:HOSTED_ACTIONS]`; otherwise it is `run resume --id <id> --worker <worker>` for a claim (only when the call was given `--worker`), `run resume --id <id> --token <token>` for an integration and `verify -- <argv>` for a verification. It is absent for any other step, and whenever `[scripts/lib/run.py:command_prefix]` finds lcb's path or the repository's unsafe to paste unquoted.
    When the `update-ref` in `[scripts/lib/run.py:_save]` fails and `[scripts/lib/git_ops.py:ref_write_denied]` finds the ref's nearest existing directory on a read-only mount (`EROFS`) or not writable by this process (`EACCES`), `[scripts/lib/run.py:JournalDenied]` exits 3 `journal_denied` instead of `run_changed`, and the journal is unchanged. Its message names the command to repeat outside the sandbox when there is one (`next_command`, `run resume --id <id>` for a manual verification, `[scripts/lib/run.py:drive_command]` for `run drive`, the full command for `project build`), and for `run drive` and `project build` it says to use a host shell.
    `run start --plan` and the `--brief` of every `project` subcommand are read with `[scripts/lib/git_ops.py:read_argument_file]`: a regular file with one link and at most `[scripts/lib/git_ops.py:ARGUMENT_FILE_LIMIT]` bytes, opened with `O_NOFOLLOW | O_NONBLOCK`, checked again with `fstat`, and decoded as UTF-8. `[scripts/lib/git_ops.py:parse_argument_json]` parses the plan, and a brief that is not the installed records CLI brief. Any failure exits 2 with the command's code (`invalid_run_plan`, `invalid_project_brief`), and the message names the path and the reason, never a byte of the file.
@@ -52,7 +52,7 @@ index 5063cb7..84ab0e0 100644
      ok = len(errors) == 0
      return {
 diff --git a/scripts/lib/run.py b/scripts/lib/run.py
-index 2bc9f11..a1aea01 100644
+index 2bc9f11..680ed90 100644
 --- a/scripts/lib/run.py
 +++ b/scripts/lib/run.py
 @@ -13,9 +13,10 @@ from graphlib import CycleError, TopologicalSorter
@@ -86,21 +86,23 @@ index 2bc9f11..a1aea01 100644
                  )
              )
              or not opencode.valid_server(host["server"])
-@@ -188,6 +192,13 @@ def _save(root, ref, old, state, branch, observed_head):
+@@ -188,7 +192,14 @@ def _save(root, ref, old, state, branch, observed_head):
      # One published ref. Its commit contains the journal and keeps the integrated
      # source commit reachable as its first parent. A killed writer can leave loose
      # objects, but cannot publish either half of the transition independently.
-+    # lcb never writes a checkpoint that its own read would refuse.
-+    failure = schema_check.first_failure(state, _run_schema())
+-    blob = run_git(root, ["hash-object", "-w", "--stdin"], stdin=_encoded(state), check=True).stdout.strip()
++    # lcb never publishes a checkpoint that its own read would refuse: the exact text is read back first.
++    text, failure = _checkpoint(state, ref.rsplit("/", 1)[-1])
 +    if failure:
-+        pointer, keyword, text = failure
-+        raise LcbError(f"lcb would save a run checkpoint that does not match schemas/run.schema.json: `{pointer}` "
-+                       f"{text} ({keyword}); it saved nothing. Next: stop and report this as an lcb defect.",
-+                       EXIT_POLICY_FAIL, code="unsavable_run_state", details={"pointer": pointer, "keyword": keyword})
-     blob = run_git(root, ["hash-object", "-w", "--stdin"], stdin=_encoded(state), check=True).stdout.strip()
++        pointer, keyword, problem = failure
++        raise LcbError(f"lcb would save a run checkpoint that it would refuse to read: {problem}; it saved nothing. "
++                       "Next: stop and report this as an lcb defect.", EXIT_POLICY_FAIL, code="unsavable_run_state",
++                       details={"pointer": pointer, "keyword": keyword})
++    blob = run_git(root, ["hash-object", "-w", "--stdin"], stdin=text, check=True).stdout.strip()
      tree = run_git(root, ["mktree"], stdin=f"100644 blob {blob}\tstate.json\n", check=True).stdout.strip()
      parents = []
-@@ -218,6 +229,48 @@ def _save(root, ref, old, state, branch, observed_head):
+     candidate = (state["claim"] or {}).get("candidate", {}).get("revision")
+@@ -218,6 +229,71 @@ def _save(root, ref, old, state, branch, observed_head):
      crash_point("run-after-publish")
  
  
@@ -112,6 +114,31 @@ index 2bc9f11..a1aea01 100644
 +        raise LcbError(f"lcb cannot use {RUN_SCHEMA} to check run checkpoints: {exc}. Next: reinstall lcb.",
 +                       EXIT_INTERNAL, code="run_schema_unsupported") from None
 +    return schema
++
++
++def _problem(pointer: str, keyword: str, message: str) -> str:
++    return f"{f'`{pointer}`' if pointer else 'the checkpoint'} {message} ({keyword})"
++
++
++def _checkpoint(state: Any, run_id: str) -> tuple[str, tuple[str, str | None, str] | None]:
++    """The text `_save` writes for `state`, and `(pointer, keyword, problem)` for the first thing `_load` would refuse
++    in exactly that text read back from journal `run_id`, or `None`."""
++    try:
++        text = _encoded(state)
++        # A lone surrogate becomes bytes that are not UTF-8, as it would reach the blob; the reader names it.
++        state = schema_check.load_json(text.encode("utf-8", "surrogatepass"))
++    except RecursionError:
++        return "", ("", None, "state.json nests too deeply")
++    except TypeError:
++        return "", ("", None, "state.json is not JSON")
++    except ValueError as exc:
++        return "", ("", None, f"state.json {exc}")
++    failure = schema_check.first_failure(state, _run_schema())
++    if failure:
++        return text, (failure[0], failure[1], _problem(*failure))
++    if state.get("run_id") != run_id:
++        return text, ("/run_id", None, f"`/run_id` names run {state.get('run_id')}, not {run_id}")
++    return text, None
 +
 +
 +def _invalid_state(run_id: str, ref: str, old: str, problem: str, pointer: str = "",
@@ -138,9 +165,7 @@ index 2bc9f11..a1aea01 100644
 +        raise _error("unsupported_run_version", "Unsupported run state version.")
 +    failure = schema_check.first_failure(state, schema)
 +    if failure:
-+        pointer, keyword, text = failure
-+        subject = f"`{pointer}`" if pointer else "the checkpoint"
-+        raise _invalid_state(run_id, ref, old, f"{subject} {text} ({keyword})", pointer, keyword)
++        raise _invalid_state(run_id, ref, old, _problem(*failure), failure[0], failure[1])
 +    if state["run_id"] != run_id:
 +        raise _invalid_state(run_id, ref, old, f"`/run_id` names run {state['run_id']}, not {run_id}", "/run_id")
 +    return state
@@ -149,20 +174,21 @@ index 2bc9f11..a1aea01 100644
  def _receipt(root: Path):
      path = root / ".lcb" / "verify_receipt.json"
      if path.parent.is_symlink():
-@@ -397,6 +450,12 @@ def transition(args: argparse.Namespace, *, plan_data=None):
+@@ -397,6 +473,13 @@ def transition(args: argparse.Namespace, *, plan_data=None):
              "completed": {},
              "stop_reason": None,
          }
-+        # The plan is the only input here: what the schema refuses is refused as a plan, before anything is written.
-+        failure = schema_check.first_failure(state, _run_schema())
++        # The plan is the only input here: a first checkpoint lcb would refuse to read back is refused as a plan,
++        # before anything is written.
++        failure = _checkpoint(state, args.id)[1]
 +        if failure:
-+            pointer, keyword, text = failure
-+            raise LcbError(f"The run plan does not match schemas/run.schema.json: `{pointer}` {text} ({keyword}).",
++            pointer, keyword, problem = failure
++            raise LcbError(f"The run plan gives a first checkpoint lcb would refuse to read: {problem}.",
 +                           EXIT_CLI_ERROR, code="invalid_run_plan", details={"pointer": pointer, "keyword": keyword})
          if plan["mode"] == "build" and "opencode" in plan:
              from .build import baseline
  
-@@ -405,9 +464,7 @@ def transition(args: argparse.Namespace, *, plan_data=None):
+@@ -405,9 +488,7 @@ def transition(args: argparse.Namespace, *, plan_data=None):
      else:
          if old is None:
              raise LcbError("No run with this ID in this worktree.", EXIT_CLI_ERROR, code="run_not_found")
@@ -175,10 +201,10 @@ index 2bc9f11..a1aea01 100644
      # The command that repeats this one, computed before the step changes the state: a denied write names it.
 diff --git a/scripts/lib/schema_check.py b/scripts/lib/schema_check.py
 new file mode 100644
-index 0000000..9125ea5
+index 0000000..15eba97
 --- /dev/null
 +++ b/scripts/lib/schema_check.py
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,326 @@
 +"""A stdlib JSON Schema 2020-12 validator for exactly the keywords lcb's run checkpoint schema uses.
 +
 +`check_schema` refuses a schema with any other keyword before an instance is looked at, so nothing is skipped.
@@ -193,6 +219,7 @@ index 0000000..9125ea5
 +from __future__ import annotations
 +
 +import json
++import math
 +import re
 +from collections.abc import Iterator
 +from typing import Any
@@ -461,11 +488,18 @@ index 0000000..9125ea5
 +
 +
 +def load_json(data: bytes) -> Any:
-+    """One JSON document (RFC 8259) in UTF-8, or `ValueError` with the reason: no NaN or Infinity, no repeated
-+    member name, no lone surrogate escape (it has no UTF-8 form, so it could not be written back as it was)."""
++    """One JSON document (RFC 8259) in UTF-8, or `ValueError` with the reason: no NaN or Infinity, no number beyond
++    a double (Python would read `1e400` as infinity and write it back as `Infinity`), no repeated member name, no lone
++    surrogate escape (it has no UTF-8 form, so it could not be written back as it was)."""
 +
 +    def constant(name: str) -> Any:
 +        raise ValueError(f"holds {name}, which is not JSON")
++
++    def number(literal: str) -> float:
++        value = float(literal)
++        if not math.isfinite(value):
++            raise ValueError("holds a number beyond the range of a double")
++        return value
 +
 +    def members(pairs: list[tuple[str, Any]]) -> dict:
 +        result: dict = {}
@@ -480,7 +514,7 @@ index 0000000..9125ea5
 +    except UnicodeDecodeError as exc:
 +        raise ValueError(f"is not UTF-8 text (byte {exc.start})") from None
 +    try:
-+        value = json.loads(text, parse_constant=constant, object_pairs_hook=members)
++        value = json.loads(text, parse_constant=constant, parse_float=number, object_pairs_hook=members)
 +    except RecursionError:
 +        raise ValueError("nests too deeply") from None
 +    except json.JSONDecodeError as exc:

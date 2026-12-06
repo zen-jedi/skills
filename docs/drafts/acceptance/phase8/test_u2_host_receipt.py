@@ -1,4 +1,4 @@
-"""P8.U2: integration trusts only a receipt the host produced. See docs/specs/phase-8.md.
+"""P8.U2: integration trusts only a receipt the host produced. See docs/drafts/phase8/unit-u2.md (draft).
 
 `run resume` runs the task's verification itself, in a Bubblewrap namespace, before it integrates a wave; `run drive`
 integrates only on the verification it ran in the same invocation. `.lcb/verify_receipt.json` is only a hint.
@@ -8,9 +8,11 @@ The namespace cases skip, with a reason, where `bwrap` cannot create a user name
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import pwd
 import secrets
 import shutil
 import socket
@@ -30,25 +32,44 @@ sys.path.insert(0, str(h.LCB.parent))
 
 from lib import coordinator  # noqa: E402
 
-GATE = "LCB_P8_GATE"  # read by VERIFY: `shut` fails it, `probe` makes it try to write and to connect
-PORT = "LCB_P8_PORT"
+# VERIFY reads a gate from `.git/lcb-p8-gate`: the git dir is visible to the verifier and outside the tree hash, so
+# the test can change it between the agent's `verify` and lcb's own run (lcb passes no variable of its own through).
+# `shut` fails the verifier; a JSON `probe` makes it try to write, connect and read, printing each result.
+GATE = ".git/lcb-p8-gate"
+CANARY = "LCB_P8_CANARY"  # set in lcb's environment; the verifier prints whether it sees it
 VERIFY = [h.PY, "-c", """\
-import errno, os, socket
+import errno, json, os, socket, sys
 from pathlib import Path
-gate = os.environ.get('LCB_P8_GATE', '')
-if gate == 'probe':
+gate = Path('.git/lcb-p8-gate').read_text() if Path('.git/lcb-p8-gate').exists() else ''
+def code(exc):
+    return errno.errorcode.get(exc.errno or 0, type(exc).__name__)
+if gate.startswith('{'):
+    probe = json.loads(gate)
     for name, path in (('checkout', 'escape.txt'), ('git', '.git/escape'), ('lcb', '.lcb/escape'),
-                       ('home', os.path.join(os.environ['HOME'], 'escape'))):
+                       ('home', os.path.join(probe['home'], 'escape'))):
         try:
             Path(path).write_text('x')
             print(name + ':written')
         except OSError as exc:
-            print(name + ':' + errno.errorcode.get(exc.errno, str(exc.errno)))
+            print(name + ':' + code(exc))
     try:
-        socket.create_connection(('127.0.0.1', int(os.environ['LCB_P8_PORT'])), timeout=5).close()
+        socket.create_connection(('127.0.0.1', probe['port']), timeout=5).close()
         print('net:connected')
     except OSError as exc:
-        print('net:' + errno.errorcode.get(exc.errno or 0, type(exc).__name__))
+        print('net:' + code(exc))
+    for name, path in probe['sockets'].items():
+        client = socket.socket(socket.AF_UNIX)
+        try:
+            client.connect(path)
+            print(name + ':connected')
+        except OSError as exc:
+            print(name + ':' + code(exc))
+        finally:
+            client.close()
+    print('canary:' + str(os.environ.get('LCB_P8_CANARY')))
+    print('stdin:' + json.dumps(sys.stdin.read()))
+    real = probe['realhome']
+    print('realhome:' + json.dumps(sorted(os.listdir(real)) if os.path.isdir(real) else None))
 assert gate != 'shut', 'the gate is shut'
 assert Path('value').read_text() == 'one'
 """]
@@ -118,6 +139,14 @@ def _without_bwrap(tmp_path: Path, repo: Path, *args: str) -> subprocess.Complet
     return subprocess.run([h.PY, "-B", "-c", NO_RUNNER, str(h.LCB.parent), str(bins), "--repo", str(repo), *args],
                           cwd=repo, env=h.clean_env(tmp_path / "home"), capture_output=True, text=True, timeout=300,
                           check=False)
+
+
+def _gate(repo: Path, value: str | dict[str, Any] | None) -> None:
+    path = repo / GATE
+    if value is None:
+        path.unlink(missing_ok=True)
+    else:
+        path.write_text(value if isinstance(value, str) else json.dumps(value), encoding="utf-8")
 
 
 def _receipt_path(repo: Path) -> Path:
@@ -190,13 +219,15 @@ def test_a_verifier_that_fails_on_the_host_blocks_a_receipt_that_says_pass(tmp_p
     honest = _receipt_path(repo).read_bytes()
     journal = h.rev(repo, h.JOURNAL)
 
-    out = _lcb(repo, "run", "resume", "--token", token, env={GATE: "shut"}, rc=3)
+    _gate(repo, "shut")
+    out = _lcb(repo, "run", "resume", "--token", token, rc=3)
     assert out["code"] == "host_verification_failed", out
     host = out["details"]["host_receipt"]
     assert host["exit_code"] == 1 and "the gate is shut" in host["output_tail"], host
     assert h.rev(repo, h.JOURNAL) == journal and _receipt_path(repo).read_bytes() == honest
     assert _lcb(repo, "run", "status", rc=0)["next"]["action"] == "integrate", "nothing was recorded"
 
+    _gate(repo, None)
     assert _lcb(repo, "run", "resume", "--token", token, rc=0)["event"] == "integrated"
 
 
@@ -227,8 +258,9 @@ def test_an_honest_wave_integrates_once_on_the_host_receipt_and_a_replay_runs_no
     assert _receipt_path(repo).read_bytes() == worktree, "the worktree receipt is left as it was"
     integrated = h.rev(repo, h.JOURNAL)
 
+    _gate(repo, "shut")  # a verifier run would fail now
     for args in (["--token", token], ["--worker", "alice", "--token", token]):
-        again = _lcb(repo, "run", "resume", *args, env={GATE: "shut"}, rc=0)  # a verifier run would fail now
+        again = _lcb(repo, "run", "resume", *args, rc=0)
         assert again["event"] == "already_integrated" and "host_receipt" not in again, again
         assert h.rev(repo, h.JOURNAL) == integrated
 
@@ -245,7 +277,8 @@ def test_run_status_still_reads_the_receipt_as_its_hint_and_runs_nothing(tmp_pat
     resumed = _lcb(repo, "run", "resume", "--token", token, rc=0)
     assert resumed["event"] == "unchanged" and resumed["next"]["action"] == "verify", "a failing hint: no attempt"
     _receipt_path(repo).write_text(_forge(receipt), encoding="utf-8")
-    status = _lcb(repo, "run", "status", env={GATE: "shut"}, rc=0)
+    _gate(repo, "shut")
+    status = _lcb(repo, "run", "status", rc=0)
     assert status["next"]["action"] == "integrate" and status["event"] == "unchanged", status
     assert status["next_command"].endswith(f"run resume --id default --token {token}"), status
     assert "host_receipt" not in status and status["run"]["completed"] == {}
@@ -268,25 +301,61 @@ def test_a_replay_runs_nothing_even_where_bwrap_is_missing(tmp_path: Path) -> No
 
 
 @needs_bwrap
-def test_the_host_verification_writes_nothing_on_the_host_and_has_no_network(tmp_path: Path) -> None:
+def test_the_host_verification_sees_no_host_socket_variable_or_stdin_and_writes_nothing(tmp_path: Path) -> None:
     repo, token, _ = _wave(tmp_path, "one")
     _lcb(repo, "verify", "--", *VERIFY, rc=0)
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen()
-        listener.setblocking(False)
-        out = _lcb(repo, "run", "resume", "--token", token,
-                   env={GATE: "probe", PORT: str(listener.getsockname()[1])}, rc=0)
-        with pytest.raises(BlockingIOError):
-            listener.accept()
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    realhome = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    sockets = {"tmpsock": str(tmp_path / "t.sock"), "homesock": str(home / "agent.sock")}
+    with contextlib.ExitStack() as stack:
+        listeners = []
+        for path in sockets.values():
+            server = stack.enter_context(socket.socket(socket.AF_UNIX))
+            server.bind(path)
+            server.listen()
+            server.setblocking(False)
+            listeners.append(server)
+        tcp = stack.enter_context(socket.socket())
+        tcp.bind(("127.0.0.1", 0))
+        tcp.listen()
+        tcp.setblocking(False)
+        listeners.append(tcp)
+        _gate(repo, {"port": tcp.getsockname()[1], "sockets": sockets, "home": str(home), "realhome": str(realhome)})
+        out = _lcb(repo, "run", "resume", "--token", token, env={CANARY: "planted"}, stdin="lcb's own stdin", rc=0)
+        for server in listeners:
+            with pytest.raises(BlockingIOError):
+                server.accept()
     assert out["event"] == "integrated", out
-    lines = set(out["host_receipt"]["output_tail"].split())
-    assert {"checkout:EROFS", "git:EROFS", "lcb:EROFS"} <= lines, lines
-    assert not any(line.startswith(("net:connected", "checkout:written", "git:written", "lcb:written"))
-                   for line in lines), lines
+    lines = set(out["host_receipt"]["output_tail"].split("\n"))
+    expected = {"checkout:EROFS", "git:EROFS", "lcb:EROFS", "tmpsock:ENOENT", "homesock:ENOENT", "canary:None",
+                'stdin:""'}
+    assert expected <= lines, lines
+    assert not any(line.endswith((":connected", ":written")) for line in lines), lines
     assert any(line.startswith("net:") for line in lines), lines
-    for path in (repo / "escape.txt", repo / ".git" / "escape", repo / ".lcb" / "escape", tmp_path / "home" / "escape"):
+    # The real home shows at most the directories on the way to what the namespace binds: the checkout, the
+    # interpreter's tree. Nothing else in it (dotfiles, keys, other projects) is there.
+    listing = json.loads(next(line for line in lines if line.startswith("realhome:")).split(":", 1)[1]) or []
+    bound = [repo, Path(h.PY), Path(h.PY).resolve(), Path(sys.prefix), Path(sys.base_prefix)]
+    for entry in listing:
+        assert any(realhome / entry == path or realhome / entry in path.parents for path in bound), (entry, listing)
+    for path in (repo / "escape.txt", repo / ".git" / "escape", repo / ".lcb" / "escape", home / "escape"):
         assert not path.exists(), path
+
+
+@needs_bwrap
+def test_a_verifier_missing_on_the_host_is_missing_binary(tmp_path: Path) -> None:
+    tool = tmp_path / "tools" / "check-value"
+    tool.parent.mkdir()
+    tool.write_text("#!/bin/sh\ntest \"$(cat value)\" = one\n", encoding="utf-8")
+    tool.chmod(0o755)
+    repo, token, _ = _wave(tmp_path, "one", verify=[str(tool)])
+    _lcb(repo, "verify", "--", str(tool), rc=0)
+    journal = h.rev(repo, h.JOURNAL)
+    tool.unlink()
+    out = _lcb(repo, "run", "resume", "--token", token, rc=5)
+    assert out["code"] == "missing_binary" and out["details"]["executable"] == str(tool), out
+    assert h.rev(repo, h.JOURNAL) == journal
 
 
 def test_without_bwrap_run_resume_refuses_to_integrate(tmp_path: Path) -> None:
@@ -296,6 +365,21 @@ def test_without_bwrap_run_resume_refuses_to_integrate(tmp_path: Path) -> None:
     proc = _without_bwrap(tmp_path, repo, "run", "resume", "--token", token)
     out = h.parse(proc)
     assert proc.returncode == 3 and out.get("code") == "isolation_unavailable", out
+    assert h.rev(repo, h.JOURNAL) == journal
+
+
+def test_a_bwrap_that_cannot_create_the_namespace_refuses_to_integrate(tmp_path: Path) -> None:
+    repo, token, _ = _wave(tmp_path, "one")
+    _lcb(repo, "verify", "--", *VERIFY, rc=0)
+    journal = h.rev(repo, h.JOURNAL)
+    bins = tmp_path / "git-only-bin"
+    bins.mkdir()
+    (bins / "bwrap").write_text("#!/bin/sh\necho 'bwrap: No permissions to create new namespace' >&2\nexit 1\n")
+    (bins / "bwrap").chmod(0o755)
+    proc = _without_bwrap(tmp_path, repo, "run", "resume", "--token", token)
+    out = h.parse(proc)
+    assert proc.returncode == 3 and out.get("code") == "isolation_unavailable", out
+    assert "No permissions to create new namespace" in out["error"], out
     assert h.rev(repo, h.JOURNAL) == journal
 
 
@@ -386,6 +470,49 @@ def test_run_drive_integrates_on_its_own_verification_not_on_a_receipt_swapped_a
     proof = final["run"]["completed"]["only"]
     assert proof["verification"]["tests_executed"] is None, proof  # `python -c` reports no count
     assert proof["receipt_sha256"] != hashlib.sha256(swapped[0]).hexdigest()
+
+
+class _Cut(BaseException):
+    """The drive dies here (as on SIGKILL): no handler in lcb sees it."""
+
+
+def test_a_drive_cut_between_its_verification_and_the_integration_integrates_once_when_driven_again(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = h.make_repo(tmp_path, with_policy=h.review_policy())
+    real_transition, real_verify = coordinator.run.transition, coordinator._verify_reply
+    verified: list[str] = []
+
+    def counted(*args: Any) -> Any:
+        receipt = real_verify(*args)
+        if receipt is not None:
+            verified.append(receipt["receipt_id"])
+        return receipt
+
+    def cut(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("host_receipt") is not None:
+            raise _Cut
+        return real_transition(*args, **kwargs)
+
+    monkeypatch.setattr(coordinator, "_verify_reply", counted)
+    with h.FakeOpenCode().running() as host:
+        _lcb(repo, "run", "start", "--plan", str(h.review_plan(tmp_path / "review.json", host.url)), rc=0)
+        monkeypatch.setattr(coordinator.run, "transition", cut)
+        with pytest.raises(_Cut):
+            h.drive(repo, "--wait-seconds", "20")
+        monkeypatch.setattr(coordinator.run, "transition", real_transition)
+        status = _lcb(repo, "run", "status", rc=0)
+        assert status["next"]["action"] == "integrate" and status["run"]["completed"] == {}, status
+        assert len(verified) == 1
+
+        code, final = h.drive(repo, "--wait-seconds", "20")
+        assert code == 0 and final["status"] == "accepted", final
+        assert list(final["run"]["completed"]) == ["only"], final["run"]["completed"]
+        assert len(verified) == 2, "the recovery verifies again, then integrates on that"
+
+        code, again = h.drive(repo, "--wait-seconds", "20")
+    assert code == 0 and again["status"] == "accepted", again
+    assert again["run"]["completed"] == final["run"]["completed"], "integrated exactly once"
+    assert len(verified) == 2, "a finished run verifies nothing"
 
 
 # --- docs ----------------------------------------------------------------------------------------------------------
