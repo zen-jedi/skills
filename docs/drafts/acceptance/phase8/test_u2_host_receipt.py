@@ -37,6 +37,14 @@ from lib import coordinator  # noqa: E402
 # `shut` fails the verifier; a JSON `probe` makes it try to write, connect and read, printing each result.
 GATE = ".git/lcb-p8-gate"
 CANARY = "LCB_P8_CANARY"  # set in lcb's environment; the verifier prints whether it sees it
+# Planted in lcb's environment besides CANARY: none may reach the run.
+DECOYS = {"SSH_AUTH_SOCK": "/tmp/agent.sock", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1/bus",
+          "PYTHONPATH": "/tmp/lib", "OPENCODE_SERVER_PASSWORD": "secret", "PYTHONSTARTUP": "/tmp/startup.py"}
+# What the run gets: these names from lcb's environment if set, and every LC_* ...
+ENV_PASSED = {"PATH", "LANG", "LANGUAGE", "TZ"}
+# ... and exactly these, set by lcb (PWD by bwrap).
+ENV_FIXED = {"HOME", "TMPDIR", "PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONPYCACHEPREFIX", "RUFF_CACHE_DIR",
+             "MYPY_CACHE_DIR", "PWD"}
 VERIFY = [h.PY, "-c", """\
 import errno, json, os, socket, sys
 from pathlib import Path
@@ -67,6 +75,7 @@ if gate.startswith('{'):
         finally:
             client.close()
     print('canary:' + str(os.environ.get('LCB_P8_CANARY')))
+    print('env:' + json.dumps(sorted(os.environ)))
     print('stdin:' + json.dumps(sys.stdin.read()))
     real = probe['realhome']
     print('realhome:' + json.dumps(sorted(os.listdir(real)) if os.path.isdir(real) else None))
@@ -307,32 +316,43 @@ def test_the_host_verification_sees_no_host_socket_variable_or_stdin_and_writes_
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     realhome = Path(pwd.getpwuid(os.getuid()).pw_dir)
-    sockets = {"tmpsock": str(tmp_path / "t.sock"), "homesock": str(home / "agent.sock")}
+    # Outside the listed trees (host /tmp, lcb's $HOME): no name inside. In the git dir, a listed tree: reachable,
+    # as the contract says (a read-only bind does not stop connect()).
+    outside = {"tmpsock": str(tmp_path / "t.sock"), "homesock": str(home / "agent.sock")}
+    inside = {"gitsock": str(repo / ".git" / "p8.sock")}
+    planted = {CANARY: "planted", "LC_ALL": "C.UTF-8", "TZ": "UTC", **DECOYS}
+    given = {**h.clean_env(repo.parent / "home"), **planted}  # exactly what `_lcb` hands lcb
     with contextlib.ExitStack() as stack:
-        listeners = []
-        for path in sockets.values():
+        listeners = {}
+        for name, path in {**outside, **inside}.items():
             server = stack.enter_context(socket.socket(socket.AF_UNIX))
             server.bind(path)
             server.listen()
             server.setblocking(False)
-            listeners.append(server)
+            listeners[name] = server
         tcp = stack.enter_context(socket.socket())
         tcp.bind(("127.0.0.1", 0))
         tcp.listen()
         tcp.setblocking(False)
-        listeners.append(tcp)
-        _gate(repo, {"port": tcp.getsockname()[1], "sockets": sockets, "home": str(home), "realhome": str(realhome)})
-        out = _lcb(repo, "run", "resume", "--token", token, env={CANARY: "planted"}, stdin="lcb's own stdin", rc=0)
-        for server in listeners:
-            with pytest.raises(BlockingIOError):
-                server.accept()
+        listeners["net"] = tcp
+        _gate(repo, {"port": tcp.getsockname()[1], "sockets": {**outside, **inside}, "home": str(home),
+                     "realhome": str(realhome)})
+        out = _lcb(repo, "run", "resume", "--token", token, env=planted, stdin="lcb's own stdin", rc=0)
+        for name, server in listeners.items():
+            if name in inside:
+                server.accept()[0].close()  # the run's connection is there
+            else:
+                with pytest.raises(BlockingIOError):
+                    server.accept()
     assert out["event"] == "integrated", out
     lines = set(out["host_receipt"]["output_tail"].split("\n"))
-    expected = {"checkout:EROFS", "git:EROFS", "lcb:EROFS", "tmpsock:ENOENT", "homesock:ENOENT", "canary:None",
-                'stdin:""'}
+    expected = {"checkout:EROFS", "git:EROFS", "lcb:EROFS", "tmpsock:ENOENT", "homesock:ENOENT", "gitsock:connected",
+                "canary:None", 'stdin:""'}
     assert expected <= lines, lines
-    assert not any(line.endswith((":connected", ":written")) for line in lines), lines
+    assert not any(line.endswith((":connected", ":written")) for line in lines - {"gitsock:connected"}), lines
     assert any(line.startswith("net:") for line in lines), lines
+    names = set(json.loads(next(line for line in lines if line.startswith("env:")).split(":", 1)[1]))
+    assert names == {k for k in given if k in ENV_PASSED or k.startswith("LC_")} | ENV_FIXED, names
     # The real home shows at most the directories on the way to what the namespace binds: the checkout, the
     # interpreter's tree. Nothing else in it (dotfiles, keys, other projects) is there.
     listing = json.loads(next(line for line in lines if line.startswith("realhome:")).split(":", 1)[1]) or []
@@ -341,6 +361,84 @@ def test_the_host_verification_sees_no_host_socket_variable_or_stdin_and_writes_
         assert any(realhome / entry == path or realhome / entry in path.parents for path in bound), (entry, listing)
     for path in (repo / "escape.txt", repo / ".git" / "escape", repo / ".lcb" / "escape", home / "escape"):
         assert not path.exists(), path
+
+
+SECRET = "LCB-P8-SECRET-7f3a"
+PROBE_SECRET = """\
+import os, sys
+from pathlib import Path
+assert Path('value').read_text() == 'one'
+print('secret:' + str(os.path.exists(sys.argv[1])))
+"""
+
+
+@needs_bwrap
+@pytest.mark.parametrize("kind", ["planted_venv_home", "non_python_prefix"])
+def test_no_python_prefix_comes_from_a_file_the_agent_can_write(tmp_path: Path, kind: str) -> None:
+    """A tree outside the checkout that looks like a Python installation and holds a secret. A `pyvenv.cfg` in the
+    checkout names it as its `home`, or a non-Python verifier lives in it next to a `pyvenv.cfg`: neither binds it."""
+    install = tmp_path / "install"
+    (install / "lib" / f"python3.{sys.version_info.minor}").mkdir(parents=True)
+    (install / "bin").mkdir()
+    (install / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    secret = install / "secret.txt"
+    secret.write_text(SECRET, encoding="utf-8")
+    if kind == "planted_venv_home":
+        venv = {"venv/pyvenv.cfg": f"home = {install / 'bin'}\ninclude-system-site-packages = false\n"}
+        verify = ["venv/bin/python", "-c", PROBE_SECRET, str(secret)]
+        repo, token, _ = _wave(tmp_path, "one", verify=verify, extra_files=venv)
+        (repo / "venv" / "bin").mkdir(parents=True)
+        (repo / "venv" / "bin" / "python").symlink_to(os.path.realpath(sys.executable))
+        h.git(repo, "add", "venv")
+        h.git(repo, "commit", "-q", "--amend", "--no-edit")
+    else:
+        tool = install / "bin" / "check"
+        tool.write_text(f"#!/bin/sh\ntest \"$(cat value)\" = one || exit 1\n"
+                        f"if [ -e {secret} ]; then echo secret:True; else echo secret:False; fi\n", encoding="utf-8")
+        tool.chmod(0o755)
+        verify = [str(tool)]
+        repo, token, _ = _wave(tmp_path, "one", verify=verify)
+    _lcb(repo, "verify", "--", *verify, rc=0)
+    out = _lcb(repo, "run", "resume", "--token", token, rc=0)
+    assert out["event"] == "integrated", out
+    assert "secret:False" in out["host_receipt"]["output_tail"].split("\n"), out["host_receipt"]["output_tail"]
+
+
+@needs_bwrap
+@pytest.mark.parametrize("where", ["outside_home", "lcb_home"])
+def test_lcb_own_review_check_reads_only_regular_files_outside_home_and_echoes_none(tmp_path: Path,
+                                                                                   where: str) -> None:
+    """`review check` in a plan is lcb's own CLI, but the argv is the plan's: it runs in the namespace, which binds
+    its contract only when it is a regular file outside every home directory. A contract holding a secret: the
+    review fails inside, and the secret is nowhere in the answer."""
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    contract = (home if where == "lcb_home" else tmp_path) / "contract.json"
+    contract.write_text(SECRET, encoding="utf-8")
+    reviewer = tmp_path / "reviewer.py"
+    reviewer.write_text("print('{}')\n", encoding="utf-8")
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()  # exists, so `review check` reaches its contract
+    check = [h.PY, str(h.LCB), "--repo", "{repo}", "review", "check", "--ref", "HEAD", "--contract", str(contract),
+             "--reviewer", str(reviewer), "--output", str(evidence)]
+    repo = h.make_repo(tmp_path)
+    check[3] = str(repo)
+    _lcb(repo, "run", "start", "--plan", str(_plan(tmp_path, check)), rc=0)
+    token = _lcb(repo, "run", "resume", "--worker", "alice", rc=0)["run"]["claim"]["token"]
+    h.write(repo, "value", "one")
+    h.git(repo, "add", "value")
+    h.git(repo, "commit", "-q", "-m", "Wave", "-m", f"LCB-Wave: {token}")
+    _lcb(repo, "verify", "--", *check, rc=3)
+    _receipt_path(repo).write_text(_forge(json.loads(_receipt_path(repo).read_text())), encoding="utf-8")
+    journal = h.rev(repo, h.JOURNAL)
+    out = _lcb(repo, "run", "resume", "--token", token, rc=3)
+    assert out["code"] == "host_verification_failed", out
+    assert SECRET not in json.dumps(out), "no byte of the contract is echoed"
+    tail = out["details"]["host_receipt"]["output_tail"]
+    # Bound: lcb's parser saw text that is not JSON. Not bound: there is no such file inside.
+    assert ("Expecting value" in tail) == (where == "outside_home"), tail
+    assert ("No such file or directory" in tail) == (where == "lcb_home"), tail
+    assert h.rev(repo, h.JOURNAL) == journal
 
 
 @needs_bwrap

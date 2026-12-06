@@ -350,23 +350,40 @@ def test_run_start_writes_only_a_checkpoint_run_status_reads(tmp_path: Path, var
     assert rc == 2 and out["code"] == "run_not_found", out
 
 
-SAVE_CASES: list[tuple[str, Callable[[dict[str, Any]], Any], str, str | None, str]] = [
-    ("a schema failure", lambda s: s["claim"].update(worker=" "), "/claim/worker", "pattern",
+INVALID = "invalid_run_state"
+# A refusal on write names the reader's code, pointer, keyword and problem.
+SAVE_CASES: list[tuple[str, Callable[[dict[str, Any]], Any], str, str, str | None, str]] = [
+    ("a schema failure", lambda s: s["claim"].update(worker=" "), INVALID, "/claim/worker", "pattern",
      "`/claim/worker` does not match \\S (pattern)"),
-    ("an infinite number", lambda s: s.update(remaining_budget=float("inf")), "", None,
+    ("an infinite number", lambda s: s.update(remaining_budget=float("inf")), INVALID, "", None,
      "state.json holds Infinity, which is not JSON"),
-    ("a lone surrogate", lambda s: s["plan"].update(goal="x\ud800"), "", None, "state.json is not UTF-8 text (byte "),
-    ("another run", lambda s: s.update(run_id="other"), "/run_id", None, "`/run_id` names run other, not default"),
+    ("an integer beyond 64 bits", lambda s: s.update(remaining_budget=2**63), INVALID, "", None,
+     "state.json holds an integer outside the signed 64-bit range"),
+    ("a lone surrogate", lambda s: s["plan"].update(goal="x\ud800"), INVALID, "", None,
+     "state.json is not UTF-8 text (byte "),
+    ("another version", lambda s: s.update(schema_version="2.0"), "unsupported_run_version", "/schema_version", None,
+     "`/schema_version` is not 1.0"),
+    ("another run", lambda s: s.update(run_id="other"), INVALID, "/run_id", None,
+     '`/run_id` names run "other", not "default"'),
+    # Near misses of journal `default`'s id.
+    ("another case", lambda s: s.update(run_id="Default"), INVALID, "/run_id", None,
+     '`/run_id` names run "Default", not "default"'),
+    ("a trailing newline", lambda s: s.update(run_id="default\n"), INVALID, "/run_id", None,
+     '`/run_id` names run "default\\n", not "default"'),
+    ("a trailing space", lambda s: s.update(run_id="default "), INVALID, "/run_id", "pattern",
+     "`/run_id` does not match ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ (pattern)"),
+    ("a look-alike letter", lambda s: s.update(run_id="d\u0435fault"), INVALID, "/run_id", "pattern",
+     "`/run_id` does not match ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ (pattern)"),
 ]
 
 
-@pytest.mark.parametrize(("change", "pointer", "keyword", "problem"), [c[1:] for c in SAVE_CASES],
+@pytest.mark.parametrize(("change", "code", "pointer", "keyword", "problem"), [c[1:] for c in SAVE_CASES],
                          ids=[c[0] for c in SAVE_CASES])
 def test_lcb_refuses_to_save_a_checkpoint_it_would_refuse_to_read(
-        bases: dict[str, Path], tmp_path: Path, change: Callable[[dict[str, Any]], Any], pointer: str,
+        bases: dict[str, Path], tmp_path: Path, change: Callable[[dict[str, Any]], Any], code: str, pointer: str,
         keyword: str | None, problem: str) -> None:
-    """`run._save` reads back the exact text it would write to journal `default`, as `run status` would, before it
-    writes a single object; the problem is the one the reader would name."""
+    """`run._save` reads back the exact text it would write to journal `default`, with the reader's own check, before
+    it writes a single object; the refusal names what `run status` would answer."""
     from lib import run
     from lib.git_ops import LcbError, forget_git_dirs
 
@@ -382,8 +399,8 @@ def test_lcb_refuses_to_save_a_checkpoint_it_would_refuse_to_read(
     finally:
         forget_git_dirs()
     assert (exc.value.code, exc.value.exit_code) == ("unsavable_run_state", 3), exc.value
-    assert exc.value.details == {"pointer": pointer, "keyword": keyword}
-    prefix = "lcb would save a run checkpoint that it would refuse to read: "
+    assert exc.value.details == {"reader_code": code, "pointer": pointer, "keyword": keyword}
+    prefix = f"lcb would save a run checkpoint that it would refuse to read ({code}): "
     suffix = "; it saved nothing. Next: stop and report this as an lcb defect."
     message = str(exc.value)
     assert message.startswith(prefix + problem) and message.endswith(suffix), message
@@ -417,9 +434,11 @@ def test_a_drive_stops_before_it_publishes_a_checkpoint_it_could_not_read(tmp_pa
         assert rc == 0, out
         rc, out = h.drive(repo, "--wait-seconds", "20")
         assert host.options["prompt_posts"] == 1, "the prompt reached the host"
-    assert (rc, out["code"], out["details"]) == (3, "unsavable_run_state", {"pointer": "", "keyword": None}), out
-    assert out["error"] == ("lcb would save a run checkpoint that it would refuse to read: state.json holds Infinity, "
-                            "which is not JSON; it saved nothing. Next: stop and report this as an lcb defect.")
+    assert (rc, out["code"]) == (3, "unsavable_run_state"), out
+    assert out["details"] == {"reader_code": INVALID, "pointer": "", "keyword": None}, out
+    assert out["error"] == ("lcb would save a run checkpoint that it would refuse to read (invalid_run_state): "
+                            "state.json holds Infinity, which is not JSON; it saved nothing. Next: stop and report "
+                            "this as an lcb defect.")
     for sha in _checkpoints(repo):
         data = _git_bytes(repo, "show", f"{sha}:state.json")
         assert b"Infinity" not in data, sha
@@ -430,13 +449,60 @@ def test_a_drive_stops_before_it_publishes_a_checkpoint_it_could_not_read(tmp_pa
     assert "tokens" not in out["run"]["claim"]["attempts"][-1], out
 
 
-def test_a_checkpoint_of_another_run_is_refused(bases: dict[str, Path], tmp_path: Path) -> None:
+BUDGETS = [("700 digits", "9" * 700, False), ("2**63", str(2**63), False), ("2**63 - 1", str(2**63 - 1), True)]
+
+
+@pytest.mark.parametrize("limit", ["640", "4300"])
+@pytest.mark.parametrize(("literal", "kept"), [b[1:] for b in BUDGETS], ids=[b[0] for b in BUDGETS])
+def test_a_checkpoint_integer_is_a_signed_64_bit_integer_under_any_digit_limit(
+        tmp_path: Path, limit: str, literal: str, kept: bool) -> None:
+    """`run start` then `run status`, under Python's smallest digit limit and its default: a budget outside the
+    signed 64-bit range is refused before anything is written (by the argument reader when the limit is below its
+    length, by the read-back otherwise); the largest one starts and reads back under both."""
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({**h.PLAN, "budget": "B"}).replace('"B"', literal), encoding="utf-8")
+    repo = h.make_repo(tmp_path)
+    before = _written(repo)
+    with mock.patch.dict(os.environ, {"PYTHONINTMAXSTRDIGITS": limit}):
+        rc, out = h.lcb(repo, "run", "start", "--plan", str(plan))
+        if kept:
+            assert rc == 0 and out["event"] == "started", out
+            rc, out = h.lcb(repo, "run", "status")
+            assert rc == 0 and out["run"]["remaining_budget"] == int(literal), out
+            return
+        assert rc == 2 and out["code"] == "invalid_run_plan", out
+        if len(literal) <= int(limit):
+            assert out["details"] == {"reader_code": INVALID, "pointer": "", "keyword": None}, out
+            assert "state.json holds an integer outside the signed 64-bit range" in out["error"], out
+        assert _written(repo) == before
+        rc, out = h.lcb(repo, "run", "status")
+        assert rc == 2 and out["code"] == "run_not_found", out
+
+
+@pytest.mark.parametrize("limit", ["640", "4300"])
+def test_a_long_integer_in_a_checkpoint_is_refused_the_same_under_any_digit_limit(
+        bases: dict[str, Path], tmp_path: Path, limit: str) -> None:
+    """The reader counts the digits itself: a 700-digit budget is the same refusal whatever Python's limit."""
     repo = _copy(bases, "build", tmp_path)
-    commit = _mutate(repo, lambda s: s.update(run_id="other"))
+    commit = _plant(repo, json.dumps({**_state(repo), "remaining_budget": "B"}).replace('"B"', "9" * 700).encode())
+    with mock.patch.dict(os.environ, {"PYTHONINTMAXSTRDIGITS": limit}):
+        rc, out = h.lcb(repo, "run", "status")
+    out.pop("_stderr")
+    assert _refused(rc, out, repo, commit, "", None) == "state.json holds an integer outside the signed 64-bit range"
+
+
+@pytest.mark.parametrize(("run_id", "shown"), [("other", '"other"'), ("Default", '"Default"'),
+                                            ("default\n", '"default\\n"')],
+                         ids=["another id", "another case", "a trailing newline"])
+def test_a_checkpoint_of_another_run_is_refused(bases: dict[str, Path], tmp_path: Path, run_id: str,
+                                                shown: str) -> None:
+    """The comparison is exact; `default\\n` matches the id pattern (`$` matches before a final newline)."""
+    repo = _copy(bases, "build", tmp_path)
+    commit = _mutate(repo, lambda s: s.update(run_id=run_id))
     before = _written(repo)
     rc, out = h.lcb(repo, "run", "status")
     out.pop("_stderr")
-    assert _refused(rc, out, repo, commit, "/run_id", None) == "`/run_id` names run other, not default"
+    assert _refused(rc, out, repo, commit, "/run_id", None) == f'`/run_id` names run {shown}, not "default"'
     assert _written(repo) == before
 
 
@@ -485,6 +551,10 @@ DECODE_CASES: list[tuple[str, Callable[[dict[str, Any]], bytes], str]] = [
      "state.json holds -Infinity, which is not JSON"),
     ("a number beyond a double", lambda s: json.dumps({**s, "remaining_budget": "N"}).replace('"N"', "1e400").encode(),
      "state.json holds a number beyond the range of a double"),
+    ("an integer beyond 64 bits", lambda s: json.dumps({**s, "remaining_budget": 2**63}).encode(),
+     "state.json holds an integer outside the signed 64-bit range"),
+    ("an integer below 64 bits", lambda s: json.dumps({**s, "remaining_budget": -(2**63) - 1}).encode(),
+     "state.json holds an integer outside the signed 64-bit range"),
     ("a lone surrogate", lambda s: json.dumps({**s, "stop_reason": "x\ud800"}).encode(),
      "state.json holds a lone surrogate (U+D800), so it is not UTF-8 text"),
     ("deep nesting", lambda s: b"[" * 200_000 + b"]" * 200_000, "state.json nests too deeply"),

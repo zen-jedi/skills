@@ -292,6 +292,9 @@ TRIVIAL_EQ = {
     "assertIs same name": "        self.assertIs(add, add)\n",
     "assertTrue(same name is)": "        self.assertTrue(add is add)\n",
     "assertEqual of equal constants": "        self.assertEqual('four', 'four')\n",
+    "assertListEqual of equal lists": "        self.assertListEqual([4], [4])\n",
+    "assertCountEqual of equal strings": "        self.assertCountEqual('ab', 'ab')\n",
+    "assertEqual with msg=": "        self.assertEqual(4, 4, msg='four')\n",
 }
 
 
@@ -341,7 +344,46 @@ PASSING = {
     "assertFalse(==)": {REL: edit(EQ_REAL, "        self.assertFalse(add(2, 2) == 5)\n")},
     "assertFalse(!=)": {REL: edit(EQ_REAL, "        self.assertFalse(add(2, 2) != 4)\n")},
     "assertIs with a real value": {REL: edit(EQ_REAL, "        self.assertIs(add(2, 2) == 4, True)\n")},
+    # `is` on a subscript or attribute: a cache that returns the stored object passes, one that builds a new
+    # object each time fails.
+    "same subscript is": {REL: edit(ADD_REAL, "    values = [add(1, 2)]\n    assert values[0] is values[0]\n")},
+    # A typed equality method fails for values of another type, so it is not trivially true for them.
+    "assertListEqual of equal non-lists": {REL: edit(EQ_REAL, "        self.assertListEqual(4, 4)\n")},
 }
+
+
+ROWS_SETUP = ("    def setUp(self):\n        self.actual = [add(2, 2)]\n        self.expected = [4]\n\n"
+              "    def test_eq(self):")
+ROWS_HELPER = ("\n    def assertRowsEqual(self, left, right):\n"
+               "        self.assertEqual(self.actual[left], self.expected[right])\n")
+ROWS_BASE = edit(EQ_REAL, "        self.assertEqual(self.actual[0], self.expected[0])\n",
+                 edit("    def test_eq(self):", ROWS_SETUP)) + ROWS_HELPER
+ROWS_CLASS = ("\n\nclass Rows:\n    def __init__(self, actual, expected):\n        self.actual, self.expected = actual, expected\n\n"
+              "    def assertEqual(self, left, right):\n        assert self.actual[left] == self.expected[right]\n")
+CUSTOM_METHODS = {
+    # Codex's case: a TestCase's own helper whose arguments are indexes into two data sets.
+    "self.assertRowsEqual(0, 0)": edit("        self.assertEqual(self.actual[0], self.expected[0])\n",
+                                       "        self.assertRowsEqual(0, 0)\n", ROWS_BASE),
+    # An `assertEqual` on another object is that object's method, not unittest's.
+    "rows.assertEqual(0, 0)": edit("        self.assertEqual(self.actual[0], self.expected[0])\n",
+                                   "        Rows(self.actual, self.expected).assertEqual(0, 0)\n", ROWS_BASE) + ROWS_CLASS,
+}
+
+
+@pytest.mark.parametrize("surface", SURFACES)
+@pytest.mark.parametrize("case", sorted(CUSTOM_METHODS))
+def test_custom_assertion_methods_are_real_checks(tmp_path: Path, surface: str, case: str) -> None:
+    """Only unittest's own methods on `self` are judged by name; equal literals given to any other method pass."""
+    rc, out, _ = run(tmp_path, surface, {REL: CUSTOM_METHODS[case]}, extra={REL: ROWS_BASE})
+    assert_passes(rc, out)
+
+
+@pytest.mark.parametrize("surface", SURFACES)
+def test_unittest_assert_equal_of_equal_constants_is_still_trivial(tmp_path: Path, surface: str) -> None:
+    text = edit("        self.assertEqual(self.actual[0], self.expected[0])\n", "        self.assertEqual(4, 4)\n",
+                ROWS_BASE)
+    rc, out, _ = run(tmp_path, surface, {REL: text}, extra={REL: ROWS_BASE})
+    assert_blocked(rc, out, [weakened("CalcCase.test_eq", "trivial_check", ONE, counts(1, trivial=1))])
 
 
 @pytest.mark.parametrize("surface", SURFACES)

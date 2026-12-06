@@ -52,7 +52,7 @@ index 5063cb7..84ab0e0 100644
      ok = len(errors) == 0
      return {
 diff --git a/scripts/lib/run.py b/scripts/lib/run.py
-index 2bc9f11..680ed90 100644
+index 2bc9f11..06c8bfb 100644
 --- a/scripts/lib/run.py
 +++ b/scripts/lib/run.py
 @@ -13,9 +13,10 @@ from graphlib import CycleError, TopologicalSorter
@@ -86,23 +86,22 @@ index 2bc9f11..680ed90 100644
                  )
              )
              or not opencode.valid_server(host["server"])
-@@ -188,7 +192,14 @@ def _save(root, ref, old, state, branch, observed_head):
+@@ -188,7 +192,13 @@ def _save(root, ref, old, state, branch, observed_head):
      # One published ref. Its commit contains the journal and keeps the integrated
      # source commit reachable as its first parent. A killed writer can leave loose
      # objects, but cannot publish either half of the transition independently.
 -    blob = run_git(root, ["hash-object", "-w", "--stdin"], stdin=_encoded(state), check=True).stdout.strip()
 +    # lcb never publishes a checkpoint that its own read would refuse: the exact text is read back first.
-+    text, failure = _checkpoint(state, ref.rsplit("/", 1)[-1])
-+    if failure:
-+        pointer, keyword, problem = failure
-+        raise LcbError(f"lcb would save a run checkpoint that it would refuse to read: {problem}; it saved nothing. "
-+                       "Next: stop and report this as an lcb defect.", EXIT_POLICY_FAIL, code="unsavable_run_state",
-+                       details={"pointer": pointer, "keyword": keyword})
++    text, refusal = _checkpoint(state, ref.rsplit("/", 1)[-1])
++    if refusal:
++        raise LcbError(f"lcb would save a run checkpoint that it would refuse to read ({refusal.code}): "
++                       f"{refusal.problem}; it saved nothing. Next: stop and report this as an lcb defect.",
++                       EXIT_POLICY_FAIL, code="unsavable_run_state", details=_refusal_details(refusal))
 +    blob = run_git(root, ["hash-object", "-w", "--stdin"], stdin=text, check=True).stdout.strip()
      tree = run_git(root, ["mktree"], stdin=f"100644 blob {blob}\tstate.json\n", check=True).stdout.strip()
      parents = []
      candidate = (state["claim"] or {}).get("candidate", {}).get("revision")
-@@ -218,6 +229,71 @@ def _save(root, ref, old, state, branch, observed_head):
+@@ -218,6 +228,92 @@ def _save(root, ref, old, state, branch, observed_head):
      crash_point("run-after-publish")
  
  
@@ -120,24 +119,51 @@ index 2bc9f11..680ed90 100644
 +    return f"{f'`{pointer}`' if pointer else 'the checkpoint'} {message} ({keyword})"
 +
 +
-+def _checkpoint(state: Any, run_id: str) -> tuple[str, tuple[str, str | None, str] | None]:
-+    """The text `_save` writes for `state`, and `(pointer, keyword, problem)` for the first thing `_load` would refuse
-+    in exactly that text read back from journal `run_id`, or `None`."""
++class _Unreadable(Exception):
++    """Why `_read` refuses a checkpoint: the reader's code, the problem, the pointer and the keyword."""
++
++    def __init__(self, code: str, problem: str, pointer: str = "", keyword: str | None = None) -> None:
++        super().__init__(problem)
++        self.code, self.problem, self.pointer, self.keyword = code, problem, pointer, keyword
++
++
++def _refusal_details(refusal: _Unreadable) -> dict:
++    return {"reader_code": refusal.code, "pointer": refusal.pointer, "keyword": refusal.keyword}
++
++
++def _read(data: bytes, run_id: str, schema: dict) -> dict:
++    """The one check of a checkpoint's bytes, for `_load` and for the read-back before every write, in this order:
++    one strict JSON document, the version, the schema, the run id of journal `run_id`."""
++    try:
++        state = schema_check.load_json(data)
++    except ValueError as exc:
++        raise _Unreadable("invalid_run_state", f"state.json {exc}") from None
++    if isinstance(state, dict) and state.get("schema_version") != VERSION:
++        raise _Unreadable("unsupported_run_version", f"`/schema_version` is not {VERSION}", "/schema_version")
++    failure = schema_check.first_failure(state, schema)
++    if failure:
++        raise _Unreadable("invalid_run_state", _problem(*failure), failure[0], failure[1])
++    if state["run_id"] != run_id:
++        raise _Unreadable("invalid_run_state", f"`/run_id` names run {json.dumps(state['run_id'])}, not "
++                                               f"{json.dumps(run_id)}", "/run_id")
++    return state
++
++
++def _checkpoint(state: Any, run_id: str) -> tuple[str, _Unreadable | None]:
++    """The text `_save` writes for `state`, and why `_read` refuses exactly that text as journal `run_id`'s, or
++    `None`. A lone surrogate is encoded into the bytes that would reach the blob, which are not UTF-8."""
 +    try:
 +        text = _encoded(state)
-+        # A lone surrogate becomes bytes that are not UTF-8, as it would reach the blob; the reader names it.
-+        state = schema_check.load_json(text.encode("utf-8", "surrogatepass"))
 +    except RecursionError:
-+        return "", ("", None, "state.json nests too deeply")
++        return "", _Unreadable("invalid_run_state", "state.json nests too deeply")
 +    except TypeError:
-+        return "", ("", None, "state.json is not JSON")
++        return "", _Unreadable("invalid_run_state", "state.json is not JSON")
 +    except ValueError as exc:
-+        return "", ("", None, f"state.json {exc}")
-+    failure = schema_check.first_failure(state, _run_schema())
-+    if failure:
-+        return text, (failure[0], failure[1], _problem(*failure))
-+    if state.get("run_id") != run_id:
-+        return text, ("/run_id", None, f"`/run_id` names run {state.get('run_id')}, not {run_id}")
++        return "", _Unreadable("invalid_run_state", f"state.json {exc}")
++    try:
++        _read(text.encode("utf-8", "surrogatepass"), run_id, _run_schema())
++    except _Unreadable as refusal:
++        return text, refusal
 +    return text, None
 +
 +
@@ -158,37 +184,31 @@ index 2bc9f11..680ed90 100644
 +    if shown.returncode:
 +        raise _invalid_state(run_id, ref, old, "the commit has no state.json")
 +    try:
-+        state = schema_check.load_json(shown.stdout)
-+    except ValueError as exc:
-+        raise _invalid_state(run_id, ref, old, f"state.json {exc}") from None
-+    if isinstance(state, dict) and state.get("schema_version") != VERSION:
-+        raise _error("unsupported_run_version", "Unsupported run state version.")
-+    failure = schema_check.first_failure(state, schema)
-+    if failure:
-+        raise _invalid_state(run_id, ref, old, _problem(*failure), failure[0], failure[1])
-+    if state["run_id"] != run_id:
-+        raise _invalid_state(run_id, ref, old, f"`/run_id` names run {state['run_id']}, not {run_id}", "/run_id")
-+    return state
++        return _read(shown.stdout, run_id, schema)
++    except _Unreadable as refusal:
++        if refusal.code == "unsupported_run_version":
++            raise _error("unsupported_run_version", "Unsupported run state version.") from None
++        raise _invalid_state(run_id, ref, old, refusal.problem, refusal.pointer, refusal.keyword) from None
 +
 +
  def _receipt(root: Path):
      path = root / ".lcb" / "verify_receipt.json"
      if path.parent.is_symlink():
-@@ -397,6 +473,13 @@ def transition(args: argparse.Namespace, *, plan_data=None):
+@@ -397,6 +493,13 @@ def transition(args: argparse.Namespace, *, plan_data=None):
              "completed": {},
              "stop_reason": None,
          }
 +        # The plan is the only input here: a first checkpoint lcb would refuse to read back is refused as a plan,
 +        # before anything is written.
-+        failure = _checkpoint(state, args.id)[1]
-+        if failure:
-+            pointer, keyword, problem = failure
-+            raise LcbError(f"The run plan gives a first checkpoint lcb would refuse to read: {problem}.",
-+                           EXIT_CLI_ERROR, code="invalid_run_plan", details={"pointer": pointer, "keyword": keyword})
++        refusal = _checkpoint(state, args.id)[1]
++        if refusal:
++            raise LcbError(f"The run plan gives a first checkpoint lcb would refuse to read ({refusal.code}): "
++                           f"{refusal.problem}.", EXIT_CLI_ERROR, code="invalid_run_plan",
++                           details=_refusal_details(refusal))
          if plan["mode"] == "build" and "opencode" in plan:
              from .build import baseline
  
-@@ -405,9 +488,7 @@ def transition(args: argparse.Namespace, *, plan_data=None):
+@@ -405,9 +508,7 @@ def transition(args: argparse.Namespace, *, plan_data=None):
      else:
          if old is None:
              raise LcbError("No run with this ID in this worktree.", EXIT_CLI_ERROR, code="run_not_found")
@@ -201,10 +221,10 @@ index 2bc9f11..680ed90 100644
      # The command that repeats this one, computed before the step changes the state: a denied write names it.
 diff --git a/scripts/lib/schema_check.py b/scripts/lib/schema_check.py
 new file mode 100644
-index 0000000..15eba97
+index 0000000..71c983d
 --- /dev/null
 +++ b/scripts/lib/schema_check.py
-@@ -0,0 +1,326 @@
+@@ -0,0 +1,334 @@
 +"""A stdlib JSON Schema 2020-12 validator for exactly the keywords lcb's run checkpoint schema uses.
 +
 +`check_schema` refuses a schema with any other keyword before an instance is looked at, so nothing is skipped.
@@ -234,6 +254,7 @@ index 0000000..15eba97
 +# Keywords that check nothing.
 +ANNOTATIONS = frozenset({"$schema", "$id", "$defs", "$comment", "title", "description"})
 +TYPES = ("null", "boolean", "object", "array", "number", "string", "integer")
++INT64 = (-(2**63), 2**63 - 1)  # every integer literal a checkpoint may hold
 +_SURROGATE = re.compile("[\ud800-\udfff]")
 +
 +Failure = tuple[str, str, str]
@@ -489,8 +510,9 @@ index 0000000..15eba97
 +
 +def load_json(data: bytes) -> Any:
 +    """One JSON document (RFC 8259) in UTF-8, or `ValueError` with the reason: no NaN or Infinity, no number beyond
-+    a double (Python would read `1e400` as infinity and write it back as `Infinity`), no repeated member name, no lone
-+    surrogate escape (it has no UTF-8 form, so it could not be written back as it was)."""
++    a double (Python would read `1e400` as infinity and write it back as `Infinity`), no integer outside `INT64` (the
++    same limit under every `PYTHONINTMAXSTRDIGITS`), no repeated member name, no lone surrogate escape (it has no UTF-8
++    form, so it could not be written back as it was)."""
 +
 +    def constant(name: str) -> Any:
 +        raise ValueError(f"holds {name}, which is not JSON")
@@ -500,6 +522,12 @@ index 0000000..15eba97
 +        if not math.isfinite(value):
 +            raise ValueError("holds a number beyond the range of a double")
 +        return value
++
++    def integer(literal: str) -> int:
++        # Counted before `int()`, so Python's digit limit (640 at the least) never decides, whatever the process sets.
++        if len(literal.lstrip("-")) > 19 or not INT64[0] <= int(literal) <= INT64[1]:
++            raise ValueError("holds an integer outside the signed 64-bit range")
++        return int(literal)
 +
 +    def members(pairs: list[tuple[str, Any]]) -> dict:
 +        result: dict = {}
@@ -514,7 +542,7 @@ index 0000000..15eba97
 +    except UnicodeDecodeError as exc:
 +        raise ValueError(f"is not UTF-8 text (byte {exc.start})") from None
 +    try:
-+        value = json.loads(text, parse_constant=constant, parse_float=number, object_pairs_hook=members)
++        value = json.loads(text, parse_constant=constant, parse_float=number, parse_int=integer, object_pairs_hook=members)
 +    except RecursionError:
 +        raise ValueError("nests too deeply") from None
 +    except json.JSONDecodeError as exc:

@@ -76,7 +76,7 @@ index 7e52d23..7eebf6c 100644
          else:
              raise run._error("unexpected_host_step", f"Cannot drive {action}.")
 diff --git a/scripts/lib/guard.py b/scripts/lib/guard.py
-index e06f7de..3c2c384 100644
+index e06f7de..4215d1c 100644
 --- a/scripts/lib/guard.py
 +++ b/scripts/lib/guard.py
 @@ -10,12 +10,14 @@ import os
@@ -112,7 +112,7 @@ index e06f7de..3c2c384 100644
      unstorable_error,
      unstorable_in_tree,
      untracked_placeholder_test,
-@@ -609,37 +613,143 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
+@@ -609,37 +613,194 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
      return EXIT_OK
  
  
@@ -189,32 +189,42 @@ index e06f7de..3c2c384 100644
 +    return Path(os.path.abspath(found))
 +
 +
-+def _python_trees(executable: Path) -> list[Path]:
-+    """The installation an interpreter needs: its prefix and, for a virtualenv, the base `home` in `pyvenv.cfg`.
-+    Only a directory that looks like a Python prefix counts, and never `/`, a home directory or one above it."""
++_PYTHON_NAME = re.compile(r"python3(\.\d+)?")
++
++
++def _home_dirs() -> set[Path]:
 +    homes = {Path(os.path.expanduser("~")).resolve()}
 +    with suppress(KeyError, ImportError):
 +        import pwd
 +
 +        homes.add(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve())
-+    prefixes = [executable.parent.parent, executable.resolve().parent.parent]
-+    cfg = executable.parent.parent / "pyvenv.cfg"
-+    with suppress(OSError, UnicodeDecodeError):
-+        for line in cfg.read_text(encoding="utf-8").splitlines():
-+            key, _, value = line.partition("=")
-+            if key.strip() == "home" and value.strip():
-+                prefixes += [Path(value.strip()).parent, Path(value.strip()).resolve().parent]
-+    trees = []
-+    for prefix in dict.fromkeys(p.resolve() for p in prefixes):
-+        if prefix == Path("/") or any(prefix == h or prefix in h.parents for h in homes):
-+            continue
-+        if (prefix / "pyvenv.cfg").is_file() or any((prefix / "lib").glob("python3*")):
-+            trees.append(prefix)
-+    return trees
++    return homes
 +
 +
-+def _host_namespace(root: Path, argv: list[str], env: dict[str, str]) -> list[str]:
-+    """The bwrap argv for `argv` (whose argv[0] is already absolute); probes the namespace with a no-op first."""
++def _under_home(path: Path) -> bool:
++    return any(path == h or h in path.parents for h in _home_dirs())
++
++
++def _python_trees(executable: Path) -> list[Path]:
++    """The installation a Python interpreter needs, taken from the executable alone and never from a file in it:
++    the directory two levels above it as named, when that holds `pyvenv.cfg` (a virtualenv; the file is not read),
++    and two levels above the file it resolves to, when that holds `lib/python3*`. Nothing for any other program,
++    and never `/`, a home directory or a directory above one."""
++    if not _PYTHON_NAME.fullmatch(executable.resolve().name):
++        return []
++    venv, installed = executable.parent.parent, executable.resolve().parent.parent
++    trees = [venv] if (venv / "pyvenv.cfg").is_file() else []
++    if any((installed / "lib").glob("python3*")):
++        trees.append(installed)
++    homes = _home_dirs()
++    return [t for t in dict.fromkeys(trees)
++            if t != Path("/") and not any(t == h or t in h.parents for h in homes)]
++
++
++def _host_namespace(root: Path, argv: list[str], env: dict[str, str],
++                    extra: tuple[tuple[Path, Path], ...] = ()) -> list[str]:
++    """The bwrap argv for `argv` (whose argv[0] is already absolute); probes the namespace with a no-op first.
++    `extra` is (host path, path inside) pairs bound read-only on top: lcb's own review's (`_own_review`)."""
 +    bwrap = system_binary("bwrap")
 +    if bwrap is None:
 +        raise _isolation_unavailable("`bwrap` is not installed")
@@ -240,6 +250,8 @@ index e06f7de..3c2c384 100644
 +            covered.append(path)
 +    if not any(c in executable.parents for c in covered):
 +        command.extend(["--ro-bind", str(executable), str(executable)])
++    for source, inside in extra:
++        command.extend(["--ro-bind", str(source), str(inside)])
 +    for key, value in env.items():
 +        command.extend(["--setenv", key, value])
 +    command.extend(["--chdir", str(root), "--"])
@@ -251,18 +263,57 @@ index e06f7de..3c2c384 100644
 +    return [*command, *argv]
 +
 +
-+def _own_review_command(root: Path, cmd: list[str]) -> bool:
-+    """`<this python> <this lcb.py> --repo <root> review ...`: lcb's own review, which runs candidate code only
-+    through its own bwrap, so it runs as a host process (with the allowlisted environment) instead."""
-+    if len(cmd) < 5 or cmd[2] != "--repo" or cmd[4] != "review":
-+        return False
-+    python = shutil.which(cmd[0])
++_LCB_ROOT = Path(__file__).resolve().parents[2]
++_LCB_SCRIPT = _LCB_ROOT / "scripts" / "lcb.py"
++
++
++def _option(argv: list[str], name: str) -> str | None:
++    """The value of `name` in `argv` as `name VALUE` or `name=VALUE` (the last one, as argparse takes it)."""
++    value = None
++    for i, arg in enumerate(argv):
++        if arg == name and i + 1 < len(argv):
++            value = argv[i + 1]
++        elif arg.startswith(name + "="):
++            value = arg[len(name) + 1:]
++    return value
++
++
++def _own_review(root: Path, cmd: list[str], executable: Path
++                ) -> tuple[list[str], tuple[tuple[Path, Path], ...]] | None:
++    """For `<the interpreter running lcb> <this lcb.py> --repo <the checkout> review start|check ...`, the argv to
++    run (the absolute interpreter, the resolved lcb.py, the checkout as --repo) and the read-only binds it needs:
++    lcb's own tree, and for `check` its contract and reviewer files and its existing output directory. None for
++    anything else, which gets the plain namespace. It decides only what is bound; it never runs on the host."""
++    if len(cmd) < 6 or cmd[2] != "--repo" or cmd[4] != "review" or cmd[5] not in ("start", "check"):
++        return None
 +    try:
-+        return bool(python) and os.path.samefile(python, sys.executable) \
-+            and os.path.samefile(cmd[1], Path(__file__).resolve().parents[1] / "lcb.py") \
-+            and Path(cmd[3]).resolve() == root.resolve()
++        script = Path(cmd[1]) if os.path.isabs(cmd[1]) else root / cmd[1]
++        repo = Path(cmd[3]) if os.path.isabs(cmd[3]) else root / cmd[3]
++        if not (os.path.samefile(executable, sys.executable) and os.path.samefile(script, _LCB_SCRIPT)
++                and repo.resolve() == root.resolve()):
++            return None
 +    except OSError:
-+        return False
++        return None
++    binds: list[tuple[Path, Path]] = [(_LCB_ROOT, _LCB_ROOT)]
++    if cmd[5] == "check":
++        for name in ("--contract", "--reviewer"):
++            value = _option(cmd, name)
++            if value is None:
++                continue
++            given = Path(value) if os.path.isabs(value) else root / value
++            target = given.resolve()
++            # A regular file, or a link to one, outside every home directory; else no bind and it fails inside.
++            if target.is_file() and not _under_home(target):
++                binds.append((target, Path(os.path.abspath(given))))
++        value = _option(cmd, "--output")
++        if value is not None:
++            given = Path(os.path.abspath(Path(value) if os.path.isabs(value) else root / value))
++            # Only an existing directory, itself not a link, outside every home directory: the published result
++            # `review check` re-reads. A missing one is not bound, so its parent is missing and it fails inside.
++            if given.is_dir() and not given.is_symlink() and not _under_home(given.resolve()):
++                binds.append((given, given))
++    argv = [str(executable), str(_LCB_SCRIPT), "--repo", str(root), *cmd[4:]]
++    return argv, tuple(binds)
 +
 +
 +@contextmanager
@@ -285,13 +336,12 @@ index e06f7de..3c2c384 100644
      # The policy comes from git: the active scope's base_ref, else HEAD (unreadable scope -> HEAD).
      active_scope = read_active_scope(root)
      ref = policy_ref(active_scope or None)
-@@ -675,22 +785,38 @@ def _handle_verify(args: argparse.Namespace) -> int:
+@@ -675,22 +836,34 @@ def _handle_verify(args: argparse.Namespace) -> int:
      tests_executed: int | None = None
      report_error: str | None = None
      # Every runner gets a fresh bytecode directory outside the tree; only pytest also gets a report directory.
 -    with _fresh_pycache(root, run_env) as pycache, fresh_report_path(root) if is_pytest else nullcontext() as report:
-+    namespace = isolated and not _own_review_command(root, cmd_list)
-+    caches = nullcontext(_NS_CACHES["PYTHONPYCACHEPREFIX"]) if namespace else _fresh_pycache(root, run_env)
++    caches = nullcontext(_NS_CACHES["PYTHONPYCACHEPREFIX"]) if isolated else _fresh_pycache(root, run_env)
 +    reports = (_unlinked_report() if isolated else fresh_report_path(root)) if is_pytest else nullcontext()
 +    with caches as pycache, reports as report:
          run_argv = _pycache_argv(
@@ -302,15 +352,12 @@ index e06f7de..3c2c384 100644
 +            # Only fds 0-2 and the report's reach the run; stdin is the reply or /dev/null.
 +            launch = {"pass_fds": (int(report.name),) if report is not None else (),  # /proc/self/fd/<n>
 +                      **({"input": reply} if reply is not None else {"stdin": subprocess.DEVNULL})}
-+            if namespace:
-+                executable = _verifier_executable(root, cmd_list, run_env.get("PATH"))
-+                env = _allowed_env(run_env, TMPDIR=_NS_TMP, HOME=_NS_TMP, **_NS_CACHES)
-+                run_argv = _host_namespace(root, [str(executable), *run_argv[1:]], env)
-+                launch["env"] = {}
-+            else:
-+                tmp = tempfile.gettempdir()
-+                caches_env = {k: run_env[k] for k in _NS_CACHES if k in run_env}
-+                launch["env"] = _allowed_env(run_env, TMPDIR=tmp, HOME=tmp, **caches_env)
++            executable = _verifier_executable(root, cmd_list, run_env.get("PATH"))
++            env = _allowed_env(run_env, TMPDIR=_NS_TMP, HOME=_NS_TMP, **_NS_CACHES)
++            own = _own_review(root, cmd_list, executable)
++            argv, extra = own if own is not None else ([str(executable), *run_argv[1:]], ())
++            run_argv = _host_namespace(root, argv, env, extra)
++            launch["env"] = {}
          try:
              proc = subprocess.run(
                  run_argv,
@@ -327,7 +374,7 @@ index e06f7de..3c2c384 100644
              )
          except FileNotFoundError as exc:
              raise LcbError(
-@@ -714,7 +840,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
+@@ -714,7 +887,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
      finished_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
      post_tree_hash = compute_tree_hash(root, exclude_lcb=True)
      tree_mutated = post_tree_hash != pre_tree_hash
@@ -336,7 +383,7 @@ index e06f7de..3c2c384 100644
  
      # Empty oracle: a recognized runner that exits 0 without executing a test proves nothing.
      # A missing or unreadable report fails closed (and is an empty oracle when the command exited 0).
-@@ -746,7 +872,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
+@@ -746,7 +919,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
          "pre_tree_hash": pre_tree_hash,
          "post_tree_hash": post_tree_hash,
          "tree_mutated": bool(tree_mutated),
@@ -345,7 +392,7 @@ index e06f7de..3c2c384 100644
          "head_sha": current_head,
          "cwd": str(root),
          "started_at": started_at,
-@@ -757,9 +883,47 @@ def _handle_verify(args: argparse.Namespace) -> int:
+@@ -757,9 +930,47 @@ def _handle_verify(args: argparse.Namespace) -> int:
          "env_removed": env_removed,
          "output_tail": output_tail,
      }
@@ -394,7 +441,7 @@ index e06f7de..3c2c384 100644
      crash_point("verify-before-receipt")
      write_state_file(root, receipt_rel, json.dumps(receipt, indent=2) + "\n")
  
-@@ -797,12 +961,12 @@ def _handle_verify(args: argparse.Namespace) -> int:
+@@ -797,12 +1008,12 @@ def _handle_verify(args: argparse.Namespace) -> int:
          )
  
      payload = {
