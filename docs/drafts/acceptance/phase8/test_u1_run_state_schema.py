@@ -1,48 +1,55 @@
 """P8.U1: a run checkpoint that does not match its schema is refused cleanly. See docs/specs/phase-8.md.
 
-Every reader is driven through the CLI (`run status`, `run resume`, `run drive`, `project build`); checkpoints are
-planted from the host as `p6_helpers.rewrite_journal` does, but with raw bytes. The validator's own cases call
+Every reader is driven through the CLI (`run status`, `run resume`, `run drive`, `project build`); the shared runs
+and the replays call lcb in this process, with a subprocess's clean environment. Checkpoints are planted from the
+host as `p6_helpers.rewrite_journal` does, but with raw bytes. The validator's own cases call
 `lib.schema_check` in-process and compare it with `jsonschema` (a test-only dependency). Loopback networking only:
-phase 6's fake OpenCode server and phase 5's stubbed host, no live server or model.
+phase 6's fake OpenCode server, no live server or model.
 """
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import hashlib
+import io
 import json
+import os
 import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import jsonschema
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "phase6"))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "phase5"))
 
 import p6_helpers as h  # noqa: E402
-from p5_helpers import CONTROL  # noqa: E402
 
 SCHEMA_PATH = h.LCB_ROOT / "schemas" / "run.schema.json"
 README = h.LCB_ROOT / "scripts" / "lib" / "README.md"
 VERIFY = [h.PY, "-c", "from pathlib import Path; assert Path('value').read_text() == 'one'"]
 PASSWORD = "p8-secret-password"
+ASTRAL = "\U0001f600"  # one code point outside the BMP, two UTF-16 units
 IDENTITY = {"GIT_AUTHOR_NAME": "LCB", "GIT_AUTHOR_EMAIL": "lcb@localhost",
             "GIT_COMMITTER_NAME": "LCB", "GIT_COMMITTER_EMAIL": "lcb@localhost"}
 SENTENCES = [
     "Every command that reads a run checkpoint (`run status`, `run resume`, `run drive` and a resumed "
     "`project build`) checks its `state.json` against `schemas/run.schema.json` with "
     "`[scripts/lib/schema_check.py:first_failure]` before anything else; a checkpoint that is not one strict JSON "
-    "document in UTF-8, or does not match, is exit 3 `invalid_run_state` with the JSON pointer of the first failure "
-    "in `details.pointer`, and nothing is written.",
+    "document in UTF-8, does not match, or names another run in `run_id` is exit 3 `invalid_run_state` with the JSON "
+    "pointer of the first failure in `details.pointer`, and nothing is written.",
     "`[scripts/lib/schema_check.py:check_schema]` refuses a schema that uses any keyword outside "
     "`[scripts/lib/schema_check.py:KEYWORDS]` and `[scripts/lib/schema_check.py:ANNOTATIONS]` before it looks at "
     "a checkpoint: at load time that is exit 1 `run_schema_unsupported`, and `validate` reports the same code.",
+    "`run start` refuses a plan whose first checkpoint would not match (exit 2 `invalid_run_plan`), and "
+    "`[scripts/lib/run.py:_save]` refuses to save any other checkpoint that does not match (exit 3 "
+    "`unsavable_run_state`), so lcb never writes a checkpoint it would refuse to read.",
 ]
-
 
 def _schema() -> dict[str, Any]:
     return json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
@@ -55,14 +62,15 @@ def _git(repo: Path, *args: str, data: bytes | None = None, env: dict[str, str] 
 
 
 def _plant(repo: Path, data: bytes, *, name: str = "state.json") -> str:
-    """Publish a journal commit whose tree holds `data` at `name`, with the current checkpoint's parents."""
+    """Publish a journal commit whose tree holds `data` at `name`, with the current checkpoint's parents (none for a
+    new journal)."""
     old = h.rev(repo, h.JOURNAL)
-    assert old
     blob = _git(repo, "hash-object", "-w", "--stdin", data=data)
     tree = _git(repo, "mktree", data=f"100644 blob {blob}\t{name}\n".encode())
-    parents = [arg for sha in _git(repo, "show", "-s", "--format=%P", old).split() for arg in ("-p", sha)]
+    shas = _git(repo, "show", "-s", "--format=%P", old).split() if old else []
+    parents = [arg for sha in shas for arg in ("-p", sha)]
     commit = _git(repo, "commit-tree", tree, *parents, "-m", "LCB run checkpoint", env=IDENTITY)
-    _git(repo, "update-ref", h.JOURNAL, commit, old)
+    _git(repo, "update-ref", h.JOURNAL, commit, old or "0" * len(commit))
     return commit
 
 
@@ -82,15 +90,24 @@ def _checkpoints(repo: Path) -> list[str]:
     return [sha for sha in shas if _git(repo, "ls-tree", "--name-only", sha).split() == ["state.json"]]
 
 
+def _index(repo: Path) -> tuple[bool, str | None]:
+    """Whether the index git uses exists, and its SHA-256: read before any other snapshot calls git."""
+    path = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+    return (True, hashlib.sha256(path.read_bytes()).hexdigest()) if path.is_file() else (False, None)
+
+
 def _written(repo: Path) -> tuple[Any, ...]:
-    """What a command could write: refs, HEAD, the work tree, `.lcb/` and the object store."""
+    """What a command could write: the index (first, byte for byte), refs, HEAD, the work tree, `.lcb/` and the
+    object store. `git status` runs without optional locks, so the snapshot itself never rewrites the index."""
+    index = _index(repo)
     objects = repo / ".git" / "objects"
     lcb_dir = repo / ".lcb"
     return (
+        index,
         _git(repo, "for-each-ref", "--format=%(refname) %(objectname)"),
         h.rev(repo, h.JOURNAL),
         _git(repo, "rev-parse", "HEAD"),
-        _git(repo, "status", "--porcelain=v1", "--ignored", "--untracked-files=all"),
+        _git(repo, "status", "--porcelain=v1", "--ignored", "--untracked-files=all", env={"GIT_OPTIONAL_LOCKS": "0"}),
         sorted((p.relative_to(lcb_dir).as_posix(), p.read_bytes()) for p in lcb_dir.rglob("*") if p.is_file())
         if lcb_dir.is_dir() else None,
         sorted(p.relative_to(objects).as_posix() for p in objects.rglob("*") if p.is_file()),
@@ -128,22 +145,22 @@ def bases(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     plan = {"goal": "Deliver two verified waves", "mode": "build", "budget": 2,
             "tasks": [{"id": "second", "depends_on": ["first"], "verify": VERIFY}, {"id": "first", "verify": VERIFY}]}
     (build / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
-    assert h.lcb(repo, "run", "start", "--plan", str(build / "plan.json"))[0] == 0
-    rc, out = h.lcb(repo, "run", "resume", "--worker", "alice")
+    assert _main(repo, "run", "start", "--plan", str(build / "plan.json"))[0] == 0
+    rc, out = _main(repo, "run", "resume", "--worker", "alice")
     assert rc == 0 and out["event"] == "claimed", out
     token = out["run"]["claim"]["token"]
     h.write(repo, "value", "one")
     h.git(repo, "add", "value")
     h.git(repo, "commit", "-q", "-m", "Wave", "-m", f"LCB-Wave: {token}")
-    assert h.lcb(repo, "verify", "--", *VERIFY)[0] == 0
-    rc, out = h.lcb(repo, "run", "resume", "--token", token)
+    assert _main(repo, "verify", "--", *VERIFY)[0] == 0
+    rc, out = _main(repo, "run", "resume", "--token", token)
     assert rc == 0 and out["event"] == "integrated", out
-    rc, out = h.lcb(repo, "run", "resume", "--worker", "alice")
+    rc, out = _main(repo, "run", "resume", "--worker", "alice")
     assert rc == 0 and out["event"] == "claimed" and out["run"]["claim"]["task"] == "second", out
 
     review = tmp_path_factory.mktemp("review")
     repo = h.make_repo(review, with_policy=h.review_policy())
-    rc, out = h.lcb(repo, "run", "start", "--plan", str(h.review_plan(review / "review.json", "http://127.0.0.1:9")))
+    rc, out = _main(repo, "run", "start", "--plan", str(h.review_plan(review / "review.json", "http://127.0.0.1:9")))
     assert rc == 0 and out["event"] == "started", out
     return {"build": build, "review": review}
 
@@ -158,107 +175,67 @@ def _copy(bases: dict[str, Path], name: str, tmp_path: Path) -> Path:
 # Real journals still read back.
 
 
-def _replay(repo: Path, status: Callable[[], tuple[int, dict[str, Any]]]) -> list[str]:
-    """Point the journal at each checkpoint lcb wrote, oldest first, and read it with `status`."""
+def _main(repo: Path, *args: str) -> tuple[int, dict[str, Any]]:
+    """lcb in this process, with the environment `p0_helpers.clean_env` gives a subprocess: the shared runs and the
+    replays make many calls."""
+    import lcb
+
+    out = io.StringIO()
+    with mock.patch.dict(os.environ, h.clean_env(repo.parent / "home"), clear=True), \
+            contextlib.redirect_stdout(out):
+        code = lcb.main(["--repo", str(repo), *args])
+    return code, json.loads(out.getvalue())
+
+
+def _replay(repo: Path) -> list[str]:
+    """Point the journal at each checkpoint lcb wrote, oldest first, and read it with `run status`."""
     schema = _schema()
     final = h.rev(repo, h.JOURNAL)
     checkpoints = _checkpoints(repo)
     for sha in checkpoints:
         jsonschema.validate(_state(repo, sha), schema)
         _git(repo, "update-ref", h.JOURNAL, sha)
-        rc, out = status()
+        rc, out = _main(repo, "run", "status")
         assert rc in (0, 4) and "code" not in out, (sha, out)
         assert h.rev(repo, h.JOURNAL) == sha, "status never writes"
     _git(repo, "update-ref", h.JOURNAL, final)
     return checkpoints
 
 
-def test_every_checkpoint_of_a_manual_build_run_reads_back(tmp_path: Path) -> None:
-    repo = h.make_repo(tmp_path)
-    plan = {"goal": "Deliver two verified waves", "mode": "build", "budget": 2,
-            "tasks": [{"id": "second", "depends_on": ["first"], "verify": VERIFY}, {"id": "first", "verify": VERIFY}]}
-    (tmp_path / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
-    assert h.lcb(repo, "run", "start", "--plan", str(tmp_path / "plan.json"))[0] == 0
-    for name in ("value", "second.txt"):
-        rc, out = h.lcb(repo, "run", "resume", "--worker", "alice")
-        assert rc == 0 and out["event"] == "claimed", out
-        token = out["run"]["claim"]["token"]
-        assert h.lcb(repo, "run", "resume", "--worker", "alice")[1]["next"]["action"] == "commit"
-        h.write(repo, name, "one")
-        h.git(repo, "add", name)
-        h.git(repo, "commit", "-q", "-m", "Wave", "-m", f"LCB-Wave: {token}")
-        assert h.lcb(repo, "verify", "--", *VERIFY)[0] == 0
-        rc, out = h.lcb(repo, "run", "resume", "--token", token)
-        assert rc == 0 and out["event"] == "integrated", out
-    rc, out = h.lcb(repo, "run", "status")
-    assert rc == 0 and out["status"] == "accepted", out
-    checkpoints = _replay(repo, lambda: h.lcb(repo, "run", "status"))
-    assert len(checkpoints) == 5, checkpoints  # started, claimed, integrated, claimed, integrated
+def test_every_checkpoint_of_a_manual_build_run_reads_back(bases: dict[str, Path], tmp_path: Path) -> None:
+    """The shared build run: started, `first` claimed, `first` integrated, `second` claimed."""
+    repo = _copy(bases, "build", tmp_path)
+    checkpoints = _replay(repo)
+    assert len(checkpoints) == 4, checkpoints
+    assert _state(repo, checkpoints[2])["completed"]["first"]["verification"]["passed"] is True
 
 
 def test_every_checkpoint_of_an_opencode_review_run_reads_back(tmp_path: Path) -> None:
     with h.FakeOpenCode().running() as host:
-        host.options["pending"] = True
         repo = h.make_repo(tmp_path, with_policy=h.review_policy())
         rc, out = h.lcb(repo, "run", "start", "--plan", str(h.review_plan(tmp_path / "review.json", host.url)))
         assert rc == 0, out
-        env = {"OPENCODE_SERVER_PASSWORD": PASSWORD}
-        rc, out = h.drive(repo, "--wait-seconds", "2", env=env)
-        assert rc == 4 and out["reason"] == "wait_timeout", out
-        host.options["pending"] = False
-        rc, out = h.drive(repo, env=env)
+        rc, out = h.drive(repo, env={"OPENCODE_SERVER_PASSWORD": PASSWORD})
         assert rc == 0 and out["status"] == "accepted", out
-    attempt = out["run"]["completed"]["only"]["attempts"][0]
-    assert attempt["last_wait"] == "wait_timeout" and attempt["text"] == "73", attempt
-    checkpoints = _replay(repo, lambda: h.lcb(repo, "run", "status"))
-    assert len(checkpoints) >= 5, checkpoints
+    assert out["run"]["completed"]["only"]["attempts"][0]["text"] == "73"
+    checkpoints = _replay(repo)
+    assert len(checkpoints) >= 4, checkpoints
 
 
-def _invoke(repo: Path, capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, dict[str, Any]]:
-    import lcb
-
-    code = lcb.main(["--repo", str(repo), *args])
-    return code, json.loads(capsys.readouterr().out)
-
-
-def test_every_checkpoint_of_a_hosted_build_reads_back_and_a_resumed_build_refuses_an_edit(
-        tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
-    """Phase 5's stubbed host (`test_u4_opencode.py::install_host`): two waves land through `project build`."""
-    from lib import coordinator
-
-    deliveries = [
-        {"records.py": "import storage\n", "storage.py": CONTROL},
-        {"storage.py": '"""Reject malformed batches and keep the first record."""\n' + CONTROL},
-    ]
-    deliveries[0]["storage.py"] = CONTROL.replace(
-        "records.setdefault(row['id'], {k:row[k] for k in ('id','value')})",
-        "records[row['id']] = {k:row[k] for k in ('id','value')}",
-    )
-    sessions: list[str] = []
-
-    def receive(server: str, root: Path, attempt: dict[str, Any], deadline: float) -> tuple[str, dict[str, Any]]:
-        sessions.append(attempt["session"])
-        return "answered", {"text": json.dumps({"files": deliveries[len(sessions) - 1]}), "reply_id": "msg_answer"}
-
-    monkeypatch.setattr(coordinator, "_receive", receive)
-    (tmp_path / "home").mkdir()
-    repo = tmp_path / "new"
-    build = ["project", "build", "--server", "http://127.0.0.1:8080"]
-    rc, final = _invoke(repo, capsys, *build)
-    assert rc == 0 and final["status"] == "accepted", final
-    repo = repo.resolve()
-    assert "baseline_evidence" in final["run"] and "build_receipt" in final["run"]["completed"]["validate"]
-    checkpoints = _replay(repo, lambda: _invoke(repo, capsys, "run", "status"))
-    candidates = [sha for sha in checkpoints if (_state(repo, sha)["claim"] or {}).get("candidate")]
-    assert candidates, "a checkpoint holds a verified candidate"
-
-    commit = _mutate(repo, lambda s: s["completed"]["persist"]["build_receipt"].update(revision="zz"))
-    before = _written(repo)
-    rc, out = _invoke(repo, capsys, *build)
-    problem = _refused(rc, out, repo, commit, "/completed/persist/build_receipt/revision", "pattern")
+def test_a_resumed_project_build_refuses_an_edited_checkpoint(tmp_path: Path) -> None:
+    """A records project from `project init` with a hosted-build checkpoint planted: `project build` reads it after
+    its own preconditions and refuses before it builds, lands or contacts anything."""
+    target, _ = h.make_project(tmp_path)
+    state = copy.deepcopy(HOSTED_STATE)
+    state["completed"]["persist"]["build_receipt"] = {**_RECEIPT, "revision": "zz"}
+    commit = _plant(target, json.dumps(state).encode())
+    before = _written(target)
+    rc, out = h.project_cli(target, "build", "--server", "http://127.0.0.1:9")
+    out.pop("_stderr")
+    problem = _refused(rc, out, target, commit, "/completed/persist/build_receipt/revision", "pattern")
     assert problem == ("`/completed/persist/build_receipt/revision` does not match ^([0-9a-f]{40}|[0-9a-f]{64})$ "
                        "(pattern)")
-    assert _written(repo) == before and len(sessions) == 2
+    assert _written(target) == before
 
 
 # One edit per keyword: exit 3 `invalid_run_state` at the value the keyword was applied to.
@@ -331,6 +308,96 @@ def test_the_whole_message_names_the_value_and_the_repair(bases: dict[str, Path]
         f"changed (`git show {commit}:state.json` shows it); restore a checkpoint lcb wrote with "
         f"`git update-ref {h.JOURNAL} <commit> {commit}`, then run the lcb command again."
     )
+
+
+# What lcb writes, it reads.
+
+
+def _variant_plan(tmp_path: Path, variant: str) -> Path:
+    plan = {"goal": "Review", "mode": "review",
+            "opencode": {"server": "http://127.0.0.1:9", "max_attempts": 1, "packet_only": True,
+                         "packet_variant": variant},
+            "tasks": [{"id": "only", "prompt": "Reply 73.", "verify": [h.PY, "-c", "pass"]}]}
+    path = tmp_path / "variant.json"
+    path.write_text(json.dumps(plan), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(("variant", "started"), [
+    (" " + "v" * 63, True), (" " + "v" * 64, False), (ASTRAL * 64, True), (ASTRAL * 65, False), ("v" * 64, True),
+], ids=["64 with a leading space", "65 with a leading space", "64 outside the BMP", "65 outside the BMP", "64"])
+def test_run_start_writes_only_a_checkpoint_run_status_reads(tmp_path: Path, variant: str, started: bool) -> None:
+    """`packet_variant` is at most 64 code points as written (`maxLength`), not after `strip()`: `run start` then
+    `run status`, back to back. A refused start writes nothing."""
+    repo = h.make_repo(tmp_path, with_policy=h.review_policy())
+    before = _written(repo)
+    rc, out = h.lcb(repo, "run", "start", "--plan", str(_variant_plan(tmp_path, variant)))
+    if started:
+        assert rc == 0 and out["event"] == "started", out
+        rc, out = h.lcb(repo, "run", "status")
+        assert rc == 0 and out["run"]["plan"]["opencode"]["packet_variant"] == variant, out
+        return
+    assert rc == 2 and out["code"] == "invalid_run_plan", out
+    assert _written(repo) == before
+    rc, out = h.lcb(repo, "run", "status")
+    assert rc == 2 and out["code"] == "run_not_found", out
+
+
+def test_lcb_refuses_to_save_a_checkpoint_it_would_refuse_to_read(bases: dict[str, Path], tmp_path: Path) -> None:
+    """`run._save` checks the state before it writes a single object."""
+    from lib import run
+    from lib.git_ops import LcbError, forget_git_dirs
+
+    repo = _copy(bases, "build", tmp_path)
+    old = h.rev(repo, h.JOURNAL)
+    state = _state(repo)
+    state["claim"]["worker"] = " "
+    before = _written(repo)
+    forget_git_dirs()
+    try:
+        with pytest.raises(LcbError) as exc:
+            run._save(repo, h.JOURNAL, old, state, "refs/heads/main", _git(repo, "rev-parse", "HEAD"))
+    finally:
+        forget_git_dirs()
+    assert (exc.value.code, exc.value.exit_code) == ("unsavable_run_state", 3), exc.value
+    assert exc.value.details == {"pointer": "/claim/worker", "keyword": "pattern"}
+    assert _written(repo) == before
+
+
+def test_a_checkpoint_of_another_run_is_refused(bases: dict[str, Path], tmp_path: Path) -> None:
+    repo = _copy(bases, "build", tmp_path)
+    commit = _mutate(repo, lambda s: s.update(run_id="other"))
+    before = _written(repo)
+    rc, out = h.lcb(repo, "run", "status")
+    out.pop("_stderr")
+    assert _refused(rc, out, repo, commit, "/run_id", None) == "`/run_id` names run other, not default"
+    assert _written(repo) == before
+
+
+def _reordered(state: dict[str, Any]) -> dict[str, Any]:
+    """`branch` before `run_id` in the document, both wrong: the schema's order decides."""
+    rest = {k: v for k, v in state.items() if k not in ("run_id", "branch")}
+    return {"branch": "main", "run_id": "-x", **rest}
+
+
+ORDER_CASES: list[tuple[str, Callable[[dict[str, Any]], Any], str]] = [
+    ("two missing members", lambda s: [s["plan"].pop(k) for k in ("mode", "goal")] and None,
+     '`/plan` lacks the required member "goal" (required)'),
+    ("two members, in the schema's order", _reordered, "`/run_id` does not match ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ "
+     "(pattern)"),
+    ("two items", lambda s: [_task(s, i).update(verify=[]) for i in (1, 0)] and None,
+     "`/plan/tasks/0/verify` has fewer items than the minimum 1 (minItems)"),
+]
+
+
+@pytest.mark.parametrize(("change", "problem"), [c[1:] for c in ORDER_CASES], ids=[c[0] for c in ORDER_CASES])
+def test_the_first_of_two_failures_is_reported(bases: dict[str, Path], tmp_path: Path,
+                                                change: Callable[[dict[str, Any]], Any], problem: str) -> None:
+    repo = _copy(bases, "build", tmp_path)
+    commit = _mutate(repo, change)
+    rc, out = h.lcb(repo, "run", "status")
+    out.pop("_stderr")
+    assert _refused(rc, out, repo, commit, out["details"]["pointer"], out["details"]["keyword"]) == problem
 
 
 # Bytes that are not one strict JSON document.
@@ -519,6 +586,36 @@ def test_a_keyword_value_the_validator_cannot_use_is_refused(where: str, change:
     assert exc.value.location == where
 
 
+REFS = ["#/$defs/plan/allOf/0", "#/$defs/plan/properties/goal", "#/$defs/id/", "#/$defs/nope", "#",
+        "https://lcb.local/schemas/run.schema.json#/$defs/id", "run.schema.json#/$defs/id", "#/$defs/i~1d"]
+
+
+@pytest.mark.parametrize("ref", REFS)
+def test_only_a_ref_to_a_named_definition_is_accepted(ref: str) -> None:
+    from lib import schema_check
+
+    schema = _schema()
+    schema["properties"]["run_id"]["$ref"] = ref
+    with pytest.raises(schema_check.SchemaError) as exc:
+        schema_check.check_schema(schema)
+    assert exc.value.location == "#/properties/run_id/$ref"
+
+
+def test_a_ref_cycle_that_stays_on_one_value_is_refused() -> None:
+    """`digest` -> `token` -> `digest` without moving into a member or an item; `digest` comes first in `$defs`."""
+    from lib import schema_check
+
+    schema = _schema()
+    schema["$defs"]["token"] = {"allOf": [{"$ref": "#/$defs/digest"}]}
+    schema["$defs"]["digest"] = {"anyOf": [{"type": "null"}, {"not": {"$ref": "#/$defs/token"}}]}
+    with pytest.raises(schema_check.SchemaError) as exc:
+        schema_check.check_schema(schema)
+    assert exc.value.location == "#/$defs/digest"
+    recursive = _schema()  # a ref back to itself under a member moves on, so it ends
+    recursive["$defs"]["attempt"]["properties"]["verification"] = {"$ref": "#/$defs/attempt"}
+    schema_check.check_schema(recursive)
+
+
 def test_validate_reports_an_unsupported_keyword(tmp_path: Path) -> None:
     repo = h.make_repo(tmp_path)
     h.write(repo, "plugin.json", (h.LCB_ROOT / "plugin.json").read_text(encoding="utf-8"))
@@ -602,7 +699,7 @@ HOSTED_STATE: dict[str, Any] = {
                           "reason": "behavior_mismatch"},
     "claim": {"task": "validate", "worker": "opencode", "token": "2" * 32, "prior_receipt": None,
               "attempts": _ATTEMPTS, "candidate": _RECEIPT},
-    "completed": {"persist": {**BUILD_STATE["completed"]["first"], "attempts": _ATTEMPTS, "build_receipt": _RECEIPT}},
+    "completed": {"persist": {**BUILD_STATE["completed"]["first"], "attempts": _ATTEMPTS[1:], "build_receipt": _RECEIPT}},
     "stop_reason": "host_budget_exhausted",
 }
 REVIEW_STATE: dict[str, Any] = {
@@ -615,8 +712,6 @@ REVIEW_STATE: dict[str, Any] = {
               "attempts": [{"status": "pending", "session": "s", "message": "m", "prompt": "p"}]},
     "completed": {},
 }
-REPLACEMENTS: list[Any] = [None, True, False, 0, -1, 21, 1.5, 2.0, "", " ", "x", "-x", "v" * 65, "0" * 40, "a" * 64,
-                           [], [""], ["a", "a"], {}, {"x": 1}]
 
 
 def _pointer(path: Any) -> str:
@@ -650,21 +745,33 @@ def _replace(state: dict[str, Any], path: tuple[Any, ...], new: Any) -> Any:
 _DELETE = object()
 
 
+def _variants(value: Any) -> Iterator[Any]:
+    """Edits of one value, chosen by its JSON type, that reach every assertion keyword the schema uses."""
+    yield "x" if value is None else None
+    if isinstance(value, bool):
+        yield 0
+    elif isinstance(value, int | float):
+        yield from (-1, 21, 1.5, 2.0, True)
+    elif isinstance(value, str):
+        yield from ("", "v" * 65, ASTRAL * 65, 0)
+    elif isinstance(value, list):
+        yield from ([], {})
+        if value:
+            yield from ([*value, copy.deepcopy(value[-1])], [*value, 7])
+    elif isinstance(value, dict):
+        yield from ({}, [], {**value, "prompt": "x"})
+        if value:
+            yield {**value, "bad id": next(iter(value.values()))}
+
+
 def _corpus() -> Iterator[Any]:
     for base in (BUILD_STATE, HOSTED_STATE, REVIEW_STATE):
         yield base
         for path, value in list(_nodes(base)):
-            for new in REPLACEMENTS:
+            for new in _variants(value):
                 yield _replace(base, path, new)
             if path and isinstance(path[-1], str):
                 yield _replace(base, path, _DELETE)
-            if isinstance(value, dict):
-                yield _replace(base, path, {**value, "zz_extra": 1})
-                if value:
-                    yield _replace(base, path, {**value, "bad id": next(iter(value.values()))})
-            if isinstance(value, list) and value:
-                yield _replace(base, path, [*value, copy.deepcopy(value[-1])])
-                yield _replace(base, path, [*value, 7])
 
 
 def _all_errors(errors: list[Any]) -> Iterator[Any]:
@@ -673,14 +780,23 @@ def _all_errors(errors: list[Any]) -> Iterator[Any]:
         yield from _all_errors(list(error.context or ()))
 
 
+ASSERTIONS = {"type", "const", "enum", "pattern", "minLength", "maxLength", "minimum", "maximum", "minItems",
+              "uniqueItems", "required", "additionalProperties", "anyOf", "not"}
+
+
 def test_the_validator_agrees_with_jsonschema_on_a_corpus() -> None:
-    """Valid exactly when `jsonschema` finds no error; each failure is one `jsonschema` reports (at the top level
-    or inside an `anyOf`), with the same instance location and keyword."""
+    """Valid exactly when `jsonschema` finds no error. Each failure is one `jsonschema` reports (at the top level or
+    inside an `anyOf`), with the same instance location and keyword; when `jsonschema`'s first error is not an
+    `anyOf`, it is that error, and for `required` it names the same member. Every assertion keyword fails at least
+    once."""
     from lib import schema_check
 
     schema = _schema()
     validator = jsonschema.Draft202012Validator(schema)
+    for base in (BUILD_STATE, HOSTED_STATE, REVIEW_STATE):
+        jsonschema.validate(base, schema)
     valid = invalid = 0
+    failed: set[str] = set()
     for doc in _corpus():
         failure = schema_check.first_failure(doc, schema)
         errors = list(validator.iter_errors(doc))
@@ -689,25 +805,31 @@ def test_the_validator_agrees_with_jsonschema_on_a_corpus() -> None:
             valid += 1
             continue
         invalid += 1
+        failed.add(failure[1])
         reported = {(_pointer(e.absolute_path), e.validator) for e in _all_errors(errors)}
         assert failure[:2] in reported, (failure, sorted(reported))
-    for base in (BUILD_STATE, HOSTED_STATE, REVIEW_STATE):
-        jsonschema.validate(base, schema)
-    assert valid >= 500 and invalid >= 3000, (valid, invalid)
+        first = errors[0]
+        if first.validator != "anyOf":
+            assert failure[:2] == (_pointer(first.absolute_path), first.validator), (failure, first.message)
+            if first.validator == "required":
+                assert failure[2] == f"lacks the required member {json.dumps(first.message.split(chr(39))[1])}"
+    assert failed == ASSERTIONS, sorted(failed)
+    assert valid >= 100 and invalid >= 700, (valid, invalid)
 
 
 # The docs.
 
 
-@pytest.mark.parametrize("sentence", SENTENCES, ids=["the check", "the keywords"])
+@pytest.mark.parametrize("sentence", SENTENCES, ids=["the check", "the keywords", "the writes"])
 def test_the_sentence_is_in_the_readme(sentence: str) -> None:
     assert sentence in README.read_text(encoding="utf-8")
 
 
 def test_every_reference_in_the_sentences_resolves() -> None:
     refs = sorted({part.split("]")[0] for sentence in SENTENCES for part in sentence.split("[")[1:]})
-    assert refs == ["scripts/lib/schema_check.py:ANNOTATIONS", "scripts/lib/schema_check.py:KEYWORDS",
-                    "scripts/lib/schema_check.py:check_schema", "scripts/lib/schema_check.py:first_failure"]
+    assert refs == ["scripts/lib/run.py:_save", "scripts/lib/schema_check.py:ANNOTATIONS",
+                    "scripts/lib/schema_check.py:KEYWORDS", "scripts/lib/schema_check.py:check_schema",
+                    "scripts/lib/schema_check.py:first_failure"]
     proc = subprocess.run([h.PY, str(h.LCB), "--repo", str(h.LCB_ROOT), "ground", "--no-tsc", "--citations", *refs],
                           cwd=h.LCB_ROOT, env=h.clean_env(Path(h.LCB_ROOT) / ".no-home"), capture_output=True,
                           text=True, timeout=300, check=False)

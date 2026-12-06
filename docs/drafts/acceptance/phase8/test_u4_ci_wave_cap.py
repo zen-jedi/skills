@@ -1,7 +1,8 @@
 """P8.U4: without a scope, `guard --mode ci` caps non-test files per lcb wave, not per pull request.
 
 Every case runs the real CLI on a temporary repository: a base commit, then commits on a branch, then
-`guard --mode ci --base-ref <base>` (no `--run-verify`: the cap is evaluated before any oracle). A wave is
+`guard --mode ci`, with `--base-ref <base>` unless the case is about its absence (no `--run-verify`: the cap is
+evaluated before any oracle). A wave is
 a commit with an `LCB-Wave: <token>` trailer, as `run resume` asks for it (scripts/lib/run.py:268) and
 `project build` writes it (scripts/lib/build.py:225). See docs/specs/phase-8.md.
 """
@@ -21,10 +22,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "phase0"))
 from p0_helpers import LCB_ROOT, PYTEST_CMD, git, lcb, make_repo, policy, violation_codes, write  # noqa: E402
 
 SENTENCE = (
-    "Without a scope, `guard --mode ci` caps non-test files per wave: a commit between the base and `HEAD` "
-    "that has exactly one `LCB-Wave` trailer, whose token is 32 lowercase hex digits and is on no other "
-    "commit, gets its own cap of 10, and every other changed file counts against one shared cap of 10; "
-    "anyone can write the trailer, so this bounds each commit, not the pull request."
+    "Without a scope, `guard --mode ci` caps non-test files per wave: each path of the final change "
+    "counts against the cap of 10 of every wave commit that changed it (a commit with at most one parent "
+    "and exactly one `LCB-Wave` trailer, whose token is 32 lowercase hex digits and is on no other "
+    "commit), and every other path against one shared cap of 10; anyone can write the trailer, so this "
+    "bounds each wave's share of the final change, not the pull request."
 )
 REST = {"token": None, "commit": None}
 KEYS = {
@@ -184,6 +186,14 @@ def test_test_files_do_not_count(base: tuple[Path, str]) -> None:
     assert out["waves"] == [wave(T1, c1, files("a", 6)), rest([])]
 
 
+def test_a_wave_with_only_test_files_has_its_own_entry(base: tuple[Path, str]) -> None:
+    repo, sha = base
+    c1 = commit(repo, ["tests/test_only.py"], T1)
+    rc, out = ci(repo, sha)
+    assert rc == 0 and out["violations"] == [], out
+    assert out["waves"] == [wave(T1, c1, []), rest([])]
+
+
 def test_a_file_two_waves_change_counts_in_both(base: tuple[Path, str]) -> None:
     repo, sha = base
     shared = "src/shared.py"
@@ -336,6 +346,39 @@ def test_a_token_on_two_non_adjacent_commits_is_refused(base: tuple[Path, str]) 
     assert out["waves"] == [wave(T2, c2, files("b", 6)), rest(files("a", 3) + files("c", 3))]
 
 
+def test_an_empty_value_is_a_token_format_refusal(base: tuple[Path, str]) -> None:
+    repo, sha = base
+    write(repo, "src/x.py", "x = 1\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "task", "-m", "LCB-Wave:")
+    empty = head(repo)
+    rc, out = ci(repo, sha)
+    assert rc == 3 and out["violations"] == [invalid(empty, "token_format")], out
+    assert out["waves"] == [rest(["src/x.py"])]
+
+
+def test_a_token_on_a_merge_commit_and_a_wave_is_both_refusals(base: tuple[Path, str]) -> None:
+    """Reuse counts every commit that yields exactly one well-formed token, merge commits included."""
+    repo, sha = base
+    side = _side_branch(repo, sha, files("b", 6), T2)
+    git(repo, "merge", "-q", "--no-ff", "-m", "merge side", "-m", f"LCB-Wave: {T2}", "side")
+    merge = head(repo)
+    rc, out = ci(repo, sha)
+    assert rc == 3, out
+    assert out["violations"] == [invalid(merge, "merge_commit"), reused(T2, [side, merge])]
+    assert out["waves"] == [rest(files("b", 6))]
+
+
+def test_a_malformed_trailer_does_not_count_as_a_reuse(base: tuple[Path, str]) -> None:
+    repo, sha = base
+    split = commit(repo, files("a", 2), T1, T1)
+    c2 = commit(repo, files("b", 6), T1)
+    rc, out = ci(repo, sha)
+    assert rc == 3, out
+    assert out["violations"] == [invalid(split, "several_trailers")]
+    assert out["waves"] == [wave(T1, c2, files("b", 6)), rest(files("a", 2))]
+
+
 def test_every_refusal_is_reported_in_commit_order(base: tuple[Path, str]) -> None:
     repo, sha = base
     c1 = commit(repo, files("a", 2), T1)
@@ -352,6 +395,16 @@ def test_every_refusal_is_reported_in_commit_order(base: tuple[Path, str]) -> No
 # --- Merge commits -------------------------------------------------------------------------------------------
 
 
+def range_order(repo: Path, base_sha: str) -> list[str]:
+    """The commits of `<base>..HEAD` in the order the contract gives (`git log --reverse --topo-order`)."""
+    return git(repo, "log", "--reverse", "--topo-order", "--format=%H", f"{base_sha}..HEAD").stdout.split()
+
+
+def in_range_order(repo: Path, base_sha: str, waves: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    order = range_order(repo, base_sha)
+    return sorted(waves, key=lambda w: order.index(w["commit"]))
+
+
 def _side_branch(repo: Path, base_sha: str, paths: list[str], *trailers: str) -> str:
     git(repo, "checkout", "-q", "-b", "side", base_sha)
     sha = commit(repo, paths, *trailers, message="side")
@@ -366,8 +419,8 @@ def test_a_merge_of_two_waves_passes(base: tuple[Path, str]) -> None:
     git(repo, "merge", "-q", "--no-ff", "-m", "merge side", "side")
     rc, out = ci(repo, sha)
     assert rc == 0 and out["violations"] == [], out
-    by_token = sorted(out["waves"][:-1], key=lambda w: w["token"])
-    assert by_token == [wave(T1, c1, files("a", 6)), wave(T2, side, files("b", 6))]
+    expected = [wave(T1, c1, files("a", 6)), wave(T2, side, files("b", 6))]
+    assert out["waves"][:-1] == in_range_order(repo, sha, expected)
     assert out["waves"][-1] == rest([])
 
 
@@ -380,8 +433,8 @@ def test_a_trailer_on_a_merge_commit_is_refused(base: tuple[Path, str]) -> None:
     rc, out = ci(repo, sha)
     assert rc == 3, out
     assert out["violations"] == [invalid(merge, "merge_commit")]
-    by_token = sorted(out["waves"][:-1], key=lambda w: w["token"])
-    assert by_token == [wave(T1, c1, files("a", 6)), wave(T2, side, files("b", 6))]
+    expected = [wave(T1, c1, files("a", 6)), wave(T2, side, files("b", 6))]
+    assert out["waves"][:-1] == in_range_order(repo, sha, expected)
 
 
 def test_changes_only_a_merge_makes_count_outside_the_waves(base: tuple[Path, str]) -> None:
@@ -396,9 +449,98 @@ def test_changes_only_a_merge_makes_count_outside_the_waves(base: tuple[Path, st
     rc, out = ci(repo, sha)
     assert rc == 3, out
     assert out["violations"] == [rest_cap(11, waves=True)]
-    by_token = sorted(out["waves"][:-1], key=lambda w: w["token"])
-    assert by_token == [wave(T1, c1, files("a", 6)), wave(T2, side, files("b", 6))]
+    expected = [wave(T1, c1, files("a", 6)), wave(T2, side, files("b", 6))]
+    assert out["waves"][:-1] == in_range_order(repo, sha, expected)
     assert out["waves"][-1] == rest(files("evil", 11))
+
+
+def test_a_path_a_wave_and_its_merge_both_change_counts_in_the_wave_only(base: tuple[Path, str]) -> None:
+    repo, sha = base
+    side = _side_branch(repo, sha, files("b", 6), T2)
+    c1 = commit(repo, files("a", 6), T1)
+    git(repo, "merge", "-q", "--no-ff", "--no-commit", "side")
+    write(repo, files("b", 1)[0], "changed_in_the_merge = True\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "merge side")
+    rc, out = ci(repo, sha)
+    assert rc == 0 and out["violations"] == [], out
+    expected = [wave(T1, c1, files("a", 6)), wave(T2, side, files("b", 6))]
+    assert out["waves"] == [*in_range_order(repo, sha, expected), rest([])]
+
+
+def test_a_root_wave_in_the_range_is_a_wave(base: tuple[Path, str]) -> None:
+    """The first wave of an unborn run is a root commit (run.py:235-238); here a merge brings one in."""
+    repo, sha = base
+    git(repo, "checkout", "-q", "--orphan", "born")
+    git(repo, "rm", "-rq", "--cached", ".")
+    for rel in git(repo, "ls-files", "--others", "--exclude-standard").stdout.split():
+        (repo / rel).unlink()
+    root = commit(repo, files("root", 6), T2, message="first wave")
+    assert git(repo, "log", "-1", "--format=%P").stdout.strip() == ""
+    git(repo, "checkout", "-q", "change")
+    c1 = commit(repo, files("a", 6), T1)
+    git(repo, "merge", "-q", "--no-ff", "--allow-unrelated-histories", "-m", "merge born", "born")
+    rc, out = ci(repo, sha)
+    assert rc == 0 and out["violations"] == [], out
+    expected = [wave(T1, c1, files("a", 6)), wave(T2, root, files("root", 6))]
+    assert out["waves"] == [*in_range_order(repo, sha, expected), rest([])]
+
+
+def test_a_single_root_commit_without_a_base_has_an_empty_range(tmp_path: Path) -> None:
+    (tmp_path / "home").mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.name", "Fixture")
+    git(repo, "config", "user.email", "fixture@example.com")
+    git(repo, "config", "commit.gpgsign", "false")
+    commit(repo, files("a", 12), T1)
+    rc, out = ci(repo, None)
+    assert rc == 0 and out["violations"] == [] and out["nontest_count"] == 0, out
+    assert out["waves"] == [rest([])]
+
+
+# --- A history lcb cannot read -------------------------------------------------------------------------------
+
+UNREADABLE_END = "so lcb cannot attribute files to waves; the whole change gets one cap of 10"
+
+
+def _drop_object(repo: Path, oid: str) -> None:
+    git_dir = Path(git(repo, "rev-parse", "--absolute-git-dir").stdout.strip())
+    (git_dir / "objects" / oid[:2] / oid[2:]).unlink()
+
+
+def test_a_missing_commit_in_the_range_is_refused(base: tuple[Path, str]) -> None:
+    repo, sha = base
+    c1 = commit(repo, files("a", 6), T1)
+    commit(repo, files("b", 6), T2)
+    _drop_object(repo, c1)
+    rc, out = ci(repo, sha)
+    assert rc == 3, out
+    first, *others = out["violations"]
+    assert set(first) == {"code", "message", "path", "commit"}, first
+    assert first["code"] == "wave_history_unreadable" and first["path"] is None and first["commit"] is None
+    assert first["message"].startswith(f"Cannot read the commits after {sha} (") and first["message"].endswith(
+        UNREADABLE_END), first
+    # ci_guard's ancestry check cannot walk the history either.
+    assert others[0] == rest_cap(12, waves=False) and [v["code"] for v in others[1:]] == ["base_ref_not_ancestor"]
+    assert out["waves"] == [rest(files("a", 6) + files("b", 6))]
+
+
+def test_a_commit_whose_diff_cannot_be_read_is_refused(base: tuple[Path, str]) -> None:
+    repo, sha = base
+    c1 = commit(repo, [*files("a", 3), "gone/x.py"], T1)
+    git(repo, "rm", "-rq", "gone")
+    git(repo, "commit", "-q", "-m", "drop gone", "-m", f"LCB-Wave: {T2}")
+    _drop_object(repo, git(repo, "rev-parse", f"{c1}^{{tree}}").stdout.strip())
+    rc, out = ci(repo, sha)
+    assert rc == 3, out
+    assert len(out["violations"]) == 1, out
+    [only] = out["violations"]
+    assert only["code"] == "wave_history_unreadable" and only["path"] is None and only["commit"] == c1, only
+    assert only["message"].startswith(f"Cannot read the diff of commit {c1} (") and only["message"].endswith(
+        UNREADABLE_END), only
+    assert out["waves"] == [rest(files("a", 3))]
 
 
 # --- Base, policy and scope ----------------------------------------------------------------------------------
@@ -488,6 +630,18 @@ def test_result_keys_and_schema(base: tuple[Path, str]) -> None:
                    [{"token": None, "commit": None, "nontest_files": []}]):
         with pytest.raises(jsonschema.ValidationError):
             jsonschema.validate(broken, waves_schema)
+
+
+@pytest.mark.parametrize("trailer", [T1, None], ids=["wave", "shared"])
+def test_over_cap_results_validate(base: tuple[Path, str], trailer: str | None) -> None:
+    jsonschema = pytest.importorskip("jsonschema")
+    repo, sha = base
+    commit(repo, files("a", 11), *([trailer] if trailer else []))
+    rc, out = ci(repo, sha)
+    assert rc == 3 and [w["nontest_count"] for w in out["waves"]] == ([11, 0] if trailer else [11]), out
+    out.pop("_stderr")
+    schema = json.loads((LCB_ROOT / "schemas" / "guard_result.schema.json").read_text(encoding="utf-8"))
+    jsonschema.validate(out, schema)
 
 
 def test_docs_sentence() -> None:

@@ -2,12 +2,14 @@
 
 Every case runs lcb through the CLI on a fixture repository. `cli` is `guard --mode cli --no-require-verify`
 under a scope from `triage`; `ci` is `guard --mode ci --base-ref <base>` with no scope, after the change is
-committed. Both fixtures commit a policy that locks `tests/test_app.py`.
+committed. Both fixtures commit a policy that locks `tests/test_app.py`. The snapshot cases run `pre-commit`
+(index), `pre-push` (HEAD) and `ci` (HEAD and uncommitted tracked edits) directly.
 """
 
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -50,6 +52,7 @@ DIV_BLOCK = "def test_div_by_zero():\n    with pytest.raises(ZeroDivisionError):
 ADD_REAL = "    assert add(1, 2) == 3\n"
 EQ_REAL = "        self.assertEqual(add(2, 2), 4)\n"
 SURFACES = ("cli", "ci")
+SNAPSHOT = {"cli": "working_tree", "ci": "head_and_tracked_edits"}
 APPROVAL_HINT = " Or a human listed in the base policy's approvers signs this exact diff"
 NEXT = " since the base. Next: restore the test from the base commit, or keep it at least as strong; a test that " \
        "must go needs a human."
@@ -74,16 +77,42 @@ def weakened(function: str, change: str, before: dict[str, int], after: dict[str
             "before": before, "after": after}
 
 
-def _repo(tmp_path: Path, extra: dict[str, str] | None = None) -> tuple[Path, str]:
-    files = {"src/calc.py": CALC, REL: BASE_TEST, **(extra or {})}
-    repo = h.make_repo(tmp_path, with_policy=h.policy(), extra_files=files)
-    return repo, h.git(repo, "rev-parse", "HEAD").stdout.strip()
-
-
 def _scope(repo: Path) -> None:
     rc, out = h.lcb(repo, "triage", "--targets", "src/calc.py", "--verification-cmd", h.PYTEST_CMD,
                     "--allowed-paths", "src/**", "tests/**")
     assert rc == 0, out
+
+
+def _build(where: Path, extra: dict[str, str] | None, scoped: bool) -> tuple[Path, str]:
+    files = {"src/calc.py": CALC, REL: BASE_TEST, **(extra or {})}
+    repo = h.make_repo(where, with_policy=h.policy(), extra_files=files)
+    if scoped:
+        _scope(repo)
+    return repo, h.git(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+_BASES: dict[bool, tuple[Path, str]] = {}
+_BASE_DIR: list[Path] = []
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _base_dir(tmp_path_factory: pytest.TempPathFactory) -> Any:
+    """The two standard fixtures (with and without a scope) are built once per worker and copied per case;
+    neither `.lcb/` nor the git dir holds an absolute path."""
+    _BASE_DIR[:] = [tmp_path_factory.mktemp("u3-bases")]
+    yield
+    _BASES.clear()
+
+
+def _repo(tmp_path: Path, extra: dict[str, str] | None = None, *, scoped: bool = False) -> tuple[Path, str]:
+    if extra is not None:
+        return _build(tmp_path, extra, scoped)
+    if scoped not in _BASES:
+        _BASES[scoped] = _build(_BASE_DIR[0] / ("scoped" if scoped else "plain"), None, scoped)
+    src, base = _BASES[scoped]
+    shutil.copytree(src, tmp_path / "repo", symlinks=True)
+    (tmp_path / "home").mkdir(exist_ok=True)
+    return (tmp_path / "repo").resolve(), base
 
 
 def _apply(repo: Path, edits: dict[str, str | None]) -> None:
@@ -97,9 +126,10 @@ def _apply(repo: Path, edits: dict[str, str | None]) -> None:
 def run(tmp_path: Path, surface: str, edits: dict[str, str | None],
         extra: dict[str, str] | None = None) -> tuple[int, dict[str, Any], str]:
     """Apply `edits` (None deletes) to the fixture and run the guard on `surface`; returns (rc, out, base)."""
-    repo, base = _repo(tmp_path, extra)
+    repo, base = _repo(tmp_path, extra, scoped=surface == "cli" and extra is None)
     if surface == "cli":
-        _scope(repo)
+        if extra is not None:
+            _scope(repo)
         _apply(repo, edits)
         rc, out = h.lcb(repo, "guard", "--mode", "cli", "--no-require-verify")
     else:
@@ -242,9 +272,10 @@ TRIVIAL_ADD = {
     "assert literal": '    assert "add works"\n',
     "assert not None": "    assert not None\n",
     "assert 1 == 1": "    assert 1 == 1\n",
-    "same sides ==": "    assert add(1, 2) == add(1, 2)\n",
-    "same sides is": "    assert add is add\n",
-    "same sides >=": "    assert add(1, 2) >= add(1, 2)\n",
+    "same name ==": "    assert add == add\n",
+    "same name is": "    assert add is add\n",
+    "same attribute ==": "    assert add.__name__ == add.__name__\n",
+    "same subscript <=": "    assert [3][0] <= [3][0]\n",
     "tuple display": '    assert (add(1, 2) == 4, "message")\n',
 }
 
@@ -261,8 +292,9 @@ TRIVIAL_EQ = {
     "assertTrue(1)": "        self.assertTrue(1)\n",
     "assertFalse(False)": "        self.assertFalse(False)\n",
     "assertEqual(4, 4)": "        self.assertEqual(4, 4)\n",
-    "assertEqual same sides": "        self.assertEqual(add(2, 2), add(2, 2))\n",
-    "assertIs same sides": "        self.assertIs(add, add)\n",
+    "assertEqual same name": "        self.assertEqual(add, add)\n",
+    "assertIs same name": "        self.assertIs(add, add)\n",
+    "assertTrue(same name)": "        self.assertTrue(add == add)\n",
 }
 
 
@@ -296,6 +328,13 @@ PASSING = {
     "assert swapped for assertEqual": {REL: edit(EQ_REAL, "        assert add(2, 2) == 4\n")},
     "new test file without checks": {"tests/test_new.py": "def test_new():\n    pass\n"},
     "source only": {"src/calc.py": CALC + "\n\ndef sub(a, b):\n    return a - b\n"},
+    # Not trivially true: a call may give a different value each time, `*` may unpack nothing, and a real
+    # comparison inside `assertTrue` is a real check.
+    "same call on both sides ==": {REL: edit(ADD_REAL, "    assert add(1, 2) == add(1, 2)\n")},
+    "same call on both sides >=": {REL: edit(ADD_REAL, "    assert add(1, 2) >= add(1, 2)\n")},
+    "starred display": {REL: edit(ADD_REAL, "    assert [*filter(None, [add(1, 2) == 3])]\n")},
+    "assertEqual same call": {REL: edit(EQ_REAL, "        self.assertEqual(add(2, 2), add(2, 2))\n")},
+    "assertEqual to assertTrue(==)": {REL: edit(EQ_REAL, "        self.assertTrue(add(2, 2) == 4)\n")},
 }
 
 
@@ -316,15 +355,17 @@ def test_audit_lists_only_touched_test_files(tmp_path: Path, surface: str) -> No
                                     "tests/test_new.py": "def test_new():\n    pass\n"}
     rc, out, base = run(tmp_path, surface, edits, extra=broken)
     assert_passes(rc, out)
-    assert out["test_audit"] == {"base": base, "checked": [REL], "not_checked": []}, out
+    assert out["test_audit"] == {"base": base, "snapshot": SNAPSHOT[surface], "checked": [REL], "not_checked": []}, out
 
 
 @pytest.mark.parametrize("surface", SURFACES)
 def test_unparsable_and_non_python_test_files_are_not_checked(tmp_path: Path, surface: str) -> None:
+    """A changed or new Python test file that does not parse, and other test files, are listed, not blocked."""
     extra = {"tests/test_other.py": "def test_o():\n    assert 1 + 1 == 2\n", "tests/data.json": "{}\n",
              "web/app.test.ts": "test('x', () => expect(1).toBe(1));\n"}
     edits: dict[str, str | None] = {"tests/test_other.py": "def test_o(:\n", "tests/data.json": "[]\n",
-                                    "web/app.test.ts": "test('x', () => {});\n"}
+                                    "web/app.test.ts": "test('x', () => {});\n",
+                                    "tests/test_new_broken.py": "def test_n(:\n"}
     repo, base = _repo(tmp_path, extra)
     if surface == "cli":
         rc, out = h.lcb(repo, "triage", "--targets", "src/calc.py", "--verification-cmd", h.PYTEST_CMD,
@@ -337,8 +378,9 @@ def test_unparsable_and_non_python_test_files_are_not_checked(tmp_path: Path, su
         h.commit_all(repo, "change")
         rc, out = h.lcb(repo, "guard", "--mode", "ci", "--base-ref", base)
     assert_passes(rc, out)
-    assert out["test_audit"] == {"base": base, "checked": [], "not_checked": [
+    assert out["test_audit"] == {"base": base, "snapshot": SNAPSHOT[surface], "checked": [], "not_checked": [
         {"path": "tests/data.json", "reason": "not_python"},
+        {"path": "tests/test_new_broken.py", "reason": "syntax_error"},
         {"path": "tests/test_other.py", "reason": "syntax_error"},
         {"path": "web/app.test.ts", "reason": "not_python"},
     ]}, out
@@ -373,8 +415,7 @@ def test_policy_locked_test_outside_the_scope_lock_is_audited(tmp_path: Path) ->
 
 
 def test_message_and_stop_hook(tmp_path: Path) -> None:
-    repo, _base = _repo(tmp_path)
-    _scope(repo)
+    repo, _base = _repo(tmp_path, scoped=True)
     _apply(repo, {REL: edit("    assert add(0, 0) == 0\n", "")})
     rc, out = h.lcb(repo, "guard", "--mode", "cli", "--no-require-verify")
     assert rc == 3, out
@@ -399,15 +440,77 @@ def test_messages(tmp_path: Path, change: str, text: str, what: str) -> None:
 
 
 def test_pre_commit_and_pre_push_under_a_scope(tmp_path: Path) -> None:
-    repo, _base = _repo(tmp_path)
-    _scope(repo)
+    repo, _base = _repo(tmp_path, scoped=True)
     _apply(repo, {REL: edit(DIV_BLOCK, "")})
     h.git(repo, "add", "-A")
     rc, out = h.lcb(repo, "guard", "--mode", "pre-commit", "--no-require-verify")
     assert_blocked(rc, out, [weakened("test_div_by_zero", "deleted", ONE, None)])
+    assert out["test_audit"]["snapshot"] == "index", out
     h.git(repo, "commit", "-q", "-m", "drop a test")
     rc, out = h.lcb(repo, "guard", "--mode", "pre-push", "--no-require-verify")
     assert_blocked(rc, out, [weakened("test_div_by_zero", "deleted", ONE, None)])
+    assert out["test_audit"]["snapshot"] == "head", out
+
+
+HELPER_REFACTOR = edit(ADD_REAL, "    check_sum()\n") + "\n\ndef check_sum():\n    assert add(1, 2) == 3\n"
+
+
+def test_pre_commit_compares_the_index(tmp_path: Path) -> None:
+    """Only `src/calc.py` is staged; the test is weakened in the working tree only. The commit is clean."""
+    repo, _base = _repo(tmp_path, scoped=True)
+    _apply(repo, {"src/calc.py": CALC + "\n# Clarify module purpose.\n"})
+    h.git(repo, "add", "--", "src/calc.py")
+    _apply(repo, {REL: HELPER_REFACTOR})
+    rc, out = h.lcb(repo, "guard", "--mode", "pre-commit", "--no-require-verify")
+    assert_passes(rc, out)
+    assert out["test_audit"]["snapshot"] == "index" and out["test_audit"]["checked"] == [REL], out
+    rc, out = h.lcb(repo, "guard", "--mode", "cli", "--no-require-verify")
+    assert_blocked(rc, out, [weakened("test_add", "fewer_checks", ADD, ONE)])
+
+
+def test_pre_commit_blocks_a_staged_weakening_the_tree_hides(tmp_path: Path) -> None:
+    """The weakening is staged, then the working copy is restored: the commit would still take it."""
+    repo, _base = _repo(tmp_path, scoped=True)
+    _apply(repo, {REL: edit(DIV_BLOCK, "")})
+    h.git(repo, "add", "--", REL)
+    _apply(repo, {REL: BASE_TEST})
+    rc, out = h.lcb(repo, "guard", "--mode", "pre-commit", "--no-require-verify")
+    assert_blocked(rc, out, [weakened("test_div_by_zero", "deleted", ONE, None)])
+    rc, out = h.lcb(repo, "guard", "--mode", "cli", "--no-require-verify")
+    assert_passes(rc, out)
+
+
+def test_pre_commit_reads_a_path_deleted_in_the_index_as_empty(tmp_path: Path) -> None:
+    repo, _base = _repo(tmp_path, scoped=True)
+    h.git(repo, "rm", "-q", "--cached", "--", REL)
+    rc, out = h.lcb(repo, "guard", "--mode", "pre-commit", "--no-require-verify")
+    assert_blocked(rc, out, [weakened(name, "deleted", c, None) for name, c in ALL_FUNCTIONS])
+
+
+def test_pre_push_compares_head(tmp_path: Path) -> None:
+    """Pushed commits keep the test; an uncommitted weakening is only a dirty tree, which pre-push reports."""
+    repo, _base = _repo(tmp_path, scoped=True)
+    _apply(repo, {REL: edit(DIV_BLOCK, "")})
+    rc, out = h.lcb(repo, "guard", "--mode", "pre-push", "--no-require-verify")
+    assert rc == 3 and [v["code"] for v in out["violations"]] == ["dirty_working_tree"], out
+    assert out["test_audit"]["snapshot"] == "head" and out["test_audit"]["checked"] == [REL], out
+
+
+def test_ci_compares_head_and_uncommitted_tracked_edits(tmp_path: Path) -> None:
+    """CI checks what merges (HEAD) and what its oracle runs (a tracked file edited after checkout)."""
+    repo, base = _repo(tmp_path)
+    _apply(repo, {"src/calc.py": CALC + "\n# touched\n"})
+    h.commit_all(repo, "source")
+    _apply(repo, {REL: edit(DIV_BLOCK, "")})
+    rc, out = h.lcb(repo, "guard", "--mode", "ci", "--base-ref", base)
+    assert_blocked(rc, out, [weakened("test_div_by_zero", "deleted", ONE, None)])
+    _apply(repo, {REL: BASE_TEST})
+    _apply(repo, {REL: edit(DIV_BLOCK, "")})
+    h.commit_all(repo, "drop a test")
+    _apply(repo, {REL: BASE_TEST})
+    rc, out = h.lcb(repo, "guard", "--mode", "ci", "--base-ref", base)
+    assert_blocked(rc, out, [weakened("test_div_by_zero", "deleted", ONE, None)])
+    assert out["test_audit"]["snapshot"] == "head_and_tracked_edits", out
 
 
 def test_pre_commit_without_a_scope_still_skips(tmp_path: Path) -> None:
