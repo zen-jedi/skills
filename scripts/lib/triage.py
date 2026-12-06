@@ -34,6 +34,7 @@ from .git_ops import (
     recheck_git_dirs,
     repo_root,
     run_git,
+    untracked_placeholder_test,
     write_state_file,
 )
 
@@ -204,9 +205,10 @@ def _list_repo_and_untracked_files(
         root, ["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "-z"]
     )
     if res_untracked.returncode == 0 and res_untracked.stdout:
+        is_placeholder = untracked_placeholder_test(root)
         for item in res_untracked.stdout.split("\0"):
             norm = _normalize_rel(item)
-            if norm and not _is_lcb_path(norm) and not is_sandbox_placeholder(root, item, untracked=True):
+            if norm and not _is_lcb_path(norm) and not is_placeholder(item):
                 found.add(norm)
                 untracked.add(norm)
     if resolved_base and resolved_base != current_head:
@@ -427,6 +429,7 @@ def _dirty_status_paths(root: Path, *, untracked: bool = True) -> list[str]:
     raw = res.stdout
     if not raw:
         return []
+    is_placeholder = untracked_placeholder_test(root)
     tokens = raw.split("\0")
     dirty: list[str] = []
     idx = 0
@@ -443,7 +446,7 @@ def _dirty_status_paths(root: Path, *, untracked: bool = True) -> list[str]:
             idx += 1
             if orig and not _is_lcb_path(orig):
                 dirty.append(orig)
-        if status_code == "??" and is_sandbox_placeholder(root, path_part, untracked=True):
+        if status_code == "??" and is_placeholder(path_part):
             continue  # an untracked sandbox placeholder (`git_ops.is_sandbox_placeholder`)
         if norm and not _is_lcb_path(norm):
             dirty.append(norm)

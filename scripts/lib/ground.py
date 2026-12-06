@@ -23,6 +23,7 @@ from .git_ops import (
     realpath_in_repo,
     repo_root,
     run_git,
+    untracked_placeholder_test,
 )
 
 PY_EXTENSIONS = frozenset({".py", ".pyi"})
@@ -2082,10 +2083,11 @@ def _collect_diff_changes(
 
     if head_sha is None:
         untracked = run_git(root, ["ls-files", "--others", "--exclude-standard", "-z"], check=True)
+        is_placeholder = untracked_placeholder_test(root)
         for rel in untracked.stdout.split("\0"):
             if not rel or rel == ".lcb" or rel.startswith(".lcb/"):
                 continue
-            if rel not in seen:
+            if rel not in seen and not is_placeholder(rel):
                 changes.append(("A", rel, None))
                 seen.add(rel)
     return changes, deleted

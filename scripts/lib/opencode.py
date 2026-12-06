@@ -32,9 +32,10 @@ def valid_server(value):
 
 
 class HostError(Exception):
-    def __init__(self, reason, transient=False):
+    def __init__(self, reason, transient=False, *, error=None):
         super().__init__(reason)
         self.transient = transient
+        self.error = error
 
 
 class OpenCode:
@@ -124,11 +125,23 @@ class OpenCode:
             return "running", {}
         terminal = messages[0]
         if terminal["outcome"] != "succeeded":
-            return "failed", {"reason": terminal["outcome"], "error": terminal.get("error")}
-        reply = next((m for m in messages if m["type"] == "assistant"), None)
-        if not reply or not self.right_model(reply, attempt) or reply.get("finish") != "stop" or reply.get("error"):
-            raise HostError("opencode_incomplete_reply")
-        text = "".join(p["text"] for p in reply["content"] if p["type"] == "text")
-        if not text.strip():
-            raise HostError("opencode_empty_reply")
-        return "answered", {"text": text, "reply_id": reply["id"], "tokens": reply.get("tokens")}
+            status = "failed"
+            data = {"reason": terminal["outcome"], "error": terminal.get("error")}
+        else:
+            reply = next((m for m in messages if m["type"] == "assistant"), None)
+            if not reply or not self.right_model(reply, attempt) or reply.get("finish") != "stop" or reply.get("error"):
+                raise HostError("opencode_incomplete_reply")
+            text = "".join(p["text"] for p in reply["content"] if p["type"] == "text")
+            if not text.strip():
+                raise HostError("opencode_empty_reply")
+            status = "answered"
+            data = {"text": text, "reply_id": reply["id"], "tokens": reply.get("tokens")}
+        # Validate the journal fields together, including strings nested in tokens or an error.
+        try:
+            json.dumps(data, ensure_ascii=False).encode("utf-8")
+        except UnicodeEncodeError as exc:
+            point = ord(exc.object[exc.start])
+            detail = (f"The OpenCode reply contains a lone surrogate (U+{point:04X}), so it is not UTF-8 text; "
+                      "lcb neither saves nor verifies it.")
+            raise HostError("invalid_opencode_response", error=detail) from exc
+        return status, data

@@ -23,6 +23,7 @@ from .git_ops import (
     record_worktree,
     repo_root,
     run_git,
+    untracked_placeholder_test,
     worktree_index_dir,
 )
 from .triage import read_active_scope
@@ -121,8 +122,9 @@ def _is_lcb_relpath(rel: str) -> bool:
 
 def _count_dirty_excluding_lcb(wt_path: Path) -> int:
     """Count dirty working-tree/index entries in ``wt_path`` ignoring ``.lcb/**``."""
-    res = run_git(wt_path, ["status", "--porcelain", "-z"], check=True)
+    res = run_git(wt_path, ["status", "--porcelain", "-z", "--untracked-files=all"], check=True)
     tokens = res.stdout.split("\0")
+    is_placeholder = untracked_placeholder_test(wt_path)
     count = 0
     idx = 0
     while idx < len(tokens):
@@ -140,6 +142,8 @@ def _count_dirty_excluding_lcb(wt_path: Path) -> int:
                 path_b = tokens[idx]
                 idx += 1
         if _is_lcb_relpath(path_a) and (path_b is None or _is_lcb_relpath(path_b)):
+            continue
+        if status == "??" and is_placeholder(path_a):
             continue
         count += 1
     return count

@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .approval import apply_ci_approval
-from .git_ops import EXIT_CLI_ERROR, LcbError, head_sha, run_git, without_crash_hook, without_graft_env
+from .git_ops import EXIT_CLI_ERROR, LcbError, _display_path, head_sha, run_git, without_crash_hook, without_graft_env
 from .junit import (
     PROBE_ENV,
     PYTEST_COLLECT_DEFAULTS,
@@ -124,7 +124,7 @@ def _sourceless_bytecode(root: Path) -> list[str]:
         dirnames[:] = [d for d in dirnames if d != ".git" and not (Path(dirpath, d, "pyvenv.cfg")).is_file()]
         if Path(dirpath).name != "__pycache__":
             found += [Path(dirpath, f).relative_to(root).as_posix() for f in filenames if f.lower().endswith(".pyc")]
-    return sorted(found)
+    return sorted(_display_path(path) for path in found)
 
 
 # Locked tests named in one violation message before it says "and N more".

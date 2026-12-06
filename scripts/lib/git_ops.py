@@ -13,10 +13,11 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from enum import IntEnum
 from fnmatch import fnmatch
+from functools import cache, partial
 from pathlib import Path, PurePosixPath
 from typing import Any, TextIO
 
@@ -489,12 +490,23 @@ def run_git(
 
 def require_files_ref_storage(repo: str | Path) -> None:
     """Only files-backed repositories keep the protected refs in their own directories."""
-    if git_dirs(repo) is None:
+    dirs = git_dirs(repo)
+    if dirs is None:
         return
-    result = run_git(repo, ["config", "--local", "--get", "extensions.refStorage"])
+    top = dirs[0]
+    result = run_git(top, ["config", "--local", "--get", "extensions.refStorage"])
     if result.returncode == 1:
         return  # No extension: Git uses loose and packed files.
-    storage = result.stdout.removesuffix("\n") if result.returncode == 0 else "unknown"
+    if result.returncode != 0:
+        reason = f"git cannot read the git config of {top} ({result.stderr.strip()[:200]})"
+        hint = "stop and ask a human to fix the config (`git config --list --show-origin` shows the error)"
+        raise LcbError(
+            f"{reason}; lcb cannot tell how this repository stores its refs. Next: {hint}.",
+            EXIT_POLICY_FAIL,
+            code="unsafe_git_config",
+            details={"keys": [], "origins": [], "reason": reason, "next": hint},
+        )
+    storage = result.stdout.removesuffix("\n")
     if storage.lower() != "files":
         raise LcbError(f"LCB needs files-backed refs. This repository reports {storage!r}.",
                        EXIT_POLICY_FAIL, code="unsupported_ref_storage", details={"ref_storage": storage})
@@ -644,7 +656,15 @@ def is_empty_mount_point(st: os.stat_result) -> bool:
     return stat.S_ISREG(st.st_mode) and st.st_size == 0 and st.st_nlink == 1
 
 
-def is_sandbox_placeholder(root: Path, rel: str, *, untracked: bool = False) -> bool:
+def _profile_denied_paths(root: Path) -> set[str]:
+    from .sandbox import profile_denied_paths  # sandbox uses git_ops to read the committed policy
+
+    return profile_denied_paths(root)
+
+
+def is_sandbox_placeholder(
+    root: Path, rel: str, *, untracked: bool = False, denied_paths: Callable[[Path], set[str]] = _profile_denied_paths
+) -> bool:
     """Recognise a /dev/null bind, or its empty host file at a protected untracked path."""
     if "\ufffd" in rel:  # A lossy Git path is ambiguous (see git_can_store).
         return False
@@ -660,9 +680,12 @@ def is_sandbox_placeholder(root: Path, rel: str, *, untracked: bool = False) -> 
     if path.name in CLAUDE_PROTECTED_PATHS or "/".join(path.parts[-2:]) in CLAUDE_PROTECTED_PATHS:
         return True
 
-    from .sandbox import profile_denied_paths  # sandbox uses git_ops to read the committed policy
+    return rel in denied_paths(root)
 
-    return rel in profile_denied_paths(root)
+
+def untracked_placeholder_test(root: Path) -> Callable[[str], bool]:
+    """Build a predicate for one untracked listing; only candidate paths need the policy at HEAD."""
+    return partial(is_sandbox_placeholder, root, untracked=True, denied_paths=cache(_profile_denied_paths))
 
 
 def is_unstorable(root: Path, rel: str) -> bool:
@@ -778,7 +801,8 @@ def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
         unstorable = [rel for rel in untracked if is_unstorable(root, rel)]
         if unstorable:
             raise unstorable_error(unstorable)
-        placeholders = [rel for rel in untracked if is_sandbox_placeholder(root, rel, untracked=True)]
+        is_placeholder = untracked_placeholder_test(root)
+        placeholders = [rel for rel in untracked if is_placeholder(rel)]
         if placeholders:  # never handed to `git add`, which fails on them ("can only add regular files")
             add_spec = Path(tmpdir) / "add-pathspec"
             specs = [*add_args[3:], *(f":(exclude,literal){rel}" for rel in placeholders)]

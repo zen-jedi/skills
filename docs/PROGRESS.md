@@ -63,3 +63,12 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P6.U6 On the host, an empty `.lcb/scope.json` with no record is no scope
 - [x] P6.U7 On the host, the sandbox's other mount points are neither a record nor a change
 - [x] P6.U8 On the host, the mount points of the paths lcb's profile denies are not changes
+
+## Phase 7 (docs/specs/phase-7.md)
+
+- [x] P7.U1 `worktree land-check`, `worktree status` and `ground --diff` leave out the sandbox's mount points
+- [x] P7.U2 One read of the policy per untracked listing
+- [x] P7.U3 The Gemini hook and the OpenCode plugin let `guard` decide whether a scope is active
+- [x] P7.U4 Text that is not valid Unicode gives one JSON answer with a code
+- [x] P7.U5 A config read that fails is not a ref storage
+- [x] P7.U6 `scripts/lib/README.md` describes next commands, denied journal writes and argument files
