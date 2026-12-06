@@ -105,3 +105,11 @@ Status: draft for the owner, on `phase8-draft` from `main@3133bf8`. Each unit be
 3. U3: also catch trivially true asserts (`assert True`, `assert x == x`)?
 4. U8: block, warn, or leave out?
 5. Scope: all eight units, or a first cut (suggested: U1, U2, U3, U6) with U4, U5, U7, U8 next?
+
+## Owner answers (2026-12-06)
+
+1. U2: (a), the host re-runs the pinned verifier before it integrates.
+2. U2: no separate process tree for the verifier yet; the spec states the in-process half of `FOLLOWUPS:21` stays open.
+3. U3: trivially true asserts are caught too.
+4. U8: not now.
+5. Phase 8 is U1, U2, U3 and U6. U4, U5 and U7 go to a later phase.
