@@ -1041,15 +1041,7 @@ def _evaluate_ci_without_scope(
 
     test_files = [p for p in changed_files if is_test_path(p)]
     nontest_files = [p for p in changed_files if not is_test_path(p)]
-    violations: list[dict[str, Any]] = []
-    if len(nontest_files) > 10:
-        violations.append(
-            {
-                "code": "nontest_file_cap_exceeded",
-                "message": f"Modified {len(nontest_files)} non-test files, exceeding cap 10",
-                "path": None,
-            }
-        )
+    violations, waves = _ci_wave_caps(root, ref_to_diff, nontest_files, working_changed)
     tree_hash = compute_tree_hash(root, exclude_lcb=True)
     ok = len(violations) == 0
     return (
@@ -1067,9 +1059,152 @@ def _evaluate_ci_without_scope(
             "tree_hash": tree_hash,
             "scope_path": None,
             "receipt_path": _rel_display(root, receipt_file) if receipt_file.is_file() else None,
+            "waves": waves,
         },
         EXIT_OK if ok else EXIT_POLICY_FAIL,
     )
+
+
+_WAVE_TOKEN = re.compile(r"[0-9a-f]{32}")  # run.schema.json `$defs/token`: what `uuid.uuid4().hex` gives
+_WAVE_REFUSALS = {
+    "merge_commit": "a merge commit",
+    "several_trailers": "more than one LCB-Wave trailer",
+    "token_format": "the token is not 32 lowercase hex digits",
+}
+
+
+class _WaveHistoryUnreadable(Exception):
+    def __init__(self, what: str, stderr: str, commit: str | None) -> None:
+        super().__init__(what)
+        self.what, self.stderr, self.commit = what, stderr, commit
+
+
+def _wave_group(token: str | None, commit: str | None, paths: set[str]) -> dict[str, Any]:
+    return {"token": token, "commit": commit, "nontest_count": len(paths), "nontest_files": sorted(paths)}
+
+
+def _wave_history(
+    root: Path, ref: str | None, nontest: set[str]
+) -> tuple[list[tuple[str, list[str], list[str]]], dict[str, set[str]]]:
+    """`(commits, touched)`: each commit in `ref..HEAD` (range order) with its parents and `LCB-Wave` values, and
+    for each commit with at most one parent the non-test files of `nontest` its own diff names."""
+    base = _resolve_commit_sha(root, ref) if ref and ".." not in ref else None
+    cur = head_sha(root)
+    commits: list[tuple[str, list[str], list[str]]] = []
+    touched: dict[str, set[str]] = {}
+    if not (base and cur):
+        return commits, touched
+    fmt = "--format=%H %P%x1f%(trailers:key=LCB-Wave,valueonly,unfold)"
+    log = run_git(root, ["log", "-z", "--no-show-signature", "--reverse", "--topo-order", fmt, f"{base}..{cur}"])
+    if log.returncode != 0:
+        raise _WaveHistoryUnreadable(f"the commits after {ref}", log.stderr, None)
+    for record in filter(None, log.stdout.split("\0")):
+        ids, _, values = record.partition("\x1f")
+        sha, *parents = ids.split()
+        # One line per trailer: "" is no trailer, "\n" is one empty value.
+        commits.append((sha, parents, values.removesuffix("\n").split("\n") if values else []))
+        if len(parents) <= 1:
+            args = ["-c", "core.quotePath=false", "diff-tree", "--no-commit-id", "-r", "--root", "--no-renames",
+                    "--name-only", "-z", sha]
+            res = run_git(root, args)
+            if res.returncode != 0:
+                raise _WaveHistoryUnreadable(f"the diff of commit {sha}", res.stderr, sha)
+            touched[sha] = {_normalize_rel(p) for p in res.stdout.split("\0") if p} & nontest
+    return commits, touched
+
+
+def _wave_cap_violations(waves: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    violations: list[dict[str, Any]] = []
+    for group in waves:
+        if group["nontest_count"] <= 10:
+            continue
+        if group["token"] is not None:
+            violations.append({
+                "code": "nontest_file_cap_exceeded",
+                "message": f"LCB-Wave {group['token']} (commit {group['commit']}) modified {group['nontest_count']} "
+                "non-test files, exceeding cap 10",
+                "path": None,
+                "wave": group["token"],
+                "commit": group["commit"],
+            })
+        else:
+            where = " outside LCB waves" if len(waves) > 1 else ""
+            violations.append({
+                "code": "nontest_file_cap_exceeded",
+                "message": f"Modified {group['nontest_count']} non-test files{where}, exceeding cap 10",
+                "path": None,
+            })
+    return violations
+
+
+def _ci_wave_caps(
+    root: Path, ref: str | None, nontest_files: list[str], working_changed: set[str]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Cap each wave commit in `ref..HEAD` at 10 non-test files, and everything else together at 10.
+
+    A wave is a commit with at most one parent and exactly one well-formed `LCB-Wave` token that no other commit
+    in the range carries (lcb makes one commit per claim; the first wave of an unborn run is a root commit).
+    Each path of the final change counts in every group whose commits name it; a path no such commit names
+    and every uncommitted change count in the shared group, so no path escapes every cap. A history lcb
+    cannot read is refused, and the whole change then gets one cap, as before waves.
+    """
+    nontest = set(nontest_files)
+    try:
+        commits, touched = _wave_history(root, ref, nontest)
+    except _WaveHistoryUnreadable as exc:
+        waves = [_wave_group(None, None, nontest)]
+        unreadable = {
+            "code": "wave_history_unreadable",
+            "message": f"Cannot read {exc.what} ({exc.stderr.strip() or 'git failed'}), so lcb cannot attribute "
+            "files to waves; the whole change gets one cap of 10",
+            "path": None,
+            "commit": exc.commit,
+        }
+        return [unreadable, *_wave_cap_violations(waves)], waves
+    violations: list[dict[str, Any]] = []
+    by_token: dict[str, list[str]] = {}  # every commit that yields exactly one well-formed token, merges included
+    refused: set[str] = set()
+    for sha, parents, tokens in commits:
+        well_formed = len(tokens) == 1 and _WAVE_TOKEN.fullmatch(tokens[0]) is not None
+        if well_formed:
+            by_token.setdefault(tokens[0], []).append(sha)
+        reason = None
+        if len(parents) > 1 and tokens:
+            reason = "merge_commit"
+        elif len(tokens) > 1:
+            reason = "several_trailers"
+        elif tokens and not well_formed:
+            reason = "token_format"
+        if reason is not None:
+            refused.add(sha)
+            violations.append({
+                "code": "invalid_wave_trailer",
+                "message": f"Commit {sha} has an LCB-Wave trailer lcb does not write ({_WAVE_REFUSALS[reason]}); "
+                "its files count with the commits without a trailer",
+                "path": None,
+                "commit": sha,
+                "reason": reason,
+            })
+    wave_of: dict[str, str] = {}
+    for tok, shas in by_token.items():
+        if len(shas) == 1:
+            if shas[0] not in refused:
+                wave_of[shas[0]] = tok
+            continue
+        violations.append({
+            "code": "wave_token_reused",
+            "message": f"LCB-Wave {tok} is on {len(shas)} commits, and lcb writes each token on one commit; their "
+            "files count with the commits without a trailer",
+            "path": None,
+            "wave": tok,
+            "commits": shas,
+        })
+    waves = [_wave_group(wave_of[sha], sha, touched[sha]) for sha, _p, _t in commits if sha in wave_of]
+    shared = nontest - set().union(*touched.values())
+    shared |= nontest & working_changed
+    shared |= set().union(*(paths for sha, paths in touched.items() if sha not in wave_of))
+    waves.append(_wave_group(None, None, shared))
+    return violations + _wave_cap_violations(waves), waves
 
 
 def _safe_home() -> Path | None:

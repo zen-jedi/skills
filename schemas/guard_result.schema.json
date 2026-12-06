@@ -80,6 +80,21 @@
     "receipt_path": {
       "type": ["string", "null"]
     },
+    "waves": {
+      "$comment": "ci mode without a scope: one entry per accepted LCB-Wave commit in topological order, then the shared group (token and commit null).",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["token", "commit", "nontest_count", "nontest_files"],
+        "properties": {
+          "token": { "type": ["string", "null"], "pattern": "^[0-9a-f]{32}$" },
+          "commit": { "type": ["string", "null"] },
+          "nontest_count": { "type": "integer", "minimum": 0 },
+          "nontest_files": { "type": "array", "items": { "type": "string" } }
+        },
+        "additionalProperties": false
+      }
+    },
     "policy_ref": {
       "$comment": "ci mode: the commit the policy was read from (--base-ref, else HEAD~1); null in legacy mode.",
       "type": ["string", "null"]

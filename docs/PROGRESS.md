@@ -78,5 +78,5 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P8.U1 A run checkpoint that does not match its schema is refused cleanly
 - [x] P8.U2 Integration trusts only a receipt the host produced
 - [x] P8.U3 A change that weakens an unlocked test is blocked
-- [ ] P8.U4 CI applies the non-test file cap per wave
+- [x] P8.U4 CI applies the non-test file cap per wave
 - [x] P8.U5 Removing a worktree waits until its sandbox mount points are gone
