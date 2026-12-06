@@ -13,7 +13,7 @@ from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Any
 
-from . import opencode
+from . import opencode, schema_check
 from .git_ops import (
     EXIT_CLI_ERROR,
     EXIT_OK,
@@ -128,7 +128,8 @@ def _validate_plan(plan):
                 and (
                     host.get("packet_only") is not True
                     or not isinstance(host["packet_variant"], str)
-                    or not 1 <= len(host["packet_variant"].strip()) <= 64
+                    or not host["packet_variant"].strip()
+                    or len(host["packet_variant"]) > 64
                 )
             )
             or not opencode.valid_server(host["server"])
@@ -184,11 +185,89 @@ def _branch(root: Path) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+class _Unreadable(ValueError):
+    def __init__(self, problem: str, pointer: str = "", keyword: str | None = None,
+                 code: str = "invalid_run_state") -> None:
+        super().__init__(problem)
+        self.code = code
+        self.pointer = pointer
+        self.keyword = keyword
+
+    def write_details(self) -> dict:
+        return {"reader_code": self.code, "pointer": self.pointer, "keyword": self.keyword}
+
+
+def _run_schema() -> dict:
+    path = Path(__file__).resolve().parents[2] / "schemas" / "run.schema.json"
+    try:
+        return schema_check.read_schema(path)
+    except schema_check.SchemaError as exc:
+        raise LcbError(f"lcb cannot use {path} to check run checkpoints: {exc}. Next: reinstall lcb.",
+                       code="run_schema_unsupported") from exc
+
+
+def _read(data: bytes, run_id: str, schema: dict) -> dict:
+    try:
+        state = schema_check.load_json(data)
+    except ValueError as exc:
+        raise _Unreadable(f"state.json {exc}") from exc
+    if isinstance(state, dict) and state.get("schema_version") != VERSION:
+        raise _Unreadable(f"`/schema_version` is not {VERSION}", "/schema_version", code="unsupported_run_version")
+    failure = schema_check.first_failure(state, schema)
+    if failure:
+        pointer, keyword, message = failure
+        subject = f"`{pointer}`" if pointer else "the checkpoint"
+        raise _Unreadable(f"{subject} {message} ({keyword})", pointer, keyword)
+    if state["run_id"] != run_id:
+        actual = json.dumps(state["run_id"])
+        raise _Unreadable(f"`/run_id` names run {actual}, not {json.dumps(run_id)}", "/run_id")
+    return state
+
+
+def _load(root: Path, run_id: str, ref: str, commit: str) -> dict:
+    schema = _run_schema()
+    blob = run_git(root, ["cat-file", "blob", f"{commit}^{{commit}}:state.json"], binary_output=True)
+    try:
+        if blob.returncode:
+            raise _Unreadable("the commit has no state.json")
+        return _read(blob.stdout, run_id, schema)
+    except _Unreadable as exc:
+        if exc.code == "unsupported_run_version":
+            raise _error(exc.code, "Unsupported run state version.") from exc
+        reason = f"run {run_id}'s checkpoint {commit} does not match schemas/run.schema.json: {exc}"
+        hint = (f"stop and ask a human to check how {ref} changed (`git show {commit}:state.json` shows it); "
+                f"restore a checkpoint lcb wrote with `git update-ref {ref} <commit> {commit}`, "
+                "then run the lcb command again")
+        raise LcbError(f"{reason}. lcb wrote nothing. Next: {hint}.", EXIT_POLICY_FAIL, code=exc.code,
+                       details={"run_id": run_id, "journal_ref": ref, "journal_commit": commit,
+                                "pointer": exc.pointer, "keyword": exc.keyword, "reason": reason, "next": hint}) from exc
+
+
+def _checkpoint(state: dict, run_id: str) -> str:
+    schema = _run_schema()
+    try:
+        text = _encoded(state)
+    except RecursionError as exc:
+        raise _Unreadable(f"state.json {schema_check.DEPTH_ERROR}") from exc
+    except TypeError as exc:
+        raise _Unreadable("state.json is not JSON") from exc
+    except ValueError as exc:
+        raise _Unreadable(f"state.json {exc}") from exc
+    _read(text.encode("utf-8", "surrogatepass"), run_id, schema)
+    return text
+
+
 def _save(root, ref, old, state, branch, observed_head):
     # One published ref. Its commit contains the journal and keeps the integrated
     # source commit reachable as its first parent. A killed writer can leave loose
     # objects, but cannot publish either half of the transition independently.
-    blob = run_git(root, ["hash-object", "-w", "--stdin"], stdin=_encoded(state), check=True).stdout.strip()
+    try:
+        text = _checkpoint(state, ref.rsplit("/", 1)[-1])
+    except _Unreadable as exc:
+        raise LcbError(f"lcb would save a run checkpoint that it would refuse to read ({exc.code}): {exc}; "
+                       "it saved nothing. Next: stop and report this as an lcb defect.", EXIT_POLICY_FAIL,
+                       code="unsavable_run_state", details=exc.write_details()) from exc
+    blob = run_git(root, ["hash-object", "-w", "--stdin"], stdin=text, check=True).stdout.strip()
     tree = run_git(root, ["mktree"], stdin=f"100644 blob {blob}\tstate.json\n", check=True).stdout.strip()
     parents = []
     candidate = (state["claim"] or {}).get("candidate", {}).get("revision")
@@ -397,6 +476,11 @@ def transition(args: argparse.Namespace, *, plan_data=None):
             "completed": {},
             "stop_reason": None,
         }
+        try:
+            _checkpoint(state, args.id)
+        except _Unreadable as exc:
+            raise LcbError(f"The run plan gives a first checkpoint lcb would refuse to read ({exc.code}): {exc}.",
+                           EXIT_CLI_ERROR, code="invalid_run_plan", details=exc.write_details()) from exc
         if plan["mode"] == "build" and "opencode" in plan:
             from .build import baseline
 
@@ -405,9 +489,7 @@ def transition(args: argparse.Namespace, *, plan_data=None):
     else:
         if old is None:
             raise LcbError("No run with this ID in this worktree.", EXIT_CLI_ERROR, code="run_not_found")
-        state = json.loads(run_git(root, ["show", f"{old}:state.json"], check=True).stdout)
-        if state.get("schema_version") != VERSION:
-            raise _error("unsupported_run_version", "Unsupported run state version.")
+        state = _load(root, args.id, ref, old)
     tree = compute_tree_hash(root)
     step = _next(root, state, head, branch, tree)
     # The command that repeats this one, computed before the step changes the state: a denied write names it.
