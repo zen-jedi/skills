@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import pwd
+import re
 import secrets
 import shutil
 import socket
@@ -42,9 +43,10 @@ DECOYS = {"SSH_AUTH_SOCK": "/tmp/agent.sock", "DBUS_SESSION_BUS_ADDRESS": "unix:
           "PYTHONPATH": "/tmp/lib", "OPENCODE_SERVER_PASSWORD": "secret", "PYTHONSTARTUP": "/tmp/startup.py"}
 # What the run gets: these names from lcb's environment if set, and every LC_* ...
 ENV_PASSED = {"PATH", "LANG", "LANGUAGE", "TZ"}
-# ... and exactly these, set by lcb (PWD by bwrap).
-ENV_FIXED = {"HOME", "TMPDIR", "PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONPYCACHEPREFIX", "RUFF_CACHE_DIR",
-             "MYPY_CACHE_DIR", "PWD"}
+# ... and exactly these values, set by lcb (PWD by bwrap: the checkout), whatever lcb's own are.
+ENV_FIXED = {"HOME": "/tmp", "TMPDIR": "/tmp", "PYTEST_ADDOPTS": "", "PYTEST_PLUGINS": "",
+             "PYTHONPYCACHEPREFIX": "/tmp/lcb-pycache", "RUFF_CACHE_DIR": "/tmp/lcb-ruff-cache",
+             "MYPY_CACHE_DIR": "/tmp/lcb-mypy-cache"}
 VERIFY = [h.PY, "-c", """\
 import errno, json, os, socket, sys
 from pathlib import Path
@@ -75,7 +77,7 @@ if gate.startswith('{'):
         finally:
             client.close()
     print('canary:' + str(os.environ.get('LCB_P8_CANARY')))
-    print('env:' + json.dumps(sorted(os.environ)))
+    print('env:' + json.dumps(dict(sorted(os.environ.items()))))
     print('stdin:' + json.dumps(sys.stdin.read()))
     real = probe['realhome']
     print('realhome:' + json.dumps(sorted(os.listdir(real)) if os.path.isdir(real) else None))
@@ -320,7 +322,13 @@ def test_the_host_verification_sees_no_host_socket_variable_or_stdin_and_writes_
     # as the contract says (a read-only bind does not stop connect()).
     outside = {"tmpsock": str(tmp_path / "t.sock"), "homesock": str(home / "agent.sock")}
     inside = {"gitsock": str(repo / ".git" / "p8.sock")}
-    planted = {CANARY: "planted", "LC_ALL": "C.UTF-8", "TZ": "UTC", **DECOYS}
+    # lcb's own values for every name the run gets set (distinct and harmless), and Codex's triggers: the run
+    # must see lcb's values, not these, and no other name (LCB_REVIEW_SYNTHETIC, PYTEST_ADDOPTS=-q).
+    (tmp_path / "parent-tmp").mkdir()
+    fixed_parent = {"PYTEST_ADDOPTS": "-q", "PYTEST_PLUGINS": "x", "TMPDIR": str(tmp_path / "parent-tmp"),
+                    "PYTHONPYCACHEPREFIX": str(tmp_path / "parent-pyc"), "RUFF_CACHE_DIR": str(tmp_path / "parent-ruff"),
+                    "MYPY_CACHE_DIR": str(tmp_path / "parent-mypy"), "PWD": "/", "LCB_REVIEW_SYNTHETIC": "fixture"}
+    planted = {CANARY: "planted", "LC_ALL": "C.UTF-8", "TZ": "UTC", **DECOYS, **fixed_parent}
     given = {**h.clean_env(repo.parent / "home"), **planted}  # exactly what `_lcb` hands lcb
     with contextlib.ExitStack() as stack:
         listeners = {}
@@ -351,8 +359,11 @@ def test_the_host_verification_sees_no_host_socket_variable_or_stdin_and_writes_
     assert expected <= lines, lines
     assert not any(line.endswith((":connected", ":written")) for line in lines - {"gitsock:connected"}), lines
     assert any(line.startswith("net:") for line in lines), lines
-    names = set(json.loads(next(line for line in lines if line.startswith("env:")).split(":", 1)[1]))
-    assert names == {k for k in given if k in ENV_PASSED or k.startswith("LC_")} | ENV_FIXED, names
+    seen = json.loads(next(line for line in lines if line.startswith("env:")).split(":", 1)[1])
+    assert given["HOME"] != ENV_FIXED["HOME"]
+    expected_env = {**{k: v for k, v in given.items() if k in ENV_PASSED or k.startswith("LC_")}, **ENV_FIXED,
+                    "PWD": str(repo)}
+    assert seen == expected_env, seen
     # The real home shows at most the directories on the way to what the namespace binds: the checkout, the
     # interpreter's tree. Nothing else in it (dotfiles, keys, other projects) is there.
     listing = json.loads(next(line for line in lines if line.startswith("realhome:")).split(":", 1)[1]) or []
@@ -373,10 +384,11 @@ print('secret:' + str(os.path.exists(sys.argv[1])))
 
 
 @needs_bwrap
-@pytest.mark.parametrize("kind", ["planted_venv_home", "non_python_prefix"])
+@pytest.mark.parametrize("kind", ["planted_venv_home", "non_python_prefix", "home_as_venv_through_link"])
 def test_no_python_prefix_comes_from_a_file_the_agent_can_write(tmp_path: Path, kind: str) -> None:
     """A tree outside the checkout that looks like a Python installation and holds a secret. A `pyvenv.cfg` in the
-    checkout names it as its `home`, or a non-Python verifier lives in it next to a `pyvenv.cfg`: neither binds it."""
+    checkout names it as its `home`, or a non-Python verifier lives in it next to a `pyvenv.cfg`, or it is a
+    lcb's $HOME itself laid out as a virtualenv and reached through a link from outside: none of these binds it."""
     install = tmp_path / "install"
     (install / "lib" / f"python3.{sys.version_info.minor}").mkdir(parents=True)
     (install / "bin").mkdir()
@@ -391,6 +403,16 @@ def test_no_python_prefix_comes_from_a_file_the_agent_can_write(tmp_path: Path, 
         (repo / "venv" / "bin" / "python").symlink_to(os.path.realpath(sys.executable))
         h.git(repo, "add", "venv")
         h.git(repo, "commit", "-q", "--amend", "--no-edit")
+    elif kind == "home_as_venv_through_link":
+        venv = tmp_path / "home"  # a home directory is never bound, whatever it looks like or is named as
+        (venv / "bin").mkdir(parents=True)
+        (venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+        (venv / "bin" / "python").symlink_to(os.path.realpath(sys.executable))
+        (venv / "secret.txt").write_text(SECRET, encoding="utf-8")
+        (tmp_path / "venv-link").symlink_to(venv)
+        secret = tmp_path / "venv-link" / "secret.txt"  # the virtualenv as the run would see it, through the link
+        verify = [str(tmp_path / "venv-link" / "bin" / "python"), "-c", PROBE_SECRET, str(secret)]
+        repo, token, _ = _wave(tmp_path, "one", verify=verify)
     else:
         tool = install / "bin" / "check"
         tool.write_text(f"#!/bin/sh\ntest \"$(cat value)\" = one || exit 1\n"
@@ -404,41 +426,101 @@ def test_no_python_prefix_comes_from_a_file_the_agent_can_write(tmp_path: Path, 
     assert "secret:False" in out["host_receipt"]["output_tail"].split("\n"), out["host_receipt"]["output_tail"]
 
 
-@needs_bwrap
-@pytest.mark.parametrize("where", ["outside_home", "lcb_home"])
-def test_lcb_own_review_check_reads_only_regular_files_outside_home_and_echoes_none(tmp_path: Path,
-                                                                                   where: str) -> None:
-    """`review check` in a plan is lcb's own CLI, but the argv is the plan's: it runs in the namespace, which binds
-    its contract only when it is a regular file outside every home directory. A contract holding a secret: the
-    review fails inside, and the secret is nowhere in the answer."""
+# lcb's own `review check` in a plan: `run resume` re-reads its published result itself, through pinned reads.
+CASE = {"id": "a", "contract": "c", "cause": "c", "component": "value", "claim": "c", "impact": "c",
+        "argv": ["true"], "expected": 1, "counterexample": 2}
+CONTRACT = json.dumps({"sha": "0" * 40, "cases": [CASE]})
+REVIEWER = b"print('{}')\n"
+
+
+def _publish(dest: Path, sha: str) -> None:
+    """A complete `review check` result for CONTRACT and REVIEWER at `sha`, as `review check` publishes it."""
+    dest.mkdir(parents=True)
+    (dest / "contract.json").write_text(CONTRACT, encoding="utf-8")
+    (dest / "reviewer.json").write_text(json.dumps({"adapter_sha256": hashlib.sha256(REVIEWER).hexdigest()}),
+                                        encoding="utf-8")
+    (dest / "report.json").write_text(json.dumps({"sha": sha, "status": "complete", "findings": []}),
+                                      encoding="utf-8")
+    (dest / "snapshot.json").write_text("{}", encoding="utf-8")
+
+
+REVIEW_CASES = {  # case: (integrates, what the host's answer says)
+    "repo_after_review": (True, '"status":"complete"'),
+    "repo_after_check": (True, '"status":"complete"'),
+    "symlinked_parent_dotdot_output": (True, '"status":"complete"'),
+    "hard_linked_contract": (False, "more than one hard link"),
+    "proc_contract": (False, "on /proc or /sys"),
+    "contract_in_home_through_symlink": (False, "in a home directory"),
+    "non_utf8_contract": (False, "not UTF-8 text"),
+    "utf8_contract_json_would_read_as_utf16": (False, "Invalid review contract"),
+    "secret_text_contract": (False, "Expecting value"),
+    "no_published_result": (False, "review_not_published"),
+}
+
+
+@pytest.mark.parametrize("case", list(REVIEW_CASES))
+def test_lcb_own_review_check_is_re_read_by_lcb_from_pinned_regular_files(tmp_path: Path, case: str) -> None:
+    """The plan's `review check` argv is parsed by lcb's own parser; nothing runs and nothing is mounted: lcb
+    re-reads the published result itself, with `findings`' checks, through one fd per input. The agent's
+    receipt is then forged to pass, so only lcb's own reading decides."""
+    integrates, says = REVIEW_CASES[case]
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
-    contract = (home if where == "lcb_home" else tmp_path) / "contract.json"
-    contract.write_text(SECRET, encoding="utf-8")
-    reviewer = tmp_path / "reviewer.py"
-    reviewer.write_text("print('{}')\n", encoding="utf-8")
-    evidence = tmp_path / "evidence"
-    evidence.mkdir()  # exists, so `review check` reaches its contract
-    check = [h.PY, str(h.LCB), "--repo", "{repo}", "review", "check", "--ref", "HEAD", "--contract", str(contract),
-             "--reviewer", str(reviewer), "--output", str(evidence)]
+    contract, reviewer, output = tmp_path / "contract.json", tmp_path / "reviewer.py", tmp_path / "evidence"
+    contract.write_text(CONTRACT, encoding="utf-8")
+    reviewer.write_bytes(REVIEWER)
+    output_arg = str(output)
+    if case == "hard_linked_contract":
+        os.link(contract, tmp_path / "contract-2.json")
+    elif case == "proc_contract":
+        contract = Path("/proc/self/status")
+    elif case == "contract_in_home_through_symlink":
+        (home / "contract.json").write_text(CONTRACT, encoding="utf-8")
+        contract = tmp_path / "contract-link.json"
+        contract.symlink_to(home / "contract.json")
+    elif case == "non_utf8_contract":
+        contract.write_bytes(b'{"sha": "\xff\xfe", "cases": []}')
+    elif case == "utf8_contract_json_would_read_as_utf16":
+        contract.write_bytes(b'{\x00"\x00x')  # valid UTF-8; json.loads(bytes) would read UTF-16 and name byte 0x78
+    elif case == "secret_text_contract":
+        contract.write_text(SECRET, encoding="utf-8")
+    elif case == "symlinked_parent_dotdot_output":
+        (tmp_path / "real" / "sub").mkdir(parents=True)
+        (tmp_path / "link").symlink_to(tmp_path / "real" / "sub")
+        output, output_arg = tmp_path / "real" / "evidence", f"{tmp_path}/link/../evidence"  # as the kernel walks it
+    options = ["--ref", "HEAD", "--contract", str(contract), "--reviewer", str(reviewer), "--output", output_arg]
     repo = h.make_repo(tmp_path)
-    check[3] = str(repo)
+    if case == "repo_after_review":
+        check = [h.PY, str(h.LCB), "review", "--repo", str(repo), "check", *options]
+    elif case == "repo_after_check":
+        check = [h.PY, str(h.LCB), "review", "check", *options, "--repo", str(repo)]
+    else:
+        check = [h.PY, str(h.LCB), "--repo", str(repo), "review", "check", *options]
     _lcb(repo, "run", "start", "--plan", str(_plan(tmp_path, check)), rc=0)
     token = _lcb(repo, "run", "resume", "--worker", "alice", rc=0)["run"]["claim"]["token"]
     h.write(repo, "value", "one")
     h.git(repo, "add", "value")
     h.git(repo, "commit", "-q", "-m", "Wave", "-m", f"LCB-Wave: {token}")
-    _lcb(repo, "verify", "--", *check, rc=3)
+    sha = h.git(repo, "rev-parse", "HEAD").stdout.strip()
+    if case == "no_published_result":
+        output.mkdir()
+    else:
+        _publish(output, sha)
+    if case == "symlinked_parent_dotdot_output":
+        _publish(tmp_path / "evidence", "f" * 40)  # where a textual `..` would look: a result for another commit
+    _lcb(repo, "verify", "--", *check)
     _receipt_path(repo).write_text(_forge(json.loads(_receipt_path(repo).read_text())), encoding="utf-8")
     journal = h.rev(repo, h.JOURNAL)
-    out = _lcb(repo, "run", "resume", "--token", token, rc=3)
-    assert out["code"] == "host_verification_failed", out
-    assert SECRET not in json.dumps(out), "no byte of the contract is echoed"
-    tail = out["details"]["host_receipt"]["output_tail"]
-    # Bound: lcb's parser saw text that is not JSON. Not bound: there is no such file inside.
-    assert ("Expecting value" in tail) == (where == "outside_home"), tail
-    assert ("No such file or directory" in tail) == (where == "lcb_home"), tail
-    assert h.rev(repo, h.JOURNAL) == journal
+    out = _lcb(repo, "run", "resume", "--token", token)
+    answer = json.dumps(out)
+    assert SECRET not in answer and not re.search(r"0x[0-9a-f]{2}", answer) and "position" not in answer, answer
+    if integrates:
+        assert out["_rc"] == 0 and out["event"] == "integrated", out
+        assert says in out["host_receipt"]["output_tail"], out["host_receipt"]["output_tail"]
+    else:
+        assert out["_rc"] == 3 and out["code"] == "host_verification_failed", out
+        assert says in out["details"]["host_receipt"]["output_tail"], out["details"]["host_receipt"]["output_tail"]
+        assert h.rev(repo, h.JOURNAL) == journal
 
 
 @needs_bwrap

@@ -295,6 +295,19 @@ TRIVIAL_EQ = {
     "assertListEqual of equal lists": "        self.assertListEqual([4], [4])\n",
     "assertCountEqual of equal strings": "        self.assertCountEqual('ab', 'ab')\n",
     "assertEqual with msg=": "        self.assertEqual(4, 4, msg='four')\n",
+    # One case per method that is judged by name, so that dropping any of them from the list fails this file.
+    "assert_(True)": "        self.assert_(True)\n",
+    "assertEquals(4, 4)": "        self.assertEquals(4, 4)\n",
+    "assertAlmostEqual(4.0, 4.0)": "        self.assertAlmostEqual(4.0, 4.0)\n",
+    "assertAlmostEquals(4.0, 4.0)": "        self.assertAlmostEquals(4.0, 4.0)\n",
+    "assertSequenceEqual((4,), (4,))": "        self.assertSequenceEqual((4,), (4,))\n",
+    "assertTupleEqual((4,), (4,))": "        self.assertTupleEqual((4,), (4,))\n",
+    "assertSetEqual({4}, {4})": "        self.assertSetEqual({4}, {4})\n",
+    "assertDictEqual of equal dicts": '        self.assertDictEqual({"a": 1}, {"a": 1})\n',
+    "assertMultiLineEqual('4', '4')": "        self.assertMultiLineEqual('4', '4')\n",
+    "assertIs(None, None)": "        self.assertIs(None, None)\n",
+    # The method's own semantics decide: assertCountEqual ignores order (the fourth review's missed weakening).
+    "assertCountEqual of a permutation": "        self.assertCountEqual([1, 2], [2, 1])\n",
 }
 
 
@@ -349,6 +362,10 @@ PASSING = {
     "same subscript is": {REL: edit(ADD_REAL, "    values = [add(1, 2)]\n    assert values[0] is values[0]\n")},
     # A typed equality method fails for values of another type, so it is not trivially true for them.
     "assertListEqual of equal non-lists": {REL: edit(EQ_REAL, "        self.assertListEqual(4, 4)\n")},
+    # Only the basic signature is judged: a third positional argument (here `places`) makes it a real check.
+    # `set()` is a call, not a literal: the name may be rebound.
+    "assertEqual of set() calls": {REL: edit(EQ_REAL, "        self.assertEqual(set(), set())\n")},
+    "assertAlmostEqual with places": {REL: edit(EQ_REAL, "        self.assertAlmostEqual(1.0, 1.0, 3)\n")},
 }
 
 
@@ -358,15 +375,17 @@ ROWS_HELPER = ("\n    def assertRowsEqual(self, left, right):\n"
                "        self.assertEqual(self.actual[left], self.expected[right])\n")
 ROWS_BASE = edit(EQ_REAL, "        self.assertEqual(self.actual[0], self.expected[0])\n",
                  edit("    def test_eq(self):", ROWS_SETUP)) + ROWS_HELPER
-ROWS_CLASS = ("\n\nclass Rows:\n    def __init__(self, actual, expected):\n        self.actual, self.expected = actual, expected\n\n"
+ROWS_CLASS = ("class Rows:\n    def __init__(self, actual, expected):\n        self.actual, self.expected = actual, expected\n\n"
               "    def assertEqual(self, left, right):\n        assert self.actual[left] == self.expected[right]\n")
 CUSTOM_METHODS = {
     # Codex's case: a TestCase's own helper whose arguments are indexes into two data sets.
     "self.assertRowsEqual(0, 0)": edit("        self.assertEqual(self.actual[0], self.expected[0])\n",
                                        "        self.assertRowsEqual(0, 0)\n", ROWS_BASE),
-    # An `assertEqual` on another object is that object's method, not unittest's.
+    # An `assertEqual` on another object (its class in another file) is that object's method, not unittest's.
     "rows.assertEqual(0, 0)": edit("        self.assertEqual(self.actual[0], self.expected[0])\n",
-                                   "        Rows(self.actual, self.expected).assertEqual(0, 0)\n", ROWS_BASE) + ROWS_CLASS,
+                                   "        Rows(self.actual, self.expected).assertEqual(0, 0)\n",
+                                   edit("from src.calc import add, div\n",
+                                        "from src.calc import add, div\nfrom tests.rows import Rows\n", ROWS_BASE)),
 }
 
 
@@ -374,7 +393,66 @@ CUSTOM_METHODS = {
 @pytest.mark.parametrize("case", sorted(CUSTOM_METHODS))
 def test_custom_assertion_methods_are_real_checks(tmp_path: Path, surface: str, case: str) -> None:
     """Only unittest's own methods on `self` are judged by name; equal literals given to any other method pass."""
-    rc, out, _ = run(tmp_path, surface, {REL: CUSTOM_METHODS[case]}, extra={REL: ROWS_BASE})
+    rc, out, _ = run(tmp_path, surface, {REL: CUSTOM_METHODS[case]}, extra={REL: ROWS_BASE, "tests/rows.py": ROWS_CLASS})
+    assert_passes(rc, out)
+
+
+ROWS_REAL = "        assert self.actual[0] == self.expected[0]\n"
+ROWS_CASE = edit(EQ_REAL, ROWS_REAL, edit("    def test_eq(self):", ROWS_SETUP))
+ROWS_OVERRIDE = ("    def assertEqual(self, left, right):\n"
+                 "        super().assertEqual(self.actual[left], self.expected[right])\n\n")
+SEQ_BASE = edit(EQ_REAL, "        self.assertIsInstance([], sequence_type())\n",
+                edit("from src.calc import add, div\n", "from src.calc import add, div, sequence_type\n"))
+HELPERS = "import unittest\n\n\nclass ProjectCase(unittest.TestCase):\n" + ROWS_OVERRIDE
+PROJECT_BASE = edit("class CalcCase(unittest.TestCase):", "class CalcCase(ProjectCase):",
+                    edit("from src.calc import add, div\n", "from src.calc import add, div\nfrom tests.helpers import ProjectCase\n",
+                         ROWS_CASE))
+MIXINS = "class RowsMixin:\n" + ROWS_OVERRIDE
+MIXIN_BASE = edit("class CalcCase(unittest.TestCase):", "class CalcCase(RowsMixin, unittest.TestCase):",
+                  edit("from src.calc import add, div\n", "from src.calc import add, div\nfrom tests.mixins import RowsMixin\n",
+                       ROWS_CASE))
+SETATTR = edit("        self.expected = [4]\n",
+               "        self.expected = [4]\n        setattr(self, 'assertEqual', self.rows_equal)\n\n"
+               "    def rows_equal(self, left, right):\n"
+               "        assert self.actual[left] == self.expected[right]\n", ROWS_CASE)
+TYPE_FUNC = edit("        self.expected = [4]\n",
+                 "        self.expected = [4]\n        self.addTypeEqualityFunc(int, self.rows_equal)\n\n"
+                 "    def rows_equal(self, left, right, msg=None):\n"
+                 "        assert self.actual[left] == self.expected[right], msg\n", ROWS_CASE)
+# (base files, the change): each change calls a stock method with equal literals, and each is a real check.
+REAL_BY_SIGNATURE_OR_OVERRIDE = {
+    # The fourth review's case: `seq_type` (the fourth argument) requires the type the code returns.
+    "assertSequenceEqual with seq_type": (
+        {REL: SEQ_BASE, "src/calc.py": CALC + "\n\ndef sequence_type():\n    return list\n"},
+        edit("self.assertIsInstance([], sequence_type())", "self.assertSequenceEqual([], [], None, sequence_type())",
+             SEQ_BASE)),
+    # The fourth review's case: the class overrides `assertEqual`; its arguments index two data sets.
+    "assertEqual overridden in the class": (
+        {REL: edit("    def test_eq(self):", ROWS_OVERRIDE + "    def test_eq(self):", ROWS_CASE)},
+        edit(ROWS_REAL, "        self.assertEqual(0, 0)\n",
+             edit("    def test_eq(self):", ROWS_OVERRIDE + "    def test_eq(self):", ROWS_CASE))),
+    # A project base class (in another file) may define the method.
+    "project base class": (
+        {REL: PROJECT_BASE, "tests/helpers.py": HELPERS},
+        edit(ROWS_REAL, "        self.assertEqual(0, 0)\n", PROJECT_BASE)),
+    # A mixin ahead of TestCase (in another file) may define it too: every base must be unittest's own.
+    "mixin from another file": (
+        {REL: MIXIN_BASE, "tests/mixins.py": MIXINS},
+        edit(ROWS_REAL, "        self.assertEqual(0, 0)\n", MIXIN_BASE)),
+    # A method set with `setattr` and a constant name is a visible override.
+    "setattr in setUp": ({REL: SETATTR}, edit(ROWS_REAL, "        self.assertEqual(0, 0)\n", SETATTR)),
+    # A type equality function registered in the file changes what `assertEqual` does for ints.
+    "addTypeEqualityFunc": ({REL: TYPE_FUNC}, edit(ROWS_REAL, "        self.assertEqual(0, 0)\n", TYPE_FUNC)),
+}
+
+
+@pytest.mark.parametrize("surface", SURFACES)
+@pytest.mark.parametrize("case", sorted(REAL_BY_SIGNATURE_OR_OVERRIDE))
+def test_stock_method_with_another_signature_or_overridden_is_real(tmp_path: Path, surface: str, case: str) -> None:
+    """A stock method is judged only with its basic signature, in a class whose bases are unittest's own and
+    when nothing in the file redefines it."""
+    base, change = REAL_BY_SIGNATURE_OR_OVERRIDE[case]
+    rc, out, _ = run(tmp_path, surface, {REL: change}, extra=base)
     assert_passes(rc, out)
 
 

@@ -407,18 +407,44 @@ def test_lcb_refuses_to_save_a_checkpoint_it_would_refuse_to_read(
     assert _written(repo) == before
 
 
-def _huge_tokens(host: h.FakeOpenCode) -> None:
-    """Make the fake server's assistant message carry `"tokens": {"input": 1e400}`: valid JSON, read by Python as
-    infinity."""
+def _reply_tokens(host: h.FakeOpenCode, tokens: str) -> None:
+    """Make the fake server's assistant message carry `"tokens": <tokens>`, the JSON text as given."""
     def reply(self: Any, payload: Any) -> None:
         for item in payload["data"] if isinstance(payload.get("data"), list) else []:
             if item.get("type") == "assistant":
-                item["tokens"] = {"input": "HUGE"}
+                item["tokens"] = "TOKENS"
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(json.dumps(payload).replace('"HUGE"', "1e400").encode())
+        self.wfile.write(json.dumps(payload).replace('"TOKENS"', tokens).encode())
 
     host.server.RequestHandlerClass.reply = reply  # type: ignore[attr-defined]
+
+
+def _nested(levels: int) -> Any:
+    value: Any = "leaf"
+    for _ in range(levels):
+        value = [value]
+    return value
+
+
+def _depth(value: Any) -> int:
+    """How many arrays and objects are open at once at the deepest point of `value`."""
+    if isinstance(value, (dict, list)):
+        items = value.values() if isinstance(value, dict) else value
+        return 1 + max((_depth(item) for item in items), default=0)
+    return 0
+
+
+def _review_drive(tmp_path: Path, tokens: str) -> tuple[Path, int, dict[str, Any]]:
+    host = h.FakeOpenCode()
+    _reply_tokens(host, tokens)
+    with host.running():
+        repo = h.make_repo(tmp_path, with_policy=h.review_policy())
+        rc, out = h.lcb(repo, "run", "start", "--plan", str(h.review_plan(tmp_path / "review.json", host.url)))
+        assert rc == 0, out
+        rc, out = h.drive(repo, "--wait-seconds", "20")
+        assert host.options["prompt_posts"] == 1, "the prompt reached the host"
+    return repo, rc, out
 
 
 def test_a_drive_stops_before_it_publishes_a_checkpoint_it_could_not_read(tmp_path: Path) -> None:
@@ -426,14 +452,7 @@ def test_a_drive_stops_before_it_publishes_a_checkpoint_it_could_not_read(tmp_pa
     `Infinity`; the journal keeps the last checkpoint it published, and the next `run status` reads it."""
     from lib import schema_check
 
-    host = h.FakeOpenCode()
-    _huge_tokens(host)
-    with host.running():
-        repo = h.make_repo(tmp_path, with_policy=h.review_policy())
-        rc, out = h.lcb(repo, "run", "start", "--plan", str(h.review_plan(tmp_path / "review.json", host.url)))
-        assert rc == 0, out
-        rc, out = h.drive(repo, "--wait-seconds", "20")
-        assert host.options["prompt_posts"] == 1, "the prompt reached the host"
+    repo, rc, out = _review_drive(tmp_path, '{"input": 1e400}')
     assert (rc, out["code"]) == (3, "unsavable_run_state"), out
     assert out["details"] == {"reader_code": INVALID, "pointer": "", "keyword": None}, out
     assert out["error"] == ("lcb would save a run checkpoint that it would refuse to read (invalid_run_state): "
@@ -447,6 +466,56 @@ def test_a_drive_stops_before_it_publishes_a_checkpoint_it_could_not_read(tmp_pa
     assert rc in (0, 4) and "code" not in out, out
     assert out["next"]["action"] == "dispatch" and out["run"]["claim"]["attempts"][-1]["status"] == "pending", out
     assert "tokens" not in out["run"]["claim"]["attempts"][-1], out
+
+
+# In a review drive the reply's `tokens` sit 5 levels down in the claim (root, `claim`, `attempts`, the attempt,
+# `tokens`), and 6 once the task is completed (root, `completed`, `only`, `attempts`, the attempt, `tokens`).
+@pytest.mark.parametrize(("levels", "kept"), [(58, True), (60, False)], ids=["64 levels", "65 levels"])
+def test_a_drive_saves_64_levels_and_both_int64_ends_and_stops_at_65(tmp_path: Path, levels: int,
+                                                                    kept: bool) -> None:
+    """The fake OpenCode's `tokens` hold nested arrays and the two ends of the signed 64-bit range. With 64 levels
+    at the deepest checkpoint the drive is accepted and every checkpoint reads back with the values as sent; with 65
+    at the first save after the reply it stops with `unsavable_run_state` and publishes nothing deeper than 64."""
+    from lib import schema_check
+
+    tokens = {"meta": _nested(levels), "low": -(2**63), "high": 2**63 - 1}
+    repo, rc, out = _review_drive(tmp_path, json.dumps(tokens))
+    depths = [_depth(schema_check.load_json(_git_bytes(repo, "show", f"{sha}:state.json")))
+              for sha in _checkpoints(repo)]
+    if kept:
+        assert rc == 0 and out["status"] == "accepted", out
+        assert max(depths) == 64, depths
+        assert _state(repo)["completed"]["only"]["attempts"][-1]["tokens"] == tokens
+        _replay(repo)
+        return
+    assert (rc, out["code"]) == (3, "unsavable_run_state"), out
+    assert out["details"] == {"reader_code": INVALID, "pointer": "", "keyword": None}, out
+    assert out["error"].startswith("lcb would save a run checkpoint that it would refuse to read (invalid_run_state): "
+                                   "state.json nests arrays and objects more than 64 deep; it saved nothing."), out
+    assert max(depths) <= 64, depths
+    rc, out = h.lcb(repo, "run", "status")
+    assert rc in (0, 4) and "code" not in out and out["next"]["action"] == "dispatch", out
+
+
+@pytest.mark.parametrize("depth", [64, 65])
+def test_a_checkpoint_nests_at_most_64_levels(bases: dict[str, Path], tmp_path: Path, depth: int) -> None:
+    """The review run with a failed attempt claimed whose free-form `error` is nested arrays (the attempt sits 4
+    levels down). The reader counts the levels itself, before parsing, so every Python gives this answer. Brackets
+    and an escaped quote inside the attempt's `prompt`, which comes first, are text and count for nothing."""
+    repo = _copy(bases, "review", tmp_path)
+    state = _state(repo)
+    attempt = {**_ATTEMPTS[0], "prompt": "[{" * 40 + '"\\', "error": _nested(depth - 4)}
+    state["claim"] = {**REVIEW_STATE["claim"], "attempts": [attempt]}
+    assert _depth(state) == depth
+    commit = _plant(repo, json.dumps(state).encode())
+    rc, out = h.lcb(repo, "run", "status")
+    if depth == 64:
+        jsonschema.validate(state, _schema())
+        assert rc in (0, 4) and "code" not in out, out
+        assert h.rev(repo, h.JOURNAL) == commit
+        return
+    out.pop("_stderr")
+    assert _refused(rc, out, repo, commit, "", None) == "state.json nests arrays and objects more than 64 deep"
 
 
 BUDGETS = [("700 digits", "9" * 700, False), ("2**63", str(2**63), False), ("2**63 - 1", str(2**63 - 1), True)]
@@ -557,7 +626,7 @@ DECODE_CASES: list[tuple[str, Callable[[dict[str, Any]], bytes], str]] = [
      "state.json holds an integer outside the signed 64-bit range"),
     ("a lone surrogate", lambda s: json.dumps({**s, "stop_reason": "x\ud800"}).encode(),
      "state.json holds a lone surrogate (U+D800), so it is not UTF-8 text"),
-    ("deep nesting", lambda s: b"[" * 200_000 + b"]" * 200_000, "state.json nests too deeply"),
+    ("deep nesting", lambda s: b"[" * 200_000 + b"]" * 200_000, "state.json nests arrays and objects more than 64 deep"),
 ]
 
 

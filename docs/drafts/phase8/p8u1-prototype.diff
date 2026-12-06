@@ -52,7 +52,7 @@ index 5063cb7..84ab0e0 100644
      ok = len(errors) == 0
      return {
 diff --git a/scripts/lib/run.py b/scripts/lib/run.py
-index 2bc9f11..06c8bfb 100644
+index 2bc9f11..436ef95 100644
 --- a/scripts/lib/run.py
 +++ b/scripts/lib/run.py
 @@ -13,9 +13,10 @@ from graphlib import CycleError, TopologicalSorter
@@ -154,8 +154,8 @@ index 2bc9f11..06c8bfb 100644
 +    `None`. A lone surrogate is encoded into the bytes that would reach the blob, which are not UTF-8."""
 +    try:
 +        text = _encoded(state)
-+    except RecursionError:
-+        return "", _Unreadable("invalid_run_state", "state.json nests too deeply")
++    except RecursionError:  # far deeper than schema_check.MAX_DEPTH
++        return "", _Unreadable("invalid_run_state", f"state.json {schema_check.TOO_DEEP}")
 +    except TypeError:
 +        return "", _Unreadable("invalid_run_state", "state.json is not JSON")
 +    except ValueError as exc:
@@ -221,10 +221,10 @@ index 2bc9f11..06c8bfb 100644
      # The command that repeats this one, computed before the step changes the state: a denied write names it.
 diff --git a/scripts/lib/schema_check.py b/scripts/lib/schema_check.py
 new file mode 100644
-index 0000000..71c983d
+index 0000000..54149f4
 --- /dev/null
 +++ b/scripts/lib/schema_check.py
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,364 @@
 +"""A stdlib JSON Schema 2020-12 validator for exactly the keywords lcb's run checkpoint schema uses.
 +
 +`check_schema` refuses a schema with any other keyword before an instance is looked at, so nothing is skipped.
@@ -255,6 +255,9 @@ index 0000000..71c983d
 +ANNOTATIONS = frozenset({"$schema", "$id", "$defs", "$comment", "title", "description"})
 +TYPES = ("null", "boolean", "object", "array", "number", "string", "integer")
 +INT64 = (-(2**63), 2**63 - 1)  # every integer literal a checkpoint may hold
++MAX_DEPTH = 64  # arrays and objects open at once in a checkpoint, the top-level value's included
++TOO_DEEP = f"nests arrays and objects more than {MAX_DEPTH} deep"
++_STRUCTURE = re.compile(r'[\[\]{}"\\]')
 +_SURROGATE = re.compile("[\ud800-\udfff]")
 +
 +Failure = tuple[str, str, str]
@@ -508,11 +511,36 @@ index 0000000..71c983d
 +    return next(_failures(instance, schema, schema, ""), None)
 +
 +
++def _too_deep(text: str) -> bool:
++    """Whether more than `MAX_DEPTH` arrays and objects are open at once, counted outside string literals before
++    the text is parsed: the same answer under every Python, whatever its decoder or recursion limit can follow."""
++    depth, in_string, escaped_at = 0, False, -1
++    for match in _STRUCTURE.finditer(text):
++        at, char = match.start(), match.group()
++        if at == escaped_at:
++            continue
++        if in_string:
++            if char == "\\":
++                escaped_at = at + 1
++            elif char == '"':
++                in_string = False
++        elif char == '"':
++            in_string = True
++        elif char in "[{":
++            depth += 1
++            if depth > MAX_DEPTH:
++                return True
++        elif char in "]}":
++            depth -= 1
++    return False
++
++
 +def load_json(data: bytes) -> Any:
 +    """One JSON document (RFC 8259) in UTF-8, or `ValueError` with the reason: no NaN or Infinity, no number beyond
 +    a double (Python would read `1e400` as infinity and write it back as `Infinity`), no integer outside `INT64` (the
-+    same limit under every `PYTHONINTMAXSTRDIGITS`), no repeated member name, no lone surrogate escape (it has no UTF-8
-+    form, so it could not be written back as it was)."""
++    same limit under every `PYTHONINTMAXSTRDIGITS`), no more than `MAX_DEPTH` levels of arrays and objects (checked
++    before parsing), no repeated member name, no lone surrogate escape (it has no UTF-8 form, so it could not be
++    written back as it was)."""
 +
 +    def constant(name: str) -> Any:
 +        raise ValueError(f"holds {name}, which is not JSON")
@@ -541,10 +569,12 @@ index 0000000..71c983d
 +        text = data.decode("utf-8")
 +    except UnicodeDecodeError as exc:
 +        raise ValueError(f"is not UTF-8 text (byte {exc.start})") from None
++    if _too_deep(text):
++        raise ValueError(TOO_DEEP)
 +    try:
 +        value = json.loads(text, parse_constant=constant, parse_float=number, parse_int=integer, object_pairs_hook=members)
-+    except RecursionError:
-+        raise ValueError("nests too deeply") from None
++    except RecursionError:  # only under a recursion limit set far below Python's default
++        raise ValueError("nests too deeply for this Python") from None
 +    except json.JSONDecodeError as exc:
 +        raise ValueError(f"is not one JSON document ({exc})") from None
 +    pending = [value]
