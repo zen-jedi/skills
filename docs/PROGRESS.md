@@ -70,5 +70,5 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P7.U2 One read of the policy per untracked listing
 - [x] P7.U3 The Gemini hook and the OpenCode plugin let `guard` decide whether a scope is active
 - [x] P7.U4 Text that is not valid Unicode gives one JSON answer with a code
-- [ ] P7.U5 A config read that fails is not a ref storage
+- [x] P7.U5 A config read that fails is not a ref storage
 - [ ] P7.U6 `scripts/lib/README.md` describes next commands, denied journal writes and argument files

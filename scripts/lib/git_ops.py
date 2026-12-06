@@ -490,12 +490,23 @@ def run_git(
 
 def require_files_ref_storage(repo: str | Path) -> None:
     """Only files-backed repositories keep the protected refs in their own directories."""
-    if git_dirs(repo) is None:
+    dirs = git_dirs(repo)
+    if dirs is None:
         return
-    result = run_git(repo, ["config", "--local", "--get", "extensions.refStorage"])
+    top = dirs[0]
+    result = run_git(top, ["config", "--local", "--get", "extensions.refStorage"])
     if result.returncode == 1:
         return  # No extension: Git uses loose and packed files.
-    storage = result.stdout.removesuffix("\n") if result.returncode == 0 else "unknown"
+    if result.returncode != 0:
+        reason = f"git cannot read the git config of {top} ({result.stderr.strip()[:200]})"
+        hint = "stop and ask a human to fix the config (`git config --list --show-origin` shows the error)"
+        raise LcbError(
+            f"{reason}; lcb cannot tell how this repository stores its refs. Next: {hint}.",
+            EXIT_POLICY_FAIL,
+            code="unsafe_git_config",
+            details={"keys": [], "origins": [], "reason": reason, "next": hint},
+        )
+    storage = result.stdout.removesuffix("\n")
     if storage.lower() != "files":
         raise LcbError(f"LCB needs files-backed refs. This repository reports {storage!r}.",
                        EXIT_POLICY_FAIL, code="unsupported_ref_storage", details={"ref_storage": storage})
