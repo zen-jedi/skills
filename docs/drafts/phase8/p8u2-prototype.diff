@@ -1,0 +1,874 @@
+diff --git a/adapters/claude/README.md b/adapters/claude/README.md
+index ce5d32e..3ba55e8 100644
+--- a/adapters/claude/README.md
++++ b/adapters/claude/README.md
+@@ -61,7 +61,7 @@ What the profile does:
+ - `run status` and `run resume` print `next_command`, the exact shell command for the next step, when every input is known: `run resume --id <id> --worker <worker>` for a claim (only when that call was given `--worker`), `run resume --id <id> --token <token>` for an integration, `verify -- <task verify>` for a manual verification, and `run drive --id <id>` for every step of an OpenCode review or hosted build (run it from a host shell). It is absent for a commit, a wait, a finished run and a stop for a human. Copy it as written: it starts with the `excludedCommands` prefix. `next_command` is never stored in the journal.
+ - When the sandbox denies a journal write (`EROFS`, or `EACCES` on a directory lcb cannot write), `run` and `project build` exit 3 `journal_denied`, not `run_changed`; the message says to run the command outside the sandbox, repeats `next_command` when there is one and, for `run drive` and `project build`, says to use a host shell. The journal is unchanged.
+ - `run start --plan` and `project ... --brief` read their file only if it is a regular file with one link and at most 1 MiB (opened with `O_NOFOLLOW | O_NONBLOCK`, checked again with `fstat`): a symlink, FIFO, device, directory or hard link exits 2 `invalid_run_plan` or `invalid_project_brief`, and no error echoes the file's content.
+-- The receipt `.lcb/verify_receipt.json` is not protected: it stays writable from the sandbox, because a manual `verify` runs the agent's tests and must stay under the profile. A manual `verify` through Claude's Bash tool runs under the profile. The verifier of a host-side `run drive` runs on the host, not in the sandbox. A passing receipt does not by itself show where the command ran or how it was isolated. A forged receipt can still lead `run resume` to integrate a wave. CI remains the check that counts.
++- The receipt `.lcb/verify_receipt.json` is not protected: it stays writable from the sandbox, because a manual `verify` runs the agent's tests and must stay under the profile. A manual `verify` through Claude's Bash tool runs under the profile. The verifier of a host-side `run drive` runs on the host, not in the sandbox. A passing receipt does not by itself show where the command ran or how it was isolated. Before it integrates a wave, `run resume` runs the task's verification itself in a Bubblewrap namespace with the checkout read-only and no network, so the receipt only tells it when to try. `run drive` integrates only on the verification it ran itself. CI remains the check that counts.
+ - Hooks, `triage`, `scope`, `run` and `project` run git outside the sandbox (or may: `run drive` and `project build` from a host shell), so they refuse a repository whose local or worktree git config has a key that can make git run a program (`core.fsmonitor`, `filter.*`, `diff.*.textconv`, `core.sshCommand`, `include.path`, ...): the CLI exits 3 `unsafe_git_config`, hooks deny and Stop blocks, each naming the `git config --unset-all` a human runs. `run` and `project` also refuse a foreign git dir (`foreign_git_dir`) before their first other git call; `project init` and `project build` on a directory with no `.git` skip both checks, so a new project can still be created. Every git call lcb makes also forces `core.fsmonitor=false` and `core.hooksPath=/dev/null`. See `scripts/lib/README.md` for the allowlist.
+ - Git reads refs through `<git-dir>/commondir` whatever `GIT_COMMON_DIR` says, so a `commondir` in the main `.git`, or a linked worktree's that does not name the main git dir, is refused before lcb's first git call and again after its last: the CLI exits 3 `unexpected_commondir`, hooks deny and Stop blocks with a reason that starts `unexpected_commondir:`, telling a human to inspect and remove the file.
+ - Every git process lcb starts gets `GIT_GRAFT_FILE=/dev/null`, over any value the caller set, so a planted `<git-dir>/info/grafts` changes no parent lcb sees (`verify_commands` and `ci_commands` do not get it). A `shallow` file in the git dir or the common dir is refused at the same points as `commondir`, except in `guard --mode ci`: the CLI exits 3 `unexpected_shallow`, hooks deny and Stop blocks with a reason that starts `unexpected_shallow:`. A clone that really is shallow needs `git fetch --unshallow`; otherwise a human removes the file.
+diff --git a/scripts/lib/README.md b/scripts/lib/README.md
+index 9ce78c6..6623d24 100644
+--- a/scripts/lib/README.md
++++ b/scripts/lib/README.md
+@@ -51,6 +51,7 @@
+ - **OpenCode builds (`build.py`, `project.py`, `release.py`).** `[scripts/lib/project.py:_bootstrap]` (called by `project init` and a first-time `project build`) records the records profile baseline in the per-worktree ref `refs/worktree/lcb-project/base` (it replaced `refs/lcb/project-base`, which `git gc` packs out of reach of a deny rule); `_bootstrap` and `[scripts/lib/build.py:contract_at]` read it there, so a linked worktree has no base of its own (`missing_project_baseline`). `project build` creates the records profile baseline, proves its first behavioral failure, then uses the same host attempt journal as `run drive`. Source replies can replace only the current wave's declared files. A private index constructs each candidate. The public unittest and owner probes run on its isolated snapshot. The journal keeps the verified candidate reachable before fast-forward. Recovery compares the destination SHA with the base and saved revision. The final proof carries the replayable `project accept` receipt.
+ - **Review map (`review.py`):** `review start --ref REF [--budget N]` resolves `REF^{commit}` once and reads only that commit's tree (`ls-tree`, `cat-file`) and its last 64 first-parent commits; it prints one JSON map and writes nothing (`scripts/lcb.py` turns off bytecode for `review` and `goldfish pack --ref`). `[scripts/lib/review.py:snapshot_map]` builds the map that `review start`, `goldfish pack --ref` (`[scripts/lib/goldfish.py:_handle_goldfish_pack]`) and `review check` share; it analyses every supported source file first (`[scripts/lib/review.py:_analyse]`, `[scripts/lib/review.py:_PythonMap]`, `[scripts/lib/review.py:_js_imports]`, `[scripts/lib/review.py:_queue_handoffs]`), sets each area's `priority` from impact signals, distinct neighbouring files and uncertainty (no churn), sorts by `(-priority, -history_touches, path)`, and only then spends `--budget` in that order: later analysable areas become `deferred` (`budget_exhausted`, no evidence), go to `remaining`, and their edges are dropped. `_resolve_ts_relative` takes `root=None` to resolve against the snapshot's file set only.
+ - **Independent findings (`findings.py`):** `review check --ref REF --contract FILE --reviewer FILE --output DIR [--timeout S]` validates the contract (`[scripts/lib/findings.py:_contract]`, `invalid_review_contract`), copies the committed blobs of `REF` into a fresh directory (`[scripts/lib/findings.py:_copy_snapshot]`), starts a no-op in a bubblewrap namespace (`[scripts/lib/findings.py:_namespace_works]`; a missing bwrap or one that cannot create the namespace is `isolation_unavailable`), then runs the reviewer and each supported runtime case there (`[scripts/lib/findings.py:_isolated]`: `--unshare-all`, read-only `/snapshot`, private `/tmp`, fixed environment without `LCB_CRASH_AT`/`LCB_TEST_HOOKS`, 1 MiB output cap). `[scripts/lib/findings.py:_support]` grounds each proposal in citations and map edges; `[scripts/lib/findings.py:_evaluate]` and `[scripts/lib/findings.py:_probe]` give lcb's own verdict (`guarded`, `defect`, `hypothesis`). Results are built next to `DIR` and renamed into place; an existing `DIR` is reused only when `[scripts/lib/findings.py:_published]` finds a complete result for the same SHA, contract and reviewer digest, otherwise it is `invalid_review_options` and left as it was. `review replay` (`[scripts/lib/findings.py:_replay]`) reruns one runtime case and exits 3/0/4 for `defect`/`guarded`/`hypothesis`.
++- **Host verification before integration (`host_verify.py`):** when `run resume` would integrate a wave, `[scripts/lib/run.py:_verify_on_host]` runs the task's verification itself through `[scripts/lib/guard.py:run_verification]` with `isolated=True`, which takes its argv and launch arguments from `[scripts/lib/host_verify.py:prepare_isolated]`: a Bubblewrap namespace (`[scripts/lib/host_verify.py:_host_namespace]`) with read-only system trees, a short `/etc` list, the checkout, its git dirs and the verifier's executable and Python installation (`[scripts/lib/host_verify.py:_python_trees]`, from the executable alone, never from `pyvenv.cfg`), a private `/tmp`, no network, IPC or host PID, the environment of `[scripts/lib/host_verify.py:_allowed_env]`, stdin closed or the reply, and the JUnit report in a file with no name (`[scripts/lib/host_verify.py:unlinked_report]`). lcb's own `review start` and `review check` are recognised with `lcb.py`'s parser (`[scripts/lib/host_verify.py:_own_review]`); `review check` is not run but re-read by `[scripts/lib/host_verify.py:replay_review_check]` with `[scripts/lib/findings.py:output_location]`, `[scripts/lib/findings.py:contract_from_bytes]` and `[scripts/lib/findings.py:published_report]`, through one pinned fd per file (`[scripts/lib/host_verify.py:_pinned_input]`, `[scripts/lib/host_verify.py:_pinned_result]`). The module never imports `guard.py`.
+ - **Worktree lifecycle (`worktree.py`):**
+   - `[scripts/lib/worktree.py:register_subparsers]` registers `worktree` subcommands `create` (`[name]`/`--name`, `--base`, `--path`), `status` (`--path`), `land-check` (`--path` required, `--into`), and `remove` (`--path` required, `--into`) bound to `[scripts/lib/worktree.py:handle_worktree_create]`, `[scripts/lib/worktree.py:handle_worktree_status]`, `[scripts/lib/worktree.py:handle_worktree_land_check]`, and `[scripts/lib/worktree.py:handle_worktree_remove]`.
+ - **Validation and packaging (`pack.py`):**
+diff --git a/scripts/lib/coordinator.py b/scripts/lib/coordinator.py
+index 7e52d23..7eebf6c 100644
+--- a/scripts/lib/coordinator.py
++++ b/scripts/lib/coordinator.py
+@@ -16,7 +16,8 @@ from .git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_STOP_FOR_HUMAN, LcbError, cra
+ 
+ 
+ def _verify_reply(root, run_id, task, attempt, lock_fd):
+-    # The normal verifier enforces the pinned policy and binds stdin to its receipt.
++    """Its receipt when the reply passes, else None with the attempt updated. The normal verifier enforces the
++    pinned policy and binds stdin to its receipt; the drive integrates on this receipt, never on the file."""
+     check = subprocess.run(
+         [
+             sys.executable,
+@@ -46,16 +47,16 @@ def _verify_reply(root, run_id, task, attempt, lock_fd):
+         verification = None
+     if not isinstance(verification, dict):
+         attempt.update(status="blocked", reason="verification_blocked")
+-        return False
++        return None
+     if check.returncode == 0 and verification.get("passed") is True:
+-        return True
++        return {key: value for key, value in verification.items() if key not in ("ok", "receipt_path")}
+     if verification.get("passed") is False and verification.get("tree_mutated") is False:
+         attempt.update(status="rejected", reason="reply_rejected", verification=verification)
+     else:
+         attempt.update(
+             status="blocked", reason=verification.get("code", "verification_blocked"), verification=verification
+         )
+-    return False
++    return None
+ 
+ 
+ def _receive(server, root, attempt, deadline):
+@@ -117,11 +118,9 @@ def _drive(args, root, lock_fd):
+             state["claim"]["attempts"][-1]["last_wait"] = result["reason"]
+             run._save(root, ref, old, state, state["branch"], state["integrated_sha"])
+             return result
+-        if action in ("claim", "integrate"):
+-            resume_args.token = state["claim"]["token"] if action == "integrate" else None
++        if action == "claim":
++            resume_args.token = None
+             run.transition(resume_args)
+-            if action == "integrate":
+-                crash_point("opencode-after-integration")
+             continue
+         task = next(t for t in plan["tasks"] if t["id"] == step["task"])
+         attempts = state["claim"].setdefault("attempts", [])
+@@ -168,8 +167,13 @@ def _drive(args, root, lock_fd):
+             run._save(root, ref, old, state, state["branch"], state["integrated_sha"])
+             crash_point("opencode-after-integration")
+             continue
+-        elif action == "verify":
+-            if _verify_reply(root, args.id, task, attempts[-1], lock_fd):
++        elif action in ("verify", "integrate"):
++            # `integrate` here means only that the receipt file says pass: verify again, then integrate on that.
++            receipt = _verify_reply(root, args.id, task, attempts[-1], lock_fd)
++            if receipt is not None:
++                resume_args.token = state["claim"]["token"]
++                run.transition(resume_args, host_receipt=receipt)
++                crash_point("opencode-after-integration")
+                 continue
+         else:
+             raise run._error("unexpected_host_step", f"Cannot drive {action}.")
+diff --git a/scripts/lib/findings.py b/scripts/lib/findings.py
+index decbd48..ed5820c 100644
+--- a/scripts/lib/findings.py
++++ b/scripts/lib/findings.py
+@@ -30,7 +30,17 @@ def _equal(left, right):
+ 
+ def _contract(path):
+     try:
+-        data = json.loads(path.read_bytes())
++        raw = path.read_bytes()
++    except OSError as exc:
++        raise LcbError(f"Invalid review contract: {exc}", EXIT_CLI_ERROR, code="invalid_review_contract") from exc
++    return contract_from_bytes(raw)
++
++
++def contract_from_bytes(raw):
++    """The review contract in `raw` (bytes, or text already decoded), validated; `invalid_review_contract`
++    otherwise."""
++    try:
++        data = json.loads(raw)
+         json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+         cases = data["cases"]
+         if not isinstance(data["sha"], str) or not isinstance(cases, list) or not cases:
+@@ -64,7 +74,7 @@ def _contract(path):
+                 ):
+                     raise ValueError("case needs argv and distinct expected and counterexample observations")
+         return data
+-    except (KeyError, TypeError, ValueError, OSError) as exc:
++    except (KeyError, TypeError, ValueError) as exc:
+         raise LcbError(f"Invalid review contract: {exc}", EXIT_CLI_ERROR, code="invalid_review_contract") from exc
+ 
+ 
+@@ -510,17 +520,31 @@ def _published(root, args, output, contract):
+     A run that died after `review check` published its result retries the same argv; it must get that result
+     back unchanged. A `partial` result, or one for other inputs, is neither reused nor replaced."""
+     try:
+-        if output.is_symlink() or not output.is_dir() or sorted(p.name for p in output.iterdir()) != _RESULT_FILES:
++        if output.is_symlink() or not output.is_dir():
+             return None
+-        report = json.loads((output / "report.json").read_bytes())
+-        saved_contract = json.loads((output / "contract.json").read_bytes())
+-        saved_reviewer = json.loads((output / "reviewer.json").read_bytes())
+-        digest = hashlib.sha256(args.reviewer.read_bytes()).hexdigest()
++        names = [p.name for p in output.iterdir()]
++        reviewer = args.reviewer.read_bytes()
++    except OSError:
++        return None
++    return published_report(root, args.ref, names, lambda name: (output / name).read_bytes(), contract, reviewer)
++
++
++def published_report(root, ref, names, read, contract, reviewer):
++    """`_published`'s decision on what was read: `names` are the output directory's entries, `read(name)` returns
++    the bytes of one of its result files, `reviewer` is the reviewer adapter's bytes. `run resume` calls this too,
++    with its own pinned reads (P8.U2)."""
++    try:
++        if sorted(names) != _RESULT_FILES:
++            return None
++        report = json.loads(read("report.json"))
++        saved_contract = json.loads(read("contract.json"))
++        saved_reviewer = json.loads(read("reviewer.json"))
++        digest = hashlib.sha256(reviewer).hexdigest()
+     except (OSError, ValueError, RecursionError):
+         return None
+     if not isinstance(report, dict) or not isinstance(saved_reviewer, dict) or report.get("status") != "complete":
+         return None
+-    current = run_git(root, ["rev-parse", "--verify", "--end-of-options", args.ref + "^{commit}"])
++    current = run_git(root, ["rev-parse", "--verify", "--end-of-options", ref + "^{commit}"])
+     if current.returncode or report.get("sha") != current.stdout.strip():
+         return None
+     if not _equal(saved_contract, contract) or saved_reviewer.get("adapter_sha256") != digest:
+@@ -528,11 +552,12 @@ def _published(root, args, output, contract):
+     return report
+ 
+ 
+-def _check(args):
+-    root = repo_root(args.repo)
++def output_location(args, root, cwd):
++    """Where `review check` reads or publishes its result: `args.output` against `cwd`, its parent resolved, its
++    last component kept; `invalid_review_options` when that is inside the checkout, or for a bad timeout."""
+     # Resolve the parent only: a symlink (even a dangling one) at DIR itself must count as an existing DIR.
+     # Never normalize `..` textually: `link/../x` names x next to link's target, as the kernel resolves it.
+-    given = args.output if args.output.is_absolute() else Path.cwd() / args.output
++    given = args.output if args.output.is_absolute() else cwd / args.output
+     if given.name in ("", ".", ".."):
+         raise _invalid_options("Use an output directory path that ends in a new directory name")
+     try:
+@@ -542,6 +567,12 @@ def _check(args):
+         raise _invalid_options("The output directory path cannot be resolved") from None
+     if inside or not output.parent.is_dir() or not math.isfinite(args.timeout) or args.timeout <= 0:
+         raise _invalid_options("Use an output directory outside the checkout and a positive finite timeout")
++    return output
++
++
++def _check(args):
++    root = repo_root(args.repo)
++    output = output_location(args, root, Path.cwd())
+     contract = _contract(args.contract)
+     if os.path.lexists(output):
+         report = _published(root, args, output, contract)
+diff --git a/scripts/lib/guard.py b/scripts/lib/guard.py
+index e06f7de..4989d05 100644
+--- a/scripts/lib/guard.py
++++ b/scripts/lib/guard.py
+@@ -20,6 +20,7 @@ from datetime import UTC, datetime
+ from pathlib import Path
+ from typing import Any
+ 
++from . import host_verify
+ from .approval import approved_targets, request_for_id, scope_request_id, verify_approval
+ from .ci_guard import (
+     _PYTEST_ENV_OVERRIDES,
+@@ -609,37 +610,14 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
+     return EXIT_OK
+ 
+ 
+-def _handle_verify(args: argparse.Namespace) -> int:
+-    root = repo_root(args.repo)
+-    receipt_file = realpath_in_repo(root, args.receipt)
+-    receipt_rel = _state_rel(root, args.receipt)
+-    if (root / receipt_rel).is_symlink():  # refuse before running anything; the writer re-checks
+-        raise LcbError(
+-            f"{receipt_rel} is a symlink; lcb never writes its state through one. Next: remove the link with "
+-            "`lcb.py scope release` or ask a human, then run `verify` again.",
+-            EXIT_POLICY_FAIL,
+-            code="invalid_path",
+-            details={"path": receipt_rel},
+-        )
+-    # Validate --scope path safety if passed; scope does not have to exist for standalone verify.
+-    realpath_in_repo(root, args.scope)
+-
+-    reply = None
+-    if getattr(args, "reply_stdin", False):
+-        try:
+-            reply = sys.stdin.buffer.read().decode("utf-8")
+-        except UnicodeDecodeError as exc:
+-            raise LcbError("Expected a UTF-8 reply on stdin.", EXIT_CLI_ERROR, code="invalid_reply") from exc
+-    cmd_list = list(args.cmd or [])
+-    if cmd_list and cmd_list[0] == "--":
+-        cmd_list = cmd_list[1:]
+-    if not cmd_list:
+-        raise LcbError(
+-            "Missing verification command after `--`",
+-            EXIT_CLI_ERROR,
+-            code="missing_cmd",
+-        )
++def run_verification(
++    root: Path, cmd_list: list[str], *, reply: str | None = None, allow_tree_mutation: bool = False,
++    isolated: bool = False,
++) -> tuple[dict[str, Any], bool]:
++    """Run `cmd_list` as `verify` does and return its receipt and whether it is an empty oracle; write nothing.
+ 
++    `isolated` is `run resume`'s own verification (P8.U2, `host_verify`): the run is in its namespace and pytest
++    writes its JUnit report into a file with no name; lcb's own `review check` is re-read, never run."""
+     # The policy comes from git: the active scope's base_ref, else HEAD (unreadable scope -> HEAD).
+     active_scope = read_active_scope(root)
+     ref = policy_ref(active_scope or None)
+@@ -675,22 +653,27 @@ def _handle_verify(args: argparse.Namespace) -> int:
+     tests_executed: int | None = None
+     report_error: str | None = None
+     # Every runner gets a fresh bytecode directory outside the tree; only pytest also gets a report directory.
+-    with _fresh_pycache(root, run_env) as pycache, fresh_report_path(root) if is_pytest else nullcontext() as report:
++    caches = nullcontext(host_verify.NS_PYCACHE) if isolated else _fresh_pycache(root, run_env)
++    reports = (host_verify.unlinked_report() if isolated else fresh_report_path(root)) if is_pytest else nullcontext()
++    replay: argparse.Namespace | None = None  # lcb's own `review check`: re-read, never run
++    with caches as pycache, reports as report:
+         run_argv = _pycache_argv(
+             with_pytest_flags(cmd_list, report_args(report)) if report is not None else cmd_list, pycache
+         )
++        launch: dict[str, Any] = {"env": run_env, "input": reply}
++        if isolated:
++            run_argv, launch, replay = host_verify.prepare_isolated(root, cmd_list, run_argv, run_env, reply, report)
+         try:
+-            proc = subprocess.run(
++            proc = host_verify.replay_review_check(root, replay) if replay is not None else subprocess.run(
+                 run_argv,
+                 cwd=str(root),
+-                env=run_env,
+-                input=reply,
+                 shell=False,
+                 capture_output=True,
+                 text=True,
+                 encoding="utf-8",
+                 errors="replace",
+                 check=False,
++                **launch,
+             )
+         except FileNotFoundError as exc:
+             raise LcbError(
+@@ -714,7 +697,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
+     finished_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+     post_tree_hash = compute_tree_hash(root, exclude_lcb=True)
+     tree_mutated = post_tree_hash != pre_tree_hash
+-    passed = (proc.returncode == 0) and (not tree_mutated or bool(args.allow_tree_mutation))
++    passed = (proc.returncode == 0) and (not tree_mutated or allow_tree_mutation)
+ 
+     # Empty oracle: a recognized runner that exits 0 without executing a test proves nothing.
+     # A missing or unreadable report fails closed (and is an empty oracle when the command exited 0).
+@@ -746,7 +729,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
+         "pre_tree_hash": pre_tree_hash,
+         "post_tree_hash": post_tree_hash,
+         "tree_mutated": bool(tree_mutated),
+-        "allow_tree_mutation": bool(args.allow_tree_mutation),
++        "allow_tree_mutation": allow_tree_mutation,
+         "head_sha": current_head,
+         "cwd": str(root),
+         "started_at": started_at,
+@@ -757,9 +740,47 @@ def _handle_verify(args: argparse.Namespace) -> int:
+         "env_removed": env_removed,
+         "output_tail": output_tail,
+     }
+-
+     if reply is not None:
+         receipt["stdin_sha256"] = hashlib.sha256(reply.encode()).hexdigest()
++    return receipt, empty_oracle
++
++
++def _handle_verify(args: argparse.Namespace) -> int:
++    root = repo_root(args.repo)
++    receipt_file = realpath_in_repo(root, args.receipt)
++    receipt_rel = _state_rel(root, args.receipt)
++    if (root / receipt_rel).is_symlink():  # refuse before running anything; the writer re-checks
++        raise LcbError(
++            f"{receipt_rel} is a symlink; lcb never writes its state through one. Next: remove the link with "
++            "`lcb.py scope release` or ask a human, then run `verify` again.",
++            EXIT_POLICY_FAIL,
++            code="invalid_path",
++            details={"path": receipt_rel},
++        )
++    # Validate --scope path safety if passed; scope does not have to exist for standalone verify.
++    realpath_in_repo(root, args.scope)
++
++    reply = None
++    if getattr(args, "reply_stdin", False):
++        try:
++            reply = sys.stdin.buffer.read().decode("utf-8")
++        except UnicodeDecodeError as exc:
++            raise LcbError("Expected a UTF-8 reply on stdin.", EXIT_CLI_ERROR, code="invalid_reply") from exc
++    cmd_list = list(args.cmd or [])
++    if cmd_list and cmd_list[0] == "--":
++        cmd_list = cmd_list[1:]
++    if not cmd_list:
++        raise LcbError(
++            "Missing verification command after `--`",
++            EXIT_CLI_ERROR,
++            code="missing_cmd",
++        )
++
++    receipt, empty_oracle = run_verification(
++        root, cmd_list, reply=reply, allow_tree_mutation=bool(args.allow_tree_mutation)
++    )
++    tests_executed, report_error = receipt["tests_executed"], receipt["test_report_error"]
++    output_tail, is_unittest = receipt["output_tail"], is_unittest_command(cmd_list)
+     crash_point("verify-before-receipt")
+     write_state_file(root, receipt_rel, json.dumps(receipt, indent=2) + "\n")
+ 
+@@ -797,12 +818,12 @@ def _handle_verify(args: argparse.Namespace) -> int:
+         )
+ 
+     payload = {
+-        "ok": passed,
++        "ok": receipt["passed"],
+         "receipt_path": _rel_display(root, receipt_file),
+         **receipt,
+     }
+     json_emit(payload, pretty=bool(getattr(args, "pretty", False)))
+-    return EXIT_OK if passed else EXIT_POLICY_FAIL
++    return EXIT_OK if receipt["passed"] else EXIT_POLICY_FAIL
+ 
+ 
+ def _evaluate_guard(
+diff --git a/scripts/lib/host_verify.py b/scripts/lib/host_verify.py
+new file mode 100644
+index 0000000..a5944bc
+--- /dev/null
++++ b/scripts/lib/host_verify.py
+@@ -0,0 +1,354 @@
++"""`run resume`'s own verification (P8.U2): the Bubblewrap namespace a verifier runs in, and lcb's own
++`review check`, which is re-read rather than run. `guard.run_verification` calls `prepare_isolated` and
++`replay_review_check`; the receipt is built there as for `verify`."""
++
++from __future__ import annotations
++
++import argparse
++import importlib.util
++import io
++import os
++import re
++import shutil
++import stat
++import subprocess
++import sys
++import tempfile
++from collections.abc import Callable, Iterator
++from contextlib import contextmanager, redirect_stdout, suppress
++from pathlib import Path
++from typing import Any
++
++from .ci_guard import _PYTEST_ENV_OVERRIDES
++from .git_ops import EXIT_MISSING_BINARY, EXIT_POLICY_FAIL, LcbError, git_dirs, json_emit, system_binary
++
++# `run resume`'s own verification (P8.U2) runs in a Bubblewrap namespace that sees nothing of the host by default:
++# these system trees and /etc entries, the checkout, its git dirs and the verifier's own Python installation, all
++# read-only; a private tmpfs at /tmp; fresh /dev and /proc; no network, IPC or host PID; an allowlisted environment.
++_NS_TMP = "/tmp"
++_NS_SYSTEM = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32")
++_NS_ETC = ("alternatives", "ca-certificates", "group", "hosts", "ld.so.cache", "ld.so.conf", "ld.so.conf.d",
++           "localtime", "nsswitch.conf", "passwd", "pki", "ssl")
++_NS_ENV = ("PATH", "LANG", "LANGUAGE", "TZ")  # and every LC_* variable
++_NS_CACHES = {"PYTHONPYCACHEPREFIX": "/tmp/lcb-pycache", "RUFF_CACHE_DIR": "/tmp/lcb-ruff-cache",
++              "MYPY_CACHE_DIR": "/tmp/lcb-mypy-cache"}
++
++
++def _isolation_unavailable(why: str) -> LcbError:
++    return LcbError(
++        f"lcb runs the verification itself in a Bubblewrap namespace before it integrates a wave, and {why}. "
++        "Next: run `run resume` on a host where `bwrap` can create a user namespace, or ask a human.",
++        EXIT_POLICY_FAIL,
++        code="isolation_unavailable",
++    )
++
++
++def _allowed_env(run_env: dict[str, str], **fixed: str) -> dict[str, str]:
++    """The environment a host verification gets: `_NS_ENV` and `LC_*` from lcb's, the pytest variables emptied,
++    then `fixed`. Everything else (tokens, sockets' addresses, PYTHONPATH, ...) is dropped."""
++    env = {k: v for k, v in run_env.items() if k in _NS_ENV or k.startswith("LC_")}
++    env.update(dict.fromkeys(_PYTEST_ENV_OVERRIDES, ""))
++    env.update(fixed)
++    return env
++
++
++def _verifier_executable(root: Path, cmd: list[str], path: str | None) -> Path:
++    """argv[0] as the namespace will run it, resolved on the host first so a missing one is `missing_binary`."""
++    name = cmd[0]
++    if "/" in name:
++        candidate = Path(name) if os.path.isabs(name) else root / name
++        found = str(candidate) if candidate.is_file() and os.access(candidate, os.X_OK) else None
++    else:
++        found = shutil.which(name, path=path)
++    if found is None:
++        raise LcbError(f"Verification executable not found: {name}", EXIT_MISSING_BINARY, code="missing_binary",
++                       details={"executable": name, "cmd": cmd})
++    return Path(os.path.abspath(found))
++
++
++_PYTHON_NAME = re.compile(r"python3(\.\d+)?")
++
++
++def _home_dirs() -> set[Path]:
++    homes = {Path(os.path.expanduser("~")).resolve()}
++    with suppress(KeyError, ImportError):
++        import pwd
++
++        homes.add(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve())
++    return homes
++
++
++def _under_home(path: Path) -> bool:
++    return any(path == h or h in path.parents for h in _home_dirs())
++
++
++def _python_trees(executable: Path) -> list[Path]:
++    """The installation a Python interpreter needs, taken from the executable alone and never from a file in it:
++    the directory two levels above it as named, when that holds `pyvenv.cfg` (a virtualenv; the file is not read),
++    and two levels above the file it resolves to, when that holds `lib/python3*`. Nothing for any other program,
++    and never `/`, a home directory or a directory above one."""
++    if not _PYTHON_NAME.fullmatch(executable.resolve().name):
++        return []
++    venv, installed = executable.parent.parent, executable.resolve().parent.parent
++    trees = [venv] if (venv / "pyvenv.cfg").is_file() else []
++    if any((installed / "lib").glob("python3*")):
++        trees.append(installed)
++    homes = _home_dirs()
++    # Compared resolved: a virtualenv reached through a link into a home directory is not bound either.
++    return [t for t in dict.fromkeys(trees)
++            if t.resolve() != Path("/") and not any(t.resolve() == h or t.resolve() in h.parents for h in homes)]
++
++
++def _host_namespace(root: Path, argv: list[str], env: dict[str, str],
++                    extra: tuple[tuple[Path, Path], ...] = ()) -> list[str]:
++    """The bwrap argv for `argv` (whose argv[0] is already absolute); probes the namespace with a no-op first.
++    `extra` is (host path, path inside) pairs bound read-only on top: lcb's own review's (`_own_review`)."""
++    bwrap = system_binary("bwrap")
++    if bwrap is None:
++        raise _isolation_unavailable("`bwrap` is not installed")
++    command = [bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
++               "--dev", "/dev", "--proc", "/proc", "--tmpfs", _NS_TMP]
++    covered = [Path(t) for t in _NS_SYSTEM]
++    for tree in _NS_SYSTEM:
++        if os.path.islink(tree):
++            command.extend(["--symlink", os.readlink(tree), tree])
++        elif os.path.isdir(tree):
++            command.extend(["--ro-bind", tree, tree])
++    for name in _NS_ETC:
++        entry = os.path.join("/etc", name)
++        if os.path.islink(entry):  # a link into /run stays dangling: /run is not there
++            command.extend(["--symlink", os.readlink(entry), entry])
++        elif os.path.exists(entry):
++            command.extend(["--ro-bind", entry, entry])
++    executable = Path(argv[0])
++    binds = [root, *(git_dirs(root) or ())[1:], *_python_trees(executable)]
++    for path in dict.fromkeys(Path(p) for p in binds):
++        if not any(path == c or c in path.parents for c in covered):
++            command.extend(["--ro-bind", str(path), str(path)])
++            covered.append(path)
++    if not any(c in executable.parents for c in covered):
++        command.extend(["--ro-bind", str(executable), str(executable)])
++    for source, inside in extra:
++        command.extend(["--ro-bind", str(source), str(inside)])
++    for key, value in env.items():
++        command.extend(["--setenv", key, value])
++    command.extend(["--chdir", str(root), "--"])
++    no_op = "/usr/bin/true" if os.path.exists("/usr/bin/true") else "/bin/true"
++    probe = subprocess.run([*command, no_op], env={}, stdin=subprocess.DEVNULL, capture_output=True, check=False)
++    if probe.returncode:
++        why = probe.stderr.decode(errors="replace").strip()[:200]
++        raise _isolation_unavailable(f"`bwrap` cannot create the namespace here ({why})")
++    return [*command, *argv]
++
++
++_LCB_ROOT = Path(__file__).resolve().parents[2]
++_LCB_SCRIPT = _LCB_ROOT / "scripts" / "lcb.py"
++_MAX_REVIEW_INPUT = 16 << 20
++
++
++def _lcb_parser() -> argparse.ArgumentParser:
++    """scripts/lcb.py's own parser (the module already loaded, as `__main__` or `lcb`, else loaded from its file):
++    a command is judged as lcb itself would parse it, never by token positions."""
++    for name in ("__main__", "lcb"):
++        module = sys.modules.get(name)
++        file = getattr(module, "__file__", None)
++        if file and Path(file).resolve() == _LCB_SCRIPT and hasattr(module, "build_parser"):
++            return module.build_parser()
++    spec = importlib.util.spec_from_file_location("lcb", _LCB_SCRIPT)
++    assert spec is not None and spec.loader is not None
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module.build_parser()
++
++
++def _own_review(root: Path, cmd: list[str], executable: Path) -> argparse.Namespace | None:
++    """`cmd` parsed by lcb's own parser when it is lcb's own `review start` or `review check`: argv[0] is the
++    interpreter running lcb, argv[1] (against the checkout) is this lcb.py, and the effective `--repo`, at
++    whatever parser level it was given, is the checkout. None for anything else, which gets the plain namespace.
++    The argv still comes from the plan, so this grants no host process and no bind of a path the plan names."""
++    if len(cmd) < 2:
++        return None
++    script = Path(cmd[1]) if os.path.isabs(cmd[1]) else root / cmd[1]
++    try:
++        if not (os.path.samefile(executable, sys.executable) and os.path.samefile(script, _LCB_SCRIPT)):
++            return None
++    except OSError:
++        return None
++    from .sandbox import require_parsed_repo, require_single_repo
++
++    tail = cmd[2:]
++    try:
++        with redirect_stdout(io.StringIO()):  # `--help` must not print into lcb's own answer
++            require_single_repo(tail)
++            args = _lcb_parser().parse_args(tail)
++            require_parsed_repo(tail, str(getattr(args, "repo", ".")))
++    except (LcbError, SystemExit):
++        return None
++    if args.command != "review" or getattr(args, "operation", None) not in ("start", "check"):
++        return None
++    repo = Path(args.repo) if os.path.isabs(args.repo) else root / args.repo
++    return args if repo.resolve() == root.resolve() else None
++
++
++def _refused(what: str, why: str) -> LcbError:
++    """A review input lcb will not read. The message names the input and the rule, never a byte of the file."""
++    return LcbError(f"lcb did not read the review {what}: {why}.", EXIT_POLICY_FAIL, code="review_input_refused")
++
++
++def _pseudo_devices() -> set[int]:
++    return {os.stat(p).st_dev for p in ("/proc", "/sys") if os.path.isdir(p)}
++
++
++def _under_pseudo(canonical: str | Path) -> bool:
++    """A canonical path on or under /proc or /sys, whatever is mounted there (cgroup2 at /sys/fs/cgroup has a
++    device of its own, so `st_dev` alone does not see it)."""
++    return any(Path(canonical) == Path(p) or Path(p) in Path(canonical).parents for p in ("/proc", "/sys"))
++
++
++def _admit(fd: int, what: str) -> os.stat_result:
++    info = os.fstat(fd)
++    if not stat.S_ISREG(info.st_mode):
++        raise _refused(what, "it is not a regular file")
++    if info.st_nlink != 1:
++        raise _refused(what, "it has more than one hard link")
++    if info.st_dev in _pseudo_devices():
++        raise _refused(what, "it is on or under /proc or /sys")
++    if info.st_size > _MAX_REVIEW_INPUT:
++        raise _refused(what, "it is larger than 16 MiB")
++    return info
++
++
++def _read_fd(fd: int) -> bytes:
++    chunks, size = [], 0
++    while size <= _MAX_REVIEW_INPUT and (chunk := os.read(fd, 1 << 20)):
++        chunks.append(chunk)
++        size += len(chunk)
++    if size > _MAX_REVIEW_INPUT:
++        raise OSError("larger than 16 MiB")
++    return b"".join(chunks)
++
++
++def _pinned_input(path: Path, what: str) -> bytes:
++    """The bytes of a review input (`review check` follows links to it): its resolved path, outside every home
++    directory, opened once without following a link there, admitted on the open fd (`_admit`), and confirmed
++    through /proc to be the inode at that path, then read through the same fd."""
++    real = Path(os.path.realpath(path))
++    if _under_home(real):
++        raise _refused(what, "it is in a home directory")
++    if _under_pseudo(real):  # before it is opened: nothing there is read
++        raise _refused(what, "it is on or under /proc or /sys")
++    try:
++        fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
++    except OSError as exc:
++        raise _refused(what, f"it cannot be opened ({exc.strerror})") from None
++    try:
++        _admit(fd, what)
++        if os.readlink(f"/proc/self/fd/{fd}") != str(real):
++            raise _refused(what, "its path changed while lcb opened it")
++        try:
++            return _read_fd(fd)
++        except OSError:
++            raise _refused(what, "it grew past 16 MiB") from None
++    finally:
++        os.close(fd)
++
++
++@contextmanager
++def _pinned_result(output: Path) -> Iterator[tuple[list[str], Callable[[str], bytes]]]:
++    """The entries of a published `review check` result and a reader for its JSON files, through one fd on the
++    directory (`review check` does not follow a link there): no link at it or in it is followed."""
++    if _under_pseudo(output):  # `output_location` resolved its parent; the last component is not a link
++        raise _refused("result", "it is on or under /proc or /sys")
++    try:
++        dirfd = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
++    except OSError as exc:
++        raise LcbError(f"No published `review check` result at {output} ({exc.strerror}); lcb never produces "
++                       "a review during `run resume`.", EXIT_POLICY_FAIL, code="review_not_published") from None
++    try:
++        canonical = os.readlink(f"/proc/self/fd/{dirfd}")
++        if os.fstat(dirfd).st_dev in _pseudo_devices() or _under_pseudo(canonical):
++            raise _refused("result", "it is on or under /proc or /sys")
++        if _under_home(Path(canonical)):
++            raise _refused("result", "it is in a home directory")
++
++        def read(name: str) -> bytes:
++            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dirfd)
++            try:
++                member = os.readlink(f"/proc/self/fd/{fd}")
++                if member != os.path.join(canonical, name) or _under_pseudo(member):
++                    raise _refused("result", "it is not the file in the result directory, or is under /proc or /sys")
++                _admit(fd, "result")
++                return _read_fd(fd)
++            except LcbError as exc:
++                raise OSError(str(exc)) from None  # `published_report` takes it as no complete result
++            finally:
++                os.close(fd)
++
++        yield os.listdir(dirfd), read
++    finally:
++        os.close(dirfd)
++
++
++def replay_review_check(root: Path, args: argparse.Namespace) -> subprocess.CompletedProcess[str]:
++    """lcb's own `review check`, as `run resume` verifies it: no process and no namespace. It only re-reads the
++    result the agent's `verify` published, with `findings`' own checks, through pinned reads; with no complete
++    published result it fails (`review_not_published`). The answer is what `review check` would print."""
++    from . import findings
++
++    out = io.StringIO()
++    try:
++        output = findings.output_location(args, root, root)
++        contract_raw = _pinned_input(args.contract if args.contract.is_absolute() else root / args.contract,
++                                     "contract")
++        try:
++            # Decoded here, as UTF-8 only: json's own detection would try UTF-16/32 and its errors name a byte.
++            contract_text = contract_raw.decode("utf-8-sig")
++        except UnicodeDecodeError:
++            raise _refused("contract", "it is not UTF-8 text") from None
++        try:
++            contract = findings.contract_from_bytes(contract_text)
++        except RecursionError:
++            raise _refused("contract", "it nests too deeply") from None
++        reviewer = _pinned_input(args.reviewer if args.reviewer.is_absolute() else root / args.reviewer,
++                                 "reviewer")
++        with _pinned_result(output) as (names, read):
++            report = findings.published_report(root, args.ref, names, read, contract, reviewer)
++        if report is None:
++            raise LcbError(f"No complete published `review check` result for this ref, contract and reviewer at "
++                           f"{output}; lcb never produces a review during `run resume`.", EXIT_POLICY_FAIL,
++                           code="review_not_published")
++        with redirect_stdout(out):
++            json_emit(report, pretty=bool(getattr(args, "pretty", False)))
++        code = 0
++    except LcbError as exc:
++        with redirect_stdout(out):
++            json_emit(exc.to_dict())
++        code = exc.exit_code
++    return subprocess.CompletedProcess(["review", "check"], code, out.getvalue(), "")
++
++
++@contextmanager
++def unlinked_report() -> Iterator[Path]:
++    """A report file with no name on any file system, passed to pytest as `/proc/self/fd/<n>`: no other process
++    can find or replace it. Code the run loads can still write it (`docs/FOLLOWUPS.md` line 21)."""
++    with tempfile.TemporaryFile() as report:
++        yield Path(f"/proc/self/fd/{report.fileno()}")
++
++
++NS_PYCACHE = _NS_CACHES["PYTHONPYCACHEPREFIX"]
++
++
++def prepare_isolated(root: Path, cmd: list[str], run_argv: list[str], run_env: dict[str, str], reply: str | None,
++                     report: Path | None) -> tuple[list[str], dict[str, Any], argparse.Namespace | None]:
++    """The argv and `subprocess.run` arguments for `run_argv` in the namespace, or, for lcb's own `review check`,
++    its parsed arguments to give `replay_review_check` instead. Only fds 0-2 and the report's reach the run;
++    stdin is the reply or /dev/null; the environment is `_allowed_env`'s."""
++    launch: dict[str, Any] = {"pass_fds": (int(report.name),) if report is not None else (),  # /proc/self/fd/<n>
++                              **({"input": reply} if reply is not None else {"stdin": subprocess.DEVNULL})}
++    executable = _verifier_executable(root, cmd, run_env.get("PATH"))
++    own = _own_review(root, cmd, executable)
++    if own is not None and own.operation == "check":
++        return run_argv, launch, own
++    env = _allowed_env(run_env, TMPDIR=_NS_TMP, HOME=_NS_TMP, **_NS_CACHES)
++    extra = ((_LCB_ROOT, _LCB_ROOT),) if own is not None else ()  # `review start`: lcb's tree
++    return _host_namespace(root, [str(executable), *run_argv[1:]], env, extra), {**launch, "env": {}}, None
+diff --git a/scripts/lib/run.py b/scripts/lib/run.py
+index 2bc9f11..06aa1eb 100644
+--- a/scripts/lib/run.py
++++ b/scripts/lib/run.py
+@@ -32,7 +32,7 @@ from .git_ops import (
+     run_git,
+     trusted_ref,
+ )
+-from .guard import _evaluate_guard
++from .guard import _evaluate_guard, run_verification
+ from .policy import read_policy_at, require_verify_command
+ from .sandbox import _SAFE_PATH_RE, lcb_prefix, lcb_script
+ from .triage import read_active_scope
+@@ -49,6 +49,11 @@ def _digest(value: Any) -> str:
+     return hashlib.sha256(_encoded(value).encode()).hexdigest()
+ 
+ 
++def receipt_digest(receipt: dict) -> str:
++    """The digest of the receipt file `verify` writes for `receipt` (`json.dumps(receipt, indent=2)` and a newline)."""
++    return hashlib.sha256((json.dumps(receipt, indent=2) + "\n").encode()).hexdigest()
++
++
+ def _error(code: str, message: str) -> LcbError:
+     return LcbError(message, EXIT_POLICY_FAIL, code=code)
+ 
+@@ -238,8 +243,11 @@ def _commit_matches(root: Path, head: str, parent: str | None, token: str) -> bo
+     return message.rstrip("\n").split("\n") == [parent or "", token]
+ 
+ 
+-def _next(root, state, head, branch, tree):
+-    """Describe one permissible transition, without changing the journal or the working tree."""
++def _next(root, state, head, branch, tree, receipt=None):
++    """Describe one permissible transition, without changing the journal or the working tree.
++
++    `receipt` is one lcb produced in this process (P8.U2); without it the worktree's receipt file is read, which
++    is only a hint of when to try: it never integrates a wave by itself."""
+     tip = state["integrated_sha"]
+     if branch != state["branch"]:
+         return {"action": "stop", "reason": "branch_changed"}
+@@ -306,7 +314,7 @@ def _next(root, state, head, branch, tree):
+             return {"action": "dispatch", "task": task["id"]}
+         if hosted_build:
+             return {"action": "land" if claim.get("candidate") else "check_candidate", "task": task["id"]}
+-    receipt, digest = _receipt(root)
++    receipt, digest = (receipt, receipt_digest(receipt)) if receipt is not None else _receipt(root)
+     if (
+         not receipt
+         or (
+@@ -350,6 +358,29 @@ def _next(root, state, head, branch, tree):
+     }
+ 
+ 
++def _verify_on_host(root: Path, state: dict, step: dict, ref: str, retry: str | None, hosted: bool) -> dict:
++    """Run the task's pinned verification in lcb's own namespace and return its receipt (P8.U2). A journal this
++    process cannot write is refused first, so nothing runs for a write that would be denied."""
++    denied = ref_write_denied(root, ref)
++    if denied:
++        raise JournalDenied(denied, retry, host_shell=hosted)
++    task = next(task for task in state["plan"]["tasks"] if task["id"] == step["task"])
++    reply = state["claim"]["attempts"][-1]["text"] if "opencode" in state["plan"] else None
++    return run_verification(root, task["verify"], reply=reply, isolated=True)[0]
++
++
++def _host_verification_failed(task: str, receipt: dict) -> LcbError:
++    return LcbError(
++        f"lcb ran `{shlex.join(receipt['cmd'])}` itself before integrating {task}, and it did not pass for this "
++        "commit (exit code, test count or tree in `details.host_receipt`). The wave is not integrated and the "
++        "journal is unchanged. Next: fix and commit, run `verify` again, then `run resume`; if `verify` passes "
++        "and this does not, stop and ask a human.",
++        EXIT_POLICY_FAIL,
++        code="host_verification_failed",
++        details={"task": task, "host_receipt": receipt},
++    )
++
++
+ def _status(step: dict, state: dict) -> str:
+     """The roadmap's run status, derived from the next step and the state each time; never stored."""
+     if step["action"] == "done":
+@@ -361,7 +392,7 @@ def _status(step: dict, state: dict) -> str:
+     return "partial" if state["completed"] else "failed"
+ 
+ 
+-def transition(args: argparse.Namespace, *, plan_data=None):
++def transition(args: argparse.Namespace, *, plan_data=None, host_receipt=None):
+     root = repo_root(args.repo)
+     if not ID.fullmatch(args.id):
+         raise LcbError("Invalid run ID.", EXIT_CLI_ERROR, code="invalid_run_id")
+@@ -409,7 +440,7 @@ def transition(args: argparse.Namespace, *, plan_data=None):
+         if state.get("schema_version") != VERSION:
+             raise _error("unsupported_run_version", "Unsupported run state version.")
+     tree = compute_tree_hash(root)
+-    step = _next(root, state, head, branch, tree)
++    step = _next(root, state, head, branch, tree, receipt=host_receipt)
+     # The command that repeats this one, computed before the step changes the state: a denied write names it.
+     # A manual verification is not one (`verify` stays in the sandbox): then it is `run resume --id` itself.
+     retry, hosted = None, "opencode" in state["plan"]
+@@ -437,19 +468,26 @@ def transition(args: argparse.Namespace, *, plan_data=None):
+             state["remaining_budget"] -= 1
+             event = "claimed"
+         elif step["action"] == "integrate":
+-            state["completed"][step["task"]] = {
+-                "commit": head,
+-                "tree_hash": step["tree_hash"],
+-                "receipt_sha256": step["receipt_sha256"],
+-                "verification": step["verification"],
+-                "worker": claim["worker"],
+-                "token": claim["token"],
+-            }
+-            if "attempts" in claim:
+-                state["completed"][step["task"]]["attempts"] = claim["attempts"]
+-            state["integrated_sha"] = head
+-            state["claim"] = None
+-            event = "integrated"
++            if host_receipt is None:
++                # The worktree's receipt only said when to try: integrate on a verification this process ran.
++                host_receipt = _verify_on_host(root, state, step, ref, retry, hosted)
++                step = _next(root, state, head, branch, tree, receipt=host_receipt)
++                if step["action"] == "verify":
++                    raise _host_verification_failed(step["task"], host_receipt)
++            if step["action"] == "integrate":
++                state["completed"][step["task"]] = {
++                    "commit": head,
++                    "tree_hash": step["tree_hash"],
++                    "receipt_sha256": step["receipt_sha256"],
++                    "verification": step["verification"],
++                    "worker": claim["worker"],
++                    "token": claim["token"],
++                }
++                if "attempts" in claim:
++                    state["completed"][step["task"]]["attempts"] = claim["attempts"]
++                state["integrated_sha"] = head
++                state["claim"] = None
++                event = "integrated"
+         elif claim and args.worker and args.worker != claim["worker"] and step["action"] in ("commit", "verify"):
+             step = {"action": "wait", "worker": claim["worker"], "task": claim["task"]}
+         if event in ("claimed", "integrated"):
+@@ -462,7 +500,7 @@ def transition(args: argparse.Namespace, *, plan_data=None):
+             _save(root, ref, old, state, branch, head)
+         except JournalDenied as exc:
+             raise JournalDenied(exc.reason, retry, host_shell=hosted) from None
+-    return {
++    result = {
+         "ok": step["action"] != "stop",
+         "status": _status(step, state),
+         "reason": reason,
+@@ -475,6 +513,9 @@ def transition(args: argparse.Namespace, *, plan_data=None):
+         "journal_ref": ref,
+         "integration_revision": ref + "^1" if state["integrated_sha"] else None,
+     }
++    if event == "integrated":
++        result["host_receipt"] = host_receipt  # never stored: `receipt_sha256` is `receipt_digest` of it
++    return result
+ 
+ 
+ def _handle(args: argparse.Namespace) -> int:

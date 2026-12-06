@@ -1,0 +1,825 @@
+diff --git a/schemas/guard_result.schema.json b/schemas/guard_result.schema.json
+index 4839837..d0d0509 100644
+--- a/schemas/guard_result.schema.json
++++ b/schemas/guard_result.schema.json
+@@ -110,7 +110,7 @@
+       ]
+     },
+     "approval_request": {
+-      "$comment": "ci mode: present when policy_modified or protected_path_modified is reported (before any waiver).",
++      "$comment": "ci mode: present when policy_modified, protected_path_modified or weakened_test is reported (before any waiver).",
+       "type": "object",
+       "required": ["id", "message"],
+       "properties": {
+@@ -119,7 +119,7 @@
+       }
+     },
+     "approval": {
+-      "$comment": "ci mode: the tag signed by a base-policy approver that waived policy_modified and protected_path_modified.",
++      "$comment": "ci mode: the tag signed by a base-policy approver that waived policy_modified, protected_path_modified and weakened_test.",
+       "type": "object",
+       "required": ["tag", "id", "tag_object", "paths"],
+       "properties": {
+@@ -138,6 +138,32 @@
+         "properties": { "tag": { "type": "string" }, "reason": { "type": "string" } }
+       }
+     },
++    "test_audit": {
++      "$comment": "Under a scope (base: the scope's base_ref) and in ci mode (base: --base-ref, else HEAD~1): the changed test files compared with their base copies for weakened_test, and those not compared.",
++      "type": "object",
++      "required": ["base", "snapshot", "checked", "not_checked"],
++      "properties": {
++        "base": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
++        "snapshot": {
++          "$comment": "The copy compared with the base: the index for pre-commit, HEAD for pre-push, for ci both HEAD and HEAD with the uncommitted tracked edits from the working tree (a weakening in either counts), the working tree otherwise.",
++          "enum": ["working_tree", "index", "head", "head_and_tracked_edits"]
++        },
++        "checked": { "type": "array", "items": { "type": "string" } },
++        "not_checked": {
++          "type": "array",
++          "items": {
++            "type": "object",
++            "required": ["path", "reason"],
++            "properties": {
++              "path": { "type": "string" },
++              "reason": { "enum": ["not_python", "syntax_error"] }
++            },
++            "additionalProperties": false
++          }
++        }
++      },
++      "additionalProperties": false
++    },
+     "tests_executed": {
+       "$comment": "ci mode with --run-verify and a policy: executed tests summed over ci_commands pytest runs.",
+       "type": "integer",
+diff --git a/scripts/lib/README.md b/scripts/lib/README.md
+index 9ce78c6..f68a1a4 100644
+--- a/scripts/lib/README.md
++++ b/scripts/lib/README.md
+@@ -21,7 +21,8 @@
+ - **Committed policy (`policy.py`):**
+   - `[scripts/lib/policy.py:read_policy_at]` reads `.lcb-policy.json` from a git ref (never the working tree) via `ls-tree`/`cat-file`, returns `None` when the ref has no policy or `HEAD` is unborn (legacy mode), raises `invalid_base_ref` for any other unresolvable ref and `invalid_policy` (exit 3) for malformed content. `[scripts/lib/policy.py:validate_policy]` is the stdlib mirror of `schemas/policy.schema.json`. `[scripts/lib/policy.py:policy_ref]` picks the active scope's `base_ref`, else `HEAD`. `[scripts/lib/policy.py:protected_write_reason]` denies the policy file itself and `protected_paths` matches (wildcard targets both ways; directory targets via their tracked files). `[scripts/lib/policy.py:relative_target_may_hit]` and `[scripts/lib/policy.py:inline_write_regex]` cover shell writes after a dynamic `cd` and inline-script writes (`open(..., 'w')`, `writeFileSync`, `Path(...).write_text`).
+   - **Oracle from policy (`policy.py`, `guard.py`, `junit.py`, `triage.py`):** `[scripts/lib/policy.py:require_verify_command]` raises `verify_command_not_allowed` (exit 3) unless the argv (or `shlex`-split string) starts with one of the policy's `verify_commands` prefixes token for token (`[scripts/lib/policy.py:verify_command_allowed]`); without a policy every command is allowed. `[scripts/lib/guard.py:_handle_verify]` checks before running anything and writes no receipt on refusal; the policy comes from `[scripts/lib/policy.py:policy_ref]` of the active scope. `[scripts/lib/triage.py:_handle_triage]` checks the effective `verification_cmd` (given or carried over) against the policies at the new scope's `base_ref` and at `HEAD`, `--dry-run` included. With or without a policy, `[scripts/lib/junit.py:is_pytest_command]` recognizes `pytest`, `py.test` and `<python> [-flags] -m pytest`, each also under `uv run [uv options] [--]`, and `uv run [uv options] -m pytest` (`[scripts/lib/junit.py:uv_run_command]` skips uv's global options before `run` and its run options after it, values in every form uv takes; an option it does not know, `--script`, `uvx`, `tox` and other wrappers are not recognised); `[scripts/lib/guard.py:_handle_verify]` puts `--junitxml=<path>` (`[scripts/lib/junit.py:report_args]`) into the pytest part of the argv with `[scripts/lib/junit.py:with_pytest_flags]` (after the command's own options, before a `--` that ends pytest's options, never among uv's) for a fresh file from `[scripts/lib/junit.py:fresh_report_path]` (a new temp directory outside the repository, removed afterwards; `TMPDIR` inside the repo exits 2 with `invalid_tmpdir`) and records `[scripts/lib/junit.py:executed_tests]` (sum of `tests - skipped` over all suites; pytest reports every xfail as skipped) as the receipt's `tests_executed`. Stdout is not read for the count, so a printed fake summary line changes nothing. A missing or unparsable report (`-p no:junitxml`, deleted or rewritten at exit; reports containing a DTD are refused) gives `tests_executed: null`, `test_report_error`, `passed: false` and exit 3. A pytest run that exits 0 with 0 executed tests or without a usable report exits 3 with `empty_oracle`. The receipt's `cmd` is the argv as given, without lcb's flag. `guard --mode ci --run-verify` counts with the same `junit.py` functions. `[scripts/lib/junit.py:is_unittest_command]` recognizes `<python> [-flags] -m unittest ...` (any interpreter path, also under `uv run`) and `uv run -m unittest`; for those `[scripts/lib/junit.py:unittest_tests_ran]` takes `tests_executed` as the smallest count among all `Ran N tests in ...s` lines on stdout and stderr minus the largest `skipped=` and the largest `expected failures=` value on any of its `OK (...)`/`FAILED (...)` result lines, floored at 0 (`null` without a `Ran` line), so a "Ran 0" wins over a fake nonzero line printed beside it (an `atexit` hook, a swapped `sys.stderr`) and a fake larger `skipped=` only lowers the count. Python 3.11 exits 0 after "Ran 0 tests" (3.12+ exits 5) and every Python exits 0 when all tests are skipped, so a unittest run that exits 0 with 0 executed tests or without any summary line is an `empty_oracle` (exit 3, `passed: false`) in `verify` and `verify_failed` ("executed no test (empty oracle)") under `--run-verify`. This is a best-effort, fail-closed check, not a count the run cannot forge (unlike pytest's lcb-owned JUnit report): code in the run can still hide the real summary and print a fake one with a nonzero count, and that count reaches the receipt, run's `completed[].verification` and ci's `tests_executed`. Other runners record `tests_executed: null`. Under a policy `verify` sets `PYTEST_ADDOPTS`/`PYTEST_PLUGINS` empty in the command's environment (empty, not removed: `uv run` fills unset variables from `--env-file`/`UV_ENV_FILE`) and lists those that were set in the receipt's `env_removed`.
+-  - **CI mode enforces the policy (`guard.py`, `ci_guard.py`, `junit.py`):** in `ci` mode `[scripts/lib/guard.py:_handle_guard]` runs the scope/cap report and then `[scripts/lib/ci_guard.py:_evaluate_ci_policy]`. `[scripts/lib/ci_guard.py:_ci_base]` takes the policy from `--base-ref` (else `HEAD~1`; no base is legacy mode) and adds `base_ref_not_ancestor` when that commit is not an ancestor of `HEAD`. `[scripts/lib/ci_guard.py:_ci_changed_paths]` lists paths with plumbing `diff-tree -r --no-renames` (ignores `diff.*` config; a rename names both sides; deletions, mode-only changes and file-to-symlink swaps are listed) plus uncommitted tracked edits (untracked leftovers are not changes), and `[scripts/lib/ci_guard.py:_ci_policy_violations]` reports `policy_modified`, `locked_test_modified` and `protected_path_modified` against the base policy. `[scripts/lib/approval.py:apply_ci_approval]` then adds `approval_request` (`id`, `message`) when `policy_modified` or `protected_path_modified` is reported; the id (`[scripts/lib/approval.py:ci_approval_id]`) is the SHA-256 of the resolved base commit and, for each path behind those codes, its tree entry at `HEAD` (`<mode> <object id>` from `ls-tree`, `[scripts/lib/approval.py:head_entries]`) or `deleted`, so another base, a later edit, a deletion, a rename, an exec-bit or symlink change needs a new signature. `[scripts/lib/approval.py:find_ci_approval]` checks every annotated tag under `refs/tags` whose subject carries the id with `verify_approval` against the base policy's `approvers` (never the change's own policy); the first that verifies drops exactly those two codes and is reported as `approval` (`tag`, `id`, `tag_object`, `paths`), tags that carry the id but fail are listed in `approval_rejected` (`tag`, `reason`), and no tag waives anything while an approvable path has uncommitted changes. Tags are read before the first `ci_commands` entry. `--run-verify` (ci only, else exit 2 `invalid_argument`) replaces the local receipt check when the base has a policy: `[scripts/lib/ci_guard.py:_run_ci_commands]` runs every `ci_commands` entry with `PYTEST_ADDOPTS`/`PYTEST_PLUGINS` empty and puts `[scripts/lib/junit.py:ci_report_args]` into the pytest part of pytest runs (`[scripts/lib/junit.py:with_pytest_flags]`, `uv run` included) (fresh JUnit report, `junit_family=xunit1`, empty `--junit-prefix`, `--rootdir=<repo>`, `-p lcb_ci_probe_<random>`; after the command's own options, so config `addopts` cannot override them). A non-zero exit, an unusable report or zero executed tests (pytest, or unittest's summary line) is `verify_failed`. `[scripts/lib/ci_guard.py:_expected_locked_tests]` lists, with `ast` on the base commit's blobs (`[scripts/lib/ci_guard.py:_static_tests]`: top-level functions matching `python_functions`, such methods of classes matching `python_classes` without `__init__`, no fixtures or `__test__ = False`), the tests of each base file matching `locked_tests` and the base commit's `python_files`, with its `python_classes`/`python_functions` (`[scripts/lib/junit.py:base_pytest_patterns]`: the repository root's `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini`, `setup.cfg`, in pytest 9's precedence order, parsed like pytest's `iniconfig`/`getini`, defaults when unset; a config it cannot read is `locked_tests_not_run` with `path: null`; matching mirrors pytest's `fnmatch_ex` and prefix-or-glob rules in `[scripts/lib/junit.py:pytest_file_matches]`/`[scripts/lib/junit.py:pytest_name_matches]`); a file with none listed (unparsable, a symlink, unittest classes not named `Test*`, inherited or assigned tests) is still checked and needs one executed test from it (`[scripts/lib/ci_guard.py:_executed_in_file]`, `[scripts/lib/junit.py:split_node_id]`), unless the base copy sets module-level `__test__ = False` (`[scripts/lib/ci_guard.py:_module_disables_collection]`). Everything the guard reads from git, this list included, is read before the first `ci_commands` entry runs and no git call follows it (from then on the change's code controls the checkout and `.git`); every git call the guard makes runs with `GIT_NO_REPLACE_OBJECTS=1`, which `ci_commands` do not inherit. The probe (`[scripts/lib/junit.py:write_probe]`, a module with a random name per run, loaded from a temp dir put on `PYTHONPATH`, so no module in the change can be imported in its place; a `conftest.py`, test module or `-p` plugin from the change runs in the same process and can still find and imitate it) records the node ids pytest reported and those whose call phase ran unskipped, with a nonce written into its source (`[scripts/lib/junit.py:read_probe]` rejects output without it); node ids come from pytest's reports, which the stock `record_xml_attribute` fixture cannot rewrite the way it rewrites JUnit `file`/`classname`/`name`. `[scripts/lib/ci_guard.py:_locked_test_violations]` reports `locked_tests_not_run` (with `missing_tests`) for a locked file when any of its tests never reached a report (deselected), when none ran per both the probe and the JUnit report (`[scripts/lib/junit.py:case_is_test]`), or when the probe left no output (`python -I/-E` ignores `PYTHONPATH`; use `-P`). A policy with `locked_tests` and no pytest `ci_commands` entry is `locked_tests_not_run` too. The report adds `policy_ref`, `ci_commands` (per-command `exit_code`, `tests_executed`) and `tests_executed`; legacy repos report `ci_commands: {skipped: no_policy}`.
++  - **CI mode enforces the policy (`guard.py`, `ci_guard.py`, `junit.py`):** in `ci` mode `[scripts/lib/guard.py:_handle_guard]` runs the scope/cap report and then `[scripts/lib/ci_guard.py:_evaluate_ci_policy]`. `[scripts/lib/ci_guard.py:_ci_base]` takes the policy from `--base-ref` (else `HEAD~1`; no base is legacy mode) and adds `base_ref_not_ancestor` when that commit is not an ancestor of `HEAD`. `[scripts/lib/ci_guard.py:_ci_changed_paths]` lists paths with plumbing `diff-tree -r --no-renames` (ignores `diff.*` config; a rename names both sides; deletions, mode-only changes and file-to-symlink swaps are listed) plus uncommitted tracked edits (untracked leftovers are not changes), and `[scripts/lib/ci_guard.py:_ci_policy_violations]` reports `policy_modified`, `locked_test_modified` and `protected_path_modified` against the base policy. `[scripts/lib/approval.py:apply_ci_approval]` then adds `approval_request` (`id`, `message`) when `policy_modified`, `protected_path_modified` or `weakened_test` is reported; the id (`[scripts/lib/approval.py:ci_approval_id]`) is the SHA-256 of the resolved base commit and, for each path behind those codes, its tree entry at `HEAD` (`<mode> <object id>` from `ls-tree`, `[scripts/lib/approval.py:head_entries]`) or `deleted`, so another base, a later edit, a deletion, a rename, an exec-bit or symlink change needs a new signature. `[scripts/lib/approval.py:find_ci_approval]` checks every annotated tag under `refs/tags` whose subject carries the id with `verify_approval` against the base policy's `approvers` (never the change's own policy); the first that verifies drops exactly those three codes and is reported as `approval` (`tag`, `id`, `tag_object`, `paths`), tags that carry the id but fail are listed in `approval_rejected` (`tag`, `reason`), and no tag waives anything while an approvable path has uncommitted changes. Tags are read before the first `ci_commands` entry. `--run-verify` (ci only, else exit 2 `invalid_argument`) replaces the local receipt check when the base has a policy: `[scripts/lib/ci_guard.py:_run_ci_commands]` runs every `ci_commands` entry with `PYTEST_ADDOPTS`/`PYTEST_PLUGINS` empty and puts `[scripts/lib/junit.py:ci_report_args]` into the pytest part of pytest runs (`[scripts/lib/junit.py:with_pytest_flags]`, `uv run` included) (fresh JUnit report, `junit_family=xunit1`, empty `--junit-prefix`, `--rootdir=<repo>`, `-p lcb_ci_probe_<random>`; after the command's own options, so config `addopts` cannot override them). A non-zero exit, an unusable report or zero executed tests (pytest, or unittest's summary line) is `verify_failed`. `[scripts/lib/ci_guard.py:_expected_locked_tests]` lists, with `ast` on the base commit's blobs (`[scripts/lib/ci_guard.py:_static_tests]`: top-level functions matching `python_functions`, such methods of classes matching `python_classes` without `__init__`, no fixtures or `__test__ = False`), the tests of each base file matching `locked_tests` and the base commit's `python_files`, with its `python_classes`/`python_functions` (`[scripts/lib/junit.py:base_pytest_patterns]`: the repository root's `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini`, `setup.cfg`, in pytest 9's precedence order, parsed like pytest's `iniconfig`/`getini`, defaults when unset; a config it cannot read is `locked_tests_not_run` with `path: null`; matching mirrors pytest's `fnmatch_ex` and prefix-or-glob rules in `[scripts/lib/junit.py:pytest_file_matches]`/`[scripts/lib/junit.py:pytest_name_matches]`); a file with none listed (unparsable, a symlink, unittest classes not named `Test*`, inherited or assigned tests) is still checked and needs one executed test from it (`[scripts/lib/ci_guard.py:_executed_in_file]`, `[scripts/lib/junit.py:split_node_id]`), unless the base copy sets module-level `__test__ = False` (`[scripts/lib/ci_guard.py:_module_disables_collection]`). Everything the guard reads from git, this list included, is read before the first `ci_commands` entry runs and no git call follows it (from then on the change's code controls the checkout and `.git`); every git call the guard makes runs with `GIT_NO_REPLACE_OBJECTS=1`, which `ci_commands` do not inherit. The probe (`[scripts/lib/junit.py:write_probe]`, a module with a random name per run, loaded from a temp dir put on `PYTHONPATH`, so no module in the change can be imported in its place; a `conftest.py`, test module or `-p` plugin from the change runs in the same process and can still find and imitate it) records the node ids pytest reported and those whose call phase ran unskipped, with a nonce written into its source (`[scripts/lib/junit.py:read_probe]` rejects output without it); node ids come from pytest's reports, which the stock `record_xml_attribute` fixture cannot rewrite the way it rewrites JUnit `file`/`classname`/`name`. `[scripts/lib/ci_guard.py:_locked_test_violations]` reports `locked_tests_not_run` (with `missing_tests`) for a locked file when any of its tests never reached a report (deselected), when none ran per both the probe and the JUnit report (`[scripts/lib/junit.py:case_is_test]`), or when the probe left no output (`python -I/-E` ignores `PYTHONPATH`; use `-P`). A policy with `locked_tests` and no pytest `ci_commands` entry is `locked_tests_not_run` too. The report adds `policy_ref`, `ci_commands` (per-command `exit_code`, `tests_executed`) and `tests_executed`; legacy repos report `ci_commands: {skipped: no_policy}`.
++  - **Weakened tests (`weakened_tests.py`, `guard.py`, `ci_guard.py`, `approval.py`):** `guard` compares each test function of a changed Python test file with its copy at the base and reports `weakened_test` when the test was deleted, has fewer checks, has a trivially true check in place of a real one, or gained a skip or xfail marker. `[scripts/lib/weakened_tests.py:audit_change]` reads only the changed files `is_test_path` accepts: the base copy and the new one (the index for `pre-commit`, `HEAD` for `pre-push`, for `ci` both `HEAD` and `HEAD` with the uncommitted tracked edits from the working tree, the working tree otherwise, named in `test_audit.snapshot`) with one `ls-tree`/`ls-files -s` and one `cat-file --batch`; it counts syntax, not what pytest runs; `[scripts/lib/weakened_tests.py:collect_tests]` lists functions named `test*` at the top level or in a class and counts their checks (`assert`, calls whose name starts with `assert`, `pytest.raises`/`warns`/`deprecated_call`), the trivially true ones (`[scripts/lib/weakened_tests.py:trivially_true]`: a truthy constant expression, a non-empty display without `*`/`**`, or `x is x` with one bare name; and unittest's own methods, called on `self` with their basic signature in a class whose bases are all unittest's `TestCase` (`[scripts/lib/weakened_tests.py:_stock_class]`) when the file does not redefine them (`[scripts/lib/weakened_tests.py:_file_names]`): `assertTrue` of those, `assertFalse` of a falsy constant, and `assertIs` or an equality method in `[scripts/lib/weakened_tests.py:EQUALITY_METHODS]` whose stock implementation passes on two literal arguments (`[scripts/lib/weakened_tests.py:_stock_passes]`); `x == x` is not, since a NaN fails it) and the skip/xfail markers that reach them (module `pytestmark` and skip calls, class decorators and `pytestmark`, the function's decorators and skip calls); `[scripts/lib/weakened_tests.py:compare]` pairs a base test with the same name in the same file, else with a new test of the same body or name (same file first), and calls the rest deleted. Under a scope `[scripts/lib/guard.py:_evaluate_guard]` compares against the scope's `base_ref` and leaves out `locked_test_paths`; in `ci` mode `[scripts/lib/ci_guard.py:_evaluate_ci_policy]` compares against `--base-ref` (else `HEAD~1`), leaves out the base policy's `locked_tests`, and lets a signed `lcb-approve` tag waive `weakened_test` like a protected path (the request also binds the file a weakened test moved to). Other test files, and Python copies that do not parse, are listed in `test_audit.not_checked`.
+   - **Fresh bytecode only (`guard.py`, `ci_guard.py`):** `[scripts/lib/guard.py:_handle_verify]` and `[scripts/lib/ci_guard.py:_run_ci_commands]` run each command inside `[scripts/lib/ci_guard.py:_fresh_pycache]`, which sets `PYTHONPYCACHEPREFIX`, `RUFF_CACHE_DIR` and `MYPY_CACHE_DIR` (overriding any inherited value; `[scripts/lib/ci_guard.py:_FRESH_CACHE_DIRS]`) to three new empty directories outside the repository and removes them afterwards, so a planted `.ruff_cache`/`.mypy_cache` entry cannot suppress a finding and no cache is written into the tree (the argv is not inspected, so `uv run ruff ...` gets them too; only a `--cache-dir` in a reviewed `verify_commands`/`ci_commands` entry wins); `[scripts/lib/ci_guard.py:_pycache_argv]` also passes it as `-X pycache_prefix=` right after a `<python>` executable (also under `uv run`, never to a value of uv's `--python`), since `-E`/`-I` ignore the variable. Python then neither reads `.pyc` files from `__pycache__` in the tree (including unchecked-hash ones, which are never compared with their source) nor writes any into it. A temporary directory inside the repository fails with `invalid_tmpdir` for every runner, not only pytest. Python still imports a `.pyc` outside `__pycache__` with no source at all (`pkg/__init__.pyc` shadows `pkg.py`), so `[scripts/lib/ci_guard.py:_sourceless_bytecode]` lists them (walking the work tree, skipping `.git` and virtualenvs with a `pyvenv.cfg`): `verify` then exits 3 with `sourceless_bytecode` before running anything, and CI reports one `sourceless_bytecode` violation per path, found before the first `ci_commands` entry runs. A path that is not UTF-8 is listed as `[scripts/lib/git_ops.py:_display_path]` shows it (`bad\xff.pyc`), so the JSON that reports it can be printed.
+   - `[scripts/lib/triage.py:_require_policy_matches_head]`: a writing `triage` exits 3 with `policy_ref_mismatch` when `--base-ref` carries a different committed policy than `HEAD`, since hooks read the policy from the scope's `base_ref`.
+   - **Scope lock (`triage.py`, `guard.py`):** with a policy at the active scope's `base_ref`, `[scripts/lib/triage.py:_guarded_active_scope]` makes a writing `triage` exit 3 with `scope_locked` when the scope's lane is `stop_for_human` (or anything but `direct`/`plan`/`wave`, or the scope is unreadable), leaving `.lcb/scope.json` untouched; `--dry-run` is never blocked. In other lanes `[scripts/lib/triage.py:_widening_patterns]` rejects (`scope_widening_blocked`) any new `allowed_paths` pattern that neither equals a current one nor is a glob-free existing file/target matched by a current pattern that is itself a literal or ends in `**` (a literal also covers its subtree, so `src/*` cannot admit `src/newdir`). In those lanes `[scripts/lib/triage.py:_carry_over_scope_fields]` carries over `locked_test_paths`, `max_nontest_files` and `verification_cmd` when omitted (and keeps the pinned `locked_tests_base_ref`), and `[scripts/lib/triage.py:_loosened_fields]` rejects (`scope_widening_blocked`) dropping a locked path, raising the cap, or changing a non-null `verification_cmd`. With a policy, `[scripts/lib/guard.py:_handle_scope_lock_tests]` may add paths but moves `locked_tests_base_ref` only when `[scripts/lib/guard.py:_locked_files_changed_between]` finds every currently locked file byte-identical between the old base (`locked_tests_base_ref`, else `base_ref`) and the new ref; otherwise, or if the old base does not resolve, it exits 3 with `scope_widening_blocked`. Without a policy re-triage and `lock-tests` behave as before. `[scripts/lib/guard.py:_handle_scope_release]` (`scope release`) exits 4 with `approval_required` in a non-releasable lane unless `--approval` verifies, 3 with `release_requires_clean_tree` when tracked files outside `.lcb/` differ from `HEAD`, including edits hidden by `update-index --assume-unchanged`/`--skip-worktree` (`[scripts/lib/guard.py:_hidden_tracked_changes]`; untracked files do not count), else unlinks `.lcb/scope.json` and `.lcb/verify_receipt.json` (never through a symlink) and then the record under `<git-dir>/lcb/`.
+diff --git a/scripts/lib/approval.py b/scripts/lib/approval.py
+index 6953699..fae46bc 100644
+--- a/scripts/lib/approval.py
++++ b/scripts/lib/approval.py
+@@ -122,7 +122,7 @@ def find_ci_approval(
+ 
+ 
+ # The only codes a signed `lcb-approve` tag can waive in CI.
+-CI_APPROVABLE_CODES = frozenset({"protected_path_modified", "policy_modified"})
++CI_APPROVABLE_CODES = frozenset({"protected_path_modified", "policy_modified", "weakened_test"})
+ 
+ 
+ def apply_ci_approval(
+@@ -143,7 +143,8 @@ def apply_ci_approval(
+     approvable = [v for v in violations if v["code"] in CI_APPROVABLE_CODES]
+     if not approvable:
+         return violations
+-    paths = sorted({str(v["path"]) for v in approvable})
++    # A weakened test that moved binds the file it moved to as well.
++    paths = sorted({str(v["path"]) for v in approvable} | {v["now_at"]["path"] for v in approvable if v.get("now_at")})
+     request = ci_approval_request(base_sha, head_entries(root, paths))
+     out["approval_request"] = request
+     hint = (f" Or a human listed in the base policy's approvers signs this exact diff: `git tag -s -m "
+diff --git a/scripts/lib/ci_guard.py b/scripts/lib/ci_guard.py
+index 25a0f2e..57bd3f1 100644
+--- a/scripts/lib/ci_guard.py
++++ b/scripts/lib/ci_guard.py
+@@ -49,6 +49,7 @@ from .junit import (
+ )
+ from .policy import POLICY_PATH, read_policy_at
+ from .triage import _matches_glob, _normalize_rel
++from .weakened_tests import audit_change
+ 
+ 
+ def _resolve_commit_sha(root: Path, ref: str) -> str | None:
+@@ -552,12 +553,23 @@ def _evaluate_ci_policy(root: Path, base_ref_override: str | None, run_verify: b
+     """CI checks against the policy committed at the base: changed paths, then (optionally) the oracle."""
+     base_sha, policy, violations = _ci_base(root, base_ref_override)
+     out: dict[str, Any] = {"policy_ref": None, "violations": violations}
++    weakened: list[dict[str, Any]] = []
++    if base_sha is not None:
++        changed = _ci_changed_paths(root, base_sha)
++        locked = policy["locked_tests"] if policy is not None else []
++        # HEAD (what merges) and, where `_ci_changed_paths` counts an uncommitted tracked edit, the working-tree copy
++        # the oracle runs.
++        audit = audit_change(root, base_sha, changed, skip=lambda rel: any(_matches_glob(rel, p) for p in locked),
++                             snapshot="head_and_tracked_edits", tracked_edits=_ci_uncommitted_paths(root))
++        out["test_audit"] = audit.summary
++        weakened = audit.violations
+     if policy is None or base_sha is None:
++        violations.extend(weakened)
+         if run_verify:
+             out["ci_commands"] = {"skipped": "no_policy"}
+         return out
+     out["policy_ref"] = base_sha
+-    path_violations = _ci_policy_violations(_ci_changed_paths(root, base_sha), policy, base_ref_override or "HEAD~1")
++    path_violations = _ci_policy_violations(changed, policy, base_ref_override or "HEAD~1") + weakened
+     # Tags are read here, before the first ci_commands entry runs the change's code.
+     violations.extend(apply_ci_approval(root, base_sha, policy, path_violations, out, _ci_uncommitted_paths))
+     if run_verify:
+diff --git a/scripts/lib/guard.py b/scripts/lib/guard.py
+index e06f7de..848667a 100644
+--- a/scripts/lib/guard.py
++++ b/scripts/lib/guard.py
+@@ -105,6 +105,7 @@ from .triage import (
+     tamper_next_step,
+     write_scope,
+ )
++from .weakened_tests import audit_change
+ 
+ _WRITE_TOOLS = frozenset(
+     {
+@@ -930,6 +931,21 @@ def _evaluate_guard(
+                 }
+             )
+ 
++    # CI runs the same audit against its own base in `_evaluate_ci_policy`, where an approval can waive it.
++    audit_base = _resolve_commit_sha(root, str(effective_base_ref)) if effective_base_ref and mode != "ci" else None
++    audit = None
++    if audit_base is not None:
++        # Each mode vouches for what it hands on: a commit takes the index, a push takes HEAD, the rest the tree.
++        snapshot = {"pre-commit": "index", "pre-push": "head"}.get(mode, "working_tree")
++        audit = audit_change(
++            root,
++            audit_base,
++            changed_files,
++            skip=lambda rel: any(_matches_glob(rel, p) for p in locked_test_paths),
++            snapshot=snapshot,
++        )
++        violations.extend(audit.violations)
++
+     test_files = [p for p in changed_files if is_test_path(p)]
+     nontest_files = [p for p in changed_files if not is_test_path(p)]
+     capped = [p for p in nontest_files if not (p == QUIRKS_REL and _quirks_exempt(root, scope))]
+@@ -984,6 +1000,8 @@ def _evaluate_guard(
+         "scope_path": _rel_display(root, scope_file),
+         "receipt_path": _rel_display(root, receipt_file) if receipt_file.is_file() else None,
+     }
++    if audit is not None:
++        payload["test_audit"] = audit.summary
+     return payload, (EXIT_OK if ok else EXIT_POLICY_FAIL)
+ 
+ 
+@@ -1364,6 +1382,8 @@ _STOP_NEXT = {
+     "locked_test_modified": "restore locked tests (`git checkout <locked base> -- <path>`) and fix the code instead",
+     "nontest_file_cap_exceeded": "revert non-test files until the wave is within the cap; log the rest in QUIRKS.md",
+     "dirty_working_tree": "commit or revert uncommitted changes before pushing",
++    "weakened_test": "restore the weakened test from the scope's base_ref (`git checkout <base_ref> -- <path>`) or "
++    "keep it at least as strong; a test that must go needs a human",
+     "stale_or_missing_verify_receipt": "re-run `lcb.py verify -- <scope verification_cmd>` after your last edit",
+ }
+ 
+diff --git a/scripts/lib/weakened_tests.py b/scripts/lib/weakened_tests.py
+new file mode 100644
+index 0000000..0ed8ed5
+--- /dev/null
++++ b/scripts/lib/weakened_tests.py
+@@ -0,0 +1,638 @@
++"""Compare the test functions of changed Python test files with their base copies (Python 3 stdlib only).
++
++`audit_change` reads only the test files a change touches: each base copy from git, each new copy from the
++working tree. Per test function it counts checks (assert statements, `assert*` calls, `pytest.raises`,
++`pytest.warns`, `pytest.deprecated_call`), trivially true checks and skip/xfail markers, and reports
++`weakened_test` when a test that existed at the base disappeared, lost a check, had a real check replaced by a
++trivially true one, or gained a marker. guard.py and ci_guard.py call it; it imports neither.
++"""
++
++from __future__ import annotations
++
++import ast
++import operator
++import unittest
++from collections.abc import Callable, Iterable
++from dataclasses import dataclass
++from functools import cached_property
++from pathlib import Path
++from typing import Any
++
++from .git_ops import EXIT_CLI_ERROR, LcbError, is_test_path, read_regular_file, run_git
++
++WEAKENED = "weakened_test"
++RAISES_NAMES = frozenset({"raises", "warns", "deprecated_call"})
++MARK_NAMES = frozenset({"skip", "skipif", "skipIf", "skipUnless", "xfail", "expectedFailure"})
++_PYTEST_SKIP_CALLS = frozenset({"skip", "xfail", "importorskip"})
++_ANY_SKIP_CALLS = frozenset({"skipTest", "SkipTest"})
++_FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
++_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
++_CMP: dict[type, Callable[[Any, Any], Any]] = {
++    ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, ast.LtE: operator.le,
++    ast.Gt: operator.gt, ast.GtE: operator.ge, ast.Is: operator.is_, ast.IsNot: operator.is_not,
++    ast.In: lambda a, b: a in b, ast.NotIn: lambda a, b: a not in b,
++}
++_NO = (False, None)
++
++
++@dataclass(frozen=True, eq=False)
++class Facts:
++    qualname: str
++    node: ast.AST
++    checks: int
++    trivial: int
++    skips: int
++
++    @cached_property
++    def body(self) -> str:
++        """The body's fingerprint (`ast.dump` of its statements), computed only when a test needs pairing."""
++        return "\n".join(ast.dump(s) for s in self.node.body)  # type: ignore[attr-defined]
++
++    def counts(self) -> dict[str, int]:
++        return {"checks": self.checks, "trivial": self.trivial, "skips": self.skips}
++
++
++def _last_name(node: ast.AST) -> str:
++    if isinstance(node, ast.Call):
++        node = node.func
++    if isinstance(node, ast.Attribute):
++        return node.attr
++    return node.id if isinstance(node, ast.Name) else ""
++
++
++def _on_pytest(func: ast.AST) -> bool:
++    """A bare name (`from pytest import raises`) or an attribute of the name `pytest`."""
++    return isinstance(func, ast.Name) or (
++        isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "pytest"
++    )
++
++
++def _constant(node: ast.AST) -> tuple[bool, Any]:
++    """`(True, value)` when `node` is built only from literals, displays, `not`, unary `+`/`-`, `and`/`or`
++    and comparisons (never a name, call or arithmetic, so nothing is run)."""
++    if isinstance(node, ast.Constant):
++        return True, node.value
++    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
++        parts = [_constant(e) for e in node.elts]
++        if not all(ok for ok, _ in parts):
++            return _NO
++        values = [v for _, v in parts]
++        try:
++            return True, (tuple(values) if isinstance(node, ast.Tuple) else set(values) if isinstance(node, ast.Set)
++                          else values)
++        except TypeError:
++            return _NO
++    if isinstance(node, ast.Dict):
++        if any(k is None for k in node.keys):
++            return _NO
++        keys = [_constant(k) for k in node.keys if k is not None]
++        values = [_constant(v) for v in node.values]
++        if not all(ok for ok, _ in keys + values):
++            return _NO
++        try:
++            return True, dict(zip([k for _, k in keys], [v for _, v in values], strict=True))
++        except TypeError:
++            return _NO
++    if isinstance(node, ast.UnaryOp):
++        ok, value = _constant(node.operand)
++        if not ok:
++            return _NO
++        if isinstance(node.op, ast.Not):
++            return True, not value
++        if isinstance(node.op, (ast.USub, ast.UAdd)) and isinstance(value, (int, float, complex)):
++            return True, (-value if isinstance(node.op, ast.USub) else +value)
++        return _NO
++    if isinstance(node, ast.BoolOp):
++        parts = [_constant(v) for v in node.values]
++        if not all(ok for ok, _ in parts):
++            return _NO
++        result = parts[0][1]
++        for _, value in parts[1:]:
++            if (isinstance(node.op, ast.And) and not result) or (isinstance(node.op, ast.Or) and result):
++                break
++            result = value
++        return True, result
++    if isinstance(node, ast.Compare):
++        ok, left = _constant(node.left)
++        if not ok:
++            return _NO
++        for op, right_node in zip(node.ops, node.comparators, strict=True):
++            ok, right = _constant(right_node)
++            if not ok:
++                return _NO
++            try:
++                if not _CMP[type(op)](left, right):
++                    return True, False
++            except TypeError:
++                return _NO
++            left = right
++        return True, True
++    return _NO
++
++
++def _same_name(a: ast.AST, b: ast.AST) -> bool:
++    """One bare name on both sides: `x is x` cannot be false. `x == x` can (a float NaN), and an attribute or
++    subscript can give a new object each time (a property), so neither counts."""
++    return isinstance(a, ast.Name) and isinstance(b, ast.Name) and a.id == b.id
++
++
++def _non_empty_display(expr: ast.AST) -> bool:
++    """A tuple/list/set display with an element and no `*x`, or a dict display with a key and no `**x`."""
++    if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
++        return bool(expr.elts) and not any(isinstance(e, ast.Starred) for e in expr.elts)
++    return isinstance(expr, ast.Dict) and bool(expr.keys) and all(k is not None for k in expr.keys)
++
++
++def trivially_true(expr: ast.AST) -> bool:
++    """Certainly true whatever runs: a non-empty display without unpacking, a constant expression that is
++    truthy, or `x is x` with the same bare name on both sides."""
++    if _non_empty_display(expr):
++        return True
++    if isinstance(expr, ast.Compare) and len(expr.ops) == 1 and isinstance(expr.ops[0], ast.Is):
++        if _same_name(expr.left, expr.comparators[0]):
++            return True
++    ok, value = _constant(expr)
++    try:
++        return ok and bool(value)
++    except Exception:  # noqa: BLE001 - a literal whose truth value raises is not trivially true
++        return False
++
++
++# unittest's own assertion methods that the audit judges by name. A call counts as trivially true only on
++# `self`, in a class whose bases are all unittest's own `TestCase`/`IsolatedAsyncioTestCase` and when nothing in
++# the file redefines the method; with exactly one (`ONE_ARG_METHODS`) or two (the rest) positional arguments and
++# no keyword but `msg`. The equality methods and `assertIs` are judged by running the stock method on literal
++# arguments (`_stock_passes`), so each follows its own semantics (`assertCountEqual([1, 2], [2, 1])` passes,
++# `assertListEqual(4, 4)` does not).
++EQUALITY_METHODS = (
++    "assertEqual", "assertEquals", "assertAlmostEqual", "assertAlmostEquals", "assertCountEqual",
++    "assertSequenceEqual", "assertListEqual", "assertTupleEqual", "assertSetEqual", "assertDictEqual",
++    "assertMultiLineEqual",
++)
++ONE_ARG_METHODS = ("assertTrue", "assert_", "assertFalse")
++STOCK_METHODS = frozenset({*ONE_ARG_METHODS, "assertIs", *EQUALITY_METHODS})
++STOCK_BASES = frozenset({"TestCase", "IsolatedAsyncioTestCase"})
++# Aliases that Python 3.12 removed from unittest; judged as the method they named.
++_ALIASES = {"assertEquals": "assertEqual", "assertAlmostEquals": "assertAlmostEqual", "assert_": "assertTrue"}
++# Calling one of these on any object in the file changes what `assertEqual` does for some type.
++_REDEFINES_EQUAL = "addTypeEqualityFunc"
++
++
++def _literal(node: ast.AST) -> tuple[bool, Any]:
++    """`(True, value)` for a literal (`ast.literal_eval`), without `set()`: a call or name may be rebound."""
++    if any(isinstance(n, (ast.Call, ast.Name)) for n in ast.walk(node)):
++        return _NO
++    try:
++        return True, ast.literal_eval(node)
++    except Exception:  # noqa: BLE001 - not a literal (or one too deep to build)
++        return _NO
++
++
++def _stock_passes(name: str, a: ast.AST, b: ast.AST) -> bool:
++    """True when unittest's own method passes on the two literal arguments. Only literals are built and only
++    the standard library's method runs, on a plain `TestCase`: no code of the project is imported or called."""
++    ok_a, value_a = _literal(a)
++    ok_b, value_b = _literal(b)
++    if not (ok_a and ok_b):
++        return False
++    try:
++        getattr(unittest.TestCase(), _ALIASES.get(name, name))(value_a, value_b)
++    except Exception:  # noqa: BLE001 - a failure (or a TypeError for the wrong kind of value) is a real check
++        return False
++    return True
++
++
++def _trivial_call(call: ast.Call, name: str, judged: frozenset[str]) -> bool:
++    """Only unittest's own methods (`judged`: empty outside a stock TestCase) on `self`, with their basic
++    signature: any other receiver, method or argument has semantics this audit cannot know."""
++    func = call.func
++    if name not in judged:
++        return False
++    if not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "self"):
++        return False
++    if any(kw.arg != "msg" for kw in call.keywords) or any(isinstance(a, ast.Starred) for a in call.args):
++        return False
++    args = call.args
++    if len(args) != (1 if name in ONE_ARG_METHODS else 2):
++        return False
++    if name in ("assertTrue", "assert_"):
++        return trivially_true(args[0])
++    if name == "assertFalse":
++        ok, value = _constant(args[0])
++        return ok and not value
++    if name == "assertIs" and _same_name(args[0], args[1]):
++        return True
++    return _stock_passes(name, args[0], args[1])
++
++
++def _checks(func: ast.AST, judged: frozenset[str]) -> tuple[int, int]:
++    """`(checks, trivially true checks)` anywhere inside the function's body."""
++    checks = trivial = 0
++    for stmt in func.body:  # type: ignore[attr-defined]
++        for node in ast.walk(stmt):
++            if isinstance(node, ast.Assert):
++                checks += 1
++                trivial += trivially_true(node.test)
++            elif isinstance(node, ast.Call):
++                name = _last_name(node)
++                if name.startswith("assert"):
++                    checks += 1
++                    trivial += _trivial_call(node, name, judged)
++                elif name in RAISES_NAMES and _on_pytest(node.func):
++                    checks += 1
++    return checks, trivial
++
++
++def _file_names(tree: ast.Module) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
++    """`(modules, classes, redefined)`, from one walk of the file.
++
++    `modules` and `classes` are the names bound to the `unittest` module and to its `TestCase` or
++    `IsolatedAsyncioTestCase` by top-level imports only, and bound nowhere else in the file; a star import leaves
++    none (it may rebind either). `redefined` holds the method names the file may redefine: any `def` of that
++    name, an assignment to a name or attribute of it, an import bound to it, `setattr(..., "<name>", ...)`, and
++    `assertEqual`/`assertEquals` when `addTypeEqualityFunc` appears.
++    """
++    stock: dict[str, set[str]] = {}
++    other: set[str] = set()
++    redefined: set[str] = set()
++    star = False
++    top = set(map(id, tree.body))
++    for node in ast.walk(tree):
++        if isinstance(node, (ast.Import, ast.ImportFrom)):
++            for alias in node.names:
++                if alias.name == "*":
++                    star = True
++                    continue
++                bound = alias.asname or alias.name.split(".")[0]
++                redefined.add(bound)
++                kind = ""
++                if id(node) in top and isinstance(node, ast.Import):
++                    if alias.name == "unittest" or (alias.asname is None and alias.name.startswith("unittest.")):
++                        kind = "module"
++                elif id(node) in top and node.module == "unittest" and not node.level and alias.name in STOCK_BASES:
++                    kind = "class"
++                if kind:
++                    stock.setdefault(bound, set()).add(kind)
++                else:
++                    other.add(bound)
++        elif isinstance(node, ast.Name):
++            if not isinstance(node.ctx, ast.Load):
++                other.add(node.id)
++                redefined.add(node.id)
++            elif node.id == _REDEFINES_EQUAL:
++                redefined.update(("assertEqual", "assertEquals"))
++        elif isinstance(node, ast.Attribute):
++            if not isinstance(node.ctx, ast.Load):
++                redefined.add(node.attr)
++            elif node.attr == _REDEFINES_EQUAL:
++                redefined.update(("assertEqual", "assertEquals"))
++        elif isinstance(node, (*_FUNCS, ast.ClassDef)):
++            other.add(node.name)
++            redefined.add(node.name)
++        elif isinstance(node, ast.arg):
++            other.add(node.arg)
++        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
++            other.add(node.name)
++        elif isinstance(node, ast.MatchMapping) and node.rest:
++            other.add(node.rest)
++        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr":
++            if len(node.args) >= 2:
++                ok, value = _constant(node.args[1])
++                if ok and isinstance(value, str):
++                    redefined.add(value)
++
++    def only(kind: str) -> frozenset[str]:
++        if star:
++            return frozenset()
++        return frozenset(n for n, kinds in stock.items() if kinds == {kind} and n not in other)
++
++    return only("module"), only("class"), frozenset(redefined)
++
++
++def _stock_class(cls: ast.ClassDef, modules: frozenset[str], classes: frozenset[str]) -> bool:
++    """Every base is unittest's own TestCase or IsolatedAsyncioTestCase, and there is no metaclass keyword."""
++    if not cls.bases or cls.keywords:
++        return False
++    for base in cls.bases:
++        if isinstance(base, ast.Name) and base.id in classes:
++            continue
++        if (isinstance(base, ast.Attribute) and base.attr in STOCK_BASES and isinstance(base.value, ast.Name)
++                and base.value.id in modules):
++            continue
++        return False
++    return True
++
++
++def _walk_scope(nodes: Iterable[ast.AST]) -> Iterable[ast.AST]:
++    """Every node below `nodes` without entering a nested function, class or lambda."""
++    stack = [node for node in nodes if not isinstance(node, _SCOPES)]
++    while stack:
++        node = stack.pop()
++        yield node
++        stack.extend(child for child in ast.iter_child_nodes(node) if not isinstance(child, _SCOPES))
++
++
++def _skip_calls(nodes: Iterable[ast.AST]) -> int:
++    count = 0
++    for node in nodes:
++        if isinstance(node, ast.Call):
++            name = _last_name(node)
++            if name in _ANY_SKIP_CALLS or (name in _PYTEST_SKIP_CALLS and _on_pytest(node.func)):
++                count += 1
++        elif isinstance(node, ast.Raise) and node.exc is not None and not isinstance(node.exc, ast.Call):
++            count += _last_name(node.exc) == "SkipTest"
++    return count
++
++
++def _mark_names(nodes: Iterable[ast.AST]) -> int:
++    return sum(
++        1
++        for top in nodes
++        for node in ast.walk(top)
++        if isinstance(node, (ast.Name, ast.Attribute)) and _last_name(node) in MARK_NAMES
++    )
++
++
++def _pytestmark(body: list[ast.stmt]) -> int:
++    count = 0
++    for stmt in body:
++        targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target] if isinstance(
++            stmt, (ast.AnnAssign, ast.AugAssign)) else []
++        if stmt_value := getattr(stmt, "value", None):
++            if any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in targets):
++                count += _mark_names([stmt_value])
++    return count
++
++
++def _is_fixture(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
++    return any(_last_name(deco) == "fixture" for deco in func.decorator_list)
++
++
++def collect_tests(source: bytes | str) -> dict[str, Facts] | None:
++    """The test functions of a module by qualname (`name`, `Class.name`), or None when it does not parse.
++
++    A test function is a function whose name starts with `test`, at the top level or in a class body (nested
++    classes too), that is not a fixture. A later definition of the same name replaces an earlier one, as at
++    import. Skips count the module's markers (`pytestmark`, skip calls outside functions and classes), each
++    enclosing class's (decorators, `pytestmark`) and the function's own (decorators, skip calls in its body).
++    """
++    try:
++        tree = ast.parse(source)
++    except (SyntaxError, ValueError):
++        return None
++    found: dict[str, Facts] = {}
++    module_skips = _pytestmark(tree.body) + _skip_calls(_walk_scope(tree.body))
++    names: list[tuple[frozenset[str], frozenset[str], frozenset[str]]] = []
++
++    def stock_methods(cls: ast.ClassDef) -> frozenset[str]:
++        """The stock methods judged by name in `cls`'s tests; the file is walked once, at the first class with
++        bases."""
++        if not cls.bases or cls.keywords:
++            return frozenset()
++        if not names:
++            names.append(_file_names(tree))
++        modules, classes, redefined = names[0]
++        return STOCK_METHODS - redefined if _stock_class(cls, modules, classes) else frozenset()
++
++    def walk(body: list[ast.stmt], prefix: str, inherited: int, judged: frozenset[str]) -> None:
++        for stmt in body:
++            if isinstance(stmt, _FUNCS) and stmt.name.startswith("test") and not _is_fixture(stmt):
++                checks, trivial = _checks(stmt, judged)
++                own = _mark_names(stmt.decorator_list) + _skip_calls(_walk_scope(stmt.body))
++                found[prefix + stmt.name] = Facts(
++                    prefix + stmt.name,
++                    stmt,
++                    checks,
++                    trivial,
++                    inherited + own,
++                )
++            elif isinstance(stmt, ast.ClassDef):
++                marks = _mark_names(stmt.decorator_list) + _pytestmark(stmt.body)
++                walk(stmt.body, f"{prefix}{stmt.name}.", inherited + marks, stock_methods(stmt))
++
++    walk(tree.body, "", module_skips, frozenset())
++    return found
++
++
++@dataclass
++class Audit:
++    violations: list[dict[str, Any]]
++    summary: dict[str, Any]
++
++
++def _message(rel: str, name: str, change: str, before: Facts, after: Facts | None) -> str:
++    where = f"'{rel}::{name}'"
++    if change == "deleted" or after is None:
++        what = "was deleted"
++    elif change == "fewer_checks":
++        what = f"has fewer checks ({before.checks} -> {after.checks})"
++    elif change == "trivial_check":
++        what = (f"has a trivially true check in place of a real one (real checks "
++                f"{before.checks - before.trivial} -> {after.checks - after.trivial})")
++    else:
++        what = f"gained a skip or xfail marker ({before.skips} -> {after.skips})"
++    return (f"Test {where} {what} since the base. Next: restore the test from the base commit, or keep it at least "
++            "as strong; a test that must go needs a human.")
++
++
++def _short(qualname: str) -> str:
++    return qualname.rsplit(".", 1)[-1]
++
++
++def compare(
++    before: dict[str, dict[str, Facts]], after: dict[str, dict[str, Facts]]
++) -> list[dict[str, Any]]:
++    """Violations for every base test (`before[path][qualname]`) that `after` lost or weakened.
++
++    A base test pairs with the test of the same qualname in the same file. Otherwise, with a test that is new
++    in the change (not paired), in this order: same file and same body; same file and same function name;
++    another changed file and same function name; another changed file and same body. Files and tests are
++    taken in path and source order. A base test with no pair was deleted. Violations come in base path and
++    source order.
++    """
++    taken: set[tuple[str, str]] = set()
++    pairs: list[tuple[str, Facts, str | None, Facts | None]] = []
++    leftover: list[tuple[str, Facts]] = []
++    for rel in sorted(before):
++        for name, facts in before[rel].items():
++            if name in after.get(rel, {}):
++                taken.add((rel, name))
++                pairs.append((rel, facts, rel, after[rel][name]))
++            else:
++                leftover.append((rel, facts))
++    for rel, facts in leftover:
++        free = [(r, f) for r in sorted(after) for f in after[r].values() if (r, f.qualname) not in taken]
++        name = _short(facts.qualname)
++        ranked = [
++            (r, f) for rule in range(4) for r, f in free
++            if (r == rel) == (rule < 2) and (f.body == facts.body if rule in (0, 3) else _short(f.qualname) == name)
++        ]
++        if ranked:
++            taken.add((ranked[0][0], ranked[0][1].qualname))
++            pairs.append((rel, facts, ranked[0][0], ranked[0][1]))
++        else:
++            pairs.append((rel, facts, None, None))
++
++    order = {(rel, name): i for rel in before for i, name in enumerate(before[rel])}
++    pairs.sort(key=lambda pair: (pair[0], order[(pair[0], pair[1].qualname)]))
++    violations: list[dict[str, Any]] = []
++    for rel, old, new_rel, new in pairs:
++        changes: list[str] = []
++        if new is None:
++            changes.append("deleted")
++        else:
++            if new.checks < old.checks:
++                changes.append("fewer_checks")
++            elif new.checks - new.trivial < old.checks - old.trivial:
++                changes.append("trivial_check")
++            if new.skips > old.skips:
++                changes.append("skip_added")
++        same = new is None or (new_rel == rel and new.qualname == old.qualname)
++        now_at = None if same or new is None else {"path": new_rel, "function": new.qualname}
++        for change in changes:
++            violations.append({
++                "code": WEAKENED,
++                "message": _message(rel, old.qualname, change, old, new),
++                "path": rel,
++                "function": old.qualname,
++                "change": change,
++                "now_at": now_at,
++                "before": old.counts(),
++                "after": None if new is None else new.counts(),
++            })
++    return violations
++
++
++SNAPSHOTS = ("working_tree", "index", "head", "head_and_tracked_edits")
++
++
++def _regular_blobs(root: Path, where: str, paths: list[str]) -> dict[str, str]:
++    """`{path: blob id}` of the regular files (mode 100644/100755) at `paths` in commit `where`, or in the index
++    (stage 0) when `where` is `:`. A path that is missing, a symlink, a submodule or unmerged has none."""
++    if not paths:
++        return {}
++    pre = ["--literal-pathspecs", "-c", "core.quotePath=false"]
++    if where == ":":
++        res = run_git(root, [*pre, "ls-files", "-s", "-z", "--", *paths])
++    else:
++        res = run_git(root, [*pre, "ls-tree", "-z", "--full-tree", where, "--", *paths])
++    if res.returncode != 0:
++        raise LcbError(f"git failed while listing test files: {res.stderr.strip()}", EXIT_CLI_ERROR,
++                       code="git_error", details={"where": where})
++    blobs: dict[str, str] = {}
++    for record in res.stdout.split("\0"):
++        meta, sep, rel = record.partition("\t")
++        fields = meta.split()
++        if not sep or len(fields) != 3:
++            continue
++        mode, sha = fields[0], fields[1] if where == ":" else fields[2]
++        if mode in ("100644", "100755") and (where != ":" or fields[2] == "0"):
++            blobs[rel] = sha
++    return blobs
++
++
++def _read_blobs(root: Path, shas: Iterable[str]) -> dict[str, bytes]:
++    """Contents of the blobs, read with one `git cat-file --batch`."""
++    wanted = sorted(set(shas))
++    if not wanted:
++        return {}
++    res = run_git(root, ["cat-file", "--batch"], stdin="".join(f"{sha}\n" for sha in wanted), binary_output=True)
++    if res.returncode != 0:
++        raise LcbError("git cat-file --batch failed", EXIT_CLI_ERROR, code="git_error")
++    out: dict[str, bytes] = {}
++    data, pos = res.stdout, 0
++    for sha in wanted:
++        end = data.index(b"\n", pos)
++        header = data[pos:end].split()
++        if len(header) != 3 or header[1] != b"blob":
++            raise LcbError(f"git cat-file --batch did not return blob {sha}", EXIT_CLI_ERROR, code="git_error")
++        size = int(header[2])
++        out[sha] = data[end + 1:end + 1 + size]
++        pos = end + 1 + size + 1
++    return out
++
++
++def _sources(root: Path, where: str, paths: list[str]) -> dict[str, bytes]:
++    blobs = _regular_blobs(root, where, paths)
++    contents = _read_blobs(root, blobs.values())
++    return {rel: contents[sha] for rel, sha in blobs.items()}
++
++
++def _working_tree(root: Path, paths: list[str]) -> dict[str, bytes]:
++    """The working-tree copy of each path that is a regular file with one link."""
++    found: dict[str, bytes] = {}
++    for rel in paths:
++        try:
++            found[rel] = read_regular_file(root / rel)
++        except OSError:
++            continue
++    return found
++
++
++def _audit(
++    paths: list[str], old_sources: dict[str, bytes], new_sources: dict[str, bytes]
++) -> tuple[list[dict[str, Any]], list[str], list[dict[str, str]]]:
++    before: dict[str, dict[str, Facts]] = {}
++    after: dict[str, dict[str, Facts]] = {}
++    checked: list[str] = []
++    not_checked: list[dict[str, str]] = []
++    for rel in paths:
++        new = collect_tests(new_sources[rel]) if rel in new_sources else {}
++        old = collect_tests(old_sources[rel]) if rel in old_sources else {}
++        if old is None or new is None:  # either copy: not compared, and not a place a test moved to
++            not_checked.append({"path": rel, "reason": "syntax_error"})
++            continue
++        after[rel] = new
++        if rel in old_sources:
++            before[rel] = old
++            checked.append(rel)
++    return compare(before, after), checked, not_checked
++
++
++def audit_change(
++    root: Path,
++    base: str,
++    changed: Iterable[str],
++    *,
++    skip: Callable[[str], bool],
++    snapshot: str = "working_tree",
++    tracked_edits: Iterable[str] = (),
++) -> Audit:
++    """Audit the changed test files (`is_test_path`) against commit `base`; `skip` names files left out
++    (locked tests, already pinned). A `.py` file is compared when it is a regular file at the base; one new in
++    the change only offers tests a base test may have moved to. The new copy comes from `snapshot`: the working
++    tree, the index, or `HEAD`; `head_and_tracked_edits` compares `HEAD` and, when `tracked_edits` holds a test
++    path, also `HEAD` with those paths read from the working tree, and reports a weakening in either. A path the
++    snapshot has no regular file for has no tests. Other test files, and Python files whose base or new copy
++    does not parse, are listed in `not_checked`."""
++    if snapshot not in SNAPSHOTS:
++        raise ValueError(snapshot)
++    not_checked: list[dict[str, str]] = []
++    paths: list[str] = []
++    for rel in sorted(set(changed)):
++        if not is_test_path(rel) or skip(rel):
++            continue
++        if rel.endswith(".py"):
++            paths.append(rel)
++        else:
++            not_checked.append({"path": rel, "reason": "not_python"})
++    old_sources = _sources(root, base, paths)
++    if snapshot == "working_tree":
++        views = [_working_tree(root, paths)]
++    elif snapshot == "index":
++        views = [_sources(root, ":", paths)]
++    else:
++        views = [_sources(root, "HEAD", paths)]
++        edited = [p for p in paths if p in set(tracked_edits)] if snapshot == "head_and_tracked_edits" else []
++        if edited:
++            views.append({k: v for k, v in views[0].items() if k not in edited} | _working_tree(root, edited))
++    violations: list[dict[str, Any]] = []
++    checked: set[str] = set()
++    for view in views:
++        found, seen, unusable = _audit(paths, old_sources, view)
++        violations += [v for v in found if v not in violations]
++        checked.update(seen)
++        not_checked += [item for item in unusable if item not in not_checked]
++    not_checked.sort(key=lambda item: item["path"])
++    summary = {"base": base, "snapshot": snapshot, "checked": sorted(checked), "not_checked": not_checked}
++    return Audit(violations, summary)
