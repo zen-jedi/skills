@@ -359,10 +359,10 @@ index e06f7de..4989d05 100644
  def _evaluate_guard(
 diff --git a/scripts/lib/host_verify.py b/scripts/lib/host_verify.py
 new file mode 100644
-index 0000000..6c900bc
+index 0000000..a5944bc
 --- /dev/null
 +++ b/scripts/lib/host_verify.py
-@@ -0,0 +1,338 @@
+@@ -0,0 +1,354 @@
 +"""`run resume`'s own verification (P8.U2): the Bubblewrap namespace a verifier runs in, and lcb's own
 +`review check`, which is re-read rather than run. `guard.run_verification` calls `prepare_isolated` and
 +`replay_review_check`; the receipt is built there as for `verify`."""
@@ -564,6 +564,12 @@ index 0000000..6c900bc
 +    return {os.stat(p).st_dev for p in ("/proc", "/sys") if os.path.isdir(p)}
 +
 +
++def _under_pseudo(canonical: str | Path) -> bool:
++    """A canonical path on or under /proc or /sys, whatever is mounted there (cgroup2 at /sys/fs/cgroup has a
++    device of its own, so `st_dev` alone does not see it)."""
++    return any(Path(canonical) == Path(p) or Path(p) in Path(canonical).parents for p in ("/proc", "/sys"))
++
++
 +def _admit(fd: int, what: str) -> os.stat_result:
 +    info = os.fstat(fd)
 +    if not stat.S_ISREG(info.st_mode):
@@ -571,7 +577,7 @@ index 0000000..6c900bc
 +    if info.st_nlink != 1:
 +        raise _refused(what, "it has more than one hard link")
 +    if info.st_dev in _pseudo_devices():
-+        raise _refused(what, "it is on /proc or /sys")
++        raise _refused(what, "it is on or under /proc or /sys")
 +    if info.st_size > _MAX_REVIEW_INPUT:
 +        raise _refused(what, "it is larger than 16 MiB")
 +    return info
@@ -594,6 +600,8 @@ index 0000000..6c900bc
 +    real = Path(os.path.realpath(path))
 +    if _under_home(real):
 +        raise _refused(what, "it is in a home directory")
++    if _under_pseudo(real):  # before it is opened: nothing there is read
++        raise _refused(what, "it is on or under /proc or /sys")
 +    try:
 +        fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
 +    except OSError as exc:
@@ -614,18 +622,26 @@ index 0000000..6c900bc
 +def _pinned_result(output: Path) -> Iterator[tuple[list[str], Callable[[str], bytes]]]:
 +    """The entries of a published `review check` result and a reader for its JSON files, through one fd on the
 +    directory (`review check` does not follow a link there): no link at it or in it is followed."""
++    if _under_pseudo(output):  # `output_location` resolved its parent; the last component is not a link
++        raise _refused("result", "it is on or under /proc or /sys")
 +    try:
 +        dirfd = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
 +    except OSError as exc:
 +        raise LcbError(f"No published `review check` result at {output} ({exc.strerror}); lcb never produces "
 +                       "a review during `run resume`.", EXIT_POLICY_FAIL, code="review_not_published") from None
 +    try:
-+        if os.fstat(dirfd).st_dev in _pseudo_devices() or _under_home(Path(os.readlink(f"/proc/self/fd/{dirfd}"))):
-+            raise _refused("result", "it is on /proc or /sys, or in a home directory")
++        canonical = os.readlink(f"/proc/self/fd/{dirfd}")
++        if os.fstat(dirfd).st_dev in _pseudo_devices() or _under_pseudo(canonical):
++            raise _refused("result", "it is on or under /proc or /sys")
++        if _under_home(Path(canonical)):
++            raise _refused("result", "it is in a home directory")
 +
 +        def read(name: str) -> bytes:
 +            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dirfd)
 +            try:
++                member = os.readlink(f"/proc/self/fd/{fd}")
++                if member != os.path.join(canonical, name) or _under_pseudo(member):
++                    raise _refused("result", "it is not the file in the result directory, or is under /proc or /sys")
 +                _admit(fd, "result")
 +                return _read_fd(fd)
 +            except LcbError as exc:

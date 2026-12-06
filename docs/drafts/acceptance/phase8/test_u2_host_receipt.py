@@ -17,6 +17,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -449,7 +450,7 @@ REVIEW_CASES = {  # case: (integrates, what the host's answer says)
     "repo_after_check": (True, '"status":"complete"'),
     "symlinked_parent_dotdot_output": (True, '"status":"complete"'),
     "hard_linked_contract": (False, "more than one hard link"),
-    "proc_contract": (False, "on /proc or /sys"),
+    "proc_contract": (False, "on or under /proc or /sys"),
     "contract_in_home_through_symlink": (False, "in a home directory"),
     "non_utf8_contract": (False, "not UTF-8 text"),
     "utf8_contract_json_would_read_as_utf16": (False, "Invalid review contract"),
@@ -521,6 +522,59 @@ def test_lcb_own_review_check_is_re_read_by_lcb_from_pinned_regular_files(tmp_pa
         assert out["_rc"] == 3 and out["code"] == "host_verification_failed", out
         assert says in out["details"]["host_receipt"]["output_tail"], out["details"]["host_receipt"]["output_tail"]
         assert h.rev(repo, h.JOURNAL) == journal
+
+
+def _nested_pseudo_file() -> Path | None:
+    """A regular, readable, single-link file on a file system mounted beneath /sys or /proc whose device is not
+    theirs (cgroup2's `cgroup.controllers` under /sys/fs/cgroup, usually). Found by metadata only: never read."""
+    roots = {os.stat(p).st_dev for p in ("/proc", "/sys")}
+    mounts = []
+    with contextlib.suppress(OSError):
+        for line in Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines():
+            point = line.split()[4].replace("\\040", " ")
+            if point.startswith(("/sys/", "/proc/")):
+                mounts.append(Path(point))
+    mounts.sort(key=lambda m: m != Path("/sys/fs/cgroup"))
+    for mount in mounts:
+        with contextlib.suppress(OSError):
+            if os.stat(mount).st_dev in roots:
+                continue
+            names = ["cgroup.controllers", *sorted(e.name for e in os.scandir(mount))]
+            for name in names:
+                info = os.stat(mount / name, follow_symlinks=False)
+                if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_dev not in roots
+                        and os.access(mount / name, os.R_OK)):
+                    return mount / name
+    return None
+
+
+def test_a_contract_on_a_file_system_mounted_beneath_sys_or_proc_is_refused_unread(tmp_path: Path) -> None:
+    """`st_dev` alone admits it (its device is not /sys's or /proc's); the canonical path refuses it before it is
+    opened. The agent's receipt is a pass for this commit made from another command, so no `verify` reads it."""
+    target = _nested_pseudo_file()
+    if target is None:
+        pytest.skip("no regular, readable, single-link file on a nested mount under /sys or /proc on this host")
+    reviewer, output = tmp_path / "reviewer.py", tmp_path / "evidence"
+    reviewer.write_bytes(REVIEWER)
+    repo = h.make_repo(tmp_path)
+    check = [h.PY, str(h.LCB), "--repo", str(repo), "review", "check", "--ref", "HEAD", "--contract", str(target),
+             "--reviewer", str(reviewer), "--output", str(output)]
+    _lcb(repo, "run", "start", "--plan", str(_plan(tmp_path, check)), rc=0)
+    token = _lcb(repo, "run", "resume", "--worker", "alice", rc=0)["run"]["claim"]["token"]
+    h.write(repo, "value", "one")
+    h.git(repo, "add", "value")
+    h.git(repo, "commit", "-q", "-m", "Wave", "-m", f"LCB-Wave: {token}")
+    _publish(output, h.git(repo, "rev-parse", "HEAD").stdout.strip())
+    _lcb(repo, "verify", "--", "true", rc=0)
+    receipt = json.loads(_receipt_path(repo).read_text())
+    _receipt_path(repo).write_text(_forge({**receipt, "cmd": check}), encoding="utf-8")
+    journal = h.rev(repo, h.JOURNAL)
+    out = _lcb(repo, "run", "resume", "--token", token, rc=3)
+    assert out["code"] == "host_verification_failed", out
+    tail = out["details"]["host_receipt"]["output_tail"]
+    assert "lcb did not read the review contract: it is on or under /proc or /sys." in tail, (str(target), tail)
+    assert "Invalid review contract" not in tail, tail
+    assert h.rev(repo, h.JOURNAL) == journal
 
 
 @needs_bwrap
