@@ -575,7 +575,7 @@ Each unit was drafted alone on its own clone of `phase8-draft@b165fd3`. After Co
 
 ## Decisions (owner)
 
-Open. Recommended answers are given; "all as recommended" is an answer. Items marked *lead* were settled by the lead on Codex's reviews and are written into the text; *new* marks an item added after the second or third review.
+**Decided by the owner on 2026-12-06: all as recommended** (item 19 was decided separately the same day). Items marked *lead* were settled by the lead on Codex's reviews and are written into the text; *new* marks an item added after the second or third review.
 
 **U1**
 1. *lead* lcb checks every checkpoint before it saves it: `run start` refuses its input with `invalid_run_plan` (exit 2), any other save with the new `unsavable_run_state` (exit 3), and nothing is written or published; a journal already written with a value the schema refuses is refused on read. *Recommended.*
