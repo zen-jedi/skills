@@ -1,0 +1,470 @@
+commit c6d93a41d57feab8605a36f68657f9f86854f647
+Author: dakaliyev <dakaliyev@tomorrow-school.ai>
+Date:   Sun Dec 6 15:04:34 2026 +0500
+
+    proto(p8.u2): host re-verify before integration (prototype, not for merge)
+    
+    `guard.run_verification` runs a verification without writing the receipt;
+    with `isolated` it runs under bwrap (read-only root, private TMPDIR tmpfs,
+    no network) and passes pytest an unlinked JUnit report. `run resume`
+    verifies on the host before integrating (`host_verification_failed`,
+    `isolation_unavailable`); `run drive` integrates on its own verifier's
+    receipt in memory. No existing test changes.
+    
+    Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/adapters/claude/README.md b/adapters/claude/README.md
+index ce5d32e..3ba55e8 100644
+--- a/adapters/claude/README.md
++++ b/adapters/claude/README.md
+@@ -61,7 +61,7 @@ What the profile does:
+ - `run status` and `run resume` print `next_command`, the exact shell command for the next step, when every input is known: `run resume --id <id> --worker <worker>` for a claim (only when that call was given `--worker`), `run resume --id <id> --token <token>` for an integration, `verify -- <task verify>` for a manual verification, and `run drive --id <id>` for every step of an OpenCode review or hosted build (run it from a host shell). It is absent for a commit, a wait, a finished run and a stop for a human. Copy it as written: it starts with the `excludedCommands` prefix. `next_command` is never stored in the journal.
+ - When the sandbox denies a journal write (`EROFS`, or `EACCES` on a directory lcb cannot write), `run` and `project build` exit 3 `journal_denied`, not `run_changed`; the message says to run the command outside the sandbox, repeats `next_command` when there is one and, for `run drive` and `project build`, says to use a host shell. The journal is unchanged.
+ - `run start --plan` and `project ... --brief` read their file only if it is a regular file with one link and at most 1 MiB (opened with `O_NOFOLLOW | O_NONBLOCK`, checked again with `fstat`): a symlink, FIFO, device, directory or hard link exits 2 `invalid_run_plan` or `invalid_project_brief`, and no error echoes the file's content.
+-- The receipt `.lcb/verify_receipt.json` is not protected: it stays writable from the sandbox, because a manual `verify` runs the agent's tests and must stay under the profile. A manual `verify` through Claude's Bash tool runs under the profile. The verifier of a host-side `run drive` runs on the host, not in the sandbox. A passing receipt does not by itself show where the command ran or how it was isolated. A forged receipt can still lead `run resume` to integrate a wave. CI remains the check that counts.
++- The receipt `.lcb/verify_receipt.json` is not protected: it stays writable from the sandbox, because a manual `verify` runs the agent's tests and must stay under the profile. A manual `verify` through Claude's Bash tool runs under the profile. The verifier of a host-side `run drive` runs on the host, not in the sandbox. A passing receipt does not by itself show where the command ran or how it was isolated. Before it integrates a wave, `run resume` runs the task's verification itself in a Bubblewrap namespace with the checkout read-only and no network, so the receipt only tells it when to try. `run drive` integrates only on the verification it ran itself. CI remains the check that counts.
+ - Hooks, `triage`, `scope`, `run` and `project` run git outside the sandbox (or may: `run drive` and `project build` from a host shell), so they refuse a repository whose local or worktree git config has a key that can make git run a program (`core.fsmonitor`, `filter.*`, `diff.*.textconv`, `core.sshCommand`, `include.path`, ...): the CLI exits 3 `unsafe_git_config`, hooks deny and Stop blocks, each naming the `git config --unset-all` a human runs. `run` and `project` also refuse a foreign git dir (`foreign_git_dir`) before their first other git call; `project init` and `project build` on a directory with no `.git` skip both checks, so a new project can still be created. Every git call lcb makes also forces `core.fsmonitor=false` and `core.hooksPath=/dev/null`. See `scripts/lib/README.md` for the allowlist.
+ - Git reads refs through `<git-dir>/commondir` whatever `GIT_COMMON_DIR` says, so a `commondir` in the main `.git`, or a linked worktree's that does not name the main git dir, is refused before lcb's first git call and again after its last: the CLI exits 3 `unexpected_commondir`, hooks deny and Stop blocks with a reason that starts `unexpected_commondir:`, telling a human to inspect and remove the file.
+ - Every git process lcb starts gets `GIT_GRAFT_FILE=/dev/null`, over any value the caller set, so a planted `<git-dir>/info/grafts` changes no parent lcb sees (`verify_commands` and `ci_commands` do not get it). A `shallow` file in the git dir or the common dir is refused at the same points as `commondir`, except in `guard --mode ci`: the CLI exits 3 `unexpected_shallow`, hooks deny and Stop blocks with a reason that starts `unexpected_shallow:`. A clone that really is shallow needs `git fetch --unshallow`; otherwise a human removes the file.
+diff --git a/scripts/lib/coordinator.py b/scripts/lib/coordinator.py
+index 7e52d23..7eebf6c 100644
+--- a/scripts/lib/coordinator.py
++++ b/scripts/lib/coordinator.py
+@@ -16,7 +16,8 @@ from .git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_STOP_FOR_HUMAN, LcbError, cra
+ 
+ 
+ def _verify_reply(root, run_id, task, attempt, lock_fd):
+-    # The normal verifier enforces the pinned policy and binds stdin to its receipt.
++    """Its receipt when the reply passes, else None with the attempt updated. The normal verifier enforces the
++    pinned policy and binds stdin to its receipt; the drive integrates on this receipt, never on the file."""
+     check = subprocess.run(
+         [
+             sys.executable,
+@@ -46,16 +47,16 @@ def _verify_reply(root, run_id, task, attempt, lock_fd):
+         verification = None
+     if not isinstance(verification, dict):
+         attempt.update(status="blocked", reason="verification_blocked")
+-        return False
++        return None
+     if check.returncode == 0 and verification.get("passed") is True:
+-        return True
++        return {key: value for key, value in verification.items() if key not in ("ok", "receipt_path")}
+     if verification.get("passed") is False and verification.get("tree_mutated") is False:
+         attempt.update(status="rejected", reason="reply_rejected", verification=verification)
+     else:
+         attempt.update(
+             status="blocked", reason=verification.get("code", "verification_blocked"), verification=verification
+         )
+-    return False
++    return None
+ 
+ 
+ def _receive(server, root, attempt, deadline):
+@@ -117,11 +118,9 @@ def _drive(args, root, lock_fd):
+             state["claim"]["attempts"][-1]["last_wait"] = result["reason"]
+             run._save(root, ref, old, state, state["branch"], state["integrated_sha"])
+             return result
+-        if action in ("claim", "integrate"):
+-            resume_args.token = state["claim"]["token"] if action == "integrate" else None
++        if action == "claim":
++            resume_args.token = None
+             run.transition(resume_args)
+-            if action == "integrate":
+-                crash_point("opencode-after-integration")
+             continue
+         task = next(t for t in plan["tasks"] if t["id"] == step["task"])
+         attempts = state["claim"].setdefault("attempts", [])
+@@ -168,8 +167,13 @@ def _drive(args, root, lock_fd):
+             run._save(root, ref, old, state, state["branch"], state["integrated_sha"])
+             crash_point("opencode-after-integration")
+             continue
+-        elif action == "verify":
+-            if _verify_reply(root, args.id, task, attempts[-1], lock_fd):
++        elif action in ("verify", "integrate"):
++            # `integrate` here means only that the receipt file says pass: verify again, then integrate on that.
++            receipt = _verify_reply(root, args.id, task, attempts[-1], lock_fd)
++            if receipt is not None:
++                resume_args.token = state["claim"]["token"]
++                run.transition(resume_args, host_receipt=receipt)
++                crash_point("opencode-after-integration")
+                 continue
+         else:
+             raise run._error("unexpected_host_step", f"Cannot drive {action}.")
+diff --git a/scripts/lib/guard.py b/scripts/lib/guard.py
+index e06f7de..975c928 100644
+--- a/scripts/lib/guard.py
++++ b/scripts/lib/guard.py
+@@ -10,12 +10,14 @@ import os
+ import re
+ import secrets
+ import shlex
++import shutil
+ import stat
+ import subprocess
+ import sys
++import tempfile
+ import time
+-from collections.abc import Callable
+-from contextlib import nullcontext, suppress
++from collections.abc import Callable, Iterator
++from contextlib import contextmanager, nullcontext, suppress
+ from datetime import UTC, datetime
+ from pathlib import Path
+ from typing import Any
+@@ -49,6 +51,7 @@ from .git_ops import (
+     realpath_in_repo,
+     repo_root,
+     run_git,
++    system_binary,
+     unstorable_error,
+     unstorable_in_tree,
+     untracked_placeholder_test,
+@@ -609,37 +612,62 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
+     return EXIT_OK
+ 
+ 
+-def _handle_verify(args: argparse.Namespace) -> int:
+-    root = repo_root(args.repo)
+-    receipt_file = realpath_in_repo(root, args.receipt)
+-    receipt_rel = _state_rel(root, args.receipt)
+-    if (root / receipt_rel).is_symlink():  # refuse before running anything; the writer re-checks
+-        raise LcbError(
+-            f"{receipt_rel} is a symlink; lcb never writes its state through one. Next: remove the link with "
+-            "`lcb.py scope release` or ask a human, then run `verify` again.",
+-            EXIT_POLICY_FAIL,
+-            code="invalid_path",
+-            details={"path": receipt_rel},
+-        )
+-    # Validate --scope path safety if passed; scope does not have to exist for standalone verify.
+-    realpath_in_repo(root, args.scope)
++# `run resume`'s own verification (P8.U2) runs in a Bubblewrap namespace: the whole file system read-only, a private
++# tmpfs for TMPDIR and the byte-code and tool caches, no network, its own PID namespace, gone with lcb.
++_NAMESPACE_CACHES = (("PYTHONPYCACHEPREFIX", "pycache"), ("RUFF_CACHE_DIR", "ruff-cache"), ("MYPY_CACHE_DIR", "mypy-cache"))
+ 
+-    reply = None
+-    if getattr(args, "reply_stdin", False):
+-        try:
+-            reply = sys.stdin.buffer.read().decode("utf-8")
+-        except UnicodeDecodeError as exc:
+-            raise LcbError("Expected a UTF-8 reply on stdin.", EXIT_CLI_ERROR, code="invalid_reply") from exc
+-    cmd_list = list(args.cmd or [])
+-    if cmd_list and cmd_list[0] == "--":
+-        cmd_list = cmd_list[1:]
+-    if not cmd_list:
+-        raise LcbError(
+-            "Missing verification command after `--`",
+-            EXIT_CLI_ERROR,
+-            code="missing_cmd",
+-        )
+ 
++def _isolation_unavailable(why: str) -> LcbError:
++    return LcbError(
++        f"lcb runs the verification itself in a Bubblewrap namespace before it integrates a wave, and {why}. "
++        "Next: run `run resume` on a host where `bwrap` can create a user namespace, or ask a human.",
++        EXIT_POLICY_FAIL,
++        code="isolation_unavailable",
++    )
++
++
++def _host_namespace(root: Path, argv: list[str], private: str) -> list[str]:
++    bwrap = system_binary("bwrap")
++    if bwrap is None:
++        raise _isolation_unavailable("`bwrap` is not installed")
++    command = [bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--ro-bind", "/", "/",
++               "--dev", "/dev", "--proc", "/proc", "--tmpfs", private, "--chdir", str(root), "--"]
++    probe = subprocess.run([*command, "true"], capture_output=True, check=False)
++    if probe.returncode:
++        why = probe.stderr.decode(errors="replace").strip()[:200]
++        raise _isolation_unavailable(f"`bwrap` cannot create the namespace here ({why})")
++    return [*command, *argv]
++
++
++@contextmanager
++def _namespace_tmp(env: dict[str, str]) -> Iterator[str]:
++    """An empty host directory that the namespace covers with its own tmpfs; yields the byte-code directory. TMPDIR
++    and the caches point into it, so nothing outside the namespace can see or change what the run writes there."""
++    private = Path(tempfile.mkdtemp(prefix="lcb-namespace-")).resolve()
++    try:
++        env["TMPDIR"] = str(private)
++        env.update({key: str(private / name) for key, name in _NAMESPACE_CACHES})
++        yield str(private / "pycache")
++    finally:
++        shutil.rmtree(private, ignore_errors=True)
++
++
++@contextmanager
++def _unlinked_report() -> Iterator[Path]:
++    """A report file with no name on any file system, passed to pytest as `/proc/self/fd/<n>`: no other process
++    can find or replace it. Code the run loads can still write it (`docs/FOLLOWUPS.md` line 21)."""
++    with tempfile.TemporaryFile() as report:
++        yield Path(f"/proc/self/fd/{report.fileno()}")
++
++
++def run_verification(
++    root: Path, cmd_list: list[str], *, reply: str | None = None, allow_tree_mutation: bool = False,
++    isolated: bool = False,
++) -> tuple[dict[str, Any], bool]:
++    """Run `cmd_list` as `verify` does and return its receipt and whether it is an empty oracle; write nothing.
++
++    `isolated` runs it in `_host_namespace` (`run resume`'s own verification, P8.U2): TMPDIR, byte-code and tool
++    caches live in the namespace's private tmpfs, and pytest writes its JUnit report into a file with no name."""
+     # The policy comes from git: the active scope's base_ref, else HEAD (unreadable scope -> HEAD).
+     active_scope = read_active_scope(root)
+     ref = policy_ref(active_scope or None)
+@@ -675,13 +703,18 @@ def _handle_verify(args: argparse.Namespace) -> int:
+     tests_executed: int | None = None
+     report_error: str | None = None
+     # Every runner gets a fresh bytecode directory outside the tree; only pytest also gets a report directory.
+-    with _fresh_pycache(root, run_env) as pycache, fresh_report_path(root) if is_pytest else nullcontext() as report:
++    caches = _namespace_tmp(run_env) if isolated else _fresh_pycache(root, run_env)
++    reports = (_unlinked_report() if isolated else fresh_report_path(root)) if is_pytest else nullcontext()
++    with caches as pycache, reports as report:
+         run_argv = _pycache_argv(
+             with_pytest_flags(cmd_list, report_args(report)) if report is not None else cmd_list, pycache
+         )
++        if isolated:
++            run_argv = _host_namespace(root, run_argv, run_env["TMPDIR"])
+         try:
+             proc = subprocess.run(
+                 run_argv,
++                pass_fds=(int(report.name),) if isolated and report is not None else (),  # /proc/self/fd/<n>
+                 cwd=str(root),
+                 env=run_env,
+                 input=reply,
+@@ -714,7 +747,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
+     finished_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+     post_tree_hash = compute_tree_hash(root, exclude_lcb=True)
+     tree_mutated = post_tree_hash != pre_tree_hash
+-    passed = (proc.returncode == 0) and (not tree_mutated or bool(args.allow_tree_mutation))
++    passed = (proc.returncode == 0) and (not tree_mutated or allow_tree_mutation)
+ 
+     # Empty oracle: a recognized runner that exits 0 without executing a test proves nothing.
+     # A missing or unreadable report fails closed (and is an empty oracle when the command exited 0).
+@@ -746,7 +779,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
+         "pre_tree_hash": pre_tree_hash,
+         "post_tree_hash": post_tree_hash,
+         "tree_mutated": bool(tree_mutated),
+-        "allow_tree_mutation": bool(args.allow_tree_mutation),
++        "allow_tree_mutation": allow_tree_mutation,
+         "head_sha": current_head,
+         "cwd": str(root),
+         "started_at": started_at,
+@@ -757,9 +790,47 @@ def _handle_verify(args: argparse.Namespace) -> int:
+         "env_removed": env_removed,
+         "output_tail": output_tail,
+     }
+-
+     if reply is not None:
+         receipt["stdin_sha256"] = hashlib.sha256(reply.encode()).hexdigest()
++    return receipt, empty_oracle
++
++
++def _handle_verify(args: argparse.Namespace) -> int:
++    root = repo_root(args.repo)
++    receipt_file = realpath_in_repo(root, args.receipt)
++    receipt_rel = _state_rel(root, args.receipt)
++    if (root / receipt_rel).is_symlink():  # refuse before running anything; the writer re-checks
++        raise LcbError(
++            f"{receipt_rel} is a symlink; lcb never writes its state through one. Next: remove the link with "
++            "`lcb.py scope release` or ask a human, then run `verify` again.",
++            EXIT_POLICY_FAIL,
++            code="invalid_path",
++            details={"path": receipt_rel},
++        )
++    # Validate --scope path safety if passed; scope does not have to exist for standalone verify.
++    realpath_in_repo(root, args.scope)
++
++    reply = None
++    if getattr(args, "reply_stdin", False):
++        try:
++            reply = sys.stdin.buffer.read().decode("utf-8")
++        except UnicodeDecodeError as exc:
++            raise LcbError("Expected a UTF-8 reply on stdin.", EXIT_CLI_ERROR, code="invalid_reply") from exc
++    cmd_list = list(args.cmd or [])
++    if cmd_list and cmd_list[0] == "--":
++        cmd_list = cmd_list[1:]
++    if not cmd_list:
++        raise LcbError(
++            "Missing verification command after `--`",
++            EXIT_CLI_ERROR,
++            code="missing_cmd",
++        )
++
++    receipt, empty_oracle = run_verification(
++        root, cmd_list, reply=reply, allow_tree_mutation=bool(args.allow_tree_mutation)
++    )
++    tests_executed, report_error = receipt["tests_executed"], receipt["test_report_error"]
++    output_tail, is_unittest = receipt["output_tail"], is_unittest_command(cmd_list)
+     crash_point("verify-before-receipt")
+     write_state_file(root, receipt_rel, json.dumps(receipt, indent=2) + "\n")
+ 
+@@ -797,12 +868,12 @@ def _handle_verify(args: argparse.Namespace) -> int:
+         )
+ 
+     payload = {
+-        "ok": passed,
++        "ok": receipt["passed"],
+         "receipt_path": _rel_display(root, receipt_file),
+         **receipt,
+     }
+     json_emit(payload, pretty=bool(getattr(args, "pretty", False)))
+-    return EXIT_OK if passed else EXIT_POLICY_FAIL
++    return EXIT_OK if receipt["passed"] else EXIT_POLICY_FAIL
+ 
+ 
+ def _evaluate_guard(
+diff --git a/scripts/lib/run.py b/scripts/lib/run.py
+index 2bc9f11..06aa1eb 100644
+--- a/scripts/lib/run.py
++++ b/scripts/lib/run.py
+@@ -32,7 +32,7 @@ from .git_ops import (
+     run_git,
+     trusted_ref,
+ )
+-from .guard import _evaluate_guard
++from .guard import _evaluate_guard, run_verification
+ from .policy import read_policy_at, require_verify_command
+ from .sandbox import _SAFE_PATH_RE, lcb_prefix, lcb_script
+ from .triage import read_active_scope
+@@ -49,6 +49,11 @@ def _digest(value: Any) -> str:
+     return hashlib.sha256(_encoded(value).encode()).hexdigest()
+ 
+ 
++def receipt_digest(receipt: dict) -> str:
++    """The digest of the receipt file `verify` writes for `receipt` (`json.dumps(receipt, indent=2)` and a newline)."""
++    return hashlib.sha256((json.dumps(receipt, indent=2) + "\n").encode()).hexdigest()
++
++
+ def _error(code: str, message: str) -> LcbError:
+     return LcbError(message, EXIT_POLICY_FAIL, code=code)
+ 
+@@ -238,8 +243,11 @@ def _commit_matches(root: Path, head: str, parent: str | None, token: str) -> bo
+     return message.rstrip("\n").split("\n") == [parent or "", token]
+ 
+ 
+-def _next(root, state, head, branch, tree):
+-    """Describe one permissible transition, without changing the journal or the working tree."""
++def _next(root, state, head, branch, tree, receipt=None):
++    """Describe one permissible transition, without changing the journal or the working tree.
++
++    `receipt` is one lcb produced in this process (P8.U2); without it the worktree's receipt file is read, which
++    is only a hint of when to try: it never integrates a wave by itself."""
+     tip = state["integrated_sha"]
+     if branch != state["branch"]:
+         return {"action": "stop", "reason": "branch_changed"}
+@@ -306,7 +314,7 @@ def _next(root, state, head, branch, tree):
+             return {"action": "dispatch", "task": task["id"]}
+         if hosted_build:
+             return {"action": "land" if claim.get("candidate") else "check_candidate", "task": task["id"]}
+-    receipt, digest = _receipt(root)
++    receipt, digest = (receipt, receipt_digest(receipt)) if receipt is not None else _receipt(root)
+     if (
+         not receipt
+         or (
+@@ -350,6 +358,29 @@ def _next(root, state, head, branch, tree):
+     }
+ 
+ 
++def _verify_on_host(root: Path, state: dict, step: dict, ref: str, retry: str | None, hosted: bool) -> dict:
++    """Run the task's pinned verification in lcb's own namespace and return its receipt (P8.U2). A journal this
++    process cannot write is refused first, so nothing runs for a write that would be denied."""
++    denied = ref_write_denied(root, ref)
++    if denied:
++        raise JournalDenied(denied, retry, host_shell=hosted)
++    task = next(task for task in state["plan"]["tasks"] if task["id"] == step["task"])
++    reply = state["claim"]["attempts"][-1]["text"] if "opencode" in state["plan"] else None
++    return run_verification(root, task["verify"], reply=reply, isolated=True)[0]
++
++
++def _host_verification_failed(task: str, receipt: dict) -> LcbError:
++    return LcbError(
++        f"lcb ran `{shlex.join(receipt['cmd'])}` itself before integrating {task}, and it did not pass for this "
++        "commit (exit code, test count or tree in `details.host_receipt`). The wave is not integrated and the "
++        "journal is unchanged. Next: fix and commit, run `verify` again, then `run resume`; if `verify` passes "
++        "and this does not, stop and ask a human.",
++        EXIT_POLICY_FAIL,
++        code="host_verification_failed",
++        details={"task": task, "host_receipt": receipt},
++    )
++
++
+ def _status(step: dict, state: dict) -> str:
+     """The roadmap's run status, derived from the next step and the state each time; never stored."""
+     if step["action"] == "done":
+@@ -361,7 +392,7 @@ def _status(step: dict, state: dict) -> str:
+     return "partial" if state["completed"] else "failed"
+ 
+ 
+-def transition(args: argparse.Namespace, *, plan_data=None):
++def transition(args: argparse.Namespace, *, plan_data=None, host_receipt=None):
+     root = repo_root(args.repo)
+     if not ID.fullmatch(args.id):
+         raise LcbError("Invalid run ID.", EXIT_CLI_ERROR, code="invalid_run_id")
+@@ -409,7 +440,7 @@ def transition(args: argparse.Namespace, *, plan_data=None):
+         if state.get("schema_version") != VERSION:
+             raise _error("unsupported_run_version", "Unsupported run state version.")
+     tree = compute_tree_hash(root)
+-    step = _next(root, state, head, branch, tree)
++    step = _next(root, state, head, branch, tree, receipt=host_receipt)
+     # The command that repeats this one, computed before the step changes the state: a denied write names it.
+     # A manual verification is not one (`verify` stays in the sandbox): then it is `run resume --id` itself.
+     retry, hosted = None, "opencode" in state["plan"]
+@@ -437,19 +468,26 @@ def transition(args: argparse.Namespace, *, plan_data=None):
+             state["remaining_budget"] -= 1
+             event = "claimed"
+         elif step["action"] == "integrate":
+-            state["completed"][step["task"]] = {
+-                "commit": head,
+-                "tree_hash": step["tree_hash"],
+-                "receipt_sha256": step["receipt_sha256"],
+-                "verification": step["verification"],
+-                "worker": claim["worker"],
+-                "token": claim["token"],
+-            }
+-            if "attempts" in claim:
+-                state["completed"][step["task"]]["attempts"] = claim["attempts"]
+-            state["integrated_sha"] = head
+-            state["claim"] = None
+-            event = "integrated"
++            if host_receipt is None:
++                # The worktree's receipt only said when to try: integrate on a verification this process ran.
++                host_receipt = _verify_on_host(root, state, step, ref, retry, hosted)
++                step = _next(root, state, head, branch, tree, receipt=host_receipt)
++                if step["action"] == "verify":
++                    raise _host_verification_failed(step["task"], host_receipt)
++            if step["action"] == "integrate":
++                state["completed"][step["task"]] = {
++                    "commit": head,
++                    "tree_hash": step["tree_hash"],
++                    "receipt_sha256": step["receipt_sha256"],
++                    "verification": step["verification"],
++                    "worker": claim["worker"],
++                    "token": claim["token"],
++                }
++                if "attempts" in claim:
++                    state["completed"][step["task"]]["attempts"] = claim["attempts"]
++                state["integrated_sha"] = head
++                state["claim"] = None
++                event = "integrated"
+         elif claim and args.worker and args.worker != claim["worker"] and step["action"] in ("commit", "verify"):
+             step = {"action": "wait", "worker": claim["worker"], "task": claim["task"]}
+         if event in ("claimed", "integrated"):
+@@ -462,7 +500,7 @@ def transition(args: argparse.Namespace, *, plan_data=None):
+             _save(root, ref, old, state, branch, head)
+         except JournalDenied as exc:
+             raise JournalDenied(exc.reason, retry, host_shell=hosted) from None
+-    return {
++    result = {
+         "ok": step["action"] != "stop",
+         "status": _status(step, state),
+         "reason": reason,
+@@ -475,6 +513,9 @@ def transition(args: argparse.Namespace, *, plan_data=None):
+         "journal_ref": ref,
+         "integration_revision": ref + "^1" if state["integrated_sha"] else None,
+     }
++    if event == "integrated":
++        result["host_receipt"] = host_receipt  # never stored: `receipt_sha256` is `receipt_digest` of it
++    return result
+ 
+ 
+ def _handle(args: argparse.Namespace) -> int:
