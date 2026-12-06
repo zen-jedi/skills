@@ -1,0 +1,356 @@
+"""`run resume`'s own verification (P8.U2): the Bubblewrap namespace a verifier runs in, and lcb's own
+`review check`, which is re-read rather than run. `guard.run_verification` calls `prepare_isolated` and
+`replay_review_check`; the receipt is built there as for `verify`."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import io
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, redirect_stdout, suppress
+from pathlib import Path
+from typing import Any
+
+from .ci_guard import _PYTEST_ENV_OVERRIDES
+from .git_ops import EXIT_MISSING_BINARY, EXIT_POLICY_FAIL, LcbError, git_dirs, json_emit, system_binary
+
+# `run resume`'s own verification (P8.U2) runs in a Bubblewrap namespace that sees nothing of the host by default:
+# these system trees and /etc entries, the checkout, its git dirs and the verifier's own Python installation, all
+# read-only; a private tmpfs at /tmp; fresh /dev and /proc; no network, IPC or host PID; an allowlisted environment.
+_NS_TMP = "/tmp"
+_NS_SYSTEM = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32")
+_NS_ETC = ("alternatives", "ca-certificates", "group", "hosts", "ld.so.cache", "ld.so.conf", "ld.so.conf.d",
+           "localtime", "nsswitch.conf", "passwd", "pki", "ssl")
+_NS_ENV = ("PATH", "LANG", "LANGUAGE", "TZ")  # and every LC_* variable
+_NS_CACHES = {"PYTHONPYCACHEPREFIX": "/tmp/lcb-pycache", "RUFF_CACHE_DIR": "/tmp/lcb-ruff-cache",
+              "MYPY_CACHE_DIR": "/tmp/lcb-mypy-cache"}
+
+
+def _isolation_unavailable(why: str) -> LcbError:
+    return LcbError(
+        f"lcb runs the verification itself in a Bubblewrap namespace before it integrates a wave, and {why}. "
+        "Next: run `run resume` on a host where `bwrap` can create a user namespace, or ask a human.",
+        EXIT_POLICY_FAIL,
+        code="isolation_unavailable",
+    )
+
+
+def _allowed_env(run_env: dict[str, str], **fixed: str) -> dict[str, str]:
+    """The environment a host verification gets: `_NS_ENV` and `LC_*` from lcb's, the pytest variables emptied,
+    then `fixed`. Everything else (tokens, sockets' addresses, PYTHONPATH, ...) is dropped."""
+    env = {k: v for k, v in run_env.items() if k in _NS_ENV or k.startswith("LC_")}
+    env.update(dict.fromkeys(_PYTEST_ENV_OVERRIDES, ""))
+    env.update(fixed)
+    return env
+
+
+def _verifier_executable(root: Path, cmd: list[str], path: str | None) -> Path:
+    """argv[0] as the namespace will run it, resolved on the host first so a missing one is `missing_binary`."""
+    name = cmd[0]
+    if "/" in name:
+        candidate = Path(name) if os.path.isabs(name) else root / name
+        found = str(candidate) if candidate.is_file() and os.access(candidate, os.X_OK) else None
+    else:
+        found = shutil.which(name, path=path)
+    if found is None:
+        raise LcbError(f"Verification executable not found: {name}", EXIT_MISSING_BINARY, code="missing_binary",
+                       details={"executable": name, "cmd": cmd})
+    return Path(os.path.abspath(found))
+
+
+_PYTHON_NAME = re.compile(r"python3(\.\d+)?")
+
+
+def _home_dirs() -> set[Path]:
+    homes = {Path(os.path.expanduser("~")).resolve()}
+    with suppress(KeyError, ImportError):
+        import pwd
+
+        homes.add(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve())
+    return homes
+
+
+def _under_home(path: Path) -> bool:
+    return any(path == h or h in path.parents for h in _home_dirs())
+
+
+def _python_trees(executable: Path) -> list[Path]:
+    """The installation a Python interpreter needs, taken from the executable alone and never from a file in it:
+    the directory two levels above it as named, when that holds `pyvenv.cfg` (a virtualenv; the file is not read),
+    and two levels above the file it resolves to, when that holds `lib/python3*`. Nothing for any other program,
+    and never `/`, a home directory or a directory above one."""
+    if not _PYTHON_NAME.fullmatch(executable.resolve().name):
+        return []
+    venv, installed = executable.parent.parent, executable.resolve().parent.parent
+    trees = [venv] if (venv / "pyvenv.cfg").is_file() else []
+    if any((installed / "lib").glob("python3*")):
+        trees.append(installed)
+    homes = _home_dirs()
+    # Compared resolved: a virtualenv reached through a link into a home directory is not bound either.
+    return [t for t in dict.fromkeys(trees)
+            if t.resolve() != Path("/") and not any(t.resolve() == h or t.resolve() in h.parents for h in homes)]
+
+
+def _host_namespace(root: Path, argv: list[str], env: dict[str, str],
+                    extra: tuple[tuple[Path, Path], ...] = ()) -> list[str]:
+    """The bwrap argv for `argv` (whose argv[0] is already absolute); probes the namespace with a no-op first.
+    `extra` is (host path, path inside) pairs bound read-only on top: lcb's own review's (`_own_review`)."""
+    bwrap = system_binary("bwrap")
+    if bwrap is None:
+        raise _isolation_unavailable("`bwrap` is not installed")
+    command = [bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+               "--dev", "/dev", "--proc", "/proc", "--tmpfs", _NS_TMP]
+    covered = [Path(t) for t in _NS_SYSTEM]
+    for tree in _NS_SYSTEM:
+        if os.path.islink(tree):
+            command.extend(["--symlink", os.readlink(tree), tree])
+        elif os.path.isdir(tree):
+            command.extend(["--ro-bind", tree, tree])
+    for name in _NS_ETC:
+        entry = os.path.join("/etc", name)
+        if os.path.islink(entry):  # a link into /run stays dangling: /run is not there
+            command.extend(["--symlink", os.readlink(entry), entry])
+        elif os.path.exists(entry):
+            command.extend(["--ro-bind", entry, entry])
+    executable = Path(argv[0])
+    binds = [root, *(git_dirs(root) or ())[1:], *_python_trees(executable)]
+    for path in dict.fromkeys(Path(p) for p in binds):
+        if not any(path == c or c in path.parents for c in covered):
+            command.extend(["--ro-bind", str(path), str(path)])
+            covered.append(path)
+    if not any(c in executable.parents for c in covered):
+        command.extend(["--ro-bind", str(executable), str(executable)])
+    for source, inside in extra:
+        command.extend(["--ro-bind", str(source), str(inside)])
+    command.extend(["--chdir", str(root)])
+    # The probe: a no-op in the same namespace, with no variable at all and stdin closed.
+    no_op = "/usr/bin/true" if os.path.exists("/usr/bin/true") else "/bin/true"
+    probe = subprocess.run([*command, "--", no_op], env={}, stdin=subprocess.DEVNULL, capture_output=True,
+                           check=False)
+    if probe.returncode:
+        why = probe.stderr.decode(errors="replace").strip()[:200]
+        raise _isolation_unavailable(f"`bwrap` cannot create the namespace here ({why})")
+    for key, value in env.items():
+        command.extend(["--setenv", key, value])
+    return [*command, "--", *argv]
+
+
+_LCB_ROOT = Path(__file__).resolve().parents[2]
+_LCB_SCRIPT = _LCB_ROOT / "scripts" / "lcb.py"
+_MAX_REVIEW_INPUT = 16 << 20
+
+
+def _lcb_parser() -> argparse.ArgumentParser:
+    """scripts/lcb.py's own parser (the module already loaded, as `__main__` or `lcb`, else loaded from its file):
+    a command is judged as lcb itself would parse it, never by token positions."""
+    for name in ("__main__", "lcb"):
+        module = sys.modules.get(name)
+        file = getattr(module, "__file__", None)
+        if file and Path(file).resolve() == _LCB_SCRIPT and hasattr(module, "build_parser"):
+            return module.build_parser()
+    spec = importlib.util.spec_from_file_location("lcb", _LCB_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.build_parser()
+
+
+def _own_review(root: Path, cmd: list[str], executable: Path) -> argparse.Namespace | None:
+    """`cmd` parsed by lcb's own parser when it is lcb's own `review start` or `review check`: argv[0] is the
+    interpreter running lcb, argv[1] (against the checkout) is this lcb.py, and the effective `--repo`, at
+    whatever parser level it was given, is the checkout. None for anything else, which gets the plain namespace.
+    The argv still comes from the plan, so this grants no host process and no bind of a path the plan names."""
+    if len(cmd) < 2:
+        return None
+    script = Path(cmd[1]) if os.path.isabs(cmd[1]) else root / cmd[1]
+    try:
+        if not (os.path.samefile(executable, sys.executable) and os.path.samefile(script, _LCB_SCRIPT)):
+            return None
+    except OSError:
+        return None
+    from .sandbox import require_parsed_repo, require_single_repo
+
+    tail = cmd[2:]
+    try:
+        with redirect_stdout(io.StringIO()):  # `--help` must not print into lcb's own answer
+            require_single_repo(tail)
+            args = _lcb_parser().parse_args(tail)
+            require_parsed_repo(tail, str(getattr(args, "repo", ".")))
+    except (LcbError, SystemExit):
+        return None
+    if args.command != "review" or getattr(args, "operation", None) not in ("start", "check"):
+        return None
+    repo = Path(args.repo) if os.path.isabs(args.repo) else root / args.repo
+    return args if repo.resolve() == root.resolve() else None
+
+
+def _refused(what: str, why: str) -> LcbError:
+    """A review input lcb will not read. The message names the input and the rule, never a byte of the file."""
+    return LcbError(f"lcb did not read the review {what}: {why}.", EXIT_POLICY_FAIL, code="review_input_refused")
+
+
+def _pseudo_devices() -> set[int]:
+    return {os.stat(p).st_dev for p in ("/proc", "/sys") if os.path.isdir(p)}
+
+
+def _under_pseudo(canonical: str | Path) -> bool:
+    """A canonical path on or under /proc or /sys, whatever is mounted there (cgroup2 at /sys/fs/cgroup has a
+    device of its own, so `st_dev` alone does not see it)."""
+    return any(Path(canonical) == Path(p) or Path(p) in Path(canonical).parents for p in ("/proc", "/sys"))
+
+
+def _admit(fd: int, what: str) -> os.stat_result:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        raise _refused(what, "it is not a regular file")
+    if info.st_nlink != 1:
+        raise _refused(what, "it has more than one hard link")
+    if info.st_dev in _pseudo_devices():
+        raise _refused(what, "it is on or under /proc or /sys")
+    if info.st_size > _MAX_REVIEW_INPUT:
+        raise _refused(what, "it is larger than 16 MiB")
+    return info
+
+
+def _read_fd(fd: int) -> bytes:
+    chunks, size = [], 0
+    while size <= _MAX_REVIEW_INPUT and (chunk := os.read(fd, 1 << 20)):
+        chunks.append(chunk)
+        size += len(chunk)
+    if size > _MAX_REVIEW_INPUT:
+        raise OSError("larger than 16 MiB")
+    return b"".join(chunks)
+
+
+def _pinned_input(path: Path, what: str) -> bytes:
+    """The bytes of a review input (`review check` follows links to it): its resolved path, outside every home
+    directory, opened once without following a link there, admitted on the open fd (`_admit`), and confirmed
+    through /proc to be the inode at that path, then read through the same fd."""
+    real = Path(os.path.realpath(path))
+    if _under_home(real):
+        raise _refused(what, "it is in a home directory")
+    if _under_pseudo(real):  # before it is opened: nothing there is read
+        raise _refused(what, "it is on or under /proc or /sys")
+    try:
+        fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as exc:
+        raise _refused(what, f"it cannot be opened ({exc.strerror})") from None
+    try:
+        _admit(fd, what)
+        if os.readlink(f"/proc/self/fd/{fd}") != str(real):
+            raise _refused(what, "its path changed while lcb opened it")
+        try:
+            return _read_fd(fd)
+        except OSError:
+            raise _refused(what, "it grew past 16 MiB") from None
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _pinned_result(output: Path) -> Iterator[tuple[list[str], Callable[[str], bytes]]]:
+    """The entries of a published `review check` result and a reader for its JSON files, through one fd on the
+    directory (`review check` does not follow a link there): no link at it or in it is followed."""
+    if _under_pseudo(output):  # `output_location` resolved its parent; the last component is not a link
+        raise _refused("result", "it is on or under /proc or /sys")
+    try:
+        dirfd = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise LcbError(f"No published `review check` result at {output} ({exc.strerror}); lcb never produces "
+                       "a review during `run resume`.", EXIT_POLICY_FAIL, code="review_not_published") from None
+    try:
+        canonical = os.readlink(f"/proc/self/fd/{dirfd}")
+        if os.fstat(dirfd).st_dev in _pseudo_devices() or _under_pseudo(canonical):
+            raise _refused("result", "it is on or under /proc or /sys")
+        if _under_home(Path(canonical)):
+            raise _refused("result", "it is in a home directory")
+
+        def read(name: str) -> bytes:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dirfd)
+            try:
+                member = os.readlink(f"/proc/self/fd/{fd}")
+                if member != os.path.join(canonical, name) or _under_pseudo(member):
+                    raise _refused("result", "it is not the file in the result directory, or is under /proc or /sys")
+                _admit(fd, "result")
+                return _read_fd(fd)
+            except LcbError as exc:
+                raise OSError(str(exc)) from None  # `published_report` takes it as no complete result
+            finally:
+                os.close(fd)
+
+        yield os.listdir(dirfd), read
+    finally:
+        os.close(dirfd)
+
+
+def replay_review_check(root: Path, args: argparse.Namespace) -> subprocess.CompletedProcess[str]:
+    """lcb's own `review check`, as `run resume` verifies it: no process and no namespace. It only re-reads the
+    result the agent's `verify` published, with `findings`' own checks, through pinned reads; with no complete
+    published result it fails (`review_not_published`). The answer is what `review check` would print."""
+    from . import findings
+
+    out = io.StringIO()
+    try:
+        output = findings.output_location(args, root, root)
+        contract_raw = _pinned_input(args.contract if args.contract.is_absolute() else root / args.contract,
+                                     "contract")
+        try:
+            # Decoded here, as UTF-8 only: json's own detection would try UTF-16/32 and its errors name a byte.
+            contract_text = contract_raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raise _refused("contract", "it is not UTF-8 text") from None
+        try:
+            contract = findings.contract_from_bytes(contract_text)
+        except RecursionError:
+            raise _refused("contract", "it nests too deeply") from None
+        reviewer = _pinned_input(args.reviewer if args.reviewer.is_absolute() else root / args.reviewer,
+                                 "reviewer")
+        with _pinned_result(output) as (names, read):
+            report = findings.published_report(root, args.ref, names, read, contract, reviewer)
+        if report is None:
+            raise LcbError(f"No complete published `review check` result for this ref, contract and reviewer at "
+                           f"{output}; lcb never produces a review during `run resume`.", EXIT_POLICY_FAIL,
+                           code="review_not_published")
+        with redirect_stdout(out):
+            json_emit(report, pretty=bool(getattr(args, "pretty", False)))
+        code = 0
+    except LcbError as exc:
+        with redirect_stdout(out):
+            json_emit(exc.to_dict())
+        code = exc.exit_code
+    return subprocess.CompletedProcess(["review", "check"], code, out.getvalue(), "")
+
+
+@contextmanager
+def unlinked_report() -> Iterator[Path]:
+    """A report file with no name on any file system, passed to pytest as `/proc/self/fd/<n>`: no other process
+    can find or replace it. Code the run loads can still write it (`docs/FOLLOWUPS.md` line 21)."""
+    with tempfile.TemporaryFile() as report:
+        yield Path(f"/proc/self/fd/{report.fileno()}")
+
+
+NS_PYCACHE = _NS_CACHES["PYTHONPYCACHEPREFIX"]
+
+
+def prepare_isolated(root: Path, cmd: list[str], run_argv: list[str], run_env: dict[str, str], reply: str | None,
+                     report: Path | None) -> tuple[list[str], dict[str, Any], argparse.Namespace | None]:
+    """The argv and `subprocess.run` arguments for `run_argv` in the namespace, or, for lcb's own `review check`,
+    its parsed arguments to give `replay_review_check` instead. Only fds 0-2 and the report's reach the run;
+    stdin is the reply or /dev/null; the environment is `_allowed_env`'s."""
+    launch: dict[str, Any] = {"pass_fds": (int(report.name),) if report is not None else (),  # /proc/self/fd/<n>
+                              **({"input": reply} if reply is not None else {"stdin": subprocess.DEVNULL})}
+    executable = _verifier_executable(root, cmd, run_env.get("PATH"))
+    own = _own_review(root, cmd, executable)
+    if own is not None and own.operation == "check":
+        return run_argv, launch, own
+    env = _allowed_env(run_env, TMPDIR=_NS_TMP, HOME=_NS_TMP, **_NS_CACHES)
+    extra = ((_LCB_ROOT, _LCB_ROOT),) if own is not None else ()  # `review start`: lcb's tree
+    return _host_namespace(root, [str(executable), *run_argv[1:]], env, extra), {**launch, "env": {}}, None

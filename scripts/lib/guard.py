@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from . import host_verify
 from .approval import approved_targets, request_for_id, scope_request_id, verify_approval
 from .ci_guard import (
     _PYTEST_ENV_OVERRIDES,
@@ -609,37 +610,14 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _handle_verify(args: argparse.Namespace) -> int:
-    root = repo_root(args.repo)
-    receipt_file = realpath_in_repo(root, args.receipt)
-    receipt_rel = _state_rel(root, args.receipt)
-    if (root / receipt_rel).is_symlink():  # refuse before running anything; the writer re-checks
-        raise LcbError(
-            f"{receipt_rel} is a symlink; lcb never writes its state through one. Next: remove the link with "
-            "`lcb.py scope release` or ask a human, then run `verify` again.",
-            EXIT_POLICY_FAIL,
-            code="invalid_path",
-            details={"path": receipt_rel},
-        )
-    # Validate --scope path safety if passed; scope does not have to exist for standalone verify.
-    realpath_in_repo(root, args.scope)
+def run_verification(
+    root: Path, cmd_list: list[str], *, reply: str | None = None, allow_tree_mutation: bool = False,
+    isolated: bool = False,
+) -> tuple[dict[str, Any], bool]:
+    """Run `cmd_list` as `verify` does and return its receipt and whether it is an empty oracle; write nothing.
 
-    reply = None
-    if getattr(args, "reply_stdin", False):
-        try:
-            reply = sys.stdin.buffer.read().decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise LcbError("Expected a UTF-8 reply on stdin.", EXIT_CLI_ERROR, code="invalid_reply") from exc
-    cmd_list = list(args.cmd or [])
-    if cmd_list and cmd_list[0] == "--":
-        cmd_list = cmd_list[1:]
-    if not cmd_list:
-        raise LcbError(
-            "Missing verification command after `--`",
-            EXIT_CLI_ERROR,
-            code="missing_cmd",
-        )
-
+    `isolated` is `run resume`'s own verification (P8.U2, `host_verify`): the run is in its namespace and pytest
+    writes its JUnit report into a file with no name; lcb's own `review check` is re-read, never run."""
     # The policy comes from git: the active scope's base_ref, else HEAD (unreadable scope -> HEAD).
     active_scope = read_active_scope(root)
     ref = policy_ref(active_scope or None)
@@ -675,22 +653,27 @@ def _handle_verify(args: argparse.Namespace) -> int:
     tests_executed: int | None = None
     report_error: str | None = None
     # Every runner gets a fresh bytecode directory outside the tree; only pytest also gets a report directory.
-    with _fresh_pycache(root, run_env) as pycache, fresh_report_path(root) if is_pytest else nullcontext() as report:
+    caches = nullcontext(host_verify.NS_PYCACHE) if isolated else _fresh_pycache(root, run_env)
+    reports = (host_verify.unlinked_report() if isolated else fresh_report_path(root)) if is_pytest else nullcontext()
+    replay: argparse.Namespace | None = None  # lcb's own `review check`: re-read, never run
+    with caches as pycache, reports as report:
         run_argv = _pycache_argv(
             with_pytest_flags(cmd_list, report_args(report)) if report is not None else cmd_list, pycache
         )
+        launch: dict[str, Any] = {"env": run_env, "input": reply}
+        if isolated:
+            run_argv, launch, replay = host_verify.prepare_isolated(root, cmd_list, run_argv, run_env, reply, report)
         try:
-            proc = subprocess.run(
+            proc = host_verify.replay_review_check(root, replay) if replay is not None else subprocess.run(
                 run_argv,
                 cwd=str(root),
-                env=run_env,
-                input=reply,
                 shell=False,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 check=False,
+                **launch,
             )
         except FileNotFoundError as exc:
             raise LcbError(
@@ -714,7 +697,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
     finished_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     post_tree_hash = compute_tree_hash(root, exclude_lcb=True)
     tree_mutated = post_tree_hash != pre_tree_hash
-    passed = (proc.returncode == 0) and (not tree_mutated or bool(args.allow_tree_mutation))
+    passed = (proc.returncode == 0) and (not tree_mutated or allow_tree_mutation)
 
     # Empty oracle: a recognized runner that exits 0 without executing a test proves nothing.
     # A missing or unreadable report fails closed (and is an empty oracle when the command exited 0).
@@ -746,7 +729,7 @@ def _handle_verify(args: argparse.Namespace) -> int:
         "pre_tree_hash": pre_tree_hash,
         "post_tree_hash": post_tree_hash,
         "tree_mutated": bool(tree_mutated),
-        "allow_tree_mutation": bool(args.allow_tree_mutation),
+        "allow_tree_mutation": allow_tree_mutation,
         "head_sha": current_head,
         "cwd": str(root),
         "started_at": started_at,
@@ -757,9 +740,47 @@ def _handle_verify(args: argparse.Namespace) -> int:
         "env_removed": env_removed,
         "output_tail": output_tail,
     }
-
     if reply is not None:
         receipt["stdin_sha256"] = hashlib.sha256(reply.encode()).hexdigest()
+    return receipt, empty_oracle
+
+
+def _handle_verify(args: argparse.Namespace) -> int:
+    root = repo_root(args.repo)
+    receipt_file = realpath_in_repo(root, args.receipt)
+    receipt_rel = _state_rel(root, args.receipt)
+    if (root / receipt_rel).is_symlink():  # refuse before running anything; the writer re-checks
+        raise LcbError(
+            f"{receipt_rel} is a symlink; lcb never writes its state through one. Next: remove the link with "
+            "`lcb.py scope release` or ask a human, then run `verify` again.",
+            EXIT_POLICY_FAIL,
+            code="invalid_path",
+            details={"path": receipt_rel},
+        )
+    # Validate --scope path safety if passed; scope does not have to exist for standalone verify.
+    realpath_in_repo(root, args.scope)
+
+    reply = None
+    if getattr(args, "reply_stdin", False):
+        try:
+            reply = sys.stdin.buffer.read().decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise LcbError("Expected a UTF-8 reply on stdin.", EXIT_CLI_ERROR, code="invalid_reply") from exc
+    cmd_list = list(args.cmd or [])
+    if cmd_list and cmd_list[0] == "--":
+        cmd_list = cmd_list[1:]
+    if not cmd_list:
+        raise LcbError(
+            "Missing verification command after `--`",
+            EXIT_CLI_ERROR,
+            code="missing_cmd",
+        )
+
+    receipt, empty_oracle = run_verification(
+        root, cmd_list, reply=reply, allow_tree_mutation=bool(args.allow_tree_mutation)
+    )
+    tests_executed, report_error = receipt["tests_executed"], receipt["test_report_error"]
+    output_tail, is_unittest = receipt["output_tail"], is_unittest_command(cmd_list)
     crash_point("verify-before-receipt")
     write_state_file(root, receipt_rel, json.dumps(receipt, indent=2) + "\n")
 
@@ -797,12 +818,12 @@ def _handle_verify(args: argparse.Namespace) -> int:
         )
 
     payload = {
-        "ok": passed,
+        "ok": receipt["passed"],
         "receipt_path": _rel_display(root, receipt_file),
         **receipt,
     }
     json_emit(payload, pretty=bool(getattr(args, "pretty", False)))
-    return EXIT_OK if passed else EXIT_POLICY_FAIL
+    return EXIT_OK if receipt["passed"] else EXIT_POLICY_FAIL
 
 
 def _evaluate_guard(

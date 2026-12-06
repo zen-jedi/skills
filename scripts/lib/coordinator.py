@@ -16,7 +16,8 @@ from .git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_STOP_FOR_HUMAN, LcbError, cra
 
 
 def _verify_reply(root, run_id, task, attempt, lock_fd):
-    # The normal verifier enforces the pinned policy and binds stdin to its receipt.
+    """Its receipt when the reply passes, else None with the attempt updated. The normal verifier enforces the
+    pinned policy and binds stdin to its receipt; the drive integrates on this receipt, never on the file."""
     check = subprocess.run(
         [
             sys.executable,
@@ -46,16 +47,16 @@ def _verify_reply(root, run_id, task, attempt, lock_fd):
         verification = None
     if not isinstance(verification, dict):
         attempt.update(status="blocked", reason="verification_blocked")
-        return False
+        return None
     if check.returncode == 0 and verification.get("passed") is True:
-        return True
+        return {key: value for key, value in verification.items() if key not in ("ok", "receipt_path")}
     if verification.get("passed") is False and verification.get("tree_mutated") is False:
         attempt.update(status="rejected", reason="reply_rejected", verification=verification)
     else:
         attempt.update(
             status="blocked", reason=verification.get("code", "verification_blocked"), verification=verification
         )
-    return False
+    return None
 
 
 def _receive(server, root, attempt, deadline):
@@ -117,11 +118,9 @@ def _drive(args, root, lock_fd):
             state["claim"]["attempts"][-1]["last_wait"] = result["reason"]
             run._save(root, ref, old, state, state["branch"], state["integrated_sha"])
             return result
-        if action in ("claim", "integrate"):
-            resume_args.token = state["claim"]["token"] if action == "integrate" else None
+        if action == "claim":
+            resume_args.token = None
             run.transition(resume_args)
-            if action == "integrate":
-                crash_point("opencode-after-integration")
             continue
         task = next(t for t in plan["tasks"] if t["id"] == step["task"])
         attempts = state["claim"].setdefault("attempts", [])
@@ -168,8 +167,14 @@ def _drive(args, root, lock_fd):
             run._save(root, ref, old, state, state["branch"], state["integrated_sha"])
             crash_point("opencode-after-integration")
             continue
-        elif action == "verify":
-            if _verify_reply(root, args.id, task, attempts[-1], lock_fd):
+        elif action in ("verify", "integrate"):
+            # `integrate` here means only that the receipt file says pass: verify again, then integrate on that.
+            receipt = _verify_reply(root, args.id, task, attempts[-1], lock_fd)
+            if receipt is not None:
+                resume_args.token = state["claim"]["token"]
+                if run.transition(resume_args, host_receipt=receipt)["next"]["action"] == "verify":
+                    raise run._host_verification_failed(task["id"], receipt)  # HEAD or tree moved meanwhile
+                crash_point("opencode-after-integration")
                 continue
         else:
             raise run._error("unexpected_host_step", f"Cannot drive {action}.")

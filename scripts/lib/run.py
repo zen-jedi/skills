@@ -32,7 +32,7 @@ from .git_ops import (
     run_git,
     trusted_ref,
 )
-from .guard import _evaluate_guard
+from .guard import _evaluate_guard, run_verification
 from .policy import read_policy_at, require_verify_command
 from .sandbox import _SAFE_PATH_RE, lcb_prefix, lcb_script
 from .triage import read_active_scope
@@ -47,6 +47,11 @@ def _encoded(value: Any) -> str:
 
 def _digest(value: Any) -> str:
     return hashlib.sha256(_encoded(value).encode()).hexdigest()
+
+
+def receipt_digest(receipt: dict) -> str:
+    """The digest of the receipt file `verify` writes for `receipt` (`json.dumps(receipt, indent=2)` and a newline)."""
+    return hashlib.sha256((json.dumps(receipt, indent=2) + "\n").encode()).hexdigest()
 
 
 def _error(code: str, message: str) -> LcbError:
@@ -317,8 +322,11 @@ def _commit_matches(root: Path, head: str, parent: str | None, token: str) -> bo
     return message.rstrip("\n").split("\n") == [parent or "", token]
 
 
-def _next(root, state, head, branch, tree):
-    """Describe one permissible transition, without changing the journal or the working tree."""
+def _next(root, state, head, branch, tree, receipt=None):
+    """Describe one permissible transition, without changing the journal or the working tree.
+
+    `receipt` is one lcb produced in this process (P8.U2); without it the worktree's receipt file is read, which
+    is only a hint of when to try: it never integrates a wave by itself."""
     tip = state["integrated_sha"]
     if branch != state["branch"]:
         return {"action": "stop", "reason": "branch_changed"}
@@ -385,7 +393,7 @@ def _next(root, state, head, branch, tree):
             return {"action": "dispatch", "task": task["id"]}
         if hosted_build:
             return {"action": "land" if claim.get("candidate") else "check_candidate", "task": task["id"]}
-    receipt, digest = _receipt(root)
+    receipt, digest = (receipt, receipt_digest(receipt)) if receipt is not None else _receipt(root)
     if (
         not receipt
         or (
@@ -429,6 +437,29 @@ def _next(root, state, head, branch, tree):
     }
 
 
+def _verify_on_host(root: Path, state: dict, step: dict, ref: str, retry: str | None, hosted: bool) -> dict:
+    """Run the task's pinned verification in lcb's own namespace and return its receipt (P8.U2). A journal this
+    process cannot write is refused first, so nothing runs for a write that would be denied."""
+    denied = ref_write_denied(root, ref)
+    if denied:
+        raise JournalDenied(denied, retry, host_shell=hosted)
+    task = next(task for task in state["plan"]["tasks"] if task["id"] == step["task"])
+    reply = state["claim"]["attempts"][-1]["text"] if "opencode" in state["plan"] else None
+    return run_verification(root, task["verify"], reply=reply, isolated=True)[0]
+
+
+def _host_verification_failed(task: str, receipt: dict) -> LcbError:
+    return LcbError(
+        f"lcb ran `{shlex.join(receipt['cmd'])}` itself before integrating {task}, and it did not pass for this "
+        "commit (exit code, test count or tree in `details.host_receipt`). The wave is not integrated and the "
+        "journal is unchanged. Next: fix and commit, run `verify` again, then `run resume`; if `verify` passes "
+        "and this does not, stop and ask a human.",
+        EXIT_POLICY_FAIL,
+        code="host_verification_failed",
+        details={"task": task, "host_receipt": receipt},
+    )
+
+
 def _status(step: dict, state: dict) -> str:
     """The roadmap's run status, derived from the next step and the state each time; never stored."""
     if step["action"] == "done":
@@ -440,7 +471,7 @@ def _status(step: dict, state: dict) -> str:
     return "partial" if state["completed"] else "failed"
 
 
-def transition(args: argparse.Namespace, *, plan_data=None):
+def transition(args: argparse.Namespace, *, plan_data=None, host_receipt=None):
     root = repo_root(args.repo)
     if not ID.fullmatch(args.id):
         raise LcbError("Invalid run ID.", EXIT_CLI_ERROR, code="invalid_run_id")
@@ -491,7 +522,7 @@ def transition(args: argparse.Namespace, *, plan_data=None):
             raise LcbError("No run with this ID in this worktree.", EXIT_CLI_ERROR, code="run_not_found")
         state = _load(root, args.id, ref, old)
     tree = compute_tree_hash(root)
-    step = _next(root, state, head, branch, tree)
+    step = _next(root, state, head, branch, tree, receipt=host_receipt)
     # The command that repeats this one, computed before the step changes the state: a denied write names it.
     # A manual verification is not one (`verify` stays in the sandbox): then it is `run resume --id` itself.
     retry, hosted = None, "opencode" in state["plan"]
@@ -519,19 +550,26 @@ def transition(args: argparse.Namespace, *, plan_data=None):
             state["remaining_budget"] -= 1
             event = "claimed"
         elif step["action"] == "integrate":
-            state["completed"][step["task"]] = {
-                "commit": head,
-                "tree_hash": step["tree_hash"],
-                "receipt_sha256": step["receipt_sha256"],
-                "verification": step["verification"],
-                "worker": claim["worker"],
-                "token": claim["token"],
-            }
-            if "attempts" in claim:
-                state["completed"][step["task"]]["attempts"] = claim["attempts"]
-            state["integrated_sha"] = head
-            state["claim"] = None
-            event = "integrated"
+            if host_receipt is None:
+                # The worktree's receipt only said when to try: integrate on a verification this process ran.
+                host_receipt = _verify_on_host(root, state, step, ref, retry, hosted)
+                step = _next(root, state, head, branch, tree, receipt=host_receipt)
+                if step["action"] == "verify":
+                    raise _host_verification_failed(claim["task"], host_receipt)
+            if step["action"] == "integrate":  # else a stop the guard gave now (`guard_blocked`): saved as one
+                state["completed"][step["task"]] = {
+                    "commit": head,
+                    "tree_hash": step["tree_hash"],
+                    "receipt_sha256": step["receipt_sha256"],
+                    "verification": step["verification"],
+                    "worker": claim["worker"],
+                    "token": claim["token"],
+                }
+                if "attempts" in claim:
+                    state["completed"][step["task"]]["attempts"] = claim["attempts"]
+                state["integrated_sha"] = head
+                state["claim"] = None
+                event = "integrated"
         elif claim and args.worker and args.worker != claim["worker"] and step["action"] in ("commit", "verify"):
             step = {"action": "wait", "worker": claim["worker"], "task": claim["task"]}
         if event in ("claimed", "integrated"):
@@ -544,7 +582,7 @@ def transition(args: argparse.Namespace, *, plan_data=None):
             _save(root, ref, old, state, branch, head)
         except JournalDenied as exc:
             raise JournalDenied(exc.reason, retry, host_shell=hosted) from None
-    return {
+    result = {
         "ok": step["action"] != "stop",
         "status": _status(step, state),
         "reason": reason,
@@ -557,6 +595,9 @@ def transition(args: argparse.Namespace, *, plan_data=None):
         "journal_ref": ref,
         "integration_revision": ref + "^1" if state["integrated_sha"] else None,
     }
+    if event == "integrated":
+        result["host_receipt"] = host_receipt  # never stored: `receipt_sha256` is `receipt_digest` of it
+    return result
 
 
 def _handle(args: argparse.Namespace) -> int:

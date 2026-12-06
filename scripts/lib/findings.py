@@ -30,7 +30,17 @@ def _equal(left, right):
 
 def _contract(path):
     try:
-        data = json.loads(path.read_bytes())
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise LcbError(f"Invalid review contract: {exc}", EXIT_CLI_ERROR, code="invalid_review_contract") from exc
+    return contract_from_bytes(raw)
+
+
+def contract_from_bytes(raw):
+    """The review contract in `raw` (bytes, or text already decoded), validated; `invalid_review_contract`
+    otherwise."""
+    try:
+        data = json.loads(raw)
         json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
         cases = data["cases"]
         if not isinstance(data["sha"], str) or not isinstance(cases, list) or not cases:
@@ -64,7 +74,7 @@ def _contract(path):
                 ):
                     raise ValueError("case needs argv and distinct expected and counterexample observations")
         return data
-    except (KeyError, TypeError, ValueError, OSError) as exc:
+    except (KeyError, TypeError, ValueError) as exc:
         raise LcbError(f"Invalid review contract: {exc}", EXIT_CLI_ERROR, code="invalid_review_contract") from exc
 
 
@@ -510,17 +520,31 @@ def _published(root, args, output, contract):
     A run that died after `review check` published its result retries the same argv; it must get that result
     back unchanged. A `partial` result, or one for other inputs, is neither reused nor replaced."""
     try:
-        if output.is_symlink() or not output.is_dir() or sorted(p.name for p in output.iterdir()) != _RESULT_FILES:
+        if output.is_symlink() or not output.is_dir():
             return None
-        report = json.loads((output / "report.json").read_bytes())
-        saved_contract = json.loads((output / "contract.json").read_bytes())
-        saved_reviewer = json.loads((output / "reviewer.json").read_bytes())
-        digest = hashlib.sha256(args.reviewer.read_bytes()).hexdigest()
+        names = [p.name for p in output.iterdir()]
+        reviewer = args.reviewer.read_bytes()
+    except OSError:
+        return None
+    return published_report(root, args.ref, names, lambda name: (output / name).read_bytes(), contract, reviewer)
+
+
+def published_report(root, ref, names, read, contract, reviewer):
+    """`_published`'s decision on what was read: `names` are the output directory's entries, `read(name)` returns
+    the bytes of one of its result files, `reviewer` is the reviewer adapter's bytes. `run resume` calls this too,
+    with its own pinned reads (P8.U2)."""
+    try:
+        if sorted(names) != _RESULT_FILES:
+            return None
+        report = json.loads(read("report.json"))
+        saved_contract = json.loads(read("contract.json"))
+        saved_reviewer = json.loads(read("reviewer.json"))
+        digest = hashlib.sha256(reviewer).hexdigest()
     except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(report, dict) or not isinstance(saved_reviewer, dict) or report.get("status") != "complete":
         return None
-    current = run_git(root, ["rev-parse", "--verify", "--end-of-options", args.ref + "^{commit}"])
+    current = run_git(root, ["rev-parse", "--verify", "--end-of-options", ref + "^{commit}"])
     if current.returncode or report.get("sha") != current.stdout.strip():
         return None
     if not _equal(saved_contract, contract) or saved_reviewer.get("adapter_sha256") != digest:
@@ -528,11 +552,12 @@ def _published(root, args, output, contract):
     return report
 
 
-def _check(args):
-    root = repo_root(args.repo)
+def output_location(args, root, cwd):
+    """Where `review check` reads or publishes its result: `args.output` against `cwd`, its parent resolved, its
+    last component kept; `invalid_review_options` when that is inside the checkout, or for a bad timeout."""
     # Resolve the parent only: a symlink (even a dangling one) at DIR itself must count as an existing DIR.
     # Never normalize `..` textually: `link/../x` names x next to link's target, as the kernel resolves it.
-    given = args.output if args.output.is_absolute() else Path.cwd() / args.output
+    given = args.output if args.output.is_absolute() else cwd / args.output
     if given.name in ("", ".", ".."):
         raise _invalid_options("Use an output directory path that ends in a new directory name")
     try:
@@ -542,6 +567,12 @@ def _check(args):
         raise _invalid_options("The output directory path cannot be resolved") from None
     if inside or not output.parent.is_dir() or not math.isfinite(args.timeout) or args.timeout <= 0:
         raise _invalid_options("Use an output directory outside the checkout and a positive finite timeout")
+    return output
+
+
+def _check(args):
+    root = repo_root(args.repo)
+    output = output_location(args, root, Path.cwd())
     contract = _contract(args.contract)
     if os.path.lexists(output):
         report = _published(root, args, output, contract)
