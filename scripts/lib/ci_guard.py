@@ -49,6 +49,7 @@ from .junit import (
 )
 from .policy import POLICY_PATH, read_policy_at
 from .triage import _matches_glob, _normalize_rel
+from .weakened_tests import audit_change
 
 
 def _resolve_commit_sha(root: Path, ref: str) -> str | None:
@@ -552,12 +553,23 @@ def _evaluate_ci_policy(root: Path, base_ref_override: str | None, run_verify: b
     """CI checks against the policy committed at the base: changed paths, then (optionally) the oracle."""
     base_sha, policy, violations = _ci_base(root, base_ref_override)
     out: dict[str, Any] = {"policy_ref": None, "violations": violations}
+    weakened: list[dict[str, Any]] = []
+    if base_sha is not None:
+        changed = _ci_changed_paths(root, base_sha)
+        locked = policy["locked_tests"] if policy is not None else []
+        # HEAD (what merges) and, where `_ci_changed_paths` counts an uncommitted tracked edit, the working-tree copy
+        # the oracle runs.
+        audit = audit_change(root, base_sha, changed, skip=lambda rel: any(_matches_glob(rel, p) for p in locked),
+                             snapshot="head_and_tracked_edits", tracked_edits=lambda: _ci_uncommitted_paths(root))
+        out["test_audit"] = audit.summary
+        weakened = audit.violations
     if policy is None or base_sha is None:
+        violations.extend(weakened)
         if run_verify:
             out["ci_commands"] = {"skipped": "no_policy"}
         return out
     out["policy_ref"] = base_sha
-    path_violations = _ci_policy_violations(_ci_changed_paths(root, base_sha), policy, base_ref_override or "HEAD~1")
+    path_violations = _ci_policy_violations(changed, policy, base_ref_override or "HEAD~1") + weakened
     # Tags are read here, before the first ci_commands entry runs the change's code.
     violations.extend(apply_ci_approval(root, base_sha, policy, path_violations, out, _ci_uncommitted_paths))
     if run_verify:

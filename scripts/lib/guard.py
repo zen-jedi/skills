@@ -106,6 +106,7 @@ from .triage import (
     tamper_next_step,
     write_scope,
 )
+from .weakened_tests import audit_change
 
 _WRITE_TOOLS = frozenset(
     {
@@ -951,6 +952,21 @@ def _evaluate_guard(
                 }
             )
 
+    # CI runs the same audit against its own base in `_evaluate_ci_policy`, where an approval can waive it.
+    audit_base = _resolve_commit_sha(root, str(effective_base_ref)) if effective_base_ref and mode != "ci" else None
+    audit = None
+    if audit_base is not None:
+        # Each mode vouches for what it hands on: a commit takes the index, a push takes HEAD, the rest the tree.
+        snapshot = {"pre-commit": "index", "pre-push": "head"}.get(mode, "working_tree")
+        audit = audit_change(
+            root,
+            audit_base,
+            changed_files,
+            skip=lambda rel: any(_matches_glob(rel, p) for p in locked_test_paths),
+            snapshot=snapshot,
+        )
+        violations.extend(audit.violations)
+
     test_files = [p for p in changed_files if is_test_path(p)]
     nontest_files = [p for p in changed_files if not is_test_path(p)]
     capped = [p for p in nontest_files if not (p == QUIRKS_REL and _quirks_exempt(root, scope))]
@@ -1005,6 +1021,8 @@ def _evaluate_guard(
         "scope_path": _rel_display(root, scope_file),
         "receipt_path": _rel_display(root, receipt_file) if receipt_file.is_file() else None,
     }
+    if audit is not None:
+        payload["test_audit"] = audit.summary
     return payload, (EXIT_OK if ok else EXIT_POLICY_FAIL)
 
 
@@ -1385,6 +1403,8 @@ _STOP_NEXT = {
     "locked_test_modified": "restore locked tests (`git checkout <locked base> -- <path>`) and fix the code instead",
     "nontest_file_cap_exceeded": "revert non-test files until the wave is within the cap; log the rest in QUIRKS.md",
     "dirty_working_tree": "commit or revert uncommitted changes before pushing",
+    "weakened_test": "restore the weakened test from the scope's base_ref (`git checkout <base_ref> -- <path>`) or "
+    "keep it at least as strong; a test that must go needs a human",
     "stale_or_missing_verify_receipt": "re-run `lcb.py verify -- <scope verification_cmd>` after your last edit",
 }
 

@@ -110,7 +110,7 @@
       ]
     },
     "approval_request": {
-      "$comment": "ci mode: present when policy_modified or protected_path_modified is reported (before any waiver).",
+      "$comment": "ci mode: present when policy_modified, protected_path_modified or weakened_test is reported (before any waiver).",
       "type": "object",
       "required": ["id", "message"],
       "properties": {
@@ -119,7 +119,7 @@
       }
     },
     "approval": {
-      "$comment": "ci mode: the tag signed by a base-policy approver that waived policy_modified and protected_path_modified.",
+      "$comment": "ci mode: the tag signed by a base-policy approver that waived policy_modified, protected_path_modified and weakened_test.",
       "type": "object",
       "required": ["tag", "id", "tag_object", "paths"],
       "properties": {
@@ -137,6 +137,32 @@
         "required": ["tag", "reason"],
         "properties": { "tag": { "type": "string" }, "reason": { "type": "string" } }
       }
+    },
+    "test_audit": {
+      "$comment": "Under a scope (base: the scope's base_ref) and in ci mode (base: --base-ref, else HEAD~1): the changed test files compared with their base copies for weakened_test, and those not compared.",
+      "type": "object",
+      "required": ["base", "snapshot", "checked", "not_checked"],
+      "properties": {
+        "base": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
+        "snapshot": {
+          "$comment": "The copy compared with the base: the index for pre-commit, HEAD for pre-push, for ci both HEAD and HEAD with the uncommitted tracked edits from the working tree (a weakening in either counts), the working tree otherwise.",
+          "enum": ["working_tree", "index", "head", "head_and_tracked_edits"]
+        },
+        "checked": { "type": "array", "items": { "type": "string" } },
+        "not_checked": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["path", "reason"],
+            "properties": {
+              "path": { "type": "string" },
+              "reason": { "enum": ["not_python", "syntax_error"] }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
     },
     "tests_executed": {
       "$comment": "ci mode with --run-verify and a policy: executed tests summed over ci_commands pytest runs.",
