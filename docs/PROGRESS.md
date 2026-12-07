@@ -88,5 +88,5 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P9.U3 Observe the behavior of a pinned CLI
 - [x] P9.U4 Publish a signed project baseline with a positive RED for every claim
 - [x] P9.U5 Compile approved waves into an ordinary manual run
-- [ ] P9.U6 Replay release behavior against the approved base
+- [x] P9.U6 Replay release behavior against the approved base
 - [ ] P9.U7 Make the guard recursion refusal contractual
