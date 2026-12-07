@@ -28,7 +28,7 @@
     | Adapter | Initial Stop | Repeated Stop |
     |---|---|---|
     | `hook-stop` | `decision=continue` | `decision=allow` |
-    | `hook-claude-stop` | `decision=block` | `decision=block` while the audit still fails |
+    | `hook-claude-stop` | `decision=block` | `decision=block` while the audit still fails; `{}` once it passes and nothing else fails |
     | `hook-zcode-stop` | `decision=block` | `{}` |
     | `hook-opencode-stop` | `decision=block` | `decision=allow` |
 
