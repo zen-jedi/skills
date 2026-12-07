@@ -230,7 +230,19 @@ def spec_check(args):
     return 0
 
 
+def slice_plan(args):
+    spec, _, _ = read(args.spec, approved=True, repo=args.repo)
+    waves = {wave["id"]: wave for wave in spec["waves"]}
+    tasks = [{"id": key, "depends_on": sorted(waves[key]["depends_on"]), "verify": selector(key)}
+             for key in wave_order(spec)]
+    json_emit({"goal": spec["source"], "mode": "build", "budget": len(tasks), "tasks": tasks}, pretty=args.pretty)
+    return 0
+
+
 def register(actions):
+    plan = actions.add_parser("slice", help="Compile an approved CLI contract into a manual plan")
+    plan.add_argument("--spec", type=Path, required=True)
+    plan.set_defaults(func=slice_plan)
     command = actions.add_parser("spec-check", help="Validate a project specification and print its signing request")
     command.add_argument("--spec", type=Path, required=True)
     command.add_argument("--require-approval", action="store_true")
