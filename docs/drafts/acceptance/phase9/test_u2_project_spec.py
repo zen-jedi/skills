@@ -21,10 +21,13 @@ def test_unsigned_request_then_owner_signature(p9_owner, domain):
     assert request["approval"] is None
     digest = p9_owner.sign(spec)
     assert request["approval_request"] == {"id": digest, "message": "lcb-approve " + digest}
+    (p9_owner.authority / "note.txt").write_text("after tag\n")
+    head = commit(p9_owner.authority, "Advance authority HEAD")
+    assert head != git(p9_owner.authority, "rev-parse", "refs/tags/owner/cli^{commit}").stdout.strip()
     approved = p9_owner.cli(p9_owner.authority, "spec-check", "--require-approval")["approval"]
     assert approved["tag"] == spec["approval_tag"] and approved["id"] == digest
     assert approved["tag_object"] == git(p9_owner.authority, "rev-parse", "refs/tags/owner/cli").stdout.strip()
-    assert approved["authority_commit"] == git(p9_owner.authority, "rev-parse", "HEAD").stdout.strip()
+    assert approved["authority_commit"] == head
     fingerprint = subprocess.check_output(["ssh-keygen", "-lf", str(p9_owner.key) + ".pub"], text=True).split()[1]
     assert approved["signer_fingerprint"] == fingerprint
     assert request["profile"] == spec["profile"] and p9_owner.cli(p9_owner.authority, "spec-check")["approval"] is None
@@ -83,6 +86,8 @@ def test_invalid_drafts_do_not_get_signing_requests(p9_owner, bad):
         p9_owner.path.write_text('{"source":"other",' + json.dumps(s)[1:])
     out = p9_owner.cli(p9_owner.authority, "spec-check", rc=2)
     assert out["code"] == "invalid_project_spec" and "approval_request" not in out
+    approved = p9_owner.cli(p9_owner.authority, "spec-check", "--require-approval", rc=2)
+    assert approved["code"] == "invalid_project_spec" and "approval_request" not in approved
 
 
 def test_approval_policy_comes_from_committed_installation(p9_owner):
@@ -164,7 +169,7 @@ def test_last_valid_value_and_first_invalid_value(p9_owner, limit):
 
 
 @pytest.mark.parametrize("bad", ["bad_id", "no_paths", "entry_dir", "entry_absent", "empty_value", "positive_exit",
-                                 "tag_dots", "tag_lock", "nested_duplicate", "nested_unknown", "nonfinite",
+                                 "tag_dots", "tag_lock", "tag_refs", "nested_duplicate", "nested_unknown", "nonfinite",
                                  "overflow_float", "blank_quote", "empty_assumption", "argv_nul", "source_nul",
                                  "exit_decimal", "negative_exit", "low_integer", "surrogate", "bom"])
 def test_grammar_rejects_invalid_values_before_request(p9_owner, bad):
@@ -182,7 +187,7 @@ def test_grammar_rejects_invalid_values_before_request(p9_owner, bad):
     elif bad == "positive_exit":
         step["exit"] = 1
     elif bad.startswith("tag_"):
-        s["approval_tag"] = "a..b" if bad == "tag_dots" else "x.lock"
+        s["approval_tag"] = {"tag_dots": "a..b", "tag_lock": "x.lock", "tag_refs": "refs/x"}[bad]
     elif bad == "nested_unknown":
         step["extra"] = 0
     elif bad == "blank_quote":
@@ -315,14 +320,16 @@ def test_exact_bytes_and_first_signature_message_line(p9_owner, side):
     assert p9_owner.cli(p9_owner.authority, "spec-check", "--require-approval", rc=3)["code"] == "approval_invalid"
 
 
-@pytest.mark.parametrize("install_writable", [False, True])
-def test_read_only_authority_is_reported_independently(p9_owner, tmp_path, install_writable):
+@pytest.mark.parametrize(("install_writable", "authority_writable"), [(False, False), (True, False), (False, True)])
+def test_read_only_authority_is_reported_independently(p9_owner, tmp_path, install_writable, authority_writable):
     target = new_repo(tmp_path / "target")
     p9_owner.sign(fixture_spec())
     tree = p9_owner.authority if install_writable else p9_owner.install
-    with read_only(tree):
+    keep = p9_owner.authority if authority_writable else None
+    with read_only(tree, keep=keep):
         result = p9_owner.cli(target, "spec-check", "--require-approval")
-        assert result["authority_writable"] is False and result["installation_writable"] is install_writable
+        assert result["authority_writable"] is authority_writable
+        assert result["installation_writable"] is install_writable
 
 
 def test_smallest_document_fields_and_signed_integer_minimum(p9_owner):
@@ -341,6 +348,7 @@ def test_authority_ref_path_requires_regular_components(p9_owner, tmp_path, part
     target = new_repo(tmp_path / "target")
     git(p9_owner.authority, "branch", "-m", "team/main")
     p9_owner.sign(fixture_spec())
+    assert p9_owner.cli(target, "spec-check", "--require-approval")["approval"]
     authority = p9_owner.authority / ".git"
     path = authority / part
     # The target stays inside the same authority and retains the identical legitimate contents.
@@ -363,6 +371,8 @@ def test_packed_branch_and_detached_authority_head(p9_owner, tmp_path):
 
 def test_unreachable_agent_refuses_approval(p9_owner, monkeypatch, tmp_path):
     p9_owner.sign(fixture_spec())
+    monkeypatch.setenv("SSH_AUTH_SOCK", "")
+    assert p9_owner.cli(p9_owner.authority, "spec-check", "--require-approval")["approval"]
     monkeypatch.setenv("SSH_AUTH_SOCK", str(tmp_path / "no-agent"))
     assert p9_owner.cli(p9_owner.authority, "spec-check", "--require-approval", rc=3)["code"] == "approval_invalid"
 

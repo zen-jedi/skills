@@ -47,7 +47,7 @@ def test_publish_retry_and_locked_wave_files(p9_owner, tmp_path, domain):
     assert policy["protected_paths"] == ["project/contract.json"]
     for cmd in commands:
         trial = subprocess.run(cmd, cwd=repo, capture_output=True, text=True)
-        assert trial.returncode == 1 and "failures=1" in trial.stderr and "errors=" not in trial.stderr
+        assert trial.returncode == 1 and "FAILED (failures=" in trial.stderr and "errors=" not in trial.stderr
     placeholder = subprocess.run([sys.executable, repo / spec["entrypoint"]], capture_output=True)
     assert (placeholder.returncode, placeholder.stdout) == (0, b"")
     assert git(repo, "status", "--porcelain").stdout == ""
@@ -67,6 +67,7 @@ def test_interrupt_at_private_base_publication_recovers(p9_owner, tmp_path, plac
     assert git(repo, "rev-parse", "--verify", "HEAD", check=False).returncode != 0
     prior = git(repo, "show-ref", "--verify", BASE, check=False)
     assert (prior.returncode == 0) == (place == "after")
+    assert git(repo, "ls-files").stdout == "" and list(repo.iterdir()) == [repo / ".git"]
     if place == "after":
         (repo / "owner-note").write_bytes(b"retain this unrelated file")
     recovered = p9_owner.cli(repo, "init", rc=3)

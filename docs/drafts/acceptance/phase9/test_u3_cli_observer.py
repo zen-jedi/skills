@@ -142,7 +142,7 @@ def test_observation_and_stdout_boundaries(p9_owner, tmp_path, case):
     prefix = {"limit": "print(' ' * 65534 + '1'); raise SystemExit",
               "over": "print(' ' * 65535 + '1'); raise SystemExit",
               "state": "from pathlib import Path; Path('state.bin').write_bytes(b'x' * 70000)",
-              "readonly": "import os; assert os.statvfs('/snapshot').f_flag & os.ST_RDONLY",
+              "readonly": "import os; assert os.statvfs(os.path.dirname(__file__)).f_flag & os.ST_RDONLY",
               "stderr": "import sys; print('diagnostic', file=sys.stderr)",
               "empty": "raise SystemExit", "null": "print('null'); raise SystemExit",
               "bad_json": "print('{'); raise SystemExit", "int_expected": "print('1.0'); raise SystemExit"}
@@ -196,15 +196,17 @@ def test_execution_uses_committed_checker_pins(p9_owner, tmp_path, change):
 
 @pytest.mark.parametrize("observer,reason", [
     ("raise NameError('fixture during loading')", "observer_unavailable"),
+    ("raise SystemExit(0)", "observer_unavailable"),
     ("def observe(*args): return {}['absent']", "invalid_observation"),
     ("def observe(*args): raise AttributeError('fixture during sampling')", "invalid_observation"),
-
+    ("def observe(*args): raise SystemExit(0)", "invalid_observation"),
 ])
 def test_pinned_observer_failure_is_infrastructure(p9_owner, tmp_path, observer, reason):
     repo = new_repo(tmp_path / "repo")
     (repo / "app.py").write_text(MATH)
     commit(repo)
     p9_owner.sign(fixture_spec())
+    assert p9_owner.cli(repo, "check")["status"] == "green"
     (p9_owner.install / "profiles/cli-json-v1/observer.py").write_text(observer)
     p9_owner.pin()
     commit(p9_owner.authority)
@@ -225,7 +227,7 @@ assert [os.environ.get(k) for k in ('PATH','HOME','LC_ALL')] == ['/usr/bin:/bin'
     commit(repo)
     p9_owner.sign(fixture_spec())
     with read_only(p9_owner.authority):
-        out = p9_owner.cli(repo, "check")
+        out = p9_owner.cli(repo, "check", stdin="x\n")
     assert out["status"] == "green" and out["installation_writable"] is True and out["authority_writable"] is False
 
 def test_unavailable_sampler_runner(p9_owner, tmp_path):

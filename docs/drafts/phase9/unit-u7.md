@@ -1,6 +1,6 @@
 # P9.U7 — Make the guard recursion refusal contractual
 
-Round 4 draft for owner review. Read the shared input, approval and command-result contracts in `docs/drafts/phase-9.md`. Repository evidence below refers to `cb63057`.
+Round 5 draft for owner review. Read the shared input, approval and command-result contracts in `docs/drafts/phase-9.md`. Repository evidence below refers to `cb63057`.
 
 **Dependencies.** Independent. May land first.
 

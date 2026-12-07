@@ -22,7 +22,7 @@ def test_refuse_invalid_wave_ownership_or_budget(p9_owner, invalid):
     elif invalid == "undeclared_wave":
         spec["claims"].append(dict(spec["claims"][0], id="extra", wave="other"))
     elif invalid == "duplicate":
-        second["id"] = "first"
+        spec["waves"].append(dict(first, paths=["app.py", "extra.py"]))
     elif invalid == "unknown_dep":
         second["depends_on"] = ["third"]
     elif invalid == "eleven":

@@ -1,5 +1,5 @@
 diff --git a/scripts/lib/build.py b/scripts/lib/build.py
-index 5703c9d..b7ba066 100644
+index 5703c9d..ea412d3 100644
 --- a/scripts/lib/build.py
 +++ b/scripts/lib/build.py
 @@ -322,8 +322,6 @@ def _build(args):
@@ -11,7 +11,7 @@ index 5703c9d..b7ba066 100644
      from .coordinator import drive
  
      if (
-@@ -338,12 +336,7 @@ def _build_or_resume(args):
+@@ -338,15 +336,8 @@ def _build_or_resume(args):
      contract = project._requirements(args.brief)
      spec = plan(contract, args.server, args.max_attempts)
      root = Path(args.repo).resolve()
@@ -23,9 +23,12 @@ index 5703c9d..b7ba066 100644
 -        fcntl.flock(fd, fcntl.LOCK_EX)
 +    with project.locked_target(root):
          dirs = git_dirs(root)
-         if dirs and dirs[0] != root:
-             raise run._error("nested_project", "Use a dedicated project directory outside another Git repository.")
-@@ -356,8 +349,6 @@ def _build_or_resume(args):
+-        if dirs and dirs[0] != root:
+-            raise run._error("nested_project", "Use a dedicated project directory outside another Git repository.")
+         ref = f"refs/worktree/lcb-runs/{args.id}"
+         if not dirs or not run._ref(root, ref):
+             project._bootstrap(root, contract)
+@@ -356,8 +347,6 @@ def _build_or_resume(args):
              status = run.transition(argparse.Namespace(repo=root, id=args.id, operation="status"))
              if status["run"]["plan"] != spec or contract_at(root, status["run"]["base_sha"]) != contract:
                  raise run._error("build_inputs_changed", "Resume with the original brief and host options.")
@@ -35,7 +38,7 @@ index 5703c9d..b7ba066 100644
  
  
 diff --git a/scripts/lib/project.py b/scripts/lib/project.py
-index 5db82cc..53f9a9b 100644
+index 5db82cc..c2c006f 100644
 --- a/scripts/lib/project.py
 +++ b/scripts/lib/project.py
 @@ -8,6 +8,7 @@ import os
@@ -46,7 +49,7 @@ index 5db82cc..53f9a9b 100644
  from pathlib import Path
  
  from .findings import _copy_snapshot, _isolated
-@@ -185,6 +186,34 @@ def project_base(root):
+@@ -185,6 +186,37 @@ def project_base(root):
      return base
  
  
@@ -69,6 +72,9 @@ index 5db82cc..53f9a9b 100644
 +    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
 +    try:
 +        fcntl.flock(fd, fcntl.LOCK_EX)
++        dirs = git_dirs(root)
++        if dirs and dirs[0] != root:
++            raise LcbError("Use a standalone project directory", EXIT_POLICY_FAIL, code="nested_project")
 +        if os.path.lexists(root / ".git"):
 +            require_safe_git_config(root)
 +            require_own_git_dir(root)
@@ -81,7 +87,7 @@ index 5db82cc..53f9a9b 100644
  def _bootstrap(root, contract):
      # Hash the trusted files directly, so clean filters and workstation identity
      # cannot affect the baseline. The private ref also identifies our own interrupted init.
-@@ -418,18 +447,9 @@ def _check(root, sha, contract, seed, *, criteria=None, cases=None):
+@@ -418,18 +450,9 @@ def _check(root, sha, contract, seed, *, criteria=None, cases=None):
  def _handle(args):
      contract = _requirements(args.brief)
      if args.operation == "init":

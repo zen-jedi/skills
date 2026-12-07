@@ -70,6 +70,8 @@ def test_empty_to_release_and_replay(p9_owner, tmp_path, domain):
     assert set(receipt["results"]) == {row["id"] for row in spec["claims"]}
     assert all(r["outcome"] == "passed" for r in receipt["results"].values())
     assert {"observer.py", "project_spec.schema.json", "project_cli.py"} <= receipt["checker_files"].keys()
+    observer = p9_owner.install / "profiles/cli-json-v1/observer.py"
+    assert receipt["checker_files"]["observer.py"] == hashlib.sha256(observer.read_bytes()).hexdigest()
     path.write_text(json.dumps(receipt))
     (repo / "app.py").write_text("raise SystemExit(1)\n")
     replay = p9_owner.cli(repo, "accept", "--ref", receipt["artifact"]["commit"], "--receipt", path)
@@ -259,17 +261,61 @@ def test_first_accept_already_requires_owner_checker_pin(p9_owner, tmp_path):
     out = p9_owner.cli(repo, "accept", rc=5)
     assert out["status"] == "partial" and out["results"] == {} and "observer_pin_mismatch" in out["problems"]
 
-def test_observer_exception_yields_partial_receipt(p9_owner, tmp_path):
+@pytest.mark.parametrize("observer,reason", [
+    ("def observe(*args): raise KeyError('sample')", "invalid_observation"),
+    ("raise SystemExit(0)", "observer_unavailable"),
+    ("def observe(*args): raise SystemExit(0)", "invalid_observation"),
+])
+def test_observer_exception_yields_partial_receipt(p9_owner, tmp_path, observer, reason):
     p9_owner.sign(fixture_spec())
     repo = tmp_path / "candidate"
     p9_owner.cli(repo, "init", rc=3)
-    (p9_owner.install / "profiles/cli-json-v1/observer.py").write_text("def observe(*args): raise KeyError('sample')")
+    git(repo, "config", "user.name", "Fixture")
+    git(repo, "config", "user.email", "fixture@example.invalid")
+    (repo / "app.py").write_text(MATH)
+    commit(repo)
+    assert p9_owner.cli(repo, "accept")["status"] == "accepted"
+    (p9_owner.install / "profiles/cli-json-v1/observer.py").write_text(observer)
     p9_owner.pin()
     commit(p9_owner.authority)
     report = p9_owner.cli(repo, "accept", rc=5)
     assert report["status"] == "partial" and report["results"] == {}
-    assert set(report["problems"]) == {"invalid_observation", "incomplete_oracle"}
-    assert report["observation"] == {"status": "infrastructure_error", "reason": "invalid_observation", "checks": []}
+    assert set(report["problems"]) == {reason, "incomplete_oracle"}
+    assert report["observation"] == {"status": "infrastructure_error", "reason": reason, "checks": []}
+    schema = json.loads((p9_owner.install / "schemas/release_receipt.schema.json").read_text())
+    jsonschema.validate(report, schema)
+
+
+@pytest.mark.parametrize("case,problem", [
+    ("tampered_seed", "observer_pin_mismatch"),
+    ("missing_observer", "missing_checker:observer.py"),
+    ("missing_seed", "missing_checker:project_seed.py"),
+])
+def test_accept_checks_pins_before_comparing_protected_inputs(p9_owner, tmp_path, case, problem):
+    p9_owner.sign(fixture_spec())
+    repo = tmp_path / "candidate"
+    p9_owner.cli(repo, "init", rc=3)
+    git(repo, "config", "user.name", "Fixture")
+    git(repo, "config", "user.email", "fixture@example.invalid")
+    (repo / "app.py").write_text(MATH)
+    contract = repo / "project/contract.json"
+    contract.write_bytes(contract.read_bytes() + b"\n")
+    commit(repo)
+    clean = p9_owner.cli(repo, "accept", rc=3)
+    assert clean["status"] == "partial" and "protected_input_changed:project/contract.json" in clean["problems"]
+    marker = tmp_path / "seed-ran"
+    if case == "tampered_seed":
+        seed_mod = p9_owner.install / "scripts/lib/project_seed.py"
+        with seed_mod.open("a") as stream:
+            stream.write(f"\nfrom pathlib import Path\nPath({str(marker)!r}).touch()\n")
+    elif case == "missing_observer":
+        (p9_owner.install / "profiles/cli-json-v1/observer.py").unlink()
+    else:
+        (p9_owner.install / "scripts/lib/project_seed.py").unlink()
+    report = p9_owner.cli(repo, "accept", rc=5)
+    assert report["status"] == "partial" and report["results"] == {}
+    assert set(report["problems"]) == {problem, "incomplete_oracle"}
+    assert not marker.exists()
     schema = json.loads((p9_owner.install / "schemas/release_receipt.schema.json").read_text())
     jsonschema.validate(report, schema)
 

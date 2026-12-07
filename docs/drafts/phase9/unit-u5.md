@@ -1,6 +1,6 @@
 # P9.U5 — Compile approved waves into an ordinary manual run
 
-Round 4 draft for owner review. Read the shared input, approval and command-result contracts in `docs/drafts/phase-9.md`. Repository evidence below refers to `cb63057`.
+Round 5 draft for owner review. Read the shared input, approval and command-result contracts in `docs/drafts/phase-9.md`. Repository evidence below refers to `cb63057`.
 
 **Dependencies.** U2. The unit test supplies its own project policy and public test files.
 
@@ -18,7 +18,7 @@ Acceptance covers the ten-path boundary, rejects eleven and drives a real two-wa
 
 `scripts/lib/run.py:117` validates the plan. `scripts/lib/run.py:148` restricts manual task members and `scripts/lib/run.py:325` computes the next transition. The existing CI path cap is in `scripts/lib/guard.py:1140`.
 
-Reviews 4 and 14. The plan is verified with two waves in one dependency layer, unsorted and duplicate dependencies, both ownership errors and a failing later selector during the first wave. Independent `a` and `c` must both precede `b`, which depends on `a`. A greedy lexical traversal returns the distinguishable order `a, b, c`.
+Reviews 4 and 14. The plan is verified with two waves in one dependency layer, unsorted and duplicate dependencies, an isolated duplicate wave ID case (appending a copy of `first` without introducing ownership or dependency faults), both ownership errors and a failing later selector during the first wave. Independent `a` and `c` must both precede `b`, which depends on `a`. A greedy lexical traversal returns the distinguishable order `a, b, c`.
 
 Acceptance file: `docs/drafts/acceptance/phase9/test_u5_project_slice.py`. Move the entire acceptance directory when the owner freezes the phase.
 

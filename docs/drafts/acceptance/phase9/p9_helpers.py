@@ -34,9 +34,9 @@ def commit(repo, msg="fixture"):
     return git(repo, "rev-parse", "HEAD").stdout.strip()
 
 
-def invoke(lcb, repo, *args, rc=0):
+def invoke(lcb, repo, *args, rc=0, stdin=None):
     proc = subprocess.run([sys.executable, str(lcb), "--repo", str(repo), *map(str, args)],
-                          capture_output=True, text=True, timeout=60)
+                          input=stdin, capture_output=True, text=True, timeout=60)
     assert proc.returncode == rc, (proc.args, proc.returncode, proc.stdout, proc.stderr)
     return json.loads(proc.stdout)
 
@@ -143,8 +143,8 @@ class Owner:
             "tag", "-s", "-f", "-m", "lcb-approve " + digest, spec["approval_tag"])
         return digest
 
-    def cli(self, repo, operation, *args, rc=0):
-        return invoke(self.bin, repo, "project", operation, "--spec", self.path, *args, rc=rc)
+    def cli(self, repo, operation, *args, rc=0, stdin=None):
+        return invoke(self.bin, repo, "project", operation, "--spec", self.path, *args, rc=rc, stdin=stdin)
 
 
 @pytest.fixture(name="p9_owner")
@@ -194,8 +194,10 @@ def observe(namespace, state, argv):
     return proc.returncode, json.loads(stdout)
 
 @contextmanager
-def read_only(tree):
-    modes = {p: p.stat().st_mode & 0o777 for p in [tree, *tree.rglob("*")] if not p.is_symlink()}
+def read_only(tree, *, keep=None):
+    kept = Path(keep).resolve() if keep is not None else None
+    modes = {p: p.stat().st_mode & 0o777 for p in [tree, *tree.rglob("*")]
+             if not p.is_symlink() and not (kept and p.resolve().is_relative_to(kept))}
     try:
         for path, mode in modes.items():
             path.chmod(mode & ~0o222)
