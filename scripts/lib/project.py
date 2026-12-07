@@ -474,6 +474,9 @@ def _handle(args):
 def register_subparsers(subparsers):
     parser = subparsers.add_parser("project", help="Bootstrap and check a records CLI project")
     actions = parser.add_subparsers(dest="operation", required=True)
+    from . import project_spec
+
+    project_spec.register(actions)
     init = actions.add_parser("init", help="Initialize an empty directory and capture its first behavioral check")
     init.add_argument("--brief", type=Path, required=True)
     check = actions.add_parser("check", help="Run the trusted profile against a committed snapshot")

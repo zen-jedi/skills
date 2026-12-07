@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterable
@@ -198,7 +199,7 @@ def _check_message(raw: str, tag: str, expected_id: str) -> None:
         raise _invalid(tag, "the tag must carry exactly one SSH signature", expected_id)
 
 
-def _verify_signature(root: Path, sha: str, approvers: list[str], tag: str, expected_id: str) -> None:
+def _verify_signature(root: Path, sha: str, approvers: list[str], tag: str, expected_id: str) -> str:
     # Binaries that judge a signature come from system directories (`system_binary`), never PATH.
     keygen, git = system_binary("ssh-keygen"), system_binary("git")
     if keygen is None or git is None:
@@ -231,10 +232,17 @@ def _verify_signature(root: Path, sha: str, approvers: list[str], tag: str, expe
         detail = output.strip().splitlines()[-1][:200] if output.strip() else f"exit {proc.returncode}"
         raise _invalid(tag, f"signature does not verify against the policy's approvers ({detail})", expected_id)
 
+    match = re.search(r'^Good "git" signature for .+ with \S+ key (SHA256:[A-Za-z0-9+/]+)$', output, re.MULTILINE)
+    return match.group(1) if match else ""
 
-def verify_approval(root: Path, policy: dict[str, Any] | None, tag: str, expected_id: str) -> dict[str, str]:
+
+def verify_approval(root: Path, policy: dict[str, Any] | None, tag: str, expected_id: str,
+                    *, project: bool = False) -> dict[str, str]:
     """Raise `approval_invalid` unless `tag` is an SSH-signed annotated tag by a policy approver whose
     first message line is `lcb-approve <expected_id>`. Returns {"tag", "id", "tag_object"}.
+
+    With `project`, the raw first line must match byte for byte (no surrounding whitespace or carriage
+    return), and the record adds the verified key's `signer_fingerprint`.
     """
     if policy is None:
         raise _invalid(tag, "no committed .lcb-policy.json, so there are no approvers", expected_id)
@@ -245,8 +253,15 @@ def verify_approval(root: Path, policy: dict[str, Any] | None, tag: str, expecte
     if raw.returncode != 0:
         raise _invalid(tag, "cannot read the tag object", expected_id)
     _check_message(raw.stdout, tag, expected_id)
-    _verify_signature(root, sha, list(policy["approvers"]), tag, expected_id)
-    return {"tag": tag, "id": expected_id, "tag_object": sha}
+    fingerprint = _verify_signature(root, sha, list(policy["approvers"]), tag, expected_id)
+    record = {"tag": tag, "id": expected_id, "tag_object": sha}
+    if project:
+        # Text mode turns a carriage return into a line break, so compare the tag object's own bytes.
+        body = run_git(root, ["cat-file", "tag", sha], binary_output=True).stdout.partition(b"\n\n")[2]
+        if not fingerprint or body.split(b"\n", 1)[0] != f"{APPROVAL_PREFIX} {expected_id}".encode():
+            raise _invalid(tag, "expected an exact message and a verified SSH fingerprint", expected_id)
+        record["signer_fingerprint"] = fingerprint
+    return record
 
 
 def approved_targets(root: Path, scope: dict[str, Any] | None, policy: dict[str, Any] | None) -> frozenset[str]:

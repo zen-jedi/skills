@@ -84,7 +84,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 ## Phase 9 (docs/specs/phase-9.md)
 
 - [x] P9.U1 Recheck both project writers under the target lock
-- [ ] P9.U2 Validate the agent draft and verify the owner's approval
+- [x] P9.U2 Validate the agent draft and verify the owner's approval
 - [ ] P9.U3 Observe the behavior of a pinned CLI
 - [ ] P9.U4 Publish a signed project baseline with a positive RED for every claim
 - [ ] P9.U5 Compile approved waves into an ordinary manual run
