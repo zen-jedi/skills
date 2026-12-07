@@ -80,3 +80,13 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P8.U3 A change that weakens an unlocked test is blocked
 - [x] P8.U4 CI applies the non-test file cap per wave
 - [x] P8.U5 Removing a worktree waits until its sandbox mount points are gone
+
+## Phase 9 (docs/specs/phase-9.md)
+
+- [ ] P9.U1 Recheck both project writers under the target lock
+- [ ] P9.U2 Validate the agent draft and verify the owner's approval
+- [ ] P9.U3 Observe the behavior of a pinned CLI
+- [ ] P9.U4 Publish a signed project baseline with a positive RED for every claim
+- [ ] P9.U5 Compile approved waves into an ordinary manual run
+- [ ] P9.U6 Replay release behavior against the approved base
+- [ ] P9.U7 Make the guard recursion refusal contractual
