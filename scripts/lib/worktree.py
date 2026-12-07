@@ -579,6 +579,20 @@ def handle_worktree_remove(args: argparse.Namespace) -> int:
         )
         return EXIT_POLICY_FAIL
 
+    # land-check omits sandbox mount points. Git's removal still sees them.
+    remaining = run_git(
+        wt_path, ["status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none",
+                  "--", ":(top,exclude).lcb"], check=True,
+    )
+    if remaining.stdout:
+        json_emit(
+            {"schema_version": "1.0", "ok": False, "action": "remove", "path": str(wt_path),
+             "is_main": False, "removed": False, "lcb_cleaned": False,
+             "reasons": ["worktree_not_clean_for_removal"]},
+            pretty=pretty,
+        )
+        return EXIT_POLICY_FAIL
+
     # Remove .lcb/ ONLY after land-check passes so `git worktree remove` succeeds without `--force`.
     lcb_dir = wt_path / ".lcb"
     lcb_cleaned = False

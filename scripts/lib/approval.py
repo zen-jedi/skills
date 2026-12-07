@@ -122,7 +122,7 @@ def find_ci_approval(
 
 
 # The only codes a signed `lcb-approve` tag can waive in CI.
-CI_APPROVABLE_CODES = frozenset({"protected_path_modified", "policy_modified"})
+CI_APPROVABLE_CODES = frozenset({"protected_path_modified", "policy_modified", "weakened_test"})
 
 
 def apply_ci_approval(
@@ -143,7 +143,8 @@ def apply_ci_approval(
     approvable = [v for v in violations if v["code"] in CI_APPROVABLE_CODES]
     if not approvable:
         return violations
-    paths = sorted({str(v["path"]) for v in approvable})
+    # A weakened test that moved binds the file it moved to as well.
+    paths = sorted({str(v["path"]) for v in approvable} | {v["now_at"]["path"] for v in approvable if v.get("now_at")})
     request = ci_approval_request(base_sha, head_entries(root, paths))
     out["approval_request"] = request
     hint = (f" Or a human listed in the base policy's approvers signs this exact diff: `git tag -s -m "
