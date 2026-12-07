@@ -1,6 +1,7 @@
 """The emitted plan can drive ordinary manual verification and integration."""
 
 import json
+import subprocess
 
 import pytest
 from p9_helpers import MATH, commit, fixture_spec, git, invoke, new_repo, owner_context, packed_installation
@@ -8,14 +9,18 @@ from p9_helpers import MATH, commit, fixture_spec, git, invoke, new_repo, owner_
 __all__ = ["owner_context", "packed_installation"]
 
 
-@pytest.mark.parametrize("invalid", ["cycle", "orphan", "duplicate", "unknown_dep", "eleven", "duplicate_path"])
+@pytest.mark.parametrize("invalid", ["cycle", "undeclared_wave", "unowned_wave", "duplicate_dep", "duplicate", "unknown_dep", "eleven", "duplicate_path"])
 def test_refuse_invalid_wave_ownership_or_budget(p9_owner, invalid):
     spec = fixture_spec()
     first, second = spec["waves"][1], spec["waves"][0]
     if invalid == "cycle":
         first["depends_on"] = ["second"]
-    elif invalid == "orphan":
-        spec["claims"][0]["wave"] = "other"
+    elif invalid == "unowned_wave":
+        spec["claims"][0]["wave"] = "second"
+    elif invalid == "duplicate_dep":
+        second["depends_on"] *= 2
+    elif invalid == "undeclared_wave":
+        spec["claims"].append(dict(spec["claims"][0], id="extra", wave="other"))
     elif invalid == "duplicate":
         second["id"] = "first"
     elif invalid == "unknown_dep":
@@ -62,7 +67,34 @@ def test_manual_run_integrates_only_ready_waves(p9_owner, tmp_path):
         (repo / "app.py").write_text(MATH + ("# first\n" if i == 0 else "# first second\n"))
         git(repo, "add", "app.py")
         git(repo, "commit", "-qm", "Wave", "-m", "LCB-Wave: " + claim["token"])
+        if i == 0:
+            later = subprocess.run(commands[1], cwd=repo, capture_output=True, text=True)
+            assert later.returncode == 1 and "AssertionError" in later.stderr
         invoke(p9_owner.bin, repo, "verify", "--", *commands[i])
         integrated = invoke(p9_owner.bin, repo, "run", "resume", "--token", claim["token"])
         assert integrated["event"] == "integrated"
         assert integrated["next"]["action"] == ("claim" if i == 0 else "done")
+
+
+@pytest.mark.parametrize("kind", ["unsigned", "deleted", "withdrawn"])
+def test_current_installation_approval_is_required(p9_owner, tmp_path, kind):
+    repo = new_repo(tmp_path / "candidate")
+    (repo / "app.py").write_text(MATH)
+    commit(repo)
+    spec = fixture_spec()
+    if kind == "unsigned":
+        p9_owner.write(spec)
+    else:
+        p9_owner.sign(spec)
+        p9_owner.withdraw(kind)
+    assert p9_owner.cli(repo, 'slice', rc=3)["code"] == "approval_invalid"
+
+def test_independent_waves_and_dependencies_are_sorted(p9_owner):
+    s = fixture_spec()
+    first = s["waves"][1]
+    s["waves"].append(dict(first, id="alpha"))
+    s["claims"].append(dict(s["claims"][0], id="also", wave="alpha"))
+    s["waves"][0]["depends_on"] = ["first", "alpha"]
+    p9_owner.sign(s)
+    tasks = p9_owner.cli(p9_owner.authority, "slice")["tasks"]
+    assert [(w["id"], w["depends_on"]) for w in tasks] == [("alpha", []), ("first", []), ("second", ["alpha", "first"])]

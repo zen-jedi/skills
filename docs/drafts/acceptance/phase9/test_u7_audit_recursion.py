@@ -61,10 +61,28 @@ def test_recursion_refusal_at_normal_guard_entry(tmp_path, monkeypatch, capsys, 
     else:
         assert rc == 0 and out["decision"] == decision and "deep" in out["reason"]
 
+    if decision is not None:
+        repeat = "continuationActive" if mode == "hook-stop" else "stop_hook_active"
+        def again():
+            monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"cwd": str(repo), repeat: True})))
+            assert lcb.main(["--repo", str(repo), "guard", "--mode", mode, *flags]) == 0
+            return json.loads(capsys.readouterr().out)
+        second = again()
+        if mode == "hook-claude-stop":
+            assert second["decision"] == "block" and "deep" in second["reason"]
+            source.write_text("def test_plain():\n    assert 1 == 1\n")
+            assert again() == {}
+        else:
+            assert second == ({} if mode == "hook-zcode-stop" else {"decision": "allow"})
 
-def test_published_guard_contract_names_the_refusal():
+
+def test_internal_guard_documentation_lists_stop_replies():
     prose = (ROOT / "scripts/lib/README.md").read_text()
-    refusal = next((line for line in prose.splitlines() if "test_audit_failed" in line), "")
-    for term in ("exit 3", "hook-stop", "decision=continue", "hook-claude-stop", "hook-zcode-stop",
-                 "hook-opencode-stop", "decision=block"):
-        assert term in refusal
+    section = prose.split("Stop replies for `test_audit_failed`", 1)[-1].split("\n  - ", 1)[0]
+    for mode, first, repeat in [("hook-stop", "continue", "allow"), ("hook-claude-stop", "block", "block"),
+                                ("hook-zcode-stop", "block", "{}"), ("hook-opencode-stop", "block", "allow")]:
+        line = next((row for row in section.splitlines() if row.startswith(f"| `{mode}`") or
+                     row.lstrip().startswith(f"| `{mode}`")), "")
+        cells = [cell.strip() for cell in line.split("|")]
+        assert len(cells) >= 4 and cells[2] == f"`decision={first}`"
+        assert cells[3].startswith("`{}`" if repeat == "{}" else f"`decision={repeat}`")

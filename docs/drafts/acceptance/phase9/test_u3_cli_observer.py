@@ -1,5 +1,6 @@
 """An installed observer measures committed CLI programs from outside their namespaces."""
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -42,6 +43,8 @@ def test_invalid_artifact_or_runner_cannot_supply_a_red(p9_owner, tmp_path, defe
         observer = p9_owner.install / "profiles/cli-json-v1/observer.py"
         observer.parent.mkdir(exist_ok=True)
         observer.write_text("def observe(*args): return {}\n")
+        p9_owner.pin()
+        commit(p9_owner.authority, "Provision diagnostic sampler")
     commit(repo)
     infrastructure = defect in ("observer", "stream")
     out = p9_owner.cli(repo, "check", rc=5 if infrastructure else 3)
@@ -73,6 +76,8 @@ def test_present_but_unusable_isolation_is_named(p9_owner, tmp_path, legacy):
     observed = out.get("observation", out)
     assert p.returncode == 5 and observed["status"] == "infrastructure_error"
     assert observed["reason"] == "isolation_unavailable"
+    if legacy:
+        assert observed["runner"]["error"] == "isolation_unavailable"
 
 
 def test_cli_can_import_a_sibling_from_snapshot(p9_owner, tmp_path):
@@ -94,3 +99,86 @@ def test_json_boolean_and_number_are_distinct(p9_owner, tmp_path):
     (repo / "app.py").write_text(MATH)
     commit(repo)
     assert p9_owner.cli(repo, "check", rc=3)["checks"][0]["positive"][0]["passed"] is False
+
+@pytest.mark.parametrize("case,reason", [("timeout", "timeout"), ("signal", "abnormal_exit"), ("exit126", "abnormal_exit"),
+                                        ("exit_negative", "abnormal_exit"), ("sibling", "build_failed"),
+                                        ("snapshot", "unsupported_snapshot_link")])
+def test_execution_boundaries(p9_owner, tmp_path, case, reason):
+    repo = new_repo(tmp_path / "repo")
+    p9_owner.sign(fixture_spec())
+    program = {"timeout": "import time; time.sleep(30)", "signal": "import os, signal; os.kill(os.getpid(), signal.SIGTERM)",
+               "exit126": "raise SystemExit(126)", "exit_negative": "raise SystemExit(-1)"}
+    (repo / "app.py").write_text(program.get(case, MATH))
+    if case == "sibling":
+        (repo / "lib.py").write_text("if :")
+    if case == "snapshot":
+        (repo / "unsupported").symlink_to("/nowhere")
+    commit(repo)
+    rc = 3 if case in ("sibling", "snapshot") else 5
+    report = p9_owner.cli(repo, "check", rc=rc)
+    assert (report["reason"], report["checks"]) == (reason, [])
+
+
+@pytest.mark.parametrize("case", ["limit", "over", "state", "readonly", "stderr", "empty", "null", "bad_json",
+                                  "int_expected", "decimal_expected"])
+def test_observation_and_stdout_boundaries(p9_owner, tmp_path, case):
+    s = fixture_spec()
+    row = s["claims"][0]["positive"][0]
+    if case == "decimal_expected":
+        row["value"] = 1.0
+    p9_owner.sign(s)
+    repo = new_repo(tmp_path / "repo")
+    prefix = {"limit": "print(' ' * 65534 + '1'); raise SystemExit",
+              "over": "print(' ' * 65535 + '1'); raise SystemExit",
+              "state": "from pathlib import Path; Path('state.bin').write_bytes(b'x' * 70000)",
+              "readonly": "import os; assert os.statvfs('/snapshot').f_flag & os.ST_RDONLY",
+              "stderr": "import sys; print('diagnostic', file=sys.stderr)",
+              "empty": "raise SystemExit", "null": "print('null'); raise SystemExit",
+              "bad_json": "print('{'); raise SystemExit", "int_expected": "print('1.0'); raise SystemExit"}
+    (repo / "app.py").write_text(prefix.get(case, "") + "\n" + MATH)
+    commit(repo)
+    rc = 0 if case in ("state", "readonly", "stderr") else 5 if case == "over" else 3
+    report = p9_owner.cli(repo, "check", rc=rc)
+    if case == "over":
+        assert report["reason"] == "output_limit" and report["checks"] == []
+    else:
+        result = report["checks"][0]["positive"][0]
+        assert result["passed"] == (case in ("limit", "state", "readonly", "stderr"))
+        if case in ("empty", "null"):
+            assert result["observed"] == {"exit": 0, "expect": "empty" if case == "empty" else "json", "value": None}
+        if case == "bad_json":
+            assert result["observed"]["invalid_json_sha256"] == hashlib.sha256(b"{\n").hexdigest()
+
+
+@pytest.mark.parametrize("kind", ["unsigned", "deleted", "withdrawn"])
+def test_current_installation_approval_is_required(p9_owner, tmp_path, kind):
+    repo = new_repo(tmp_path / "candidate")
+    (repo / "app.py").write_text(MATH)
+    commit(repo)
+    spec = fixture_spec()
+    if kind == "unsigned":
+        p9_owner.write(spec)
+    else:
+        p9_owner.sign(spec)
+        p9_owner.withdraw(kind)
+    assert p9_owner.cli(repo, 'check', rc=3)["code"] == "approval_invalid"
+
+@pytest.mark.parametrize("change", ["observer", "checker", "no_pins", "dirty_pins"])
+def test_execution_uses_committed_checker_pins(p9_owner, tmp_path, change):
+    repo = new_repo(tmp_path / "candidate")
+    (repo / "app.py").write_text(MATH)
+    commit(repo)
+    p9_owner.sign(fixture_spec())
+    pinfile = p9_owner.authority / "observer-pins.json"
+    if change == "no_pins":
+        pinfile.unlink()
+        commit(p9_owner.authority)
+    else:
+        path = (p9_owner.install / "scripts/lib/findings.py" if change == "checker" else
+                p9_owner.install / "profiles/cli-json-v1/observer.py")
+        with path.open("ab") as stream:
+            stream.write(b"\n# Reviewed fixture revision.\n")
+        if change == "dirty_pins":
+            p9_owner.pin()
+    result = p9_owner.cli(repo, "check", rc=5)
+    assert (result["status"], result["reason"], result["checks"]) == ("infrastructure_error", "observer_pin_mismatch", [])

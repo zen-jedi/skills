@@ -1,8 +1,8 @@
 diff --git a/scripts/lib/release.py b/scripts/lib/release.py
-index f2dcc36..e696081 100644
+index f2dcc36..556fc13 100644
 --- a/scripts/lib/release.py
 +++ b/scripts/lib/release.py
-@@ -99,7 +99,63 @@ def _finish(args, root, report, previous):
+@@ -99,7 +99,76 @@ def _finish(args, root, report, previous):
      return EXIT_POLICY_FAIL if report["problems"] else 0
  
  
@@ -12,7 +12,7 @@ index f2dcc36..e696081 100644
 +
 +    root = repo_root(args.repo)
 +    sha = _resolve(root, args.ref)
-+    spec, request, approval = project_spec.read(args.spec, approved=True)
++    spec, request, approval = project_spec.read(args.spec, approved=True, repo=args.repo)
 +    if args.seed is not None:
 +        raise LcbError("This profile has deterministic cases", EXIT_CLI_ERROR, code="invalid_project_seed")
 +    previous = None
@@ -23,19 +23,23 @@ index f2dcc36..e696081 100644
 +            if not isinstance(previous, dict) or not isinstance(previous.get("results"), dict):
 +                raise ValueError("missing results")
 +        except ValueError as exc:
-+            raise LcbError("Invalid release receipt", EXIT_POLICY_FAIL, code="invalid_release_receipt") from exc
++            raise LcbError("Invalid release receipt", EXIT_CLI_ERROR, code="invalid_release_receipt") from exc
 +    base = project.project_base(root)
-+    checkers = [LIB / name for name in ("release.py", "project.py", "project_cli.py", "project_seed.py",
-+                                        "project_spec.py", "schema_check.py", "findings.py", "git_ops.py",
-+                                        "approval.py", "policy.py", "sandbox.py")] + [project_cli.OBSERVER, project_spec.SCHEMA]
++    checkers = project_cli.checker_paths(seed=True)
 +    absent = [p.name for p in checkers if not p.is_file()]
 +    report = _base(root, sha, route="project", checker_files=[p for p in checkers if p.is_file()])
-+    report["problems"].extend("missing_checker:" + name for name in absent)
-+    report["inputs"] = {"profile": spec["profile"], "base": base, "approval": approval, "spec_id": request["id"]}
++    report.update(project_spec.access_report())
++    report["approval_evidence"] = {k: approval[k] for k in ("tag_object", "authority_commit")}
++    report["inputs"] = {"profile": spec["profile"], "base": base, "approval": project_spec.identity(approval),
++                        "spec_id": request["id"]}
++    rc = 0
 +    report["replay"] = ["project", "accept", "--spec", str(args.spec.resolve()), "--ref", sha]
 +    if not base or run_git(root, ["merge-base", "--is-ancestor", base, sha]).returncode:
 +        report["problems"].append("unrelated_project_base")
 +    else:
++        base_info = run_git(root, ["rev-list", "--parents", "-n1", base], check=True).stdout.split()
++        if len(base_info) != 1:
++            report["problems"].append("unrelated_project_base")
 +        for name, contents in project_seed.files(spec, approval).items():
 +            if name == spec["entrypoint"]:
 +                continue
@@ -46,7 +50,11 @@ index f2dcc36..e696081 100644
 +                    report["problems"].append("protected_input_changed:" + name)
 +                    break
 +    if not report["problems"]:
-+        observed, _ = project_cli.check(root, sha, spec)
++        verified = {}
++        observed, rc = project_cli.check(root, sha, spec, approval, seed=True, checker_hashes=verified)
++        if verified:
++            report["checker_files"] = verified
++            report["checker_sha256"] = _digest(verified)
 +        report["observation"] = observed
 +        if observed["status"] != "green":
 +            report["problems"].append(observed.get("reason", "behavior_mismatch"))
@@ -57,7 +65,12 @@ index f2dcc36..e696081 100644
 +            }
 +        if set(report["results"]) != {c["id"] for c in spec["claims"]}:
 +            report["problems"].append("incomplete_oracle")
-+    return _finish(args, root, report, previous)
++    if project.project_base(root) != base:
++        report["problems"].append("project_base_moved")
++    if absent:
++        report["problems"].extend("missing_checker:" + name for name in absent)
++    verdict = _finish(args, root, report, previous)
++    return 5 if rc == 5 else verdict
 +
 +
  def _accept(args):
@@ -66,7 +79,7 @@ index f2dcc36..e696081 100644
      root = repo_root(args.repo)
      sha = _resolve(root, args.ref)
      previous = _previous(args.receipt)
-@@ -287,5 +343,7 @@ def register_accept(actions):
+@@ -287,5 +356,7 @@ def register_accept(actions):
      command.add_argument("--ref", default="HEAD")
      command.add_argument("--receipt", type=Path, help="Recheck a prior receipt")
      command.add_argument("--seed", help="Replay the exact external examples")

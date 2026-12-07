@@ -1,6 +1,6 @@
 # P9.U5 — Compile approved waves into an ordinary manual run
 
-Draft for owner review, 7 December 2026. The phase-wide input grammar, authority provisioning, exit and owner decisions are in `docs/drafts/phase-9.md` (after freeze, `docs/specs/phase-9.md`). Paths with line numbers refer to `cb63057`.
+Round 3 draft for owner review. Read the shared input, approval and command-result contracts in `docs/drafts/phase-9.md`. Repository evidence below refers to `cb63057`.
 
 **Dependencies.** U2. The unit test supplies its own project policy and public test files.
 
@@ -18,12 +18,12 @@ Acceptance covers the ten-path boundary, rejects eleven and drives a real two-wa
 
 `scripts/lib/run.py:117` validates the plan. `scripts/lib/run.py:148` restricts manual task members and `scripts/lib/run.py:325` computes the next transition. The existing CI path cap is in `scripts/lib/guard.py:1140`.
 
-Acceptance file: `docs/drafts/acceptance/phase9/test_u5_project_slice.py`. Move the whole acceptance directory at freeze so its installation and signing fixtures travel with the tests.
+Reviews 4 and 14. The plan is verified with two waves in one dependency layer, unsorted and duplicate dependencies, both ownership errors and a failing later selector during the first wave.
+
+Acceptance file: `docs/drafts/acceptance/phase9/test_u5_project_slice.py`. Move the entire acceptance directory when the owner freezes the phase.
 
 | Control | Result |
 |---|---|
-| Unchanged implementation | 7 failed, 0 passed, 0 skipped |
-| With dependencies and `p9u5-prototype.diff` | 7 passed, 0 skipped |
+| Unchanged implementation | 13 failed, 0 passed, 0 skipped |
+| With dependencies and `p9u5-prototype.diff` | 13 passed, 0 skipped |
 | Prototype size | 12 added and 0 removed lines |
-
-The compiler is 12 added lines because U2 already validates the wave graph and provides the selector shared with bootstrap.

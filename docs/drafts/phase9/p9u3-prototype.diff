@@ -1,48 +1,66 @@
 diff --git a/profiles/cli-json-v1/observer.py b/profiles/cli-json-v1/observer.py
 new file mode 100644
-index 0000000..3b5b291
+index 0000000..320593c
 --- /dev/null
 +++ b/profiles/cli-json-v1/observer.py
-@@ -0,0 +1,39 @@
-+"""Host-side sampler for one CLI invocation. The snapshot program sees only its own arguments."""
-+
+@@ -0,0 +1,57 @@
++"""Host-side sampler for one invocation, with a bounded stdout pipe."""
 +import json
 +import os
-+import resource
++import selectors
 +import subprocess
 +import tempfile
++import time
 +
 +LIMIT = 65536
 +
 +
++def capture(proc):
++    raw = bytearray()
++    deadline = time.monotonic() + 5
++    with selectors.DefaultSelector() as selector:
++        selector.register(proc.stdout, selectors.EVENT_READ)
++        while True:
++            remaining = deadline - time.monotonic()
++            if remaining <= 0 or not selector.select(remaining):
++                return {"error": "timeout"}
++            chunk = os.read(proc.stdout.fileno(), min(16384, LIMIT + 1 - len(raw)))
++            if not chunk:
++                break
++            raw.extend(chunk)
++            if len(raw) > LIMIT:
++                return {"error": "output_limit"}
++    proc.wait(timeout=max(0, deadline - time.monotonic()))
++    return {"raw": bytes(raw)}
++
++
 +def observe(namespace, state, argv):
-+    def limit():
-+        resource.setrlimit(resource.RLIMIT_FSIZE, (LIMIT + 1, LIMIT + 1))
-+    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as status:
++    with tempfile.TemporaryFile() as status:
 +        fd = status.fileno()
 +        command = [*namespace, "--bind", os.fspath(state), "/state", "--chdir", "/state",
 +                   "--json-status-fd", str(fd), "--", "/usr/bin/python3", "-I", "-S", "-B", *argv]
 +        try:
-+            proc = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
-+                                  pass_fds=(fd,), preexec_fn=limit, timeout=5,
-+                                  env={"PATH": "/usr/bin:/bin", "HOME": "/tmp", "LC_ALL": "C.UTF-8"})
++            with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
++                                  pass_fds=(fd,), env={"PATH": "/usr/bin:/bin", "HOME": "/tmp", "LC_ALL": "C.UTF-8"}) as proc:
++                try:
++                    sample = capture(proc)
++                finally:
++                    if proc.poll() is None:
++                        proc.kill()
 +        except subprocess.TimeoutExpired:
 +            return {"error": "timeout"}
 +        except OSError:
 +            return {"error": "runner_unavailable"}
++        if "error" in sample:
++            return sample
 +        status.seek(0)
 +        try:
-+            events = [json.loads(line) for line in status]
-+            finished = events[-1]["exit-code"]
++            finished = [json.loads(line) for line in status][-1]["exit-code"]
 +        except (IndexError, KeyError, ValueError, TypeError):
 +            return {"error": "isolation_unavailable"}
-+        output.seek(0)
-+        raw = output.read(LIMIT + 1)
-+        if len(raw) > LIMIT:
-+            return {"error": "output_limit"}
 +        if type(finished) is not int or not 0 <= finished < 126 or proc.returncode != finished:
 +            return {"error": "abnormal_exit"}
-+        return {"exit": finished, "raw": raw}
++        return {"exit": finished, **sample}
 diff --git a/scripts/lib/pack.py b/scripts/lib/pack.py
 index 5a2143a..802669d 100644
 --- a/scripts/lib/pack.py
@@ -57,7 +75,7 @@ index 5a2143a..802669d 100644
      profile = "profiles/records-cli-v1"
      if (root / profile).is_dir():
 diff --git a/scripts/lib/project.py b/scripts/lib/project.py
-index 310ca42..37352a5 100644
+index 310ca42..3665669 100644
 --- a/scripts/lib/project.py
 +++ b/scripts/lib/project.py
 @@ -12,5 +12,5 @@ from contextlib import contextmanager
@@ -67,14 +85,15 @@ index 310ca42..37352a5 100644
 +from .findings import _copy_snapshot, _isolated, _namespace_works
  from .git_ops import (
      EXIT_CLI_ERROR,
-@@ -414,4 +414,6 @@ def _check(root, sha, contract, seed, *, criteria=None, cases=None):
+@@ -414,4 +414,7 @@ def _check(root, sha, contract, seed, *, criteria=None, cases=None):
              cases = {key: steps for key, steps in cases.items() if key in criteria}
          requests = [[step for step, _ in steps] for steps in cases.values()]
 +        if not _namespace_works(source, 5):
++            result["runner"] = {"error": "isolation_unavailable"}
 +            return outcome("infrastructure_error", "isolation_unavailable", EXIT_MISSING_BINARY)
          run = _isolated(
              source,
-@@ -446,4 +448,7 @@ def _check(root, sha, contract, seed, *, criteria=None, cases=None):
+@@ -446,4 +449,7 @@ def _check(root, sha, contract, seed, *, criteria=None, cases=None):
  
  def _handle(args):
 +    if getattr(args, "spec", None):
@@ -82,7 +101,7 @@ index 310ca42..37352a5 100644
 +        return project_cli.handle_check(args)
      contract = _requirements(args.brief)
      if args.operation == "init":
-@@ -472,5 +477,7 @@ def register_subparsers(subparsers):
+@@ -472,5 +478,7 @@ def register_subparsers(subparsers):
      init.add_argument("--brief", type=Path, required=True)
      check = actions.add_parser("check", help="Run the trusted profile against a committed snapshot")
 -    check.add_argument("--brief", type=Path, help="Owner brief (defaults to the installed records CLI brief)")
@@ -93,30 +112,57 @@ index 310ca42..37352a5 100644
      check.add_argument("--seed", help="Repeat a previous check's generated record IDs")
 diff --git a/scripts/lib/project_cli.py b/scripts/lib/project_cli.py
 new file mode 100644
-index 0000000..3cca254
+index 0000000..3ed3abb
 --- /dev/null
 +++ b/scripts/lib/project_cli.py
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,135 @@
 +"""Run the installed CLI sampler against a pinned Git snapshot."""
 +
 +import hashlib
-+import importlib.util
 +import os
 +import tempfile
 +from pathlib import Path
 +
 +from . import findings, project_spec, schema_check
-+from .git_ops import json_emit, repo_root
++from .git_ops import json_emit, repo_root, run_git
 +
 +OBSERVER = project_spec.INSTALL / "profiles/cli-json-v1/observer.py"
 +LAUNCH = "import runpy,sys; sys.argv.pop(0); sys.path.insert(0, '/snapshot'); runpy.run_path(sys.argv[0], run_name='__main__')"
 +
 +
-+def sampler():
-+    module = importlib.util.spec_from_file_location("lcb_cli_observer", OBSERVER)
-+    impl = importlib.util.module_from_spec(module)
-+    module.loader.exec_module(impl)
-+    return impl.observe
++def checker_paths(seed=False):
++    names = ["release", "project", "project_cli", "project_spec", "schema_check", "findings", "git_ops",
++             "approval", "policy", "sandbox"]
++    if seed:
++        names.append("project_seed")
++    return [Path(__file__).with_name(name + ".py") for name in names] + [OBSERVER, project_spec.SCHEMA]
++
++
++def sampler(revision, seed):
++    obj = run_git(project_spec.AUTHORITY, ["show", f"{revision}:observer-pins.json"], binary_output=True)
++    try:
++        pins = schema_check.load_json(obj.stdout)
++    except ValueError:
++        pins = None
++    if obj.returncode or not isinstance(pins, dict):
++        raise ValueError("observer_pin_mismatch")
++    digests = {}
++    for path in checker_paths(seed):
++        try:
++            content = path.read_bytes()
++        except OSError as exc:
++            raise ValueError("missing_checker:" + path.name) from exc
++        digests[path.name] = hashlib.sha256(content).hexdigest()
++        if pins.get(path.name) != digests[path.name]:
++            raise ValueError("observer_pin_mismatch")
++        if path == OBSERVER:
++            source = content
++    implementation = {}
++    try:
++        exec(compile(source, str(OBSERVER), "exec"), implementation)
++        return implementation["observe"], digests
++    except (KeyError, ImportError, SyntaxError, OSError, ValueError, RuntimeError, TypeError) as exc:
++        raise ValueError("observer_unavailable") from exc
 +
 +
 +def failure(status, reason):
@@ -131,7 +177,7 @@ index 0000000..3cca254
 +    if isinstance(sample, dict):
 +        if sample.get("error") in ("timeout", "runner_unavailable", "isolation_unavailable", "output_limit", "abnormal_exit"):
 +            return sample
-+        if type(sample.get("exit")) is int and isinstance(sample.get("raw"), bytes):
++        if type(sample.get("exit")) is int and 0 <= sample["exit"] <= 125 and isinstance(sample.get("raw"), bytes):
 +            return sample
 +    return {"error": "invalid_observation"}
 +
@@ -147,7 +193,13 @@ index 0000000..3cca254
 +    return {"exit": sample["exit"], "expect": "json", "value": value}
 +
 +
-+def check(root, sha, spec):
++def check(root, sha, spec, approval, *, seed=False, checker_hashes=None):
++    try:
++        observe, digests = sampler(approval["authority_commit"], seed)
++        if checker_hashes is not None:
++            checker_hashes.update(digests)
++    except ValueError as exc:
++        return failure("infrastructure_error", str(exc))
 +    with tempfile.TemporaryDirectory() as tmp:
 +        source = Path(tmp)
 +        reason = findings._copy_snapshot(root, sha, source)
@@ -161,13 +213,12 @@ index 0000000..3cca254
 +        if not os.access("/usr/bin/python3", os.X_OK):
 +            return failure("infrastructure_error", "runner_unavailable")
 +        namespace = findings._bwrap_command(source)
-+        try:
-+            observe = sampler()
-+        except (AttributeError, ImportError, OSError, SyntaxError):
-+            return failure("infrastructure_error", "observer_unavailable")
 +        entry = "/snapshot/" + name
++        build = ("from pathlib import Path\n"
++                 "for path in Path('/snapshot').rglob('*.py'):\n"
++                 " if path.is_file(): compile(path.read_bytes(), str(path), 'exec')")
 +        with tempfile.TemporaryDirectory() as state:
-+            built = run_sample(observe, namespace, state, ["-c", "import sys; compile(open(sys.argv[1],'rb').read(),sys.argv[1],'exec')", entry])
++            built = run_sample(observe, namespace, state, ["-c", build])
 +        if "error" in built:
 +            return failure("infrastructure_error", built["error"])
 +        if built["exit"]:
@@ -196,7 +247,7 @@ index 0000000..3cca254
 +    from .release import _resolve
 +
 +    root = repo_root(args.repo)
-+    spec, _, _ = project_spec.read(args.spec, approved=True)
-+    report, rc = check(root, _resolve(root, args.ref), spec)
-+    json_emit(report, pretty=args.pretty)
++    spec, _, approval = project_spec.read(args.spec, approved=True, repo=args.repo)
++    report, rc = check(root, _resolve(root, args.ref), spec, approval)
++    json_emit({**report, **project_spec.access_report()}, pretty=args.pretty)
 +    return rc

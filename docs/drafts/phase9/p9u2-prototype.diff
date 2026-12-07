@@ -194,6 +194,57 @@ index 0000000..c0dcf0d
 +    }
 +  }
 +}
+diff --git a/scripts/lib/approval.py b/scripts/lib/approval.py
+index fae46bc..61dbea3 100644
+--- a/scripts/lib/approval.py
++++ b/scripts/lib/approval.py
+@@ -5,6 +5,7 @@ from __future__ import annotations
+ import hashlib
+ import json
+ import os
++import re
+ import subprocess
+ import tempfile
+ from collections.abc import Callable, Iterable
+@@ -198,7 +199,7 @@ def _check_message(raw: str, tag: str, expected_id: str) -> None:
+         raise _invalid(tag, "the tag must carry exactly one SSH signature", expected_id)
+
+
+-def _verify_signature(root: Path, sha: str, approvers: list[str], tag: str, expected_id: str) -> None:
++def _verify_signature(root: Path, sha: str, approvers: list[str], tag: str, expected_id: str) -> str:
+     # Binaries that judge a signature come from system directories (`system_binary`), never PATH.
+     keygen, git = system_binary("ssh-keygen"), system_binary("git")
+     if keygen is None or git is None:
+@@ -231,8 +232,12 @@ def _verify_signature(root: Path, sha: str, approvers: list[str], tag: str, expe
+         detail = output.strip().splitlines()[-1][:200] if output.strip() else f"exit {proc.returncode}"
+         raise _invalid(tag, f"signature does not verify against the policy's approvers ({detail})", expected_id)
+
++    match = re.search(r'^Good "git" signature for .+ with \S+ key (SHA256:[A-Za-z0-9+/]+)$', output, re.MULTILINE)
++    return match.group(1) if match else ""
+
+-def verify_approval(root: Path, policy: dict[str, Any] | None, tag: str, expected_id: str) -> dict[str, str]:
++
++def verify_approval(root: Path, policy: dict[str, Any] | None, tag: str, expected_id: str,
++                    *, project: bool = False) -> dict[str, str]:
+     """Raise `approval_invalid` unless `tag` is an SSH-signed annotated tag by a policy approver whose
+     first message line is `lcb-approve <expected_id>`. Returns {"tag", "id", "tag_object"}.
+     """
+@@ -245,8 +250,13 @@ def verify_approval(root: Path, policy: dict[str, Any] | None, tag: str, expecte
+     if raw.returncode != 0:
+         raise _invalid(tag, "cannot read the tag object", expected_id)
+     _check_message(raw.stdout, tag, expected_id)
+-    _verify_signature(root, sha, list(policy["approvers"]), tag, expected_id)
+-    return {"tag": tag, "id": expected_id, "tag_object": sha}
++    fingerprint = _verify_signature(root, sha, list(policy["approvers"]), tag, expected_id)
++    record = {"tag": tag, "id": expected_id, "tag_object": sha}
++    if project:
++        if not fingerprint or raw.stdout.partition("\n\n")[2].split("\n", 1)[0] != f"{APPROVAL_PREFIX} {expected_id}":
++            raise _invalid(tag, "expected an exact message and a verified SSH fingerprint", expected_id)
++        record["signer_fingerprint"] = fingerprint
++    return record
+
+
+ def approved_targets(root: Path, scope: dict[str, Any] | None, policy: dict[str, Any] | None) -> frozenset[str]:
 diff --git a/scripts/lib/project.py b/scripts/lib/project.py
 index 53f9a9b..310ca42 100644
 --- a/scripts/lib/project.py
@@ -210,14 +261,19 @@ index 53f9a9b..310ca42 100644
      check = actions.add_parser("check", help="Run the trusted profile against a committed snapshot")
 diff --git a/scripts/lib/project_spec.py b/scripts/lib/project_spec.py
 new file mode 100644
-index 0000000..429ba45
+index 0000000..1fd3495
 --- /dev/null
 +++ b/scripts/lib/project_spec.py
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,210 @@
 +"""Validate an agent-drafted CLI specification and the owner's installation-local approval."""
 +
++import base64
++import binascii
 +import hashlib
 +import json
++import os
++import re
++import subprocess
 +from pathlib import Path
 +
 +from . import approval, schema_check
@@ -229,6 +285,8 @@ index 0000000..429ba45
 +    json_emit,
 +    read_argument_file,
 +    require_files_ref_storage,
++    run_git,
++    system_binary,
 +)
 +from .policy import read_policy_at
 +from .sandbox import require_safe_git_config
@@ -270,6 +328,11 @@ index 0000000..429ba45
 +    failure = schema_check.first_failure(data, schema)
 +    if failure:
 +        raise invalid(f"{failure[0]}: {failure[2]}")
++    tag = data["approval_tag"]
++    if tag.startswith("refs/") or run_git(INSTALL, ["check-ref-format", f"refs/tags/{tag}"]).returncode:
++        raise invalid("Invalid Git tag name")
++    if "\0" in data["source"]:
++        raise invalid("NUL in source")
 +    claims, waves = data["claims"], data["waves"]
 +    if len(claims) > 24 or len(waves) > 12:
 +        raise invalid("Too many claims or waves")
@@ -291,6 +354,8 @@ index 0000000..429ba45
 +            if len(case) > 12:
 +                raise invalid("Too many steps")
 +            for step in case:
++                if type(step["exit"]) is not int:
++                    raise invalid("Expected an integer exit code")
 +                if len(step["argv"]) > 16 or any("\0" in arg for arg in step["argv"]):
 +                    raise invalid("Invalid arguments")
 +                if step["expect"] == "empty" and step["value"] is not None:
@@ -302,7 +367,70 @@ index 0000000..429ba45
 +    return data
 +
 +
-+def read(path, *, approved):
++def access_report():
++    def writable(paths):
++        return any(os.access(p, os.W_OK, effective_ids=True) for p in paths)
++    authority = [AUTHORITY, AUTHORITY / ".git", AUTHORITY / ".lcb-policy.json", AUTHORITY / "observer-pins.json"]
++    if (AUTHORITY / ".git").is_dir() and not (AUTHORITY / ".git").is_symlink():
++        authority.extend((AUTHORITY / ".git").rglob("*"))
++    installed = (INSTALL / name for name in ("scripts", "profiles", "schemas"))
++    return {"authority_writable": writable(authority),
++            "installation_writable": writable([INSTALL]) or any(writable([p]) or writable(p.rglob("*")) for p in installed)}
++
++
++def approval_error(message):
++    return LcbError(message, EXIT_POLICY_FAIL, code="approval_invalid")
++
++
++def dedicated_keys(policy, repo):
++    # allowed_signers rows contain a principal, optional restrictions, key type and base64 key.
++    blobs = {match[1] for row in (policy or {}).get("approvers", [])
++             if (match := re.search(r"(?:^|\s)(?:ssh-|ecdsa-|sk-)\S+\s+([A-Za-z0-9+/]+=*)(?:\s|$)", row))}
++    if os.environ.get("SSH_AUTH_SOCK"):
++        binary = system_binary("ssh-add")
++        try:
++            result = subprocess.run([binary, "-L"], text=True, capture_output=True, timeout=5,
++                                    env=dict(os.environ, LC_ALL="C")) if binary else None
++        except (OSError, subprocess.SubprocessError) as exc:
++            raise approval_error("Cannot inspect the inherited SSH agent") from exc
++        if result is None or (result.returncode and "no identities" not in result.stdout + result.stderr):
++            raise approval_error("Cannot inspect the inherited SSH agent")
++        if any(len(line.split()) > 1 and line.split()[1] in blobs for line in result.stdout.splitlines()):
++            raise approval_error("An approver key is available in the inherited SSH agent")
++    fingerprints = set()
++    for blob in blobs:
++        try:
++            digest = hashlib.sha256(base64.b64decode(blob, validate=True)).digest()
++        except (ValueError, binascii.Error) as exc:
++            raise approval_error("Malformed approver public key") from exc
++        fingerprints.add("SHA256:" + base64.b64encode(digest).decode().rstrip("="))
++    for root in {AUTHORITY, repo}:
++        if not root.is_dir():
++            continue
++        for config in run_git(root, ["config", "--get-all", "user.signingkey"]).stdout.splitlines():
++            config = config.strip().removeprefix("key::")
++            fields = config.split()
++            if config in fingerprints or (len(fields) > 1 and fields[1] in blobs):
++                raise approval_error("Use a dedicated approval key")
++            if not fields or len(fields) > 1 and fields[0].startswith(("ssh-", "ecdsa-", "sk-")):
++                continue
++            path = root / Path(config).expanduser()
++            if path.is_file():
++                binary = system_binary("ssh-keygen")
++                try:
++                    result = subprocess.run([binary, "-lf", str(path), "-E", "sha256"], capture_output=True,
++                                            text=True, timeout=5) if binary else None
++                except (OSError, subprocess.SubprocessError) as exc:
++                    raise approval_error("Cannot inspect the configured signing key") from exc
++                if result and not result.returncode and result.stdout.split()[1] in fingerprints:
++                    raise approval_error("Use a dedicated approval key")
++
++
++def identity(approval_record):
++    return {key: approval_record[key] for key in ("tag", "id", "signer_fingerprint")}
++
++
++def read(path, *, approved, repo=None):
 +    raw = read_argument_file(path, what="project spec", code="invalid_project_spec", limit=65536)
 +    try:
 +        data = validate(schema_check.load_json(raw.encode()))
@@ -314,18 +442,31 @@ index 0000000..429ba45
 +    if approved:
 +        if AUTHORITY.is_symlink() or not (AUTHORITY / ".git").is_dir() or (AUTHORITY / ".git").is_symlink():
 +            raise LcbError("Missing installation approval repository", EXIT_POLICY_FAIL, code="approval_invalid")
++        admin = AUTHORITY / ".git"
++        if any((admin / part).is_symlink() for part in ("refs", "refs/tags", "packed-refs", "objects")):
++            raise approval_error("Linked authority storage")
++        tag_path = admin / "refs/tags"
++        for part in data["approval_tag"].split("/"):
++            tag_path /= part
++            if tag_path.is_symlink():
++                raise approval_error("Linked approval ref")
 +        require_safe_git_config(AUTHORITY)
 +        if git_dirs(AUTHORITY) != (AUTHORITY, AUTHORITY / ".git", AUTHORITY / ".git"):
 +            raise LcbError("Invalid approval repository", EXIT_POLICY_FAIL, code="approval_invalid")
 +        require_files_ref_storage(AUTHORITY)
-+        policy = read_policy_at(AUTHORITY, "HEAD")
-+        record = approval.verify_approval(AUTHORITY, policy, data["approval_tag"], digest)
++        revision = run_git(AUTHORITY, ["rev-parse", "--verify", "HEAD^{commit}"]).stdout.strip()
++        if not revision:
++            raise approval_error("Authority has no provisioning commit")
++        policy = read_policy_at(AUTHORITY, revision)
++        dedicated_keys(policy, Path(repo).resolve() if repo else AUTHORITY)
++        record = approval.verify_approval(AUTHORITY, policy, data["approval_tag"], digest, project=True)
++        record["authority_commit"] = revision
 +    return data, request, record
 +
 +
 +def spec_check(args):
-+    data, request, record = read(args.spec, approved=args.require_approval)
-+    json_emit({"profile": data["profile"], "approval_request": request, "approval": record}, pretty=args.pretty)
++    data, request, record = read(args.spec, approved=args.require_approval, repo=args.repo)
++    json_emit({**access_report(), "profile": data["profile"], "approval_request": request, "approval": record}, pretty=args.pretty)
 +    return 0
 +
 +

@@ -1,13 +1,13 @@
 diff --git a/scripts/lib/project_spec.py b/scripts/lib/project_spec.py
-index 429ba45..22c89eb 100644
+index 1fd3495..4488635 100644
 --- a/scripts/lib/project_spec.py
 +++ b/scripts/lib/project_spec.py
-@@ -113,7 +113,19 @@ def spec_check(args):
+@@ -203,7 +203,19 @@ def spec_check(args):
      return 0
  
  
 +def slice_plan(args):
-+    spec, _, _ = read(args.spec, approved=True)
++    spec, _, _ = read(args.spec, approved=True, repo=args.repo)
 +    waves = {wave["id"]: wave for wave in spec["waves"]}
 +    tasks = [{"id": key, "depends_on": sorted(waves[key]["depends_on"]), "verify": selector(key)}
 +             for key in wave_order(spec)]

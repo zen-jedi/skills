@@ -110,8 +110,25 @@ class Owner:
         policy = {"schema_version": "1.0", "verify_commands": [], "ci_commands": [], "locked_tests": [],
                   "protected_paths": [], "approvers": ["owner " + self.key.with_suffix(".pub").read_text().strip()]}
         (self.authority / ".lcb-policy.json").write_text(json.dumps(policy))
+        self.pin()
         commit(self.authority, "Owner provisioning")
         self.path = where / "spec.json"
+
+    def pin(self):
+        files = [self.install / "scripts/lib" / (name + ".py") for name in
+                 ("release", "project", "project_cli", "project_spec", "project_seed", "schema_check",
+                  "findings", "git_ops", "approval", "policy", "sandbox")]
+        files += [self.install / "profiles/cli-json-v1/observer.py", self.install / "schemas/project_spec.schema.json"]
+        pins = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files if p.is_file()}
+        (self.authority / "observer-pins.json").write_text(json.dumps(pins))
+
+    def withdraw(self, kind):
+        if kind == "deleted":
+            git(self.authority, "tag", "-d", "owner/cli")
+        elif kind == "withdrawn":
+            path = self.authority / ".lcb-policy.json"
+            path.write_text(json.dumps(dict(json.loads(path.read_text()), approvers=[])))
+            commit(self.authority, "Withdraw approval key")
 
     def write(self, spec):
         self.path.write_bytes((json.dumps(spec, ensure_ascii=False, indent=2) + "\n").encode())
@@ -129,5 +146,6 @@ class Owner:
 
 
 @pytest.fixture(name="p9_owner")
-def owner_context(tmp_path, p9_packed):
+def owner_context(tmp_path, p9_packed, monkeypatch):
+    monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
     return Owner(tmp_path, p9_packed)
