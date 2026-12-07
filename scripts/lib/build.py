@@ -338,6 +338,8 @@ def _build_or_resume(args):
     root = Path(args.repo).resolve()
     with project.locked_target(root):
         dirs = git_dirs(root)
+        if dirs and dirs[0] != root:  # an ancestor became a repository after the check under the lock
+            raise run._error("nested_project", "Use a dedicated project directory outside another Git repository.")
         ref = f"refs/worktree/lcb-runs/{args.id}"
         if not dirs or not run._ref(root, ref):
             project._bootstrap(root, contract)
