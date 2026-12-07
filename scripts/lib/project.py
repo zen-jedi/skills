@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 from .findings import _copy_snapshot, _isolated
@@ -27,6 +28,7 @@ from .git_ops import (
     trusted_ref,
 )
 from .policy import POLICY_PATH
+from .sandbox import require_own_git_dir, require_safe_git_config
 
 PROFILE = "records-cli-v1"
 RESOURCES = Path(__file__).resolve().parents[2] / "profiles" / PROFILE
@@ -183,6 +185,42 @@ def project_base(root):
                        f'git update-ref {BASE_REF} {sha} "" and git update-ref -d {legacy}.',
                        EXIT_POLICY_FAIL, code="legacy_project_base", details={"legacy_sha": sha})
     return base
+
+
+def _require_standalone(root, path):
+    """Exit 3 `nested_project` when the repository around `path` has a work tree other than `root`."""
+    dirs = git_dirs(path)
+    if dirs and dirs[0] != root:
+        raise LcbError("Use a dedicated project directory outside another Git repository", EXIT_POLICY_FAIL,
+                       code="nested_project")
+
+
+@contextmanager
+def locked_target(root):
+    """Hold the lock of the project directory `root`, created if missing, once its repository is eligible.
+
+    The entry point skipped its repository checks when `root/.git` was absent, so they run here under the lock.
+    """
+    import fcntl
+
+    if root.exists() and not root.is_dir():
+        raise _busy("Project target is not a directory")
+    existing = root
+    while not existing.exists():
+        existing = existing.parent
+    _require_standalone(root, existing)  # before mkdir can leave a directory inside another repository
+    root.mkdir(parents=True, exist_ok=True)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _require_standalone(root, root)  # an ancestor may have become a repository meanwhile
+        if os.path.lexists(root / ".git"):
+            require_safe_git_config(root)
+            require_own_git_dir(root)
+            require_files_ref_storage(root)
+        yield
+    finally:
+        os.close(fd)
 
 
 def _bootstrap(root, contract):
@@ -418,18 +456,9 @@ def _check(root, sha, contract, seed, *, criteria=None, cases=None):
 def _handle(args):
     contract = _requirements(args.brief)
     if args.operation == "init":
-        import fcntl
-
         root = Path(args.repo).resolve()
-        if root.exists() and not root.is_dir():
-            raise _busy("Project target is not a directory")
-        root.mkdir(parents=True, exist_ok=True)
-        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        with locked_target(root):
             sha = _bootstrap(root, contract)
-        finally:
-            os.close(fd)
         report, code = _check(root, sha, contract, "baseline")
         report["initialized"] = True
     else:
