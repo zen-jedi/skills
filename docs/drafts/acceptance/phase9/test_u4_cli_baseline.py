@@ -7,7 +7,19 @@ import subprocess
 import sys
 
 import pytest
-from p9_helpers import BASE, commit, fixture_spec, git, new_repo, owner_context, packed_installation, step
+from p9_helpers import (
+    BASE,
+    MATH,
+    at_last_observation,
+    commit,
+    fixture_spec,
+    git,
+    new_repo,
+    owner_context,
+    packed_installation,
+    read_only,
+    step,
+)
 
 __all__ = ["owner_context", "packed_installation"]
 
@@ -17,10 +29,12 @@ def test_publish_retry_and_locked_wave_files(p9_owner, tmp_path, domain):
     repo = tmp_path / "app"
     spec = fixture_spec(domain)
     digest = p9_owner.sign(spec)
-    first = p9_owner.cli(repo, "init", rc=3)
+    with read_only(p9_owner.authority):
+        first = p9_owner.cli(repo, "init", rc=3)
     ref = git(repo, "rev-parse", BASE).stdout.strip()
     assert first["initialized"] and first["status"] == "red" and first["commit"] == ref
     assert first["approval"]["id"] == digest
+    assert first["installation_writable"] is True and first["authority_writable"] is False
     assert len(first["checks"]) == len(spec["claims"])
     assert all(any(not obs["passed"] for obs in row["positive"]) for row in first["checks"])
     assert json.loads((repo / "project/contract.json").read_text()) == {
@@ -37,7 +51,8 @@ def test_publish_retry_and_locked_wave_files(p9_owner, tmp_path, domain):
     placeholder = subprocess.run([sys.executable, repo / spec["entrypoint"]], capture_output=True)
     assert (placeholder.returncode, placeholder.stdout) == (0, b"")
     assert git(repo, "status", "--porcelain").stdout == ""
-    assert p9_owner.cli(repo, "init", rc=3) == first
+    retried = p9_owner.cli(repo, "init", rc=3)
+    assert retried == {**first, "authority_writable": True}
     assert git(repo, "rev-parse", "HEAD").stdout.strip() == ref
 
 
@@ -106,22 +121,21 @@ def test_only_counterexample_mismatches_cannot_publish(p9_owner, tmp_path):
 
 
 def test_private_ref_compare_and_swap_loses_without_touching_head(p9_owner, tmp_path):
-    p9_owner.sign(fixture_spec())
+    spec = fixture_spec()
+    p9_owner.sign(spec)
     repo = new_repo(tmp_path / "repo")
     tree = subprocess.check_output(["git", "-C", repo, "mktree"], input=b"").decode().strip()
-    winner = git(repo, "commit-tree", tree, "-m", "Concurrent publisher").stdout.strip()
-    with subprocess.Popen(["git", "-C", repo, "update-ref", "--stdin"], stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, text=True) as txn:
-        txn.stdin.write(f"start\ncreate {BASE} {winner}\nprepare\n")
-        txn.stdin.flush()
-        assert txn.stdout.readline().strip() == "start: ok" and txn.stdout.readline().strip() == "prepare: ok"
-        try:
-            assert p9_owner.cli(repo, "init", rc=1)["code"] == "git_error"
-        finally:
-            txn.stdin.write("commit\n")
-            txn.stdin.close()
+    winner = git(repo, "commit-tree", tree, "-m", "Independent publisher").stdout.strip()
+
+    def publish():
+        assert git(repo, "show-ref", "--verify", BASE, check=False).returncode
+        git(repo, "update-ref", BASE, winner, "0" * len(winner))
+
+    rc, report = at_last_observation(p9_owner, repo, "init", spec, publish)
     assert git(repo, "rev-parse", BASE).stdout.strip() == winner
+    assert (rc, report.get("code")) == (1, "git_error")
     assert git(repo, "rev-parse", "--verify", "HEAD", check=False).returncode
+    assert git(repo, "ls-files").stdout == "" and list(repo.iterdir()) == [repo / ".git"]
 
 
 @pytest.mark.parametrize("case", ["recovery", "existing_repo", "nested", "lock"])
@@ -169,10 +183,11 @@ sys.exit(lcb.main(sys.argv[1:]))
     assert keep.read_bytes() == b"preserve me"
     assert git(repo, "rev-parse", BASE if case == "recovery" else "HEAD").stdout.strip() == original
 
-def test_unpinned_observer_cannot_publish_a_baseline(p9_owner, tmp_path):
+@pytest.mark.parametrize("resource", ["profiles/cli-json-v1/observer.py", "scripts/lib/project_seed.py"])
+def test_unpinned_checker_cannot_publish_a_baseline(p9_owner, tmp_path, resource):
     repo = tmp_path / "candidate"
     p9_owner.sign(fixture_spec())
-    path = p9_owner.install / "profiles/cli-json-v1/observer.py"
+    path = p9_owner.install / resource
     path.write_bytes(path.read_bytes() + b"\n")
     out = p9_owner.cli(repo, "init", rc=5)
     assert out["code"] == "infrastructure_error" and out["details"]["reason"] == "observer_pin_mismatch"
@@ -195,3 +210,21 @@ def test_public_wave_uses_strict_json_and_its_own_examples(p9_owner, tmp_path):
         assert run.returncode == rc
         if rc:
             assert "failures=1" in run.stderr and "errors=" not in run.stderr
+
+@pytest.mark.parametrize("broken,expected", [("none", (0, 0)), ("sum", (1, 0)), ("unknown", (0, 1))])
+def test_wave_selectors_own_their_counterexamples(p9_owner, tmp_path, broken, expected):
+    p9_owner.sign(fixture_spec())
+    repo = tmp_path / "candidate"
+    p9_owner.cli(repo, "init", rc=3)
+    app = MATH
+    if broken == "sum":
+        app = app.replace("print(int(a) + int(b))", "print(7 if a == b == '0' else int(a) + int(b))")
+    elif broken == "unknown":
+        app = app.replace("sys.exit(2)", "sys.exit(0)")
+    (repo / "app.py").write_text(app)
+    for wave, rc in zip(("first", "second"), expected, strict=True):
+        trial = subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-p",
+                                f"test_wave_{wave}.py"], cwd=repo, capture_output=True, text=True)
+        assert trial.returncode == rc, trial.stderr
+        if rc:
+            assert "AssertionError" in trial.stderr

@@ -3,8 +3,6 @@
 import hashlib
 import json
 import subprocess
-import sys
-import time
 
 import jsonschema
 import pytest
@@ -12,6 +10,7 @@ from p9_helpers import (
     BASE,
     CATALOG,
     MATH,
+    at_last_observation,
     commit,
     fixture_spec,
     git,
@@ -19,6 +18,7 @@ from p9_helpers import (
     new_repo,
     owner_context,
     packed_installation,
+    read_only,
 )
 
 __all__ = ["owner_context", "packed_installation"]
@@ -51,7 +51,9 @@ def test_empty_to_release_and_replay(p9_owner, tmp_path, domain):
             assert intermediate["status"] == "red"
             assert {r["id"] for r in intermediate["checks"] if not r["passed"]} == {spec["claims"][1]["id"]}
             assert any(not step["passed"] for step in intermediate["checks"][1]["positive"])
-    receipt = p9_owner.cli(repo, "accept")
+    with read_only(p9_owner.authority):
+        receipt = p9_owner.cli(repo, "accept")
+    assert receipt["authority_writable"] is False and receipt["installation_writable"] is True
     jsonschema.validate(receipt, json.loads((p9_owner.install / "schemas/release_receipt.schema.json").read_text()))
     assert receipt["status"] == "accepted" and receipt["inputs"]["spec_id"] == digest
     sha = git(repo, "rev-parse", "HEAD").stdout.strip()
@@ -77,6 +79,7 @@ def test_empty_to_release_and_replay(p9_owner, tmp_path, domain):
     changed = p9_owner.cli(repo, "accept", "--receipt", path, rc=3)
     assert changed["status"] == "partial" and "artifact" in changed["receipt_comparison"]["changed_inputs"]
     assert changed["receipt_comparison"]["changed_results"]
+    assert "behavior_mismatch" in changed["problems"]
 
 
 @pytest.mark.parametrize("protected", ["project/contract.json", ".lcb-policy.json", "tests/test_wave_first.py", "mode", "delete"])
@@ -211,34 +214,25 @@ def test_private_base_must_still_be_the_initial_root(p9_owner, tmp_path):
     assert "unrelated_project_base" in p9_owner.cli(repo, "accept", rc=3)["problems"]
 
 
-def test_ref_is_rechecked_after_observation(p9_owner, tmp_path):
-    p9_owner.sign(fixture_spec())
+@pytest.mark.parametrize("ref,problem", [("HEAD", "ref_moved"), (BASE, "project_base_moved")])
+def test_ref_is_rechecked_at_publication(p9_owner, tmp_path, ref, problem):
+    spec = fixture_spec()
+    p9_owner.sign(spec)
     repo = tmp_path / "candidate"
     base = p9_owner.cli(repo, "init", rc=3)["commit"]
     git(repo, "config", "user.name", "Fixture")
     git(repo, "config", "user.email", "fixture@example.invalid")
     (repo / "app.py").write_text(MATH)
-    commit(repo)
-    marker = tmp_path / "started"
-    resume = tmp_path / "resume"
-    observer = p9_owner.install / "profiles/cli-json-v1/observer.py"
-    with observer.open("a") as stream:
-        stream.write(f"\nfrom pathlib import Path\nimport time\nPath({str(marker)!r}).touch()\n"
-                     f"for _ in range(500):\n    if Path({str(resume)!r}).exists(): break\n    time.sleep(.02)\n")
-    p9_owner.pin()
-    commit(p9_owner.authority)
-    with subprocess.Popen([sys.executable, p9_owner.bin, "--repo", repo, "project", "accept", "--spec", p9_owner.path],
-                          stdout=subprocess.PIPE) as proc:
-        try:
-            deadline = time.monotonic() + 15
-            while not marker.exists() and proc.poll() is None and time.monotonic() < deadline:
-                time.sleep(.02)
-            assert marker.exists()
-            git(repo, "update-ref", "HEAD", base)
-        finally:
-            resume.touch()
-        report = json.loads(proc.communicate(timeout=30)[0])
-    assert proc.returncode == 3 and "ref_moved" in report["problems"]
+    sha = commit(repo)
+
+    def publish():
+        old, new = (sha, base) if ref == "HEAD" else (base, sha)
+        git(repo, "update-ref", ref, new, old)
+
+    rc, report = at_last_observation(p9_owner, repo, "accept", spec, publish)
+    assert rc == 3 and report["status"] == "partial" and report["problems"] == [problem]
+    assert report["artifact"]["commit"] == sha and report["inputs"]["base"] == base
+    assert report["observation"]["status"] == "green"
 
 
 def test_infrastructure_failure_propagates_through_accept(p9_owner, tmp_path):
@@ -264,3 +258,35 @@ def test_first_accept_already_requires_owner_checker_pin(p9_owner, tmp_path):
     path.write_bytes(path.read_bytes() + b"\n")
     out = p9_owner.cli(repo, "accept", rc=5)
     assert out["status"] == "partial" and out["results"] == {} and "observer_pin_mismatch" in out["problems"]
+
+def test_observer_exception_yields_partial_receipt(p9_owner, tmp_path):
+    p9_owner.sign(fixture_spec())
+    repo = tmp_path / "candidate"
+    p9_owner.cli(repo, "init", rc=3)
+    (p9_owner.install / "profiles/cli-json-v1/observer.py").write_text("def observe(*args): raise KeyError('sample')")
+    p9_owner.pin()
+    commit(p9_owner.authority)
+    report = p9_owner.cli(repo, "accept", rc=5)
+    assert report["status"] == "partial" and report["results"] == {}
+    assert set(report["problems"]) == {"invalid_observation", "incomplete_oracle"}
+    assert report["observation"] == {"status": "infrastructure_error", "reason": "invalid_observation", "checks": []}
+    schema = json.loads((p9_owner.install / "schemas/release_receipt.schema.json").read_text())
+    jsonschema.validate(report, schema)
+
+
+def test_deterministic_seed_and_receipt_byte_limit(p9_owner, tmp_path):
+    p9_owner.sign(fixture_spec())
+    repo = tmp_path / "candidate"
+    p9_owner.cli(repo, "init", rc=3)
+    git(repo, "config", "user.name", "Fixture")
+    git(repo, "config", "user.email", "fixture@example.invalid")
+    (repo / "app.py").write_text(MATH)
+    commit(repo)
+    assert p9_owner.cli(repo, "accept", "--seed", "0", rc=2)["code"] == "invalid_project_seed"
+    receipt = tmp_path / "receipt.json"
+    receipt.write_bytes(json.dumps(p9_owner.cli(repo, "accept")).encode().ljust(1 << 20, b" "))
+    replay = p9_owner.cli(repo, "accept", "--receipt", receipt)
+    assert replay["status"] == "accepted" and replay["receipt_comparison"] == {"changed_results": [], "changed_inputs": []}
+    with receipt.open("ab") as stream:
+        stream.write(b" ")
+    assert p9_owner.cli(repo, "accept", "--receipt", receipt, rc=2)["code"] == "invalid_release_receipt"

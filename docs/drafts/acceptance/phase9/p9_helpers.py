@@ -5,6 +5,8 @@ import json
 import shutil
 import subprocess
 import sys
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -149,3 +151,55 @@ class Owner:
 def owner_context(tmp_path, p9_packed, monkeypatch):
     monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
     return Owner(tmp_path, p9_packed)
+
+def at_last_observation(owner, repo, operation, spec, action):
+    """Run a competing publisher while the last real sample is in flight, after its subject has exited."""
+    final_argv = spec["claims"][-1]["counterexample"][-1]["argv"]
+    assert final_argv and sum(step["argv"] == final_argv for claim in spec["claims"]
+                              for case in ("positive", "counterexample") for step in claim[case]) == 1
+    marker = owner.path.with_name("final-sample")
+    resume = owner.path.with_name("resume")
+    observer = owner.install / "profiles/cli-json-v1/observer.py"
+    with observer.open("a") as stream:
+        stream.write(f"""
+from pathlib import Path
+import time
+sample = observe
+
+def observe(namespace, state, argv):
+    result = sample(namespace, state, argv)
+    if argv[-{len(final_argv)}:] == {final_argv!r}:
+        Path({str(marker)!r}).touch()
+        deadline = time.monotonic() + 30
+        while not Path({str(resume)!r}).exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("fixture publisher did not release the sample")
+            time.sleep(.02)
+    return result
+""")
+    owner.pin()
+    commit(owner.authority, "Provision synchronization fixture")
+    command = [sys.executable, owner.bin, "--repo", repo, "project", operation, "--spec", owner.path]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            deadline = time.monotonic() + 30
+            while not marker.exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(.02)
+            assert marker.exists(), "command did not reach the final sample"
+            action()
+        finally:
+            resume.touch()
+            stdout, stderr = proc.communicate(timeout=30)
+    assert stdout, stderr
+    return proc.returncode, json.loads(stdout)
+
+@contextmanager
+def read_only(tree):
+    modes = {p: p.stat().st_mode & 0o777 for p in [tree, *tree.rglob("*")] if not p.is_symlink()}
+    try:
+        for path, mode in modes.items():
+            path.chmod(mode & ~0o222)
+        yield
+    finally:
+        for path, mode in modes.items():
+            path.chmod(mode)

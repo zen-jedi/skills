@@ -261,10 +261,10 @@ index 53f9a9b..310ca42 100644
      check = actions.add_parser("check", help="Run the trusted profile against a committed snapshot")
 diff --git a/scripts/lib/project_spec.py b/scripts/lib/project_spec.py
 new file mode 100644
-index 0000000..1fd3495
+index 0000000..8d3069f
 --- /dev/null
 +++ b/scripts/lib/project_spec.py
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,237 @@
 +"""Validate an agent-drafted CLI specification and the owner's installation-local approval."""
 +
 +import base64
@@ -279,8 +279,10 @@ index 0000000..1fd3495
 +from . import approval, schema_check
 +from .git_ops import (
 +    EXIT_CLI_ERROR,
++    EXIT_MISSING_BINARY,
 +    EXIT_POLICY_FAIL,
 +    LcbError,
++    _open_ref_file,
 +    git_dirs,
 +    json_emit,
 +    read_argument_file,
@@ -323,13 +325,21 @@ index 0000000..1fd3495
 +    return order
 +
 +
++def valid_ref(name):
++    git = system_binary("git")
++    if git is None:
++        raise LcbError("Git is required to validate a ref name", EXIT_MISSING_BINARY, code="missing_binary")
++    return subprocess.run([git, "check-ref-format", name], cwd="/", env={"LC_ALL": "C"},
++                          capture_output=True).returncode == 0
++
++
 +def validate(data):
 +    schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
 +    failure = schema_check.first_failure(data, schema)
 +    if failure:
 +        raise invalid(f"{failure[0]}: {failure[2]}")
 +    tag = data["approval_tag"]
-+    if tag.startswith("refs/") or run_git(INSTALL, ["check-ref-format", f"refs/tags/{tag}"]).returncode:
++    if tag.startswith("refs/") or not valid_ref(f"refs/tags/{tag}"):
 +        raise invalid("Invalid Git tag name")
 +    if "\0" in data["source"]:
 +        raise invalid("NUL in source")
@@ -426,6 +436,26 @@ index 0000000..1fd3495
 +                    raise approval_error("Use a dedicated approval key")
 +
 +
++def check_authority_ref(admin, ref):
++    # A missing loose ref may be packed. Check every existing component without following filesystem links.
++    seen = set()
++    while ref not in seen:
++        seen.add(ref)
++        try:
++            with _open_ref_file(admin, Path(ref)) as stream:
++                if stream.read(4) != b"ref:":
++                    return
++                target = stream.readline().strip()
++        except FileNotFoundError:
++            return
++        except OSError as exc:
++            raise approval_error("Linked or unreadable authority ref") from exc
++        ref = os.fsdecode(target)
++        if not ref.startswith("refs/") or "\0" in ref or not valid_ref(ref):
++            raise approval_error("Invalid symbolic authority ref")
++    raise approval_error("Cyclic symbolic authority ref")
++
++
 +def identity(approval_record):
 +    return {key: approval_record[key] for key in ("tag", "id", "signer_fingerprint")}
 +
@@ -443,17 +473,14 @@ index 0000000..1fd3495
 +        if AUTHORITY.is_symlink() or not (AUTHORITY / ".git").is_dir() or (AUTHORITY / ".git").is_symlink():
 +            raise LcbError("Missing installation approval repository", EXIT_POLICY_FAIL, code="approval_invalid")
 +        admin = AUTHORITY / ".git"
-+        if any((admin / part).is_symlink() for part in ("refs", "refs/tags", "packed-refs", "objects")):
++        if any((admin / part).is_symlink() for part in ("HEAD", "refs", "refs/heads", "refs/tags", "packed-refs", "objects")):
 +            raise approval_error("Linked authority storage")
-+        tag_path = admin / "refs/tags"
-+        for part in data["approval_tag"].split("/"):
-+            tag_path /= part
-+            if tag_path.is_symlink():
-+                raise approval_error("Linked approval ref")
 +        require_safe_git_config(AUTHORITY)
 +        if git_dirs(AUTHORITY) != (AUTHORITY, AUTHORITY / ".git", AUTHORITY / ".git"):
 +            raise LcbError("Invalid approval repository", EXIT_POLICY_FAIL, code="approval_invalid")
 +        require_files_ref_storage(AUTHORITY)
++        check_authority_ref(admin, "HEAD")
++        check_authority_ref(admin, "refs/tags/" + data["approval_tag"])
 +        revision = run_git(AUTHORITY, ["rev-parse", "--verify", "HEAD^{commit}"]).stdout.strip()
 +        if not revision:
 +            raise approval_error("Authority has no provisioning commit")

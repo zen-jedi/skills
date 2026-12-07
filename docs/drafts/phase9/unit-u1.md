@@ -1,6 +1,6 @@
 # P9.U1 — Recheck both project writers under the target lock
 
-Round 3 draft for owner review. Read the shared input, approval and command-result contracts in `docs/drafts/phase-9.md`. Repository evidence below refers to `cb63057`.
+Round 4 draft for owner review. Read the shared input, approval and command-result contracts in `docs/drafts/phase-9.md`. Repository evidence below refers to `cb63057`.
 
 **Dependencies.** Independent.
 

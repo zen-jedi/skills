@@ -112,7 +112,7 @@ index 310ca42..3665669 100644
      check.add_argument("--seed", help="Repeat a previous check's generated record IDs")
 diff --git a/scripts/lib/project_cli.py b/scripts/lib/project_cli.py
 new file mode 100644
-index 0000000..3ed3abb
+index 0000000..65d4797
 --- /dev/null
 +++ b/scripts/lib/project_cli.py
 @@ -0,0 +1,135 @@
@@ -161,7 +161,7 @@ index 0000000..3ed3abb
 +    try:
 +        exec(compile(source, str(OBSERVER), "exec"), implementation)
 +        return implementation["observe"], digests
-+    except (KeyError, ImportError, SyntaxError, OSError, ValueError, RuntimeError, TypeError) as exc:
++    except Exception as exc:  # Loading a provisioned observer is a plugin boundary.
 +        raise ValueError("observer_unavailable") from exc
 +
 +
@@ -172,7 +172,7 @@ index 0000000..3ed3abb
 +def run_sample(observe, namespace, state, arguments):
 +    try:
 +        sample = observe(namespace, state, arguments)
-+    except (OSError, ValueError, TypeError, RuntimeError):
++    except Exception:  # An observer failure supplies no evidence about the subject.
 +        return {"error": "invalid_observation"}
 +    if isinstance(sample, dict):
 +        if sample.get("error") in ("timeout", "runner_unavailable", "isolation_unavailable", "output_limit", "abnormal_exit"):

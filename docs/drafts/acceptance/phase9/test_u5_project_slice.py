@@ -98,3 +98,12 @@ def test_independent_waves_and_dependencies_are_sorted(p9_owner):
     p9_owner.sign(s)
     tasks = p9_owner.cli(p9_owner.authority, "slice")["tasks"]
     assert [(w["id"], w["depends_on"]) for w in tasks] == [("alpha", []), ("first", []), ("second", ["alpha", "first"])]
+
+def test_newly_ready_wave_waits_for_current_layer(p9_owner):
+    spec = fixture_spec()
+    spec["waves"] = [{"id": name, "paths": ["app.py"], "depends_on": deps}
+                     for name, deps in [("c", []), ("b", ["a"]), ("a", [])]]
+    spec["claims"] = [dict(spec["claims"][0], id=name, wave=name) for name in ("a", "b", "c")]
+    p9_owner.sign(spec)
+    tasks = p9_owner.cli(p9_owner.authority, "slice")["tasks"]
+    assert [task["id"] for task in tasks] == ["a", "c", "b"]

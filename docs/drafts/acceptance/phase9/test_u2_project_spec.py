@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 import pytest
-from p9_helpers import Owner, fixture_spec, git, new_repo, owner_context, packed_installation
+from p9_helpers import Owner, commit, fixture_spec, git, invoke, new_repo, owner_context, packed_installation, read_only
 
 __all__ = ["owner_context", "packed_installation"]
 
@@ -24,6 +24,7 @@ def test_unsigned_request_then_owner_signature(p9_owner, domain):
     approved = p9_owner.cli(p9_owner.authority, "spec-check", "--require-approval")["approval"]
     assert approved["tag"] == spec["approval_tag"] and approved["id"] == digest
     assert approved["tag_object"] == git(p9_owner.authority, "rev-parse", "refs/tags/owner/cli").stdout.strip()
+    assert approved["authority_commit"] == git(p9_owner.authority, "rev-parse", "HEAD").stdout.strip()
     fingerprint = subprocess.check_output(["ssh-keygen", "-lf", str(p9_owner.key) + ".pub"], text=True).split()[1]
     assert approved["signer_fingerprint"] == fingerprint
     assert request["profile"] == spec["profile"] and p9_owner.cli(p9_owner.authority, "spec-check")["approval"] is None
@@ -288,7 +289,8 @@ def test_only_an_agent_holding_an_approver_key_causes_refusal(p9_owner, monkeypa
             finally:
                 agent.terminate()
 
-def test_exact_bytes_and_first_signature_message_line(p9_owner):
+@pytest.mark.parametrize("side", ["leading", "trailing"])
+def test_exact_bytes_and_first_signature_message_line(p9_owner, side):
     import hashlib
 
     s = fixture_spec()
@@ -297,24 +299,31 @@ def test_exact_bytes_and_first_signature_message_line(p9_owner):
     p9_owner.path.write_bytes(raw)
     digest = hashlib.sha256(b"lcb-project-spec-v2\0" + raw).hexdigest()
     assert p9_owner.cli(p9_owner.authority, "spec-check")["approval_request"]["id"] == digest
-    git(p9_owner.authority, "-c", "gpg.format=ssh", "-c", "user.signingkey=" + str(p9_owner.key),
-        "tag", "-s", "--cleanup=verbatim", "-m", " lcb-approve " + digest, s["approval_tag"])
+    message = "lcb-approve " + digest
+    signing = ["-c", "gpg.format=ssh", "-c", "user.signingkey=" + str(p9_owner.key)]
+    git(p9_owner.authority, *signing, "tag", "-s", "-m", message, s["approval_tag"])
+    valid = p9_owner.cli(p9_owner.authority, "spec-check", "--require-approval")
+    assert valid["approval"]["id"] == digest
+    first_line = " " + message if side == "leading" else message + " "
+    # Supply the newline explicitly so the SSH signature starts on its own line.
+    git(p9_owner.authority, *signing, "tag", "-fs", "--cleanup=verbatim", "-m", first_line + "\n", s["approval_tag"])
+    tag = git(p9_owner.authority, "cat-file", "tag", s["approval_tag"]).stdout.partition("\n\n")[2]
+    assert tag.splitlines()[0] == first_line and "\n-----BEGIN SSH SIGNATURE-----" in tag
+    signers = p9_owner.path.with_name("signers")
+    signers.write_text("owner " + p9_owner.key.with_suffix(".pub").read_text())
+    git(p9_owner.authority, "-c", f"gpg.ssh.allowedSignersFile={signers}", "verify-tag", s["approval_tag"])
     assert p9_owner.cli(p9_owner.authority, "spec-check", "--require-approval", rc=3)["code"] == "approval_invalid"
 
 
-def test_read_only_installation_and_authority_are_reported(p9_owner, tmp_path):
+@pytest.mark.parametrize("install_writable", [False, True])
+def test_read_only_authority_is_reported_independently(p9_owner, tmp_path, install_writable):
     target = new_repo(tmp_path / "target")
     p9_owner.sign(fixture_spec())
-    paths = [*p9_owner.install.rglob("*"), p9_owner.install]
-    modes = {p: p.stat().st_mode & 0o777 for p in paths if not p.is_symlink()}
-    try:
-        for path, mode in modes.items():
-            path.chmod(mode & ~0o222)
+    tree = p9_owner.authority if install_writable else p9_owner.install
+    with read_only(tree):
         result = p9_owner.cli(target, "spec-check", "--require-approval")
-        assert result["authority_writable"] is False and result["installation_writable"] is False
-    finally:
-        for path, mode in modes.items():
-            path.chmod(mode)
+        assert result["authority_writable"] is False and result["installation_writable"] is install_writable
+
 
 def test_smallest_document_fields_and_signed_integer_minimum(p9_owner):
     s = fixture_spec()
@@ -326,3 +335,53 @@ def test_smallest_document_fields_and_signed_integer_minimum(p9_owner):
     s["claims"] = [claim]
     p9_owner.write(s)
     assert p9_owner.cli(p9_owner.authority, "spec-check")["profile"] == "cli-json-v1"
+
+@pytest.mark.parametrize("part", ["HEAD", "refs/heads", "refs/heads/team", "refs/heads/team/main", "refs/tags/owner"])
+def test_authority_ref_path_requires_regular_components(p9_owner, tmp_path, part):
+    target = new_repo(tmp_path / "target")
+    git(p9_owner.authority, "branch", "-m", "team/main")
+    p9_owner.sign(fixture_spec())
+    authority = p9_owner.authority / ".git"
+    path = authority / part
+    # The target stays inside the same authority and retains the identical legitimate contents.
+    original = path.rename(path.with_name("fixture-original"))
+    path.symlink_to(original.name)
+    assert p9_owner.cli(target, "spec-check", "--require-approval", rc=3)["code"] == "approval_invalid"
+
+
+def test_packed_branch_and_detached_authority_head(p9_owner, tmp_path):
+    target = new_repo(tmp_path / "target")
+    p9_owner.sign(fixture_spec())
+    revision = git(p9_owner.authority, "rev-parse", "HEAD").stdout.strip()
+    git(p9_owner.authority, "pack-refs", "--all")
+    for detached in (False, True):
+        if detached:
+            git(p9_owner.authority, "checkout", "--detach", revision)
+        report = p9_owner.cli(target, "spec-check", "--require-approval")
+        assert report["approval"]["authority_commit"] == revision
+
+
+def test_unreachable_agent_refuses_approval(p9_owner, monkeypatch, tmp_path):
+    p9_owner.sign(fixture_spec())
+    monkeypatch.setenv("SSH_AUTH_SOCK", str(tmp_path / "no-agent"))
+    assert p9_owner.cli(p9_owner.authority, "spec-check", "--require-approval", rc=3)["code"] == "approval_invalid"
+
+
+def test_structural_request_from_install_inside_linked_worktree(p9_packed, tmp_path):
+    target = new_repo(tmp_path / "source")
+    (target / "ordinary").touch()
+    commit(target)
+    linked = tmp_path / "linked"
+    git(target, "worktree", "add", "--detach", linked, "HEAD")
+    bundle = linked / "lcb"
+    shutil.copytree(p9_packed, bundle)
+    path = tmp_path / "spec.json"
+    spec = fixture_spec()
+    for tag, rc in [("owner/cli", 0), ("bad..tag", 2)]:
+        spec["approval_tag"] = tag
+        path.write_text(json.dumps(spec))
+        report = invoke(bundle / "scripts/lcb.py", target, "project", "spec-check", "--spec", path, rc=rc)
+        if rc:
+            assert report["code"] == "invalid_project_spec"
+        else:
+            assert report["approval"] is None and report["approval_request"]["id"]

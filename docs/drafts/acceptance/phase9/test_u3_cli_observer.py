@@ -7,7 +7,17 @@ import subprocess
 import sys
 
 import pytest
-from p9_helpers import CATALOG, MATH, commit, fixture_spec, invoke, new_repo, owner_context, packed_installation
+from p9_helpers import (
+    CATALOG,
+    MATH,
+    commit,
+    fixture_spec,
+    invoke,
+    new_repo,
+    owner_context,
+    packed_installation,
+    read_only,
+)
 
 __all__ = ["owner_context", "packed_installation"]
 
@@ -23,7 +33,8 @@ def test_packed_observer_uses_only_the_pinned_tree(p9_owner, tmp_path, domain, g
     app.write_text(good)
     ref = commit(repo)
     app.write_text(good.replace(old, new))
-    assert p9_owner.cli(repo, "check", "--ref", ref)["status"] == "green"
+    green = p9_owner.cli(repo, "check", "--ref", ref)
+    assert green["status"] == "green" and green["installation_writable"] is True and green["authority_writable"] is True
     commit(repo)
     result = p9_owner.cli(repo, "check", rc=3)
     assert result["status"] == "red"
@@ -182,3 +193,55 @@ def test_execution_uses_committed_checker_pins(p9_owner, tmp_path, change):
             p9_owner.pin()
     result = p9_owner.cli(repo, "check", rc=5)
     assert (result["status"], result["reason"], result["checks"]) == ("infrastructure_error", "observer_pin_mismatch", [])
+
+@pytest.mark.parametrize("observer,reason", [
+    ("raise NameError('fixture during loading')", "observer_unavailable"),
+    ("def observe(*args): return {}['absent']", "invalid_observation"),
+    ("def observe(*args): raise AttributeError('fixture during sampling')", "invalid_observation"),
+
+])
+def test_pinned_observer_failure_is_infrastructure(p9_owner, tmp_path, observer, reason):
+    repo = new_repo(tmp_path / "repo")
+    (repo / "app.py").write_text(MATH)
+    commit(repo)
+    p9_owner.sign(fixture_spec())
+    (p9_owner.install / "profiles/cli-json-v1/observer.py").write_text(observer)
+    p9_owner.pin()
+    commit(p9_owner.authority)
+    out = p9_owner.cli(repo, "check", rc=5)
+    assert (out["status"], out["reason"], out["checks"]) == ("infrastructure_error", reason, [])
+
+
+def test_subject_environment_in_each_invocation(p9_owner, tmp_path):
+    repo = new_repo(tmp_path / "repo")
+    environment = """import os, stat, sys
+assert sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode
+fd = os.fstat(0)
+assert stat.S_ISCHR(fd.st_mode) and fd.st_rdev == os.stat('/dev/null').st_rdev and sys.stdin.buffer.read() == b''
+assert os.getcwd() == '/state'
+assert [os.environ.get(k) for k in ('PATH','HOME','LC_ALL')] == ['/usr/bin:/bin','/tmp','C.UTF-8']
+"""
+    (repo / "app.py").write_text(environment + MATH)
+    commit(repo)
+    p9_owner.sign(fixture_spec())
+    with read_only(p9_owner.authority):
+        out = p9_owner.cli(repo, "check")
+    assert out["status"] == "green" and out["installation_writable"] is True and out["authority_writable"] is False
+
+def test_unavailable_sampler_runner(p9_owner, tmp_path):
+    repo = new_repo(tmp_path / "repo")
+    (repo / "app.py").write_text(MATH)
+    commit(repo)
+    p9_owner.sign(fixture_spec())
+    observer = p9_owner.install / "profiles/cli-json-v1/observer.py"
+    # Exercise the real sampler's exec failure without altering the host Python or bubblewrap.
+    with observer.open("a") as stream:
+        stream.write(f"""
+sample = observe
+def observe(namespace, state, argv):
+    return sample([{str(tmp_path / 'missing-runner')!r}, *namespace[1:]], state, argv)
+""")
+    p9_owner.pin()
+    commit(p9_owner.authority)
+    out = p9_owner.cli(repo, "check", rc=5)
+    assert (out["status"], out["reason"], out["checks"]) == ("infrastructure_error", "runner_unavailable", [])
