@@ -18,6 +18,7 @@ from .git_ops import (
     EXIT_POLICY_FAIL,
     EXIT_STOP_FOR_HUMAN,
     LcbError,
+    crash_point,
     git_dirs,
     json_emit,
     parse_argument_json,
@@ -223,10 +224,10 @@ def locked_target(root):
         os.close(fd)
 
 
-def _bootstrap(root, contract):
+def _bootstrap(root, contract, *, prepared=None, before_publish=None):
     # Hash the trusted files directly, so clean filters and workstation identity
     # cannot affect the baseline. The private ref also identifies our own interrupted init.
-    files = _files(contract)
+    files = _files(contract) if prepared is None else prepared
     dotgit = root / ".git"
     if dotgit.is_symlink() or (dotgit.exists() and not dotgit.is_dir()):
         raise _busy("Project initialization needs its own empty directory or unborn repository")
@@ -278,19 +279,25 @@ def _bootstrap(root, contract):
                 "--no-gpg-sign",
                 tree,
                 "-m",
-                "Initialize records CLI profile v1",
+                "Initialize records CLI profile v1" if prepared is None else "Initialize approved CLI profile v1",
             ],
             env=author,
             check=True,
         ).stdout.strip()
         if previous and previous != sha:
             raise _busy("Existing project has a different baseline or brief")
+        if before_publish is not None:
+            before_publish(sha)
         if head == sha:
             return sha
         if staged and staged != "".join(lines):
             raise _busy("Interrupted initialization found unrelated staged changes")
         if not previous:
+            if prepared is not None:
+                crash_point("project_before_base")
             run_git(root, ["update-ref", BASE_REF, sha, "0" * len(sha)], check=True)
+            if prepared is not None:
+                crash_point("project_after_base")
         for name, content in files.items():
             path = root / name
             if path.parent.is_symlink():
@@ -459,6 +466,17 @@ def _check(root, sha, contract, seed, *, criteria=None, cases=None):
 def _handle(args):
     if getattr(args, "spec", None):
         from . import project_cli
+        if args.operation == "init":
+            from . import project_spec
+            spec, _, approval = project_spec.read(args.spec, approved=True, repo=args.repo)
+            # The generator is a checker too: verify every pin, its own included, before importing it or creating
+            # the target.
+            _, _, problems = project_cli.verify_pins(approval["authority_commit"], seed=True)
+            if problems:
+                report, rc = project_cli.failure("infrastructure_error", problems[0])
+                raise LcbError("Unable to observe the baseline", rc, code=report["status"], details=report)
+            from . import project_seed
+            return project_seed.initialize(args, spec, approval)
         return project_cli.handle_check(args)
     contract = _requirements(args.brief)
     if args.operation == "init":
@@ -484,7 +502,9 @@ def register_subparsers(subparsers):
 
     project_spec.register(actions)
     init = actions.add_parser("init", help="Initialize an empty directory and capture its first behavioral check")
-    init.add_argument("--brief", type=Path, required=True)
+    inputs = init.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--brief", type=Path)
+    inputs.add_argument("--spec", type=Path)
     check = actions.add_parser("check", help="Run the trusted profile against a committed snapshot")
     inputs = check.add_mutually_exclusive_group()
     inputs.add_argument("--spec", type=Path)
