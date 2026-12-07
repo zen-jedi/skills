@@ -1,0 +1,348 @@
+diff --git a/schemas/project_spec.schema.json b/schemas/project_spec.schema.json
+new file mode 100644
+index 0000000..c0dcf0d
+--- /dev/null
++++ b/schemas/project_spec.schema.json
+@@ -0,0 +1,190 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://lcb.local/schemas/project_spec.schema.json",
++  "title": "Approved greenfield CLI project specification",
++  "type": "object",
++  "required": [
++    "version",
++    "profile",
++    "source",
++    "entrypoint",
++    "approval_tag",
++    "assumptions",
++    "decisions",
++    "waves",
++    "claims"
++  ],
++  "properties": {
++    "version": {
++      "const": "2.0"
++    },
++    "profile": {
++      "const": "cli-json-v1"
++    },
++    "source": {
++      "type": "string",
++      "minLength": 1,
++      "maxLength": 4096
++    },
++    "entrypoint": {
++      "type": "string",
++      "pattern": "^[a-z][a-z0-9_]{0,47}\\.py(?![\\s\\S])"
++    },
++    "approval_tag": {
++      "type": "string",
++      "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,95}(?![\\s\\S])"
++    },
++    "assumptions": {
++      "type": "array",
++      "items": {
++        "type": "string",
++        "minLength": 1,
++        "maxLength": 4096
++      },
++      "minItems": 0
++    },
++    "decisions": {
++      "type": "array",
++      "items": {
++        "type": "object",
++        "required": [
++          "question",
++          "answer"
++        ],
++        "properties": {
++          "question": {
++            "type": "string",
++            "minLength": 1,
++            "maxLength": 4096
++          },
++          "answer": {
++            "type": "string",
++            "minLength": 1,
++            "maxLength": 4096
++          }
++        },
++        "additionalProperties": false
++      },
++      "minItems": 0
++    },
++    "waves": {
++      "type": "array",
++      "items": {
++        "$ref": "#/$defs/wave"
++      },
++      "minItems": 1
++    },
++    "claims": {
++      "type": "array",
++      "items": {
++        "$ref": "#/$defs/claim"
++      },
++      "minItems": 1
++    }
++  },
++  "additionalProperties": false,
++  "$defs": {
++    "wave": {
++      "type": "object",
++      "required": [
++        "id",
++        "depends_on",
++        "paths"
++      ],
++      "properties": {
++        "id": {
++          "type": "string",
++          "pattern": "^[a-z][a-z0-9_]{0,31}(?![\\s\\S])"
++        },
++        "depends_on": {
++          "type": "array",
++          "items": {
++            "type": "string",
++            "pattern": "^[a-z][a-z0-9_]{0,31}(?![\\s\\S])"
++          },
++          "minItems": 0
++        },
++        "paths": {
++          "type": "array",
++          "items": {
++            "type": "string",
++            "pattern": "^[a-z][a-z0-9_]{0,47}\\.py(?![\\s\\S])"
++          },
++          "minItems": 1
++        }
++      },
++      "additionalProperties": false
++    },
++    "claim": {
++      "type": "object",
++      "required": [
++        "id",
++        "quote",
++        "wave",
++        "positive",
++        "counterexample"
++      ],
++      "properties": {
++        "id": {
++          "type": "string",
++          "pattern": "^[a-z][a-z0-9_]{0,31}(?![\\s\\S])"
++        },
++        "quote": {
++          "type": "string",
++          "minLength": 1,
++          "maxLength": 4096
++        },
++        "wave": {
++          "type": "string",
++          "pattern": "^[a-z][a-z0-9_]{0,31}(?![\\s\\S])"
++        },
++        "positive": {
++          "$ref": "#/$defs/case"
++        },
++        "counterexample": {
++          "$ref": "#/$defs/case"
++        }
++      },
++      "additionalProperties": false
++    },
++    "case": {
++      "type": "array",
++      "items": {
++        "$ref": "#/$defs/step"
++      },
++      "minItems": 1
++    },
++    "step": {
++      "type": "object",
++      "required": [
++        "argv",
++        "exit",
++        "expect",
++        "value"
++      ],
++      "properties": {
++        "argv": {
++          "type": "array",
++          "items": {
++            "type": "string",
++            "maxLength": 256
++          },
++          "minItems": 0
++        },
++        "exit": {
++          "type": "integer",
++          "minimum": 0,
++          "maximum": 125
++        },
++        "expect": {
++          "enum": [
++            "empty",
++            "json"
++          ]
++        },
++        "value": {}
++      },
++      "additionalProperties": false
++    }
++  }
++}
+diff --git a/scripts/lib/project.py b/scripts/lib/project.py
+index 53f9a9b..310ca42 100644
+--- a/scripts/lib/project.py
++++ b/scripts/lib/project.py
+@@ -465,6 +465,9 @@ def _handle(args):
+ def register_subparsers(subparsers):
+     parser = subparsers.add_parser("project", help="Bootstrap and check a records CLI project")
+     actions = parser.add_subparsers(dest="operation", required=True)
++    from . import project_spec
++
++    project_spec.register(actions)
+     init = actions.add_parser("init", help="Initialize an empty directory and capture its first behavioral check")
+     init.add_argument("--brief", type=Path, required=True)
+     check = actions.add_parser("check", help="Run the trusted profile against a committed snapshot")
+diff --git a/scripts/lib/project_spec.py b/scripts/lib/project_spec.py
+new file mode 100644
+index 0000000..429ba45
+--- /dev/null
++++ b/scripts/lib/project_spec.py
+@@ -0,0 +1,120 @@
++"""Validate an agent-drafted CLI specification and the owner's installation-local approval."""
++
++import hashlib
++import json
++from pathlib import Path
++
++from . import approval, schema_check
++from .git_ops import (
++    EXIT_CLI_ERROR,
++    EXIT_POLICY_FAIL,
++    LcbError,
++    git_dirs,
++    json_emit,
++    read_argument_file,
++    require_files_ref_storage,
++)
++from .policy import read_policy_at
++from .sandbox import require_safe_git_config
++
++INSTALL = Path(__file__).resolve().parents[2]
++SCHEMA = INSTALL / "schemas/project_spec.schema.json"
++AUTHORITY = INSTALL / "project-approvals"
++
++
++def invalid(message):
++    return LcbError(message, EXIT_CLI_ERROR, code="invalid_project_spec")
++
++
++def selector(wave):
++    return ["python3", "-B", "-m", "unittest", "discover", "-s", "tests", "-p", f"test_wave_{wave}.py"]
++
++
++def wave_order(data):
++    waves = {wave["id"]: wave for wave in data["waves"]}
++    for wave in waves.values():
++        paths, deps = wave["paths"], wave["depends_on"]
++        if len(paths) > 10 or len(set(paths)) != len(paths):
++            raise invalid("A wave needs at most ten distinct implementation paths")
++        if len(set(deps)) != len(deps) or not set(deps) <= waves.keys():
++            raise invalid("Invalid wave dependencies")
++    order = []
++    while len(order) < len(waves):
++        ready = sorted(key for key, w in waves.items() if key not in order and set(w["depends_on"]) <= set(order))
++        if not ready:
++            raise invalid("Cyclic wave dependencies")
++        order.extend(ready)
++    if not any(data["entrypoint"] in wave["paths"] for wave in waves.values()):
++        raise invalid("The entrypoint belongs in the declared paths")
++    return order
++
++
++def validate(data):
++    schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
++    failure = schema_check.first_failure(data, schema)
++    if failure:
++        raise invalid(f"{failure[0]}: {failure[2]}")
++    claims, waves = data["claims"], data["waves"]
++    if len(claims) > 24 or len(waves) > 12:
++        raise invalid("Too many claims or waves")
++    if len({c["id"] for c in claims}) != len(claims) or len({w["id"] for w in waves}) != len(waves):
++        raise invalid("Duplicate claim or wave")
++    if any(not item["answer"].strip() or not item["question"].strip() for item in data["decisions"]):
++        raise invalid("An owner decision remains open")
++    for claim in claims:
++        quote = claim["quote"]
++        offset = data["source"].find(quote)
++        if not quote.strip() or offset < 0 or offset != data["source"].rfind(quote):
++            raise invalid("Claim needs a unique exact quotation")
++        positive, counter = claim["positive"], claim["counterexample"]
++        if [s["argv"] for s in positive] == [s["argv"] for s in counter]:
++            raise invalid("Counterexample repeats the positive inputs")
++        if not any(s["exit"] == 0 for s in positive):
++            raise invalid("Positive case has no successful invocation")
++        for case in (positive, counter):
++            if len(case) > 12:
++                raise invalid("Too many steps")
++            for step in case:
++                if len(step["argv"]) > 16 or any("\0" in arg for arg in step["argv"]):
++                    raise invalid("Invalid arguments")
++                if step["expect"] == "empty" and step["value"] is not None:
++                    raise invalid("An empty stream has no JSON value")
++    owners = {c["wave"] for c in claims}
++    if owners != {wave["id"] for wave in waves}:
++        raise invalid("Every claim needs one declared wave and every wave needs claims")
++    wave_order(data)
++    return data
++
++
++def read(path, *, approved):
++    raw = read_argument_file(path, what="project spec", code="invalid_project_spec", limit=65536)
++    try:
++        data = validate(schema_check.load_json(raw.encode()))
++    except (ValueError, RecursionError) as exc:
++        raise invalid("Invalid strict JSON document") from exc
++    digest = hashlib.sha256(b"lcb-project-spec-v2\0" + raw.encode()).hexdigest()
++    request = approval.request_for_id(digest)
++    record = None
++    if approved:
++        if AUTHORITY.is_symlink() or not (AUTHORITY / ".git").is_dir() or (AUTHORITY / ".git").is_symlink():
++            raise LcbError("Missing installation approval repository", EXIT_POLICY_FAIL, code="approval_invalid")
++        require_safe_git_config(AUTHORITY)
++        if git_dirs(AUTHORITY) != (AUTHORITY, AUTHORITY / ".git", AUTHORITY / ".git"):
++            raise LcbError("Invalid approval repository", EXIT_POLICY_FAIL, code="approval_invalid")
++        require_files_ref_storage(AUTHORITY)
++        policy = read_policy_at(AUTHORITY, "HEAD")
++        record = approval.verify_approval(AUTHORITY, policy, data["approval_tag"], digest)
++    return data, request, record
++
++
++def spec_check(args):
++    data, request, record = read(args.spec, approved=args.require_approval)
++    json_emit({"profile": data["profile"], "approval_request": request, "approval": record}, pretty=args.pretty)
++    return 0
++
++
++def register(actions):
++    command = actions.add_parser("spec-check", help="Validate a project specification and print its signing request")
++    command.add_argument("--spec", type=Path, required=True)
++    command.add_argument("--require-approval", action="store_true")
++    command.set_defaults(func=spec_check)
+diff --git a/tests/unit/test_git_ops.py b/tests/unit/test_git_ops.py
+index 3e7b210..701209f 100644
+--- a/tests/unit/test_git_ops.py
++++ b/tests/unit/test_git_ops.py
+@@ -367,6 +367,7 @@ def test_scripts_stdlib_only_and_manifest_schemas() -> None:
+         "run.schema.json",
+         "review_finding.schema.json",
+         "release_receipt.schema.json",
++        "project_spec.schema.json",
+     }
+     assert {p.name for p in SCHEMAS_DIR.glob("*.json")} == expected_schemas
+     for schema_path in SCHEMAS_DIR.glob("*.json"):

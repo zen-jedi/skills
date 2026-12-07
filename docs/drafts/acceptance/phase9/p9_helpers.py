@@ -1,0 +1,133 @@
+"""Fixtures shared by the draft files. Locate the controller before and after the freeze move."""
+
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = next(p for p in Path(__file__).resolve().parents if (p / "scripts/lcb.py").is_file())
+BASE = "refs/worktree/lcb-project/base"
+
+
+def git(repo, *args, check=True):
+    return subprocess.run(["git", "-C", str(repo), *map(str, args)], capture_output=True,
+                          text=True, check=check)
+
+
+def new_repo(repo):
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.name", "Fixture")
+    git(repo, "config", "user.email", "fixture@example.invalid")
+    return repo
+
+
+def commit(repo, msg="fixture"):
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", msg)
+    return git(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+def invoke(lcb, repo, *args, rc=0):
+    proc = subprocess.run([sys.executable, str(lcb), "--repo", str(repo), *map(str, args)],
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == rc, (proc.args, proc.returncode, proc.stdout, proc.stderr)
+    return json.loads(proc.stdout)
+
+
+def step(argv, value=None, exit=0):
+    return {"argv": argv, "exit": exit, "expect": "empty" if value is None else "json", "value": value}
+
+
+def fixture_spec(domain="math"):
+    if domain == "math":
+        claims = [
+            ("sum", "Add signed integers.", [step(["sum", "-3", "4"], 1)],
+             [step(["sum", "0", "0"], 0)]),
+            ("product", "Multiply all integers.", [step(["product", "-3", "4"], -12)],
+             [step(["unknown", "1", "2"], exit=2)]),
+        ]
+    else:
+        claims = [
+            ("store", "Persist tags across processes.", [step(["put", "z"]), step(["list"], ["z"])],
+             [step(["list"], [])]),
+            ("order", "List tags in sorted order.", [step(["put", "z"]), step(["put", "a"]), step(["list"], ["a", "z"])],
+             [step(["unknown"], exit=2)]),
+        ]
+    return {
+        "version": "2.0", "profile": "cli-json-v1", "entrypoint": "app.py", "approval_tag": "owner/cli",
+        "source": " ".join(c[1] for c in claims), "decisions": [{"question": "Runtime?", "answer": "Python"}],
+        "assumptions": [], "waves": [
+            {"id": "second", "paths": ["app.py"], "depends_on": ["first"]},
+            {"id": "first", "paths": ["app.py"], "depends_on": []}],
+        "claims": [{"id": c[0], "quote": c[1], "wave": wave, "positive": c[2], "counterexample": c[3]}
+                   for c, wave in zip(claims, ("first", "second"), strict=True)],
+    }
+
+
+MATH = '''import sys
+op, a, b = sys.argv[1:]
+if op == "sum":
+    print(int(a) + int(b))
+elif op == "product":
+    print(int(a) * int(b))
+else:
+    sys.exit(2)
+'''
+CATALOG = '''import json
+import sys
+from pathlib import Path
+store = Path("tags.json")
+tags = json.loads(store.read_text()) if store.exists() else []
+if sys.argv[1] == "put":
+    store.write_text(json.dumps(tags + [sys.argv[2]]))
+elif sys.argv[1] == "list":
+    print(json.dumps(sorted(tags)))
+else:
+    sys.exit(2)
+'''
+
+
+@pytest.fixture(name="p9_packed", scope="session")
+def packed_installation(tmp_path_factory):
+    dest = tmp_path_factory.mktemp("bundle") / "lcb"
+    invoke(ROOT / "scripts/lcb.py", ROOT, "pack", "--target", "bare", "--format", "dir", "--output", dest)
+    return dest
+
+
+class Owner:
+    def __init__(self, where, bundle):
+        self.install = where / "lcb"
+        shutil.copytree(bundle, self.install)
+        self.bin = self.install / "scripts/lcb.py"
+        self.authority = new_repo(self.install / "project-approvals")
+        self.key = where / "owner-key"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(self.key)], check=True)
+        policy = {"schema_version": "1.0", "verify_commands": [], "ci_commands": [], "locked_tests": [],
+                  "protected_paths": [], "approvers": ["owner " + self.key.with_suffix(".pub").read_text().strip()]}
+        (self.authority / ".lcb-policy.json").write_text(json.dumps(policy))
+        commit(self.authority, "Owner provisioning")
+        self.path = where / "spec.json"
+
+    def write(self, spec):
+        self.path.write_bytes((json.dumps(spec, ensure_ascii=False, indent=2) + "\n").encode())
+        return self.path
+
+    def sign(self, spec, key=None):
+        self.write(spec)
+        digest = hashlib.sha256(b"lcb-project-spec-v2\0" + self.path.read_bytes()).hexdigest()
+        git(self.authority, "-c", "gpg.format=ssh", "-c", "user.signingkey=" + str(key or self.key),
+            "tag", "-s", "-f", "-m", "lcb-approve " + digest, spec["approval_tag"])
+        return digest
+
+    def cli(self, repo, operation, *args, rc=0):
+        return invoke(self.bin, repo, "project", operation, "--spec", self.path, *args, rc=rc)
+
+
+@pytest.fixture(name="p9_owner")
+def owner_context(tmp_path, p9_packed):
+    return Owner(tmp_path, p9_packed)

@@ -1,0 +1,202 @@
+diff --git a/profiles/cli-json-v1/observer.py b/profiles/cli-json-v1/observer.py
+new file mode 100644
+index 0000000..3b5b291
+--- /dev/null
++++ b/profiles/cli-json-v1/observer.py
+@@ -0,0 +1,39 @@
++"""Host-side sampler for one CLI invocation. The snapshot program sees only its own arguments."""
++
++import json
++import os
++import resource
++import subprocess
++import tempfile
++
++LIMIT = 65536
++
++
++def observe(namespace, state, argv):
++    def limit():
++        resource.setrlimit(resource.RLIMIT_FSIZE, (LIMIT + 1, LIMIT + 1))
++    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as status:
++        fd = status.fileno()
++        command = [*namespace, "--bind", os.fspath(state), "/state", "--chdir", "/state",
++                   "--json-status-fd", str(fd), "--", "/usr/bin/python3", "-I", "-S", "-B", *argv]
++        try:
++            proc = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
++                                  pass_fds=(fd,), preexec_fn=limit, timeout=5,
++                                  env={"PATH": "/usr/bin:/bin", "HOME": "/tmp", "LC_ALL": "C.UTF-8"})
++        except subprocess.TimeoutExpired:
++            return {"error": "timeout"}
++        except OSError:
++            return {"error": "runner_unavailable"}
++        status.seek(0)
++        try:
++            events = [json.loads(line) for line in status]
++            finished = events[-1]["exit-code"]
++        except (IndexError, KeyError, ValueError, TypeError):
++            return {"error": "isolation_unavailable"}
++        output.seek(0)
++        raw = output.read(LIMIT + 1)
++        if len(raw) > LIMIT:
++            return {"error": "output_limit"}
++        if type(finished) is not int or not 0 <= finished < 126 or proc.returncode != finished:
++            return {"error": "abnormal_exit"}
++        return {"exit": finished, "raw": raw}
+diff --git a/scripts/lib/pack.py b/scripts/lib/pack.py
+index 5a2143a..802669d 100644
+--- a/scripts/lib/pack.py
++++ b/scripts/lib/pack.py
+@@ -1220,4 +1220,8 @@ def _collect_pack_entries(
+         _add(pytest_probe, 0o644)
+ 
++    observer = "profiles/cli-json-v1/observer.py"
++    if (root / observer).is_file():
++        _add(observer, 0o644)
++
+     profile = "profiles/records-cli-v1"
+     if (root / profile).is_dir():
+diff --git a/scripts/lib/project.py b/scripts/lib/project.py
+index 310ca42..37352a5 100644
+--- a/scripts/lib/project.py
++++ b/scripts/lib/project.py
+@@ -12,5 +12,5 @@ from contextlib import contextmanager
+ from pathlib import Path
+ 
+-from .findings import _copy_snapshot, _isolated
++from .findings import _copy_snapshot, _isolated, _namespace_works
+ from .git_ops import (
+     EXIT_CLI_ERROR,
+@@ -414,4 +414,6 @@ def _check(root, sha, contract, seed, *, criteria=None, cases=None):
+             cases = {key: steps for key, steps in cases.items() if key in criteria}
+         requests = [[step for step, _ in steps] for steps in cases.values()]
++        if not _namespace_works(source, 5):
++            return outcome("infrastructure_error", "isolation_unavailable", EXIT_MISSING_BINARY)
+         run = _isolated(
+             source,
+@@ -446,4 +448,7 @@ def _check(root, sha, contract, seed, *, criteria=None, cases=None):
+ 
+ def _handle(args):
++    if getattr(args, "spec", None):
++        from . import project_cli
++        return project_cli.handle_check(args)
+     contract = _requirements(args.brief)
+     if args.operation == "init":
+@@ -472,5 +477,7 @@ def register_subparsers(subparsers):
+     init.add_argument("--brief", type=Path, required=True)
+     check = actions.add_parser("check", help="Run the trusted profile against a committed snapshot")
+-    check.add_argument("--brief", type=Path, help="Owner brief (defaults to the installed records CLI brief)")
++    inputs = check.add_mutually_exclusive_group()
++    inputs.add_argument("--spec", type=Path)
++    inputs.add_argument("--brief", type=Path, help="Owner brief (defaults to the installed records CLI brief)")
+     check.add_argument("--ref", default="HEAD")
+     check.add_argument("--seed", help="Repeat a previous check's generated record IDs")
+diff --git a/scripts/lib/project_cli.py b/scripts/lib/project_cli.py
+new file mode 100644
+index 0000000..3cca254
+--- /dev/null
++++ b/scripts/lib/project_cli.py
+@@ -0,0 +1,103 @@
++"""Run the installed CLI sampler against a pinned Git snapshot."""
++
++import hashlib
++import importlib.util
++import os
++import tempfile
++from pathlib import Path
++
++from . import findings, project_spec, schema_check
++from .git_ops import json_emit, repo_root
++
++OBSERVER = project_spec.INSTALL / "profiles/cli-json-v1/observer.py"
++LAUNCH = "import runpy,sys; sys.argv.pop(0); sys.path.insert(0, '/snapshot'); runpy.run_path(sys.argv[0], run_name='__main__')"
++
++
++def sampler():
++    module = importlib.util.spec_from_file_location("lcb_cli_observer", OBSERVER)
++    impl = importlib.util.module_from_spec(module)
++    module.loader.exec_module(impl)
++    return impl.observe
++
++
++def failure(status, reason):
++    return {"status": status, "reason": reason, "checks": []}, 5 if status == "infrastructure_error" else 3
++
++
++def run_sample(observe, namespace, state, arguments):
++    try:
++        sample = observe(namespace, state, arguments)
++    except (OSError, ValueError, TypeError, RuntimeError):
++        return {"error": "invalid_observation"}
++    if isinstance(sample, dict):
++        if sample.get("error") in ("timeout", "runner_unavailable", "isolation_unavailable", "output_limit", "abnormal_exit"):
++            return sample
++        if type(sample.get("exit")) is int and isinstance(sample.get("raw"), bytes):
++            return sample
++    return {"error": "invalid_observation"}
++
++
++def observation(sample):
++    raw = sample["raw"]
++    if raw == b"":
++        return {"exit": sample["exit"], "expect": "empty", "value": None}
++    try:
++        value = schema_check.load_json(raw)
++    except (ValueError, RecursionError):
++        return {"exit": sample["exit"], "invalid_json_sha256": hashlib.sha256(raw).hexdigest()}
++    return {"exit": sample["exit"], "expect": "json", "value": value}
++
++
++def check(root, sha, spec):
++    with tempfile.TemporaryDirectory() as tmp:
++        source = Path(tmp)
++        reason = findings._copy_snapshot(root, sha, source)
++        if reason:
++            return failure("invalid_artifact", reason)
++        name = spec["entrypoint"]
++        if not (source / name).is_file() or (source / name).is_symlink():
++            return failure("invalid_artifact", "missing_entrypoint")
++        if not findings._namespace_works(source, 5):
++            return failure("infrastructure_error", "isolation_unavailable")
++        if not os.access("/usr/bin/python3", os.X_OK):
++            return failure("infrastructure_error", "runner_unavailable")
++        namespace = findings._bwrap_command(source)
++        try:
++            observe = sampler()
++        except (AttributeError, ImportError, OSError, SyntaxError):
++            return failure("infrastructure_error", "observer_unavailable")
++        entry = "/snapshot/" + name
++        with tempfile.TemporaryDirectory() as state:
++            built = run_sample(observe, namespace, state, ["-c", "import sys; compile(open(sys.argv[1],'rb').read(),sys.argv[1],'exec')", entry])
++        if "error" in built:
++            return failure("infrastructure_error", built["error"])
++        if built["exit"]:
++            return failure("invalid_artifact", "build_failed")
++        checks = []
++        for claim in spec["claims"]:
++            check_row = {"id": claim["id"]}
++            for kind in ("positive", "counterexample"):
++                rows = []
++                with tempfile.TemporaryDirectory() as state:
++                    for step in claim[kind]:
++                        actual = run_sample(observe, namespace, state, ["-c", LAUNCH, entry, *step["argv"]])
++                        if "error" in actual:
++                            return failure("infrastructure_error", actual["error"])
++                        actual = observation(actual)
++                        expected = {k: step[k] for k in ("exit", "expect", "value")}
++                        rows.append({"passed": findings._equal(actual, expected), "observed": actual})
++                check_row[kind] = rows
++            check_row["passed"] = all(row["passed"] for k in ("positive", "counterexample") for row in check_row[k])
++            checks.append(check_row)
++        green = all(row["passed"] for row in checks)
++        return {"status": "green" if green else "red", "checks": checks, "commit": sha}, 0 if green else 3
++
++
++def handle_check(args):
++    from .release import _resolve
++
++    root = repo_root(args.repo)
++    spec, _, _ = project_spec.read(args.spec, approved=True)
++    report, rc = check(root, _resolve(root, args.ref), spec)
++    json_emit(report, pretty=args.pretty)
++    return rc

@@ -1,0 +1,77 @@
+diff --git a/scripts/lib/release.py b/scripts/lib/release.py
+index f2dcc36..e696081 100644
+--- a/scripts/lib/release.py
++++ b/scripts/lib/release.py
+@@ -99,7 +99,63 @@ def _finish(args, root, report, previous):
+     return EXIT_POLICY_FAIL if report["problems"] else 0
+ 
+ 
++def _accept_spec(args):
++    from . import project_cli, project_seed, project_spec, schema_check
++    from .git_ops import read_argument_file
++
++    root = repo_root(args.repo)
++    sha = _resolve(root, args.ref)
++    spec, request, approval = project_spec.read(args.spec, approved=True)
++    if args.seed is not None:
++        raise LcbError("This profile has deterministic cases", EXIT_CLI_ERROR, code="invalid_project_seed")
++    previous = None
++    if args.receipt:
++        raw = read_argument_file(args.receipt, what="release receipt", code="invalid_release_receipt")
++        try:
++            previous = schema_check.load_json(raw.encode())
++            if not isinstance(previous, dict) or not isinstance(previous.get("results"), dict):
++                raise ValueError("missing results")
++        except ValueError as exc:
++            raise LcbError("Invalid release receipt", EXIT_POLICY_FAIL, code="invalid_release_receipt") from exc
++    base = project.project_base(root)
++    checkers = [LIB / name for name in ("release.py", "project.py", "project_cli.py", "project_seed.py",
++                                        "project_spec.py", "schema_check.py", "findings.py", "git_ops.py",
++                                        "approval.py", "policy.py", "sandbox.py")] + [project_cli.OBSERVER, project_spec.SCHEMA]
++    absent = [p.name for p in checkers if not p.is_file()]
++    report = _base(root, sha, route="project", checker_files=[p for p in checkers if p.is_file()])
++    report["problems"].extend("missing_checker:" + name for name in absent)
++    report["inputs"] = {"profile": spec["profile"], "base": base, "approval": approval, "spec_id": request["id"]}
++    report["replay"] = ["project", "accept", "--spec", str(args.spec.resolve()), "--ref", sha]
++    if not base or run_git(root, ["merge-base", "--is-ancestor", base, sha]).returncode:
++        report["problems"].append("unrelated_project_base")
++    else:
++        for name, contents in project_seed.files(spec, approval).items():
++            if name == spec["entrypoint"]:
++                continue
++            oid = run_git(root, ["hash-object", "--stdin"], stdin=contents, check=True).stdout.strip()
++            expected = f"100644 blob {oid}\t{name}\n"
++            for rev in (base, sha):
++                if run_git(root, ["ls-tree", rev, "--", name], check=True).stdout != expected:
++                    report["problems"].append("protected_input_changed:" + name)
++                    break
++    if not report["problems"]:
++        observed, _ = project_cli.check(root, sha, spec)
++        report["observation"] = observed
++        if observed["status"] != "green":
++            report["problems"].append(observed.get("reason", "behavior_mismatch"))
++        for claim, check in zip(spec["claims"], observed["checks"], strict=False):
++            report["results"][claim["id"]] = {
++                "requirement_sha256": _digest(claim), "evidence_sha256": _digest(check),
++                "outcome": "passed" if check["passed"] else "failed",
++            }
++        if set(report["results"]) != {c["id"] for c in spec["claims"]}:
++            report["problems"].append("incomplete_oracle")
++    return _finish(args, root, report, previous)
++
++
+ def _accept(args):
++    if getattr(args, "spec", None):
++        return _accept_spec(args)
+     root = repo_root(args.repo)
+     sha = _resolve(root, args.ref)
+     previous = _previous(args.receipt)
+@@ -287,5 +343,7 @@ def register_accept(actions):
+     command.add_argument("--ref", default="HEAD")
+     command.add_argument("--receipt", type=Path, help="Recheck a prior receipt")
+     command.add_argument("--seed", help="Replay the exact external examples")
+-    command.add_argument("--brief", type=Path, help="Owner brief used at initialization")
++    inputs = command.add_mutually_exclusive_group()
++    inputs.add_argument("--spec", type=Path)
++    inputs.add_argument("--brief", type=Path, help="Owner brief used at initialization")
+     command.set_defaults(func=_accept)

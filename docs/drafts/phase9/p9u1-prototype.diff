@@ -1,0 +1,103 @@
+diff --git a/scripts/lib/build.py b/scripts/lib/build.py
+index 5703c9d..b7ba066 100644
+--- a/scripts/lib/build.py
++++ b/scripts/lib/build.py
+@@ -322,8 +322,6 @@ def _build(args):
+ 
+ 
+ def _build_or_resume(args):
+-    import fcntl
+-
+     from .coordinator import drive
+ 
+     if (
+@@ -338,12 +336,7 @@ def _build_or_resume(args):
+     contract = project._requirements(args.brief)
+     spec = plan(contract, args.server, args.max_attempts)
+     root = Path(args.repo).resolve()
+-    if root.exists() and not root.is_dir():
+-        raise project._busy("Project target is not a directory")
+-    root.mkdir(parents=True, exist_ok=True)
+-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+-    try:
+-        fcntl.flock(fd, fcntl.LOCK_EX)
++    with project.locked_target(root):
+         dirs = git_dirs(root)
+         if dirs and dirs[0] != root:
+             raise run._error("nested_project", "Use a dedicated project directory outside another Git repository.")
+@@ -356,8 +349,6 @@ def _build_or_resume(args):
+             status = run.transition(argparse.Namespace(repo=root, id=args.id, operation="status"))
+             if status["run"]["plan"] != spec or contract_at(root, status["run"]["base_sha"]) != contract:
+                 raise run._error("build_inputs_changed", "Resume with the original brief and host options.")
+-    finally:
+-        os.close(fd)
+     return drive(args)
+ 
+ 
+diff --git a/scripts/lib/project.py b/scripts/lib/project.py
+index 5db82cc..53f9a9b 100644
+--- a/scripts/lib/project.py
++++ b/scripts/lib/project.py
+@@ -8,6 +8,7 @@ import os
+ import re
+ import secrets
+ import tempfile
++from contextlib import contextmanager
+ from pathlib import Path
+ 
+ from .findings import _copy_snapshot, _isolated
+@@ -185,6 +186,34 @@ def project_base(root):
+     return base
+ 
+ 
++@contextmanager
++def locked_target(root):
++    import fcntl
++
++    from .sandbox import require_own_git_dir, require_safe_git_config
++
++    if root.exists() and not root.is_dir():
++        raise _busy("Project target is not a directory")
++    parent = root
++    while not parent.exists():
++        parent = parent.parent
++    # Discover any containing repository before mkdir can leave a child behind.
++    dirs = git_dirs(parent)
++    if dirs and dirs[0] != root:
++        raise LcbError("Use a standalone project directory", EXIT_POLICY_FAIL, code="nested_project")
++    root.mkdir(parents=True, exist_ok=True)
++    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
++    try:
++        fcntl.flock(fd, fcntl.LOCK_EX)
++        if os.path.lexists(root / ".git"):
++            require_safe_git_config(root)
++            require_own_git_dir(root)
++            require_files_ref_storage(root)
++        yield
++    finally:
++        os.close(fd)
++
++
+ def _bootstrap(root, contract):
+     # Hash the trusted files directly, so clean filters and workstation identity
+     # cannot affect the baseline. The private ref also identifies our own interrupted init.
+@@ -418,18 +447,9 @@ def _check(root, sha, contract, seed, *, criteria=None, cases=None):
+ def _handle(args):
+     contract = _requirements(args.brief)
+     if args.operation == "init":
+-        import fcntl
+-
+         root = Path(args.repo).resolve()
+-        if root.exists() and not root.is_dir():
+-            raise _busy("Project target is not a directory")
+-        root.mkdir(parents=True, exist_ok=True)
+-        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+-        try:
+-            fcntl.flock(fd, fcntl.LOCK_EX)
++        with locked_target(root):
+             sha = _bootstrap(root, contract)
+-        finally:
+-            os.close(fd)
+         report, code = _check(root, sha, contract, "baseline")
+         report["initialized"] = True
+     else:

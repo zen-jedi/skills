@@ -1,0 +1,135 @@
+diff --git a/scripts/lib/project.py b/scripts/lib/project.py
+index 37352a5..7f4d18d 100644
+--- a/scripts/lib/project.py
++++ b/scripts/lib/project.py
+@@ -214,10 +214,10 @@ def locked_target(root):
+         os.close(fd)
+ 
+ 
+-def _bootstrap(root, contract):
++def _bootstrap(root, contract, *, prepared=None, before_publish=None):
+     # Hash the trusted files directly, so clean filters and workstation identity
+     # cannot affect the baseline. The private ref also identifies our own interrupted init.
+-    files = _files(contract)
++    files = _files(contract) if prepared is None else prepared
+     dotgit = root / ".git"
+     if dotgit.is_symlink() or (dotgit.exists() and not dotgit.is_dir()):
+         raise _busy("Project initialization needs its own empty directory or unborn repository")
+@@ -269,13 +269,15 @@ def _bootstrap(root, contract):
+                 "--no-gpg-sign",
+                 tree,
+                 "-m",
+-                "Initialize records CLI profile v1",
++                "Initialize records CLI profile v1" if prepared is None else "Initialize approved CLI profile v1",
+             ],
+             env=author,
+             check=True,
+         ).stdout.strip()
+         if previous and previous != sha:
+             raise _busy("Existing project has a different baseline or brief")
++        if before_publish is not None:
++            before_publish(sha)
+         if head == sha:
+             return sha
+         if staged and staged != "".join(lines):
+@@ -448,6 +450,9 @@ def _check(root, sha, contract, seed, *, criteria=None, cases=None):
+ 
+ def _handle(args):
+     if getattr(args, "spec", None):
++        if args.operation == "init":
++            from . import project_seed
++            return project_seed.initialize(args)
+         from . import project_cli
+         return project_cli.handle_check(args)
+     contract = _requirements(args.brief)
+@@ -474,7 +479,9 @@ def register_subparsers(subparsers):
+ 
+     project_spec.register(actions)
+     init = actions.add_parser("init", help="Initialize an empty directory and capture its first behavioral check")
+-    init.add_argument("--brief", type=Path, required=True)
++    inputs = init.add_mutually_exclusive_group(required=True)
++    inputs.add_argument("--brief", type=Path)
++    inputs.add_argument("--spec", type=Path)
+     check = actions.add_parser("check", help="Run the trusted profile against a committed snapshot")
+     inputs = check.add_mutually_exclusive_group()
+     inputs.add_argument("--spec", type=Path)
+diff --git a/scripts/lib/project_seed.py b/scripts/lib/project_seed.py
+new file mode 100644
+index 0000000..d812294
+--- /dev/null
++++ b/scripts/lib/project_seed.py
+@@ -0,0 +1,74 @@
++"""Generate the public tests and trusted base for an approved CLI contract."""
++
++from pathlib import Path
++
++from . import project, project_cli, project_spec
++from .git_ops import EXIT_POLICY_FAIL, LcbError, json_emit
++
++PUBLIC = '''import json
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++ENTRY = Path(__file__).resolve().parents[1] / {entry}
++CASES = {cases}
++
++
++class Wave(unittest.TestCase):
++    def test_examples(self):
++        for case in CASES:
++            with tempfile.TemporaryDirectory() as state:
++                for step in case:
++                    launcher = ("import pathlib,runpy,sys; sys.argv.pop(0); "
++                                "sys.path.insert(0,str(pathlib.Path(sys.argv[0]).parent)); "
++                                "runpy.run_path(sys.argv[0],run_name='__main__')")
++                    cmd = [sys.executable, "-I", "-S", "-B", "-c", launcher, str(ENTRY), *step["argv"]]
++                    p = subprocess.run(cmd, cwd=state, capture_output=True, timeout=5)
++                    self.assertEqual(p.returncode, step["exit"])
++                    if step["expect"] == "empty":
++                        self.assertEqual(p.stdout, b"")
++                    else:
++                        actual = json.dumps(json.loads(p.stdout), sort_keys=True, allow_nan=False)
++                        self.assertEqual(actual, json.dumps(step["value"], sort_keys=True, allow_nan=False))
++'''
++
++
++def files(spec, approval):
++    outputs = {spec["entrypoint"]: "raise SystemExit(0)\n"}
++    tests, commands = [], []
++    for wave in spec["waves"]:
++        name = wave["id"]
++        path = f"tests/test_wave_{name}.py"
++        tests.append(path)
++        commands.append(project_spec.selector(name))
++        cases = [c[k] for c in spec["claims"] if c["wave"] == name for k in ("positive", "counterexample")]
++        outputs[path] = PUBLIC.format(entry=repr(spec["entrypoint"]), cases=repr(cases))
++    outputs["project/contract.json"] = project._json({"spec": spec, "approval": approval})
++    outputs[".lcb-policy.json"] = project._json({
++        "schema_version": "1.0", "locked_tests": tests, "protected_paths": ["project/contract.json"],
++        "approvers": [], "verify_commands": commands, "ci_commands": commands,
++    })
++    return outputs
++
++
++def initialize(args):
++    spec, _, approval = project_spec.read(args.spec, approved=True)
++    root = Path(args.repo).resolve()
++    report = {}
++
++    def before_publish(sha):
++        result, rc = project_cli.check(root, sha, spec)
++        if result["status"] not in ("green", "red"):
++            raise LcbError("Unable to observe the baseline", rc, code=result["reason"], details=result)
++        missing = [row["id"] for row in result["checks"] if all(step["passed"] for step in row["positive"])]
++        if missing:
++            raise LcbError("A positive witness already passes for every step of a claim", EXIT_POLICY_FAIL,
++                           code="invalid_red_baseline", details={"claims": missing})
++        report.update(result)
++
++    with project.locked_target(root):
++        project._bootstrap(root, {}, prepared=files(spec, approval), before_publish=before_publish)
++    json_emit({**report, "initialized": True, "approval": approval}, pretty=args.pretty)
++    return EXIT_POLICY_FAIL
