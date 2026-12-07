@@ -1,8 +1,8 @@
 diff --git a/scripts/lib/project.py b/scripts/lib/project.py
-index 3665669..17872ab 100644
+index 225b2b1..aff79e3 100644
 --- a/scripts/lib/project.py
 +++ b/scripts/lib/project.py
-@@ -214,10 +214,10 @@ def locked_target(root):
+@@ -217,10 +217,10 @@ def locked_target(root):
          os.close(fd)
  
  
@@ -15,7 +15,7 @@ index 3665669..17872ab 100644
      dotgit = root / ".git"
      if dotgit.is_symlink() or (dotgit.exists() and not dotgit.is_dir()):
          raise _busy("Project initialization needs its own empty directory or unborn repository")
-@@ -269,19 +269,26 @@ def _bootstrap(root, contract):
+@@ -272,19 +272,26 @@ def _bootstrap(root, contract):
                  "--no-gpg-sign",
                  tree,
                  "-m",
@@ -43,17 +43,23 @@ index 3665669..17872ab 100644
          for name, content in files.items():
              path = root / name
              if path.parent.is_symlink():
-@@ -449,6 +456,9 @@ def _check(root, sha, contract, seed, *, criteria=None, cases=None):
- 
+@@ -453,6 +460,15 @@ def _check(root, sha, contract, seed, *, criteria=None, cases=None):
  def _handle(args):
      if getattr(args, "spec", None):
-+        if args.operation == "init":
-+            from . import project_seed
-+            return project_seed.initialize(args)
          from . import project_cli
++        if args.operation == "init":
++            from . import project_spec
++            spec, _, approval = project_spec.read(args.spec, approved=True, repo=args.repo)
++            _, _, problems = project_cli.verify_pins(approval["authority_commit"], seed=True)
++            if problems:
++                report, rc = project_cli.failure("infrastructure_error", problems[0])
++                raise LcbError("Unable to observe the baseline", rc, code=report["status"], details=report)
++            from . import project_seed
++            return project_seed.initialize(args, spec=spec, approval=approval)
          return project_cli.handle_check(args)
      contract = _requirements(args.brief)
-@@ -475,7 +485,9 @@ def register_subparsers(subparsers):
+     if args.operation == "init":
+@@ -478,7 +494,9 @@ def register_subparsers(subparsers):
  
      project_spec.register(actions)
      init = actions.add_parser("init", help="Initialize an empty directory and capture its first behavioral check")
@@ -66,10 +72,10 @@ index 3665669..17872ab 100644
      inputs.add_argument("--spec", type=Path)
 diff --git a/scripts/lib/project_seed.py b/scripts/lib/project_seed.py
 new file mode 100644
-index 0000000..deb3fd7
+index 0000000..e42eafa
 --- /dev/null
 +++ b/scripts/lib/project_seed.py
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,89 @@
 +"""Generate the public tests and trusted base for an approved CLI contract."""
 +
 +import inspect
@@ -139,8 +145,9 @@ index 0000000..deb3fd7
 +    return outputs
 +
 +
-+def initialize(args):
-+    spec, _, approval = project_spec.read(args.spec, approved=True, repo=args.repo)
++def initialize(args, *, spec=None, approval=None):
++    if spec is None or approval is None:
++        spec, _, approval = project_spec.read(args.spec, approved=True, repo=args.repo)
 +    root = Path(args.repo).resolve()
 +    report = {}
 +

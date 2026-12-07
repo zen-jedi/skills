@@ -1,6 +1,6 @@
 # Phase 9 — approved greenfield CLI projects
 
-Status: **draft for owner and Claude review**, based on `cb63057` (phases 0–8) and the reviews of drafts `33dc9cd`, `fb42518` and `2f7d93d`. Repository references below identify the pre-phase code at `cb63057`. The owner decisions of 7 December 2026 supersede the source-of-requirements wording in the outline. The agent drafts the spec. The owner signs it.
+Status: **draft for owner and Claude review**, based on `cb63057` (phases 0–8) and the reviews of drafts `33dc9cd`, `fb42518`, `2f7d93d` and `de66f39`. Repository references below identify the pre-phase code at `cb63057`. The owner decisions of 7 December 2026 supersede the source-of-requirements wording in the outline. The agent drafts the spec. The owner signs it.
 
 ## Exit
 
@@ -102,7 +102,7 @@ Close FOLLOWUPS 140 in the existing records route. A present bubblewrap binary t
 
 **Dependencies.** U1, U2 and U3. **May touch.** `scripts/lib/project.py` and new `scripts/lib/project_seed.py`.
 
-Add `project init --spec FILE` as an alternative to the required legacy brief. Verify the exact bytes and installation-local signature before creating the target. Construct the initial tree from a runnable placeholder, `project/contract.json` with exact top-level keys `{"spec": <parsed spec>, "approval": {"tag": ..., "id": ..., "signer_fingerprint": ...}}`, `.lcb-policy.json` and one locked unittest module per named wave. Use fixed generator code. Each public module exercises every positive case and counterexample assigned to that wave. Cases assigned to other waves are excluded. The policy sets both `verify_commands` and `ci_commands` to the fixed selectors, lists each wave module in `locked_tests` and protects `project/contract.json`. The runnable placeholder exits zero with empty stdout. The generated unittest reports an assertion failure on mismatched or malformed stdout and uses the same strict JSON semantics as U3.
+Add `project init --spec FILE` as an alternative to the required legacy brief. Verify the exact bytes and installation-local signature, and verify all observer and `project_seed.py` checker pins (`seed=True`), before importing or calling the generator or creating the target; on a pin mismatch or missing checker, exit 5 `infrastructure_error` with `observer_pin_mismatch` or `missing_checker:<basename>` and empty `checks`. Construct the initial tree from a runnable placeholder, `project/contract.json` with exact top-level keys `{"spec": <parsed spec>, "approval": {"tag": ..., "id": ..., "signer_fingerprint": ...}}`, `.lcb-policy.json` and one locked unittest module per named wave. Use fixed generator code. Each public module exercises every positive case and counterexample assigned to that wave. Cases assigned to other waves are excluded. The policy sets both `verify_commands` and `ci_commands` to the fixed selectors, lists each wave module in `locked_tests` and protects `project/contract.json`. The runnable placeholder exits zero with empty stdout. The generated unittest reports an assertion failure on mismatched or malformed stdout and uses the same strict JSON semantics as U3.
 
 Prepare a deterministic Git commit. Run U3 against that commit before publishing the private base or HEAD. For each claim require at least one mismatching positive step. A failed counterexample alone cannot establish this. Return 3 `invalid_red_baseline` with the offending claim IDs if any positive case already passes in full. Propagate setup and artifact refusals without publication. On a genuine all-claim RED, publish the private base and branch and return exit 3 with `initialized=true`, `status=red`, commit, verified approval and per-claim observations. The nonzero exit describes the initial test result.
 
@@ -154,18 +154,18 @@ Use a benign changed test and inject the exception separately at parsing that co
 
 ## Evidence for the whole phase
 
-Round 5 was measured against unchanged code at `cb63057` with the revised draft tests. Tests were exercised from `tests/acceptance/phase9/`, the proposed frozen layout. The U2–U6 installation fixture builds a real `pack --target bare` bundle with its own throwaway approval repository and keys. Both application domains run on the local Linux/bubblewrap host. The tests do not use the workstation owner's identity.
+Round 6 was measured against unchanged code at `cb63057` with the revised draft tests. Tests were exercised from `tests/acceptance/phase9/`, the proposed frozen layout. The U2–U6 installation fixture builds a real `pack --target bare` bundle with its own throwaway approval repository and keys. Both application domains run on the local Linux/bubblewrap host. The tests do not use the workstation owner's identity.
 
 | Unit | Collected | Base failed | Base passed | Prototype passed | Added / removed lines |
 |---|---:|---:|---:|---:|---:|
 | U1 | 16 | 9 | 7 | 16 | +34 / −22 |
 | U2 | 88 | 88 | 0 | 88 | +445 / −4 |
 | U3 | 40 | 40 | 0 | 40 | +213 / −2 |
-| U4 | 21 | 21 | 0 | 21 | +104 / −4 |
+| U4 | 22 | 22 | 0 | 22 | +111 / −4 |
 | U5 | 14 | 14 | 0 | 14 | +12 / −0 |
 | U6 | 27 | 27 | 0 | 27 | +83 / −1 |
 | U7 | 13 | 1 | 12 | 13 | +9 / −0 |
-| **Total** | **219** | **200** | **19** | **219** | |
+| **Total** | **220** | **201** | **19** | **220** | |
 
 Seven U1 controls already pass on the base: an occupied standalone directory, `build` on two existing nested directories, a nested own-repository root, the commondir refusal for both writers, and the concurrent-ancestor refusal for `build`. The remaining U1–U6 failures exercise new commands, preconditions and the records isolation diagnostic. U7 already had working recursion handling and an internal description of the named refusal. Twelve behavior cases therefore pass at the base. Its new documentation control checks the mapping to the four public Stop protocols. In a separate clone an intentionally changed refusal code (`internal_error`) caused exactly **4 failures and 9 passes in 13 collected cases**. Both CLI and CI controls failed for each of the two stages. No skips in these acceptance or mutation counts.
 
@@ -195,8 +195,10 @@ Seven U1 controls already pass on the base: an occupied standalone directory, `b
 | T10: corrupt `checker_files["observer.py"]` digest in `release.py` | 27 / 2 (`test_u6_cli_release.py:74`) |
 | U4 `failures=1` relaxation: positive control (`failures=2`) / mutants (`errors=1`, `failures=1, errors=1`, `OK`) | 21 / 0 (passes `:50`); mutants: 21 / 6, 21 / 6, 21 / 5 (`test_u4_cli_baseline.py:50`) |
 | U3 non-literal read-only mount check: `--ro-bind` → `--bind` / positive control renaming `/snapshot` → `/code` | 40 / 1 (`test_u3_cli_observer.py:152`); positive control: 1 / 0 (passes) |
+| Round 6 (a): import `project_seed` before `verify_pins` in `project.py:_handle` | 22 / 2 (`test_u4_cli_baseline.py:209` marker on tampered `project_seed.py`, `:206` rc 1 `internal_error` on deleted `project_seed.py`; clean sibling controls passed) |
+| Round 6 (b): `verify_pins(..., seed=False)` in `project.py:_handle` | 22 / 2 (`test_u4_cli_baseline.py:209` marker on tampered `project_seed.py`, `:206` rc 1 `internal_error` on deleted `project_seed.py`; clean sibling controls passed) |
 
-**Regression result.** All 2,408 tests passed together in the proposed frozen layout. Ruff passed. Strict validation found zero errors and warnings across four skills, 33 scripts and 19 adapters. The draft-only clone validated the original 30 scripts. The regression suite includes legacy records init, build, recovery, signature verification and release receipts. The Stop hook returned 0 in the draft-only checkout. In the simulated move it returned 2 because the current `spec-frozen` tag protects `tests/acceptance/`.
+**Regression result.** All 2,409 tests passed together in the proposed frozen layout. Ruff passed. Strict validation found zero errors and warnings across four skills, 33 scripts and 19 adapters. The draft-only clone validated the original 30 scripts. The regression suite includes legacy records init, build, recovery, signature verification and release receipts. The Stop hook returned 0 in the draft-only checkout. In the simulated move it returned 2 because the current `spec-frozen` tag protects `tests/acceptance/`.
 
 **Reproduction.** Use a standalone clone and the pinned development tools, create a disposable HOME and place the pytest basetemp outside HOME on disk. Copy the entire draft acceptance directory to `tests/acceptance/phase9/` in the clone. Run `python3 -m pytest -q -p no:cacheprovider --basetemp=<short-on-disk-path> tests/acceptance/phase9`. Apply the seven diffs with `git apply` in numerical order and repeat. The individual runs use U1 alone, U2 alone, U2+U3, U1–U4, U2+U5, U1–U6 and U7 alone respectively. Ruff and strict repository validation also run in the standalone clone. For the draft-only Stop hook, set `TMPDIR` to an on-disk directory with a path at most ~20 characters long (for example `/var/tmp/p9t.XXXXXX/t`) so `AF_UNIX` sockets in phase-8 and `test_scope_placeholders` stay within the 107-byte `sun_path` limit, and leave `PYTEST_ADDOPTS` unset so nested pytest invocations allocate independent basetemps. The tests use actual Git refs, SSH signatures, bubblewrap subprocesses and release receipts. Parser/walker recursion and interruption at publication use deterministic test instrumentation.
 
@@ -223,7 +225,7 @@ Seven U1 controls already pass on the base: an occupied standalone directory, `b
 
 ## Decisions (owner)
 
-All decisions below are dated **7 December 2026**, including the follow-up about the trust root. Source: the owner's round-1 answers, the subsequent installation-trust decision, the owner's answers recorded in the two round-3 review inputs, and the owner decisions recorded at the end of `claude-review-2f7d93d.md` (review of `2f7d93d`).
+All decisions below are dated **7 December 2026**, including the follow-up about the trust root. Source: the owner's round-1 answers, the subsequent installation-trust decision, the owner's answers recorded in the two round-3 review inputs, and the owner decisions recorded at the end of `claude-review-2f7d93d.md` (review of `2f7d93d`) and `claude-review-de66f39.md` (review of `de66f39`).
 
 1. **Phase exit.** One Linux/Python CLI topology, two genuinely different domains and manual implementation.
 2. **Requirements and approval.** The agent drafts source text, exact quotes, examples, counterexamples, assumptions and closed decisions. The owner explicitly approves the exact document. Check the existing SSH-signed approval and use a fixed installed observer. Owner follow-up approved a separate, owner-controlled `project-approvals` Git repository inside the trusted installation. The empty target has neither policy nor tags of its own. Answers A–C fix the installation authority, same-uid limits, dedicated key, inherited-agent refusal, committed checker pins, writability diagnostics and request-ID-plus-signer identity described above.
@@ -232,6 +234,7 @@ All decisions below are dated **7 December 2026**, including the follow-up about
 5. **Waves.** The approved document declares dependencies and exactly one owning wave per claim. Use one locked unittest module per wave and at most ten declared implementation paths per wave. Use the existing manual journal and actual-change CI rule.
 6. **Release and qualification.** Replay all pinned claims from the committed artifact. During the exit exercise the owner rejects the deliberately narrowed arithmetic matrix. Autonomous builds, three-topology qualification and automatic Statement Alignment move to the destinations above.
 7. **FOLLOWUPS 177.** Add an independent unit for the shipped exit 3 `test_audit_failed` on parse-time or walk-time recursion. Keep Claude fail-closed on a repeated audit failure and preserve the three other adapters’ repeat replies. The unit can land before U1. The prototype adds no lines to `guard.py`.
-8. **U6 check ordering (review of `2f7d93d`).** Verify all observer and `project_seed.py` checker pins before importing or calling the generator or executing the observer. On pin or missing-checker failure, exit 5 with a schema-valid `partial` receipt preserving all found non-generator problems, and compare protected inputs only after all pins pass.
+8. **U6 check ordering (review of `2f7d93d`, confirmed in review of `de66f39`).** Verify all observer and `project_seed.py` checker pins before importing or calling the generator or executing the observer. On pin or missing-checker failure, exit 5 with a schema-valid `partial` receipt preserving all found non-generator problems, and compare protected inputs only after all pins pass.
 9. **U1 concurrent ancestor race (review of `2f7d93d`).** Immediately after `flock`, re-check `git_dirs(root)`; if an ancestor became a Git repository concurrently, both writers (`init` and `build`) refuse with exit 3 `nested_project` without modifying the ancestor or contacting a provider. Empty directories created before the concurrent ancestor `git init` may remain.
 10. **U2 `refs/` tag prefix (review of `2f7d93d`).** Retain rejection of `approval_tag` values starting with `refs/` with exit 2 `invalid_project_spec` (“Invalid Git tag name”).
+11. **U4 pre-import pin verification (review of `de66f39`).** In `project init --spec`, verify approval and all observer and `project_seed.py` checker pins (`seed=True`) before importing or calling `project_seed.py` or creating the target; on any pin mismatch or missing checker, exit 5 `infrastructure_error` with `details.reason` set to the first problem (`observer_pin_mismatch` or `missing_checker:<basename>`) and empty `checks`.

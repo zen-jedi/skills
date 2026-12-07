@@ -101,7 +101,8 @@ def test_refusal_preserves_target_or_leaves_base_unpublished(p9_owner, tmp_path,
     assert out["code"] == expected[reason]
     if reason == "broken_checker":
         assert out["details"]["reason"] == "missing_checker:observer.py"
-    if reason in ("unsigned", "edited"):
+        assert out["details"]["checks"] == []
+    if reason in ("unsigned", "edited", "broken_checker"):
         assert not repo.exists()
     elif reason == "conflict":
         assert list(repo.iterdir()) == [repo / "keep"] and (repo / "keep").read_text() == "owner bytes"
@@ -184,14 +185,29 @@ sys.exit(lcb.main(sys.argv[1:]))
     assert keep.read_bytes() == b"preserve me"
     assert git(repo, "rev-parse", BASE if case == "recovery" else "HEAD").stdout.strip() == original
 
-@pytest.mark.parametrize("resource", ["profiles/cli-json-v1/observer.py", "scripts/lib/project_seed.py"])
-def test_unpinned_checker_cannot_publish_a_baseline(p9_owner, tmp_path, resource):
-    repo = tmp_path / "candidate"
+@pytest.mark.parametrize("resource,mode,reason", [
+    ("profiles/cli-json-v1/observer.py", "tamper", "observer_pin_mismatch"),
+    ("scripts/lib/project_seed.py", "tamper", "observer_pin_mismatch"),
+    ("scripts/lib/project_seed.py", "delete", "missing_checker:project_seed.py"),
+])
+def test_unpinned_checker_cannot_publish_a_baseline(p9_owner, tmp_path, resource, mode, reason):
     p9_owner.sign(fixture_spec())
+    assert p9_owner.cli(tmp_path / "clean", "init", rc=3)["initialized"] is True
+    repo = tmp_path / "candidate"
     path = p9_owner.install / resource
-    path.write_bytes(path.read_bytes() + b"\n")
+    marker = tmp_path / "seed-ran"
+    if mode == "delete":
+        path.unlink()
+    elif resource.endswith("project_seed.py"):
+        with path.open("a") as stream:
+            stream.write(f"\nfrom pathlib import Path\nPath({str(marker)!r}).touch()\n")
+    else:
+        path.write_bytes(path.read_bytes() + b"\n")
     out = p9_owner.cli(repo, "init", rc=5)
-    assert out["code"] == "infrastructure_error" and out["details"]["reason"] == "observer_pin_mismatch"
+    assert out["code"] == "infrastructure_error" and out["details"]["reason"] == reason
+    assert out["details"]["checks"] == []
+    assert not marker.exists()
+    assert not repo.exists()
     assert git(repo, "show-ref", check=False).stdout == ""
 
 
