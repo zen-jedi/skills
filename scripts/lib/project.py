@@ -11,7 +11,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from .findings import _copy_snapshot, _isolated
+from .findings import _copy_snapshot, _isolated, _namespace_works
 from .git_ops import (
     EXIT_CLI_ERROR,
     EXIT_MISSING_BINARY,
@@ -422,6 +422,9 @@ def _check(root, sha, contract, seed, *, criteria=None, cases=None):
         if criteria is not None:
             cases = {key: steps for key, steps in cases.items() if key in criteria}
         requests = [[step for step, _ in steps] for steps in cases.values()]
+        if not _namespace_works(source, 5):
+            result["runner"] = {"error": "isolation_unavailable"}
+            return outcome("infrastructure_error", "isolation_unavailable", EXIT_MISSING_BINARY)
         run = _isolated(
             source,
             ["/usr/bin/python3", "-I", "-S", "-B", "/reviewer.py"],
@@ -454,6 +457,9 @@ def _check(root, sha, contract, seed, *, criteria=None, cases=None):
 
 
 def _handle(args):
+    if getattr(args, "spec", None):
+        from . import project_cli
+        return project_cli.handle_check(args)
     contract = _requirements(args.brief)
     if args.operation == "init":
         root = Path(args.repo).resolve()
@@ -480,7 +486,9 @@ def register_subparsers(subparsers):
     init = actions.add_parser("init", help="Initialize an empty directory and capture its first behavioral check")
     init.add_argument("--brief", type=Path, required=True)
     check = actions.add_parser("check", help="Run the trusted profile against a committed snapshot")
-    check.add_argument("--brief", type=Path, help="Owner brief (defaults to the installed records CLI brief)")
+    inputs = check.add_mutually_exclusive_group()
+    inputs.add_argument("--spec", type=Path)
+    inputs.add_argument("--brief", type=Path, help="Owner brief (defaults to the installed records CLI brief)")
     check.add_argument("--ref", default="HEAD")
     check.add_argument("--seed", help="Repeat a previous check's generated record IDs")
     from .release import register_accept
