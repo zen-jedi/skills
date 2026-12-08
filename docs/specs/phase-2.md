@@ -1,7 +1,5 @@
 # Phase 2: close the gaps the phase 1 live checks found
 
-> DRAFT for owner review. Once accepted, this file moves to `docs/specs/phase-2.md`, `docs/drafts/acceptance/phase2/` to `tests/acceptance/phase2/`, and the block in `docs/drafts/PROGRESS-phase2.md` into `docs/PROGRESS.md`. Then all three are frozen.
-
 **Goal.** The Claude Code sandbox profile does what the adapter README says it does, and git files the agent can plant no longer change what lcb reads or hashes. Phase 1's live checks found four places where this was not true: policy globs that the Linux sandbox does not enforce, `info/grafts` and `shallow` files that git still follows, a tree hash that ignores more than the sandbox's own placeholder files, and a sandboxed `verify` that cannot write its receipt before the first `triage`. Phase 2 also finishes B5.3: linters get fresh caches, as Python got fresh bytecode in P1.U4.
 
 **Exit criterion.**
@@ -133,7 +131,7 @@ Inside the Linux sandbox, a denied path that does not exist shows up as `/dev/nu
 - `RUFF_CACHE_DIR` set to a fresh empty directory outside the repository;
 - `MYPY_CACHE_DIR` set to another fresh empty directory outside the repository.
 
-They sit next to P1.U4's `PYTHONPYCACHEPREFIX`, and lcb removes them all when the command ends. A cache in the tree is therefore never read, and none is written into it. `invalid_tmpdir` applies to these directories as it does to the bytecode one. lcb does not inspect the argv, so the variables also reach wrapped runners (`uv run ruff ...`). A cache directory named on the command line (a `verify_commands` entry with `--cache-dir`) wins, but that entry is a human-reviewed policy. `MYPY_CACHE_DIR` takes precedence over `cache_dir` in the repository's mypy config (checked with mypy on 2026-12-03). A `cache-dir` set in the change's own ruff config shows in the diff (see Known limits).
+They sit next to P1.U4's `PYTHONPYCACHEPREFIX`, and lcb removes them all when the command ends. A cache in the tree is therefore never read, and none is written into it. `invalid_tmpdir` applies to these directories as it does to the bytecode one. lcb does not inspect the argv, so the variables also reach wrapped runners (`uv run ruff ...`). A cache directory named on the command line (a `verify_commands` entry with `--cache-dir`) wins, but that entry is a human-reviewed policy. `MYPY_CACHE_DIR` takes precedence over `cache_dir` in the repository's mypy config (checked with mypy on 2026-12-03), and `RUFF_CACHE_DIR` takes precedence over `cache-dir` in `[tool.ruff]` (checked with ruff 0.17.6 on 2026-12-03).
 
 **May touch.** `scripts/lib/ci_guard.py`, `scripts/lib/guard.py`, `scripts/lib/README.md`, `SUPPORT.md`, `tests/unit/`.
 
@@ -164,4 +162,4 @@ In a throwaway repository, with a fresh `pack --target claude` bundle and Claude
 - lcb ignores grafts, but the human's own git still follows a planted `info/grafts`. Whether the Claude Code sandbox lets the agent write `.git/info/` has not been checked. Other harnesses rely on CI, which uses a fresh checkout.
 - A legitimately shallow local clone is refused outside CI until it is unshallowed.
 - The tree hash binds only what git can store. Code under test can still read ignored files and files outside the repository, which no hash covers. CI re-runs the oracle from a clean checkout.
-- A cache directory named on the command line (`--cache-dir`) wins over the environment, but that is a human-reviewed `verify_commands` entry. Whether `RUFF_CACHE_DIR` beats a `cache-dir` in the change's own ruff config has not been checked; such a setting is visible in the diff, and CI starts with no cache.
+- A cache directory named on the command line (`--cache-dir`) wins over the environment, but that is a human-reviewed `verify_commands` entry.

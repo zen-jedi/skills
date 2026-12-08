@@ -1,0 +1,413 @@
+diff --git a/schemas/release_receipt.schema.json b/schemas/release_receipt.schema.json
+index 030bd57..c928eaa 100644
+--- a/schemas/release_receipt.schema.json
++++ b/schemas/release_receipt.schema.json
+@@ -26,12 +26,44 @@
+     },
+     "replay": {"type": "array", "minItems": 2, "items": {"type": "string"}},
+     "problems": {"type": "array", "items": {"type": "string"}},
+-    "status": {"enum": ["accepted", "partial"]}
++    "status": {"enum": ["accepted", "partial"]},
++    "epistemic_level": {
++      "enum": ["source_inspected_only", "mocked_unit", "clean_room_replayed", "critic_asserted", "human_verified"]
++    },
++    "alignment": {
++      "type": "object",
++      "required": [
++        "alignment_digest",
++        "packet_id",
++        "spec_id",
++        "critic_identity",
++        "critic_identity_provenance",
++        "epistemic_level",
++        "claims_verified"
++      ],
++      "additionalProperties": false,
++      "properties": {
++        "alignment_digest": {"$ref": "#/$defs/hash"},
++        "packet_id": {"$ref": "#/$defs/hash"},
++        "spec_id": {"$ref": "#/$defs/hash"},
++        "critic_identity": {"type": "string", "minLength": 1, "maxLength": 256},
++        "critic_identity_provenance": {"const": "asserted"},
++        "critic_model": {"type": "string", "minLength": 1, "maxLength": 256},
++        "epistemic_level": {"const": "critic_asserted"},
++        "claims_verified": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}
++      }
++    }
+   },
+-  "allOf": [{
+-    "if": {"properties": {"status": {"const": "accepted"}}},
+-    "then": {"required":["observation"], "properties": {"results": {"minProperties": 1}, "problems": {"maxItems": 0}}}
+-  }],
++  "allOf": [
++    {
++      "if": {"properties": {"status": {"const": "accepted"}}},
++      "then": {"required":["observation"], "properties": {"results": {"minProperties": 1}, "problems": {"maxItems": 0}}}
++    },
++    {
++      "if": {"required": ["epistemic_level"], "properties": {"epistemic_level": {"const": "critic_asserted"}}},
++      "then": {"required": ["alignment"]}
++    }
++  ],
+   "$defs": {
+     "git": {"type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"},
+     "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+diff --git a/scripts/lib/release.py b/scripts/lib/release.py
+index 6a569c2..29350aa 100644
+--- a/scripts/lib/release.py
++++ b/scripts/lib/release.py
+@@ -11,10 +11,31 @@ import tempfile
+ from pathlib import Path
+ 
+ from . import findings, project
+-from .git_ops import EXIT_CLI_ERROR, EXIT_POLICY_FAIL, LcbError, json_emit, repo_root, run_git
++from .git_ops import (
++    EXIT_CLI_ERROR,
++    EXIT_MISSING_BINARY,
++    EXIT_POLICY_FAIL,
++    LcbError,
++    json_emit,
++    repo_root,
++    run_git,
++)
+ 
+ LIB = Path(__file__).resolve().parent
+ FORMAT = "1.0"
++EPISTEMIC_SOURCE_ONLY = "source_inspected_only"
++EPISTEMIC_CLEAN_ROOM = "clean_room_replayed"
++EPISTEMIC_CRITIC_ASSERTED = "critic_asserted"
++_ALIGNMENT_FIELDS = (
++    "alignment_digest",
++    "packet_id",
++    "spec_id",
++    "critic_identity",
++    "critic_identity_provenance",
++    "epistemic_level",
++    "claims_verified",
++    "critic_model",
++)
+ 
+ 
+ def _digest(value):
+@@ -60,8 +81,13 @@ def _comparison(current, previous):
+         "observation",
+         "coverage",
+         "storage_observation",
++        "alignment",
+     )
+     different = [k for k in keys if not findings._equal(previous.get(k), current.get(k))]
++    if "epistemic_level" in previous and not findings._equal(
++        previous.get("epistemic_level"), current.get("epistemic_level")
++    ):
++        different.append("epistemic_level")
+     if previous.get("status") != "accepted" or previous.get("problems") != []:
+         different.append("verdict")
+     return {"changed_results": changed, "changed_inputs": different}
+@@ -118,6 +144,25 @@ def _project_base_moved(root, base):
+         raise
+ 
+ 
++def _verify_spec_alignment(spec, spec_id, alignment_path, root, sha):
++    from . import alignment
++
++    try:
++        return alignment.verify_alignment(spec, spec_id, alignment_path), None, 0
++    except LcbError as exc:
++        if exc.code == "packet_id_mismatch":
++            try:
++                return alignment.verify_alignment(spec, spec_id, alignment_path, root=root, ref=sha), None, 0
++            except LcbError as ref_exc:
++                exc = ref_exc
++        if exc.exit_code == EXIT_CLI_ERROR:
++            raise
++        if exc.exit_code == EXIT_MISSING_BINARY:
++            reason = exc.details.get("reason", exc.code) if isinstance(exc.details, dict) else exc.code
++            return None, reason, EXIT_MISSING_BINARY
++        return None, exc.code, EXIT_POLICY_FAIL
++
++
+ def _accept_spec(args):
+     from . import project_cli, project_spec, schema_check
+     from .git_ops import read_argument_file
+@@ -126,6 +171,7 @@ def _accept_spec(args):
+     sha = _resolve(root, args.ref)
+     if args.seed is not None:
+         raise LcbError("This profile has deterministic cases", EXIT_CLI_ERROR, code="invalid_project_seed")
++    alignment_path = getattr(args, "alignment", None)
+     previous = None
+     if args.receipt:
+         raw = read_argument_file(args.receipt, what="release receipt", code="invalid_release_receipt")
+@@ -146,6 +192,9 @@ def _accept_spec(args):
+         report.update(project_spec.access_report())
+         report["inputs"] = {"base": base}
+         report["replay"] = ["project", "accept", "--spec", str(args.spec.resolve()), "--ref", sha]
++        if alignment_path is not None:
++            report["replay"].extend(["--alignment", str(alignment_path.resolve())])
++        report["epistemic_level"] = EPISTEMIC_SOURCE_ONLY
+         if not _valid_project_base(root, base, sha):
+             report["problems"].append("unrelated_project_base")
+         report["observation"] = exc.details
+@@ -163,26 +212,38 @@ def _accept_spec(args):
+                         "spec_id": request["id"]}
+     rc = 0
+     report["replay"] = ["project", "accept", "--spec", str(args.spec.resolve()), "--ref", sha]
++    if alignment_path is not None:
++        report["replay"].extend(["--alignment", str(alignment_path.resolve())])
+     base_ok = _valid_project_base(root, base, sha)
+     if not base_ok:
+         report["problems"].append("unrelated_project_base")
++    verified_alignment, alignment_problem, alignment_rc = None, None, 0
+     if pin_problems:
+         rc = 5
+         report["observation"] = project_cli.failure("infrastructure_error", pin_problems[0])[0]
+         report["problems"].extend(pin_problems)
+         report["problems"].append("incomplete_oracle")
+-    elif base_ok:
+-        from . import project_seed
+-
+-        for name, contents in project_seed.files(spec, approval).items():
+-            if name == spec["entrypoint"]:
+-                continue
+-            oid = run_git(root, ["hash-object", "--stdin"], stdin=contents, check=True).stdout.strip()
+-            expected = f"100644 blob {oid}\t{name}\n"
+-            for rev in (base, sha):
+-                if run_git(root, ["ls-tree", rev, "--", name], check=True).stdout != expected:
+-                    report["problems"].append("protected_input_changed:" + name)
+-                    break
++    else:
++        if alignment_path is not None:
++            verified_alignment, alignment_problem, alignment_rc = _verify_spec_alignment(
++                spec, request["id"], alignment_path, root, sha
++            )
++            if alignment_rc == EXIT_MISSING_BINARY:
++                rc = 5
++                report["observation"] = project_cli.failure("infrastructure_error", alignment_problem)[0]
++                report["problems"].extend([alignment_problem, "incomplete_oracle"])
++        if alignment_rc != EXIT_MISSING_BINARY and base_ok:
++            from . import project_seed
++
++            for name, contents in project_seed.files(spec, approval).items():
++                if name == spec["entrypoint"]:
++                    continue
++                oid = run_git(root, ["hash-object", "--stdin"], stdin=contents, check=True).stdout.strip()
++                expected = f"100644 blob {oid}\t{name}\n"
++                for rev in (base, sha):
++                    if run_git(root, ["ls-tree", rev, "--", name], check=True).stdout != expected:
++                        report["problems"].append("protected_input_changed:" + name)
++                        break
+     if not report["problems"]:
+         verified = {}
+         observed, rc = project_cli.check(root, sha, spec, approval, seed=True, checker_hashes=verified)
+@@ -201,6 +262,15 @@ def _accept_spec(args):
+             report["problems"].append("incomplete_oracle")
+     if _project_base_moved(root, base):
+         report["problems"].append("project_base_moved")
++    replayed = bool(report.get("observation")) and report["observation"].get("status") != "infrastructure_error"
++    report["epistemic_level"] = EPISTEMIC_CLEAN_ROOM if replayed else EPISTEMIC_SOURCE_ONLY
++    if alignment_problem is not None and alignment_rc != EXIT_MISSING_BINARY:
++        report["problems"].append(alignment_problem)
++    elif verified_alignment is not None:
++        report["inputs"]["alignment_digest"] = verified_alignment["alignment_digest"]
++        report["alignment"] = {k: verified_alignment[k] for k in _ALIGNMENT_FIELDS if k in verified_alignment}
++        if replayed and not report["problems"]:
++            report["epistemic_level"] = EPISTEMIC_CRITIC_ASSERTED
+     verdict = _finish(args, root, report, previous)
+     return 5 if rc == 5 else verdict
+ 
+@@ -208,6 +278,8 @@ def _accept_spec(args):
+ def _accept(args):
+     if getattr(args, "spec", None):
+         return _accept_spec(args)
++    if getattr(args, "alignment", None) is not None:
++        raise LcbError("Statement alignment requires --spec", EXIT_CLI_ERROR, code="invalid_alignment_review")
+     root = repo_root(args.repo)
+     sha = _resolve(root, args.ref)
+     previous = _previous(args.receipt)
+@@ -249,10 +321,14 @@ def project_verdict(root, sha, contract, seed):
+     cases = project._examples(seed, recovery=True)
+     if not project.REQUIREMENTS or cases.keys() != project.REQUIREMENTS.keys() or not all(cases.values()):
+         report["problems"].append("empty_or_incomplete_oracle")
++        report["epistemic_level"] = EPISTEMIC_SOURCE_ONLY
+         report["status"] = "partial"
+         return report, EXIT_POLICY_FAIL
+     observed, rc = project._check(root, sha, contract, seed, cases=cases)
+     report["observation"] = observed
++    report["epistemic_level"] = (
++        EPISTEMIC_SOURCE_ONLY if observed.get("status") == "infrastructure_error" else EPISTEMIC_CLEAN_ROOM
++    )
+     if observed["status"] != "green" or observed.get("build") != {"passed": True}:
+         report["problems"].append(observed["reason"])
+     for check in observed["checks"]:
+@@ -322,12 +398,14 @@ def _review_report(args):
+     ]
+     if any(path.resolve().is_relative_to(root) for path in (review_input, args.contract)):
+         report["inputs"] = {}
++        report["epistemic_level"] = EPISTEMIC_SOURCE_ONLY
+         report["problems"].append("owner_inputs_inside_candidate")
+         return _finish(args, root, report, previous)
+     try:
+         contract = findings._contract(args.contract)
+     except LcbError as exc:
+         report["inputs"] = {}
++        report["epistemic_level"] = EPISTEMIC_SOURCE_ONLY
+         report["problems"].append(exc.code)
+         return _finish(args, root, report, previous)
+     with tempfile.TemporaryDirectory(prefix="lcb-final-review-") as tmp:
+@@ -356,6 +434,8 @@ def _review_report(args):
+         "remaining": snapshot["remaining"],
+         "without_final_evidence": sorted(a["path"] for a in snapshot["areas"] if a["path"] not in examined),
+     }
++    if report["coverage"]["remaining"]:
++        report["problems"].append("incomplete_coverage")
+     report["observation"] = checked
+     report["problems"].extend(checked["problems"])
+     required = {case["id"]: case for case in contract["cases"]}
+@@ -373,6 +453,18 @@ def _review_report(args):
+                 "outcome": case["status"],
+             }
+     report["problems"].extend("missing_result:" + k for k in required.keys() - report["results"].keys())
++    all_proven = bool(report["results"]) and all(
++        r["outcome"] in ("guarded", "defect") for r in report["results"].values()
++    )
++    replay_blocked = any(
++        p in report["problems"]
++        for p in ("isolation_unavailable", "stale_contract", "reviewer_unavailable", "invalid_saved_review")
++    )
++    report["epistemic_level"] = (
++        EPISTEMIC_CLEAN_ROOM
++        if (all_proven and not replay_blocked and set(report["results"]) == set(required))
++        else EPISTEMIC_SOURCE_ONLY
++    )
+     return _finish(args, root, report, previous)
+ 
+ 
+@@ -395,6 +487,11 @@ def register_accept(actions):
+     command.add_argument("--ref", default="HEAD")
+     command.add_argument("--receipt", type=Path, help="Recheck a prior receipt")
+     command.add_argument("--seed", help="Replay the exact external examples")
++    command.add_argument(
++        "--alignment",
++        type=Path,
++        help="Optional critic Statement Alignment review verified against the exact spec_id",
++    )
+     inputs = command.add_mutually_exclusive_group()
+     inputs.add_argument("--spec", type=Path)
+     inputs.add_argument("--brief", type=Path, help="Owner brief used at initialization")
+diff --git a/scripts/lib/review_packet.py b/scripts/lib/review_packet.py
+index 74358d6..6aad32c 100644
+--- a/scripts/lib/review_packet.py
++++ b/scripts/lib/review_packet.py
+@@ -473,6 +473,14 @@ def ballot_prompt(packet):
+     return "\n".join(lines)
+ 
+ 
++PROVENANCE_REPLAYED = "replayed"
++PROVENANCE_SOURCE_ONLY = "source_inspected_only"
++
++
++def _with_provenance(item, provenance):
++    return {**item, "provenance": provenance}
++
++
+ def extra_findings(packet, extra, by_name):
+     if not isinstance(extra, list):
+         raise ValueError("Invalid extra findings")
+@@ -490,6 +498,7 @@ def extra_findings(packet, extra, by_name):
+                         "line": topic["line"],
+                         "status": "defect" if kind == "D" else "guarded",
+                         "behavior": behavior,
++                        "provenance": PROVENANCE_SOURCE_ONLY,
+                     }
+                 )
+                 continue
+@@ -515,7 +524,15 @@ def extra_findings(packet, extra, by_name):
+             or not item["behavior"].strip()
+         ):
+             raise ValueError("Invalid new finding")
+-        findings.append(item)
++        findings.append(
++            {
++                "component": item["component"],
++                "line": item["line"],
++                "status": item["status"],
++                "behavior": item["behavior"],
++                "provenance": PROVENANCE_SOURCE_ONLY,
++            }
++        )
+     return findings
+ 
+ 
+@@ -527,15 +544,17 @@ def expand_ballot(packet, data):
+     public = [k for k in rows if k.startswith("P")]
+     if any(k not in public for k in omitted):
+         raise ValueError("Unknown public omission")
+-    findings, unresolved = [], list(gaps)
++    findings, unverified_extra, unresolved = [], [], list(gaps)
+     keys = [k for k in public if k not in omitted] if "PUBLIC" in accepts else []
+     for k in dict.fromkeys([*keys, *accepts]):
+         if k == "PUBLIC" or k in omitted:
+             continue
+         if k not in rows:
+             unresolved.append(f"Unknown ballot ID: {k}")
+-        elif rows[k] not in findings:
+-            findings.append(rows[k])
++        else:
++            entry = _with_provenance(rows[k], PROVENANCE_REPLAYED)
++            if entry not in findings:
++                findings.append(entry)
+     if data.get("extra"):
+         by_name = {t["component"]: t for t in packet.get("topics", [])}
+         for t in packet.get("topics", []):
+@@ -543,7 +562,7 @@ def expand_ballot(packet, data):
+             by_name[name] = t if name not in by_name else None
+         extra = data["extra"]
+         if packet.get("ballot_version") not in (3, 4, 5):
+-            findings.extend(extra_findings(packet, extra, by_name))
++            unverified_extra.extend(extra_findings(packet, extra, by_name))
+         elif not isinstance(extra, list):
+             unresolved.append("Invalid extra findings array")
+         else:
+@@ -554,10 +573,10 @@ def expand_ballot(packet, data):
+                     if topic:
+                         item = {"line": topic["line"], **item, "component": topic["component"]}
+                 try:
+-                    findings.extend(extra_findings(packet, [item], by_name))
++                    unverified_extra.extend(extra_findings(packet, [item], by_name))
+                 except (ValueError, TypeError):
+                     unresolved.append(f"Unbound extra finding {index + 1}: " + json.dumps(item, ensure_ascii=False))
+-    return {"findings": findings, "gaps": unresolved}
++    return {"findings": findings, "unverified_extra": unverified_extra, "gaps": unresolved}
+ 
+ 
+ def prompt(packet):
+@@ -714,6 +733,7 @@ def expand(packet, reply, *, from_journal=False):
+         if type(i) is not int or not 0 <= i < len(packet["options"]):
+             raise ValueError("Unknown evidence index")
+         item = {k: packet["options"][i][k] for k in ("component", "line", "status", "behavior")}
++        item["provenance"] = PROVENANCE_REPLAYED
+         if item not in findings:
+             findings.append(item)
+     relations = data.get("relations", [])
+@@ -721,7 +741,7 @@ def expand(packet, reply, *, from_journal=False):
+         type(i) is not int or not 0 <= i < len(packet.get("relations", [])) for i in relations
+     ):
+         raise ValueError("Unknown conversion relation")
+-    findings.extend(packet["relations"][i] for i in dict.fromkeys(relations))
++    findings.extend(_with_provenance(packet["relations"][i], PROVENANCE_REPLAYED) for i in dict.fromkeys(relations))
+     topics = packet.get("topics", [])
+     by_name = {}
+     for topic in topics:
+@@ -747,10 +767,11 @@ def expand(packet, reply, *, from_journal=False):
+                     "line": topic["line"],
+                     "status": "guarded",
+                     "behavior": f"{expression} -> {observed} (replayed and judged correct)",
++                    "provenance": PROVENANCE_REPLAYED,
+                 }
+             )
+-    findings.extend(extra_findings(packet, extra, by_name))
+-    return {"findings": findings, "gaps": gaps}
++    unverified_extra = extra_findings(packet, extra, by_name)
++    return {"findings": findings, "unverified_extra": unverified_extra, "gaps": gaps}
+ 
+ 
+ def blind_envelope(root, args):

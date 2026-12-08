@@ -1,0 +1,680 @@
+diff --git a/README.md b/README.md
+index a791078..86faeea 100644
+--- a/README.md
++++ b/README.md
+@@ -6,7 +6,7 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
+ 
+ ### Tier Architecture
+ 
+-- **Tier 0 (Bare Host)**: Python 3 stdlib-only CLI ([`scripts/lcb.py`](scripts/lcb.py)), 12 JSON schemas ([`schemas/`](schemas/)), POSIX Git hooks ([`adapters/git-hooks/`](adapters/git-hooks/)), CI workflow ([`adapters/github-actions/lcb-guard.yml`](adapters/github-actions/lcb-guard.yml)), and canonical [`skills/lcb-*/SKILL.md`](skills/). Requires only `python3` (`3.11+`), `git`, and POSIX `sh`.
++- **Tier 0 (Bare Host)**: Python 3 stdlib-only CLI ([`scripts/lcb.py`](scripts/lcb.py)), 13 JSON schemas ([`schemas/`](schemas/)), POSIX Git hooks ([`adapters/git-hooks/`](adapters/git-hooks/)), CI workflow ([`adapters/github-actions/lcb-guard.yml`](adapters/github-actions/lcb-guard.yml)), and canonical [`skills/lcb-*/SKILL.md`](skills/). Requires only `python3` (`3.11+`), `git`, and POSIX `sh`.
+ - **Tier 1 (Portable Goldfish)**: File-mediated `.lcb/goldfish_bundle.json` handoffs and grounded `[file:symbol]` / `[file:line]` verification via `lcb.py ground`. Fails closed (`GOLDFISH_UNAVAILABLE` / `NOT_RUN`) when no fresh-context child spawn exists, and never relies on host instruction exclusion (`#237`).
+ - **Tier 2 (Host Hook Enforcement)**: Thin host-specific wrappers under [`adapters/`](adapters/) backed by Tier 0 `lcb.py guard` (`PreToolUse` / `BeforeTool` / `Stop`). See [`SUPPORT.md`](SUPPORT.md) for live-probed vs `UNVERIFIED` hosts.
+ 
+diff --git a/SUPPORT.md b/SUPPORT.md
+index dc386f3..fda9335 100644
+--- a/SUPPORT.md
++++ b/SUPPORT.md
+@@ -57,7 +57,7 @@ Earlier matrices: commit `0be12d3`, `codex/review-stable`. The two unscored prob
+ | Component | Requirement | Status | Notes |
+ |---|---|---|---|
+ | `scripts/lcb.py` | Python 3.11+ stdlib only, `git` and `ssh-keygen` in `/usr/bin`, `/bin`, `/usr/local/bin` or `/opt/homebrew/bin` (not from `PATH`, except on Windows), POSIX `sh` | Verified | `13` subcommands (`triage`, `scope`, `verify`, `guard`, `ground`, `worktree`, `validate`, `pack`, `goldfish`, `sandbox-profile`, `run`, `review`, `project`); AST-checked stdlib-only |
+-| `schemas/` | JSON Schema drafts (`12` files) | Verified | Covers `goldfish_bundle`, `ground_result`, `guard_result`, `pack_manifest`, `policy`, `project_spec`, `release_receipt`, `review_finding`, `run`, `scope`, `triage_result`, `verify_receipt` |
++| `schemas/` | JSON Schema drafts (`13` files) | Verified | Covers `alignment_review`, `goldfish_bundle`, `ground_result`, `guard_result`, `pack_manifest`, `policy`, `project_spec`, `release_receipt`, `review_finding`, `run`, `scope`, `triage_result`, `verify_receipt` |
+ | `adapters/git-hooks/` | POSIX `sh` (`pre-commit`, `pre-push`) | Verified | Delegates to `scripts/lcb.py guard --mode pre-commit\|pre-push`; tested with real `git commit` / `git push` hooks |
+ | `adapters/github-actions/` | GitHub Actions workflow (`lcb-guard.yml`) | Static / CI Stub | Runs `guard --mode ci --base-ref <base> --run-verify` with `scripts/` taken from the base commit, then `ground --diff ... --check-links`. Authoritative only when the workflow itself cannot be changed by the pull request (see note 7) |
+ | Reproducible `bare.zip` | `lcb.py pack --target bare --format zip` | Verified | `23` files; byte-reproducible (`mtime=0`, `1980-01-01` zip timestamps); archive SHA-256 recorded in [`docs/EVAL_REPORT.md`](docs/EVAL_REPORT.md) |
+diff --git a/schemas/alignment_review.schema.json b/schemas/alignment_review.schema.json
+new file mode 100644
+index 0000000..10dbdec
+--- /dev/null
++++ b/schemas/alignment_review.schema.json
+@@ -0,0 +1,108 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://lcb.local/schemas/alignment_review.schema.json",
++  "title": "LCB Statement Alignment critic review",
++  "description": "Fresh-context critic verdict over a deterministic alignment packet emitted by `lcb project align-pack`. Proves form, spec/packet binding and claim coverage; `critic_identity` is recorded as asserted.",
++  "type": "object",
++  "required": [
++    "schema_version",
++    "packet_id",
++    "spec_id",
++    "critic_identity",
++    "epistemic_level",
++    "claims"
++  ],
++  "additionalProperties": false,
++  "properties": {
++    "schema_version": {
++      "const": "1.0"
++    },
++    "packet_id": {
++      "type": "string",
++      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
++    },
++    "spec_id": {
++      "type": "string",
++      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
++    },
++    "critic_identity": {
++      "type": "string",
++      "minLength": 1,
++      "maxLength": 256
++    },
++    "critic_model": {
++      "type": "string",
++      "minLength": 1,
++      "maxLength": 256
++    },
++    "epistemic_level": {
++      "const": "critic_asserted"
++    },
++    "claims": {
++      "type": "array",
++      "minItems": 1,
++      "items": {
++        "$ref": "#/$defs/claim_review"
++      }
++    }
++  },
++  "$defs": {
++    "claim_review": {
++      "type": "object",
++      "required": [
++        "claim_id",
++        "verdict",
++        "rationale",
++        "missing_cases"
++      ],
++      "additionalProperties": false,
++      "properties": {
++        "claim_id": {
++          "type": "string",
++          "pattern": "^[a-z][a-z0-9_]{0,31}(?![\\s\\S])"
++        },
++        "verdict": {
++          "enum": [
++            "aligned",
++            "narrowed_domain",
++            "vacuous_witness",
++            "surrogate_risk",
++            "missing_boundary",
++            "unaligned"
++          ]
++        },
++        "rationale": {
++          "type": "string",
++          "minLength": 1,
++          "maxLength": 4096
++        },
++        "missing_cases": {
++          "type": "array",
++          "minItems": 0,
++          "items": {
++            "type": "string",
++            "minLength": 1,
++            "maxLength": 1024
++          }
++        }
++      },
++      "if": {
++        "required": [
++          "verdict"
++        ],
++        "properties": {
++          "verdict": {
++            "const": "aligned"
++          }
++        }
++      },
++      "then": {
++        "properties": {
++          "missing_cases": {
++            "const": []
++          }
++        }
++      }
++    }
++  }
++}
+diff --git a/scripts/lib/README.md b/scripts/lib/README.md
+index 67d1796..279723a 100644
+--- a/scripts/lib/README.md
++++ b/scripts/lib/README.md
+@@ -37,7 +37,7 @@
+   - `[scripts/lib/triage.py:_require_policy_matches_head]`: a writing `triage` exits 3 with `policy_ref_mismatch` when `--base-ref` carries a different committed policy than `HEAD`, since hooks read the policy from the scope's `base_ref`.
+   - **Scope lock (`triage.py`, `guard.py`):** with a policy at the active scope's `base_ref`, `[scripts/lib/triage.py:_guarded_active_scope]` makes a writing `triage` exit 3 with `scope_locked` when the scope's lane is `stop_for_human` (or anything but `direct`/`plan`/`wave`, or the scope is unreadable), leaving `.lcb/scope.json` untouched; `--dry-run` is never blocked. In other lanes `[scripts/lib/triage.py:_widening_patterns]` rejects (`scope_widening_blocked`) any new `allowed_paths` pattern that neither equals a current one nor is a glob-free existing file/target matched by a current pattern that is itself a literal or ends in `**` (a literal also covers its subtree, so `src/*` cannot admit `src/newdir`). In those lanes `[scripts/lib/triage.py:_carry_over_scope_fields]` carries over `locked_test_paths`, `max_nontest_files` and `verification_cmd` when omitted (and keeps the pinned `locked_tests_base_ref`), and `[scripts/lib/triage.py:_loosened_fields]` rejects (`scope_widening_blocked`) dropping a locked path, raising the cap, or changing a non-null `verification_cmd`. With a policy, `[scripts/lib/guard.py:_handle_scope_lock_tests]` may add paths but moves `locked_tests_base_ref` only when `[scripts/lib/guard.py:_locked_files_changed_between]` finds every currently locked file byte-identical between the old base (`locked_tests_base_ref`, else `base_ref`) and the new ref; otherwise, or if the old base does not resolve, it exits 3 with `scope_widening_blocked`. Without a policy re-triage and `lock-tests` behave as before. `[scripts/lib/guard.py:_handle_scope_release]` (`scope release`) exits 4 with `approval_required` in a non-releasable lane unless `--approval` verifies, 3 with `release_requires_clean_tree` when tracked files outside `.lcb/` differ from `HEAD`, including edits hidden by `update-index --assume-unchanged`/`--skip-worktree` (`[scripts/lib/guard.py:_hidden_tracked_changes]`; untracked files do not count), else unlinks `.lcb/scope.json` and `.lcb/verify_receipt.json` (never through a symlink) and then the record under `<git-dir>/lcb/`.
+   - **Human approval (`approval.py`, `triage.py`, `guard.py`):** `[scripts/lib/approval.py:approval_id]` hashes the scope's resolved `base_ref`, sorted unique targets, and sorted triggered stop criteria so a signature approves that exact stop; a `stop_for_human` triage result carries `approval_request` (`id`, `message` = `lcb-approve <id>`) and the scope records `targets`. `[scripts/lib/approval.py:verify_approval]` raises `approval_invalid` (exit 3) unless the tag (a name, not a ref or option) is an annotated tag whose first message line is `lcb-approve <id>`, carries exactly one SSH signature, and passes `git verify-tag` with the policy's `approvers` written to a temporary allowed-signers file; repo and env git config cannot change the outcome because `gpg.format`, `gpg.ssh.program`, `gpg.ssh.allowedSignersFile` and `gpg.minTrustLevel=fully` are forced with `-c` and `GIT_CONFIG_*` is dropped, and `git`/`ssh-keygen` are resolved from system directories rather than `PATH` (except on Windows), and the output must say `Good "git" signature for`. `triage --approval <tag>` must be based on the current `HEAD` and, when replacing a well-formed `stop_for_human` scope (bypassing `scope_locked`), match that scope's own request (`[scripts/lib/triage.py:_require_current_request]`); it carries over locked/cap/verify fields under `_loosened_fields`, lifts the stop, and records `approval` in the scope; an invalid tag leaves the scope unchanged. `scope release --approval <tag>` verifies against the id recomputed from the scope's `base_ref`, `targets` and `stop_criteria_triggered` (`[scripts/lib/approval.py:scope_request_id]`; a scope without the field counts as none) and still requires a clean tracked tree. In hooks, `[scripts/lib/guard.py:_approved_protected_write]` lets a write to a `protected_paths` file through only when the path is exactly one of the approved targets (never `.lcb-policy.json`) and `[scripts/lib/approval.py:approved_targets]` re-verifies the tag on that decision, so deleting or moving the tag, or editing the scope's `base_ref`, targets or stop criteria, revokes it. With a policy, `--allow-public-api` is ignored with a warning.
+-  - **No false blocks; every deny says what to do next (`guard.py`, `shell_guard.py`, `git_ops.py`, `goldfish.py`):** under an active scope (any lane but `stop_for_human`) `[scripts/lib/guard.py:_check_proposed_write]` lets writes to the repo-root `QUIRKS.md` through and does not count it toward the cap; the path is checked after symlink resolution, so a `QUIRKS.md` symlink is checked as its target, and `[scripts/lib/guard.py:_is_quirks_log]` refuses a `QUIRKS.md` that is a hard link or not a regular file. Protected, policy, locked-test and `.lcb/` checks run first. `[scripts/lib/guard.py:_evaluate_guard]` does not report a regular-file `QUIRKS.md` as `out_of_scope` or count it toward `nontest_file_cap_exceeded`. `[scripts/lib/git_ops.py:is_tool_cache_file]` marks files inside `__pycache__/` (`*.pyc` directly inside only), `.pytest_cache/`, `.ruff_cache/` and `.mypy_cache/`; untracked ones are left out of `[scripts/lib/git_ops.py:compute_tree_hash]` (so `verify` does not see them as tree mutation and receipts stay fresh) and of `[scripts/lib/guard.py:_collect_working_changes]`; tracked files there always count. Every hook deny reason ends with `Next: <action>` (`[scripts/lib/shell_guard.py:_with_next]`; emitters add a generic hint through `[scripts/lib/guard.py:_deny_reason]`), stop-hook blocks name one action per violation code (`[scripts/lib/guard.py:_stop_reason]`), and an unexpected error in any hook mode denies or blocks with a `Next:` hint (`[scripts/lib/guard.py:_hook_failure]`) instead of exiting 1, which harnesses treat as allow. `[scripts/lib/goldfish.py:register_subparsers]` registers `goldfish pack` (`[scripts/lib/goldfish.py:_handle_goldfish_pack]`): it needs an active scope (else exit 2 `missing_scope`) and writes `.lcb/goldfish_bundle.json` (`schemas/goldfish_bundle.schema.json`, `additionalProperties: false`) with `base_ref`, `head_sha`, `tree_hash`, `diff_paths` (committed since `base_ref`, staged, unstaged and untracked, without `.lcb/` and untracked caches), the scope's structured fields, a receipt summary without `output_tail`/`cwd`, and the `QUIRKS.md` path (not its text); it reads no environment and copies no free text. It writes atomically into a real `.lcb/` directory and replaces a symlink at the bundle path rather than following it.
++  - **No false blocks; every deny says what to do next (`guard.py`, `shell_guard.py`, `git_ops.py`, `goldfish.py`):** under an active scope (any lane but `stop_for_human`) `[scripts/lib/guard.py:_check_proposed_write]` lets writes to the repo-root `QUIRKS.md` through and does not count it toward the cap; the path is checked after symlink resolution, so a `QUIRKS.md` symlink is checked as its target, and `[scripts/lib/guard.py:_is_quirks_log]` refuses a `QUIRKS.md` that is a hard link or not a regular file. Protected, policy, locked-test and `.lcb/` checks run first. `[scripts/lib/guard.py:_evaluate_guard]` does not report a regular-file `QUIRKS.md` as `out_of_scope` or count it toward `nontest_file_cap_exceeded`. `[scripts/lib/git_ops.py:is_tool_cache_file]` marks files inside `__pycache__/` (`*.pyc` directly inside only), `.pytest_cache/`, `.ruff_cache/` and `.mypy_cache/`; untracked ones are left out of `[scripts/lib/git_ops.py:compute_tree_hash]` (so `verify` does not see them as tree mutation and receipts stay fresh) and of `[scripts/lib/guard.py:_collect_working_changes]`; tracked files there always count. Every hook deny reason ends with `Next: <action>` (`[scripts/lib/shell_guard.py:_with_next]`; emitters add a generic hint through `[scripts/lib/guard.py:_deny_reason]`), stop-hook blocks name one action per violation code (`[scripts/lib/guard.py:_stop_reason]`), and an unexpected error in any hook mode denies or blocks with a `Next:` hint (`[scripts/lib/guard.py:_hook_failure]`) instead of exiting 1, which harnesses treat as allow. `[scripts/lib/goldfish.py:register_subparsers]` registers `goldfish pack` (`[scripts/lib/goldfish.py:_handle_goldfish_pack]`): without flags it needs an active scope (else exit 2 `missing_scope`); `--no-scope` writes `.lcb/goldfish_bundle.json` (`schemas/goldfish_bundle.schema.json`, `additionalProperties: false`, `scope: {}`) without `.lcb/scope.json`; `--spec FILE [--ref REF]` prints a Statement Alignment packet on stdout without writing `.lcb/goldfish_bundle.json`. Bundles record `base_ref`, `head_sha`, `tree_hash`, `diff_paths`, scope/receipt summaries, and the `QUIRKS.md` path without reading environment or free text, written atomically via `[scripts/lib/git_ops.py:write_state_file]` which refuses symlinks at `.lcb/` or the bundle path (`invalid_path`, exit 3).
+   - **Scope state survives deletion and replacement (`triage.py`, `guard.py`, `shell_guard.py`, `git_ops.py`):** under a policy, a writing `triage` (and `scope lock-tests`) writes `.lcb/scope.json` and an exact copy at `<git-dir>/lcb/scope.json` (`[scripts/lib/git_ops.py:git_state_dir]`, from `git rev-parse --absolute-git-dir`, so per worktree) through `[scripts/lib/triage.py:write_scope]`; a legacy triage clears any record. `[scripts/lib/triage.py:scope_state]` reads both with `[scripts/lib/git_ops.py:read_regular_file]` (no symlink, FIFO, directory or hard link; never blocks): while the record exists, `.lcb` that is not a real directory, or a scope file that is missing, unreadable, a symlink or differs byte for byte, and an unusable record (a symlink, garbage, a hard link, or a record directory without its file), make the active scope a `stop_for_human` copy of the recorded scope with `allowed_paths: []` and a `tampered` reason (`[scripts/lib/triage.py:_stopped_copy]`). A sandbox placeholder (`[scripts/lib/git_ops.py:is_sandbox_placeholder]`) at `<git-dir>/lcb` reads as no record and, without a record, one at `.lcb/scope.json` as no scope (`[scripts/lib/triage.py:_read_record]`, `[scripts/lib/triage.py:_read_legacy_scope]`, which reads `{}` for any other non-regular file without opening it); under a record a placeholder scope file is still a missing one. Without a record, an empty `.lcb/scope.json` reads as no scope: on the host, Claude Code's Linux sandbox leaves an empty file there while a sandboxed command runs. This requires a successful zero-byte read from a regular file with one link whose device and inode still match the path after the read. Emptying an unrecorded scope on the host therefore lifts it. Emptying a recorded scope stops the run as tampering. `[scripts/lib/triage.py:read_active_scope]`, the hooks (`[scripts/lib/guard.py:_active_guard_scope]`, also when `.lcb/scope.json` is absent) and `[scripts/lib/guard.py:_evaluate_guard]` (violation `scope_state_tampered`) all use it, so every PreToolUse mode denies writes and every Stop mode blocks with a `Next:` naming `lcb.py scope release --approval <tag>` and the recorded request's id with a `tampered` marker (`[scripts/lib/triage.py:tamper_next_step]`, `[scripts/lib/approval.py:scope_request_id]`: a tag signed for the original stop cannot release a tampered one); `scope show` adds `tampered`, and for any `stop_for_human` scope `approval_request` (the recorded stop's own request, which the stop hints name; a bare `triage --dry-run` can differ in stop criteria). `triage` exits 3 `scope_locked`, `scope lock-tests` and an unapproved `scope release` exit 4 `scope_state_tampered`; `scope release --approval` verifies against the recorded request, unlinks a symlinked `.lcb` itself, and clears the record last (`[scripts/lib/triage.py:clear_scope_record]`). `[scripts/lib/git_ops.py:write_state_file]` writes `.lcb/*` and the record atomically through `O_NOFOLLOW` directory descriptors and refuses (`invalid_path`, exit 3) a symlink or non-file at any component, and `verify --receipt`/`scope lock-tests --scope` write only under `.lcb/` (exit 2 `invalid_path`); `verify` refuses a symlinked receipt before running the command. Under any active scope the shell guard denies removing, moving or replacing LCB state: `[scripts/lib/shell_guard.py:_hits_lcb_state]` matches a target as written, with its parent resolved, fully resolved, and by inode, and for removals (`rm`, `rmdir`, `unlink`, `shred`, `mv`, destructive `find` start points) also any directory above the state (`rm -rf .git`, `find . -delete`); `ln` (destination; a hard link's sources too), `rsync`, `find -fprint` and `{a,b}` brace expansions (`[scripts/lib/shell_guard.py:_brace_expand]`) are write targets; every `git clean`, `git stash -u/-a`, `git worktree remove/move`, `git init`, `git config core.bare/core.worktree` (`[scripts/lib/shell_guard.py:_git_state_denial]`), `xargs`/`parallel` with a removing or copying command, destructive `find -L`, removal operands built from `$`/`` ` ``/`~`, archive extraction (`[scripts/lib/shell_guard.py:_archive_destination]`) or a recursive copy into a directory above the state, and writes inside the git dir (`[scripts/lib/shell_guard.py:_hits_git_dir]`) are denied (`[scripts/lib/shell_guard.py:_lcb_state_segment_denial]`); wrappers (`env`, `nice`, `timeout`, `sudo`, `eval`, `<shell> -c`, ...) are checked as their inner command (`[scripts/lib/shell_guard.py:_unwrap_command]`); and a command that names `.lcb`, or the git dir together with `lcb` (`[scripts/lib/shell_guard.py:_mentions_lcb_state]`: `$GIT_DIR`, `rev-parse --git-dir`, the absolute path), must only read (`[scripts/lib/shell_guard.py:_command_is_read_only]`: no `$(...)`, assignments or file redirects; plain readers, non-destructive `find`, read-only git without `-c`, or `lcb.py`). `adapters/opencode/index.mjs` runs the guard when `.lcb-policy.json` (at the nearest `.git` above), `.lcb/scope.json` or `<git-dir>/lcb` exists. Deleting both the scope file and the record with names the guard cannot see (a script, split strings) still lifts the lock; see the phase-0 known limits.
+ - **Claude Code sandbox profile (`sandbox.py`):**
+   - `[scripts/lib/sandbox.py:register_subparsers]` registers `sandbox-profile --harness claude`; `[scripts/lib/sandbox.py:build_profile]` returns the `settings` object (`sandbox.enabled`, `allowUnsandboxedCommands: false`, `failIfUnavailable: true`, `excludedCommands` for `triage`, `scope`, `run start` and `run resume` in that order (`run drive`, `run status` and `project` stay sandboxed), and `permissions.deny`). Every deny path comes from the policy at `HEAD` (`[scripts/lib/policy.py:read_policy_at]`), never the working tree: one `Edit(./<glob>)` per `protected_paths` and `locked_tests` entry (`[scripts/lib/sandbox.py:_policy_rules]`; a literal path also gets `<path>/**`, as `_matches_glob` matches below it). The Linux sandbox enforces only directory and exact-path rules, so for each glob entry (`[scripts/lib/sandbox.py:is_policy_glob]`: not `dir/`, `dir/**`, `**` or literal paths) `[scripts/lib/sandbox.py:_expand_globs]` adds `Edit(./<path>)` for every matching `HEAD`-tracked path (never the index or working tree), sending paths with pattern/control characters or names that are not UTF-8 to `unexpanded`. `[scripts/lib/sandbox.py:build_profile_and_warnings]` prints `glob_not_enforced_by_sandbox` warnings per glob with `expanded`/`unexpanded` lists noting that later or untracked matching files are covered only by the permission parser and CI (`[]` without globs). The deny list also has `.lcb-policy.json`, `.lcb/scope.json`, `<git-dir>/lcb/**` (`Edit(//<abs>/**)` when the git dir is outside the repo, e.g. a linked worktree) and the code the excluded commands and plugin hooks run unsandboxed (`[scripts/lib/sandbox.py:_lcb_code_dir]`: the bundle root above `scripts/` when the repo is not inside it, else `scripts/`). It exits 3 on `lcb_inside_repo`, `unsafe_repo_path` or `unsafe_lcb_path` (paths needing shell quoting or containing wildcards, where the excluded prefix would not match, or would match other copies), and `missing_policy` when `HEAD` has no policy. After the policy check, `[scripts/lib/sandbox.py:_ensure_lcb_dir]` creates a missing `<repo>/.lcb` with mode `0755` via an `O_NOFOLLOW` descriptor verified by `fstat`/`lstat` ownership and inode (anything else is checked again and never chmod-ed; a new directory that still is not `0755` is refused with exit 3 `invalid_path`), so sandboxed `verify` can write receipts before `triage`; it leaves an existing directory untouched and refuses symlinks or non-directories with exit 3 `invalid_path`. It writes no ignore file; the deny list is unchanged (`.lcb/scope.json` only, never `.lcb/**`).
+@@ -63,6 +63,7 @@
+ - **OpenCode reviews (`coordinator.py`, `opencode.py`).** `run drive` uses the per-worktree journal for its outbox. `prepare` saves a session ID, message ID and the full prompt before `dispatch` contacts the OpenCode 2.4 API. Each attempt has its own plan-agent session and a bounded wait. Recovery reads the original user turn, terminal session outcome and assistant reply. `verify --reply-stdin` binds the reply bytes to the receipt. A POSIX lock serializes drivers sharing a worktree's receipt, and publication uses the existing Git ref transaction. The completed task retains all attempts and the accepted reply ID. A finished OpenCode turn whose saved strings are not UTF-8 text (a lone surrogate, from a JSON escape such as `\ud800` or the bytes `ED A0 80`) blocks the attempt with `invalid_opencode_response` and an `error` that names the code point; nothing from it is saved or verified.
+ - **OpenCode verification and recovery.** Each OpenCode request checks the journal's server against the loopback URL policy before constructing credentials or connecting. An invalid address gives `run_changed`. A socket timeout is retried within the drive's wait budget. On expiry the attempt stays pending with `wait_timeout` and keeps its session and message IDs. `run drive --wait-seconds` bounds only the wait for OpenCode: claiming, preparing, verifying and integrating always run, and the plan's verify commands are never cut short. `verify --reply-stdin` requires UTF-8 and returns `invalid_reply` before running the verifier if decoding fails. The coordinator blocks an attempt with `verification_blocked` if the verifier's output is empty, malformed or not a JSON object, preserving the saved reply and its ID.
+ - **OpenCode builds (`build.py`, `project.py`, `release.py`).** `[scripts/lib/project.py:_bootstrap]` (called by `project init` and a first-time `project build`) records the records profile baseline in the per-worktree ref `refs/worktree/lcb-project/base` (it replaced `refs/lcb/project-base`, which `git gc` packs out of reach of a deny rule); `_bootstrap` and `[scripts/lib/build.py:contract_at]` read it there, so a linked worktree has no base of its own (`missing_project_baseline`). `project build` creates the records profile baseline, proves its first behavioral failure, then uses the same host attempt journal as `run drive`. Source replies can replace only the current wave's declared files. A private index constructs each candidate. The public unittest and owner probes run on its isolated snapshot. The journal keeps the verified candidate reachable before fast-forward. Recovery compares the destination SHA with the base and saved revision. The final proof carries the replayable `project accept` receipt.
++- **Statement Alignment (`alignment.py`, `project.py`):** `[scripts/lib/alignment.py:register]` adds `project align-pack` (`--spec`, `--ref`) and `project align-verify` (`--spec`, `--review`, `--ref`). `[scripts/lib/alignment.py:build_packet]` emits a deterministic, conversation-free packet whose `packet_id` excludes advisory text (`advisory_prompts`, `rubric.advisory_note`). `[scripts/lib/alignment.py:verify_alignment]` checks `schemas/alignment_review.schema.json` (refusing `aligned` with non-empty `missing_cases`), exact `spec_id`/`packet_id` binding, and 1-to-1 claim coverage, emitting `epistemic_level: "critic_asserted"` (`critic_identity_provenance: "asserted"`) and `alignment_digest` only when all claims are `aligned`.
+ - **Review map (`review.py`):** `review start --ref REF [--budget N]` resolves `REF^{commit}` once and reads only that commit's tree (`ls-tree`, `cat-file`) and its last 64 first-parent commits; it prints one JSON map and writes nothing (`scripts/lcb.py` turns off bytecode for `review` and `goldfish pack --ref`). `[scripts/lib/review.py:snapshot_map]` builds the map that `review start`, `goldfish pack --ref` (`[scripts/lib/goldfish.py:_handle_goldfish_pack]`) and `review check` share; it analyses every supported source file first (`[scripts/lib/review.py:_analyse]`, `[scripts/lib/review.py:_PythonMap]`, `[scripts/lib/review.py:_js_imports]`, `[scripts/lib/review.py:_queue_handoffs]`), sets each area's `priority` from impact signals, distinct neighbouring files and uncertainty (no churn), sorts by `(-priority, -history_touches, path)`, and only then spends `--budget` in that order: later analysable areas become `deferred` (`budget_exhausted`, no evidence), go to `remaining`, and their edges are dropped. `_resolve_ts_relative` takes `root=None` to resolve against the snapshot's file set only.
+ - **Independent findings (`findings.py`):** `review check --ref REF --contract FILE --reviewer FILE --output DIR [--timeout S]` validates the contract (`[scripts/lib/findings.py:_contract]`, `invalid_review_contract`), copies the committed blobs of `REF` into a fresh directory (`[scripts/lib/findings.py:_copy_snapshot]`), starts a no-op in a bubblewrap namespace (`[scripts/lib/findings.py:_namespace_works]`; a missing bwrap or one that cannot create the namespace is `isolation_unavailable`), then runs the reviewer and each supported runtime case there (`[scripts/lib/findings.py:_isolated]`: `--unshare-all`, read-only `/snapshot`, private `/tmp`, fixed environment without `LCB_CRASH_AT`/`LCB_TEST_HOOKS`, 1 MiB output cap). `[scripts/lib/findings.py:_support]` grounds each proposal in citations and map edges; `[scripts/lib/findings.py:_evaluate]` and `[scripts/lib/findings.py:_probe]` give lcb's own verdict (`guarded`, `defect`, `hypothesis`). Results are built next to `DIR` and renamed into place; an existing `DIR` is reused only when `[scripts/lib/findings.py:_published]` finds a complete result for the same SHA, contract and reviewer digest, otherwise it is `invalid_review_options` and left as it was. `review replay` (`[scripts/lib/findings.py:_replay]`) reruns one runtime case and exits 3/0/4 for `defect`/`guarded`/`hypothesis`.
+ - **Host verification before integration (`host_verify.py`):** when `run resume` would integrate a wave, `[scripts/lib/run.py:_verify_on_host]` runs the task's verification itself through `[scripts/lib/guard.py:run_verification]` with `isolated=True`, which takes its argv and launch arguments from `[scripts/lib/host_verify.py:prepare_isolated]`: a Bubblewrap namespace (`[scripts/lib/host_verify.py:_host_namespace]`) with read-only system trees, a short `/etc` list, the checkout, its git dirs and the verifier's executable and Python installation (`[scripts/lib/host_verify.py:_python_trees]`, from the executable alone, never from `pyvenv.cfg`), a private `/tmp`, no network, IPC or host PID, the environment of `[scripts/lib/host_verify.py:_allowed_env]`, stdin closed or the reply, and the JUnit report in a file with no name (`[scripts/lib/host_verify.py:unlinked_report]`). lcb's own `review start` and `review check` are recognised with `lcb.py`'s parser (`[scripts/lib/host_verify.py:_own_review]`); `review check` is not run but re-read by `[scripts/lib/host_verify.py:replay_review_check]` with `[scripts/lib/findings.py:output_location]`, `[scripts/lib/findings.py:contract_from_bytes]` and `[scripts/lib/findings.py:published_report]`, through one pinned fd per file (`[scripts/lib/host_verify.py:_pinned_input]`, `[scripts/lib/host_verify.py:_pinned_result]`). The module never imports `guard.py`.
+diff --git a/scripts/lib/alignment.py b/scripts/lib/alignment.py
+new file mode 100644
+index 0000000..62054a2
+--- /dev/null
++++ b/scripts/lib/alignment.py
+@@ -0,0 +1,325 @@
++"""Driver-agnostic, opt-in Statement Alignment packet builder and critic verdict verifier."""
++
++from __future__ import annotations
++
++import argparse
++import hashlib
++import json
++import re
++from pathlib import Path
++from typing import Any
++
++from . import project_spec, schema_check
++from .git_ops import (
++    EXIT_CLI_ERROR,
++    EXIT_MISSING_BINARY,
++    EXIT_OK,
++    EXIT_POLICY_FAIL,
++    LcbError,
++    json_emit,
++    read_argument_file,
++    repo_root,
++    run_git,
++)
++
++PACKET_SCHEMA_VERSION = "1.0"
++REVIEW_LIMIT = 262144
++SCHEMA = project_spec.INSTALL / "schemas/alignment_review.schema.json"
++VERDICTS = (
++    "aligned",
++    "narrowed_domain",
++    "vacuous_witness",
++    "surrogate_risk",
++    "missing_boundary",
++    "unaligned",
++)
++ADVISORY_NOTE = (
++    "advisory_prompts are non-exhaustive cues, not mechanical semantic completeness; "
++    "evaluate every claim against source, assumptions, decisions, positive cases, and counterexamples."
++)
++_INT_TOKEN_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)$")
++_UNIVERSAL_NUMERIC_RE = re.compile(r"\b(all|any|every|integers?|signed|negative|zero|arbitrary)\b", re.IGNORECASE)
++
++
++def _canonical_bytes(value: Any) -> bytes:
++    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
++
++
++def _domain_digest(prefix: bytes, value: Any) -> str:
++    return hashlib.sha256(prefix + b"\0" + _canonical_bytes(value)).hexdigest()
++
++
++def _load_review_schema() -> dict[str, Any]:
++    try:
++        raw = SCHEMA.read_bytes()
++    except OSError as exc:
++        raise LcbError(
++            "Installed alignment review schema is unavailable",
++            EXIT_MISSING_BINARY,
++            code="infrastructure_error",
++            details={"status": "infrastructure_error", "reason": "missing_checker:" + SCHEMA.name},
++        ) from exc
++    try:
++        schema = schema_check.load_json(raw)
++        schema_check.check_schema(schema)
++    except (ValueError, RecursionError) as exc:
++        raise LcbError(
++            "Installed alignment review schema is invalid",
++            EXIT_MISSING_BINARY,
++            code="infrastructure_error",
++            details={"status": "infrastructure_error", "reason": "invalid_alignment_schema"},
++        ) from exc
++    return schema
++
++
++def _advisory_prompts(spec: dict[str, Any]) -> list[dict[str, str]]:
++    """Deterministic, non-exhaustive advisory prompts for a fresh-context semantic critic."""
++    prompts: list[dict[str, str]] = []
++    for claim in spec["claims"]:
++        cid = claim["id"]
++        pos_ints = [
++            int(arg)
++            for step in claim["positive"]
++            for arg in step["argv"]
++            if _INT_TOKEN_RE.fullmatch(arg)
++        ]
++        if pos_ints and all(n > 0 for n in pos_ints) and _UNIVERSAL_NUMERIC_RE.search(claim["quote"]):
++            prompts.append({
++                "claim_id": cid,
++                "kind": "domain_narrowing_cue",
++                "prompt": (
++                    "Advisory: quote uses universal or signed numeric wording while all positive-case numeric "
++                    "arguments are strictly positive (> 0); check whether negative, zero, or boundary cases are missing."
++                ),
++            })
++        if all(step["exit"] == 0 for step in claim["counterexample"]):
++            prompts.append({
++                "claim_id": cid,
++                "kind": "non_vacuity_cue",
++                "prompt": (
++                    "Advisory: every counterexample step expects exit 0; verify the counterexample distinguishes "
++                    "defective or constant implementations rather than acting as a vacuous witness."
++                ),
++            })
++    return prompts
++
++
++def _ref_context(root: Path, ref: str) -> dict[str, Any]:
++    proc = run_git(root, ["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"])
++    if proc.returncode:
++        raise LcbError("Cannot resolve alignment revision", EXIT_CLI_ERROR, code="invalid_release_ref")
++    sha = proc.stdout.strip()
++    tree = run_git(root, ["rev-parse", f"{sha}^{{tree}}"], check=True).stdout.strip()
++    listed = run_git(root, ["ls-tree", "-r", "--name-only", "-z", sha], check=True).stdout
++    files = sorted(path for path in listed.split("\0") if path)
++    return {"commit": sha, "tree": tree, "files": files}
++
++
++def _packet_core(
++    spec: dict[str, Any],
++    spec_id: str,
++    ref_context: dict[str, Any] | None,
++) -> dict[str, Any]:
++    """Deterministic, advisory-free payload hashed into `packet_id`."""
++    return {
++        "schema_version": PACKET_SCHEMA_VERSION,
++        "kind": "alignment_packet",
++        "spec_id": spec_id,
++        "profile": spec["profile"],
++        "entrypoint": spec["entrypoint"],
++        "source": spec["source"],
++        "assumptions": list(spec["assumptions"]),
++        "decisions": list(spec["decisions"]),
++        "waves": list(spec["waves"]),
++        "claims": list(spec["claims"]),
++        "rubric": {
++            "verdicts": list(VERDICTS),
++            "epistemic_level": "critic_asserted",
++        },
++        "ref_context": ref_context,
++    }
++
++
++def build_packet(
++    spec: dict[str, Any],
++    spec_id: str,
++    *,
++    root: Path | None = None,
++    ref: str | None = None,
++) -> dict[str, Any]:
++    """Build a deterministic, conversation-free Statement Alignment packet bound to `spec_id`.
++
++    `packet_id` hashes only `_packet_core` (excluding `advisory_prompts` and `rubric.advisory_note`)
++    so advisory wording edits never invalidate stored critic reviews.
++    """
++    ref_context = _ref_context(root, ref) if (root is not None and ref is not None) else None
++    core = _packet_core(spec, spec_id, ref_context)
++    packet_id = _domain_digest(b"lcb-alignment-packet-v1", core)
++    return {
++        "packet_id": packet_id,
++        **core,
++        "advisory_prompts": _advisory_prompts(spec),
++        "rubric": {
++            **core["rubric"],
++            "advisory_note": ADVISORY_NOTE,
++        },
++    }
++
++
++def build_packet_from_file(spec_path: Path, *, repo: str | Path | None = None, ref: str | None = None) -> dict[str, Any]:
++    """Validate `spec_path` structurally (without requiring owner approval) and build its alignment packet."""
++    spec, request, _ = project_spec.read(spec_path, approved=False)
++    _load_review_schema()
++    root = repo_root(repo) if ref is not None else None
++    return build_packet(spec, request["id"], root=root, ref=ref)
++
++
++def _invalid_review(message: str) -> LcbError:
++    return LcbError(message, EXIT_CLI_ERROR, code="invalid_alignment_review")
++
++
++def verify_alignment(
++    spec: dict[str, Any],
++    spec_id: str,
++    review_path: Path,
++    *,
++    root: Path | None = None,
++    ref: str | None = None,
++) -> dict[str, Any]:
++    """Verify strict JSON, schema, exact `spec_id`/`packet_id` binding, 1-to-1 claim coverage, and all-aligned verdicts.
++
++    Returns an honest `critic_asserted` verification record (recording `critic_identity` as asserted).
++    """
++    packet = build_packet(spec, spec_id, root=root, ref=ref)
++    raw = read_argument_file(review_path, what="alignment review", code="invalid_alignment_review", limit=REVIEW_LIMIT)
++    schema = _load_review_schema()
++    try:
++        review = schema_check.load_json(raw.encode("utf-8"))
++    except (ValueError, RecursionError) as exc:
++        raise _invalid_review("Invalid strict JSON alignment review") from exc
++    failure = schema_check.first_failure(review, schema)
++    if failure:
++        raise _invalid_review(f"{failure[0]}: {failure[2]}")
++    if not review["critic_identity"].strip():
++        raise _invalid_review("critic_identity must not be blank")
++    if "critic_model" in review and not review["critic_model"].strip():
++        raise _invalid_review("critic_model must not be blank")
++    for row in review["claims"]:
++        if not row["rationale"].strip() or any(not item.strip() for item in row["missing_cases"]):
++            raise _invalid_review("Claim rationale and missing_cases entries must not be blank")
++
++    if review["spec_id"] != spec_id:
++        raise LcbError(
++            "Alignment review spec_id does not match the project specification",
++            EXIT_POLICY_FAIL,
++            code="spec_id_mismatch",
++            details={"expected_spec_id": spec_id, "actual_spec_id": review["spec_id"]},
++        )
++    if review["packet_id"] != packet["packet_id"]:
++        raise LcbError(
++            "Alignment review packet_id does not match the deterministic alignment packet",
++            EXIT_POLICY_FAIL,
++            code="packet_id_mismatch",
++            details={"expected_packet_id": packet["packet_id"], "actual_packet_id": review["packet_id"]},
++        )
++
++    expected_ids = [claim["id"] for claim in spec["claims"]]
++    expected_set = set(expected_ids)
++    seen: set[str] = set()
++    duplicate: list[str] = []
++    unknown: list[str] = []
++    for row in review["claims"]:
++        cid = row["claim_id"]
++        if cid in seen:
++            duplicate.append(cid)
++        seen.add(cid)
++        if cid not in expected_set:
++            unknown.append(cid)
++    missing = [cid for cid in expected_ids if cid not in seen]
++    if missing or unknown or duplicate:
++        raise LcbError(
++            "Alignment review lacks exact 1-to-1 claim_id coverage",
++            EXIT_POLICY_FAIL,
++            code="incomplete_alignment",
++            details={
++                "spec_id": spec_id,
++                "packet_id": packet["packet_id"],
++                "missing_claims": missing,
++                "unknown_claims": sorted(set(unknown)),
++                "duplicate_claims": sorted(set(duplicate)),
++            },
++        )
++
++    failed = [
++        {
++            "claim_id": row["claim_id"],
++            "verdict": row["verdict"],
++            "rationale": row["rationale"],
++            "missing_cases": list(row["missing_cases"]),
++        }
++        for row in review["claims"]
++        if row["verdict"] != "aligned"
++    ]
++    if failed:
++        raise LcbError(
++            "Statement alignment review reported non-aligned claims",
++            EXIT_POLICY_FAIL,
++            code="statement_alignment_failed",
++            details={
++                "spec_id": spec_id,
++                "packet_id": packet["packet_id"],
++                "critic_identity": review["critic_identity"],
++                "critic_identity_provenance": "asserted",
++                "epistemic_level": "critic_asserted",
++                "failed_claims": failed,
++            },
++        )
++
++    result: dict[str, Any] = {
++        "ok": True,
++        "status": "critic_asserted",
++        "epistemic_level": "critic_asserted",
++        "spec_id": spec_id,
++        "packet_id": packet["packet_id"],
++        "alignment_digest": _domain_digest(b"lcb-alignment-review-v1", review),
++        "critic_identity": review["critic_identity"],
++        "critic_identity_provenance": "asserted",
++        "claims_verified": expected_ids,
++    }
++    if "critic_model" in review:
++        result["critic_model"] = review["critic_model"]
++    return result
++
++
++def handle_align_pack(args: argparse.Namespace) -> int:
++    packet = build_packet_from_file(args.spec, repo=args.repo, ref=getattr(args, "ref", None))
++    json_emit(packet, pretty=bool(getattr(args, "pretty", False)))
++    return EXIT_OK
++
++
++def handle_align_verify(args: argparse.Namespace) -> int:
++    spec, request, _ = project_spec.read(args.spec, approved=False)
++    ref = getattr(args, "ref", None)
++    root = repo_root(args.repo) if ref is not None else None
++    result = verify_alignment(spec, request["id"], args.review, root=root, ref=ref)
++    json_emit(result, pretty=bool(getattr(args, "pretty", False)))
++    return EXIT_OK
++
++
++def register(actions: Any) -> None:
++    pack_cmd = actions.add_parser(
++        "align-pack",
++        help="Emit a deterministic, conversation-free Statement Alignment packet for a project spec",
++    )
++    pack_cmd.add_argument("--spec", type=Path, required=True)
++    pack_cmd.add_argument("--ref", help="Optional committed revision whose tree metadata is bound into the packet")
++    pack_cmd.set_defaults(func=handle_align_pack)
++
++    verify_cmd = actions.add_parser(
++        "align-verify",
++        help="Verify a fresh-context critic Statement Alignment review against a project spec",
++    )
++    verify_cmd.add_argument("--spec", type=Path, required=True)
++    verify_cmd.add_argument("--review", type=Path, required=True)
++    verify_cmd.add_argument("--ref", help="Optional committed revision matching the align-pack invocation")
++    verify_cmd.set_defaults(func=handle_align_verify)
+diff --git a/scripts/lib/goldfish.py b/scripts/lib/goldfish.py
+index ef35f57..c9cf3c2 100644
+--- a/scripts/lib/goldfish.py
++++ b/scripts/lib/goldfish.py
+@@ -10,9 +10,6 @@ from __future__ import annotations
+ 
+ import argparse
+ import json
+-import os
+-import stat
+-import tempfile
+ from datetime import UTC, datetime
+ from pathlib import Path
+ from typing import Any
+@@ -20,12 +17,12 @@ from typing import Any
+ from .git_ops import (
+     EXIT_CLI_ERROR,
+     EXIT_OK,
+-    EXIT_POLICY_FAIL,
+     LcbError,
+     compute_tree_hash,
+     head_sha,
+     json_emit,
+     repo_root,
++    write_state_file,
+ )
+ from .guard import QUIRKS_REL, _collect_diff_changes, _collect_working_changes, _commands_match, _is_quirks_log
+ from .triage import SCOPE_REL, read_active_scope
+@@ -117,60 +114,55 @@ def _receipt_summary(root: Path, tree_hash: str, scope_cmd: Any) -> dict[str, An
+ 
+ 
+ def _write_bundle(root: Path, bundle: dict[str, Any]) -> Path:
+-    """Write the bundle atomically into a real `.lcb/` directory, never through a symlink."""
+-    lcb_dir = root / ".lcb"
+-    if lcb_dir.is_symlink() or (lcb_dir.exists() and not lcb_dir.is_dir()):
+-        raise LcbError(
+-            ".lcb is not a real directory; refusing to write through it. "
+-            "Next: ask a human to remove the .lcb link and run triage again.",
+-            EXIT_POLICY_FAIL,
+-            code="invalid_path",
+-            details={"path": ".lcb"},
+-        )
+-    lcb_dir.mkdir(exist_ok=True)
+-    target = root / BUNDLE_REL
+-    try:
+-        mode = target.lstat().st_mode
+-    except FileNotFoundError:
+-        mode = None
+-    if mode is not None and stat.S_ISDIR(mode):
+-        raise LcbError(
+-            f"{BUNDLE_REL} is a directory. Next: remove it, then run `goldfish pack` again.",
+-            EXIT_POLICY_FAIL,
+-            code="invalid_path",
+-            details={"path": BUNDLE_REL},
+-        )
+-    fd, tmp = tempfile.mkstemp(prefix=".goldfish-", suffix=".json", dir=lcb_dir)
+-    try:
+-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+-            fh.write(json.dumps(bundle, indent=2) + "\n")
+-        os.replace(tmp, target)  # replaces a symlink at `target` itself, never the file it points to
+-    except BaseException:
+-        Path(tmp).unlink(missing_ok=True)
+-        raise
+-    return target
++    """Write the bundle atomically into a real `.lcb/` directory, refusing symlinks at every component."""
++    return write_state_file(root, BUNDLE_REL, json.dumps(bundle, indent=2) + "\n")
+ 
+ 
+ def _handle_goldfish_pack(args: argparse.Namespace) -> int:
++    no_scope = bool(getattr(args, "no_scope", False))
++    spec = getattr(args, "spec", None)
++    ref = getattr(args, "ref", None)
++    if no_scope and (spec is not None or ref is not None):
++        raise LcbError(
++            "`goldfish pack --no-scope` cannot be combined with `--ref` or `--spec`.",
++            EXIT_CLI_ERROR,
++            code="cli_error",
++        )
++    if spec is not None:
++        from . import alignment
++
++        json_emit(alignment.build_packet_from_file(spec, repo=args.repo, ref=ref), pretty=bool(getattr(args, "pretty", False)))
++        return EXIT_OK
+     root = repo_root(args.repo)
+-    if getattr(args, "ref", None) is not None:
++    if ref is not None:
+         from .review import snapshot_map
+ 
+-        json_emit(snapshot_map(root, args.ref), pretty=args.pretty)
++        json_emit(snapshot_map(root, ref), pretty=args.pretty)
+         return EXIT_OK
+-    scope = _active_scope(root)
+-    base_ref = str(scope["base_ref"]).strip()
+-    diff_paths = sorted(_collect_working_changes(root) | _collect_diff_changes(root, base_ref))
++    head = head_sha(root)
++    if no_scope:
++        base_ref = head or "HEAD"
++        diff_paths = sorted(
++            _collect_working_changes(root) | (_collect_diff_changes(root, base_ref) if head is not None else set())
++        )
++        scope_fields: dict[str, Any] = {}
++        scope_cmd: Any = None
++    else:
++        scope = _active_scope(root)
++        base_ref = str(scope["base_ref"]).strip()
++        diff_paths = sorted(_collect_working_changes(root) | _collect_diff_changes(root, base_ref))
++        scope_fields = _typed(scope, _SCOPE_FIELDS)
++        scope_cmd = scope.get("verification_cmd")
+     tree_hash = compute_tree_hash(root, exclude_lcb=True)
+     bundle: dict[str, Any] = {
+         "schema_version": BUNDLE_SCHEMA_VERSION,
+         "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+         "base_ref": base_ref,
+-        "head_sha": head_sha(root),
++        "head_sha": head,
+         "tree_hash": tree_hash,
+         "diff_paths": diff_paths,
+-        "scope": _typed(scope, _SCOPE_FIELDS),
+-        "verify_receipt": _receipt_summary(root, tree_hash, scope.get("verification_cmd")),
++        "scope": scope_fields,
++        "verify_receipt": _receipt_summary(root, tree_hash, scope_cmd),
+         "quirks_log": QUIRKS_REL if (root / QUIRKS_REL).is_file() and _is_quirks_log(root, QUIRKS_REL) else None,
+     }
+     _write_bundle(root, bundle)
+@@ -184,7 +176,17 @@ def register_subparsers(subparsers: Any) -> None:
+     sub = parser.add_subparsers(dest="goldfish_command", metavar="<subcommand>")
+     pack = sub.add_parser(
+         "pack",
+-        help=f"Write {BUNDLE_REL} from the active scope and git (no conversation text)",
++        help=f"Write {BUNDLE_REL} from git and `.lcb/` state (no conversation text)",
++    )
++    pack.add_argument("--ref", help="Emit a fresh-context snapshot map on stdout (or bind a ref into --spec)")
++    pack.add_argument(
++        "--no-scope",
++        action="store_true",
++        help="Write a scope-free handoff bundle without requiring .lcb/scope.json",
++    )
++    pack.add_argument(
++        "--spec",
++        type=Path,
++        help="Emit a deterministic, conversation-free Statement Alignment packet for a project spec",
+     )
+-    pack.add_argument("--ref", help="Emit a fresh-context snapshot map on stdout")
+     pack.set_defaults(func=_handle_goldfish_pack)
+diff --git a/scripts/lib/project.py b/scripts/lib/project.py
+index 2fe3bef..4fd5093 100644
+--- a/scripts/lib/project.py
++++ b/scripts/lib/project.py
+@@ -498,9 +498,10 @@ def _handle(args):
+ def register_subparsers(subparsers):
+     parser = subparsers.add_parser("project", help="Bootstrap and check a records CLI project")
+     actions = parser.add_subparsers(dest="operation", required=True)
+-    from . import project_spec
++    from . import alignment, project_spec
+ 
+     project_spec.register(actions)
++    alignment.register(actions)
+     init = actions.add_parser("init", help="Initialize an empty directory and capture its first behavioral check")
+     inputs = init.add_mutually_exclusive_group(required=True)
+     inputs.add_argument("--brief", type=Path)
+diff --git a/tests/unit/test_false_blocks.py b/tests/unit/test_false_blocks.py
+index 918e635..e6a5aaa 100644
+--- a/tests/unit/test_false_blocks.py
++++ b/tests/unit/test_false_blocks.py
+@@ -388,9 +388,9 @@ def test_goldfish_pack_never_writes_through_a_symlink(tmp_path: Path) -> None:
+     _scope(repo)
+     (repo / ".lcb" / "goldfish_bundle.json").symlink_to("../migrations/001.sql")
+     rc, out = _lcb(repo, "goldfish", "pack")
+-    assert rc == 0, out
++    assert rc == 3 and out["code"] == "invalid_path" and "Next:" in out["error"], out
+     assert (repo / "migrations" / "001.sql").read_text(encoding="utf-8") == FILES["migrations/001.sql"]
+-    assert not (repo / ".lcb" / "goldfish_bundle.json").is_symlink()
++    assert (repo / ".lcb" / "goldfish_bundle.json").is_symlink()
+ 
+ 
+ def test_goldfish_pack_refuses_symlinked_lcb_dir(tmp_path: Path) -> None:
+diff --git a/tests/unit/test_git_ops.py b/tests/unit/test_git_ops.py
+index 701209f..9192324 100644
+--- a/tests/unit/test_git_ops.py
++++ b/tests/unit/test_git_ops.py
+@@ -368,6 +368,7 @@ def test_scripts_stdlib_only_and_manifest_schemas() -> None:
+         "review_finding.schema.json",
+         "release_receipt.schema.json",
+         "project_spec.schema.json",
++        "alignment_review.schema.json",
+     }
+     assert {p.name for p in SCHEMAS_DIR.glob("*.json")} == expected_schemas
+     for schema_path in SCHEMAS_DIR.glob("*.json"):

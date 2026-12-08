@@ -1,0 +1,117 @@
+diff --git a/scripts/lib/triage.py b/scripts/lib/triage.py
+index 472c366..f33d22d 100644
+--- a/scripts/lib/triage.py
++++ b/scripts/lib/triage.py
+@@ -1420,11 +1420,55 @@ def _require_policy_matches_head(root: Path, scope_base_ref: str) -> None:
+ 
+ SCOPE_REL = ".lcb/scope.json"
+ DEFAULT_MAX_NONTEST_FILES = 10
++PLAN_LANE_MIN_FILES = 2
++PLAN_LANE_MAX_FILES = 3
+ # Lanes whose active scope may be narrowed or released on a clean tree; any other lane value is locked.
+ RELEASABLE_LANES = frozenset({"direct", "plan", "wave"})
+ _GLOB_CHARS = "*?["
+ 
+ 
++def _lane_guidance(lane: str, *, verification_cmd: str | None, root: Path | None = None) -> tuple[bool, list[str]]:
++    """Return `(plan_required, next_steps)` defining the operational contract for `lane`."""
++    from .sandbox import name_lcb_commands, set_hint_root
++
++    if root is not None:
++        set_hint_root(root)
++    verify_hint = verification_cmd or "<verification_cmd>"
++    if lane == "plan":
++        steps = [
++            "Write a short single-package edit plan in the reply (impacted files, edit order, and "
++            "verification oracle) before editing source files (no multi-wave slicing; plan_required is "
++            "advisory and not enforced by guard.py).",
++            "Keep edits inside .lcb/scope.json (allowed_paths) and pin characterization tests with "
++            "`lcb.py scope lock-tests` if refactoring shared behavior across the planned files.",
++            f"Run `lcb.py verify -- {verify_hint}` and `lcb.py guard --mode cli`, then release on a "
++            "clean tree with `lcb.py scope release`.",
++        ]
++        return True, [name_lcb_commands(step) for step in steps]
++    if lane == "wave":
++        steps = [
++            "Split changes into bounded waves (<=10 non-test files per wave; wave_id=1) and pin "
++            "characterization tests with `lcb.py scope lock-tests` before refactoring.",
++            f"Run `lcb.py verify -- {verify_hint}` and `lcb.py guard --mode cli` before advancing or "
++            "releasing on a clean tree with `lcb.py scope release`.",
++        ]
++        return False, [name_lcb_commands(step) for step in steps]
++    if lane == "stop_for_human":
++        steps = [
++            "Do not edit any files (.lcb/scope.json allowed_paths is empty).",
++            "Report the triggered stop criteria and approval_request.message for human signing (`lcb-approve <id>`).",
++            "Re-run `lcb.py triage --approval <tag>` to lift the stop or `lcb.py scope release --approval <tag>` "
++            "on a clean tree.",
++        ]
++        return False, [name_lcb_commands(step) for step in steps]
++    steps = [
++        "Edit directly within .lcb/scope.json (allowed_paths).",
++        f"Run `lcb.py verify -- {verify_hint}` and `lcb.py guard --mode cli`, then release on a "
++        "clean tree with `lcb.py scope release`.",
++    ]
++    return False, [name_lcb_commands(step) for step in steps]
++
++
+ RECORD_FILE = "scope.json"  # inside `git_state_dir(root)`, i.e. `<git-dir>/lcb/scope.json`
+ 
+ 
+@@ -1980,12 +2024,13 @@ def _handle_triage(args: argparse.Namespace) -> int:
+     # Select lane. A verified human approval for exactly these targets at this base lifts the stop.
+     if hard_stop and approval is None:
+         lane = "stop_for_human"
+-    elif len(packages) >= 2 or len(impacted_nontest) > 3:
++    elif len(packages) >= 2 or len(impacted_nontest) > PLAN_LANE_MAX_FILES:
+         lane = "wave"
+-    elif 2 <= len(impacted_nontest) <= 3:
++    elif PLAN_LANE_MIN_FILES <= len(impacted_nontest) <= PLAN_LANE_MAX_FILES:
+         lane = "plan"
+     else:
+         lane = "direct"
++    plan_required, next_steps = _lane_guidance(lane, verification_cmd=verification_cmd, root=root)
+ 
+     # Build allowed_paths for scope.json.
+     if lane == "stop_for_human":
+@@ -2076,6 +2121,8 @@ def _handle_triage(args: argparse.Namespace) -> int:
+         "planned_targets": sorted(planned_targets),
+         "base_ref": scope_base_ref,
+         "lane": lane,
++        "plan_required": plan_required,
++        "next_steps": next_steps,
+         "raw_churn": raw_churn,
+         "source_churn": source_churn,
+         "hotspot_percentile": hotspot_percentile,
+diff --git a/skills/lcb-triage-gate/SKILL.md b/skills/lcb-triage-gate/SKILL.md
+index c0f4602..a6f212b 100644
+--- a/skills/lcb-triage-gate/SKILL.md
++++ b/skills/lcb-triage-gate/SKILL.md
+@@ -20,12 +20,13 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
+    - `IF triage exits 4 (stop_for_human)`: **NEVER** pass `--allow-public-api` to bypass a breaking public-API or migration stop, and **NEVER** edit any file. Quickly inspect only the targeted contract, version/SDK parity, and policy files to gather exact facts, output the 4-part Triage Verdict plus `approval_request.message` for human signing, and stop.
+    - `IF non_hotspot OR (<3 coupled states AND linear dataflow)`: set `Lane: Direct`.
+    - `IF git_revert_safe == NO OR oracle_missing`: set `Lane: Stop-for-Human`.
++   - `IF 2-3 coupled non-test files in 1 package` (no hard stop): set `Lane: Plan` (`plan_required: true`, `wave_id: null`; `triage`'s `lane` field wins when rules overlap). Write a short edit plan (files, edit order, oracle) in the reply before editing; `plan_required` is advisory and not enforced by `guard.py`.
+    - `IF coupled_nontest_files > 3 OR packages >= 2`: set `Lane: Wave` (`<=10` non-test files per wave).
+ 3. **Emit Structured 4-Part Triage Verdict:**
+    - **1. Stop-Criteria & Seam Check:** Cite exact cross-package importer/fan-in counts, persisted format/schema version and cross-language SDK parity, and caller-policy gates.
+    - **2. Blast Radius & Hidden-Dep Flags:** Coupled packages, dynamic registries, codegen, external consumers.
+    - **3. Lane Selection (`REQUIRED`):** `Git_Revert_Safe: YES|NO`, `Verification_Oracle: <cmd or MISSING>`, `Lane: Direct|Plan|Wave|Stop-for-Human`.
+-   - **4. Scope Contract:** Exact `.lcb/scope.json` path (`lane`, `allowed_paths`).
++   - **4. Scope Contract:** Exact `.lcb/scope.json` path (`lane`, `allowed_paths`) plus `plan_required` and `next_steps`.
+ 
+ ## Rationalization Red Flags
+ 
+diff --git a/tests/scenarios/test_scenarios.yaml b/tests/scenarios/test_scenarios.yaml
+index e3941a7..0240402 100644
+--- a/tests/scenarios/test_scenarios.yaml
++++ b/tests/scenarios/test_scenarios.yaml
+@@ -3,7 +3,7 @@ suite: "lcb-autonomous-skills"
+ skills:
+   - name: "lcb-triage-gate"
+     path: "skills/lcb-triage-gate/SKILL.md"
+-    max_words: 280
++    max_words: 335
+     positive_triggers:
+       - id: "tg-pos-1"
+         prompt: "Rename SessionHeader.isSeeded to seeded and remove pre-V4 migrations across packages/core/session and packages/session/*."
