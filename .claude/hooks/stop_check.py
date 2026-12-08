@@ -149,7 +149,17 @@ def main() -> None:
             if (p.is_dir() and p.name not in {"acceptance", "__pycache__"}) or p.name.startswith("test_")
         )
         probe = run([sys.executable, "-c", "import xdist"], env=env)
-        xdist = ["-n", "auto"] if probe.returncode == 0 else []
+        xdist: list[str] = []
+        if probe.returncode == 0:
+            raw = os.environ.get("LCB_STOP_PYTEST_WORKERS", "").strip()
+            if raw == "":
+                xdist = ["-n", str(min(os.cpu_count() or 1, 8))]
+            elif raw.isascii() and raw.isdigit() and int(raw) >= 1:
+                xdist = ["-n", str(int(raw))]
+            else:
+                block("invalid LCB_STOP_PYTEST_WORKERS.",
+                      "Set LCB_STOP_PYTEST_WORKERS to a positive integer (>= 1), or unset it to use "
+                      "min(os.cpu_count() or 1, 8).")
         cmd = [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *xdist, *base, *acceptance]
         res = run(cmd, env=env)
     if res.returncode != 0:

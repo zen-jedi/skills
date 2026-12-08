@@ -427,15 +427,23 @@ def test_no_python_prefix_comes_from_a_file_the_agent_can_write(tmp_path: Path, 
     assert "secret:False" in out["host_receipt"]["output_tail"].split("\n"), out["host_receipt"]["output_tail"]
 
 
-# lcb's own `review check` in a plan: `run resume` re-reads its published result itself, through pinned reads.
+# lcb's own `review check` in a plan: `run resume` validates pinned inputs and privately replays `review check`
+# against the published result (P8.U2 + P10.U6).
 CASE = {"id": "a", "contract": "c", "cause": "c", "component": "value", "claim": "c", "impact": "c",
         "argv": ["true"], "expected": 1, "counterexample": 2}
 CONTRACT = json.dumps({"sha": "0" * 40, "cases": [CASE]})
 REVIEWER = b"print('{}')\n"
+REAL_CASE = {"id": "a", "contract": "c", "cause": "c", "component": "value", "claim": "c", "impact": "c",
+             "argv": ["python3", "-c", "print(1)"], "expected": 1, "counterexample": 2}
+REAL_REVIEWER = (
+    b'import json, sys\n'
+    b'r = json.load(sys.stdin)\n'
+    b'print(json.dumps({"sha": r["snapshot"]["sha"], "proposals": [{"case": "a", "citations": ["value:1"]}]}))\n'
+)
 
 
 def _publish(dest: Path, sha: str) -> None:
-    """A complete `review check` result for CONTRACT and REVIEWER at `sha`, as `review check` publishes it."""
+    """A synthetic published `review check` directory used for refusal/decoy controls."""
     dest.mkdir(parents=True)
     (dest / "contract.json").write_text(CONTRACT, encoding="utf-8")
     (dest / "reviewer.json").write_text(json.dumps({"adapter_sha256": hashlib.sha256(REVIEWER).hexdigest()}),
@@ -461,15 +469,17 @@ REVIEW_CASES = {  # case: (integrates, what the host's answer says)
 
 @pytest.mark.parametrize("case", list(REVIEW_CASES))
 def test_lcb_own_review_check_is_re_read_by_lcb_from_pinned_regular_files(tmp_path: Path, case: str) -> None:
-    """The plan's `review check` argv is parsed by lcb's own parser; nothing runs and nothing is mounted: lcb
-    re-reads the published result itself, with `findings`' checks, through one fd per input. The agent's
-    receipt is then forged to pass, so only lcb's own reading decides."""
+    """The plan's `review check` argv is parsed by lcb's own parser; lcb reads pinned regular files once and
+    independently replays `review check` against the published result (P10.U6). The agent's receipt is forged
+    to pass, so only lcb's own host replay decides."""
     integrates, says = REVIEW_CASES[case]
+    if integrates and not _bwrap_works():
+        pytest.skip("needs `bwrap` that can create a user namespace")
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     contract, reviewer, output = tmp_path / "contract.json", tmp_path / "reviewer.py", tmp_path / "evidence"
     contract.write_text(CONTRACT, encoding="utf-8")
-    reviewer.write_bytes(REVIEWER)
+    reviewer.write_bytes(REAL_REVIEWER if integrates else REVIEWER)
     output_arg = str(output)
     if case == "hard_linked_contract":
         os.link(contract, tmp_path / "contract-2.json")
@@ -505,6 +515,10 @@ def test_lcb_own_review_check_is_re_read_by_lcb_from_pinned_regular_files(tmp_pa
     sha = h.git(repo, "rev-parse", "HEAD").stdout.strip()
     if case == "no_published_result":
         output.mkdir()
+    elif integrates:
+        contract.write_text(json.dumps({"sha": sha, "cases": [REAL_CASE]}), encoding="utf-8")
+        _lcb(repo, "review", "check", "--ref", "HEAD", "--contract", str(contract), "--reviewer", str(reviewer),
+             "--output", str(output), rc=0)
     else:
         _publish(output, sha)
     if case == "symlinked_parent_dotdot_output":
