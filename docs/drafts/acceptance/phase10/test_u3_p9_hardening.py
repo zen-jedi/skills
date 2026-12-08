@@ -7,6 +7,7 @@ import json
 import shutil
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import jsonschema
@@ -15,6 +16,10 @@ import pytest
 ROOT = next(p for p in Path(__file__).resolve().parents if (p / "scripts/lcb.py").is_file())
 BASE = "refs/worktree/lcb-project/base"
 BRIEF = ROOT / "profiles/records-cli-v1/brief.md"
+# Byte-exact SHA-256 digests of `project_seed.files(_math_spec(), ...)` computed at unmodified `aa3f783`.
+AA3F783_WAVE_FIRST_SHA256 = "ff52b93d66c4d16fb6ee5f0cbbd74aadb6dddd57ee20d748238d5a3c35927627"
+AA3F783_WAVE_SECOND_SHA256 = "42d21652a8be496a43adcf60bcb0a33e01cdf6b041e08ea59b32e9ab8bb75f0a"
+AA3F783_SEED_FILES_SHA256 = "260341b2f4d6212df9e15f449a4acd0644b3d178e2b2601d0e3afa63d522662f"
 
 MATH = '''import sys
 op, a, b = sys.argv[1:]
@@ -219,9 +224,23 @@ def _at_last_observation(owner: _Owner, repo: Path, operation: str, spec: dict, 
 # --- L193: project_seed decoupled from schema_check inspect.getsource -----------------------------------
 
 
-def test_schema_check_comment_edit_preserves_older_baseline_acceptance(u3_owner: _Owner, tmp_path: Path) -> None:
+def test_schema_check_comment_edit_preserves_older_baseline_acceptance(
+    u3_owner: _Owner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Byte-exact parity with `aa3f783`: any drift in `STRICT_JSON_DECODER` or `project_seed.files()` fails immediately.
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from lib import project_seed
+
+    seeded = project_seed.files(_math_spec(), {"tag": "owner/cli", "id": "0" * 64, "signer_fingerprint": "SHA256:fixture"})
+    assert hashlib.sha256(seeded["tests/test_wave_first.py"].encode("utf-8")).hexdigest() == AA3F783_WAVE_FIRST_SHA256
+    assert hashlib.sha256(seeded["tests/test_wave_second.py"].encode("utf-8")).hexdigest() == AA3F783_WAVE_SECOND_SHA256
+    all_bytes = json.dumps(seeded, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert hashlib.sha256(all_bytes).hexdigest() == AA3F783_SEED_FILES_SHA256
+
     repo = tmp_path / "app"
     _init_and_implement(u3_owner, repo)
+    assert hashlib.sha256((repo / "tests/test_wave_first.py").read_bytes()).hexdigest() == AA3F783_WAVE_FIRST_SHA256
+    assert hashlib.sha256((repo / "tests/test_wave_second.py").read_bytes()).hexdigest() == AA3F783_WAVE_SECOND_SHA256
     first = u3_owner.cli(repo, "accept")
     assert first["status"] == "accepted"
     receipt = tmp_path / "receipt.json"
@@ -523,36 +542,94 @@ sys.exit(0)
     assert (out["status"], out["reason"], out["checks"]) == ("infrastructure_error", expected_reason, [])
 
 
-def test_observer_capture_allows_stdout_eof_at_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_observer_capture_allows_stdout_eof_at_deadline() -> None:
     observer_path = ROOT / "profiles/cli-json-v1/observer.py"
     ns: dict = {}
     exec(compile(observer_path.read_bytes(), str(observer_path), "exec"), ns)
+    real_os = ns["os"]
+    real_time = ns["time"]
 
-    # Child outputs b"1\n" and exits immediately; clock jumps straight to the 5 s deadline after first read.
+    def _capture_reaching_deadline_on_first_read(
+        proc: subprocess.Popen[bytes], *, on_first_read=None
+    ) -> dict:
+        now = 100.0
+        assert proc.stdout is not None
+        target_fd = proc.stdout.fileno()
+        seen_data = False
+
+        def _read_proxy(fd: int, size: int) -> bytes:
+            nonlocal now, seen_data
+            data = real_os.read(fd, size)
+            if fd == target_fd and data and not seen_data:
+                seen_data = True
+                if on_first_read is not None:
+                    on_first_read()
+                now = 105.0
+            return data
+
+        os_proxy = types.SimpleNamespace(**{k: getattr(real_os, k) for k in dir(real_os)})
+        os_proxy.read = _read_proxy
+        time_proxy = types.SimpleNamespace(**{k: getattr(real_time, k) for k in dir(real_time)})
+        time_proxy.monotonic = lambda: now
+        ns["os"] = os_proxy
+        ns["time"] = time_proxy
+        try:
+            return ns["capture"](proc)
+        finally:
+            ns["os"] = real_os
+            ns["time"] = real_time
+
+    # 1) Child writes b"1\n" and reaches EOF before the 5 s deadline arrives on the first read -> succeeds.
     proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdout.write('1\\n')"], stdout=subprocess.PIPE)
     try:
         proc.wait(timeout=5)
-        ticks = iter([100.0, 100.1, 105.0, 105.0, 105.0])
-        monkeypatch.setattr(ns["time"], "monotonic", lambda: next(ticks, 105.0))
-        result = ns["capture"](proc)
+        result = _capture_reaching_deadline_on_first_read(proc)
     finally:
         if proc.stdout:
             proc.stdout.close()
         proc.wait(timeout=5)
     assert result == {"raw": b"1\n"}
 
-    # Control: if more output is still waiting at the 5 s deadline (no EOF), capture returns timeout.
-    proc2 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"], stdout=subprocess.PIPE)
+    # 2) Child writes b"1\n" then keeps running with no EOF when the 5 s deadline arrives -> timeout.
+    proc2 = subprocess.Popen(
+        [sys.executable, "-c", "import sys, time; sys.stdout.write('1\\n'); sys.stdout.flush(); time.sleep(10)"],
+        stdout=subprocess.PIPE,
+    )
     try:
-        ticks2 = iter([200.0, 205.0, 205.0])
-        monkeypatch.setattr(ns["time"], "monotonic", lambda: next(ticks2, 205.0))
-        result2 = ns["capture"](proc2)
+        result2 = _capture_reaching_deadline_on_first_read(proc2)
     finally:
         proc2.kill()
         if proc2.stdout:
             proc2.stdout.close()
         proc2.wait(timeout=5)
     assert result2 == {"error": "timeout"}
+
+    # 3) Unread bytes are still waiting in stdout when the 5 s deadline arrives -> timeout (never extends deadline).
+    proc3 = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.write('1\\n'); sys.stdout.flush(); sys.stdin.read(1); sys.stdout.write('2\\n')",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    try:
+        def _release_second_chunk() -> None:
+            assert proc3.stdin is not None
+            proc3.stdin.close()
+            proc3.wait(timeout=5)
+
+        result3 = _capture_reaching_deadline_on_first_read(proc3, on_first_read=_release_second_chunk)
+    finally:
+        if proc3.stdin and not proc3.stdin.closed:
+            proc3.stdin.close()
+        if proc3.poll() is None:
+            proc3.kill()
+        if proc3.stdout:
+            proc3.stdout.close()
+        proc3.wait(timeout=5)
+    assert result3 == {"error": "timeout"}
 
 
 # --- F4 & L195: non-root base_ok=False, single hash pass, post-check base-ref corruption/repacking ------
@@ -676,6 +753,22 @@ def test_raw_cr_tag_first_line_refused_in_project_and_legacy_approval(u3_owner: 
         "--approval", "lcb-approve/exact", rc=0,
     )
     assert ok["scope"]["approval"]["tag"] == "lcb-approve/exact"
+
+    # Active scope loses protected-path approval if its tag has a leading space (`approved_targets` re-verifies),
+    # and regains approval once re-signed with exact first line via default `cleanup=strip`.
+    hook_payload = json.dumps({"tool_name": "Edit", "tool_input": {"file_path": str(repo / "migrations/001.sql")}, "cwd": str(repo)})
+    _git(repo, *signing, "tag", "-s", "-f", "--cleanup=verbatim", "-m", " " + msg + "\n", "lcb-approve/exact")
+    denied_hook = subprocess.run(
+        [sys.executable, str(u3_owner.bin), "--repo", str(repo), "guard", "--mode", "hook-claude-pretool"],
+        input=hook_payload, capture_output=True, text=True, timeout=30, check=True,
+    )
+    assert json.loads(denied_hook.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    _git(repo, *signing, "tag", "-s", "-f", "-m", msg, "lcb-approve/exact")
+    allowed_hook = subprocess.run(
+        [sys.executable, str(u3_owner.bin), "--repo", str(repo), "guard", "--mode", "hook-claude-pretool"],
+        input=hook_payload, capture_output=True, text=True, timeout=30, check=True,
+    )
+    assert json.loads(allowed_hook.stdout) == {}
 
 
 def test_run_sample_rejects_simultaneous_error_and_exit_and_strips_extra(monkeypatch: pytest.MonkeyPatch) -> None:

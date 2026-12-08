@@ -1,3 +1,12 @@
+diff --git a/SUPPORT.md b/SUPPORT.md
+index 24d844e..c645b0e 100644
+--- a/SUPPORT.md
++++ b/SUPPORT.md
+@@ -92,3 +92,4 @@ Earlier matrices: commit `0be12d3`, `codex/review-stable`. The two unscored prob
+ 10. **Test patterns come from the base config**: CI reads `python_files`, `python_classes` and `python_functions` from the base commit's pytest configuration at the repository root, in pytest 9's precedence order: `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini` (each wins even when empty), `pyproject.toml` (`[tool.pytest]` or `[tool.pytest.ini_options]`), `tox.ini` (`[pytest]`), `setup.cfg` (`[tool:pytest]`); pytest's defaults apply when none of them configures pytest or a key is unset. INI values are split like pytest does (`shlex`, inline `#` is not a comment), `python_files` patterns without `/` match the file's base name and patterns with `/` its absolute path (`fnmatch_ex`), and class and function options are prefixes or globs. A base config lcb cannot read the way pytest does (a syntax error, `[pytest]` in `setup.cfg`, a symlinked config file, TOML on Python 3.10) is a `locked_tests_not_run` violation. Only `.py` files count, as pytest collects only those. Not read: config files in subdirectories (pytest prefers one nearer the test paths), `-c`/`--config-file`, and `-o python_files=...` in `ci_commands` or `addopts`. A locked file named on a `ci_commands` command line is collected by pytest whatever `python_files` says, but lcb checks it only when it matches the patterns. pytest 8 ignores `pytest.toml`, `.pytest.toml` and `[tool.pytest]`.
+ 11. **Approving a protected or policy change in CI**: when `guard --mode ci` reports `protected_path_modified` or `policy_modified`, its output carries `approval_request`. A human listed in the base policy's `approvers` signs it with an SSH key (`git -c gpg.format=ssh tag -s -m "lcb-approve <id>" lcb-approve/<name>`) and pushes the tag; the shipped workflow's checkout (`fetch-depth: 0`) fetches it, and the guard reads tags before any `ci_commands` entry runs. The tag waives only those two codes, and only for the signed diff: the id binds the base commit and each such path's mode and object id at `HEAD` (or its deletion), so any later edit, a deletion or rename, an exec-bit change, another base, or uncommitted changes to those paths need a new signature. Approvers come from the base policy, never from the change. A `push` run diffs against `github.event.before`, a different base from the pull request's unless the branch was up to date, so it reports the change again and needs its own signature or a human override.
+ 12. **Fresh caches for every oracle command**: `verify` and `guard --mode ci --run-verify` run each command with `PYTHONPYCACHEPREFIX`, `RUFF_CACHE_DIR` and `MYPY_CACHE_DIR` set, overriding the caller's values, to three new empty directories outside the repository, and remove them when the command ends. A `.ruff_cache`, `.mypy_cache` or `__pycache__` in the tree is therefore never read and none is written into it; lcb does not delete them. The variables reach wrapped runners (`uv run ruff ...`) too, since lcb does not inspect the argv. A `--cache-dir` on the command line still wins, but it sits in a human-reviewed `verify_commands`/`ci_commands` entry. `MYPY_CACHE_DIR` beats `cache_dir` in the repository's mypy config; `RUFF_CACHE_DIR` beats `cache-dir` in the ruff config too (checked with ruff 0.17.6 on 2026-12-03). A `TMPDIR` inside the repository fails with `invalid_tmpdir`.
++13. **Byte-exact first line on approval tags (`L188`)**: `verify_approval` requires the raw first message line of both legacy and project SSH-signed approval tags to equal `lcb-approve <id>` byte for byte (no leading/trailing whitespace and no `\r` / CRLF). Legacy tags created with Git's default `git tag -s -m "lcb-approve <id>"` remain valid because Git's default `cleanup=strip` strips trailing whitespace and normalizes line endings; tags with a leading space, raw `\r`, or created via `--cleanup=verbatim` are now refused. Because `approved_targets` re-verifies the recorded tag on every hook decision, a user with an affected active scope loses protected-path approval (hooks deny writes to those protected targets again), explicit CLI commands (`triage --approval`, `scope release --approval`, `project spec-check --require-approval`) exit `3` with `approval_invalid`, and `guard --mode ci` records the tag under `approval_rejected`. To re-approve, read the current request id (`scope show`, `triage --dry-run`, `guard --mode ci` `approval_request.id`, or `approval.id` in `.lcb/scope.json`) and re-sign the annotated tag using Git's default `cleanup=strip` with exact first line `lcb-approve <id>`: `git -c gpg.format=ssh tag -s -f -m "lcb-approve <id>" <tag>` (pushing the updated tag for CI).
 diff --git a/profiles/cli-json-v1/observer.py b/profiles/cli-json-v1/observer.py
 index 320593c..a66a783 100644
 --- a/profiles/cli-json-v1/observer.py
@@ -159,7 +168,7 @@ index 81ba557..2fe3bef 100644
              # the target.
              _, _, problems = project_cli.verify_pins(approval["authority_commit"], seed=True)
 diff --git a/scripts/lib/project_cli.py b/scripts/lib/project_cli.py
-index 99fa099..819ea95 100644
+index 99fa099..618de8e 100644
 --- a/scripts/lib/project_cli.py
 +++ b/scripts/lib/project_cli.py
 @@ -2,14 +2,16 @@
@@ -180,7 +189,7 @@ index 99fa099..819ea95 100644
  
  
  def checker_paths(seed=False):
-@@ -20,25 +22,44 @@ def checker_paths(seed=False):
+@@ -20,25 +22,45 @@ def checker_paths(seed=False):
      return [Path(__file__).with_name(name + ".py") for name in names] + [OBSERVER, project_spec.SCHEMA]
  
  
@@ -193,6 +202,7 @@ index 99fa099..819ea95 100644
 -    problems = [] if not obj.returncode and isinstance(pins, dict) else ["observer_pin_mismatch"]
 -    digests, source = {}, None
 +def _valid_pins(pins):
++    # Closed key set equal to {p.name for p in checker_paths(seed=True)}; grows when a unit adds to checker_paths.
 +    allowed = {path.name for path in checker_paths(seed=True)}
 +    return (
 +        isinstance(pins, dict)
@@ -236,7 +246,7 @@ index 99fa099..819ea95 100644
      return digests, source, list(dict.fromkeys(problems))
  
  
-@@ -107,7 +128,7 @@ def check(root, sha, spec, approval, *, seed=False, checker_hashes=None):
+@@ -107,7 +129,7 @@ def check(root, sha, spec, approval, *, seed=False, checker_hashes=None):
          entry = "/snapshot/" + name
          build = ("from pathlib import Path\n"
                   "for path in Path('/snapshot').rglob('*.py'):\n"
@@ -245,7 +255,7 @@ index 99fa099..819ea95 100644
          with tempfile.TemporaryDirectory() as state:
              built = run_sample(observe, namespace, state, ["-c", build])
          if "error" in built:
-@@ -138,7 +159,15 @@ def handle_check(args):
+@@ -138,7 +160,15 @@ def handle_check(args):
      from .release import _resolve
  
      root = repo_root(args.repo)

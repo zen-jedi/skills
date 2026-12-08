@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -17,6 +18,31 @@ ROOT = next(p for p in Path(__file__).resolve().parents if (p / "scripts/lcb.py"
 LCB = ROOT / "scripts/lcb.py"
 SCHEMAS = ROOT / "schemas"
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _canonical_digest(prefix: bytes, value: object) -> str:
+    canonical = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(prefix + b"\0" + canonical).hexdigest()
+
+
+def _packet_core(packet: dict) -> dict:
+    return {
+        "schema_version": packet["schema_version"],
+        "kind": packet["kind"],
+        "spec_id": packet["spec_id"],
+        "profile": packet["profile"],
+        "entrypoint": packet["entrypoint"],
+        "source": packet["source"],
+        "assumptions": packet["assumptions"],
+        "decisions": packet["decisions"],
+        "waves": packet["waves"],
+        "claims": packet["claims"],
+        "rubric": {
+            "verdicts": packet["rubric"]["verdicts"],
+            "epistemic_level": packet["rubric"]["epistemic_level"],
+        },
+        "ref_context": packet["ref_context"],
+    }
 
 
 def _git(repo: Path, *args: object, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -43,19 +69,25 @@ def _new_repo(repo: Path, *, commit_initial: bool = True) -> Path:
     return repo
 
 
-def _invoke(repo: Path, *args: object, rc: int = 0, env: dict[str, str] | None = None) -> dict:
+def _run_lcb(
+    repo: Path, *args: object, lcb: Path = LCB, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     proc_env = os.environ.copy()
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
         proc_env.pop(key, None)
     if env:
         proc_env.update(env)
-    proc = subprocess.run(
-        [sys.executable, str(LCB), "--repo", str(repo), *map(str, args)],
+    return subprocess.run(
+        [sys.executable, str(lcb), "--repo", str(repo), *map(str, args)],
         env=proc_env,
         capture_output=True,
         text=True,
         timeout=60,
     )
+
+
+def _invoke(repo: Path, *args: object, rc: int = 0, lcb: Path = LCB, env: dict[str, str] | None = None) -> dict:
+    proc = _run_lcb(repo, *args, lcb=lcb, env=env)
     assert proc.returncode == rc, (proc.args, proc.returncode, proc.stdout, proc.stderr)
     return json.loads(proc.stdout)
 
@@ -150,9 +182,17 @@ def test_goldfish_pack_no_scope_succeeds_without_scope_and_validates(tmp_path: P
     assert out_unborn["ok"] is True and out_unborn["head_sha"] is None and out_unborn["base_ref"] == "HEAD"
     jsonschema.validate(json.loads((unborn / ".lcb/goldfish_bundle.json").read_text(encoding="utf-8")), schema)
 
-    # `--no-scope` cannot combine with `--ref`.
-    conflict = _invoke(repo, "goldfish", "pack", "--no-scope", "--ref", "HEAD", rc=2)
-    assert conflict["code"] == "cli_error"
+    # `--no-scope` cannot combine with `--ref` or `--spec` (observable exit 2 without writing a bundle).
+    conflict_repo = _new_repo(tmp_path / "conflict")
+    spec_path = tmp_path / "conflict_spec.json"
+    _write_spec(spec_path, _math_spec())
+    for bad_args in (
+        ("goldfish", "pack", "--no-scope", "--ref", "HEAD"),
+        ("goldfish", "pack", "--no-scope", "--spec", spec_path),
+    ):
+        proc = _run_lcb(conflict_repo, *bad_args)
+        assert proc.returncode == 2, (proc.args, proc.returncode, proc.stdout, proc.stderr)
+        assert not (conflict_repo / ".lcb/goldfish_bundle.json").exists()
 
 
 def test_goldfish_pack_refuses_symlink_at_bundle_and_dir_without_prose_triage_hint(tmp_path: Path) -> None:
@@ -207,6 +247,24 @@ def test_alignment_review_schema_uses_strict_schema_check_vocabulary(monkeypatch
     assert schema["properties"]["epistemic_level"] == {"const": "critic_asserted"}
     jsonschema.Draft202012Validator.check_schema(schema)
 
+    # Schema itself rejects an `aligned` claim row with non-empty `missing_cases` while accepting empty `missing_cases`.
+    base_review = {
+        "schema_version": "1.0",
+        "packet_id": "a" * 64,
+        "spec_id": "b" * 64,
+        "critic_identity": "critic-1",
+        "epistemic_level": "critic_asserted",
+        "claims": [{"claim_id": "sum", "verdict": "aligned", "rationale": "ok", "missing_cases": []}],
+    }
+    assert schema_check.first_failure(base_review, schema) is None
+    bad_review = {
+        **base_review,
+        "claims": [{"claim_id": "sum", "verdict": "aligned", "rationale": "ok", "missing_cases": ["sum -1 0"]}],
+    }
+    assert schema_check.first_failure(bad_review, schema) is not None
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(bad_review, schema)
+
 
 def test_align_pack_packet_shape_determinism_and_ref_binding(tmp_path: Path) -> None:
     repo = _new_repo(tmp_path / "repo")
@@ -219,19 +277,24 @@ def test_align_pack_packet_shape_determinism_and_ref_binding(tmp_path: Path) -> 
     assert "SECRET_ONE" not in json.dumps(first) and "SECRET_TWO" not in json.dumps(second)
     assert first["schema_version"] == "1.0" and first["kind"] == "alignment_packet"
     assert first["spec_id"] == spec_id and HEX64.fullmatch(first["packet_id"])
+    # Independently recompute canonical domain-separated `packet_id` excluding advisory text (`advisory_prompts` / `advisory_note`).
+    expected_first_id = _canonical_digest(b"lcb-alignment-packet-v1", _packet_core(first))
+    assert first["packet_id"] == expected_first_id
+    full_body_without_id = {k: v for k, v in first.items() if k != "packet_id"}
+    assert first["packet_id"] != _canonical_digest(b"lcb-alignment-packet-v1", full_body_without_id)
     assert first["rubric"]["epistemic_level"] == "critic_asserted"
     assert first["ref_context"] is None
     assert [c["id"] for c in first["claims"]] == ["sum", "product"]
-    # Advisory prompts are well-structured non-exhaustive hints (test checks shape, not NL heuristic firing).
+    # Advisory prompts are non-exhaustive hints; check list container without pinning prototype-internal sub-keys.
     assert isinstance(first["advisory_prompts"], list)
-    for item in first["advisory_prompts"]:
-        assert set(item) == {"claim_id", "kind", "prompt"} and all(isinstance(v, str) and v for v in item.values())
+    assert all(isinstance(item, (dict, str)) and item for item in first["advisory_prompts"])
 
     # Optional `--ref` binds committed snapshot metadata into `packet_id`.
     with_ref = _invoke(repo, "project", "align-pack", "--spec", spec_path, "--ref", "HEAD")
     head = _git(repo, "rev-parse", "HEAD").stdout.strip()
     assert with_ref["ref_context"]["commit"] == head
     assert "src/app.py" in with_ref["ref_context"]["files"]
+    assert with_ref["packet_id"] == _canonical_digest(b"lcb-alignment-packet-v1", _packet_core(with_ref))
     assert with_ref["packet_id"] != first["packet_id"]
 
     # Invalid ref fails with exit 2 `invalid_release_ref`.
@@ -242,6 +305,7 @@ def test_align_pack_packet_shape_determinism_and_ref_binding(tmp_path: Path) -> 
     spec_path.write_bytes(spec_path.read_bytes() + b" ")
     edited = _invoke(repo, "project", "align-pack", "--spec", spec_path)
     assert edited["spec_id"] != first["spec_id"] and edited["packet_id"] != first["packet_id"]
+    assert edited["packet_id"] == _canonical_digest(b"lcb-alignment-packet-v1", _packet_core(edited))
 
 
 @pytest.mark.parametrize(
@@ -296,22 +360,33 @@ def test_fixed_spec_with_aligned_critic_verifies_as_critic_asserted_and_detects_
     assert verified["spec_id"] == spec_id and verified["packet_id"] == packet["packet_id"]
     assert verified["claims_verified"] == ["sum", "product"]
     assert HEX64.fullmatch(verified["alignment_digest"])
+    assert verified["alignment_digest"] == _canonical_digest(b"lcb-alignment-review-v1", review)
 
-    # Deterministic digest; editing rationale changes digest.
+    # Deterministic digest; editing rationale changes digest to the newly recomputed value.
     verified2 = _invoke(repo, "project", "align-verify", "--spec", spec_path, "--review", review_path)
     assert verified2["alignment_digest"] == verified["alignment_digest"]
+    edited_review = json.loads(json.dumps(review))
+    edited_review["claims"][0]["rationale"] = "Covers negative, zero, and positive signed sums."
+    edited_review_path = tmp_path / "edited_review.json"
+    edited_review_path.write_text(json.dumps(edited_review), encoding="utf-8")
+    verified_edited = _invoke(repo, "project", "align-verify", "--spec", spec_path, "--review", edited_review_path)
+    assert verified_edited["alignment_digest"] == _canonical_digest(b"lcb-alignment-review-v1", edited_review)
+    assert verified_edited["alignment_digest"] != verified["alignment_digest"]
 
-    # Ref-bound packet requires matching `--ref` on verify.
+    # Ref-bound packet requires matching `--ref` on verify; invalid `--ref` exits 2 `invalid_release_ref`.
     ref_packet = _invoke(repo, "project", "align-pack", "--spec", spec_path, "--ref", "HEAD")
+    ref_review_doc = _review_payload(ref_packet, {"sum": ("aligned", "ok", []), "product": ("aligned", "ok", [])})
     ref_review = tmp_path / "ref_review.json"
-    ref_review.write_text(
-        json.dumps(_review_payload(ref_packet, {"sum": ("aligned", "ok", []), "product": ("aligned", "ok", [])})),
-        encoding="utf-8",
-    )
+    ref_review.write_text(json.dumps(ref_review_doc), encoding="utf-8")
     wrong_ref = _invoke(repo, "project", "align-verify", "--spec", spec_path, "--review", ref_review, rc=3)
     assert wrong_ref["code"] == "packet_id_mismatch"
+    bad_verify_ref = _invoke(
+        repo, "project", "align-verify", "--spec", spec_path, "--ref", "does-not-exist", "--review", ref_review, rc=2
+    )
+    assert bad_verify_ref["code"] == "invalid_release_ref"
     ok_ref = _invoke(repo, "project", "align-verify", "--spec", spec_path, "--ref", "HEAD", "--review", ref_review)
     assert ok_ref["epistemic_level"] == "critic_asserted"
+    assert ok_ref["alignment_digest"] == _canonical_digest(b"lcb-alignment-review-v1", ref_review_doc)
 
     # 1-byte edit to `project_spec.json` invalidates the prior review with exit 3 `spec_id_mismatch`.
     original_bytes = spec_path.read_bytes()
@@ -375,6 +450,7 @@ def test_incomplete_unknown_or_duplicate_claim_coverage_exits_3(tmp_path: Path, 
         "unknown_verdict",
         "blank_identity",
         "blank_rationale",
+        "aligned_with_missing_cases",
         "symlink_review",
         "utf8_bom",
     ],
@@ -409,6 +485,9 @@ def test_malformed_or_schema_invalid_review_exits_2(tmp_path: Path, bad: str) ->
     elif bad == "blank_rationale":
         review["claims"][0]["rationale"] = "\t\n "
         review_path.write_text(json.dumps(review), encoding="utf-8")
+    elif bad == "aligned_with_missing_cases":
+        review["claims"][0]["missing_cases"] = ["sum -1 0 -> -1"]
+        review_path.write_text(json.dumps(review), encoding="utf-8")
     elif bad == "symlink_review":
         real = tmp_path / "real_review.json"
         real.write_text(json.dumps(review), encoding="utf-8")
@@ -418,3 +497,60 @@ def test_malformed_or_schema_invalid_review_exits_2(tmp_path: Path, bad: str) ->
 
     out = _invoke(repo, "project", "align-verify", "--spec", spec_path, "--review", review_path, rc=2)
     assert out["code"] == "invalid_alignment_review"
+
+
+@pytest.fixture(name="u5_packed", scope="session")
+def _packed_bundle(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    dest = tmp_path_factory.mktemp("u5_bundle") / "lcb"
+    _invoke(ROOT, "pack", "--target", "bare", "--format", "dir", "--output", dest)
+    return dest
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_reason"),
+    [
+        ("missing", "missing_checker:alignment_review.schema.json"),
+        ("corrupt_json", "invalid_alignment_schema"),
+        ("invalid_schema", "invalid_alignment_schema"),
+    ],
+)
+@pytest.mark.parametrize("command", ["align-pack", "align-verify"])
+def test_align_commands_exit_5_on_missing_or_corrupt_alignment_schema(
+    u5_packed: Path, tmp_path: Path, mode: str, expected_reason: str, command: str
+) -> None:
+    install = tmp_path / "install"
+    shutil.copytree(u5_packed, install)
+    bundle_lcb = install / "scripts/lcb.py"
+    repo = _new_repo(tmp_path / "repo")
+    spec_path = tmp_path / "spec.json"
+    _write_spec(spec_path, _math_spec())
+
+    review_path = tmp_path / "review.json"
+    if command == "align-verify":
+        review_path.write_text(
+            json.dumps({
+                "schema_version": "1.0",
+                "packet_id": "a" * 64,
+                "spec_id": "b" * 64,
+                "critic_identity": "critic-1",
+                "epistemic_level": "critic_asserted",
+                "claims": [{"claim_id": "sum", "verdict": "aligned", "rationale": "ok", "missing_cases": []}],
+            }),
+            encoding="utf-8",
+        )
+
+    schema_path = install / "schemas/alignment_review.schema.json"
+    if mode == "missing":
+        schema_path.unlink(missing_ok=True)
+    elif mode == "corrupt_json":
+        schema_path.write_text("{broken\n", encoding="utf-8")
+    else:
+        schema_path.write_text(
+            json.dumps({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "bogus_type"}),
+            encoding="utf-8",
+        )
+
+    extra = ("--review", review_path) if command == "align-verify" else ()
+    out = _invoke(repo, "project", command, "--spec", spec_path, *extra, rc=5, lcb=bundle_lcb)
+    assert out["code"] == "infrastructure_error"
+    assert out["details"] == {"status": "infrastructure_error", "reason": expected_reason}

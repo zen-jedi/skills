@@ -1,6 +1,6 @@
 """P10.U1: Deterministic doc-drift sensor, `scripts/lib/README.md` no-growth budget & CI ratchet parity.
 
-Closes FOLLOWUPS L55, L88, L142, L196, L197, L198 per Owner Decision 3 (2026-12-08).
+Closes FOLLOWUPS L55, L88, L142, L196, L197, L198 per Owner Decisions 3 and 12 (2026-12-08).
 """
 
 from __future__ import annotations
@@ -111,6 +111,24 @@ def _help_subcommands() -> list[str]:
     return cmds
 
 
+def _locate_skills_table_indices(lines: list[str]) -> tuple[int, int, int]:
+    """Return `(header_idx, sep_idx, first_row_idx)` for the markdown table under `## Skills`."""
+    sec_start = next(
+        (i for i, ln in enumerate(lines) if re.match(r"^##\s+Skills\b", ln)),
+        None,
+    )
+    assert sec_start is not None, "README.md missing `## Skills` heading"
+    sec_end = next(
+        (i for i in range(sec_start + 1, len(lines)) if re.match(r"^##\s+", lines[i])),
+        len(lines),
+    )
+    table_indices = [i for i in range(sec_start + 1, sec_end) if lines[i].strip().startswith("|")]
+    assert len(table_indices) >= 3, f"README.md Skills table too short: {table_indices}"
+    hdr_idx, sep_idx, first_row_idx = table_indices[0], table_indices[1], table_indices[2]
+    assert re.fullmatch(r"[\|\s:-]+", lines[sep_idx].strip()), f"unexpected separator row: {lines[sep_idx]!r}"
+    return hdr_idx, sep_idx, first_row_idx
+
+
 def test_clean_repo_passes_strict_validation_and_doc_budgets(tmp_path: Path) -> None:
     rc, out = _run_lcb(
         ROOT, "validate", "--strict", "--require-skills", "--builtin-collisions", home=tmp_path / "home"
@@ -121,9 +139,11 @@ def test_clean_repo_passes_strict_validation_and_doc_budgets(tmp_path: Path) -> 
     lib_budget = budgets["scripts/lib/README.md"]
     ceiling = lib_budget["ceiling"]
     words = lib_budget["words"]
-    assert ceiling <= 8700, lib_budget
-    assert words <= ceiling, lib_budget
-    assert (ceiling - words) / ceiling >= 0.05, lib_budget
+    assert ceiling == 8700, lib_budget
+    assert words <= 8265, lib_budget
+    assert lib_budget["headroom_words"] == ceiling - words, lib_budget
+    assert lib_budget["headroom"] == round((ceiling - words) / ceiling, 4), lib_budget
+    assert lib_budget["headroom_pct"] == round((ceiling - words) / ceiling * 100.0, 2), lib_budget
 
 
 def test_readme_reconciles_counts_drops_volatile_columns_and_fixes_l55_citation(tmp_path: Path) -> None:
@@ -141,16 +161,14 @@ def test_readme_reconciles_counts_drops_volatile_columns_and_fixes_l55_citation(
     rc, grounded = _run_lcb(ROOT, "ground", "--no-tsc", "--citations", *cites, home=tmp_path / "home")
     assert rc == 0 and grounded["ok"] is True and grounded["errors"] == [], grounded
 
-    # D3: volatile Body Bytes and SHA-256 columns are dropped from Skills table.
-    skills_hdr = re.search(r"^##\s+Skills\b.*$", readme, re.MULTILINE)
-    assert skills_hdr is not None
-    rest = readme[skills_hdr.end() :]
-    next_hdr = re.search(r"^##\s+", rest, re.MULTILINE)
-    skills_sec = rest[: next_hdr.start()] if next_hdr is not None else rest
-    table_lines = [ln.strip() for ln in skills_sec.splitlines() if ln.strip().startswith("|")]
-    assert table_lines, "README.md Skills section lost its table"
-    assert "Body Bytes" not in table_lines[0] and "SHA-256" not in table_lines[0], table_lines[0]
-    assert not any(_SHA256_CELL_RE.search(ln) for ln in table_lines[1:]), table_lines
+    # D3: volatile Body Words, Body Bytes, and SHA-256 columns are dropped from Skills table.
+    lines = readme.splitlines()
+    hdr_idx, _sep_idx, first_row_idx = _locate_skills_table_indices(lines)
+    header = lines[hdr_idx]
+    assert not re.search(r"\b(?:body\s+(?:words|bytes)|sha-?256)\b", header, re.IGNORECASE), header
+    sec_end = next((i for i in range(hdr_idx + 1, len(lines)) if re.match(r"^##\s+", lines[i])), len(lines))
+    data_rows = [ln for ln in lines[first_row_idx:sec_end] if ln.strip().startswith("|")]
+    assert data_rows and not any(_SHA256_CELL_RE.search(ln) for ln in data_rows), data_rows
 
 
 def test_support_md_reconciles_schema_and_subcommand_counts() -> None:
@@ -255,14 +273,17 @@ def test_negative_undocumented_skill_and_volatile_hash_column_fail(tmp_path: Pat
 
     shutil.rmtree(extra_dir)
     readme = repo / "README.md"
-    readme.write_text(
-        readme.read_text(encoding="utf-8").replace(
-            "| Skill | Purpose |\n|---|---|",
-            "| Skill | Purpose | SHA-256 |\n|---|---|---|",
-            1,
-        ),
-        encoding="utf-8",
-    )
+    clean_text = readme.read_text(encoding="utf-8")
+    base_lines = clean_text.splitlines()
+    hdr_idx, sep_idx, first_row_idx = _locate_skills_table_indices(base_lines)
+
+    # Header-independent check 1: append a volatile SHA-256 column to whatever table header exists.
+    hdr_lines = list(base_lines)
+    hdr_lines[hdr_idx] = hdr_lines[hdr_idx].rstrip() + " SHA-256 |"
+    hdr_lines[sep_idx] = hdr_lines[sep_idx].rstrip() + "---|"
+    mutated_hdr = "\n".join(hdr_lines) + "\n"
+    assert mutated_hdr != clean_text
+    readme.write_text(mutated_hdr, encoding="utf-8")
     rc_vol, out_vol = _run_lcb(
         repo, "validate", "--strict", "--require-skills", "--builtin-collisions", home=tmp_path / "home"
     )
@@ -270,6 +291,20 @@ def test_negative_undocumented_skill_and_volatile_hash_column_fail(tmp_path: Pat
     assert any(
         e["code"] == "doc_volatile_skill_metadata" and e["path"] == "README.md" for e in out_vol["errors"]
     ), out_vol
+
+    # Header-independent check 2: keep a non-volatile table header and splice a 64-hex digest cell into a row.
+    cell_lines = list(base_lines)
+    cell_lines[hdr_idx] = "| Name | Summary | Digest |"
+    cell_lines[sep_idx] = "|---|---|---|"
+    cell_lines[first_row_idx] = cell_lines[first_row_idx].rstrip() + " `" + ("a" * 64) + "` |"
+    readme.write_text("\n".join(cell_lines) + "\n", encoding="utf-8")
+    rc_cell, out_cell = _run_lcb(
+        repo, "validate", "--strict", "--require-skills", "--builtin-collisions", home=tmp_path / "home"
+    )
+    assert rc_cell == 3 and out_cell["ok"] is False, out_cell
+    assert any(
+        e["code"] == "doc_volatile_skill_metadata" and e["path"] == "README.md" for e in out_cell["errors"]
+    ), out_cell
 
 
 def test_negative_undocumented_subcommand_triggers_drift_error(tmp_path: Path) -> None:
@@ -288,6 +323,52 @@ def test_negative_undocumented_subcommand_triggers_drift_error(tmp_path: Path) -
     )
     assert rc == 3 and out["ok"] is False, out
     assert any(e["code"] == "doc_subcommand_drift" and e["path"] == "SUPPORT.md" for e in out["errors"]), out
+
+
+def test_negative_subcommand_discovery_empty_fails_closed(tmp_path: Path) -> None:
+    """When SUPPORT.md declares subcommands, empty or broken AST discovery must fail closed, not skip parity."""
+    repo = _copy_validated_repo(tmp_path)
+    lcb_path = repo / "scripts" / "lcb.py"
+    orig_src = lcb_path.read_text(encoding="utf-8")
+
+    # 1. Valid stdlib-only scripts/lcb.py whose build_parser registers subcommands opaquely (AST yields []).
+    opaque_src = orig_src.replace(
+        "for module in (triage, guard, ground, worktree, pack, goldfish, sandbox, run, review, project):\n"
+        "        module.register_subparsers(subparsers)",
+        "mods = [triage, guard, ground, worktree, pack, goldfish, sandbox, run, review, project]\n"
+        "    for mod in mods:\n"
+        "        getattr(mod, 'register_subparsers')(subparsers)",
+        1,
+    )
+    assert opaque_src != orig_src
+    lcb_path.write_text(opaque_src, encoding="utf-8")
+    rc_empty, out_empty = _run_lcb(
+        repo, "validate", "--strict", "--require-skills", "--builtin-collisions", home=tmp_path / "home"
+    )
+    assert rc_empty == 3 and out_empty["ok"] is False, out_empty
+    assert any(
+        e["code"] == "cli_subcommand_discovery_failed" and e["path"] == "scripts/lcb.py"
+        for e in out_empty["errors"]
+    ), out_empty
+
+    # 2. Unparseable scripts/lcb.py also emits cli_subcommand_discovery_failed (running validator from ROOT).
+    lcb_path.write_text("def build_parser(:\n    pass\n", encoding="utf-8")
+    proc = subprocess.run(
+        [PY, str(LCB), "--repo", str(repo), "validate", "--strict", "--require-skills", "--builtin-collisions"],
+        cwd=ROOT,
+        env=_clean_env(tmp_path / "home"),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.stdout.strip(), f"empty stdout (rc={proc.returncode}, stderr={proc.stderr!r})"
+    out_syntax = json.loads(proc.stdout)
+    assert proc.returncode == 3 and out_syntax["ok"] is False, out_syntax
+    assert any(
+        e["code"] == "cli_subcommand_discovery_failed" and e["path"] == "scripts/lcb.py"
+        for e in out_syntax["errors"]
+    ), out_syntax
 
 
 def test_negative_broken_readme_citation_triggers_error(tmp_path: Path) -> None:
@@ -311,32 +392,44 @@ def test_negative_broken_readme_citation_triggers_error(tmp_path: Path) -> None:
     ), out
 
 
-def test_negative_lib_readme_headroom_and_ceiling_fail(tmp_path: Path) -> None:
+def test_lib_readme_budget_reports_informational_headroom_and_refuses_above_ceiling(tmp_path: Path) -> None:
     repo = _copy_validated_repo(tmp_path)
     rc_ok, out_ok = _run_lcb(
         repo, "validate", "--strict", "--require-skills", "--builtin-collisions", home=tmp_path / "home"
     )
     assert rc_ok == 0 and "doc_budgets" in out_ok, out_ok
     ceiling = int(out_ok["doc_budgets"]["scripts/lib/README.md"]["ceiling"])
+    assert ceiling == 8700
     lib_readme = repo / "scripts" / "lib" / "README.md"
     original = lib_readme.read_text(encoding="utf-8")
     orig_words = len(original.split())
+    assert orig_words <= 8265, orig_words
 
-    # Inflate to 96% of ceiling (4% headroom < 5% required, still <= ceiling).
-    target_low_headroom = int(ceiling * 0.96) + 1
-    assert orig_words < target_low_headroom <= ceiling
-    pad_low = " ".join(["padding"] * (target_low_headroom - orig_words))
-    lib_readme.write_text(original + "\n" + pad_low + "\n", encoding="utf-8")
-    rc_low, out_low = _run_lcb(
+    # 1. 8,500 words (200 words / ~2.30% headroom < 5%, still <= 8,700): PASSES strict validation, reports info.
+    target_mid = 8500
+    pad_mid = " ".join(["padding"] * (target_mid - orig_words))
+    lib_readme.write_text(original + "\n" + pad_mid + "\n", encoding="utf-8")
+    rc_mid, out_mid = _run_lcb(
         repo, "validate", "--strict", "--require-skills", "--builtin-collisions", home=tmp_path / "home"
     )
-    assert rc_low == 3 and out_low["ok"] is False, out_low
-    assert any(
-        e["code"] == "doc_budget_headroom_low" and e["path"] == "scripts/lib/README.md" for e in out_low["errors"]
-    ), out_low
+    assert rc_mid == 0 and out_mid["ok"] is True and out_mid["errors"] == [] and out_mid["warnings"] == [], out_mid
+    mid_budget = out_mid["doc_budgets"]["scripts/lib/README.md"]
+    assert mid_budget["words"] == 8500, mid_budget
+    assert mid_budget["headroom_words"] == 200, mid_budget
+    assert mid_budget["headroom_pct"] == round(200 / 8700 * 100.0, 2), mid_budget
 
-    # Inflate past ceiling.
-    pad_over = " ".join(["padding"] * (ceiling + 10 - orig_words))
+    # 2. Exact 8,700-word ceiling (0 headroom): PASSES strict validation.
+    pad_exact = " ".join(["padding"] * (ceiling - orig_words))
+    lib_readme.write_text(original + "\n" + pad_exact + "\n", encoding="utf-8")
+    rc_exact, out_exact = _run_lcb(
+        repo, "validate", "--strict", "--require-skills", "--builtin-collisions", home=tmp_path / "home"
+    )
+    assert rc_exact == 0 and out_exact["ok"] is True and out_exact["errors"] == [], out_exact
+    exact_budget = out_exact["doc_budgets"]["scripts/lib/README.md"]
+    assert exact_budget["words"] == 8700 and exact_budget["headroom_words"] == 0, exact_budget
+
+    # 3. 8,701 words (1 word past ceiling): FAILS strict validation with doc_word_budget_exceeded.
+    pad_over = " ".join(["padding"] * (ceiling + 1 - orig_words))
     lib_readme.write_text(original + "\n" + pad_over + "\n", encoding="utf-8")
     rc_over, out_over = _run_lcb(
         repo, "validate", "--strict", "--require-skills", "--builtin-collisions", home=tmp_path / "home"
@@ -375,5 +468,9 @@ def test_lib_readme_preserves_frozen_reference_and_sentence_pins(tmp_path: Path)
         "integrating always run, and the plan's verify commands are never cut short."
     ) in flat
     assert "Stop replies for `test_audit_failed`" in text
+    # Decision 12b: stated limitations remain intact after the 5-8% trim.
+    assert "Guard modes `cli`, `pre-commit`, `pre-push` and `ci` do not check." in text
+    assert "Global, system and environment-supplied config are not checked" in text
+    assert "Other harnesses' hook modes still use the payload's `cwd`" in text
     words = len(text.split())
-    assert words <= 8700 and (8700 - words) / 8700 >= 0.05, words
+    assert words <= 8265, f"shipped scripts/lib/README.md has {words} words (> 8265; require >=5% headroom below 8700)"

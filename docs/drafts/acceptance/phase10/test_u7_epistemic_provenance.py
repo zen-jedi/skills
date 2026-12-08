@@ -498,6 +498,7 @@ def test_project_accept_alignment_policy_refusals_fail_closed_partial(p9_owner, 
         "malformed_json",
         "duplicate_key",
         "statement_aligned_level",
+        "aligned_with_missing_cases",
         "extra_property",
         "symlink_review",
         "without_spec",
@@ -515,6 +516,10 @@ def test_project_accept_alignment_invalid_inputs_exit_2(p9_owner, tmp_path, case
         review_path.write_text(valid_text[:-1] + ',"spec_id":"' + packet["spec_id"] + '"}', encoding="utf-8")
     elif case == "statement_aligned_level":
         review_path.write_text(json.dumps(_make_review(packet, epistemic_level="statement_aligned")), encoding="utf-8")
+    elif case == "aligned_with_missing_cases":
+        review = _make_review(packet)
+        review["claims"][0]["missing_cases"] = ["negative input edge case"]
+        review_path.write_text(json.dumps(review), encoding="utf-8")
     elif case == "extra_property":
         review_path.write_text(json.dumps({**_make_review(packet), "extra": 1}), encoding="utf-8")
     elif case == "symlink_review":
@@ -547,7 +552,7 @@ def test_project_accept_broken_code_never_upgrades_to_critic_asserted(p9_owner, 
 
 
 # ---------------------------------------------------------------------------
-# Part D: review report fail-closed coverage & unverified findings (D7c)
+# Part D: review report epistemic_level & latent incomplete_coverage guard (D7c, D8, D9)
 # ---------------------------------------------------------------------------
 
 
@@ -563,74 +568,91 @@ def test_review_report_clean_complete_coverage_is_clean_room_replayed(tmp_path):
     assert out["epistemic_level"] == "clean_room_replayed"
     assert out["problems"] == []
 
-
-def test_review_report_non_empty_remaining_fails_closed_partial_via_cli_budget(tmp_path):
-    repo = _queue_stand(tmp_path)
-    contract = FIXTURE / "phase_d/queue_contract.json"
-    reviewer = FIXTURE / "phase_d/queue_reviewer.py"
-
-    # 3 analysable Python files with --budget 1 leaves 2 files in coverage.remaining -> partial (exit 3).
-    out = _cli(
-        repo,
-        "review",
-        "report",
-        "--ref",
-        QUEUE_SHA,
-        "--contract",
-        contract,
-        "--reviewer",
-        reviewer,
-        "--budget",
-        "1",
-        rc=3,
+    # Owner Decision 9: review report does not expose a --budget flag.
+    bad_flag = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(LCB),
+            "--repo",
+            str(repo),
+            "review",
+            "report",
+            "--ref",
+            QUEUE_SHA,
+            "--contract",
+            str(contract),
+            "--reviewer",
+            str(reviewer),
+            "--budget",
+            "1",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
+    assert bad_flag.returncode == 2
+
+
+def test_review_report_blocked_replay_reports_source_inspected_only(tmp_path):
+    repo = _queue_stand(tmp_path)
+    reviewer = FIXTURE / "phase_d/queue_reviewer.py"
+    stale_contract = json.loads((FIXTURE / "phase_d/queue_contract.json").read_text(encoding="utf-8"))
+    stale_contract["sha"] = "0" * 40
+    contract_path = tmp_path / "stale_contract.json"
+    contract_path.write_text(json.dumps(stale_contract), encoding="utf-8")
+
+    out = _cli(repo, "review", "report", "--ref", QUEUE_SHA, "--contract", contract_path, "--reviewer", reviewer, rc=3)
     jsonschema.validate(out, _receipt_schema())
     assert out["status"] == "partial"
-    assert len(out["coverage"]["remaining"]) == 2
-    assert "incomplete_coverage" in out["problems"]
-    assert "--budget" in out["replay"]
-
-    bad = _cli(
-        repo,
-        "review",
-        "report",
-        "--ref",
-        QUEUE_SHA,
-        "--contract",
-        contract,
-        "--reviewer",
-        reviewer,
-        "--budget",
-        "-1",
-        rc=2,
-    )
-    assert bad["code"] == "invalid_review_budget"
+    assert "stale_contract" in out["problems"]
+    assert out["epistemic_level"] == "source_inspected_only"
 
 
-def test_review_report_non_empty_remaining_in_snapshot_fails_closed_without_budget_flag(tmp_path, monkeypatch):
+def test_review_report_latent_incomplete_coverage_guard_fails_closed_partial(tmp_path, monkeypatch):
+    """Latent-branch test (Owner Decision 9): today's review check calls snapshot_map with budget=None
+    (findings.py), so coverage.remaining is always empty via the CLI. Bind budget=3 at the snapshot_map
+    seam on a 4-file repo (the 3 queue modules plus 1 deferred helper) to exercise Decision 7c without
+    patching _report or rewriting snapshot.json: status must fail closed partial with incomplete_coverage
+    while epistemic_level remains clean_room_replayed because all contract cases were replayed cleanly.
+    """
     repo = _queue_stand(tmp_path)
-    contract = FIXTURE / "phase_d/queue_contract.json"
+    (repo / "z_unused.py").write_text("def unused_helper():\n    return 0\n", encoding="utf-8")
+    git(repo, "add", "z_unused.py")
+    dates = {"GIT_AUTHOR_DATE": "2001-01-02T00:00:00Z", "GIT_COMMITTER_DATE": "2001-01-02T00:00:00Z"}
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "Add unlinked helper module",
+        ],
+        cwd=repo,
+        env={**os.environ, **dates},
+        check=True,
+    )
+    sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    contract = json.loads((FIXTURE / "phase_d/queue_contract.json").read_text(encoding="utf-8"))
+    contract["sha"] = sha
+    contract_path = tmp_path / "queue_contract_4files.json"
+    contract_path.write_text(json.dumps(contract), encoding="utf-8")
     reviewer = FIXTURE / "phase_d/queue_reviewer.py"
-    orig_report = release.findings._report
 
-    def report_with_remaining(pinned, root, dest, contract_data, **kwargs):
-        checked = orig_report(pinned, root, dest, contract_data, **kwargs)
-        snap_path = dest / "snapshot.json"
-        snap = json.loads(snap_path.read_bytes())
-        snap["remaining"] = ["deferred_module.py"]
-        snap_path.write_text(json.dumps(snap), encoding="utf-8")
-        return checked
-
-    monkeypatch.setattr(release.findings, "_report", report_with_remaining)
+    orig_snapshot_map = release.findings.snapshot_map
+    monkeypatch.setattr(release.findings, "snapshot_map", lambda r, ref: orig_snapshot_map(r, ref, budget=3))
     args = argparse.Namespace(
         repo=str(repo),
-        ref=QUEUE_SHA,
+        ref=sha,
         receipt=None,
-        contract=contract,
+        contract=contract_path,
         reviewer=reviewer,
         response=None,
         timeout=30.0,
-        budget=None,
         pretty=False,
     )
     buf = io.StringIO()
@@ -640,78 +662,8 @@ def test_review_report_non_empty_remaining_in_snapshot_fails_closed_without_budg
     jsonschema.validate(out, _receipt_schema())
     assert rc == 3
     assert out["status"] == "partial"
-    assert out["coverage"]["remaining"] == ["deferred_module.py"]
-    assert "incomplete_coverage" in out["problems"]
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "reviewer_unverified_extra",
-        "proposal_source_inspected_only",
-        "response_unverified_extra",
-    ],
-)
-def test_review_report_unverified_findings_fail_closed_source_inspected_only(tmp_path, case):
-    repo = _queue_stand(tmp_path)
-    contract = FIXTURE / "phase_d/queue_contract.json"
-    reviewer_src = (FIXTURE / "phase_d/queue_reviewer.py").read_text(encoding="utf-8")
-
-    if case == "reviewer_unverified_extra":
-        wrapper = tmp_path / "reviewer_with_extra.py"
-        wrapper.write_text(
-            reviewer_src.replace(
-                'print(json.dumps({"sha": snapshot["sha"], "proposals": [p for p in proposals if p]}))',
-                'print(json.dumps({"sha": snapshot["sha"], "proposals": [p for p in proposals if p], '
-                '"unverified_extra": [{"component": "worker.py::record_read", "line": 10, '
-                '"status": "defect", "behavior": "unreplayed guess", "provenance": "source_inspected_only"}]}))',
-            ),
-            encoding="utf-8",
-        )
-        assert "unverified_extra" in wrapper.read_text(encoding="utf-8")
-        out = _cli(repo, "review", "report", "--ref", QUEUE_SHA, "--contract", contract, "--reviewer", wrapper, rc=3)
-    elif case == "proposal_source_inspected_only":
-        wrapper = tmp_path / "reviewer_with_prov.py"
-        wrapper.write_text(
-            reviewer_src.replace(
-                '                    "case": case["id"],',
-                '                    "case": case["id"],\n                    "provenance": "source_inspected_only",',
-            ),
-            encoding="utf-8",
-        )
-        assert "source_inspected_only" in wrapper.read_text(encoding="utf-8")
-        out = _cli(repo, "review", "report", "--ref", QUEUE_SHA, "--contract", contract, "--reviewer", wrapper, rc=3)
-    else:
-        capture = tmp_path / "capture"
-        _cli(
-            repo,
-            "review",
-            "check",
-            "--ref",
-            QUEUE_SHA,
-            "--contract",
-            contract,
-            "--reviewer",
-            FIXTURE / "phase_d/queue_reviewer.py",
-            "--output",
-            capture,
-            rc=0,
-        )
-        answer = json.loads((capture / "reviewer.json").read_bytes())["output"]
-        answer["unverified_extra"] = [
-            {
-                "component": "worker.py::record_read",
-                "line": 10,
-                "status": "defect",
-                "behavior": "unreplayed extra claim",
-                "provenance": "source_inspected_only",
-            }
-        ]
-        response = tmp_path / "response.json"
-        response.write_text(json.dumps({"sha": QUEUE_SHA, "text": json.dumps(answer)}), encoding="utf-8")
-        out = _cli(repo, "review", "report", "--ref", QUEUE_SHA, "--contract", contract, "--response", response, rc=3)
-
-    jsonschema.validate(out, _receipt_schema())
-    assert out["status"] == "partial"
-    assert "unverified_finding" in out["problems"]
-    assert out["epistemic_level"] == "source_inspected_only"
+    assert out["coverage"]["remaining"] == ["z_unused.py"]
+    assert out["problems"] == ["incomplete_coverage"]
+    assert out["epistemic_level"] == "clean_room_replayed"
+    assert set(out["results"]) == {"reads", "stars"}
+    assert all(r["outcome"] in ("guarded", "defect") for r in out["results"].values())

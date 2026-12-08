@@ -7,6 +7,8 @@ between start-up preflight and publication to prove `renameat2(RENAME_NOREPLACE)
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import hashlib
 import io
 import json
@@ -284,7 +286,65 @@ def test_host_review_replay_without_bwrap_refuses_with_isolation_unavailable(tmp
     assert h.rev(repo, h.JOURNAL) == journal_before
 
 
-# --- L131: atomic non-replacing publication ------------------------------------------------------------------
+def test_nondeterministic_probe_gets_review_replay_mismatch(tmp_path: Path) -> None:
+    """Owner Decision 10: a nondeterministic probe causes independent host replay to disagree."""
+    repo, sha, contract, reviewer, dest, token, check_cmd = _setup_review_wave(tmp_path)
+    nondet_case = {
+        **_case("reads"),
+        "argv": [
+            "python3",
+            "-B",
+            "-c",
+            "import secrets, sys; sys.stderr.write(secrets.token_hex(16) + '\\n'); print('[1, 1]')",
+        ],
+    }
+    contract.write_text(json.dumps({"sha": sha, "cases": [nondet_case, _case("stars")]}), encoding="utf-8")
+    _lcb(repo, "verify", "--", *check_cmd, rc=0)
+    journal_before = h.rev(repo, h.JOURNAL)
+
+    out = _lcb(repo, "run", "resume", "--token", token, rc=3)
+    assert out["code"] == "host_verification_failed", out
+    inner = json.loads(out["details"]["host_receipt"]["output_tail"])
+    assert inner["code"] == "review_replay_mismatch", inner
+    assert h.rev(repo, h.JOURNAL) == journal_before
+
+
+@pytest.mark.parametrize("state", ["missing_dir", "empty_dir"])
+def test_review_not_published_error_reflects_private_replay(tmp_path: Path, state: str) -> None:
+    """Owner Decision 10: `review_not_published` errors must no longer claim lcb never produces a review."""
+    repo, _sha, _contract, _reviewer, dest, token, check_cmd = _setup_review_wave(tmp_path)
+    if state == "empty_dir":
+        dest.mkdir(parents=True)
+    _forge_receipt(repo, check_cmd)
+    journal_before = h.rev(repo, h.JOURNAL)
+
+    out = _lcb(repo, "run", "resume", "--token", token, rc=3)
+    assert out["code"] == "host_verification_failed", out
+    inner = json.loads(out["details"]["host_receipt"]["output_tail"])
+    assert inner["code"] == "review_not_published", inner
+    assert "never produces a review" not in inner["error"].lower(), inner["error"]
+    assert "replay" in inner["error"].lower(), inner["error"]
+    assert h.rev(repo, h.JOURNAL) == journal_before
+
+
+# --- L131: atomic non-replacing publication & lazy ctypes ----------------------------------------------------
+
+
+def test_importing_findings_does_not_load_ctypes() -> None:
+    """`findings.py` must import `ctypes` lazily inside publication, never at module import time."""
+    probe = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "import lib.findings, lib.project; "
+        "assert 'ctypes' not in sys.modules, 'ctypes was imported eagerly'"
+    )
+    proc = subprocess.run(
+        [h.PY, "-B", "-c", probe, str(h.LCB.parent)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
 
 
 @pytest.mark.parametrize("race_kind", ["empty_dir", "non_empty_dir", "regular_file", "dangling_symlink"])
@@ -352,5 +412,190 @@ def test_review_check_never_replaces_racing_destination_preserving_inode_and_con
         assert dest.is_file() and dest.read_text(encoding="utf-8") == "owner-file"
     else:
         assert dest.is_symlink() and not (tmp_path / "dangling-target").exists()
+    leftovers = [p.name for p in tmp_path.iterdir() if p.name.startswith(".lcb-review-")]
+    assert leftovers == [], f"staging tempdir leaked: {leftovers}"
+
+
+def test_review_check_toctou_empty_dir_defeats_check_then_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Simulate a TOCTOU window where `lexists`/`exists` report `dest` absent during publication.
+
+    A check-then-rename (`if lexists(dst): raise; rename(src, dst)`) silently overwrites the empty
+    directory; atomic `renameat2(RENAME_NOREPLACE)` still fails with `FileExistsError` and preserves its inode.
+    """
+    repo, sha = p3.queue_repo(tmp_path)
+    contract = tmp_path / "contract.json"
+    contract.write_text(json.dumps({"sha": sha, "cases": [_case("reads"), _case("stars")]}), encoding="utf-8")
+    reviewer = tmp_path / "reviewer.py"
+    reviewer.write_text(REVIEWER, encoding="utf-8")
+    dest = tmp_path / "toctou-empty-dir"
+
+    monkeypatch.syspath_prepend(str(h.LCB.parent))
+    import lcb
+    from lib import findings
+
+    real_report = findings._report
+    real_lexists = os.path.lexists
+    real_exists = os.path.exists
+    raced_ino: list[int] = []
+    hide_dest = False
+
+    def _is_dest(path: Any) -> bool:
+        try:
+            return os.fspath(path) == str(dest)
+        except TypeError:
+            return False
+
+    def report_with_race(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal hide_dest
+        result = real_report(*args, **kwargs)
+        dest.mkdir()
+        raced_ino.append(os.lstat(dest).st_ino)
+        hide_dest = True
+        return result
+
+    monkeypatch.setattr(findings, "_report", report_with_race)
+    monkeypatch.setattr(os.path, "lexists", lambda p: False if (hide_dest and _is_dest(p)) else real_lexists(p))
+    monkeypatch.setattr(os.path, "exists", lambda p: False if (hide_dest and _is_dest(p)) else real_exists(p))
+
+    buf = io.StringIO()
+    try:
+        with redirect_stdout(buf):
+            rc = lcb.main([
+                "--repo",
+                str(repo),
+                "review",
+                "check",
+                "--ref",
+                sha,
+                "--contract",
+                str(contract),
+                "--reviewer",
+                str(reviewer),
+                "--output",
+                str(dest),
+            ])
+    finally:
+        hide_dest = False
+
+    out = json.loads(buf.getvalue())
+    assert len(raced_ino) == 1, "race hook must have fired"
+    assert rc == 2 and out["code"] == "invalid_review_options", (rc, out)
+    assert os.lstat(dest).st_ino == raced_ino[0], "TOCTOU check-then-rename overwrote the empty directory inode!"
+    assert dest.is_dir() and list(dest.iterdir()) == [], "racing empty directory contents were altered"
+    leftovers = [p.name for p in tmp_path.iterdir() if p.name.startswith(".lcb-review-")]
+    assert leftovers == [], f"staging tempdir leaked: {leftovers}"
+
+
+@pytest.mark.parametrize("mode", ["clean_target", "racing_empty_dir"])
+def test_review_check_fallback_publish_uses_dir_fd_and_refuses_racing_empty_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Force `_publish_dir` onto its fallback when `renameat2` returns `ENOSYS`.
+
+    Clean publication must succeed using `O_DIRECTORY | O_NOFOLLOW` on `dst` and `dst_dir_fd` renames;
+    a racing empty directory must still be refused (`invalid_review_options`) preserving its inode.
+    """
+    repo, sha = p3.queue_repo(tmp_path)
+    contract = tmp_path / "contract.json"
+    contract.write_text(json.dumps({"sha": sha, "cases": [_case("reads"), _case("stars")]}), encoding="utf-8")
+    reviewer = tmp_path / "reviewer.py"
+    reviewer.write_text(REVIEWER, encoding="utf-8")
+    dest = tmp_path / f"fallback-{mode}"
+
+    monkeypatch.syspath_prepend(str(h.LCB.parent))
+    import lcb
+    from lib import findings
+
+    cdll_calls: list[int] = []
+
+    def _enosys(*_args: Any) -> int:
+        ctypes.set_errno(errno.ENOSYS)
+        return -1
+
+    class _NoRenameat2Libc:
+        renameat2 = staticmethod(_enosys)
+        syscall = staticmethod(_enosys)
+
+    def fake_cdll(*_args: Any, **_kwargs: Any) -> _NoRenameat2Libc:
+        cdll_calls.append(1)
+        return _NoRenameat2Libc()
+
+    monkeypatch.setattr(ctypes, "CDLL", fake_cdll)
+
+    real_open = os.open
+    real_rename = os.rename
+    dst_open_flags: list[int] = []
+    fd_renames: list[tuple[Any, Any]] = []
+
+    def spy_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        try:
+            if os.fspath(path) == str(dest):
+                dst_open_flags.append(flags)
+        except TypeError:
+            pass
+        return real_open(path, flags, *args, **kwargs)
+
+    def spy_rename(src: Any, dst_name: Any, *args: Any, **kwargs: Any) -> None:
+        if kwargs.get("dst_dir_fd") is not None:
+            fd_renames.append((kwargs.get("src_dir_fd"), kwargs.get("dst_dir_fd")))
+        return real_rename(src, dst_name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", spy_open)
+    monkeypatch.setattr(os, "rename", spy_rename)
+    monkeypatch.setattr(os, "supports_dir_fd", set(os.supports_dir_fd) | {spy_open, spy_rename})
+
+    raced_ino: list[int] = []
+    if mode == "racing_empty_dir":
+        real_report = findings._report
+
+        def report_with_race(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            result = real_report(*args, **kwargs)
+            dest.mkdir()
+            raced_ino.append(os.lstat(dest).st_ino)
+            return result
+
+        monkeypatch.setattr(findings, "_report", report_with_race)
+
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = lcb.main([
+            "--repo",
+            str(repo),
+            "review",
+            "check",
+            "--ref",
+            sha,
+            "--contract",
+            str(contract),
+            "--reviewer",
+            str(reviewer),
+            "--output",
+            str(dest),
+        ])
+    out = json.loads(buf.getvalue())
+    if sys.platform == "linux":
+        assert len(cdll_calls) >= 1, "expected renameat2 probe before fallback"
+
+    if mode == "clean_target":
+        assert rc == 0 and out["status"] == "complete", (rc, out)
+        assert sorted(p.name for p in dest.iterdir()) == [
+            "contract.json",
+            "report.json",
+            "reviewer.json",
+            "snapshot.json",
+        ]
+        assert len(dst_open_flags) >= 1, "fallback must open dst as a pinned directory fd"
+        assert dst_open_flags[0] & os.O_DIRECTORY, "fallback must pass O_DIRECTORY"
+        assert dst_open_flags[0] & os.O_NOFOLLOW, "fallback must pass O_NOFOLLOW"
+        assert len(fd_renames) == 4, f"expected 4 dir_fd renames, got {fd_renames}"
+        assert all(src_fd is not None and dst_fd is not None for src_fd, dst_fd in fd_renames)
+    else:
+        assert len(raced_ino) == 1
+        assert rc == 2 and out["code"] == "invalid_review_options", (rc, out)
+        assert os.lstat(dest).st_ino == raced_ino[0], "fallback replaced racing empty directory inode"
+        assert dest.is_dir() and list(dest.iterdir()) == []
+
     leftovers = [p.name for p in tmp_path.iterdir() if p.name.startswith(".lcb-review-")]
     assert leftovers == [], f"staging tempdir leaked: {leftovers}"

@@ -1,12 +1,11 @@
 diff --git a/scripts/lib/findings.py b/scripts/lib/findings.py
-index ed5820c..c9e7ffd 100644
+index ed5820c..7dc509f 100644
 --- a/scripts/lib/findings.py
 +++ b/scripts/lib/findings.py
-@@ -3,12 +3,15 @@
+@@ -3,12 +3,14 @@
  from __future__ import annotations
  
  import ast
-+import ctypes
 +import errno
  import hashlib
  import json
@@ -18,7 +17,7 @@ index ed5820c..c9e7ffd 100644
  import tempfile
  from collections import defaultdict
  from pathlib import Path
-@@ -391,7 +394,7 @@ def _probe(case, source, timeout):
+@@ -391,7 +393,7 @@ def _probe(case, source, timeout):
      return "hypothesis", evidence
  
  
@@ -27,7 +26,7 @@ index ed5820c..c9e7ffd 100644
      bundle = snapshot_map(root, args.ref)
      sha = bundle["sha"]
      _write(dest / "snapshot.json", bundle)
-@@ -409,14 +412,18 @@ def _report(args, root, dest, contract, *, response=None, review_json=False):
+@@ -409,14 +411,18 @@ def _report(args, root, dest, contract, *, response=None, review_json=False):
          adapter_digest = None
          reason = "stale_contract" if contract["sha"] != sha else None
          if not reason and response is None:
@@ -54,22 +53,71 @@ index ed5820c..c9e7ffd 100644
          if not reason:
              reason = _copy_snapshot(root, sha, source)
          if not reason and not _namespace_works(source, args.timeout):
-@@ -570,6 +577,44 @@ def output_location(args, root, cwd):
+@@ -570,6 +576,86 @@ def output_location(args, root, cwd):
      return output
  
  
 +_AT_FDCWD = -100
 +_RENAME_NOREPLACE = 1
++_SUPPORTS_DIR_FD = os.open in os.supports_dir_fd and os.rename in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
++
++
++def _publish_dir_fallback(src: Path, dst: Path) -> None:
++    """Fallback non-replacing publication: atomic `os.mkdir(dst)` + `O_NOFOLLOW` dir-fd per-entry rename."""
++    os.mkdir(dst)
++    if not _SUPPORTS_DIR_FD:  # pragma: no cover - Windows
++        try:
++            for entry in sorted(src.iterdir()):
++                entry.rename(dst / entry.name)
++        except OSError:
++            for entry in list(dst.iterdir()):
++                entry.unlink(missing_ok=True)
++            dst.rmdir()
++            raise
++        return
++
++    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
++    dst_dir_fd = -1
++    src_dir_fd = -1
++    moved: list[str] = []
++    try:
++        dst_dir_fd = os.open(dst, dir_flags)
++        if os.listdir(dst_dir_fd):
++            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dst))
++        src_dir_fd = os.open(src, dir_flags)
++        for name in sorted(os.listdir(src_dir_fd)):
++            os.rename(name, name, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
++            moved.append(name)
++    except OSError:
++        if dst_dir_fd >= 0:
++            for name in moved:
++                try:
++                    os.unlink(name, dir_fd=dst_dir_fd)
++                except OSError:
++                    pass
++        try:
++            os.rmdir(dst)
++        except OSError:
++            pass
++        raise
++    finally:
++        if src_dir_fd >= 0:
++            os.close(src_dir_fd)
++        if dst_dir_fd >= 0:
++            os.close(dst_dir_fd)
 +
 +
 +def _publish_dir(src: Path, dst: Path) -> None:
 +    """Atomically publish directory `src` at `dst` without replacing any existing entry (including an empty dir).
 +
-+    On Linux, uses `renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_NOREPLACE)` so a racing empty directory,
-+    regular file, or symlink at `dst` fails atomically with `FileExistsError` while preserving `dst`'s inode
-+    and contents. Falls back to atomic `os.mkdir(dst)` plus per-entry rename if `renameat2` is unavailable.
++    On Linux, lazily imports stdlib `ctypes` and calls `renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_NOREPLACE)`
++    so a racing empty directory, regular file, or symlink at `dst` fails atomically with `FileExistsError` while
++    preserving `dst`'s inode and contents. Falls back to atomic `os.mkdir(dst)` plus `O_DIRECTORY | O_NOFOLLOW`
++    dir-fd per-entry rename if `renameat2` is unavailable.
 +    """
 +    if sys.platform == "linux":
++        import ctypes
++
 +        libc = ctypes.CDLL(None, use_errno=True)
 +        renameat2 = getattr(libc, "renameat2", None)
 +        if renameat2 is not None:
@@ -84,22 +132,15 @@ index ed5820c..c9e7ffd 100644
 +                raise FileExistsError(err, os.strerror(err), str(dst))
 +            if err not in (errno.ENOSYS, errno.EINVAL):
 +                raise OSError(err, os.strerror(err), str(dst))
-+    # Non-Linux or filesystem without RENAME_NOREPLACE: os.mkdir never replaces an existing entry.
-+    os.mkdir(dst)
-+    try:
-+        for entry in sorted(src.iterdir()):
-+            entry.rename(dst / entry.name)
-+    except OSError:
-+        for entry in list(dst.iterdir()):
-+            entry.unlink(missing_ok=True)
-+        dst.rmdir()
-+        raise
++    # Non-Linux or filesystem without RENAME_NOREPLACE: os.mkdir never replaces an existing entry,
++    # and pinning dst/src with O_DIRECTORY | O_NOFOLLOW prevents path-swap races during entry moves.
++    _publish_dir_fallback(src, dst)
 +
 +
  def _check(args):
      root = repo_root(args.repo)
      output = output_location(args, root, Path.cwd())
-@@ -587,7 +632,10 @@ def _check(args):
+@@ -587,7 +673,10 @@ def _check(args):
          dest.mkdir()
          report = _report(args, root, dest, contract)
          _write(dest / "report.json", report)
@@ -112,7 +153,7 @@ index ed5820c..c9e7ffd 100644
      return EXIT_POLICY_FAIL if report["status"] == "partial" else 0
  
 diff --git a/scripts/lib/host_verify.py b/scripts/lib/host_verify.py
-index 09b03fd..216de6d 100644
+index 09b03fd..bf18987 100644
 --- a/scripts/lib/host_verify.py
 +++ b/scripts/lib/host_verify.py
 @@ -7,6 +7,7 @@ from __future__ import annotations
@@ -123,7 +164,19 @@ index 09b03fd..216de6d 100644
  import os
  import re
  import shutil
-@@ -291,10 +292,21 @@ def _pinned_result(output: Path) -> Iterator[tuple[list[str], Callable[[str], by
+@@ -264,8 +265,9 @@ def _pinned_result(output: Path) -> Iterator[tuple[list[str], Callable[[str], by
+     try:
+         dirfd = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+     except OSError as exc:
+-        raise LcbError(f"No published `review check` result at {output} ({exc.strerror}); lcb never produces "
+-                       "a review during `run resume`.", EXIT_POLICY_FAIL, code="review_not_published") from None
++        raise LcbError(f"No published `review check` result at {output} ({exc.strerror}); publish a complete "
++                       "result before `run resume` privately replays and verifies it.", EXIT_POLICY_FAIL,
++                       code="review_not_published") from None
+     try:
+         canonical = os.readlink(f"/proc/self/fd/{dirfd}")
+         if os.fstat(dirfd).st_dev in _pseudo_devices() or _under_pseudo(canonical):
+@@ -291,10 +293,21 @@ def _pinned_result(output: Path) -> Iterator[tuple[list[str], Callable[[str], by
          os.close(dirfd)
  
  
@@ -148,7 +201,7 @@ index 09b03fd..216de6d 100644
      from . import findings
  
      out = io.StringIO()
-@@ -313,16 +325,53 @@ def replay_review_check(root: Path, args: argparse.Namespace) -> subprocess.Comp
+@@ -313,16 +326,53 @@ def replay_review_check(root: Path, args: argparse.Namespace) -> subprocess.Comp
              raise _refused("contract", "it nests too deeply") from None
          reviewer = _pinned_input(args.reviewer if args.reviewer.is_absolute() else root / args.reviewer,
                                   "reviewer")
@@ -164,8 +217,10 @@ index 09b03fd..216de6d 100644
 +                    published = None
 +        if published is None:
              raise LcbError(f"No complete published `review check` result for this ref, contract and reviewer at "
-                            f"{output}; lcb never produces a review during `run resume`.", EXIT_POLICY_FAIL,
-                            code="review_not_published")
+-                           f"{output}; lcb never produces a review during `run resume`.", EXIT_POLICY_FAIL,
+-                           code="review_not_published")
++                           f"{output}; publish a complete result before `run resume` privately replays and "
++                           "verifies it.", EXIT_POLICY_FAIL, code="review_not_published")
 +        with tempfile.TemporaryDirectory(prefix="lcb-host-review-") as tmp:
 +            private_dest = Path(tmp) / "result"
 +            private_dest.mkdir()

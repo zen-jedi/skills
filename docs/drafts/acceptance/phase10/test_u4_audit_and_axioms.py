@@ -402,3 +402,105 @@ def test_ground_assumptions_explicit_paths_errors_and_default_omission(tmp_path:
     outside.write_text("import unittest.mock\n", encoding="utf-8")
     rc_esc, out_esc = h.lcb(repo, "ground", "--assumptions", "../outside.py")
     assert rc_esc == 3 and out_esc["code"] == "path_escapes_repo", out_esc
+
+
+def test_ground_assumptions_refuses_in_repo_symlink_pointing_outside(tmp_path: Path) -> None:
+    outside = tmp_path / "outside_secret.py"
+    outside.write_text("import unittest.mock\nfrom unittest.mock import MagicMock\nMagicMock()\n", encoding="utf-8")
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "test_outside.py").write_text("import pytest\npytest.xfail('leak')\n", encoding="utf-8")
+
+    repo, _ = _setup_repo(tmp_path, {"tests/test_plain.py": BASE_PYTEST})
+    (repo / "tests" / "test_escape_link.py").symlink_to(outside)
+    (repo / "tests" / "escape_dir").symlink_to(outside_dir)
+
+    # Explicit in-repo symlink pointing outside repo must fail closed with path_escapes_repo.
+    rc_file, out_file = h.lcb(repo, "ground", "--assumptions", "tests/test_escape_link.py")
+    assert rc_file == 3 and out_file["code"] == "path_escapes_repo", out_file
+
+    rc_dir_link, out_dir_link = h.lcb(repo, "ground", "--assumptions", "tests/escape_dir")
+    assert rc_dir_link == 3 and out_dir_link["code"] == "path_escapes_repo", out_dir_link
+
+    # Scanning the parent directory must skip symlinks without following them outside the repo.
+    rc_dir, out_dir = h.lcb(repo, "ground", "--assumptions", "tests")
+    assert rc_dir == 0 and out_dir["ok"] is True, out_dir
+    jsonschema.validate(out_dir, _ground_schema())
+    fp = out_dir["assumption_footprint"]
+    assert "tests/test_plain.py" in fp["scanned_files"], fp
+    assert "tests/test_escape_link.py" not in fp["scanned_files"], fp
+    assert all("outside" not in p for p in fp["scanned_files"]), fp
+    assert fp["total"] == 0 and fp["occurrences"] == [], fp
+    assert {"path": "tests/test_escape_link.py", "reason": "symlink"} in fp["not_scanned"], fp
+    assert {"path": "tests/escape_dir", "reason": "symlink"} in fp["not_scanned"], fp
+
+
+def test_ground_assumptions_does_not_follow_in_repo_symlink(tmp_path: Path) -> None:
+    real_test = (
+        "from unittest.mock import MagicMock\n\n\n"
+        "def test_real():\n"
+        "    assert MagicMock()\n"
+    )
+    repo, _ = _setup_repo(tmp_path, {"tests/test_real.py": real_test})
+    (repo / "tests" / "test_alias.py").symlink_to("test_real.py")
+    (repo / "tests" / "dir_link").symlink_to(".")
+
+    # Explicit in-repo file symlink is recorded in not_scanned and never followed.
+    rc_link, out_link = h.lcb(repo, "ground", "--assumptions", "tests/test_alias.py")
+    assert rc_link == 0 and out_link["ok"] is True, out_link
+    jsonschema.validate(out_link, _ground_schema())
+    fp_link = out_link["assumption_footprint"]
+    assert fp_link["scanned_files"] == [], fp_link
+    assert fp_link["total"] == 0 and fp_link["occurrences"] == [], fp_link
+    assert fp_link["not_scanned"] == [{"path": "tests/test_alias.py", "reason": "symlink"}], fp_link
+
+    # Explicit path traversing an in-repo directory symlink is also never followed.
+    rc_sub, out_sub = h.lcb(repo, "ground", "--assumptions", "tests/dir_link/test_real.py")
+    assert rc_sub == 0 and out_sub["ok"] is True, out_sub
+    fp_sub = out_sub["assumption_footprint"]
+    assert fp_sub["scanned_files"] == [], fp_sub
+    assert fp_sub["total"] == 0 and fp_sub["occurrences"] == [], fp_sub
+    assert fp_sub["not_scanned"] == [{"path": "tests/dir_link/test_real.py", "reason": "symlink"}], fp_sub
+
+    # Directory scan scans only regular files once and records symlinks in not_scanned.
+    rc_dir, out_dir = h.lcb(repo, "ground", "--assumptions", "tests")
+    assert rc_dir == 0 and out_dir["ok"] is True, out_dir
+    fp_dir = out_dir["assumption_footprint"]
+    assert "tests/test_real.py" in fp_dir["scanned_files"], fp_dir
+    assert "tests/test_alias.py" not in fp_dir["scanned_files"], fp_dir
+    assert all("dir_link" not in p for p in fp_dir["scanned_files"]), fp_dir
+    assert fp_dir["counts"] == {"mock": 2, "monkeypatch": 0, "skip": 0, "xfail": 0}, fp_dir
+    assert {"path": "tests/test_alias.py", "reason": "symlink"} in fp_dir["not_scanned"], fp_dir
+    assert {"path": "tests/dir_link", "reason": "symlink"} in fp_dir["not_scanned"], fp_dir
+
+
+def test_ground_assumptions_default_scan_handles_tracked_symlinked_test_files_safely(tmp_path: Path) -> None:
+    outside = tmp_path / "outside_tracked.py"
+    outside.write_text(
+        "import pytest\n\n@pytest.mark.xfail(reason='outside')\ndef test_ext():\n    assert False\n",
+        encoding="utf-8",
+    )
+    mock_test = "import unittest.mock\n\n\ndef test_mock():\n    assert True\n"
+    repo, _ = _setup_repo(tmp_path, {"tests/test_plain.py": BASE_PYTEST, "tests/test_with_mock.py": mock_test})
+    (repo / "tests" / "test_tracked_in_link.py").symlink_to("test_with_mock.py")
+    (repo / "tests" / "test_tracked_out_link.py").symlink_to(outside)
+    h.commit_all(repo, "track symlinked test files")
+
+    ls_out = h.git(repo, "ls-files", "-s", "tests/test_tracked_in_link.py", "tests/test_tracked_out_link.py").stdout
+    assert ls_out.count("120000 ") == 2, ls_out
+
+    # Default repository-wide scan must not crash, must not follow either symlink, and must never read outside.
+    rc, out = h.lcb(repo, "ground", "--assumptions")
+    assert rc == 0 and out["ok"] is True, out
+    jsonschema.validate(out, _ground_schema())
+    fp = out["assumption_footprint"]
+    assert {"tests/test_plain.py", "tests/test_with_mock.py"}.issubset(fp["scanned_files"]), fp
+    assert "tests/test_tracked_in_link.py" not in fp["scanned_files"], fp
+    assert "tests/test_tracked_out_link.py" not in fp["scanned_files"], fp
+    assert fp["counts"] == {"mock": 1, "monkeypatch": 0, "skip": 0, "xfail": 0}, fp
+    assert all(
+        item["path"] not in {"tests/test_tracked_in_link.py", "tests/test_tracked_out_link.py"}
+        for item in fp["occurrences"]
+    ), fp
+    assert {"path": "tests/test_tracked_in_link.py", "reason": "symlink"} in fp["not_scanned"], fp
+    assert {"path": "tests/test_tracked_out_link.py", "reason": "symlink"} in fp["not_scanned"], fp

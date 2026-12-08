@@ -331,3 +331,12 @@ Compact audit key: `P0-4` = Closed in Phases 0–4 (`35`); `P5-8` = Closed in Ph
   - **F3 (Low):** `scripts/lib/project_spec.py:211-212` runs `require_safe_git_config(AUTHORITY)` before verifying `git_dirs(AUTHORITY) == (AUTHORITY, .git, .git)`, leaking exit 3 `foreign_git_dir` (naming the enclosing linked worktree) instead of `approval_invalid` when `AUTHORITY/.git` is an empty directory inside an unrecorded linked worktree.
   - **F4 (Info):** `scripts/lib/release.py:138-146` omits `base_ok = False` on a non-root `base` (`len(base_info) != 1`), so `project_seed.files()` still runs (still fail-closed exit 3 `partial`, pins already verified); plus two frozen-test coverage gaps for U2 raw `\r` tag line (`approval.py:260`) and U3 simultaneous `"error"`+`exit`+`raw` (`project_cli.py:70`).
 - **Not re-run dynamically in this triage doc:** live harness sessions (Claude Code, OpenCode, Gemini, ZCode), old `cb63057` probe scripts (`/var/tmp/lcb-followups-triage-jYyHGlXY/`), or timing races. Unchanged code paths carry forward the verified prior observations alongside fresh `aa3f783` source verification.
+
+---
+
+## Phase 10 Freeze FOLLOWUPS Transfer Lines (New — NOT counted in the 196-line `aa3f783` sum above)
+
+Prepared from the two deferred Round-2 review nits (`/var/tmp/lcb-phase10-inputs/claude-review-b200527.md:137,142`) for the owner to append to `docs/FOLLOWUPS.md` at Phase 10 freeze (matching Phase 9's `L181` transfer pattern):
+
+- `2026-12-08 Phase 10 freeze (P10.U4 review nit, from docs/drafts/phase10/followups-triage.md): scripts/lib/weakened_tests.py _DELEGATE_CALLERS covers unittest.TestCase sequence/container/multiline equality delegates (L178), leaving assertIsInstance, _baseAssertEqual, and fail uncovered; overriding those currently only produces a conservative false trivial_check.`
+- `2026-12-08 Phase 10 freeze (P10.U6 review nit, from docs/drafts/phase10/followups-triage.md): scripts/lib/host_verify.py replay_review_check verifies reviewer.json identity through adapter_sha256 against pinned reviewer bytes (other reviewer.json metadata fields are not separately diffed), and private host replay roughly doubles review-wave verification runtime.`
