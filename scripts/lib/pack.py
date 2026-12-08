@@ -1219,6 +1219,10 @@ def _collect_pack_entries(
     if (root / pytest_probe).is_file():
         _add(pytest_probe, 0o644)
 
+    observer = "profiles/cli-json-v1/observer.py"
+    if (root / observer).is_file():
+        _add(observer, 0o644)
+
     profile = "profiles/records-cli-v1"
     if (root / profile).is_dir():
         for name in (

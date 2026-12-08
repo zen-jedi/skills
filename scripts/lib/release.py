@@ -99,7 +99,87 @@ def _finish(args, root, report, previous):
     return EXIT_POLICY_FAIL if report["problems"] else 0
 
 
+def _accept_spec(args):
+    from . import project_cli, project_spec, schema_check
+    from .git_ops import read_argument_file
+
+    root = repo_root(args.repo)
+    sha = _resolve(root, args.ref)
+    spec, request, approval = project_spec.read(args.spec, approved=True, repo=args.repo)
+    if args.seed is not None:
+        raise LcbError("This profile has deterministic cases", EXIT_CLI_ERROR, code="invalid_project_seed")
+    previous = None
+    if args.receipt:
+        raw = read_argument_file(args.receipt, what="release receipt", code="invalid_release_receipt")
+        try:
+            previous = schema_check.load_json(raw.encode())
+            if not isinstance(previous, dict) or not isinstance(previous.get("results"), dict):
+                raise ValueError("missing results")
+        except ValueError as exc:
+            raise LcbError("Invalid release receipt", EXIT_CLI_ERROR, code="invalid_release_receipt") from exc
+    base = project.project_base(root)
+    digests, _, pin_problems = project_cli.verify_pins(approval["authority_commit"], seed=True)
+    report = _base(
+        root, sha, route="project", checker_files=[p for p in project_cli.checker_paths(seed=True) if p.name in digests]
+    )
+    if digests:
+        report["checker_files"] = digests
+        report["checker_sha256"] = _digest(digests)
+    report.update(project_spec.access_report())
+    report["approval_evidence"] = {k: approval[k] for k in ("tag_object", "authority_commit")}
+    report["inputs"] = {"profile": spec["profile"], "base": base, "approval": project_spec.identity(approval),
+                        "spec_id": request["id"]}
+    rc = 0
+    report["replay"] = ["project", "accept", "--spec", str(args.spec.resolve()), "--ref", sha]
+    base_ok = bool(base) and run_git(root, ["merge-base", "--is-ancestor", base, sha]).returncode == 0
+    if not base_ok:
+        report["problems"].append("unrelated_project_base")
+    else:
+        base_info = run_git(root, ["rev-list", "--parents", "-n1", base], check=True).stdout.split()
+        if len(base_info) != 1:
+            report["problems"].append("unrelated_project_base")
+    if pin_problems:
+        rc = 5
+        report["observation"] = project_cli.failure("infrastructure_error", pin_problems[0])[0]
+        report["problems"].extend(pin_problems)
+        report["problems"].append("incomplete_oracle")
+    elif base_ok:
+        from . import project_seed
+
+        for name, contents in project_seed.files(spec, approval).items():
+            if name == spec["entrypoint"]:
+                continue
+            oid = run_git(root, ["hash-object", "--stdin"], stdin=contents, check=True).stdout.strip()
+            expected = f"100644 blob {oid}\t{name}\n"
+            for rev in (base, sha):
+                if run_git(root, ["ls-tree", rev, "--", name], check=True).stdout != expected:
+                    report["problems"].append("protected_input_changed:" + name)
+                    break
+    if not report["problems"]:
+        verified = {}
+        observed, rc = project_cli.check(root, sha, spec, approval, seed=True, checker_hashes=verified)
+        if verified:
+            report["checker_files"] = verified
+            report["checker_sha256"] = _digest(verified)
+        report["observation"] = observed
+        if observed["status"] != "green":
+            report["problems"].append(observed.get("reason", "behavior_mismatch"))
+        for claim, check in zip(spec["claims"], observed["checks"], strict=False):
+            report["results"][claim["id"]] = {
+                "requirement_sha256": _digest(claim), "evidence_sha256": _digest(check),
+                "outcome": "passed" if check["passed"] else "failed",
+            }
+        if set(report["results"]) != {c["id"] for c in spec["claims"]}:
+            report["problems"].append("incomplete_oracle")
+    if project.project_base(root) != base:
+        report["problems"].append("project_base_moved")
+    verdict = _finish(args, root, report, previous)
+    return 5 if rc == 5 else verdict
+
+
 def _accept(args):
+    if getattr(args, "spec", None):
+        return _accept_spec(args)
     root = repo_root(args.repo)
     sha = _resolve(root, args.ref)
     previous = _previous(args.receipt)
@@ -287,5 +367,7 @@ def register_accept(actions):
     command.add_argument("--ref", default="HEAD")
     command.add_argument("--receipt", type=Path, help="Recheck a prior receipt")
     command.add_argument("--seed", help="Replay the exact external examples")
-    command.add_argument("--brief", type=Path, help="Owner brief used at initialization")
+    inputs = command.add_mutually_exclusive_group()
+    inputs.add_argument("--spec", type=Path)
+    inputs.add_argument("--brief", type=Path, help="Owner brief used at initialization")
     command.set_defaults(func=_accept)

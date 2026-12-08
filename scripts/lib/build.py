@@ -322,8 +322,6 @@ def _build(args):
 
 
 def _build_or_resume(args):
-    import fcntl
-
     from .coordinator import drive
 
     if (
@@ -338,14 +336,9 @@ def _build_or_resume(args):
     contract = project._requirements(args.brief)
     spec = plan(contract, args.server, args.max_attempts)
     root = Path(args.repo).resolve()
-    if root.exists() and not root.is_dir():
-        raise project._busy("Project target is not a directory")
-    root.mkdir(parents=True, exist_ok=True)
-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with project.locked_target(root):
         dirs = git_dirs(root)
-        if dirs and dirs[0] != root:
+        if dirs and dirs[0] != root:  # an ancestor became a repository after the check under the lock
             raise run._error("nested_project", "Use a dedicated project directory outside another Git repository.")
         ref = f"refs/worktree/lcb-runs/{args.id}"
         if not dirs or not run._ref(root, ref):
@@ -356,8 +349,6 @@ def _build_or_resume(args):
             status = run.transition(argparse.Namespace(repo=root, id=args.id, operation="status"))
             if status["run"]["plan"] != spec or contract_at(root, status["run"]["base_sha"]) != contract:
                 raise run._error("build_inputs_changed", "Resume with the original brief and host options.")
-    finally:
-        os.close(fd)
     return drive(args)
 
 
