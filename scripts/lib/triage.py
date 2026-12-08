@@ -1420,9 +1420,53 @@ def _require_policy_matches_head(root: Path, scope_base_ref: str) -> None:
 
 SCOPE_REL = ".lcb/scope.json"
 DEFAULT_MAX_NONTEST_FILES = 10
+PLAN_LANE_MIN_FILES = 2
+PLAN_LANE_MAX_FILES = 3
 # Lanes whose active scope may be narrowed or released on a clean tree; any other lane value is locked.
 RELEASABLE_LANES = frozenset({"direct", "plan", "wave"})
 _GLOB_CHARS = "*?["
+
+
+def _lane_guidance(lane: str, *, verification_cmd: str | None, root: Path | None = None) -> tuple[bool, list[str]]:
+    """Return `(plan_required, next_steps)` defining the operational contract for `lane`."""
+    from .sandbox import name_lcb_commands, set_hint_root  # local import: sandbox imports this module
+
+    if root is not None:
+        set_hint_root(root)
+    verify_hint = verification_cmd or "<verification_cmd>"
+    if lane == "plan":
+        steps = [
+            "Write a short single-package edit plan in the reply (impacted files, edit order, and "
+            "verification oracle) before editing source files (no multi-wave slicing; plan_required is "
+            "advisory and not enforced by guard.py).",
+            "Keep edits inside .lcb/scope.json (allowed_paths) and pin characterization tests with "
+            "`lcb.py scope lock-tests` if refactoring shared behavior across the planned files.",
+            f"Run `lcb.py verify -- {verify_hint}` and `lcb.py guard --mode cli`, then release on a "
+            "clean tree with `lcb.py scope release`.",
+        ]
+        return True, [name_lcb_commands(step) for step in steps]
+    if lane == "wave":
+        steps = [
+            "Split changes into bounded waves (<=10 non-test files per wave; wave_id=1) and pin "
+            "characterization tests with `lcb.py scope lock-tests` before refactoring.",
+            f"Run `lcb.py verify -- {verify_hint}` and `lcb.py guard --mode cli` before advancing or "
+            "releasing on a clean tree with `lcb.py scope release`.",
+        ]
+        return False, [name_lcb_commands(step) for step in steps]
+    if lane == "stop_for_human":
+        steps = [
+            "Do not edit any files (.lcb/scope.json allowed_paths is empty).",
+            "Report the triggered stop criteria and approval_request.message for human signing (`lcb-approve <id>`).",
+            "Re-run `lcb.py triage --approval <tag>` to lift the stop or `lcb.py scope release --approval <tag>` "
+            "on a clean tree.",
+        ]
+        return False, [name_lcb_commands(step) for step in steps]
+    steps = [
+        "Edit directly within .lcb/scope.json (allowed_paths).",
+        f"Run `lcb.py verify -- {verify_hint}` and `lcb.py guard --mode cli`, then release on a "
+        "clean tree with `lcb.py scope release`.",
+    ]
+    return False, [name_lcb_commands(step) for step in steps]
 
 
 RECORD_FILE = "scope.json"  # inside `git_state_dir(root)`, i.e. `<git-dir>/lcb/scope.json`
@@ -1980,12 +2024,13 @@ def _handle_triage(args: argparse.Namespace) -> int:
     # Select lane. A verified human approval for exactly these targets at this base lifts the stop.
     if hard_stop and approval is None:
         lane = "stop_for_human"
-    elif len(packages) >= 2 or len(impacted_nontest) > 3:
+    elif len(packages) >= 2 or len(impacted_nontest) > PLAN_LANE_MAX_FILES:
         lane = "wave"
-    elif 2 <= len(impacted_nontest) <= 3:
+    elif PLAN_LANE_MIN_FILES <= len(impacted_nontest) <= PLAN_LANE_MAX_FILES:
         lane = "plan"
     else:
         lane = "direct"
+    plan_required, next_steps = _lane_guidance(lane, verification_cmd=verification_cmd, root=root)
 
     # Build allowed_paths for scope.json.
     if lane == "stop_for_human":
@@ -2076,6 +2121,8 @@ def _handle_triage(args: argparse.Namespace) -> int:
         "planned_targets": sorted(planned_targets),
         "base_ref": scope_base_ref,
         "lane": lane,
+        "plan_required": plan_required,
+        "next_steps": next_steps,
         "raw_churn": raw_churn,
         "source_churn": source_churn,
         "hotspot_percentile": hotspot_percentile,
