@@ -1,6 +1,6 @@
 # FOLLOWUPS triage after Phase 9 and PR #24/#25 (`aa3f783`)
 
-Owner review, 8 December 2026. Triage baseline: **`zen-jedi/skills @ aa3f783`** (after Phase 9 `9b8ad20..922517f`, PR #24 `7a4f702`, PR #25 `aa3f783`). Numbers below are **exact line numbers (`L<n>`) in `docs/FOLLOWUPS.md` at `aa3f783`** (200 lines total: header `L1–L4`, **196** entries `L5–L200`, counting nested sub-bullet `L130` as its own line to preserve exact continuity with `docs/drafts/phase9/followups-triage.md` at `cb63057`). Every code citation, closure SHA, schema count, and file size below was verified read-only against `aa3f783` and `git log`; unit LOC estimates count implementation and doc lines excluding acceptance tests.
+Owner review, 8 December 2026. Triage baseline: **`zen-jedi/skills @ aa3f783`** (after Phase 9 `9b8ad20..922517f`, PR #24 `7a4f702`, PR #25 `aa3f783`). Numbers below are **exact line numbers (`L<n>`) in `docs/FOLLOWUPS.md` at `aa3f783`** (200 lines total: header `L1–L4`, **195** top-level `- ` entries plus **1** indented continuation sub-bullet `L130` nested under `L129` = **196** body lines `L5–L200`, retaining `L130` in the line-by-line index to preserve exact continuity with `docs/drafts/phase9/followups-triage.md` at `cb63057`). Every code citation, closure SHA, schema count, and file size below was verified read-only against `aa3f783` and `git log`; unit LOC estimates count implementation and doc lines excluding acceptance tests.
 
 **Recommendation for Phase 10 planning (see companion `docs/drafts/phase10/phase-10-outline.md`).**
 1. **Immediate Phase 10 preconditions (all `+0` net lines in `scripts/lib/guard.py`, currently `2,433 / 2,700` lines per `tests/acceptance/phase1/test_u1_shell_module.py:100`):**
@@ -15,9 +15,9 @@ Owner review, 8 December 2026. Triage baseline: **`zen-jedi/skills @ aa3f783`** 
 
 ---
 
-## Executive Summary & Exact Accounting (`L5–L200` = 196 entries, 0 dropped)
+## Executive Summary & Exact Accounting (`L5–L200` = 195 entries + 1 continuation line `L130` = 196 body lines, 0 dropped)
 
-Every line `L5–L200` in `docs/FOLLOWUPS.md` belongs to **exactly one** mutually exclusive primary bucket below:
+Every body line `L5–L200` in `docs/FOLLOWUPS.md` (`195` top-level `- ` entries plus `1` indented continuation sub-bullet `L130` under `L129`) belongs to **exactly one** mutually exclusive primary bucket below:
 
 | Primary Bucket | Sub-bucket | Count | Exact Accounting Role |
 |---|---|---:|---|
@@ -28,12 +28,13 @@ Every line `L5–L200` in `docs/FOLLOWUPS.md` belongs to **exactly one** mutuall
 | **Still Open — 4B: Phase 10 Core-Theme Candidates** | Independent review replay & atomic publication (`L131, L173`), Goldfish scope-free & symlink-safe handoffs (`L34, L36`) | **4** | Section 4B (`open`, Active Queue — `CU-08..CU-09`) |
 | **Still Open — 4C-Queue: Later Phases (11–13) Queue** | Shell hardening, scope lifecycle, locked-test identity, CI install/cap, non-Claude hooks, Git/child env, walks/profile, policy paths, diagnostics, frozen-spec nits | **40** | Section 4C (`open`, Active Queue — `CU-10..CU-21`) |
 | **Still Open — 4C-Limits: Limits / Deferred / Host-External / Env** | Architectural trust/isolation limits (13), scope/policy/git accepted design limits (30), owner-deferred `L161` (1), `git worktree add` env notes `L186–L187` (2) | **46** | Section 4C (`open`, Non-Queue Register) |
-| **Informational / Provenance / Closure & Live-Check Records** | Closure notes (`L100, L130, L153, L170`), human-check / live-probe evidence (`L68, L71, L72, L104, L108, L109, L112, L125, L135, L136, L145, L164, L166, L172`), approval/info records (`L81, L133, L194`) | **21** | Informational / Provenance (`informational/duplicate`) |
-| **Total (`L5–L200`)** | **Zero dropped, zero overlaps** (`+ 4` header lines `L1–L4` = `200` file lines) | **196** | `35 + 21 + 4 + 115 (69 queue + 46 limits) + 21 = 196` |
+| **Informational / Provenance / Closure & Live-Check Records** | Top-level `- ` entries (`20`): closure notes (`L100, L153, L170`), human-check / live-probe evidence (`L68, L71, L72, L104, L108, L109, L112, L125, L135, L136, L145, L164, L166, L172`), approval/info records (`L81, L133, L194`); **plus `1` indented continuation line (`L130` under `L129`)** | **20 + 1** (`21` lines) | Informational / Provenance (`informational/duplicate`) |
+| **Total (`L5–L200`)** | **Zero dropped, zero overlaps** (`195` `- ` entries + `1` continuation line `L130` = `196` body lines; `+ 4` header lines `L1–L4` = `200` file lines) | **195 entries / 196 lines** | Entries: `35 + 21 + 4 + 115 (69 queue + 46 limits) + 20 = 195`; body lines: `195 + 1 (L130) = 196` |
 
 **Cross-check formula:**
-- `closed_p0_p4 (35) + closed_p5_p8 (21) + closed_p9 (4) + open (115 = 69 active queue + 46 limits/deferred/env) + informational_records (21) = 196` (`L5–L200`).
-- Combined closed across all phases: `35 + 21 + 4 = 60` distinct closed entries (plus `4` companion closure-note lines `L100, L130, L153, L170` in Informational).
+- Top-level `- ` entries: `closed_p0_p4 (35) + closed_p5_p8 (21) + closed_p9 (4) + open (115 = 69 active queue + 46 limits/deferred/env) + informational_entries (20) = 195`.
+- Body lines (`L5–L200`): `195` top-level entries + `1` indented continuation line (`L130` under `L129`) = **`196`** (`+ 4` header lines `L1–L4` = `200` total file lines).
+- Combined closed across all phases: `35 + 21 + 4 = 60` distinct closed entries (plus `3` top-level companion closure-note entries `L100, L153, L170` and `1` indented continuation line `L130` in Informational).
 
 ### Delta Reconciliation vs Prior Triage (`cb63057` -> `aa3f783`)
 
@@ -214,9 +215,9 @@ Every active queue line (`25` in 4A + `4` in 4B + `40` in 4C-Queue = **`69` line
 
 ---
 
-## 6. Complete Line-by-Line Index (`L5–L200`, all `196` entries)
+## 6. Complete Line-by-Line Index (`L5–L200`, `195` entries + `1` continuation line `L130` = `196` body lines)
 
-Compact audit key: `P0-4` = Closed in Phases 0–4 (`35`); `P5-8` = Closed in Phases 5–8 (`21`); `P9` = Closed in Phase 9 (`4`); `INFO` = Informational / Provenance / Closure / Live-Check Record (`21`); `4A/CU-xx` = Open Phase 10 Precondition (`25`); `4B/CU-xx` = Open Phase 10 Core Theme (`4`); `4C/CU-xx` = Open Later-Phase Queue (`40`); `4C-LIM` = Open Limit / Deferred / Env (`46`).
+Compact audit key: `P0-4` = Closed in Phases 0–4 (`35`); `P5-8` = Closed in Phases 5–8 (`21`); `P9` = Closed in Phase 9 (`4`); `INFO` = Informational / Provenance / Closure / Live-Check Record (`20` top-level entries + `1` indented continuation line `L130` = `21` lines); `4A/CU-xx` = Open Phase 10 Precondition (`25`); `4B/CU-xx` = Open Phase 10 Core Theme (`4`); `4C/CU-xx` = Open Later-Phase Queue (`40`); `4C-LIM` = Open Limit / Deferred / Env (`46`).
 
 | Line | Bucket | Disposition / Unit / Closing SHA | Line | Bucket | Disposition / Unit / Closing SHA |
 |---:|---|---|---:|---|---|
@@ -323,7 +324,7 @@ Compact audit key: `P0-4` = Closed in Phases 0–4 (`35`); `P5-8` = Closed in Ph
 
 ## Verification Scope & Limits
 
-- **Directly verified on `zen-jedi/skills @ aa3f783` (read-only):** all 200 lines of `docs/FOLLOWUPS.md`, all closing commits across Phases 0–9 via `git log`/`show`, exact `196`-entry accounting (`0` dropped, `0` overlaps), and `file:line` citations across `scripts/lcb.py`, `scripts/lib/*.py`, `profiles/cli-json-v1/observer.py`, `.claude/hooks/stop_check.py`, `adapters/`, `schemas/` (12 files), `skills/` (4 skills), `.github/workflows/ci.yml`, `README.md`, `SUPPORT.md`, and `docs/specs/phase-{2,7,8,9}.md`.
+- **Directly verified on `zen-jedi/skills @ aa3f783` (read-only):** all 200 lines of `docs/FOLLOWUPS.md`, all closing commits across Phases 0–9 via `git log`/`show`, exact `195`-entry + `1` continuation-line (`L130`) = `196` body-line accounting (`0` dropped, `0` overlaps), and `file:line` citations across `scripts/lcb.py`, `scripts/lib/*.py`, `profiles/cli-json-v1/observer.py`, `.claude/hooks/stop_check.py`, `adapters/`, `schemas/` (12 files), `skills/` (4 skills), `.github/workflows/ci.yml`, `README.md`, `SUPPORT.md`, and `docs/specs/phase-{2,7,8,9}.md`.
 - **Independent Phase 9 post-merge audit addendum (`9b8ad20..922517f`, not yet in `docs/FOLLOWUPS.md` — NOT counted in the 196-line total above):** Passed with **0 blocking defects** against frozen `docs/specs/phase-9.md` (`8c1d2fb`), reproducing `220/220` Phase 9 acceptance tests, `2,409/2,409` total tests (`-n 8`, 0 skipped), `ruff`, `validate --strict`, `guard.py = 2,433` lines, Stop hook exit 0, and `19/19` behavioral mutants killed. It surfaced **4 non-blocking findings** (`F1–F4`, all verified directly on `aa3f783` and queued into `CU-04` / `P10.U3` in `phase-10-outline.md`):
   - **F1 (Low–Medium):** `scripts/lib/project_spec.py:70,199-201` reads/parses `schemas/project_spec.schema.json` inside `project_spec.read()` before `verify_pins()` runs in `check`/`init`/`accept`, so a deleted schema exits 1 `internal_error` (with no partial receipt in `accept`) instead of exit 5 `missing_checker:project_spec.schema.json`, and malformed schema JSON misreports exit 2 `invalid_project_spec` instead of exit 5 `observer_pin_mismatch`.
   - **F2 (Low):** `scripts/lib/project_cli.py:110` compiles `*.py` using `if path.is_file():` without `and not path.is_symlink()`, so a committed in-snapshot relative symlink `alias.py -> data.txt` fails with `build_failed`.

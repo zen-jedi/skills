@@ -1,0 +1,356 @@
+"""P10.U6: independent host `review check` replay (L173 / Decision 19) and atomic non-replacing publication (L131).
+
+Every replay case runs through the real `lcb` CLI (`review check`, `verify`, `run start`, `run resume`) with a
+real Bubblewrap namespace. The `L131` race test deterministically creates an empty directory / file / symlink
+between start-up preflight and publication to prove `renameat2(RENAME_NOREPLACE)` never clobbers a racing target.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+from contextlib import redirect_stdout
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "phase6"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "phase3"))
+
+import p3_helpers as p3  # noqa: E402
+import p6_helpers as h  # noqa: E402
+
+NO_RUNNER = (
+    "import sys; sys.path.insert(0, sys.argv.pop(1)); import lcb; from lib import git_ops; "
+    "git_ops.SYSTEM_BIN_PATH = sys.argv.pop(1); sys.exit(lcb.main(sys.argv[1:]))"
+)
+
+REVIEWER = r'''
+import json, sys
+from pathlib import Path
+
+request = json.load(sys.stdin)
+snap = request["snapshot"]
+edges = snap["edges"]
+areas = {a["path"]: a for a in snap["areas"]}
+
+
+def handler_line(component):
+    path, name = component.split("::")
+    lines = Path(path).read_text().splitlines()
+    start = next(i for i, l in enumerate(lines) if l.startswith(f"def {name}("))
+    body = []
+    for i in range(start + 1, len(lines)):
+        if lines[i] and not lines[i].startswith(" "):
+            break
+        body.append(i)
+    guard = [i for i in body if lines[i].strip().startswith("if ") and " in " in lines[i]]
+    update = [i for i in body if "+=" in lines[i]]
+    return path, (guard or update)[0] + 1
+
+
+proposals = []
+for case in request["cases"]:
+    reg = [e for e in edges if e["kind"] == "registers" and e["key"] == case["id"]]
+    if not reg:
+        continue
+    disp = [e for e in edges if e["kind"] == "dispatches" and e["target"] == reg[0]["source"]]
+    hand = [e for e in edges if e["kind"] == "queue_handoff_candidate" and disp and e["target"] == disp[0]["source"]]
+    if not (disp and hand):
+        continue
+    producer = hand[0]["source"].split("::")[0]
+    send = next(e for e in areas[producer]["evidence"] if e["owner"] == hand[0]["source"] and e.get("direction") == "send")
+    path, line = handler_line(case["component"])
+    proposals.append({
+        "case": case["id"],
+        "citations": [f"{producer}:{send['line']}", f"{disp[0]['path']}:{disp[0]['line']}", f"{path}:{line}"],
+        "trace": [hand[0], disp[0], reg[0]],
+    })
+print(json.dumps({"sha": snap["sha"], "proposals": proposals}))
+'''
+
+
+def _case(topic: str) -> dict[str, Any]:
+    return {
+        "id": topic,
+        "contract": "Each distinct event ID changes its stream counter at most once",
+        "cause": f"A redelivered {topic} event reaches its handler again",
+        "component": f"worker.py::record_{topic[:-1]}",
+        "claim": f"Losing one acknowledgement counts a {topic[:-1]} twice",
+        "impact": "The counter overstates distinct events",
+        "argv": ["python3", "-B", "api.py", topic, "evt-7", "2"],
+        "expected": [1, 1],
+        "counterexample": [1, 2],
+        "entry": "api.py::submit",
+    }
+
+
+def _lcb(repo: Path, *args: str, rc: int | None = None) -> dict[str, Any]:
+    proc = subprocess.run(
+        [h.PY, str(h.LCB), "--repo", str(repo), *args],
+        cwd=repo,
+        env=h.clean_env(repo.parent / "home"),
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    out = h.parse(proc)
+    if rc is not None:
+        assert proc.returncode == rc, (proc.returncode, out)
+    out["_rc"] = proc.returncode
+    return out
+
+
+def _forge_receipt(repo: Path, cmd: list[str]) -> None:
+    _lcb(repo, "verify", "--", "true", rc=0)
+    path = repo / ".lcb" / "verify_receipt.json"
+    receipt = json.loads(path.read_text(encoding="utf-8"))
+    forged = {**receipt, "cmd": cmd, "passed": True, "exit_code": 0, "receipt_id": secrets.token_hex(16)}
+    path.write_text(json.dumps(forged, indent=2) + "\n", encoding="utf-8")
+
+
+def _setup_review_wave(
+    tmp_path: Path, *, reviewer_src: str = REVIEWER, contract_sha_override: str | None = None
+) -> tuple[Path, str, Path, Path, Path, str, list[str]]:
+    repo, _ = p3.queue_repo(tmp_path)
+    p3.write(repo, "legacy.rs", "fn main() {}\n")
+    sha = p3.commit_all(repo, "add unanalyzed boundary")
+    contract = tmp_path / "contract.json"
+    contract.write_text(
+        json.dumps({"sha": contract_sha_override or sha, "cases": [_case("reads"), _case("stars")]}),
+        encoding="utf-8",
+    )
+    reviewer = tmp_path / "reviewer.py"
+    reviewer.write_text(reviewer_src, encoding="utf-8")
+    dest = tmp_path / "evidence"
+    check_cmd = [
+        h.PY,
+        str(h.LCB),
+        "--repo",
+        str(repo),
+        "review",
+        "check",
+        "--ref",
+        sha,
+        "--contract",
+        str(contract),
+        "--reviewer",
+        str(reviewer),
+        "--output",
+        str(dest),
+    ]
+    plan = tmp_path / "plan.json"
+    plan.write_text(
+        json.dumps({"goal": "Verify review wave", "mode": "review", "tasks": [{"id": "check", "verify": check_cmd}]}),
+        encoding="utf-8",
+    )
+    _lcb(repo, "run", "start", "--plan", str(plan), rc=0)
+    claimed = _lcb(repo, "run", "resume", "--worker", "reviewer", rc=0)
+    token = claimed["run"]["claim"]["token"]
+    return repo, sha, contract, reviewer, dest, token, check_cmd
+
+
+def _without_bwrap(tmp_path: Path, repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    bins = tmp_path / "git-only-bin"
+    bins.mkdir(exist_ok=True)
+    if not (bins / "git").exists():
+        (bins / "git").symlink_to(shutil.which("git") or "/usr/bin/git")
+    return subprocess.run(
+        [h.PY, "-B", "-c", NO_RUNNER, str(h.LCB.parent), str(bins), "--repo", str(repo), *args],
+        cwd=repo,
+        env=h.clean_env(tmp_path / "home"),
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+
+
+# --- L173: independent host replay during `run resume` -------------------------------------------------------
+
+
+def test_genuine_review_check_wave_integrates_after_independent_host_replay(tmp_path: Path) -> None:
+    repo, sha, contract, reviewer, dest, token, check_cmd = _setup_review_wave(tmp_path)
+    _lcb(repo, "verify", "--", *check_cmd, rc=0)
+    published_before = {p.name: p.read_bytes() for p in dest.iterdir()}
+
+    out = _lcb(repo, "run", "resume", "--token", token, rc=0)
+    assert out["event"] == "integrated" and out["status"] == "accepted", out
+    host = out["host_receipt"]
+    assert host["passed"] is True and host["exit_code"] == 0 and host["head_sha"] == sha
+    replayed_report = json.loads(host["output_tail"])
+    assert replayed_report == json.loads(published_before["report.json"])
+    assert {p.name: p.read_bytes() for p in dest.iterdir()} == published_before, "host replay must not modify --output"
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_reason"),
+    [
+        ("forged_complete_over_stale_contract", "review_replay_mismatch"),
+        ("forged_complete_over_broken_reviewer", "review_replay_mismatch"),
+        ("forged_verdict_flip_defect_to_guarded", "review_replay_mismatch"),
+        ("forged_empty_findings", "review_replay_mismatch"),
+        ("forged_snapshot_drops_unanalyzed_area", "review_replay_mismatch"),
+        ("forged_nan_in_report", "review_replay_mismatch"),
+    ],
+)
+def test_forged_or_tampered_published_review_is_refused_with_zero_journal_mutation(
+    tmp_path: Path, mode: str, expected_reason: str
+) -> None:
+    if mode == "forged_complete_over_stale_contract":
+        repo, sha, contract, reviewer, dest, token, check_cmd = _setup_review_wave(
+            tmp_path, contract_sha_override="0" * 40
+        )
+        dest.mkdir(parents=True)
+        (dest / "contract.json").write_bytes(contract.read_bytes())
+        (dest / "reviewer.json").write_text(
+            json.dumps({"adapter_sha256": hashlib.sha256(reviewer.read_bytes()).hexdigest()}),
+            encoding="utf-8",
+        )
+        (dest / "snapshot.json").write_text(json.dumps({"sha": sha, "areas": [], "edges": []}), encoding="utf-8")
+        (dest / "report.json").write_text(
+            json.dumps({"schema_version": "1.0", "sha": sha, "status": "complete", "problems": [], "findings": []}),
+            encoding="utf-8",
+        )
+    elif mode == "forged_complete_over_broken_reviewer":
+        repo, sha, contract, reviewer, dest, token, check_cmd = _setup_review_wave(
+            tmp_path, reviewer_src="print('{}')\n"
+        )
+        dest.mkdir(parents=True)
+        (dest / "contract.json").write_bytes(contract.read_bytes())
+        (dest / "reviewer.json").write_text(
+            json.dumps({"adapter_sha256": hashlib.sha256(reviewer.read_bytes()).hexdigest()}),
+            encoding="utf-8",
+        )
+        (dest / "snapshot.json").write_text(json.dumps({"sha": sha, "areas": [], "edges": []}), encoding="utf-8")
+        (dest / "report.json").write_text(
+            json.dumps({"schema_version": "1.0", "sha": sha, "status": "complete", "problems": [], "findings": []}),
+            encoding="utf-8",
+        )
+    else:
+        repo, sha, contract, reviewer, dest, token, check_cmd = _setup_review_wave(tmp_path)
+        _lcb(repo, "review", "check", "--ref", sha, "--contract", str(contract), "--reviewer", str(reviewer),
+             "--output", str(dest), rc=0)
+        if mode == "forged_verdict_flip_defect_to_guarded":
+            rep = json.loads((dest / "report.json").read_text(encoding="utf-8"))
+            for finding in rep["findings"]:
+                for case in finding["cases"]:
+                    if case["id"] == "reads":
+                        finding["status"] = "guarded"
+                        case["status"] = "guarded"
+                        case["evidence"]["output"] = [1, 1]
+                        case["evidence"].pop("replay", None)
+            (dest / "report.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+        elif mode == "forged_empty_findings":
+            rep = json.loads((dest / "report.json").read_text(encoding="utf-8"))
+            rep["findings"] = []
+            (dest / "report.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+        elif mode == "forged_snapshot_drops_unanalyzed_area":
+            snap = json.loads((dest / "snapshot.json").read_text(encoding="utf-8"))
+            snap["areas"] = [a for a in snap["areas"] if a["path"] != "legacy.rs"]
+            (dest / "snapshot.json").write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
+        elif mode == "forged_nan_in_report":
+            rep = json.loads((dest / "report.json").read_text(encoding="utf-8"))
+            text = json.dumps(rep).replace('"status": "complete"', '"status": "complete", "extra": NaN', 1)
+            (dest / "report.json").write_text(text, encoding="utf-8")
+
+    _forge_receipt(repo, check_cmd)
+    journal_before = h.rev(repo, h.JOURNAL)
+
+    out = _lcb(repo, "run", "resume", "--token", token, rc=3)
+    assert out["code"] == "host_verification_failed", out
+    tail = out["details"]["host_receipt"]["output_tail"]
+    inner = json.loads(tail)
+    assert inner["code"] == expected_reason, (mode, inner)
+    assert h.rev(repo, h.JOURNAL) == journal_before, "run journal must remain untouched on replay refusal"
+
+
+def test_host_review_replay_without_bwrap_refuses_with_isolation_unavailable(tmp_path: Path) -> None:
+    repo, sha, contract, reviewer, dest, token, check_cmd = _setup_review_wave(tmp_path)
+    _lcb(repo, "verify", "--", *check_cmd, rc=0)
+    journal_before = h.rev(repo, h.JOURNAL)
+
+    proc = _without_bwrap(tmp_path, repo, "run", "resume", "--token", token)
+    out = h.parse(proc)
+    assert proc.returncode == 3 and out.get("code") == "isolation_unavailable", out
+    assert h.rev(repo, h.JOURNAL) == journal_before
+
+
+# --- L131: atomic non-replacing publication ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("race_kind", ["empty_dir", "non_empty_dir", "regular_file", "dangling_symlink"])
+def test_review_check_never_replaces_racing_destination_preserving_inode_and_contents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race_kind: str
+) -> None:
+    """Create a destination at `--output` AFTER start-up lexists() preflight and BEFORE publication.
+    POSIX `rename()` would silently replace an empty directory; atomic `RENAME_NOREPLACE` must refuse."""
+    repo, sha = p3.queue_repo(tmp_path)
+    contract = tmp_path / "contract.json"
+    contract.write_text(json.dumps({"sha": sha, "cases": [_case("reads"), _case("stars")]}), encoding="utf-8")
+    reviewer = tmp_path / "reviewer.py"
+    reviewer.write_text(REVIEWER, encoding="utf-8")
+    dest = tmp_path / "raced-output"
+
+    monkeypatch.syspath_prepend(str(h.LCB.parent))
+    import lcb
+    from lib import findings
+
+    real_report = findings._report
+    raced_ino: list[int] = []
+
+    def report_with_race(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        result = real_report(*args, **kwargs)
+        assert not os.path.lexists(dest)
+        if race_kind == "empty_dir":
+            dest.mkdir()
+        elif race_kind == "non_empty_dir":
+            dest.mkdir()
+            (dest / "keep.txt").write_text("owner-data", encoding="utf-8")
+        elif race_kind == "regular_file":
+            dest.write_text("owner-file", encoding="utf-8")
+        else:
+            dest.symlink_to(tmp_path / "dangling-target")
+        raced_ino.append(os.lstat(dest).st_ino)
+        return result
+
+    monkeypatch.setattr(findings, "_report", report_with_race)
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = lcb.main([
+            "--repo",
+            str(repo),
+            "review",
+            "check",
+            "--ref",
+            sha,
+            "--contract",
+            str(contract),
+            "--reviewer",
+            str(reviewer),
+            "--output",
+            str(dest),
+        ])
+    out = json.loads(buf.getvalue())
+    assert len(raced_ino) == 1, "race hook must have fired"
+    assert rc == 2 and out["code"] == "invalid_review_options", (race_kind, rc, out)
+    assert os.lstat(dest).st_ino == raced_ino[0], f"{race_kind} inode was replaced!"
+    if race_kind == "empty_dir":
+        assert dest.is_dir() and list(dest.iterdir()) == []
+    elif race_kind == "non_empty_dir":
+        assert (dest / "keep.txt").read_text(encoding="utf-8") == "owner-data"
+        assert sorted(p.name for p in dest.iterdir()) == ["keep.txt"]
+    elif race_kind == "regular_file":
+        assert dest.is_file() and dest.read_text(encoding="utf-8") == "owner-file"
+    else:
+        assert dest.is_symlink() and not (tmp_path / "dangling-target").exists()
+    leftovers = [p.name for p in tmp_path.iterdir() if p.name.startswith(".lcb-review-")]
+    assert leftovers == [], f"staging tempdir leaked: {leftovers}"

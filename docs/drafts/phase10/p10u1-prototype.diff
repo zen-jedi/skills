@@ -1,0 +1,561 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 0c20e28..b32a059 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -34,6 +34,44 @@ jobs:
+       - name: Validate
+         run: python scripts/lcb.py --repo . validate --strict --require-skills --builtin-collisions
+ 
++      - name: Ground docs and links
++        env:
++          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
++        run: |
++          python scripts/lcb.py --repo . ground --check-links --docs README.md SUPPORT.md "adapters/**/README.md" "scripts/**/README.md" "skills/**/SKILL.md" "tests/**/README.md" "docs/*.md"
++          if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ]; then
++            RANGE="${BASE_SHA}..HEAD"
++          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
++            RANGE="HEAD~1..HEAD"
++          else
++            RANGE="HEAD"
++          fi
++          python - "$RANGE" <<'PY'
++          import json, subprocess, sys
++          range_arg = sys.argv[1]
++          proc = subprocess.run(
++              [sys.executable, "scripts/lcb.py", "--repo", ".", "ground", "--diff", range_arg, "--check-links"],
++              capture_output=True, text=True, check=False,
++          )
++          if proc.returncode not in (0, 3):
++              sys.stderr.write(proc.stderr or proc.stdout)
++              raise SystemExit(proc.returncode)
++          data = json.loads(proc.stdout)
++          skip_docs = {"docs/FOLLOWUPS.md", "docs/specs/phase-5-support.md"}
++          bad_links = [
++              item for item in data.get("links", [])
++              if not item.get("ok") and item.get("source_file") not in skip_docs
++          ]
++          bad_drift = [
++              item for item in (data.get("diff_drift") or {}).get("stale_mentions", [])
++              if item.get("doc") not in skip_docs and item.get("reason") != "missing_file"
++          ]
++          if bad_links or bad_drift:
++              print(json.dumps({"ok": False, "range": range_arg, "bad_links": bad_links, "bad_drift": bad_drift}, indent=2))
++              raise SystemExit(3)
++          print(json.dumps({"ok": True, "range": range_arg, "links_checked": len(data.get("links", []))}))
++          PY
++
+       - name: Install bubblewrap
+         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap
+ 
+diff --git a/README.md b/README.md
+index a30b128..a791078 100644
+--- a/README.md
++++ b/README.md
+@@ -6,7 +6,7 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
+ 
+ ### Tier Architecture
+ 
+-- **Tier 0 (Bare Host)**: Python 3 stdlib-only CLI ([`scripts/lcb.py`](scripts/lcb.py)), 6 JSON schemas ([`schemas/`](schemas/)), POSIX Git hooks ([`adapters/git-hooks/`](adapters/git-hooks/)), CI workflow ([`adapters/github-actions/lcb-guard.yml`](adapters/github-actions/lcb-guard.yml)), and canonical [`skills/lcb-*/SKILL.md`](skills/). Requires only `python3` (`3.11+`), `git`, and POSIX `sh`.
++- **Tier 0 (Bare Host)**: Python 3 stdlib-only CLI ([`scripts/lcb.py`](scripts/lcb.py)), 12 JSON schemas ([`schemas/`](schemas/)), POSIX Git hooks ([`adapters/git-hooks/`](adapters/git-hooks/)), CI workflow ([`adapters/github-actions/lcb-guard.yml`](adapters/github-actions/lcb-guard.yml)), and canonical [`skills/lcb-*/SKILL.md`](skills/). Requires only `python3` (`3.11+`), `git`, and POSIX `sh`.
+ - **Tier 1 (Portable Goldfish)**: File-mediated `.lcb/goldfish_bundle.json` handoffs and grounded `[file:symbol]` / `[file:line]` verification via `lcb.py ground`. Fails closed (`GOLDFISH_UNAVAILABLE` / `NOT_RUN`) when no fresh-context child spawn exists, and never relies on host instruction exclusion (`#237`).
+ - **Tier 2 (Host Hook Enforcement)**: Thin host-specific wrappers under [`adapters/`](adapters/) backed by Tier 0 `lcb.py guard` (`PreToolUse` / `BeforeTool` / `Stop`). See [`SUPPORT.md`](SUPPORT.md) for live-probed vs `UNVERIFIED` hosts.
+ 
+@@ -23,7 +23,7 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
+ 
+ - **Stdlib-only & zero-fork discipline:** `[scripts/lib/pack.py:_validate_scripts_stdlib_only]` restricts `scripts/**/*.py` to Python stdlib plus internal `lib`/`scripts` imports; `[scripts/lib/pack.py:_validate_adapters_single_source]` forbids `SKILL.md` forks or copied 12-word skill prose anywhere under `adapters/`. `adapters/opencode` adds zero npm dependencies and exposes only `[adapters/opencode/index.mjs:lcbOpenCodePlugin]`.
+ - **Containment, scope locks & hard `<=10` cap:** Target paths must resolve inside the repository root via `[scripts/lib/git_ops.py:realpath_in_repo]`; `[scripts/lib/triage.py:_handle_triage]` routes hard stop-criteria (`missing_oracle`, `mixed_tidy_and_fix`, `public_api_or_migration_seam`, `pre_pmf`) to `stop_for_human` (exit `4`); `[scripts/lib/guard.py:_evaluate_guard]` and `[scripts/lib/guard.py:_check_proposed_write]` cap non-test edits at `<= 10` per wave, protect locked baseline tests and `.lcb/` state, and verify hash-bound receipts (`[scripts/lib/guard.py:_check_verify_receipt]`).
+-- **Fail-closed hooks with narrow external memory exception:** Git hooks (`pre-commit`, `pre-push`) and host `PreToolUse`/`Stop` hooks (`hook-pretool`, `hook-claude-*`, `hook-zcode-*`, `hook-opencode-*`) allow when `.lcb/scope.json` is absent, fail closed when active on bypass attempts or missing verification, and allow external harness memory writes only for structured file edit/patch tools via `[scripts/lib/guard.py:_is_allowed_external_write]` (never in `[scripts/lib/guard.py:_check_run_command]`).
++- **Fail-closed hooks with narrow external memory exception:** Git hooks (`pre-commit`, `pre-push`) and host `PreToolUse`/`Stop` hooks (`hook-pretool`, `hook-claude-*`, `hook-zcode-*`, `hook-opencode-*`) allow when `.lcb/scope.json` is absent, fail closed when active on bypass attempts or missing verification, and allow external harness memory writes only for structured file edit/patch tools via `[scripts/lib/guard.py:_is_allowed_external_write]` (never in `[scripts/lib/shell_guard.py:_check_run_command]`).
+ - **Deterministic verification & packaging:** `[scripts/lib/worktree.py:handle_worktree_remove]` requires clean merged state (`land-check` `ok=True`) and never uses `--force`; `[scripts/lib/pack.py:handle_pack]` enforces strict validation, refuses target overwrites, gates unverified targets behind `--allow-unverified`, and checks output skill SHA-256 parity.
+ 
+ ## Global Side Effects
+@@ -34,12 +34,14 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
+ 
+ ## Skills (`skills/`)
+ 
+-| Skill | Purpose | Body Words | Body Bytes | SHA-256 |
+-|---|---|---:|---:|---|
+-| [`lcb-triage-gate`](skills/lcb-triage-gate/SKILL.md) | Blast-radius triage & hard stop-criteria gate before reads/edits | `276` | `2,152` | `7bb95a44f44a787a00fa9662fa3bcb389a8a76241fbbeaa62aa2d5d203ed82dd` |
+-| [`lcb-characterize-refactor`](skills/lcb-characterize-refactor/SKILL.md) | Pre-refactor characterization pins, test locking, `<=10`-file waves | `372` | `3,036` | `9190d307b2f120ef1ebb22f16916221cc74a87e72bd210d57f906155543146e5` |
+-| [`lcb-state-audit`](skills/lcb-state-audit/SKILL.md) | Replay-verified `[file:line]` multi-handler state audit & fast repro | `351` | `2,747` | `a0aa90171baab57738cf9f0753ae1fae8056572671faa71f9a7a9a3e671cf7f6` |
+-| [`lcb-harness-ratchet`](skills/lcb-harness-ratchet/SKILL.md) | Negative-tested defect sensors, diff-scoped doc drift, `AGENTS.md` ratchet | `288` | `2,160` | `84f8a71ab7c31ddf67fc1082e983af94b8fae1c203ec50d7506a9574a6881629` |
++All `4` canonical skills (`<= 450` words strict; byte budgets and SHA-256 digests are owned by `validate` and `pack_manifest.json`):
++
++| Skill | Purpose |
++|---|---|
++| [`lcb-triage-gate`](skills/lcb-triage-gate/SKILL.md) | Blast-radius triage & hard stop-criteria gate before reads/edits |
++| [`lcb-characterize-refactor`](skills/lcb-characterize-refactor/SKILL.md) | Pre-refactor characterization pins, test locking, `<=10`-file waves |
++| [`lcb-state-audit`](skills/lcb-state-audit/SKILL.md) | Replay-verified `[file:line]` multi-handler state audit & fast repro |
++| [`lcb-harness-ratchet`](skills/lcb-harness-ratchet/SKILL.md) | Negative-tested defect sensors, diff-scoped doc drift, `AGENTS.md` ratchet |
+ 
+ ## Clean-Room Evaluation Summary
+ 
+diff --git a/SUPPORT.md b/SUPPORT.md
+index 24d844e..7450194 100644
+--- a/SUPPORT.md
++++ b/SUPPORT.md
+@@ -56,8 +56,8 @@ Earlier matrices: commit `0be12d3`, `codex/review-stable`. The two unscored prob
+ 
+ | Component | Requirement | Status | Notes |
+ |---|---|---|---|
+-| `scripts/lcb.py` | Python 3.11+ stdlib only, `git` and `ssh-keygen` in `/usr/bin`, `/bin`, `/usr/local/bin` or `/opt/homebrew/bin` (not from `PATH`, except on Windows), POSIX `sh` | Verified | `8` subcommands (`triage`, `scope`, `verify`, `guard`, `ground`, `worktree`, `validate`, `pack`); AST-checked stdlib-only |
+-| `schemas/` | JSON Schema drafts (`6` files) | Verified | Covers `scope`, `triage_result`, `verify_receipt`, `guard_result`, `ground_result`, `pack_manifest` |
++| `scripts/lcb.py` | Python 3.11+ stdlib only, `git` and `ssh-keygen` in `/usr/bin`, `/bin`, `/usr/local/bin` or `/opt/homebrew/bin` (not from `PATH`, except on Windows), POSIX `sh` | Verified | `13` subcommands (`triage`, `scope`, `verify`, `guard`, `ground`, `worktree`, `validate`, `pack`, `goldfish`, `sandbox-profile`, `run`, `review`, `project`); AST-checked stdlib-only |
++| `schemas/` | JSON Schema drafts (`12` files) | Verified | Covers `goldfish_bundle`, `ground_result`, `guard_result`, `pack_manifest`, `policy`, `project_spec`, `release_receipt`, `review_finding`, `run`, `scope`, `triage_result`, `verify_receipt` |
+ | `adapters/git-hooks/` | POSIX `sh` (`pre-commit`, `pre-push`) | Verified | Delegates to `scripts/lcb.py guard --mode pre-commit\|pre-push`; tested with real `git commit` / `git push` hooks |
+ | `adapters/github-actions/` | GitHub Actions workflow (`lcb-guard.yml`) | Static / CI Stub | Runs `guard --mode ci --base-ref <base> --run-verify` with `scripts/` taken from the base commit, then `ground --diff ... --check-links`. Authoritative only when the workflow itself cannot be changed by the pull request (see note 7) |
+ | Reproducible `bare.zip` | `lcb.py pack --target bare --format zip` | Verified | `23` files; byte-reproducible (`mtime=0`, `1980-01-01` zip timestamps); archive SHA-256 recorded in [`docs/EVAL_REPORT.md`](docs/EVAL_REPORT.md) |
+diff --git a/adapters/claude/README.md b/adapters/claude/README.md
+index 3ba55e8..116f6ac 100644
+--- a/adapters/claude/README.md
++++ b/adapters/claude/README.md
+@@ -65,4 +65,4 @@ What the profile does:
+ - Hooks, `triage`, `scope`, `run` and `project` run git outside the sandbox (or may: `run drive` and `project build` from a host shell), so they refuse a repository whose local or worktree git config has a key that can make git run a program (`core.fsmonitor`, `filter.*`, `diff.*.textconv`, `core.sshCommand`, `include.path`, ...): the CLI exits 3 `unsafe_git_config`, hooks deny and Stop blocks, each naming the `git config --unset-all` a human runs. `run` and `project` also refuse a foreign git dir (`foreign_git_dir`) before their first other git call; `project init` and `project build` on a directory with no `.git` skip both checks, so a new project can still be created. Every git call lcb makes also forces `core.fsmonitor=false` and `core.hooksPath=/dev/null`. See `scripts/lib/README.md` for the allowlist.
+ - Git reads refs through `<git-dir>/commondir` whatever `GIT_COMMON_DIR` says, so a `commondir` in the main `.git`, or a linked worktree's that does not name the main git dir, is refused before lcb's first git call and again after its last: the CLI exits 3 `unexpected_commondir`, hooks deny and Stop blocks with a reason that starts `unexpected_commondir:`, telling a human to inspect and remove the file.
+ - Every git process lcb starts gets `GIT_GRAFT_FILE=/dev/null`, over any value the caller set, so a planted `<git-dir>/info/grafts` changes no parent lcb sees (`verify_commands` and `ci_commands` do not get it). A `shallow` file in the git dir or the common dir is refused at the same points as `commondir`, except in `guard --mode ci`: the CLI exits 3 `unexpected_shallow`, hooks deny and Stop blocks with a reason that starts `unexpected_shallow:`. A clone that really is shallow needs `git fetch --unshallow`; otherwise a human removes the file.
+-- The hooks (`hook-claude-*`) take the repository from `$CLAUDE_PROJECT_DIR`, which Claude Code sets for hooks; the payload's `cwd` only resolves relative paths, so a repository the agent creates below the project root (a nested `.git`) is never where lcb runs git. Start Claude Code at the repository root: started in a subdirectory, the agent could `git init` that directory itself. When the project directory is in no repository but the working directory is in one that uses lcb (`.lcb-policy.json` or `.lcb/` at its top), the hooks deny and block (`project_not_a_repo`).
++- The hooks (`hook-claude-*`) take the repository from `$CLAUDE_PROJECT_DIR`, which Claude Code sets for hooks; the payload's `cwd` only resolves relative paths, so a repository the agent creates below the project root (a nested `.git`) is never where lcb runs git. Start Claude Code at the repository root: started in a subdirectory, the agent could `git init` that directory itself. When `$CLAUDE_PROJECT_DIR` lies below a directory managed by lcb (holding `.lcb-policy.json`, `.lcb/`, or `.git/lcb`), every PreToolUse call denies and Stop blocks (`project_below_lcb_root`), naming the root directory to restart Claude Code in. When the project directory is in no repository but the working directory is in one that uses lcb (`.lcb-policy.json` or `.lcb/` at its top), the hooks deny and block (`project_not_a_repo`).
+diff --git a/scripts/lib/README.md b/scripts/lib/README.md
+index 8860433..eab120a 100644
+--- a/scripts/lib/README.md
++++ b/scripts/lib/README.md
+@@ -20,8 +20,8 @@
+   - `[scripts/lib/ci_guard.py:_evaluate_ci_policy]` is what `guard --mode ci` runs after the scope/cap report: the base commit and its policy (`[scripts/lib/ci_guard.py:_ci_base]`), changed-path violations, approvals, and with `--run-verify` the `ci_commands` oracle and the locked-test checks (details under "CI mode enforces the policy" below). It also owns the oracle-run helpers `verify` shares (`[scripts/lib/ci_guard.py:_fresh_pycache]`, `[scripts/lib/ci_guard.py:_pycache_argv]`, `[scripts/lib/ci_guard.py:_sourceless_bytecode]`) and `[scripts/lib/ci_guard.py:_resolve_commit_sha]`, which `guard.py` imports back; the module never imports `guard.py`.
+ - **Committed policy (`policy.py`):**
+   - `[scripts/lib/policy.py:read_policy_at]` reads `.lcb-policy.json` from a git ref (never the working tree) via `ls-tree`/`cat-file`, returns `None` when the ref has no policy or `HEAD` is unborn (legacy mode), raises `invalid_base_ref` for any other unresolvable ref and `invalid_policy` (exit 3) for malformed content. `[scripts/lib/policy.py:validate_policy]` is the stdlib mirror of `schemas/policy.schema.json`. `[scripts/lib/policy.py:policy_ref]` picks the active scope's `base_ref`, else `HEAD`. `[scripts/lib/policy.py:protected_write_reason]` denies the policy file itself and `protected_paths` matches (wildcard targets both ways; directory targets via their tracked files). `[scripts/lib/policy.py:relative_target_may_hit]` and `[scripts/lib/policy.py:inline_write_regex]` cover shell writes after a dynamic `cd` and inline-script writes (`open(..., 'w')`, `writeFileSync`, `Path(...).write_text`).
+-  - **Oracle from policy (`policy.py`, `guard.py`, `junit.py`, `triage.py`):** `[scripts/lib/policy.py:require_verify_command]` raises `verify_command_not_allowed` (exit 3) unless the argv (or `shlex`-split string) starts with one of the policy's `verify_commands` prefixes token for token (`[scripts/lib/policy.py:verify_command_allowed]`); without a policy every command is allowed. `[scripts/lib/guard.py:_handle_verify]` checks before running anything and writes no receipt on refusal; the policy comes from `[scripts/lib/policy.py:policy_ref]` of the active scope. `[scripts/lib/triage.py:_handle_triage]` checks the effective `verification_cmd` (given or carried over) against the policies at the new scope's `base_ref` and at `HEAD`, `--dry-run` included. With or without a policy, `[scripts/lib/junit.py:is_pytest_command]` recognizes `pytest`, `py.test` and `<python> [-flags] -m pytest`, each also under `uv run [uv options] [--]`, and `uv run [uv options] -m pytest` (`[scripts/lib/junit.py:uv_run_command]` skips uv's global options before `run` and its run options after it, values in every form uv takes; an option it does not know, `--script`, `uvx`, `tox` and other wrappers are not recognised); `[scripts/lib/guard.py:_handle_verify]` puts `--junitxml=<path>` (`[scripts/lib/junit.py:report_args]`) into the pytest part of the argv with `[scripts/lib/junit.py:with_pytest_flags]` (after the command's own options, before a `--` that ends pytest's options, never among uv's) for a fresh file from `[scripts/lib/junit.py:fresh_report_path]` (a new temp directory outside the repository, removed afterwards; `TMPDIR` inside the repo exits 2 with `invalid_tmpdir`) and records `[scripts/lib/junit.py:executed_tests]` (sum of `tests - skipped` over all suites; pytest reports every xfail as skipped) as the receipt's `tests_executed`. Stdout is not read for the count, so a printed fake summary line changes nothing. A missing or unparsable report (`-p no:junitxml`, deleted or rewritten at exit; reports containing a DTD are refused) gives `tests_executed: null`, `test_report_error`, `passed: false` and exit 3. A pytest run that exits 0 with 0 executed tests or without a usable report exits 3 with `empty_oracle`. The receipt's `cmd` is the argv as given, without lcb's flag. `guard --mode ci --run-verify` counts with the same `junit.py` functions. `[scripts/lib/junit.py:is_unittest_command]` recognizes `<python> [-flags] -m unittest ...` (any interpreter path, also under `uv run`) and `uv run -m unittest`; for those `[scripts/lib/junit.py:unittest_tests_ran]` takes `tests_executed` as the smallest count among all `Ran N tests in ...s` lines on stdout and stderr minus the largest `skipped=` and the largest `expected failures=` value on any of its `OK (...)`/`FAILED (...)` result lines, floored at 0 (`null` without a `Ran` line), so a "Ran 0" wins over a fake nonzero line printed beside it (an `atexit` hook, a swapped `sys.stderr`) and a fake larger `skipped=` only lowers the count. Python 3.11 exits 0 after "Ran 0 tests" (3.12+ exits 5) and every Python exits 0 when all tests are skipped, so a unittest run that exits 0 with 0 executed tests or without any summary line is an `empty_oracle` (exit 3, `passed: false`) in `verify` and `verify_failed` ("executed no test (empty oracle)") under `--run-verify`. This is a best-effort, fail-closed check, not a count the run cannot forge (unlike pytest's lcb-owned JUnit report): code in the run can still hide the real summary and print a fake one with a nonzero count, and that count reaches the receipt, run's `completed[].verification` and ci's `tests_executed`. Other runners record `tests_executed: null`. Under a policy `verify` sets `PYTEST_ADDOPTS`/`PYTEST_PLUGINS` empty in the command's environment (empty, not removed: `uv run` fills unset variables from `--env-file`/`UV_ENV_FILE`) and lists those that were set in the receipt's `env_removed`.
+-  - **CI mode enforces the policy (`guard.py`, `ci_guard.py`, `junit.py`):** in `ci` mode `[scripts/lib/guard.py:_handle_guard]` runs the scope/cap report and then `[scripts/lib/ci_guard.py:_evaluate_ci_policy]`. `[scripts/lib/ci_guard.py:_ci_base]` takes the policy from `--base-ref` (else `HEAD~1`; no base is legacy mode) and adds `base_ref_not_ancestor` when that commit is not an ancestor of `HEAD`. `[scripts/lib/ci_guard.py:_ci_changed_paths]` lists paths with plumbing `diff-tree -r --no-renames` (ignores `diff.*` config; a rename names both sides; deletions, mode-only changes and file-to-symlink swaps are listed) plus uncommitted tracked edits (untracked leftovers are not changes), and `[scripts/lib/ci_guard.py:_ci_policy_violations]` reports `policy_modified`, `locked_test_modified` and `protected_path_modified` against the base policy. `[scripts/lib/approval.py:apply_ci_approval]` then adds `approval_request` (`id`, `message`) when `policy_modified`, `protected_path_modified` or `weakened_test` is reported; the id (`[scripts/lib/approval.py:ci_approval_id]`) is the SHA-256 of the resolved base commit and, for each path behind those codes, its tree entry at `HEAD` (`<mode> <object id>` from `ls-tree`, `[scripts/lib/approval.py:head_entries]`) or `deleted`, so another base, a later edit, a deletion, a rename, an exec-bit or symlink change needs a new signature. `[scripts/lib/approval.py:find_ci_approval]` checks every annotated tag under `refs/tags` whose subject carries the id with `verify_approval` against the base policy's `approvers` (never the change's own policy); the first that verifies drops exactly those three codes and is reported as `approval` (`tag`, `id`, `tag_object`, `paths`), tags that carry the id but fail are listed in `approval_rejected` (`tag`, `reason`), and no tag waives anything while an approvable path has uncommitted changes. Tags are read before the first `ci_commands` entry. `--run-verify` (ci only, else exit 2 `invalid_argument`) replaces the local receipt check when the base has a policy: `[scripts/lib/ci_guard.py:_run_ci_commands]` runs every `ci_commands` entry with `PYTEST_ADDOPTS`/`PYTEST_PLUGINS` empty and puts `[scripts/lib/junit.py:ci_report_args]` into the pytest part of pytest runs (`[scripts/lib/junit.py:with_pytest_flags]`, `uv run` included) (fresh JUnit report, `junit_family=xunit1`, empty `--junit-prefix`, `--rootdir=<repo>`, `-p lcb_ci_probe_<random>`; after the command's own options, so config `addopts` cannot override them). A non-zero exit, an unusable report or zero executed tests (pytest, or unittest's summary line) is `verify_failed`. `[scripts/lib/ci_guard.py:_expected_locked_tests]` lists, with `ast` on the base commit's blobs (`[scripts/lib/ci_guard.py:_static_tests]`: top-level functions matching `python_functions`, such methods of classes matching `python_classes` without `__init__`, no fixtures or `__test__ = False`), the tests of each base file matching `locked_tests` and the base commit's `python_files`, with its `python_classes`/`python_functions` (`[scripts/lib/junit.py:base_pytest_patterns]`: the repository root's `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini`, `setup.cfg`, in pytest 9's precedence order, parsed like pytest's `iniconfig`/`getini`, defaults when unset; a config it cannot read is `locked_tests_not_run` with `path: null`; matching mirrors pytest's `fnmatch_ex` and prefix-or-glob rules in `[scripts/lib/junit.py:pytest_file_matches]`/`[scripts/lib/junit.py:pytest_name_matches]`); a file with none listed (unparsable, a symlink, unittest classes not named `Test*`, inherited or assigned tests) is still checked and needs one executed test from it (`[scripts/lib/ci_guard.py:_executed_in_file]`, `[scripts/lib/junit.py:split_node_id]`), unless the base copy sets module-level `__test__ = False` (`[scripts/lib/ci_guard.py:_module_disables_collection]`). Everything the guard reads from git, this list included, is read before the first `ci_commands` entry runs and no git call follows it (from then on the change's code controls the checkout and `.git`); every git call the guard makes runs with `GIT_NO_REPLACE_OBJECTS=1`, which `ci_commands` do not inherit. The probe (`[scripts/lib/junit.py:write_probe]`, a module with a random name per run, loaded from a temp dir put on `PYTHONPATH`, so no module in the change can be imported in its place; a `conftest.py`, test module or `-p` plugin from the change runs in the same process and can still find and imitate it) records the node ids pytest reported and those whose call phase ran unskipped, with a nonce written into its source (`[scripts/lib/junit.py:read_probe]` rejects output without it); node ids come from pytest's reports, which the stock `record_xml_attribute` fixture cannot rewrite the way it rewrites JUnit `file`/`classname`/`name`. `[scripts/lib/ci_guard.py:_locked_test_violations]` reports `locked_tests_not_run` (with `missing_tests`) for a locked file when any of its tests never reached a report (deselected), when none ran per both the probe and the JUnit report (`[scripts/lib/junit.py:case_is_test]`), or when the probe left no output (`python -I/-E` ignores `PYTHONPATH`; use `-P`). A policy with `locked_tests` and no pytest `ci_commands` entry is `locked_tests_not_run` too. The report adds `policy_ref`, `ci_commands` (per-command `exit_code`, `tests_executed`) and `tests_executed`; legacy repos report `ci_commands: {skipped: no_policy}`.
++  - **Oracle from policy (`policy.py`, `guard.py`, `junit.py`, `triage.py`):** `[scripts/lib/policy.py:require_verify_command]` raises `verify_command_not_allowed` (exit 3) unless argv starts with a policy `verify_commands` prefix token-for-token (`[scripts/lib/policy.py:verify_command_allowed]`; without a policy any command is allowed). `[scripts/lib/guard.py:_handle_verify]` checks against `[scripts/lib/policy.py:policy_ref]` before running and writes no receipt on refusal; `[scripts/lib/triage.py:_handle_triage]` checks the effective `verification_cmd` at `base_ref` and `HEAD`, `--dry-run` included. `[scripts/lib/junit.py:is_pytest_command]` recognizes `pytest`, `py.test`, and `<python> [-flags] -m pytest`, including under `uv run` (`[scripts/lib/junit.py:uv_run_command]` skips known uv options; unknown options, `--script`, `uvx`, and `tox` are unrecognized). `[scripts/lib/guard.py:_handle_verify]` injects `--junitxml=<path>` (`[scripts/lib/junit.py:report_args]`, `[scripts/lib/junit.py:with_pytest_flags]`, `[scripts/lib/junit.py:fresh_report_path]` outside the repo; in-repo `TMPDIR` exits 2 `invalid_tmpdir`) and records `[scripts/lib/junit.py:executed_tests]` (`tests - skipped`; stdout is ignored). Missing/unparsable/DTD reports give `tests_executed: null`, `test_report_error`, `passed: false`, exit 3; exit 0 with 0 executed tests exits 3 `empty_oracle`. The receipt records original `cmd` without injected flags; `guard --mode ci --run-verify` shares `junit.py`. `[scripts/lib/junit.py:is_unittest_command]` recognizes `<python> [-flags] -m unittest` and `uv run -m unittest`; `[scripts/lib/junit.py:unittest_tests_ran]` computes `min(Ran N) - max(skipped) - max(expected failures)` floored at 0 (best-effort fail-closed, not unforgeable like pytest's JUnit file), exiting 3 `empty_oracle` (or `verify_failed` in CI) on 0 executed tests. Other runners record `tests_executed: null`. Under a policy, `verify` sets `PYTEST_ADDOPTS`/`PYTEST_PLUGINS` empty (preventing `uv run` env-file backfill) and records removed names in `env_removed`.
++  - **CI mode enforces the policy (`guard.py`, `ci_guard.py`, `junit.py`):** `[scripts/lib/guard.py:_handle_guard]` runs scope/cap checks then `[scripts/lib/ci_guard.py:_evaluate_ci_policy]`. `[scripts/lib/ci_guard.py:_ci_base]` reads the policy from `--base-ref` (else `HEAD~1`; none is legacy mode) and reports `base_ref_not_ancestor` if not an ancestor of `HEAD`. `[scripts/lib/ci_guard.py:_ci_changed_paths]` lists `diff-tree -r --no-renames` paths plus uncommitted tracked edits; `[scripts/lib/ci_guard.py:_ci_policy_violations]` emits `policy_modified`, `locked_test_modified`, and `protected_path_modified`. `[scripts/lib/approval.py:apply_ci_approval]` adds `approval_request` (`[scripts/lib/approval.py:ci_approval_id]` hashes base SHA and `[scripts/lib/approval.py:head_entries]` mode/object IDs or `deleted`) for `policy_modified`, `protected_path_modified`, and `weakened_test`. `[scripts/lib/approval.py:find_ci_approval]` checks matching annotated tags under `refs/tags` against base `approvers` before `ci_commands` run (recording `approval` or `approval_rejected`; uncommitted edits block waivers). `--run-verify` (ci-only, else exit 2 `invalid_argument`) runs `ci_commands` via `[scripts/lib/ci_guard.py:_run_ci_commands]` with empty `PYTEST_ADDOPTS`/`PYTEST_PLUGINS` and injects `[scripts/lib/junit.py:ci_report_args]` via `[scripts/lib/junit.py:with_pytest_flags]` (`xunit1`, empty prefix, `--rootdir`, random probe plugin). `[scripts/lib/ci_guard.py:_expected_locked_tests]` collects base tests with AST (`[scripts/lib/ci_guard.py:_static_tests]`) matching `locked_tests` and base pytest config (`[scripts/lib/junit.py:base_pytest_patterns]`, `[scripts/lib/junit.py:pytest_file_matches]`, `[scripts/lib/junit.py:pytest_name_matches]`); files without static matches still need one executed test (`[scripts/lib/ci_guard.py:_executed_in_file]`, `[scripts/lib/junit.py:split_node_id]`) unless `[scripts/lib/ci_guard.py:_module_disables_collection]` holds. All git reads finish before `ci_commands` run (with `GIT_NO_REPLACE_OBJECTS=1`, not inherited). The nonce-guarded probe (`[scripts/lib/junit.py:write_probe]`, `[scripts/lib/junit.py:read_probe]`) records reported and executed node IDs; `[scripts/lib/ci_guard.py:_locked_test_violations]` reports `locked_tests_not_run` if any expected test is missing, unexecuted per probe/JUnit (`[scripts/lib/junit.py:case_is_test]`), probe output is absent, or no pytest `ci_commands` entry exists. Report includes `policy_ref`, `ci_commands`, and `tests_executed`.
+   - **Weakened tests (`weakened_tests.py`, `guard.py`, `ci_guard.py`, `approval.py`):** `guard` compares each test function of a changed Python test file with its copy at the base and reports `weakened_test` when the test was deleted, has fewer checks, has a trivially true check in place of a real one, or gained a skip or xfail marker. `[scripts/lib/weakened_tests.py:audit_change]` reads only the changed files `is_test_path` accepts: the base copy and the new one (the index for `pre-commit`, `HEAD` for `pre-push`, for `ci` both `HEAD` and `HEAD` with the uncommitted tracked edits from the working tree, the working tree otherwise, named in `test_audit.snapshot`) with one `ls-tree`/`ls-files -s` and one `cat-file --batch`; it counts syntax, not what pytest runs; `[scripts/lib/weakened_tests.py:collect_tests]` lists functions named `test*` at the top level or in a class and counts their checks (`assert`, calls whose name starts with `assert`, `pytest.raises`/`warns`/`deprecated_call`), the trivially true ones (`[scripts/lib/weakened_tests.py:trivially_true]`: a truthy constant expression, a non-empty display without `*`/`**`, or `x is x` with one bare name; and unittest's own methods, called on `self` with their basic signature in a class whose bases are all unittest's `TestCase` (`[scripts/lib/weakened_tests.py:_stock_class]`) when the file does not redefine them (`[scripts/lib/weakened_tests.py:_file_names]`): `assertTrue` of those, `assertFalse` of a falsy constant, and `assertIs` or an equality method in `[scripts/lib/weakened_tests.py:EQUALITY_METHODS]` whose stock implementation passes on two literal arguments (`[scripts/lib/weakened_tests.py:_stock_passes]`); `x == x` is not, since a NaN fails it) and the skip/xfail markers that reach them (module `pytestmark` and skip calls, class decorators and `pytestmark`, the function's decorators and skip calls); `[scripts/lib/weakened_tests.py:compare]` pairs a base test with the same name in the same file, else with a new test of the same body or name (same file first), and calls the rest deleted. Under a scope `[scripts/lib/guard.py:_evaluate_guard]` compares against the scope's `base_ref` and leaves out `locked_test_paths`; in `ci` mode `[scripts/lib/ci_guard.py:_evaluate_ci_policy]` compares against `--base-ref` (else `HEAD~1`), leaves out the base policy's `locked_tests`, and lets a signed `lcb-approve` tag waive `weakened_test` like a protected path (the request also binds the file a weakened test moved to). Other test files, and Python copies that do not parse, are listed in `test_audit.not_checked`. A copy that nests deeper than guard's process can turn into a tree or walk (a `RecursionError`, from `ast.parse` or the walk; the parser's own stack overflow, which `compile()` shares, is a copy that does not parse) stops guard with exit 3 `test_audit_failed` instead of passing unread.
+     Stop replies for `test_audit_failed` (all four adapters exit 0):
+ 
+@@ -40,14 +40,14 @@
+   - **No false blocks; every deny says what to do next (`guard.py`, `shell_guard.py`, `git_ops.py`, `goldfish.py`):** under an active scope (any lane but `stop_for_human`) `[scripts/lib/guard.py:_check_proposed_write]` lets writes to the repo-root `QUIRKS.md` through and does not count it toward the cap; the path is checked after symlink resolution, so a `QUIRKS.md` symlink is checked as its target, and `[scripts/lib/guard.py:_is_quirks_log]` refuses a `QUIRKS.md` that is a hard link or not a regular file. Protected, policy, locked-test and `.lcb/` checks run first. `[scripts/lib/guard.py:_evaluate_guard]` does not report a regular-file `QUIRKS.md` as `out_of_scope` or count it toward `nontest_file_cap_exceeded`. `[scripts/lib/git_ops.py:is_tool_cache_file]` marks files inside `__pycache__/` (`*.pyc` directly inside only), `.pytest_cache/`, `.ruff_cache/` and `.mypy_cache/`; untracked ones are left out of `[scripts/lib/git_ops.py:compute_tree_hash]` (so `verify` does not see them as tree mutation and receipts stay fresh) and of `[scripts/lib/guard.py:_collect_working_changes]`; tracked files there always count. Every hook deny reason ends with `Next: <action>` (`[scripts/lib/shell_guard.py:_with_next]`; emitters add a generic hint through `[scripts/lib/guard.py:_deny_reason]`), stop-hook blocks name one action per violation code (`[scripts/lib/guard.py:_stop_reason]`), and an unexpected error in any hook mode denies or blocks with a `Next:` hint (`[scripts/lib/guard.py:_hook_failure]`) instead of exiting 1, which harnesses treat as allow. `[scripts/lib/goldfish.py:register_subparsers]` registers `goldfish pack` (`[scripts/lib/goldfish.py:_handle_goldfish_pack]`): it needs an active scope (else exit 2 `missing_scope`) and writes `.lcb/goldfish_bundle.json` (`schemas/goldfish_bundle.schema.json`, `additionalProperties: false`) with `base_ref`, `head_sha`, `tree_hash`, `diff_paths` (committed since `base_ref`, staged, unstaged and untracked, without `.lcb/` and untracked caches), the scope's structured fields, a receipt summary without `output_tail`/`cwd`, and the `QUIRKS.md` path (not its text); it reads no environment and copies no free text. It writes atomically into a real `.lcb/` directory and replaces a symlink at the bundle path rather than following it.
+   - **Scope state survives deletion and replacement (`triage.py`, `guard.py`, `shell_guard.py`, `git_ops.py`):** under a policy, a writing `triage` (and `scope lock-tests`) writes `.lcb/scope.json` and an exact copy at `<git-dir>/lcb/scope.json` (`[scripts/lib/git_ops.py:git_state_dir]`, from `git rev-parse --absolute-git-dir`, so per worktree) through `[scripts/lib/triage.py:write_scope]`; a legacy triage clears any record. `[scripts/lib/triage.py:scope_state]` reads both with `[scripts/lib/git_ops.py:read_regular_file]` (no symlink, FIFO, directory or hard link; never blocks): while the record exists, `.lcb` that is not a real directory, or a scope file that is missing, unreadable, a symlink or differs byte for byte, and an unusable record (a symlink, garbage, a hard link, or a record directory without its file), make the active scope a `stop_for_human` copy of the recorded scope with `allowed_paths: []` and a `tampered` reason (`[scripts/lib/triage.py:_stopped_copy]`). A sandbox placeholder (`[scripts/lib/git_ops.py:is_sandbox_placeholder]`) at `<git-dir>/lcb` reads as no record and, without a record, one at `.lcb/scope.json` as no scope (`[scripts/lib/triage.py:_read_record]`, `[scripts/lib/triage.py:_read_legacy_scope]`, which reads `{}` for any other non-regular file without opening it); under a record a placeholder scope file is still a missing one. Without a record, an empty `.lcb/scope.json` reads as no scope: on the host, Claude Code's Linux sandbox leaves an empty file there while a sandboxed command runs. This requires a successful zero-byte read from a regular file with one link whose device and inode still match the path after the read. Emptying an unrecorded scope on the host therefore lifts it. Emptying a recorded scope stops the run as tampering. `[scripts/lib/triage.py:read_active_scope]`, the hooks (`[scripts/lib/guard.py:_active_guard_scope]`, also when `.lcb/scope.json` is absent) and `[scripts/lib/guard.py:_evaluate_guard]` (violation `scope_state_tampered`) all use it, so every PreToolUse mode denies writes and every Stop mode blocks with a `Next:` naming `lcb.py scope release --approval <tag>` and the recorded request's id with a `tampered` marker (`[scripts/lib/triage.py:tamper_next_step]`, `[scripts/lib/approval.py:scope_request_id]`: a tag signed for the original stop cannot release a tampered one); `scope show` adds `tampered`, and for any `stop_for_human` scope `approval_request` (the recorded stop's own request, which the stop hints name; a bare `triage --dry-run` can differ in stop criteria). `triage` exits 3 `scope_locked`, `scope lock-tests` and an unapproved `scope release` exit 4 `scope_state_tampered`; `scope release --approval` verifies against the recorded request, unlinks a symlinked `.lcb` itself, and clears the record last (`[scripts/lib/triage.py:clear_scope_record]`). `[scripts/lib/git_ops.py:write_state_file]` writes `.lcb/*` and the record atomically through `O_NOFOLLOW` directory descriptors and refuses (`invalid_path`, exit 3) a symlink or non-file at any component, and `verify --receipt`/`scope lock-tests --scope` write only under `.lcb/` (exit 2 `invalid_path`); `verify` refuses a symlinked receipt before running the command. Under any active scope the shell guard denies removing, moving or replacing LCB state: `[scripts/lib/shell_guard.py:_hits_lcb_state]` matches a target as written, with its parent resolved, fully resolved, and by inode, and for removals (`rm`, `rmdir`, `unlink`, `shred`, `mv`, destructive `find` start points) also any directory above the state (`rm -rf .git`, `find . -delete`); `ln` (destination; a hard link's sources too), `rsync`, `find -fprint` and `{a,b}` brace expansions (`[scripts/lib/shell_guard.py:_brace_expand]`) are write targets; every `git clean`, `git stash -u/-a`, `git worktree remove/move`, `git init`, `git config core.bare/core.worktree` (`[scripts/lib/shell_guard.py:_git_state_denial]`), `xargs`/`parallel` with a removing or copying command, destructive `find -L`, removal operands built from `$`/`` ` ``/`~`, archive extraction (`[scripts/lib/shell_guard.py:_archive_destination]`) or a recursive copy into a directory above the state, and writes inside the git dir (`[scripts/lib/shell_guard.py:_hits_git_dir]`) are denied (`[scripts/lib/shell_guard.py:_lcb_state_segment_denial]`); wrappers (`env`, `nice`, `timeout`, `sudo`, `eval`, `<shell> -c`, ...) are checked as their inner command (`[scripts/lib/shell_guard.py:_unwrap_command]`); and a command that names `.lcb`, or the git dir together with `lcb` (`[scripts/lib/shell_guard.py:_mentions_lcb_state]`: `$GIT_DIR`, `rev-parse --git-dir`, the absolute path), must only read (`[scripts/lib/shell_guard.py:_command_is_read_only]`: no `$(...)`, assignments or file redirects; plain readers, non-destructive `find`, read-only git without `-c`, or `lcb.py`). `adapters/opencode/index.mjs` runs the guard when `.lcb-policy.json` (at the nearest `.git` above), `.lcb/scope.json` or `<git-dir>/lcb` exists. Deleting both the scope file and the record with names the guard cannot see (a script, split strings) still lifts the lock; see the phase-0 known limits.
+ - **Claude Code sandbox profile (`sandbox.py`):**
+-  - `[scripts/lib/sandbox.py:register_subparsers]` registers `sandbox-profile --harness claude`; `[scripts/lib/sandbox.py:build_profile]` returns the `settings` object (`sandbox.enabled`, `allowUnsandboxedCommands: false`, `failIfUnavailable: true`, `excludedCommands` = `python3 <abs lcb.py> --repo <abs root> triage *`, `... scope *`, `... run start *` and `... run resume *`, in that order (`run drive`, `run status` and `project` stay sandboxed), and `permissions.deny`). Every deny path comes from the policy at `HEAD` (`[scripts/lib/policy.py:read_policy_at]`), never the working tree: one `Edit(./<glob>)` per `protected_paths` and `locked_tests` entry (`[scripts/lib/sandbox.py:_policy_rules]`; a literal path also gets `<path>/**`, as `_matches_glob` matches below it). The Linux sandbox enforces only directory and exact-path rules, so for each glob entry (`[scripts/lib/sandbox.py:is_policy_glob]`: not `dir/`, `dir/**`, `**` or a path without `*?[`) `[scripts/lib/sandbox.py:_expand_globs]` also adds `Edit(./<path>)` for every path tracked at `HEAD` (`ls-tree -r`, symlinks included; never the index or working tree) that `_matches_glob(<path>, <glob as written>)` matches (the hooks' matcher, so `db/*/` covers files under `db/<x>/`), except paths with `*?[]()\` or a control character, which Claude Code would read as a pattern, and names that are not UTF-8 (decoded to U+FFFD), which a rule would misname; those go to `unexpanded`. `sandbox-profile` prints `warnings` next to `settings` (`[scripts/lib/sandbox.py:build_profile_and_warnings]`): one `glob_not_enforced_by_sandbox` entry per (`policy_key`, `pattern`), sorted, with sorted `expanded`/`unexpanded` lists and a message saying that later or untracked matching files are covered only by the permission parser and CI (and `no tracked file` when nothing matches); `[]` without globs. The deny list also has `.lcb-policy.json`, `.lcb/scope.json`, `<git-dir>/lcb/**` (`Edit(//<abs>/**)` when the git dir is outside the repo, e.g. a linked worktree) and the code the excluded commands and plugin hooks run unsandboxed (`[scripts/lib/sandbox.py:_lcb_code_dir]`: the bundle root above `scripts/` when the repo is not inside it, else `scripts/`). It exits 3 with `lcb_inside_repo` when `lcb.py` is inside the repo, `unsafe_repo_path` when the repo root needs shell quoting or contains wildcard characters, `unsafe_lcb_path` when the lcb path does or contains wildcard characters (the excluded prefix would not match, or would match other copies), and `missing_policy` when `HEAD` has no policy. After the policy check, `[scripts/lib/sandbox.py:_ensure_lcb_dir]` creates a missing `<repo>/.lcb` empty with mode `0755` whatever the umask (`os.mkdir` under a temporary umask `022`, restored at once; then `fchmod` through an `O_NOFOLLOW` descriptor, only when its `fstat` shows the device and inode an `lstat` saw right after the `mkdir`, a directory owned by the caller; anything else is checked again and never chmod-ed; a new directory that still is not `0755` is refused with exit 3 `invalid_path`), so a sandboxed `verify` can write its receipt before the first `triage` (the sandbox otherwise mounts a read-only empty directory there); it checks with `lstat` only, leaves an existing directory untouched, re-checks when the path appears between the check and the `mkdir`, and refuses a symlink or any non-directory with exit 3 `invalid_path` before anything else is created (no `settings`). It writes no ignore file; the deny list is unchanged (`.lcb/scope.json` only, never `.lcb/**`).
++  - `[scripts/lib/sandbox.py:register_subparsers]` registers `sandbox-profile --harness claude`; `[scripts/lib/sandbox.py:build_profile]` returns `settings` (`sandbox.enabled`, `allowUnsandboxedCommands: false`, `failIfUnavailable: true`, `excludedCommands` for `triage`, `scope`, `run start`, and `run resume`, and `permissions.deny`). Deny paths come from the policy at `HEAD` (`[scripts/lib/policy.py:read_policy_at]`): one `Edit(./<glob>)` per `protected_paths` and `locked_tests` entry (`[scripts/lib/sandbox.py:_policy_rules]`), plus `[scripts/lib/sandbox.py:_expand_globs]` expanding glob entries (`[scripts/lib/sandbox.py:is_policy_glob]`) to exact `HEAD`-tracked paths (unexpandable pattern/non-UTF-8 paths go to `unexpanded`), reported as `glob_not_enforced_by_sandbox` warnings via `[scripts/lib/sandbox.py:build_profile_and_warnings]`. Denials also cover `.lcb-policy.json`, `.lcb/scope.json`, `<git-dir>/lcb/**`, and the unsandboxed bundle directory (`[scripts/lib/sandbox.py:_lcb_code_dir]`). Exits 3 on `lcb_inside_repo`, `unsafe_repo_path`, `unsafe_lcb_path`, or `missing_policy`. `[scripts/lib/sandbox.py:_ensure_lcb_dir]` creates a missing `<repo>/.lcb` with mode `0755` via `O_NOFOLLOW` descriptor checks (refusing symlinks/non-directories with exit 3 `invalid_path`) so sandboxed `verify` can write receipts before `triage`.
+   - `[scripts/lib/sandbox.py:name_lcb_commands]` rewrites every backticked lcb command in a hint (`` `lcb.py x` ``, `` `python3 <other>/lcb.py x` ``, a bare `` `triage ...` ``/`` `scope ...` ``/`` `verify ...` ``) to start with `[scripts/lib/sandbox.py:lcb_prefix]`, the exact `excludedCommands` prefix including `--repo <root>` (the root recorded by `[scripts/lib/sandbox.py:set_hint_root]`: `scripts/lcb.py` after resolving `--repo`, hooks in `[scripts/lib/guard.py:_resolve_hook_repo_and_scope]`; an existing `--repo` in a backticked command is replaced). `[scripts/lib/sandbox.py:require_single_repo]` (first thing in `scripts/lcb.py`) exits 3 `ambiguous_repo` when lcb's own options (argv up to `verify`'s `--`, all of it otherwise) name the repository twice in any spelling argparse accepts (`--repo`, `--repo=`, `--rep`, `--re`, `--r`), since argparse keeps the last one; after parsing, `[scripts/lib/sandbox.py:require_parsed_repo]` also requires `args.repo` to be the first such value (Python 3.13+ strips a `--` before a nested subcommand, so `scope -- release --repo X` would otherwise reach `release`). It is applied to pretool deny reasons (`[scripts/lib/guard.py:_deny_reason]`), Stop blocks (`[scripts/lib/guard.py:_stop_reason]`, `[scripts/lib/guard.py:_stop_error_reason]`, `[scripts/lib/guard.py:_hook_failure]`), `scope show`'s `next`, and every CLI error message (`scripts/lcb.py`). `scope lock-tests` and `scope show` refuse a `--scope` outside `.lcb/` before reading anything (exit 2 `invalid_path`); `triage` has no state path option. Before `triage`, `scope`, `run`, `project` and `sandbox-profile` run (`[scripts/lib/sandbox.py:OWN_GIT_DIR_COMMANDS]`; `project init` and `project build` skip it, like the git-config check, on a directory with no `.git`), `[scripts/lib/sandbox.py:require_own_git_dir]` exits 3 `foreign_git_dir` unless the work tree's `.git` is its git dir, or a gitfile whose linked-worktree `gitdir` backlink names it (so `--repo` cannot point at a gitfile into another repository's git dir). `scripts/lcb.py` sets `GIT_NO_REPLACE_OBJECTS=1` for every command, so a replace ref cannot hide the policy at a commit.
+-  - **Git config cannot run a program outside the sandbox (`sandbox.py`, `git_ops.py`, `guard.py`, `lcb.py`):** `[scripts/lib/git_ops.py:run_git]` passes `[scripts/lib/git_ops.py:GIT_SAFETY_ARGS]` (`-c core.fsmonitor=false -c core.hooksPath=/dev/null`) to every git call. Before any other git call, `triage`, every `scope`, `run` and `project` subcommand (`scripts/lcb.py`; `project init` and `project build` skip it, and the `foreign_git_dir` check, on a directory with no `.git`) and every `hook-*` guard mode (`[scripts/lib/guard.py:_handle_guard]`, via `[scripts/lib/guard.py:_hook_config_dir]`: `$CLAUDE_PROJECT_DIR` for `hook-claude-*` when set, else the payload's `cwd`) run `[scripts/lib/sandbox.py:require_safe_git_config]`: `[scripts/lib/sandbox.py:unsafe_git_config]` lists local and worktree config with `--includes --show-scope --show-origin` and refuses every key outside `_SAFE_GIT_KEYS`/`_SAFE_GIT_KEY_RE`, `include.path`/`includeIf.*.path` themselves included (an included file may be agent-writable after the check). The CLI exits 3 `unsafe_git_config`; hooks deny and Stop modes block through `[scripts/lib/guard.py:_hook_failure]` with one `Next:` naming each key and its `git config --file <origin> --unset-all <key>`. Guard modes `cli`, `pre-commit`, `pre-push` and `ci` do not check. Global, system and environment-supplied config are not checked (the sandbox cannot write the first two; see FOLLOWUPS for the environment). `run_git` also sets `GIT_NO_LAZY_FETCH=1`, so an allowlisted `extensions.partialClone` cannot fetch through a remote helper. The profile also denies `config`, `config.worktree`, `hooks/**`, `commondir` and `gitdir` of the git dir and, in a linked worktree, of the common dir, plus a linked worktree's `.git` gitfile (`[scripts/lib/sandbox.py:_git_config_rules]`), and lcb's ref directories `<git-dir>/refs/worktree/lcb-runs/**` and `<git-dir>/refs/worktree/lcb-project/**`, which `[scripts/lib/sandbox.py:ensure_ref_dirs]` creates first, walking from a held descriptor of the git dir with `dir_fd` so no component is resolved again by path and a symlink is never followed (a symlink or file there, or a component swapped during the walk, is `invalid_path`); `excludedCommands` are `triage`, `scope`, `run start` and `run resume`. A missing directory is not checked (the command then fails on the path); an unreadable config is refused. The check runs once, so code outside the sandbox never runs git in a repository whose config the agent can rewrite: `hook-claude-*` modes take the repository from `$CLAUDE_PROJECT_DIR` when it is set (`[scripts/lib/guard.py:_claude_project_dir]`; the payload's `cwd` only resolves relative paths, so a nested repo under it is never used; when the project directory is in no repository but `cwd` is in a work tree that uses lcb (`.lcb-policy.json` or `.lcb/` beside the nearest `.git` above it, or triage's record in its `.git/lcb`, found without git), they deny/block with `project_not_a_repo`), and `triage`/`scope` are pinned by the profile's `--repo <root>` plus `ambiguous_repo`. Other harnesses' hook modes still use the payload's `cwd` (FOLLOWUPS). `approval.py`'s `git verify-tag` also passes `GIT_SAFETY_ARGS`, `GIT_NO_LAZY_FETCH=1` and `[scripts/lib/git_ops.py:GIT_GRAFT_ENV]`.
++  - **Git config cannot run a program outside the sandbox (`sandbox.py`, `git_ops.py`, `guard.py`, `lcb.py`):** `[scripts/lib/git_ops.py:run_git]` passes `[scripts/lib/git_ops.py:GIT_SAFETY_ARGS]` (`-c core.fsmonitor=false -c core.hooksPath=/dev/null`) and `GIT_NO_LAZY_FETCH=1`. Before other git calls, `triage`, `scope`, `run`, `project` (except new `init`/`build` without `.git`), and `hook-*` guard modes (`[scripts/lib/guard.py:_handle_guard]` via `[scripts/lib/guard.py:_hook_config_dir]`) call `[scripts/lib/sandbox.py:require_safe_git_config]`: `[scripts/lib/sandbox.py:unsafe_git_config]` refuses local/worktree keys outside `_SAFE_GIT_KEYS`/`_SAFE_GIT_KEY_RE` (including `include.path`/`includeIf.*.path`), exiting 3 `unsafe_git_config` (hooks deny/block via `[scripts/lib/guard.py:_hook_failure]` with `git config --unset-all`). The profile denies git-dir/common-dir config, `hooks/**`, `commondir`, `gitdir`, and linked `.git` gitfiles (`[scripts/lib/sandbox.py:_git_config_rules]`) plus `refs/worktree/lcb-{runs,project}/**` created via `dir_fd` (`[scripts/lib/sandbox.py:ensure_ref_dirs]`, refusing symlinks with `invalid_path`). `hook-claude-*` resolves the repo from `$CLAUDE_PROJECT_DIR` (`[scripts/lib/guard.py:_claude_project_dir]`, denying `project_not_a_repo` when `cwd` is in an lcb repo); `approval.py`'s `verify-tag` also passes `GIT_SAFETY_ARGS`, `GIT_NO_LAZY_FETCH=1`, and `[scripts/lib/git_ops.py:GIT_GRAFT_ENV]`.
+   - **Git dirs come from the file system, and a planted `commondir` is refused (`git_ops.py`, `sandbox.py`, `lcb.py`, `guard.py`):** `[scripts/lib/git_ops.py:git_dirs]` finds the work tree, git dir and common dir without reading a file the agent can write: a real `.git` directory with `HEAD`, `objects/` and `refs/` is both (anything less is skipped, as git's discovery does); a `.git` file is never read: a linked worktree is recognised only from the record `lcb worktree create` writes (`[scripts/lib/worktree.py:_record_new_worktree]`, `[scripts/lib/git_ops.py:record_worktree]`, any `--path`): an index entry `$HOME/.local/state/lcb/worktrees/<key>.json` (outside every repository, so a sandboxed agent cannot add one; `<key>` is `[scripts/lib/git_ops.py:worktree_key]` of the resolved path) names the main git dir, whose `lcb/worktrees/<key>.json` must name the same path and its admin dir `<common>/worktrees/<id>`, whose `gitdir` must name it back (checked only) and whose device and inode must match the record's `git_dir_id`, so a plain `git worktree add` reusing a removed worktree's path and admin name is refused (`[scripts/lib/git_ops.py:_recorded_worktree_git_dirs]`). `worktree create` checks `HOME` before making anything and removes the worktree and its branch again when the record cannot be written (`[scripts/lib/worktree.py:_undo_create]`, `worktree_record_failed`); a linked worktree's profile denies `<common>/lcb/**` and the index directory. `worktree remove` drops both (`[scripts/lib/git_ops.py:forget_worktree]`); a `<git-dir>/lcb/` holding only `worktrees/` (and `stop_block.json`) is no scope record (`[scripts/lib/triage.py:_read_record]`), and `[scripts/lib/triage.py:clear_scope_record]` keeps `worktrees/`. Anything else raises `foreign_git_dir` (exit 3). `[scripts/lib/git_ops.py:run_git]` passes them as `GIT_DIR`/`GIT_COMMON_DIR`/`GIT_WORK_TREE`, but git's files ref backend still reads `<GIT_DIR>/commondir`, so before every call `[scripts/lib/git_ops.py:check_commondir]` refuses a `commondir` in a main git dir, or a linked worktree's that does not resolve to the main git dir (`unexpected_commondir`, exit 3, with a `violations` entry, a reason starting `unexpected_commondir:` and a `Next:` for a human), `[scripts/lib/git_ops.py:write_state_file]` and `[scripts/lib/triage.py:clear_scope_record]` run the same recheck before touching state, and `[scripts/lcb.py:_run_rechecked]` holds the command's stdout until `[scripts/lib/git_ops.py:recheck_git_dirs]` passes for every git dir it used (a removed git dir passes); a hook mode then prints `[scripts/lib/guard.py:_hook_failure]` (deny / block with the refusal's own reason). `[scripts/lib/sandbox.py:_git_config_rules]` creates a missing `<common>/hooks` and denies only git-dir paths that exist when the profile is generated, and `[scripts/lib/sandbox.py:unsafe_git_config]` names config origins from the work-tree root.
+   - **Grafts change no parent lcb sees; a `shallow` file is refused outside CI (`git_ops.py`, `approval.py`, `guard.py`, `ci_guard.py`, `lcb.py`):** every git process lcb starts gets `[scripts/lib/git_ops.py:GIT_GRAFT_ENV]` (`GIT_GRAFT_FILE=/dev/null`, set last in `[scripts/lib/git_ops.py:run_git]` over the caller's environment and `env`, and in `approval.py`'s `git verify-tag`), so a planted `<git-dir>/info/grafts` or a caller's `GIT_GRAFT_FILE` changes no `HEAD~1`, `merge-base`, `rev-list` or `log`; both also remove `[scripts/lib/git_ops.py:GIT_ENV_UNSET]` (`GIT_SHALLOW_FILE`, which git reads in place of `<git-dir>/shallow`) from that environment; `/dev/null` always reads as empty, where a missing path could be created later, and `-c advice.graftFileDeprecated=false` in `GIT_SAFETY_ARGS` silences git's hint. `verify` and `ci_commands` drop it from their commands' environment (`[scripts/lib/git_ops.py:without_graft_env]`). Git has no switch to ignore `<git-dir>/shallow`, so `[scripts/lib/git_ops.py:check_commondir]` also runs `[scripts/lib/git_ops.py:check_shallow]`, at the same points (before every git call, in `recheck_git_dirs` and before each state write): a `shallow` entry of any type in the git dir or the common dir exits 3 `unexpected_shallow` (a `violations` entry, a reason starting `unexpected_shallow:` that names the file, and a `Next:` saying `git fetch --unshallow` for a clone that really is shallow, else remove the file); hooks deny and Stop blocks through `[scripts/lib/guard.py:_hook_failure]`. `scripts/lcb.py` calls `[scripts/lib/git_ops.py:allow_shallow]` for `guard --mode ci` only (CI checkouts are commonly shallow and the agent cannot plant files there; missing ancestry still fails closed as `base_ref_not_ancestor`/`invalid_base_ref`); `forget_git_dirs` resets it.
+   - Claude Code's Linux sandbox also leaves an empty `<git-dir>/lcb` and an empty file at each path it protects in the working tree while a sandboxed command runs; lcb reads them as absent. The host check applies to single-link regular files. For untracked working-tree files it uses the 23 names in `git_ops.CLAUDE_PROTECTED_PATHS`, taken from Claude Code 2.1.337. If Claude Code adds protected paths, update this list to avoid false stops on those paths. The same holds for an empty untracked file at `.lcb-policy.json` or at a path the policy at `HEAD` protects or locks by exact path, which the profile denies; lcb reads it as absent. A recording triage returns `scope_record_placeholder` while its record directory is a mount-point file.
+   - `worktree land-check`, `worktree status` and `ground --diff` leave out the same placeholders as the tree hash, and the worktree dirty count counts each untracked file. Each untracked listing reads the policy at `HEAD` for these paths at most once.
+-  - **Only sandbox placeholders are left out; other special files are refused (`git_ops.py`, `triage.py`, `guard.py`):** inside the Linux sandbox a denied path that does not exist is `/dev/null` bound over an empty file (e.g. `.bash_profile`, `.gitmodules`); git lists it as untracked but `git add` fails on it. `[scripts/lib/git_ops.py:is_sandbox_placeholder]` without `untracked=True` holds only for a path whose `lstat` is a character device with `os.stat(os.devnull).st_rdev` (never for a name git's output had to decode lossily, U+FFFD); the untracked lists `[scripts/lib/triage.py:_list_repo_and_untracked_files]`, `[scripts/lib/triage.py:_dirty_status_paths]` (`??` entries, with `--untracked-files=all` so an untracked directory cannot hide one) and `[scripts/lib/guard.py:_git_nul_paths]` (untracked lists) skip placeholders only, so any other special file git lists (a FIFO, socket, other device bound over a regular file) is a change for scope and cap checks. `[scripts/lib/git_ops.py:compute_tree_hash]` excludes placeholders from its `git add -A` (`:(exclude,literal)` via `--pathspec-from-file`) and refuses (exit 3 `unstorable_path`, `details.paths`, one violation per path, `[scripts/lib/git_ops.py:unstorable_error]`) when an untracked path git lists is `[scripts/lib/git_ops.py:is_unstorable]` (not a regular file, symlink or directory per `[scripts/lib/git_ops.py:git_can_store]`, and not a placeholder; U+FFFD names and vanished paths go to git as before; tracked paths are git's to judge, `git_error`). That refusal reaches `verify` (before and after its command), receipt freshness in every guard mode (`guard --mode cli` exits 3) and the Stop hooks (block). Before running its command, `[scripts/lib/guard.py:_handle_verify]` also calls `[scripts/lib/git_ops.py:unstorable_in_tree]`, which walks the work tree (skipping `.git`, the root `.lcb/` and virtualenvs with a `pyvenv.cfg`) for unstorable paths git never lists (FIFOs and sockets created in place), drops those `git check-ignore -v -n -z --stdin` reports as ignored (each name sent as `:(top)<name>`, so pathspec magic such as `:x` or `:/x` never applies; a name that is not UTF-8 is never sent and never dropped; results read by position; a `!` pattern re-includes; a git failure drops none) and refuses the rest with `unstorable_path` (bytes that are not UTF-8 shown as `\xNN` in the error, so the JSON still prints); no receipt is written and an existing one is left as it was.
++  - **Only sandbox placeholders are left out; other special files are refused (`git_ops.py`, `triage.py`, `guard.py`):** `[scripts/lib/git_ops.py:is_sandbox_placeholder]` matches `/dev/null` bind-mounted character devices (`st_rdev`, excluding U+FFFD names); `[scripts/lib/triage.py:_list_repo_and_untracked_files]`, `[scripts/lib/triage.py:_dirty_status_paths]` (`--untracked-files=all`), and `[scripts/lib/guard.py:_git_nul_paths]` skip placeholders only, leaving other special files visible to scope/cap checks. `[scripts/lib/git_ops.py:compute_tree_hash]` excludes placeholders from `git add -A` and refuses exit 3 `unstorable_path` (`[scripts/lib/git_ops.py:unstorable_error]`) for any untracked `[scripts/lib/git_ops.py:is_unstorable]` entry (not regular/symlink/dir per `[scripts/lib/git_ops.py:git_can_store]` and not a placeholder), reaching `verify`, `guard`, and Stop hooks. Before running, `[scripts/lib/guard.py:_handle_verify]` also runs `[scripts/lib/git_ops.py:unstorable_in_tree]` (skipping `.git`, `.lcb/`, and `pyvenv.cfg` venvs; filtering ignored paths via `git check-ignore -v -n -z --stdin` with `:(top)` prefix) and refuses remaining FIFOs/sockets with `unstorable_path` without writing a receipt.
+   - **Hooks fail closed on a bad environment (`guard.py`, `sandbox.py`, `git_ops.py`, `approval.py`):** a payload `cwd` that does not exist falls back to `--repo` (`[scripts/lib/guard.py:_resolve_hook_repo_and_scope]`; the config check follows through `[scripts/lib/guard.py:_hook_config_dir]`). In `hook-claude-*` modes `[scripts/lib/sandbox.py:require_project_at_lcb_root]` runs before any git call: when `$CLAUDE_PROJECT_DIR` lies below a directory holding `.lcb-policy.json`, `.lcb` or `.git/lcb` (`[scripts/lib/sandbox.py:lcb_root_above]`, file system only, so a repository the agent made with `git init` is never asked), every PreToolUse call denies and Stop blocks with `project_below_lcb_root` and a `Next:` naming that root. A session outside any lcb-managed repository still guards nothing. `[scripts/lib/git_ops.py:run_git]` and `approval.py` take `git` and `ssh-keygen` from `[scripts/lib/git_ops.py:system_binary]` (`/usr/bin`, `/bin`, `/usr/local/bin`, `/opt/homebrew/bin`; `PATH` only on Windows), so a fake binary earlier on `PATH` changes nothing; a missing `git` exits 5 `missing_binary`.
+ - **Citation, diff-drift, link, and TypeScript verification (`ground.py`):**
+   - `[scripts/lib/ground.py:register_subparsers]` registers `ground` (`--citations`/`--targets`, `--diff`, `--docs`, `--check-links`, `--tsc`/`--no-tsc`, `--require-tsc`, `--tsc-project`) bound to `[scripts/lib/ground.py:handle_ground]`.
+@@ -82,7 +82,7 @@
+ - **Policy enforcement in PreToolUse hooks (`guard.py`, `shell_guard.py`):** `hook-pretool`, `hook-claude-pretool`/`hook-zcode-pretool`, and `hook-opencode-pretool` load the policy through `[scripts/lib/guard.py:_load_hook_scope_and_policy]`. When a policy exists, `[scripts/lib/guard.py:_check_proposed_write]` and `[scripts/lib/shell_guard.py:_check_run_command]` deny writes to `protected_paths` and `.lcb-policy.json` with or without an active scope (reason contains `protected`); a malformed committed policy fails closed (`deny`). With a policy, direct `.lcb/` writes are denied even without a scope; `patch`/`git apply`/`git am` (targets unknown) are denied in policy-only mode; `hook-zcode-pretool` checks `MultiEdit` targets. Without a scope only the policy applies; without a policy and scope the hooks allow as before.
+ - **External harness memory allowlist (`guard.py`):** Only structured file write/edit/patch tools (never `[scripts/lib/shell_guard.py:_check_run_command]`) pass `allow_external_memory=True` to `[scripts/lib/guard.py:_check_proposed_write]`, permitting paths resolved via `[scripts/lib/guard.py:_is_allowed_external_write]` under `[scripts/lib/guard.py:_PROJECT_MEMORY_ROOTS]`, `[scripts/lib/guard.py:_AGENT_MEMORY_ROOTS]`, `[scripts/lib/guard.py:_BRAIN_MEMORY_ROOTS]`, or valid non-root/non-`$HOME` prefixes in `[scripts/lib/guard.py:_EXTERNAL_WRITE_ENV_VAR]` (`LCB_ALLOW_EXTERNAL_WRITE_PATHS`), while always rejecting `..`, relative paths, and any path resolving inside `root`.
+ - **Safe worktree cleanup (`worktree.py`):** `[scripts/lib/worktree.py:handle_worktree_remove]` never uses `--force`, refuses to remove the main worktree, and requires `land-check` `ok=True` (clean tree excluding `.lcb/`, ancestry merged into `--into` with `ahead == 0`, and fresh verify receipt if `.lcb/scope.json` exists).
+-- **Single-source validation & deterministic packaging (`pack.py`):** `[scripts/lib/pack.py:validate_repository]` enforces `plugin.json` schema, forbidden root files (`AGENTS.md`, `GEMINI.md`, `hooks/hooks.json`), repo symlink containment and target existence (`[scripts/lib/pack.py:_check_symlinks_and_root_files]`, rejecting `symlink_escape` and `broken_symlink`), kebab-case `skills/` budgets (description starting with `"Use when"`, `<= 500` chars strict / `<= 1024` hard, no first-person/workflow leaks, body `< 24,000` bytes and `<= 450` words strict, no `@` force-loads, resolvable relative links), and anti-fork checks under `adapters/` (`[scripts/lib/pack.py:_validate_adapters_single_source]`, rejecting `SKILL.md` forks, embedded `Use when` frontmatter, invalid `.json`, and copied `>= 60`-char lines or 12-word sequences). `[scripts/lib/pack.py:handle_pack]` refuses overwrite (`output_exists`), gates unverified targets (`codex`, `all`) on `--allow-unverified`, produces deterministic `zip`/`tar.gz` timestamps (`1980-01-01` / `mtime=0`), stages the Claude plugin's `adapters/claude/hooks/hooks.json` as `hooks/hooks.json` for `--target claude` (under `adapters/claude/hooks/` with a rewritten manifest `hooks` path for `all`), and verifies output skill SHA-256 parity (`[scripts/lib/pack.py:_verify_packaged_skill_hashes]`).
++- **Single-source validation & deterministic packaging (`pack.py`):** `[scripts/lib/pack.py:validate_repository]` enforces `plugin.json` schema, forbidden root files (`AGENTS.md`, `GEMINI.md`, `hooks/hooks.json`), repo symlink containment and target existence (`[scripts/lib/pack.py:_check_symlinks_and_root_files]`, rejecting `symlink_escape` and `broken_symlink`), kebab-case `skills/` budgets (description starting with `"Use when"`, `<= 500` chars strict / `<= 1024` hard, no first-person/workflow leaks, body `< 24,000` bytes and `<= 450` words strict, no `@` force-loads, resolvable relative links), anti-fork checks under `adapters/` (`[scripts/lib/pack.py:_validate_adapters_single_source]`, rejecting `SKILL.md` forks, embedded `Use when` frontmatter, invalid `.json`, and copied `>= 60`-char lines or 12-word sequences), no-growth doc word budgets with `>= 5%` headroom (`[scripts/lib/pack.py:_validate_doc_budgets]`, `[scripts/lib/pack.py:LIB_README_WORD_CEILING]`, `[scripts/lib/pack.py:DOC_BUDGET_MIN_HEADROOM]`), and deterministic schema/subcommand/skill doc-drift & citation checks (`[scripts/lib/pack.py:_validate_doc_drift]`, `[scripts/lib/pack.py:_discover_cli_subcommands]`). `[scripts/lib/pack.py:handle_pack]` refuses overwrite (`output_exists`), gates unverified targets (`codex`, `all`) on `--allow-unverified`, produces deterministic `zip`/`tar.gz` timestamps (`1980-01-01` / `mtime=0`), stages the Claude plugin's `adapters/claude/hooks/hooks.json` as `hooks/hooks.json` for `--target claude` (under `adapters/claude/hooks/` with a rewritten manifest `hooks` path for `all`), and verifies output skill SHA-256 parity (`[scripts/lib/pack.py:_verify_packaged_skill_hashes]`).
+ 
+ ## Side Effects
+ 
+diff --git a/scripts/lib/pack.py b/scripts/lib/pack.py
+index 802669d..d9bc3d8 100644
+--- a/scripts/lib/pack.py
++++ b/scripts/lib/pack.py
+@@ -35,6 +35,20 @@ _DESC_HARD_LEN = 1024
+ _BODY_MAX_BYTES = 24_000
+ _WORD_TARGET = 400
+ _WORD_STRICT_MAX = 450
++LIB_README_REL = "scripts/lib/README.md"
++LIB_README_WORD_CEILING = 8700
++DOC_BUDGET_MIN_HEADROOM = 0.05
++
++_README_SCHEMA_COUNT_RE = re.compile(r"(?<!\w)`?(\d+)`?\s+JSON\s+schemas?\b")
++_SUPPORT_SCHEMA_COUNT_RE = re.compile(r"JSON\s+Schema\s+drafts\s*\(\s*`?(\d+)`?\s+files?\s*\)", re.IGNORECASE)
++_SUPPORT_SUBCOMMANDS_RE = re.compile(r"`?(\d+)`?\s+subcommands?\s*\(([^)]+)\)")
++_README_SKILL_ROW_RE = re.compile(r"skills/([a-z0-9-]+)/SKILL\.md")
++_README_SKILL_COUNT_RE = re.compile(r"(?<!\w)`?(\d+)`?\s+(?:canonical\s+)?skills?\b", re.IGNORECASE)
++_VOLATILE_SKILL_HEADER_RE = re.compile(r"\b(?:body\s+bytes|sha-?256)\b", re.IGNORECASE)
++_SHA256_CELL_RE = re.compile(r"`[0-9a-f]{64}`")
++_README_BRACKET_CITE_RE = re.compile(
++    r"\[((?:scripts|adapters)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+:[A-Za-z_][A-Za-z0-9_.]*)\](?!\()"
++)
+ 
+ _FIRST_PERSON_RE = re.compile(
+     r"\b(?:i|i'm|i've|i'll|i'd|me|my|mine|myself|we|we're|we've|we'll|we'd|us|our|ours|ourselves)\b",
+@@ -1055,6 +1069,309 @@ def _validate_adapters_single_source(
+     return checked
+ 
+ 
++def _discover_cli_subcommands(root: Path) -> list[str]:
++    """Discover top-level CLI subcommands registered by `scripts/lcb.py` via pure AST inspection."""
++    lcb_path = root / "scripts" / "lcb.py"
++    if not lcb_path.is_file():
++        return []
++    try:
++        resolved_lcb = realpath_in_repo(root, lcb_path)
++        lcb_tree = ast.parse(resolved_lcb.read_text(encoding="utf-8"), filename="scripts/lcb.py")
++    except (LcbError, OSError, UnicodeDecodeError, SyntaxError):
++        return []
++
++    reg_modules: list[str] = []
++    direct_cmds: list[str] = []
++    for node in lcb_tree.body:
++        if isinstance(node, ast.FunctionDef) and node.name == "build_parser":
++            for sub in ast.walk(node):
++                if isinstance(sub, ast.For) and isinstance(sub.iter, (ast.Tuple, ast.List)):
++                    if any(
++                        isinstance(call, ast.Call)
++                        and isinstance(call.func, ast.Attribute)
++                        and call.func.attr == "register_subparsers"
++                        for call in ast.walk(sub)
++                    ):
++                        for elt in sub.iter.elts:
++                            if isinstance(elt, ast.Name) and elt.id not in reg_modules:
++                                reg_modules.append(elt.id)
++                elif (
++                    isinstance(sub, ast.Call)
++                    and isinstance(sub.func, ast.Attribute)
++                    and sub.func.attr == "register_subparsers"
++                    and isinstance(sub.func.value, ast.Name)
++                    and sub.func.value.id not in reg_modules
++                ):
++                    reg_modules.append(sub.func.value.id)
++                elif (
++                    isinstance(sub, ast.Call)
++                    and isinstance(sub.func, ast.Attribute)
++                    and sub.func.attr == "add_parser"
++                    and sub.args
++                    and isinstance(sub.args[0], ast.Constant)
++                    and isinstance(sub.args[0].value, str)
++                    and sub.args[0].value not in direct_cmds
++                ):
++                    direct_cmds.append(sub.args[0].value)
++
++    commands: list[str] = []
++    for mod in reg_modules:
++        mod_path = root / "scripts" / "lib" / f"{mod}.py"
++        if not mod_path.is_file():
++            continue
++        try:
++            resolved_mod = realpath_in_repo(root, mod_path)
++            mtree = ast.parse(resolved_mod.read_text(encoding="utf-8"), filename=f"scripts/lib/{mod}.py")
++        except (LcbError, OSError, UnicodeDecodeError, SyntaxError):
++            continue
++        for node in mtree.body:
++            if isinstance(node, ast.FunctionDef) and node.name == "register_subparsers":
++                sp_param = node.args.args[0].arg if node.args.args else "subparsers"
++                for sub in ast.walk(node):
++                    if (
++                        isinstance(sub, ast.Call)
++                        and isinstance(sub.func, ast.Attribute)
++                        and sub.func.attr == "add_parser"
++                        and isinstance(sub.func.value, ast.Name)
++                        and sub.func.value.id == sp_param
++                        and sub.args
++                        and isinstance(sub.args[0], ast.Constant)
++                        and isinstance(sub.args[0].value, str)
++                        and sub.args[0].value not in commands
++                    ):
++                        commands.append(sub.args[0].value)
++    for cmd in direct_cmds:
++        if cmd not in commands:
++            commands.append(cmd)
++    return commands
++
++
++def _validate_doc_budgets(
++    root: Path,
++    *,
++    strict: bool,
++    errors: list[dict[str, Any]],
++    warnings: list[dict[str, Any]],
++) -> dict[str, dict[str, Any]]:
++    """Enforce no-growth word ceiling with >=5% headroom on `scripts/lib/README.md`."""
++    budgets: dict[str, dict[str, Any]] = {}
++    doc_path = root / LIB_README_REL
++    if not doc_path.exists():
++        return budgets
++    try:
++        resolved = realpath_in_repo(root, doc_path)
++    except LcbError:
++        return budgets
++    if not resolved.is_file():
++        return budgets
++
++    text = resolved.read_text(encoding="utf-8")
++    words = len(text.split())
++    ceiling = LIB_README_WORD_CEILING
++    headroom = round((ceiling - words) / ceiling, 4)
++    budgets[LIB_README_REL] = {
++        "words": words,
++        "ceiling": ceiling,
++        "headroom": headroom,
++        "min_headroom": DOC_BUDGET_MIN_HEADROOM,
++    }
++    target_list = errors if strict else warnings
++    if words > ceiling:
++        target_list.append(
++            _issue(
++                "doc_word_budget_exceeded",
++                f"{LIB_README_REL} has {words} words (ceiling <= {ceiling})",
++                path=LIB_README_REL,
++                words=words,
++                ceiling=ceiling,
++                headroom=headroom,
++            )
++        )
++    elif (ceiling - words) * 100 < ceiling * int(round(DOC_BUDGET_MIN_HEADROOM * 100)):
++        target_list.append(
++            _issue(
++                "doc_budget_headroom_low",
++                f"{LIB_README_REL} has {words}/{ceiling} words ({headroom * 100:.2f}% headroom; require >= 5.0%)",
++                path=LIB_README_REL,
++                words=words,
++                ceiling=ceiling,
++                headroom=headroom,
++                min_headroom=DOC_BUDGET_MIN_HEADROOM,
++            )
++        )
++    return budgets
++
++
++def _validate_doc_drift(
++    root: Path,
++    skill_bodies: dict[str, str],
++    *,
++    strict: bool,
++    errors: list[dict[str, Any]],
++    warnings: list[dict[str, Any]],
++) -> None:
++    """Validate deterministic schema/subcommand/skill counts, volatile metadata absence, and README citations."""
++    target_list = errors if strict else warnings
++
++    schemas_dir = root / "schemas"
++    actual_schema_files = (
++        sorted(p.name for p in schemas_dir.glob("*.json") if p.is_file()) if schemas_dir.is_dir() else []
++    )
++    actual_schema_stems = sorted(
++        name.removesuffix(".schema.json").removesuffix(".json") for name in actual_schema_files
++    )
++    actual_skills = sorted(Path(rel).parent.name for rel in skill_bodies)
++    actual_subcommands = _discover_cli_subcommands(root)
++
++    readme_path = root / "README.md"
++    if readme_path.exists():
++        try:
++            resolved_readme = realpath_in_repo(root, readme_path)
++        except LcbError:
++            resolved_readme = None
++        if resolved_readme is not None and resolved_readme.is_file():
++            readme_text = _strip_fenced_code(resolved_readme.read_text(encoding="utf-8"))
++            if actual_schema_files:
++                for match in _README_SCHEMA_COUNT_RE.finditer(readme_text):
++                    declared = int(match.group(1))
++                    if declared != len(actual_schema_files):
++                        target_list.append(
++                            _issue(
++                                "doc_schema_count_drift",
++                                f"README.md declares {declared} JSON schemas, but schemas/ contains {len(actual_schema_files)}",
++                                path="README.md",
++                                declared=declared,
++                                actual=len(actual_schema_files),
++                            )
++                        )
++
++            skills_hdr = re.search(r"^##\s+Skills\b.*$", readme_text, re.MULTILINE)
++            if skills_hdr is not None:
++                rest = readme_text[skills_hdr.end() :]
++                next_hdr = re.search(r"^##\s+", rest, re.MULTILINE)
++                skills_sec = rest[: next_hdr.start()] if next_hdr is not None else rest
++
++                for match in _README_SKILL_COUNT_RE.finditer(skills_sec):
++                    declared = int(match.group(1))
++                    if declared != len(actual_skills):
++                        target_list.append(
++                            _issue(
++                                "doc_skill_count_drift",
++                                f"README.md Skills section declares {declared} skills, but skills/ contains {len(actual_skills)}",
++                                path="README.md",
++                                declared=declared,
++                                actual=len(actual_skills),
++                            )
++                        )
++
++                table_lines = [ln.strip() for ln in skills_sec.splitlines() if ln.strip().startswith("|")]
++                if table_lines:
++                    if _VOLATILE_SKILL_HEADER_RE.search(table_lines[0]) or any(
++                        _SHA256_CELL_RE.search(ln) for ln in table_lines[1:]
++                    ):
++                        target_list.append(
++                            _issue(
++                                "doc_volatile_skill_metadata",
++                                "README.md Skills table must not keep volatile byte/SHA-256 columns (owned by validate/pack_manifest.json)",
++                                path="README.md",
++                            )
++                        )
++                    listed_skills: list[str] = []
++                    for row in table_lines[1:]:
++                        if re.fullmatch(r"[\|\s:-]+", row):
++                            continue
++                        row_match = _README_SKILL_ROW_RE.search(row)
++                        if row_match:
++                            listed_skills.append(row_match.group(1))
++                    if len(listed_skills) != len(set(listed_skills)) or set(listed_skills) != set(actual_skills):
++                        target_list.append(
++                            _issue(
++                                "doc_skill_count_drift",
++                                f"README.md Skills table lists {listed_skills}, but skills/ contains {actual_skills}",
++                                path="README.md",
++                                declared=listed_skills,
++                                actual=actual_skills,
++                            )
++                        )
++
++            cites = sorted(set(_README_BRACKET_CITE_RE.findall(readme_text)))
++            if cites:
++                from . import ground
++
++                for cite in cites:
++                    c_res, _ = ground._ground_citation(root, cite)
++                    if not c_res.get("exists"):
++                        target_list.append(
++                            _issue(
++                                "doc_broken_citation",
++                                f"README.md cites missing target [{cite}] ({c_res.get('reason')})",
++                                path="README.md",
++                                target=cite,
++                                reason=c_res.get("reason"),
++                            )
++                        )
++
++    support_path = root / "SUPPORT.md"
++    if support_path.exists():
++        try:
++            resolved_support = realpath_in_repo(root, support_path)
++        except LcbError:
++            resolved_support = None
++        if resolved_support is not None and resolved_support.is_file():
++            support_text = _strip_fenced_code(resolved_support.read_text(encoding="utf-8"))
++            if actual_schema_files:
++                for match in _SUPPORT_SCHEMA_COUNT_RE.finditer(support_text):
++                    declared = int(match.group(1))
++                    if declared != len(actual_schema_files):
++                        target_list.append(
++                            _issue(
++                                "doc_schema_count_drift",
++                                f"SUPPORT.md declares {declared} schema files, but schemas/ contains {len(actual_schema_files)}",
++                                path="SUPPORT.md",
++                                declared=declared,
++                                actual=len(actual_schema_files),
++                            )
++                        )
++                for line in support_text.splitlines():
++                    if "`schemas/`" in line and "Covers" in line:
++                        covers_part = line.split("Covers", 1)[1].split("|", 1)[0]
++                        listed_stems = re.findall(r"`([a-z0-9_]+)`", covers_part)
++                        if listed_stems and (
++                            len(listed_stems) != len(set(listed_stems))
++                            or set(listed_stems) != set(actual_schema_stems)
++                        ):
++                            target_list.append(
++                                _issue(
++                                    "doc_schema_count_drift",
++                                    f"SUPPORT.md schemas/ row lists {listed_stems}, but schemas/ contains {actual_schema_stems}",
++                                    path="SUPPORT.md",
++                                    declared=listed_stems,
++                                    actual=actual_schema_stems,
++                                )
++                            )
++
++            if actual_subcommands:
++                for match in _SUPPORT_SUBCOMMANDS_RE.finditer(support_text):
++                    declared_n = int(match.group(1))
++                    listed_cmds = re.findall(r"`([a-z0-9-]+)`", match.group(2))
++                    if declared_n != len(actual_subcommands) or (
++                        listed_cmds
++                        and (len(listed_cmds) != len(set(listed_cmds)) or set(listed_cmds) != set(actual_subcommands))
++                    ):
++                        target_list.append(
++                            _issue(
++                                "doc_subcommand_drift",
++                                f"SUPPORT.md declares {declared_n} subcommands ({listed_cmds}), "
++                                f"but scripts/lcb.py registers {len(actual_subcommands)} ({actual_subcommands})",
++                                path="SUPPORT.md",
++                                declared_count=declared_n,
++                                declared_commands=listed_cmds,
++                                actual_count=len(actual_subcommands),
++                                actual_commands=actual_subcommands,
++                            )
++                        )
++
++
+ def validate_repository(
+     repo: str | Path,
+     *,
+@@ -1090,6 +1407,8 @@ def validate_repository(
+     )
+     scripts_checked = _validate_scripts_stdlib_only(root, errors)
+     adapters_checked = _validate_adapters_single_source(root, skill_bodies, errors)
++    doc_budgets = _validate_doc_budgets(root, strict=strict, errors=errors, warnings=warnings)
++    _validate_doc_drift(root, skill_bodies, strict=strict, errors=errors, warnings=warnings)
+ 
+     ok = len(errors) == 0
+     return {
+@@ -1102,6 +1421,7 @@ def validate_repository(
+         "skills_checked": len(skill_bodies),
+         "scripts_checked": scripts_checked,
+         "adapters_checked": adapters_checked,
++        "doc_budgets": doc_budgets,
+         "errors": errors,
+         "warnings": warnings,
+     }
+diff --git a/tests/scenarios/release_matrix/README.md b/tests/scenarios/release_matrix/README.md
+index 4e5150e..1678c9f 100644
+--- a/tests/scenarios/release_matrix/README.md
++++ b/tests/scenarios/release_matrix/README.md
+@@ -63,15 +63,15 @@ The named route gives the model the public behavior and numbered function body f
+ 
+ During the published run, writing the JSONL seed 809 candidate result failed with ENOSPC. The saved OpenCode messages and Git journal provided its usage and destination history. The runner charged this cell as a failure, then continued only never-allocated jobs via `matrix.py build --workers 6 --unscheduled-only`. A read-only inspection reconstructed its terminal row via `recover_row.py`. This cell has a lower bound on workflow time and is excluded from latency percentiles.
+ 
+-The [published data](../results/release_matrix/) include the original and corrected labels, decisions, model submissions, cell-level time and usage, and replay of historical H answers. Missing provider counters on interrupted steps are unknown. Only reported input, output, reasoning, cache and dollar figures are summed.
++The published data (earlier matrices: commit `0be12d3`, `codex/review-stable`, `release_matrix/`) include the original and corrected labels, decisions, model submissions, cell-level time and usage, and replay of historical H answers. Missing provider counters on interrupted steps are unknown. Only reported input, output, reasoning, cache and dollar figures are summed.
+ 
+ ### Same-budget repeat after the reliability changes
+ 
+-Use the candidate in [repeat.json](repeat.json) and the main revision from the original protocol. Generate the original sources and owners as above. Before opening any model session run `repair_ids.py "$MATRIX_ROOT"` and copy the corrected `boltons-{brief,contract}.json` and `review-oracles.json` from `correction/owners/` over the originals in `owners/`. Use a fresh workspace on a volume with enough space for the checkouts and server data. Set `MATRIX_PUBLIC_API=1` for the candidate's public-API discovery. Run the same build and review commands with six and three workers respectively. Each of the 63 cells runs once. After the audit, adjudicate the new blind proposals and run `report.py WORKSPACE OUTPUT DECISIONS.json --repeat`. [Repeat results](../results/release_matrix_repeat/)
++Use the candidate in [repeat.json](repeat.json) and the main revision from the original protocol. Generate the original sources and owners as above. Before opening any model session run `repair_ids.py "$MATRIX_ROOT"` and copy the corrected `boltons-{brief,contract}.json` and `review-oracles.json` from `correction/owners/` over the originals in `owners/`. Use a fresh workspace on a volume with enough space for the checkouts and server data. Set `MATRIX_PUBLIC_API=1` for the candidate's public-API discovery. Run the same build and review commands with six and three workers respectively. Each of the 63 cells runs once. After the audit, adjudicate the new blind proposals and run `report.py WORKSPACE OUTPUT DECISIONS.json --repeat`. (Earlier matrices: commit `0be12d3`, `codex/review-stable`, `release_matrix_repeat/`.)
+ 
+ ### Same-budget review coverage run
+ 
+-Use the candidate in [coverage.json](coverage.json) with the corrected owners and the same main revision, sources, private server settings, concurrency and commands as the reliability repeat. Set both `MATRIX_PUBLIC_API=1` and `MATRIX_REVIEW_PACKET=1`. The latter selects a bounded single-turn review for the candidate. Controls retain their original prompts and tools. Run `audit.py` with the server active. After adjudicating the blind submissions run `report.py WORKSPACE OUTPUT DECISIONS.json --coverage`. The evidence includes packet contents and coordinator results in `packets.jsonl.gz`, with raw model replies and expanded submissions in `submissions.jsonl.gz`. To replay a candidate review, write its packet record to `packet.json`, its `workflow` field to `workflow.json`, then call `lcb review expand --packet packet.json --run-result workflow.json`. Compare the returned `text` to the archived submission. This verification requires no model call. [Current results](../results/release_matrix_coverage/)
++Use the candidate in [coverage.json](coverage.json) with the corrected owners and the same main revision, sources, private server settings, concurrency and commands as the reliability repeat. Set both `MATRIX_PUBLIC_API=1` and `MATRIX_REVIEW_PACKET=1`. The latter selects a bounded single-turn review for the candidate. Controls retain their original prompts and tools. Run `audit.py` with the server active. After adjudicating the blind submissions run `report.py WORKSPACE OUTPUT DECISIONS.json --coverage`. The evidence includes packet contents and coordinator results in `packets.jsonl.gz`, with raw model replies and expanded submissions in `submissions.jsonl.gz`. To replay a candidate review, write its packet record to `packet.json`, its `workflow` field to `workflow.json`, then call `lcb review expand --packet packet.json --run-result workflow.json`. Compare the returned `text` to the archived submission. This verification requires no model call. (Earlier matrices: commit `0be12d3`, `codex/review-stable`, `release_matrix_coverage/`.)
+ 
+ ### Full blind acceptance qualification
+ 
+@@ -79,21 +79,21 @@ Use the candidate in [complete.json](complete.json) with the same corrected owne
+ 
+ The default-effort compact run uses the `compact_candidate` commit from the manifest. For the later candidate, add the manifest’s `blind_variant` entry to `providers.vllm.models["glm-5.3"].variants` in the isolated server configuration, then export `MATRIX_BLIND_VARIANT=packet-low`. This changes vLLM’s chat-template reasoning effort from High to Low for the candidate’s blind packets. Session creation and reply ingestion verify the variant. Named review, builds and control arms use the original settings. Keep temperature, token ceilings, concurrency and both time limits fixed for both matrices.
+ 
+-After all candidate blind submissions are sealed, run `python3 verify_boundaries.py WORKSPACE OUTPUT/boundaries.json --owner-output OUTPUT/owner-replay.json`. This replays endorsed boundary samples and the 40 frozen owner probes on the snapshot and pristine revisions in Bubblewrap. The owner replay validates the fixtures. Credit for a case requires a matching claim in the original submission. [Qualification data](../results/release_matrix_complete/) · [Default-effort trial](../results/release_matrix_complete/compact/)
++After all candidate blind submissions are sealed, run `python3 verify_boundaries.py WORKSPACE OUTPUT/boundaries.json --owner-output OUTPUT/owner-replay.json`. This replays endorsed boundary samples and the 40 frozen owner probes on the snapshot and pristine revisions in Bubblewrap. The owner replay validates the fixtures. Credit for a case requires a matching claim in the original submission. (Earlier matrices: commit `0be12d3`, `codex/review-stable`, `release_matrix_complete/` and `release_matrix_complete/compact/`.)
+ 
+ ### Flat ballot qualification
+ 
+-Use the candidate in [ballot.json](ballot.json) and the preceding full-acceptance configuration. Set `MATRIX_PUBLIC_API=1`, `MATRIX_REVIEW_PACKET=1` and `MATRIX_BLIND_VARIANT=packet-low`. Run the three arms in fresh directories against the frozen snapshots and owner manifest. Inspect each blind submission against its cited location and exercised input before running `report.py WORKSPACE OUTPUT DECISIONS.json --ballot`. The scorer uses the original acceptance and precision rules. The [cell records and model replies](../results/release_matrix_ballot/) retain failed attempts. Replay the archived journal with the candidate revision pinned in the manifest.
++Use the candidate in [ballot.json](ballot.json) and the preceding full-acceptance configuration. Set `MATRIX_PUBLIC_API=1`, `MATRIX_REVIEW_PACKET=1` and `MATRIX_BLIND_VARIANT=packet-low`. Run the three arms in fresh directories against the frozen snapshots and owner manifest. Inspect each blind submission against its cited location and exercised input before running `report.py WORKSPACE OUTPUT DECISIONS.json --ballot`. The scorer uses the original acceptance and precision rules. The cell records and model replies (earlier matrices: commit `0be12d3`, `codex/review-stable`, `release_matrix_ballot/`) retain failed attempts. Replay the archived journal with the candidate revision pinned in the manifest.
+ 
+-The subsequent [contract-first candidate](contracts.json) uses the same settings and 63 cells. It runs documented graph properties on fresh tiny fixtures and asks for separate boundary votes on functions that still lack an independent working control. Use `--contracts` for its report. [Contract-first results](../results/release_matrix_contracts/)
++The subsequent [contract-first candidate](contracts.json) uses the same settings and 63 cells. It runs documented graph properties on fresh tiny fixtures and asks for separate boundary votes on functions that still lack an independent working control. Use `--contracts` for its report. (Earlier matrices: commit `0be12d3`, `codex/review-stable`, `release_matrix_contracts/`.)
+ 
+-The [transcript candidate](transcript.json) retains an explicitly endorsed ballot when a supplemental claim cannot be bound to a source location. Its prompt includes expected and observed results for public mismatches and the documented context for relation or boundary decisions. Use the same procedure with `--transcript`. The [scored submissions](../results/release_matrix_transcript/) belong to fresh sessions.
++The [transcript candidate](transcript.json) retains an explicitly endorsed ballot when a supplemental claim cannot be bound to a source location. Its prompt includes expected and observed results for public mismatches and the documented context for relation or boundary decisions. Use the same procedure with `--transcript`. The scored submissions (earlier matrices: commit `0be12d3`, `codex/review-stable`, `release_matrix_transcript/`) belong to fresh sessions.
+ 
+ ### Same-SHA packet and structured verdict qualification
+ 
+ Use [stable.json](stable.json) to check out the candidate. Add [structured-variant.json](structured-variant.json) to the isolated OpenCode server's model variants and set `MATRIX_BLIND_VARIANT=packet-structured`. The variant retains Low reasoning and constrains the final JSON shape. It allows explicit gaps and findings outside the supplied claims. Run the same 63 cells with fresh directories and six build and three review workers. Each blind cell builds its own packet from source. Run the ordinary independent audit, then use `report.py WORKSPACE OUTPUT DECISIONS.json --stable`.
+ 
+-To check cold reproducibility, run the pinned candidate's `review packet` command against the same snapshot in a fresh process with `--budget 8 --timeout 8 --expect-id ID`. The ID is the first 16 hexadecimal digits of SHA-256 over the sorted packet JSON, using the same serialization as `packet_id`. Compare the prompt as well. To retain a specific packet for another process, pass `--seal FILE` on the first invocation and `--seal FILE --expect-id ID` on the next. The [independent process results](../results/release_matrix_stable/same-sha.json) distinguish cold generation from seal reuse.
++To check cold reproducibility, run the pinned candidate's `review packet` command against the same snapshot in a fresh process with `--budget 8 --timeout 8 --expect-id ID`. The ID is the first 16 hexadecimal digits of SHA-256 over the sorted packet JSON, using the same serialization as `packet_id`. Compare the prompt as well. To retain a specific packet for another process, pass `--seal FILE` on the first invocation and `--seal FILE --expect-id ID` on the next. The independent process results (earlier matrices: commit `0be12d3`, `codex/review-stable`, `release_matrix_stable/same-sha.json`) distinguish cold generation from seal reuse.
+ 
+ The [forward-caller candidate](caller.json) uses the same model variant and limits. It tests function-to-class name generation by publishing classes into a Python module and looking them up by their generated names. The lookup trial exercises only the forward converter. One ordinary control distinguishes a collision from a caller that always fails. A reviewer may endorse or dispute the resulting hypothesis. Run the scorer with `--caller`. [Final qualification records](../results/release_matrix_caller/)
+ 

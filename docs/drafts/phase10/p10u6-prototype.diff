@@ -1,0 +1,207 @@
+diff --git a/scripts/lib/findings.py b/scripts/lib/findings.py
+index ed5820c..c9e7ffd 100644
+--- a/scripts/lib/findings.py
++++ b/scripts/lib/findings.py
+@@ -3,12 +3,15 @@
+ from __future__ import annotations
+ 
+ import ast
++import ctypes
++import errno
+ import hashlib
+ import json
+ import math
+ import os
+ import re
+ import subprocess
++import sys
+ import tempfile
+ from collections import defaultdict
+ from pathlib import Path
+@@ -391,7 +394,7 @@ def _probe(case, source, timeout):
+     return "hypothesis", evidence
+ 
+ 
+-def _report(args, root, dest, contract, *, response=None, review_json=False):
++def _report(args, root, dest, contract, *, response=None, review_json=False, reviewer_bytes=None):
+     bundle = snapshot_map(root, args.ref)
+     sha = bundle["sha"]
+     _write(dest / "snapshot.json", bundle)
+@@ -409,14 +412,18 @@ def _report(args, root, dest, contract, *, response=None, review_json=False):
+         adapter_digest = None
+         reason = "stale_contract" if contract["sha"] != sha else None
+         if not reason and response is None:
+-            try:
+-                if not args.reviewer.is_file():
+-                    raise FileNotFoundError(args.reviewer)
+-                code = args.reviewer.read_bytes()
+-                adapter.write_bytes(code)
+-                adapter_digest = hashlib.sha256(code).hexdigest()
+-            except OSError:
+-                reason = "reviewer_unavailable"
++            if reviewer_bytes is not None:
++                adapter.write_bytes(reviewer_bytes)
++                adapter_digest = hashlib.sha256(reviewer_bytes).hexdigest()
++            else:
++                try:
++                    if not args.reviewer.is_file():
++                        raise FileNotFoundError(args.reviewer)
++                    code = args.reviewer.read_bytes()
++                    adapter.write_bytes(code)
++                    adapter_digest = hashlib.sha256(code).hexdigest()
++                except OSError:
++                    reason = "reviewer_unavailable"
+         if not reason:
+             reason = _copy_snapshot(root, sha, source)
+         if not reason and not _namespace_works(source, args.timeout):
+@@ -570,6 +577,44 @@ def output_location(args, root, cwd):
+     return output
+ 
+ 
++_AT_FDCWD = -100
++_RENAME_NOREPLACE = 1
++
++
++def _publish_dir(src: Path, dst: Path) -> None:
++    """Atomically publish directory `src` at `dst` without replacing any existing entry (including an empty dir).
++
++    On Linux, uses `renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_NOREPLACE)` so a racing empty directory,
++    regular file, or symlink at `dst` fails atomically with `FileExistsError` while preserving `dst`'s inode
++    and contents. Falls back to atomic `os.mkdir(dst)` plus per-entry rename if `renameat2` is unavailable.
++    """
++    if sys.platform == "linux":
++        libc = ctypes.CDLL(None, use_errno=True)
++        renameat2 = getattr(libc, "renameat2", None)
++        if renameat2 is not None:
++            renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
++            renameat2.restype = ctypes.c_int
++            ctypes.set_errno(0)
++            rc = renameat2(_AT_FDCWD, os.fsencode(src), _AT_FDCWD, os.fsencode(dst), _RENAME_NOREPLACE)
++            if rc == 0:
++                return
++            err = ctypes.get_errno()
++            if err in (errno.EEXIST, errno.ENOTEMPTY, errno.EISDIR, errno.ENOTDIR):
++                raise FileExistsError(err, os.strerror(err), str(dst))
++            if err not in (errno.ENOSYS, errno.EINVAL):
++                raise OSError(err, os.strerror(err), str(dst))
++    # Non-Linux or filesystem without RENAME_NOREPLACE: os.mkdir never replaces an existing entry.
++    os.mkdir(dst)
++    try:
++        for entry in sorted(src.iterdir()):
++            entry.rename(dst / entry.name)
++    except OSError:
++        for entry in list(dst.iterdir()):
++            entry.unlink(missing_ok=True)
++        dst.rmdir()
++        raise
++
++
+ def _check(args):
+     root = repo_root(args.repo)
+     output = output_location(args, root, Path.cwd())
+@@ -587,7 +632,10 @@ def _check(args):
+         dest.mkdir()
+         report = _report(args, root, dest, contract)
+         _write(dest / "report.json", report)
+-        dest.rename(output)
++        try:
++            _publish_dir(dest, output)
++        except FileExistsError:
++            raise _invalid_options("The output directory already exists and was not replaced") from None
+     json_emit(report, pretty=args.pretty)
+     return EXIT_POLICY_FAIL if report["status"] == "partial" else 0
+ 
+diff --git a/scripts/lib/host_verify.py b/scripts/lib/host_verify.py
+index 09b03fd..216de6d 100644
+--- a/scripts/lib/host_verify.py
++++ b/scripts/lib/host_verify.py
+@@ -7,6 +7,7 @@ from __future__ import annotations
+ import argparse
+ import importlib.util
+ import io
++import json
+ import os
+ import re
+ import shutil
+@@ -291,10 +292,21 @@ def _pinned_result(output: Path) -> Iterator[tuple[list[str], Callable[[str], by
+         os.close(dirfd)
+ 
+ 
++def _json_equal(findings_mod: Any, left: Any, right: Any) -> bool:
++    try:
++        return bool(findings_mod._equal(left, right))
++    except (TypeError, ValueError, RecursionError):
++        return False
++
++
+ def replay_review_check(root: Path, args: argparse.Namespace) -> subprocess.CompletedProcess[str]:
+-    """lcb's own `review check`, as `run resume` verifies it: no process and no namespace. It only re-reads the
+-    result the agent's `verify` published, with `findings`' own checks, through pinned reads; with no complete
+-    published result it fails (`review_not_published`). The answer is what `review check` would print."""
++    """lcb's own `review check`, as `run resume` verifies it (P8.U2 + P10.U6).
++
++    Validates inputs and the published `--output` directory through pinned fd reads, then privately re-executes
++    `findings._report` in an isolated namespace into a fresh host-owned TemporaryDirectory and verifies that
++    the independently derived complete verdict and snapshot agree exactly with the published result. Isolation
++    failures propagate as `isolation_unavailable`; any missing, partial, or disagreeing result fails closed.
++    """
+     from . import findings
+ 
+     out = io.StringIO()
+@@ -313,16 +325,53 @@ def replay_review_check(root: Path, args: argparse.Namespace) -> subprocess.Comp
+             raise _refused("contract", "it nests too deeply") from None
+         reviewer = _pinned_input(args.reviewer if args.reviewer.is_absolute() else root / args.reviewer,
+                                  "reviewer")
++        published_snapshot: Any = None
+         with _pinned_result(output) as (names, read):
+-            report = findings.published_report(root, args.ref, names, read, contract, reviewer)
+-        if report is None:
++            published = findings.published_report(root, args.ref, names, read, contract, reviewer)
++            if published is not None:
++                try:
++                    published_snapshot = json.loads(read("snapshot.json"))
++                except (OSError, ValueError, RecursionError):
++                    published = None
++        if published is None:
+             raise LcbError(f"No complete published `review check` result for this ref, contract and reviewer at "
+                            f"{output}; lcb never produces a review during `run resume`.", EXIT_POLICY_FAIL,
+                            code="review_not_published")
++        with tempfile.TemporaryDirectory(prefix="lcb-host-review-") as tmp:
++            private_dest = Path(tmp) / "result"
++            private_dest.mkdir()
++            replayed = findings._report(args, root, private_dest, contract, reviewer_bytes=reviewer)
++            replayed_snapshot = json.loads((private_dest / "snapshot.json").read_text(encoding="utf-8"))
++        if "isolation_unavailable" in replayed.get("problems", ()):
++            raise _isolation_unavailable("`bwrap` cannot create the namespace for independent review replay")
++        if replayed.get("status") != "complete":
++            raise LcbError(
++                f"Independent host replay of `review check` did not complete (status={replayed.get('status')}); "
++                "the published result is not trusted.",
++                EXIT_POLICY_FAIL,
++                code="review_replay_mismatch",
++                details={"replayed_status": replayed.get("status"), "replayed_problems": replayed.get("problems", [])},
++            )
++        if not _json_equal(findings, published, replayed):
++            raise LcbError(
++                "Independent host replay of `review check` disagreed with the published report.",
++                EXIT_POLICY_FAIL,
++                code="review_replay_mismatch",
++                details={"reason": "report_differs"},
++            )
++        if not _json_equal(findings, published_snapshot, replayed_snapshot):
++            raise LcbError(
++                "Independent host replay of `review check` disagreed with the published snapshot.",
++                EXIT_POLICY_FAIL,
++                code="review_replay_mismatch",
++                details={"reason": "snapshot_differs"},
++            )
+         with redirect_stdout(out):
+-            json_emit(report, pretty=bool(getattr(args, "pretty", False)))
++            json_emit(replayed, pretty=bool(getattr(args, "pretty", False)))
+         code = 0
+     except LcbError as exc:
++        if exc.code == "isolation_unavailable":
++            raise
+         with redirect_stdout(out):
+             json_emit(exc.to_dict())
+         code = exc.exit_code
