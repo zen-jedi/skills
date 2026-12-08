@@ -41,7 +41,7 @@ Acceptance file: `docs/drafts/acceptance/phase10/test_u7_epistemic_provenance.py
 |---|---|
 | Unchanged implementation (`aa3f783`) | 25 failed, 0 passed, 0 skipped (0 fixture errors) |
 | With `aa3f783 + U3 + U5 + p10u7-prototype.diff` | 25 passed, 0 skipped (`validate --strict --require-skills --builtin-collisions`: 4 skills, 34 scripts, 19 adapters, 0/0) |
-| Combined Phase 10 stack acceptance (`U3 + U5 + U7`: `test_u3`, `test_u5`, `test_u7`) | 91 passed, 0 failed, 0 skipped |
+| Combined Phase 10 stack acceptance (`U3 + U5 + U7`: `test_u3`, `test_u5`, `test_u7`) | 95 passed, 0 failed, 0 skipped |
 | Phase 5 `test_u3_review_packet.py` (unreplaced) | 4 failed, 16 passed, 0 skipped (only `:71`, `:93`, `:171`, `:285`) |
 | Phase 5 `test_u3_review_packet.py` (with freeze replacement) | 20 passed, 0 skipped |
 | Existing regressions on `aa3f783 + U3 + U5 + U7` (`phase5/test_u3_review_packet.py` replaced, `phase5/test_u2_review_report.py`, `phase9/test_u6_cli_release.py`, `scenarios/test_review_check.py`, `unit/test_git_ops.py`, `unit/test_triage.py`) | 105 passed, 0 failed, 0 skipped; `validate --strict --require-skills --builtin-collisions` ok (4 skills, 34 scripts, 19 adapters, 0/0); `ruff check scripts tests` clean |

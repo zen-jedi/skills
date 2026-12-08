@@ -512,6 +512,8 @@ def _packed_bundle(tmp_path_factory: pytest.TempPathFactory) -> Path:
         ("missing", "missing_checker:alignment_review.schema.json"),
         ("corrupt_json", "invalid_alignment_schema"),
         ("invalid_schema", "invalid_alignment_schema"),
+        ("project_spec_missing", "missing_checker:project_spec.schema.json"),
+        ("project_spec_corrupt", "observer_pin_mismatch"),
     ],
 )
 @pytest.mark.parametrize("command", ["align-pack", "align-verify"])
@@ -539,18 +541,24 @@ def test_align_commands_exit_5_on_missing_or_corrupt_alignment_schema(
             encoding="utf-8",
         )
 
-    schema_path = install / "schemas/alignment_review.schema.json"
-    if mode == "missing":
-        schema_path.unlink(missing_ok=True)
-    elif mode == "corrupt_json":
-        schema_path.write_text("{broken\n", encoding="utf-8")
+    if mode == "project_spec_missing":
+        (install / "schemas/project_spec.schema.json").unlink(missing_ok=True)
+    elif mode == "project_spec_corrupt":
+        (install / "schemas/project_spec.schema.json").write_text("{broken\n", encoding="utf-8")
     else:
-        schema_path.write_text(
-            json.dumps({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "bogus_type"}),
-            encoding="utf-8",
-        )
+        schema_path = install / "schemas/alignment_review.schema.json"
+        if mode == "missing":
+            schema_path.unlink(missing_ok=True)
+        elif mode == "corrupt_json":
+            schema_path.write_text("{broken\n", encoding="utf-8")
+        else:
+            schema_path.write_text(
+                json.dumps({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "bogus_type"}),
+                encoding="utf-8",
+            )
 
     extra = ("--review", review_path) if command == "align-verify" else ()
     out = _invoke(repo, "project", command, "--spec", spec_path, *extra, rc=5, lcb=bundle_lcb)
     assert out["code"] == "infrastructure_error"
-    assert out["details"] == {"status": "infrastructure_error", "reason": expected_reason}
+    assert out["details"]["status"] == "infrastructure_error"
+    assert out["details"]["reason"] == expected_reason

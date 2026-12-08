@@ -36,7 +36,7 @@ Acceptance file: `docs/drafts/acceptance/phase10/test_u4_audit_and_axioms.py`. M
 | Control | Result |
 |---|---|
 | Unchanged implementation (`aa3f783`) | 31 failed, 6 passed, 0 skipped (37 collected; 6 non-delegate regression guards pass on base) |
-| With `U1 + p10u4-prototype.diff` | 51 passed (`14` U1 + `37` U4), 0 skipped (`validate --strict`: `4` skills, `34` scripts, `19` adapters, `0/0`; `scripts/lib/README.md`: `8,161 / 8,700` words, `539`w / `6.2%` informational headroom) |
+| With `U1 + p10u4-prototype.diff` | 51 passed (`14` U1 + `37` U4), 0 skipped (`validate --strict`: `4` skills, `34` scripts, `19` adapters, `0/0`; `scripts/lib/README.md`: `8,193 / 8,700` words, `507`w / `5.83%` informational headroom) |
 | Existing regressions (`phase8/test_u3_weakened_test.py`, `phase9/test_u7_audit_recursion.py`, `unit/test_weakened_tests.py`, `unit/test_ground.py`) | 229 passed, 0 skipped |
 | Prototype size | 516 added and 2 removed lines (including the `scripts/lib/README.md` sync stacked on `U1`; `scripts/lib/guard.py`: 2,433 lines, 0 lines touched) |
 

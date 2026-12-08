@@ -36,21 +36,21 @@ Acceptance file: `docs/drafts/acceptance/phase10/test_u5_statement_alignment.py`
 
 | Control | Result |
 |---|---|
-| Unchanged implementation (`aa3f783`) | 31 failed, 0 passed, 0 skipped |
-| With `aa3f783 + U1 + U3 + p10u5-prototype.diff` | 80 passed (`14` U1 + `35` U3 + `31` U5), 0 skipped (`scripts/lib/README.md`: `8,158 / 8,700` words, `542`w / `6.23%` informational headroom) |
+| Unchanged implementation (`aa3f783`) | 35 failed, 0 passed, 0 skipped |
+| With `aa3f783 + U1 + U3 + p10u5-prototype.diff` | 84 passed (`14` U1 + `35` U3 + `35` U5), 0 skipped (`scripts/lib/README.md`: `8,190 / 8,700` words, `510`w / `5.86%` informational headroom) |
 | Unit regressions (`test_git_ops.py`, `test_triage.py`, `test_false_blocks.py`) | 145 passed, 0 failed, 0 skipped |
 | Validation (`validate --strict --require-skills --builtin-collisions` + `ruff check` on `aa3f783 + U1 + U3 + U5`) | ok (`4` skills, `34` scripts, `19` adapters, `0` errors / `0` warnings; `ruff` clean) |
 | Prototype size (`p10u5-prototype.diff` on `aa3f783 + U1 + U3`, including `README.md`, `SUPPORT.md`, and `scripts/lib/README.md` sync) | 490 added and 52 removed lines (`guard.py`: `+0`, `2,433` lines) |
 
 | Mutant (against `aa3f783 + U3 + U5`) | Collected / Failed | Killing assert |
 |---|---:|---|
-| `U5-M1`: accept `narrowed_domain` alongside `aligned` in `alignment.py` | 31 / **1** | `test_u5_statement_alignment.py:91` (`test_non_aligned_verdicts_fail_statement_alignment[narrowed_domain]`) |
-| `U5-M2`: skip `spec_id` check in `alignment.py` | 31 / **1** | `test_u5_statement_alignment.py:395` (`test_fixed_spec_with_aligned_critic_verifies_as_critic_asserted_and_detects_tampering`) |
-| `U5-M3`: restore `os.replace` in `goldfish.py:_write_bundle` (`L34`) | 31 / **1** | `test_u5_statement_alignment.py:91` (`test_goldfish_pack_refuses_symlink_at_bundle_and_dir_without_prose_triage_hint`) |
-| `U5-M4`: skip 1-to-1 claim coverage check in `alignment.py` | 31 / **3** | `test_u5_statement_alignment.py:91` (`omitted_claim`, `duplicate_claim`, `unknown_claim`) |
-| `U5-M5`: replace `packet_id` with constant `"0" * 64` in `alignment.py` | 31 / **2** | `test_u5_statement_alignment.py:282`, `:91` (`test_align_pack_packet_shape_determinism_and_ref_binding`, `test_fixed_spec_with_aligned_critic_verifies_as_critic_asserted_and_detects_tampering`) |
-| `U5-M6`: replace `alignment_digest` with constant `"0" * 64` in `alignment.py` | 31 / **1** | `test_u5_statement_alignment.py:363` (`test_fixed_spec_with_aligned_critic_verifies_as_critic_asserted_and_detects_tampering`) |
-| `U5-M7`: hash `advisory_prompts` and `rubric.advisory_note` back into `packet_id` | 31 / **1** | `test_u5_statement_alignment.py:282` (`test_align_pack_packet_shape_determinism_and_ref_binding`) |
-| `U5-M8`: remove `if`/`then` rule from `schemas/alignment_review.schema.json` (accept `aligned` + non-empty `missing_cases`) | 31 / **2** | `test_u5_statement_alignment.py:264`, `:91` (`test_alignment_review_schema_uses_strict_schema_check_vocabulary`, `test_malformed_or_schema_invalid_review_exits_2[aligned_with_missing_cases]`) |
+| `U5-M1`: accept `narrowed_domain` alongside `aligned` in `alignment.py` | 35 / **1** | `test_u5_statement_alignment.py:91` (`test_non_aligned_verdicts_fail_statement_alignment[narrowed_domain]`) |
+| `U5-M2`: skip `spec_id` check in `alignment.py` | 35 / **1** | `test_u5_statement_alignment.py:395` (`test_fixed_spec_with_aligned_critic_verifies_as_critic_asserted_and_detects_tampering`) |
+| `U5-M3`: restore `os.replace` in `goldfish.py:_write_bundle` (`L34`) | 35 / **1** | `test_u5_statement_alignment.py:91` (`test_goldfish_pack_refuses_symlink_at_bundle_and_dir_without_prose_triage_hint`) |
+| `U5-M4`: skip 1-to-1 claim coverage check in `alignment.py` | 35 / **3** | `test_u5_statement_alignment.py:91` (`omitted_claim`, `duplicate_claim`, `unknown_claim`) |
+| `U5-M5`: replace `packet_id` with constant `"0" * 64` in `alignment.py` | 35 / **2** | `test_u5_statement_alignment.py:282`, `:91` (`test_align_pack_packet_shape_determinism_and_ref_binding`, `test_fixed_spec_with_aligned_critic_verifies_as_critic_asserted_and_detects_tampering`) |
+| `U5-M6`: replace `alignment_digest` with constant `"0" * 64` in `alignment.py` | 35 / **1** | `test_u5_statement_alignment.py:363` (`test_fixed_spec_with_aligned_critic_verifies_as_critic_asserted_and_detects_tampering`) |
+| `U5-M7`: hash `advisory_prompts` and `rubric.advisory_note` back into `packet_id` | 35 / **1** | `test_u5_statement_alignment.py:282` (`test_align_pack_packet_shape_determinism_and_ref_binding`) |
+| `U5-M8`: remove `if`/`then` rule from `schemas/alignment_review.schema.json` (accept `aligned` + non-empty `missing_cases`) | 35 / **2** | `test_u5_statement_alignment.py:264`, `:91` (`test_alignment_review_schema_uses_strict_schema_check_vocabulary`, `test_malformed_or_schema_invalid_review_exits_2[aligned_with_missing_cases]`) |
 
-Positive invariance control: rewording both `ADVISORY_NOTE` and `_advisory_prompts` in `scripts/lib/alignment.py` keeps `packet_id` unchanged and passes **31 / 31** tests (`0` failed, `0` skipped).
+Positive invariance control: rewording both `ADVISORY_NOTE` and `_advisory_prompts` in `scripts/lib/alignment.py` keeps `packet_id` unchanged and passes **35 / 35** tests (`0` failed, `0` skipped).

@@ -419,10 +419,13 @@ def test_review_check_never_replaces_racing_destination_preserving_inode_and_con
 def test_review_check_toctou_empty_dir_defeats_check_then_rename(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Simulate a TOCTOU window where `lexists`/`exists` report `dest` absent during publication.
+    """Simulate a TOCTOU window where `lexists`/`exists`/`lstat` report `dest` absent during publication,
+    and spy on `os.rename`, `os.replace`, and `Path.rename` across raced and clean publication.
 
-    A check-then-rename (`if lexists(dst): raise; rename(src, dst)`) silently overwrites the empty
-    directory; atomic `renameat2(RENAME_NOREPLACE)` still fails with `FileExistsError` and preserves its inode.
+    A check-then-rename (`if lexists/lstat(dst): raise; rename(src, dst)`) calls a replacing rename with
+    `dst` as target (and overwrites a racing empty directory); atomic `renameat2(RENAME_NOREPLACE)` never
+    calls `os.rename`/`os.replace`/`Path.rename` with `dst` as target, fails with `FileExistsError`, and
+    preserves the racing directory's inode.
     """
     repo, sha = p3.queue_repo(tmp_path)
     contract = tmp_path / "contract.json"
@@ -430,6 +433,7 @@ def test_review_check_toctou_empty_dir_defeats_check_then_rename(
     reviewer = tmp_path / "reviewer.py"
     reviewer.write_text(REVIEWER, encoding="utf-8")
     dest = tmp_path / "toctou-empty-dir"
+    clean_dest = tmp_path / "toctou-clean-publish"
 
     monkeypatch.syspath_prepend(str(h.LCB.parent))
     import lcb
@@ -438,26 +442,68 @@ def test_review_check_toctou_empty_dir_defeats_check_then_rename(
     real_report = findings._report
     real_lexists = os.path.lexists
     real_exists = os.path.exists
+    real_lstat = os.lstat
+    real_os_rename = os.rename
+    real_os_replace = os.replace
+    real_path_rename = Path.rename
     raced_ino: list[int] = []
+    replacing_rename_calls: list[tuple[str, str]] = []
     hide_dest = False
+    watched_targets = {os.path.abspath(dest), os.path.abspath(clean_dest)}
+
+    def _path_str(path: Any) -> str | None:
+        try:
+            return os.fsdecode(os.fspath(path))
+        except TypeError:
+            return None
 
     def _is_dest(path: Any) -> bool:
-        try:
-            return os.fspath(path) == str(dest)
-        except TypeError:
-            return False
+        decoded = _path_str(path)
+        return decoded is not None and os.path.abspath(decoded) == os.path.abspath(dest)
+
+    def _record_if_target(fn_name: str, target: Any, kwargs: dict[str, Any]) -> None:
+        if kwargs.get("dst_dir_fd") is not None:
+            return
+        decoded = _path_str(target)
+        if decoded is not None and os.path.abspath(decoded) in watched_targets:
+            replacing_rename_calls.append((fn_name, decoded))
+
+    def spy_os_rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        _record_if_target("os.rename", dst, kwargs)
+        real_os_rename(src, dst, *args, **kwargs)
+
+    def spy_os_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        _record_if_target("os.replace", dst, kwargs)
+        real_os_replace(src, dst, *args, **kwargs)
+
+    def spy_path_rename(self: Path, target: Any) -> Path:
+        _record_if_target("Path.rename", target, {})
+        return real_path_rename(self, target)
+
+    def spy_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if hide_dest and kwargs.get("dir_fd") is None and _is_dest(path):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), _path_str(path))
+        return real_lstat(path, *args, **kwargs)
 
     def report_with_race(*args: Any, **kwargs: Any) -> dict[str, Any]:
         nonlocal hide_dest
         result = real_report(*args, **kwargs)
         dest.mkdir()
-        raced_ino.append(os.lstat(dest).st_ino)
+        raced_ino.append(real_lstat(dest).st_ino)
         hide_dest = True
         return result
 
     monkeypatch.setattr(findings, "_report", report_with_race)
     monkeypatch.setattr(os.path, "lexists", lambda p: False if (hide_dest and _is_dest(p)) else real_lexists(p))
     monkeypatch.setattr(os.path, "exists", lambda p: False if (hide_dest and _is_dest(p)) else real_exists(p))
+    monkeypatch.setattr(os, "lstat", spy_lstat)
+    monkeypatch.setattr(os, "rename", spy_os_rename)
+    monkeypatch.setattr(os, "replace", spy_os_replace)
+    monkeypatch.setattr(Path, "rename", spy_path_rename)
+    extra_dir_fd = {spy_os_rename, spy_os_replace}
+    if real_lstat in os.supports_dir_fd:
+        extra_dir_fd.add(spy_lstat)
+    monkeypatch.setattr(os, "supports_dir_fd", set(os.supports_dir_fd) | extra_dir_fd)
 
     buf = io.StringIO()
     try:
@@ -481,11 +527,35 @@ def test_review_check_toctou_empty_dir_defeats_check_then_rename(
 
     out = json.loads(buf.getvalue())
     assert len(raced_ino) == 1, "race hook must have fired"
+    assert replacing_rename_calls == [], f"must not call replacing rename targeting dst: {replacing_rename_calls}"
     assert rc == 2 and out["code"] == "invalid_review_options", (rc, out)
-    assert os.lstat(dest).st_ino == raced_ino[0], "TOCTOU check-then-rename overwrote the empty directory inode!"
+    assert real_lstat(dest).st_ino == raced_ino[0], "TOCTOU check-then-rename overwrote the empty directory inode!"
     assert dest.is_dir() and list(dest.iterdir()) == [], "racing empty directory contents were altered"
     leftovers = [p.name for p in tmp_path.iterdir() if p.name.startswith(".lcb-review-")]
     assert leftovers == [], f"staging tempdir leaked: {leftovers}"
+
+    # Clean publication must also never call os.rename / os.replace / Path.rename targeting dst,
+    # catching check-then-rename regardless of which existence check precedes the rename.
+    monkeypatch.setattr(findings, "_report", real_report)
+    clean_buf = io.StringIO()
+    with redirect_stdout(clean_buf):
+        clean_rc = lcb.main([
+            "--repo",
+            str(repo),
+            "review",
+            "check",
+            "--ref",
+            sha,
+            "--contract",
+            str(contract),
+            "--reviewer",
+            str(reviewer),
+            "--output",
+            str(clean_dest),
+        ])
+    clean_out = json.loads(clean_buf.getvalue())
+    assert clean_rc == 0 and clean_out["status"] == "complete", (clean_rc, clean_out)
+    assert replacing_rename_calls == [], f"must not call replacing rename targeting dst: {replacing_rename_calls}"
 
 
 @pytest.mark.parametrize("mode", ["clean_target", "racing_empty_dir"])
