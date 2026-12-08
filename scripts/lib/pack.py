@@ -35,6 +35,19 @@ _DESC_HARD_LEN = 1024
 _BODY_MAX_BYTES = 24_000
 _WORD_TARGET = 400
 _WORD_STRICT_MAX = 450
+LIB_README_REL = "scripts/lib/README.md"
+LIB_README_WORD_CEILING = 8700
+
+_README_SCHEMA_COUNT_RE = re.compile(r"(?<!\w)`?(\d+)`?\s+JSON\s+schemas?\b")
+_SUPPORT_SCHEMA_COUNT_RE = re.compile(r"JSON\s+Schema\s+drafts\s*\(\s*`?(\d+)`?\s+files?\s*\)", re.IGNORECASE)
+_SUPPORT_SUBCOMMANDS_RE = re.compile(r"`?(\d+)`?\s+subcommands?\s*\(([^)]+)\)")
+_README_SKILL_ROW_RE = re.compile(r"skills/([a-z0-9-]+)/SKILL\.md")
+_README_SKILL_COUNT_RE = re.compile(r"(?<!\w)`?(\d+)`?\s+(?:canonical\s+)?skills?\b", re.IGNORECASE)
+_VOLATILE_SKILL_HEADER_RE = re.compile(r"\b(?:body\s+(?:words|bytes)|sha-?256)\b", re.IGNORECASE)
+_SHA256_CELL_RE = re.compile(r"`[0-9a-f]{64}`")
+_README_BRACKET_CITE_RE = re.compile(
+    r"\[((?:scripts|adapters)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+:[A-Za-z_][A-Za-z0-9_.]*)\](?!\()"
+)
 
 _FIRST_PERSON_RE = re.compile(
     r"\b(?:i|i'm|i've|i'll|i'd|me|my|mine|myself|we|we're|we've|we'll|we'd|us|our|ours|ourselves)\b",
@@ -1055,6 +1068,328 @@ def _validate_adapters_single_source(
     return checked
 
 
+def _discover_cli_subcommands(root: Path) -> tuple[list[str], str | None]:
+    """Discover top-level CLI subcommands registered by `scripts/lcb.py` via pure AST inspection.
+
+    Returns `(commands, error_reason)` and fails closed (non-None `error_reason`) when `scripts/lcb.py`
+    or a registered subcommand module cannot be parsed or yields zero subcommands.
+    """
+    lcb_path = root / "scripts" / "lcb.py"
+    if not lcb_path.is_file():
+        return [], "scripts/lcb.py not found"
+    try:
+        resolved_lcb = realpath_in_repo(root, lcb_path)
+        lcb_tree = ast.parse(resolved_lcb.read_text(encoding="utf-8"), filename="scripts/lcb.py")
+    except (LcbError, OSError, UnicodeDecodeError, SyntaxError) as exc:
+        return [], f"failed to parse scripts/lcb.py: {exc}"
+
+    reg_modules: list[str] = []
+    loop_vars: set[str] = set()
+    direct_cmds: list[str] = []
+    for node in lcb_tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "build_parser":
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.For) and isinstance(sub.iter, (ast.Tuple, ast.List)):
+                    if any(
+                        isinstance(call, ast.Call)
+                        and isinstance(call.func, ast.Attribute)
+                        and call.func.attr == "register_subparsers"
+                        for call in ast.walk(sub)
+                    ):
+                        if isinstance(sub.target, ast.Name):
+                            loop_vars.add(sub.target.id)
+                        for elt in sub.iter.elts:
+                            if isinstance(elt, ast.Name) and elt.id not in reg_modules:
+                                reg_modules.append(elt.id)
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "register_subparsers"
+                    and isinstance(sub.func.value, ast.Name)
+                    and sub.func.value.id not in loop_vars
+                    and sub.func.value.id not in reg_modules
+                ):
+                    reg_modules.append(sub.func.value.id)
+                elif (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "add_parser"
+                    and sub.args
+                    and isinstance(sub.args[0], ast.Constant)
+                    and isinstance(sub.args[0].value, str)
+                    and sub.args[0].value not in direct_cmds
+                ):
+                    direct_cmds.append(sub.args[0].value)
+
+    commands: list[str] = []
+    for mod in reg_modules:
+        mod_path = root / "scripts" / "lib" / f"{mod}.py"
+        if not mod_path.is_file():
+            return [], f"registered subcommand module not found: scripts/lib/{mod}.py"
+        try:
+            resolved_mod = realpath_in_repo(root, mod_path)
+            mtree = ast.parse(resolved_mod.read_text(encoding="utf-8"), filename=f"scripts/lib/{mod}.py")
+        except (LcbError, OSError, UnicodeDecodeError, SyntaxError) as exc:
+            return [], f"failed to parse scripts/lib/{mod}.py: {exc}"
+        for node in mtree.body:
+            if isinstance(node, ast.FunctionDef) and node.name == "register_subparsers":
+                sp_param = node.args.args[0].arg if node.args.args else "subparsers"
+                for sub in ast.walk(node):
+                    if (
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr == "add_parser"
+                        and isinstance(sub.func.value, ast.Name)
+                        and sub.func.value.id == sp_param
+                        and sub.args
+                        and isinstance(sub.args[0], ast.Constant)
+                        and isinstance(sub.args[0].value, str)
+                        and sub.args[0].value not in commands
+                    ):
+                        commands.append(sub.args[0].value)
+    for cmd in direct_cmds:
+        if cmd not in commands:
+            commands.append(cmd)
+    if not commands:
+        return [], "AST discovery found zero CLI subcommands in scripts/lcb.py"
+    return commands, None
+
+
+def _validate_doc_budgets(
+    root: Path,
+    *,
+    strict: bool,
+    errors: list[dict[str, Any]],
+    warnings: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Enforce the hard word ceiling on `scripts/lib/README.md` and report headroom as information."""
+    budgets: dict[str, dict[str, Any]] = {}
+    doc_path = root / LIB_README_REL
+    if not doc_path.exists():
+        return budgets
+    try:
+        resolved = realpath_in_repo(root, doc_path)
+    except LcbError:
+        return budgets
+    if not resolved.is_file():
+        return budgets
+
+    text = resolved.read_text(encoding="utf-8")
+    words = len(text.split())
+    ceiling = LIB_README_WORD_CEILING
+    headroom_words = ceiling - words
+    headroom = round(headroom_words / ceiling, 4)
+    headroom_pct = round((headroom_words / ceiling) * 100.0, 2)
+    budgets[LIB_README_REL] = {
+        "words": words,
+        "ceiling": ceiling,
+        "headroom": headroom,
+        "headroom_words": headroom_words,
+        "headroom_pct": headroom_pct,
+    }
+    target_list = errors if strict else warnings
+    if words > ceiling:
+        target_list.append(
+            _issue(
+                "doc_word_budget_exceeded",
+                f"{LIB_README_REL} has {words} words (ceiling <= {ceiling})",
+                path=LIB_README_REL,
+                words=words,
+                ceiling=ceiling,
+                headroom=headroom,
+                headroom_words=headroom_words,
+                headroom_pct=headroom_pct,
+            )
+        )
+    return budgets
+
+
+def _validate_doc_drift(
+    root: Path,
+    skill_bodies: dict[str, str],
+    *,
+    strict: bool,
+    errors: list[dict[str, Any]],
+    warnings: list[dict[str, Any]],
+) -> None:
+    """Validate deterministic schema/subcommand/skill counts, volatile metadata absence, and README citations."""
+    target_list = errors if strict else warnings
+
+    schemas_dir = root / "schemas"
+    actual_schema_files = (
+        sorted(p.name for p in schemas_dir.glob("*.json") if p.is_file()) if schemas_dir.is_dir() else []
+    )
+    actual_schema_stems = sorted(
+        name.removesuffix(".schema.json").removesuffix(".json") for name in actual_schema_files
+    )
+    actual_skills = sorted(Path(rel).parent.name for rel in skill_bodies)
+    actual_subcommands, subcmd_error = _discover_cli_subcommands(root)
+
+    readme_path = root / "README.md"
+    if readme_path.exists():
+        try:
+            resolved_readme = realpath_in_repo(root, readme_path)
+        except LcbError:
+            resolved_readme = None
+        if resolved_readme is not None and resolved_readme.is_file():
+            readme_text = _strip_fenced_code(resolved_readme.read_text(encoding="utf-8"))
+            if actual_schema_files:
+                for match in _README_SCHEMA_COUNT_RE.finditer(readme_text):
+                    declared = int(match.group(1))
+                    if declared != len(actual_schema_files):
+                        target_list.append(
+                            _issue(
+                                "doc_schema_count_drift",
+                                f"README.md declares {declared} JSON schemas, but schemas/ contains {len(actual_schema_files)}",
+                                path="README.md",
+                                declared=declared,
+                                actual=len(actual_schema_files),
+                            )
+                        )
+
+            skills_hdr = re.search(r"^##\s+Skills\b.*$", readme_text, re.MULTILINE)
+            if skills_hdr is not None:
+                rest = readme_text[skills_hdr.end() :]
+                next_hdr = re.search(r"^##\s+", rest, re.MULTILINE)
+                skills_sec = rest[: next_hdr.start()] if next_hdr is not None else rest
+
+                for match in _README_SKILL_COUNT_RE.finditer(skills_sec):
+                    declared = int(match.group(1))
+                    if declared != len(actual_skills):
+                        target_list.append(
+                            _issue(
+                                "doc_skill_count_drift",
+                                f"README.md Skills section declares {declared} skills, but skills/ contains {len(actual_skills)}",
+                                path="README.md",
+                                declared=declared,
+                                actual=len(actual_skills),
+                            )
+                        )
+
+                table_lines = [ln.strip() for ln in skills_sec.splitlines() if ln.strip().startswith("|")]
+                if table_lines:
+                    if _VOLATILE_SKILL_HEADER_RE.search(table_lines[0]) or any(
+                        _SHA256_CELL_RE.search(ln) for ln in table_lines[1:]
+                    ):
+                        target_list.append(
+                            _issue(
+                                "doc_volatile_skill_metadata",
+                                "README.md Skills table must not keep volatile byte/SHA-256 columns (owned by validate/pack_manifest.json)",
+                                path="README.md",
+                            )
+                        )
+                    listed_skills: list[str] = []
+                    for row in table_lines[1:]:
+                        if re.fullmatch(r"[\|\s:-]+", row):
+                            continue
+                        row_match = _README_SKILL_ROW_RE.search(row)
+                        if row_match:
+                            listed_skills.append(row_match.group(1))
+                    if len(listed_skills) != len(set(listed_skills)) or set(listed_skills) != set(actual_skills):
+                        target_list.append(
+                            _issue(
+                                "doc_skill_count_drift",
+                                f"README.md Skills table lists {listed_skills}, but skills/ contains {actual_skills}",
+                                path="README.md",
+                                declared=listed_skills,
+                                actual=actual_skills,
+                            )
+                        )
+
+            cites = sorted(set(_README_BRACKET_CITE_RE.findall(readme_text)))
+            if cites:
+                from . import ground
+
+                for cite in cites:
+                    c_res, _ = ground._ground_citation(root, cite)
+                    if not c_res.get("exists"):
+                        target_list.append(
+                            _issue(
+                                "doc_broken_citation",
+                                f"README.md cites missing target [{cite}] ({c_res.get('reason')})",
+                                path="README.md",
+                                target=cite,
+                                reason=c_res.get("reason"),
+                            )
+                        )
+
+    support_path = root / "SUPPORT.md"
+    if support_path.exists():
+        try:
+            resolved_support = realpath_in_repo(root, support_path)
+        except LcbError:
+            resolved_support = None
+        if resolved_support is not None and resolved_support.is_file():
+            support_text = _strip_fenced_code(resolved_support.read_text(encoding="utf-8"))
+            if actual_schema_files:
+                for match in _SUPPORT_SCHEMA_COUNT_RE.finditer(support_text):
+                    declared = int(match.group(1))
+                    if declared != len(actual_schema_files):
+                        target_list.append(
+                            _issue(
+                                "doc_schema_count_drift",
+                                f"SUPPORT.md declares {declared} schema files, but schemas/ contains {len(actual_schema_files)}",
+                                path="SUPPORT.md",
+                                declared=declared,
+                                actual=len(actual_schema_files),
+                            )
+                        )
+                for line in support_text.splitlines():
+                    if "`schemas/`" in line and "Covers" in line:
+                        covers_part = line.split("Covers", 1)[1].split("|", 1)[0]
+                        listed_stems = re.findall(r"`([a-z0-9_]+)`", covers_part)
+                        if listed_stems and (
+                            len(listed_stems) != len(set(listed_stems))
+                            or set(listed_stems) != set(actual_schema_stems)
+                        ):
+                            target_list.append(
+                                _issue(
+                                    "doc_schema_count_drift",
+                                    f"SUPPORT.md schemas/ row lists {listed_stems}, but schemas/ contains {actual_schema_stems}",
+                                    path="SUPPORT.md",
+                                    declared=listed_stems,
+                                    actual=actual_schema_stems,
+                                )
+                            )
+
+            subcommand_matches = list(_SUPPORT_SUBCOMMANDS_RE.finditer(support_text))
+            if subcommand_matches:
+                if subcmd_error or not actual_subcommands:
+                    target_list.append(
+                        _issue(
+                            "cli_subcommand_discovery_failed",
+                            f"SUPPORT.md declares CLI subcommands, but AST discovery failed "
+                            f"({subcmd_error or 'no subcommands discovered'})",
+                            path="scripts/lcb.py",
+                            reason=subcmd_error or "empty_subcommands",
+                        )
+                    )
+                else:
+                    for match in subcommand_matches:
+                        declared_n = int(match.group(1))
+                        listed_cmds = re.findall(r"`([a-z0-9-]+)`", match.group(2))
+                        if declared_n != len(actual_subcommands) or (
+                            listed_cmds
+                            and (
+                                len(listed_cmds) != len(set(listed_cmds))
+                                or set(listed_cmds) != set(actual_subcommands)
+                            )
+                        ):
+                            target_list.append(
+                                _issue(
+                                    "doc_subcommand_drift",
+                                    f"SUPPORT.md declares {declared_n} subcommands ({listed_cmds}), "
+                                    f"but scripts/lcb.py registers {len(actual_subcommands)} ({actual_subcommands})",
+                                    path="SUPPORT.md",
+                                    declared_count=declared_n,
+                                    declared_commands=listed_cmds,
+                                    actual_count=len(actual_subcommands),
+                                    actual_commands=actual_subcommands,
+                                )
+                            )
+
+
 def validate_repository(
     repo: str | Path,
     *,
@@ -1090,6 +1425,8 @@ def validate_repository(
     )
     scripts_checked = _validate_scripts_stdlib_only(root, errors)
     adapters_checked = _validate_adapters_single_source(root, skill_bodies, errors)
+    doc_budgets = _validate_doc_budgets(root, strict=strict, errors=errors, warnings=warnings)
+    _validate_doc_drift(root, skill_bodies, strict=strict, errors=errors, warnings=warnings)
 
     ok = len(errors) == 0
     return {
@@ -1102,6 +1439,7 @@ def validate_repository(
         "skills_checked": len(skill_bodies),
         "scripts_checked": scripts_checked,
         "adapters_checked": adapters_checked,
+        "doc_budgets": doc_budgets,
         "errors": errors,
         "warnings": warnings,
     }

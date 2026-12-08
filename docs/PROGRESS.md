@@ -93,7 +93,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 ## Phase 10 (docs/specs/phase-10.md)
 
-- [ ] P10.U1 Deterministic doc-drift sensor, `scripts/lib/README.md` no-growth budget, and CI ratchet parity
+- [x] P10.U1 Deterministic doc-drift sensor, `scripts/lib/README.md` no-growth budget, and CI ratchet parity
 - [ ] P10.U2 Specify `Lane: Plan` in `triage` and `lcb-triage-gate`
 - [ ] P10.U3 Phase 9 CLI, approval, seed, and release hardening
 - [ ] P10.U4 `weakened_tests.py` precision and pure-AST assumption footprint (`#print axioms`)

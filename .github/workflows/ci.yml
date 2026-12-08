@@ -34,6 +34,44 @@ jobs:
       - name: Validate
         run: python scripts/lcb.py --repo . validate --strict --require-skills --builtin-collisions
 
+      - name: Ground docs and links
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          python scripts/lcb.py --repo . ground --check-links --docs README.md SUPPORT.md "adapters/**/README.md" "scripts/**/README.md" "skills/**/SKILL.md" "tests/**/README.md" "docs/*.md"
+          if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            RANGE="${BASE_SHA}..HEAD"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            RANGE="HEAD~1..HEAD"
+          else
+            RANGE="HEAD"
+          fi
+          python - "$RANGE" <<'PY'
+          import json, subprocess, sys
+          range_arg = sys.argv[1]
+          proc = subprocess.run(
+              [sys.executable, "scripts/lcb.py", "--repo", ".", "ground", "--diff", range_arg, "--check-links"],
+              capture_output=True, text=True, check=False,
+          )
+          if proc.returncode not in (0, 3):
+              sys.stderr.write(proc.stderr or proc.stdout)
+              raise SystemExit(proc.returncode)
+          data = json.loads(proc.stdout)
+          skip_docs = {"docs/FOLLOWUPS.md", "docs/specs/phase-5-support.md"}
+          bad_links = [
+              item for item in data.get("links", [])
+              if not item.get("ok") and item.get("source_file") not in skip_docs
+          ]
+          bad_drift = [
+              item for item in (data.get("diff_drift") or {}).get("stale_mentions", [])
+              if item.get("doc") not in skip_docs and item.get("reason") != "missing_file"
+          ]
+          if bad_links or bad_drift:
+              print(json.dumps({"ok": False, "range": range_arg, "bad_links": bad_links, "bad_drift": bad_drift}, indent=2))
+              raise SystemExit(3)
+          print(json.dumps({"ok": True, "range": range_arg, "links_checked": len(data.get("links", []))}))
+          PY
+
       - name: Install bubblewrap
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap
 
