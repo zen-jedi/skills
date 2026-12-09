@@ -28,6 +28,10 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+# Claude Code starts this hook with whatever `python3` is on PATH; an externally managed system Python
+# (PEP 668) lacks the dev deps, so the repo's own venv runs lcb.py, the xdist probe and pytest when present.
+_VENV_PY = ROOT / ".venv" / "bin" / "python"
+PY = str(_VENV_PY) if _VENV_PY.is_file() else sys.executable
 TAG = "spec-frozen"
 FROZEN = ["tests/acceptance", "docs/specs", ".claude", "CLAUDE.md"]
 UNIT_RE = re.compile(r"^- \[[xX]\] P(\d+)\.U(\d+)\b", re.MULTILINE)
@@ -129,7 +133,7 @@ def main() -> None:
     if res.returncode != 0:
         block("ruff check scripts tests failed.", res.stdout + res.stderr)
 
-    res = run([sys.executable, "scripts/lcb.py", "--repo", ".", "validate", "--strict", "--require-skills",
+    res = run([PY, "scripts/lcb.py", "--repo", ".", "validate", "--strict", "--require-skills",
                "--builtin-collisions"])
     if res.returncode != 0:
         block("lcb validate --strict failed.", res.stdout + res.stderr)
@@ -148,7 +152,7 @@ def main() -> None:
             for p in (ROOT / "tests").iterdir()
             if (p.is_dir() and p.name not in {"acceptance", "__pycache__"}) or p.name.startswith("test_")
         )
-        probe = run([sys.executable, "-c", "import xdist"], env=env)
+        probe = run([PY, "-c", "import xdist"], env=env)
         xdist: list[str] = []
         if probe.returncode == 0:
             raw = os.environ.get("LCB_STOP_PYTEST_WORKERS", "").strip()
@@ -160,7 +164,7 @@ def main() -> None:
                 block("invalid LCB_STOP_PYTEST_WORKERS.",
                       "Set LCB_STOP_PYTEST_WORKERS to a positive integer (>= 1), or unset it to use "
                       "min(os.cpu_count() or 1, 8).")
-        cmd = [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *xdist, *base, *acceptance]
+        cmd = [PY, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *xdist, *base, *acceptance]
         res = run(cmd, env=env)
     if res.returncode != 0:
         block("pytest failed (" + " ".join(cmd[3:]) + ").", res.stdout + res.stderr)

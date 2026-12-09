@@ -10,16 +10,18 @@ from . import findings, project_spec, schema_check
 from .git_ops import EXIT_CLI_ERROR, LcbError, json_emit, repo_root, run_git
 
 OBSERVER = project_spec.INSTALL / "profiles/cli-json-v1/observer.py"
+ALIGNMENT_SCHEMA = project_spec.INSTALL / "schemas/alignment_review.schema.json"
 LAUNCH = "import runpy,sys; sys.argv.pop(0); sys.path.insert(0, '/snapshot'); runpy.run_path(sys.argv[0], run_name='__main__')"
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
 def checker_paths(seed=False):
     names = ["release", "project", "project_cli", "project_spec", "schema_check", "findings", "git_ops",
-             "approval", "policy", "sandbox"]
+             "approval", "policy", "sandbox", "alignment"]
     if seed:
         names.append("project_seed")
-    return [Path(__file__).with_name(name + ".py") for name in names] + [OBSERVER, project_spec.SCHEMA]
+    return [Path(__file__).with_name(name + ".py") for name in names] + [OBSERVER, project_spec.SCHEMA,
+                                                                         ALIGNMENT_SCHEMA]
 
 
 def _valid_pins(pins, seed):

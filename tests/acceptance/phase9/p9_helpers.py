@@ -119,8 +119,9 @@ class Owner:
     def pin(self):
         files = [self.install / "scripts/lib" / (name + ".py") for name in
                  ("release", "project", "project_cli", "project_spec", "project_seed", "schema_check",
-                  "findings", "git_ops", "approval", "policy", "sandbox")]
-        files += [self.install / "profiles/cli-json-v1/observer.py", self.install / "schemas/project_spec.schema.json"]
+                  "findings", "git_ops", "approval", "policy", "sandbox", "alignment")]
+        files += [self.install / "profiles/cli-json-v1/observer.py", self.install / "schemas/project_spec.schema.json",
+                  self.install / "schemas/alignment_review.schema.json"]
         pins = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files if p.is_file()}
         (self.authority / "observer-pins.json").write_text(json.dumps(pins))
 

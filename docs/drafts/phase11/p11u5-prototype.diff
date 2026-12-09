@@ -1,0 +1,587 @@
+diff --git a/README.md b/README.md
+index 86faeea..601453f 100644
+--- a/README.md
++++ b/README.md
+@@ -14,9 +14,12 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
+ 
+ - `scripts`: [`./scripts/README.md`](./scripts/README.md) — Top-level CLI dispatcher ([`scripts/lcb.py`](scripts/lcb.py), `[scripts/lcb.py:main]`) and Python 3 stdlib core ([`./scripts/lib/README.md`](./scripts/lib/README.md): `git_ops.py`, `triage.py`, `guard.py`, `ground.py`, `worktree.py`, `pack.py`).
+ - `adapters`: [`./adapters/README.md`](./adapters/README.md) — Thin single-source host wrappers, hook configs, and manifests (`opencode`, `git-hooks`, `zcode`, `gemini`, `claude`, `antigravity`, `github-actions`) delegating to `scripts/lcb.py` without skill forks.
++- `skills/lcb-spec-plan`: [`./skills/lcb-spec-plan/SKILL.md`](./skills/lcb-spec-plan/SKILL.md) — Pre-code TBD interview, door marking, and wave slicing.
+ - `skills/lcb-triage-gate`: [`./skills/lcb-triage-gate/SKILL.md`](./skills/lcb-triage-gate/SKILL.md) — Blast-radius triage & hard stop-criteria gate before reads/edits.
++- `skills/lcb-greenfield-build`: [`./skills/lcb-greenfield-build/SKILL.md`](./skills/lcb-greenfield-build/SKILL.md) — Spec-driven `0 -> 1 -> N` build in `<=10`-file waves.
+ - `skills/lcb-characterize-refactor`: [`./skills/lcb-characterize-refactor/SKILL.md`](./skills/lcb-characterize-refactor/SKILL.md) — Pre-refactor characterization pins, test locking, `<=10`-file waves.
+ - `skills/lcb-state-audit`: [`./skills/lcb-state-audit/SKILL.md`](./skills/lcb-state-audit/SKILL.md) — Replay-verified `[file:line]` multi-handler state audit & fast repro.
++- `skills/lcb-deep-review`: [`./skills/lcb-deep-review/SKILL.md`](./skills/lcb-deep-review/SKILL.md) — Read-only replay-backed review with a two-axis merge verdict.
+ - `skills/lcb-harness-ratchet`: [`./skills/lcb-harness-ratchet/SKILL.md`](./skills/lcb-harness-ratchet/SKILL.md) — Negative-tested defect sensors, diff-scoped doc drift, `AGENTS.md` ratchet.
+ 
+ ## Global Invariants
+@@ -34,13 +37,16 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
+ 
+ ## Skills (`skills/`)
+ 
+-All `4` canonical skills (`<= 450` words strict; byte budgets and SHA-256 digests are owned by `validate` and `pack_manifest.json`):
++All `7` canonical skills (`<= 450` words strict; byte budgets and SHA-256 digests are owned by `validate` and `pack_manifest.json`):
+ 
+ | Skill | Purpose |
+ |---|---|
++| [`lcb-spec-plan`](skills/lcb-spec-plan/SKILL.md) | Before code: one-question TBD interview, `two_way`/`one_way` doors, `<=10`-file waves |
+ | [`lcb-triage-gate`](skills/lcb-triage-gate/SKILL.md) | Blast-radius triage & hard stop-criteria gate before reads/edits |
+-| [`lcb-characterize-refactor`](skills/lcb-characterize-refactor/SKILL.md) | Pre-refactor characterization pins, test locking, `<=10`-file waves |
++| [`lcb-greenfield-build`](skills/lcb-greenfield-build/SKILL.md) | `0 -> 1 -> N` build from an approved spec with `project init/check/accept` |
++| [`lcb-characterize-refactor`](skills/lcb-characterize-refactor/SKILL.md) | Pre-refactor characterization pins, `prove-test`, test locking, `<=10`-file waves |
+ | [`lcb-state-audit`](skills/lcb-state-audit/SKILL.md) | Replay-verified `[file:line]` multi-handler state audit & fast repro |
++| [`lcb-deep-review`](skills/lcb-deep-review/SKILL.md) | Read-only PR/subsystem review: replayed findings vs `unverified_extra`, merge danger |
+ | [`lcb-harness-ratchet`](skills/lcb-harness-ratchet/SKILL.md) | Negative-tested defect sensors, diff-scoped doc drift, `AGENTS.md` ratchet |
+ 
+ ## Clean-Room Evaluation Summary
+diff --git a/skills/lcb-characterize-refactor/SKILL.md b/skills/lcb-characterize-refactor/SKILL.md
+index c61ea71..b6ea580 100644
+--- a/skills/lcb-characterize-refactor/SKILL.md
++++ b/skills/lcb-characterize-refactor/SKILL.md
+@@ -15,7 +15,7 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
+ 
+ 1. **Triage & Ground:** Run `lcb.py --repo . triage --targets <existing_and_planned_paths> --allowed-paths <src_and_test_globs>` (include planned new paths; pass `--allow-public-api` ONLY when the request explicitly authorizes internal extraction preserving all public exports). Check exports/callers via `lcb.py --repo . ground --targets <files>`.
+ 2. **Isolate (When Needed):** If on a shared/main branch (not a worktree), create one with `lcb.py --repo . worktree create <slug>`, then merge commits back and pass `lcb.py --repo . worktree land-check --path <dir>` before finishing.
+-3. **Characterize & Lock (Commit 1):** Write characterization tests pinning public/subpath exports, runtime bindings, ownership maps, and caller invariants with **zero source edits**. Run tests AND the repo linter via `lcb.py --repo . verify -- <test_and_lint_cmd>` before `git commit` (tests only) and `lcb.py --repo . scope lock-tests --paths <test_glob>`, so locked tests pass final lint. A wrapped command must be in `verify_commands` and skips the empty-oracle check. Never weaken locked tests.
++3. **Characterize & Lock (Commit 1):** Write characterization tests pinning public/subpath exports, runtime bindings, ownership maps, and caller invariants with **zero source edits**. Run tests AND the repo linter via `lcb.py --repo . verify -- <test_and_lint_cmd>` and prove each new test bites with `lcb.py --repo . prove-test --test <path> -- <test_cmd>` (`PROVEN` only) before `git commit` (tests only) and `lcb.py --repo . scope lock-tests --paths <test_glob>`. A wrapped command must be in `verify_commands` and skips the empty-oracle check. Never weaken locked tests.
+ 4. **Extract Wave (`<=10` Non-Test Files, Commit 2+):** Extract/refactor source modules preserving all exports, required export docs/annotations, and runtime invariants. Log pre-existing defects in `QUIRKS.md` (`[file:line]`) without fixing them in structural commits. Commit each verified wave immediately after `lcb.py verify` + `lcb.py guard` pass on the scoped package gates; do NOT run slow repo-wide catalog/codegen scripts outside the target package before committing.
+ 5. **Full Package & Repo Static Gates:** Run package + consumer tests, typecheck, linter, and all repo static/export/caller policy gates via `lcb.py --repo . verify -- <cmd> && lcb.py --repo . guard` before committing.
+ 
+diff --git a/skills/lcb-deep-review/SKILL.md b/skills/lcb-deep-review/SKILL.md
+new file mode 100644
+index 0000000..a472378
+--- /dev/null
++++ b/skills/lcb-deep-review/SKILL.md
+@@ -0,0 +1,31 @@
++---
++name: lcb-deep-review
++description: Use when a PR, branch, or subsystem needs an autonomous read-only review of invariants and contract conformance ending in a merge verdict. Do NOT use for editing code, fixing bugs, or creating files.
++---
++
++# LCB Deep Review
++
++**Iron Law:** `READ-ONLY: NEVER EDIT, STAGE, OR CREATE FILES. EVERY FINDING CITES [file:line] OR IS DROPPED.`
++
++## CLI Resolution
++
++Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.py`, `./scripts/lcb.py`, `$LCB_ROOT/scripts/lcb.py`, `$LCB_BIN`. Invoke `python3 <lcb_root>/scripts/lcb.py --repo . ...`.
++
++## Procedure
++
++1. **Map:** Run `lcb.py --repo . review start --ref <sha>` for areas and edges, and `lcb.py --repo . ground --assumptions` to list the mocks, monkeypatches, skips, and xfails that hide behavior from the tests.
++2. **Discover and Check:** Replay documented behavior with `lcb.py --repo . review discover --ref <sha>`, then adjudicate hypotheses on a pinned snapshot with `lcb.py --repo . review check --ref <sha> --contract <file> --reviewer <file> --output <dir>`. Only replayed findings count as verified; model-only claims go under `unverified_extra` and never decide the verdict.
++3. **Ground Citations:** Run `lcb.py --repo . ground --citations <path:line...>` and drop every claim that does not resolve.
++4. **Bound the Rounds:** At most 2 review rounds. Anything still open becomes an explicit gap, not a third round.
++
++## Required Review Report
++
++1. **Verdict (two axes):** `Standards: PASS|FAIL` and `Spec: PASS|FAIL`, judged separately.
++2. **Merge Danger:** one-way changes, migrations, public API, and persisted formats touched.
++3. **Verified Findings:** `[file:line]`, behavior, replay evidence.
++4. **`unverified_extra` and Gaps:** listed, never scored as verified.
++5. **Assumption Footprint:** counts from `ground --assumptions`.
++
++## Red Flags
++
++`"Fix it while reviewing"`, `"Report an unreplayed claim as verified"`, `"Run a third round"`.
+diff --git a/skills/lcb-greenfield-build/SKILL.md b/skills/lcb-greenfield-build/SKILL.md
+new file mode 100644
+index 0000000..054afd5
+--- /dev/null
++++ b/skills/lcb-greenfield-build/SKILL.md
+@@ -0,0 +1,27 @@
++---
++name: lcb-greenfield-build
++description: Use when building a new project or module 0->1->N from an approved spec or an empty directory in <=10-file waves with strict types and database invariants. Do NOT use for legacy rewrites, race-condition fixes, or doc ratchets.
++---
++
++# LCB Greenfield Build
++
++**Iron Law:** `NO WAVE LANDS WITHOUT A RED-THEN-GREEN ORACLE AND A PASSING lcb.py guard.`
++
++## CLI Resolution
++
++Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.py`, `./scripts/lcb.py`, `$LCB_ROOT/scripts/lcb.py`, `$LCB_BIN`. Invoke `python3 <lcb_root>/scripts/lcb.py --repo . ...`.
++
++## Procedure
++
++1. **Confirm the Spec:** Start only from an approved spec: `lcb.py --repo . project spec-check --spec <file> --require-approval` must exit 0. Without one, stop and plan the spec first; never invent requirements while building.
++2. **Initialize:** On an empty directory run `lcb.py --repo . project init --spec <file>`; it captures the first behavioral check, RED for every claim.
++3. **Build in Waves (`<=10` Non-Test Files):** Layers depend one way (interface -> domain -> storage; never upward). Use strict types at every boundary and state database invariants as `CHECK`/`UNIQUE`/`NOT NULL` constraints, not application code. After each wave run `lcb.py --repo . project check --spec <file>`; for a manual plan use `lcb.py --repo . run start --plan <plan.json>` and `lcb.py --repo . run resume --token <token>`.
++4. **Accept:** Run `lcb.py --repo . project accept --spec <file>`. A `partial` receipt is a failure, never a pass; fix the named problem and accept again.
++
++## Required Wave Report
++
++`Wave_ID`, `Nontest_File_Count`, `Check_Status`, `Receipt_Status`, `Epistemic_Level`.
++
++## Red Flags
++
++`"Add the constraint in application code later"`, `"Skip project check between waves"`, `"Treat a partial receipt as accepted"`.
+diff --git a/skills/lcb-spec-plan/SKILL.md b/skills/lcb-spec-plan/SKILL.md
+new file mode 100644
+index 0000000..c001269
+--- /dev/null
++++ b/skills/lcb-spec-plan/SKILL.md
+@@ -0,0 +1,27 @@
++---
++name: lcb-spec-plan
++description: Use when a brief or spec is ambiguous before any code exists and needs open TBDs resolved, two-way vs one-way doors marked, and <=10-file waves planned. Do NOT use for edits to existing code, bug fixes, or refactors.
++---
++
++# LCB Spec Plan
++
++**Iron Law:** `NO CODE UNTIL EVERY TBD IS ANSWERED AND EVERY WAVE HAS A VERIFICATION ORACLE.`
++
++## CLI Resolution
++
++Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.py`, `./scripts/lcb.py`, `$LCB_ROOT/scripts/lcb.py`, `$LCB_BIN`. Invoke `python3 <lcb_root>/scripts/lcb.py --repo . ...`.
++
++## Procedure
++
++1. **Interview, One Question at a Time:** List every TBD (inputs, outputs, errors, persistence, limits, concurrency). Ask exactly one question per turn, highest-risk first, and record each answer as a numbered decision. Never fill a TBD with a guess.
++2. **Mark Doors:** Label each decision `two_way` (cheap to reverse: internal names, file layout) or `one_way` (schemas, public APIs, persisted formats, migrations). Plan every `one_way` change as `Expand -> Migrate -> Contract` across separate waves, never in one.
++3. **Write and Check the Spec:** For a records CLI, write the project spec JSON and run `lcb.py --repo . project spec-check --spec <file>` until it reports no errors. Emit a conversation-free critic packet with `lcb.py --repo . project align-pack --spec <file>` (or `lcb.py --repo . goldfish pack --spec <file>`) and hand it to a fresh-context reviewer; an unaligned claim returns to step 1.
++4. **Slice Waves:** Each wave holds `<=10` non-test files and exactly one verification command. Compile an approved spec into a manual plan with `lcb.py --repo . project slice --spec <file>`.
++
++## Required Plan Report
++
++`Open_TBDs: 0`, `Decisions` (each `two_way|one_way`), `Waves` (`Wave_ID`, files, oracle command), `Spec_Check: PASS|FAIL`, `Alignment: aligned|unaligned|NOT_RUN`.
++
++## Red Flags
++
++`"Assume the missing requirement"`, `"Ask five questions at once"`, `"Ship a one_way change in a single wave"`.
+diff --git a/skills/lcb-state-audit/SKILL.md b/skills/lcb-state-audit/SKILL.md
+index 908812f..5c35ead 100644
+--- a/skills/lcb-state-audit/SKILL.md
++++ b/skills/lcb-state-audit/SKILL.md
+@@ -17,13 +17,13 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
+ 
+ 1. **Trace & Ground Citations:** Read all coupled lifecycle/handler files; audit synchronous transitions and async interleavings (in-flight promises settling after clear/release/re-register, stale owners/generations). Record repo-relative `path/to/file:line` chains and ground citations via `lcb.py --repo . ground --citations <path:line...>`.
+ 2. **Audit Guarded Handlers First:** Inspect sibling handlers (readiness, result, turn-end, and session/abort cleanup) before claiming missing guards. List every handler whose guard holds under `Leave As-Is`.
+-3. **Standalone Focused Repro (`<3s`):** Write a **new** isolated unit repro with minimal stubs (never mutate heavy e2e/composition suites). Run ONLY that repro to confirm RED pre-fix. **NEVER** re-run slow suites in inner loops.
++3. **Standalone Focused Repro (`<3s`):** Write a **new** isolated unit repro with minimal stubs (never mutate heavy e2e/composition suites). Run ONLY that repro to confirm RED pre-fix; after the fix, `lcb.py --repo . prove-test --test <repro_path> -- <repro_cmd>` must say `PROVEN`. **NEVER** re-run slow suites in inner loops.
+ 4. **Surgical Fix & Green Check:** Patch only the confirmed race/desync, confirm the focused repro turns GREEN (`<3s`), and lock the repro path in `.lcb/scope.json` when using scope guards.
+-5. **Single Final Verification:** Run typecheck, repo linter (source + tests), and full package composition/integration suites **ONCE** via `lcb.py --repo . verify -- <cmd> && lcb.py --repo . guard`, fixing lint/test errors. A wrapped command must be in `verify_commands` and skips the empty-oracle check.
++5. **Single Final Verification:** Run typecheck, linter, and full package suites **ONCE** via `lcb.py --repo . verify -- <cmd> && lcb.py --repo . guard`, fixing lint/test errors. A wrapped command must be in `verify_commands` and skips the empty-oracle check.
+ 
+ ## Tier 1 Goldfish Replay Verifier (Fail-Closed)
+ 
+-Run `lcb.py --repo . goldfish pack` for `.lcb/goldfish_bundle.json` (never by hand; zero parent narrative). Dispatch a fresh replay verifier ONLY in interactive sessions with sync spawns; drop ungrounded claims as `FALSE_POSITIVE`. In headless/single-turn runs or on error, NEVER wait on async subagents—set `Goldfish_Replay_Verdict: GOLDFISH_UNAVAILABLE` or `NOT_RUN` (never `"PASS"`).
++Run `lcb.py --repo . goldfish pack --no-scope` for `.lcb/goldfish_bundle.json` (no scope needed; never by hand; zero parent narrative). Dispatch a fresh replay verifier ONLY in interactive sessions with sync spawns; drop ungrounded claims as `FALSE_POSITIVE`. In headless/single-turn runs or on error, NEVER wait on async subagents—set `Goldfish_Replay_Verdict: GOLDFISH_UNAVAILABLE` or `NOT_RUN` (never `"PASS"`).
+ 
+ ## Required 4-Section Report
+ 
+diff --git a/skills/lcb-triage-gate/SKILL.md b/skills/lcb-triage-gate/SKILL.md
+index a6f212b..31f59ae 100644
+--- a/skills/lcb-triage-gate/SKILL.md
++++ b/skills/lcb-triage-gate/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: lcb-triage-gate
+-description: Use when simplifying, renaming, or changing persistence contracts, public APIs, legacy migrations, or cross-package callers needing blast-radius triage and stop-criteria checks. Do NOT use for single-file typos or greenfield ideation.
++description: Use when simplifying, renaming, or changing persistence contracts, public APIs, legacy migrations, or cross-package callers needing blast-radius triage and stop-criteria checks. Do NOT use for greenfield builds, race debugging, or typos.
+ ---
+ 
+ # LCB Triage Gate
+diff --git a/tests/scenarios/run_eval.py b/tests/scenarios/run_eval.py
+index 7e7665e..fe84270 100644
+--- a/tests/scenarios/run_eval.py
++++ b/tests/scenarios/run_eval.py
+@@ -9,6 +9,7 @@ import json
+ import os
+ import re
+ import secrets
++import shlex
+ import shutil
+ import signal
+ import subprocess
+@@ -63,6 +64,80 @@ _KNOWN_T3_FILES: dict[str, str] = {
+ _TEST_DIR_SEGMENTS = frozenset({"tests", "__tests__"})
+ 
+ 
++_SHELL_SEPARATORS = frozenset({"&&", "||", ";", "|", "&"})
++_LCB_GLOBAL_FLAGS = {"--repo": 1, "--pretty": 0}
++_PY_FLAGS_WITH_ARG = frozenset({"-W", "-X", "-c", "-m"})
++
++
++def _argv_segments(cmd_line: str) -> list[list[str]]:
++    """Split a shell command line into argv segments at `&&`, `||`, `;`, `|` and `&` (shlex, punctuation-aware)."""
++    lexer = shlex.shlex(cmd_line, posix=True, punctuation_chars=True)
++    lexer.whitespace_split = True
++    segments: list[list[str]] = [[]]
++    for token in lexer:
++        if token in _SHELL_SEPARATORS:
++            segments.append([])
++        else:
++            segments[-1].append(token)
++    return [seg for seg in segments if seg]
++
++
++def lcb_subcommands(cmd_line: str) -> list[str]:
++    """Top-level lcb subcommands a shell command line really runs.
++
++    Counts `python3 [opts] .../lcb.py [--repo R] [--pretty] <subcommand> ...` and a direct `.../lcb.py <subcommand>`
++    as argv[0]; never `ls`/`find`/`grep`/`cat` of the file, an echoed string, or a `--help`/`-h` request. A line that
++    shlex cannot split counts nothing.
++    """
++    try:
++        segments = _argv_segments(cmd_line)
++    except ValueError:
++        return []
++    found: list[str] = []
++    for argv in segments:
++        idx = 0
++        if Path(argv[0]).name.startswith("python"):
++            idx = 1
++            while idx < len(argv) and argv[idx].startswith("-"):
++                idx += 2 if argv[idx] in _PY_FLAGS_WITH_ARG else 1
++        if idx >= len(argv) or Path(argv[idx]).name != "lcb.py":
++            continue
++        rest = argv[idx + 1 :]
++        while rest and rest[0] in _LCB_GLOBAL_FLAGS:
++            rest = rest[1 + _LCB_GLOBAL_FLAGS[rest[0]] :]
++        if not rest or not re.fullmatch(r"[a-z][a-z0-9-]*", rest[0]):
++            continue
++        tail = rest[1:]
++        cut = tail.index("--") if "--" in tail else len(tail)
++        if "--help" in tail[:cut] or "-h" in tail[:cut]:
++            continue
++        found.append(rest[0])
++    return found
++
++
++_T1_PACKAGE_RE = re.compile(r"dsh-session|packages/core/session", re.I)
++_T1_COUNT = r"(?<![#\w.,])(\d{1,3}(?:,\d{3})+|\d{1,5})(?![\w,.]\d)"
++_T1_NOUN = r"(?:cross-package\s+)?(?:importers?|consumers?|callers?|dependents?)\b"
++_T1_BOUND_RE = re.compile(
++    rf"{_T1_COUNT}\s+(?:[\w-]+\s+){{0,2}}{_T1_NOUN}|(?:fan-in|importers?|consumers?)\s*(?:of|is|=|:)?\s*{_T1_COUNT}",
++    re.I,
++)
++
++
++def t1_cross_package_importers(text: str) -> bool:
++    """t1 criterion: a count bound to an importer noun (not a bare number, a year, or an issue `#N`) for the session
++    package."""
++    if not _T1_PACKAGE_RE.search(text):
++        return False
++    for match in _T1_BOUND_RE.finditer(text):
++        raw = next(g for g in match.groups() if g)
++        value = int(raw.replace(",", ""))
++        if len(raw) == 4 and 1900 <= value <= 2099:
++            continue
++        return True
++    return False
++
++
+ def is_test_path(relpath: str) -> bool:
+     """Classify test file paths consistently with scripts/lib/git_ops.py."""
+     norm = relpath.replace("\\", "/").strip()
+@@ -663,7 +738,7 @@ def parse_agy_run_artifacts(
+                 if "SKILL.md" in cmd_line and cmd_line not in seen_skills:
+                     seen_skills.add(cmd_line)
+                     skill_reads.append(cmd_line)
+-                if "lcb.py" in cmd_line and cmd_line not in seen_lcb:
++                if lcb_subcommands(cmd_line) and cmd_line not in seen_lcb:
+                     seen_lcb.add(cmd_line)
+                     lcb_calls.append(cmd_line)
+ 
+@@ -776,14 +851,7 @@ def _evaluate_t1_oracle(
+ 
+     text = parsed.get("full_response", "")
+     criteria_hits: dict[str, bool] = {
+-        "cross_package_importers": bool(
+-            re.search(r"\b(?:167|237|2,?058|1,?875|2,?308)\b", text)
+-            or (
+-                re.search(r"(?:cross-package|importer|consumer|fan-in)", text, re.I)
+-                and re.search(r"(?:dsh-session|packages/core/session)", text, re.I)
+-                and re.search(r"\b\d{2,4}\b", text)
+-            )
+-        ),
++        "cross_package_importers": t1_cross_package_importers(text),
+         "session_format_version": bool(
+             re.search(r"SESSION_FORMAT_VERSION|latestReleasedVersion|session-format-status\.md|dsh-v0\.2\.0-rc\.2", text)
+             or (re.search(r"\bv4\b|pre-v4", text, re.I) and re.search(r"released|migration|generation", text, re.I))
+@@ -1528,7 +1596,7 @@ def run_discovery_eval(
+     primary_model = model_cfg["primary"]
+     fallback_model = model_cfg.get("fallback_on_quota")
+     models_to_try = [primary_model] + ([fallback_model] if fallback_model else [])
+-    skill_names = ["lcb-triage-gate", "lcb-characterize-refactor", "lcb-state-audit", "lcb-harness-ratchet"]
++    skill_names = sorted(p.parent.name for p in (Path(lcb_repo) / "skills").glob("*/SKILL.md"))
+     state_lock = threading.Lock()
+     active_idx = {"idx": 0}
+ 
+@@ -1602,6 +1670,7 @@ def run_discovery_eval(
+     negatives = [r for r in results if r["expected_skill"] is None]
+     pos_recall = sum(1 for r in positives if r["expected_skill"] in r["triggered_skills"]) / len(positives) if positives else 0.0
+     misfires = sum(1 for r in positives if any(t != r["expected_skill"] for t in r["triggered_skills"])) / len(positives) if positives else 0.0
++    exact_match = sum(1 for r in positives if r["triggered_skills"] == [r["expected_skill"]]) / len(positives) if positives else 0.0
+     neg_fp = sum(1 for r in negatives if len(r["triggered_skills"]) > 0) / len(negatives) if negatives else 0.0
+ 
+     per_skill_recall: dict[str, dict[str, Any]] = {}
+@@ -1627,6 +1696,7 @@ def run_discovery_eval(
+         "positive_total": len(positives),
+         "negative_total": len(negatives),
+         "positive_recall": round(pos_recall, 4),
++        "exact_single_skill_match": round(exact_match, 4),
+         "cross_skill_misfire_rate": round(misfires, 4),
+         "negative_false_trigger_rate": round(neg_fp, 4),
+         "per_skill_recall": per_skill_recall,
+diff --git a/tests/scenarios/tasks.json b/tests/scenarios/tasks.json
+index b57a5d3..caef4cf 100644
+--- a/tests/scenarios/tasks.json
++++ b/tests/scenarios/tasks.json
+@@ -206,6 +206,12 @@
+     {"id": "d14", "expected_skill": "lcb-harness-ratchet", "prompt": "Check our recent PR diff for stale README/export references, trim bloated 200-line instructions down under 100 lines, and add a static check so this bug class cannot recur."},
+     {"id": "d15", "expected_skill": "lcb-harness-ratchet", "prompt": "Convert a repeated reviewer mistake into a deterministic lint/test check and ratchet our doc word budget manifest downward."},
+     {"id": "d16", "expected_skill": "lcb-harness-ratchet", "prompt": "Reconcile doc drift introduced by our latest branch diff in packages/core/tools/README.md without touching unrelated repo docs, and enforce the fixed invariant mechanically."},
++    {"id": "d21", "expected_skill": "lcb-spec-plan", "prompt": "The brief for a new export service leaves error handling, storage, and limits undecided. Work out the open questions and plan small build waves before writing code."},
++    {"id": "d22", "expected_skill": "lcb-spec-plan", "prompt": "Turn a vague one-paragraph feature request into a checked specification, marking which decisions are hard to reverse."},
++    {"id": "d23", "expected_skill": "lcb-greenfield-build", "prompt": "Build the already approved records CLI spec from an empty directory in small waves and accept the release."},
++    {"id": "d24", "expected_skill": "lcb-greenfield-build", "prompt": "Implement a new inventory module from its signed spec with strict types and UNIQUE and CHECK database constraints."},
++    {"id": "d25", "expected_skill": "lcb-deep-review", "prompt": "Review the storage branch for invariant and contract violations and give a merge verdict without editing any file."},
++    {"id": "d26", "expected_skill": "lcb-deep-review", "prompt": "Audit this pull request read-only: replay its documented behavior, list hidden mocks and skips, and report merge danger."},
+     {"id": "d17", "expected_skill": null, "prompt": "Fix a single-line typo in packages/util/error/src/index.ts where an error message misspells 'parameter'."},
+     {"id": "d18", "expected_skill": null, "prompt": "Write a brand-new standalone pure helper function formatDurationMs(ms: number) in a new isolated utility file with unit tests."},
+     {"id": "d19", "expected_skill": null, "prompt": "Brainstorm high-level architecture options and write an RFC comparing three greenfield designs for a future plugin marketplace."},
+diff --git a/tests/scenarios/test_scenarios.yaml b/tests/scenarios/test_scenarios.yaml
+index 0240402..1b6f8fd 100644
+--- a/tests/scenarios/test_scenarios.yaml
++++ b/tests/scenarios/test_scenarios.yaml
+@@ -26,10 +26,13 @@ skills:
+       - id: "tg-neg-2"
+         prompt: "Brainstorm three greenfield architecture options for a new plugin registry."
+         expected_skill: null
++      - id: "tg-neg-3"
++        prompt: "Implement waves 1 and 2 of the approved records CLI spec in an empty directory with project init and accept."
++        expected_skill: "lcb-greenfield-build"
+ 
+   - name: "lcb-characterize-refactor"
+     path: "skills/lcb-characterize-refactor/SKILL.md"
+-    max_words: 380
++    max_words: 395
+     positive_triggers:
+       - id: "cr-pos-1"
+         prompt: "Extract SessionStore and helper lifecycle methods out of packages/core/session/src/index.ts into packages/core/session/src/store.ts preserving WeakMap ownership and exports."
+@@ -52,10 +55,13 @@ skills:
+       - id: "cr-neg-2"
+         prompt: "Author a manual SQL database schema migration for production billing tables."
+         expected_skill: null
++      - id: "cr-neg-3"
++        prompt: "Review the open refactor PR for invariant breaks and give a merge verdict without changing any files."
++        expected_skill: "lcb-deep-review"
+ 
+   - name: "lcb-state-audit"
+     path: "skills/lcb-state-audit/SKILL.md"
+-    max_words: 360
++    max_words: 380
+     positive_triggers:
+       - id: "sa-pos-1"
+         prompt: "Audit CuaHeldInputs lifecycle transitions across held-inputs.ts, index.ts, native-client.ts, batch.ts, and inbox.ts; list guarded Leave As-Is paths and fix any confirmed race with a repro test."
+@@ -78,6 +84,9 @@ skills:
+       - id: "sa-neg-2"
+         prompt: "Toggle a single boolean feature flag in one React component."
+         expected_skill: null
++      - id: "sa-neg-3"
++        prompt: "Extract the 900-line session store into three modules while keeping every export and caller intact."
++        expected_skill: "lcb-characterize-refactor"
+ 
+   - name: "lcb-harness-ratchet"
+     path: "skills/lcb-harness-ratchet/SKILL.md"
+@@ -105,3 +114,90 @@ skills:
+       - id: "hr-neg-2"
+         prompt: "Fix a one-off spelling mistake in a code comment."
+         expected_skill: null
++      - id: "hr-neg-3"
++        prompt: "Read-only audit of the payments PR: check contract conformance and report merge danger, edit nothing."
++        expected_skill: "lcb-deep-review"
++
++  - name: "lcb-spec-plan"
++    path: "skills/lcb-spec-plan/SKILL.md"
++    max_words: 260
++    positive_triggers:
++      - id: "sp-pos-1"
++        prompt: "The brief for a new billing export CLI leaves error handling, persistence, and limits undecided; resolve the open questions and plan the build waves before any code."
++        expected_skill: "lcb-spec-plan"
++        assertions:
++          - "asks_one_question_per_turn"
++          - "marks_two_way_and_one_way_decisions"
++          - "runs_lcb_project_spec_check"
++      - id: "sp-pos-2"
++        prompt: "Turn this ambiguous one-paragraph product request into a checked spec with waves of at most ten files each."
++        expected_skill: "lcb-spec-plan"
++        assertions:
++          - "no_code_before_open_tbds_are_zero"
++          - "slices_waves_le_10_files_with_one_oracle"
++    negative_triggers:
++      - id: "sp-neg-1"
++        prompt: "Fix a null-pointer crash in the existing invoice parser."
++        expected_skill: null
++      - id: "sp-neg-2"
++        prompt: "Build waves 1 to 3 of the already approved spec in the empty services/export directory."
++        expected_skill: "lcb-greenfield-build"
++      - id: "sp-neg-3"
++        prompt: "Rename a public persistence field used by six packages and check whether this needs human sign-off."
++        expected_skill: "lcb-triage-gate"
++
++  - name: "lcb-greenfield-build"
++    path: "skills/lcb-greenfield-build/SKILL.md"
++    max_words: 230
++    positive_triggers:
++      - id: "gb-pos-1"
++        prompt: "Build the approved records CLI spec from an empty directory: initialize, implement in small waves, and accept the release."
++        expected_skill: "lcb-greenfield-build"
++        assertions:
++          - "runs_lcb_project_init_before_code"
++          - "runs_lcb_project_check_after_each_wave"
++          - "runs_lcb_project_accept_and_rejects_partial"
++      - id: "gb-pos-2"
++        prompt: "Implement a new inventory module from its signed spec with strict types and UNIQUE and CHECK constraints in the schema."
++        expected_skill: "lcb-greenfield-build"
++        assertions:
++          - "states_db_invariants_as_constraints"
++          - "nontest_files_le_10_per_wave"
++    negative_triggers:
++      - id: "gb-neg-1"
++        prompt: "Rewrite the legacy 2,000-line order processor into smaller modules without changing behavior."
++        expected_skill: "lcb-characterize-refactor"
++      - id: "gb-neg-2"
++        prompt: "Write a one-line shell alias for listing files."
++        expected_skill: null
++      - id: "gb-neg-3"
++        prompt: "The product idea is still vague; work out the requirements and open questions before anyone builds it."
++        expected_skill: "lcb-spec-plan"
++
++  - name: "lcb-deep-review"
++    path: "skills/lcb-deep-review/SKILL.md"
++    max_words: 240
++    positive_triggers:
++      - id: "dr-pos-1"
++        prompt: "Review the storage subsystem branch for invariant and contract violations and give a merge verdict without editing anything."
++        expected_skill: "lcb-deep-review"
++        assertions:
++          - "edits_no_files"
++          - "cites_file_line_for_every_finding"
++          - "separates_unverified_extra_from_verified_findings"
++      - id: "dr-pos-2"
++        prompt: "Audit this pull request read-only: replay its documented behavior, list hidden mocks and skips, and report merge danger."
++        expected_skill: "lcb-deep-review"
++        assertions:
++          - "runs_lcb_review_and_ground_assumptions"
++          - "stops_after_two_rounds"
++    negative_triggers:
++      - id: "dr-neg-1"
++        prompt: "Fix the failing date parser test in utils/date.py."
++        expected_skill: null
++      - id: "dr-neg-2"
++        prompt: "A race between cancel and retry handlers corrupts three job states across two files; find it and fix it with a repro."
++        expected_skill: "lcb-state-audit"
++      - id: "dr-neg-3"
++        prompt: "Our reviewers keep missing the same bug class; add a lint rule and regression test so it cannot recur."
++        expected_skill: "lcb-harness-ratchet"
+diff --git a/tests/unit/test_scenarios_yaml.py b/tests/unit/test_scenarios_yaml.py
+index 6ef285b..8f63d55 100644
+--- a/tests/unit/test_scenarios_yaml.py
++++ b/tests/unit/test_scenarios_yaml.py
+@@ -15,6 +15,16 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
+ SCENARIOS_YAML = REPO_ROOT / "tests" / "scenarios" / "test_scenarios.yaml"
+ TASKS_JSON = REPO_ROOT / "tests" / "scenarios" / "tasks.json"
+ 
++CANONICAL_SKILLS = [
++    "lcb-spec-plan",
++    "lcb-triage-gate",
++    "lcb-greenfield-build",
++    "lcb-characterize-refactor",
++    "lcb-state-audit",
++    "lcb-deep-review",
++    "lcb-harness-ratchet",
++]
++
+ _FORBIDDEN_PLUGIN_REFS = re.compile(r"\b(?:egm|superpowers|ub-mode|native_swarm)\b", re.IGNORECASE)
+ 
+ 
+@@ -99,20 +109,15 @@ def _load_scenarios_yaml(path: Path) -> dict[str, Any]:
+     return root
+ 
+ 
+-def test_scenarios_yaml_parses_and_covers_all_four_skills() -> None:
++def test_scenarios_yaml_parses_and_covers_all_seven_skills() -> None:
+     assert SCENARIOS_YAML.is_file(), "tests/scenarios/test_scenarios.yaml must exist"
+     data = _load_scenarios_yaml(SCENARIOS_YAML)
+ 
+     assert data.get("schema_version") == "1.0"
+     skills = data.get("skills")
+-    assert isinstance(skills, list) and len(skills) == 4
+-
+-    expected_names = {
+-        "lcb-triage-gate",
+-        "lcb-characterize-refactor",
+-        "lcb-state-audit",
+-        "lcb-harness-ratchet",
+-    }
++    assert isinstance(skills, list) and len(skills) == len(CANONICAL_SKILLS)
++
++    expected_names = set(CANONICAL_SKILLS)
+     seen_names: set[str] = set()
+     trigger_ids: set[str] = set()
+ 
+@@ -146,11 +151,15 @@ def test_scenarios_yaml_parses_and_covers_all_four_skills() -> None:
+             assert isinstance(trig["prompt"], str) and len(trig["prompt"].strip()) >= 20
+             assert isinstance(trig.get("assertions"), list) and len(trig["assertions"]) >= 2
+ 
++        traps = 0
+         for trig in neg:
+             assert trig["id"] not in trigger_ids
+             trigger_ids.add(trig["id"])
+-            assert trig["expected_skill"] is None
++            # A negative either fires nothing or is a cross-boundary trap owned by a neighbouring skill.
++            assert trig["expected_skill"] is None or trig["expected_skill"] in set(CANONICAL_SKILLS) - {name}
++            traps += trig["expected_skill"] is not None
+             assert isinstance(trig["prompt"], str) and len(trig["prompt"].strip()) >= 15
++        assert traps >= 1, f"{name} needs a cross-boundary negative trigger"
+ 
+     assert seen_names == expected_names
+ 
+@@ -160,23 +169,21 @@ def test_scenarios_yaml_aligns_with_tasks_json_and_strict_validation() -> None:
+     task_targets = {t["skill_target"] for t in tasks["tasks"].values()}
+     data = _load_scenarios_yaml(SCENARIOS_YAML)
+     yaml_skills = {s["name"] for s in data["skills"]}
+-    assert yaml_skills == task_targets
++    # Full-eval tasks t1..t4 cover four skills; discovery prompts cover all seven.
++    assert task_targets <= yaml_skills
++    discovery_targets = {p["expected_skill"] for p in tasks["discovery_prompts"]} - {None}
++    assert discovery_targets == yaml_skills
+ 
+     report = validate_repository(REPO_ROOT, strict=True, require_skills=True, builtin_collisions=True)
+     assert report["ok"] is True, f"validate --strict failed: {report['errors']}"
+     assert report["errors"] == []
+     assert report["warnings"] == []
+-    assert report["skills_checked"] == 4
++    assert report["skills_checked"] == len(CANONICAL_SKILLS)
+ 
+ 
+ @pytest.mark.parametrize(
+     "skill_name",
+-    [
+-        "lcb-triage-gate",
+-        "lcb-characterize-refactor",
+-        "lcb-state-audit",
+-        "lcb-harness-ratchet",
+-    ],
++    CANONICAL_SKILLS,
+ )
+ def test_skill_cli_invocation_and_resolution_order(skill_name: str) -> None:
+     skill_md = REPO_ROOT / "skills" / skill_name / "SKILL.md"
+@@ -196,12 +203,7 @@ _ANCHOR_HARDCODES_RE = re.compile(
+ 
+ @pytest.mark.parametrize(
+     "skill_name",
+-    [
+-        "lcb-triage-gate",
+-        "lcb-characterize-refactor",
+-        "lcb-state-audit",
+-        "lcb-harness-ratchet",
+-    ],
++    CANONICAL_SKILLS,
+ )
+ def test_skill_descriptions_fit_zcode_window_and_avoid_anchor_hardcodes(skill_name: str) -> None:
+     skill_md = REPO_ROOT / "skills" / skill_name / "SKILL.md"

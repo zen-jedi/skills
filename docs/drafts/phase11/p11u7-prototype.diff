@@ -1,0 +1,674 @@
+diff --git a/profiles/http-sqlite-v1/driver.py b/profiles/http-sqlite-v1/driver.py
+new file mode 100644
+index 0000000..fbf1511
+--- /dev/null
++++ b/profiles/http-sqlite-v1/driver.py
+@@ -0,0 +1,111 @@
++"""http-sqlite-v1 driver: one observed exchange with a crash-only HTTP + SQLite service.
++
++Usage (cwd is the service's state directory):
++  driver.py ENTRY request METHOD PATH [JSON_BODY]   start the service, wait for /health, send one request,
++                                                    then SIGKILL it; prints {"status": int, "body": JSON|null}
++  driver.py ENTRY schema                            prints {"user_version": int, "tables": [...]} of app.sqlite3
++
++The service is started as `python3 -I -S -B ENTRY serve PORT` on 127.0.0.1 and must keep its data in
++`app.sqlite3` in its working directory. Every step ends in a hard kill, so only committed state survives to
++the next step. A service that never answers `GET /health` with 200 is reported as {"ready": false, ...}.
++"""
++import hashlib
++import http.client
++import json
++import os
++import signal
++import socket
++import sqlite3
++import subprocess
++import sys
++import time
++
++READY_SECONDS = 20
++EXCHANGE_SECONDS = 10
++LAUNCH = ("import pathlib,runpy,sys; sys.argv.pop(0); sys.path.insert(0,str(pathlib.Path(sys.argv[0]).parent)); "
++          "runpy.run_path(sys.argv[0],run_name='__main__')")
++
++
++def emit(value):
++    sys.stdout.write(json.dumps(value, sort_keys=True, separators=(",", ":")))
++    sys.stdout.flush()
++    return 0
++
++
++def free_port():
++    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
++        sock.bind(("127.0.0.1", 0))
++        return sock.getsockname()[1]
++
++
++def exchange(port, method, path, body=None):
++    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=EXCHANGE_SECONDS)
++    try:
++        headers = {"Content-Type": "application/json"} if body is not None else {}
++        conn.request(method, path, body=body, headers=headers)
++        resp = conn.getresponse()
++        return resp.status, resp.read()
++    finally:
++        conn.close()
++
++
++def decode(raw):
++    if not raw:
++        return None
++    try:
++        return json.loads(raw)
++    except ValueError:
++        return {"non_json_sha256": hashlib.sha256(raw).hexdigest()}
++
++
++def request(entry, method, path, body):
++    port = free_port()
++    proc = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", LAUNCH, entry, "serve", str(port)],
++                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++    try:
++        deadline = time.monotonic() + READY_SECONDS
++        while True:
++            if proc.poll() is not None:
++                return emit({"ready": False, "reason": "exited"})
++            try:
++                if exchange(port, "GET", "/health")[0] == 200:
++                    break
++            except (OSError, http.client.HTTPException):
++                pass
++            if time.monotonic() >= deadline:
++                return emit({"ready": False, "reason": "health_timeout"})
++            time.sleep(0.05)
++        try:
++            status, raw = exchange(port, method, path, body)
++        except (OSError, http.client.HTTPException):
++            return emit({"ready": True, "reason": "no_response"})
++        return emit({"status": status, "body": decode(raw)})
++    finally:
++        if proc.poll() is None:
++            os.kill(proc.pid, signal.SIGKILL)
++        proc.wait()
++
++
++def schema():
++    if not os.path.isfile("app.sqlite3"):
++        return emit({"database": "missing"})
++    conn = sqlite3.connect("file:app.sqlite3?mode=ro", uri=True)
++    try:
++        version = conn.execute("PRAGMA user_version").fetchone()[0]
++        tables = sorted(r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'"))
++    finally:
++        conn.close()
++    return emit({"user_version": version, "tables": tables})
++
++
++def main(argv):
++    if len(argv) >= 4 and argv[1] == "request" and len(argv) <= 5:
++        return request(argv[0], argv[2], argv[3], argv[4].encode() if len(argv) == 5 else None)
++    if len(argv) == 2 and argv[1] == "schema":
++        return schema()
++    sys.stderr.write("usage: driver.py ENTRY request METHOD PATH [BODY] | ENTRY schema\n")
++    return 2
++
++
++if __name__ == "__main__":
++    sys.exit(main(sys.argv[1:]))
+diff --git a/profiles/http-sqlite-v1/observer.py b/profiles/http-sqlite-v1/observer.py
+new file mode 100644
+index 0000000..54c448d
+--- /dev/null
++++ b/profiles/http-sqlite-v1/observer.py
+@@ -0,0 +1,80 @@
++"""Host-side sampler for one driver invocation of a service profile, with a bounded stdout pipe."""
++import json
++import os
++import selectors
++import subprocess
++import tempfile
++import time
++
++LIMIT = 65536
++# The driver bounds readiness (20 s) and each exchange (10 s) itself; this outer bound only stops a hung driver.
++# Running past it is infrastructure_error (exit 5), never a red check.
++DEADLINE = 60
++
++
++def capture(proc):
++    raw = bytearray()
++    deadline = time.monotonic() + DEADLINE
++    with selectors.DefaultSelector() as selector:
++        selector.register(proc.stdout, selectors.EVENT_READ)
++        while True:
++            remaining = max(0.0, deadline - time.monotonic())
++            if not selector.select(remaining):
++                return {"error": "timeout"}
++            chunk = os.read(proc.stdout.fileno(), min(16384, LIMIT + 1 - len(raw)))
++            if not chunk:
++                break
++            raw.extend(chunk)
++            if len(raw) > LIMIT:
++                return {"error": "output_limit"}
++            if time.monotonic() >= deadline:
++                # Allow an already-arrived EOF at the deadline to finish without extending the timeout.
++                if not selector.select(0):
++                    return {"error": "timeout"}
++                if os.read(proc.stdout.fileno(), 1):
++                    return {"error": "timeout"}
++                break
++    proc.wait(timeout=max(0.0, deadline - time.monotonic()))
++    return {"raw": bytes(raw)}
++
++
++def parse_status(lines, returncode):
++    try:
++        records = [json.loads(line) for line in lines if line.strip()]
++    except ValueError:
++        return {"error": "isolation_unavailable"}
++    if not records or not all(isinstance(rec, dict) for rec in records):
++        return {"error": "isolation_unavailable"}
++    last = records[-1]
++    if "exit-code" not in last:
++        return {"error": "abnormal_exit" if any("child-pid" in rec for rec in records) else "isolation_unavailable"}
++    finished = last["exit-code"]
++    if type(finished) is not int or not 0 <= finished < 126 or returncode != finished:
++        return {"error": "abnormal_exit"}
++    return {"exit": finished}
++
++
++def observe(namespace, state, argv):
++    with tempfile.TemporaryFile() as status:
++        fd = status.fileno()
++        command = [*namespace, "--bind", os.fspath(state), "/state", "--chdir", "/state",
++                   "--json-status-fd", str(fd), "--", "/usr/bin/python3", "-I", "-S", "-B", *argv]
++        try:
++            with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
++                                  pass_fds=(fd,), env={"PATH": "/usr/bin:/bin", "HOME": "/tmp", "LC_ALL": "C.UTF-8"}) as proc:
++                try:
++                    sample = capture(proc)
++                finally:
++                    if proc.poll() is None:
++                        proc.kill()
++        except subprocess.TimeoutExpired:
++            return {"error": "timeout"}
++        except OSError:
++            return {"error": "runner_unavailable"}
++        if "error" in sample:
++            return sample
++        status.seek(0)
++        parsed = parse_status(status, proc.returncode)
++        if "error" in parsed:
++            return parsed
++        return {**parsed, **sample}
+diff --git a/profiles/queue-worker-v1/driver.py b/profiles/queue-worker-v1/driver.py
+new file mode 100644
+index 0000000..ba73c20
+--- /dev/null
++++ b/profiles/queue-worker-v1/driver.py
+@@ -0,0 +1,100 @@
++"""queue-worker-v1 driver: one observed delivery to a queue worker, or one worker CLI call.
++
++Usage (cwd is the worker's state directory):
++  driver.py ENTRY deliver ID JSON_PAYLOAD        deliver one message, confirm the ack, wait for a clean exit
++  driver.py ENTRY crash-on-ack ID JSON_PAYLOAD   deliver one message and SIGKILL the worker when it acks
++  driver.py ENTRY cli ARG...                     run `ENTRY ARG...` (for example `query`) and relay its output
++
++Worker protocol: the driver starts `python3 -I -S -B ENTRY work`, writes one line {"id": ID, "payload": ...}
++to its stdin, and waits for the line {"ack": ID} on its stdout. After an ack the worker must block until it reads
++{"confirmed": ID}; the driver then closes stdin and the worker exits 0. An ack therefore promises that the
++message's effect is already durable: `crash-on-ack` kills the worker at that point and a later query shows what
++survived. Delivering the same ID twice is a duplicate delivery.
++"""
++import json
++import os
++import selectors
++import signal
++import subprocess
++import sys
++import time
++
++ACK_SECONDS = 20
++LAUNCH = ("import pathlib,runpy,sys; sys.argv.pop(0); sys.path.insert(0,str(pathlib.Path(sys.argv[0]).parent)); "
++          "runpy.run_path(sys.argv[0],run_name='__main__')")
++
++
++def emit(value):
++    sys.stdout.write(json.dumps(value, sort_keys=True, separators=(",", ":")))
++    sys.stdout.flush()
++    return 0
++
++
++def read_line(proc, deadline):
++    buf = bytearray()
++    with selectors.DefaultSelector() as sel:
++        sel.register(proc.stdout, selectors.EVENT_READ)
++        while b"\n" not in buf:
++            if not sel.select(max(0.0, deadline - time.monotonic())):
++                return None, "timeout"
++            chunk = os.read(proc.stdout.fileno(), 4096)
++            if not chunk:
++                return None, "no_ack"
++            buf.extend(chunk)
++    return bytes(buf.split(b"\n", 1)[0]), None
++
++
++def deliver(entry, msg_id, payload, crash):
++    try:
++        message = {"id": msg_id, "payload": json.loads(payload)}
++    except ValueError:
++        sys.stderr.write("payload is not JSON\n")
++        return 2
++    proc = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", LAUNCH, entry, "work"],
++                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
++    try:
++        try:
++            proc.stdin.write((json.dumps(message) + "\n").encode())
++            proc.stdin.flush()
++        except OSError:
++            return emit({"acked": False, "reason": "no_ack"})
++        line, problem = read_line(proc, time.monotonic() + ACK_SECONDS)
++        if problem:
++            return emit({"acked": False, "reason": problem})
++        try:
++            ack = json.loads(line)
++        except ValueError:
++            ack = None
++        if ack != {"ack": msg_id}:
++            return emit({"acked": False, "reason": "wrong_ack"})
++        if crash:
++            os.kill(proc.pid, signal.SIGKILL)
++            proc.wait()
++            return emit({"acked": True, "crashed": True})
++        try:
++            proc.stdin.write((json.dumps({"confirmed": msg_id}) + "\n").encode())
++            proc.stdin.close()
++        except OSError:
++            pass
++        try:
++            code = proc.wait(timeout=ACK_SECONDS)
++        except subprocess.TimeoutExpired:
++            return emit({"acked": True, "reason": "no_exit"})
++        return emit({"acked": True, "exit": code})
++    finally:
++        if proc.poll() is None:
++            os.kill(proc.pid, signal.SIGKILL)
++        proc.wait()
++
++
++def main(argv):
++    if len(argv) == 4 and argv[1] in ("deliver", "crash-on-ack"):
++        return deliver(argv[0], argv[2], argv[3], argv[1] == "crash-on-ack")
++    if len(argv) >= 2 and argv[1] == "cli":
++        os.execv(sys.executable, [sys.executable, "-I", "-S", "-B", "-c", LAUNCH, argv[0], *argv[2:]])
++    sys.stderr.write("usage: driver.py ENTRY deliver|crash-on-ack ID PAYLOAD | ENTRY cli ARG...\n")
++    return 2
++
++
++if __name__ == "__main__":
++    sys.exit(main(sys.argv[1:]))
+diff --git a/profiles/queue-worker-v1/observer.py b/profiles/queue-worker-v1/observer.py
+new file mode 100644
+index 0000000..54c448d
+--- /dev/null
++++ b/profiles/queue-worker-v1/observer.py
+@@ -0,0 +1,80 @@
++"""Host-side sampler for one driver invocation of a service profile, with a bounded stdout pipe."""
++import json
++import os
++import selectors
++import subprocess
++import tempfile
++import time
++
++LIMIT = 65536
++# The driver bounds readiness (20 s) and each exchange (10 s) itself; this outer bound only stops a hung driver.
++# Running past it is infrastructure_error (exit 5), never a red check.
++DEADLINE = 60
++
++
++def capture(proc):
++    raw = bytearray()
++    deadline = time.monotonic() + DEADLINE
++    with selectors.DefaultSelector() as selector:
++        selector.register(proc.stdout, selectors.EVENT_READ)
++        while True:
++            remaining = max(0.0, deadline - time.monotonic())
++            if not selector.select(remaining):
++                return {"error": "timeout"}
++            chunk = os.read(proc.stdout.fileno(), min(16384, LIMIT + 1 - len(raw)))
++            if not chunk:
++                break
++            raw.extend(chunk)
++            if len(raw) > LIMIT:
++                return {"error": "output_limit"}
++            if time.monotonic() >= deadline:
++                # Allow an already-arrived EOF at the deadline to finish without extending the timeout.
++                if not selector.select(0):
++                    return {"error": "timeout"}
++                if os.read(proc.stdout.fileno(), 1):
++                    return {"error": "timeout"}
++                break
++    proc.wait(timeout=max(0.0, deadline - time.monotonic()))
++    return {"raw": bytes(raw)}
++
++
++def parse_status(lines, returncode):
++    try:
++        records = [json.loads(line) for line in lines if line.strip()]
++    except ValueError:
++        return {"error": "isolation_unavailable"}
++    if not records or not all(isinstance(rec, dict) for rec in records):
++        return {"error": "isolation_unavailable"}
++    last = records[-1]
++    if "exit-code" not in last:
++        return {"error": "abnormal_exit" if any("child-pid" in rec for rec in records) else "isolation_unavailable"}
++    finished = last["exit-code"]
++    if type(finished) is not int or not 0 <= finished < 126 or returncode != finished:
++        return {"error": "abnormal_exit"}
++    return {"exit": finished}
++
++
++def observe(namespace, state, argv):
++    with tempfile.TemporaryFile() as status:
++        fd = status.fileno()
++        command = [*namespace, "--bind", os.fspath(state), "/state", "--chdir", "/state",
++                   "--json-status-fd", str(fd), "--", "/usr/bin/python3", "-I", "-S", "-B", *argv]
++        try:
++            with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
++                                  pass_fds=(fd,), env={"PATH": "/usr/bin:/bin", "HOME": "/tmp", "LC_ALL": "C.UTF-8"}) as proc:
++                try:
++                    sample = capture(proc)
++                finally:
++                    if proc.poll() is None:
++                        proc.kill()
++        except subprocess.TimeoutExpired:
++            return {"error": "timeout"}
++        except OSError:
++            return {"error": "runner_unavailable"}
++        if "error" in sample:
++            return sample
++        status.seek(0)
++        parsed = parse_status(status, proc.returncode)
++        if "error" in parsed:
++            return parsed
++        return {**parsed, **sample}
+diff --git a/schemas/project_spec.schema.json b/schemas/project_spec.schema.json
+index c0dcf0d..b8eae1f 100644
+--- a/schemas/project_spec.schema.json
++++ b/schemas/project_spec.schema.json
+@@ -19,7 +19,11 @@
+       "const": "2.0"
+     },
+     "profile": {
+-      "const": "cli-json-v1"
++      "enum": [
++        "cli-json-v1",
++        "http-sqlite-v1",
++        "queue-worker-v1"
++      ]
+     },
+     "source": {
+       "type": "string",
+diff --git a/scripts/lib/pack.py b/scripts/lib/pack.py
+index 4feb9f1..450eadf 100644
+--- a/scripts/lib/pack.py
++++ b/scripts/lib/pack.py
+@@ -1561,6 +1561,11 @@ def _collect_pack_entries(
+     if (root / observer).is_file():
+         _add(observer, 0o644)
+ 
++    for service in ("profiles/http-sqlite-v1", "profiles/queue-worker-v1"):
++        for name in ("observer.py", "driver.py"):
++            if (root / service / name).is_file():
++                _add(f"{service}/{name}", 0o644)
++
+     profile = "profiles/records-cli-v1"
+     if (root / profile).is_dir():
+         for name in (
+diff --git a/scripts/lib/project.py b/scripts/lib/project.py
+index 4fd5093..eb31b4e 100644
+--- a/scripts/lib/project.py
++++ b/scripts/lib/project.py
+@@ -471,7 +471,7 @@ def _handle(args):
+             spec, _, approval = project_spec.read(args.spec, approved=True, repo=args.repo, verify_schema_pin=True)
+             # The generator is a checker too: verify every pin, its own included, before importing it or creating
+             # the target.
+-            _, _, problems = project_cli.verify_pins(approval["authority_commit"], seed=True)
++            _, _, problems = project_cli.verify_pins(approval["authority_commit"], seed=True, profile=spec["profile"])
+             if problems:
+                 report, rc = project_cli.failure("infrastructure_error", problems[0])
+                 raise LcbError("Unable to observe the baseline", rc, code=report["status"], details=report)
+diff --git a/scripts/lib/project_cli.py b/scripts/lib/project_cli.py
+index 2f92b72..c8449fb 100644
+--- a/scripts/lib/project_cli.py
++++ b/scripts/lib/project_cli.py
+@@ -13,22 +13,39 @@ OBSERVER = project_spec.INSTALL / "profiles/cli-json-v1/observer.py"
+ ALIGNMENT_SCHEMA = project_spec.INSTALL / "schemas/alignment_review.schema.json"
+ LAUNCH = "import runpy,sys; sys.argv.pop(0); sys.path.insert(0, '/snapshot'); runpy.run_path(sys.argv[0], run_name='__main__')"
+ _HEX64 = re.compile(r"[0-9a-f]{64}")
++CLI_PROFILE = "cli-json-v1"
++# Service profiles run a pinned in-namespace driver (`profiles/<id>/driver.py`) that their observer launches.
++SERVICE_PROFILES = ("http-sqlite-v1", "queue-worker-v1")
++DRIVER = "/profile/driver.py"
+ 
+ 
+-def checker_paths(seed=False):
++def pins_file(profile=CLI_PROFILE):
++    # cli-json-v1 keeps its P9/P11.U0 file; every other profile has its own closed key set in its own file, so
++    # basenames such as observer.py never collide and adding a profile never changes the cli-json-v1 set.
++    return "observer-pins.json" if profile == CLI_PROFILE else f"observer-pins.{profile}.json"
++
++
++def checker_paths(seed=False, profile=CLI_PROFILE):
+     names = ["release", "project", "project_cli", "project_spec", "schema_check", "findings", "git_ops",
+              "approval", "policy", "sandbox", "alignment"]
+     if seed:
+         names.append("project_seed")
+-    return [Path(__file__).with_name(name + ".py") for name in names] + [OBSERVER, project_spec.SCHEMA,
+-                                                                         ALIGNMENT_SCHEMA]
++    if profile == CLI_PROFILE:
++        observers = [OBSERVER]
++    elif profile in SERVICE_PROFILES:
++        base = project_spec.INSTALL / "profiles" / profile
++        observers = [base / "observer.py", base / "driver.py"]
++    else:
++        raise ValueError("unknown_profile")
++    return [Path(__file__).with_name(name + ".py") for name in names] + observers + [project_spec.SCHEMA,
++                                                                                     ALIGNMENT_SCHEMA]
+ 
+ 
+-def _valid_pins(pins, seed):
+-    # Closed key set bounded by {p.name for p in checker_paths(seed=True)}; it grows only when a unit adds a file
+-    # to checker_paths and the owner commits the new pin. Every key the operation hashes must be pinned.
+-    allowed = {path.name for path in checker_paths(seed=True)}
+-    required = {path.name for path in checker_paths(seed)}
++def _valid_pins(pins, seed, profile=CLI_PROFILE):
++    # Closed key set bounded by {p.name for p in checker_paths(seed=True, profile)}; it grows only when a unit adds a
++    # file to checker_paths and the owner commits the new pin. Every key the operation hashes must be pinned.
++    allowed = {path.name for path in checker_paths(True, profile)}
++    required = {path.name for path in checker_paths(seed, profile)}
+     return (
+         isinstance(pins, dict)
+         and required <= set(pins) <= allowed
+@@ -36,44 +53,48 @@ def _valid_pins(pins, seed):
+     )
+ 
+ 
+-def checker_digests(seed=False):
++def checker_digests(seed=False, profile=CLI_PROFILE, contents=None):
+     digests, source, missing = {}, None, []
+-    for path in checker_paths(seed):
++    for path in checker_paths(seed, profile):
+         try:
+             content = path.read_bytes()
+         except OSError:
+             missing.append("missing_checker:" + path.name)
+             continue
+         digests[path.name] = hashlib.sha256(content).hexdigest()
+-        if path == OBSERVER:
++        if contents is not None:
++            contents[path.name] = content
++        if path.name == "observer.py":
+             source = content
+     return digests, source, missing
+ 
+ 
+-def verify_pins(revision, seed=False):
+-    obj = run_git(project_spec.AUTHORITY, ["cat-file", "blob", f"{revision}:observer-pins.json"], binary_output=True)
++def verify_pins(revision, seed=False, profile=CLI_PROFILE, contents=None):
++    obj = run_git(project_spec.AUTHORITY, ["cat-file", "blob", f"{revision}:{pins_file(profile)}"],
++                  binary_output=True)
+     try:
+         pins = schema_check.load_json(obj.stdout) if not obj.returncode else None
+     except (ValueError, RecursionError):
+         pins = None
+-    valid = _valid_pins(pins, seed)
+-    digests, source, problems = checker_digests(seed)
++    valid = _valid_pins(pins, seed, profile)
++    digests, source, problems = checker_digests(seed, profile, contents)
+     if not valid:
+         problems.insert(0, "observer_pin_mismatch")
+     else:
+-        for path in checker_paths(seed):
++        for path in checker_paths(seed, profile):
+             if path.name in digests and pins.get(path.name) != digests[path.name]:
+                 problems.append("observer_pin_mismatch")
+     return digests, source, list(dict.fromkeys(problems))
+ 
+ 
+-def sampler(revision, seed):
+-    digests, source, problems = verify_pins(revision, seed)
++def sampler(revision, seed, profile=CLI_PROFILE, contents=None):
++    digests, source, problems = verify_pins(revision, seed, profile, contents)
+     if problems:
+         raise ValueError(problems[0])
+     implementation = {}
+     try:
+-        exec(compile(source, str(OBSERVER), "exec"), implementation)
++        name = str(OBSERVER) if profile == CLI_PROFILE else f"profiles/{profile}/observer.py"
++        exec(compile(source, name, "exec"), implementation)
+         return implementation["observe"], digests
+     except (Exception, SystemExit) as exc:  # Loading a provisioned observer is a plugin boundary.
+         raise ValueError("observer_unavailable") from exc
+@@ -110,13 +131,14 @@ def observation(sample):
+ 
+ 
+ def check(root, sha, spec, approval, *, seed=False, checker_hashes=None):
++    profile, contents = spec["profile"], {}
+     try:
+-        observe, digests = sampler(approval["authority_commit"], seed)
++        observe, digests = sampler(approval["authority_commit"], seed, profile, contents)
+         if checker_hashes is not None:
+             checker_hashes.update(digests)
+     except ValueError as exc:
+         return failure("infrastructure_error", str(exc))
+-    with tempfile.TemporaryDirectory() as tmp:
++    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as aux:
+         source = Path(tmp)
+         reason = findings._copy_snapshot(root, sha, source)
+         if reason:
+@@ -130,6 +152,10 @@ def check(root, sha, spec, approval, *, seed=False, checker_hashes=None):
+             return failure("infrastructure_error", "runner_unavailable")
+         namespace = findings._bwrap_command(source)
+         entry = "/snapshot/" + name
++        if profile != CLI_PROFILE:
++            # Bind the driver bytes that were just pinned, never a later read of the installed file.
++            (Path(aux) / "driver.py").write_bytes(contents["driver.py"])
++            namespace = [*namespace, "--ro-bind", str(Path(aux) / "driver.py"), DRIVER]
+         build = ("from pathlib import Path\n"
+                  "for path in Path('/snapshot').rglob('*.py'):\n"
+                  " if path.is_file() and not path.is_symlink(): compile(path.read_bytes(), str(path), 'exec')")
+@@ -146,7 +172,8 @@ def check(root, sha, spec, approval, *, seed=False, checker_hashes=None):
+                 rows = []
+                 with tempfile.TemporaryDirectory() as state:
+                     for step in claim[kind]:
+-                        actual = run_sample(observe, namespace, state, ["-c", LAUNCH, entry, *step["argv"]])
++                        argv = (["-c", LAUNCH, entry] if profile == CLI_PROFILE else [DRIVER, entry]) + step["argv"]
++                        actual = run_sample(observe, namespace, state, argv)
+                         if "error" in actual:
+                             return failure("infrastructure_error", actual["error"])
+                         actual = observation(actual)
+diff --git a/scripts/lib/project_seed.py b/scripts/lib/project_seed.py
+index a04867c..5d25ae4 100644
+--- a/scripts/lib/project_seed.py
++++ b/scripts/lib/project_seed.py
+@@ -117,20 +117,63 @@ class Wave(unittest.TestCase):
+ '''
+ 
+ 
++SERVICE_PUBLIC = '''import json
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++{decoder}
++
++ENTRY = Path(__file__).resolve().parents[1] / {entry}
++DRIVER = Path(__file__).resolve().with_name("lcb_profile_driver.py")
++CASES = {cases}
++
++
++class Wave(unittest.TestCase):
++    def test_examples(self):
++        for case in CASES:
++            with tempfile.TemporaryDirectory() as state:
++                for step in case:
++                    cmd = [sys.executable, "-I", "-S", "-B", str(DRIVER), str(ENTRY), *step["argv"]]
++                    p = subprocess.run(cmd, cwd=state, capture_output=True, timeout=60)
++                    self.assertEqual(p.returncode, step["exit"])
++                    if step["expect"] == "empty":
++                        self.assertEqual(p.stdout, b"")
++                    else:
++                        try:
++                            value = load_json(p.stdout)
++                        except ValueError as exc:
++                            self.fail(str(exc))
++                        actual = json.dumps(value, sort_keys=True, allow_nan=False)
++                        self.assertEqual(actual, json.dumps(step["value"], sort_keys=True, allow_nan=False))
++'''
++DRIVER_COPY = "tests/lcb_profile_driver.py"
++
++
+ def files(spec, approval):
+     outputs = {spec["entrypoint"]: "raise SystemExit(0)\n"}
+     decoder = STRICT_JSON_DECODER
+     tests, commands = [], []
++    service = spec["profile"] != project_cli.CLI_PROFILE
++    template = SERVICE_PUBLIC if service else PUBLIC
++    protected = ["project/contract.json"]
++    if service:
++        # The public tests run the same driver the pinned observer binds into the namespace.
++        driver = project_spec.INSTALL / "profiles" / spec["profile"] / "driver.py"
++        outputs[DRIVER_COPY] = driver.read_text(encoding="utf-8")
++        protected.append(DRIVER_COPY)
+     for wave in spec["waves"]:
+         name = wave["id"]
+         path = f"tests/test_wave_{name}.py"
+         tests.append(path)
+         commands.append(project_spec.selector(name))
+         cases = [c[k] for c in spec["claims"] if c["wave"] == name for k in ("positive", "counterexample")]
+-        outputs[path] = PUBLIC.format(decoder=decoder, entry=repr(spec["entrypoint"]), cases=repr(cases))
++        outputs[path] = template.format(decoder=decoder, entry=repr(spec["entrypoint"]), cases=repr(cases))
+     outputs["project/contract.json"] = project._json({"spec": spec, "approval": project_spec.identity(approval)})
+     outputs[".lcb-policy.json"] = project._json({
+-        "schema_version": "1.0", "locked_tests": tests, "protected_paths": ["project/contract.json"],
++        "schema_version": "1.0", "locked_tests": tests, "protected_paths": protected,
+         "approvers": [], "verify_commands": commands, "ci_commands": commands,
+     })
+     return outputs
+diff --git a/scripts/lib/release.py b/scripts/lib/release.py
+index 72ab4aa..9c7cc46 100644
+--- a/scripts/lib/release.py
++++ b/scripts/lib/release.py
+@@ -210,7 +210,7 @@ def _accept_spec(args):
+         _finish(args, root, report, previous)
+         return 5
+     base = project.project_base(root)
+-    digests, _, pin_problems = project_cli.verify_pins(approval["authority_commit"], seed=True)
++    digests, _, pin_problems = project_cli.verify_pins(approval["authority_commit"], seed=True, profile=spec["profile"])
+     report = _base(root, sha, route="project", checker_digests=digests)
+     report.update(project_spec.access_report())
+     report["approval_evidence"] = {k: approval[k] for k in ("tag_object", "authority_commit")}

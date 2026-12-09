@@ -148,8 +148,13 @@ def score(arm, route, name, repo, out, row):
         model = {}
         row["format_error"] = bool(text)
     if route == "blind":
+        # Since P10.U7, `review expand` keeps model-authored `extra` items out of `findings` and lists them in
+        # `unverified_extra` (provenance `source_inspected_only`). Only `findings` are scored as proposals; the
+        # unverified items are recorded separately so a report can count them without scoring them as replayed.
         row["proposals"] = model.get("findings", []) if isinstance(model.get("findings"), list) else []
         row["gaps"] = model.get("gaps", []) if isinstance(model.get("gaps"), list) else []
+        extra = model.get("unverified_extra")
+        row["unverified_extra"] = extra if isinstance(extra, list) else []
         return
     sha = corpus["sha"]
     probes = []

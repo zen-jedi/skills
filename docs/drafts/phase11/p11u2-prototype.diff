@@ -1,0 +1,537 @@
+diff --git a/schemas/triage_result.schema.json b/schemas/triage_result.schema.json
+index 3d6ab08..38c6693 100644
+--- a/schemas/triage_result.schema.json
++++ b/schemas/triage_result.schema.json
+@@ -39,6 +39,13 @@
+         "stop_for_human"
+       ]
+     },
++    "door_kind": {
++      "type": "string",
++      "enum": [
++        "two_way",
++        "one_way"
++      ]
++    },
+     "raw_churn": {
+       "type": [
+         "integer",
+diff --git a/scripts/lib/git_ops.py b/scripts/lib/git_ops.py
+index 8222eb9..aac2290 100644
+--- a/scripts/lib/git_ops.py
++++ b/scripts/lib/git_ops.py
+@@ -40,7 +40,10 @@ EXIT_POLICY_FAIL = int(ExitCode.POLICY_FAIL)
+ EXIT_STOP_FOR_HUMAN = int(ExitCode.STOP_FOR_HUMAN)
+ EXIT_MISSING_BINARY = int(ExitCode.MISSING_BINARY)
+ 
+-_TEST_DIR_SEGMENTS = frozenset({"tests", "__tests__"})
++_TEST_DIR_SEGMENTS = frozenset({"tests", "__tests__", "__mocks__"})
++# `test/` and `spec/` hold tests only at a test root: the first path segment (`test/`, `spec/`) or right
++# under `src/` (`src/test/java/`), so `src/commands/test/run.ts` stays a source file.
++_TEST_ROOT_SEGMENTS = frozenset({"test", "spec"})
+ # Directories that test and lint tools fill on every run. Untracked files inside them are not part of
+ # the change: `verify` does not count them as tree mutation and the guard does not count them as edits.
+ TOOL_CACHE_DIRS = frozenset({"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"})
+@@ -845,9 +848,14 @@ def is_test_path(relpath: str | Path) -> bool:
+     parts = posix.parts
+     if any(part in _TEST_DIR_SEGMENTS for part in parts[:-1]):
+         return True
++    dirs = parts[:-1]
++    if dirs and dirs[0] in _TEST_ROOT_SEGMENTS:
++        return True
++    if any(seg in _TEST_ROOT_SEGMENTS and dirs[i - 1] == "src" for i, seg in enumerate(dirs) if i > 0):
++        return True
+ 
+     name = posix.name.lower()
+-    if fnmatch(name, "*.spec.*") or fnmatch(name, "*.test.*"):
++    if fnmatch(name, "*.spec.*") or fnmatch(name, "*.test.*") or fnmatch(name, "*.type-test.*"):
+         return True
+     if fnmatch(name, "test_*.py") or fnmatch(name, "*_test.*"):
+         return True
+diff --git a/scripts/lib/ground.py b/scripts/lib/ground.py
+index 49fad63..2699323 100644
+--- a/scripts/lib/ground.py
++++ b/scripts/lib/ground.py
+@@ -9,11 +9,13 @@ import json
+ import re
+ import shutil
+ import subprocess
++from collections.abc import Callable
+ from dataclasses import dataclass
+ from pathlib import Path
+ from typing import Any
+ from urllib.parse import unquote
+ 
++from . import ground_links
+ from .git_ops import (
+     EXIT_CLI_ERROR,
+     EXIT_MISSING_BINARY,
+@@ -274,6 +276,9 @@ def _extract_python_symbols(text: str, filename: str = "<string>") -> tuple[dict
+     symbols: dict[str, SymbolEntry] = {}
+     import_lines: dict[str, int] = {}
+     dunder_all: list[str] | None = None
++    # A package `__init__.py` re-exports what it imports relatively (`from .store import Foo`), unless `__all__`.
++    is_init = Path(filename).name == "__init__.py"
++    init_reexports: list[tuple[str, int, int]] = []
+ 
+     for node in tree.body:
+         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+@@ -321,6 +326,8 @@ def _extract_python_symbols(text: str, filename: str = "<string>") -> tuple[dict
+                     continue
+                 bound = alias.asname or alias.name
+                 import_lines.setdefault(bound, node.lineno)
++                if is_init and node.level >= 1 and not bound.startswith("_"):
++                    init_reexports.append((bound, node.lineno, node.end_lineno or node.lineno))
+                 if alias.asname and alias.asname == alias.name:
+                     symbols.setdefault(bound, SymbolEntry(bound, "reexport", node.lineno, node.end_lineno or node.lineno, exported=False))
+         elif isinstance(node, ast.Import):
+@@ -328,6 +335,11 @@ def _extract_python_symbols(text: str, filename: str = "<string>") -> tuple[dict
+                 bound = alias.asname or alias.name.split(".")[0]
+                 import_lines.setdefault(bound, node.lineno)
+ 
++    if dunder_all is None:
++        for name, line, end_line in init_reexports:
++            entry = symbols.setdefault(name, SymbolEntry(name, "reexport", line, end_line, exported=True))
++            symbols[name] = SymbolEntry(name, entry.kind, entry.line, entry.end_line, exported=True)
++
+     exports: set[str] = set()
+     if dunder_all is not None:
+         all_line = symbols["__all__"].line if "__all__" in symbols else 1
+@@ -1717,14 +1729,30 @@ def _extract_regex_fallback_symbols(text: str) -> dict[str, SymbolEntry]:
+     return symbols
+ 
+ 
+-def _extract_symbols_for_text(path: Path, text: str) -> tuple[dict[str, SymbolEntry], set[str], str, str | None]:
+-    """Dispatch symbol extraction based on file extension."""
++def _extract_symbols_for_text(
++    path: Path, text: str, read: Callable[[str], str | None] | None = None, rel_path: str | None = None
++) -> tuple[dict[str, SymbolEntry], set[str], str, str | None]:
++    """Dispatch symbol extraction based on file extension.
++
++    With `read` (repo-relative path -> text or None) and `rel_path`, a TS file's relative
++    `export * from './x'` adds the exports of `./x` one hop deep (P11.U2).
++    """
+     ext = path.suffix.lower()
+     if ext in PY_EXTENSIONS:
+         syms, exps, err = _extract_python_symbols(text, filename=str(path))
+         return syms, exps, "ast", err
+     if ext in TS_EXTENSIONS:
+         syms, exps = _extract_ts_symbols(text, is_tsx=(ext in TSX_EXTENSIONS))
++        if read is not None and rel_path is not None:
++            for line, target_rel, target_text in ground_links.ts_star_targets(rel_path, text, read):
++                t_ext = Path(target_rel).suffix.lower()
++                if t_ext not in TS_EXTENSIONS:
++                    continue
++                _t_syms, t_exps = _extract_ts_symbols(target_text, is_tsx=(t_ext in TSX_EXTENSIONS))
++                for name in sorted(t_exps):
++                    if name not in syms and "." not in name and name != "default":
++                        syms[name] = SymbolEntry(name, "star_reexport", line, line, exported=True)
++                        exps.add(name)
+         return syms, exps, "ts_lexer", None
+     if ext in MD_EXTENSIONS:
+         syms, anchors = _extract_markdown_headings(text)
+@@ -1768,6 +1796,7 @@ def _ground_citation_against_text(
+     text: str,
+     spec: str | None,
+     anchor: str | None,
++    read: Callable[[str], str | None] | None = None,
+ ) -> dict[str, Any]:
+     lines = text.splitlines()
+     total_lines = len(lines)
+@@ -1798,6 +1827,21 @@ def _ground_citation_against_text(
+                 "end_line": None,
+                 "reason": "empty_symbol_spec",
+             }
++        if (items := ground_links.parse_line_list(spec)) is not None:
++            start_l = min(a for a, _ in items)
++            end_l = max(b for _, b in items)
++            bad = any(a < 1 or b < a or b > total_lines for a, b in items)
++            return {
++                "target": raw_target,
++                "exists": not bad,
++                "kind": "line_list",
++                "method": "line_bounds",
++                "path": rel_path,
++                "symbol": None,
++                "line": start_l,
++                "end_line": end_l,
++                "reason": f"line_out_of_bounds (1..{total_lines})" if bad else None,
++            }
+         if m := _LINE_RANGE_RE.match(spec):
+             start_l = int(m.group(1))
+             end_l = int(m.group(2)) if m.group(2) is not None else start_l
+@@ -1826,7 +1870,7 @@ def _ground_citation_against_text(
+                 "reason": None,
+             }
+ 
+-        symbols, _, method, parse_err = _extract_symbols_for_text(path_obj, text)
++        symbols, _, method, parse_err = _extract_symbols_for_text(path_obj, text, read, rel_path)
+         if parse_err is not None:
+             return {
+                 "target": raw_target,
+@@ -1985,6 +2029,7 @@ def _ground_citation(root: Path, raw_target: str) -> tuple[dict[str, Any], Path
+         text=text,
+         spec=spec,
+         anchor=anchor,
++        read=lambda rel: _read_target_text(root, rel, None),
+     )
+     return result, resolved
+ 
+@@ -2272,7 +2317,9 @@ def _check_diff_drift(
+         base_text = _git_show_text(root, base_sha, old_lookup)
+         if base_text is None:
+             continue
+-        base_syms, base_exports, _, base_err = _extract_symbols_for_text(Path(old_lookup), base_text)
++        base_syms, base_exports, _, base_err = _extract_symbols_for_text(
++            Path(old_lookup), base_text, lambda rel: _git_show_text(root, base_sha, rel), old_lookup
++        )
+         if base_err is not None:
+             continue
+ 
+@@ -2280,7 +2327,9 @@ def _check_diff_drift(
+         if target_text is None:
+             target_exports: set[str] = set()
+         else:
+-            _, target_exports, _, target_err = _extract_symbols_for_text(Path(relpath), target_text)
++            _, target_exports, _, target_err = _extract_symbols_for_text(
++                Path(relpath), target_text, lambda rel: _read_target_text(root, rel, head_sha), relpath
++            )
+             if target_err is not None:
+                 continue
+ 
+@@ -2355,6 +2404,7 @@ def _check_diff_drift(
+                 text=matched_text,
+                 spec=spec,
+                 anchor=anchor,
++                read=_get_target,
+             )
+             if not res["exists"]:
+                 stale_mentions.append({
+@@ -2460,42 +2510,8 @@ def _check_diff_drift(
+ 
+ 
+ def _extract_markdown_links(doc_text: str) -> list[tuple[int, str]]:
+-    """Extract inline `[label](target)` targets outside fenced code blocks and inline code."""
+-    links: list[tuple[int, str]] = []
+-    inline_code_re = re.compile(r"`[^`\n]+`")
+-    link_re = re.compile(r"(?<!!)\[[^\]\n]*\]\(([^)\n]+)\)")
+-
+-    in_fence = False
+-    fence_marker = ""
+-    for line_no, raw_line in enumerate(doc_text.splitlines(), start=1):
+-        if fm := _FENCE_RE.match(raw_line):
+-            marker = fm.group(1)
+-            if not in_fence:
+-                in_fence = True
+-                fence_marker = marker[0] * len(marker)
+-            elif raw_line.lstrip().startswith(fence_marker):
+-                in_fence = False
+-                fence_marker = ""
+-            continue
+-        if in_fence:
+-            continue
+-
+-        scrubbed = inline_code_re.sub(lambda m: " " * len(m.group(0)), raw_line)
+-        for m in link_re.finditer(scrubbed):
+-            raw_dest = m.group(1).strip()
+-            if raw_dest.startswith("<"):
+-                close = raw_dest.find(">")
+-                if close != -1:
+-                    raw_dest = raw_dest[1:close].strip()
+-            else:
+-                # Strip optional Markdown title (`path "title"` or `path 'title'`)
+-                raw_dest = raw_dest.split()[0] if raw_dest else ""
+-            if not raw_dest:
+-                continue
+-            if _URL_SCHEME_RE.match(raw_dest):
+-                continue
+-            links.append((line_no, raw_dest))
+-    return links
++    """Inline (balanced parentheses) and reference-style link targets; see `ground_links`."""
++    return ground_links.extract_markdown_links(doc_text)
+ 
+ 
+ def _check_single_link(
+diff --git a/scripts/lib/ground_links.py b/scripts/lib/ground_links.py
+new file mode 100644
+index 0000000..e59d589
+--- /dev/null
++++ b/scripts/lib/ground_links.py
+@@ -0,0 +1,127 @@
++"""Markdown link extraction, line-list citations and one-hop TS barrels for `ground` (P11.U2).
++
++Flat helper module next to `ground.py`, stdlib only. `ground._extract_markdown_links` stays the name the
++rest of `ground` calls.
++"""
++
++from __future__ import annotations
++
++import posixpath
++import re
++from collections.abc import Callable
++
++_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
++_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
++_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
++_INLINE_OPEN_RE = re.compile(r"(?<!!)\[[^\]\n]*\]\(")
++_REF_DEF_RE = re.compile(r"^ {0,3}\[([^\]\n]+)\]:\s*(<[^>\n]*>|\S+)")
++# `N`, `N-M`, `LN-LM` items joined by commas: `path:10,20` and `path:10,20-24` (FOLLOWUPS line 204).
++_LINE_ITEM = r"L?\d+(?:-L?\d+)?"
++LINE_LIST_RE = re.compile(rf"^{_LINE_ITEM}(?:,{_LINE_ITEM})+$")
++_TS_STAR_RE = re.compile(r"""^[ \t]*export\s*\*\s*from\s*['"]([^'"\n]+)['"]""", re.MULTILINE)
++_TS_RESOLVE_SUFFIXES = ("", ".ts", ".tsx", ".d.ts", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
++
++
++def _inline_destination(line: str, start: int) -> str | None:
++    """Destination of an inline link whose `(` ends at `start`, with balanced parentheses."""
++    i = start
++    n = len(line)
++    while i < n and line[i] in " \t":
++        i += 1
++    if i < n and line[i] == "<":
++        close = line.find(">", i + 1)
++        return line[i + 1 : close].strip() if close != -1 else None
++    depth = 0
++    begin = i
++    while i < n:
++        ch = line[i]
++        if ch == "\\" and i + 1 < n:
++            i += 2
++            continue
++        if ch in " \t":
++            break
++        if ch == "(":
++            depth += 1
++        elif ch == ")":
++            if depth == 0:
++                break
++            depth -= 1
++        i += 1
++    if i >= n or depth:
++        # No closing `)` on the line: not a link (or an unbalanced one, read up to the first `)`).
++        close = line.find(")", begin)
++        return line[begin:close].split()[0] if close > begin else None
++    return line[begin:i]
++
++
++def extract_markdown_links(doc_text: str) -> list[tuple[int, str]]:
++    """Inline `[label](target)` destinations (balanced parentheses) and reference definitions
++    `[label]: target`, outside fenced code blocks and inline code; URLs are skipped."""
++    links: list[tuple[int, str]] = []
++    in_fence = False
++    fence_marker = ""
++    for line_no, raw_line in enumerate(doc_text.splitlines(), start=1):
++        if fm := _FENCE_RE.match(raw_line):
++            marker = fm.group(1)
++            if not in_fence:
++                in_fence = True
++                fence_marker = marker[0] * len(marker)
++            elif raw_line.lstrip().startswith(fence_marker):
++                in_fence = False
++                fence_marker = ""
++            continue
++        if in_fence:
++            continue
++        scrubbed = _INLINE_CODE_RE.sub(lambda m: " " * len(m.group(0)), raw_line)
++        found: list[str] = []
++        if dm := _REF_DEF_RE.match(scrubbed):
++            dest = dm.group(2)
++            found.append(dest[1:-1].strip() if dest.startswith("<") else dest)
++        else:
++            for m in _INLINE_OPEN_RE.finditer(scrubbed):
++                dest = _inline_destination(scrubbed, m.end())
++                if dest:
++                    found.append(dest)
++        for dest in found:
++            if dest and not _URL_SCHEME_RE.match(dest):
++                links.append((line_no, dest))
++    return links
++
++
++def parse_line_list(spec: str) -> list[tuple[int, int]] | None:
++    """`(start, end)` pairs for a comma list of lines or ranges, or None when `spec` is not one."""
++    if not LINE_LIST_RE.match(spec):
++        return None
++    items: list[tuple[int, int]] = []
++    for item in spec.split(","):
++        first, _, last = item.partition("-")
++        start = int(first.lstrip("L"))
++        items.append((start, int(last.lstrip("L")) if last else start))
++    return items
++
++
++def ts_star_targets(rel_path: str, text: str, read: Callable[[str], str | None]) -> list[tuple[int, str, str]]:
++    """`(line, resolved_rel, text)` for each relative `export * from './x'` in `text` that resolves.
++
++    One hop only: the caller indexes the resolved files without following their own `export *`, so a
++    cycle (`a` -> `b` -> `a`) cannot recurse. `export * as ns from` is left to the TS parser.
++    """
++    found: list[tuple[int, str, str]] = []
++    base_dir = posixpath.dirname(rel_path)
++    for m in _TS_STAR_RE.finditer(text):
++        spec = m.group(1)
++        if not spec.startswith("."):
++            continue
++        line = text.count("\n", 0, m.start()) + 1
++        joined = posixpath.normpath(posixpath.join(base_dir, spec))
++        stem = joined[: -len(posixpath.splitext(joined)[1])] if joined.endswith((".js", ".mjs", ".cjs")) else joined
++        candidates = [stem + sfx for sfx in _TS_RESOLVE_SUFFIXES]
++        candidates += [posixpath.join(stem, "index" + sfx) for sfx in _TS_RESOLVE_SUFFIXES[1:]]
++        for cand in candidates:
++            if cand == rel_path or cand.startswith("../"):
++                continue
++            target_text = read(cand)
++            if target_text is not None:
++                found.append((line, cand, target_text))
++                break
++    return found
+diff --git a/scripts/lib/triage.py b/scripts/lib/triage.py
+index 7c1135d..1b84929 100644
+--- a/scripts/lib/triage.py
++++ b/scripts/lib/triage.py
+@@ -162,13 +162,19 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+             parts.append("[^/]")
+         elif ch == "[":
+             end = norm.find("]", i + 1)
+-            if end == -1:
+-                parts.append(re.escape(ch))
++            if end == -1 or end == i + 1:
++                # `[` without a closing `]`, or an empty `[]`, is literal text.
++                stop = i if end == -1 else end
++                parts.append(re.escape(norm[i : stop + 1]))
++                i = stop
+             else:
+                 body = norm[i + 1 : end]
+-                if body.startswith("!"):
+-                    body = "^" + body[1:]
+-                parts.append(f"[{body}]")
++                negate = body[:1] in ("!", "^")
++                cls = body[1:] if negate else body
++                cls = cls.replace("\\", "\\\\").replace("[", "\\[")
++                # A bracket expression matches one character of its class, or its own literal text
++                # (`app/users/[id]/page.tsx` names a Next.js dynamic segment).
++                parts.append(f"(?:{re.escape(norm[i : end + 1])}|[{'^' if negate else ''}{cls}])")
+                 i = end
+         else:
+             parts.append(re.escape(ch))
+@@ -182,6 +188,8 @@ def _matches_glob(relpath: str, pattern: str) -> bool:
+     norm_pat = _normalize_rel(pattern)
+     if not norm_pat:
+         return False
++    if norm_path == norm_pat:
++        return True
+     if not any(ch in norm_pat for ch in "*?[") and not pattern.replace("\\", "/").endswith("/"):
+         return norm_path == norm_pat or norm_path.startswith(f"{norm_pat}/")
+     return bool(_glob_to_regex(pattern).match(norm_path))
+@@ -338,7 +346,7 @@ def _resolve_targets(
+ 
+     repo_file_set = set(repo_files)
+     for raw in raw_targets:
+-        has_glob = any(ch in raw for ch in "*?[")
++        has_glob = any(ch in raw for ch in "*?[") and _normalize_rel(raw) not in repo_file_set
+         if has_glob:
+             prefix = raw.split("*", 1)[0].split("?", 1)[0].split("[", 1)[0].rstrip("/\\")
+             if prefix:
+@@ -1181,9 +1189,14 @@ def _analyze_packages_and_imports(
+     ext_importers_by_pkg: dict[str, set[str]] = defaultdict(set)
+     single_target_pkg = target_packages[0] if len(target_packages) == 1 else None
+ 
++    # Same-package importers of a target (non-test files): the single-package public seam (P11.U2).
++    internal_importers: dict[str, set[str]] = defaultdict(set)
++
+     def _record_imports(src_file: str, src_pkg: str, imports: list[tuple[str, str, str | None]]) -> None:
+         for spec, dst_pkg, dst_file in imports:
+             if dst_pkg == src_pkg:
++                if dst_file in target_set and dst_file != src_file and not is_test_path(src_file):
++                    internal_importers[dst_file].add(src_file)
+                 continue
+             if src_file in target_set or (dst_file is not None and dst_file in target_set):
+                 cross_package_imports.append(
+@@ -1229,8 +1242,6 @@ def _analyze_packages_and_imports(
+             if src_file in full_parse_files or src_file not in code_file_set:
+                 continue
+             src_pkg = file_pkg[src_file]
+-            if single_target_pkg is not None and src_pkg == single_target_pkg:
+-                continue
+             suffix = PurePosixPath(src_file).suffix.lower()
+             if suffix in _TS_JS_EXTS:
+                 imports = _extract_ts_imports_from_lines(
+@@ -1244,6 +1255,7 @@ def _analyze_packages_and_imports(
+ 
+     entrypoint_details: dict[str, dict[str, Any]] = {}
+     max_external_packages = 0
++    max_internal_importers = 0
+     all_external_pkgs: set[str] = set()
+ 
+     for t in target_files:
+@@ -1253,18 +1265,25 @@ def _analyze_packages_and_imports(
+         if is_declared_ep:
+             direct_ext |= ext_importers_by_pkg.get(t_pkg, set())
+         direct_ext.discard(t_pkg)
+-        if is_declared_ep or direct_ext:
++        internal = sorted(internal_importers.get(t, set()))
++        max_internal_importers = max(max_internal_importers, len(internal))
++        internal_seam = len(internal) >= INTERNAL_FAN_IN_SEAM_MIN
++        if is_declared_ep or direct_ext or internal_seam:
+             sorted_ext = sorted(direct_ext)
+             entrypoint_details[t] = {
+-                "is_entrypoint": is_declared_ep or len(direct_ext) > 0,
++                "is_entrypoint": is_declared_ep or len(direct_ext) > 0 or internal_seam,
+                 "external_packages": sorted_ext,
+                 "external_package_count": len(sorted_ext),
+             }
++            if internal_seam:
++                entrypoint_details[t]["internal_importers"] = internal
++                entrypoint_details[t]["internal_importer_count"] = len(internal)
+             max_external_packages = max(max_external_packages, len(sorted_ext))
+             all_external_pkgs |= direct_ext
+ 
+     fan_in_summary: dict[str, Any] = {
+         "max_external_packages": max_external_packages,
++        "max_internal_importers": max_internal_importers,
+         "external_packages": sorted(all_external_pkgs),
+         "per_target": entrypoint_details,
+     }
+@@ -1422,6 +1441,8 @@ SCOPE_REL = ".lcb/scope.json"
+ DEFAULT_MAX_NONTEST_FILES = 10
+ PLAN_LANE_MIN_FILES = 2
+ PLAN_LANE_MAX_FILES = 3
++# Distinct non-test modules of the same package importing a target that make it a public seam (P11.U2).
++INTERNAL_FAN_IN_SEAM_MIN = 5
+ # Lanes whose active scope may be narrowed or released on a clean tree; any other lane value is locked.
+ RELEASABLE_LANES = frozenset({"direct", "plan", "wave"})
+ _GLOB_CHARS = "*?["
+@@ -1987,7 +2008,12 @@ def _handle_triage(args: argparse.Namespace) -> int:
+ 
+     # 5. public_api_or_migration_seam (hard stop -> exit 4 unless --allow-public-api)
+     touches_migration = any(_is_migration_path(t) for t in target_files)
+-    high_fan_in = int(fan_in["max_external_packages"]) >= 2
++    high_fan_in = (
++        int(fan_in["max_external_packages"]) >= 2
++        or (len(packages) == 1 and int(fan_in.get("max_internal_importers", 0)) >= INTERNAL_FAN_IN_SEAM_MIN)
++    )
++    # One-way door: a public seam or migration needs Expand -> Migrate -> Contract, approved or not.
++    door_kind = "one_way" if (touches_migration or high_fan_in) else "two_way"
+     if (touches_migration or high_fan_in) and not allow_public_api:
+         stop_criteria.append("public_api_or_migration_seam")
+         hard_stop = True
+@@ -2031,6 +2057,11 @@ def _handle_triage(args: argparse.Namespace) -> int:
+     else:
+         lane = "direct"
+     plan_required, next_steps = _lane_guidance(lane, verification_cmd=verification_cmd, root=root)
++    if door_kind == "one_way":
++        next_steps.append(
++            "One-way door (public seam or migration): change it in three releasable steps, Expand (add the new "
++            "shape beside the old), Migrate (move every caller and the data), then Contract (remove the old shape)."
++        )
+ 
+     # Build allowed_paths for scope.json.
+     if lane == "stop_for_human":
+@@ -2121,6 +2152,7 @@ def _handle_triage(args: argparse.Namespace) -> int:
+         "planned_targets": sorted(planned_targets),
+         "base_ref": scope_base_ref,
+         "lane": lane,
++        "door_kind": door_kind,
+         "plan_required": plan_required,
+         "next_steps": next_steps,
+         "raw_churn": raw_churn,
