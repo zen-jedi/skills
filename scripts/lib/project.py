@@ -498,9 +498,10 @@ def _handle(args):
 def register_subparsers(subparsers):
     parser = subparsers.add_parser("project", help="Bootstrap and check a records CLI project")
     actions = parser.add_subparsers(dest="operation", required=True)
-    from . import project_spec
+    from . import alignment, project_spec
 
     project_spec.register(actions)
+    alignment.register(actions)
     init = actions.add_parser("init", help="Initialize an empty directory and capture its first behavioral check")
     inputs = init.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--brief", type=Path)

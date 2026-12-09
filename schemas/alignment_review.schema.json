@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lcb.local/schemas/alignment_review.schema.json",
+  "title": "LCB Statement Alignment critic review",
+  "description": "Fresh-context critic verdict over a deterministic alignment packet emitted by `lcb project align-pack`. Proves form, spec/packet binding and claim coverage; `critic_identity` is recorded as asserted.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "packet_id",
+    "spec_id",
+    "critic_identity",
+    "epistemic_level",
+    "claims"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "packet_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+    },
+    "spec_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+    },
+    "critic_identity": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "critic_model": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "epistemic_level": {
+      "const": "critic_asserted"
+    },
+    "claims": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/claim_review"
+      }
+    }
+  },
+  "$defs": {
+    "claim_review": {
+      "type": "object",
+      "required": [
+        "claim_id",
+        "verdict",
+        "rationale",
+        "missing_cases"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "claim_id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,31}(?![\\s\\S])"
+        },
+        "verdict": {
+          "enum": [
+            "aligned",
+            "narrowed_domain",
+            "vacuous_witness",
+            "surrogate_risk",
+            "missing_boundary",
+            "unaligned"
+          ]
+        },
+        "rationale": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "missing_cases": {
+          "type": "array",
+          "minItems": 0,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        }
+      },
+      "if": {
+        "required": [
+          "verdict"
+        ],
+        "properties": {
+          "verdict": {
+            "const": "aligned"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "missing_cases": {
+            "const": []
+          }
+        }
+      }
+    }
+  }
+}

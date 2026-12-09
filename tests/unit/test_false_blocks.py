@@ -388,9 +388,9 @@ def test_goldfish_pack_never_writes_through_a_symlink(tmp_path: Path) -> None:
     _scope(repo)
     (repo / ".lcb" / "goldfish_bundle.json").symlink_to("../migrations/001.sql")
     rc, out = _lcb(repo, "goldfish", "pack")
-    assert rc == 0, out
+    assert rc == 3 and out["code"] == "invalid_path" and "Next:" in out["error"], out
     assert (repo / "migrations" / "001.sql").read_text(encoding="utf-8") == FILES["migrations/001.sql"]
-    assert not (repo / ".lcb" / "goldfish_bundle.json").is_symlink()
+    assert (repo / ".lcb" / "goldfish_bundle.json").is_symlink()
 
 
 def test_goldfish_pack_refuses_symlinked_lcb_dir(tmp_path: Path) -> None:
