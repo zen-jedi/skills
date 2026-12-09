@@ -158,7 +158,7 @@ Every base failure is an assertion on the new contract, not a fixture or collect
 `guard.py` stayed at `2,433` lines (U1: `2,393`) and `scripts/lib/README.md` at `8,264` words (U1: `8,262`) on every prototype.
 - U1: the full suite on its prototype (`2,636` passed, `0` failed).
 
-**Reproduction.** For each unit: clone the repo, apply the five files from `docs/drafts/phase11/replacements/` to their targets, copy `docs/drafts/acceptance/phase11/` to `tests/acceptance/phase11/`, run the unit's file (base), apply `docs/drafts/phase11/p11uN-prototype.diff`, run it again plus the frozen suites listed in its note. Keep `TMPDIR` short (`<= 20` characters) and run the seven units one at a time: seven clones in parallel exhausted the `/tmp` inodes on the 32-core host.
+**Reproduction.** For each unit: clone the repo, apply the five files from `docs/drafts/phase11/replacements/` to their targets, put the acceptance files in `tests/acceptance/phase11/` (before the freeze they are the draft acceptance directory), run the unit's file (base), apply `docs/drafts/phase11/p11uN-prototype.diff`, run it again plus the frozen suites listed in its note. Keep `TMPDIR` short (`<= 20` characters) and run the seven units one at a time: seven clones in parallel exhausted the `/tmp` inodes on the 32-core host.
 
 ## Frozen tests phase 11 replaces
 
@@ -175,7 +175,7 @@ Non-frozen files in the same commit: `scripts/lib/project_cli.py` (`docs/drafts/
 `docs/drafts/phase11/freeze-p11.sh` does all of this in one commit on `claude/p11-draft`, with guard checks (branch, clean tree, untouched frozen paths, the exact blob of every target and every staged replacement), and supports `LCB_REHEARSAL=1` (no tag move), `LCB_REPO`, `LCB_PY` (default `.venv/bin/python3`), `LCB_BRANCH` and `LCB_WORKERS`:
 
 1. Copy the five staged replacements to their targets.
-2. `git mv docs/drafts/phase-11.md docs/specs/phase-11.md` and `git mv docs/drafts/acceptance/phase11 tests/acceptance/phase11`.
+2. `git mv` this draft spec to `docs/specs/phase-11.md` and the draft acceptance directory to `tests/acceptance/phase11/`.
 3. Append the unticked Phase 11 lines to `docs/PROGRESS.md` and one `P11.U0` line to `docs/FOLLOWUPS.md`.
 4. Before committing, run the Stop hook's gates: `ruff check scripts tests`, `validate --strict --require-skills --builtin-collisions`, pytest on every non-acceptance test directory plus `tests/acceptance/phase0`..`phase10`, and `--collect-only` on `tests/acceptance/phase11`.
 5. Commit, move `spec-frozen` locally to the freeze commit (skipped in rehearsal), and run `printf '{}' | python3 .claude/hooks/stop_check.py` with `CLAUDE_PROJECT_DIR` set.
@@ -196,7 +196,7 @@ Unit notes, prototype diffs, the outline and the staged replacements stay in `do
 
 ## Human checks for the exit
 
-1. **Freeze rehearsal on a quiet host.** Run `LCB_REHEARSAL=1 bash docs/drafts/phase11/freeze-p11.sh` in a clone (venv linked), then the full `tests/` with `-n 8` on the U5 prototype, which the drafting run could not finish.
+1. **Freeze rehearsal on a quiet host.** Rehearsed once (`LCB_REHEARSAL=1`, `LCB_PY` set to the real venv): `2,588 passed, 0 failed` on the frozen state, `253` Phase 11 items collected, `ground --diff --check-links` clean on the freeze commit. Still open: the full `tests/` with `-n 8` on the U5 prototype, which the drafting run could not finish.
 2. **Stop hook without the venv active.** After the freeze, start Claude Code from a shell where `python3` is the system Python and confirm the Stop hook passes (`test_ci_workflow.py` no longer hits PEP 668).
 3. **Antigravity live.** In a real `agy` session in a foreign repository, confirm the hook chain runs through a POSIX shell and blocks a protected write, and that `agy plugin validate --strict` accepts `${LCB_ROOT:-}` (not verifiable offline).
 4. **Live skill discovery.** Run `tests/scenarios/run_eval.py --discovery` on all seven skills: `100%` positive recall, `>= 85%` exact single-skill match, `0%` negative false positives.
