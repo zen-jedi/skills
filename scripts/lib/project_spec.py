@@ -196,12 +196,14 @@ def dedicated_keys(policy, repo):
                                             text=True, timeout=5)
                 except (OSError, subprocess.SubprocessError) as exc:
                     raise approval_error("Cannot inspect the configured signing key") from exc
-                if result.returncode == 0:
-                    lines = [line.split() for line in result.stdout.splitlines() if line.strip()]
-                    if not lines or any(len(parts) < 2 for parts in lines):
-                        raise approval_error("Cannot inspect the configured signing key")
-                    if any(parts[1] in fingerprints for parts in lines):
-                        raise approval_error("Use a dedicated approval key")
+                if result.returncode != 0:
+                    raise approval_error(f"ssh-keygen cannot read the configured signing key {path} "
+                                         f"(exit {result.returncode})")
+                lines = [line.split() for line in result.stdout.splitlines() if line.strip()]
+                if not lines or any(len(parts) < 2 for parts in lines):
+                    raise approval_error("Cannot inspect the configured signing key")
+                if any(parts[1] in fingerprints for parts in lines):
+                    raise approval_error("Use a dedicated approval key")
 
 
 def check_authority_ref(admin, ref):
