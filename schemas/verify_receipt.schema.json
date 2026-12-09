@@ -80,6 +80,11 @@
       "minimum": 0,
       "description": "Tests the runner executed. pytest: sum of tests - skipped over the suites of a JUnit report lcb asked for (xfails count as skipped); null for runners lcb does not recognize, and for pytest when the report is missing or unreadable."
     },
+    "executed_test_files": {
+      "type": ["array", "null"],
+      "items": {"type": "string"},
+      "description": "pytest: sorted repo-relative .py files of the executed (not skipped) cases in lcb's JUnit report; null for other runners and an unreadable report."
+    },
     "test_report_error": {
       "type": ["string", "null"],
       "description": "Why the pytest JUnit report could not be used (missing, malformed); null when it was read or the runner is not pytest. A non-null value means passed is false."

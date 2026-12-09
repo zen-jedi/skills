@@ -107,13 +107,16 @@ def test_retriage_keeps_the_pinned_locked_base(tmp_path: Path, run_lcb: Runner) 
     assert _scope(repo)["locked_tests_base_ref"] == base
 
 
-def test_legacy_repo_retriage_resets_omitted_fields(tmp_path: Path, run_lcb: Runner) -> None:
+def test_legacy_repo_retriage_keeps_omitted_fields(tmp_path: Path, run_lcb: Runner) -> None:
+    """D1 (P11.U1): without a policy an active scope's fields carry over and cannot be loosened."""
     repo = _repo(tmp_path, policy=False)
     _write_scope(repo, locked_test_paths=["tests/test_app.py"], max_nontest_files=3)
     rc, out = _retriage(run_lcb, repo, "--verification-cmd", "other")
+    assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "scope_widening_blocked"), out
+    rc, out = _retriage(run_lcb, repo)
     assert rc == EXIT_OK, out
     scope = _scope(repo)
-    assert (scope["locked_test_paths"], scope["max_nontest_files"], scope["verification_cmd"]) == ([], 10, "other")
+    assert (scope["locked_test_paths"], scope["max_nontest_files"]) == (["tests/test_app.py"], 3)
 
 
 def test_lock_tests_falls_back_to_scope_base_ref(tmp_path: Path, run_lcb: Runner) -> None:
@@ -134,10 +137,17 @@ def test_lock_tests_fails_closed_on_an_unresolvable_base(tmp_path: Path, run_lcb
     assert (rc, out.get("code")) == (EXIT_POLICY_FAIL, "scope_widening_blocked"), out
 
 
-def test_legacy_lock_tests_may_still_move_the_base(tmp_path: Path, run_lcb: Runner) -> None:
+def test_legacy_lock_tests_moves_the_base_only_past_unchanged_locked_files(tmp_path: Path, run_lcb: Runner) -> None:
+    """D1 (P11.U1): without a policy `lock-tests` cannot rebase onto an edited locked test either."""
     repo = _repo(tmp_path, policy=False)
     _write_scope(repo, locked_test_paths=["tests/test_app.py"], locked_tests_base_ref=head_sha(repo))
-    new = _commit(repo, "tests/test_app.py", "def test_x():\n    assert True\n")
+    before = (repo / SCOPE).read_bytes()
+    _commit(repo, "tests/test_app.py", "def test_x():\n    assert True\n")
+    rc, out = _lcb(run_lcb, repo, "scope", "lock-tests", "--ref", "HEAD")
+    assert (rc, out.get("code")) == (EXIT_POLICY_FAIL, "scope_widening_blocked"), out
+    assert (repo / SCOPE).read_bytes() == before
+    _write_scope(repo, locked_test_paths=["tests/test_app.py"], locked_tests_base_ref=head_sha(repo))
+    new = _commit(repo, "src/app.py", "x = 3\n")
     rc, out = _lcb(run_lcb, repo, "scope", "lock-tests", "--ref", "HEAD")
     assert rc == EXIT_OK, out
     assert _scope(repo)["locked_tests_base_ref"] == new

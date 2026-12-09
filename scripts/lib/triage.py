@@ -1731,54 +1731,10 @@ def clear_scope_record(root: Path) -> None:
 
 
 def _guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[str, Any] | None:
-    """The active scope a writing triage must not lift or widen, or None (no scope, or no policy).
+    """The active scope a writing triage must not lift or widen (`scope_rules.guarded_active_scope`)."""
+    from .scope_rules import guarded_active_scope  # local import: scope_rules reads triage's helpers
 
-    The policy is read from the scope's base_ref (HEAD when the scope is unreadable). Without a
-    policy the repo runs in legacy mode and re-triage may rewrite the scope as before. A well-formed
-    `stop_for_human` scope is returned (not locked) only to a triage that carries `--approval`; the
-    caller must verify that the approval is for that scope's own request before writing.
-    """
-    from .policy import policy_ref, read_policy_at  # local import: policy imports this module
-
-    scope = read_active_scope(root)
-    if scope is None or read_policy_at(root, policy_ref(scope or None)) is None:
-        return None
-    lane = scope.get("lane")
-    allowed = scope.get("allowed_paths")
-    locked = scope.get("locked_test_paths")
-    cap = scope.get("max_nontest_files")
-    cmd = scope.get("verification_cmd")
-    well_formed = (
-        isinstance(allowed, list)
-        and all(isinstance(p, str) for p in allowed)
-        and isinstance(locked, list)
-        and all(isinstance(p, str) for p in locked)
-        and isinstance(cap, int)
-        and not isinstance(cap, bool)
-        and (cmd is None or isinstance(cmd, str))
-    )
-    if approval_given and lane == "stop_for_human" and well_formed:
-        return scope
-    if lane not in RELEASABLE_LANES or not well_formed:
-        tampered = scope.get("tampered")
-        if isinstance(tampered, str):
-            raise LcbError(
-                f"The active scope is locked: {tampered}, so it stopped for a human; re-running triage cannot "
-                f"lift it. Next: {tamper_next_step(scope)}",
-                EXIT_POLICY_FAIL,
-                code="scope_locked",
-                details={"lane": lane, "scope_path": SCOPE_REL, "tampered": tampered},
-            )
-        raise LcbError(
-            f"The active scope ({SCOPE_REL}, lane {lane!r}) is locked; re-running triage cannot lift it. "
-            "Next: a human signs the approval_request from `scope show` (`git tag -s -m "
-            "\"lcb-approve <id>\" <tag>`), then run `triage --approval <tag>` with the same targets and options, "
-            "so the same stop criteria fire.",
-            EXIT_POLICY_FAIL,
-            code="scope_locked",
-            details={"lane": lane, "scope_path": SCOPE_REL},
-        )
-    return scope
+    return guarded_active_scope(root, approval_given=approval_given)
 
 
 def _widening_patterns(root: Path, current: list[str], new: list[str], targets: list[str]) -> list[str]:

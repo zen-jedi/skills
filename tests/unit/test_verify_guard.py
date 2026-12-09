@@ -249,7 +249,8 @@ def test_real_git_hook_pre_commit_pre_push_and_ci(temp_repo: Path, clean_home: P
     assert req_res.returncode == EXIT_CLI_ERROR
 
     # 3. With .lcb/scope.json: out-of-scope or unverified commit is aborted by real .git/hooks/pre-commit!
-    _write_scope(temp_repo, allowed_paths=["src/**"], lane="direct")
+    # P11.U1 (D1): without verification_cmd an active scope refuses a receipt that ran no test.
+    _write_scope(temp_repo, allowed_paths=["src/**"], lane="direct", verification_cmd=f"{sys.executable} -c pass")
     (temp_repo / "README.md").write_text("# out of scope\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(temp_repo), "add", "README.md"], env=env, check=True)
     aborted = subprocess.run(
@@ -333,6 +334,7 @@ def test_hook_pretool_and_hook_stop(temp_repo: Path, run_lcb) -> None:
         locked_test_paths=["tests/char_*.py"],
         max_nontest_files=10,
         lane="wave",
+        verification_cmd=f"{sys.executable} -c pass",  # P11.U1 (D1): the receipt below runs no test
     )
 
     # All 7 write tools & path key variants.

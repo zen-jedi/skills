@@ -72,6 +72,7 @@ def test_triage_direct_plan_wave_lanes_and_schemas(tmp_path: Path, run_lcb) -> N
     assert "non_hotspot" not in direct_json["stop_criteria_triggered"]
     assert "lt_3_states" not in direct_json["stop_criteria_triggered"]
 
+    (repo / ".lcb" / "scope.json").unlink()  # D1 (P11.U1): a human ends the active scope before the next task
     # 2. Plan lane (2-3 non-test files in single package).
     plan_res = run_lcb(
         "--repo",
@@ -89,6 +90,7 @@ def test_triage_direct_plan_wave_lanes_and_schemas(tmp_path: Path, run_lcb) -> N
     assert plan_json["lane"] == "plan"
     assert plan_json["wave_id"] if "wave_id" in plan_json else plan_json["scope"]["wave_id"] is None
 
+    (repo / ".lcb" / "scope.json").unlink()  # D1 (P11.U1): a human ends the active scope before the next task
     # 3. Wave lane (>=2 packages, --max-nontest-files capped <=10).
     wave_res = run_lcb(
         "--repo",
@@ -238,6 +240,7 @@ def test_triage_stop_criteria_missing_oracle_mixed_dirty_pre_pmf(tmp_path: Path,
     assert mixed_intent.returncode == EXIT_STOP_FOR_HUMAN
     assert "mixed_tidy_and_fix" in json.loads(mixed_intent.stdout)["stop_criteria_triggered"]
 
+    (repo / ".lcb" / "scope.json").unlink()  # D1 (P11.U1): a human ends the active scope before the next task
     # 4. Dirty .lcb/ alone does NOT trigger mixed_tidy_and_fix, whereas dirty src/ DOES.
     clean_with_lcb = run_lcb(
         "--repo",

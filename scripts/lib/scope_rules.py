@@ -1,0 +1,177 @@
+"""Rules an active scope imposes whether or not `.lcb-policy.json` is committed (P11.U1, owner decision D1).
+
+- `validate_scope`: the keys guard needs, typed, with `lane` in the schema enum and `max_nontest_files >= 0`.
+- `commands_match`: one matcher for a receipt's command and `scope.verification_cmd`, shared by `guard` and
+  `worktree land-check` (a `bash -c` / `sh -c` wrapper of the exact command matches).
+- `oracle_problem`: why a passing receipt does not count under the scope; without a `verification_cmd` the
+  receipt must show executed tests and every locked test file among them.
+- `guarded_active_scope`: the active scope a writing `triage` must not lift, loosen or widen.
+"""
+
+from __future__ import annotations
+
+import shlex
+from pathlib import Path
+from typing import Any
+
+from .git_ops import EXIT_CLI_ERROR, EXIT_POLICY_FAIL, LcbError, run_git
+
+REQUIRED_SCOPE_KEYS = ("lane", "allowed_paths", "locked_test_paths", "max_nontest_files", "base_ref")
+SCOPE_LANES = ("direct", "plan", "wave", "stop_for_human")
+
+
+def _invalid(message: str, **details: Any) -> LcbError:
+    return LcbError(f"Invalid scope.json: {message}", EXIT_CLI_ERROR, code="invalid_scope", details=details or None)
+
+
+def validate_scope(scope: dict[str, Any]) -> dict[str, Any]:
+    """Return `scope` when guard can enforce it, else raise exit 2 `invalid_scope`."""
+    missing = [k for k in REQUIRED_SCOPE_KEYS if k not in scope]
+    if missing:
+        raise LcbError(
+            f"Invalid scope.json missing required keys: {', '.join(missing)}",
+            EXIT_CLI_ERROR,
+            code="invalid_scope",
+            details={"missing": missing},
+        )
+    if not isinstance(scope["allowed_paths"], list) or not isinstance(scope["locked_test_paths"], list):
+        raise _invalid("allowed_paths and locked_test_paths must be lists")
+    cap = scope["max_nontest_files"]
+    if not isinstance(cap, int) or isinstance(cap, bool):
+        raise _invalid("max_nontest_files must be an integer", field="max_nontest_files")
+    if cap < 0:
+        raise _invalid(f"max_nontest_files must be >= 0, not {cap}", field="max_nontest_files", value=cap)
+    if scope["lane"] not in SCOPE_LANES:
+        lane = scope["lane"]
+        raise _invalid(f"lane must be one of {list(SCOPE_LANES)}, not {lane!r}", field="lane", value=lane)
+    return scope
+
+
+def _unwrap_shell_c(argv: list[str]) -> str | None:
+    if len(argv) == 3 and argv[0] in ("sh", "bash") and argv[1] == "-c":
+        return argv[2].strip()
+    return None
+
+
+def commands_match(receipt_cmd: Any, scope_cmd: str | None) -> bool:
+    """True when the receipt ran `scope_cmd`: same string, same tokens, or `sh|bash -c <scope_cmd>`."""
+    if not scope_cmd or not scope_cmd.strip():
+        return True
+    expected = scope_cmd.strip()
+    if isinstance(receipt_cmd, str):
+        return receipt_cmd.strip() == expected
+    if not isinstance(receipt_cmd, list):
+        return False
+    argv = [str(x) for x in receipt_cmd]
+    if " ".join(argv).strip() == expected or _unwrap_shell_c(argv) == expected:
+        return True
+    try:
+        return argv == shlex.split(expected)
+    except ValueError:
+        return False
+
+
+def executed_test_files(root: Path, cases: set[tuple[str, str, str]]) -> list[str]:
+    """Repo-relative `.py` files of executed JUnit cases (classname `pkg.mod[.Class]`, rootdir = repo root)."""
+    files: set[str] = set()
+    for _file, classname, _name in cases:
+        parts = [p for p in classname.split(".") if p]
+        for end in range(len(parts), 0, -1):
+            rel = "/".join(parts[:end]) + ".py"
+            if (root / rel).is_file():
+                files.add(rel)
+                break
+    return sorted(files)
+
+
+def locked_files(root: Path, scope: dict[str, Any]) -> list[str]:
+    """Tracked files present in the working tree that match a `locked_test_paths` pattern."""
+    from .triage import _matches_glob  # local import: triage imports this module
+
+    patterns = [str(p) for p in scope.get("locked_test_paths") or []]
+    if not patterns:
+        return []
+    listed = run_git(root, ["-c", "core.quotePath=false", "ls-files", "-z"], check=True).stdout.split("\0")
+    return sorted(rel for rel in listed if rel and (root / rel).is_file() and any(_matches_glob(rel, p) for p in patterns))
+
+
+def oracle_problem(root: Path, receipt: dict[str, Any], scope: dict[str, Any]) -> str | None:
+    """Why this passing receipt does not verify the active scope, or None."""
+    scope_cmd = scope.get("verification_cmd")
+    if isinstance(scope_cmd, str) and scope_cmd.strip():
+        if commands_match(receipt.get("cmd"), scope_cmd):
+            return None
+        return f"Verification receipt cmd {receipt.get('cmd')!r} does not match scope.verification_cmd {scope_cmd!r}"
+    executed = receipt.get("tests_executed")
+    if not isinstance(executed, int) or isinstance(executed, bool) or executed < 1:
+        return (
+            f"Verification receipt executed no test lcb can count (tests_executed={executed!r}); under an active "
+            "scope without verification_cmd the oracle must be a pytest or unittest run. Next: run `verify` with "
+            "the test command, or set it with `triage --verification-cmd`."
+        )
+    ran = receipt.get("executed_test_files")
+    missing = [rel for rel in locked_files(root, scope) if not isinstance(ran, list) or rel not in ran]
+    if missing:
+        return (
+            f"Verification receipt did not execute the locked test file(s) {missing} (executed: {ran!r}); a "
+            "passing run beside the locked tests proves nothing about them. Next: run `verify` with a command "
+            "that runs every locked test, without -k/--deselect/--ignore."
+        )
+    return None
+
+
+def guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[str, Any] | None:
+    """The active scope a writing triage must not lift, loosen or widen, or None when no scope is active.
+
+    Holds with or without a committed policy (D1). A well-formed `stop_for_human` scope is returned (not
+    locked) only to a triage that carries `--approval`; the caller verifies the approval is for its request.
+    """
+    from .policy import policy_ref, read_policy_at  # local import: policy imports triage
+    from .triage import RELEASABLE_LANES, SCOPE_REL, read_active_scope, tamper_next_step
+
+    scope = read_active_scope(root)
+    if scope is None:
+        return None
+    lane = scope.get("lane")
+    allowed, locked = scope.get("allowed_paths"), scope.get("locked_test_paths")
+    cap, cmd = scope.get("max_nontest_files"), scope.get("verification_cmd")
+    well_formed = (
+        isinstance(allowed, list)
+        and all(isinstance(p, str) for p in allowed)
+        and isinstance(locked, list)
+        and all(isinstance(p, str) for p in locked)
+        and isinstance(cap, int)
+        and not isinstance(cap, bool)
+        and cap >= 0
+        and (cmd is None or isinstance(cmd, str))
+    )
+    if approval_given and lane == "stop_for_human" and well_formed:
+        return scope
+    if lane in RELEASABLE_LANES and well_formed:
+        return scope
+    tampered = scope.get("tampered")
+    if isinstance(tampered, str):
+        raise LcbError(
+            f"The active scope is locked: {tampered}, so it stopped for a human; re-running triage cannot "
+            f"lift it. Next: {tamper_next_step(scope)}",
+            EXIT_POLICY_FAIL,
+            code="scope_locked",
+            details={"lane": lane, "scope_path": SCOPE_REL, "tampered": tampered},
+        )
+    if read_policy_at(root, policy_ref(scope)) is None:
+        how = (
+            "no .lcb-policy.json is committed, so no approver can sign the request: a human reviews the "
+            f"stop and deletes {SCOPE_REL} (or commits a policy with approvers and signs the approval_request "
+            "from `scope show`)"
+        )
+    else:
+        how = (
+            "a human signs the approval_request from `scope show` (`git tag -s -m \"lcb-approve <id>\" <tag>`), "
+            "then run `triage --approval <tag>` with the same targets and options, so the same stop criteria fire"
+        )
+    raise LcbError(
+        f"The active scope ({SCOPE_REL}, lane {lane!r}) is locked; re-running triage cannot lift it. Next: {how}.",
+        EXIT_POLICY_FAIL,
+        code="scope_locked",
+        details={"lane": lane, "scope_path": SCOPE_REL},
+    )

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shlex
 import shutil
 from pathlib import Path
 from typing import Any
@@ -26,6 +25,7 @@ from .git_ops import (
     untracked_placeholder_test,
     worktree_index_dir,
 )
+from .scope_rules import commands_match
 from .triage import read_active_scope
 
 
@@ -167,17 +167,6 @@ def _ahead_behind(git_cwd: Path, base_sha: str | None, target_sha: str | None) -
     return ahead, behind
 
 
-def _normalize_cmd(cmd: Any) -> list[str] | None:
-    if isinstance(cmd, list) and all(isinstance(x, str) for x in cmd):
-        return cmd
-    if isinstance(cmd, str):
-        try:
-            return shlex.split(cmd)
-        except ValueError:
-            return cmd.split()
-    return None
-
-
 def _verify_worktree_receipt(wt_path: Path) -> tuple[bool, bool, str | None]:
     """Check `.lcb/scope.json` and `.lcb/verify_receipt.json` freshness inside ``wt_path``.
 
@@ -212,9 +201,7 @@ def _verify_worktree_receipt(wt_path: Path) -> tuple[bool, bool, str | None]:
 
     scope_cmd = scope_data.get("verification_cmd")
     if isinstance(scope_cmd, str) and scope_cmd.strip():
-        expected_tokens = _normalize_cmd(scope_cmd)
-        actual_tokens = _normalize_cmd(receipt.get("cmd"))
-        if expected_tokens is None or actual_tokens is None or expected_tokens != actual_tokens:
+        if not commands_match(receipt.get("cmd"), scope_cmd):
             return True, False, "verify_receipt_cmd_mismatch"
 
     current_tree = compute_tree_hash(wt_path, exclude_lcb=True)

@@ -783,10 +783,10 @@ def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
 
         git_env = {"GIT_INDEX_FILE": str(temp_index)}
         add_args = ["add", "-A", "--", "."]
-        # Git rejects `add` when any pathspec (even an exclude) names an ignored
-        # path. An ignored `.lcb` is already skipped by `add -A`, so the exclude
-        # is only needed when `.lcb` is not ignored.
-        if exclude_lcb and run_git(root, ["check-ignore", "-q", ".lcb"]).returncode != 0:
+        # Git rejects `add` when any pathspec (even an exclude) names an ignored path, and an ignored `.lcb` is
+        # already skipped by `add -A`. `--no-index` asks the ignore rules only: a `.lcb` committed once and
+        # ignored later counts as ignored, so it gets no exclude (`rm --cached` below drops what `add` staged).
+        if exclude_lcb and run_git(root, ["check-ignore", "--no-index", "-q", ".lcb"]).returncode != 0:
             add_args.append(":!.lcb")
         # Untracked files are listed against the real index, before `add` stages them.
         untracked = [

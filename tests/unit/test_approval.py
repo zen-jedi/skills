@@ -256,6 +256,9 @@ def test_legacy_repo_keeps_allow_public_api(tmp_path: Path, run_lcb: Runner) -> 
     rc, out = _triage(run_lcb, repo)
     assert rc == EXIT_STOP_FOR_HUMAN, out
     rc, out = _triage(run_lcb, repo, "--allow-public-api")
+    assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "scope_locked"), out  # D1 (P11.U1)
+    (repo / SCOPE).unlink()  # a human ends the stop; there is no approver without a policy
+    rc, out = _triage(run_lcb, repo, "--allow-public-api")
     assert rc == EXIT_OK, out
 
 
