@@ -207,9 +207,11 @@ def locked_target(root):
     if root.exists() and not root.is_dir():
         raise _busy("Project target is not a directory")
     existing = root
-    while not existing.exists():
+    while not os.path.lexists(existing):
         existing = existing.parent
     _require_standalone(root, existing)  # before mkdir can leave a directory inside another repository
+    if not existing.is_dir():
+        raise _busy("Project target parent is not a directory")
     root.mkdir(parents=True, exist_ok=True)
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -231,9 +233,7 @@ def _bootstrap(root, contract, *, prepared=None, before_publish=None):
     dotgit = root / ".git"
     if dotgit.is_symlink() or (dotgit.exists() and not dotgit.is_dir()):
         raise _busy("Project initialization needs its own empty directory or unborn repository")
-    location = git_dirs(root)
-    if location and location[0] != root:
-        raise _busy("Use a dedicated project directory outside another repository")
+    _require_standalone(root, root)
     names = {p.name for p in root.iterdir()} - {".git"}
     if not dotgit.exists():
         if names:
@@ -468,7 +468,7 @@ def _handle(args):
         from . import project_cli
         if args.operation == "init":
             from . import project_spec
-            spec, _, approval = project_spec.read(args.spec, approved=True, repo=args.repo)
+            spec, _, approval = project_spec.read(args.spec, approved=True, repo=args.repo, verify_schema_pin=True)
             # The generator is a checker too: verify every pin, its own included, before importing it or creating
             # the target.
             _, _, problems = project_cli.verify_pins(approval["authority_commit"], seed=True)

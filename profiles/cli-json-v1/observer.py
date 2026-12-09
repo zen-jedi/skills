@@ -15,8 +15,8 @@ def capture(proc):
     with selectors.DefaultSelector() as selector:
         selector.register(proc.stdout, selectors.EVENT_READ)
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not selector.select(remaining):
+            remaining = max(0.0, deadline - time.monotonic())
+            if not selector.select(remaining):
                 return {"error": "timeout"}
             chunk = os.read(proc.stdout.fileno(), min(16384, LIMIT + 1 - len(raw)))
             if not chunk:
@@ -24,8 +24,31 @@ def capture(proc):
             raw.extend(chunk)
             if len(raw) > LIMIT:
                 return {"error": "output_limit"}
-    proc.wait(timeout=max(0, deadline - time.monotonic()))
+            if time.monotonic() >= deadline:
+                # Allow an already-arrived EOF at the deadline to finish without extending the timeout.
+                if not selector.select(0):
+                    return {"error": "timeout"}
+                if os.read(proc.stdout.fileno(), 1):
+                    return {"error": "timeout"}
+                break
+    proc.wait(timeout=max(0.0, deadline - time.monotonic()))
     return {"raw": bytes(raw)}
+
+
+def parse_status(lines, returncode):
+    try:
+        records = [json.loads(line) for line in lines if line.strip()]
+    except ValueError:
+        return {"error": "isolation_unavailable"}
+    if not records or not all(isinstance(rec, dict) for rec in records):
+        return {"error": "isolation_unavailable"}
+    last = records[-1]
+    if "exit-code" not in last:
+        return {"error": "abnormal_exit" if any("child-pid" in rec for rec in records) else "isolation_unavailable"}
+    finished = last["exit-code"]
+    if type(finished) is not int or not 0 <= finished < 126 or returncode != finished:
+        return {"error": "abnormal_exit"}
+    return {"exit": finished}
 
 
 def observe(namespace, state, argv):
@@ -48,10 +71,7 @@ def observe(namespace, state, argv):
         if "error" in sample:
             return sample
         status.seek(0)
-        try:
-            finished = [json.loads(line) for line in status][-1]["exit-code"]
-        except (IndexError, KeyError, ValueError, TypeError):
-            return {"error": "isolation_unavailable"}
-        if type(finished) is not int or not 0 <= finished < 126 or proc.returncode != finished:
-            return {"error": "abnormal_exit"}
-        return {"exit": finished, **sample}
+        parsed = parse_status(status, proc.returncode)
+        if "error" in parsed:
+            return parsed
+        return {**parsed, **sample}

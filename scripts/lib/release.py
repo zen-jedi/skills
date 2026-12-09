@@ -67,12 +67,15 @@ def _comparison(current, previous):
     return {"changed_results": changed, "changed_inputs": different}
 
 
-def _base(root, sha, *, route="review", checker_files=None):
-    checker_files = checker_files or [
-        LIB / name for name in ("release.py", "review.py", "findings.py", "triage.py", "git_ops.py")
-    ]
+def _base(root, sha, *, route="review", checker_files=None, checker_digests=None):
     tree = run_git(root, ["rev-parse", sha + "^{tree}"], check=True).stdout.strip()
-    files = {path.name: _file_digest(path) for path in checker_files}
+    if checker_digests is not None:
+        files = dict(checker_digests)
+    else:
+        checker_files = checker_files or [
+            LIB / name for name in ("release.py", "review.py", "findings.py", "triage.py", "git_ops.py")
+        ]
+        files = {path.name: _file_digest(path) for path in checker_files}
     return {
         "schema_version": FORMAT,
         "route": route,
@@ -99,13 +102,28 @@ def _finish(args, root, report, previous):
     return EXIT_POLICY_FAIL if report["problems"] else 0
 
 
+def _valid_project_base(root, base, sha):
+    if not base or run_git(root, ["merge-base", "--is-ancestor", base, sha]).returncode != 0:
+        return False
+    base_info = run_git(root, ["rev-list", "--parents", "-n1", base], check=True).stdout.split()
+    return len(base_info) == 1
+
+
+def _project_base_moved(root, base):
+    try:
+        return project.project_base(root) != base
+    except LcbError as exc:
+        if exc.code in ("run_changed", "legacy_project_base", "run_ref_error"):
+            return True
+        raise
+
+
 def _accept_spec(args):
     from . import project_cli, project_spec, schema_check
     from .git_ops import read_argument_file
 
     root = repo_root(args.repo)
     sha = _resolve(root, args.ref)
-    spec, request, approval = project_spec.read(args.spec, approved=True, repo=args.repo)
     if args.seed is not None:
         raise LcbError("This profile has deterministic cases", EXIT_CLI_ERROR, code="invalid_project_seed")
     previous = None
@@ -117,27 +135,37 @@ def _accept_spec(args):
                 raise ValueError("missing results")
         except ValueError as exc:
             raise LcbError("Invalid release receipt", EXIT_CLI_ERROR, code="invalid_release_receipt") from exc
+    try:
+        spec, request, approval = project_spec.read(args.spec, approved=True, repo=args.repo, verify_schema_pin=True)
+    except LcbError as exc:
+        if exc.code != "infrastructure_error" or not isinstance(exc.details, dict) or "reason" not in exc.details:
+            raise
+        base = project.project_base(root)
+        digests, _, missing = project_cli.checker_digests(seed=True)
+        report = _base(root, sha, route="project", checker_digests=digests)
+        report.update(project_spec.access_report())
+        report["inputs"] = {"base": base}
+        report["replay"] = ["project", "accept", "--spec", str(args.spec.resolve()), "--ref", sha]
+        if not _valid_project_base(root, base, sha):
+            report["problems"].append("unrelated_project_base")
+        report["observation"] = exc.details
+        report["problems"].extend([exc.details["reason"], *missing, "incomplete_oracle"])
+        if _project_base_moved(root, base):
+            report["problems"].append("project_base_moved")
+        _finish(args, root, report, previous)
+        return 5
     base = project.project_base(root)
     digests, _, pin_problems = project_cli.verify_pins(approval["authority_commit"], seed=True)
-    report = _base(
-        root, sha, route="project", checker_files=[p for p in project_cli.checker_paths(seed=True) if p.name in digests]
-    )
-    if digests:
-        report["checker_files"] = digests
-        report["checker_sha256"] = _digest(digests)
+    report = _base(root, sha, route="project", checker_digests=digests)
     report.update(project_spec.access_report())
     report["approval_evidence"] = {k: approval[k] for k in ("tag_object", "authority_commit")}
     report["inputs"] = {"profile": spec["profile"], "base": base, "approval": project_spec.identity(approval),
                         "spec_id": request["id"]}
     rc = 0
     report["replay"] = ["project", "accept", "--spec", str(args.spec.resolve()), "--ref", sha]
-    base_ok = bool(base) and run_git(root, ["merge-base", "--is-ancestor", base, sha]).returncode == 0
+    base_ok = _valid_project_base(root, base, sha)
     if not base_ok:
         report["problems"].append("unrelated_project_base")
-    else:
-        base_info = run_git(root, ["rev-list", "--parents", "-n1", base], check=True).stdout.split()
-        if len(base_info) != 1:
-            report["problems"].append("unrelated_project_base")
     if pin_problems:
         rc = 5
         report["observation"] = project_cli.failure("infrastructure_error", pin_problems[0])[0]
@@ -171,7 +199,7 @@ def _accept_spec(args):
             }
         if set(report["results"]) != {c["id"] for c in spec["claims"]}:
             report["problems"].append("incomplete_oracle")
-    if project.project_base(root) != base:
+    if _project_base_moved(root, base):
         report["problems"].append("project_base_moved")
     verdict = _finish(args, root, report, previous)
     return 5 if rc == 5 else verdict

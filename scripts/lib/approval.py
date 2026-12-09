@@ -190,12 +190,14 @@ def _tag_object(root: Path, tag: str, expected_id: str) -> str:
     return sha
 
 
-def _check_message(raw: str, tag: str, expected_id: str) -> None:
-    body = raw.partition("\n\n")[2]
-    first_line = body.split("\n", 1)[0].strip()
-    if first_line != f"{APPROVAL_PREFIX} {expected_id}":
-        raise _invalid(tag, f"first message line is {first_line[:120]!r}, not the current request", expected_id)
-    if body.count(_SSH_SIG_BEGIN) != 1 or any(marker in body for marker in _OTHER_SIG_BEGINS):
+def _check_message(raw: bytes | str, tag: str, expected_id: str) -> None:
+    data = raw.encode("utf-8") if isinstance(raw, str) else raw
+    body = data.partition(b"\n\n")[2]
+    first_line = body.split(b"\n", 1)[0]
+    if first_line != f"{APPROVAL_PREFIX} {expected_id}".encode():
+        shown = first_line[:120].decode("utf-8", errors="replace")
+        raise _invalid(tag, f"first message line is {shown!r}, not the current request", expected_id)
+    if body.count(_SSH_SIG_BEGIN.encode()) != 1 or any(marker.encode() in body for marker in _OTHER_SIG_BEGINS):
         raise _invalid(tag, "the tag must carry exactly one SSH signature", expected_id)
 
 
@@ -239,27 +241,23 @@ def _verify_signature(root: Path, sha: str, approvers: list[str], tag: str, expe
 def verify_approval(root: Path, policy: dict[str, Any] | None, tag: str, expected_id: str,
                     *, project: bool = False) -> dict[str, str]:
     """Raise `approval_invalid` unless `tag` is an SSH-signed annotated tag by a policy approver whose
-    first message line is `lcb-approve <expected_id>`. Returns {"tag", "id", "tag_object"}.
-
-    With `project`, the raw first line must match byte for byte (no surrounding whitespace or carriage
-    return), and the record adds the verified key's `signer_fingerprint`.
+    raw first message line is byte-for-byte `lcb-approve <expected_id>` (no surrounding whitespace or
+    carriage return). Returns {"tag", "id", "tag_object"}; with `project`, adds `signer_fingerprint`.
     """
     if policy is None:
         raise _invalid(tag, "no committed .lcb-policy.json, so there are no approvers", expected_id)
     if not expected_id:
         raise _invalid(tag, "the scope records no approval request (base_ref, targets, stop criteria)", expected_id)
     sha = _tag_object(root, tag, expected_id)
-    raw = run_git(root, ["cat-file", "tag", sha])
+    raw = run_git(root, ["cat-file", "tag", sha], binary_output=True)
     if raw.returncode != 0:
         raise _invalid(tag, "cannot read the tag object", expected_id)
     _check_message(raw.stdout, tag, expected_id)
     fingerprint = _verify_signature(root, sha, list(policy["approvers"]), tag, expected_id)
     record = {"tag": tag, "id": expected_id, "tag_object": sha}
     if project:
-        # Text mode turns a carriage return into a line break, so compare the tag object's own bytes.
-        body = run_git(root, ["cat-file", "tag", sha], binary_output=True).stdout.partition(b"\n\n")[2]
-        if not fingerprint or body.split(b"\n", 1)[0] != f"{APPROVAL_PREFIX} {expected_id}".encode():
-            raise _invalid(tag, "expected an exact message and a verified SSH fingerprint", expected_id)
+        if not fingerprint:
+            raise _invalid(tag, "expected a verified SSH fingerprint", expected_id)
         record["signer_fingerprint"] = fingerprint
     return record
 

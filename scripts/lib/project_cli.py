@@ -2,14 +2,16 @@
 
 import hashlib
 import os
+import re
 import tempfile
 from pathlib import Path
 
 from . import findings, project_spec, schema_check
-from .git_ops import json_emit, repo_root, run_git
+from .git_ops import EXIT_CLI_ERROR, LcbError, json_emit, repo_root, run_git
 
 OBSERVER = project_spec.INSTALL / "profiles/cli-json-v1/observer.py"
 LAUNCH = "import runpy,sys; sys.argv.pop(0); sys.path.insert(0, '/snapshot'); runpy.run_path(sys.argv[0], run_name='__main__')"
+_HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
 def checker_paths(seed=False):
@@ -20,25 +22,46 @@ def checker_paths(seed=False):
     return [Path(__file__).with_name(name + ".py") for name in names] + [OBSERVER, project_spec.SCHEMA]
 
 
-def verify_pins(revision, seed=False):
-    obj = run_git(project_spec.AUTHORITY, ["show", f"{revision}:observer-pins.json"], binary_output=True)
-    try:
-        pins = schema_check.load_json(obj.stdout)
-    except ValueError:
-        pins = None
-    problems = [] if not obj.returncode and isinstance(pins, dict) else ["observer_pin_mismatch"]
-    digests, source = {}, None
+def _valid_pins(pins, seed):
+    # Closed key set bounded by {p.name for p in checker_paths(seed=True)}; it grows only when a unit adds a file
+    # to checker_paths and the owner commits the new pin. Every key the operation hashes must be pinned.
+    allowed = {path.name for path in checker_paths(seed=True)}
+    required = {path.name for path in checker_paths(seed)}
+    return (
+        isinstance(pins, dict)
+        and required <= set(pins) <= allowed
+        and all(isinstance(value, str) and _HEX64.fullmatch(value) for value in pins.values())
+    )
+
+
+def checker_digests(seed=False):
+    digests, source, missing = {}, None, []
     for path in checker_paths(seed):
         try:
             content = path.read_bytes()
         except OSError:
-            problems.append("missing_checker:" + path.name)
+            missing.append("missing_checker:" + path.name)
             continue
         digests[path.name] = hashlib.sha256(content).hexdigest()
-        if isinstance(pins, dict) and pins.get(path.name) != digests[path.name]:
-            problems.append("observer_pin_mismatch")
         if path == OBSERVER:
             source = content
+    return digests, source, missing
+
+
+def verify_pins(revision, seed=False):
+    obj = run_git(project_spec.AUTHORITY, ["cat-file", "blob", f"{revision}:observer-pins.json"], binary_output=True)
+    try:
+        pins = schema_check.load_json(obj.stdout) if not obj.returncode else None
+    except (ValueError, RecursionError):
+        pins = None
+    valid = _valid_pins(pins, seed)
+    digests, source, problems = checker_digests(seed)
+    if not valid:
+        problems.insert(0, "observer_pin_mismatch")
+    else:
+        for path in checker_paths(seed):
+            if path.name in digests and pins.get(path.name) != digests[path.name]:
+                problems.append("observer_pin_mismatch")
     return digests, source, list(dict.fromkeys(problems))
 
 
@@ -107,7 +130,7 @@ def check(root, sha, spec, approval, *, seed=False, checker_hashes=None):
         entry = "/snapshot/" + name
         build = ("from pathlib import Path\n"
                  "for path in Path('/snapshot').rglob('*.py'):\n"
-                 " if path.is_file(): compile(path.read_bytes(), str(path), 'exec')")
+                 " if path.is_file() and not path.is_symlink(): compile(path.read_bytes(), str(path), 'exec')")
         with tempfile.TemporaryDirectory() as state:
             built = run_sample(observe, namespace, state, ["-c", build])
         if "error" in built:
@@ -138,7 +161,15 @@ def handle_check(args):
     from .release import _resolve
 
     root = repo_root(args.repo)
-    spec, _, approval = project_spec.read(args.spec, approved=True, repo=args.repo)
+    if getattr(args, "seed", None) is not None:
+        raise LcbError("This profile has deterministic cases", EXIT_CLI_ERROR, code="invalid_project_seed")
+    try:
+        spec, _, approval = project_spec.read(args.spec, approved=True, repo=args.repo, verify_schema_pin=True)
+    except LcbError as exc:
+        if exc.code == "infrastructure_error" and isinstance(exc.details, dict) and "status" in exc.details:
+            json_emit({**exc.details, **project_spec.access_report()}, pretty=args.pretty)
+            return exc.exit_code
+        raise
     report, rc = check(root, _resolve(root, args.ref), spec, approval)
     json_emit({**report, **project_spec.access_report()}, pretty=args.pretty)
     return rc

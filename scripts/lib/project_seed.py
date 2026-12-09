@@ -1,10 +1,85 @@
 """Generate the public tests and trusted base for an approved CLI contract."""
 
-import inspect
 from pathlib import Path
 
-from . import project, project_cli, project_spec, schema_check
+from . import project, project_cli, project_spec
 from .git_ops import EXIT_POLICY_FAIL, LcbError, json_emit
+
+STRICT_JSON_DECODER = r'''import math
+import re
+from typing import Any
+MAX_DEPTH = 64
+DEPTH_ERROR = 'nests arrays and objects more than 64 deep'
+_STRUCTURE = re.compile('[][{}"\\\\]')
+_SURROGATE = re.compile('[\\ud800-\\udfff]')
+
+def _integer(token: str) -> int:
+    if len(token.lstrip("-")) <= 19:
+        n = int(token)
+        if -(1 << 63) <= n < (1 << 63):
+            return n
+    raise ValueError("holds an integer outside the signed 64-bit range")
+
+def _double(token: str) -> float:
+    n = float(token)
+    if not math.isfinite(n):
+        raise ValueError("holds a number beyond the range of a double")
+    return n
+
+def _non_json(token: str) -> None:
+    raise ValueError(f"holds {token}, which is not JSON")
+
+def _object(pairs: list) -> dict:
+    result = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError(f"repeats the member name {json.dumps(name)}")
+        result[name] = value
+    return result
+
+def load_json(data: bytes) -> Any:
+    """Decode one portable checkpoint, bounding depth before Python enters its recursive decoder."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"is not UTF-8 text (byte {exc.start})") from None
+    depth = 0
+    quoted = False
+    skip = -1
+    for match in _STRUCTURE.finditer(text):
+        char = match[0]
+        if match.start() == skip:
+            continue
+        if char == '"':
+            quoted = not quoted
+        elif quoted:
+            if char == "\\":
+                skip = match.end()
+        elif char in "[{":
+            depth += 1
+            if depth > MAX_DEPTH:
+                raise ValueError(DEPTH_ERROR)
+        elif char in "]}":
+            depth -= 1
+    try:
+        value = json.loads(text, parse_int=_integer, parse_float=_double, parse_constant=_non_json,
+                           object_pairs_hook=_object)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"is not one JSON document ({exc})") from None
+    except RecursionError:
+        raise ValueError("nests too deeply for this Python") from None
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item)
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, str) and (bad := _SURROGATE.search(item)):
+            raise ValueError(f"holds a lone surrogate (U+{ord(bad[0]):04X}), so it is not UTF-8 text")
+    return value
+'''
 
 PUBLIC = '''import json
 import subprocess
@@ -44,13 +119,7 @@ class Wave(unittest.TestCase):
 
 def files(spec, approval):
     outputs = {spec["entrypoint"]: "raise SystemExit(0)\n"}
-    decoder = ("import math\nimport re\nfrom typing import Any\n"
-               f"MAX_DEPTH = {schema_check.MAX_DEPTH}\nDEPTH_ERROR = {schema_check.DEPTH_ERROR!r}\n"
-               f"_STRUCTURE = re.compile({schema_check._STRUCTURE.pattern!r})\n"
-               f"_SURROGATE = re.compile({schema_check._SURROGATE.pattern!r})\n")
-    for function in (schema_check._integer, schema_check._double, schema_check._non_json,
-                     schema_check._object, schema_check.load_json):
-        decoder += "\n" + inspect.getsource(function)
+    decoder = STRICT_JSON_DECODER
     tests, commands = [], []
     for wave in spec["waves"]:
         name = wave["id"]
