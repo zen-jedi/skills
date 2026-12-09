@@ -132,7 +132,7 @@ for p in tests/*; do
   fi
 done
 # Every phase 0-10 acceptance file is ticked, so the hook runs all of them; phase 11 files are not ticked yet.
-HOME="$TMP_HOME" TMPDIR="$TMPDIR_SHORT" "$PY" -m pytest -q -x -p no:cacheprovider -o tmp_path_retention_policy=failed -n "$WORKERS" \
+HOME="$TMP_HOME" TMPDIR="$TMPDIR_SHORT" "$PY" -m pytest -q -x -p no:cacheprovider -n "$WORKERS" \
   "${base[@]}" $(ls -d tests/acceptance/phase{0,1,2,3,4,5,6,7,8,9,10})
 # Phase 11 acceptance must collect on this interpreter (it fails until each unit lands; that is expected).
 HOME="$TMP_HOME" "$PY" -m pytest -q --collect-only -p no:cacheprovider tests/acceptance/phase11 | tail -1
