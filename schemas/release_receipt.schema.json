@@ -26,12 +26,44 @@
     },
     "replay": {"type": "array", "minItems": 2, "items": {"type": "string"}},
     "problems": {"type": "array", "items": {"type": "string"}},
-    "status": {"enum": ["accepted", "partial"]}
+    "status": {"enum": ["accepted", "partial"]},
+    "epistemic_level": {
+      "enum": ["source_inspected_only", "mocked_unit", "clean_room_replayed", "critic_asserted", "human_verified"]
+    },
+    "alignment": {
+      "type": "object",
+      "required": [
+        "alignment_digest",
+        "packet_id",
+        "spec_id",
+        "critic_identity",
+        "critic_identity_provenance",
+        "epistemic_level",
+        "claims_verified"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "alignment_digest": {"$ref": "#/$defs/hash"},
+        "packet_id": {"$ref": "#/$defs/hash"},
+        "spec_id": {"$ref": "#/$defs/hash"},
+        "critic_identity": {"type": "string", "minLength": 1, "maxLength": 256},
+        "critic_identity_provenance": {"const": "asserted"},
+        "critic_model": {"type": "string", "minLength": 1, "maxLength": 256},
+        "epistemic_level": {"const": "critic_asserted"},
+        "claims_verified": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}
+      }
+    }
   },
-  "allOf": [{
-    "if": {"properties": {"status": {"const": "accepted"}}},
-    "then": {"required":["observation"], "properties": {"results": {"minProperties": 1}, "problems": {"maxItems": 0}}}
-  }],
+  "allOf": [
+    {
+      "if": {"properties": {"status": {"const": "accepted"}}},
+      "then": {"required":["observation"], "properties": {"results": {"minProperties": 1}, "problems": {"maxItems": 0}}}
+    },
+    {
+      "if": {"required": ["epistemic_level"], "properties": {"epistemic_level": {"const": "critic_asserted"}}},
+      "then": {"required": ["alignment"]}
+    }
+  ],
   "$defs": {
     "git": {"type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"},
     "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}

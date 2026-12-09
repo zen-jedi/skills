@@ -99,4 +99,4 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P10.U4 `weakened_tests.py` precision and pure-AST assumption footprint (`#print axioms`)
 - [x] P10.U5 Operationalize `goldfish` and driver-agnostic Statement Alignment verification
 - [x] P10.U6 Independent host `review check` replay and atomic review publication
-- [ ] P10.U7 Epistemic provenance on `review_packet` `extra` findings and release receipts
+- [x] P10.U7 Epistemic provenance on `review_packet` `extra` findings and release receipts

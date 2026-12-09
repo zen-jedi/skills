@@ -473,6 +473,14 @@ def ballot_prompt(packet):
     return "\n".join(lines)
 
 
+PROVENANCE_REPLAYED = "replayed"
+PROVENANCE_SOURCE_ONLY = "source_inspected_only"
+
+
+def _with_provenance(item, provenance):
+    return {**item, "provenance": provenance}
+
+
 def extra_findings(packet, extra, by_name):
     if not isinstance(extra, list):
         raise ValueError("Invalid extra findings")
@@ -490,6 +498,7 @@ def extra_findings(packet, extra, by_name):
                         "line": topic["line"],
                         "status": "defect" if kind == "D" else "guarded",
                         "behavior": behavior,
+                        "provenance": PROVENANCE_SOURCE_ONLY,
                     }
                 )
                 continue
@@ -515,7 +524,15 @@ def extra_findings(packet, extra, by_name):
             or not item["behavior"].strip()
         ):
             raise ValueError("Invalid new finding")
-        findings.append(item)
+        findings.append(
+            {
+                "component": item["component"],
+                "line": item["line"],
+                "status": item["status"],
+                "behavior": item["behavior"],
+                "provenance": PROVENANCE_SOURCE_ONLY,
+            }
+        )
     return findings
 
 
@@ -527,15 +544,17 @@ def expand_ballot(packet, data):
     public = [k for k in rows if k.startswith("P")]
     if any(k not in public for k in omitted):
         raise ValueError("Unknown public omission")
-    findings, unresolved = [], list(gaps)
+    findings, unverified_extra, unresolved = [], [], list(gaps)
     keys = [k for k in public if k not in omitted] if "PUBLIC" in accepts else []
     for k in dict.fromkeys([*keys, *accepts]):
         if k == "PUBLIC" or k in omitted:
             continue
         if k not in rows:
             unresolved.append(f"Unknown ballot ID: {k}")
-        elif rows[k] not in findings:
-            findings.append(rows[k])
+        else:
+            entry = _with_provenance(rows[k], PROVENANCE_REPLAYED)
+            if entry not in findings:
+                findings.append(entry)
     if data.get("extra"):
         by_name = {t["component"]: t for t in packet.get("topics", [])}
         for t in packet.get("topics", []):
@@ -543,7 +562,7 @@ def expand_ballot(packet, data):
             by_name[name] = t if name not in by_name else None
         extra = data["extra"]
         if packet.get("ballot_version") not in (3, 4, 5):
-            findings.extend(extra_findings(packet, extra, by_name))
+            unverified_extra.extend(extra_findings(packet, extra, by_name))
         elif not isinstance(extra, list):
             unresolved.append("Invalid extra findings array")
         else:
@@ -554,10 +573,10 @@ def expand_ballot(packet, data):
                     if topic:
                         item = {"line": topic["line"], **item, "component": topic["component"]}
                 try:
-                    findings.extend(extra_findings(packet, [item], by_name))
+                    unverified_extra.extend(extra_findings(packet, [item], by_name))
                 except (ValueError, TypeError):
                     unresolved.append(f"Unbound extra finding {index + 1}: " + json.dumps(item, ensure_ascii=False))
-    return {"findings": findings, "gaps": unresolved}
+    return {"findings": findings, "unverified_extra": unverified_extra, "gaps": unresolved}
 
 
 def prompt(packet):
@@ -714,6 +733,7 @@ def expand(packet, reply, *, from_journal=False):
         if type(i) is not int or not 0 <= i < len(packet["options"]):
             raise ValueError("Unknown evidence index")
         item = {k: packet["options"][i][k] for k in ("component", "line", "status", "behavior")}
+        item["provenance"] = PROVENANCE_REPLAYED
         if item not in findings:
             findings.append(item)
     relations = data.get("relations", [])
@@ -721,7 +741,7 @@ def expand(packet, reply, *, from_journal=False):
         type(i) is not int or not 0 <= i < len(packet.get("relations", [])) for i in relations
     ):
         raise ValueError("Unknown conversion relation")
-    findings.extend(packet["relations"][i] for i in dict.fromkeys(relations))
+    findings.extend(_with_provenance(packet["relations"][i], PROVENANCE_REPLAYED) for i in dict.fromkeys(relations))
     topics = packet.get("topics", [])
     by_name = {}
     for topic in topics:
@@ -747,10 +767,11 @@ def expand(packet, reply, *, from_journal=False):
                     "line": topic["line"],
                     "status": "guarded",
                     "behavior": f"{expression} -> {observed} (replayed and judged correct)",
+                    "provenance": PROVENANCE_REPLAYED,
                 }
             )
-    findings.extend(extra_findings(packet, extra, by_name))
-    return {"findings": findings, "gaps": gaps}
+    unverified_extra = extra_findings(packet, extra, by_name)
+    return {"findings": findings, "unverified_extra": unverified_extra, "gaps": gaps}
 
 
 def blind_envelope(root, args):

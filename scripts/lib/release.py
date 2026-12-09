@@ -11,10 +11,37 @@ import tempfile
 from pathlib import Path
 
 from . import findings, project
-from .git_ops import EXIT_CLI_ERROR, EXIT_POLICY_FAIL, LcbError, json_emit, repo_root, run_git
+from .git_ops import (
+    EXIT_CLI_ERROR,
+    EXIT_MISSING_BINARY,
+    EXIT_POLICY_FAIL,
+    LcbError,
+    json_emit,
+    repo_root,
+    run_git,
+)
 
 LIB = Path(__file__).resolve().parent
 FORMAT = "1.0"
+EPISTEMIC_SOURCE_ONLY = "source_inspected_only"
+EPISTEMIC_CLEAN_ROOM = "clean_room_replayed"
+EPISTEMIC_CRITIC_ASSERTED = "critic_asserted"
+_ALIGNMENT_FIELDS = (
+    "alignment_digest",
+    "packet_id",
+    "spec_id",
+    "critic_identity",
+    "critic_identity_provenance",
+    "epistemic_level",
+    "claims_verified",
+    "critic_model",
+)
+
+
+def _replayed(observation):
+    # Only a run that reached the contract cases in the clean room observed them; a missing entrypoint, failed
+    # build, changed contract or runner failure observed nothing about the claims.
+    return isinstance(observation, dict) and observation.get("status") in ("green", "red")
 
 
 def _digest(value):
@@ -60,8 +87,13 @@ def _comparison(current, previous):
         "observation",
         "coverage",
         "storage_observation",
+        "alignment",
     )
     different = [k for k in keys if not findings._equal(previous.get(k), current.get(k))]
+    if "epistemic_level" in previous and not findings._equal(
+        previous.get("epistemic_level"), current.get("epistemic_level")
+    ):
+        different.append("epistemic_level")
     if previous.get("status") != "accepted" or previous.get("problems") != []:
         different.append("verdict")
     return {"changed_results": changed, "changed_inputs": different}
@@ -118,6 +150,25 @@ def _project_base_moved(root, base):
         raise
 
 
+def _verify_spec_alignment(spec, spec_id, alignment_path, root, sha):
+    from . import alignment
+
+    try:
+        return alignment.verify_alignment(spec, spec_id, alignment_path), None, 0
+    except LcbError as exc:
+        if exc.code == "packet_id_mismatch":
+            try:
+                return alignment.verify_alignment(spec, spec_id, alignment_path, root=root, ref=sha), None, 0
+            except LcbError as ref_exc:
+                exc = ref_exc
+        if exc.exit_code == EXIT_MISSING_BINARY:
+            reason = exc.details.get("reason", exc.code) if isinstance(exc.details, dict) else exc.code
+            return None, reason, EXIT_MISSING_BINARY
+        if exc.exit_code != EXIT_POLICY_FAIL:
+            raise
+        return None, exc.code, EXIT_POLICY_FAIL
+
+
 def _accept_spec(args):
     from . import project_cli, project_spec, schema_check
     from .git_ops import read_argument_file
@@ -126,6 +177,7 @@ def _accept_spec(args):
     sha = _resolve(root, args.ref)
     if args.seed is not None:
         raise LcbError("This profile has deterministic cases", EXIT_CLI_ERROR, code="invalid_project_seed")
+    alignment_path = getattr(args, "alignment", None)
     previous = None
     if args.receipt:
         raw = read_argument_file(args.receipt, what="release receipt", code="invalid_release_receipt")
@@ -146,6 +198,9 @@ def _accept_spec(args):
         report.update(project_spec.access_report())
         report["inputs"] = {"base": base}
         report["replay"] = ["project", "accept", "--spec", str(args.spec.resolve()), "--ref", sha]
+        if alignment_path is not None:
+            report["replay"].extend(["--alignment", str(alignment_path.resolve())])
+        report["epistemic_level"] = EPISTEMIC_SOURCE_ONLY
         if not _valid_project_base(root, base, sha):
             report["problems"].append("unrelated_project_base")
         report["observation"] = exc.details
@@ -163,26 +218,38 @@ def _accept_spec(args):
                         "spec_id": request["id"]}
     rc = 0
     report["replay"] = ["project", "accept", "--spec", str(args.spec.resolve()), "--ref", sha]
+    if alignment_path is not None:
+        report["replay"].extend(["--alignment", str(alignment_path.resolve())])
     base_ok = _valid_project_base(root, base, sha)
     if not base_ok:
         report["problems"].append("unrelated_project_base")
+    verified_alignment, alignment_problem, alignment_rc = None, None, 0
     if pin_problems:
         rc = 5
         report["observation"] = project_cli.failure("infrastructure_error", pin_problems[0])[0]
         report["problems"].extend(pin_problems)
         report["problems"].append("incomplete_oracle")
-    elif base_ok:
-        from . import project_seed
+    else:
+        if alignment_path is not None:
+            verified_alignment, alignment_problem, alignment_rc = _verify_spec_alignment(
+                spec, request["id"], alignment_path, root, sha
+            )
+            if alignment_rc == EXIT_MISSING_BINARY:
+                rc = 5
+                report["observation"] = project_cli.failure("infrastructure_error", alignment_problem)[0]
+                report["problems"].extend([alignment_problem, "incomplete_oracle"])
+        if alignment_rc != EXIT_MISSING_BINARY and base_ok:
+            from . import project_seed
 
-        for name, contents in project_seed.files(spec, approval).items():
-            if name == spec["entrypoint"]:
-                continue
-            oid = run_git(root, ["hash-object", "--stdin"], stdin=contents, check=True).stdout.strip()
-            expected = f"100644 blob {oid}\t{name}\n"
-            for rev in (base, sha):
-                if run_git(root, ["ls-tree", rev, "--", name], check=True).stdout != expected:
-                    report["problems"].append("protected_input_changed:" + name)
-                    break
+            for name, contents in project_seed.files(spec, approval).items():
+                if name == spec["entrypoint"]:
+                    continue
+                oid = run_git(root, ["hash-object", "--stdin"], stdin=contents, check=True).stdout.strip()
+                expected = f"100644 blob {oid}\t{name}\n"
+                for rev in (base, sha):
+                    if run_git(root, ["ls-tree", rev, "--", name], check=True).stdout != expected:
+                        report["problems"].append("protected_input_changed:" + name)
+                        break
     if not report["problems"]:
         verified = {}
         observed, rc = project_cli.check(root, sha, spec, approval, seed=True, checker_hashes=verified)
@@ -201,6 +268,15 @@ def _accept_spec(args):
             report["problems"].append("incomplete_oracle")
     if _project_base_moved(root, base):
         report["problems"].append("project_base_moved")
+    replayed = _replayed(report.get("observation"))
+    report["epistemic_level"] = EPISTEMIC_CLEAN_ROOM if replayed else EPISTEMIC_SOURCE_ONLY
+    if alignment_problem is not None and alignment_rc != EXIT_MISSING_BINARY:
+        report["problems"].append(alignment_problem)
+    elif verified_alignment is not None:
+        report["inputs"]["alignment_digest"] = verified_alignment["alignment_digest"]
+        report["alignment"] = {k: verified_alignment[k] for k in _ALIGNMENT_FIELDS if k in verified_alignment}
+        if replayed and not report["problems"]:
+            report["epistemic_level"] = EPISTEMIC_CRITIC_ASSERTED
     verdict = _finish(args, root, report, previous)
     return 5 if rc == 5 else verdict
 
@@ -208,6 +284,8 @@ def _accept_spec(args):
 def _accept(args):
     if getattr(args, "spec", None):
         return _accept_spec(args)
+    if getattr(args, "alignment", None) is not None:
+        raise LcbError("Statement alignment requires --spec", EXIT_CLI_ERROR, code="invalid_alignment_review")
     root = repo_root(args.repo)
     sha = _resolve(root, args.ref)
     previous = _previous(args.receipt)
@@ -249,10 +327,12 @@ def project_verdict(root, sha, contract, seed):
     cases = project._examples(seed, recovery=True)
     if not project.REQUIREMENTS or cases.keys() != project.REQUIREMENTS.keys() or not all(cases.values()):
         report["problems"].append("empty_or_incomplete_oracle")
+        report["epistemic_level"] = EPISTEMIC_SOURCE_ONLY
         report["status"] = "partial"
         return report, EXIT_POLICY_FAIL
     observed, rc = project._check(root, sha, contract, seed, cases=cases)
     report["observation"] = observed
+    report["epistemic_level"] = EPISTEMIC_CLEAN_ROOM if _replayed(observed) else EPISTEMIC_SOURCE_ONLY
     if observed["status"] != "green" or observed.get("build") != {"passed": True}:
         report["problems"].append(observed["reason"])
     for check in observed["checks"]:
@@ -322,12 +402,14 @@ def _review_report(args):
     ]
     if any(path.resolve().is_relative_to(root) for path in (review_input, args.contract)):
         report["inputs"] = {}
+        report["epistemic_level"] = EPISTEMIC_SOURCE_ONLY
         report["problems"].append("owner_inputs_inside_candidate")
         return _finish(args, root, report, previous)
     try:
         contract = findings._contract(args.contract)
     except LcbError as exc:
         report["inputs"] = {}
+        report["epistemic_level"] = EPISTEMIC_SOURCE_ONLY
         report["problems"].append(exc.code)
         return _finish(args, root, report, previous)
     with tempfile.TemporaryDirectory(prefix="lcb-final-review-") as tmp:
@@ -356,6 +438,8 @@ def _review_report(args):
         "remaining": snapshot["remaining"],
         "without_final_evidence": sorted(a["path"] for a in snapshot["areas"] if a["path"] not in examined),
     }
+    if report["coverage"]["remaining"]:
+        report["problems"].append("incomplete_coverage")
     report["observation"] = checked
     report["problems"].extend(checked["problems"])
     required = {case["id"]: case for case in contract["cases"]}
@@ -373,6 +457,16 @@ def _review_report(args):
                 "outcome": case["status"],
             }
     report["problems"].extend("missing_result:" + k for k in required.keys() - report["results"].keys())
+    # Coverage completeness is carried by status/problems; the level only says how the case results were obtained.
+    # Any reviewer-side error (stale contract, missing reviewer, isolation, timeout, invalid saved review) means the
+    # replay was blocked or never ran.
+    all_proven = set(report["results"]) == set(required) and all(
+        r["outcome"] in ("guarded", "defect") for r in report["results"].values()
+    )
+    replay_blocked = "error" in reviewer
+    report["epistemic_level"] = (
+        EPISTEMIC_CLEAN_ROOM if required and all_proven and not replay_blocked else EPISTEMIC_SOURCE_ONLY
+    )
     return _finish(args, root, report, previous)
 
 
@@ -395,6 +489,11 @@ def register_accept(actions):
     command.add_argument("--ref", default="HEAD")
     command.add_argument("--receipt", type=Path, help="Recheck a prior receipt")
     command.add_argument("--seed", help="Replay the exact external examples")
+    command.add_argument(
+        "--alignment",
+        type=Path,
+        help="Optional critic Statement Alignment review verified against the exact spec_id",
+    )
     inputs = command.add_mutually_exclusive_group()
     inputs.add_argument("--spec", type=Path)
     inputs.add_argument("--brief", type=Path, help="Owner brief used at initialization")
