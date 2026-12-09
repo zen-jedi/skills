@@ -116,7 +116,8 @@ def test_legacy_repo_retriage_keeps_omitted_fields(tmp_path: Path, run_lcb: Runn
     rc, out = _retriage(run_lcb, repo)
     assert rc == EXIT_OK, out
     scope = _scope(repo)
-    assert (scope["locked_test_paths"], scope["max_nontest_files"]) == (["tests/test_app.py"], 3)
+    triple = (scope["locked_test_paths"], scope["max_nontest_files"], scope["verification_cmd"])
+    assert triple == (["tests/test_app.py"], 3, "pytest")
 
 
 def test_lock_tests_falls_back_to_scope_base_ref(tmp_path: Path, run_lcb: Runner) -> None:

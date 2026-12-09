@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -90,15 +92,34 @@ def test_commands_match_without_a_scope_command_accepts_anything() -> None:
     assert commands_match(["true"], "  ")
 
 
-def test_executed_test_files_maps_classnames_to_existing_files(tmp_path: Path) -> None:
-    repo = init_git_repo(tmp_path / "repo", files=FILES)
+def test_executed_test_files_takes_the_file_attribute_matching_its_classname(tmp_path: Path) -> None:
+    files = {**FILES, "tests/test_app.d/test_y.py": "def test_y():\n    pass\n"}
+    repo = init_git_repo(tmp_path / "repo", files=files)
     cases = {
-        ("", "tests.test_app", "test_x"),
-        ("", "tests.test_other.TestThing", "test_y"),
-        ("", "tests.test_missing", "test_z"),
+        ("tests/test_app.py", "tests.test_app", "test_x"),
+        ("tests/test_other.py", "tests.test_other.TestThing", "test_y"),
+        ("tests/test_app.d/test_y.py", "tests.test_app.d.test_y", "test_y"),
+        ("tests/test_missing.py", "tests.test_missing", "test_z"),
         ("", "", "test_w"),
     }
-    assert executed_test_files(repo, cases) == ["tests/test_app.py", "tests/test_other.py"]
+    assert executed_test_files(repo, cases) == ["tests/test_app.d/test_y.py", "tests/test_app.py", "tests/test_other.py"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        ("", "tests.test_app", "test_x"),  # xunit2 (no file): never mapped from the classname
+        ("", "tests.test_app.tests.test_trivial", "test_x"),  # a --junit-prefix the command set
+        ("", "tests.test_app.d.test_y", "test_y"),  # a dotted directory beside the locked file
+        ("tests/test_app.py", "tests.test_trivial", "test_x"),  # defined in test_app.py, collected elsewhere
+        ("tests/test_app.py", "tests.test_appx", "test_x"),
+        ("tests/../tests/test_app.py", "tests.test_app", "test_x"),
+        (str(Path("/abs/tests/test_app.py")), "tests.test_app", "test_x"),
+    ],
+)
+def test_executed_test_files_never_maps_a_classname_to_another_file(tmp_path: Path, case: tuple) -> None:
+    repo = init_git_repo(tmp_path / "repo", files=FILES)
+    assert executed_test_files(repo, {case}) == []
 
 
 def test_oracle_problem_with_verification_cmd_only_matches_the_command(tmp_path: Path) -> None:
@@ -127,3 +148,84 @@ def test_oracle_problem_needs_every_tracked_locked_file_executed(tmp_path: Path)
     assert oracle_problem(repo, _receipt(executed_test_files=both), scope) is None
     (repo / "tests" / "test_other.py").unlink()  # a locked file deleted from the working tree is not required
     assert oracle_problem(repo, _receipt(), scope) is None
+
+
+# --- the receipt's executed files come from pytest's `file` attribute, not a classname the command controls --
+
+E2E_FILES = {
+    ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    "src/__init__.py": "",
+    "src/app.py": "def f():\n    return 1\n",
+    "tests/test_app.py": (
+        "import unittest\n\nfrom src.app import f\n\n\n"
+        "class TestF(unittest.TestCase):\n    def test_f(self):\n        self.assertEqual(f(), 1)\n"
+    ),
+}
+TRIVIAL = "def test_trivial():\n    assert True\n"
+PYTEST = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+
+def _locked_repo(tmp_path: Path, run_lcb, src: str) -> Path:
+    """A policy-less repo whose scope locks tests/test_app.py, without verification_cmd, src/app.py edited."""
+    repo = init_git_repo(tmp_path / "repo", files=E2E_FILES)
+    res = run_lcb(
+        "--repo", str(repo), "triage", "--targets", "src/app.py", "--allowed-paths", "src/**", "tests/**",
+        "--locked-tests", "tests/test_app.py",
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    (repo / "src" / "app.py").write_text(src, encoding="utf-8")
+    return repo
+
+
+def _verify_then_guard(repo: Path, run_lcb, cmd: list[str], env: dict[str, str] | None = None) -> dict[str, Any]:
+    res = run_lcb("--repo", str(repo), "verify", "--", *cmd, env=env)
+    receipt = json.loads(res.stdout)
+    assert res.returncode == 0 and receipt["passed"] is True and receipt["tests_executed"] >= 1, res.stdout + res.stderr
+    guard = run_lcb("--repo", str(repo), "guard")
+    out = json.loads(guard.stdout)
+    out["_rc"], out["_receipt"] = guard.returncode, receipt
+    return out
+
+
+@pytest.mark.parametrize(
+    ("trivial_rel", "args", "env"),
+    [
+        ("tests/test_trivial.py", ["--junit-prefix=tests.test_app", "tests/test_trivial.py"], None),
+        ("tests/test_trivial.py", ["tests/test_trivial.py"], {"PYTEST_ADDOPTS": "--junit-prefix=tests.test_app"}),
+        ("tests/test_trivial.py", ["-o", "junit_family=xunit2", "--junit-prefix=tests.test_app",
+                                   "tests/test_trivial.py"], None),
+        ("tests/test_app.d/test_y.py", ["tests/test_app.d"], None),
+    ],
+    ids=["junit_prefix", "pytest_addopts", "xunit2_prefix", "dotted_dir"],
+)
+def test_planted_classname_bypass_does_not_cover_the_locked_file(
+    tmp_path: Path, run_lcb, trivial_rel: str, args: list[str], env: dict[str, str] | None
+) -> None:
+    repo = _locked_repo(tmp_path, run_lcb, "def f():\n    return 2\n")  # the locked test would now fail
+    (repo / trivial_rel).parent.mkdir(parents=True, exist_ok=True)
+    (repo / trivial_rel).write_text(TRIVIAL, encoding="utf-8")
+    out = _verify_then_guard(repo, run_lcb, [*PYTEST, *args], env)
+    codes = {v.get("code") for v in out.get("violations", [])}
+    assert out["_rc"] == 3 and "stale_or_missing_verify_receipt" in codes, out
+    assert "tests/test_app.py" in json.dumps(out.get("violations")), out
+    assert out["_receipt"]["executed_test_files"] == [trivial_rel], out["_receipt"]
+    assert out["_receipt"]["cmd"] == [*PYTEST, *args], "the receipt keeps the command as given"
+
+
+def test_running_the_locked_file_passes_whatever_prefix_the_command_sets(tmp_path: Path, run_lcb) -> None:
+    """Control: lcb's own options follow the command's, so a prefix or addopts cannot hide an honest run."""
+    repo = _locked_repo(tmp_path, run_lcb, "def f():\n    return 1  # edited\n")
+    env = {"PYTEST_ADDOPTS": "--junit-prefix=elsewhere -o junit_family=xunit2"}
+    out = _verify_then_guard(repo, run_lcb, [*PYTEST, "--junit-prefix=x.y", "tests/test_app.py"], env)
+    assert out["_receipt"]["executed_test_files"] == ["tests/test_app.py"], out["_receipt"]
+    assert out["_rc"] == 0 and out.get("verify_fresh") is True, out
+
+
+def test_unittest_receipt_cannot_cover_a_locked_file(tmp_path: Path, run_lcb) -> None:
+    """unittest gives no per-file attribution, so under locked files without verification_cmd it fails closed."""
+    repo = _locked_repo(tmp_path, run_lcb, "def f():\n    return 1  # edited\n")
+    (repo / "tests" / "__init__.py").write_text("", encoding="utf-8")
+    out = _verify_then_guard(repo, run_lcb, [sys.executable, "-m", "unittest", "tests.test_app"])
+    assert out["_receipt"]["executed_test_files"] is None, out["_receipt"]
+    codes = {v.get("code") for v in out.get("violations", [])}
+    assert out["_rc"] == 3 and "stale_or_missing_verify_receipt" in codes, out

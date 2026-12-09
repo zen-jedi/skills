@@ -63,7 +63,6 @@ from .junit import (
     fresh_report_path,
     is_pytest_command,
     is_unittest_command,
-    report_args,
     unittest_tests_ran,
     with_pytest_flags,
 )
@@ -83,7 +82,7 @@ from .sandbox import (
     set_hint_root,
 )
 from .scope_rules import commands_match as _commands_match  # noqa: F401  (goldfish imports it from here)
-from .scope_rules import executed_test_files, oracle_problem
+from .scope_rules import executed_test_files, oracle_problem, verify_report_args
 from .scope_rules import validate_scope as _validate_scope
 from .shell_guard import (
     _NEXT_LCB_STATE,
@@ -617,7 +616,8 @@ def run_verification(
     replay: argparse.Namespace | None = None  # lcb's own `review check`: re-read, never run
     with caches as pycache, reports as report:
         run_argv = _pycache_argv(
-            with_pytest_flags(cmd_list, report_args(report)) if report is not None else cmd_list, pycache
+            with_pytest_flags(cmd_list, verify_report_args(report, root)) if report is not None else cmd_list,
+            pycache,
         )
         launch: dict[str, Any] = {"env": run_env, "input": reply}
         if isolated:

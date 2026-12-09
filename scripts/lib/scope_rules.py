@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .git_ops import EXIT_CLI_ERROR, EXIT_POLICY_FAIL, LcbError, run_git
+from .junit import report_args
 
 REQUIRED_SCOPE_KEYS = ("lane", "allowed_paths", "locked_test_paths", "max_nontest_files", "base_ref")
 SCOPE_LANES = ("direct", "plan", "wave", "stop_for_human")
@@ -71,16 +72,31 @@ def commands_match(receipt_cmd: Any, scope_cmd: str | None) -> bool:
         return False
 
 
+def verify_report_args(report: Path, root: Path) -> list[str]:
+    """`verify`'s pytest flags: the report plus the naming options CI forces (`junit.ci_report_args`, no probe).
+
+    Placed after the command's own options and `addopts` (`with_pytest_flags`), so neither a `--junit-prefix`
+    nor `junit_family` in the command, `PYTEST_ADDOPTS` or pytest config can rename a case: `xunit1` writes
+    the `file` attribute and node ids, `file` and classname are relative to the repository.
+    """
+    return [*report_args(report), "-o", "junit_family=xunit1", "--junit-prefix=", f"--rootdir={root}"]
+
+
 def executed_test_files(root: Path, cases: set[tuple[str, str, str]]) -> list[str]:
-    """Repo-relative `.py` files of executed JUnit cases (classname `pkg.mod[.Class]`, rootdir = repo root)."""
+    """Repo-relative `.py` files of executed JUnit cases (`verify_report_args`): a case's `file` attribute, an
+    existing path in the repository, and only when its classname is that file's module or a class in it.
+
+    Never from a classname alone: `tests.test_app.d.test_y` is `tests/test_app.d/test_y.py`, not
+    `tests/test_app.py`. A test whose code is defined in another file (imported, inherited) counts for none.
+    """
     files: set[str] = set()
-    for _file, classname, _name in cases:
-        parts = [p for p in classname.split(".") if p]
-        for end in range(len(parts), 0, -1):
-            rel = "/".join(parts[:end]) + ".py"
-            if (root / rel).is_file():
-                files.add(rel)
-                break
+    for file, classname, _name in cases:
+        parts = file.split("/")
+        if not file.endswith(".py") or file.startswith("/") or "" in parts or ".." in parts:
+            continue
+        module = file[: -len(".py")].replace("/", ".")
+        if (classname == module or classname.startswith(module + ".")) and (root / file).is_file():
+            files.add(file)
     return sorted(files)
 
 
