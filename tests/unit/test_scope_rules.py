@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from conftest import init_git_repo
+from conftest import git_run, init_git_repo
 from lib.git_ops import EXIT_CLI_ERROR, LcbError
 from lib.scope_rules import commands_match, executed_test_files, oracle_problem, validate_scope
 
@@ -229,3 +229,95 @@ def test_unittest_receipt_cannot_cover_a_locked_file(tmp_path: Path, run_lcb) ->
     assert out["_receipt"]["executed_test_files"] is None, out["_receipt"]
     codes = {v.get("code") for v in out.get("violations", [])}
     assert out["_rc"] == 3 and "stale_or_missing_verify_receipt" in codes, out
+
+
+# --- a directory lock requires only the files pytest collects as test modules, by the base's python_files --
+
+DIR_LOCK_FILES = {
+    ".gitignore": "__pycache__/\n",
+    "src/__init__.py": "",
+    "src/app.py": "def f():\n    return 1\n",
+    "tests/__init__.py": "",
+    "tests/conftest.py": "import pytest\n",
+    "tests/helpers.py": "def one():\n    return 1\n",
+    "tests/data/fixture.json": '{"a": 1}\n',
+    "tests/test_one.py": "from src.app import f\nfrom tests.helpers import one\n\n\ndef test_one():\n    assert f() == one()\n",
+    "tests/test_two.py": "from src.app import f\n\n\ndef test_two():\n    assert f() == 1\n",
+}
+
+
+def _dir_locked_repo(tmp_path: Path, run_lcb) -> Path:
+    """A policy-less repo whose scope locks `tests/**` without verification_cmd, src/app.py edited."""
+    repo = init_git_repo(tmp_path / "repo", files=DIR_LOCK_FILES)
+    res = run_lcb(
+        "--repo", str(repo), "triage", "--targets", "src/app.py", "--allowed-paths", "src/**", "pytest.ini",
+        "--locked-tests", "tests/**",
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    (repo / "src" / "app.py").write_text("def f():\n    return 1  # edited\n", encoding="utf-8")
+    return repo
+
+
+def test_directory_lock_passes_when_every_test_module_ran(tmp_path: Path, run_lcb) -> None:
+    """`__init__.py`, `conftest.py`, a helper and a data file under the lock are never executed: not required."""
+    repo = _dir_locked_repo(tmp_path, run_lcb)
+    out = _verify_then_guard(repo, run_lcb, [*PYTEST, "tests"])
+    assert out["_receipt"]["executed_test_files"] == ["tests/test_one.py", "tests/test_two.py"], out["_receipt"]
+    assert out["_rc"] == 0 and out.get("verify_fresh") is True, out
+
+
+@pytest.mark.parametrize(
+    "skip", [["--deselect", "tests/test_two.py::test_two"], ["--ignore", "tests/test_two.py"]], ids=["deselect", "ignore"]
+)
+def test_directory_lock_refuses_a_skipped_test_module(tmp_path: Path, run_lcb, skip: list[str]) -> None:
+    repo = _dir_locked_repo(tmp_path, run_lcb)
+    out = _verify_then_guard(repo, run_lcb, [*PYTEST, *skip, "tests"])
+    assert out["_receipt"]["executed_test_files"] == ["tests/test_one.py"], out["_receipt"]
+    refusals = [v for v in out.get("violations", []) if v.get("code") == "stale_or_missing_verify_receipt"]
+    assert out["_rc"] == 3 and refusals, out
+    assert "['tests/test_two.py']" in refusals[0]["message"], refusals
+
+
+def test_editing_python_files_in_the_change_cannot_drop_a_locked_module(tmp_path: Path, run_lcb) -> None:
+    """The change narrows pytest's `python_files` so test_two.py is no longer collected; the base's still is."""
+    repo = _dir_locked_repo(tmp_path, run_lcb)
+    (repo / "pytest.ini").write_text("[pytest]\npython_files = test_one.py\n", encoding="utf-8")
+    out = _verify_then_guard(repo, run_lcb, [*PYTEST, "tests"])
+    assert out["_receipt"]["executed_test_files"] == ["tests/test_one.py"], out["_receipt"]
+    refusals = [v for v in out.get("violations", []) if v.get("code") == "stale_or_missing_verify_receipt"]
+    assert out["_rc"] == 3 and refusals, out
+    assert "['tests/test_two.py']" in refusals[0]["message"], refusals
+
+
+def git_head(repo: Path) -> str:
+    return git_run(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+def test_oracle_problem_takes_python_files_from_the_base_commit(tmp_path: Path) -> None:
+    files = {
+        **FILES,
+        "pytest.ini": "[pytest]\npython_files = check_*.py\n",
+        "tests/check_a.py": "def test_a():\n    pass\n",
+        "web/a.test.ts": "test('a', () => {});\n",
+        "web/fixture.json": "{}\n",
+    }
+    repo = init_git_repo(tmp_path / "repo", files=files)
+    base = git_head(repo)
+    scope = _scope(base_ref=base, locked_test_paths=["tests/**", "web/**"])
+    # test_app.py/test_other.py match pytest's defaults but not the repo's python_files: not test modules here.
+    problem = oracle_problem(repo, _receipt(executed_test_files=[]), scope)
+    assert problem is not None and "['tests/check_a.py', 'web/a.test.ts']" in problem, problem
+    # A non-Python test file stays required: a pytest receipt can never cover it (verification_cmd can).
+    assert oracle_problem(repo, _receipt(executed_test_files=["tests/check_a.py"]), scope) is not None
+    # The working tree's python_files does not count, only the base's.
+    (repo / "pytest.ini").write_text("[pytest]\npython_files = test_*.py\n", encoding="utf-8")
+    problem = oracle_problem(repo, _receipt(executed_test_files=["tests/test_app.py", "tests/test_other.py"]), scope)
+    assert problem is not None and "['tests/check_a.py', 'web/a.test.ts']" in problem, problem
+
+
+def test_oracle_problem_refuses_an_unreadable_base_pytest_configuration(tmp_path: Path) -> None:
+    repo = init_git_repo(tmp_path / "repo", files={**FILES, "pytest.ini": "[pytest]\n[pytest]\n"})
+    scope = _scope(base_ref=git_head(repo), locked_test_paths=["tests/**"])
+    both = ["tests/test_app.py", "tests/test_other.py"]
+    problem = oracle_problem(repo, _receipt(executed_test_files=both), scope)
+    assert problem is not None and "Cannot read the pytest configuration" in problem, problem

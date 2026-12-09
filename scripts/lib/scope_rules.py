@@ -11,11 +11,17 @@
 from __future__ import annotations
 
 import shlex
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .git_ops import EXIT_CLI_ERROR, EXIT_POLICY_FAIL, LcbError, run_git
-from .junit import report_args
+from .git_ops import EXIT_CLI_ERROR, EXIT_POLICY_FAIL, LcbError, head_sha, is_test_path, run_git
+from .junit import (
+    PYTEST_COLLECT_DEFAULTS,
+    PytestConfigError,
+    base_pytest_patterns,
+    pytest_file_matches,
+    report_args,
+)
 
 REQUIRED_SCOPE_KEYS = ("lane", "allowed_paths", "locked_test_paths", "max_nontest_files", "base_ref")
 SCOPE_LANES = ("direct", "plan", "wave", "stop_for_human")
@@ -101,14 +107,36 @@ def executed_test_files(root: Path, cases: set[tuple[str, str, str]]) -> list[st
 
 
 def locked_files(root: Path, scope: dict[str, Any]) -> list[str]:
-    """Tracked files present in the working tree that match a `locked_test_paths` pattern."""
+    """Locked test files a receipt must have executed: tracked, present in the working tree, matching a
+    `locked_test_paths` pattern, and a test file. A `.py` file is one when pytest collects it by the
+    `python_files` of the scope's `base_ref` (`junit.base_pytest_patterns`, as CI's `_expected_locked_tests`),
+    so `__init__.py`, `conftest.py`, helpers and data files under a `tests/**` lock are not required, and an
+    edit to pytest's configuration in the change cannot drop a locked test module. Another file is one when
+    its name reads as a test (`is_test_path` of the name): no pytest run executes it, so it still refuses.
+    A scope begun before the first commit has no base configuration: pytest's defaults. Raises
+    `PytestConfigError` when the base configuration cannot be read.
+    """
     from .triage import _matches_glob  # local import: triage imports this module
 
     patterns = [str(p) for p in scope.get("locked_test_paths") or []]
     if not patterns:
         return []
+    base = scope.get("base_ref")
+    unborn = base == "HEAD" or head_sha(root) is None
+    python_files = (PYTEST_COLLECT_DEFAULTS if unborn else base_pytest_patterns(root, str(base)))["python_files"]
     listed = run_git(root, ["-c", "core.quotePath=false", "ls-files", "-z"], check=True).stdout.split("\0")
-    return sorted(rel for rel in listed if rel and (root / rel).is_file() and any(_matches_glob(rel, p) for p in patterns))
+    return sorted(
+        rel
+        for rel in listed
+        if rel
+        and (root / rel).is_file()
+        and any(_matches_glob(rel, p) for p in patterns)
+        and (
+            pytest_file_matches(root.resolve() / rel, python_files)
+            if rel.endswith(".py")
+            else is_test_path(PurePosixPath(rel).name)
+        )
+    )
 
 
 def oracle_problem(root: Path, receipt: dict[str, Any], scope: dict[str, Any]) -> str | None:
@@ -126,7 +154,15 @@ def oracle_problem(root: Path, receipt: dict[str, Any], scope: dict[str, Any]) -
             "the test command, or set it with `triage --verification-cmd`."
         )
     ran = receipt.get("executed_test_files")
-    missing = [rel for rel in locked_files(root, scope) if not isinstance(ran, list) or rel not in ran]
+    try:
+        required = locked_files(root, scope)
+    except PytestConfigError as exc:
+        return (
+            f"Cannot read the pytest configuration at the scope's base_ref ({exc}), so lcb cannot tell which "
+            "locked files are test files (python_files). Next: a human fixes it in a reviewed commit, or ends the "
+            "scope and triages again with --verification-cmd."
+        )
+    missing = [rel for rel in required if not isinstance(ran, list) or rel not in ran]
     if missing:
         return (
             f"Verification receipt did not execute the locked test file(s) {missing} (executed: {ran!r}); a "
