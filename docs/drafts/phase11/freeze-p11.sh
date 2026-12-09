@@ -22,7 +22,10 @@
 #
 # Rehearse first in a clone:
 #   git clone -q <repo> /tmp/p11f && cd /tmp/p11f && git switch claude/p11-draft \
-#     && ln -s <repo>/.venv .venv && LCB_REHEARSAL=1 LCB_REPO=$PWD bash docs/drafts/phase11/freeze-p11.sh
+#     && LCB_REHEARSAL=1 LCB_REPO=$PWD LCB_PY=<repo>/.venv/bin/python3 bash docs/drafts/phase11/freeze-p11.sh
+# Point LCB_PY at the real venv; do not symlink .venv into a clone under /tmp: host verification mounts a
+# private tmpfs at /tmp (scripts/lib/host_verify.py), so an interpreter stored there is invisible to it and
+# tests/acceptance/phase3/test_u4_findings.py fails with host_verification_failed.
 set -euo pipefail
 
 REPO="${LCB_REPO:-$(git -C "$(dirname "$0")" rev-parse --show-toplevel)}"
