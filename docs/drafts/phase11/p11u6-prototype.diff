@@ -1,0 +1,651 @@
+diff --git a/schemas/run.schema.json b/schemas/run.schema.json
+index 3b9b554..9a0a7ab 100644
+--- a/schemas/run.schema.json
++++ b/schemas/run.schema.json
+@@ -190,6 +190,44 @@
+             "max_attempts"
+           ],
+           "additionalProperties": false
++        },
++        "driver": {
++          "type": "object",
++          "properties": {
++            "kind": {
++              "enum": [
++                "claude-cli",
++                "antigravity-cli"
++              ]
++            },
++            "command": {
++              "type": "array",
++              "minItems": 1,
++              "items": {
++                "type": "string",
++                "minLength": 1
++              }
++            },
++            "max_attempts": {
++              "type": "integer",
++              "minimum": 1,
++              "maximum": 20
++            }
++          },
++          "required": [
++            "kind",
++            "command",
++            "max_attempts"
++          ],
++          "additionalProperties": false
++        },
++        "no_progress_rounds": {
++          "type": "integer",
++          "minimum": 1
++        },
++        "max_open_waves": {
++          "type": "integer",
++          "minimum": 1
+         }
+       },
+       "required": [
+@@ -201,8 +239,17 @@
+       "allOf": [
+         {
+           "if": {
+-            "required": [
+-              "opencode"
++            "anyOf": [
++              {
++                "required": [
++                  "opencode"
++                ]
++              },
++              {
++                "required": [
++                  "driver"
++                ]
++              }
+             ]
+           },
+           "then": {
+@@ -261,6 +308,13 @@
+         "prompt": {
+           "type": "string",
+           "pattern": "\\S"
++        },
++        "readonly_paths": {
++          "type": "array",
++          "items": {
++            "type": "string",
++            "minLength": 1
++          }
+         }
+       },
+       "required": [
+@@ -428,6 +482,15 @@
+         },
+         "verification": {
+           "type": "object"
++        },
++        "exit_code": {
++          "type": [
++            "integer",
++            "null"
++          ]
++        },
++        "error_hash": {
++          "$ref": "#/$defs/digest"
+         }
+       },
+       "required": [
+diff --git a/scripts/lib/coordinator.py b/scripts/lib/coordinator.py
+index 4476e47..5047bc3 100644
+--- a/scripts/lib/coordinator.py
++++ b/scripts/lib/coordinator.py
+@@ -11,7 +11,7 @@ import time
+ import uuid
+ from pathlib import Path
+ 
+-from . import build, opencode, run
++from . import build, driver_adapters, opencode, run
+ from .git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_STOP_FOR_HUMAN, LcbError, crash_point, git_dirs, json_emit, repo_root
+ 
+ 
+@@ -59,6 +59,53 @@ def _verify_reply(root, run_id, task, attempt, lock_fd):
+     return None
+ 
+ 
++def _verify_wave(root, task, attempt, head, lock_fd):
++    """A driven wave's receipt when its committed tree passes `verify`, else None with the attempt marked failed.
++    The failure identity binds the reason, exit code, test count and the committed tree (P11.U6 stall rule)."""
++    check = subprocess.run(
++        [sys.executable, str(Path(__file__).resolve().parents[1] / "lcb.py"), "--repo", str(root), "verify", "--",
++         *task["verify"]],
++        stdin=subprocess.DEVNULL,
++        capture_output=True,
++        cwd=root,
++        pass_fds=(lock_fd,),
++    )
++    try:
++        verification = json.loads(check.stdout.decode("utf-8"))
++    except (ValueError, RecursionError):
++        verification = None
++    if not isinstance(verification, dict):
++        attempt.update(status="blocked", reason="verification_blocked")
++        return None
++    if check.returncode == 0 and verification.get("passed") is True:
++        return {key: value for key, value in verification.items() if key not in ("ok", "receipt_path")}
++    tree = run.run_git(root, ["rev-parse", f"{head}^{{tree}}"], check=True).stdout.strip()
++    summary = {key: verification.get(key) for key in ("exit_code", "tests_executed", "passed", "code")}
++    attempt.update(
++        status="failed",
++        reason="verification_failed",
++        verification=summary,
++        error_hash=run._digest({"reason": "verification_failed", "tree": tree, **summary}),
++    )
++    return None
++
++
++def _driver_prompt(state, task, attempts):
++    claim = state["claim"]
++    parts = [
++        f"Goal: {state['plan']['goal']}",
++        f"Task {task['id']}: {task['prompt']}",
++        f"Commit your change on the current branch as one commit whose parent is {state['integrated_sha']} "
++        f"and whose message ends with the trailer `LCB-Wave: {claim['token']}`; amend it on a retry. "
++        f"Verification: {json.dumps(task['verify'])}.",
++    ]
++    if task.get("readonly_paths"):
++        parts.append("Do not change these paths: " + ", ".join(task["readonly_paths"]))
++    if attempts and attempts[-1].get("verification"):
++        parts.append("The previous attempt failed: " + json.dumps(attempts[-1]["verification"]))
++    return "\n\n".join(parts)
++
++
+ def _receive(server, root, attempt, deadline):
+     host = opencode.OpenCode(server, deadline)
+     last_error = "wait_timeout"
+@@ -104,8 +151,10 @@ def _drive(args, root, lock_fd):
+         result = run.transition(status_args)
+         state = result["run"]
+         plan = state["plan"]
+-        if "opencode" not in plan:
+-            raise LcbError("The run plan has no OpenCode host.", EXIT_CLI_ERROR, code="no_opencode_host")
++        if "opencode" not in plan and "driver" not in plan:
++            raise LcbError("The run plan has no OpenCode host or driver.", EXIT_CLI_ERROR, code="no_opencode_host")
++        driven = "driver" in plan
++        resume_args.worker = driver_adapters.worker_name(plan)
+         step = result["next"]
+         action = step["action"]
+         result["remaining_tasks"] = [t["id"] for t in plan["tasks"] if t["id"] not in state["completed"]]
+@@ -116,7 +165,7 @@ def _drive(args, root, lock_fd):
+         if action == "dispatch" and time.monotonic() >= deadline:
+             result.update(ok=False, reason="wait_timeout")
+             state["claim"]["attempts"][-1]["last_wait"] = result["reason"]
+-            run._save(root, ref, old, state, state["branch"], state["integrated_sha"])
++            run._save(root, ref, old, state, state["branch"], run.head_sha(root) if driven else state["integrated_sha"])
+             return result
+         if action == "claim":
+             resume_args.token = None
+@@ -124,7 +173,44 @@ def _drive(args, root, lock_fd):
+             continue
+         task = next(t for t in plan["tasks"] if t["id"] == step["task"])
+         attempts = state["claim"].setdefault("attempts", [])
+-        if action == "prepare":
++        if action == "prepare" and driven:
++            attempts.append(
++                {
++                    "status": "pending",
++                    "session": "proc_" + uuid.uuid4().hex,
++                    "message": "msg_" + uuid.uuid4().hex,
++                    "prompt": _driver_prompt(state, task, attempts),
++                }
++            )
++        elif action == "dispatch" and driven:
++            attempt = attempts[-1]
++            worker = driver_adapters.for_plan(plan)
++            worker.start(root, attempt, {"LCB_RUN_ID": args.id, "LCB_WAVE_TASK": task["id"],
++                                         "LCB_WAVE_TOKEN": state["claim"]["token"],
++                                         "LCB_WAVE_BASE": state["integrated_sha"] or ""})
++            outcome, data = worker.poll(deadline)
++            if outcome == "pending":
++                attempt["last_wait"] = data["reason"]
++                result.update(ok=False, reason=data["reason"])
++                run._save(root, ref, old, state, state["branch"], run.head_sha(root) if driven else state["integrated_sha"])
++                return result
++            attempt.update(status=outcome, **data)
++        elif action == "commit" and driven:
++            # The worker answered without committing a wave: an empty diff, one failure identity per base tree.
++            tip = state["integrated_sha"]
++            tree = run.run_git(root, ["rev-parse", f"{tip}^{{tree}}"], check=True).stdout.strip() if tip else None
++            attempts[-1].update(status="failed", reason="empty_diff",
++                                error_hash=run._digest({"reason": "empty_diff", "tree": tree}))
++        elif action in ("verify", "integrate") and driven:
++            run.require_readonly_untouched(root, state, run.head_sha(root))
++            receipt = _verify_wave(root, task, attempts[-1], result["next"].get("commit") or run.head_sha(root),
++                                   lock_fd)
++            if receipt is not None:
++                resume_args.token = state["claim"]["token"]
++                if run.transition(resume_args, host_receipt=None)["next"]["action"] == "verify":
++                    raise run._host_verification_failed(task["id"], receipt)
++                continue
++        elif action == "prepare":
+             message = (
+                 build.prompt(root, state, task, attempts)
+                 if plan["mode"] == "build"
+@@ -149,7 +235,9 @@ def _drive(args, root, lock_fd):
+                     "packet_only": host.get("packet_only"),
+                     "packet_variant": host.get("packet_variant"),
+                 }
+-                outcome, data = _receive(plan["opencode"]["server"], root, dispatch, deadline)
++                worker = driver_adapters.for_plan(plan)
++                worker.start(root, dispatch)
++                outcome, data = worker.poll(deadline)
+             except opencode.HostError as exc:
+                 outcome, data = "blocked", {"reason": str(exc)}
+                 if exc.error is not None:
+@@ -157,14 +245,14 @@ def _drive(args, root, lock_fd):
+             if outcome == "pending":
+                 attempt["last_wait"] = data["reason"]
+                 result.update(ok=False, reason=data["reason"])
+-                run._save(root, ref, old, state, state["branch"], state["integrated_sha"])
++                run._save(root, ref, old, state, state["branch"], run.head_sha(root) if driven else state["integrated_sha"])
+                 return result
+             attempt.update(status=outcome, **data)
+         elif action == "check_candidate":
+             build.check_candidate(root, state, task["id"])
+         elif action == "land":
+             build.land(root, state)
+-            run._save(root, ref, old, state, state["branch"], state["integrated_sha"])
++            run._save(root, ref, old, state, state["branch"], run.head_sha(root) if driven else state["integrated_sha"])
+             crash_point("opencode-after-integration")
+             continue
+         elif action in ("verify", "integrate"):
+@@ -181,9 +269,11 @@ def _drive(args, root, lock_fd):
+         last = attempts[-1]
+         if last["status"] in ("rejected", "needs_input", "blocked"):
+             state["stop_reason"] = last["reason"]
+-        elif last["status"] == "failed" and len(attempts) >= plan["opencode"]["max_attempts"]:
++        elif driver_adapters.stalled(attempts, plan.get("no_progress_rounds")):
++            state["stop_reason"] = "no_progress"
++        elif last["status"] == "failed" and len(attempts) >= driver_adapters.max_attempts(plan):
+             state["stop_reason"] = "host_budget_exhausted"
+-        run._save(root, ref, old, state, state["branch"], state["integrated_sha"])
++        run._save(root, ref, old, state, state["branch"], run.head_sha(root) if driven else state["integrated_sha"])
+ 
+ 
+ def drive(args):
+diff --git a/scripts/lib/driver_adapters.py b/scripts/lib/driver_adapters.py
+new file mode 100644
+index 0000000..cb4a883
+--- /dev/null
++++ b/scripts/lib/driver_adapters.py
+@@ -0,0 +1,179 @@
++"""Worker drivers for `run drive` (P11.U6): one start / poll / cancel interface over OpenCode 2.4 HTTP, the Claude
++CLI and the Antigravity CLI, plus the deterministic no-progress (stall) rule and per-wave read-only paths.
++
++Every driver feeds the same per-worktree compare-and-swap journal (`refs/worktree/lcb-runs/<id>`, `run.py`); a wave
++is integrated only through `run resume`'s own host verification (`host_verify`), whatever produced it."""
++
++from __future__ import annotations
++
++import hashlib
++import json
++import os
++import shutil
++import signal
++import subprocess
++import time
++from pathlib import Path
++
++from .git_ops import EXIT_POLICY_FAIL, LcbError, run_git
++
++SUBPROCESS_KINDS = {"claude-cli": "claude-cli", "antigravity-cli": "antigravity-cli"}
++KINDS = ("opencode-http", *SUBPROCESS_KINDS)
++_OUTPUT_TAIL = 2000
++
++
++def kind(plan: dict) -> str | None:
++    if "opencode" in plan:
++        return "opencode-http"
++    return plan["driver"]["kind"] if "driver" in plan else None
++
++
++def worker_name(plan: dict) -> str | None:
++    """The claim's worker for a hosted plan, or None for a manual one."""
++    from .opencode import WORKER
++
++    found = kind(plan)
++    if found == "opencode-http":
++        return WORKER
++    return SUBPROCESS_KINDS.get(found) if found else None
++
++
++def valid_driver(value) -> bool:
++    return (
++        isinstance(value, dict)
++        and value.keys() == {"kind", "command", "max_attempts"}
++        and value["kind"] in SUBPROCESS_KINDS
++        and isinstance(value["command"], list)
++        and bool(value["command"])
++        and all(isinstance(arg, str) and arg and "\0" not in arg for arg in value["command"])
++        and type(value["max_attempts"]) is int
++        and 1 <= value["max_attempts"] <= 20
++    )
++
++
++def max_attempts(plan: dict) -> int:
++    return (plan.get("opencode") or plan.get("driver"))["max_attempts"]
++
++
++def _digest(value) -> str:
++    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
++
++
++def failure_hash(attempt: dict) -> str | None:
++    """The failure identity of a failed attempt: its stored `error_hash`, else its reason and error."""
++    if attempt.get("status") != "failed":
++        return None
++    return attempt.get("error_hash") or _digest({"reason": attempt.get("reason"), "error": attempt.get("error")})
++
++
++def stalled(attempts: list, rounds) -> bool:
++    """True when the last `rounds` attempts all failed with one failure identity (same error or an empty diff)."""
++    if type(rounds) is not int or rounds < 1 or len(attempts) < rounds:
++        return False
++    hashes = {failure_hash(attempt) for attempt in attempts[-rounds:]}
++    return len(hashes) == 1 and None not in hashes
++
++
++def readonly_violations(root: Path, base: str | None, head: str, globs: list[str]) -> list[str]:
++    """Paths changed between `base` and `head` (both sides of a rename) that match a wave's `readonly_paths`."""
++    from .triage import _matches_glob
++
++    if not globs:
++        return []
++    if base is None:
++        listed = run_git(root, ["ls-tree", "-r", "--name-only", "-z", head], check=True).stdout
++    else:
++        listed = run_git(root, ["diff", "--no-renames", "--name-only", "-z", base, head], check=True).stdout
++    return sorted({p for p in listed.split("\0") if p and any(_matches_glob(p, g) for g in globs)})
++
++
++def readonly_error(task: str, paths: list[str]) -> LcbError:
++    return LcbError(
++        f"Wave {task} changed read-only paths {', '.join(paths)}; lcb did not verify or integrate it and the "
++        "journal is unchanged. Next: drop those changes from the wave's commit, then `run resume` again.",
++        EXIT_POLICY_FAIL,
++        code="readonly_path_modified",
++        details={"task": task, "paths": paths},
++    )
++
++
++class SubprocessDriver:
++    """A CLI worker (Claude CLI, Antigravity CLI) run in the run's worktree with the prompt on stdin."""
++
++    def __init__(self, plan: dict):
++        self.kind = plan["driver"]["kind"]
++        self.command = list(plan["driver"]["command"])
++        self.proc: subprocess.Popen | None = None
++
++    def start(self, root: Path, attempt: dict, env_extra: dict[str, str]) -> None:
++        exe = shutil.which(self.command[0])
++        if exe is None:
++            raise LcbError(f"The {self.kind} driver needs `{self.command[0]}` on PATH.", EXIT_POLICY_FAIL,
++                           code="driver_unavailable", details={"kind": self.kind, "command": self.command})
++        env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "LCB_"))}
++        env.update(env_extra)
++        self.proc = subprocess.Popen(
++            [exe, *self.command[1:]],
++            cwd=root,
++            env=env,
++            stdin=subprocess.PIPE,
++            stdout=subprocess.PIPE,
++            stderr=subprocess.STDOUT,
++            start_new_session=True,
++        )
++        assert self.proc.stdin is not None
++        try:
++            self.proc.stdin.write(attempt["prompt"].encode("utf-8"))
++            self.proc.stdin.close()
++        except BrokenPipeError:
++            pass
++
++    def poll(self, deadline: float) -> tuple[str, dict]:
++        assert self.proc is not None
++        try:
++            out, _ = self.proc.communicate(timeout=max(0.0, deadline - time.monotonic()))
++        except subprocess.TimeoutExpired:
++            self.cancel()
++            return "pending", {"reason": "wait_timeout"}
++        text = out.decode("utf-8", "replace")[-_OUTPUT_TAIL:]
++        return "answered", {"exit_code": self.proc.returncode, "text": text}
++
++    def cancel(self) -> None:
++        if self.proc is not None and self.proc.poll() is None:
++            try:
++                os.killpg(self.proc.pid, signal.SIGKILL)
++            except ProcessLookupError:
++                pass
++            self.proc.wait()
++
++
++class OpenCodeDriver:
++    """OpenCode 2.4 HTTP (`opencode.py`), unchanged: one immutable prompt per session, observed until idle."""
++
++    kind = "opencode-http"
++
++    def __init__(self, plan: dict):
++        self.server = plan["opencode"]["server"]
++        self.root: Path | None = None
++        self.attempt: dict | None = None
++
++    def start(self, root: Path, attempt: dict, env_extra: dict[str, str] | None = None) -> None:
++        self.root, self.attempt = root, attempt
++
++    def poll(self, deadline: float) -> tuple[str, dict]:
++        from .coordinator import _receive
++
++        assert self.root is not None and self.attempt is not None
++        return _receive(self.server, self.root, self.attempt, deadline)
++
++    def cancel(self) -> None:
++        """The session keeps its single turn; a later `run drive` observes it again instead of resubmitting."""
++
++
++def for_plan(plan: dict):
++    found = kind(plan)
++    if found == "opencode-http":
++        return OpenCodeDriver(plan)
++    if found in SUBPROCESS_KINDS:
++        return SubprocessDriver(plan)
++    raise LcbError("The run plan has no driver.", EXIT_POLICY_FAIL, code="no_opencode_host")
+diff --git a/scripts/lib/run.py b/scripts/lib/run.py
+index 7af8046..edf0c7a 100644
+--- a/scripts/lib/run.py
++++ b/scripts/lib/run.py
+@@ -13,7 +13,7 @@ from graphlib import CycleError, TopologicalSorter
+ from pathlib import Path
+ from typing import Any
+ 
+-from . import opencode, schema_check
++from . import driver_adapters, opencode, schema_check
+ from .git_ops import (
+     EXIT_CLI_ERROR,
+     EXIT_OK,
+@@ -96,7 +96,7 @@ def next_command(root: Path, run_id: str, state: dict, step: dict, worker: str |
+     if prefix is None:
+         return None
+     action = step["action"]
+-    if "opencode" in state["plan"]:
++    if "opencode" in state["plan"] or "driver" in state["plan"]:
+         # Wins over the manual rules: a hosted verification needs the saved reply on stdin.
+         return drive_command(root, run_id) if action in HOSTED_ACTIONS else None
+     if action == "claim" and worker:
+@@ -118,8 +118,17 @@ def _validate_plan(plan):
+     def invalid(message: str):
+         return LcbError(message, EXIT_CLI_ERROR, code="invalid_run_plan")
+ 
+-    if not isinstance(plan, dict) or plan.keys() - {"goal", "mode", "tasks", "budget", "opencode"}:
++    optional = {"budget", "opencode", "driver", "no_progress_rounds", "max_open_waves"}
++    if not isinstance(plan, dict) or plan.keys() - {"goal", "mode", "tasks", *optional}:
+         raise invalid("Expected an object with goal, mode, tasks and optional budget.")
++    for limit in ("no_progress_rounds", "max_open_waves"):
++        if limit in plan and (type(plan[limit]) is not int or plan[limit] < 1):
++            raise invalid(f"{limit} must be a positive integer.")
++    if "driver" in plan and (
++        "opencode" in plan or plan.get("mode") != "build" or not driver_adapters.valid_driver(plan["driver"])
++    ):
++        raise invalid("A driver plan builds with one driver: kind claude-cli or antigravity-cli, a nonempty "
++                      "command argv and max_attempts from 1 to 20.")
+     if plan.get("mode") not in ("build", "review") or not isinstance(plan.get("goal"), str) or not plan["goal"].strip():
+         raise invalid("Supply a goal and mode build or review.")
+     if "opencode" in plan:
+@@ -145,8 +154,9 @@ def _validate_plan(plan):
+     tasks = plan.get("tasks")
+     if not isinstance(tasks, list) or not tasks:
+         raise invalid("Supply at least one task.")
+-    fields = {"id", "depends_on", "verify"}
+-    if "opencode" in plan:
++    fields = {"id", "depends_on", "verify", "readonly_paths"}
++    hosted = "opencode" in plan or "driver" in plan
++    if hosted:
+         fields.add("prompt")
+     dependencies = {}
+     for task in tasks:
+@@ -155,8 +165,12 @@ def _validate_plan(plan):
+         name = task.get("id")
+         if not isinstance(name, str) or not ID.fullmatch(name) or name in dependencies:
+             raise invalid("Task IDs must be unique identifiers of at most 64 characters.")
+-        if "opencode" in plan and (not isinstance(task.get("prompt"), str) or not task["prompt"].strip()):
+-            raise invalid(f"Supply an OpenCode prompt for {name}.")
++        if hosted and (not isinstance(task.get("prompt"), str) or not task["prompt"].strip()):
++            raise invalid(f"Supply a prompt for {name}.")
++        readonly = task.get("readonly_paths", [])
++        if not isinstance(readonly, list) or not all(isinstance(g, str) and g.strip() and "\0" not in g
++                                                     for g in readonly):
++            raise invalid(f"readonly_paths of {name} must be a list of nonempty globs.")
+         deps = task.setdefault("depends_on", [])
+         if not isinstance(deps, list) or not all(isinstance(dep, str) for dep in deps) or len(set(deps)) != len(deps):
+             raise invalid(f"Invalid dependencies for {name}.")
+@@ -351,7 +365,8 @@ def _next(root, state, head, branch, tree, receipt=None):
+             return {"action": "stop", "reason": "unapproved_delivery"}
+         if not (claim and head and plan["mode"] == "build" and _commit_matches(root, head, tip, claim["token"])):
+             return {"action": "stop", "reason": "head_diverged"}
+-    if not hosted_build and claim and plan["mode"] == "build" and head == tip:
++    driven = "driver" in plan
++    if not hosted_build and not driven and claim and plan["mode"] == "build" and head == tip:
+         return {"action": "commit", "task": claim["task"], "trailer": f"LCB-Wave: {claim['token']}"}
+ 
+     # Never accept a receipt for a working overlay as proof of a committed result.
+@@ -381,18 +396,23 @@ def _next(root, state, head, branch, tree, receipt=None):
+ 
+     task = next(task for task in plan["tasks"] if task["id"] == claim["task"])
+     attempts = claim.get("attempts", [])
+-    if "opencode" in plan:
++    if "opencode" in plan or driven:
+         last = attempts[-1] if attempts else {}
++        if driver_adapters.stalled(attempts, plan.get("no_progress_rounds")):
++            return {"action": "stop", "reason": "no_progress", "task": task["id"],
++                    "rounds": plan["no_progress_rounds"]}
+         if last.get("status") in ("rejected", "needs_input", "blocked"):
+             return {"action": "stop", "reason": last["reason"], "task": task["id"]}
+         if not last or last["status"] == "failed":
+-            if len(attempts) >= plan["opencode"]["max_attempts"]:
++            if len(attempts) >= driver_adapters.max_attempts(plan):
+                 return {"action": "stop", "reason": "host_budget_exhausted", "task": task["id"]}
+             return {"action": "prepare", "task": task["id"]}
+         if last["status"] == "pending":
+             return {"action": "dispatch", "task": task["id"]}
+         if hosted_build:
+             return {"action": "land" if claim.get("candidate") else "check_candidate", "task": task["id"]}
++        if driven and head == tip:
++            return {"action": "commit", "task": claim["task"], "trailer": f"LCB-Wave: {claim['token']}"}
+     receipt, digest = (receipt, receipt_digest(receipt)) if receipt is not None else _receipt(root)
+     if (
+         not receipt
+@@ -437,6 +457,55 @@ def _next(root, state, head, branch, tree, receipt=None):
+     }
+ 
+ 
++def require_readonly_untouched(root: Path, state: dict, head: str) -> None:
++    """Refuse a wave commit that changes its task's `readonly_paths`, before anything verifies or integrates it."""
++    task = next(t for t in state["plan"]["tasks"] if t["id"] == state["claim"]["task"])
++    readonly = driver_adapters.readonly_violations(root, state["integrated_sha"], head, task.get("readonly_paths", []))
++    if readonly:
++        raise driver_adapters.readonly_error(task["id"], readonly)
++
++
++def _open_waves(root: Path, run_id: str) -> list[str]:
++    """Runs, in this worktree and every linked worktree, other than `run_id` here, that hold an unintegrated claim.
++    A checkpoint lcb cannot read counts as open (fail closed)."""
++    found = []
++    roots = [Path(line[9:]) for line in run_git(root, ["worktree", "list", "--porcelain"], check=True).stdout.splitlines()
++             if line.startswith("worktree ")]
++    here = root.resolve()
++    for wt in roots:
++        if not wt.is_dir():
++            continue
++        refs = run_git(wt, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/worktree/lcb-runs/"])
++        for line in refs.stdout.splitlines():
++            name, _, commit = line.partition(" ")
++            run_id_other = name.rsplit("/", 1)[-1]
++            if wt.resolve() == here and run_id_other == run_id:
++                continue
++            blob = run_git(wt, ["cat-file", "blob", f"{commit}:state.json"], binary_output=True)
++            try:
++                open_claim = blob.returncode != 0 or json.loads(blob.stdout).get("claim") is not None
++            except (ValueError, AttributeError):
++                open_claim = True
++            if open_claim:
++                found.append(f"{wt}:{run_id_other}")
++    return sorted(found)
++
++
++def _require_wave_slot(root: Path, run_id: str, plan: dict) -> None:
++    limit = plan.get("max_open_waves")
++    if limit is None:
++        return
++    open_waves = _open_waves(root, run_id)
++    if len(open_waves) >= limit:
++        raise LcbError(
++            f"{len(open_waves)} wave(s) are already open and this plan allows at most {limit}; lcb claimed nothing "
++            "and the journal is unchanged. Next: integrate or stop an open wave, then `run resume` again.",
++            EXIT_POLICY_FAIL,
++            code="max_open_waves_reached",
++            details={"max_open_waves": limit, "open_waves": open_waves},
++        )
++
++
+ def _verify_on_host(root: Path, state: dict, step: dict, ref: str, retry: str | None, hosted: bool) -> dict:
+     """Run the task's pinned verification in lcb's own namespace and return its receipt (P8.U2). A journal this
+     process cannot write is refused first, so nothing runs for a write that would be denied."""
+@@ -466,7 +535,7 @@ def _status(step: dict, state: dict) -> str:
+         return "accepted"
+     if step["action"] != "stop":
+         return "running"
+-    if step["reason"] not in ("budget_exhausted", "host_budget_exhausted", "reply_rejected"):
++    if step["reason"] not in ("budget_exhausted", "host_budget_exhausted", "reply_rejected", "no_progress"):
+         return "waiting_for_input"
+     return "partial" if state["completed"] else "failed"
+ 
+@@ -533,14 +602,18 @@ def transition(args: argparse.Namespace, *, plan_data=None, host_receipt=None):
+             retry = f"{prefix} run resume --id {shlex.quote(args.id)}"
+         claim = state["claim"]
+         token = args.token
++        if claim and head and head != state["integrated_sha"] and token == claim["token"]:
++            require_readonly_untouched(root, state, head)
+         if token and any(wave["token"] == token for wave in state["completed"].values()):
+             event = "already_integrated"
+         elif token and (not claim or claim["token"] != token):
+             raise _error("unknown_claim", "The token does not identify the active or a completed wave.")
+         elif step["action"] == "claim" and args.worker:
+-            if "opencode" in state["plan"] and args.worker != opencode.WORKER:
+-                raise _error("wrong_worker", f"An OpenCode run is driven by `run drive --id {args.id}`, "
++            hosted_worker = driver_adapters.worker_name(state["plan"])
++            if hosted_worker is not None and args.worker != hosted_worker:
++                raise _error("wrong_worker", f"A driven run is driven by `run drive --id {args.id}`, "
+                                              "from a host shell.")
++            _require_wave_slot(root, args.id, state["plan"])
+             state["claim"] = {
+                 "task": step["task"],
+                 "worker": args.worker,

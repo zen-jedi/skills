@@ -1,0 +1,698 @@
+diff --git a/schemas/verify_receipt.schema.json b/schemas/verify_receipt.schema.json
+index af9a736..da70454 100644
+--- a/schemas/verify_receipt.schema.json
++++ b/schemas/verify_receipt.schema.json
+@@ -80,6 +80,11 @@
+       "minimum": 0,
+       "description": "Tests the runner executed. pytest: sum of tests - skipped over the suites of a JUnit report lcb asked for (xfails count as skipped); null for runners lcb does not recognize, and for pytest when the report is missing or unreadable."
+     },
++    "executed_test_files": {
++      "type": ["array", "null"],
++      "items": {"type": "string"},
++      "description": "pytest: sorted repo-relative .py files of the executed (not skipped) cases in lcb's JUnit report; null for other runners and an unreadable report."
++    },
+     "test_report_error": {
+       "type": ["string", "null"],
+       "description": "Why the pytest JUnit report could not be used (missing, malformed); null when it was read or the runner is not pytest. A non-null value means passed is false."
+diff --git a/scripts/lib/README.md b/scripts/lib/README.md
+index 39ee8f3..8831b4c 100644
+--- a/scripts/lib/README.md
++++ b/scripts/lib/README.md
+@@ -21,7 +21,7 @@
+ - **Committed policy (`policy.py`):**
+   - `[scripts/lib/policy.py:read_policy_at]` reads `.lcb-policy.json` from a git ref (never the working tree) via `ls-tree`/`cat-file`, returns `None` when the ref has no policy or `HEAD` is unborn (legacy mode), raises `invalid_base_ref` for any other unresolvable ref and `invalid_policy` (exit 3) for malformed content. `[scripts/lib/policy.py:validate_policy]` is the stdlib mirror of `schemas/policy.schema.json`. `[scripts/lib/policy.py:policy_ref]` picks the active scope's `base_ref`, else `HEAD`. `[scripts/lib/policy.py:protected_write_reason]` denies the policy file itself and `protected_paths` matches (wildcard targets both ways; directory targets via their tracked files). `[scripts/lib/policy.py:relative_target_may_hit]` and `[scripts/lib/policy.py:inline_write_regex]` cover shell writes after a dynamic `cd` and inline-script writes (`open(..., 'w')`, `writeFileSync`, `Path(...).write_text`).
+   - **Oracle from policy (`policy.py`, `guard.py`, `junit.py`, `triage.py`):** `[scripts/lib/policy.py:require_verify_command]` raises `verify_command_not_allowed` (exit 3) unless the argv (or `shlex`-split string) starts with one of the policy's `verify_commands` prefixes token for token (`[scripts/lib/policy.py:verify_command_allowed]`); without a policy every command is allowed. `[scripts/lib/guard.py:_handle_verify]` checks before running anything and writes no receipt on refusal; the policy comes from `[scripts/lib/policy.py:policy_ref]` of the active scope. `[scripts/lib/triage.py:_handle_triage]` checks the effective `verification_cmd` (given or carried over) against the policies at the new scope's `base_ref` and at `HEAD`, `--dry-run` included. With or without a policy, `[scripts/lib/junit.py:is_pytest_command]` recognizes `pytest`, `py.test` and `<python> [-flags] -m pytest`, each also under `uv run [uv options] [--]`, and `uv run [uv options] -m pytest` (`[scripts/lib/junit.py:uv_run_command]` skips known uv options; an option it does not know, `--script`, `uvx`, `tox` and other wrappers are not recognised); `[scripts/lib/guard.py:_handle_verify]` puts `--junitxml=<path>` (`[scripts/lib/junit.py:report_args]`) into the pytest part of the argv with `[scripts/lib/junit.py:with_pytest_flags]` (after the command's own options, before a `--` that ends pytest's options, never among uv's) for a fresh file from `[scripts/lib/junit.py:fresh_report_path]` (a new temp directory outside the repository, removed afterwards; `TMPDIR` inside the repo exits 2 with `invalid_tmpdir`) and records `[scripts/lib/junit.py:executed_tests]` (sum of `tests - skipped` over all suites; pytest reports every xfail as skipped) as the receipt's `tests_executed`. Stdout is not read for the count, so a printed fake summary line changes nothing. A missing or unparsable report (`-p no:junitxml`, deleted or rewritten at exit; reports containing a DTD are refused) gives `tests_executed: null`, `test_report_error`, `passed: false` and exit 3. A pytest run that exits 0 with 0 executed tests or without a usable report exits 3 with `empty_oracle`. The receipt's `cmd` is the argv as given, without lcb's flag. `[scripts/lib/junit.py:is_unittest_command]` recognizes `<python> [-flags] -m unittest ...` (any interpreter path, also under `uv run`) and `uv run -m unittest`; for those `[scripts/lib/junit.py:unittest_tests_ran]` computes `tests_executed` as the minimum `Ran N tests` count minus the maximum `skipped=` and `expected failures=` values on stdout/stderr, floored at 0 (`null` without a `Ran` line), so a real `Ran 0` beats a fake nonzero line. A unittest run exiting 0 with 0 executed tests or no summary line fails with `empty_oracle` (exit 3, `passed: false`) in `verify` and `verify_failed` under `--run-verify`. This is a best-effort, fail-closed check, not a count the run cannot forge (unlike pytest's lcb-owned JUnit report): code in the run can still hide the real summary and print a fake one with a nonzero count, and that count reaches the receipt, run's `completed[].verification` and ci's `tests_executed`. Other runners record `tests_executed: null`. Under a policy `verify` sets `PYTEST_ADDOPTS`/`PYTEST_PLUGINS` empty in the command's environment (empty, not removed: `uv run` fills unset variables from `--env-file`/`UV_ENV_FILE`) and lists those that were set in the receipt's `env_removed`.
+-  - **CI mode enforces the policy (`guard.py`, `ci_guard.py`, `junit.py`):** in `ci` mode `[scripts/lib/guard.py:_handle_guard]` runs the scope/cap report and then `[scripts/lib/ci_guard.py:_evaluate_ci_policy]`. `[scripts/lib/ci_guard.py:_ci_base]` takes the policy from `--base-ref` (else `HEAD~1`; no base is legacy mode) and adds `base_ref_not_ancestor` when that commit is not an ancestor of `HEAD`. `[scripts/lib/ci_guard.py:_ci_changed_paths]` lists paths with plumbing `diff-tree -r --no-renames` (ignores `diff.*` config; a rename names both sides; deletions, mode-only changes and file-to-symlink swaps are listed) plus uncommitted tracked edits (untracked leftovers are not changes), and `[scripts/lib/ci_guard.py:_ci_policy_violations]` reports `policy_modified`, `locked_test_modified` and `protected_path_modified` against the base policy. `[scripts/lib/approval.py:apply_ci_approval]` then adds `approval_request` (`id`, `message`) when `policy_modified`, `protected_path_modified` or `weakened_test` is reported; the id (`[scripts/lib/approval.py:ci_approval_id]`) hashes the resolved base commit and each affected path's `HEAD` entry (`[scripts/lib/approval.py:head_entries]`) or `deleted`, so any base, content, mode, or symlink change needs a new signature. `[scripts/lib/approval.py:find_ci_approval]` checks every annotated tag under `refs/tags` whose subject carries the id with `verify_approval` against the base policy's `approvers` (never the change's own policy); the first valid tag drops those three codes under `approval`, failing tags are listed in `approval_rejected`, and no tag waives anything while an approvable path has uncommitted changes. Tags are read before the first `ci_commands` entry. `--run-verify` (ci only, else exit 2 `invalid_argument`) replaces the local receipt check when the base has a policy: `[scripts/lib/ci_guard.py:_run_ci_commands]` runs every `ci_commands` entry with `PYTEST_ADDOPTS`/`PYTEST_PLUGINS` empty and puts `[scripts/lib/junit.py:ci_report_args]` into the pytest part of pytest runs (`[scripts/lib/junit.py:with_pytest_flags]`, `uv run` included) (fresh JUnit report, `junit_family=xunit1`, empty `--junit-prefix`, `--rootdir=<repo>`, `-p lcb_ci_probe_<random>`; after the command's own options, so config `addopts` cannot override them). A non-zero exit, an unusable report or zero executed tests (pytest, or unittest's summary line) is `verify_failed`. `[scripts/lib/ci_guard.py:_expected_locked_tests]` collects base tests with `ast` (`[scripts/lib/ci_guard.py:_static_tests]`, excluding fixtures and `__test__ = False`) for base files matching `locked_tests` and the base pytest config (`[scripts/lib/junit.py:base_pytest_patterns]`, `[scripts/lib/junit.py:pytest_file_matches]`, `[scripts/lib/junit.py:pytest_name_matches]`; a config it cannot read is `locked_tests_not_run` with `path: null`); a file with none listed (unparsable, a symlink, unittest classes not named `Test*`, inherited or assigned tests) is still checked and needs one executed test from it (`[scripts/lib/ci_guard.py:_executed_in_file]`, `[scripts/lib/junit.py:split_node_id]`), unless the base copy sets module-level `__test__ = False` (`[scripts/lib/ci_guard.py:_module_disables_collection]`). All git reads finish before the first `ci_commands` entry runs and no git call follows it; every git call the guard makes runs with `GIT_NO_REPLACE_OBJECTS=1`, which `ci_commands` do not inherit. The nonce-guarded probe (`[scripts/lib/junit.py:write_probe]`, random module name from a temp dir on `PYTHONPATH`, so no module in the change can shadow it; a `conftest.py`, test module or `-p` plugin from the change runs in the same process and can still find and imitate it) records reported and executed node ids (`[scripts/lib/junit.py:read_probe]` rejects output without the nonce); node ids come from pytest's reports, which the stock `record_xml_attribute` fixture cannot rewrite the way it rewrites JUnit `file`/`classname`/`name`. `[scripts/lib/ci_guard.py:_locked_test_violations]` reports `locked_tests_not_run` (with `missing_tests`) for a locked file when any of its tests never reached a report (deselected), when none ran per both the probe and the JUnit report (`[scripts/lib/junit.py:case_is_test]`), or when the probe left no output (`python -I/-E` ignores `PYTHONPATH`; use `-P`). A policy with `locked_tests` and no pytest `ci_commands` entry is `locked_tests_not_run` too. The report adds `policy_ref`, `ci_commands` (per-command `exit_code`, `tests_executed`) and `tests_executed`; legacy repos report `ci_commands: {skipped: no_policy}`.
++  - **CI mode enforces the policy (`guard.py`, `ci_guard.py`, `junit.py`):** in `ci` mode `[scripts/lib/guard.py:_handle_guard]` runs the scope/cap report and then `[scripts/lib/ci_guard.py:_evaluate_ci_policy]`. `[scripts/lib/ci_guard.py:_ci_base]` takes the policy from `--base-ref` (else `HEAD~1`; no base is legacy mode) and adds `base_ref_not_ancestor` when that commit is not an ancestor of `HEAD`. `[scripts/lib/ci_guard.py:_ci_changed_paths]` lists paths with plumbing `diff-tree -r --no-renames` (ignores `diff.*` config; a rename names both sides; deletions, mode-only changes and file-to-symlink swaps are listed) plus uncommitted tracked edits (untracked leftovers are not changes), and `[scripts/lib/ci_guard.py:_ci_policy_violations]` reports `policy_modified`, `locked_test_modified` and `protected_path_modified` against the base policy. `[scripts/lib/approval.py:apply_ci_approval]` then adds `approval_request` (`id`, `message`) when `policy_modified`, `protected_path_modified` or `weakened_test` is reported; the id (`[scripts/lib/approval.py:ci_approval_id]`) hashes the resolved base commit and each affected path's `HEAD` entry (`[scripts/lib/approval.py:head_entries]`) or `deleted`, so any base, content, mode, or symlink change needs a new signature. `[scripts/lib/approval.py:find_ci_approval]` checks every annotated tag under `refs/tags` whose subject carries the id with `verify_approval` against the base policy's `approvers` (never the change's own policy); the first valid tag drops those three codes under `approval`, failing tags are listed in `approval_rejected`, and no tag waives anything while an approvable path has uncommitted changes. Tags are read before the first `ci_commands` entry. `--run-verify` (ci only, else exit 2 `invalid_argument`) replaces the local receipt check when the base has a policy: `[scripts/lib/ci_guard.py:_run_ci_commands]` runs every `ci_commands` entry with `PYTEST_ADDOPTS`/`PYTEST_PLUGINS` empty and puts `[scripts/lib/junit.py:ci_report_args]` into the pytest part of pytest runs (`[scripts/lib/junit.py:with_pytest_flags]`, `uv run` included) (fresh JUnit report, `junit_family=xunit1`, empty `--junit-prefix`, `--rootdir=<repo>`, `-p lcb_ci_probe_<random>`; after the command's own options, so config `addopts` cannot override them). A non-zero exit, an unusable report or zero executed tests (pytest, or unittest's summary line) is `verify_failed`. `[scripts/lib/ci_guard.py:_expected_locked_tests]` collects base tests with `ast` (`[scripts/lib/ci_guard.py:_static_tests]`, excluding fixtures and `__test__ = False`) for base files matching `locked_tests` and the base pytest config (`[scripts/lib/junit.py:base_pytest_patterns]`, `[scripts/lib/junit.py:pytest_file_matches]`, `[scripts/lib/junit.py:pytest_name_matches]`; a config it cannot read is `locked_tests_not_run` with `path: null`); a file with none listed (unparsable, a symlink, unittest classes not named `Test*`, inherited or assigned tests) still needs one executed test from it (`[scripts/lib/ci_guard.py:_executed_in_file]`, `[scripts/lib/junit.py:split_node_id]`), unless the base copy sets module-level `__test__ = False` (`[scripts/lib/ci_guard.py:_module_disables_collection]`). All git reads finish before the first `ci_commands` entry runs and no git call follows it; every git call the guard makes runs with `GIT_NO_REPLACE_OBJECTS=1`, which `ci_commands` do not inherit. The nonce-guarded probe (`[scripts/lib/junit.py:write_probe]`, random module name from a temp dir on `PYTHONPATH`, so no module in the change can shadow it; a `conftest.py`, test module or `-p` plugin from the change runs in the same process and can still find and imitate it) records reported and executed node ids (`[scripts/lib/junit.py:read_probe]` rejects output without the nonce); node ids come from pytest's reports, which the stock `record_xml_attribute` fixture cannot rewrite the way it rewrites JUnit `file`/`classname`/`name`. `[scripts/lib/ci_guard.py:_locked_test_violations]` reports `locked_tests_not_run` (`missing_tests`, `not_executed_tests`) for a locked file when any of its tests never reached a report (deselected), when any did not run per both the probe and the JUnit report (`[scripts/lib/junit.py:case_is_test]`), or when the probe left no output (`python -I/-E` ignores `PYTHONPATH`; use `-P`). A policy with `locked_tests` and no pytest `ci_commands` entry is `locked_tests_not_run` too. The report adds `policy_ref`, `ci_commands` (per-command `exit_code`, `tests_executed`) and `tests_executed`; legacy repos report `ci_commands: {skipped: no_policy}`.
+   - **Weakened tests (`weakened_tests.py`, `guard.py`, `ci_guard.py`, `approval.py`):** `guard` compares each test function of a changed Python test file with its copy at the base and reports `weakened_test` when the test was deleted, has fewer checks, has a trivially true check in place of a real one, or gained a skip or xfail marker. `[scripts/lib/weakened_tests.py:audit_change]` reads only the changed files `is_test_path` accepts: the base copy and the new one (the index for `pre-commit`, `HEAD` for `pre-push`, for `ci` both `HEAD` and `HEAD` with the uncommitted tracked edits from the working tree, the working tree otherwise, named in `test_audit.snapshot`) with one `ls-tree`/`ls-files -s` and one `cat-file --batch`; it counts syntax, not what pytest runs; `[scripts/lib/weakened_tests.py:collect_tests]` lists functions named `test*` at the top level or in a class and counts their checks (`assert`, calls whose name starts with `assert`, `pytest.raises`/`warns`/`deprecated_call`), the trivially true ones (`[scripts/lib/weakened_tests.py:trivially_true]`: a truthy constant expression, a non-empty display without `*`/`**`, or `x is x` with one bare name; and unittest's own methods, called on `self` with their basic signature in a class whose bases are all unittest's `TestCase` (`[scripts/lib/weakened_tests.py:_stock_class]`) when the file does not redefine them (`[scripts/lib/weakened_tests.py:_file_names]`): `assertTrue` of those, `assertFalse` of a falsy constant, and `assertIs` or an equality method in `[scripts/lib/weakened_tests.py:EQUALITY_METHODS]` whose stock implementation passes on two literal arguments (`[scripts/lib/weakened_tests.py:_stock_passes]`); `x == x` is not, since a NaN fails it) and the skip/xfail markers that reach them (module `pytestmark` and skip calls, class decorators and `pytestmark`, the function's decorators and skip calls); `[scripts/lib/weakened_tests.py:compare]` pairs a base test with the same name in the same file, else with a new test of the same body or name (same file first), and calls the rest deleted. Under a scope `[scripts/lib/guard.py:_evaluate_guard]` compares against the scope's `base_ref` and leaves out `locked_test_paths`; in `ci` mode `[scripts/lib/ci_guard.py:_evaluate_ci_policy]` compares against `--base-ref` (else `HEAD~1`), leaves out the base policy's `locked_tests`, and lets a signed `lcb-approve` tag waive `weakened_test` like a protected path (the request also binds the file a weakened test moved to). Other test files, and Python copies that do not parse, are listed in `test_audit.not_checked`. A copy that nests deeper than guard's process can turn into a tree or walk (a `RecursionError`, from `ast.parse` or the walk; the parser's own stack overflow, which `compile()` shares, is a copy that does not parse) stops guard with exit 3 `test_audit_failed` instead of passing unread.
+     Stop replies for `test_audit_failed` (all four adapters exit 0):
+ 
+@@ -35,7 +35,7 @@
+   - **Per-wave file cap in CI (`guard.py`):** Without a scope, `guard --mode ci` caps non-test files per wave. A wave is a commit between the base and `HEAD` with at most one parent and exactly one `LCB-Wave` trailer, whose token is 32 lowercase hex digits and is the only `LCB-Wave` value of no other commit there; commits that share a token this way are not waves. Each path left in the final change counts against the cap of 10 of every wave whose commit changed it, and against one shared cap of 10 when a commit with at most one parent that is not a wave changed it, when it has an uncommitted change, or when no commit with at most one parent changed it; anyone can write the trailer, so this bounds each wave's share of the final change, not the pull request. `[scripts/lib/guard.py:_ci_wave_caps]` reads the range with `[scripts/lib/guard.py:_wave_history]` (one `git log`, then `diff-tree --root` per commit with at most one parent) and counts a path in every group whose commits name it; paths no such commit names (a merge's own change, the base side when `--base-ref` is not an ancestor) and uncommitted changes go to the shared group. A trailer on a merge commit, two trailers on one commit or a malformed or empty token is `invalid_wave_trailer` (with `commit`, `reason`); a well-formed token on two commits, merge commits included, is `wave_token_reused` (with `wave`, `commits`); their files count in the shared group. A `git log` or `diff-tree` that fails is `wave_history_unreadable`, and the whole change then gets one cap. The report adds `waves` (`token`, `commit`, `nontest_count`, `nontest_files`; the shared group last, with `token` and `commit` null). With a scope, one cap still covers the whole diff.
+   - **Fresh bytecode only (`guard.py`, `ci_guard.py`):** `[scripts/lib/guard.py:_handle_verify]` and `[scripts/lib/ci_guard.py:_run_ci_commands]` run each command inside `[scripts/lib/ci_guard.py:_fresh_pycache]`, which sets `PYTHONPYCACHEPREFIX`, `RUFF_CACHE_DIR` and `MYPY_CACHE_DIR` (overriding any inherited value; `[scripts/lib/ci_guard.py:_FRESH_CACHE_DIRS]`) to three new empty directories outside the repository and removes them afterwards, so a planted `.ruff_cache`/`.mypy_cache` entry cannot suppress a finding and no cache is written into the tree (the argv is not inspected, so `uv run ruff ...` gets them too; only a `--cache-dir` in a reviewed `verify_commands`/`ci_commands` entry wins); `[scripts/lib/ci_guard.py:_pycache_argv]` also passes it as `-X pycache_prefix=` right after a `<python>` executable (also under `uv run`, never to a value of uv's `--python`), since `-E`/`-I` ignore the variable. Python then neither reads `.pyc` files from `__pycache__` in the tree (including unchecked-hash ones, which are never compared with their source) nor writes any into it. A temporary directory inside the repository fails with `invalid_tmpdir` for every runner, not only pytest. Python still imports a `.pyc` outside `__pycache__` with no source at all (`pkg/__init__.pyc` shadows `pkg.py`), so `[scripts/lib/ci_guard.py:_sourceless_bytecode]` lists them (walking the work tree, skipping `.git` and virtualenvs with a `pyvenv.cfg`): `verify` then exits 3 with `sourceless_bytecode` before running anything, and CI reports one `sourceless_bytecode` violation per path, found before the first `ci_commands` entry runs. A path that is not UTF-8 is listed as `[scripts/lib/git_ops.py:_display_path]` shows it (`bad\xff.pyc`), so the JSON that reports it can be printed.
+   - `[scripts/lib/triage.py:_require_policy_matches_head]`: a writing `triage` exits 3 with `policy_ref_mismatch` when `--base-ref` carries a different committed policy than `HEAD`, since hooks read the policy from the scope's `base_ref`.
+-  - **Scope lock (`triage.py`, `guard.py`):** with a policy at the active scope's `base_ref`, `[scripts/lib/triage.py:_guarded_active_scope]` makes a writing `triage` exit 3 with `scope_locked` when the scope's lane is `stop_for_human` (or anything but `direct`/`plan`/`wave`, or the scope is unreadable), leaving `.lcb/scope.json` untouched; `--dry-run` is never blocked. In other lanes `[scripts/lib/triage.py:_widening_patterns]` rejects (`scope_widening_blocked`) any new `allowed_paths` pattern that neither equals a current one nor is a glob-free existing file/target matched by a current pattern that is itself a literal or ends in `**` (a literal also covers its subtree, so `src/*` cannot admit `src/newdir`). In those lanes `[scripts/lib/triage.py:_carry_over_scope_fields]` carries over `locked_test_paths`, `max_nontest_files` and `verification_cmd` when omitted (and keeps the pinned `locked_tests_base_ref`), and `[scripts/lib/triage.py:_loosened_fields]` rejects (`scope_widening_blocked`) dropping a locked path, raising the cap, or changing a non-null `verification_cmd`. With a policy, `[scripts/lib/guard.py:_handle_scope_lock_tests]` may add paths but moves `locked_tests_base_ref` only when `[scripts/lib/guard.py:_locked_files_changed_between]` finds every currently locked file byte-identical between the old base (`locked_tests_base_ref`, else `base_ref`) and the new ref; otherwise, or if the old base does not resolve, it exits 3 with `scope_widening_blocked`. Without a policy re-triage and `lock-tests` behave as before. `[scripts/lib/guard.py:_handle_scope_release]` (`scope release`) exits 4 with `approval_required` in a non-releasable lane unless `--approval` verifies, 3 with `release_requires_clean_tree` when tracked files outside `.lcb/` differ from `HEAD`, including edits hidden by `update-index --assume-unchanged`/`--skip-worktree` (`[scripts/lib/guard.py:_hidden_tracked_changes]`; untracked files do not count), else unlinks `.lcb/scope.json` and `.lcb/verify_receipt.json` (never through a symlink) and then the record under `<git-dir>/lcb/`.
++  - **Scope lock (`triage.py`, `guard.py`):** under any active scope, `[scripts/lib/triage.py:_guarded_active_scope]` makes a writing `triage` exit 3 with `scope_locked` when the scope's lane is `stop_for_human` (or anything but `direct`/`plan`/`wave`, or the scope is unreadable), leaving `.lcb/scope.json` untouched; `--dry-run` is never blocked. In other lanes `[scripts/lib/triage.py:_widening_patterns]` rejects (`scope_widening_blocked`) any new `allowed_paths` pattern that neither equals a current one nor is a glob-free existing file/target matched by a current pattern that is itself a literal or ends in `**` (a literal also covers its subtree, so `src/*` cannot admit `src/newdir`). In those lanes `[scripts/lib/triage.py:_carry_over_scope_fields]` carries over `locked_test_paths`, `max_nontest_files` and `verification_cmd` when omitted (and keeps the pinned `locked_tests_base_ref`), and `[scripts/lib/triage.py:_loosened_fields]` rejects (`scope_widening_blocked`) dropping a locked path, raising the cap, or changing a non-null `verification_cmd`. With a scope or policy, `[scripts/lib/guard.py:_handle_scope_lock_tests]` may add paths but moves `locked_tests_base_ref` only when `[scripts/lib/guard.py:_locked_files_changed_between]` finds every currently locked file byte-identical between the old base (`locked_tests_base_ref`, else `base_ref`) and the new ref; otherwise, or if the old base does not resolve, it exits 3 with `scope_widening_blocked`. Without `verification_cmd`, `[scripts/lib/scope_rules.py:oracle_problem]` also requires executed tests covering every locked file. `[scripts/lib/guard.py:_handle_scope_release]` (`scope release`) exits 4 with `approval_required` in a non-releasable lane unless `--approval` verifies, 3 with `release_requires_clean_tree` when tracked files outside `.lcb/` differ from `HEAD`, including edits hidden by `update-index --assume-unchanged`/`--skip-worktree` (`[scripts/lib/guard.py:_hidden_tracked_changes]`; untracked files do not count), else unlinks `.lcb/scope.json` and `.lcb/verify_receipt.json` (never through a symlink), then the record under `<git-dir>/lcb/`.
+   - **Human approval (`approval.py`, `triage.py`, `guard.py`):** `[scripts/lib/approval.py:approval_id]` hashes the scope's resolved `base_ref`, sorted unique targets, and sorted triggered stop criteria so a signature approves that exact stop; a `stop_for_human` triage result carries `approval_request` (`id`, `message` = `lcb-approve <id>`) and the scope records `targets`. `[scripts/lib/approval.py:verify_approval]` raises `approval_invalid` (exit 3) unless the tag (a name, not a ref or option) is an annotated tag whose first message line is `lcb-approve <id>`, carries exactly one SSH signature, and passes `git verify-tag` with the policy's `approvers` written to a temporary allowed-signers file; repo and env git config cannot change the outcome because `gpg.format`, `gpg.ssh.program`, `gpg.ssh.allowedSignersFile` and `gpg.minTrustLevel=fully` are forced with `-c` and `GIT_CONFIG_*` is dropped, and `git`/`ssh-keygen` are resolved from system directories rather than `PATH` (except on Windows), and the output must say `Good "git" signature for`. `triage --approval <tag>` must be based on the current `HEAD` and, when replacing a well-formed `stop_for_human` scope (bypassing `scope_locked`), match that scope's own request (`[scripts/lib/triage.py:_require_current_request]`); it carries over locked/cap/verify fields under `_loosened_fields`, lifts the stop, and records `approval` in the scope; an invalid tag leaves the scope unchanged. `scope release --approval <tag>` verifies against the id recomputed from the scope's `base_ref`, `targets` and `stop_criteria_triggered` (`[scripts/lib/approval.py:scope_request_id]`; a scope without the field counts as none) and still requires a clean tracked tree. In hooks, `[scripts/lib/guard.py:_approved_protected_write]` lets a write to a `protected_paths` file through only when the path is exactly one of the approved targets (never `.lcb-policy.json`) and `[scripts/lib/approval.py:approved_targets]` re-verifies the tag on that decision, so deleting or moving the tag, or editing the scope's `base_ref`, targets or stop criteria, revokes it. With a policy, `--allow-public-api` is ignored with a warning.
+   - **No false blocks; every deny says what to do next (`guard.py`, `shell_guard.py`, `git_ops.py`, `goldfish.py`):** under an active scope (any lane but `stop_for_human`) `[scripts/lib/guard.py:_check_proposed_write]` lets writes to the repo-root `QUIRKS.md` through and does not count it toward the cap; the path is checked after symlink resolution, so a `QUIRKS.md` symlink is checked as its target, and `[scripts/lib/guard.py:_is_quirks_log]` refuses a `QUIRKS.md` that is a hard link or not a regular file. Protected, policy, locked-test and `.lcb/` checks run first. `[scripts/lib/guard.py:_evaluate_guard]` does not report a regular-file `QUIRKS.md` as `out_of_scope` or count it toward `nontest_file_cap_exceeded`. `[scripts/lib/git_ops.py:is_tool_cache_file]` marks files inside `__pycache__/` (`*.pyc` directly inside only), `.pytest_cache/`, `.ruff_cache/` and `.mypy_cache/`; untracked ones are left out of `[scripts/lib/git_ops.py:compute_tree_hash]` (so `verify` does not see them as tree mutation and receipts stay fresh) and of `[scripts/lib/guard.py:_collect_working_changes]`; tracked files there always count. Every hook deny reason ends with `Next: <action>` (`[scripts/lib/shell_guard.py:_with_next]`; emitters add a generic hint through `[scripts/lib/guard.py:_deny_reason]`), stop-hook blocks name one action per violation code (`[scripts/lib/guard.py:_stop_reason]`), and an unexpected error in any hook mode denies or blocks with a `Next:` hint (`[scripts/lib/guard.py:_hook_failure]`) instead of exiting 1, which harnesses treat as allow. `[scripts/lib/goldfish.py:register_subparsers]` registers `goldfish pack` (`[scripts/lib/goldfish.py:_handle_goldfish_pack]`): without flags it needs an active scope (else exit 2 `missing_scope`); `--no-scope` writes `.lcb/goldfish_bundle.json` (`schemas/goldfish_bundle.schema.json`, `additionalProperties: false`, `scope: {}`) without `.lcb/scope.json`; `--spec FILE [--ref REF]` prints the `align-pack` packet and writes nothing. Bundles record `base_ref`, `head_sha`, `tree_hash`, `diff_paths` (committed since `base_ref`, staged, unstaged and untracked, without `.lcb/` and untracked caches), the scope's structured fields, a receipt summary without `output_tail`/`cwd`, and the `QUIRKS.md` path (not its text); it reads no environment and copies no free text. It writes via `[scripts/lib/git_ops.py:write_state_file]`, refusing (exit 3 `invalid_path`) a symlink at `.lcb/` or the bundle path.
+   - **Scope state survives deletion and replacement (`triage.py`, `guard.py`, `shell_guard.py`, `git_ops.py`):** under a policy, a writing `triage` (and `scope lock-tests`) writes `.lcb/scope.json` and an exact copy at `<git-dir>/lcb/scope.json` (`[scripts/lib/git_ops.py:git_state_dir]`, from `git rev-parse --absolute-git-dir`, so per worktree) through `[scripts/lib/triage.py:write_scope]`; a legacy triage clears any record. `[scripts/lib/triage.py:scope_state]` reads both with `[scripts/lib/git_ops.py:read_regular_file]` (no symlink, FIFO, directory or hard link; never blocks): while the record exists, `.lcb` that is not a real directory, or a scope file that is missing, unreadable, a symlink or differs byte for byte, and an unusable record (a symlink, garbage, a hard link, or a record directory without its file), make the active scope a `stop_for_human` copy of the recorded scope with `allowed_paths: []` and a `tampered` reason (`[scripts/lib/triage.py:_stopped_copy]`). A sandbox placeholder (`[scripts/lib/git_ops.py:is_sandbox_placeholder]`) at `<git-dir>/lcb` reads as no record and, without a record, one at `.lcb/scope.json` as no scope (`[scripts/lib/triage.py:_read_record]`, `[scripts/lib/triage.py:_read_legacy_scope]`, which reads `{}` for any other non-regular file without opening it); under a record a placeholder scope file is still a missing one. Without a record, an empty `.lcb/scope.json` reads as no scope: on the host, Claude Code's Linux sandbox leaves an empty file there while a sandboxed command runs. This requires a successful zero-byte read from a regular file with one link whose device and inode still match the path after the read. Emptying an unrecorded scope on the host therefore lifts it. Emptying a recorded scope stops the run as tampering. `[scripts/lib/triage.py:read_active_scope]`, the hooks (`[scripts/lib/guard.py:_active_guard_scope]`, also when `.lcb/scope.json` is absent) and `[scripts/lib/guard.py:_evaluate_guard]` (violation `scope_state_tampered`) all use it, so every PreToolUse mode denies writes and every Stop mode blocks with a `Next:` naming `lcb.py scope release --approval <tag>` and the recorded request's id with a `tampered` marker (`[scripts/lib/triage.py:tamper_next_step]`, `[scripts/lib/approval.py:scope_request_id]`: a tag signed for the original stop cannot release a tampered one); `scope show` adds `tampered`, and for any `stop_for_human` scope `approval_request` (the recorded stop's own request, which the stop hints name; a bare `triage --dry-run` can differ in stop criteria). `triage` exits 3 `scope_locked`, `scope lock-tests` and an unapproved `scope release` exit 4 `scope_state_tampered`; `scope release --approval` verifies against the recorded request, unlinks a symlinked `.lcb` itself, and clears the record last (`[scripts/lib/triage.py:clear_scope_record]`). `[scripts/lib/git_ops.py:write_state_file]` writes `.lcb/*` and the record atomically through `O_NOFOLLOW` directory descriptors and refuses (`invalid_path`, exit 3) a symlink or non-file at any component, and `verify --receipt`/`scope lock-tests --scope` write only under `.lcb/` (exit 2 `invalid_path`); `verify` refuses a symlinked receipt before running the command. Under any active scope the shell guard denies removing, moving or replacing LCB state: `[scripts/lib/shell_guard.py:_hits_lcb_state]` matches a target as written, with its parent resolved, fully resolved, and by inode, and for removals (`rm`, `rmdir`, `unlink`, `shred`, `mv`, destructive `find` start points) also any directory above the state (`rm -rf .git`, `find . -delete`); `ln` (destination; a hard link's sources too), `rsync`, `find -fprint` and `{a,b}` brace expansions (`[scripts/lib/shell_guard.py:_brace_expand]`) are write targets; every `git clean`, `git stash -u/-a`, `git worktree remove/move`, `git init`, `git config core.bare/core.worktree` (`[scripts/lib/shell_guard.py:_git_state_denial]`), `xargs`/`parallel` with a removing or copying command, destructive `find -L`, removal operands built from `$`/`` ` ``/`~`, archive extraction (`[scripts/lib/shell_guard.py:_archive_destination]`) or a recursive copy into a directory above the state, and writes inside the git dir (`[scripts/lib/shell_guard.py:_hits_git_dir]`) are denied (`[scripts/lib/shell_guard.py:_lcb_state_segment_denial]`); wrappers (`env`, `nice`, `timeout`, `sudo`, `eval`, `<shell> -c`, ...) are checked as their inner command (`[scripts/lib/shell_guard.py:_unwrap_command]`); and a command that names `.lcb`, or the git dir together with `lcb` (`[scripts/lib/shell_guard.py:_mentions_lcb_state]`: `$GIT_DIR`, `rev-parse --git-dir`, the absolute path), must only read (`[scripts/lib/shell_guard.py:_command_is_read_only]`: no `$(...)`, assignments or file redirects; plain readers, non-destructive `find`, read-only git without `-c`, or `lcb.py`). `adapters/opencode/index.mjs` runs the guard when `.lcb-policy.json` (at the nearest `.git` above), `.lcb/scope.json` or `<git-dir>/lcb` exists. Deleting both the scope file and the record with names the guard cannot see (a script, split strings) still lifts the lock; see the phase-0 known limits.
+@@ -80,7 +80,7 @@
+ - **Exclusion & protection of `.lcb/` state:** `[scripts/lib/triage.py:_is_lcb_path]`, `[scripts/lib/guard.py:_git_nul_paths]`, `[scripts/lib/worktree.py:handle_worktree_land_check]`, `[scripts/lib/ground.py:_collect_diff_changes]`, and `[scripts/lib/git_ops.py:compute_tree_hash]` exclude `.lcb/` from churn/diff/tree-hash calculations, while `[scripts/lib/guard.py:_check_proposed_write]` and `[scripts/lib/shell_guard.py:_check_run_command]` block direct writes or inline script mutations targeting `.lcb/`.
+ - **Hard stop-criteria & lane precedence (`triage.py`):** `[scripts/lib/triage.py:_handle_triage]` selects `lane` in strict priority: `stop_for_human` (returning `EXIT_STOP_FOR_HUMAN` on `missing_oracle`, `mixed_tidy_and_fix`, `public_api_or_migration_seam` (lifted by `--allow-public-api` only when no policy is committed), or `pre_pmf`; a verified `--approval` tag lifts the stop), else `wave` (`len(packages) >= 2` or `len(impacted_nontest) > 3`, `wave_id=1`), else `plan` (`2..3` files), else `direct`.
+ - **Hard `<= 10` non-test cap & locked tests:** Both `[scripts/lib/triage.py:_handle_triage]` and `[scripts/lib/guard.py:_evaluate_guard]` / `[scripts/lib/guard.py:_check_proposed_write]` cap `max_nontest_files` at `min(val, 10)` per wave. `[scripts/lib/guard.py:_evaluate_guard]` allows baseline locked tests relative to `locked_tests_base_ref` only when unmodified after that ref; `[scripts/lib/guard.py:_check_proposed_write]` blocks all mutations on `stop_for_human`, locked test globs, and paths outside `allowed_paths`.
+-- **Hash-bound verification & fail-closed hook mode:** `[scripts/lib/guard.py:_check_verify_receipt]` requires `passed is True`, `exit_code == 0`, matching resolved `cwd`, matching `cmd` (`[scripts/lib/guard.py:_commands_match]`), and `tree_hash == compute_tree_hash(root, exclude_lcb=True)`. PreToolUse/Stop hooks (`hook-pretool`, `hook-zcode-pretool`, `hook-opencode-pretool`, and `hook-*-stop`) allow when `.lcb/scope.json` is absent and triage left no record under `<git-dir>/lcb/` (PreToolUse: unless a committed policy protects the target), but fail closed (`deny`/`continue`/`block`) on malformed JSON, corrupted `scope.json`, missing tool payload, `Bash` git bypasses (`--no-verify`, `-n`, force push, `core.hooksPath`, `git apply`/`am`, non-dry-run `patch`), or multi-file patch/`multiedit` cap overflows.
++- **Hash-bound verification & fail-closed hook mode:** `[scripts/lib/guard.py:_check_verify_receipt]` requires `passed is True`, `exit_code == 0`, matching resolved `cwd`, matching `cmd` (`[scripts/lib/scope_rules.py:commands_match]`), and `tree_hash == compute_tree_hash(root, exclude_lcb=True)`. PreToolUse/Stop hooks (`hook-pretool`, `hook-zcode-pretool`, `hook-opencode-pretool`, and `hook-*-stop`) allow when `.lcb/scope.json` is absent and triage left no record under `<git-dir>/lcb/` (PreToolUse: unless a committed policy protects the target), but fail closed (`deny`/`continue`/`block`) on malformed JSON, corrupted `scope.json`, missing tool payload, `Bash` git bypasses (`--no-verify`, `-n`, force push, `core.hooksPath`, `git apply`/`am`, non-dry-run `patch`), or multi-file patch/`multiedit` cap overflows.
+ - **Policy enforcement in PreToolUse hooks (`guard.py`, `shell_guard.py`):** `hook-pretool`, `hook-claude-pretool`/`hook-zcode-pretool`, and `hook-opencode-pretool` load the policy through `[scripts/lib/guard.py:_load_hook_scope_and_policy]`. When a policy exists, `[scripts/lib/guard.py:_check_proposed_write]` and `[scripts/lib/shell_guard.py:_check_run_command]` deny writes to `protected_paths` and `.lcb-policy.json` with or without an active scope (reason contains `protected`); a malformed committed policy fails closed (`deny`). With a policy, direct `.lcb/` writes are denied even without a scope; `patch`/`git apply`/`git am` (targets unknown) are denied in policy-only mode; `hook-zcode-pretool` checks `MultiEdit` targets. Without a scope only the policy applies; without a policy and scope the hooks allow as before.
+ - **External harness memory allowlist (`guard.py`):** Only structured file write/edit/patch tools (never `[scripts/lib/shell_guard.py:_check_run_command]`) pass `allow_external_memory=True` to `[scripts/lib/guard.py:_check_proposed_write]`, permitting paths resolved via `[scripts/lib/guard.py:_is_allowed_external_write]` under `[scripts/lib/guard.py:_PROJECT_MEMORY_ROOTS]`, `[scripts/lib/guard.py:_AGENT_MEMORY_ROOTS]`, `[scripts/lib/guard.py:_BRAIN_MEMORY_ROOTS]`, or valid non-root/non-`$HOME` prefixes in `[scripts/lib/guard.py:_EXTERNAL_WRITE_ENV_VAR]` (`LCB_ALLOW_EXTERNAL_WRITE_PATHS`), while always rejecting `..`, relative paths, and any path resolving inside `root`.
+ - **Safe worktree cleanup (`worktree.py`):** `[scripts/lib/worktree.py:handle_worktree_remove]` never uses `--force`, refuses to remove the main worktree, and requires `land-check` `ok=True` (clean tree excluding `.lcb/`, ancestry merged into `--into` with `ahead == 0`, and fresh verify receipt if `.lcb/scope.json` exists).
+diff --git a/scripts/lib/ci_guard.py b/scripts/lib/ci_guard.py
+index 8b33df4..e2570da 100644
+--- a/scripts/lib/ci_guard.py
++++ b/scripts/lib/ci_guard.py
+@@ -339,7 +339,7 @@ def _locked_test_violations(
+     cases: set[tuple[str, str, str]],
+     probe_errors: list[str],
+ ) -> list[dict[str, Any]]:
+-    """`locked_tests_not_run` for each locked file with a missing test or no executed test.
++    """`locked_tests_not_run` for each locked file with a missing test or a listed test that did not execute.
+ 
+     Missing: no pytest report at all for a test the base file defines (deselected or not collected).
+     Executed: the probe saw its call phase run unskipped and the JUnit report agrees. A file whose
+@@ -363,17 +363,26 @@ def _locked_test_violations(
+             for classes, func in tests
+             if not any(node_id_is(nid, node_id_for(rel, classes, func)) for nid in reported)
+         ]
+-        ran = any(
+-            any(node_id_is(nid, node_id_for(rel, classes, func)) for nid in executed)
+-            and any(case_is_test(case, rel, classes, func) for case in cases)
+-            for classes, func in (tests or _executed_in_file(rel, executed))
+-        )
++        def _ran(classes: tuple[str, ...], func: str, rel: str = rel) -> bool:
++            return any(node_id_is(nid, node_id_for(rel, classes, func)) for nid in executed) and any(
++                case_is_test(case, rel, classes, func) for case in cases
++            )
++
++        # Every test `ast` lists must execute (P11.U1): a conftest.py skipping one of two locked tests fails.
++        not_executed = [
++            node_id_for(rel, classes, func)
++            for classes, func in tests
++            if node_id_for(rel, classes, func) not in missing and not _ran(classes, func)
++        ]
++        ran = not not_executed if tests else any(_ran(c, f) for c, f in _executed_in_file(rel, executed))
+         if not missing and ran:
+             continue
+         if missing:
+             shown = ", ".join(missing[:_MISSING_SHOWN])
+             more = f" and {len(missing) - _MISSING_SHOWN} more" if len(missing) > _MISSING_SHOWN else ""
+             why = f"{len(missing)} of its {len(tests)} tests never reached pytest's reports ({shown}{more})"
++        elif tests and len(not_executed) < len(tests):
++            why = f"{len(not_executed)} of its {len(tests)} tests did not execute (skipped, xfailed or errored)"
+         else:
+             why = "none of its tests executed (all skipped, xfailed or errored before the call)"
+         violations.append(
+@@ -383,6 +392,7 @@ def _locked_test_violations(
+                 "--ignore or addopts in pytest config does this. Next: remove what deselects or skips it.",
+                 "path": rel,
+                 "missing_tests": missing,
++                "not_executed_tests": not_executed,
+             }
+         )
+     return violations
+diff --git a/scripts/lib/git_ops.py b/scripts/lib/git_ops.py
+index 8222eb9..11e3c07 100644
+--- a/scripts/lib/git_ops.py
++++ b/scripts/lib/git_ops.py
+@@ -783,10 +783,10 @@ def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
+ 
+         git_env = {"GIT_INDEX_FILE": str(temp_index)}
+         add_args = ["add", "-A", "--", "."]
+-        # Git rejects `add` when any pathspec (even an exclude) names an ignored
+-        # path. An ignored `.lcb` is already skipped by `add -A`, so the exclude
+-        # is only needed when `.lcb` is not ignored.
+-        if exclude_lcb and run_git(root, ["check-ignore", "-q", ".lcb"]).returncode != 0:
++        # Git rejects `add` when any pathspec (even an exclude) names an ignored path, and an ignored `.lcb` is
++        # already skipped by `add -A`. `--no-index` asks the ignore rules only: a `.lcb` committed once and
++        # ignored later counts as ignored, so it gets no exclude (`rm --cached` below drops what `add` staged).
++        if exclude_lcb and run_git(root, ["check-ignore", "--no-index", "-q", ".lcb"]).returncode != 0:
+             add_args.append(":!.lcb")
+         # Untracked files are listed against the real index, before `add` stages them.
+         untracked = [
+diff --git a/scripts/lib/guard.py b/scripts/lib/guard.py
+index 60e5caa..0cd6bb0 100644
+--- a/scripts/lib/guard.py
++++ b/scripts/lib/guard.py
+@@ -9,7 +9,6 @@ import json
+ import os
+ import re
+ import secrets
+-import shlex
+ import stat
+ import subprocess
+ import sys
+@@ -59,6 +58,7 @@ from .git_ops import (
+ )
+ from .junit import (
+     JUnitReportError,
++    executed_cases,
+     executed_tests,
+     fresh_report_path,
+     is_pytest_command,
+@@ -82,6 +82,9 @@ from .sandbox import (
+     require_safe_git_config,
+     set_hint_root,
+ )
++from .scope_rules import commands_match as _commands_match  # noqa: F401  (goldfish imports it from here)
++from .scope_rules import executed_test_files, oracle_problem
++from .scope_rules import validate_scope as _validate_scope
+ from .shell_guard import (
+     _NEXT_LCB_STATE,
+     _check_run_command,
+@@ -128,7 +131,6 @@ _PATH_ARG_KEYS = ("Path", "path", "file_path", "filePath", "notebook_path", "Tar
+ _APPLY_PATCH_TEXT_KEYS = ("patchText", "patch", "input", "diff", "patch_text", "raw_patch")
+ _APPLY_PATCH_HEADER_RE = re.compile(r"^\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to):\s*(.+?)\s*$")
+ _UNIFIED_DIFF_HEADER_RE = re.compile(r"^(?:\+\+\+|---)\s+(.+?)\s*$")
+-_REQUIRED_SCOPE_KEYS = ("lane", "allowed_paths", "locked_test_paths", "max_nontest_files", "base_ref")
+ _PROJECT_MEMORY_ROOTS = (
+     (".zcode", "cli", "memories", "projects"),
+     (".zcode", "memories", "projects"),
+@@ -225,30 +227,6 @@ def _load_and_validate_scope(scope_path: Path) -> dict[str, Any]:
+     return _validate_scope(scope)
+ 
+ 
+-def _validate_scope(scope: dict[str, Any]) -> dict[str, Any]:
+-    missing = [k for k in _REQUIRED_SCOPE_KEYS if k not in scope]
+-    if missing:
+-        raise LcbError(
+-            f"Invalid scope.json missing required keys: {', '.join(missing)}",
+-            EXIT_CLI_ERROR,
+-            code="invalid_scope",
+-            details={"missing": missing},
+-        )
+-    if not isinstance(scope["allowed_paths"], list) or not isinstance(scope["locked_test_paths"], list):
+-        raise LcbError(
+-            "Invalid scope.json: allowed_paths and locked_test_paths must be lists",
+-            EXIT_CLI_ERROR,
+-            code="invalid_scope",
+-        )
+-    if not isinstance(scope["max_nontest_files"], int) or isinstance(scope["max_nontest_files"], bool):
+-        raise LcbError(
+-            "Invalid scope.json: max_nontest_files must be an integer",
+-            EXIT_CLI_ERROR,
+-            code="invalid_scope",
+-        )
+-    return scope
+-
+-
+ def _active_guard_scope(root: Path, scope_path: Path) -> dict[str, Any] | None:
+     """The scope the guard enforces, or None when no scope is active.
+ 
+@@ -353,31 +331,11 @@ def _collect_diff_changes(root: Path, ref_spec: str | None) -> set[str]:
+     return _git_nul_paths(root, ["diff", "--no-renames", "--name-only", "-z", f"{ref_spec}..HEAD"])
+ 
+ 
+-def _commands_match(receipt_cmd: Any, scope_cmd: str | None) -> bool:
+-    if not scope_cmd or not scope_cmd.strip():
+-        return True
+-    expected = scope_cmd.strip()
+-    if isinstance(receipt_cmd, str):
+-        return receipt_cmd.strip() == expected
+-    if isinstance(receipt_cmd, list):
+-        cmd_strs = [str(x) for x in receipt_cmd]
+-        if " ".join(cmd_strs).strip() == expected:
+-            return True
+-        try:
+-            if cmd_strs == shlex.split(expected):
+-                return True
+-        except ValueError:
+-            pass
+-        if len(cmd_strs) == 3 and cmd_strs[0] in ("sh", "bash") and cmd_strs[1] == "-c":
+-            return cmd_strs[2].strip() == expected
+-    return False
+-
+-
+ def _check_verify_receipt(
+     root: Path,
+     receipt_path: Path,
+     current_tree_hash: str,
+-    scope_cmd: str | None,
++    scope: dict[str, Any],
+ ) -> tuple[bool, str | None]:
+     """Return (verify_fresh, failure_reason_or_none)."""
+     if not receipt_path.is_file():
+@@ -405,8 +363,9 @@ def _check_verify_receipt(
+     if rec_hash != current_tree_hash:
+         return False, f"Stale verification receipt: tree_hash {rec_hash} != current {current_tree_hash}"
+ 
+-    if not _commands_match(receipt.get("cmd"), scope_cmd):
+-        return False, f"Verification receipt cmd {receipt.get('cmd')!r} does not match scope.verification_cmd {scope_cmd!r}"
++    problem = oracle_problem(root, receipt, scope)
++    if problem is not None:
++        return False, problem
+ 
+     return True, None
+ 
+@@ -461,7 +420,7 @@ def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
+             details={"ref": args.ref},
+         )
+ 
+-    if read_policy_at(root, policy_ref(scope)) is not None:
++    if is_active_scope or read_policy_at(root, policy_ref(scope)) is not None:  # D1: any active scope
+         moved = _locked_files_changed_between(root, scope, sha)
+         if moved is None or moved:
+             reason = (
+@@ -651,8 +610,7 @@ def run_verification(
+ 
+     # pytest: count executed tests from a JUnit report lcb owns, never from stdout (test code controls it).
+     is_pytest = is_pytest_command(cmd_list)
+-    tests_executed: int | None = None
+-    report_error: str | None = None
++    tests_executed, report_error, executed_files = None, None, None
+     # Every runner gets a fresh bytecode directory outside the tree; only pytest also gets a report directory.
+     caches = nullcontext(host_verify.NS_PYCACHE) if isolated else _fresh_pycache(root, run_env)
+     reports = (host_verify.unlinked_report() if isolated else fresh_report_path(root)) if is_pytest else nullcontext()
+@@ -686,6 +644,7 @@ def run_verification(
+         if report is not None:
+             try:
+                 tests_executed = executed_tests(report)
++                executed_files = executed_test_files(root, executed_cases(report))
+             except JUnitReportError as exc:
+                 report_error = str(exc)
+     # unittest: its own summary lines, a best-effort check that only fails runs closed; the run controls its
+@@ -737,6 +696,7 @@ def run_verification(
+         "finished_at": finished_at,
+         "duration_ms": duration_ms,
+         "tests_executed": tests_executed,
++        "executed_test_files": executed_files,
+         "test_report_error": report_error,
+         "env_removed": env_removed,
+         "output_tail": output_tail,
+@@ -994,7 +954,7 @@ def _evaluate_guard(
+         root,
+         receipt_file,
+         current_tree_hash,
+-        scope.get("verification_cmd"),
++        scope,
+     )
+     if not no_require_verify and not verify_fresh:
+         violations.append(
+diff --git a/scripts/lib/scope_rules.py b/scripts/lib/scope_rules.py
+new file mode 100644
+index 0000000..f1dfbef
+--- /dev/null
++++ b/scripts/lib/scope_rules.py
+@@ -0,0 +1,173 @@
++"""Rules an active scope imposes whether or not `.lcb-policy.json` is committed (P11.U1, owner decision D1).
++
++- `validate_scope`: the keys guard needs, typed, with `lane` in the schema enum and `max_nontest_files >= 0`.
++- `commands_match`: one matcher for a receipt's command and `scope.verification_cmd`, shared by `guard` and
++  `worktree land-check` (a `bash -c` / `sh -c` wrapper of the exact command matches).
++- `oracle_problem`: why a passing receipt does not count under the scope; without a `verification_cmd` the
++  receipt must show executed tests and every locked test file among them.
++- `guarded_active_scope`: the active scope a writing `triage` must not lift, loosen or widen.
++"""
++
++from __future__ import annotations
++
++import shlex
++from pathlib import Path
++from typing import Any
++
++from .git_ops import EXIT_CLI_ERROR, EXIT_POLICY_FAIL, LcbError, run_git
++
++REQUIRED_SCOPE_KEYS = ("lane", "allowed_paths", "locked_test_paths", "max_nontest_files", "base_ref")
++SCOPE_LANES = ("direct", "plan", "wave", "stop_for_human")
++
++
++def _invalid(message: str, **details: Any) -> LcbError:
++    return LcbError(f"Invalid scope.json: {message}", EXIT_CLI_ERROR, code="invalid_scope", details=details or None)
++
++
++def validate_scope(scope: dict[str, Any]) -> dict[str, Any]:
++    """Return `scope` when guard can enforce it, else raise exit 2 `invalid_scope`."""
++    missing = [k for k in REQUIRED_SCOPE_KEYS if k not in scope]
++    if missing:
++        raise LcbError(
++            f"Invalid scope.json missing required keys: {', '.join(missing)}",
++            EXIT_CLI_ERROR,
++            code="invalid_scope",
++            details={"missing": missing},
++        )
++    if not isinstance(scope["allowed_paths"], list) or not isinstance(scope["locked_test_paths"], list):
++        raise _invalid("allowed_paths and locked_test_paths must be lists")
++    cap = scope["max_nontest_files"]
++    if not isinstance(cap, int) or isinstance(cap, bool):
++        raise _invalid("max_nontest_files must be an integer", field="max_nontest_files")
++    if cap < 0:
++        raise _invalid(f"max_nontest_files must be >= 0, not {cap}", field="max_nontest_files", value=cap)
++    if scope["lane"] not in SCOPE_LANES:
++        raise _invalid(f"lane must be one of {list(SCOPE_LANES)}, not {scope['lane']!r}", field="lane",
++                       value=scope["lane"])
++    return scope
++
++
++def _unwrap_shell_c(argv: list[str]) -> str | None:
++    if len(argv) == 3 and Path(argv[0]).name in ("sh", "bash") and argv[1] == "-c":
++        return argv[2].strip()
++    return None
++
++
++def commands_match(receipt_cmd: Any, scope_cmd: str | None) -> bool:
++    """True when the receipt ran `scope_cmd`: same string, same tokens, or `sh|bash -c <scope_cmd>`."""
++    if not scope_cmd or not scope_cmd.strip():
++        return True
++    expected = scope_cmd.strip()
++    if isinstance(receipt_cmd, str):
++        return receipt_cmd.strip() == expected
++    if not isinstance(receipt_cmd, list):
++        return False
++    argv = [str(x) for x in receipt_cmd]
++    if " ".join(argv).strip() == expected or _unwrap_shell_c(argv) == expected:
++        return True
++    try:
++        return argv == shlex.split(expected)
++    except ValueError:
++        return False
++
++
++def executed_test_files(root: Path, cases: set[tuple[str, str, str]]) -> list[str]:
++    """Repo-relative `.py` files of executed JUnit cases (classname `pkg.mod[.Class]`, rootdir = repo root)."""
++    files: set[str] = set()
++    for _file, classname, _name in cases:
++        parts = [p for p in classname.split(".") if p]
++        for end in range(len(parts), 0, -1):
++            rel = "/".join(parts[:end]) + ".py"
++            if (root / rel).is_file():
++                files.add(rel)
++                break
++    return sorted(files)
++
++
++def locked_files(root: Path, scope: dict[str, Any]) -> list[str]:
++    """Tracked files present in the working tree that match a `locked_test_paths` pattern."""
++    from .triage import _matches_glob  # local import: triage imports this module
++
++    patterns = [str(p) for p in scope.get("locked_test_paths") or []]
++    if not patterns:
++        return []
++    listed = run_git(root, ["-c", "core.quotePath=false", "ls-files", "-z"], check=True).stdout.split("\0")
++    return sorted(rel for rel in listed if rel and (root / rel).is_file() and any(_matches_glob(rel, p) for p in patterns))
++
++
++def oracle_problem(root: Path, receipt: dict[str, Any], scope: dict[str, Any]) -> str | None:
++    """Why this passing receipt does not verify the active scope, or None."""
++    scope_cmd = scope.get("verification_cmd")
++    if isinstance(scope_cmd, str) and scope_cmd.strip():
++        if commands_match(receipt.get("cmd"), scope_cmd):
++            return None
++        return f"Verification receipt cmd {receipt.get('cmd')!r} does not match scope.verification_cmd {scope_cmd!r}"
++    executed = receipt.get("tests_executed")
++    if not isinstance(executed, int) or isinstance(executed, bool) or executed < 1:
++        return (
++            f"Verification receipt executed no test lcb can count (tests_executed={executed!r}); under an active "
++            "scope without verification_cmd the oracle must be a pytest or unittest run. Next: run `verify` with "
++            "the test command, or set it with `triage --verification-cmd`."
++        )
++    ran = receipt.get("executed_test_files")
++    missing = [rel for rel in locked_files(root, scope) if not isinstance(ran, list) or rel not in ran]
++    if missing:
++        return (
++            f"Verification receipt did not execute the locked test file(s) {missing} (executed: {ran!r}); a "
++            "passing run beside the locked tests proves nothing about them. Next: run `verify` with a command "
++            "that runs every locked test, without -k/--deselect/--ignore."
++        )
++    return None
++
++
++def guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[str, Any] | None:
++    """The active scope a writing triage must not lift, loosen or widen, or None when no scope is active.
++
++    Holds with or without a committed policy (D1). A well-formed `stop_for_human` scope is returned (not
++    locked) only to a triage that carries `--approval`; the caller verifies the approval is for its request.
++    """
++    from .policy import policy_ref, read_policy_at  # local import: policy imports triage
++    from .triage import RELEASABLE_LANES, SCOPE_REL, read_active_scope, tamper_next_step
++
++    scope = read_active_scope(root)
++    if scope is None:
++        return None
++    lane = scope.get("lane")
++    allowed, locked = scope.get("allowed_paths"), scope.get("locked_test_paths")
++    cap, cmd = scope.get("max_nontest_files"), scope.get("verification_cmd")
++    well_formed = (
++        isinstance(allowed, list)
++        and all(isinstance(p, str) for p in allowed)
++        and isinstance(locked, list)
++        and all(isinstance(p, str) for p in locked)
++        and isinstance(cap, int)
++        and not isinstance(cap, bool)
++        and cap >= 0
++        and (cmd is None or isinstance(cmd, str))
++    )
++    if approval_given and lane == "stop_for_human" and well_formed:
++        return scope
++    if lane in RELEASABLE_LANES and well_formed:
++        return scope
++    tampered = scope.get("tampered")
++    if isinstance(tampered, str):
++        raise LcbError(
++            f"The active scope is locked: {tampered}, so it stopped for a human; re-running triage cannot "
++            f"lift it. Next: {tamper_next_step(scope)}",
++            EXIT_POLICY_FAIL,
++            code="scope_locked",
++            details={"lane": lane, "scope_path": SCOPE_REL, "tampered": tampered},
++        )
++    if read_policy_at(root, policy_ref(scope)) is None:
++        how = ("no .lcb-policy.json is committed, so no approver can sign the request: a human reviews the "
++               f"stop and deletes {SCOPE_REL} (or commits a policy with approvers and signs the approval_request "
++               "from `scope show`)")
++    else:
++        how = ("a human signs the approval_request from `scope show` (`git tag -s -m \"lcb-approve <id>\" <tag>`), "
++               "then run `triage --approval <tag>` with the same targets and options, so the same stop criteria fire")
++    raise LcbError(
++        f"The active scope ({SCOPE_REL}, lane {lane!r}) is locked; re-running triage cannot lift it. Next: {how}.",
++        EXIT_POLICY_FAIL,
++        code="scope_locked",
++        details={"lane": lane, "scope_path": SCOPE_REL},
++    )
+diff --git a/scripts/lib/triage.py b/scripts/lib/triage.py
+index 7c1135d..9d33279 100644
+--- a/scripts/lib/triage.py
++++ b/scripts/lib/triage.py
+@@ -1731,54 +1731,10 @@ def clear_scope_record(root: Path) -> None:
+ 
+ 
+ def _guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[str, Any] | None:
+-    """The active scope a writing triage must not lift or widen, or None (no scope, or no policy).
++    """The active scope a writing triage must not lift or widen (`scope_rules.guarded_active_scope`)."""
++    from .scope_rules import guarded_active_scope  # local import: scope_rules imports this module
+ 
+-    The policy is read from the scope's base_ref (HEAD when the scope is unreadable). Without a
+-    policy the repo runs in legacy mode and re-triage may rewrite the scope as before. A well-formed
+-    `stop_for_human` scope is returned (not locked) only to a triage that carries `--approval`; the
+-    caller must verify that the approval is for that scope's own request before writing.
+-    """
+-    from .policy import policy_ref, read_policy_at  # local import: policy imports this module
+-
+-    scope = read_active_scope(root)
+-    if scope is None or read_policy_at(root, policy_ref(scope or None)) is None:
+-        return None
+-    lane = scope.get("lane")
+-    allowed = scope.get("allowed_paths")
+-    locked = scope.get("locked_test_paths")
+-    cap = scope.get("max_nontest_files")
+-    cmd = scope.get("verification_cmd")
+-    well_formed = (
+-        isinstance(allowed, list)
+-        and all(isinstance(p, str) for p in allowed)
+-        and isinstance(locked, list)
+-        and all(isinstance(p, str) for p in locked)
+-        and isinstance(cap, int)
+-        and not isinstance(cap, bool)
+-        and (cmd is None or isinstance(cmd, str))
+-    )
+-    if approval_given and lane == "stop_for_human" and well_formed:
+-        return scope
+-    if lane not in RELEASABLE_LANES or not well_formed:
+-        tampered = scope.get("tampered")
+-        if isinstance(tampered, str):
+-            raise LcbError(
+-                f"The active scope is locked: {tampered}, so it stopped for a human; re-running triage cannot "
+-                f"lift it. Next: {tamper_next_step(scope)}",
+-                EXIT_POLICY_FAIL,
+-                code="scope_locked",
+-                details={"lane": lane, "scope_path": SCOPE_REL, "tampered": tampered},
+-            )
+-        raise LcbError(
+-            f"The active scope ({SCOPE_REL}, lane {lane!r}) is locked; re-running triage cannot lift it. "
+-            "Next: a human signs the approval_request from `scope show` (`git tag -s -m "
+-            "\"lcb-approve <id>\" <tag>`), then run `triage --approval <tag>` with the same targets and options, "
+-            "so the same stop criteria fire.",
+-            EXIT_POLICY_FAIL,
+-            code="scope_locked",
+-            details={"lane": lane, "scope_path": SCOPE_REL},
+-        )
+-    return scope
++    return guarded_active_scope(root, approval_given=approval_given)
+ 
+ 
+ def _widening_patterns(root: Path, current: list[str], new: list[str], targets: list[str]) -> list[str]:
+diff --git a/scripts/lib/worktree.py b/scripts/lib/worktree.py
+index d45985d..acbe223 100644
+--- a/scripts/lib/worktree.py
++++ b/scripts/lib/worktree.py
+@@ -4,7 +4,6 @@ from __future__ import annotations
+ 
+ import argparse
+ import json
+-import shlex
+ import shutil
+ from pathlib import Path
+ from typing import Any
+@@ -26,6 +25,7 @@ from .git_ops import (
+     untracked_placeholder_test,
+     worktree_index_dir,
+ )
++from .scope_rules import commands_match
+ from .triage import read_active_scope
+ 
+ 
+@@ -167,17 +167,6 @@ def _ahead_behind(git_cwd: Path, base_sha: str | None, target_sha: str | None) -
+     return ahead, behind
+ 
+ 
+-def _normalize_cmd(cmd: Any) -> list[str] | None:
+-    if isinstance(cmd, list) and all(isinstance(x, str) for x in cmd):
+-        return cmd
+-    if isinstance(cmd, str):
+-        try:
+-            return shlex.split(cmd)
+-        except ValueError:
+-            return cmd.split()
+-    return None
+-
+-
+ def _verify_worktree_receipt(wt_path: Path) -> tuple[bool, bool, str | None]:
+     """Check `.lcb/scope.json` and `.lcb/verify_receipt.json` freshness inside ``wt_path``.
+ 
+@@ -212,9 +201,7 @@ def _verify_worktree_receipt(wt_path: Path) -> tuple[bool, bool, str | None]:
+ 
+     scope_cmd = scope_data.get("verification_cmd")
+     if isinstance(scope_cmd, str) and scope_cmd.strip():
+-        expected_tokens = _normalize_cmd(scope_cmd)
+-        actual_tokens = _normalize_cmd(receipt.get("cmd"))
+-        if expected_tokens is None or actual_tokens is None or expected_tokens != actual_tokens:
++        if not commands_match(receipt.get("cmd"), scope_cmd):
+             return True, False, "verify_receipt_cmd_mismatch"
+ 
+     current_tree = compute_tree_hash(wt_path, exclude_lcb=True)
+diff --git a/tests/unit/test_approval.py b/tests/unit/test_approval.py
+index 902b36e..c903fba 100644
+--- a/tests/unit/test_approval.py
++++ b/tests/unit/test_approval.py
+@@ -256,6 +256,9 @@ def test_legacy_repo_keeps_allow_public_api(tmp_path: Path, run_lcb: Runner) ->
+     rc, out = _triage(run_lcb, repo)
+     assert rc == EXIT_STOP_FOR_HUMAN, out
+     rc, out = _triage(run_lcb, repo, "--allow-public-api")
++    assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "scope_locked"), out  # D1 (P11.U1)
++    (repo / SCOPE).unlink()  # a human ends the stop; there is no approver without a policy
++    rc, out = _triage(run_lcb, repo, "--allow-public-api")
+     assert rc == EXIT_OK, out
+ 
+ 
+diff --git a/tests/unit/test_scope_fields.py b/tests/unit/test_scope_fields.py
+index 1a52e3b..7808fd2 100644
+--- a/tests/unit/test_scope_fields.py
++++ b/tests/unit/test_scope_fields.py
+@@ -107,13 +107,16 @@ def test_retriage_keeps_the_pinned_locked_base(tmp_path: Path, run_lcb: Runner)
+     assert _scope(repo)["locked_tests_base_ref"] == base
+ 
+ 
+-def test_legacy_repo_retriage_resets_omitted_fields(tmp_path: Path, run_lcb: Runner) -> None:
++def test_legacy_repo_retriage_keeps_omitted_fields(tmp_path: Path, run_lcb: Runner) -> None:
++    """D1 (P11.U1): without a policy an active scope's fields carry over and cannot be loosened."""
+     repo = _repo(tmp_path, policy=False)
+     _write_scope(repo, locked_test_paths=["tests/test_app.py"], max_nontest_files=3)
+     rc, out = _retriage(run_lcb, repo, "--verification-cmd", "other")
++    assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "scope_widening_blocked"), out
++    rc, out = _retriage(run_lcb, repo)
+     assert rc == EXIT_OK, out
+     scope = _scope(repo)
+-    assert (scope["locked_test_paths"], scope["max_nontest_files"], scope["verification_cmd"]) == ([], 10, "other")
++    assert (scope["locked_test_paths"], scope["max_nontest_files"]) == (["tests/test_app.py"], 3)
+ 
+ 
+ def test_lock_tests_falls_back_to_scope_base_ref(tmp_path: Path, run_lcb: Runner) -> None:
+@@ -134,10 +137,17 @@ def test_lock_tests_fails_closed_on_an_unresolvable_base(tmp_path: Path, run_lcb
+     assert (rc, out.get("code")) == (EXIT_POLICY_FAIL, "scope_widening_blocked"), out
+ 
+ 
+-def test_legacy_lock_tests_may_still_move_the_base(tmp_path: Path, run_lcb: Runner) -> None:
++def test_legacy_lock_tests_moves_the_base_only_past_unchanged_locked_files(tmp_path: Path, run_lcb: Runner) -> None:
++    """D1 (P11.U1): without a policy `lock-tests` cannot rebase onto an edited locked test either."""
+     repo = _repo(tmp_path, policy=False)
+     _write_scope(repo, locked_test_paths=["tests/test_app.py"], locked_tests_base_ref=head_sha(repo))
+-    new = _commit(repo, "tests/test_app.py", "def test_x():\n    assert True\n")
++    before = (repo / SCOPE).read_bytes()
++    _commit(repo, "tests/test_app.py", "def test_x():\n    assert True\n")
++    rc, out = _lcb(run_lcb, repo, "scope", "lock-tests", "--ref", "HEAD")
++    assert (rc, out.get("code")) == (EXIT_POLICY_FAIL, "scope_widening_blocked"), out
++    assert (repo / SCOPE).read_bytes() == before
++    _write_scope(repo, locked_test_paths=["tests/test_app.py"], locked_tests_base_ref=head_sha(repo))
++    new = _commit(repo, "src/app.py", "x = 3\n")
+     rc, out = _lcb(run_lcb, repo, "scope", "lock-tests", "--ref", "HEAD")
+     assert rc == EXIT_OK, out
+     assert _scope(repo)["locked_tests_base_ref"] == new
+diff --git a/tests/unit/test_scope_lock.py b/tests/unit/test_scope_lock.py
+index 4706858..c05b4c2 100644
+--- a/tests/unit/test_scope_lock.py
++++ b/tests/unit/test_scope_lock.py
+@@ -125,13 +125,17 @@ def test_release_sees_edits_hidden_by_update_index(tmp_path: Path, run_lcb: Runn
+         _write_scope(repo, allowed=["src/**"])
+ 
+ 
+-def test_legacy_repo_retriage_may_still_widen_and_lift(tmp_path: Path, run_lcb: Runner) -> None:
++def test_legacy_repo_retriage_is_locked_like_a_policy_repo(tmp_path: Path, run_lcb: Runner) -> None:
++    """D1 (P11.U1): an active scope locks re-triage without a policy too."""
+     repo = _repo(tmp_path, policy=False)
+     _write_scope(repo, allowed=["src/app.py"])
+     rc, out = _triage(run_lcb, repo, ["src/app.py"], "--allowed-paths", "**")
+-    assert rc == EXIT_OK, out
++    assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "scope_widening_blocked"), out
+     _write_scope(repo, allowed=[], lane="stop_for_human")
+     rc, out = _triage(run_lcb, repo, ["src/app.py"], "--allowed-paths", "**")
++    assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "scope_locked"), out
++    (repo / SCOPE).unlink()  # without a policy a human ends the stop by deleting the scope
++    rc, out = _triage(run_lcb, repo, ["src/app.py"], "--allowed-paths", "**")
+     assert rc == EXIT_OK, out
+ 
+ 
+diff --git a/tests/unit/test_triage.py b/tests/unit/test_triage.py
+index a145036..805655f 100644
+--- a/tests/unit/test_triage.py
++++ b/tests/unit/test_triage.py
+@@ -72,6 +72,7 @@ def test_triage_direct_plan_wave_lanes_and_schemas(tmp_path: Path, run_lcb) -> N
+     assert "non_hotspot" not in direct_json["stop_criteria_triggered"]
+     assert "lt_3_states" not in direct_json["stop_criteria_triggered"]
+ 
++    (repo / ".lcb" / "scope.json").unlink()  # D1 (P11.U1): a human ends the active scope before the next task
+     # 2. Plan lane (2-3 non-test files in single package).
+     plan_res = run_lcb(
+         "--repo",
+@@ -89,6 +90,7 @@ def test_triage_direct_plan_wave_lanes_and_schemas(tmp_path: Path, run_lcb) -> N
+     assert plan_json["lane"] == "plan"
+     assert plan_json["wave_id"] if "wave_id" in plan_json else plan_json["scope"]["wave_id"] is None
+ 
++    (repo / ".lcb" / "scope.json").unlink()  # D1 (P11.U1): a human ends the active scope before the next task
+     # 3. Wave lane (>=2 packages, --max-nontest-files capped <=10).
+     wave_res = run_lcb(
+         "--repo",
+@@ -238,6 +240,7 @@ def test_triage_stop_criteria_missing_oracle_mixed_dirty_pre_pmf(tmp_path: Path,
+     assert mixed_intent.returncode == EXIT_STOP_FOR_HUMAN
+     assert "mixed_tidy_and_fix" in json.loads(mixed_intent.stdout)["stop_criteria_triggered"]
+ 
++    (repo / ".lcb" / "scope.json").unlink()  # D1 (P11.U1): a human ends the active scope before the next task
+     # 4. Dirty .lcb/ alone does NOT trigger mixed_tidy_and_fix, whereas dirty src/ DOES.
+     clean_with_lcb = run_lcb(
+         "--repo",
+diff --git a/tests/unit/test_verify_guard.py b/tests/unit/test_verify_guard.py
+index 03a93b2..641fa4f 100644
+--- a/tests/unit/test_verify_guard.py
++++ b/tests/unit/test_verify_guard.py
+@@ -249,7 +249,8 @@ def test_real_git_hook_pre_commit_pre_push_and_ci(temp_repo: Path, clean_home: P
+     assert req_res.returncode == EXIT_CLI_ERROR
+ 
+     # 3. With .lcb/scope.json: out-of-scope or unverified commit is aborted by real .git/hooks/pre-commit!
+-    _write_scope(temp_repo, allowed_paths=["src/**"], lane="direct")
++    # P11.U1 (D1): without verification_cmd an active scope refuses a receipt that ran no test.
++    _write_scope(temp_repo, allowed_paths=["src/**"], lane="direct", verification_cmd=f"{sys.executable} -c pass")
+     (temp_repo / "README.md").write_text("# out of scope\n", encoding="utf-8")
+     subprocess.run(["git", "-C", str(temp_repo), "add", "README.md"], env=env, check=True)
+     aborted = subprocess.run(
+@@ -333,6 +334,7 @@ def test_hook_pretool_and_hook_stop(temp_repo: Path, run_lcb) -> None:
+         locked_test_paths=["tests/char_*.py"],
+         max_nontest_files=10,
+         lane="wave",
++        verification_cmd=f"{sys.executable} -c pass",  # P11.U1 (D1): the receipt below runs no test
+     )
+ 
+     # All 7 write tools & path key variants.

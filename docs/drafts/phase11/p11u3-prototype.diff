@@ -1,0 +1,452 @@
+diff --git a/README.md b/README.md
+index 86faeea..db1f61a 100644
+--- a/README.md
++++ b/README.md
+@@ -6,7 +6,7 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
+ 
+ ### Tier Architecture
+ 
+-- **Tier 0 (Bare Host)**: Python 3 stdlib-only CLI ([`scripts/lcb.py`](scripts/lcb.py)), 13 JSON schemas ([`schemas/`](schemas/)), POSIX Git hooks ([`adapters/git-hooks/`](adapters/git-hooks/)), CI workflow ([`adapters/github-actions/lcb-guard.yml`](adapters/github-actions/lcb-guard.yml)), and canonical [`skills/lcb-*/SKILL.md`](skills/). Requires only `python3` (`3.11+`), `git`, and POSIX `sh`.
++- **Tier 0 (Bare Host)**: Python 3 stdlib-only CLI ([`scripts/lcb.py`](scripts/lcb.py)), 14 JSON schemas ([`schemas/`](schemas/)), POSIX Git hooks ([`adapters/git-hooks/`](adapters/git-hooks/)), CI workflow ([`adapters/github-actions/lcb-guard.yml`](adapters/github-actions/lcb-guard.yml)), and canonical [`skills/lcb-*/SKILL.md`](skills/). Requires only `python3` (`3.11+`), `git`, and POSIX `sh`.
+ - **Tier 1 (Portable Goldfish)**: File-mediated `.lcb/goldfish_bundle.json` handoffs and grounded `[file:symbol]` / `[file:line]` verification via `lcb.py ground`. Fails closed (`GOLDFISH_UNAVAILABLE` / `NOT_RUN`) when no fresh-context child spawn exists, and never relies on host instruction exclusion (`#237`).
+ - **Tier 2 (Host Hook Enforcement)**: Thin host-specific wrappers under [`adapters/`](adapters/) backed by Tier 0 `lcb.py guard` (`PreToolUse` / `BeforeTool` / `Stop`). See [`SUPPORT.md`](SUPPORT.md) for live-probed vs `UNVERIFIED` hosts.
+ 
+diff --git a/SUPPORT.md b/SUPPORT.md
+index fda9335..aa1f6fd 100644
+--- a/SUPPORT.md
++++ b/SUPPORT.md
+@@ -56,8 +56,8 @@ Earlier matrices: commit `0be12d3`, `codex/review-stable`. The two unscored prob
+ 
+ | Component | Requirement | Status | Notes |
+ |---|---|---|---|
+-| `scripts/lcb.py` | Python 3.11+ stdlib only, `git` and `ssh-keygen` in `/usr/bin`, `/bin`, `/usr/local/bin` or `/opt/homebrew/bin` (not from `PATH`, except on Windows), POSIX `sh` | Verified | `13` subcommands (`triage`, `scope`, `verify`, `guard`, `ground`, `worktree`, `validate`, `pack`, `goldfish`, `sandbox-profile`, `run`, `review`, `project`); AST-checked stdlib-only |
+-| `schemas/` | JSON Schema drafts (`13` files) | Verified | Covers `alignment_review`, `goldfish_bundle`, `ground_result`, `guard_result`, `pack_manifest`, `policy`, `project_spec`, `release_receipt`, `review_finding`, `run`, `scope`, `triage_result`, `verify_receipt` |
++| `scripts/lcb.py` | Python 3.11+ stdlib only, `git` and `ssh-keygen` in `/usr/bin`, `/bin`, `/usr/local/bin` or `/opt/homebrew/bin` (not from `PATH`, except on Windows), POSIX `sh` | Verified | `14` subcommands (`triage`, `scope`, `verify`, `guard`, `ground`, `worktree`, `prove-test`, `validate`, `pack`, `goldfish`, `sandbox-profile`, `run`, `review`, `project`); AST-checked stdlib-only |
++| `schemas/` | JSON Schema drafts (`14` files) | Verified | Covers `alignment_review`, `goldfish_bundle`, `ground_result`, `guard_result`, `pack_manifest`, `policy`, `project_spec`, `prove_receipt`, `release_receipt`, `review_finding`, `run`, `scope`, `triage_result`, `verify_receipt` |
+ | `adapters/git-hooks/` | POSIX `sh` (`pre-commit`, `pre-push`) | Verified | Delegates to `scripts/lcb.py guard --mode pre-commit\|pre-push`; tested with real `git commit` / `git push` hooks |
+ | `adapters/github-actions/` | GitHub Actions workflow (`lcb-guard.yml`) | Static / CI Stub | Runs `guard --mode ci --base-ref <base> --run-verify` with `scripts/` taken from the base commit, then `ground --diff ... --check-links`. Authoritative only when the workflow itself cannot be changed by the pull request (see note 7) |
+ | Reproducible `bare.zip` | `lcb.py pack --target bare --format zip` | Verified | `23` files; byte-reproducible (`mtime=0`, `1980-01-01` zip timestamps); archive SHA-256 recorded in [`docs/EVAL_REPORT.md`](docs/EVAL_REPORT.md) |
+diff --git a/schemas/prove_receipt.schema.json b/schemas/prove_receipt.schema.json
+new file mode 100644
+index 0000000..4d2d928
+--- /dev/null
++++ b/schemas/prove_receipt.schema.json
+@@ -0,0 +1,60 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://lcb.local/schemas/prove_receipt.schema.json",
++  "title": "lcb prove-test receipt",
++  "type": "object",
++  "additionalProperties": false,
++  "required": ["schema_version", "verdict", "reason", "tree_hash", "head_sha", "base_ref", "base_sha", "base_tree",
++               "tests", "cmd", "runner", "non_test_paths", "base", "candidate", "started_at", "finished_at"],
++  "properties": {
++    "schema_version": {"const": "1.0"},
++    "verdict": {"enum": ["PROVEN", "UNPROVEN"]},
++    "reason": {
++      "enum": [null, "no_non_test_change", "candidate_failed", "candidate_no_tests", "test_not_executed",
++               "base_passed", "base_import_error", "base_syntax_error", "base_no_tests", "base_test_error",
++               "base_failure_outside_tests"]
++    },
++    "tree_hash": {"$ref": "#/$defs/oid"},
++    "head_sha": {"anyOf": [{"$ref": "#/$defs/oid"}, {"type": "null"}]},
++    "base_ref": {"type": "string", "minLength": 1},
++    "base_sha": {"$ref": "#/$defs/oid"},
++    "base_tree": {"anyOf": [{"$ref": "#/$defs/oid"}, {"type": "null"}]},
++    "tests": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
++    "cmd": {"type": "array", "minItems": 1, "items": {"type": "string"}},
++    "runner": {"enum": ["pytest", "unittest"]},
++    "non_test_paths": {"type": "array", "items": {"type": "string", "minLength": 1}},
++    "base": {"anyOf": [{"$ref": "#/$defs/run"}, {"type": "null"}]},
++    "candidate": {"anyOf": [{"$ref": "#/$defs/run"}, {"type": "null"}]},
++    "started_at": {"type": "string", "minLength": 1},
++    "finished_at": {"type": "string", "minLength": 1}
++  },
++  "allOf": [
++    {"if": {"properties": {"verdict": {"const": "PROVEN"}}},
++     "then": {"properties": {"reason": {"const": null}, "base": {"$ref": "#/$defs/run"},
++                             "candidate": {"$ref": "#/$defs/run"}}}},
++    {"if": {"properties": {"verdict": {"const": "UNPROVEN"}}},
++     "then": {"properties": {"reason": {"type": "string"}}}}
++  ],
++  "$defs": {
++    "oid": {"type": "string", "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"},
++    "count": {"type": "integer", "minimum": 0},
++    "run": {
++      "type": "object",
++      "additionalProperties": false,
++      "required": ["exit_code", "tests_executed", "failures", "errors", "failed_tests", "executed_per_test",
++                   "classification"],
++      "properties": {
++        "exit_code": {"type": "integer"},
++        "tests_executed": {"$ref": "#/$defs/count"},
++        "failures": {"$ref": "#/$defs/count"},
++        "errors": {"$ref": "#/$defs/count"},
++        "failed_tests": {"type": "array", "items": {"type": "string"}},
++        "executed_per_test": {"type": "object", "additionalProperties": {"$ref": "#/$defs/count"}},
++        "classification": {
++          "enum": ["assertion_failure", "passed", "import_error", "syntax_error", "no_tests", "test_error",
++                   "failure_outside_tests", "failed", "test_not_executed"]
++        }
++      }
++    }
++  }
++}
+diff --git a/scripts/lib/prove_test.py b/scripts/lib/prove_test.py
+new file mode 100644
+index 0000000..234ebcb
+--- /dev/null
++++ b/scripts/lib/prove_test.py
+@@ -0,0 +1,315 @@
++"""`prove-test`: show that a brownfield test fails on the base code and passes on the change (P11.U3).
++
++The candidate is the working tree's content tree (`compute_tree_hash`, `.lcb` excluded). The base snapshot is
++`--base-ref`'s tree with every changed test path (`is_test_path`, plus each `--test` file) taken from the
++candidate, so only non-test code goes back to the base. Both snapshots are materialised with git plumbing
++(`read-tree` + `checkout-index` into a private index and a temporary directory outside the repository): no hook
++runs, no `git worktree` entry is made, and the repository's index and working tree are never written. Only
++`.lcb/prove_receipt.json` is written.
++"""
++
++from __future__ import annotations
++
++import argparse
++import json
++import os
++import re
++import shutil
++import tempfile
++import xml.etree.ElementTree as ET
++from datetime import UTC, datetime
++from pathlib import Path, PurePosixPath
++from typing import Any
++
++from .git_ops import (
++    EXIT_CLI_ERROR,
++    EXIT_MISSING_BINARY,
++    EXIT_OK,
++    EXIT_POLICY_FAIL,
++    LcbError,
++    compute_tree_hash,
++    head_sha,
++    is_test_path,
++    json_emit,
++    repo_root,
++    run_git,
++    without_crash_hook,
++    without_graft_env,
++    write_state_file,
++)
++from .junit import (
++    JUnitReportError,
++    _load_suites,
++    is_pytest_command,
++    is_unittest_command,
++    unittest_tests_ran,
++    with_pytest_flags,
++)
++
++RECEIPT_REL = ".lcb/prove_receipt.json"
++SCHEMA_VERSION = "1.0"
++_IMPORT_RE = re.compile(r"\b(?:ImportError|ModuleNotFoundError)\b")
++_SYNTAX_RE = re.compile(r"\b(?:SyntaxError|IndentationError|TabError)\b")
++_UNITTEST_COUNTS_RE = re.compile(r"^FAILED \(([^)\n]*)\)\s*$", re.MULTILINE)
++
++
++def _git(root: Path, args: list[str], index: Path | None = None) -> str:
++    env = {"GIT_INDEX_FILE": str(index)} if index is not None else None
++    res = run_git(root, args, env=env)
++    if res.returncode != 0:
++        raise LcbError(
++            f"git {' '.join(args[:2])} failed while building a prove-test snapshot: {res.stderr.strip()}",
++            EXIT_MISSING_BINARY,
++            code="prove_snapshot_failed",
++            details={"git": args[:2], "stderr": res.stderr.strip()[-2000:]},
++        )
++    return res.stdout
++
++
++def _changed_paths(root: Path, base_sha: str, tree: str) -> list[tuple[str, str]]:
++    raw = _git(root, ["diff-tree", "-r", "-z", "--no-renames", "--name-status", base_sha, tree])
++    items = raw.split("\0")
++    return [(items[i], items[i + 1]) for i in range(0, len(items) - 1, 2) if items[i]]
++
++
++def _base_tree(root: Path, base_sha: str, cand_tree: str, keep: list[str], tmp: Path) -> str:
++    """`base_sha`'s tree with every path in `keep` set to the candidate tree's entry (or removed)."""
++    index = tmp / "base-index"
++    _git(root, ["read-tree", base_sha], index)
++    lines: list[str] = []
++    removed: list[str] = []
++    for rel in keep:
++        entry = _git(root, ["ls-tree", "-z", cand_tree, "--", rel]).strip("\0")
++        if entry:
++            lines.append(entry)
++        else:
++            removed.append(rel)
++    if lines:
++        res = run_git(root, ["update-index", "-z", "--index-info"], env={"GIT_INDEX_FILE": str(index)},
++                      stdin="".join(f"{line}\0" for line in lines))
++        if res.returncode != 0:
++            raise LcbError("git update-index failed", EXIT_MISSING_BINARY, code="prove_snapshot_failed",
++                           details={"stderr": res.stderr.strip()[-2000:]})
++    for rel in removed:
++        _git(root, ["update-index", "--force-remove", "--", rel], index)
++    return _git(root, ["write-tree"], index).strip()
++
++
++def _materialise(root: Path, tree: str, dest: Path, tmp: Path) -> None:
++    index = tmp / f"index-{tree[:12]}"
++    _git(root, ["read-tree", tree], index)
++    dest.mkdir(parents=True)
++    _git(root, ["checkout-index", "-a", "-f", f"--prefix={dest}/"], index)
++
++
++def _case_failures(case: ET.Element) -> list[tuple[str, str]]:
++    out = []
++    for tag in ("failure", "error"):
++        for node in case.findall(tag):
++            out.append((tag, (node.get("message") or "") + "\n" + (node.text or "")))
++    return out
++
++
++def _run(cmd: list[str], cwd: Path, tests: list[str], tmp: Path, label: str) -> dict[str, Any]:
++    """Run `cmd` in `cwd`; classify what it executed and how it failed (pytest via JUnit, unittest via output)."""
++    env = without_crash_hook(without_graft_env(os.environ.copy()))
++    env.update(PYTHONDONTWRITEBYTECODE="1", PYTEST_ADDOPTS="", PYTEST_PLUGINS="")
++    import subprocess
++
++    pytest = is_pytest_command(cmd)
++    report = tmp / f"{label}-report.xml"
++    argv = with_pytest_flags(cmd, [f"--junitxml={report}", "-o", "junit_family=xunit1", "--junit-prefix=",
++                                   f"--rootdir={cwd}", "-p", "no:cacheprovider"]) if pytest else cmd
++    try:
++        proc = subprocess.run(argv, cwd=str(cwd), env=env, capture_output=True, text=True, encoding="utf-8",
++                              errors="replace", check=False)
++    except FileNotFoundError as exc:
++        raise LcbError(f"Test command not found: {cmd[0]}", EXIT_MISSING_BINARY, code="missing_binary",
++                       details={"executable": cmd[0], "cmd": cmd}) from exc
++    result: dict[str, Any] = {"exit_code": proc.returncode, "tests_executed": 0, "failures": 0, "errors": 0,
++                              "failed_tests": [], "executed_per_test": dict.fromkeys(tests, 0)}
++    kinds: list[str] = []
++    in_tests = 0
++    if pytest:
++        try:
++            suites = _load_suites(report)
++        except JUnitReportError:
++            suites = []
++        for suite in suites:
++            for case in suite.iter("testcase"):
++                file = (case.get("file") or "").replace("\\", "/")
++                problems = _case_failures(case)
++                skipped = case.find("skipped") is not None
++                if not skipped and not (problems and problems[0][1].startswith("collection failure")):
++                    result["tests_executed"] += 1
++                    if file in result["executed_per_test"]:
++                        result["executed_per_test"][file] += 1
++                for tag, text in problems:
++                    if tag == "error":
++                        result["errors"] += 1
++                    else:
++                        result["failures"] += 1
++                    if _IMPORT_RE.search(text):
++                        kinds.append("import_error")
++                    elif _SYNTAX_RE.search(text):
++                        kinds.append("syntax_error")
++                    elif tag == "error":
++                        kinds.append("test_error")
++                    else:
++                        kinds.append("assertion")
++                        if file in result["executed_per_test"]:
++                            in_tests += 1
++                            name = "::".join(filter(None, (file, case.get("name") or "")))
++                            result["failed_tests"].append(name)
++    else:
++        ran = unittest_tests_ran(cmd, proc.stdout, proc.stderr)
++        result["tests_executed"] = ran or 0
++        text = proc.stdout + "\n" + proc.stderr
++        for inner in _UNITTEST_COUNTS_RE.findall(text):
++            for part in inner.split(","):
++                key, _, val = part.strip().partition("=")
++                if val.isdigit() and key in ("failures", "errors"):
++                    result[key] = max(result[key], int(val))
++        if result["errors"]:
++            kinds.append("import_error" if _IMPORT_RE.search(text) else
++                         "syntax_error" if _SYNTAX_RE.search(text) else "test_error")
++        if result["failures"]:
++            kinds.append("assertion")
++            in_tests = result["failures"]  # unittest output does not name files; the module list is the command's
++        for rel in tests:
++            result["executed_per_test"][rel] = result["tests_executed"]
++    result["_kinds"] = kinds
++    result["_in_tests"] = in_tests
++    return result
++
++
++def _base_reason(base: dict[str, Any]) -> str | None:
++    kinds = base.pop("_kinds")
++    in_tests = base.pop("_in_tests")
++    if "import_error" in kinds:
++        base["classification"] = "import_error"
++        return "base_import_error"
++    if "syntax_error" in kinds:
++        base["classification"] = "syntax_error"
++        return "base_syntax_error"
++    if base["tests_executed"] == 0:
++        base["classification"] = "no_tests"
++        return "base_no_tests"
++    if "test_error" in kinds:
++        base["classification"] = "test_error"
++        return "base_test_error"
++    if base["exit_code"] == 0:
++        base["classification"] = "passed"
++        return "base_passed"
++    if not in_tests:
++        base["classification"] = "failure_outside_tests"
++        return "base_failure_outside_tests"
++    base["classification"] = "assertion_failure"
++    return None
++
++
++def _candidate_reason(cand: dict[str, Any]) -> str | None:
++    cand.pop("_kinds")
++    cand.pop("_in_tests")
++    if cand["tests_executed"] == 0:
++        cand["classification"] = "no_tests"
++        return "candidate_no_tests"
++    if cand["exit_code"] != 0:
++        cand["classification"] = "failed"
++        return "candidate_failed"
++    if any(n == 0 for n in cand["executed_per_test"].values()):
++        cand["classification"] = "test_not_executed"
++        return "test_not_executed"
++    cand["classification"] = "passed"
++    return None
++
++
++def _tests(root: Path, raw: list[str]) -> list[str]:
++    out: list[str] = []
++    for item in raw:
++        rel = PurePosixPath(item.replace("\\", "/")).as_posix()
++        while rel.startswith("./"):
++            rel = rel[2:]
++        target = (root / rel).resolve()
++        if root not in target.parents or not target.is_file() or (root / rel).is_symlink():
++            raise LcbError(f"Test file not found in the working tree: {item}", EXIT_CLI_ERROR, code="missing_target",
++                           details={"path": item})
++        if not is_test_path(rel):
++            raise LcbError(f"{rel} is not a test path (git_ops.is_test_path)", EXIT_CLI_ERROR,
++                           code="not_a_test_path", details={"path": rel})
++        if rel not in out:
++            out.append(rel)
++    return out
++
++
++def handle(args: argparse.Namespace) -> int:
++    root = repo_root(args.repo)
++    cmd = list(args.cmd or [])
++    if cmd and cmd[0] == "--":
++        cmd = cmd[1:]
++    if not cmd:
++        raise LcbError("Missing test command after `--`", EXIT_CLI_ERROR, code="missing_cmd")
++    if not (is_pytest_command(cmd) or is_unittest_command(cmd)):
++        raise LcbError("prove-test runs pytest or `python -m unittest` commands only", EXIT_CLI_ERROR,
++                       code="unsupported_test_runner", details={"cmd": cmd})
++    for rel in (".lcb", RECEIPT_REL):  # refuse before running anything; write_state_file re-checks
++        if (root / rel).is_symlink():
++            raise LcbError(f"{rel} is a symlink; lcb never writes its state through one", EXIT_POLICY_FAIL,
++                           code="invalid_path", details={"path": rel})
++    tests = _tests(root, list(args.test or []))
++    if not tests:
++        raise LcbError("Name at least one --test file", EXIT_CLI_ERROR, code="missing_target")
++    from .policy import policy_ref, read_policy_at, require_verify_command
++    from .triage import read_active_scope
++
++    ref = policy_ref(read_active_scope(root) or None)
++    require_verify_command(cmd, read_policy_at(root, ref), ref)
++
++    res = run_git(root, ["rev-parse", "--verify", "--quiet", f"{args.base_ref}^{{commit}}"])
++    base_sha = res.stdout.strip()
++    if res.returncode != 0 or not base_sha:
++        raise LcbError(f"Cannot resolve --base-ref {args.base_ref!r}", EXIT_CLI_ERROR, code="invalid_base_ref",
++                       details={"base_ref": args.base_ref})
++    started = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
++    tree_hash = compute_tree_hash(root, exclude_lcb=True)
++    changes = _changed_paths(root, base_sha, tree_hash)
++    keep = sorted({rel for _, rel in changes if is_test_path(rel)} | set(tests))
++    non_test = sorted(rel for _, rel in changes if not is_test_path(rel) and rel not in tests)
++    receipt: dict[str, Any] = {
++        "schema_version": SCHEMA_VERSION, "verdict": "UNPROVEN", "reason": None, "tree_hash": tree_hash,
++        "head_sha": head_sha(root), "base_ref": args.base_ref, "base_sha": base_sha, "base_tree": None,
++        "tests": tests, "cmd": cmd, "runner": "pytest" if is_pytest_command(cmd) else "unittest",
++        "non_test_paths": non_test, "base": None, "candidate": None, "started_at": started, "finished_at": None,
++    }
++    if not non_test:
++        receipt["reason"] = "no_non_test_change"
++    else:
++        tmp = Path(tempfile.mkdtemp(prefix="lcb-prove-")).resolve()
++        try:
++            if tmp == root or root in tmp.parents:
++                raise LcbError("TMPDIR is inside the repository; prove-test snapshots must live outside it",
++                               EXIT_CLI_ERROR, code="invalid_tmpdir", details={"tmpdir": str(tmp)})
++            base_tree = _base_tree(root, base_sha, tree_hash, keep, tmp)
++            receipt["base_tree"] = base_tree
++            _materialise(root, tree_hash, tmp / "candidate", tmp)
++            _materialise(root, base_tree, tmp / "base", tmp)
++            cand = _run(cmd, tmp / "candidate", tests, tmp, "candidate")
++            base = _run(cmd, tmp / "base", tests, tmp, "base")
++            cand_reason, base_reason = _candidate_reason(cand), _base_reason(base)
++            receipt.update(candidate=cand, base=base, reason=cand_reason or base_reason)
++        finally:
++            shutil.rmtree(tmp, ignore_errors=True)
++    if receipt["reason"] is None:
++        receipt["verdict"] = "PROVEN"
++    receipt["finished_at"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
++    write_state_file(root, RECEIPT_REL, json.dumps(receipt, indent=2, sort_keys=True) + "\n")
++    proven = receipt["verdict"] == "PROVEN"
++    json_emit({"ok": proven, "receipt_path": RECEIPT_REL, **receipt}, pretty=bool(getattr(args, "pretty", False)))
++    return EXIT_OK if proven else EXIT_POLICY_FAIL
++
++
++def add_arguments(parser: argparse.ArgumentParser) -> None:
++    parser.add_argument("--test", action="append", default=[], metavar="PATH",
++                        help="Test file that must fail on the base code and pass on the change (repeatable)")
++    parser.add_argument("--base-ref", default="HEAD", help="Commit whose non-test code is the base (default: HEAD)")
++    parser.add_argument("cmd", nargs=argparse.REMAINDER, help="pytest or unittest command (pass after --)")
+diff --git a/scripts/lib/worktree.py b/scripts/lib/worktree.py
+index d45985d..e1eda2c 100644
+--- a/scripts/lib/worktree.py
++++ b/scripts/lib/worktree.py
+@@ -9,6 +9,7 @@ import shutil
+ from pathlib import Path
+ from typing import Any
+ 
++from . import prove_test
+ from .git_ops import (
+     EXIT_CLI_ERROR,
+     EXIT_OK,
+@@ -676,3 +677,12 @@ def register_subparsers(subparsers: Any) -> None:
+     remove_p.add_argument("--path", required=True, help="Worktree path to remove")
+     remove_p.add_argument("--into", default="HEAD", help="Target branch/ref worktree commits must be merged into")
+     remove_p.set_defaults(func=handle_worktree_remove)
++
++    # `prove-test` runs the change's tests in temporary snapshots; registered here so `scripts/lcb.py` keeps
++    # its module list (AST discovery reads this literal).
++    prove_p = subparsers.add_parser(
++        "prove-test",
++        help="Prove a test fails on the base code and passes on the change; write .lcb/prove_receipt.json",
++    )
++    prove_test.add_arguments(prove_p)
++    prove_p.set_defaults(func=prove_test.handle)
+diff --git a/tests/unit/test_git_ops.py b/tests/unit/test_git_ops.py
+index 9192324..5844841 100644
+--- a/tests/unit/test_git_ops.py
++++ b/tests/unit/test_git_ops.py
+@@ -369,6 +369,7 @@ def test_scripts_stdlib_only_and_manifest_schemas() -> None:
+         "release_receipt.schema.json",
+         "project_spec.schema.json",
+         "alignment_review.schema.json",
++        "prove_receipt.schema.json",
+     }
+     assert {p.name for p in SCHEMAS_DIR.glob("*.json")} == expected_schemas
+     for schema_path in SCHEMAS_DIR.glob("*.json"):
