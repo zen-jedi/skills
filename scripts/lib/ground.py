@@ -2771,6 +2771,7 @@ def handle_ground(args: argparse.Namespace) -> int:
     tsc_flag: bool | None = getattr(args, "tsc", None)
     require_tsc = bool(getattr(args, "require_tsc", False))
     tsc_project: str | None = getattr(args, "tsc_project", None)
+    assumptions_arg: list[str] | None = getattr(args, "assumptions", None)
 
     citations_out: list[dict[str, Any]] = []
     resolved_ts_files: list[Path] = []
@@ -2873,6 +2874,10 @@ def handle_ground(args: argparse.Namespace) -> int:
         "tsc_diagnostics": tsc_diagnostics,
         "errors": errors,
     }
+    if assumptions_arg is not None:
+        from .assumptions import scan_assumptions
+
+        payload["assumption_footprint"] = scan_assumptions(root, assumptions_arg or None)
     json_emit(payload, pretty=pretty)
     return EXIT_OK if ok else EXIT_POLICY_FAIL
 
@@ -2907,4 +2912,11 @@ def register_subparsers(subparsers: Any) -> None:
 
     parser.add_argument("--require-tsc", action="store_true", help="Fail with exit 5 if tsc is unavailable")
     parser.add_argument("--tsc-project", default=None, help="Explicit tsconfig.json path")
+    parser.add_argument(
+        "--assumptions",
+        nargs="*",
+        default=None,
+        metavar="PATH",
+        help="Static pure-AST scan of Python test files (or given paths) for mock, monkeypatch, skip, and xfail assumptions",
+    )
     parser.set_defaults(func=handle_ground)
