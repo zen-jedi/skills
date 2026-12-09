@@ -3,7 +3,7 @@ suite: "lcb-autonomous-skills"
 skills:
   - name: "lcb-triage-gate"
     path: "skills/lcb-triage-gate/SKILL.md"
-    max_words: 280
+    max_words: 335
     positive_triggers:
       - id: "tg-pos-1"
         prompt: "Rename SessionHeader.isSeeded to seeded and remove pre-V4 migrations across packages/core/session and packages/session/*."

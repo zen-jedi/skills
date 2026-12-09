@@ -105,7 +105,7 @@ def _help_subcommands() -> list[str]:
         if in_pos:
             if line and not line.startswith(" "):
                 break
-            m = re.match(r"^\s{4}([a-z][a-z0-9-]+)\s+", line)
+            m = re.match(r"^\s{4}([a-z][a-z0-9-]+)(?:\s|$)", line)
             if m:
                 cmds.append(m.group(1))
     return cmds

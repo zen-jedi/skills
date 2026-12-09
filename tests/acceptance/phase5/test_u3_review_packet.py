@@ -68,7 +68,11 @@ def test_journal_binds_the_answer_without_a_model_echo():
         "completed": {"review-1": {"attempts": [attempt]}},
     }
     bound = review_packet.journal_reply(packet, {"run": run}, "review-1")
-    assert review_packet.expand(packet, bound, from_journal=True) == {"findings": [], "gaps": ["unknown"]}
+    assert review_packet.expand(packet, bound, from_journal=True) == {
+        "findings": [],
+        "unverified_extra": [],
+        "gaps": ["unknown"],
+    }
     with pytest.raises(ValueError):
         review_packet.expand(packet, reply)
     with pytest.raises(ValueError):
@@ -90,7 +94,9 @@ def test_static_claim_is_bound_by_component_name():
     packet = {"sha": "abc", "mode": "blind", "options": [], "clues": [{"component": "a.py::fee", "line": 7}]}
     votes = {"keep": "all", "extra": [["a.py::fee", "D", "fee(1) yields 0"]], "gaps": []}
     result = review_packet.expand(packet, json.dumps(votes), from_journal=True)
-    assert result["findings"][0]["component"] == "a.py::fee" and result["findings"][0]["line"] == 7
+    assert result["findings"] == []
+    assert result["unverified_extra"][0]["component"] == "a.py::fee" and result["unverified_extra"][0]["line"] == 7
+    assert result["unverified_extra"][0]["provenance"] == "source_inspected_only"
     votes["extra"][0][0] = "b.py::fee"
     with pytest.raises(ValueError):
         review_packet.expand(packet, json.dumps(votes), from_journal=True)
@@ -169,7 +175,7 @@ def test_converter_relation_requires_representable_alternative_and_explicit_vote
     votes = {"keep": "all", "extra": [], "gaps": []}
     assert not review_packet.expand(packet, json.dumps(votes), from_journal=True)["findings"]
     assert review_packet.expand(packet, json.dumps(dict(votes, relations=[0])), from_journal=True)["findings"] == [
-        relation
+        {**relation, "provenance": "replayed"}
     ]
 
 
@@ -282,7 +288,8 @@ def test_supplemental_claim_can_only_inherit_a_unique_source_location():
     assert "(expected 6)" in review_packet.prompt(packet)
     extra = [dict(component=n, status="defect", behavior="fails on empty input") for n in ("read", "send")]
     result = review_packet.expand(packet, json.dumps(dict(accept=["PUBLIC"], extra=extra)), from_journal=True)
-    assert [(r["component"], r["line"]) for r in result["findings"]] == [("b.py::score", 11), ("a.py::read", 8)]
+    assert [(r["component"], r["line"]) for r in result["findings"]] == [("b.py::score", 11)]
+    assert [(r["component"], r["line"]) for r in result["unverified_extra"]] == [("a.py::read", 8)]
     assert len(result["gaps"]) == 1 and "send" in result["gaps"][0]
 
 

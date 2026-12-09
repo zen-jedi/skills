@@ -3,7 +3,6 @@
 import base64
 import binascii
 import hashlib
-import json
 import os
 import re
 import subprocess
@@ -66,8 +65,32 @@ def valid_ref(name):
                           capture_output=True).returncode == 0
 
 
-def validate(data):
-    schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
+def _schema_error(message, reason):
+    return LcbError(
+        message,
+        EXIT_MISSING_BINARY,
+        code="infrastructure_error",
+        details={"status": "infrastructure_error", "reason": reason, "checks": []},
+    )
+
+
+def _load_schema(*, expected_sha=None):
+    try:
+        raw = SCHEMA.read_bytes()
+    except OSError as exc:
+        raise _schema_error("Installed project spec schema is unavailable", "missing_checker:" + SCHEMA.name) from exc
+    if expected_sha is not None and hashlib.sha256(raw).hexdigest() != expected_sha:
+        raise _schema_error("Installed project spec schema digest does not match pin", "observer_pin_mismatch")
+    try:
+        schema = schema_check.load_json(raw)
+        schema_check.check_schema(schema)
+    except (ValueError, RecursionError) as exc:
+        raise _schema_error("Installed project spec schema is invalid", "observer_pin_mismatch") from exc
+    return schema
+
+
+def validate(data, *, schema=None):
+    schema = _load_schema() if schema is None else schema
     failure = schema_check.first_failure(data, schema)
     if failure:
         raise invalid(f"{failure[0]}: {failure[2]}")
@@ -157,15 +180,29 @@ def dedicated_keys(policy, repo):
                 raise approval_error("Use a dedicated approval key")
             if not fields or len(fields) > 1 and fields[0].startswith(("ssh-", "ecdsa-", "sk-")):
                 continue
-            path = root / Path(config).expanduser()
-            if path.is_file():
+            expanded = Path(config).expanduser()
+            candidates = [expanded] if expanded.is_absolute() else [Path.cwd() / expanded, root / expanded]
+            checked = set()
+            for path in candidates:
+                resolved = path.resolve()
+                if resolved in checked or not path.is_file():
+                    continue
+                checked.add(resolved)
                 binary = system_binary("ssh-keygen")
+                if binary is None:
+                    raise approval_error("Cannot inspect the configured signing key")
                 try:
                     result = subprocess.run([binary, "-lf", str(path), "-E", "sha256"], capture_output=True,
-                                            text=True, timeout=5) if binary else None
+                                            text=True, timeout=5)
                 except (OSError, subprocess.SubprocessError) as exc:
                     raise approval_error("Cannot inspect the configured signing key") from exc
-                if result and not result.returncode and result.stdout.split()[1] in fingerprints:
+                if result.returncode != 0:
+                    raise approval_error(f"ssh-keygen cannot read the configured signing key {path} "
+                                         f"(exit {result.returncode})")
+                lines = [line.split() for line in result.stdout.splitlines() if line.strip()]
+                if not lines or any(len(parts) < 2 for parts in lines):
+                    raise approval_error("Cannot inspect the configured signing key")
+                if any(parts[1] in fingerprints for parts in lines):
                     raise approval_error("Use a dedicated approval key")
 
 
@@ -193,30 +230,55 @@ def identity(approval_record):
     return {key: approval_record[key] for key in ("tag", "id", "signer_fingerprint")}
 
 
-def read(path, *, approved, repo=None):
-    raw = read_argument_file(path, what="project spec", code="invalid_project_spec", limit=65536)
+def _authority_head():
+    if AUTHORITY.is_symlink() or not (AUTHORITY / ".git").is_dir() or (AUTHORITY / ".git").is_symlink():
+        raise LcbError("Missing installation approval repository", EXIT_POLICY_FAIL, code="approval_invalid")
+    admin = AUTHORITY / ".git"
+    if any((admin / part).is_symlink() for part in ("HEAD", "refs", "refs/heads", "refs/tags", "packed-refs", "objects")):
+        raise approval_error("Linked authority storage")
+    if not ((admin / "HEAD").is_file() and (admin / "objects").is_dir() and (admin / "refs").is_dir()):
+        raise LcbError("Invalid approval repository", EXIT_POLICY_FAIL, code="approval_invalid")
+    if git_dirs(AUTHORITY) != (AUTHORITY, admin, admin):
+        raise LcbError("Invalid approval repository", EXIT_POLICY_FAIL, code="approval_invalid")
+    require_safe_git_config(AUTHORITY)
+    require_files_ref_storage(AUTHORITY)
+    check_authority_ref(admin, "HEAD")
+    revision = run_git(AUTHORITY, ["rev-parse", "--verify", "HEAD^{commit}"]).stdout.strip()
+    if not revision:
+        raise approval_error("Authority has no provisioning commit")
+    return admin, revision
+
+
+def _pinned_schema_sha():
     try:
-        data = validate(schema_check.load_json(raw.encode()))
+        _, revision = _authority_head()
+    except LcbError:
+        return None
+    obj = run_git(AUTHORITY, ["cat-file", "blob", f"{revision}:observer-pins.json"], binary_output=True)
+    if obj.returncode:
+        return None
+    try:
+        pins = schema_check.load_json(obj.stdout)
+    except (ValueError, RecursionError):
+        return None
+    expected = pins.get(SCHEMA.name) if isinstance(pins, dict) else None
+    return expected if isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{64}", expected) else None
+
+
+def read(path, *, approved, repo=None, verify_schema_pin=False):
+    raw = read_argument_file(path, what="project spec", code="invalid_project_spec", limit=65536)
+    schema = _load_schema(expected_sha=_pinned_schema_sha() if verify_schema_pin else None)
+    try:
+        parsed = schema_check.load_json(raw.encode())
     except (ValueError, RecursionError) as exc:
         raise invalid("Invalid strict JSON document") from exc
+    data = validate(parsed, schema=schema)
     digest = hashlib.sha256(b"lcb-project-spec-v2\0" + raw.encode()).hexdigest()
     request = approval.request_for_id(digest)
     record = None
     if approved:
-        if AUTHORITY.is_symlink() or not (AUTHORITY / ".git").is_dir() or (AUTHORITY / ".git").is_symlink():
-            raise LcbError("Missing installation approval repository", EXIT_POLICY_FAIL, code="approval_invalid")
-        admin = AUTHORITY / ".git"
-        if any((admin / part).is_symlink() for part in ("HEAD", "refs", "refs/heads", "refs/tags", "packed-refs", "objects")):
-            raise approval_error("Linked authority storage")
-        require_safe_git_config(AUTHORITY)
-        if git_dirs(AUTHORITY) != (AUTHORITY, AUTHORITY / ".git", AUTHORITY / ".git"):
-            raise LcbError("Invalid approval repository", EXIT_POLICY_FAIL, code="approval_invalid")
-        require_files_ref_storage(AUTHORITY)
-        check_authority_ref(admin, "HEAD")
+        admin, revision = _authority_head()
         check_authority_ref(admin, "refs/tags/" + data["approval_tag"])
-        revision = run_git(AUTHORITY, ["rev-parse", "--verify", "HEAD^{commit}"]).stdout.strip()
-        if not revision:
-            raise approval_error("Authority has no provisioning commit")
         policy = read_policy_at(AUTHORITY, revision)
         dedicated_keys(policy, Path(repo).resolve() if repo else AUTHORITY)
         record = approval.verify_approval(AUTHORITY, policy, data["approval_tag"], digest, project=True)

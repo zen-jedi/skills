@@ -170,6 +170,35 @@ def test_architecture_requires_observed_dependency_and_combines_duplicates(tmp_p
     assert proof["rule"] == finding["contract"] and proof["dependency"]["source"] == "delivery.py"
 
 
+def test_report_on_statically_decided_cases_is_not_clean_room_replayed(tmp_path, sandbox):
+    """A `forbid_edge` verdict comes from the snapshot's edge trace, not from a probe run in the namespace,
+    so `review report` must not label it `clean_room_replayed` even when every case is proven."""
+    repo, sha = snapshot(tmp_path)
+    edge = dict(kind="imports", source="delivery.py", target="worker.py")
+
+    def architecture(cases):
+        for case in cases:
+            for key in ("argv", "expected", "counterexample", "entry"):
+                del case[key]
+            case.update(
+                component="worker.py",
+                contract="Delivery must depend only on the handler interface",
+                cause="Direct import of concrete worker",
+                claim="Delivery imports worker",
+                forbid_edge=edge,
+            )
+
+    contract = change_contract(tmp_path / "input.json", sha, architecture)
+    reviewer = tmp_path / "observer.py"
+    reviewer.write_text(
+        'import json,sys\nr=json.load(sys.stdin)\ne=next(e for e in r["snapshot"]["edges"] if e["kind"]=="imports" and e["source"]=="delivery.py")\nprint(json.dumps({"sha":r["snapshot"]["sha"],"proposals":[{"case":c["id"],"trace":[e],"citations":["delivery.py:3","worker.py:20"]} for c in r["cases"]]}))'
+    )
+    out = cli(repo, "review", "report", "--ref", sha, "--contract", contract, "--reviewer", reviewer)
+    assert out["status"] == "accepted" and out["problems"] == []
+    assert {k: r["outcome"] for k, r in out["results"].items()} == {"reads": "defect", "stars": "defect"}
+    assert out["epistemic_level"] == "source_inspected_only"
+
+
 def test_unrecognized_output_and_failed_probe_are_inconclusive(tmp_path, sandbox):
     repo, sha = snapshot(tmp_path)
 

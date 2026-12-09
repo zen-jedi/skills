@@ -177,6 +177,15 @@ STOCK_BASES = frozenset({"TestCase", "IsolatedAsyncioTestCase"})
 _ALIASES = {"assertEquals": "assertEqual", "assertAlmostEquals": "assertAlmostEqual", "assert_": "assertTrue"}
 # Calling one of these on any object in the file changes what `assertEqual` does for some type.
 _REDEFINES_EQUAL = "addTypeEqualityFunc"
+# Stock unittest methods that dispatch to a delegate on `self`: overriding a delegate changes what its callers do.
+_DELEGATE_CALLERS: dict[str, tuple[str, ...]] = {
+    "assertSequenceEqual": ("assertListEqual", "assertTupleEqual", "assertEqual", "assertEquals"),
+    "assertListEqual": ("assertEqual", "assertEquals"),
+    "assertTupleEqual": ("assertEqual", "assertEquals"),
+    "assertSetEqual": ("assertEqual", "assertEquals"),
+    "assertDictEqual": ("assertEqual", "assertEquals"),
+    "assertMultiLineEqual": ("assertEqual", "assertEquals"),
+}
 
 
 def _literal(node: ast.AST) -> tuple[bool, Any]:
@@ -250,8 +259,9 @@ def _file_names(tree: ast.Module) -> tuple[frozenset[str], frozenset[str], froze
     `modules` and `classes` are the names bound to the `unittest` module and to its `TestCase` or
     `IsolatedAsyncioTestCase` by top-level imports only, and bound nowhere else in the file; a star import leaves
     none (it may rebind either). `redefined` holds the method names the file may redefine: any `def` of that
-    name, an assignment to a name or attribute of it, an import bound to it, `setattr(..., "<name>", ...)`, and
-    `assertEqual`/`assertEquals` when `addTypeEqualityFunc` appears.
+    name, an assignment to a name or attribute of it, an import bound to it, `setattr(..., "<name>", ...)`,
+    `assertEqual`/`assertEquals` when `addTypeEqualityFunc` appears, and the stock callers (`_DELEGATE_CALLERS`)
+    of any redefined delegate.
     """
     stock: dict[str, set[str]] = {}
     other: set[str] = set()
@@ -301,6 +311,10 @@ def _file_names(tree: ast.Module) -> tuple[frozenset[str], frozenset[str], froze
                 ok, value = _constant(node.args[1])
                 if ok and isinstance(value, str):
                     redefined.add(value)
+
+    for delegate, callers in _DELEGATE_CALLERS.items():
+        if delegate in redefined:
+            redefined.update(callers)
 
     def only(kind: str) -> frozenset[str]:
         if star:
@@ -594,6 +608,24 @@ def _audit(
     return compare(before, after), checked, not_checked
 
 
+def _weakening_rank(violation: dict[str, Any]) -> tuple[int, int, int]:
+    """Higher rank means a stronger weakening for the same `(path, function, change)` across views."""
+    after = violation["after"]
+    if after is None:
+        return (1, 0, 0)
+    before = violation["before"]
+    change = violation["change"]
+    if change == "fewer_checks":
+        return (before["checks"] - after["checks"], after["trivial"], after["skips"])
+    if change == "trivial_check":
+        before_real = before["checks"] - before["trivial"]
+        after_real = after["checks"] - after["trivial"]
+        return (before_real - after_real, after["trivial"], after["skips"])
+    if change == "skip_added":
+        return (after["skips"] - before["skips"], -after["checks"], after["trivial"])
+    return (0, 0, 0)
+
+
 def audit_change(
     root: Path,
     base: str,
@@ -635,11 +667,18 @@ def audit_change(
         if edited:
             views.append({k: v for k, v in views[0].items() if k not in edited} | _working_tree(root, edited))
     violations: list[dict[str, Any]] = []
+    by_key: dict[tuple[str, str, str], int] = {}
     checked: set[str] = set()
     try:
         for view in views:
             found, seen, unusable = _audit(paths, old_sources, view)
-            violations += [v for v in found if v not in violations]
+            for item in found:
+                key = (item["path"], item["function"], item["change"])
+                if key not in by_key:
+                    by_key[key] = len(violations)
+                    violations.append(item)
+                elif _weakening_rank(item) > _weakening_rank(violations[by_key[key]]):
+                    violations[by_key[key]] = item
             checked.update(seen)
             not_checked += [item for item in unusable if item not in not_checked]
     except RecursionError as exc:  # a copy nests deeper than this process parses into a tree or walks: fail closed
