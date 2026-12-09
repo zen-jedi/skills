@@ -443,6 +443,7 @@ def _review_report(args):
     report["observation"] = checked
     report["problems"].extend(checked["problems"])
     required = {case["id"]: case for case in contract["cases"]}
+    replayed = set()
     for finding in checked["findings"]:
         for case in finding["cases"]:
             key = case["id"]
@@ -451,6 +452,11 @@ def _review_report(args):
                 continue
             if case["status"] not in ("guarded", "defect") or not case["support"] or not case["evidence"]:
                 report["problems"].append("unproven:" + key)
+            # Only an `argv` probe runs in the namespace (`findings._probe`); its evidence then carries the
+            # `exit_code` and `output` that only `findings._isolated` records. A `forbid_edge` verdict is read
+            # statically from the snapshot's edge trace and has neither.
+            if "argv" in required[key] and {"exit_code", "output"} <= case["evidence"].keys():
+                replayed.add(key)
             report["results"][key] = {
                 "requirement_sha256": _digest(required[key]),
                 "evidence_sha256": _digest(case),
@@ -459,9 +465,11 @@ def _review_report(args):
     report["problems"].extend("missing_result:" + k for k in required.keys() - report["results"].keys())
     # Coverage completeness is carried by status/problems; the level only says how the case results were obtained.
     # Any reviewer-side error (stale contract, missing reviewer, isolation, timeout, invalid saved review) means the
-    # replay was blocked or never ran.
-    all_proven = set(report["results"]) == set(required) and all(
-        r["outcome"] in ("guarded", "defect") for r in report["results"].values()
+    # replay was blocked or never ran, and a case decided without an isolated run was not replayed.
+    all_proven = (
+        set(report["results"]) == set(required)
+        and all(r["outcome"] in ("guarded", "defect") for r in report["results"].values())
+        and replayed == set(required)
     )
     replay_blocked = "error" in reviewer
     report["epistemic_level"] = (
