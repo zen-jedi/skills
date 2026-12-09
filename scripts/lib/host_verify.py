@@ -1,12 +1,14 @@
 """`run resume`'s own verification (P8.U2): the Bubblewrap namespace a verifier runs in, and lcb's own
-`review check`, which is re-read rather than run. `guard.run_verification` calls `prepare_isolated` and
-`replay_review_check`; the receipt is built there as for `verify`."""
+`review check`, whose published result is re-read and then replayed privately in a namespace (P10.U6).
+`guard.run_verification` calls `prepare_isolated` and `replay_review_check`; the receipt is built there as for
+`verify`."""
 
 from __future__ import annotations
 
 import argparse
 import importlib.util
 import io
+import json
 import os
 import re
 import shutil
@@ -264,8 +266,9 @@ def _pinned_result(output: Path) -> Iterator[tuple[list[str], Callable[[str], by
     try:
         dirfd = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as exc:
-        raise LcbError(f"No published `review check` result at {output} ({exc.strerror}); lcb never produces "
-                       "a review during `run resume`.", EXIT_POLICY_FAIL, code="review_not_published") from None
+        raise LcbError(f"No published `review check` result at {output} ({exc.strerror}); publish a complete "
+                       "result before `run resume` privately replays and verifies it.", EXIT_POLICY_FAIL,
+                       code="review_not_published") from None
     try:
         canonical = os.readlink(f"/proc/self/fd/{dirfd}")
         if os.fstat(dirfd).st_dev in _pseudo_devices() or _under_pseudo(canonical):
@@ -291,10 +294,21 @@ def _pinned_result(output: Path) -> Iterator[tuple[list[str], Callable[[str], by
         os.close(dirfd)
 
 
+def _json_equal(findings_mod: Any, left: Any, right: Any) -> bool:
+    try:
+        return bool(findings_mod._equal(left, right))
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+
 def replay_review_check(root: Path, args: argparse.Namespace) -> subprocess.CompletedProcess[str]:
-    """lcb's own `review check`, as `run resume` verifies it: no process and no namespace. It only re-reads the
-    result the agent's `verify` published, with `findings`' own checks, through pinned reads; with no complete
-    published result it fails (`review_not_published`). The answer is what `review check` would print."""
+    """lcb's own `review check`, as `run resume` verifies it (P8.U2 + P10.U6).
+
+    Validates inputs and the published `--output` directory through pinned fd reads, then privately re-executes
+    `findings._report` in an isolated namespace into a fresh host-owned TemporaryDirectory and verifies that
+    the independently derived complete verdict and snapshot agree exactly with the published result. Isolation
+    failures propagate as `isolation_unavailable`; any missing, partial, or disagreeing result fails closed.
+    """
     from . import findings
 
     out = io.StringIO()
@@ -313,16 +327,53 @@ def replay_review_check(root: Path, args: argparse.Namespace) -> subprocess.Comp
             raise _refused("contract", "it nests too deeply") from None
         reviewer = _pinned_input(args.reviewer if args.reviewer.is_absolute() else root / args.reviewer,
                                  "reviewer")
+        published_snapshot: Any = None
         with _pinned_result(output) as (names, read):
-            report = findings.published_report(root, args.ref, names, read, contract, reviewer)
-        if report is None:
+            published = findings.published_report(root, args.ref, names, read, contract, reviewer)
+            if published is not None:
+                try:
+                    published_snapshot = json.loads(read("snapshot.json"))
+                except (OSError, ValueError, RecursionError):
+                    published = None
+        if published is None:
             raise LcbError(f"No complete published `review check` result for this ref, contract and reviewer at "
-                           f"{output}; lcb never produces a review during `run resume`.", EXIT_POLICY_FAIL,
-                           code="review_not_published")
+                           f"{output}; publish a complete result before `run resume` privately replays and "
+                           "verifies it.", EXIT_POLICY_FAIL, code="review_not_published")
+        with tempfile.TemporaryDirectory(prefix="lcb-host-review-") as tmp:
+            private_dest = Path(tmp) / "result"
+            private_dest.mkdir()
+            replayed = findings._report(args, root, private_dest, contract, reviewer_bytes=reviewer)
+            replayed_snapshot = json.loads((private_dest / "snapshot.json").read_text(encoding="utf-8"))
+        if "isolation_unavailable" in replayed.get("problems", ()):
+            raise _isolation_unavailable("`bwrap` cannot create the namespace for independent review replay")
+        if replayed.get("status") != "complete":
+            raise LcbError(
+                f"Independent host replay of `review check` did not complete (status={replayed.get('status')}); "
+                "the published result is not trusted.",
+                EXIT_POLICY_FAIL,
+                code="review_replay_mismatch",
+                details={"replayed_status": replayed.get("status"), "replayed_problems": replayed.get("problems", [])},
+            )
+        if not _json_equal(findings, published, replayed):
+            raise LcbError(
+                "Independent host replay of `review check` disagreed with the published report.",
+                EXIT_POLICY_FAIL,
+                code="review_replay_mismatch",
+                details={"reason": "report_differs"},
+            )
+        if not _json_equal(findings, published_snapshot, replayed_snapshot):
+            raise LcbError(
+                "Independent host replay of `review check` disagreed with the published snapshot.",
+                EXIT_POLICY_FAIL,
+                code="review_replay_mismatch",
+                details={"reason": "snapshot_differs"},
+            )
         with redirect_stdout(out):
-            json_emit(report, pretty=bool(getattr(args, "pretty", False)))
+            json_emit(replayed, pretty=bool(getattr(args, "pretty", False)))
         code = 0
     except LcbError as exc:
+        if exc.code == "isolation_unavailable":
+            raise
         with redirect_stdout(out):
             json_emit(exc.to_dict())
         code = exc.exit_code

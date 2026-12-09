@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import ast
+import errno
 import hashlib
 import json
 import math
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from collections import defaultdict
 from pathlib import Path
@@ -391,7 +393,7 @@ def _probe(case, source, timeout):
     return "hypothesis", evidence
 
 
-def _report(args, root, dest, contract, *, response=None, review_json=False):
+def _report(args, root, dest, contract, *, response=None, review_json=False, reviewer_bytes=None):
     bundle = snapshot_map(root, args.ref)
     sha = bundle["sha"]
     _write(dest / "snapshot.json", bundle)
@@ -409,14 +411,18 @@ def _report(args, root, dest, contract, *, response=None, review_json=False):
         adapter_digest = None
         reason = "stale_contract" if contract["sha"] != sha else None
         if not reason and response is None:
-            try:
-                if not args.reviewer.is_file():
-                    raise FileNotFoundError(args.reviewer)
-                code = args.reviewer.read_bytes()
-                adapter.write_bytes(code)
-                adapter_digest = hashlib.sha256(code).hexdigest()
-            except OSError:
-                reason = "reviewer_unavailable"
+            if reviewer_bytes is not None:
+                adapter.write_bytes(reviewer_bytes)
+                adapter_digest = hashlib.sha256(reviewer_bytes).hexdigest()
+            else:
+                try:
+                    if not args.reviewer.is_file():
+                        raise FileNotFoundError(args.reviewer)
+                    code = args.reviewer.read_bytes()
+                    adapter.write_bytes(code)
+                    adapter_digest = hashlib.sha256(code).hexdigest()
+                except OSError:
+                    reason = "reviewer_unavailable"
         if not reason:
             reason = _copy_snapshot(root, sha, source)
         if not reason and not _namespace_works(source, args.timeout):
@@ -570,6 +576,90 @@ def output_location(args, root, cwd):
     return output
 
 
+_AT_FDCWD = -100
+_RENAME_NOREPLACE = 1
+_SUPPORTS_DIR_FD = os.open in os.supports_dir_fd and os.rename in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
+
+
+def _publish_dir_fallback(src: Path, dst: Path) -> None:
+    """Fallback non-replacing publication: atomic `os.mkdir(dst)` + `O_NOFOLLOW` dir-fd per-entry rename."""
+    os.mkdir(dst)
+    if not _SUPPORTS_DIR_FD:  # pragma: no cover - Windows
+        try:
+            for entry in sorted(src.iterdir()):
+                entry.rename(dst / entry.name)
+        except OSError:
+            for entry in list(dst.iterdir()):
+                entry.unlink(missing_ok=True)
+            dst.rmdir()
+            raise
+        return
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    dst_dir_fd = -1
+    src_dir_fd = -1
+    created: os.stat_result | None = None
+    moved: list[str] = []
+    try:
+        dst_dir_fd = os.open(dst, dir_flags)
+        created = os.fstat(dst_dir_fd)
+        if os.listdir(dst_dir_fd):
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dst))
+        src_dir_fd = os.open(src, dir_flags)
+        for name in sorted(os.listdir(src_dir_fd)):
+            os.rename(name, name, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+            moved.append(name)
+    except OSError:
+        if dst_dir_fd >= 0:
+            for name in moved:
+                try:
+                    os.unlink(name, dir_fd=dst_dir_fd)
+                except OSError:
+                    pass
+        try:
+            current = os.lstat(dst)
+            if created is not None and (current.st_dev, current.st_ino) == (created.st_dev, created.st_ino):
+                os.rmdir(dst)  # only the directory this call made; a swapped-in entry is left alone
+        except OSError:
+            pass
+        raise
+    finally:
+        if src_dir_fd >= 0:
+            os.close(src_dir_fd)
+        if dst_dir_fd >= 0:
+            os.close(dst_dir_fd)
+
+
+def _publish_dir(src: Path, dst: Path) -> None:
+    """Atomically publish directory `src` at `dst` without replacing any existing entry (including an empty dir).
+
+    On Linux, lazily imports stdlib `ctypes` and calls `renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_NOREPLACE)`
+    so a racing empty directory, regular file, or symlink at `dst` fails atomically with `FileExistsError` while
+    preserving `dst`'s inode and contents. Falls back to atomic `os.mkdir(dst)` plus `O_DIRECTORY | O_NOFOLLOW`
+    dir-fd per-entry rename if `renameat2` is unavailable.
+    """
+    if sys.platform == "linux":
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        renameat2 = getattr(libc, "renameat2", None)
+        if renameat2 is not None:
+            renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            renameat2.restype = ctypes.c_int
+            ctypes.set_errno(0)
+            rc = renameat2(_AT_FDCWD, os.fsencode(src), _AT_FDCWD, os.fsencode(dst), _RENAME_NOREPLACE)
+            if rc == 0:
+                return
+            err = ctypes.get_errno()
+            if err in (errno.EEXIST, errno.ENOTEMPTY, errno.EISDIR, errno.ENOTDIR):
+                raise FileExistsError(err, os.strerror(err), str(dst))
+            if err not in (errno.ENOSYS, errno.EINVAL):
+                raise OSError(err, os.strerror(err), str(dst))
+    # Non-Linux or filesystem without RENAME_NOREPLACE: os.mkdir never replaces an existing entry,
+    # and pinning dst/src with O_DIRECTORY | O_NOFOLLOW prevents path-swap races during entry moves.
+    _publish_dir_fallback(src, dst)
+
+
 def _check(args):
     root = repo_root(args.repo)
     output = output_location(args, root, Path.cwd())
@@ -587,7 +677,10 @@ def _check(args):
         dest.mkdir()
         report = _report(args, root, dest, contract)
         _write(dest / "report.json", report)
-        dest.rename(output)
+        try:
+            _publish_dir(dest, output)
+        except FileExistsError:
+            raise _invalid_options("The output directory already exists and was not replaced") from None
     json_emit(report, pretty=args.pretty)
     return EXIT_POLICY_FAIL if report["status"] == "partial" else 0
 
