@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -761,12 +762,14 @@ def test_raw_cr_tag_first_line_refused_in_project_and_legacy_approval(u3_owner: 
     denied_hook = subprocess.run(
         [sys.executable, str(u3_owner.bin), "--repo", str(repo), "guard", "--mode", "hook-claude-pretool"],
         input=hook_payload, capture_output=True, text=True, timeout=30, check=True,
+        env={k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"},
     )
     assert json.loads(denied_hook.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
     _git(repo, *signing, "tag", "-s", "-f", "-m", msg, "lcb-approve/exact")
     allowed_hook = subprocess.run(
         [sys.executable, str(u3_owner.bin), "--repo", str(repo), "guard", "--mode", "hook-claude-pretool"],
         input=hook_payload, capture_output=True, text=True, timeout=30, check=True,
+        env={k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"},
     )
     assert json.loads(allowed_hook.stdout) == {}
 
