@@ -69,7 +69,8 @@ def _unwrap_shell_c(argv: list[str]) -> str | None:
 
 
 def commands_match(receipt_cmd: Any, scope_cmd: str | None) -> bool:
-    """True when the receipt ran `scope_cmd`: same string, same tokens, or `sh|bash -c <scope_cmd>`."""
+    """True when the receipt ran `scope_cmd`: a string receipt by its text, a list receipt by `shlex` tokens
+    (never its space-joined text: `["pytest", "-k", "a b"]` is not `pytest -k a b`) or `sh|bash -c <scope_cmd>`."""
     if not scope_cmd or not scope_cmd.strip():
         return True
     expected = scope_cmd.strip()
@@ -78,7 +79,7 @@ def commands_match(receipt_cmd: Any, scope_cmd: str | None) -> bool:
     if not isinstance(receipt_cmd, list):
         return False
     argv = [str(x) for x in receipt_cmd]
-    if " ".join(argv).strip() == expected or _unwrap_shell_c(argv) == expected:
+    if _unwrap_shell_c(argv) == expected:
         return True
     try:
         return argv == shlex.split(expected)

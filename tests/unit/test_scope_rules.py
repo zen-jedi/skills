@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -494,3 +495,55 @@ def test_guard_refuses_a_pytest_receipt_beside_a_locked_ruby_spec(tmp_path: Path
     out = _verify_then_guard(repo, run_lcb, [*PYTEST, "tests"])
     assert out["_receipt"]["executed_test_files"] == ["tests/test_one.py", "tests/test_two.py"], out["_receipt"]
     assert "['spec/models/user_spec.rb']" in _refusal(out)
+
+
+# --- a list receipt matches by tokens (`shlex.split`), never by its space-joined text ---------------------------
+
+
+@pytest.mark.parametrize(
+    ("receipt_cmd", "scope_cmd"),
+    [
+        (["pytest", "-k", "a b"], "pytest -k a b"),  # 3 tokens vs 4: another -k expression
+        (["pytest", "-q tests"], "pytest -q tests"),
+        (["pytest -q", "tests"], "pytest -q tests"),
+        (["pytest", "-q", "tests", ""], "pytest -q tests"),  # a trailing empty argument
+        (["pytest", "'-q'", "tests"], "pytest '-q' tests"),  # literal quotes the shell would have removed
+    ],
+)
+def test_commands_match_refuses_other_argument_boundaries(receipt_cmd: list[str], scope_cmd: str) -> None:
+    assert " ".join(receipt_cmd).strip() == scope_cmd.strip(), "the joined text alone matches"
+    assert not commands_match(receipt_cmd, scope_cmd)
+
+
+@pytest.mark.parametrize(
+    ("receipt_cmd", "scope_cmd"),
+    [
+        (["pytest", "-k", "a b"], 'pytest -k "a b"'),
+        (["pytest", "-k", "a b"], "pytest -k 'a b'"),
+        (["pytest", "-q", "tests"], "  pytest   -q  tests "),
+        (["bash", "-c", "pytest -k a b"], "pytest -k a b"),  # the explicit shell wrapper still unwraps
+    ],
+)
+def test_commands_match_accepts_the_same_tokens(receipt_cmd: list[str], scope_cmd: str) -> None:
+    assert commands_match(receipt_cmd, scope_cmd)
+
+
+def test_guard_refuses_a_receipt_whose_arguments_only_join_to_verification_cmd(tmp_path: Path, run_lcb) -> None:
+    """End to end: `-c "import sys; sys.exit(0)"` (3 tokens) is not `-c import sys; sys.exit(0)` (5 tokens)."""
+    argv = [sys.executable, "-c", "import sys; sys.exit(0)"]
+    for scope_cmd, rc in ((" ".join(argv), 3), (shlex.join(argv), 0)):
+        repo = init_git_repo(tmp_path / f"repo{rc}", files=E2E_FILES)
+        res = run_lcb(
+            "--repo", str(repo), "triage", "--targets", "src/app.py", "--allowed-paths", "src/**",
+            "--verification-cmd", scope_cmd,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        (repo / "src" / "app.py").write_text("def f():\n    return 1  # edited\n", encoding="utf-8")
+        verify = run_lcb("--repo", str(repo), "verify", "--", *argv)
+        receipt = json.loads(verify.stdout)
+        assert verify.returncode == 0 and receipt["passed"] is True and receipt["cmd"] == argv, verify.stdout
+        guard = run_lcb("--repo", str(repo), "guard")
+        out = json.loads(guard.stdout)
+        codes = {v.get("code") for v in out.get("violations", [])}
+        assert guard.returncode == rc, (scope_cmd, out)
+        assert ("stale_or_missing_verify_receipt" in codes) is (rc == 3), (scope_cmd, out)
