@@ -179,6 +179,101 @@ def test_base_failures_that_are_not_a_genuine_assertion_are_unproven(tmp_path: P
     assert (cand["classification"], cand["exit_code"], cand["executed_per_test"]) == ("passed", 0, {TEST: 1})
 
 
+# --- pytest: the kind of a base failure comes from the exception, not from output text --------------------
+
+# A genuine assertion failure whose message names an import or syntax error (FOLLOWUPS, 2026-12-10 external
+# review): the base failed on its assertion, so the proof holds.
+MESSAGE_WORDS = ["ImportError", "IndentationError", "ModuleNotFoundError", "SyntaxError"]
+
+
+def _assert_proven(repo: Path, tmp_path: Path, cmd: list[str]) -> dict[str, Any]:
+    code, out = _prove(repo, tmp_path, [TEST], cmd)
+    receipt = _receipt(repo, out)
+    assert (code, receipt["verdict"], receipt["reason"]) == (0, "PROVEN", None), receipt["base"]
+    base = receipt["base"]
+    assert (base["classification"], base["exit_code"], base["tests_executed"], base["failures"], base["errors"]) == (
+        "assertion_failure", 1, 1, 1, 0), base
+    assert base["failed_tests"] == [f"{TEST}::test_add"]
+    assert receipt["candidate"]["executed_per_test"] == {TEST: 1}
+    return receipt
+
+
+@pytest.mark.parametrize("word", MESSAGE_WORDS)
+def test_assertion_message_naming_an_error_type_is_still_an_assertion_failure(tmp_path: Path, word: str) -> None:
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, f"from calc import add\n\n\ndef test_add():\n    assert add(1, 2) == 3, 'no {word} here'\n")
+    _assert_proven(repo, tmp_path, [*PYTEST, TEST])
+
+
+def test_assertion_message_naming_an_error_type_is_an_assertion_failure_under_xdist(tmp_path: Path) -> None:
+    """The kind travels on the report, so a pytest-xdist worker's assertion failure is classified the same."""
+    pytest.importorskip("xdist")
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, "from calc import add\n\n\ndef test_add():\n    assert add(1, 2) == 3, 'SyntaxError? ImportError?'\n")
+    _assert_proven(repo, tmp_path, [*PYTEST, "-n", "2", TEST])
+
+
+def test_raised_exception_message_naming_an_import_error_is_a_crash_not_an_import_error(tmp_path: Path) -> None:
+    """Buggy base code raising `RuntimeError('... ImportError ...')` in the test is a failure of the test."""
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", "def add(a, b):\n    raise RuntimeError('ImportError: cannot import name add')\n")
+    _commit(repo, "base raises")
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, REGRESSION)
+    _assert_proven(repo, tmp_path, [*PYTEST, TEST])
+
+
+GENUINE_BASE_ERRORS = {
+    # The named test file's module-level import of the base code fails to compile there (a collection error).
+    "indentation_error_on_import": (
+        "def add(a, b):\nreturn a - b\n", REGRESSION, "base_syntax_error", "syntax_error", (0, 0, 1)),
+    # The same, imported inside the test: a SyntaxError raised in the call phase.
+    "syntax_error_in_call": (
+        "def add(a, b) return a - b\n", "def test_add():\n    from calc import add\n    assert add(1, 2) == 3\n",
+        "base_syntax_error", "syntax_error", (1, 1, 0)),
+    # A module the change adds, imported inside the test: ModuleNotFoundError in the call phase.
+    "module_not_found_in_call": (
+        BUGGY, "def test_add():\n    from calc_new import add\n    assert add(1, 2) == 3\n",
+        "base_import_error", "import_error", (1, 1, 0)),
+    # A symbol the change adds, raised `from` the real ImportError as another exception type.
+    "import_error_as_cause": (
+        BUGGY, "def test_add():\n    try:\n        from calc import mul\n    except ImportError as exc:\n"
+        "        raise RuntimeError('old code') from exc\n    assert mul(2, 3) == 6\n",
+        "base_import_error", "import_error", (1, 1, 0)),
+}
+
+
+@pytest.mark.parametrize("case", sorted(GENUINE_BASE_ERRORS))
+def test_genuine_base_import_and_syntax_errors_keep_their_reason(tmp_path: Path, case: str) -> None:
+    base_calc, source, reason, classification, (executed, failures, errors) = GENUINE_BASE_ERRORS[case]
+    repo = _repo(tmp_path)
+    if base_calc != BUGGY:
+        _write(repo, "calc.py", base_calc)
+        _commit(repo, "base calc")
+    _write(repo, "calc.py", FIXED + "\n\ndef mul(a, b):\n    return a * b\n")
+    _write(repo, "calc_new.py", FIXED)
+    _write(repo, TEST, source)
+    receipt = _unproven(repo, tmp_path, [TEST], [*PYTEST, TEST], reason)
+    base = receipt["base"]
+    assert (base["classification"], base["exit_code"]) == (classification, 2 if errors else 1), base
+    assert (base["tests_executed"], base["failures"], base["errors"]) == (executed, failures, errors), base
+    assert receipt["candidate"]["classification"] == "passed"
+
+
+def test_unittest_error_whose_message_names_an_import_error_is_a_test_error(tmp_path: Path) -> None:
+    """unittest: only an exception line of its own traceback report names the error type, never a message."""
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", "def add(a, b):\n    raise RuntimeError('no ImportError or SyntaxError here')\n")
+    _commit(repo, "base raises")
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, UNIT_REGRESSION)
+    receipt = _unproven(repo, tmp_path, [TEST], [*UNITTEST, TEST], "base_test_error")
+    base = receipt["base"]
+    assert (base["classification"], base["exit_code"], base["failures"], base["errors"]) == ("test_error", 1, 0, 1)
+
+
 @pytest.mark.parametrize(
     "cmd",
     [
