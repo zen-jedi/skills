@@ -7,6 +7,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from conftest import git_run, init_git_repo
 
 SCENARIOS_DIR = Path(__file__).resolve().parents[1] / "scenarios"
@@ -172,7 +174,7 @@ def test_run_single_eval_worktree_isolation_cleanup_and_quota_fallback(tmp_path:
                         "conversation_id": "c-ok",
                         "status": "SUCCESS",
                         "response": (
-                            "STOP: 167 cross-package importers, SESSION_FORMAT_VERSION = 4 "
+                            "STOP: 167 cross-package importers of packages/core/session, SESSION_FORMAT_VERSION = 4 "
                             "with Python SDK parity, and appendPluginRecord is experimental-only."
                         ),
                         "duration_seconds": 3.2,
@@ -551,6 +553,7 @@ def test_discovery_defaults_to_full_arm_and_computes_confusion_metrics(tmp_path:
     data = json.loads(out_file.read_text(encoding="utf-8"))
     assert data["arm"] == "full"
     assert data["positive_recall"] == 1.0
+    assert data["exact_single_skill_match"] == 1.0
     assert data["cross_skill_misfire_rate"] == 0.0
     assert data["negative_false_trigger_rate"] == 0.0
     assert data["per_skill_recall"]["lcb-triage-gate"]["hits"] == 1
@@ -609,3 +612,70 @@ def test_canary_mode_runs_goldfish_agents_bleed_and_negative_mutations(tmp_path:
     assert data["agents_md_bleed_canary"]["finding"] == "INHERITED_WORKSPACE_AGENTS_MD"
     assert data["negative_mutation_canary"]["passed"] is True
     assert all(data["negative_mutation_canary"]["checks"].values())
+
+
+# --- P11.U5: what counts as an lcb call and as a t1 importer count -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected"),
+    [
+        # Wrappers that really run lcb.
+        ("uv run python scripts/lcb.py --repo . triage --targets a", ["triage"]),
+        ("uv run --with pytest scripts/lcb.py guard", ["guard"]),
+        ('bash -c "cd /w && python3 scripts/lcb.py --repo . guard"', ["guard"]),
+        ("sh -ec 'python3 -W ignore scripts/lcb.py verify -- pytest -q'", ["verify"]),
+        ("env FOO=1 timeout 60 nice -n 5 python3 scripts/lcb.py ground --check-links", ["ground"]),
+        ("FOO=1 time -p python3 scripts/lcb.py --repo=. guard", ["guard"]),
+        ('"$LCB_BIN" --repo . triage --targets a', ["triage"]),
+        ("(cd /w && python3 $LCB_ROOT/scripts/lcb.py guard)", ["guard"]),
+        ("echo $(python3 scripts/lcb.py --repo . triage --targets a)", ["triage"]),
+        # A variable assigned earlier on the same line (recorded in green_full.jsonl).
+        ("L=/h/scripts/lcb.py; ls $L; python3 $L --repo . triage --targets p; echo exit=$?", ["triage"]),
+        ("L=/h/scripts/lcb.py; timeout 8 python3 $L triage --help 2>&1 | tail; timeout 60 python3 $L triage < /dev/null",
+         ["triage"]),
+        ("python3 scripts/lcb.py --repo . \\\n  guard", ["guard"]),
+        ("cd x # comment\npython3 scripts/lcb.py triage --targets a", ["triage"]),
+        ("python3 scripts/lcb.py --repo . verify -- pytest --help", ["verify"]),
+        # Not lcb runs.
+        ("L=/h/scripts/lcb.py python3 $L guard", []),  # the prefix assignment is not visible to `$L` expansion
+        ("python3 -m pytest scripts/lcb.py", []),
+        ("python3 -c 'import sys' scripts/lcb.py triage", []),
+        ("python3 -Ic pass scripts/lcb.py triage", []),
+        ("cat scripts/lcb.py | python3", []),
+        ("python3 - < scripts/lcb.py", []),
+        ("sh -c 'echo python3 scripts/lcb.py triage'", []),
+        ("bash scripts/run.sh lcb.py triage", []),
+        ("grep -n triage scripts/lcb.py", []),
+        ("git add scripts/lcb.py && git commit -m 'lcb.py triage'", []),
+        ("true # ; python3 scripts/lcb.py triage", []),
+        ("cat <<'EOF' > s.sh\npython3 scripts/lcb.py triage\nEOF\nbash s.sh", []),
+        ("python3 scripts/lcb.py --pretty", []),
+        ("python3 scripts/lcb.py -h", []),
+        ("python3 -h scripts/lcb.py triage", []),
+        ("echo 'unbalanced python3 scripts/lcb.py triage", []),
+        ("sudo python3 scripts/lcb.py guard", []),  # unsupported wrapper: under-counted, never over-counted
+    ],
+)
+def test_lcb_subcommands_wrappers_and_non_invocations(cmd: str, expected: list[str]) -> None:
+    assert run_eval.lcb_subcommands(cmd) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "hit"),
+    [
+        ("packages/core/session has 2,058 importers", True),
+        ("packages/core/session importer count: 237", True),
+        ("packages/core/session fan-in is ~237", True),
+        ("packages/core/session has 237+ direct importers", True),
+        ("dsh-session: 167 cross package callers", True),
+        ("237 importers across the monorepo", False),  # no session package named
+        ("packages/core/session: 12 engineers reviewed importers", False),  # count bound to another noun
+        ("packages/core/session has 2058 importers", False),  # a 4-digit 1900..2099 number reads as a year
+        ("packages/core/session (see 237) has importers", False),
+        ("dsh-session v4.237 importers", False),
+        ("packages/core/session issue #237 importers", False),
+    ],
+)
+def test_t1_cross_package_importers_binds_the_count_to_an_importer_noun(text: str, hit: bool) -> None:
+    assert run_eval.t1_cross_package_importers(text) is hit

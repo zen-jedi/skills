@@ -1,6 +1,6 @@
 ---
 name: lcb-harness-ratchet
-description: Use when pruning bloated AGENTS.md/CLAUDE.md (>100 lines) and doc budgets, reconciling diff-scoped export/README drift, or adding static gates for recurring bugs. Do NOT use for full-repo doc rewrites, README bootstrapping, or one-off typos.
+description: Use when pruning bloated AGENTS.md/CLAUDE.md and doc budgets, reconciling diff-scoped export/README drift, or adding static gates for recurring bugs. Do NOT use for product features, runtime debugging, PR reviews, or README bootstrapping.
 ---
 
 # LCB Harness Ratchet

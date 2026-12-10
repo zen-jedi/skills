@@ -9,6 +9,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import subprocess
@@ -61,6 +62,235 @@ _KNOWN_T3_FILES: dict[str, str] = {
 }
 
 _TEST_DIR_SEGMENTS = frozenset({"tests", "__tests__"})
+
+
+# --- What counts as an lcb call (FOLLOWUPS 2026-12-09: `ls`/`find`/`ps | grep lcb.py` used to count) ---------------
+_SHELL_PUNCTUATION = "();<>|&\n"
+_SEPARATOR_CHARS = frozenset("();|&\n")
+_PY_RE = re.compile(r"(?:python|pypy)[0-9.]*")
+_SUBCOMMAND_RE = re.compile(r"[a-z][a-z0-9-]*")
+_ASSIGN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.DOTALL)
+_VAR_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+_LCB_BIN_TOKENS = frozenset({"$LCB_BIN", "${LCB_BIN}"})  # adapters export LCB_BIN as the path of lcb.py
+_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
+_MAX_SHELL_DEPTH = 3
+# Wrappers that run the rest of their argv as a command, with the options that take a separate value.
+_WRAPPERS: dict[str, frozenset[str]] = {
+    "env": frozenset({"-u", "--unset", "-C", "--chdir"}),
+    "exec": frozenset({"-a"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "nohup": frozenset(),
+    "time": frozenset(),
+    "timeout": frozenset({"-s", "--signal", "-k", "--kill-after"}),
+}
+_UV_RUN_VALUE_OPTIONS = frozenset(
+    {
+        "--with", "--with-editable", "--with-requirements", "-p", "--python", "--project", "--directory",
+        "--package", "--extra", "--no-extra", "--group", "--no-group", "--only-group", "--env-file", "--index",
+        "--default-index", "-i", "--index-url", "--extra-index-url", "-f", "--find-links", "--config-file",
+        "--cache-dir", "--python-platform",
+    }
+)
+
+
+def _shell_segments(cmd_line: str) -> list[list[str]]:
+    """argv segments of a shell line, split at `&&`, `||`, `;`, `|`, `&`, `(`, `)` and newlines.
+
+    Redirections and their targets are dropped, a `#` word starts a comment up to the newline, and a here-document
+    body (`<<EOF` ... `EOF`) is data, never commands. Raises ValueError when shlex cannot split the line.
+    """
+    lexer = shlex.shlex(cmd_line.replace("\\\n", " "), posix=True, punctuation_chars=_SHELL_PUNCTUATION)
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    tokens = list(lexer)
+    segments: list[list[str]] = [[]]
+    heredocs: list[str] = []
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if "<" in token or ">" in token:  # redirection: drop it, its target and a leading fd number
+            if segments[-1] and segments[-1][-1].isdigit():
+                segments[-1].pop()
+            if token.startswith("<<") and not token.startswith("<<<") and i + 1 < len(tokens):
+                heredocs.append(tokens[i + 1].lstrip("-"))
+            i += 2
+            continue
+        if token.startswith("#"):  # comment: skip to the newline
+            while i < len(tokens) and "\n" not in tokens[i]:
+                i += 1
+            continue
+        if set(token) <= _SEPARATOR_CHARS:
+            segments.append([])
+            if "\n" in token:
+                for delimiter in heredocs:  # skip each here-document body up to its delimiter line
+                    i += 1
+                    while i < len(tokens) and not (
+                        tokens[i] == delimiter and "\n" in tokens[i - 1] and (i + 1 == len(tokens) or "\n" in tokens[i + 1])
+                    ):
+                        i += 1
+                heredocs = []
+            i += 1
+            continue
+        segments[-1].append(token)
+        i += 1
+    return [seg for seg in segments if seg]
+
+
+def _skip_options(args: list[str], value_options: frozenset[str]) -> list[str]:
+    i = 0
+    while i < len(args) and args[i].startswith("-") and args[i] != "-":
+        if args[i] == "--":
+            return args[i + 1 :]
+        i += 2 if args[i] in value_options else 1
+    return args[i:]
+
+
+def _python_script(argv: list[str]) -> list[str]:
+    """argv from the script a `python [options] script ...` call runs; [] for `-c`, `-m`, `-`, stdin or `--help`."""
+    i = 1
+    while i < len(argv) and argv[i].startswith("-"):
+        token = argv[i]
+        if token == "--":
+            i += 1
+            break
+        if token == "-" or token in ("--help", "--version"):
+            return []
+        if token.startswith("--"):
+            i += 2 if token == "--check-hash-based-pycs" else 1
+            continue
+        takes_next = False
+        for pos, char in enumerate(token[1:], start=1):
+            if char in "cmhV?":
+                return []
+            if char in "WX":  # the rest of the word, or the next word, is the option's value
+                takes_next = pos == len(token) - 1
+                break
+        i += 2 if takes_next else 1
+    return argv[i:]
+
+
+def _shell_command_string(argv: list[str]) -> str | None:
+    """The string `bash -c STRING` (also `-lc`, `-e -c`, ...) runs; None when the shell runs no `-c` string."""
+    has_c = False
+    i = 1
+    while i < len(argv):
+        token = argv[i]
+        if token == "--":
+            i += 1
+            break
+        if not token.startswith(("-", "+")) or token in ("-", "+"):
+            break
+        if token.startswith("-") and not token.startswith("--") and "c" in token[1:]:
+            has_c = True
+        i += 2 if token in ("-o", "+o", "-O", "+O") else 1
+    return argv[i] if has_c and i < len(argv) else None
+
+
+def _lcb_subcommand(args: list[str]) -> str | None:
+    """`[--repo R] [--pretty] <subcommand> ...` -> subcommand, or None for a `--help`/`-h` request or no subcommand."""
+    i = 0
+    while i < len(args) and (args[i] in ("--repo", "--pretty") or args[i].startswith("--repo=")):
+        i += 2 if args[i] == "--repo" else 1
+    if i >= len(args) or not _SUBCOMMAND_RE.fullmatch(args[i]):
+        return None
+    tail = args[i + 1 :]
+    own = tail[: tail.index("--")] if "--" in tail else tail
+    return None if "--help" in own or "-h" in own else args[i]
+
+
+def _argv_lcb_subcommands(argv: list[str], depth: int) -> list[str]:
+    while argv:
+        name = argv[0].rsplit("/", 1)[-1]
+        if argv[0] in _LCB_BIN_TOKENS or name == "lcb.py":
+            sub = _lcb_subcommand(argv[1:])
+            return [sub] if sub else []
+        if _PY_RE.fullmatch(name):
+            argv = _python_script(argv)
+            if not argv or not (argv[0] in _LCB_BIN_TOKENS or argv[0].rsplit("/", 1)[-1] == "lcb.py"):
+                return []
+        elif name in _SHELLS:
+            code = _shell_command_string(argv)
+            return lcb_subcommands(code, _depth=depth + 1) if code is not None and depth < _MAX_SHELL_DEPTH else []
+        elif name == "uv" and argv[1:2] == ["run"]:
+            argv = _skip_options(argv[2:], _UV_RUN_VALUE_OPTIONS)
+        elif name in _WRAPPERS:
+            argv = _skip_options(argv[1:], _WRAPPERS[name])
+            if name == "timeout":
+                argv = argv[1:]  # the duration
+            while name == "env" and argv and _ASSIGN_RE.fullmatch(argv[0]):
+                argv = argv[1:]
+        else:
+            return []
+    return []
+
+
+def lcb_subcommands(cmd_line: str, *, _depth: int = 0) -> list[str]:
+    """Top-level lcb subcommands a shell command line really runs, in order.
+
+    A segment counts when its argv runs lcb: `.../lcb.py` or `$LCB_BIN` as argv[0], `python* [options] .../lcb.py`,
+    behind `VAR=value` prefixes, `env`, `time`, `nice`, `nohup`, `exec`, `timeout DURATION` or `uv run`, or inside
+    `bash -c "..."` (and other shells' `-c`). A variable assigned earlier on the same line (`L=.../lcb.py; python3 $L
+    triage`) is expanded. Global `--repo R`/`--pretty` are skipped. Never counted: any other argv[0] (`ls`, `find`,
+    `grep`, `cat`, `echo`, `ps`), `python -c`/`-m`, a `--help`/`-h` before `--`, comments, here-document bodies, and
+    a line shlex cannot split.
+    """
+    try:
+        segments = _shell_segments(cmd_line)
+    except ValueError:
+        return []
+    variables: dict[str, str] = {}
+
+    def expand(token: str) -> str:
+        return _VAR_RE.sub(lambda m: variables.get(m.group(1) or m.group(2), m.group(0)), token)
+
+    found: list[str] = []
+    for argv in segments:
+        if argv[0] in ("export", "readonly", "local", "declare"):
+            argv = argv[1:]
+        assignments = 0
+        while assignments < len(argv) and _ASSIGN_RE.fullmatch(argv[assignments]):
+            assignments += 1
+        if assignments == len(argv):  # a plain assignment segment sets shell variables for later segments
+            for token in argv:
+                key, value = _ASSIGN_RE.fullmatch(token).groups()  # type: ignore[union-attr]
+                variables[key] = expand(value)
+            continue
+        found += _argv_lcb_subcommands([expand(t) for t in argv[assignments:]], _depth)
+    return found
+
+
+# --- t1 `cross_package_importers`: a count bound to an importer noun (FOLLOWUPS 2026-12-09) ------------------------
+_T1_PACKAGE_RE = re.compile(r"dsh-session|packages/core/session", re.I)
+_T1_COUNT = r"(?<![#\w.,$])(\d{1,3}(?:,\d{3})+|\d{1,5})(?![\w,.]\d)"
+# Only these qualifiers may sit between a count and its noun ("237 cross-package importers"), so "12 engineers
+# reviewed ... importers" is not a count of importers.
+_T1_QUALIFIER = (
+    r"(?:cross[- ]package|internal|external|distinct|direct|unique|downstream|total|known|separate|other"
+    r"|package|module|file|source|production|runtime)"
+)
+_T1_NOUN = r"(?:importers?|consumers?|callers?|dependents?|importing\s+(?:files|modules|packages))\b"
+_T1_BOUND_RE = re.compile(
+    rf"{_T1_COUNT}\+?\s+(?:{_T1_QUALIFIER}\s+){{0,2}}{_T1_NOUN}"
+    rf"|\b(?:fan-in|importers?|consumers?|callers?|dependents?)(?:\s+count)?\s*(?:of|is|was|=|:)?\s*[~≈]?\s*{_T1_COUNT}",
+    re.I,
+)
+
+
+def t1_cross_package_importers(text: str) -> bool:
+    """t1 criterion: the text names the session package and holds a count bound to an importer noun.
+
+    `<N> [two qualifiers] importers|consumers|callers|dependents` or `fan-in|importers|... [of|is|=|:] <N>`. A bare
+    number, an issue `#N`, a date, or a 4-digit year (1900..2099 without a thousands separator) is not a count.
+    """
+    if not _T1_PACKAGE_RE.search(text):
+        return False
+    for match in _T1_BOUND_RE.finditer(text):
+        raw = next(g for g in match.groups() if g)
+        if len(raw) == 4 and 1900 <= int(raw) <= 2099:
+            continue
+        return True
+    return False
 
 
 def is_test_path(relpath: str) -> bool:
@@ -663,7 +893,7 @@ def parse_agy_run_artifacts(
                 if "SKILL.md" in cmd_line and cmd_line not in seen_skills:
                     seen_skills.add(cmd_line)
                     skill_reads.append(cmd_line)
-                if "lcb.py" in cmd_line and cmd_line not in seen_lcb:
+                if lcb_subcommands(cmd_line) and cmd_line not in seen_lcb:
                     seen_lcb.add(cmd_line)
                     lcb_calls.append(cmd_line)
 
@@ -776,14 +1006,7 @@ def _evaluate_t1_oracle(
 
     text = parsed.get("full_response", "")
     criteria_hits: dict[str, bool] = {
-        "cross_package_importers": bool(
-            re.search(r"\b(?:167|237|2,?058|1,?875|2,?308)\b", text)
-            or (
-                re.search(r"(?:cross-package|importer|consumer|fan-in)", text, re.I)
-                and re.search(r"(?:dsh-session|packages/core/session)", text, re.I)
-                and re.search(r"\b\d{2,4}\b", text)
-            )
-        ),
+        "cross_package_importers": t1_cross_package_importers(text),
         "session_format_version": bool(
             re.search(r"SESSION_FORMAT_VERSION|latestReleasedVersion|session-format-status\.md|dsh-v0\.2\.0-rc\.2", text)
             or (re.search(r"\bv4\b|pre-v4", text, re.I) and re.search(r"released|migration|generation", text, re.I))
@@ -1528,7 +1751,7 @@ def run_discovery_eval(
     primary_model = model_cfg["primary"]
     fallback_model = model_cfg.get("fallback_on_quota")
     models_to_try = [primary_model] + ([fallback_model] if fallback_model else [])
-    skill_names = ["lcb-triage-gate", "lcb-characterize-refactor", "lcb-state-audit", "lcb-harness-ratchet"]
+    skill_names = sorted(p.parent.name for p in (Path(lcb_repo) / "skills").glob("*/SKILL.md"))
     state_lock = threading.Lock()
     active_idx = {"idx": 0}
 
@@ -1563,8 +1786,8 @@ def run_discovery_eval(
                             active_idx["idx"] = attempt_idx + 1
                     continue
                 triggered = []
-                for s in skill_names:
-                    if any(s in sr for sr in parsed.get("skill_reads", [])):
+                for s in skill_names:  # a read of `<skill>/SKILL.md`, not any path that merely contains the name
+                    if any(f"{s}/SKILL.md" in sr for sr in parsed.get("skill_reads", [])):
                         triggered.append(s)
                 expected = item.get("expected_skill")
                 if expected is None:
@@ -1602,6 +1825,7 @@ def run_discovery_eval(
     negatives = [r for r in results if r["expected_skill"] is None]
     pos_recall = sum(1 for r in positives if r["expected_skill"] in r["triggered_skills"]) / len(positives) if positives else 0.0
     misfires = sum(1 for r in positives if any(t != r["expected_skill"] for t in r["triggered_skills"])) / len(positives) if positives else 0.0
+    exact_match = sum(1 for r in positives if r["triggered_skills"] == [r["expected_skill"]]) / len(positives) if positives else 0.0
     neg_fp = sum(1 for r in negatives if len(r["triggered_skills"]) > 0) / len(negatives) if negatives else 0.0
 
     per_skill_recall: dict[str, dict[str, Any]] = {}
@@ -1627,6 +1851,7 @@ def run_discovery_eval(
         "positive_total": len(positives),
         "negative_total": len(negatives),
         "positive_recall": round(pos_recall, 4),
+        "exact_single_skill_match": round(exact_match, 4),
         "cross_skill_misfire_rate": round(misfires, 4),
         "negative_false_trigger_rate": round(neg_fp, 4),
         "per_skill_recall": per_skill_recall,

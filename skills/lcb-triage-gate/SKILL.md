@@ -1,6 +1,6 @@
 ---
 name: lcb-triage-gate
-description: Use when simplifying, renaming, or changing persistence contracts, public APIs, legacy migrations, or cross-package callers needing blast-radius triage and stop-criteria checks. Do NOT use for single-file typos or greenfield ideation.
+description: Use when simplifying, renaming, or changing persistence contracts, public APIs, legacy migrations, or cross-package callers needing blast-radius triage and stop-criteria checks. Do NOT use for greenfield builds, race debugging, or typos.
 ---
 
 # LCB Triage Gate
@@ -23,7 +23,7 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
    - `IF 2-3 coupled non-test files in 1 package` (no hard stop): set `Lane: Plan` (`plan_required: true`, `wave_id: null`; `triage`'s `lane` field wins when rules overlap). Write a short edit plan (files, edit order, oracle) in the reply before editing; `plan_required` is advisory and not enforced by `guard.py`.
    - `IF coupled_nontest_files > 3 OR packages >= 2`: set `Lane: Wave` (`<=10` non-test files per wave).
 3. **Emit Structured 4-Part Triage Verdict:**
-   - **1. Stop-Criteria & Seam Check:** Cite exact cross-package importer/fan-in counts, persisted format/schema version and cross-language SDK parity, and caller-policy gates.
+   - **1. Stop-Criteria & Seam Check:** Cite exact importer/fan-in counts, `door_kind`, persisted format/schema version and cross-language SDK parity, and caller-policy gates.
    - **2. Blast Radius & Hidden-Dep Flags:** Coupled packages, dynamic registries, codegen, external consumers.
    - **3. Lane Selection (`REQUIRED`):** `Git_Revert_Safe: YES|NO`, `Verification_Oracle: <cmd or MISSING>`, `Lane: Direct|Plan|Wave|Stop-for-Human`.
    - **4. Scope Contract:** Exact `.lcb/scope.json` path (`lane`, `allowed_paths`) plus `plan_required` and `next_steps`.

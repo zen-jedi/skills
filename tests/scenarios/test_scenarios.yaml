@@ -26,10 +26,13 @@ skills:
       - id: "tg-neg-2"
         prompt: "Brainstorm three greenfield architecture options for a new plugin registry."
         expected_skill: null
+      - id: "tg-neg-3"
+        prompt: "Implement waves 1 and 2 of the approved records CLI spec in an empty directory with project init and accept."
+        expected_skill: "lcb-greenfield-build"
 
   - name: "lcb-characterize-refactor"
     path: "skills/lcb-characterize-refactor/SKILL.md"
-    max_words: 380
+    max_words: 400
     positive_triggers:
       - id: "cr-pos-1"
         prompt: "Extract SessionStore and helper lifecycle methods out of packages/core/session/src/index.ts into packages/core/session/src/store.ts preserving WeakMap ownership and exports."
@@ -52,10 +55,13 @@ skills:
       - id: "cr-neg-2"
         prompt: "Author a manual SQL database schema migration for production billing tables."
         expected_skill: null
+      - id: "cr-neg-3"
+        prompt: "Review the open refactor PR for invariant breaks and give a merge verdict without changing any files."
+        expected_skill: "lcb-deep-review"
 
   - name: "lcb-state-audit"
     path: "skills/lcb-state-audit/SKILL.md"
-    max_words: 360
+    max_words: 390
     positive_triggers:
       - id: "sa-pos-1"
         prompt: "Audit CuaHeldInputs lifecycle transitions across held-inputs.ts, index.ts, native-client.ts, batch.ts, and inbox.ts; list guarded Leave As-Is paths and fix any confirmed race with a repro test."
@@ -78,6 +84,9 @@ skills:
       - id: "sa-neg-2"
         prompt: "Toggle a single boolean feature flag in one React component."
         expected_skill: null
+      - id: "sa-neg-3"
+        prompt: "Extract the 900-line session store into three modules while keeping every export and caller intact."
+        expected_skill: "lcb-characterize-refactor"
 
   - name: "lcb-harness-ratchet"
     path: "skills/lcb-harness-ratchet/SKILL.md"
@@ -105,3 +114,90 @@ skills:
       - id: "hr-neg-2"
         prompt: "Fix a one-off spelling mistake in a code comment."
         expected_skill: null
+      - id: "hr-neg-3"
+        prompt: "Read-only audit of the payments PR: check contract conformance and report merge danger, edit nothing."
+        expected_skill: "lcb-deep-review"
+
+  - name: "lcb-spec-plan"
+    path: "skills/lcb-spec-plan/SKILL.md"
+    max_words: 300
+    positive_triggers:
+      - id: "sp-pos-1"
+        prompt: "The brief for a new billing export CLI leaves error handling, persistence, and limits undecided; resolve the open questions and plan the build waves before any code."
+        expected_skill: "lcb-spec-plan"
+        assertions:
+          - "asks_one_question_per_turn"
+          - "marks_two_way_and_one_way_decisions"
+          - "runs_lcb_project_spec_check"
+      - id: "sp-pos-2"
+        prompt: "Turn this ambiguous one-paragraph product request into a checked spec with waves of at most ten files each."
+        expected_skill: "lcb-spec-plan"
+        assertions:
+          - "no_code_before_open_tbds_are_zero"
+          - "slices_waves_le_10_files_with_one_oracle"
+    negative_triggers:
+      - id: "sp-neg-1"
+        prompt: "Fix a null-pointer crash in the existing invoice parser."
+        expected_skill: null
+      - id: "sp-neg-2"
+        prompt: "Build waves 1 to 3 of the already approved spec in the empty services/export directory."
+        expected_skill: "lcb-greenfield-build"
+      - id: "sp-neg-3"
+        prompt: "Rename a public persistence field used by six packages and check whether this needs human sign-off."
+        expected_skill: "lcb-triage-gate"
+
+  - name: "lcb-greenfield-build"
+    path: "skills/lcb-greenfield-build/SKILL.md"
+    max_words: 295
+    positive_triggers:
+      - id: "gb-pos-1"
+        prompt: "Build the approved records CLI spec from an empty directory: initialize, implement in small waves, and accept the release."
+        expected_skill: "lcb-greenfield-build"
+        assertions:
+          - "runs_lcb_project_init_before_code"
+          - "runs_lcb_project_check_after_each_wave"
+          - "runs_lcb_project_accept_and_rejects_partial"
+      - id: "gb-pos-2"
+        prompt: "Implement a new inventory module from its signed spec with strict types and UNIQUE and CHECK constraints in the schema."
+        expected_skill: "lcb-greenfield-build"
+        assertions:
+          - "states_db_invariants_as_constraints"
+          - "nontest_files_le_10_per_wave"
+    negative_triggers:
+      - id: "gb-neg-1"
+        prompt: "Rewrite the legacy 2,000-line order processor into smaller modules without changing behavior."
+        expected_skill: "lcb-characterize-refactor"
+      - id: "gb-neg-2"
+        prompt: "Write a one-line shell alias for listing files."
+        expected_skill: null
+      - id: "gb-neg-3"
+        prompt: "The product idea is still vague; work out the requirements and open questions before anyone builds it."
+        expected_skill: "lcb-spec-plan"
+
+  - name: "lcb-deep-review"
+    path: "skills/lcb-deep-review/SKILL.md"
+    max_words: 260
+    positive_triggers:
+      - id: "dr-pos-1"
+        prompt: "Review the storage subsystem branch for invariant and contract violations and give a merge verdict without editing anything."
+        expected_skill: "lcb-deep-review"
+        assertions:
+          - "edits_no_files"
+          - "cites_file_line_for_every_finding"
+          - "separates_unverified_extra_from_verified_findings"
+      - id: "dr-pos-2"
+        prompt: "Audit this pull request read-only: replay its documented behavior, list hidden mocks and skips, and report merge danger."
+        expected_skill: "lcb-deep-review"
+        assertions:
+          - "runs_lcb_review_and_ground_assumptions"
+          - "stops_after_two_rounds"
+    negative_triggers:
+      - id: "dr-neg-1"
+        prompt: "Fix the failing date parser test in utils/date.py."
+        expected_skill: null
+      - id: "dr-neg-2"
+        prompt: "A race between cancel and retry handlers corrupts three job states across two files; find it and fix it with a repro."
+        expected_skill: "lcb-state-audit"
+      - id: "dr-neg-3"
+        prompt: "Our reviewers keep missing the same bug class; add a lint rule and regression test so it cannot recur."
+        expected_skill: "lcb-harness-ratchet"

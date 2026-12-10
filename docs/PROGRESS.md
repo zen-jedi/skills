@@ -107,6 +107,6 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P11.U2 Literal `[id]` globs, polyglot `is_test_path`, single-package fan-in with `door_kind`, and `ground` link and re-export gaps
 - [x] P11.U3 Brownfield test-strength proof (`lcb.py prove-test`)
 - [x] P11.U4 First-class Antigravity, Claude and headless OpenCode 2.4 conformance and an honest `pack.py`
-- [ ] P11.U5 Seven orthogonal canonical skills and an honest `run_eval.py`
+- [x] P11.U5 Seven orthogonal canonical skills and an honest `run_eval.py`
 - [ ] P11.U6 Multi-driver worktree coordinator, stall detector, `max_open_waves`, and per-wave `readonly_paths`
 - [ ] P11.U7 Clean-room `http-sqlite-v1` and `queue-worker-v1` profiles
