@@ -13,22 +13,39 @@ OBSERVER = project_spec.INSTALL / "profiles/cli-json-v1/observer.py"
 ALIGNMENT_SCHEMA = project_spec.INSTALL / "schemas/alignment_review.schema.json"
 LAUNCH = "import runpy,sys; sys.argv.pop(0); sys.path.insert(0, '/snapshot'); runpy.run_path(sys.argv[0], run_name='__main__')"
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+CLI_PROFILE = "cli-json-v1"
+# Service profiles run a pinned in-namespace driver (`profiles/<id>/driver.py`) that their observer launches.
+SERVICE_PROFILES = ("http-sqlite-v1", "queue-worker-v1")
+DRIVER = "/profile/driver.py"
 
 
-def checker_paths(seed=False):
+def pins_file(profile=CLI_PROFILE):
+    # cli-json-v1 keeps its P9/P11.U0 file; every other profile has its own closed key set in its own file, so
+    # basenames such as observer.py never collide and adding a profile never changes the cli-json-v1 set.
+    return "observer-pins.json" if profile == CLI_PROFILE else f"observer-pins.{profile}.json"
+
+
+def checker_paths(seed=False, profile=CLI_PROFILE):
     names = ["release", "project", "project_cli", "project_spec", "schema_check", "findings", "git_ops",
              "approval", "policy", "sandbox", "alignment"]
     if seed:
         names.append("project_seed")
-    return [Path(__file__).with_name(name + ".py") for name in names] + [OBSERVER, project_spec.SCHEMA,
-                                                                         ALIGNMENT_SCHEMA]
+    if profile == CLI_PROFILE:
+        observers = [OBSERVER]
+    elif profile in SERVICE_PROFILES:
+        base = project_spec.INSTALL / "profiles" / profile
+        observers = [base / "observer.py", base / "driver.py"]
+    else:
+        raise ValueError("unknown_profile")
+    return [Path(__file__).with_name(name + ".py") for name in names] + observers + [project_spec.SCHEMA,
+                                                                                     ALIGNMENT_SCHEMA]
 
 
-def _valid_pins(pins, seed):
-    # Closed key set bounded by {p.name for p in checker_paths(seed=True)}; it grows only when a unit adds a file
-    # to checker_paths and the owner commits the new pin. Every key the operation hashes must be pinned.
-    allowed = {path.name for path in checker_paths(seed=True)}
-    required = {path.name for path in checker_paths(seed)}
+def _valid_pins(pins, seed, profile=CLI_PROFILE):
+    # Closed key set bounded by {p.name for p in checker_paths(seed=True, profile)}; it grows only when a unit adds a
+    # file to checker_paths and the owner commits the new pin. Every key the operation hashes must be pinned.
+    allowed = {path.name for path in checker_paths(True, profile)}
+    required = {path.name for path in checker_paths(seed, profile)}
     return (
         isinstance(pins, dict)
         and required <= set(pins) <= allowed
@@ -36,44 +53,48 @@ def _valid_pins(pins, seed):
     )
 
 
-def checker_digests(seed=False):
+def checker_digests(seed=False, profile=CLI_PROFILE, contents=None):
     digests, source, missing = {}, None, []
-    for path in checker_paths(seed):
+    for path in checker_paths(seed, profile):
         try:
             content = path.read_bytes()
         except OSError:
             missing.append("missing_checker:" + path.name)
             continue
         digests[path.name] = hashlib.sha256(content).hexdigest()
-        if path == OBSERVER:
+        if contents is not None:
+            contents[path.name] = content
+        if path.name == "observer.py":
             source = content
     return digests, source, missing
 
 
-def verify_pins(revision, seed=False):
-    obj = run_git(project_spec.AUTHORITY, ["cat-file", "blob", f"{revision}:observer-pins.json"], binary_output=True)
+def verify_pins(revision, seed=False, profile=CLI_PROFILE, contents=None):
+    obj = run_git(project_spec.AUTHORITY, ["cat-file", "blob", f"{revision}:{pins_file(profile)}"],
+                  binary_output=True)
     try:
         pins = schema_check.load_json(obj.stdout) if not obj.returncode else None
     except (ValueError, RecursionError):
         pins = None
-    valid = _valid_pins(pins, seed)
-    digests, source, problems = checker_digests(seed)
+    valid = _valid_pins(pins, seed, profile)
+    digests, source, problems = checker_digests(seed, profile, contents)
     if not valid:
         problems.insert(0, "observer_pin_mismatch")
     else:
-        for path in checker_paths(seed):
+        for path in checker_paths(seed, profile):
             if path.name in digests and pins.get(path.name) != digests[path.name]:
                 problems.append("observer_pin_mismatch")
     return digests, source, list(dict.fromkeys(problems))
 
 
-def sampler(revision, seed):
-    digests, source, problems = verify_pins(revision, seed)
+def sampler(revision, seed, profile=CLI_PROFILE, contents=None):
+    digests, source, problems = verify_pins(revision, seed, profile, contents)
     if problems:
         raise ValueError(problems[0])
     implementation = {}
     try:
-        exec(compile(source, str(OBSERVER), "exec"), implementation)
+        name = str(OBSERVER) if profile == CLI_PROFILE else f"profiles/{profile}/observer.py"
+        exec(compile(source, name, "exec"), implementation)
         return implementation["observe"], digests
     except (Exception, SystemExit) as exc:  # Loading a provisioned observer is a plugin boundary.
         raise ValueError("observer_unavailable") from exc
@@ -110,13 +131,14 @@ def observation(sample):
 
 
 def check(root, sha, spec, approval, *, seed=False, checker_hashes=None):
+    profile, contents = spec["profile"], {}
     try:
-        observe, digests = sampler(approval["authority_commit"], seed)
+        observe, digests = sampler(approval["authority_commit"], seed, profile, contents)
         if checker_hashes is not None:
             checker_hashes.update(digests)
     except ValueError as exc:
         return failure("infrastructure_error", str(exc))
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as aux:
         source = Path(tmp)
         reason = findings._copy_snapshot(root, sha, source)
         if reason:
@@ -130,6 +152,10 @@ def check(root, sha, spec, approval, *, seed=False, checker_hashes=None):
             return failure("infrastructure_error", "runner_unavailable")
         namespace = findings._bwrap_command(source)
         entry = "/snapshot/" + name
+        if profile != CLI_PROFILE:
+            # Bind the driver bytes that were just pinned, never a later read of the installed file.
+            (Path(aux) / "driver.py").write_bytes(contents["driver.py"])
+            namespace = [*namespace, "--ro-bind", str(Path(aux) / "driver.py"), DRIVER]
         build = ("from pathlib import Path\n"
                  "for path in Path('/snapshot').rglob('*.py'):\n"
                  " if path.is_file() and not path.is_symlink(): compile(path.read_bytes(), str(path), 'exec')")
@@ -146,7 +172,8 @@ def check(root, sha, spec, approval, *, seed=False, checker_hashes=None):
                 rows = []
                 with tempfile.TemporaryDirectory() as state:
                     for step in claim[kind]:
-                        actual = run_sample(observe, namespace, state, ["-c", LAUNCH, entry, *step["argv"]])
+                        argv = (["-c", LAUNCH, entry] if profile == CLI_PROFILE else [DRIVER, entry]) + step["argv"]
+                        actual = run_sample(observe, namespace, state, argv)
                         if "error" in actual:
                             return failure("infrastructure_error", actual["error"])
                         actual = observation(actual)

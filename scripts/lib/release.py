@@ -210,7 +210,7 @@ def _accept_spec(args):
         _finish(args, root, report, previous)
         return 5
     base = project.project_base(root)
-    digests, _, pin_problems = project_cli.verify_pins(approval["authority_commit"], seed=True)
+    digests, _, pin_problems = project_cli.verify_pins(approval["authority_commit"], seed=True, profile=spec["profile"])
     report = _base(root, sha, route="project", checker_digests=digests)
     report.update(project_spec.access_report())
     report["approval_evidence"] = {k: approval[k] for k in ("tag_object", "authority_commit")}

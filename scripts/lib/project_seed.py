@@ -117,20 +117,63 @@ class Wave(unittest.TestCase):
 '''
 
 
+SERVICE_PUBLIC = '''import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+{decoder}
+
+ENTRY = Path(__file__).resolve().parents[1] / {entry}
+DRIVER = Path(__file__).resolve().with_name("lcb_profile_driver.py")
+CASES = {cases}
+
+
+class Wave(unittest.TestCase):
+    def test_examples(self):
+        for case in CASES:
+            with tempfile.TemporaryDirectory() as state:
+                for step in case:
+                    cmd = [sys.executable, "-I", "-S", "-B", str(DRIVER), str(ENTRY), *step["argv"]]
+                    p = subprocess.run(cmd, cwd=state, capture_output=True, timeout=60)
+                    self.assertEqual(p.returncode, step["exit"])
+                    if step["expect"] == "empty":
+                        self.assertEqual(p.stdout, b"")
+                    else:
+                        try:
+                            value = load_json(p.stdout)
+                        except ValueError as exc:
+                            self.fail(str(exc))
+                        actual = json.dumps(value, sort_keys=True, allow_nan=False)
+                        self.assertEqual(actual, json.dumps(step["value"], sort_keys=True, allow_nan=False))
+'''
+DRIVER_COPY = "tests/lcb_profile_driver.py"
+
+
 def files(spec, approval):
     outputs = {spec["entrypoint"]: "raise SystemExit(0)\n"}
     decoder = STRICT_JSON_DECODER
     tests, commands = [], []
+    service = spec["profile"] != project_cli.CLI_PROFILE
+    template = SERVICE_PUBLIC if service else PUBLIC
+    protected = ["project/contract.json"]
+    if service:
+        # The public tests run the same driver the pinned observer binds into the namespace.
+        driver = project_spec.INSTALL / "profiles" / spec["profile"] / "driver.py"
+        outputs[DRIVER_COPY] = driver.read_text(encoding="utf-8")
+        protected.append(DRIVER_COPY)
     for wave in spec["waves"]:
         name = wave["id"]
         path = f"tests/test_wave_{name}.py"
         tests.append(path)
         commands.append(project_spec.selector(name))
         cases = [c[k] for c in spec["claims"] if c["wave"] == name for k in ("positive", "counterexample")]
-        outputs[path] = PUBLIC.format(decoder=decoder, entry=repr(spec["entrypoint"]), cases=repr(cases))
+        outputs[path] = template.format(decoder=decoder, entry=repr(spec["entrypoint"]), cases=repr(cases))
     outputs["project/contract.json"] = project._json({"spec": spec, "approval": project_spec.identity(approval)})
     outputs[".lcb-policy.json"] = project._json({
-        "schema_version": "1.0", "locked_tests": tests, "protected_paths": ["project/contract.json"],
+        "schema_version": "1.0", "locked_tests": tests, "protected_paths": protected,
         "approvers": [], "verify_commands": commands, "ci_commands": commands,
     })
     return outputs

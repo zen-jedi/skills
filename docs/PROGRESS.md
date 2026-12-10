@@ -109,4 +109,4 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P11.U4 First-class Antigravity, Claude and headless OpenCode 2.4 conformance and an honest `pack.py`
 - [x] P11.U5 Seven orthogonal canonical skills and an honest `run_eval.py`
 - [x] P11.U6 Multi-driver worktree coordinator, stall detector, `max_open_waves`, and per-wave `readonly_paths`
-- [ ] P11.U7 Clean-room `http-sqlite-v1` and `queue-worker-v1` profiles
+- [x] P11.U7 Clean-room `http-sqlite-v1` and `queue-worker-v1` profiles
