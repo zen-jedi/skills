@@ -25,14 +25,21 @@ from .junit import (
 
 REQUIRED_SCOPE_KEYS = ("lane", "allowed_paths", "locked_test_paths", "max_nontest_files", "base_ref")
 SCOPE_LANES = ("direct", "plan", "wave", "stop_for_human")
-# Source files a non-pytest runner executes; under a test directory (`spec/models/user_spec.rb`,
-# `src/test/java/FooTest.java`, `__tests__/a.js`) such a locked file is a test (`is_test_path` of the full path).
-# Data, docs and assets there (`tests/data/fixture.json`) stay unrequired unless their name reads as a test.
-_CODE_SUFFIXES = frozenset(
-    ".rb .js .jsx .mjs .cjs .ts .tsx .mts .cts .go .rs .java .kt .kts .scala .groovy .swift .c .cc .cpp "
-    ".cxx .h .hpp .cs .fs .php .pl .pm .t .ex .exs .erl .clj .cljs .hs .lua .dart .r .jl .sh .bash .bats "
-    ".vue .svelte".split()
+# Under a glob lock a non-`.py` file in a test directory is a test unless it is data, an asset, or sits in a
+# fixture/data/helper directory, or is a well-known helper (`locked_files`): a deny list, so a test in any
+# language (`spec/models/user_spec.cr`, `tests/Foo.Tests.ps1`) stays required.
+_DATA_SUFFIXES = frozenset(
+    ".json .jsonc .json5 .ndjson .jsonl .yaml .yml .toml .ini .cfg .conf .properties .env .txt .csv .tsv .xml "
+    ".html .htm .md .markdown .rst .adoc .snap .lock .log .sql .dump .db .sqlite .sqlite3 .dat .bin .pem .crt "
+    ".key .pub .png .jpg .jpeg .gif .bmp .ico .svg .webp .tif .tiff .pdf .mp3 .mp4 .wav .ogg .woff .woff2 .ttf "
+    ".otf .eot .zip .gz .tgz .tar .bz2 .xz .7z .jar .map .pyi .pyc .gitkeep .keep .gitignore .gitattributes".split()
 )
+_NON_TEST_DIRS = frozenset(
+    "fixtures fixture data testdata test_data __snapshots__ snapshots __mocks__ mocks support helpers shared "
+    "resources".split()
+)
+_HELPER_NAMES = frozenset({"spec_helper.rb", "rails_helper.rb", "test_helper.rb"})
+_HELPER_PREFIXES = ("setuptests.", "jest.setup.", "vitest.setup.")
 
 
 def _invalid(message: str, **details: Any) -> LcbError:
@@ -125,10 +132,15 @@ def locked_files(root: Path, scope: dict[str, Any]) -> list[str]:
     config is committed later and wherever a re-triage moves `base_ref`; that no longer holds once `scope
     lock-tests` moves `locked_tests_base_ref` past the config change, and a subdirectory config is not read
     (docs/FOLLOWUPS.md). `__init__.py`, `conftest.py`, helpers and data under a `tests/**` lock are not
-    required. Another source file (`_CODE_SUFFIXES`) is one when its full path reads as a test (`is_test_path`:
-    `spec/models/user_spec.rb`), any other file when its name does: no pytest run executes it, so it still
-    refuses (only `verification_cmd` covers it). Raises `PytestConfigError` when either base's
-    configuration cannot be read (the caller refuses: fail-closed).
+    required. Any other file a glob-free pattern names exactly is required, in any language (`t/basic.t`,
+    `features/login.feature`), unless its suffix is data (`_DATA_SUFFIXES`: `tests/data/fixture.json`).
+    Under a glob, any other file is required when its full path reads as a test (`is_test_path`:
+    `spec/models/user_spec.rb`, `tests/Foo.Tests.ps1`), unless (a) its suffix is data or an asset
+    (`_DATA_SUFFIXES`, with dot-names such as `.gitkeep`), (b) one of its directories is a fixture, data or helper
+    directory (`_NON_TEST_DIRS`: `tests/fixtures/sample.js`, `spec/support/helpers.rb`), or (c) it is a
+    well-known helper (`_HELPER_NAMES`, `_HELPER_PREFIXES`: `spec/spec_helper.rb`, `setupTests.js`). No pytest
+    run executes such a file, so it still refuses (only `verification_cmd` covers it). Raises
+    `PytestConfigError` when either base's configuration cannot be read (the caller refuses: fail-closed).
     """
     from .triage import _matches_glob, _normalize_rel  # local import: triage imports this module
 
@@ -150,9 +162,15 @@ def locked_files(root: Path, scope: dict[str, Any]) -> list[str]:
 
     def is_test(rel: str) -> bool:
         if not rel.endswith(".py"):
-            if PurePosixPath(rel).suffix.lower() in _CODE_SUFFIXES:
-                return is_test_path(rel)
-            return is_test_path(PurePosixPath(rel).name)
+            path = PurePosixPath(rel)
+            name = path.name.lower()
+            if (path.suffix or name).lower() in _DATA_SUFFIXES:
+                return False
+            if rel in named:
+                return True
+            if name in _HELPER_NAMES or name.startswith(_HELPER_PREFIXES):
+                return False
+            return is_test_path(rel) and not any(d.lower() in _NON_TEST_DIRS for d in path.parts[:-1])
         if rel in named and PurePosixPath(rel).name not in ("conftest.py", "__init__.py"):
             return True
         return pytest_file_matches(root.resolve() / rel, python_files)
@@ -189,13 +207,20 @@ def oracle_problem(root: Path, receipt: dict[str, Any], scope: dict[str, Any]) -
             "commit, or ends the scope and triages again with --verification-cmd."
         )
     missing = [rel for rel in required if not isinstance(ran, list) or rel not in ran]
-    if missing:
-        return (
-            f"Verification receipt did not execute the locked test file(s) {missing} (executed: {ran!r}); a "
-            "passing run beside the locked tests proves nothing about them. Next: run `verify` with a command "
-            "that runs every locked test, without -k/--deselect/--ignore."
-        )
-    return None
+    if not missing:
+        return None
+    problem = (
+        f"Verification receipt did not execute the locked test file(s) {missing} (executed: {ran!r}); a "
+        "passing run beside the locked tests proves nothing about them. Next: "
+    )
+    other = [rel for rel in missing if not rel.endswith(".py")]
+    if not other:
+        return problem + "run `verify` with a command that runs every locked test, without -k/--deselect/--ignore."
+    return problem + (
+        f"{other} never appear in a receipt's executed_test_files (only pytest's .py files do), so re-triage "
+        "with `--verification-cmd '<the command that runs every locked test>'` (same targets and options, on a "
+        "clean tree: commit or stash the change first), then run `verify` with that command."
+    )
 
 
 def guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[str, Any] | None:

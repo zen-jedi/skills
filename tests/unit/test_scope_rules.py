@@ -497,6 +497,88 @@ def test_guard_refuses_a_pytest_receipt_beside_a_locked_ruby_spec(tmp_path: Path
     assert "['spec/models/user_spec.rb']" in _refusal(out)
 
 
+# --- every explicitly named locked file counts; under a glob, any test-directory file but data and helpers ---
+
+NAMED_FILES = {
+    **DIR_LOCK_FILES,
+    "t/basic.t": "use Test::More;\nok(1);\ndone_testing;\n",
+    "test/Counter.t.sol": "contract CounterTest {}\n",
+    "features/login.feature": "Feature: login\n",
+    "integration/login_check.js": "test('login', () => {});\n",
+}
+
+
+def test_explicitly_named_non_python_locks_are_required(tmp_path: Path) -> None:
+    """A glob-free lock names a file someone runs, whatever its language; named data stays unrequired."""
+    repo = init_git_repo(tmp_path / "repo", files=NAMED_FILES)
+    locks = ["t/basic.t", "test/Counter.t.sol", "features/login.feature", "integration/login_check.js",
+             "tests/data/fixture.json", "tests/conftest.py"]
+    scope = _scope(base_ref=git_head(repo), locked_test_paths=locks)
+    problem = oracle_problem(repo, _receipt(executed_test_files=["tests/test_one.py"]), scope)
+    expected = "['features/login.feature', 'integration/login_check.js', 't/basic.t', 'test/Counter.t.sol']"
+    assert problem is not None and expected in problem, problem
+    assert "fixture.json" not in problem and "conftest.py" not in problem, problem
+
+
+GLOB_FILES = {
+    **DIR_LOCK_FILES,
+    "spec/models/user_spec.cr": "describe User do\nend\n",
+    "spec/support/helpers.rb": "module Helpers; end\n",
+    "spec/spec_helper.rb": "require 'rspec'\n",
+    "tests/Foo.Tests.ps1": "Describe 'Foo' { It 'works' { 1 | Should -Be 1 } }\n",
+    "tests/fixtures/sample.js": "module.exports = {};\n",
+    "tests/data/input.c": "int main(void) { return 0; }\n",
+    "tests/.gitkeep": "",
+    "test/test_foo.ml": "let () = assert true\n",
+    "test/setupTests.js": "global.x = 1;\n",
+}
+
+
+def test_glob_lock_requires_tests_in_any_language_but_not_data_fixtures_or_helpers(tmp_path: Path) -> None:
+    repo = init_git_repo(tmp_path / "repo", files=GLOB_FILES)
+    scope = _scope(base_ref=git_head(repo), locked_test_paths=["spec/**", "tests/**", "test/**"])
+    both = ["tests/test_one.py", "tests/test_two.py"]
+    problem = oracle_problem(repo, _receipt(executed_test_files=both), scope)
+    expected = "['spec/models/user_spec.cr', 'test/test_foo.ml', 'tests/Foo.Tests.ps1']"
+    assert problem is not None and expected in problem, problem
+    for rel in ("tests/fixtures/sample.js", "tests/data/input.c", "spec/support/helpers.rb", "spec/spec_helper.rb",
+                "tests/data/fixture.json", "tests/.gitkeep", "test/setupTests.js"):
+        assert rel not in problem, (rel, problem)
+
+
+def test_refusal_names_the_verification_cmd_way_out_only_for_a_non_python_lock(tmp_path: Path) -> None:
+    repo = init_git_repo(tmp_path / "repo", files=GLOB_FILES)
+    receipt = _receipt(executed_test_files=["tests/test_one.py"])
+    python_only = oracle_problem(repo, receipt, _scope(base_ref=git_head(repo), locked_test_paths=["tests/*.py"]))
+    assert python_only is not None and "['tests/test_two.py']" in python_only, python_only
+    assert "--verification-cmd" not in python_only and "without -k/--deselect/--ignore" in python_only
+    mixed = _scope(base_ref=git_head(repo), locked_test_paths=["tests/*.py", "spec/**"])
+    problem = oracle_problem(repo, receipt, mixed)
+    assert problem is not None and "['spec/models/user_spec.cr', 'tests/test_two.py']" in problem, problem
+    assert "['spec/models/user_spec.cr'] never appear" in problem and "--verification-cmd" in problem, problem
+
+
+def test_guard_refusal_for_a_locked_ruby_spec_names_the_verification_cmd_way_out(tmp_path: Path, run_lcb) -> None:
+    """End to end under `spec/**`: no pytest receipt covers the spec, the refusal says to re-triage with
+    `--verification-cmd` on a clean tree, and doing so (a pytest command stands in for rspec) lets guard pass."""
+    repo = init_git_repo(tmp_path / "repo", files=POLYGLOT_FILES)
+    triage = ["--repo", str(repo), "triage", "--targets", "src/app.py", "--allowed-paths", "src/**",
+              "--locked-tests", "spec/**"]
+    res = run_lcb(*triage)
+    assert res.returncode == 0, res.stdout + res.stderr
+    (repo / "src" / "app.py").write_text("def f():\n    return 1  # edited\n", encoding="utf-8")
+    cmd = [*PYTEST, "tests"]
+    message = _refusal(_verify_then_guard(repo, run_lcb, cmd))
+    assert "['spec/models/user_spec.rb']" in message and "spec/fixtures/users.yml" not in message, message
+    assert "re-triage with `--verification-cmd" in message and "commit or stash" in message, message
+    git_run(repo, "stash", "-q")
+    res = run_lcb(*triage, "--verification-cmd", shlex.join(cmd))
+    assert res.returncode == 0, res.stdout + res.stderr
+    git_run(repo, "stash", "pop", "-q")
+    out = _verify_then_guard(repo, run_lcb, cmd)
+    assert out["_rc"] == 0 and out.get("verify_fresh") is True, out
+
+
 # --- a list receipt matches by tokens (`shlex.split`), never by its space-joined text ---------------------------
 
 
