@@ -450,3 +450,47 @@ def test_oracle_problem_refuses_an_unreadable_pinned_pytest_configuration(tmp_pa
     assert problem is not None and "Cannot read the pytest configuration" in problem, problem
     scope["locked_tests_base_ref"] = "0" * 40
     assert oracle_problem(repo, _receipt(executed_test_files=both), scope) is None
+
+
+# --- a locked non-Python test is classified by its full path: a Ruby spec stays required, data does not -------
+
+POLYGLOT_FILES = {
+    **DIR_LOCK_FILES,
+    "spec/models/user_spec.rb": "describe 'User' do\n  it { expect(1).to eq(1) }\nend\n",
+    "spec/fixtures/users.yml": "- name: a\n",
+    "src/test/java/com/acme/FooTest.java": "class FooTest {}\n",
+    "src/test/resources/app.properties": "a=1\n",
+}
+
+
+def test_locked_non_python_source_under_a_test_directory_stays_required(tmp_path: Path) -> None:
+    """`user_spec.rb` alone does not read as a test; `spec/models/user_spec.rb` does (`is_test_path`)."""
+    repo = init_git_repo(tmp_path / "repo", files=POLYGLOT_FILES)
+    scope = _scope(base_ref=git_head(repo), locked_test_paths=["spec/**", "src/test/**", "tests/**"])
+    both = ["tests/test_one.py", "tests/test_two.py"]
+    problem = oracle_problem(repo, _receipt(executed_test_files=both), scope)
+    expected = "['spec/models/user_spec.rb', 'src/test/java/com/acme/FooTest.java']"
+    assert problem is not None and expected in problem, problem
+    # The data and resource files under the same locks are not required, nor is tests/data/fixture.json.
+    for rel in ("spec/fixtures/users.yml", "src/test/resources/app.properties", "tests/data/fixture.json"):
+        assert rel not in problem, (rel, problem)
+    exact = _scope(base_ref=git_head(repo), locked_test_paths=["spec/models/user_spec.rb"])
+    problem = oracle_problem(repo, _receipt(executed_test_files=both), exact)
+    assert problem is not None and "['spec/models/user_spec.rb']" in problem, problem
+    data_only = _scope(base_ref=git_head(repo), locked_test_paths=["spec/fixtures/**", "src/test/resources/**"])
+    assert oracle_problem(repo, _receipt(executed_test_files=both), data_only) is None
+
+
+def test_guard_refuses_a_pytest_receipt_beside_a_locked_ruby_spec(tmp_path: Path, run_lcb) -> None:
+    """End to end: `executed_test_files` only ever lists pytest's `.py` files (None for rspec or any other
+    runner), so a receipt without `verification_cmd` can never cover the locked spec and guard refuses it."""
+    repo = init_git_repo(tmp_path / "repo", files=POLYGLOT_FILES)
+    res = run_lcb(
+        "--repo", str(repo), "triage", "--targets", "src/app.py", "--allowed-paths", "src/**",
+        "--locked-tests", "spec/models/user_spec.rb",
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    (repo / "src" / "app.py").write_text("def f():\n    return 1  # edited\n", encoding="utf-8")
+    out = _verify_then_guard(repo, run_lcb, [*PYTEST, "tests"])
+    assert out["_receipt"]["executed_test_files"] == ["tests/test_one.py", "tests/test_two.py"], out["_receipt"]
+    assert "['spec/models/user_spec.rb']" in _refusal(out)

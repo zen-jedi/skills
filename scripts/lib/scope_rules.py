@@ -25,6 +25,14 @@ from .junit import (
 
 REQUIRED_SCOPE_KEYS = ("lane", "allowed_paths", "locked_test_paths", "max_nontest_files", "base_ref")
 SCOPE_LANES = ("direct", "plan", "wave", "stop_for_human")
+# Source files a non-pytest runner executes; under a test directory (`spec/models/user_spec.rb`,
+# `src/test/java/FooTest.java`, `__tests__/a.js`) such a locked file is a test (`is_test_path` of the full path).
+# Data, docs and assets there (`tests/data/fixture.json`) stay unrequired unless their name reads as a test.
+_CODE_SUFFIXES = frozenset(
+    ".rb .js .jsx .mjs .cjs .ts .tsx .mts .cts .go .rs .java .kt .kts .scala .groovy .swift .c .cc .cpp "
+    ".cxx .h .hpp .cs .fs .php .pl .pm .t .ex .exs .erl .clj .cljs .hs .lua .dart .r .jl .sh .bash .bats "
+    ".vue .svelte".split()
+)
 
 
 def _invalid(message: str, **details: Any) -> LcbError:
@@ -116,8 +124,9 @@ def locked_files(root: Path, scope: dict[str, Any]) -> list[str]:
     config is committed later and wherever a re-triage moves `base_ref`; that no longer holds once `scope
     lock-tests` moves `locked_tests_base_ref` past the config change, and a subdirectory config is not read
     (docs/FOLLOWUPS.md). `__init__.py`, `conftest.py`, helpers and data under a `tests/**` lock are not
-    required. Another file is one when its name reads as a test (`is_test_path` of the name): no
-    pytest run executes it, so it still refuses. Raises `PytestConfigError` when either base's
+    required. Another source file (`_CODE_SUFFIXES`) is one when its full path reads as a test (`is_test_path`:
+    `spec/models/user_spec.rb`), any other file when its name does: no pytest run executes it, so it still
+    refuses (only `verification_cmd` covers it). Raises `PytestConfigError` when either base's
     configuration cannot be read (the caller refuses: fail-closed).
     """
     from .triage import _matches_glob, _normalize_rel  # local import: triage imports this module
@@ -140,6 +149,8 @@ def locked_files(root: Path, scope: dict[str, Any]) -> list[str]:
 
     def is_test(rel: str) -> bool:
         if not rel.endswith(".py"):
+            if PurePosixPath(rel).suffix.lower() in _CODE_SUFFIXES:
+                return is_test_path(rel)
             return is_test_path(PurePosixPath(rel).name)
         if rel in named and PurePosixPath(rel).name not in ("conftest.py", "__init__.py"):
             return True
