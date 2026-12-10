@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -21,8 +22,15 @@ from .git_ops import EXIT_POLICY_FAIL, LcbError, run_git
 
 SUBPROCESS_KINDS = ("claude-cli", "antigravity-cli")
 KINDS = ("opencode-http", *SUBPROCESS_KINDS)
-# The only `LCB_*` variables a subprocess worker sees; every other `LCB_*` and every `GIT_*` variable is dropped.
+# The wave variables lcb sets for a subprocess worker.
 WAVE_ENV = ("LCB_RUN_ID", "LCB_WAVE_TASK", "LCB_WAVE_TOKEN", "LCB_WAVE_BASE")
+# The caller's guard configuration, passed on so the worker's own hooks enforce what the caller's do: read by
+# `guard.py` / `run.py` (`LCB_REQUIRE_SCOPE`, `LCB_ALLOW_EXTERNAL_WRITE_PATHS`) and by the packed hooks
+# (`adapters/antigravity/hooks.json`, `adapters/git-hooks/pre-commit`: `LCB_ROOT`, `LCB_BIN`). Every other `LCB_*`
+# (lcb-internal state and test hooks) and every `GIT_*` variable is dropped.
+GUARD_ENV = ("LCB_REQUIRE_SCOPE", "LCB_ALLOW_EXTERNAL_WRITE_PATHS", "LCB_ROOT", "LCB_BIN")
+# Tree entries that name more than themselves: a symlink and a gitlink (submodule pointer).
+_LINK_MODES = ("120000", "160000")
 _OUTPUT_TAIL = 2000
 
 
@@ -56,13 +64,21 @@ def valid_driver(value) -> bool:
 
 
 def valid_readonly_glob(glob) -> bool:
-    """A glob that can match a repository path: nonempty after normalisation, relative, without `..` or NUL."""
-    from .triage import _normalize_rel
+    """A glob that can match a repository path: nonempty after normalisation, relative, without `..` or NUL, and
+    compiled by the matcher as written and case-folded (`tests/[z-a]*` would raise on every integration)."""
+    from .triage import _glob_to_regex, _normalize_rel
 
     if not isinstance(glob, str) or "\0" in glob:
         return False
     norm = _normalize_rel(glob)
-    return bool(norm) and not norm.startswith("/") and ".." not in norm.split("/")
+    if not norm or norm.startswith("/") or ".." in norm.split("/"):
+        return False
+    try:
+        _glob_to_regex(glob)
+        _glob_to_regex(_fold(glob))
+    except re.error:
+        return False
+    return True
 
 
 def max_attempts(plan: dict) -> int:
@@ -81,6 +97,24 @@ def empty_diff_hash(base_tree: str | None) -> str:
 def verification_hash(tree: str, summary: dict) -> str:
     """The failure identity of a committed tree that failed `verify` with this exit code, test count and code."""
     return _digest({"reason": "verification_failed", "tree": tree, **summary})
+
+
+# The stable outcome of a hosted build candidate that `build.check_candidate` failed: the public test's counts, or
+# the failed contract criteria. Diagnostics (unittest timings, checker nonces) are left out: one candidate, one
+# identity.
+_CANDIDATE_OUTCOME = {"public_test_failed": ("tests", "errors", "failures"), "contract_failed": ("criteria",)}
+
+
+def candidate_hash(attempt: dict, tree: str | None) -> str:
+    """The failure identity of a hosted build candidate: its reason, its tree (or, for a reply that delivered no
+    source, the reply itself) and its stable outcome."""
+    verification = attempt.get("verification") or {}
+    outcome = {key: verification.get(key) for key in _CANDIDATE_OUTCOME.get(attempt.get("reason"), ())}
+    if tree:
+        candidate = {"tree": tree}
+    else:
+        candidate = {"reply_sha256": hashlib.sha256(attempt.get("text", "").encode("utf-8")).hexdigest()}
+    return _digest({"reason": attempt.get("reason"), **candidate, "outcome": outcome})
 
 
 def failure_hash(attempt: dict) -> str | None:
@@ -110,21 +144,52 @@ def readonly_match(path: str, glob: str) -> bool:
     return _matches_glob(path, glob) or _matches_glob(_fold(path), _fold(glob))
 
 
+def _covers_below(path: str, glob: str) -> bool:
+    """True when `glob` matches a path under `path`: `path` followed by each tail of the glob's segments, with `*`
+    and `?` made concrete (bracket text matches itself), or by one plain name."""
+    from .triage import _normalize_rel
+
+    segments = [re.sub(r"\*+|\?", "x", segment) for segment in _normalize_rel(glob).split("/")]
+    tails = {"x", *("/".join(segments[k:]) for k in range(len(segments)))}
+    return any(readonly_match(f"{path}/{tail}", glob) for tail in tails)
+
+
+def _changed_entries(root: Path, base: str | None, head: str) -> list[tuple[str, bool]]:
+    """(path, is a symlink or gitlink on either side) for every path changed between `base` and `head`."""
+    if base is None:
+        listed = run_git(root, ["ls-tree", "-r", "-z", "--full-tree", head], check=True).stdout
+        entries = []
+        for record in listed.split("\0"):
+            meta, _, path = record.partition("\t")
+            if path:
+                entries.append((path, meta.split(" ", 1)[0] in _LINK_MODES))
+        return entries
+    listed = run_git(
+        root,
+        ["diff-tree", "-r", "--no-renames", "--no-commit-id", "-z", "--ignore-submodules=none", base, head],
+        check=True,
+    ).stdout.split("\0")
+    entries = []
+    for meta, path in zip(listed[0::2], listed[1::2], strict=False):
+        if meta.startswith(":") and path:
+            old_mode, new_mode = meta[1:].split(" ", 2)[:2]
+            entries.append((path, old_mode in _LINK_MODES or new_mode in _LINK_MODES))
+    return entries
+
+
 def readonly_violations(root: Path, base: str | None, head: str, globs: list[str]) -> list[str]:
     """Paths changed between `base` and `head` that match a wave's `readonly_paths`. Rename detection is off, so a
-    rename away from a read-only path names the old path; mode, type (symlink) and submodule changes count."""
+    rename away from a read-only path names the old path; mode, type (symlink) and submodule changes count. A
+    symlink or gitlink (either side) also counts when a glob matches something under it: retargeting a symlinked
+    `tests` or bumping a `vendor/lib` submodule changes what `tests/**` or `vendor/lib/**` names. A regular path
+    needs no such check: `-r` lists every file of a directory it replaces or is replaced by."""
     if not globs:
         return []
-    if base is None:
-        listed = run_git(root, ["ls-tree", "-r", "--name-only", "-z", "--full-tree", head], check=True).stdout
-    else:
-        listed = run_git(
-            root,
-            ["diff-tree", "-r", "--no-renames", "--no-commit-id", "--name-only", "-z", "--ignore-submodules=none",
-             base, head],
-            check=True,
-        ).stdout
-    return sorted({p for p in listed.split("\0") if p and any(readonly_match(p, g) for g in globs)})
+    return sorted({
+        path
+        for path, link in _changed_entries(root, base, head)
+        if any(readonly_match(path, g) or (link and _covers_below(path, g)) for g in globs)
+    })
 
 
 def readonly_error(task: str, paths: list[str]) -> LcbError:
@@ -152,10 +217,11 @@ def resolve_command(plan: dict) -> str:
 
 
 def worker_env(extra: dict[str, str]) -> dict[str, str]:
-    """The caller's environment without `GIT_*` and `LCB_*`, plus exactly the wave variables in `extra`."""
+    """The caller's environment without `GIT_*` and `LCB_*` (except its guard configuration, `GUARD_ENV`), plus
+    exactly the wave variables in `extra`."""
     if set(extra) - set(WAVE_ENV):
         raise ValueError(f"unexpected worker variables {sorted(set(extra) - set(WAVE_ENV))}")
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "LCB_"))}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "LCB_")) or k in GUARD_ENV}
     env.update(extra)
     return env
 

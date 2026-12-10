@@ -90,6 +90,23 @@ def _verify_wave(root, run_id, task, attempt, head, lock_fd):
     return None
 
 
+def _check_candidate(root, state, task_id):
+    """`build.check_candidate`, refusing a candidate that changes the task's `readonly_paths` before its public test
+    runs, and giving a failed candidate its failure identity (reason, tree or reply, stable outcome)."""
+    attempt = state["claim"]["attempts"][-1]
+    try:
+        # The candidate commit `check_candidate` builds from this reply: the same tree, the same changed paths.
+        revision = build._revision(root, state, task_id, attempt["text"])
+    except ValueError:
+        revision = None  # no source delivery: `check_candidate` records `invalid_source_reply`
+    if revision is not None:
+        run.require_readonly_untouched(root, state, revision)
+    build.check_candidate(root, state, task_id)
+    if attempt["status"] == "failed" and not attempt.get("error_hash"):
+        tree = run.run_git(root, ["rev-parse", f"{revision}^{{tree}}"], check=True).stdout.strip() if revision else None
+        attempt["error_hash"] = driver_adapters.candidate_hash(attempt, tree)
+
+
 def _driver_prompt(state, task, attempts):
     claim = state["claim"]
     parts = [
@@ -263,9 +280,9 @@ def _drive(args, root, lock_fd):
                 return result
             attempt.update(status=outcome, **data)
         elif action == "check_candidate":
-            build.check_candidate(root, state, task["id"])
+            _check_candidate(root, state, task["id"])
         elif action == "land":
-            run.require_readonly_untouched(root, state, state["claim"]["candidate"]["revision"])
+            run.require_readonly_untouched(root, state, state["claim"]["candidate"]["revision"])  # checked again
             build.land(root, state)
             run._save(root, ref, old, state, state["branch"], state["integrated_sha"])
             crash_point("opencode-after-integration")

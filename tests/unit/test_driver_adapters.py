@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import REPO_ROOT, git_run, init_git_repo
-from lib import driver_adapters, run
+from lib import build, coordinator, driver_adapters, run
 from lib.git_ops import LcbError
 
 VERIFY = [sys.executable, "-c", "from pathlib import Path; assert Path('value').read_text() == 'one'"]
@@ -113,12 +113,56 @@ def test_readonly_violations_of_an_unborn_base_list_the_whole_tree(tmp_path):
     assert driver_adapters.readonly_violations(repo, None, head, []) == []
 
 
-@pytest.mark.parametrize("glob", ["", "./", "/", "/tests/**", "../tests/**", "tests/../app/**", "a\0b"])
+def test_readonly_covers_a_bumped_submodule_and_a_retargeted_symlinked_directory(tmp_path):
+    sub = init_git_repo(tmp_path / "sub", files={"lib.c": "1\n"})
+    repo = init_git_repo(tmp_path / "repo", files={"real/test_a.py": "a\n", "fake/test_a.py": "b\n", "src/m.py": "m\n"})
+    (repo / "tests").symlink_to("real")
+    git_run(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "vendor/lib")
+    git_run(repo, "add", "-A")
+    git_run(repo, "commit", "-qm", "base")
+    base = git_run(repo, "rev-parse", "HEAD").stdout.strip()
+    globs = ["vendor/lib/**", "tests/*.py", "**/conftest.py"]
+    # The base itself (an unborn integrated_sha lists the whole tree): the symlink and the gitlink count.
+    assert driver_adapters.readonly_violations(repo, None, base, globs) == ["tests", "vendor/lib"]
+    (repo / "vendor/lib/lib.c").write_text("2\n")
+    git_run(repo / "vendor/lib", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
+            "commit", "-qam", "bump")
+    (repo / "tests").unlink()
+    (repo / "tests").symlink_to("fake")
+    (repo / "src/m.py").write_text("n\n")  # a regular file is not widened: nothing lies under it
+    git_run(repo, "add", "-A")
+    git_run(repo, "commit", "-qm", "bump and retarget")
+    head = git_run(repo, "rev-parse", "HEAD").stdout.strip()
+    assert driver_adapters.readonly_violations(repo, base, head, globs) == ["tests", "vendor/lib"]
+    assert driver_adapters.readonly_violations(repo, base, head, ["vendor/lib/**"]) == ["vendor/lib"]
+    assert driver_adapters.readonly_violations(repo, base, head, ["tests/**"]) == ["tests"]
+    assert driver_adapters.readonly_violations(repo, base, head, ["vendor/other/**", "real/**", "src2/**"]) == []
+    assert driver_adapters.readonly_violations(repo, base, head, ["src/*.py"]) == ["src/m.py"]
+
+
+def test_a_symlink_replacing_a_readonly_directory_names_the_old_files_and_the_link(tmp_path):
+    repo = repo_with(tmp_path)
+    shutil.rmtree(repo / "tests")
+    (repo / "tests").symlink_to("app")
+    git_run(repo, "add", "-A")
+    git_run(repo, "commit", "-qm", "dir to link")
+    assert changed(repo, ["tests/**"]) == ["tests", "tests/test_app.py"]
+
+
+@pytest.mark.parametrize("glob", ["", "./", "/", "/tests/**", "../tests/**", "tests/../app/**", "a\0b",
+                                  "tests/[z-a]*", "tests/[Z-a]*"])
 def test_readonly_globs_that_could_never_match_are_refused(glob):
     plan = {"goal": "g", "mode": "build", "tasks": [{"id": "w1", "verify": VERIFY, "readonly_paths": [glob]}]}
     with pytest.raises(LcbError) as exc:
         run._validate_plan(plan)
     assert exc.value.code == "invalid_run_plan"
+
+
+@pytest.mark.parametrize("glob", ["tests/[a-z]*", "app/[id]/page.tsx", "tests/[!_]*", "tests/[", "**"])
+def test_readonly_globs_the_matcher_compiles_are_accepted(glob):
+    plan = {"goal": "g", "mode": "build", "tasks": [{"id": "w1", "verify": VERIFY, "readonly_paths": [glob]}]}
+    assert run._validate_plan(plan)["tasks"][0]["readonly_paths"] == [glob]
+    driver_adapters.readonly_match("tests/x", glob)  # never raises
 
 
 def test_readonly_is_checked_before_host_verification_even_without_a_token(tmp_path, monkeypatch):
@@ -296,6 +340,67 @@ def test_failure_identities_bind_tree_and_outcome():
     assert driver_adapters.empty_diff_hash("t1") not in (driver_adapters.empty_diff_hash("t2"), base)
 
 
+STORE = "import json\n\ndef load(path):\n    return json.loads(path.read_text()) if path.exists() else []\n\n" \
+        "def save(path, rows):\n    path.write_text(json.dumps(rows))\n"
+
+
+def check_candidates(repo, monkeypatch, texts, readonly=()):
+    """Each reply through the coordinator's hosted-build `check_candidate` step, with the public test failing (its
+    diagnostic carries a new timing each run, as unittest's does). Returns the attempts."""
+    runs = iter(range(1000))
+    monkeypatch.setattr(build, "contract_at", lambda root, sha: {})
+    monkeypatch.setattr(build, "public_test", lambda root, sha: {"output": {
+        "tests": 1, "errors": 0, "failures": 1, "diagnostic": f"FAIL\nRan 1 test in 0.{next(runs):03d}s"}})
+    head = git_run(repo, "rev-parse", "HEAD").stdout.strip()
+    task = {"id": "persist", "prompt": "p", "verify": VERIFY, "depends_on": [], "readonly_paths": list(readonly)}
+    attempts = []
+    for text in texts:
+        attempt = {"status": "answered", "session": "s", "message": "m", "prompt": "p", "text": text}
+        state = {"base_sha": head, "integrated_sha": head, "plan": {"mode": "build", "tasks": [task]},
+                 "claim": {"task": "persist", "token": "a" * 32, "attempts": [*attempts, attempt]}}
+        coordinator._check_candidate(repo, state, "persist")
+        attempts.append(attempt)
+    return attempts
+
+
+def test_hosted_build_candidates_stall_only_when_one_candidate_repeats(tmp_path, monkeypatch):
+    repo = repo_with(tmp_path)
+    one = "```python\n" + STORE + "```"
+    other = "```python\n" + STORE + "# another candidate\n```"
+    same = check_candidates(repo, monkeypatch, [one, one])
+    assert [a["reason"] for a in same] == ["public_test_failed"] * 2
+    assert same[0]["verification"]["diagnostic"] != same[1]["verification"]["diagnostic"]
+    assert driver_adapters.stalled(same, 2)
+    differ = check_candidates(repo, monkeypatch, [one, other])
+    assert [a["reason"] for a in differ] == ["public_test_failed"] * 2
+    assert not driver_adapters.stalled(differ, 2)
+    assert differ[0]["error_hash"] == same[0]["error_hash"]  # one candidate, one identity
+    # A reply that delivers no source: the reply is the identity.
+    assert driver_adapters.stalled(check_candidates(repo, monkeypatch, ["no source", "no source"]), 2)
+    invalid = check_candidates(repo, monkeypatch, ["no source", "still none"])
+    assert [a["reason"] for a in invalid] == ["invalid_source_reply"] * 2
+    assert not driver_adapters.stalled(invalid, 2)
+    # Different outcomes of one tree differ too.
+    assert driver_adapters.candidate_hash({"reason": "public_test_failed", "verification": {"tests": 1}}, "t") != \
+        driver_adapters.candidate_hash({"reason": "public_test_failed", "verification": {"tests": 2}}, "t")
+
+
+def test_hosted_build_candidate_touching_readonly_paths_is_refused_before_its_public_test(tmp_path, monkeypatch):
+    repo = repo_with(tmp_path)
+    tested = []
+    monkeypatch.setattr(build, "public_test", lambda root, sha: tested.append(sha))
+    monkeypatch.setattr(build, "contract_at", lambda root, sha: {})
+    head = git_run(repo, "rev-parse", "HEAD").stdout.strip()
+    task = {"id": "persist", "prompt": "p", "verify": VERIFY, "depends_on": [], "readonly_paths": ["storage.py"]}
+    attempt = {"status": "answered", "session": "s", "message": "m", "prompt": "p", "text": "```python\n" + STORE + "```"}
+    state = {"base_sha": head, "integrated_sha": head, "plan": {"mode": "build", "tasks": [task]},
+             "claim": {"task": "persist", "token": "a" * 32, "attempts": [attempt]}}
+    with pytest.raises(LcbError) as exc:
+        coordinator._check_candidate(repo, state, "persist")
+    assert exc.value.code == "readonly_path_modified" and exc.value.details == {"task": "persist", "paths": ["storage.py"]}
+    assert tested == [] and attempt["status"] == "answered" and "candidate" not in state["claim"]
+
+
 # --- subprocess workers -----------------------------------------------------------------------------------------
 
 
@@ -336,21 +441,23 @@ def drive_once(monkeypatch, tmp_path, body, prompt="do it", seconds=20):
         worker.cancel()
 
 
-def test_worker_sees_the_prompt_on_stdin_only_and_no_ambient_git_or_lcb_variables(tmp_path, monkeypatch):
-    monkeypatch.setenv("LCB_REQUIRE_SCOPE", "1")
-    monkeypatch.setenv("LCB_SECRET", "s")
-    monkeypatch.setenv("GIT_DIR", "/elsewhere")
-    monkeypatch.setenv("U6_KEEP", "kept")
+def test_worker_sees_the_prompt_on_stdin_and_only_the_guard_configuration_among_lcb_variables(tmp_path, monkeypatch):
+    guard_config = {"LCB_REQUIRE_SCOPE": "1", "LCB_ALLOW_EXTERNAL_WRITE_PATHS": "/opt/x", "LCB_ROOT": "/opt/lcb",
+                    "LCB_BIN": "lcb"}
+    for key, value in {**guard_config, "LCB_SECRET": "s", "LCB_TEST_HOOKS": "1", "LCB_CRASH_AT": "x",
+                       "LCB_WAVE_TASK": "ambient", "GIT_DIR": "/elsewhere", "U6_KEEP": "kept"}.items():
+        monkeypatch.setenv(key, value)
     body = (
         "print(json.dumps({'argv': sys.argv[1:], 'stdin': sys.stdin.read(), 'cwd': os.getcwd(), "
         "'keep': os.environ.get('U6_KEEP'), "
-        "'vars': sorted(k for k in os.environ if k.startswith(('LCB_', 'GIT_')))}))\n"
+        "'vars': {k: v for k, v in os.environ.items() if k.startswith(('LCB_', 'GIT_'))}}))\n"
     )
     outcome, data = drive_once(monkeypatch, tmp_path, body, prompt="SECRET-PROMPT")
     seen = json.loads(data["text"])
     assert outcome == "answered" and data["exit_code"] == 0
     assert seen["argv"] == [] and seen["stdin"] == "SECRET-PROMPT" and seen["cwd"] == str(tmp_path)
-    assert seen["vars"] == ["LCB_WAVE_BASE", "LCB_WAVE_TOKEN"] and seen["keep"] == "kept"
+    assert seen["vars"] == {**guard_config, "LCB_WAVE_BASE": "base", "LCB_WAVE_TOKEN": "tok"}
+    assert seen["keep"] == "kept"
 
 
 def test_worker_env_refuses_any_other_wave_variable():
