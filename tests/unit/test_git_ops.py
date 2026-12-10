@@ -193,6 +193,34 @@ def test_is_test_path(relpath: str, expected: bool) -> None:
     assert is_test_path(relpath) is expected
 
 
+@pytest.mark.parametrize(
+    ("relpath", "expected"),
+    [
+        ("test/helper.js", True),
+        ("spec/models/user_spec.rb", True),
+        ("src/test/java/com/acme/FooTest.java", True),
+        ("services/api/src/test/kotlin/ApiTest.kt", True),
+        ("lib/src/spec/parser.ts", True),
+        ("packages/ui/src/components/__mocks__/api.ts", True),
+        ("src/types/a.type-test.ts", True),
+        # P11.U2 negative controls: `test`/`spec` below a test root, or not a directory, stay source files.
+        ("src/commands/test/run.ts", False),
+        ("src/main/java/com/acme/test/Foo.java", False),
+        ("packages/api/test-utils/x.ts", False),
+        ("app/spec/schema.ts", False),
+        ("src/testing/run.ts", False),
+        ("src/test", False),
+        ("test.ts", False),
+        ("spec", False),
+        ("Test/helper.js", False),
+        ("src/__mocks__", False),
+        ("src/a.type-test", False),
+    ],
+)
+def test_is_test_path_polyglot_test_roots(relpath: str, expected: bool) -> None:
+    assert is_test_path(relpath) is expected
+
+
 def test_realpath_in_repo_and_symlink_escape_guard(temp_repo: Path, tmp_path: Path) -> None:
     inside = realpath_in_repo(temp_repo, "src/app.py")
     assert inside == (temp_repo / "src" / "app.py").resolve()

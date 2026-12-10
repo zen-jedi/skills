@@ -1,0 +1,129 @@
+"""Markdown link extraction, line-list citations and one-hop TS barrels for `ground` (P11.U2).
+
+Flat helper module next to `ground.py`, stdlib only. `ground._extract_markdown_links` stays the name the
+rest of `ground` calls.
+"""
+
+from __future__ import annotations
+
+import posixpath
+import re
+from collections.abc import Callable
+
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_INLINE_OPEN_RE = re.compile(r"(?<!!)\[[^\]\n]*\]\(")
+# `[label]: target`; a GFM footnote `[^1]: text` is prose, not a link definition.
+_REF_DEF_RE = re.compile(r"^ {0,3}\[(?!\^)([^\]\n]+)\]:\s*(<[^>\n]*>|\S+)")
+_BACKSLASH_ESCAPE_RE = re.compile(r"\\([!-/:-@\[-`{-~])")
+# `N`, `N-M`, `LN-LM` items joined by commas: `path:10,20` and `path:10,20-24` (FOLLOWUPS line 204).
+_LINE_ITEM = r"L?\d+(?:-L?\d+)?"
+LINE_LIST_RE = re.compile(rf"^{_LINE_ITEM}(?:,{_LINE_ITEM})+$")
+_TS_STAR_RE = re.compile(r"""^[ \t]*export\s*\*\s*from\s*['"]([^'"\n]+)['"]""", re.MULTILINE)
+_TS_RESOLVE_SUFFIXES = ("", ".ts", ".tsx", ".d.ts", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+
+
+def _inline_destination(line: str, start: int) -> str | None:
+    """Destination of an inline link whose `(` ends at `start`, with balanced parentheses."""
+    i = start
+    n = len(line)
+    while i < n and line[i] in " \t":
+        i += 1
+    if i < n and line[i] == "<":
+        close = line.find(">", i + 1)
+        return line[i + 1 : close].strip() if close != -1 else None
+    depth = 0
+    begin = i
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch in " \t":
+            break
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth == 0:
+                break
+            depth -= 1
+        i += 1
+    if i >= n or depth:
+        # No closing `)` on the line: not a link (or an unbalanced one, read up to the first `)`).
+        close = line.find(")", begin)
+        return line[begin:close].split()[0] if close > begin else None
+    return _BACKSLASH_ESCAPE_RE.sub(r"\1", line[begin:i])
+
+
+def extract_markdown_links(doc_text: str) -> list[tuple[int, str]]:
+    """Inline `[label](target)` destinations (balanced parentheses) and reference definitions
+    `[label]: target`, outside fenced code blocks and inline code; URLs are skipped."""
+    links: list[tuple[int, str]] = []
+    in_fence = False
+    fence_marker = ""
+    for line_no, raw_line in enumerate(doc_text.splitlines(), start=1):
+        if fm := _FENCE_RE.match(raw_line):
+            marker = fm.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_marker = marker[0] * len(marker)
+            elif raw_line.lstrip().startswith(fence_marker):
+                in_fence = False
+                fence_marker = ""
+            continue
+        if in_fence:
+            continue
+        scrubbed = _INLINE_CODE_RE.sub(lambda m: " " * len(m.group(0)), raw_line)
+        found: list[str] = []
+        if dm := _REF_DEF_RE.match(scrubbed):
+            dest = dm.group(2)
+            found.append(dest[1:-1].strip() if dest.startswith("<") else dest)
+        else:
+            for m in _INLINE_OPEN_RE.finditer(scrubbed):
+                dest = _inline_destination(scrubbed, m.end())
+                if dest:
+                    found.append(dest)
+        for dest in found:
+            if dest and not _URL_SCHEME_RE.match(dest):
+                links.append((line_no, dest))
+    return links
+
+
+def parse_line_list(spec: str) -> list[tuple[int, int]] | None:
+    """`(start, end)` pairs for a comma list of lines or ranges, or None when `spec` is not one."""
+    if not LINE_LIST_RE.match(spec):
+        return None
+    items: list[tuple[int, int]] = []
+    for item in spec.split(","):
+        first, _, last = item.partition("-")
+        start = int(first.lstrip("L"))
+        items.append((start, int(last.lstrip("L")) if last else start))
+    return items
+
+
+def ts_star_targets(rel_path: str, text: str, read: Callable[[str], str | None]) -> list[tuple[int, str, str]]:
+    """`(line, resolved_rel, text)` for each relative `export * from './x'` in `text` that resolves.
+
+    One hop only: the caller indexes the resolved files without following their own `export *`, so a
+    cycle (`a` -> `b` -> `a`) cannot recurse. `export * as ns from` is left to the TS parser.
+    """
+    found: list[tuple[int, str, str]] = []
+    base_dir = posixpath.dirname(rel_path)
+    for m in _TS_STAR_RE.finditer(text):
+        spec = m.group(1)
+        if not spec.startswith("."):
+            continue
+        line = text.count("\n", 0, m.start()) + 1
+        joined = posixpath.normpath(posixpath.join(base_dir, spec))
+        stem = joined[: -len(posixpath.splitext(joined)[1])] if joined.endswith((".js", ".mjs", ".cjs")) else joined
+        candidates = [stem + sfx for sfx in _TS_RESOLVE_SUFFIXES]
+        candidates += [posixpath.join(stem, "index" + sfx) for sfx in _TS_RESOLVE_SUFFIXES[1:]]
+        for cand in candidates:
+            if cand == rel_path or cand.startswith("../"):
+                continue
+            target_text = read(cand)
+            if target_text is not None:
+                found.append((line, cand, target_text))
+                break
+    return found

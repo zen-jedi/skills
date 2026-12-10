@@ -39,6 +39,13 @@
         "stop_for_human"
       ]
     },
+    "door_kind": {
+      "type": "string",
+      "enum": [
+        "two_way",
+        "one_way"
+      ]
+    },
     "raw_churn": {
       "type": [
         "integer",

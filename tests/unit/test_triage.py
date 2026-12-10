@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import json
+import random
+import re
+import warnings
 from pathlib import Path
 from typing import Any
 
 import jsonschema
+import pytest
 from referencing import Registry, Resource
 
 from conftest import SCHEMAS_DIR, git_run, init_git_repo
 from lib.git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_POLICY_FAIL, EXIT_STOP_FOR_HUMAN
+from lib.triage import _glob_to_regex, _matches_glob, _normalize_rel
 
 
 def _schema_validator(schema_name: str) -> jsonschema.Draft202012Validator:
@@ -562,3 +567,163 @@ def test_triage_fast_fan_in_relative_and_untracked_importers(tmp_path: Path, run
     helper_json = json.loads(helper_res.stdout)
     assert helper_json["entrypoint_fan_in"]["max_external_packages"] == 1
     assert helper_json["entrypoint_fan_in"]["external_packages"] == ["packages/c1"]
+
+
+# --- P11.U2: literal-safe bracket globs, literal targets, single-package fan-in -------------------------
+
+
+@pytest.mark.parametrize(
+    ("pattern", "path", "expected"),
+    [
+        ("app/users/[id]/page.tsx", "app/users/[id]/page.tsx", True),
+        ("app/users/[id]/page.tsx", "app/users/i/page.tsx", True),  # the class reading is kept
+        ("app/users/[id]/page.tsx", "app/users/x/page.tsx", False),
+        ("app/users/[id]/other.tsx", "app/users/[id]/page.tsx", False),
+        ("app/users/[id]/**", "app/users/[id]/edit/page.tsx", True),
+        ("app/users/[id]", "app/users/[id]/page.tsx", False),
+        ("app/blog/[...slug]/page.tsx", "app/blog/[...slug]/page.tsx", True),
+        ("app/blog/[...slug]/page.tsx", "app/blog/s/page.tsx", True),
+        ("app/[!x]/a", "app/y/a", True),
+        ("app/[!x]/a", "app/x/a", False),
+        ("app/[^x]/a", "app/x/a", False),
+        ("app/[!x]/a", "app/[!x]/a", True),
+        ("src/a[]b.ts", "src/a[]b.ts", True),
+        ("src/a[]b.ts", "src/ab.ts", False),
+        ("src/a[!]b.ts", "src/a[!]b.ts", True),
+        ("src/a[^]b.ts", "src/a[^]b.ts", True),
+        ("src/a[b.ts", "src/a[b.ts", True),
+        ("src/*[]b.ts", "src/x[]b.ts", True),  # through the regex, not the exact-match fast path
+        ("src/*[!]b.ts", "src/x[!]b.ts", True),
+        ("src/*[^]b.ts", "src/x[^]b.ts", True),
+        ("src/*[b.ts", "src/x[b.ts", True),
+        ("src/[[]id].ts", "src/[id].ts", True),
+        ("src/*[id].ts", "src/x[id].ts", True),
+        ("src/*[id].ts", "src/xi.ts", True),
+        ("src/[a-c].ts", "src/b.ts", True),
+        ("src/[a-c].ts", "src/-.ts", False),
+        ("src/[-a].ts", "src/-.ts", True),
+    ],
+)
+def test_bracket_glob_matches_its_literal_text_and_its_class(pattern: str, path: str, expected: bool) -> None:
+    assert _matches_glob(path, pattern) is expected
+
+
+@pytest.mark.parametrize("pattern", ["src/[+--].ts", "src/[a&&b].ts", "src/[a||b].ts", "src/[~~a].ts", "src/[[a].ts"])
+def test_bracket_glob_class_members_compile_without_warnings(pattern: str) -> None:
+    _glob_to_regex.cache_clear()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert _matches_glob(pattern, pattern) is True
+        assert _matches_glob("src/zz.ts", pattern) is False
+    assert _matches_glob("src/,.ts", "src/[+--].ts") is True  # `+--` is still the range `+` .. `-`
+
+
+def test_reversed_bracket_range_still_fails_closed() -> None:
+    # Before P11.U2 a reversed range raised as well; a raise denies the hook call instead of matching nothing.
+    with pytest.raises(re.error):
+        _matches_glob("src/b.ts", "src/[z-a].ts")
+
+
+def _pre_u2_glob_regex(pattern: str) -> re.Pattern[str]:
+    """Frozen copy of `_glob_to_regex` before P11.U2 (class-only brackets): the coverage oracle."""
+    norm = _normalize_rel(pattern)
+    if pattern.replace("\\", "/").endswith("/"):
+        norm = f"{norm}/**" if norm else "**"
+    parts, i, n = ["^"], 0, len(norm)
+    while i < n:
+        ch = norm[i]
+        if ch == "*":
+            if i + 1 < n and norm[i + 1] == "*":
+                if i + 2 < n and norm[i + 2] == "/":
+                    parts.append("(?:.+/)?")
+                    i += 3
+                    continue
+                parts.append(".*")
+                i += 2
+                continue
+            parts.append("[^/]*")
+        elif ch == "?":
+            parts.append("[^/]")
+        elif ch == "[":
+            end = norm.find("]", i + 1)
+            if end == -1:
+                parts.append(re.escape(ch))
+            else:
+                body = norm[i + 1 : end]
+                parts.append(f"[{'^' + body[1:] if body.startswith('!') else body}]")
+                i = end
+        else:
+            parts.append(re.escape(ch))
+        i += 1
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def test_bracket_glob_never_covers_less_than_before_p11_u2() -> None:
+    # Patterns with an empty `[]` compiled before only by accident (the class swallowed the `[^/]` of a
+    # later `*` or `?`); the matcher keeps that coverage for them too.
+    for pattern, path in [("[]*", "]["), ("[]?", "["), ("*[]*", "a"), ("[]?*", "]!^b-[")]:
+        assert _pre_u2_glob_regex(pattern).match(path) and _matches_glob(path, pattern), (pattern, path)
+    rng = random.Random(1121)
+    alphabet = "ab[]!^-/*?.&~|"
+    patterns = ["[]-[|b[]", "src/[!]a]", "x[]abc]y", "a/[[]id]/**"]
+    patterns += ["".join(rng.choice(alphabet) for _ in range(rng.randint(1, 8))) for _ in range(4000)]
+    checked = 0
+    for pattern in patterns:
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", FutureWarning)
+                before = _pre_u2_glob_regex(pattern)
+        except re.error:
+            continue  # the hooks denied every call for this pattern before P11.U2
+        for _ in range(12):
+            path = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 8)))
+            if before.match(_normalize_rel(path)) and _normalize_rel(pattern):
+                checked += 1
+                assert _matches_glob(path, pattern), (pattern, path)
+    assert checked > 200, checked
+
+
+def test_triage_target_naming_an_existing_bracket_file_is_literal(tmp_path: Path, run_lcb) -> None:
+    repo = init_git_repo(
+        tmp_path / "literal-target",
+        files={"app/[id].ts": "export const a = 1\n", "app/i.ts": "export const i = 1\n"},
+    )
+    res = run_lcb("--repo", str(repo), "triage", "--targets", "app/[id].ts", "--verification-cmd", "true", "--dry-run")
+    assert res.returncode == EXIT_OK, res.stdout + res.stderr
+    out = json.loads(res.stdout)
+    assert out["targets"] == ["app/[id].ts"], out  # not expanded to the class match `app/i.ts`
+    glob_res = run_lcb("--repo", str(repo), "triage", "--targets", "app/[i].ts", "--verification-cmd", "true", "--dry-run")
+    assert glob_res.returncode == EXIT_OK, glob_res.stdout + glob_res.stderr
+    assert json.loads(glob_res.stdout)["targets"] == ["app/i.ts"]  # no such file: still a glob
+
+
+@pytest.mark.parametrize(("importers", "seam"), [(5, True), (4, False)])
+def test_internal_fan_in_counts_distinct_non_test_importers(tmp_path: Path, run_lcb, importers: int, seam: bool) -> None:
+    files = {
+        "pyproject.toml": '[project]\nname = "app"\nversion = "0.1"\n',
+        "app/__init__.py": "",
+        "app/core.py": "def helper():\n    return 1\n",
+    }
+    for i in range(importers):
+        files[f"app/m{i}.py"] = "from app.core import helper\nfrom app import core\n\n\nX = helper()\n"
+    for i in range(3):
+        files[f"app/test_m{i}.py"] = "from app.core import helper\n"
+        files[f"app/tests/check_{i}.py"] = "from app.core import helper\n"
+    repo = init_git_repo(tmp_path / f"fan-{importers}", files=files)
+    res = run_lcb("--repo", str(repo), "triage", "--targets", "app/core.py", "--verification-cmd", "true", "--dry-run")
+    out = json.loads(res.stdout)
+    _validate_triage_and_scope(out)
+    fan_in = out["entrypoint_fan_in"]
+    assert fan_in["max_internal_importers"] == importers, fan_in
+    assert ("public_api_or_migration_seam" in out["stop_criteria_triggered"]) is seam, out
+    assert out["door_kind"] == ("one_way" if seam else "two_way"), out
+    if seam:
+        assert res.returncode == EXIT_STOP_FOR_HUMAN
+        entry = fan_in["per_target"]["app/core.py"]
+        assert entry["internal_importers"] == [f"app/m{i}.py" for i in range(importers)], entry
+        assert entry["internal_importer_count"] == importers and entry["is_entrypoint"] is True, entry
+    else:
+        assert res.returncode == EXIT_OK
+        assert "internal_importers" not in fan_in["per_target"].get("app/core.py", {}), fan_in
+        assert not any("Expand" in step for step in out["next_steps"]), out["next_steps"]

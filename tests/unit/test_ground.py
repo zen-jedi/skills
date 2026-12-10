@@ -7,8 +7,12 @@ import shutil
 import stat
 from pathlib import Path
 
+import pytest
+
 from conftest import git_run, init_git_repo
+from lib import ground_links
 from lib.git_ops import EXIT_MISSING_BINARY, EXIT_OK, EXIT_POLICY_FAIL
+from lib.ground import _extract_markdown_links, _extract_python_symbols, _extract_symbols_for_text
 
 
 def test_ground_python_ast_and_citation_variants(run_lcb, tmp_path: Path) -> None:
@@ -470,3 +474,92 @@ def test_ground_tsc_discovery_mocked_and_missing(run_lcb, tmp_path: Path) -> Non
     assert fail_data["tsc_checked"] is True
     assert fail_data["tsc_ok"] is False
     assert fail_data["tsc_diagnostics"][0]["code"] == "TS2322"
+
+
+# --- P11.U2: line lists, Markdown links, one-hop `export *`, `__init__.py` re-exports --------------------
+
+
+@pytest.mark.parametrize(
+    ("spec", "exists", "line", "end_line"),
+    [
+        ("1,3", True, 1, 3),
+        ("L1,L2-L3", True, 1, 3),
+        ("3,1", True, 1, 3),
+        ("1,4", False, 1, 4),
+        ("0,2", False, 0, 2),
+        ("3-1,2", False, 1, 3),
+        ("1,2-9", False, 1, 9),
+    ],
+)
+def test_ground_line_list_bounds_checks_every_item(run_lcb, tmp_path: Path, spec: str, exists: bool, line: int,
+                                                   end_line: int) -> None:
+    repo = init_git_repo(tmp_path / "lines", files={"f.txt": "a\nb\nc\n"})
+    res = run_lcb("--repo", str(repo), "ground", "--no-tsc", "--citations", f"f.txt:{spec}")
+    cite = json.loads(res.stdout)["citations"][0]
+    assert res.returncode == (EXIT_OK if exists else EXIT_POLICY_FAIL), res.stdout
+    assert (cite["kind"], cite["exists"], cite["line"], cite["end_line"]) == ("line_list", exists, line, end_line), cite
+    assert (cite["reason"] is None) is exists and (exists or cite["reason"] == "line_out_of_bounds (1..3)"), cite
+
+
+def test_ground_line_list_needs_two_items() -> None:
+    assert ground_links.parse_line_list("1,2") == [(1, 1), (2, 2)]
+    for spec in ("1", "1-2", "1,", ",1", "1,,2", "a,b", "1, 2"):
+        assert ground_links.parse_line_list(spec) is None, spec
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("[a](docs/foo(1).md)", ["docs/foo(1).md"]),
+        ("[a](docs/foo\\(1\\).md)", ["docs/foo(1).md"]),
+        ('[a](docs/x.md "Title (draft)")', ["docs/x.md"]),
+        ("[a](<docs/a b.md>)", ["docs/a b.md"]),
+        ("[a](b)(c)", ["b"]),
+        ("![img](pic.png) [x](https://example.com) [y](#anchor)", ["#anchor"]),
+        ("[ref]: docs/r.md", ["docs/r.md"]),
+        ("   [ref]: <docs/r b.md> 'title'", ["docs/r b.md"]),
+        ("    [ref]: indented-code.md", []),
+        ("[^1]: See the docs.", []),
+        ("`[ref]: in-code.md` and `[a](in-code.md)`", []),
+        ("```\n[ref]: fenced.md\n[a](fenced.md)\n```", []),
+        ("[ref]: https://example.com/x", []),
+        ("[a](unclosed", []),
+    ],
+)
+def test_markdown_links_balanced_parens_and_reference_definitions(text: str, expected: list[str]) -> None:
+    assert [target for _, target in ground_links.extract_markdown_links(text)] == expected
+    assert _extract_markdown_links(text) == ground_links.extract_markdown_links(text)  # the facade
+
+
+def test_ts_star_targets_one_hop_inside_the_repo() -> None:
+    files = {
+        "src/index.ts": "export * from './store';\nexport * from './b.js';\nexport * as ns from './c';\n"
+        "export * from '../../outside';\nexport * from './index';\nexport * from 'pkg';\nexport * from './dir';\n",
+        "src/store.ts": "export class Store {}\nexport * from './deep';\n",
+        "src/deep.ts": "export const Deep = 1;\n",
+        "src/b.ts": "export const B = 1;\n",
+        "src/c.ts": "export const C = 1;\n",
+        "src/dir/index.tsx": "export const D = 1;\n",
+    }
+    reads: list[str] = []
+
+    def read(rel: str) -> str | None:
+        reads.append(rel)
+        return files.get(rel)
+
+    found = ground_links.ts_star_targets("src/index.ts", files["src/index.ts"], read)
+    assert [(line, rel) for line, rel, _ in found] == [(1, "src/store.ts"), (2, "src/b.ts"), (7, "src/dir/index.tsx")]
+    assert not any(rel.startswith("..") or rel == "src/index.ts" for rel in reads), reads
+    _syms, exports, _method, _err = _extract_symbols_for_text(Path("src/index.ts"), files["src/index.ts"], read,
+                                                              "src/index.ts")
+    assert {"Store", "B", "D"} <= exports and "Deep" not in exports and "C" not in exports, exports
+
+
+def test_init_py_relative_imports_are_reexports_only_without_all() -> None:
+    text = "from os import path\nfrom .store import Foo, _private\nfrom . import sub\nfrom .x import Bar as Baz\n"
+    _syms, exports, _err = _extract_python_symbols(text, filename="pkg/__init__.py")
+    assert exports == {"Foo", "sub", "Baz"}, exports
+    _syms, exports, _err = _extract_python_symbols(text, filename="pkg/mod.py")
+    assert not exports & {"Foo", "sub", "Baz", "path"}, exports
+    _syms, exports, _err = _extract_python_symbols(text + "__all__ = ['Foo']\n", filename="pkg/__init__.py")
+    assert exports == {"Foo"}, exports
