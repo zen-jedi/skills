@@ -555,6 +555,76 @@ def test_ts_star_targets_one_hop_inside_the_repo() -> None:
     assert {"Store", "B", "D"} <= exports and "Deep" not in exports and "C" not in exports, exports
 
 
+def test_ts_star_targets_skip_a_directory_the_git_reader_returns_text_for() -> None:
+    # `git show <sha>:src/dir` exits 0 on a tree and prints a listing; that is not the barrel's target.
+    files = {
+        "src/index.ts": "export * from './dir';\nexport * from './store';\n",
+        "src/dir": "tree HEAD:src/dir\n\nindex.ts\n",
+        "src/dir/index.ts": "export const D = 1;\n",
+        "src/store": "tree HEAD:src/store\n\nextra.ts\n",
+        "src/store.ts": "export const S = 1;\n",
+    }
+    found = ground_links.ts_star_targets("src/index.ts", files["src/index.ts"], files.get)
+    assert [(line, rel) for line, rel, _ in found] == [(1, "src/dir/index.ts"), (2, "src/store.ts")]
+
+
+def _barrel_repo(tmp_path: Path) -> tuple[Path, list[str]]:
+    """c1 defines alpha/gamma in src/index.ts; c2 moves them behind `./dir` (dir/index.ts) and `./store`
+    (store.ts next to a src/store/ directory); c3 drops both barrels. Returns the repo and [c1, c2, c3]."""
+    repo = init_git_repo(
+        tmp_path / "barrel-repo",
+        files={
+            "src/index.ts": "export function alpha() { return 1; }\nexport function gamma() { return 3; }\n",
+            "src/store/extra.ts": "export const unrelated = 1;\n",
+            "src/README.md": "# Pkg\n\nSee [src/index.ts:alpha] and [src/index.ts:gamma].\n",
+        },
+    )
+    shas = [git_run(repo, "rev-parse", "HEAD").stdout.strip()]
+    (repo / "src/dir").mkdir()
+    (repo / "src/dir/index.ts").write_text("export function alpha() { return 1; }\n", encoding="utf-8")
+    (repo / "src/store.ts").write_text("export function gamma() { return 3; }\n", encoding="utf-8")
+    (repo / "src/index.ts").write_text("export * from './dir';\nexport * from './store';\n", encoding="utf-8")
+    git_run(repo, "add", "-A")
+    git_run(repo, "commit", "-m", "refactor: move behind barrels")
+    shas.append(git_run(repo, "rev-parse", "HEAD").stdout.strip())
+    (repo / "src/index.ts").write_text("export const other = 0;\n", encoding="utf-8")
+    git_run(repo, "add", "-A")
+    git_run(repo, "commit", "-m", "refactor: drop barrels")
+    shas.append(git_run(repo, "rev-parse", "HEAD").stdout.strip())
+    return repo, shas
+
+
+def test_ground_diff_resolves_directory_index_and_sibling_barrels_in_git(run_lcb, tmp_path: Path) -> None:
+    repo, (c1, c2, c3) = _barrel_repo(tmp_path)
+    removed = {("src/index.ts", "alpha"), ("src/index.ts", "gamma")}
+
+    # Head side: symbols moved behind `./dir` and `./store` are still exported, and the doc still grounds.
+    moved = run_lcb("--repo", str(repo), "ground", "--diff", f"{c1}..{c2}")
+    assert moved.returncode == EXIT_OK, moved.stdout
+    dd = json.loads(moved.stdout)["diff_drift"]
+    assert {(r["file"], r["symbol"]) for r in dd["removed_or_renamed_symbols"]} & removed == set(), dd
+    assert dd["stale_mentions"] == [], dd
+
+    # Base side: the barrels resolve in the base commit, so dropping them reports both symbols removed.
+    dropped = run_lcb("--repo", str(repo), "ground", "--diff", f"{c2}..{c3}")
+    assert dropped.returncode == EXIT_POLICY_FAIL, dropped.stdout
+    dd = json.loads(dropped.stdout)["diff_drift"]
+    assert removed <= {(r["file"], r["symbol"]) for r in dd["removed_or_renamed_symbols"]}, dd
+    assert {m["mention"] for m in dd["stale_mentions"]} == {"src/index.ts:alpha", "src/index.ts:gamma"}, dd
+
+    # Working tree at c2: the same citations ground through both barrels.
+    git_run(repo, "checkout", "-q", c2)
+    cites = run_lcb("--repo", str(repo), "ground", "--citations", "src/index.ts:alpha", "src/index.ts:gamma")
+    assert cites.returncode == EXIT_OK, cites.stdout
+    assert [(c["target"], c["exists"]) for c in json.loads(cites.stdout)["citations"]] == [
+        ("src/index.ts:alpha", True),
+        ("src/index.ts:gamma", True),
+    ]
+    wt = run_lcb("--repo", str(repo), "ground", "--diff", c1)
+    assert wt.returncode == EXIT_OK, wt.stdout
+    assert json.loads(wt.stdout)["diff_drift"]["stale_mentions"] == []
+
+
 def test_init_py_relative_imports_are_reexports_only_without_all() -> None:
     text = "from os import path\nfrom .store import Foo, _private\nfrom . import sub\nfrom .x import Bar as Baz\n"
     _syms, exports, _err = _extract_python_symbols(text, filename="pkg/__init__.py")

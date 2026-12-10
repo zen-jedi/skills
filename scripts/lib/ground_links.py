@@ -22,6 +22,7 @@ _LINE_ITEM = r"L?\d+(?:-L?\d+)?"
 LINE_LIST_RE = re.compile(rf"^{_LINE_ITEM}(?:,{_LINE_ITEM})+$")
 _TS_STAR_RE = re.compile(r"""^[ \t]*export\s*\*\s*from\s*['"]([^'"\n]+)['"]""", re.MULTILINE)
 _TS_RESOLVE_SUFFIXES = ("", ".ts", ".tsx", ".d.ts", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+_TS_SOURCE_SUFFIXES = _TS_RESOLVE_SUFFIXES[1:]
 
 
 def _inline_destination(line: str, start: int) -> str | None:
@@ -107,6 +108,8 @@ def ts_star_targets(rel_path: str, text: str, read: Callable[[str], str | None])
 
     One hop only: the caller indexes the resolved files without following their own `export *`, so a
     cycle (`a` -> `b` -> `a`) cannot recurse. `export * as ns from` is left to the TS parser.
+    Only a TS/JS source path counts as a hit: `git show <sha>:src/dir` succeeds on a tree, so a bare
+    `./dir` or `./store` (next to `store.ts`) must not stop the search before `store.ts` or `dir/index.ts`.
     """
     found: list[tuple[int, str, str]] = []
     base_dir = posixpath.dirname(rel_path)
@@ -120,7 +123,7 @@ def ts_star_targets(rel_path: str, text: str, read: Callable[[str], str | None])
         candidates = [stem + sfx for sfx in _TS_RESOLVE_SUFFIXES]
         candidates += [posixpath.join(stem, "index" + sfx) for sfx in _TS_RESOLVE_SUFFIXES[1:]]
         for cand in candidates:
-            if cand == rel_path or cand.startswith("../"):
+            if cand == rel_path or cand.startswith("../") or not cand.endswith(_TS_SOURCE_SUFFIXES):
                 continue
             target_text = read(cand)
             if target_text is not None:
