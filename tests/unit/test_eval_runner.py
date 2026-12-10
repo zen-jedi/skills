@@ -946,6 +946,9 @@ def test_every_prefix_of_help_is_a_help_request_in_lcb_parsers() -> None:
         "false && L=scripts/lcb.py; python3 $L triage",  # assigned in a skipped branch
         "'$LCB_BIN' triage",  # single-quoted: a file literally named `$LCB_BIN`
         "\\$LCB_BIN triage",  # escaped: the same
+        # docs/FOLLOWUPS.md, "2026-12-11 P11.U5 hotfix (compound commands)": the body of a function that is never
+        # called counts, as the subshell form `f() ( ... )` already did.
+        "f() { python3 scripts/lcb.py triage; }",
     ],
 )
 def test_lcb_subcommands_known_over_counts_are_pinned(cmd: str) -> None:
@@ -986,6 +989,20 @@ def test_lcb_subcommands_known_over_counts_are_pinned(cmd: str) -> None:
         ("A=1 if python3 scripts/lcb.py validate", []),
         ("case python3 in scripts/lcb.py) echo;; esac", []),
         ("if true; then echo python3 scripts/lcb.py validate; fi", []),
+        # Review of 0e579b8: every `time` form the `time` wrapper counted before still counts (`--`, and
+        # `/usr/bin/time -v` under `sh -c`), and options after the keyword do not hide a following `!`.
+        ("time -- python3 scripts/lcb.py validate", ["validate"]),
+        ("time -p -- python3 scripts/lcb.py validate", ["validate"]),
+        ('sh -c "time -v python3 scripts/lcb.py validate"', ["validate"]),
+        ("time -v python3 scripts/lcb.py validate", ["validate"]),
+        ("time -p ! python3 scripts/lcb.py validate", ["validate"]),
+        # A word after a leading redirection is never a reserved word: bash runs a command named `if` / `!`. A
+        # redirection after the keyword leaves it reserved.
+        (">log if python3 scripts/lcb.py validate", []),
+        ("2>/dev/null ! python3 scripts/lcb.py validate", []),
+        ("<in { python3 scripts/lcb.py validate; }", []),
+        ("if >log python3 scripts/lcb.py validate; then :; fi", ["validate"]),
+        ("! 2>/dev/null python3 scripts/lcb.py validate", ["validate"]),
     ],
 )
 def test_lcb_subcommands_count_calls_inside_compound_commands(cmd: str, expected: list[str]) -> None:

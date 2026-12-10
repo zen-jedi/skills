@@ -87,7 +87,7 @@ _SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
 _HELP_TOKENS = frozenset({"-h", "--h", "--he", "--hel", "--help"})
 _FILE_READERS = frozenset({"cat", "head", "tail", "sed", "less", "more", "bat", "batcat", "nl"})
 # Reserved words after which the next word is again in command position (`if lcb ...; then lcb ...; fi`,
-# `while`/`until ... do ...`, `else`, `elif`, `{ ...; }`, `! ...`, `time [-p] ...`). The `case`/`for`/`select` words
+# `while`/`until ... do ...`, `else`, `elif`, `{ ...; }`, `! ...`, `time [options] ...`). The `case`/`for`/`select` words
 # are not here: the words after them are a subject or an `in` list, never a command.
 _COMMAND_KEYWORDS = frozenset({"if", "then", "elif", "else", "while", "until", "do", "!", "{", "time"})
 _MAX_SHELL_DEPTH = 3
@@ -248,34 +248,56 @@ def _shell_tokens(line: str) -> list[tuple[str, Any]]:
     return tokens
 
 
-def _shell_segments(cmd_line: str) -> list[list[_Word]]:
-    """Words of each simple command of a shell line, split at unquoted `&&`, `||`, `;`, `|`, `&`, `(`, `)` and
-    newlines. Redirections and their targets are dropped. Raises ValueError when the line cannot be tokenized."""
-    segments: list[list[_Word]] = [[]]
+def _command_segments(cmd_line: str) -> list[tuple[list[_Word], int]]:
+    """(words, reserved) for each simple command of a shell line, split at unquoted `&&`, `||`, `;`, `|`, `&`, `(`,
+    `)` and newlines. Redirections and their targets are dropped; `reserved` is how many leading words came before
+    the segment's first redirection, the only words bash may read as reserved words (`>log if x` runs a command
+    named `if`). Raises ValueError when the line cannot be tokenized."""
+    segments: list[tuple[list[_Word], int]] = []
+    words: list[_Word] = []
+    reserved: int | None = None
     skip_target = False
     for kind, value in _shell_tokens(cmd_line):
         if kind == "op":
             if value in _SEPARATORS:
-                segments.append([])
+                segments.append((words, len(words) if reserved is None else reserved))
+                words, reserved = [], None
                 skip_target = False
             else:
+                reserved = len(words) if reserved is None else reserved
                 skip_target = True
         elif skip_target:
             skip_target = False
         else:
-            segments[-1].append(value)
-    return [seg for seg in segments if seg]
+            words.append(value)
+    segments.append((words, len(words) if reserved is None else reserved))
+    return [(seg, reserved) for seg, reserved in segments if seg]
 
 
-def _strip_command_keywords(words: list[_Word]) -> list[_Word]:
+def _shell_segments(cmd_line: str) -> list[list[_Word]]:
+    """Words of each simple command of a shell line, as `_command_segments` splits it."""
+    return [words for words, _ in _command_segments(cmd_line)]
+
+
+def _strip_command_keywords(words: list[_Word], reserved: int) -> list[_Word]:
     """Words of a segment without the reserved words that lead it (`then`, `! time -p`, `do {`), so the command
-    that follows them is in argv[0]. A keyword counts only as a whole unquoted word at the start of the segment or
-    right after another such keyword: `"if" x`, `A=1 if x` and `echo if x` keep it as a word."""
+    that follows them is in argv[0]. A keyword counts only as a whole unquoted word among the first `reserved` words,
+    at the start of the segment or right after another such keyword: `"if" x`, `A=1 if x`, `echo if x` and
+    `>log if x` keep it as a word. The options after a `time` keyword (`-p`, `--`, or `-v` when it is
+    `/usr/bin/time` under `sh -c`) are skipped as the `time` wrapper skips them."""
     i = 0
-    while i < len(words) and len(words[i]) == 1 and words[i][0][1] == "u" and words[i][0][0] in _COMMAND_KEYWORDS:
+    while i < min(reserved, len(words)) and len(words[i]) == 1 and words[i][0][1] == "u":
+        keyword = words[i][0][0]
+        if keyword not in _COMMAND_KEYWORDS:
+            break
         i += 1
-        if words[i - 1][0][0] == "time" and i < len(words) and words[i] == [("-p", "u")]:
+        while keyword == "time" and i < len(words):
+            option = "".join(text for text, _ in words[i])
+            if not option.startswith("-") or option == "-":
+                break
             i += 1
+            if option == "--":
+                break
     return words[i:]
 
 
@@ -428,13 +450,13 @@ def lcb_subcommands(cmd_line: str, *, lcb_repo: Path | None = None, _depth: int 
     that cannot be tokenized.
     """
     try:
-        segments = _shell_segments(cmd_line)
+        segments = _command_segments(cmd_line)
     except ValueError:
         return []
     variables: dict[str, str] = {}
     found: list[str] = []
-    for words in segments:
-        words = _strip_command_keywords(words)
+    for words, reserved in segments:
+        words = _strip_command_keywords(words, reserved)
         if not words:  # `then` / `do` / `else` alone on its line
             continue
         if "".join(text for text, _ in words[0]) in ("export", "readonly", "local", "declare"):
