@@ -442,10 +442,11 @@ def drive_once(monkeypatch, tmp_path, body, prompt="do it", seconds=20):
 
 
 def test_worker_sees_the_prompt_on_stdin_and_only_the_guard_configuration_among_lcb_variables(tmp_path, monkeypatch):
-    guard_config = {"LCB_REQUIRE_SCOPE": "1", "LCB_ALLOW_EXTERNAL_WRITE_PATHS": "/opt/x", "LCB_ROOT": "/opt/lcb",
-                    "LCB_BIN": "lcb"}
-    for key, value in {**guard_config, "LCB_SECRET": "s", "LCB_TEST_HOOKS": "1", "LCB_CRASH_AT": "x",
-                       "LCB_WAVE_TASK": "ambient", "GIT_DIR": "/elsewhere", "U6_KEEP": "kept"}.items():
+    guard_config = {"LCB_REQUIRE_SCOPE": "1", "LCB_ROOT": "/opt/lcb", "LCB_BIN": "lcb"}
+    # The operator's external-write allow-list is for their own session; the untrusted worker must not inherit it.
+    for key, value in {**guard_config, "LCB_ALLOW_EXTERNAL_WRITE_PATHS": "/opt/x", "LCB_SECRET": "s",
+                       "LCB_TEST_HOOKS": "1", "LCB_CRASH_AT": "x", "LCB_WAVE_TASK": "ambient",
+                       "GIT_DIR": "/elsewhere", "U6_KEEP": "kept"}.items():
         monkeypatch.setenv(key, value)
     body = (
         "print(json.dumps({'argv': sys.argv[1:], 'stdin': sys.stdin.read(), 'cwd': os.getcwd(), "
@@ -457,6 +458,7 @@ def test_worker_sees_the_prompt_on_stdin_and_only_the_guard_configuration_among_
     assert outcome == "answered" and data["exit_code"] == 0
     assert seen["argv"] == [] and seen["stdin"] == "SECRET-PROMPT" and seen["cwd"] == str(tmp_path)
     assert seen["vars"] == {**guard_config, "LCB_WAVE_BASE": "base", "LCB_WAVE_TOKEN": "tok"}
+    assert "LCB_ALLOW_EXTERNAL_WRITE_PATHS" not in seen["vars"]
     assert seen["keep"] == "kept"
 
 

@@ -25,10 +25,12 @@ KINDS = ("opencode-http", *SUBPROCESS_KINDS)
 # The wave variables lcb sets for a subprocess worker.
 WAVE_ENV = ("LCB_RUN_ID", "LCB_WAVE_TASK", "LCB_WAVE_TOKEN", "LCB_WAVE_BASE")
 # The caller's guard configuration, passed on so the worker's own hooks enforce what the caller's do: read by
-# `guard.py` / `run.py` (`LCB_REQUIRE_SCOPE`, `LCB_ALLOW_EXTERNAL_WRITE_PATHS`) and by the packed hooks
-# (`adapters/antigravity/hooks.json`, `adapters/git-hooks/pre-commit`: `LCB_ROOT`, `LCB_BIN`). Every other `LCB_*`
-# (lcb-internal state and test hooks) and every `GIT_*` variable is dropped.
-GUARD_ENV = ("LCB_REQUIRE_SCOPE", "LCB_ALLOW_EXTERNAL_WRITE_PATHS", "LCB_ROOT", "LCB_BIN")
+# `guard.py` / `run.py` (`LCB_REQUIRE_SCOPE`) and by the packed hooks (`adapters/antigravity/hooks.json`,
+# `adapters/git-hooks/pre-commit`: `LCB_ROOT`, `LCB_BIN`). Every other `LCB_*` (lcb-internal state and test hooks)
+# and every `GIT_*` variable is dropped. `LCB_ALLOW_EXTERNAL_WRITE_PATHS` is dropped on purpose: it widens what
+# the guard lets a write outside the repo root reach, an allow-list the operator set for their own session, not
+# for an untrusted worker.
+GUARD_ENV = ("LCB_REQUIRE_SCOPE", "LCB_ROOT", "LCB_BIN")
 # Tree entries that name more than themselves: a symlink and a gitlink (submodule pointer).
 _LINK_MODES = ("120000", "160000")
 _OUTPUT_TAIL = 2000
