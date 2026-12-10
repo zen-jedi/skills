@@ -5,12 +5,20 @@ The candidate is the working tree's content tree (`compute_tree_hash`, `.lcb` ex
 candidate, so only non-test code goes back to the base. Both snapshots are materialised with git plumbing
 (`read-tree` + `checkout-index` into a private index and a temporary directory outside the repository): no hook
 runs, no `git worktree` entry is made, and the repository's index and working tree are never written. Only
-`.lcb/prove_receipt.json` is written.
+`.lcb/prove_receipt.json` is written. `.lcb/` is left out of both snapshots, even where `--base-ref` tracks it.
+Each run gets its own run directory (snapshot, outputs, TMPDIR) under an otherwise empty temporary directory,
+removed before the next run starts, so the two runs see the same layout around their snapshot.
+
+The runner (the command's program, and the program `uv run` wraps) is never a path into the snapshot: a
+relative path is refused, a bare name is resolved on PATH before the snapshot becomes the working directory,
+and a program that resolves inside the repository is refused (`unsupported_test_runner`).
 
 pytest counts come from an lcb-owned JUnit report whose naming flags lcb forces after the command's own options
 (as `verify` does); which node ran, which failed and how comes from a probe plugin with a per-run module name
 and nonce, so a test that rewrites its JUnit `file`, `classname` or `name` cannot move a failure into a named
-file. unittest is read from its summary lines (best-effort, fail-closed) and only for targets the command names.
+file. unittest is read from its summary lines (best-effort, fail-closed) and credited to a `--test` file only when
+every target the command names is that one file and no package or extension module in a snapshot shadows its
+module name.
 Code under test runs in-process with the runner and can still imitate either; the proof is not tamper-proof
 against it.
 """
@@ -46,6 +54,7 @@ from .git_ops import (
     write_state_file,
 )
 from .junit import (
+    _PYTEST_EXES,
     JUnitReportError,
     _load_suites,
     _python_m_pytest_args,
@@ -55,6 +64,7 @@ from .junit import (
     uv_run_command,
     with_pytest_flags,
 )
+from .shell_guard import _PYTHON_EXE_RE
 
 RECEIPT_REL = ".lcb/prove_receipt.json"
 SCHEMA_VERSION = "1.0"
@@ -141,25 +151,63 @@ def _changed_paths(root: Path, base_sha: str, tree: str) -> list[str]:
     return [items[i + 1] for i in range(0, len(items) - 1, 2) if items[i]]
 
 
+def _index(tmp: Path) -> Path:
+    return tmp / f"index-{secrets.token_hex(8)}"
+
+
 def _base_tree(root: Path, base_sha: str, cand: dict[str, str], keep: list[str], tmp: Path) -> str:
-    """`base_sha`'s tree with every path in `keep` set to its candidate entry, or removed (mode 0)."""
-    index = tmp / "base-index"
-    _git(root, ["read-tree", base_sha], index)
-    zero = "0" * len(base_sha)
-    lines = [cand[rel] if rel in cand else f"0 {zero}\t{rel}" for rel in keep]
-    if lines:
-        _git(root, ["update-index", "-z", "--index-info"], index, stdin="".join(f"{line}\0" for line in lines))
-    return _git(root, ["write-tree"], index).strip()
+    """`base_sha`'s tree with every path in `keep` set to its candidate entry, or removed (mode 0), and
+    without `.lcb` (lcb's state, which the candidate tree never holds)."""
+    index = _index(tmp)
+    try:
+        _git(root, ["read-tree", base_sha], index)
+        _git(root, ["rm", "-r", "-f", "-q", "--cached", "--ignore-unmatch", "--", ".lcb"], index)
+        zero = "0" * len(base_sha)
+        lines = [cand[rel] if rel in cand else f"0 {zero}\t{rel}" for rel in keep]
+        if lines:
+            _git(root, ["update-index", "-z", "--index-info"], index, stdin="".join(f"{line}\0" for line in lines))
+        return _git(root, ["write-tree"], index).strip()
+    finally:
+        index.unlink(missing_ok=True)
 
 
-def _materialise(root: Path, tree: str, tmp: Path, label: str) -> Path:
-    """Check `tree` out into `<random dir>/<repo name>`; both snapshots get the same shape of path."""
-    index = tmp / f"{label}-index"
-    _git(root, ["read-tree", tree], index)
-    dest = Path(tempfile.mkdtemp(dir=tmp)) / root.name
-    dest.mkdir()
-    _git(root, ["checkout-index", "-a", "-f", f"--prefix={dest}/"], index)
-    return dest
+def _remove_tree(path: Path) -> None:
+    """Remove `path`, first making every directory a run left unreadable or unwritable usable again."""
+    if not os.path.lexists(path):
+        return
+    try:
+        if not path.is_symlink():
+            os.chmod(path, 0o700)
+    except OSError:
+        pass
+    for dirpath, dirnames, _files in os.walk(path):
+        for name in dirnames:
+            sub = os.path.join(dirpath, name)
+            try:
+                if not os.path.islink(sub):
+                    os.chmod(sub, 0o700)
+            except OSError:
+                pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _materialise(root: Path, tree: str, tmp: Path) -> tuple[Path, Path]:
+    """Check `tree` out into `<run dir>/snap/<repo name>` and return `(snapshot, <run dir>/run)`.
+
+    `tmp` holds nothing else while the run lasts: the private index is gone before it starts, and `_run`
+    removes each run directory before the next one is made, so both runs see the same layout."""
+    rundir = Path(tempfile.mkdtemp(dir=tmp))
+    dest, work = rundir / "snap" / root.name, rundir / "run"
+    dest.mkdir(parents=True)
+    for sub in ("tmp", "pycache", "probe"):
+        (work / sub).mkdir(parents=True)
+    index = _index(tmp)
+    try:
+        _git(root, ["read-tree", tree], index)
+        _git(root, ["checkout-index", "-a", "-f", f"--prefix={dest}/"], index)
+    finally:
+        index.unlink(missing_ok=True)
+    return dest, work
 
 
 def _junit_counts(report: Path) -> tuple[int, int, int]:
@@ -266,10 +314,45 @@ def _unittest_target_file(target: str, tests: list[str]) -> str | None:
     return None
 
 
-def _unittest_result(result: dict[str, Any], cmd: list[str], stdout: str, stderr: str, tests: list[str]) -> None:
+def _shadowed_tests(tests: list[str], *trees: set[str]) -> set[str]:
+    """`--test` files whose dotted module name (what `python -m unittest` imports, from the snapshot root)
+    loads something else in one of `trees`: a package `<module>/__init__.*` or an extension module beside the
+    file wins over it, and a module file `<dir>.py` / `.pyc` / extension wins over a parent directory that is
+    not a regular package."""
+    out: set[str] = set()
+    for paths in trees:
+        modules: set[str] = set()
+        exts: set[str] = set()
+        for path in paths:
+            head, _, name = path.rpartition("/")
+            low = name.lower()
+            if low.endswith((".py", ".pyc")):
+                modules.add(path.rsplit(".", 1)[0])
+            elif low.endswith((".so", ".pyd")):
+                ext = f"{head}/{name.split('.', 1)[0]}" if head else name.split(".", 1)[0]
+                modules.add(ext)
+                exts.add(ext)
+        for rel in tests:
+            parts = rel[: -len(".py")].split("/")
+            for i in range(1, len(parts) + 1):
+                stem = "/".join(parts[:i])
+                package = f"{stem}/__init__" in modules
+                if i == len(parts):
+                    if package or stem in exts:
+                        out.add(rel)
+                elif not package and stem in modules:
+                    out.add(rel)
+                    break
+    return out
+
+
+def _unittest_result(result: dict[str, Any], cmd: list[str], stdout: str, stderr: str, tests: list[str],
+                     shadowed: set[str]) -> None:
     """Fill `result` from unittest's summary lines on stderr (its runner's stream; a test's `print` goes to
-    stdout). The run controls that output, so anything ambiguous (no summary, or more than one) fails closed,
-    and failures count for the named files only when every target the command names is one of them."""
+    stdout). The run controls that output, so anything ambiguous (no summary, or more than one) fails closed.
+    unittest does not say which file ran what, so the run is credited to a `--test` file (its executed count
+    and failures) only when every target the command names is that one file and the file is what its module
+    name imports (`shadowed`); with two named files, neither is credited."""
     text = stdout + "\n" + stderr
     lines = _UNITTEST_RESULT_RE.findall(stderr)
     ran_lines = _UNITTEST_RAN_RE.findall(stderr)
@@ -290,22 +373,40 @@ def _unittest_result(result: dict[str, Any], cmd: list[str], stdout: str, stderr
         result["_kinds"].append("import_error" if _IMPORT_RE.search(text) else
                                 "syntax_error" if _SYNTAX_RE.search(text) else "test_error")
     targets = _unittest_targets(cmd) or []
-    mapped = [_unittest_target_file(t, tests) for t in targets]
+    mapped = {_unittest_target_file(t, tests) for t in targets}
+    credited = next(iter(mapped)) if len(mapped) == 1 and None not in mapped else None
+    if credited is None and len(mapped - {None}) > 1:
+        result["report_error"] = result["report_error"] or (
+            "unittest does not name files; name one --test file per unittest run")
+    elif credited in shadowed:
+        result["report_error"] = result["report_error"] or (
+            f"{credited} is not what unittest imports: a package or module in the snapshot shadows its name")
+        credited = None
     if result["failures"]:
         result["_kinds"].append("assertion")
-        if mapped and all(mapped):  # unittest does not name files: attribute only when every target is named
+        if credited is not None:
             result["_in_tests"] = result["failures"]
     for rel in tests:
-        result["executed_per_test"][rel] = result["tests_executed"] if rel in mapped else 0
+        result["executed_per_test"][rel] = result["tests_executed"] if rel == credited else 0
 
 
-def _run(cmd: list[str], cwd: Path, tests: list[str], tmp: Path) -> dict[str, Any]:
-    """Run `cmd` in `cwd` and record what it executed and how it failed."""
+def _run(cmd: list[str], root: Path, tree: str, tests: list[str], tmp: Path, shadowed: set[str]) -> dict[str, Any]:
+    """Check `tree` out, run `cmd` in it and record what it executed and how it failed; the run directory
+    is gone again when this returns (a run that leaves it behind fails the proof)."""
+    cwd, rundir = _materialise(root, tree, tmp)
+    try:
+        return _run_in(cmd, cwd, rundir, tests, tmp, shadowed)
+    finally:
+        _remove_tree(rundir.parent)
+        if os.path.lexists(rundir.parent):
+            raise LcbError(f"prove-test could not remove its run directory {rundir.parent}", EXIT_MISSING_BINARY,
+                           code="prove_snapshot_failed", details={"path": str(rundir.parent)})
+
+
+def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path,
+            shadowed: set[str]) -> dict[str, Any]:
     from .ci_guard import _pycache_argv
 
-    rundir = Path(tempfile.mkdtemp(dir=tmp))
-    for sub in ("tmp", "pycache", "probe"):
-        (rundir / sub).mkdir()
     env = without_crash_hook(without_graft_env(os.environ.copy()))
     for key in (*_GIT_LOCATION_ENV, _PROBE_ENV):
         env.pop(key, None)
@@ -344,7 +445,7 @@ def _run(cmd: list[str], cwd: Path, tests: list[str], tmp: Path) -> dict[str, An
             result["report_error"] = str(exc)
         _pytest_result(result, report, probe, tests)
     else:
-        _unittest_result(result, cmd, proc.stdout or "", proc.stderr or "", tests)
+        _unittest_result(result, cmd, proc.stdout or "", proc.stderr or "", tests, shadowed)
     return result
 
 
@@ -417,6 +518,52 @@ def _tests(root: Path, raw: list[str]) -> list[str]:
     return out
 
 
+def _within(path: str, roots: list[str]) -> bool:
+    return any(path == r or path.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
+
+
+def _role(name: str) -> str:
+    low = name.lower()
+    if low in _PYTEST_EXES:
+        return "pytest"
+    if low in ("uv", "uv.exe"):
+        return "uv"
+    return "python" if _PYTHON_EXE_RE.match(name) else ""
+
+
+def _runner_error(cmd: list[str], program: str, why: str) -> LcbError:
+    return LcbError(f"prove-test runs pytest or `python -m unittest` from outside the repository only; {program!r} "
+                    f"{why}. Next: name the runner on PATH or by an absolute path outside the repository.",
+                    EXIT_CLI_ERROR, code="unsupported_test_runner", details={"cmd": cmd, "program": program})
+
+
+def _resolve_runner(cmd: list[str], roots: list[str]) -> tuple[list[str], str]:
+    """`(cmd with its program as an absolute path, that path's real path)`, fixed before the snapshot becomes
+    the working directory. A relative path (it would run a file of the snapshot) is refused; so is a program
+    that resolves inside `roots`, and a link inside them whose target is not the same kind of runner."""
+    seps = tuple(sep for sep in (os.sep, os.altsep, "/") if sep)
+    uv = uv_run_command(cmd)
+    if uv and not uv[1] and uv[0] < len(cmd) and any(sep in cmd[uv[0]] for sep in seps):
+        raise _runner_error(cmd, cmd[uv[0]], "is a path `uv run` would resolve in the snapshot")
+    program = cmd[0]
+    if any(sep in program for sep in seps):
+        if not os.path.isabs(program):
+            raise _runner_error(cmd, program, "is a relative path, which runs a file of the snapshot")
+        found: str | None = program
+    else:
+        found = shutil.which(program, path=os.environ.get("PATH", os.defpath))
+        if found is None:
+            raise LcbError(f"Test command not found: {program}", EXIT_MISSING_BINARY, code="missing_binary",
+                           details={"executable": program, "cmd": cmd})
+    lexical = os.path.normpath(os.path.abspath(found))
+    real = os.path.realpath(lexical)
+    if _within(real, roots):
+        raise _runner_error(cmd, program, f"resolves to {real}, inside the repository")
+    if _within(lexical, roots) and _role(os.path.basename(real)) != _role(os.path.basename(lexical)):
+        raise _runner_error(cmd, program, f"is a link inside the repository to {real}, which is not that runner")
+    return [lexical, *cmd[1:]], real
+
+
 def _now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -431,6 +578,8 @@ def handle(args: argparse.Namespace) -> int:
     if not (is_pytest_command(cmd) or is_unittest_command(cmd)):
         raise LcbError("prove-test runs pytest or `python -m unittest` commands only", EXIT_CLI_ERROR,
                        code="unsupported_test_runner", details={"cmd": cmd})
+    roots = sorted({str(root), os.path.realpath(root)})
+    run_cmd, runner_real = _resolve_runner(cmd, roots)
     for rel, is_dir in ((".lcb", True), (RECEIPT_REL, False)):  # refuse before running; write_state_file re-checks
         path = root / rel
         if path.is_symlink() or (os.path.lexists(path) and not (path.is_dir() if is_dir else path.is_file())):
@@ -458,6 +607,8 @@ def handle(args: argparse.Namespace) -> int:
             raise LcbError("TMPDIR is inside the repository; prove-test snapshots must live outside it. Next: set "
                            "TMPDIR to a directory outside the repository and rerun.", EXIT_CLI_ERROR,
                            code="invalid_tmpdir", details={"tmpdir": str(tmp)})
+        if _within(runner_real, [str(tmp)]):
+            raise _runner_error(cmd, cmd[0], f"resolves to {runner_real}, inside prove-test's snapshot directory")
         started = _now()
         tree_hash = compute_tree_hash(root, exclude_lcb=True)
         cand_entries = _tree_entries(root, tree_hash)
@@ -479,14 +630,16 @@ def handle(args: argparse.Namespace) -> int:
         else:
             base_tree = _base_tree(root, base_sha, cand_entries, keep, tmp)
             receipt["base_tree"] = base_tree
-            cand_dir = _materialise(root, tree_hash, tmp, "candidate")
-            base_dir = _materialise(root, base_tree, tmp, "base")
-            cand = _run(cmd, cand_dir, tests, tmp)
-            base = _run(cmd, base_dir, tests, tmp)
+            shadowed: set[str] = set()
+            if receipt["runner"] == "unittest":
+                shadowed = _shadowed_tests(tests, set(cand_entries), set(_tree_entries(root, base_tree)))
+            # One run directory at a time: the candidate's is removed before the base snapshot is checked out.
+            cand = _run(run_cmd, root, tree_hash, tests, tmp, shadowed)
+            base = _run(run_cmd, root, base_tree, tests, tmp, shadowed)
             cand_reason, base_reason = _candidate_reason(cand), _base_reason(base)
             receipt.update(candidate=cand, base=base, reason=cand_reason or base_reason)
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        _remove_tree(tmp)
     if receipt["reason"] is None:
         receipt["verdict"] = "PROVEN"
     receipt["finished_at"] = _now()
