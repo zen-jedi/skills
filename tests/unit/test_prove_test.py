@@ -319,6 +319,89 @@ def test_base_doctest_output_mismatch_is_an_assertion_failure(tmp_path: Path) ->
     assert receipt["candidate"]["executed_per_test"] == {TEST: 1}
 
 
+def test_base_doctest_import_error_under_continue_on_failure_is_an_import_error(tmp_path: Path) -> None:
+    """`--doctest-continue-on-failure` wraps every failed example of the docstring (the import error, then the
+    `NameError` of the next line) in pytest's `MultipleDoctestFailures`; its members are walked."""
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED + "\n\ndef mul(a, b):\n    return a * b\n")
+    _write(repo, TEST, DOCTEST_MUL)
+    receipt = _unproven(repo, tmp_path, [TEST], [*DOCTEST_CMD, "--doctest-continue-on-failure"], "base_import_error")
+    base = receipt["base"]
+    assert (base["classification"], base["exit_code"]) == ("import_error", 1), base
+    assert (base["tests_executed"], base["failures"], base["errors"]) == (1, 1, 0), base
+    cand = receipt["candidate"]
+    assert (cand["classification"], cand["exit_code"], cand["executed_per_test"]) == ("passed", 0, {TEST: 1})
+
+
+# A base test that fails by raising a doctest exception it built itself, with data the probe cannot read. The
+# walk must not skip it (a plain assertion, so PROVEN): it is a test error.
+_RAISE_DOCTEST = (
+    "import doctest\n\nfrom _pytest.doctest import MultipleDoctestFailures\n\nfrom calc import add\n\n\n"
+    "def test_add():\n    if add(1, 2) != 3:\n        raise {exc}\n"
+)
+MALFORMED_DOCTEST_EXCEPTIONS = {
+    "exc_info_not_a_tuple": "doctest.UnexpectedException(None, None, 'not a tuple')",
+    "exc_info_too_short": "doctest.UnexpectedException(None, None, (ValueError,))",
+    "exc_info_value_not_an_exception": "doctest.UnexpectedException(None, None, (ValueError, 'no', None))",
+    "failures_not_a_list": "MultipleDoctestFailures('not a list')",
+    "failures_empty": "MultipleDoctestFailures([])",
+    "failure_not_an_exception": "MultipleDoctestFailures([object()])",
+}
+
+
+@pytest.mark.parametrize("case", sorted(MALFORMED_DOCTEST_EXCEPTIONS))
+def test_base_doctest_exception_the_probe_cannot_read_is_a_test_error(tmp_path: Path, case: str) -> None:
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, _RAISE_DOCTEST.format(exc=MALFORMED_DOCTEST_EXCEPTIONS[case]))
+    receipt = _unproven(repo, tmp_path, [TEST], [*PYTEST, TEST], "base_test_error")
+    base = receipt["base"]
+    assert (base["classification"], base["exit_code"], base["tests_executed"], base["failures"], base["errors"]) == (
+        "test_error", 1, 1, 1, 0), base
+    assert base["failed_tests"] == []
+    assert receipt["candidate"]["classification"] == "passed"
+
+
+# A base test that hides the doctest types from `sys.modules` before it raises one around an ImportError: the
+# probe bound them when it loaded, so the import error still shows.
+_TAMPER_DOCTEST = (
+    "import doctest\nimport sys\nimport types\n\nfrom _pytest.doctest import MultipleDoctestFailures\n\n"
+    "from calc import add\n\n\ndef test_add():\n    if add(1, 2) != 3:\n"
+    "        err = doctest.UnexpectedException(None, None, (ImportError, ImportError('no mul'), None))\n"
+    "        sys.modules[{module!r}] = types.ModuleType({module!r})\n        raise {exc}\n"
+)
+TAMPERED_DOCTEST_MODULES = {
+    "doctest": "err",
+    "_pytest.doctest": "MultipleDoctestFailures([err])",
+}
+
+
+@pytest.mark.parametrize("module", sorted(TAMPERED_DOCTEST_MODULES))
+def test_base_test_replacing_a_doctest_module_cannot_hide_an_import_error(tmp_path: Path, module: str) -> None:
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, _TAMPER_DOCTEST.format(module=module, exc=TAMPERED_DOCTEST_MODULES[module]))
+    receipt = _unproven(repo, tmp_path, [TEST], [*PYTEST, TEST], "base_import_error")
+    base = receipt["base"]
+    assert (base["classification"], base["exit_code"], base["tests_executed"], base["failures"]) == (
+        "import_error", 1, 1, 1), base
+    assert receipt["candidate"]["classification"] == "passed"
+
+
+def test_probe_without_pytests_doctest_failures_type_fails_closed(tmp_path: Path) -> None:
+    """A plugin named before the probe leaves `_pytest.doctest` without `MultipleDoctestFailures`: the probe
+    cannot read a doctest failure, so a plain base assertion failure is a test error, not the proof."""
+    repo = _repo(tmp_path, {"hide_doctest.py": (
+        "import sys\nimport types\n\nsys.modules['_pytest.doctest'] = types.ModuleType('_pytest.doctest')\n")})
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, REGRESSION)
+    receipt = _unproven(repo, tmp_path, [TEST], [*PYTEST, "-p", "hide_doctest", TEST], "base_test_error")
+    base = receipt["base"]
+    assert (base["classification"], base["exit_code"], base["tests_executed"], base["failures"]) == (
+        "test_error", 1, 1, 1), base
+    assert receipt["candidate"]["classification"] == "passed"
+
+
 def test_unittest_error_whose_message_names_an_import_error_is_a_test_error(tmp_path: Path) -> None:
     """unittest: only an exception line of its own traceback report names the error type, never a message."""
     repo = _repo(tmp_path)

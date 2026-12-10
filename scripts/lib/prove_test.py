@@ -86,8 +86,11 @@ _PROBE_ENV = "LCB_PROVE_PROBE_OUT"
 # `SyntaxError` (or subclass) in the raised exception's displayed chain (`__cause__`, else `__context__` unless
 # suppressed, and exception-group members). A collection error is pytest's `CollectError`, raised from the real
 # import's exception. A doctest failure carries its exceptions as data, not as a chain: doctest's
-# `UnexpectedException.exc_info[1]` and the members of pytest's `MultipleDoctestFailures.failures` are walked too
-# (both types are looked up in `sys.modules`, where pytest's doctest plugin has put them before any doctest runs).
+# `UnexpectedException.exc_info[1]` and the members of pytest's `MultipleDoctestFailures.failures` are walked too.
+# Both types are bound when the probe loads (before any test runs, so a test that later replaces
+# `sys.modules["doctest"]` cannot drop them). Anything the walk cannot read fails closed as `unknown` (a test
+# error, never an assertion): either type missing, an `exc_info` that is not a tuple holding an exception, or
+# `failures` that is not a non-empty list or tuple of exceptions.
 # The kind rides on the report itself, so it survives pytest-xdist's report transport. The
 # nonce lives in the source, never in argv or the environment; the output path is popped from the environment
 # on import.
@@ -95,7 +98,6 @@ _PROBE_SOURCE = '''"""lcb prove-test probe: per node id, each phase's outcome an
 import builtins
 import json
 import os
-import sys
 
 import pytest
 
@@ -107,16 +109,23 @@ _tests = {}
 _collect = []
 
 
-def _doctest_types():
-    unexpected = getattr(sys.modules.get("doctest"), "UnexpectedException", None)
-    multiple = getattr(sys.modules.get("_pytest.doctest"), "MultipleDoctestFailures", None)
-    return (unexpected if isinstance(unexpected, type) else None,
-            multiple if isinstance(multiple, type) else None)
+def _bind(module, name):
+    try:
+        found = getattr(__import__(module, fromlist=[name]), name)
+    except Exception:
+        return None
+    return found if isinstance(found, type) else None
+
+
+# Bound once, at load: a test cannot swap them out of `sys.modules` before the walk. None fails closed.
+_UNEXPECTED = _bind("doctest", "UnexpectedException")
+_MULTIPLE = _bind("_pytest.doctest", "MultipleDoctestFailures")
 
 
 def _exc_kind(exc):
     found, todo, seen = set(), [exc], set()
-    unexpected, multiple = _doctest_types()
+    if _UNEXPECTED is None or _MULTIPLE is None:
+        found.add("unknown")
     while todo:
         cur = todo.pop()
         if not isinstance(cur, BaseException) or id(cur) in seen:
@@ -132,15 +141,23 @@ def _exc_kind(exc):
             todo.append(cur.__context__)
         if _GROUP is not None and isinstance(cur, _GROUP):
             todo.extend(cur.exceptions)
-        if unexpected is not None and isinstance(cur, unexpected):
+        if _UNEXPECTED is not None and isinstance(cur, _UNEXPECTED):
             info = getattr(cur, "exc_info", None)
-            if isinstance(info, tuple) and len(info) > 1:
+            if isinstance(info, tuple) and len(info) > 1 and isinstance(info[1], BaseException):
                 todo.append(info[1])
-        elif multiple is not None and isinstance(cur, multiple):
+            else:
+                found.add("unknown")
+        elif _MULTIPLE is not None and isinstance(cur, _MULTIPLE):
             failures = getattr(cur, "failures", None)
-            if isinstance(failures, (list, tuple)):
+            if (isinstance(failures, (list, tuple)) and failures
+                    and all(isinstance(f, BaseException) for f in failures)):
                 todo.extend(failures)
-    return "import" if "import" in found else "syntax" if "syntax" in found else ""
+            else:
+                found.add("unknown")
+    for kind in ("import", "syntax", "unknown"):
+        if kind in found:
+            return kind
+    return ""
 
 
 def _call_kind(call):
@@ -164,7 +181,7 @@ def pytest_exception_interact(node, call, report):
 
 def _kind(report):
     kind = getattr(report, _ATTR, "")
-    return kind if kind in ("import", "syntax") else ""
+    return kind if kind in ("import", "syntax", "unknown") else ""
 
 
 def pytest_runtest_logreport(report):
@@ -307,11 +324,13 @@ def _read_probe(out: Path, nonce: str) -> dict[str, Any]:
 
 
 def _kind(tag: str, when: str) -> str:
+    """The probe's tag for one failed phase: `import`, `syntax`, `unknown` (a failure the probe could not read,
+    so a test error, never the proof) or empty (a plain failure: an assertion in the call phase)."""
     if tag == "import":
         return "import_error"
     if tag == "syntax":
         return "syntax_error"
-    return "assertion" if when == "call" else "test_error"
+    return "assertion" if when == "call" and not tag else "test_error"
 
 
 def _pytest_result(result: dict[str, Any], report: Path, probe: dict[str, Any] | None, tests: list[str]) -> None:
