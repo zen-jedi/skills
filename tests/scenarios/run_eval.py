@@ -86,6 +86,10 @@ _SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
 # parser defines `--h`, `--he` or `--hel` itself (pinned by tests/unit/test_eval_runner.py).
 _HELP_TOKENS = frozenset({"-h", "--h", "--he", "--hel", "--help"})
 _FILE_READERS = frozenset({"cat", "head", "tail", "sed", "less", "more", "bat", "batcat", "nl"})
+# Reserved words after which the next word is again in command position (`if lcb ...; then lcb ...; fi`,
+# `while`/`until ... do ...`, `else`, `elif`, `{ ...; }`, `! ...`, `time [-p] ...`). The `case`/`for`/`select` words
+# are not here: the words after them are a subject or an `in` list, never a command.
+_COMMAND_KEYWORDS = frozenset({"if", "then", "elif", "else", "while", "until", "do", "!", "{", "time"})
 _MAX_SHELL_DEPTH = 3
 # Wrappers that run the rest of their argv as a command, with the options that take a separate value.
 _WRAPPERS: dict[str, frozenset[str]] = {
@@ -263,6 +267,18 @@ def _shell_segments(cmd_line: str) -> list[list[_Word]]:
     return [seg for seg in segments if seg]
 
 
+def _strip_command_keywords(words: list[_Word]) -> list[_Word]:
+    """Words of a segment without the reserved words that lead it (`then`, `! time -p`, `do {`), so the command
+    that follows them is in argv[0]. A keyword counts only as a whole unquoted word at the start of the segment or
+    right after another such keyword: `"if" x`, `A=1 if x` and `echo if x` keep it as a word."""
+    i = 0
+    while i < len(words) and len(words[i]) == 1 and words[i][0][1] == "u" and words[i][0][0] in _COMMAND_KEYWORDS:
+        i += 1
+        if words[i - 1][0][0] == "time" and i < len(words) and words[i] == [("-p", "u")]:
+            i += 1
+    return words[i:]
+
+
 def _expand_word(parts: _Word, variables: dict[str, str], *, split: bool = True) -> list[str]:
     """Fields of a word after `$VAR` expansion. An unquoted expansion is word-split at blanks, as the shell does;
     a double-quoted one is not; single-quoted or escaped text is literal. Unknown variables stay as `$NAME`."""
@@ -399,7 +415,10 @@ def _argv_lcb_subcommands(argv: list[str], lcb_repo: Path | None, depth: int) ->
 def lcb_subcommands(cmd_line: str, *, lcb_repo: Path | None = None, _depth: int = 0) -> list[str]:
     """Top-level lcb subcommands a shell command line really runs, in order.
 
-    The line is split only at unquoted shell operators. A segment counts when its argv runs lcb: `.../lcb.py` or
+    The line is split only at unquoted shell operators. Reserved words that put the next word in command position
+    (`if`, `then`, `elif`, `else`, `while`, `until`, `do`, `{`, `!`, `time`) are dropped from the start of a segment,
+    so `if python3 .../lcb.py validate; then ...` counts `validate`; a `for ... in` list is never a command. A
+    segment counts when its argv runs lcb: `.../lcb.py` or
     `$LCB_BIN` as argv[0], `python* [options] .../lcb.py`, behind `VAR=value` prefixes, `env`, `time`, `nice`,
     `nohup`, `exec`, `timeout DURATION` or `uv run`, or inside `bash -c "..."` (and other shells' `-c`). A variable
     assigned earlier on the same line (`L=.../lcb.py; python3 $L triage`) is expanded, and word-split when unquoted.
@@ -415,6 +434,9 @@ def lcb_subcommands(cmd_line: str, *, lcb_repo: Path | None = None, _depth: int 
     variables: dict[str, str] = {}
     found: list[str] = []
     for words in segments:
+        words = _strip_command_keywords(words)
+        if not words:  # `then` / `do` / `else` alone on its line
+            continue
         if "".join(text for text, _ in words[0]) in ("export", "readonly", "local", "declare"):
             words = words[1:]
         prefix = 0
