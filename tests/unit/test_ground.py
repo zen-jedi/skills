@@ -623,6 +623,39 @@ def test_ts_star_targets_ignore_comments_and_literals(run_lcb, tmp_path: Path) -
     ]
 
 
+# `fromA` lives in both modules a cut-short specifier would reach: `./ab` -> `./a`, `./` -> `.` (src/index.ts).
+_STAR_EOF_FILES = {"src/a.ts": "export const fromA = 1;\n", "src/index.ts": "export const fromA = 1;\n"}
+
+
+@pytest.mark.parametrize(
+    "barrel",
+    ["export * from './ab", "export * from './", 'export * from "./ab', "export * from './a\\'"],
+)
+def test_ts_star_targets_skip_an_unclosed_specifier_at_end_of_file(run_lcb, tmp_path: Path, barrel: str) -> None:
+    # Review of 3382513: the lexer returns an unclosed string that runs to EOF, and `[1:-1]` cut a real
+    # character off it, so `'./ab` resolved `src/a.ts` and `'./` resolved `src/index.ts`.
+    files = {**_STAR_EOF_FILES, "src/barrel.ts": barrel}
+    assert ground_links.ts_star_targets("src/barrel.ts", barrel, files.get) == []
+    repo = init_git_repo(tmp_path / "star-eof", files=files)
+    res = run_lcb("--repo", str(repo), "ground", "--no-tsc", "--citations", "src/barrel.ts:fromA")
+    assert res.returncode == EXIT_POLICY_FAIL, res.stdout
+    [cite] = json.loads(res.stdout)["citations"]
+    assert (cite["exists"], cite["reason"]) == (False, "symbol_not_found"), cite
+
+
+@pytest.mark.parametrize("barrel", ["export * from './a'", 'export * from "./a"', "export * from './a';"])
+def test_ts_star_targets_follow_a_closed_specifier_at_end_of_file(run_lcb, tmp_path: Path, barrel: str) -> None:
+    files = {**_STAR_EOF_FILES, "src/barrel.ts": barrel}
+    assert [(ln, rel) for ln, rel, _ in ground_links.ts_star_targets("src/barrel.ts", barrel, files.get)] == [
+        (1, "src/a.ts")
+    ]
+    repo = init_git_repo(tmp_path / "star-eof-closed", files=files)
+    res = run_lcb("--repo", str(repo), "ground", "--no-tsc", "--citations", "src/barrel.ts:fromA")
+    assert res.returncode == EXIT_OK, res.stdout
+    [cite] = json.loads(res.stdout)["citations"]
+    assert (cite["exists"], cite["kind"], cite["line"]) == (True, "star_reexport", 1), cite
+
+
 def _barrel_repo(tmp_path: Path) -> tuple[Path, list[str]]:
     """c1 defines alpha/gamma in src/index.ts; c2 moves them behind `./dir` (dir/index.ts) and `./store`
     (store.ts next to a src/store/ directory); c3 drops both barrels. Returns the repo and [c1, c2, c3]."""

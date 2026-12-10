@@ -119,10 +119,23 @@ def _ts_star_specs(rel_path: str, text: str) -> list[tuple[int, str]]:
             and (star.kind, star.value) == ("punct", "*")
             and (from_.kind, from_.value) == ("ident", "from")
             and target.kind == "string"
-            and "\n" not in target.value
+            and _closed_string_literal(target.value)
         ):
             specs.append((export.line, target.value[1:-1]))
     return specs
+
+
+def _closed_string_literal(value: str) -> bool:
+    """True when `value` is a whole one-line `'...'` or `"..."` literal.
+
+    The lexer hands back an unclosed string that runs to a newline or to end of file; cutting its
+    last character off as a quote would turn `'./ab` into `./a`. A final quote preceded by an odd
+    run of backslashes is escaped, so it does not close the literal either.
+    """
+    if len(value) < 2 or value[0] not in ("'", '"') or value[-1] != value[0] or "\n" in value:
+        return False
+    body = value[1:-1]
+    return (len(body) - len(body.rstrip("\\"))) % 2 == 0
 
 
 def ts_star_targets(rel_path: str, text: str, read: Callable[[str], str | None]) -> list[tuple[int, str, str]]:
