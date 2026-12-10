@@ -671,7 +671,7 @@ def test_lcb_subcommands_wrappers_and_non_invocations(cmd: str, expected: list[s
         ("dsh-session: 167 cross package callers", True),
         ("237 importers across the monorepo", False),  # no session package named
         ("packages/core/session: 12 engineers reviewed importers", False),  # count bound to another noun
-        ("packages/core/session has 2058 importers", False),  # a 4-digit 1900..2099 number reads as a year
+        ("packages/core/session has 2058 importers", True),  # bound to the noun: a count, not a year (review fix)
         ("packages/core/session (see 237) has importers", False),
         ("dsh-session v4.237 importers", False),
         ("packages/core/session issue #237 importers", False),
@@ -679,3 +679,158 @@ def test_lcb_subcommands_wrappers_and_non_invocations(cmd: str, expected: list[s
 )
 def test_t1_cross_package_importers_binds_the_count_to_an_importer_noun(text: str, hit: bool) -> None:
     assert run_eval.t1_cross_package_importers(text) is hit
+
+
+# --- P11.U5 review fixes (9f08abb) ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected"),
+    [
+        # Finding 1: only subcommands lcb.py registers (argparse would exit 2 on the others).
+        ("python3 scripts/lcb.py help", []),
+        ("python3 scripts/lcb.py frobnicate", []),
+        ("python3 scripts/lcb.py lock-tests", []),
+        ("python3 scripts/lcb.py --repo . Triage", []),
+        ("python3 scripts/lcb.py scope lock-tests --paths tests/a.py", ["scope"]),
+        ("python3 scripts/lcb.py --repo . prove-test --test tests/a.py", ["prove-test"]),
+        ("python3 scripts/lcb.py sandbox-profile", ["sandbox-profile"]),
+        # Finding 2: a quoted or escaped operator is word text, never a command separator.
+        ("echo ';' python3 scripts/lcb.py triage", []),
+        ('echo "&&" python3 scripts/lcb.py triage', []),
+        ("echo \\; python3 scripts/lcb.py triage", []),
+        ("echo \\| python3 scripts/lcb.py triage", []),
+        ("echo \\&\\& python3 scripts/lcb.py triage", []),
+        ("echo '\n' python3 scripts/lcb.py triage", []),
+        ('echo "a\nb" python3 scripts/lcb.py triage', []),
+        ("echo '(' python3 scripts/lcb.py triage", []),
+        ("echo ok; python3 scripts/lcb.py triage", ["triage"]),
+        ("echo ok&&python3 scripts/lcb.py triage", ["triage"]),
+        ("echo ok\npython3 scripts/lcb.py triage", ["triage"]),
+        ('bash -c "python3 scripts/lcb.py triage"', ["triage"]),
+        ("bash -c 'echo a; python3 scripts/lcb.py triage'", ["triage"]),
+        ("python3 scripts/lcb.py triage 2>&1 | tail -5", ["triage"]),
+        ("python3 scripts/lcb.py triage>out.json", ["triage"]),
+        ("cat <<-EOF\n\tpython3 scripts/lcb.py triage\n\tEOF\npython3 scripts/lcb.py guard", ["guard"]),
+        # Finding 3: an unquoted variable is word-split after expansion.
+        ('L="echo x/lcb.py"; $L triage', []),
+        ("L='echo scripts/lcb.py'; $L --repo . guard", []),
+        ('P="python3 scripts/lcb.py"; $P triage', ["triage"]),
+        ("L=scripts/lcb.py; python3 $L triage", ["triage"]),
+        ('L=scripts/lcb.py; python3 "$L" triage', ["triage"]),
+        ("L=scripts/lcb.py; python3 '$L' triage", []),  # single quotes: a file literally named `$L`
+        ("L=scripts; python3 $L/lcb.py triage", ["triage"]),
+        ("export L=scripts/lcb.py && python3 ${L} triage", ["triage"]),
+    ],
+)
+def test_lcb_subcommands_review_fixes(cmd: str, expected: list[str]) -> None:
+    assert run_eval.lcb_subcommands(cmd) == expected
+
+
+def test_lcb_known_subcommands_come_from_this_repos_parser() -> None:
+    known = run_eval.lcb_known_subcommands()
+    assert {"triage", "scope", "verify", "guard", "prove-test", "goldfish", "review", "project"} <= known
+    assert not {"help", "lock-tests", "frobnicate"} & known
+
+
+def _fake_lcb_repo(root: Path, *subcommands: str) -> Path:
+    (root / "scripts").mkdir(parents=True)
+    adds = "".join(f"    sub.add_parser({name!r})\n" for name in subcommands)
+    (root / "scripts" / "lcb.py").write_text(
+        "import argparse\n\n\ndef build_parser():\n"
+        "    p = argparse.ArgumentParser(prog='lcb.py')\n"
+        "    sub = p.add_subparsers(dest='command')\n"
+        f"{adds}"
+        "    return p\n",
+        encoding="utf-8",
+    )
+    return root
+
+
+def _run_command_stream(*cmds: str) -> str:
+    lines = [json.dumps({"event": "init", "conversation_id": "c-fix", "init": {"model": "m"}})]
+    for index, cmd in enumerate(cmds):
+        lines.append(json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": "c-fix", "step_index": index, "state": "DONE", "step_type": "tool",
+                "tool_name": "run_command", "tool_info": {"parameters": {"CommandLine": cmd}, "output": ""},
+            },
+        }))
+    lines.append(json.dumps({"event": "result", "result": {"conversation_id": "c-fix", "status": "SUCCESS"}}))
+    return "\n".join(lines)
+
+
+def test_lcb_subcommands_follow_the_lcb_repo_under_evaluation(tmp_path: Path) -> None:
+    other = _fake_lcb_repo(tmp_path / "other", "frobnicate")
+    assert run_eval.lcb_subcommands("python3 scripts/lcb.py frobnicate", lcb_repo=other) == ["frobnicate"]
+    assert run_eval.lcb_subcommands("python3 scripts/lcb.py triage", lcb_repo=other) == []
+    assert run_eval.lcb_subcommands("bash -c 'python3 scripts/lcb.py frobnicate'", lcb_repo=other) == ["frobnicate"]
+    stream = _run_command_stream("python3 scripts/lcb.py triage", "python3 scripts/lcb.py frobnicate")
+    parsed = run_eval.parse_agy_run_artifacts(stream, "", tmp_path / "home", lcb_repo=other)
+    assert parsed["lcb_calls"] == ["python3 scripts/lcb.py frobnicate"]
+    parsed = run_eval.parse_agy_run_artifacts(stream, "", tmp_path / "home")
+    assert parsed["lcb_calls"] == ["python3 scripts/lcb.py triage"]
+
+
+def test_lcb_subcommands_fail_loudly_without_a_readable_lcb_parser(tmp_path: Path) -> None:
+    broken = tmp_path / "broken"
+    (broken / "scripts").mkdir(parents=True)
+    (broken / "scripts" / "lcb.py").write_text("raise SystemExit(3)\n", encoding="utf-8")
+    assert run_eval.lcb_subcommands("ls scripts/lcb.py", lcb_repo=broken) == []  # nothing to classify, no lookup
+    with pytest.raises(RuntimeError, match="cannot list the subcommands"):
+        run_eval.lcb_subcommands("python3 scripts/lcb.py triage", lcb_repo=broken)
+
+
+@pytest.mark.parametrize(
+    ("text", "hit"),
+    [
+        # Finding 4: a number inside a date or time token after the noun is not a count.
+        ("packages/core/session importers 09-12-2026", False),
+        ("packages/core/session importers 10:30", False),
+        ("packages/core/session importers 2026-12-09", False),
+        ("packages/core/session importers on 12/09", False),
+        ("packages/core/session fan-in: 09.12.2026", False),
+        ("12/09 importers of packages/core/session", False),
+        ("packages/core/session importers: 237", True),
+        ("packages/core/session fan-in:167", True),
+        ("packages/core/session importers 237", True),
+        # Finding 5: a 4-digit number bound to the noun is a count; an unbound one in a date context is a year.
+        ("2058 importers of packages/core/session", True),
+        ("2058 cross-package importers of packages/core/session", True),
+        ("packages/core/session importers: 2058", True),
+        ("packages/core/session fan-in is 2058", True),
+        ("packages/core/session has 2,058 importers", True),
+        ("packages/core/session importers 2026", False),  # no linking word after the noun: a year
+        ("In 2026 importers of packages/core/session changed", False),
+        ("Since 2019 importers of packages/core/session grew", False),
+        ("On Dec 9, 2026 importers of packages/core/session broke", False),
+        ("2026-12-09 packages/core/session many importers", False),
+        ("In 2026, 12 engineers reviewed packages/core/session importers.", False),
+        ("See packages/core/session #237 importers", False),
+        ("237 packages/core/session", False),
+    ],
+)
+def test_t1_cross_package_importers_review_fixes(text: str, hit: bool) -> None:
+    assert run_eval.t1_cross_package_importers(text) is hit
+
+
+def test_skill_reads_count_only_reads_of_the_exact_skill_file(tmp_path: Path) -> None:
+    stream = _run_command_stream(
+        "ls skills/lcb-spec-plan/SKILL.md",
+        "grep -n Use skills/lcb-greenfield-build/SKILL.md",
+        "find skills -name SKILL.md",
+        "echo skills/lcb-state-audit/SKILL.md",
+        "cat skills/*/SKILL.md",
+        "sed -i s/a/b/ skills/lcb-harness-ratchet/SKILL.md",
+        "wc -l skills/lcb-characterize-refactor/SKILL.md",
+        "cat /p/skills/lcb-triage-gate/SKILL.md; ls skills/lcb-deep-review/SKILL.md",
+        "sed -n 1,40p skills/lcb-deep-review/SKILL.md",
+        "head -n 20 'skills/lcb-spec-plan/SKILL.md' | tail -5",
+    )
+    parsed = run_eval.parse_agy_run_artifacts(stream, "", tmp_path / "home")
+    assert parsed["skill_reads"] == [
+        "/p/skills/lcb-triage-gate/SKILL.md",
+        "skills/lcb-deep-review/SKILL.md",
+        "skills/lcb-spec-plan/SKILL.md",
+    ]
