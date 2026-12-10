@@ -381,3 +381,72 @@ def test_oracle_problem_never_requires_package_files_conftest_helpers_or_data(tm
     assert oracle_problem(repo, _receipt(executed_test_files=both), scope) is None
     problem = oracle_problem(repo, _receipt(executed_test_files=["tests/test_one.py"]), scope)
     assert problem is not None and "['tests/test_two.py']" in problem, problem
+
+
+def _check_config_repo(tmp_path: Path, run_lcb) -> Path:
+    """`_dir_locked_repo` whose base pytest.ini collects `check_*.py`; tests/check_a.py is a locked module."""
+    files = {
+        **DIR_LOCK_FILES,
+        "pytest.ini": "[pytest]\npython_files = check_*.py\n",
+        "tests/check_a.py": "def test_a():\n    assert True\n",
+    }
+    repo = init_git_repo(tmp_path / "repo", files=files)
+    res = run_lcb(
+        "--repo", str(repo), "triage", "--targets", "src/app.py", "--allowed-paths", "src/**", "pytest.ini",
+        "--locked-tests", "tests/**",
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    (repo / "src" / "app.py").write_text("def f():\n    return 1  # edited\n", encoding="utf-8")
+    return repo
+
+
+def _commit_config_and_re_triage(repo: Path, run_lcb) -> None:
+    """Commit `python_files = test_*.py`, re-triage: base_ref moves to HEAD, locked_tests_base_ref stays."""
+    pinned = json.loads((repo / ".lcb" / "scope.json").read_text(encoding="utf-8"))["locked_tests_base_ref"]
+    (repo / "pytest.ini").write_text("[pytest]\npython_files = test_*.py\n", encoding="utf-8")
+    git_run(repo, "add", "pytest.ini", "src/app.py")
+    git_run(repo, "commit", "-q", "-m", "collect test_*.py only")
+    res = run_lcb(
+        "--repo", str(repo), "triage", "--targets", "src/app.py", "--allowed-paths", "src/**", "pytest.ini",
+        "--locked-tests", "tests/**",
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    scope = json.loads((repo / ".lcb" / "scope.json").read_text(encoding="utf-8"))
+    assert scope["base_ref"] == git_head(repo) and scope["locked_tests_base_ref"] == pinned != scope["base_ref"], scope
+    (repo / "src" / "app.py").write_text("def f():\n    return 1  # edited again\n", encoding="utf-8")
+
+
+def test_committed_python_files_and_re_triage_cannot_drop_a_module_of_the_pinned_config(
+    tmp_path: Path, run_lcb
+) -> None:
+    """base_ref's config no longer collects check_a.py; locked_tests_base_ref's still does, so it stays required."""
+    repo = _check_config_repo(tmp_path, run_lcb)
+    _commit_config_and_re_triage(repo, run_lcb)
+    out = _verify_then_guard(repo, run_lcb, [*PYTEST, "tests"])
+    assert out["_receipt"]["executed_test_files"] == ["tests/test_one.py", "tests/test_two.py"], out["_receipt"]
+    assert "['tests/check_a.py']" in _refusal(out)
+
+
+def test_re_triaged_scope_passes_when_every_locked_module_ran(tmp_path: Path, run_lcb) -> None:
+    repo = _check_config_repo(tmp_path, run_lcb)
+    _commit_config_and_re_triage(repo, run_lcb)
+    out = _verify_then_guard(repo, run_lcb, [*PYTEST, "tests/check_a.py", "tests/test_one.py", "tests/test_two.py"])
+    expected = ["tests/check_a.py", "tests/test_one.py", "tests/test_two.py"]
+    assert out["_receipt"]["executed_test_files"] == expected, out["_receipt"]
+    assert out["_rc"] == 0 and out.get("verify_fresh") is True, out
+
+
+def test_oracle_problem_refuses_an_unreadable_pinned_pytest_configuration(tmp_path: Path) -> None:
+    """A readable base_ref does not pass around an unreadable config at locked_tests_base_ref; an unresolvable
+    locked_tests_base_ref falls back to base_ref alone."""
+    repo = init_git_repo(tmp_path / "repo", files={**FILES, "pytest.ini": "[pytest]\n[pytest]\n"})
+    pinned = git_head(repo)
+    (repo / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    git_run(repo, "add", "pytest.ini")
+    git_run(repo, "commit", "-q", "-m", "fix config")
+    both = ["tests/test_app.py", "tests/test_other.py"]
+    scope = _scope(base_ref=git_head(repo), locked_tests_base_ref=pinned, locked_test_paths=["tests/**"])
+    problem = oracle_problem(repo, _receipt(executed_test_files=both), scope)
+    assert problem is not None and "Cannot read the pytest configuration" in problem, problem
+    scope["locked_tests_base_ref"] = "0" * 40
+    assert oracle_problem(repo, _receipt(executed_test_files=both), scope) is None

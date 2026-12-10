@@ -108,13 +108,16 @@ def executed_test_files(root: Path, cases: set[tuple[str, str, str]]) -> list[st
 
 def locked_files(root: Path, scope: dict[str, Any]) -> list[str]:
     """Locked test files a receipt must have executed: tracked, present in the working tree, matching a
-    `locked_test_paths` pattern, and a test file. pytest configuration can only add to this list: a `.py`
-    file is one when a glob-free pattern names it exactly (not `conftest.py`/`__init__.py`; pytest runs a
-    named file), when its name matches pytest's default `python_files`, or when it matches the `python_files`
-    of the scope's `base_ref` (`junit.base_pytest_patterns`). A committed config and a re-triage that moves
-    `base_ref` therefore cannot drop a module, while `__init__.py`, `conftest.py`, helpers and data under a
-    `tests/**` lock are not required. Another file is one when its name reads as a test (`is_test_path` of
-    the name): no pytest run executes it, so it still refuses. Raises `PytestConfigError` when the base
+    `locked_test_paths` pattern, and a test file. A `.py` file is one when a glob-free pattern names it
+    exactly (not `conftest.py`/`__init__.py`; pytest runs a named file), when its name matches pytest's
+    default `python_files`, or when it matches the root-config `python_files` (`junit.base_pytest_patterns`)
+    at the scope's `base_ref` or at its `locked_tests_base_ref` (skipped when absent or unresolvable). The
+    union only adds, so a module the root config at `locked_tests_base_ref` collects stays required whatever
+    config is committed later and wherever a re-triage moves `base_ref`; that no longer holds once `scope
+    lock-tests` moves `locked_tests_base_ref` past the config change, and a subdirectory config is not read
+    (docs/FOLLOWUPS.md). `__init__.py`, `conftest.py`, helpers and data under a `tests/**` lock are not
+    required. Another file is one when its name reads as a test (`is_test_path` of the name): no
+    pytest run executes it, so it still refuses. Raises `PytestConfigError` when either base's
     configuration cannot be read (the caller refuses: fail-closed).
     """
     from .triage import _matches_glob, _normalize_rel  # local import: triage imports this module
@@ -128,6 +131,12 @@ def locked_files(root: Path, scope: dict[str, Any]) -> list[str]:
     python_files = PYTEST_COLLECT_DEFAULTS["python_files"]
     if not unborn:
         python_files += base_pytest_patterns(root, str(base))["python_files"]
+    pinned = scope.get("locked_tests_base_ref")
+    if pinned and pinned != base:
+        resolved = run_git(root, ["rev-parse", "--verify", "--quiet", f"{pinned}^{{commit}}"])
+        pinned_sha = resolved.stdout.strip() if resolved.returncode == 0 else ""
+        if pinned_sha:
+            python_files += base_pytest_patterns(root, pinned_sha)["python_files"]
 
     def is_test(rel: str) -> bool:
         if not rel.endswith(".py"):
@@ -163,9 +172,9 @@ def oracle_problem(root: Path, receipt: dict[str, Any], scope: dict[str, Any]) -
         required = locked_files(root, scope)
     except PytestConfigError as exc:
         return (
-            f"Cannot read the pytest configuration at the scope's base_ref ({exc}), so lcb cannot tell which "
-            "locked files are test files (python_files). Next: a human fixes it in a reviewed commit, or ends the "
-            "scope and triages again with --verification-cmd."
+            f"Cannot read the pytest configuration at the scope's base_ref or locked_tests_base_ref ({exc}), so "
+            "lcb cannot tell which locked files are test files (python_files). Next: a human fixes it in a reviewed "
+            "commit, or ends the scope and triages again with --verification-cmd."
         )
     missing = [rel for rel in required if not isinstance(ran, list) or rel not in ran]
     if missing:
