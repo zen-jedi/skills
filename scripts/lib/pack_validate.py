@@ -33,7 +33,13 @@ _WORKFLOW_LEAK_RE = re.compile(
     r"|\bfirst\b[^.]{0,60}\bthen\b"
     r"|\bfollowed\s+by\b"
     # "after running X, <verb> ..." is an instruction; "shows up after running benchmarks" is a trigger.
-    r"|\bafter\s+(?:running|executing|completing)\b[^.;]{0,80}?,\s*(?:then\s+)?"
+    # The gap is one sentence, unbounded in length: it stops only at `.`, `!` or `?` followed by whitespace
+    # or the end, except the `.` closing `e.g.` / `i.e.`; `;`, `lcb.py` and `2.4.3` stay inside the sentence.
+    # The three branches never match the same character, and the gap never crosses a later "after running"
+    # (which would match on its own), so the scan stays linear even on a long unpunctuated description.
+    r"|\bafter\s+(?:running|executing|completing)\b"
+    r"(?:(?!\bafter\s+(?:running|executing|completing)\b)(?:[^.!?]|[.!?](?=\S)|\.(?=\s)(?<=\be\.g\.|\bi\.e\.)))*?"
+    r",\s*(?:then\s+)?"
     r"(?:run|execute|call|edit|commit|write|create|delete|dispatch|invoke|check|verify|apply|output)\b"
     r")",
     re.IGNORECASE,
