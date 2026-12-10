@@ -7,9 +7,11 @@ acceptance file covers the pinned, namespaced path end to end.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -325,6 +327,88 @@ def test_http_driver_bounds_a_dripping_health_check_by_the_ready_deadline(tmp_pa
     elapsed, out = _timed(driver, _slow_service(tmp_path, drip_health=True), "request", "GET", "/big", cwd=tmp_path)
     assert json.loads(out.stdout) == {"ready": False, "reason": "health_timeout"}
     assert elapsed < 8
+
+
+# Phase 11 external review: `schema` printed every table name with no cap, so a schema over 64 KiB hit the
+# observer's output limit (exit 5) instead of a red claim. The table list is now capped like the request body.
+
+def _schema_db(state: Path, names: list[str], user_version: int = 7) -> None:
+    conn = sqlite3.connect(state / "app.sqlite3")
+    try:
+        for name in names:
+            conn.execute('CREATE TABLE "{}" (x)'.format(name.replace('"', '""')))
+        conn.execute(f"PRAGMA user_version = {user_version}")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _tables_digest(names: list[str]) -> str:
+    return hashlib.sha256(json.dumps(sorted(names), separators=(",", ":")).encode()).hexdigest()
+
+
+BIG_SCHEMAS = {
+    "many_tables": [f"table_{i:05d}_" + "n" * 30 for i in range(2000)],  # ~86 KB of names
+    "one_long_name": ["t" * 100000],  # SQLite allows a table name this long
+    "escaped_names": [f"{i:02d}" + "一" * 2000 for i in range(6)],  # 36 KB UTF-8, 72 KB as JSON escapes
+}
+
+
+def test_tables_limit_stays_under_the_observer_limit() -> None:
+    http = {name: value for name, (_, value) in _constants(HTTP_DRIVER).items()}
+    assert http["TABLES_LIMIT"] * 2 <= OBSERVER_LIMIT
+
+
+@pytest.mark.parametrize("case", sorted(BIG_SCHEMAS))
+def test_http_driver_prints_an_oversized_table_list_as_its_digest(tmp_path: Path, case: str) -> None:
+    names = BIG_SCHEMAS[case]
+    _schema_db(tmp_path, names)
+    out = _drive(HTTP_DRIVER, tmp_path / "service.py", "schema", cwd=tmp_path)
+    assert out.returncode == 0 and len(out.stdout) < 1024, len(out.stdout)
+    assert json.loads(out.stdout) == {"user_version": 7, "tables": {"oversized_sha256": _tables_digest(names)}}
+    again = _drive(HTTP_DRIVER, tmp_path / "service.py", "schema", cwd=tmp_path)
+    assert again.stdout == out.stdout
+
+
+def test_http_driver_caps_the_table_list_at_the_limit_byte(tmp_path: Path) -> None:
+    """A list whose compact JSON is exactly TABLES_LIMIT bytes prints unchanged; one byte more is a digest."""
+    limit = {name: value for name, (_, value) in _constants(HTTP_DRIVER).items()}["TABLES_LIMIT"]
+    at_limit, over = tmp_path / "at", tmp_path / "over"
+    at_limit.mkdir()
+    over.mkdir()
+    _schema_db(at_limit, ["a" * (limit - 4)], user_version=1)  # ["aaa..."] is the name plus 4 bytes
+    _schema_db(over, ["a" * (limit - 3)], user_version=1)
+    out = _drive(HTTP_DRIVER, at_limit / "service.py", "schema", cwd=at_limit)
+    assert out.stdout == b'{"tables":["' + b"a" * (limit - 4) + b'"],"user_version":1}'
+    out = _drive(HTTP_DRIVER, over / "service.py", "schema", cwd=over)
+    assert json.loads(out.stdout) == {"user_version": 1, "tables": {"oversized_sha256": _tables_digest(["a" * (limit - 3)])}}
+
+
+def test_http_driver_keeps_a_small_schema_byte_identical(tmp_path: Path) -> None:
+    _schema_db(tmp_path, ["items", "audit"], user_version=2)
+    out = _drive(HTTP_DRIVER, tmp_path / "service.py", "schema", cwd=tmp_path)
+    assert (out.returncode, out.stdout) == (0, b'{"tables":["audit","items"],"user_version":2}')
+
+
+def test_http_driver_schema_over_64_kib_stays_under_the_observer_output_limit(tmp_path: Path) -> None:
+    """End to end through the profile observer's own bounded capture (the step that returned output_limit)."""
+    loaded = importlib.util.spec_from_file_location("http_sqlite_observer", HTTP_DRIVER.parent / "observer.py")
+    observer = importlib.util.module_from_spec(loaded)
+    loaded.loader.exec_module(observer)
+    names = BIG_SCHEMAS["many_tables"]
+    assert len(json.dumps(names, separators=(",", ":"))) > OBSERVER_LIMIT
+    _schema_db(tmp_path, names)
+    with subprocess.Popen([sys.executable, "-I", "-S", "-B", str(HTTP_DRIVER), str(tmp_path / "service.py"),
+                           "schema"], cwd=tmp_path, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as proc:
+        try:
+            sample = observer.capture(proc)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    assert "error" not in sample, sample
+    assert proc.returncode == 0
+    assert json.loads(sample["raw"]) == {"user_version": 7, "tables": {"oversized_sha256": _tables_digest(names)}}
 
 
 def _script(tmp_path: Path, body: str) -> Path:
