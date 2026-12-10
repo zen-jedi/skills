@@ -8,6 +8,8 @@ Usage (cwd is the service's state directory):
 The service is started as `python3 -I -S -B ENTRY serve PORT` on 127.0.0.1 and must keep its data in
 `app.sqlite3` in its working directory. Every step ends in a hard kill, so only committed state survives to
 the next step. A service that never answers `GET /health` with 200 is reported as {"ready": false, ...}.
+Each exchange has a wall-clock bound and a read cap, and a body whose JSON form exceeds BODY_LIMIT is printed as
+its digest, so a slow, endless or huge response is a red value, never a stall of the outer observer.
 """
 import hashlib
 import http.client
@@ -22,6 +24,8 @@ import time
 
 READY_SECONDS = 20
 EXCHANGE_SECONDS = 10
+READ_LIMIT = 1 << 20  # response bytes read per exchange
+BODY_LIMIT = 32768  # printed JSON body bytes; the observer stops at 64 KiB
 LAUNCH = ("import pathlib,runpy,sys; sys.argv.pop(0); sys.path.insert(0,str(pathlib.Path(sys.argv[0]).parent)); "
           "runpy.run_path(sys.argv[0],run_name='__main__')")
 
@@ -38,14 +42,39 @@ def free_port():
         return sock.getsockname()[1]
 
 
-def exchange(port, method, path, body=None):
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=EXCHANGE_SECONDS)
+class Deadline(Exception):
+    """The exchange ran past its wall-clock bound."""
+
+
+class TooLarge(Exception):
+    """The response is longer than READ_LIMIT."""
+
+
+def _expire(signum, frame):
+    raise Deadline()
+
+
+def exchange(port, method, path, body=None, seconds=EXCHANGE_SECONDS):
+    # The socket timeout bounds each operation; SIGALRM bounds the whole exchange, so a dripping body is cut off.
+    seconds = max(0.001, seconds)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=seconds)
+    signal.signal(signal.SIGALRM, _expire)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
     try:
         headers = {"Content-Type": "application/json"} if body is not None else {}
         conn.request(method, path, body=body, headers=headers)
         resp = conn.getresponse()
-        return resp.status, resp.read()
+        raw = bytearray()
+        while True:
+            chunk = resp.read(min(65536, READ_LIMIT + 1 - len(raw)))
+            if not chunk:
+                break
+            raw.extend(chunk)
+            if len(raw) > READ_LIMIT:
+                raise TooLarge()
+        return resp.status, bytes(raw)
     finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
         conn.close()
 
 
@@ -53,9 +82,12 @@ def decode(raw):
     if not raw:
         return None
     try:
-        return json.loads(raw)
-    except ValueError:
+        value = json.loads(raw)
+    except (ValueError, RecursionError):
         return {"non_json_sha256": hashlib.sha256(raw).hexdigest()}
+    if len(json.dumps(value, sort_keys=True, separators=(",", ":"))) > BODY_LIMIT:
+        return {"oversized_sha256": hashlib.sha256(raw).hexdigest()}
+    return value
 
 
 def request(entry, method, path, body):
@@ -68,15 +100,20 @@ def request(entry, method, path, body):
             if proc.poll() is not None:
                 return emit({"ready": False, "reason": "exited"})
             try:
-                if exchange(port, "GET", "/health")[0] == 200:
+                seconds = min(EXCHANGE_SECONDS, deadline - time.monotonic())
+                if exchange(port, "GET", "/health", seconds=seconds)[0] == 200:
                     break
-            except (OSError, http.client.HTTPException):
+            except (OSError, http.client.HTTPException, Deadline, TooLarge):
                 pass
             if time.monotonic() >= deadline:
                 return emit({"ready": False, "reason": "health_timeout"})
             time.sleep(0.05)
         try:
             status, raw = exchange(port, method, path, body)
+        except Deadline:
+            return emit({"ready": True, "reason": "exchange_timeout"})
+        except TooLarge:
+            return emit({"ready": True, "reason": "response_too_large"})
         except (OSError, http.client.HTTPException):
             return emit({"ready": True, "reason": "no_response"})
         return emit({"status": status, "body": decode(raw)})
