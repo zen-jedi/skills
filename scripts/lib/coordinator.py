@@ -11,7 +11,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import build, opencode, run
+from . import build, driver_adapters, opencode, run
 from .git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_STOP_FOR_HUMAN, LcbError, crash_point, git_dirs, json_emit, repo_root
 
 
@@ -59,6 +59,56 @@ def _verify_reply(root, run_id, task, attempt, lock_fd):
     return None
 
 
+def _verify_wave(root, run_id, task, attempt, head, lock_fd):
+    """Its receipt when a driven wave's committed tree passes `verify`, else None with the attempt updated. This
+    only decides whether to try: the wave integrates on `run resume`'s own host verification. The failure identity
+    binds the reason, exit code, test count, code and the committed tree (P11.U6 stall rule)."""
+    check = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve().parents[1] / "lcb.py"), "--repo", str(root), "verify", "--",
+         *task["verify"]],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        cwd=root,
+        pass_fds=(lock_fd,),
+    )
+    if check.returncode < 0:
+        raise LcbError(f"Verifier interrupted. Repeat `run drive --id {run_id}` to verify the wave again.",
+                       EXIT_STOP_FOR_HUMAN, code="verifier_interrupted")
+    try:
+        verification = json.loads(check.stdout.decode("utf-8"))
+    except (ValueError, RecursionError):
+        verification = None
+    if not isinstance(verification, dict):
+        attempt.update(status="blocked", reason="verification_blocked")
+        return None
+    if check.returncode == 0 and verification.get("passed") is True:
+        return {key: value for key, value in verification.items() if key not in ("ok", "receipt_path")}
+    tree = run.run_git(root, ["rev-parse", f"{head}^{{tree}}"], check=True).stdout.strip()
+    summary = {key: verification.get(key) for key in ("exit_code", "tests_executed", "passed", "code")}
+    attempt.update(status="failed", reason="verification_failed", verification=summary,
+                   error_hash=driver_adapters.verification_hash(tree, summary))
+    return None
+
+
+def _driver_prompt(state, task, attempts):
+    claim = state["claim"]
+    parts = [
+        f"Goal: {state['plan']['goal']}",
+        f"Task {task['id']}: {task['prompt']}",
+        f"Commit your change on the current branch as one commit whose parent is {state['integrated_sha']} "
+        f"and whose message ends with the trailer `LCB-Wave: {claim['token']}`; amend it on a retry. "
+        f"Verification: {json.dumps(task['verify'])}.",
+    ]
+    if task.get("readonly_paths"):
+        parts.append("Do not change these paths: " + ", ".join(task["readonly_paths"]))
+    last = attempts[-1] if attempts else {}
+    if last.get("reason") == "empty_diff":
+        parts.append("The previous attempt made no commit.")
+    elif last.get("verification"):
+        parts.append("The previous attempt failed: " + json.dumps(last["verification"]))
+    return "\n\n".join(parts)
+
+
 def _receive(server, root, attempt, deadline):
     host = opencode.OpenCode(server, deadline)
     last_error = "wait_timeout"
@@ -95,28 +145,37 @@ def _receive(server, root, attempt, deadline):
 
 def _drive(args, root, lock_fd):
     status_args = argparse.Namespace(repo=root, id=args.id, operation="status")
-    resume_args = argparse.Namespace(repo=root, id=args.id, operation="resume", worker=opencode.WORKER, token=None)
+    # `driven` marks the coordinator's own claim: a driver plan refuses every other claim (`wrong_worker`).
+    resume_args = argparse.Namespace(repo=root, id=args.id, operation="resume", worker=opencode.WORKER, token=None,
+                                     driven=True)
     deadline = time.monotonic() + args.wait_seconds
     while True:
         # All writes below use the ref observed BEFORE the status read for compare-and-swap.
         ref = f"refs/worktree/lcb-runs/{args.id}"
         old = run._ref(root, ref)
+        observed = run.head_sha(root)  # a driven worker moves the branch: saves check it did not move again
         result = run.transition(status_args)
         state = result["run"]
         plan = state["plan"]
-        if "opencode" not in plan:
-            raise LcbError("The run plan has no OpenCode host.", EXIT_CLI_ERROR, code="no_opencode_host")
+        if "opencode" not in plan and "driver" not in plan:
+            raise LcbError("The run plan has no OpenCode host or driver.", EXIT_CLI_ERROR, code="no_opencode_host")
+        driven = "driver" in plan
+        resume_args.worker = driver_adapters.worker_name(plan)
         step = result["next"]
         action = step["action"]
         result["remaining_tasks"] = [t["id"] for t in plan["tasks"] if t["id"] not in state["completed"]]
         if action in ("done", "stop"):
             return result
+        if not driven:
+            observed = state["integrated_sha"]
+        elif action in ("claim", "prepare", "dispatch"):
+            driver_adapters.resolve_command(plan)  # `driver_unavailable` before a claim, not after it
         # The budget bounds only the wait for OpenCode: local steps always run, so an expired call
         # still advances the run and stops at the next dispatch without contacting the host.
         if action == "dispatch" and time.monotonic() >= deadline:
             result.update(ok=False, reason="wait_timeout")
             state["claim"]["attempts"][-1]["last_wait"] = result["reason"]
-            run._save(root, ref, old, state, state["branch"], state["integrated_sha"])
+            run._save(root, ref, old, state, state["branch"], observed)
             return result
         if action == "claim":
             resume_args.token = None
@@ -124,7 +183,48 @@ def _drive(args, root, lock_fd):
             continue
         task = next(t for t in plan["tasks"] if t["id"] == step["task"])
         attempts = state["claim"].setdefault("attempts", [])
-        if action == "prepare":
+        if action == "prepare" and driven:
+            attempts.append(
+                {
+                    "status": "pending",
+                    "session": "proc_" + uuid.uuid4().hex,
+                    "message": "msg_" + uuid.uuid4().hex,
+                    "prompt": _driver_prompt(state, task, attempts),
+                }
+            )
+        elif action == "dispatch" and driven:
+            attempt = attempts[-1]
+            worker = driver_adapters.for_plan(plan)
+            try:
+                worker.start(root, attempt, {"LCB_RUN_ID": args.id, "LCB_WAVE_TASK": task["id"],
+                                             "LCB_WAVE_TOKEN": state["claim"]["token"],
+                                             "LCB_WAVE_BASE": state["integrated_sha"] or ""})
+                outcome, data = worker.poll(deadline)
+            finally:
+                worker.cancel()  # no worker process outlives this call, whatever happened
+            observed = run.head_sha(root)
+            if outcome == "pending":
+                attempt["last_wait"] = data["reason"]
+                result.update(ok=False, reason=data["reason"])
+                run._save(root, ref, old, state, state["branch"], observed)
+                return result
+            attempt.update(status=outcome, **data)
+        elif action == "commit" and driven:
+            # The worker answered without committing a wave: an empty diff, one failure identity per base tree.
+            tip = state["integrated_sha"]
+            tree = run.run_git(root, ["rev-parse", f"{tip}^{{tree}}"], check=True).stdout.strip() if tip else None
+            attempts[-1].update(status="failed", reason="empty_diff", error_hash=driver_adapters.empty_diff_hash(tree))
+        elif action in ("verify", "integrate") and driven:
+            run.require_readonly_untouched(root, state, observed)  # before any verification
+            receipt = _verify_wave(root, args.id, task, attempts[-1], observed, lock_fd)
+            if receipt is not None:
+                resume_args.token = state["claim"]["token"]
+                # Integration only through `run resume --token`: its own host verification and journal write.
+                if run.transition(resume_args)["next"]["action"] == "verify":
+                    raise run._host_verification_failed(task["id"], receipt)  # HEAD or tree moved meanwhile
+                crash_point("opencode-after-integration")
+                continue
+        elif action == "prepare":
             message = (
                 build.prompt(root, state, task, attempts)
                 if plan["mode"] == "build"
@@ -149,7 +249,9 @@ def _drive(args, root, lock_fd):
                     "packet_only": host.get("packet_only"),
                     "packet_variant": host.get("packet_variant"),
                 }
-                outcome, data = _receive(plan["opencode"]["server"], root, dispatch, deadline)
+                worker = driver_adapters.for_plan(plan)
+                worker.start(root, dispatch)
+                outcome, data = worker.poll(deadline)
             except opencode.HostError as exc:
                 outcome, data = "blocked", {"reason": str(exc)}
                 if exc.error is not None:
@@ -157,12 +259,13 @@ def _drive(args, root, lock_fd):
             if outcome == "pending":
                 attempt["last_wait"] = data["reason"]
                 result.update(ok=False, reason=data["reason"])
-                run._save(root, ref, old, state, state["branch"], state["integrated_sha"])
+                run._save(root, ref, old, state, state["branch"], observed)
                 return result
             attempt.update(status=outcome, **data)
         elif action == "check_candidate":
             build.check_candidate(root, state, task["id"])
         elif action == "land":
+            run.require_readonly_untouched(root, state, state["claim"]["candidate"]["revision"])
             build.land(root, state)
             run._save(root, ref, old, state, state["branch"], state["integrated_sha"])
             crash_point("opencode-after-integration")
@@ -181,9 +284,11 @@ def _drive(args, root, lock_fd):
         last = attempts[-1]
         if last["status"] in ("rejected", "needs_input", "blocked"):
             state["stop_reason"] = last["reason"]
-        elif last["status"] == "failed" and len(attempts) >= plan["opencode"]["max_attempts"]:
+        elif driver_adapters.stalled(attempts, plan.get("no_progress_rounds")):
+            state["stop_reason"] = "no_progress"
+        elif last["status"] == "failed" and len(attempts) >= driver_adapters.max_attempts(plan):
             state["stop_reason"] = "host_budget_exhausted"
-        run._save(root, ref, old, state, state["branch"], state["integrated_sha"])
+        run._save(root, ref, old, state, state["branch"], observed)
 
 
 def drive(args):

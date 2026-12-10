@@ -13,7 +13,7 @@ from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Any
 
-from . import opencode, schema_check
+from . import driver_adapters, opencode, schema_check
 from .git_ops import (
     EXIT_CLI_ERROR,
     EXIT_OK,
@@ -22,6 +22,7 @@ from .git_ops import (
     LcbError,
     compute_tree_hash,
     crash_point,
+    git_dirs,
     head_sha,
     json_emit,
     parse_argument_json,
@@ -96,7 +97,7 @@ def next_command(root: Path, run_id: str, state: dict, step: dict, worker: str |
     if prefix is None:
         return None
     action = step["action"]
-    if "opencode" in state["plan"]:
+    if "opencode" in state["plan"] or "driver" in state["plan"]:
         # Wins over the manual rules: a hosted verification needs the saved reply on stdin.
         return drive_command(root, run_id) if action in HOSTED_ACTIONS else None
     if action == "claim" and worker:
@@ -118,8 +119,17 @@ def _validate_plan(plan):
     def invalid(message: str):
         return LcbError(message, EXIT_CLI_ERROR, code="invalid_run_plan")
 
-    if not isinstance(plan, dict) or plan.keys() - {"goal", "mode", "tasks", "budget", "opencode"}:
+    optional = {"budget", "opencode", "driver", "no_progress_rounds", "max_open_waves"}
+    if not isinstance(plan, dict) or plan.keys() - {"goal", "mode", "tasks", *optional}:
         raise invalid("Expected an object with goal, mode, tasks and optional budget.")
+    for limit in ("no_progress_rounds", "max_open_waves"):
+        if limit in plan and (type(plan[limit]) is not int or plan[limit] < 1):
+            raise invalid(f"{limit} must be a positive integer.")
+    if "driver" in plan and (
+        "opencode" in plan or plan.get("mode") != "build" or not driver_adapters.valid_driver(plan["driver"])
+    ):
+        raise invalid("A driver plan builds with one driver: kind claude-cli or antigravity-cli, a nonempty "
+                      "command argv and max_attempts from 1 to 20.")
     if plan.get("mode") not in ("build", "review") or not isinstance(plan.get("goal"), str) or not plan["goal"].strip():
         raise invalid("Supply a goal and mode build or review.")
     if "opencode" in plan:
@@ -145,8 +155,9 @@ def _validate_plan(plan):
     tasks = plan.get("tasks")
     if not isinstance(tasks, list) or not tasks:
         raise invalid("Supply at least one task.")
-    fields = {"id", "depends_on", "verify"}
-    if "opencode" in plan:
+    fields = {"id", "depends_on", "verify", "readonly_paths"}
+    hosted = "opencode" in plan or "driver" in plan
+    if hosted:
         fields.add("prompt")
     dependencies = {}
     for task in tasks:
@@ -155,8 +166,11 @@ def _validate_plan(plan):
         name = task.get("id")
         if not isinstance(name, str) or not ID.fullmatch(name) or name in dependencies:
             raise invalid("Task IDs must be unique identifiers of at most 64 characters.")
-        if "opencode" in plan and (not isinstance(task.get("prompt"), str) or not task["prompt"].strip()):
-            raise invalid(f"Supply an OpenCode prompt for {name}.")
+        if hosted and (not isinstance(task.get("prompt"), str) or not task["prompt"].strip()):
+            raise invalid(f"Supply a prompt for {name}.")
+        readonly = task.get("readonly_paths", [])
+        if not isinstance(readonly, list) or not all(driver_adapters.valid_readonly_glob(g) for g in readonly):
+            raise invalid(f"readonly_paths of {name} must be a list of nonempty relative globs.")
         deps = task.setdefault("depends_on", [])
         if not isinstance(deps, list) or not all(isinstance(dep, str) for dep in deps) or len(set(deps)) != len(deps):
             raise invalid(f"Invalid dependencies for {name}.")
@@ -351,7 +365,8 @@ def _next(root, state, head, branch, tree, receipt=None):
             return {"action": "stop", "reason": "unapproved_delivery"}
         if not (claim and head and plan["mode"] == "build" and _commit_matches(root, head, tip, claim["token"])):
             return {"action": "stop", "reason": "head_diverged"}
-    if not hosted_build and claim and plan["mode"] == "build" and head == tip:
+    driven = "driver" in plan
+    if not hosted_build and not driven and claim and plan["mode"] == "build" and head == tip:
         return {"action": "commit", "task": claim["task"], "trailer": f"LCB-Wave: {claim['token']}"}
 
     # Never accept a receipt for a working overlay as proof of a committed result.
@@ -381,18 +396,23 @@ def _next(root, state, head, branch, tree, receipt=None):
 
     task = next(task for task in plan["tasks"] if task["id"] == claim["task"])
     attempts = claim.get("attempts", [])
-    if "opencode" in plan:
+    if "opencode" in plan or driven:
         last = attempts[-1] if attempts else {}
+        if driver_adapters.stalled(attempts, plan.get("no_progress_rounds")):
+            return {"action": "stop", "reason": "no_progress", "task": task["id"],
+                    "rounds": plan["no_progress_rounds"]}
         if last.get("status") in ("rejected", "needs_input", "blocked"):
             return {"action": "stop", "reason": last["reason"], "task": task["id"]}
         if not last or last["status"] == "failed":
-            if len(attempts) >= plan["opencode"]["max_attempts"]:
+            if len(attempts) >= driver_adapters.max_attempts(plan):
                 return {"action": "stop", "reason": "host_budget_exhausted", "task": task["id"]}
             return {"action": "prepare", "task": task["id"]}
         if last["status"] == "pending":
             return {"action": "dispatch", "task": task["id"]}
         if hosted_build:
             return {"action": "land" if claim.get("candidate") else "check_candidate", "task": task["id"]}
+        if driven and head == tip:
+            return {"action": "commit", "task": claim["task"], "trailer": f"LCB-Wave: {claim['token']}"}
     receipt, digest = (receipt, receipt_digest(receipt)) if receipt is not None else _receipt(root)
     if (
         not receipt
@@ -437,6 +457,93 @@ def _next(root, state, head, branch, tree, receipt=None):
     }
 
 
+def require_readonly_untouched(root: Path, state: dict, head: str) -> None:
+    """Refuse a wave commit that changes its task's `readonly_paths`, before anything verifies or integrates it."""
+    task = next(t for t in state["plan"]["tasks"] if t["id"] == state["claim"]["task"])
+    readonly = driver_adapters.readonly_violations(root, state["integrated_sha"], head, task.get("readonly_paths", []))
+    if readonly:
+        raise driver_adapters.readonly_error(task["id"], readonly)
+
+
+def _worktree_git_dirs(root: Path) -> list[tuple[Path, str]]:
+    """(git dir, worktree label) of the main worktree and of every linked worktree of this repository, read from
+    the common git dir (never from a `.git` file), so a linked worktree lcb did not create, or whose directory is
+    gone, still counts."""
+    _, here, common = git_dirs(root)
+    main = common.parent if common.name == ".git" else common
+    found = [(common, str(main))]
+    linked = common / "worktrees"
+    for gitdir in sorted(linked.iterdir()) if linked.is_dir() else ():
+        if not gitdir.is_dir():
+            continue
+        try:
+            label = str(Path((gitdir / "gitdir").read_text(encoding="utf-8").strip()).parent)
+        except (OSError, UnicodeDecodeError):
+            label = str(gitdir)
+        found.append((gitdir, label))
+    return found
+
+
+def _open_waves(root: Path, run_id: str) -> list[str]:
+    """Runs, in this worktree and every linked worktree, other than `run_id` here, that hold a claim. A checkpoint
+    (or a worktree's run refs) lcb cannot read counts as open (fail closed)."""
+    _, here, common = git_dirs(root)
+    here = here.resolve()
+    schema = _run_schema()
+    prefix = "refs/worktree/lcb-runs/"
+    found = []
+    for gitdir, label in _worktree_git_dirs(root):
+        refs = run_git(root, ["for-each-ref", "--format=%(objectname) %(refname)", prefix],
+                       env={"GIT_DIR": str(gitdir), "GIT_COMMON_DIR": str(common)})
+        if refs.returncode:
+            found.append(f"{label}:*")
+            continue
+        for line in refs.stdout.splitlines():
+            commit, _, name = line.partition(" ")
+            other = name[len(prefix):]
+            if gitdir.resolve() == here and other == run_id:
+                continue
+            blob = run_git(root, ["cat-file", "blob", f"{commit}^{{commit}}:state.json"], binary_output=True)
+            try:
+                if blob.returncode:
+                    raise _Unreadable("the commit has no state.json")
+                open_claim = _read(blob.stdout, other, schema)["claim"] is not None
+            except _Unreadable:
+                open_claim = True
+            if open_claim:
+                found.append(f"{label}:{other}")
+    return sorted(found)
+
+
+def _lock_claims(root: Path) -> int | None:
+    """Serialise claims across every worktree of the repository, so two racing claims cannot both pass
+    `max_open_waves`. The lock is a `flock` on the common `objects` directory (no file is written); a killed
+    process releases it."""
+    import fcntl
+
+    try:
+        fd = os.open(git_dirs(root)[2] / "objects", os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return None  # git cannot use this repository either; the journal write refuses on its own
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def _require_wave_slot(root: Path, run_id: str, plan: dict) -> None:
+    limit = plan.get("max_open_waves")
+    if limit is None:
+        return
+    open_waves = _open_waves(root, run_id)
+    if len(open_waves) >= limit:
+        raise LcbError(
+            f"{len(open_waves)} wave(s) are already open and this plan allows at most {limit}; lcb claimed nothing "
+            "and the journal is unchanged. Next: integrate or stop an open wave, then `run resume` again.",
+            EXIT_POLICY_FAIL,
+            code="max_open_waves_reached",
+            details={"max_open_waves": limit, "open_waves": open_waves},
+        )
+
+
 def _verify_on_host(root: Path, state: dict, step: dict, ref: str, retry: str | None, hosted: bool) -> dict:
     """Run the task's pinned verification in lcb's own namespace and return its receipt (P8.U2). A journal this
     process cannot write is refused first, so nothing runs for a write that would be denied."""
@@ -466,12 +573,21 @@ def _status(step: dict, state: dict) -> str:
         return "accepted"
     if step["action"] != "stop":
         return "running"
-    if step["reason"] not in ("budget_exhausted", "host_budget_exhausted", "reply_rejected"):
+    if step["reason"] not in ("budget_exhausted", "host_budget_exhausted", "reply_rejected", "no_progress"):
         return "waiting_for_input"
     return "partial" if state["completed"] else "failed"
 
 
 def transition(args: argparse.Namespace, *, plan_data=None, host_receipt=None):
+    held: list[int] = []  # the claim lock, from the count of open waves until the claim is saved
+    try:
+        return _transition(args, plan_data, host_receipt, held)
+    finally:
+        for fd in held:
+            os.close(fd)
+
+
+def _transition(args: argparse.Namespace, plan_data, host_receipt, held: list[int]):
     root = repo_root(args.repo)
     if not ID.fullmatch(args.id):
         raise LcbError("Invalid run ID.", EXIT_CLI_ERROR, code="invalid_run_id")
@@ -521,11 +637,13 @@ def transition(args: argparse.Namespace, *, plan_data=None, host_receipt=None):
         if old is None:
             raise LcbError("No run with this ID in this worktree.", EXIT_CLI_ERROR, code="run_not_found")
         state = _load(root, args.id, ref, old)
+    if "driver" in state["plan"]:
+        host_receipt = None  # a driven wave integrates only on the verification `_verify_on_host` runs below
     tree = compute_tree_hash(root)
     step = _next(root, state, head, branch, tree, receipt=host_receipt)
     # The command that repeats this one, computed before the step changes the state: a denied write names it.
     # A manual verification is not one (`verify` stays in the sandbox): then it is `run resume --id` itself.
-    retry, hosted = None, "opencode" in state["plan"]
+    retry, hosted = None, "opencode" in state["plan"] or "driver" in state["plan"]
     if args.operation == "resume":
         if step["action"] in ("claim", "integrate") or hosted:
             retry = next_command(root, args.id, state, step, args.worker)
@@ -533,14 +651,29 @@ def transition(args: argparse.Namespace, *, plan_data=None, host_receipt=None):
             retry = f"{prefix} run resume --id {shlex.quote(args.id)}"
         claim = state["claim"]
         token = args.token
+        if (
+            claim
+            and head
+            and head != state["integrated_sha"]
+            and token in (None, claim["token"])
+            and step["action"] in ("verify", "integrate")
+        ):
+            require_readonly_untouched(root, state, head)  # before any verification, whoever asks to integrate
         if token and any(wave["token"] == token for wave in state["completed"].values()):
             event = "already_integrated"
         elif token and (not claim or claim["token"] != token):
             raise _error("unknown_claim", "The token does not identify the active or a completed wave.")
         elif step["action"] == "claim" and args.worker:
-            if "opencode" in state["plan"] and args.worker != opencode.WORKER:
-                raise _error("wrong_worker", f"An OpenCode run is driven by `run drive --id {args.id}`, "
+            hosted_worker = driver_adapters.worker_name(state["plan"])
+            if hosted_worker is not None and (
+                args.worker != hosted_worker or ("driver" in state["plan"] and not getattr(args, "driven", False))
+            ):
+                raise _error("wrong_worker", f"A driven run is driven by `run drive --id {args.id}`, "
                                              "from a host shell.")
+            lock = _lock_claims(root)
+            if lock is not None:
+                held.append(lock)
+            _require_wave_slot(root, args.id, state["plan"])
             state["claim"] = {
                 "task": step["task"],
                 "worker": args.worker,

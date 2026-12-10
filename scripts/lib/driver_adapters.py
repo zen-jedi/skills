@@ -1,0 +1,277 @@
+"""Worker drivers for `run drive` (P11.U6): one start / poll / cancel interface over OpenCode 2.4 HTTP, the Claude
+CLI and the Antigravity CLI, plus the deterministic no-progress (stall) rule and per-wave read-only paths.
+
+Every driver feeds the same per-worktree compare-and-swap journal (`refs/worktree/lcb-runs/<id>`, `run.py`); a wave
+is integrated only through `run resume`'s own host verification (`host_verify`), whatever produced it."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+import unicodedata
+from pathlib import Path
+
+from .git_ops import EXIT_POLICY_FAIL, LcbError, run_git
+
+SUBPROCESS_KINDS = ("claude-cli", "antigravity-cli")
+KINDS = ("opencode-http", *SUBPROCESS_KINDS)
+# The only `LCB_*` variables a subprocess worker sees; every other `LCB_*` and every `GIT_*` variable is dropped.
+WAVE_ENV = ("LCB_RUN_ID", "LCB_WAVE_TASK", "LCB_WAVE_TOKEN", "LCB_WAVE_BASE")
+_OUTPUT_TAIL = 2000
+
+
+def kind(plan: dict) -> str | None:
+    if "opencode" in plan:
+        return "opencode-http"
+    return plan["driver"]["kind"] if "driver" in plan else None
+
+
+def worker_name(plan: dict) -> str | None:
+    """The claim's worker for a hosted plan, or None for a manual one."""
+    from .opencode import WORKER
+
+    found = kind(plan)
+    if found == "opencode-http":
+        return WORKER
+    return found if found in SUBPROCESS_KINDS else None
+
+
+def valid_driver(value) -> bool:
+    return (
+        isinstance(value, dict)
+        and value.keys() == {"kind", "command", "max_attempts"}
+        and value["kind"] in SUBPROCESS_KINDS
+        and isinstance(value["command"], list)
+        and bool(value["command"])
+        and all(isinstance(arg, str) and arg and "\0" not in arg for arg in value["command"])
+        and type(value["max_attempts"]) is int
+        and 1 <= value["max_attempts"] <= 20
+    )
+
+
+def valid_readonly_glob(glob) -> bool:
+    """A glob that can match a repository path: nonempty after normalisation, relative, without `..` or NUL."""
+    from .triage import _normalize_rel
+
+    if not isinstance(glob, str) or "\0" in glob:
+        return False
+    norm = _normalize_rel(glob)
+    return bool(norm) and not norm.startswith("/") and ".." not in norm.split("/")
+
+
+def max_attempts(plan: dict) -> int:
+    return (plan.get("opencode") or plan.get("driver"))["max_attempts"]
+
+
+def _digest(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def empty_diff_hash(base_tree: str | None) -> str:
+    """The failure identity of a round that committed nothing on the base tree."""
+    return _digest({"reason": "empty_diff", "tree": base_tree})
+
+
+def verification_hash(tree: str, summary: dict) -> str:
+    """The failure identity of a committed tree that failed `verify` with this exit code, test count and code."""
+    return _digest({"reason": "verification_failed", "tree": tree, **summary})
+
+
+def failure_hash(attempt: dict) -> str | None:
+    """The failure identity of a failed attempt: its stored `error_hash`, else its reason and error."""
+    if attempt.get("status") != "failed":
+        return None
+    return attempt.get("error_hash") or _digest({"reason": attempt.get("reason"), "error": attempt.get("error")})
+
+
+def stalled(attempts: list, rounds) -> bool:
+    """True when the last `rounds` attempts all failed with one failure identity (same error or an empty diff)."""
+    if type(rounds) is not int or rounds < 1 or len(attempts) < rounds:
+        return False
+    hashes = {failure_hash(attempt) for attempt in attempts[-rounds:]}
+    return len(hashes) == 1 and None not in hashes
+
+
+def _fold(path: str) -> str:
+    return unicodedata.normalize("NFC", path).casefold()
+
+
+def readonly_match(path: str, glob: str) -> bool:
+    """`triage._matches_glob` (literal `[id]` paths included), widened to case and Unicode-normalisation variants:
+    on a case-insensitive checkout `Tests/x.py` is `tests/x.py`."""
+    from .triage import _matches_glob
+
+    return _matches_glob(path, glob) or _matches_glob(_fold(path), _fold(glob))
+
+
+def readonly_violations(root: Path, base: str | None, head: str, globs: list[str]) -> list[str]:
+    """Paths changed between `base` and `head` that match a wave's `readonly_paths`. Rename detection is off, so a
+    rename away from a read-only path names the old path; mode, type (symlink) and submodule changes count."""
+    if not globs:
+        return []
+    if base is None:
+        listed = run_git(root, ["ls-tree", "-r", "--name-only", "-z", "--full-tree", head], check=True).stdout
+    else:
+        listed = run_git(
+            root,
+            ["diff-tree", "-r", "--no-renames", "--no-commit-id", "--name-only", "-z", "--ignore-submodules=none",
+             base, head],
+            check=True,
+        ).stdout
+    return sorted({p for p in listed.split("\0") if p and any(readonly_match(p, g) for g in globs)})
+
+
+def readonly_error(task: str, paths: list[str]) -> LcbError:
+    return LcbError(
+        f"Wave {task} changed read-only paths {', '.join(paths)}; lcb did not verify or integrate it and the "
+        "journal is unchanged. Next: drop those changes from the wave's commit, then `run resume` again.",
+        EXIT_POLICY_FAIL,
+        code="readonly_path_modified",
+        details={"task": task, "paths": paths},
+    )
+
+
+def resolve_command(plan: dict) -> str:
+    """The absolute path of the driver's argv[0] on PATH, or exit 3 `driver_unavailable`."""
+    driver = plan["driver"]
+    found = shutil.which(driver["command"][0])
+    if found is None:
+        raise LcbError(
+            f"The {driver['kind']} driver needs `{driver['command'][0]}` on PATH; lcb started no worker.",
+            EXIT_POLICY_FAIL,
+            code="driver_unavailable",
+            details={"kind": driver["kind"], "command": list(driver["command"])},
+        )
+    return os.path.abspath(found)
+
+
+def worker_env(extra: dict[str, str]) -> dict[str, str]:
+    """The caller's environment without `GIT_*` and `LCB_*`, plus exactly the wave variables in `extra`."""
+    if set(extra) - set(WAVE_ENV):
+        raise ValueError(f"unexpected worker variables {sorted(set(extra) - set(WAVE_ENV))}")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "LCB_"))}
+    env.update(extra)
+    return env
+
+
+class SubprocessDriver:
+    """A CLI worker (Claude CLI, Antigravity CLI) run in the run's worktree in its own process group, with the
+    prompt on stdin (never in argv). The whole group is killed at the deadline and once the worker has exited."""
+
+    def __init__(self, plan: dict):
+        self.plan = plan
+        self.kind = plan["driver"]["kind"]
+        self.command = list(plan["driver"]["command"])
+        self.proc: subprocess.Popen | None = None
+        self._output = None
+
+    def start(self, root: Path, attempt: dict, env_extra: dict[str, str]) -> None:
+        exe = resolve_command(self.plan)
+        env = worker_env(env_extra)
+        # Files, not pipes: a worker that never reads stdin or floods stdout cannot block lcb past its deadline.
+        with tempfile.TemporaryFile() as prompt:
+            prompt.write(attempt["prompt"].encode("utf-8"))
+            prompt.seek(0)
+            self._output = tempfile.TemporaryFile()
+            try:
+                self.proc = subprocess.Popen(
+                    [exe, *self.command[1:]],
+                    cwd=root,
+                    env=env,
+                    stdin=prompt,
+                    stdout=self._output,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                self._output.close()
+                self._output = None
+                raise LcbError(
+                    f"The {self.kind} driver `{exe}` could not start ({exc.strerror or exc}); lcb started no worker.",
+                    EXIT_POLICY_FAIL,
+                    code="driver_unavailable",
+                    details={"kind": self.kind, "command": self.command},
+                ) from exc
+
+    def _exited(self) -> bool:
+        """True once the worker has exited, leaving it unreaped where possible so its process group stays ours."""
+        assert self.proc is not None
+        if self.proc.returncode is not None:
+            return True
+        if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+            try:
+                return os.waitid(os.P_PID, self.proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+            except ChildProcessError:
+                return True
+        return self.proc.poll() is not None
+
+    def poll(self, deadline: float) -> tuple[str, dict]:
+        assert self.proc is not None and self._output is not None
+        while not self._exited():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.cancel()
+                return "pending", {"reason": "wait_timeout"}
+            time.sleep(min(0.05, remaining))
+        self._kill_group()  # anything the worker left running in its group
+        code = self.proc.wait()
+        self._output.seek(0, os.SEEK_END)
+        size = self._output.tell()
+        self._output.seek(max(0, size - _OUTPUT_TAIL))
+        text = self._output.read().decode("utf-8", "replace")
+        self._output.close()
+        self._output = None
+        return "answered", {"exit_code": code, "text": text}
+
+    def _kill_group(self) -> None:
+        assert self.proc is not None
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def cancel(self) -> None:
+        if self.proc is not None and self.proc.returncode is None:
+            self._kill_group()
+            self.proc.wait()
+        if self._output is not None:
+            self._output.close()
+            self._output = None
+
+
+class OpenCodeDriver:
+    """OpenCode 2.4 HTTP (`opencode.py`), unchanged: one immutable prompt per session, observed until idle."""
+
+    kind = "opencode-http"
+
+    def __init__(self, plan: dict):
+        self.server = plan["opencode"]["server"]
+        self.root: Path | None = None
+        self.attempt: dict | None = None
+
+    def start(self, root: Path, attempt: dict, env_extra: dict[str, str] | None = None) -> None:
+        self.root, self.attempt = root, attempt
+
+    def poll(self, deadline: float) -> tuple[str, dict]:
+        from .coordinator import _receive
+
+        assert self.root is not None and self.attempt is not None
+        return _receive(self.server, self.root, self.attempt, deadline)
+
+    def cancel(self) -> None:
+        """The session keeps its single turn; a later `run drive` observes it again instead of resubmitting."""
+
+
+def for_plan(plan: dict):
+    found = kind(plan)
+    if found == "opencode-http":
+        return OpenCodeDriver(plan)
+    if found in SUBPROCESS_KINDS:
+        return SubprocessDriver(plan)
+    raise LcbError("The run plan has no driver.", EXIT_POLICY_FAIL, code="no_opencode_host")
