@@ -81,6 +81,10 @@ _ASSIGN_NAME_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=")
 _VAR_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
 _LCB_BIN_TOKENS = frozenset({"$LCB_BIN", "${LCB_BIN}"})  # adapters export LCB_BIN as the path of lcb.py
 _SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
+# lcb.py's parsers keep argparse's `allow_abbrev`, so any prefix of `--help` asks for help. Where the prefix is
+# ambiguous (`sandbox-profile --h` could be `--harness`) argparse exits 2 instead; either way nothing runs. No lcb.py
+# parser defines `--h`, `--he` or `--hel` itself (pinned by tests/unit/test_eval_runner.py).
+_HELP_TOKENS = frozenset({"-h", "--h", "--he", "--hel", "--help"})
 _FILE_READERS = frozenset({"cat", "head", "tail", "sed", "less", "more", "bat", "batcat", "nl"})
 _MAX_SHELL_DEPTH = 3
 # Wrappers that run the rest of their argv as a command, with the options that take a separate value.
@@ -326,8 +330,11 @@ def _python_script(argv: list[str]) -> list[str]:
 
 
 def _shell_command_string(argv: list[str]) -> str | None:
-    """The string `bash -c STRING` (also `-lc`, `-e -c`, ...) runs; None when the shell runs no `-c` string."""
+    """The string `bash -c STRING` (also `-lc`, `-e -c`, ...) runs; None when the shell runs no `-c` string, or
+    only parses it: `-n` / `-o noexec` (`sh -n -c '...'`, `sh -nc '...'`) reads commands without running them,
+    unless a later `+n` / `+o noexec` turns that off again."""
     has_c = False
+    noexec = False
     i = 1
     while i < len(argv):
         token = argv[i]
@@ -336,15 +343,21 @@ def _shell_command_string(argv: list[str]) -> str | None:
             break
         if not token.startswith(("-", "+")) or token in ("-", "+"):
             break
-        if token.startswith("-") and not token.startswith("--") and "c" in token[1:]:
-            has_c = True
+        if token in ("-o", "+o") and i + 1 < len(argv) and argv[i + 1] == "noexec":
+            noexec = token == "-o"
+        elif not token.startswith(("--", "++")):
+            if token.startswith("-") and "c" in token[1:]:
+                has_c = True
+            if "n" in token[1:]:
+                noexec = token.startswith("-")
         i += 2 if token in ("-o", "+o", "-O", "+O") else 1
-    return argv[i] if has_c and i < len(argv) else None
+    return argv[i] if has_c and not noexec and i < len(argv) else None
 
 
 def _lcb_subcommand(args: list[str], lcb_repo: Path | None) -> str | None:
     """`[--repo R] [--pretty] <subcommand> ...` -> subcommand when lcb.py registers it; None for a `--help`/`-h`
-    request, no subcommand, or a word lcb.py would refuse with a usage error (`help`, `lock-tests`, `frobnicate`)."""
+    request (also an abbreviated `--h`/`--he`/`--hel`), no subcommand, or a word lcb.py would refuse with a usage
+    error (`help`, `lock-tests`, `frobnicate`)."""
     i = 0
     while i < len(args) and (args[i] in ("--repo", "--pretty") or args[i].startswith("--repo=")):
         i += 2 if args[i] == "--repo" else 1
@@ -352,7 +365,7 @@ def _lcb_subcommand(args: list[str], lcb_repo: Path | None) -> str | None:
         return None
     tail = args[i + 1 :]
     own = tail[: tail.index("--")] if "--" in tail else tail
-    return None if "--help" in own or "-h" in own else args[i]
+    return None if any(arg in _HELP_TOKENS for arg in own) else args[i]
 
 
 def _argv_lcb_subcommands(argv: list[str], lcb_repo: Path | None, depth: int) -> list[str]:
@@ -453,39 +466,34 @@ _T1_NOUN = r"(?:importers?|consumers?|callers?|dependents?|importing\s+(?:files|
 _T1_BEFORE_NOUN_RE = re.compile(rf"{_T1_COUNT}\+?\s+(?:{_T1_QUALIFIER}\s+){{0,2}}{_T1_NOUN}", re.I)
 _T1_AFTER_NOUN_RE = re.compile(
     rf"\b(?:fan-in|importers?|consumers?|callers?|dependents?)(?:\s+count)?"
-    rf"\s*(?P<link>(?:of|is|was|=|:)?\s*[~≈]?)\s*{_T1_COUNT}",
+    rf"\s*(?:of|is|was|=|:)?\s*[~≈]?\s*{_T1_COUNT}",
     re.I,
 )
-# Words after which a 4-digit number in 1900..2099 is a date even right before the noun ("In 2026 importers ...").
-_T1_DATE_WORD_RE = re.compile(
-    r"(?:\b(?:in|on|since|during|until|till)|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
-    r"(?:\s+\d{1,2}(?:st|nd|rd|th)?)?,?)\s*$",
-    re.I,
-)
+# A plain 4-digit number in this range is a year wherever it stands ("As of 2026 importers", "Q4 2026 importers",
+# "importers of 2026"), never a count. The bounds are fixed, not read from the clock, so the verdict on a recorded
+# answer never changes with the day it is scored; the upper bound leaves room for dates a few years ahead and keeps a
+# real 4-digit count such as "2058 importers" a count. Comma-grouped counts ("2,026 importers") are never years.
+_T1_YEAR_MIN, _T1_YEAR_MAX = 1900, 2039
 
 
-def _t1_year_like(raw: str) -> bool:
-    return len(raw) == 4 and 1900 <= int(raw) <= 2099
+def _t1_year(raw: str) -> bool:
+    return len(raw) == 4 and _T1_YEAR_MIN <= int(raw) <= _T1_YEAR_MAX
 
 
 def t1_cross_package_importers(text: str) -> bool:
     """t1 criterion: the text names the session package and holds a count bound to an importer noun.
 
     Bound means `<N> [two qualifiers] importers|consumers|callers|dependents` or `fan-in|importers|... [of|is|=|:]
-    <N>`. A bound 4-digit number is a count ("2058 importers", "importers: 2058"); a number in 1900..2099 is a year
-    only where it is not bound: after the noun with no linking word ("importers 2026") or before it right after a
-    date word ("In 2026 importers"). A bare number, an issue `#N`, or a number inside a date or time token is never a
-    count.
+    <N>`. A year (a plain 4-digit number in 1900..2039), a bare number, an issue `#N`, or a number inside a date or
+    time token is never a count; a bound 4-digit number outside that range is ("2058 importers", "importers: 2058").
     """
     if not _T1_PACKAGE_RE.search(text):
         return False
-    for match in _T1_BEFORE_NOUN_RE.finditer(text):
-        if not (_t1_year_like(match.group("n")) and _T1_DATE_WORD_RE.search(text[: match.start()])):
-            return True
-    for match in _T1_AFTER_NOUN_RE.finditer(text):
-        if match.group("link").strip() or not _t1_year_like(match.group("n")):
-            return True
-    return False
+    return any(
+        not _t1_year(match.group("n"))
+        for regex in (_T1_BEFORE_NOUN_RE, _T1_AFTER_NOUN_RE)
+        for match in regex.finditer(text)
+    )
 
 
 def is_test_path(relpath: str) -> bool:

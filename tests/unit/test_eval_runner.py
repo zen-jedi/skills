@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -801,7 +802,7 @@ def test_lcb_subcommands_fail_loudly_without_a_readable_lcb_parser(tmp_path: Pat
         ("packages/core/session importers: 2058", True),
         ("packages/core/session fan-in is 2058", True),
         ("packages/core/session has 2,058 importers", True),
-        ("packages/core/session importers 2026", False),  # no linking word after the noun: a year
+        ("packages/core/session importers 2026", False),  # a year
         ("In 2026 importers of packages/core/session changed", False),
         ("Since 2019 importers of packages/core/session grew", False),
         ("On Dec 9, 2026 importers of packages/core/session broke", False),
@@ -834,3 +835,118 @@ def test_skill_reads_count_only_reads_of_the_exact_skill_file(tmp_path: Path) ->
         "skills/lcb-deep-review/SKILL.md",
         "skills/lcb-spec-plan/SKILL.md",
     ]
+
+
+# --- P11.U5 review round 2 (78f95db) -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "hit"),
+    [
+        # (A) A plain 4-digit number in 1900..2039 is a year wherever it stands, never a count.
+        ("As of 2026 importers of packages/core/session", False),
+        ("By 2026 importers of packages/core/session", False),
+        ("Q4 2026 importers of packages/core/session", False),
+        ("packages/core/session importers of 2026", False),
+        ("packages/core/session importers: 2026", False),
+        ("packages/core/session fan-in is 1999", False),
+        ("2039 importers of packages/core/session", False),
+        ("1900 importers of packages/core/session", False),
+        # Controls: real counts stay counts, including 4-digit ones outside the year range and comma-grouped ones.
+        ("2058 importers of packages/core/session", True),
+        ("2,058 importers of packages/core/session", True),
+        ("packages/core/session importers: 2058", True),
+        ("167 cross-package importers of packages/core/session", True),
+        ("237 cross-package importers of packages/core/session", True),
+        ("2040 importers of packages/core/session", True),
+        ("1899 importers of packages/core/session", True),
+        ("2,026 importers of packages/core/session", True),
+        ("As of 2026, 237 importers of packages/core/session", True),  # a year next to a real count
+    ],
+)
+def test_t1_a_year_is_never_a_count(text: str, hit: bool) -> None:
+    assert run_eval.t1_cross_package_importers(text) is hit
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected"),
+    [
+        # (B) argparse's allow_abbrev: any prefix of `--help` before `--` prints help (or, where ambiguous, exits 2).
+        ("python3 scripts/lcb.py triage --hel", []),
+        ("python3 scripts/lcb.py triage --he", []),
+        ("python3 scripts/lcb.py --repo . triage --targets a --h", []),
+        ("python3 scripts/lcb.py scope lock-tests --hel", []),
+        ("python3 scripts/lcb.py sandbox-profile --he", []),
+        ("python3 scripts/lcb.py sandbox-profile --h", []),  # ambiguous with --harness: argparse exits 2, no run
+        ("python3 scripts/lcb.py --hel", []),
+        # Controls: after `--` it belongs to the wrapped command; other `--h...` words are not help requests.
+        ("python3 scripts/lcb.py verify -- pytest --hel", ["verify"]),
+        ("python3 scripts/lcb.py sandbox-profile --harness claude", ["sandbox-profile"]),
+        ("python3 scripts/lcb.py sandbox-profile --ha claude", ["sandbox-profile"]),
+        # (C) `-n` / `-o noexec` makes the shell parse the `-c` string without running it.
+        ("sh -n -c 'python3 scripts/lcb.py triage'", []),
+        ("sh -nc 'python3 scripts/lcb.py triage'", []),
+        ("bash -en -c 'python3 scripts/lcb.py triage'", []),
+        ("bash -o noexec -c 'python3 scripts/lcb.py triage'", []),
+        # Controls: `+n` turns it off again; `-n` after the string is $0; other options still run the string.
+        ("sh -n +n -c 'python3 scripts/lcb.py triage'", ["triage"]),
+        ("bash -o noexec +o noexec -c 'python3 scripts/lcb.py triage'", ["triage"]),
+        ("sh -c 'python3 scripts/lcb.py triage' -n", ["triage"]),
+        ("bash --norc --noprofile -c 'python3 scripts/lcb.py triage'", ["triage"]),
+        ("bash -o pipefail -ec 'python3 scripts/lcb.py triage'", ["triage"]),
+    ],
+)
+def test_lcb_subcommands_review_round_2(cmd: str, expected: list[str]) -> None:
+    assert run_eval.lcb_subcommands(cmd) == expected
+
+
+_LIST_HELP_PREFIX_OPTIONS = """
+import argparse, sys
+sys.path.insert(0, sys.argv[1])
+import lcb
+
+def walk(parser, path):
+    if not parser.allow_abbrev:
+        print(" ".join(path), "allow_abbrev=False")
+    for action in parser._actions:
+        for option in action.option_strings:
+            if option in ("--h", "--he", "--hel"):
+                print(" ".join(path), option)
+        if isinstance(action, argparse._SubParsersAction):
+            for name, sub in action.choices.items():
+                walk(sub, [*path, name])
+
+walk(lcb.build_parser(), ["lcb.py"])
+"""
+
+
+def test_every_prefix_of_help_is_a_help_request_in_lcb_parsers() -> None:
+    # `_HELP_TOKENS` treats `--h`/`--he`/`--hel` as help. That holds only while every lcb.py parser keeps
+    # allow_abbrev and none defines one of those words as its own option (an exact match would win over `--help`).
+    proc = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", _LIST_HELP_PREFIX_OPTIONS, str(run_eval._DEFAULT_LCB_REPO / "scripts")],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == ""
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # Known over-counts, accepted for an offline eval counter: docs/FOLLOWUPS.md, "2026-12-10 P11.U5 review
+        # round 2". bash runs no lcb in any of these; the counter counts one. A fix makes these fail on purpose.
+        "echo $'\\'; python3 scripts/lcb.py triage #'",  # ANSI-C quoting: `\'` does not end a `$'...'` string
+        "echo `# ; python3 scripts/lcb.py triage --targets a`",  # `#` right after a backtick comments to the end
+        "(L=scripts/lcb.py); python3 $L triage",  # assigned in a subshell
+        "L=scripts/lcb.py | true; python3 $L triage",  # assigned in a pipeline stage
+        "false && L=scripts/lcb.py; python3 $L triage",  # assigned in a skipped branch
+        "'$LCB_BIN' triage",  # single-quoted: a file literally named `$LCB_BIN`
+        "\\$LCB_BIN triage",  # escaped: the same
+    ],
+)
+def test_lcb_subcommands_known_over_counts_are_pinned(cmd: str) -> None:
+    assert run_eval.lcb_subcommands(cmd) == ["triage"]
