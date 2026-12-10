@@ -168,9 +168,12 @@ def test_pack_stages_all_adapters_preserving_canonical_skill_hashes(
         (repo / "skills" / "lcb-alpha" / "SKILL.md").read_bytes()
     ).hexdigest()
 
-    # Probed targets stage without --allow-unverified.
+    # P11.U4: gemini, opencode and zcode are unverified hosts: refused without --allow-unverified.
+    for host in ("gemini", "opencode", "zcode"):
+        refused = run_lcb("--repo", str(repo), "pack", "--target", host, "--output", str(tmp_path / f"no-{host}"))
+        assert refused.returncode == 3 and json.loads(refused.stdout)["code"] == "unverified_target", refused.stdout
     gem_out = tmp_path / "dist-gemini"
-    gem_res = run_lcb("--repo", str(repo), "pack", "--target", "gemini", "--output", str(gem_out))
+    gem_res = run_lcb("--repo", str(repo), "pack", "--target", "gemini", "--output", str(gem_out), "--allow-unverified")
     assert gem_res.returncode == EXIT_OK, gem_res.stdout
     assert (gem_out / "gemini-extension.json").is_file()
     assert (gem_out / "hooks" / "hooks.json").is_file()
@@ -178,7 +181,7 @@ def test_pack_stages_all_adapters_preserving_canonical_skill_hashes(
     assert list((gem_out / "adapters").rglob("SKILL.md")) == []
 
     oc_out = tmp_path / "dist-opencode"
-    oc_res = run_lcb("--repo", str(repo), "pack", "--target", "opencode", "--output", str(oc_out))
+    oc_res = run_lcb("--repo", str(repo), "pack", "--target", "opencode", "--output", str(oc_out), "--allow-unverified")
     assert oc_res.returncode == EXIT_OK, oc_res.stdout
     oc_root_cfg = json.loads((oc_out / "opencode.json").read_text(encoding="utf-8"))
     assert oc_root_cfg["skills"]["paths"] == ["./skills"]
@@ -187,11 +190,11 @@ def test_pack_stages_all_adapters_preserving_canonical_skill_hashes(
     assert list((oc_out / "adapters").rglob("SKILL.md")) == []
 
     zc_out = tmp_path / "dist-zcode"
-    zc_res = run_lcb("--repo", str(repo), "pack", "--target", "zcode", "--output", str(zc_out))
+    zc_res = run_lcb("--repo", str(repo), "pack", "--target", "zcode", "--output", str(zc_out), "--allow-unverified")
     assert zc_res.returncode == EXIT_OK, zc_res.stdout
     zc_payload = json.loads(zc_res.stdout)
-    assert zc_payload["unverified"] is False
-    assert zc_payload["verification_status"] == "probed"
+    assert zc_payload["unverified"] is True
+    assert zc_payload["verification_status"] == "unverified"
     assert (zc_out / ".zcode-plugin" / "plugin.json").is_file()
     assert (zc_out / "hooks" / "hooks.json").is_file()
     assert (zc_out / "adapters" / "zcode" / "README.md").is_file()

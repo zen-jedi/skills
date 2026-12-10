@@ -1,5 +1,10 @@
 # OpenCode Adapter (Native Plugin + Single-Source Skills)
 
+Status: **unverified** for the interactive plugin. The headless driver is the verified OpenCode route.
+
+- **Verified (headless):** `scripts/lib/opencode.py` drives OpenCode `2.4.3` over its HTTP API (`/api/session`) for `run drive` and review waves. It ships in every bundle and does not use this plugin.
+- **Unverified (interactive plugin):** `index.mjs` was written for OpenCode `1.19.3`. OpenCode `2.4.3` does not load it: as a file path it reports `configured plugin path must be a directory`, and as a directory `Plugin must export a default definition with an id and an effect or setup function`. `tool.execute.before` never registers, so an interactive 2.x session has no lcb guard. `pack --target opencode` therefore needs `--allow-unverified` and records `verification_status: "unverified"`.
+
 ## Overview
 
 Thin native OpenCode `1.19.3` plugin adapter referencing canonical `../../skills/` and `../../scripts/lcb.py` with zero copied skills and zero npm dependencies. Registers single-source skills, `external_directory` allow rules, `LCB_ROOT`/`LCB_BIN` shell environment variables, and `PreToolUse` / `session.idle` guard enforcement.
@@ -31,9 +36,9 @@ Thin native OpenCode `1.19.3` plugin adapter referencing canonical `../../skills
 ## Verification
 
 - Run adapter parity and E2E runtime tests: `HOME=$(mktemp -d) pytest -v tests/unit/test_adapter_parity.py tests/unit/test_verify_guard.py`
-- Pack and inspect live with OpenCode (`1.19.3`):
+- Pack and inspect live with OpenCode `1.19.3` (the plugin does not load on 2.x):
 
 ```bash
-python3 scripts/lcb.py pack --target opencode --format dir --output /tmp/lcb-oc
+python3 scripts/lcb.py pack --target opencode --format dir --output /tmp/lcb-oc --allow-unverified
 (cd /tmp/lcb-oc && HOME=$(mktemp -d) opencode debug config && opencode debug skill)
 ```

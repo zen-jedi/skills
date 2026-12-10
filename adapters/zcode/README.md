@@ -1,5 +1,7 @@
 # ZCode Adapter (Thin Single-Source Stub)
 
+Status: **unverified**: no live ZCode session has run these hooks. `pack --target zcode` needs `--allow-unverified` and records `verification_status: "unverified"`.
+
 This adapter packages `.zcode-plugin/plugin.json` and `hooks/hooks.json` for ZCode 4.0.0 (`zcode 0.18.0`) without duplicating `skills/` or CLI logic.
 
 - Skills are discovered directly from canonical `skills/*/SKILL.md` in packed bundles via `"skills": "./skills"`.
@@ -11,7 +13,7 @@ This adapter packages `.zcode-plugin/plugin.json` and `hooks/hooks.json` for ZCo
 1. Build a ZCode plugin directory bundle:
 
 ```bash
-python3 scripts/lcb.py pack --target zcode --format dir --output <dir>
+python3 scripts/lcb.py pack --target zcode --format dir --output <dir> --allow-unverified
 ```
 
 2. Validate the packed bundle with ZCode's plugin CLI:
