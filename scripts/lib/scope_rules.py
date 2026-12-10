@@ -108,34 +108,39 @@ def executed_test_files(root: Path, cases: set[tuple[str, str, str]]) -> list[st
 
 def locked_files(root: Path, scope: dict[str, Any]) -> list[str]:
     """Locked test files a receipt must have executed: tracked, present in the working tree, matching a
-    `locked_test_paths` pattern, and a test file. A `.py` file is one when pytest collects it by the
-    `python_files` of the scope's `base_ref` (`junit.base_pytest_patterns`, as CI's `_expected_locked_tests`),
-    so `__init__.py`, `conftest.py`, helpers and data files under a `tests/**` lock are not required, and an
-    edit to pytest's configuration in the change cannot drop a locked test module. Another file is one when
-    its name reads as a test (`is_test_path` of the name): no pytest run executes it, so it still refuses.
-    A scope begun before the first commit has no base configuration: pytest's defaults. Raises
-    `PytestConfigError` when the base configuration cannot be read.
+    `locked_test_paths` pattern, and a test file. pytest configuration can only add to this list: a `.py`
+    file is one when a glob-free pattern names it exactly (not `conftest.py`/`__init__.py`; pytest runs a
+    named file), when its name matches pytest's default `python_files`, or when it matches the `python_files`
+    of the scope's `base_ref` (`junit.base_pytest_patterns`). A committed config and a re-triage that moves
+    `base_ref` therefore cannot drop a module, while `__init__.py`, `conftest.py`, helpers and data under a
+    `tests/**` lock are not required. Another file is one when its name reads as a test (`is_test_path` of
+    the name): no pytest run executes it, so it still refuses. Raises `PytestConfigError` when the base
+    configuration cannot be read (the caller refuses: fail-closed).
     """
-    from .triage import _matches_glob  # local import: triage imports this module
+    from .triage import _matches_glob, _normalize_rel  # local import: triage imports this module
 
     patterns = [str(p) for p in scope.get("locked_test_paths") or []]
     if not patterns:
         return []
+    named = {_normalize_rel(p) for p in patterns if not any(ch in p for ch in "*?[")}
     base = scope.get("base_ref")
     unborn = base == "HEAD" or head_sha(root) is None
-    python_files = (PYTEST_COLLECT_DEFAULTS if unborn else base_pytest_patterns(root, str(base)))["python_files"]
+    python_files = PYTEST_COLLECT_DEFAULTS["python_files"]
+    if not unborn:
+        python_files += base_pytest_patterns(root, str(base))["python_files"]
+
+    def is_test(rel: str) -> bool:
+        if not rel.endswith(".py"):
+            return is_test_path(PurePosixPath(rel).name)
+        if rel in named and PurePosixPath(rel).name not in ("conftest.py", "__init__.py"):
+            return True
+        return pytest_file_matches(root.resolve() / rel, python_files)
+
     listed = run_git(root, ["-c", "core.quotePath=false", "ls-files", "-z"], check=True).stdout.split("\0")
     return sorted(
         rel
         for rel in listed
-        if rel
-        and (root / rel).is_file()
-        and any(_matches_glob(rel, p) for p in patterns)
-        and (
-            pytest_file_matches(root.resolve() / rel, python_files)
-            if rel.endswith(".py")
-            else is_test_path(PurePosixPath(rel).name)
-        )
+        if rel and (root / rel).is_file() and any(_matches_glob(rel, p) for p in patterns) and is_test(rel)
     )
 
 

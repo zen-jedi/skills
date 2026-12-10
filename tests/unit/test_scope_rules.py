@@ -304,9 +304,11 @@ def test_oracle_problem_takes_python_files_from_the_base_commit(tmp_path: Path) 
     repo = init_git_repo(tmp_path / "repo", files=files)
     base = git_head(repo)
     scope = _scope(base_ref=base, locked_test_paths=["tests/**", "web/**"])
-    # test_app.py/test_other.py match pytest's defaults but not the repo's python_files: not test modules here.
+    # check_a.py matches only the base's python_files; test_app.py/test_other.py match pytest's defaults, which
+    # a configuration can only add to, never remove from.
     problem = oracle_problem(repo, _receipt(executed_test_files=[]), scope)
-    assert problem is not None and "['tests/check_a.py', 'web/a.test.ts']" in problem, problem
+    expected = "['tests/check_a.py', 'tests/test_app.py', 'tests/test_other.py', 'web/a.test.ts']"
+    assert problem is not None and expected in problem, problem
     # A non-Python test file stays required: a pytest receipt can never cover it (verification_cmd can).
     assert oracle_problem(repo, _receipt(executed_test_files=["tests/check_a.py"]), scope) is not None
     # The working tree's python_files does not count, only the base's.
@@ -321,3 +323,61 @@ def test_oracle_problem_refuses_an_unreadable_base_pytest_configuration(tmp_path
     both = ["tests/test_app.py", "tests/test_other.py"]
     problem = oracle_problem(repo, _receipt(executed_test_files=both), scope)
     assert problem is not None and "Cannot read the pytest configuration" in problem, problem
+
+
+# --- pytest configuration can only add locked modules to the requirement, never remove one --------------------
+
+
+def _refusal(out: dict[str, Any]) -> str:
+    refusals = [v for v in out.get("violations", []) if v.get("code") == "stale_or_missing_verify_receipt"]
+    assert out["_rc"] == 3 and refusals, out
+    return refusals[0]["message"]
+
+
+def test_committed_python_files_and_re_triage_cannot_drop_a_default_named_locked_module(
+    tmp_path: Path, run_lcb
+) -> None:
+    """A re-triage moves base_ref to HEAD, so a committed `python_files` is the base's; test_two.py still counts."""
+    repo = _dir_locked_repo(tmp_path, run_lcb)
+    (repo / "pytest.ini").write_text("[pytest]\npython_files = test_one.py\n", encoding="utf-8")
+    git_run(repo, "add", "pytest.ini", "src/app.py")
+    git_run(repo, "commit", "-q", "-m", "narrow python_files")
+    res = run_lcb(
+        "--repo", str(repo), "triage", "--targets", "src/app.py", "--allowed-paths", "src/**", "pytest.ini",
+        "--locked-tests", "tests/**",
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    scope = json.loads((repo / ".lcb" / "scope.json").read_text(encoding="utf-8"))
+    assert scope["base_ref"] == git_head(repo), scope
+    out = _verify_then_guard(repo, run_lcb, [*PYTEST, "tests"])
+    assert out["_receipt"]["executed_test_files"] == ["tests/test_one.py"], out["_receipt"]
+    assert "['tests/test_two.py']" in _refusal(out)
+
+
+def test_exact_named_lock_is_required_whatever_python_files_says(tmp_path: Path, run_lcb) -> None:
+    """`--locked-tests tests/smoke.py` names a module pytest runs when given, though `python_files` misses it."""
+    files = {**DIR_LOCK_FILES, "tests/smoke.py": "def test_smoke():\n    assert True\n"}
+    repo = init_git_repo(tmp_path / "repo", files=files)
+    res = run_lcb(
+        "--repo", str(repo), "triage", "--targets", "src/app.py", "--allowed-paths", "src/**",
+        "--locked-tests", "tests/smoke.py",
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    (repo / "src" / "app.py").write_text("def f():\n    return 1  # edited\n", encoding="utf-8")
+    out = _verify_then_guard(repo, run_lcb, [*PYTEST, "tests/test_one.py"])
+    assert out["_receipt"]["executed_test_files"] == ["tests/test_one.py"], out["_receipt"]
+    assert "['tests/smoke.py']" in _refusal(out)
+    out = _verify_then_guard(repo, run_lcb, [*PYTEST, "tests/smoke.py", "tests/test_one.py"])
+    assert out["_receipt"]["executed_test_files"] == ["tests/smoke.py", "tests/test_one.py"], out["_receipt"]
+    assert out["_rc"] == 0 and out.get("verify_fresh") is True, out
+
+
+def test_oracle_problem_never_requires_package_files_conftest_helpers_or_data(tmp_path: Path) -> None:
+    """Exact-named `conftest.py`/`__init__.py` and a glob-free directory lock add no non-test file."""
+    repo = init_git_repo(tmp_path / "repo", files=DIR_LOCK_FILES)
+    locks = ["tests/**", "tests", "tests/conftest.py", "tests/__init__.py", "tests/data/fixture.json"]
+    scope = _scope(base_ref=git_head(repo), locked_test_paths=locks)
+    both = ["tests/test_one.py", "tests/test_two.py"]
+    assert oracle_problem(repo, _receipt(executed_test_files=both), scope) is None
+    problem = oracle_problem(repo, _receipt(executed_test_files=["tests/test_one.py"]), scope)
+    assert problem is not None and "['tests/test_two.py']" in problem, problem
