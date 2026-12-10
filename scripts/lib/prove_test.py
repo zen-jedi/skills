@@ -85,13 +85,17 @@ _PROBE_ENV = "LCB_PROVE_PROBE_OUT"
 # That is decided from the exception objects, never from output text: an `ImportError` (or subclass) or a
 # `SyntaxError` (or subclass) in the raised exception's displayed chain (`__cause__`, else `__context__` unless
 # suppressed, and exception-group members). A collection error is pytest's `CollectError`, raised from the real
-# import's exception. The kind rides on the report itself, so it survives pytest-xdist's report transport. The
+# import's exception. A doctest failure carries its exceptions as data, not as a chain: doctest's
+# `UnexpectedException.exc_info[1]` and the members of pytest's `MultipleDoctestFailures.failures` are walked too
+# (both types are looked up in `sys.modules`, where pytest's doctest plugin has put them before any doctest runs).
+# The kind rides on the report itself, so it survives pytest-xdist's report transport. The
 # nonce lives in the source, never in argv or the environment; the output path is popped from the environment
 # on import.
 _PROBE_SOURCE = '''"""lcb prove-test probe: per node id, each phase's outcome and how it failed."""
 import builtins
 import json
 import os
+import sys
 
 import pytest
 
@@ -103,8 +107,16 @@ _tests = {}
 _collect = []
 
 
+def _doctest_types():
+    unexpected = getattr(sys.modules.get("doctest"), "UnexpectedException", None)
+    multiple = getattr(sys.modules.get("_pytest.doctest"), "MultipleDoctestFailures", None)
+    return (unexpected if isinstance(unexpected, type) else None,
+            multiple if isinstance(multiple, type) else None)
+
+
 def _exc_kind(exc):
     found, todo, seen = set(), [exc], set()
+    unexpected, multiple = _doctest_types()
     while todo:
         cur = todo.pop()
         if not isinstance(cur, BaseException) or id(cur) in seen:
@@ -120,6 +132,14 @@ def _exc_kind(exc):
             todo.append(cur.__context__)
         if _GROUP is not None and isinstance(cur, _GROUP):
             todo.extend(cur.exceptions)
+        if unexpected is not None and isinstance(cur, unexpected):
+            info = getattr(cur, "exc_info", None)
+            if isinstance(info, tuple) and len(info) > 1:
+                todo.append(info[1])
+        elif multiple is not None and isinstance(cur, multiple):
+            failures = getattr(cur, "failures", None)
+            if isinstance(failures, (list, tuple)):
+                todo.extend(failures)
     return "import" if "import" in found else "syntax" if "syntax" in found else ""
 
 

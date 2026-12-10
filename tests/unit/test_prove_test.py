@@ -262,6 +262,63 @@ def test_genuine_base_import_and_syntax_errors_keep_their_reason(tmp_path: Path,
     assert receipt["candidate"]["classification"] == "passed"
 
 
+def test_genuine_base_import_error_keeps_its_reason_under_xdist(tmp_path: Path) -> None:
+    """A pytest-xdist worker's collection error on a missing base symbol still reaches the receipt as one."""
+    pytest.importorskip("xdist")
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED + "\n\ndef mul(a, b):\n    return a * b\n")
+    _write(repo, TEST, "from calc import mul\n\n\ndef test_mul():\n    assert mul(2, 3) == 6\n")
+    receipt = _unproven(repo, tmp_path, [TEST], [*PYTEST, "-n", "2", TEST], "base_import_error")
+    assert receipt["base"]["classification"] == "import_error", receipt["base"]
+    assert receipt["candidate"]["classification"] == "passed"
+
+
+# --- pytest: doctest failures carry their exception as data, not in the chain -----------------------------
+
+# A module docstring of the named test file, run by `--doctest-modules`. doctest reports an exception raised by
+# an example as `UnexpectedException(exc_info)` (outside any `except`, so with no `__context__`), and pytest wraps
+# the failures of one docstring in `MultipleDoctestFailures`.
+DOCTEST_MUL = '"""\n>>> from calc import mul\n>>> mul(2, 3)\n6\n"""\n'
+DOCTEST_ADD = '"""\n>>> from calc import add\n>>> add(1, 2)\n3\n"""\n'
+DOCTEST_CMD = [*PYTEST, "--doctest-modules", TEST]
+GENUINE_DOCTEST_ERRORS = {
+    "import_error": (BUGGY, DOCTEST_MUL, "base_import_error"),
+    "syntax_error": ("def add(a, b) return a - b\n", DOCTEST_ADD, "base_syntax_error"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(GENUINE_DOCTEST_ERRORS))
+def test_genuine_base_doctest_import_and_syntax_errors_keep_their_reason(tmp_path: Path, case: str) -> None:
+    base_calc, source, reason = GENUINE_DOCTEST_ERRORS[case]
+    repo = _repo(tmp_path)
+    if base_calc != BUGGY:
+        _write(repo, "calc.py", base_calc)
+        _commit(repo, "base calc")
+    _write(repo, "calc.py", FIXED + "\n\ndef mul(a, b):\n    return a * b\n")
+    _write(repo, TEST, source)
+    receipt = _unproven(repo, tmp_path, [TEST], DOCTEST_CMD, reason)
+    base = receipt["base"]
+    assert (base["classification"], base["exit_code"]) == (reason.removeprefix("base_"), 1), base
+    assert (base["tests_executed"], base["failures"], base["errors"]) == (1, 1, 0), base
+    cand = receipt["candidate"]
+    assert (cand["classification"], cand["exit_code"], cand["executed_per_test"]) == ("passed", 0, {TEST: 1})
+
+
+def test_base_doctest_output_mismatch_is_an_assertion_failure(tmp_path: Path) -> None:
+    """A doctest whose output differs on the base (`DocTestFailure`, no exception) is the proof itself."""
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, DOCTEST_ADD)
+    code, out = _prove(repo, tmp_path, [TEST], DOCTEST_CMD)
+    receipt = _receipt(repo, out)
+    assert (code, receipt["verdict"], receipt["reason"]) == (0, "PROVEN", None), receipt["base"]
+    base = receipt["base"]
+    assert (base["classification"], base["exit_code"], base["tests_executed"], base["failures"], base["errors"]) == (
+        "assertion_failure", 1, 1, 1, 0), base
+    assert len(base["failed_tests"]) == 1 and base["failed_tests"][0].startswith(f"{TEST}::"), base
+    assert receipt["candidate"]["executed_per_test"] == {TEST: 1}
+
+
 def test_unittest_error_whose_message_names_an_import_error_is_a_test_error(tmp_path: Path) -> None:
     """unittest: only an exception line of its own traceback report names the error type, never a message."""
     repo = _repo(tmp_path)
