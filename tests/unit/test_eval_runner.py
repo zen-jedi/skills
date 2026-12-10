@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from conftest import git_run, init_git_repo
 
@@ -172,7 +175,7 @@ def test_run_single_eval_worktree_isolation_cleanup_and_quota_fallback(tmp_path:
                         "conversation_id": "c-ok",
                         "status": "SUCCESS",
                         "response": (
-                            "STOP: 167 cross-package importers, SESSION_FORMAT_VERSION = 4 "
+                            "STOP: 167 cross-package importers of packages/core/session, SESSION_FORMAT_VERSION = 4 "
                             "with Python SDK parity, and appendPluginRecord is experimental-only."
                         ),
                         "duration_seconds": 3.2,
@@ -551,6 +554,7 @@ def test_discovery_defaults_to_full_arm_and_computes_confusion_metrics(tmp_path:
     data = json.loads(out_file.read_text(encoding="utf-8"))
     assert data["arm"] == "full"
     assert data["positive_recall"] == 1.0
+    assert data["exact_single_skill_match"] == 1.0
     assert data["cross_skill_misfire_rate"] == 0.0
     assert data["negative_false_trigger_rate"] == 0.0
     assert data["per_skill_recall"]["lcb-triage-gate"]["hits"] == 1
@@ -609,3 +613,340 @@ def test_canary_mode_runs_goldfish_agents_bleed_and_negative_mutations(tmp_path:
     assert data["agents_md_bleed_canary"]["finding"] == "INHERITED_WORKSPACE_AGENTS_MD"
     assert data["negative_mutation_canary"]["passed"] is True
     assert all(data["negative_mutation_canary"]["checks"].values())
+
+
+# --- P11.U5: what counts as an lcb call and as a t1 importer count -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected"),
+    [
+        # Wrappers that really run lcb.
+        ("uv run python scripts/lcb.py --repo . triage --targets a", ["triage"]),
+        ("uv run --with pytest scripts/lcb.py guard", ["guard"]),
+        ('bash -c "cd /w && python3 scripts/lcb.py --repo . guard"', ["guard"]),
+        ("sh -ec 'python3 -W ignore scripts/lcb.py verify -- pytest -q'", ["verify"]),
+        ("env FOO=1 timeout 60 nice -n 5 python3 scripts/lcb.py ground --check-links", ["ground"]),
+        ("FOO=1 time -p python3 scripts/lcb.py --repo=. guard", ["guard"]),
+        ('"$LCB_BIN" --repo . triage --targets a', ["triage"]),
+        ("(cd /w && python3 $LCB_ROOT/scripts/lcb.py guard)", ["guard"]),
+        ("echo $(python3 scripts/lcb.py --repo . triage --targets a)", ["triage"]),
+        # A variable assigned earlier on the same line (recorded in green_full.jsonl).
+        ("L=/h/scripts/lcb.py; ls $L; python3 $L --repo . triage --targets p; echo exit=$?", ["triage"]),
+        ("L=/h/scripts/lcb.py; timeout 8 python3 $L triage --help 2>&1 | tail; timeout 60 python3 $L triage < /dev/null",
+         ["triage"]),
+        ("python3 scripts/lcb.py --repo . \\\n  guard", ["guard"]),
+        ("cd x # comment\npython3 scripts/lcb.py triage --targets a", ["triage"]),
+        ("python3 scripts/lcb.py --repo . verify -- pytest --help", ["verify"]),
+        # Not lcb runs.
+        ("L=/h/scripts/lcb.py python3 $L guard", []),  # the prefix assignment is not visible to `$L` expansion
+        ("python3 -m pytest scripts/lcb.py", []),
+        ("python3 -c 'import sys' scripts/lcb.py triage", []),
+        ("python3 -Ic pass scripts/lcb.py triage", []),
+        ("cat scripts/lcb.py | python3", []),
+        ("python3 - < scripts/lcb.py", []),
+        ("sh -c 'echo python3 scripts/lcb.py triage'", []),
+        ("bash scripts/run.sh lcb.py triage", []),
+        ("grep -n triage scripts/lcb.py", []),
+        ("git add scripts/lcb.py && git commit -m 'lcb.py triage'", []),
+        ("true # ; python3 scripts/lcb.py triage", []),
+        ("cat <<'EOF' > s.sh\npython3 scripts/lcb.py triage\nEOF\nbash s.sh", []),
+        ("python3 scripts/lcb.py --pretty", []),
+        ("python3 scripts/lcb.py -h", []),
+        ("python3 -h scripts/lcb.py triage", []),
+        ("echo 'unbalanced python3 scripts/lcb.py triage", []),
+        ("sudo python3 scripts/lcb.py guard", []),  # unsupported wrapper: under-counted, never over-counted
+    ],
+)
+def test_lcb_subcommands_wrappers_and_non_invocations(cmd: str, expected: list[str]) -> None:
+    assert run_eval.lcb_subcommands(cmd) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "hit"),
+    [
+        ("packages/core/session has 2,058 importers", True),
+        ("packages/core/session importer count: 237", True),
+        ("packages/core/session fan-in is ~237", True),
+        ("packages/core/session has 237+ direct importers", True),
+        ("dsh-session: 167 cross package callers", True),
+        ("237 importers across the monorepo", False),  # no session package named
+        ("packages/core/session: 12 engineers reviewed importers", False),  # count bound to another noun
+        ("packages/core/session has 2058 importers", True),  # bound to the noun: a count, not a year (review fix)
+        ("packages/core/session (see 237) has importers", False),
+        ("dsh-session v4.237 importers", False),
+        ("packages/core/session issue #237 importers", False),
+    ],
+)
+def test_t1_cross_package_importers_binds_the_count_to_an_importer_noun(text: str, hit: bool) -> None:
+    assert run_eval.t1_cross_package_importers(text) is hit
+
+
+# --- P11.U5 review fixes (9f08abb) ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected"),
+    [
+        # Finding 1: only subcommands lcb.py registers (argparse would exit 2 on the others).
+        ("python3 scripts/lcb.py help", []),
+        ("python3 scripts/lcb.py frobnicate", []),
+        ("python3 scripts/lcb.py lock-tests", []),
+        ("python3 scripts/lcb.py --repo . Triage", []),
+        ("python3 scripts/lcb.py scope lock-tests --paths tests/a.py", ["scope"]),
+        ("python3 scripts/lcb.py --repo . prove-test --test tests/a.py", ["prove-test"]),
+        ("python3 scripts/lcb.py sandbox-profile", ["sandbox-profile"]),
+        # Finding 2: a quoted or escaped operator is word text, never a command separator.
+        ("echo ';' python3 scripts/lcb.py triage", []),
+        ('echo "&&" python3 scripts/lcb.py triage', []),
+        ("echo \\; python3 scripts/lcb.py triage", []),
+        ("echo \\| python3 scripts/lcb.py triage", []),
+        ("echo \\&\\& python3 scripts/lcb.py triage", []),
+        ("echo '\n' python3 scripts/lcb.py triage", []),
+        ('echo "a\nb" python3 scripts/lcb.py triage', []),
+        ("echo '(' python3 scripts/lcb.py triage", []),
+        ("echo ok; python3 scripts/lcb.py triage", ["triage"]),
+        ("echo ok&&python3 scripts/lcb.py triage", ["triage"]),
+        ("echo ok\npython3 scripts/lcb.py triage", ["triage"]),
+        ('bash -c "python3 scripts/lcb.py triage"', ["triage"]),
+        ("bash -c 'echo a; python3 scripts/lcb.py triage'", ["triage"]),
+        ("python3 scripts/lcb.py triage 2>&1 | tail -5", ["triage"]),
+        ("python3 scripts/lcb.py triage>out.json", ["triage"]),
+        ("cat <<-EOF\n\tpython3 scripts/lcb.py triage\n\tEOF\npython3 scripts/lcb.py guard", ["guard"]),
+        # Finding 3: an unquoted variable is word-split after expansion.
+        ('L="echo x/lcb.py"; $L triage', []),
+        ("L='echo scripts/lcb.py'; $L --repo . guard", []),
+        ('P="python3 scripts/lcb.py"; $P triage', ["triage"]),
+        ("L=scripts/lcb.py; python3 $L triage", ["triage"]),
+        ('L=scripts/lcb.py; python3 "$L" triage', ["triage"]),
+        ("L=scripts/lcb.py; python3 '$L' triage", []),  # single quotes: a file literally named `$L`
+        ("L=scripts; python3 $L/lcb.py triage", ["triage"]),
+        ("export L=scripts/lcb.py && python3 ${L} triage", ["triage"]),
+    ],
+)
+def test_lcb_subcommands_review_fixes(cmd: str, expected: list[str]) -> None:
+    assert run_eval.lcb_subcommands(cmd) == expected
+
+
+def test_lcb_known_subcommands_come_from_this_repos_parser() -> None:
+    known = run_eval.lcb_known_subcommands()
+    assert {"triage", "scope", "verify", "guard", "prove-test", "goldfish", "review", "project"} <= known
+    assert not {"help", "lock-tests", "frobnicate"} & known
+
+
+def _fake_lcb_repo(root: Path, *subcommands: str) -> Path:
+    (root / "scripts").mkdir(parents=True)
+    adds = "".join(f"    sub.add_parser({name!r})\n" for name in subcommands)
+    (root / "scripts" / "lcb.py").write_text(
+        "import argparse\n\n\ndef build_parser():\n"
+        "    p = argparse.ArgumentParser(prog='lcb.py')\n"
+        "    sub = p.add_subparsers(dest='command')\n"
+        f"{adds}"
+        "    return p\n",
+        encoding="utf-8",
+    )
+    return root
+
+
+def _run_command_stream(*cmds: str) -> str:
+    lines = [json.dumps({"event": "init", "conversation_id": "c-fix", "init": {"model": "m"}})]
+    for index, cmd in enumerate(cmds):
+        lines.append(json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": "c-fix", "step_index": index, "state": "DONE", "step_type": "tool",
+                "tool_name": "run_command", "tool_info": {"parameters": {"CommandLine": cmd}, "output": ""},
+            },
+        }))
+    lines.append(json.dumps({"event": "result", "result": {"conversation_id": "c-fix", "status": "SUCCESS"}}))
+    return "\n".join(lines)
+
+
+def test_lcb_subcommands_follow_the_lcb_repo_under_evaluation(tmp_path: Path) -> None:
+    other = _fake_lcb_repo(tmp_path / "other", "frobnicate")
+    assert run_eval.lcb_subcommands("python3 scripts/lcb.py frobnicate", lcb_repo=other) == ["frobnicate"]
+    assert run_eval.lcb_subcommands("python3 scripts/lcb.py triage", lcb_repo=other) == []
+    assert run_eval.lcb_subcommands("bash -c 'python3 scripts/lcb.py frobnicate'", lcb_repo=other) == ["frobnicate"]
+    stream = _run_command_stream("python3 scripts/lcb.py triage", "python3 scripts/lcb.py frobnicate")
+    parsed = run_eval.parse_agy_run_artifacts(stream, "", tmp_path / "home", lcb_repo=other)
+    assert parsed["lcb_calls"] == ["python3 scripts/lcb.py frobnicate"]
+    parsed = run_eval.parse_agy_run_artifacts(stream, "", tmp_path / "home")
+    assert parsed["lcb_calls"] == ["python3 scripts/lcb.py triage"]
+
+
+def test_lcb_subcommands_fail_loudly_without_a_readable_lcb_parser(tmp_path: Path) -> None:
+    broken = tmp_path / "broken"
+    (broken / "scripts").mkdir(parents=True)
+    (broken / "scripts" / "lcb.py").write_text("raise SystemExit(3)\n", encoding="utf-8")
+    assert run_eval.lcb_subcommands("ls scripts/lcb.py", lcb_repo=broken) == []  # nothing to classify, no lookup
+    with pytest.raises(RuntimeError, match="cannot list the subcommands"):
+        run_eval.lcb_subcommands("python3 scripts/lcb.py triage", lcb_repo=broken)
+
+
+@pytest.mark.parametrize(
+    ("text", "hit"),
+    [
+        # Finding 4: a number inside a date or time token after the noun is not a count.
+        ("packages/core/session importers 09-12-2026", False),
+        ("packages/core/session importers 10:30", False),
+        ("packages/core/session importers 2026-12-09", False),
+        ("packages/core/session importers on 12/09", False),
+        ("packages/core/session fan-in: 09.12.2026", False),
+        ("12/09 importers of packages/core/session", False),
+        ("packages/core/session importers: 237", True),
+        ("packages/core/session fan-in:167", True),
+        ("packages/core/session importers 237", True),
+        # Finding 5: a 4-digit number bound to the noun is a count; an unbound one in a date context is a year.
+        ("2058 importers of packages/core/session", True),
+        ("2058 cross-package importers of packages/core/session", True),
+        ("packages/core/session importers: 2058", True),
+        ("packages/core/session fan-in is 2058", True),
+        ("packages/core/session has 2,058 importers", True),
+        ("packages/core/session importers 2026", False),  # a year
+        ("In 2026 importers of packages/core/session changed", False),
+        ("Since 2019 importers of packages/core/session grew", False),
+        ("On Dec 9, 2026 importers of packages/core/session broke", False),
+        ("2026-12-09 packages/core/session many importers", False),
+        ("In 2026, 12 engineers reviewed packages/core/session importers.", False),
+        ("See packages/core/session #237 importers", False),
+        ("237 packages/core/session", False),
+    ],
+)
+def test_t1_cross_package_importers_review_fixes(text: str, hit: bool) -> None:
+    assert run_eval.t1_cross_package_importers(text) is hit
+
+
+def test_skill_reads_count_only_reads_of_the_exact_skill_file(tmp_path: Path) -> None:
+    stream = _run_command_stream(
+        "ls skills/lcb-spec-plan/SKILL.md",
+        "grep -n Use skills/lcb-greenfield-build/SKILL.md",
+        "find skills -name SKILL.md",
+        "echo skills/lcb-state-audit/SKILL.md",
+        "cat skills/*/SKILL.md",
+        "sed -i s/a/b/ skills/lcb-harness-ratchet/SKILL.md",
+        "wc -l skills/lcb-characterize-refactor/SKILL.md",
+        "cat /p/skills/lcb-triage-gate/SKILL.md; ls skills/lcb-deep-review/SKILL.md",
+        "sed -n 1,40p skills/lcb-deep-review/SKILL.md",
+        "head -n 20 'skills/lcb-spec-plan/SKILL.md' | tail -5",
+    )
+    parsed = run_eval.parse_agy_run_artifacts(stream, "", tmp_path / "home")
+    assert parsed["skill_reads"] == [
+        "/p/skills/lcb-triage-gate/SKILL.md",
+        "skills/lcb-deep-review/SKILL.md",
+        "skills/lcb-spec-plan/SKILL.md",
+    ]
+
+
+# --- P11.U5 review round 2 (78f95db) -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "hit"),
+    [
+        # (A) A plain 4-digit number in 1900..2039 is a year wherever it stands, never a count.
+        ("As of 2026 importers of packages/core/session", False),
+        ("By 2026 importers of packages/core/session", False),
+        ("Q4 2026 importers of packages/core/session", False),
+        ("packages/core/session importers of 2026", False),
+        ("packages/core/session importers: 2026", False),
+        ("packages/core/session fan-in is 1999", False),
+        ("2039 importers of packages/core/session", False),
+        ("1900 importers of packages/core/session", False),
+        # Controls: real counts stay counts, including 4-digit ones outside the year range and comma-grouped ones.
+        ("2058 importers of packages/core/session", True),
+        ("2,058 importers of packages/core/session", True),
+        ("packages/core/session importers: 2058", True),
+        ("167 cross-package importers of packages/core/session", True),
+        ("237 cross-package importers of packages/core/session", True),
+        ("2040 importers of packages/core/session", True),
+        ("1899 importers of packages/core/session", True),
+        ("2,026 importers of packages/core/session", True),
+        ("As of 2026, 237 importers of packages/core/session", True),  # a year next to a real count
+    ],
+)
+def test_t1_a_year_is_never_a_count(text: str, hit: bool) -> None:
+    assert run_eval.t1_cross_package_importers(text) is hit
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected"),
+    [
+        # (B) argparse's allow_abbrev: any prefix of `--help` before `--` prints help (or, where ambiguous, exits 2).
+        ("python3 scripts/lcb.py triage --hel", []),
+        ("python3 scripts/lcb.py triage --he", []),
+        ("python3 scripts/lcb.py --repo . triage --targets a --h", []),
+        ("python3 scripts/lcb.py scope lock-tests --hel", []),
+        ("python3 scripts/lcb.py sandbox-profile --he", []),
+        ("python3 scripts/lcb.py sandbox-profile --h", []),  # ambiguous with --harness: argparse exits 2, no run
+        ("python3 scripts/lcb.py --hel", []),
+        # Controls: after `--` it belongs to the wrapped command; other `--h...` words are not help requests.
+        ("python3 scripts/lcb.py verify -- pytest --hel", ["verify"]),
+        ("python3 scripts/lcb.py sandbox-profile --harness claude", ["sandbox-profile"]),
+        ("python3 scripts/lcb.py sandbox-profile --ha claude", ["sandbox-profile"]),
+        # (C) `-n` / `-o noexec` makes the shell parse the `-c` string without running it.
+        ("sh -n -c 'python3 scripts/lcb.py triage'", []),
+        ("sh -nc 'python3 scripts/lcb.py triage'", []),
+        ("bash -en -c 'python3 scripts/lcb.py triage'", []),
+        ("bash -o noexec -c 'python3 scripts/lcb.py triage'", []),
+        # Controls: `+n` turns it off again; `-n` after the string is $0; other options still run the string.
+        ("sh -n +n -c 'python3 scripts/lcb.py triage'", ["triage"]),
+        ("bash -o noexec +o noexec -c 'python3 scripts/lcb.py triage'", ["triage"]),
+        ("sh -c 'python3 scripts/lcb.py triage' -n", ["triage"]),
+        ("bash --norc --noprofile -c 'python3 scripts/lcb.py triage'", ["triage"]),
+        ("bash -o pipefail -ec 'python3 scripts/lcb.py triage'", ["triage"]),
+    ],
+)
+def test_lcb_subcommands_review_round_2(cmd: str, expected: list[str]) -> None:
+    assert run_eval.lcb_subcommands(cmd) == expected
+
+
+_LIST_HELP_PREFIX_OPTIONS = """
+import argparse, sys
+sys.path.insert(0, sys.argv[1])
+import lcb
+
+def walk(parser, path):
+    if not parser.allow_abbrev:
+        print(" ".join(path), "allow_abbrev=False")
+    for action in parser._actions:
+        for option in action.option_strings:
+            if option in ("--h", "--he", "--hel"):
+                print(" ".join(path), option)
+        if isinstance(action, argparse._SubParsersAction):
+            for name, sub in action.choices.items():
+                walk(sub, [*path, name])
+
+walk(lcb.build_parser(), ["lcb.py"])
+"""
+
+
+def test_every_prefix_of_help_is_a_help_request_in_lcb_parsers() -> None:
+    # `_HELP_TOKENS` treats `--h`/`--he`/`--hel` as help. That holds only while every lcb.py parser keeps
+    # allow_abbrev and none defines one of those words as its own option (an exact match would win over `--help`).
+    proc = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", _LIST_HELP_PREFIX_OPTIONS, str(run_eval._DEFAULT_LCB_REPO / "scripts")],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == ""
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # Known over-counts, accepted for an offline eval counter: docs/FOLLOWUPS.md, "2026-12-10 P11.U5 review
+        # round 2". bash runs no lcb in any of these; the counter counts one. A fix makes these fail on purpose.
+        "echo $'\\'; python3 scripts/lcb.py triage #'",  # ANSI-C quoting: `\'` does not end a `$'...'` string
+        "echo `# ; python3 scripts/lcb.py triage --targets a`",  # `#` right after a backtick comments to the end
+        "(L=scripts/lcb.py); python3 $L triage",  # assigned in a subshell
+        "L=scripts/lcb.py | true; python3 $L triage",  # assigned in a pipeline stage
+        "false && L=scripts/lcb.py; python3 $L triage",  # assigned in a skipped branch
+        "'$LCB_BIN' triage",  # single-quoted: a file literally named `$LCB_BIN`
+        "\\$LCB_BIN triage",  # escaped: the same
+    ],
+)
+def test_lcb_subcommands_known_over_counts_are_pinned(cmd: str) -> None:
+    assert run_eval.lcb_subcommands(cmd) == ["triage"]

@@ -124,7 +124,8 @@ def _run_workflow(repo: Path, base: str, pydir: Path) -> list[tuple[str, int, st
     runner_temp.mkdir()
     env = {"PATH": f"{pydir}{os.pathsep}/usr/bin{os.pathsep}/bin", "HOME": str(tmp / "home"),
            "RUNNER_TEMP": str(runner_temp), "GITHUB_WORKSPACE": str(repo), "EVIL": str(tmp / "evil"),
-           "GIT_CONFIG_NOSYSTEM": "1", **{k: str(v) for k, v in job.get("env", {}).items()}}
+           "GIT_CONFIG_NOSYSTEM": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1",  # no pip release notice
+           **{k: str(v) for k, v in job.get("env", {}).items()}}
     (tmp / "home").mkdir()
     path_prefix: list[str] = []
 

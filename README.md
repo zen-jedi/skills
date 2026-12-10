@@ -6,7 +6,7 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
 
 ### Tier Architecture
 
-- **Tier 0 (Bare Host)**: Python 3 stdlib-only CLI ([`scripts/lcb.py`](scripts/lcb.py)), 13 JSON schemas ([`schemas/`](schemas/)), POSIX Git hooks ([`adapters/git-hooks/`](adapters/git-hooks/)), CI workflow ([`adapters/github-actions/lcb-guard.yml`](adapters/github-actions/lcb-guard.yml)), and canonical [`skills/lcb-*/SKILL.md`](skills/). Requires only `python3` (`3.11+`), `git`, and POSIX `sh`.
+- **Tier 0 (Bare Host)**: Python 3 stdlib-only CLI ([`scripts/lcb.py`](scripts/lcb.py)), 14 JSON schemas ([`schemas/`](schemas/)), POSIX Git hooks ([`adapters/git-hooks/`](adapters/git-hooks/)), CI workflow ([`adapters/github-actions/lcb-guard.yml`](adapters/github-actions/lcb-guard.yml)), and canonical [`skills/lcb-*/SKILL.md`](skills/). Requires only `python3` (`3.11+`), `git`, and POSIX `sh`.
 - **Tier 1 (Portable Goldfish)**: File-mediated `.lcb/goldfish_bundle.json` handoffs and grounded `[file:symbol]` / `[file:line]` verification via `lcb.py ground`. Fails closed (`GOLDFISH_UNAVAILABLE` / `NOT_RUN`) when no fresh-context child spawn exists, and never relies on host instruction exclusion (`#237`).
 - **Tier 2 (Host Hook Enforcement)**: Thin host-specific wrappers under [`adapters/`](adapters/) backed by Tier 0 `lcb.py guard` (`PreToolUse` / `BeforeTool` / `Stop`). See [`SUPPORT.md`](SUPPORT.md) for live-probed vs `UNVERIFIED` hosts.
 
@@ -14,9 +14,12 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
 
 - `scripts`: [`./scripts/README.md`](./scripts/README.md) — Top-level CLI dispatcher ([`scripts/lcb.py`](scripts/lcb.py), `[scripts/lcb.py:main]`) and Python 3 stdlib core ([`./scripts/lib/README.md`](./scripts/lib/README.md): `git_ops.py`, `triage.py`, `guard.py`, `ground.py`, `worktree.py`, `pack.py`).
 - `adapters`: [`./adapters/README.md`](./adapters/README.md) — Thin single-source host wrappers, hook configs, and manifests (`opencode`, `git-hooks`, `zcode`, `gemini`, `claude`, `antigravity`, `github-actions`) delegating to `scripts/lcb.py` without skill forks.
+- `skills/lcb-spec-plan`: [`./skills/lcb-spec-plan/SKILL.md`](./skills/lcb-spec-plan/SKILL.md) — Pre-code TBD interview, door marking, and wave slicing.
 - `skills/lcb-triage-gate`: [`./skills/lcb-triage-gate/SKILL.md`](./skills/lcb-triage-gate/SKILL.md) — Blast-radius triage & hard stop-criteria gate before reads/edits.
+- `skills/lcb-greenfield-build`: [`./skills/lcb-greenfield-build/SKILL.md`](./skills/lcb-greenfield-build/SKILL.md) — Spec-driven `0 -> 1 -> N` build in `<=10`-file waves.
 - `skills/lcb-characterize-refactor`: [`./skills/lcb-characterize-refactor/SKILL.md`](./skills/lcb-characterize-refactor/SKILL.md) — Pre-refactor characterization pins, test locking, `<=10`-file waves.
 - `skills/lcb-state-audit`: [`./skills/lcb-state-audit/SKILL.md`](./skills/lcb-state-audit/SKILL.md) — Replay-verified `[file:line]` multi-handler state audit & fast repro.
+- `skills/lcb-deep-review`: [`./skills/lcb-deep-review/SKILL.md`](./skills/lcb-deep-review/SKILL.md) — Read-only replay-backed review with a two-axis merge verdict.
 - `skills/lcb-harness-ratchet`: [`./skills/lcb-harness-ratchet/SKILL.md`](./skills/lcb-harness-ratchet/SKILL.md) — Negative-tested defect sensors, diff-scoped doc drift, `AGENTS.md` ratchet.
 
 ## Global Invariants
@@ -34,13 +37,16 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
 
 ## Skills (`skills/`)
 
-All `4` canonical skills (`<= 450` words strict; byte budgets and SHA-256 digests are owned by `validate` and `pack_manifest.json`):
+All `7` canonical skills (`<= 450` words strict; byte budgets and SHA-256 digests are owned by `validate` and `pack_manifest.json`):
 
 | Skill | Purpose |
 |---|---|
+| [`lcb-spec-plan`](skills/lcb-spec-plan/SKILL.md) | Before code: one-question TBD interview, `two_way`/`one_way` doors, `<=10`-file waves |
 | [`lcb-triage-gate`](skills/lcb-triage-gate/SKILL.md) | Blast-radius triage & hard stop-criteria gate before reads/edits |
-| [`lcb-characterize-refactor`](skills/lcb-characterize-refactor/SKILL.md) | Pre-refactor characterization pins, test locking, `<=10`-file waves |
-| [`lcb-state-audit`](skills/lcb-state-audit/SKILL.md) | Replay-verified `[file:line]` multi-handler state audit & fast repro |
+| [`lcb-greenfield-build`](skills/lcb-greenfield-build/SKILL.md) | `0 -> 1 -> N` build from an approved spec with `project init/check/accept` |
+| [`lcb-characterize-refactor`](skills/lcb-characterize-refactor/SKILL.md) | Pre-refactor characterization pins, test locking, mutant-backed `prove-test`, `<=10`-file waves |
+| [`lcb-state-audit`](skills/lcb-state-audit/SKILL.md) | Replay-verified `[file:line]` multi-handler state audit & fast repro proven with `prove-test` |
+| [`lcb-deep-review`](skills/lcb-deep-review/SKILL.md) | Read-only PR/subsystem review: replayed findings vs `unverified_extra`, merge danger |
 | [`lcb-harness-ratchet`](skills/lcb-harness-ratchet/SKILL.md) | Negative-tested defect sensors, diff-scoped doc drift, `AGENTS.md` ratchet |
 
 ## Clean-Room Evaluation Summary
@@ -65,8 +71,8 @@ python3 scripts/lcb.py ground --citations src/foo.py:bar --check-links
 python3 scripts/lcb.py worktree status
 python3 scripts/lcb.py validate --strict --require-skills --builtin-collisions
 python3 scripts/lcb.py pack --target antigravity --format dir --output /tmp/lcb-ag
-python3 scripts/lcb.py pack --target zcode --format dir --output /tmp/lcb-zcode
-python3 scripts/lcb.py pack --target opencode --format dir --output /tmp/lcb-oc
+python3 scripts/lcb.py pack --target zcode --format dir --output /tmp/lcb-zcode --allow-unverified
+python3 scripts/lcb.py pack --target opencode --format dir --output /tmp/lcb-oc --allow-unverified
 ```
 
 Global flags `--repo <path>` and `--pretty` work both before and after any subcommand.

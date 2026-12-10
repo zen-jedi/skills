@@ -9,11 +9,13 @@ import json
 import re
 import shutil
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+from . import ground_links
 from .git_ops import (
     EXIT_CLI_ERROR,
     EXIT_MISSING_BINARY,
@@ -274,6 +276,9 @@ def _extract_python_symbols(text: str, filename: str = "<string>") -> tuple[dict
     symbols: dict[str, SymbolEntry] = {}
     import_lines: dict[str, int] = {}
     dunder_all: list[str] | None = None
+    # A package `__init__.py` re-exports what it imports relatively (`from .store import Foo`), unless `__all__`.
+    is_init = Path(filename).name == "__init__.py"
+    init_reexports: list[tuple[str, int, int]] = []
 
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -321,12 +326,19 @@ def _extract_python_symbols(text: str, filename: str = "<string>") -> tuple[dict
                     continue
                 bound = alias.asname or alias.name
                 import_lines.setdefault(bound, node.lineno)
+                if is_init and node.level >= 1 and not bound.startswith("_"):
+                    init_reexports.append((bound, node.lineno, node.end_lineno or node.lineno))
                 if alias.asname and alias.asname == alias.name:
                     symbols.setdefault(bound, SymbolEntry(bound, "reexport", node.lineno, node.end_lineno or node.lineno, exported=False))
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 bound = alias.asname or alias.name.split(".")[0]
                 import_lines.setdefault(bound, node.lineno)
+
+    if dunder_all is None:
+        for name, line, end_line in init_reexports:
+            entry = symbols.setdefault(name, SymbolEntry(name, "reexport", line, end_line, exported=True))
+            symbols[name] = SymbolEntry(name, entry.kind, entry.line, entry.end_line, exported=True)
 
     exports: set[str] = set()
     if dunder_all is not None:
@@ -1717,14 +1729,30 @@ def _extract_regex_fallback_symbols(text: str) -> dict[str, SymbolEntry]:
     return symbols
 
 
-def _extract_symbols_for_text(path: Path, text: str) -> tuple[dict[str, SymbolEntry], set[str], str, str | None]:
-    """Dispatch symbol extraction based on file extension."""
+def _extract_symbols_for_text(
+    path: Path, text: str, read: Callable[[str], str | None] | None = None, rel_path: str | None = None
+) -> tuple[dict[str, SymbolEntry], set[str], str, str | None]:
+    """Dispatch symbol extraction based on file extension.
+
+    With `read` (repo-relative path -> text or None) and `rel_path`, a TS file's relative
+    `export * from './x'` adds the exports of `./x` one hop deep (P11.U2).
+    """
     ext = path.suffix.lower()
     if ext in PY_EXTENSIONS:
         syms, exps, err = _extract_python_symbols(text, filename=str(path))
         return syms, exps, "ast", err
     if ext in TS_EXTENSIONS:
         syms, exps = _extract_ts_symbols(text, is_tsx=(ext in TSX_EXTENSIONS))
+        if read is not None and rel_path is not None:
+            for line, target_rel, target_text in ground_links.ts_star_targets(rel_path, text, read):
+                t_ext = Path(target_rel).suffix.lower()
+                if t_ext not in TS_EXTENSIONS:
+                    continue
+                _t_syms, t_exps = _extract_ts_symbols(target_text, is_tsx=(t_ext in TSX_EXTENSIONS))
+                for name in sorted(t_exps):
+                    if name not in syms and "." not in name and name != "default":
+                        syms[name] = SymbolEntry(name, "star_reexport", line, line, exported=True)
+                        exps.add(name)
         return syms, exps, "ts_lexer", None
     if ext in MD_EXTENSIONS:
         syms, anchors = _extract_markdown_headings(text)
@@ -1768,6 +1796,7 @@ def _ground_citation_against_text(
     text: str,
     spec: str | None,
     anchor: str | None,
+    read: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
     lines = text.splitlines()
     total_lines = len(lines)
@@ -1798,6 +1827,21 @@ def _ground_citation_against_text(
                 "end_line": None,
                 "reason": "empty_symbol_spec",
             }
+        if (items := ground_links.parse_line_list(spec)) is not None:
+            start_l = min(min(item) for item in items)
+            end_l = max(max(item) for item in items)
+            bad = any(a < 1 or b < a or b > total_lines for a, b in items)
+            return {
+                "target": raw_target,
+                "exists": not bad,
+                "kind": "line_list",
+                "method": "line_bounds",
+                "path": rel_path,
+                "symbol": None,
+                "line": start_l,
+                "end_line": end_l,
+                "reason": f"line_out_of_bounds (1..{total_lines})" if bad else None,
+            }
         if m := _LINE_RANGE_RE.match(spec):
             start_l = int(m.group(1))
             end_l = int(m.group(2)) if m.group(2) is not None else start_l
@@ -1826,7 +1870,7 @@ def _ground_citation_against_text(
                 "reason": None,
             }
 
-        symbols, _, method, parse_err = _extract_symbols_for_text(path_obj, text)
+        symbols, _, method, parse_err = _extract_symbols_for_text(path_obj, text, read, rel_path)
         if parse_err is not None:
             return {
                 "target": raw_target,
@@ -1985,6 +2029,7 @@ def _ground_citation(root: Path, raw_target: str) -> tuple[dict[str, Any], Path 
         text=text,
         spec=spec,
         anchor=anchor,
+        read=lambda rel: _read_target_text(root, rel, None),
     )
     return result, resolved
 
@@ -2272,7 +2317,9 @@ def _check_diff_drift(
         base_text = _git_show_text(root, base_sha, old_lookup)
         if base_text is None:
             continue
-        base_syms, base_exports, _, base_err = _extract_symbols_for_text(Path(old_lookup), base_text)
+        base_syms, base_exports, _, base_err = _extract_symbols_for_text(
+            Path(old_lookup), base_text, lambda rel: _git_show_text(root, base_sha, rel), old_lookup
+        )
         if base_err is not None:
             continue
 
@@ -2280,7 +2327,9 @@ def _check_diff_drift(
         if target_text is None:
             target_exports: set[str] = set()
         else:
-            _, target_exports, _, target_err = _extract_symbols_for_text(Path(relpath), target_text)
+            _, target_exports, _, target_err = _extract_symbols_for_text(
+                Path(relpath), target_text, lambda rel: _read_target_text(root, rel, head_sha), relpath
+            )
             if target_err is not None:
                 continue
 
@@ -2355,6 +2404,7 @@ def _check_diff_drift(
                 text=matched_text,
                 spec=spec,
                 anchor=anchor,
+                read=_get_target,
             )
             if not res["exists"]:
                 stale_mentions.append({
@@ -2460,42 +2510,8 @@ def _check_diff_drift(
 
 
 def _extract_markdown_links(doc_text: str) -> list[tuple[int, str]]:
-    """Extract inline `[label](target)` targets outside fenced code blocks and inline code."""
-    links: list[tuple[int, str]] = []
-    inline_code_re = re.compile(r"`[^`\n]+`")
-    link_re = re.compile(r"(?<!!)\[[^\]\n]*\]\(([^)\n]+)\)")
-
-    in_fence = False
-    fence_marker = ""
-    for line_no, raw_line in enumerate(doc_text.splitlines(), start=1):
-        if fm := _FENCE_RE.match(raw_line):
-            marker = fm.group(1)
-            if not in_fence:
-                in_fence = True
-                fence_marker = marker[0] * len(marker)
-            elif raw_line.lstrip().startswith(fence_marker):
-                in_fence = False
-                fence_marker = ""
-            continue
-        if in_fence:
-            continue
-
-        scrubbed = inline_code_re.sub(lambda m: " " * len(m.group(0)), raw_line)
-        for m in link_re.finditer(scrubbed):
-            raw_dest = m.group(1).strip()
-            if raw_dest.startswith("<"):
-                close = raw_dest.find(">")
-                if close != -1:
-                    raw_dest = raw_dest[1:close].strip()
-            else:
-                # Strip optional Markdown title (`path "title"` or `path 'title'`)
-                raw_dest = raw_dest.split()[0] if raw_dest else ""
-            if not raw_dest:
-                continue
-            if _URL_SCHEME_RE.match(raw_dest):
-                continue
-            links.append((line_no, raw_dest))
-    return links
+    """Inline (balanced parentheses) and reference-style link targets; see `ground_links`."""
+    return ground_links.extract_markdown_links(doc_text)
 
 
 def _check_single_link(

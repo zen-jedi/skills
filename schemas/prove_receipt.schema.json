@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lcb.local/schemas/prove_receipt.schema.json",
+  "title": "lcb prove-test receipt",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "verdict", "reason", "tree_hash", "head_sha", "base_ref", "base_sha", "base_tree",
+               "tests", "cmd", "runner", "non_test_paths", "base", "candidate", "started_at", "finished_at"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "verdict": {"enum": ["PROVEN", "UNPROVEN"]},
+    "reason": {
+      "enum": [null, "no_non_test_change", "candidate_failed", "candidate_no_tests", "test_not_executed",
+               "base_passed", "base_import_error", "base_syntax_error", "base_no_tests", "base_test_error",
+               "base_failure_outside_tests"]
+    },
+    "tree_hash": {"$ref": "#/$defs/oid"},
+    "head_sha": {"anyOf": [{"$ref": "#/$defs/oid"}, {"type": "null"}]},
+    "base_ref": {"type": "string", "minLength": 1},
+    "base_sha": {"$ref": "#/$defs/oid"},
+    "base_tree": {"anyOf": [{"$ref": "#/$defs/oid"}, {"type": "null"}]},
+    "tests": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+    "cmd": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+    "runner": {"enum": ["pytest", "unittest"]},
+    "non_test_paths": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "base": {"anyOf": [{"$ref": "#/$defs/run"}, {"type": "null"}]},
+    "candidate": {"anyOf": [{"$ref": "#/$defs/run"}, {"type": "null"}]},
+    "started_at": {"type": "string", "minLength": 1},
+    "finished_at": {"type": "string", "minLength": 1}
+  },
+  "allOf": [
+    {"if": {"properties": {"verdict": {"const": "PROVEN"}}},
+     "then": {"properties": {"reason": {"const": null}, "base": {"$ref": "#/$defs/run"},
+                             "candidate": {"$ref": "#/$defs/run"}}}},
+    {"if": {"properties": {"verdict": {"const": "UNPROVEN"}}},
+     "then": {"properties": {"reason": {"type": "string"}}}}
+  ],
+  "$defs": {
+    "oid": {"type": "string", "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"},
+    "count": {"type": "integer", "minimum": 0},
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["exit_code", "tests_executed", "failures", "errors", "failed_tests", "executed_per_test",
+                   "classification"],
+      "properties": {
+        "exit_code": {"type": "integer"},
+        "tests_executed": {"$ref": "#/$defs/count"},
+        "failures": {"$ref": "#/$defs/count"},
+        "errors": {"$ref": "#/$defs/count"},
+        "failed_tests": {"type": "array", "items": {"type": "string"}},
+        "executed_per_test": {"type": "object", "additionalProperties": {"$ref": "#/$defs/count"}},
+        "classification": {
+          "enum": ["assertion_failure", "passed", "import_error", "syntax_error", "no_tests", "test_error",
+                   "failure_outside_tests", "failed", "test_not_executed"]
+        },
+        "report_error": {"type": ["string", "null"]},
+        "output_tail": {"type": "string"}
+      }
+    }
+  }
+}

@@ -9,7 +9,6 @@ import json
 import os
 import re
 import secrets
-import shlex
 import stat
 import subprocess
 import sys
@@ -59,11 +58,11 @@ from .git_ops import (
 )
 from .junit import (
     JUnitReportError,
+    executed_cases,
     executed_tests,
     fresh_report_path,
     is_pytest_command,
     is_unittest_command,
-    report_args,
     unittest_tests_ran,
     with_pytest_flags,
 )
@@ -82,6 +81,9 @@ from .sandbox import (
     require_safe_git_config,
     set_hint_root,
 )
+from .scope_rules import commands_match as _commands_match  # noqa: F401  (goldfish imports it from here)
+from .scope_rules import executed_test_files, oracle_problem, verify_report_args
+from .scope_rules import validate_scope as _validate_scope
 from .shell_guard import (
     _NEXT_LCB_STATE,
     _check_run_command,
@@ -128,7 +130,6 @@ _PATH_ARG_KEYS = ("Path", "path", "file_path", "filePath", "notebook_path", "Tar
 _APPLY_PATCH_TEXT_KEYS = ("patchText", "patch", "input", "diff", "patch_text", "raw_patch")
 _APPLY_PATCH_HEADER_RE = re.compile(r"^\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to):\s*(.+?)\s*$")
 _UNIFIED_DIFF_HEADER_RE = re.compile(r"^(?:\+\+\+|---)\s+(.+?)\s*$")
-_REQUIRED_SCOPE_KEYS = ("lane", "allowed_paths", "locked_test_paths", "max_nontest_files", "base_ref")
 _PROJECT_MEMORY_ROOTS = (
     (".zcode", "cli", "memories", "projects"),
     (".zcode", "memories", "projects"),
@@ -223,30 +224,6 @@ def _load_and_validate_scope(scope_path: Path) -> dict[str, Any]:
         label="scope.json",
     )
     return _validate_scope(scope)
-
-
-def _validate_scope(scope: dict[str, Any]) -> dict[str, Any]:
-    missing = [k for k in _REQUIRED_SCOPE_KEYS if k not in scope]
-    if missing:
-        raise LcbError(
-            f"Invalid scope.json missing required keys: {', '.join(missing)}",
-            EXIT_CLI_ERROR,
-            code="invalid_scope",
-            details={"missing": missing},
-        )
-    if not isinstance(scope["allowed_paths"], list) or not isinstance(scope["locked_test_paths"], list):
-        raise LcbError(
-            "Invalid scope.json: allowed_paths and locked_test_paths must be lists",
-            EXIT_CLI_ERROR,
-            code="invalid_scope",
-        )
-    if not isinstance(scope["max_nontest_files"], int) or isinstance(scope["max_nontest_files"], bool):
-        raise LcbError(
-            "Invalid scope.json: max_nontest_files must be an integer",
-            EXIT_CLI_ERROR,
-            code="invalid_scope",
-        )
-    return scope
 
 
 def _active_guard_scope(root: Path, scope_path: Path) -> dict[str, Any] | None:
@@ -353,31 +330,11 @@ def _collect_diff_changes(root: Path, ref_spec: str | None) -> set[str]:
     return _git_nul_paths(root, ["diff", "--no-renames", "--name-only", "-z", f"{ref_spec}..HEAD"])
 
 
-def _commands_match(receipt_cmd: Any, scope_cmd: str | None) -> bool:
-    if not scope_cmd or not scope_cmd.strip():
-        return True
-    expected = scope_cmd.strip()
-    if isinstance(receipt_cmd, str):
-        return receipt_cmd.strip() == expected
-    if isinstance(receipt_cmd, list):
-        cmd_strs = [str(x) for x in receipt_cmd]
-        if " ".join(cmd_strs).strip() == expected:
-            return True
-        try:
-            if cmd_strs == shlex.split(expected):
-                return True
-        except ValueError:
-            pass
-        if len(cmd_strs) == 3 and cmd_strs[0] in ("sh", "bash") and cmd_strs[1] == "-c":
-            return cmd_strs[2].strip() == expected
-    return False
-
-
 def _check_verify_receipt(
     root: Path,
     receipt_path: Path,
     current_tree_hash: str,
-    scope_cmd: str | None,
+    scope: dict[str, Any],
 ) -> tuple[bool, str | None]:
     """Return (verify_fresh, failure_reason_or_none)."""
     if not receipt_path.is_file():
@@ -405,8 +362,9 @@ def _check_verify_receipt(
     if rec_hash != current_tree_hash:
         return False, f"Stale verification receipt: tree_hash {rec_hash} != current {current_tree_hash}"
 
-    if not _commands_match(receipt.get("cmd"), scope_cmd):
-        return False, f"Verification receipt cmd {receipt.get('cmd')!r} does not match scope.verification_cmd {scope_cmd!r}"
+    problem = oracle_problem(root, receipt, scope)
+    if problem is not None:
+        return False, problem
 
     return True, None
 
@@ -461,7 +419,7 @@ def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
             details={"ref": args.ref},
         )
 
-    if read_policy_at(root, policy_ref(scope)) is not None:
+    if is_active_scope or read_policy_at(root, policy_ref(scope)) is not None:  # D1: any active scope
         moved = _locked_files_changed_between(root, scope, sha)
         if moved is None or moved:
             reason = (
@@ -651,15 +609,15 @@ def run_verification(
 
     # pytest: count executed tests from a JUnit report lcb owns, never from stdout (test code controls it).
     is_pytest = is_pytest_command(cmd_list)
-    tests_executed: int | None = None
-    report_error: str | None = None
+    tests_executed, report_error, executed_files = None, None, None
     # Every runner gets a fresh bytecode directory outside the tree; only pytest also gets a report directory.
     caches = nullcontext(host_verify.NS_PYCACHE) if isolated else _fresh_pycache(root, run_env)
     reports = (host_verify.unlinked_report() if isolated else fresh_report_path(root)) if is_pytest else nullcontext()
     replay: argparse.Namespace | None = None  # lcb's own `review check`: re-read, never run
     with caches as pycache, reports as report:
         run_argv = _pycache_argv(
-            with_pytest_flags(cmd_list, report_args(report)) if report is not None else cmd_list, pycache
+            with_pytest_flags(cmd_list, verify_report_args(report, root)) if report is not None else cmd_list,
+            pycache,
         )
         launch: dict[str, Any] = {"env": run_env, "input": reply}
         if isolated:
@@ -686,6 +644,7 @@ def run_verification(
         if report is not None:
             try:
                 tests_executed = executed_tests(report)
+                executed_files = executed_test_files(root, executed_cases(report))
             except JUnitReportError as exc:
                 report_error = str(exc)
     # unittest: its own summary lines, a best-effort check that only fails runs closed; the run controls its
@@ -737,6 +696,7 @@ def run_verification(
         "finished_at": finished_at,
         "duration_ms": duration_ms,
         "tests_executed": tests_executed,
+        "executed_test_files": executed_files,
         "test_report_error": report_error,
         "env_removed": env_removed,
         "output_tail": output_tail,
@@ -994,7 +954,7 @@ def _evaluate_guard(
         root,
         receipt_file,
         current_tree_hash,
-        scope.get("verification_cmd"),
+        scope,
     )
     if not no_require_verify and not verify_fresh:
         violations.append(

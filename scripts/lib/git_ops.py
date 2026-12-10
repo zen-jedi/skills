@@ -40,7 +40,10 @@ EXIT_POLICY_FAIL = int(ExitCode.POLICY_FAIL)
 EXIT_STOP_FOR_HUMAN = int(ExitCode.STOP_FOR_HUMAN)
 EXIT_MISSING_BINARY = int(ExitCode.MISSING_BINARY)
 
-_TEST_DIR_SEGMENTS = frozenset({"tests", "__tests__"})
+_TEST_DIR_SEGMENTS = frozenset({"tests", "__tests__", "__mocks__"})
+# `test/` and `spec/` hold tests only at a test root: the first path segment (`test/`, `spec/`) or right
+# under `src/` (`src/test/java/`), so `src/commands/test/run.ts` stays a source file.
+_TEST_ROOT_SEGMENTS = frozenset({"test", "spec"})
 # Directories that test and lint tools fill on every run. Untracked files inside them are not part of
 # the change: `verify` does not count them as tree mutation and the guard does not count them as edits.
 TOOL_CACHE_DIRS = frozenset({"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"})
@@ -783,10 +786,10 @@ def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
 
         git_env = {"GIT_INDEX_FILE": str(temp_index)}
         add_args = ["add", "-A", "--", "."]
-        # Git rejects `add` when any pathspec (even an exclude) names an ignored
-        # path. An ignored `.lcb` is already skipped by `add -A`, so the exclude
-        # is only needed when `.lcb` is not ignored.
-        if exclude_lcb and run_git(root, ["check-ignore", "-q", ".lcb"]).returncode != 0:
+        # Git rejects `add` when any pathspec (even an exclude) names an ignored path, and an ignored `.lcb` is
+        # already skipped by `add -A`. `--no-index` asks the ignore rules only: a `.lcb` committed once and
+        # ignored later counts as ignored, so it gets no exclude (`rm --cached` below drops what `add` staged).
+        if exclude_lcb and run_git(root, ["check-ignore", "--no-index", "-q", ".lcb"]).returncode != 0:
             add_args.append(":!.lcb")
         # Untracked files are listed against the real index, before `add` stages them.
         untracked = [
@@ -845,9 +848,14 @@ def is_test_path(relpath: str | Path) -> bool:
     parts = posix.parts
     if any(part in _TEST_DIR_SEGMENTS for part in parts[:-1]):
         return True
+    dirs = parts[:-1]
+    if dirs and dirs[0] in _TEST_ROOT_SEGMENTS:
+        return True
+    if any(seg in _TEST_ROOT_SEGMENTS and dirs[i - 1] == "src" for i, seg in enumerate(dirs) if i > 0):
+        return True
 
     name = posix.name.lower()
-    if fnmatch(name, "*.spec.*") or fnmatch(name, "*.test.*"):
+    if fnmatch(name, "*.spec.*") or fnmatch(name, "*.test.*") or fnmatch(name, "*.type-test.*"):
         return True
     if fnmatch(name, "test_*.py") or fnmatch(name, "*_test.*"):
         return True

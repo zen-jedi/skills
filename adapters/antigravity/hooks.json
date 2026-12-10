@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ./scripts/lcb.py guard --mode hook-pretool",
+            "command": "o=; m='LCB guard not found: LCB_ROOT is unset and the workspace has no ./scripts/lcb.py.'; if [ -n \"${LCB_ROOT:-}\" ]; then m='LCB_ROOT is set but is not an absolute path holding scripts/lcb.py.'; case \"$LCB_ROOT\" in /*) if [ -f \"$LCB_ROOT/scripts/lcb.py\" ]; then m='LCB guard under LCB_ROOT printed no decision: python3 is missing or lcb.py crashed.'; o=$(python3 \"$LCB_ROOT/scripts/lcb.py\" guard --mode hook-pretool); fi;; esac; elif [ -f ./scripts/lcb.py ]; then m='LCB guard at ./scripts/lcb.py printed no decision: python3 is missing or lcb.py crashed.'; o=$(python3 ./scripts/lcb.py guard --mode hook-pretool); fi; if [ -n \"$o\" ]; then printf '%s\\n' \"$o\"; else printf '{\"decision\": \"deny\", \"reason\": \"%s Next: set LCB_ROOT to the absolute path of the unpacked lcb bundle (the directory holding scripts/lcb.py), check that python3 is on PATH, and retry.\"}\\n' \"$m\"; fi",
             "timeout": 15
           }
         ]
@@ -15,7 +15,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "python3 ./scripts/lcb.py guard --mode hook-stop",
+        "command": "o=; m='LCB guard not found: LCB_ROOT is unset and the workspace has no ./scripts/lcb.py.'; if [ -n \"${LCB_ROOT:-}\" ]; then m='LCB_ROOT is set but is not an absolute path holding scripts/lcb.py.'; case \"$LCB_ROOT\" in /*) if [ -f \"$LCB_ROOT/scripts/lcb.py\" ]; then m='LCB guard under LCB_ROOT printed no decision: python3 is missing or lcb.py crashed.'; o=$(python3 \"$LCB_ROOT/scripts/lcb.py\" guard --mode hook-stop); fi;; esac; elif [ -f ./scripts/lcb.py ]; then m='LCB guard at ./scripts/lcb.py printed no decision: python3 is missing or lcb.py crashed.'; o=$(python3 ./scripts/lcb.py guard --mode hook-stop); fi; if [ -n \"$o\" ]; then printf '%s\\n' \"$o\"; else printf '{\"decision\": \"continue\", \"reason\": \"%s Next: set LCB_ROOT to the absolute path of the unpacked lcb bundle (the directory holding scripts/lcb.py), check that python3 is on PATH, and retry.\"}\\n' \"$m\"; fi",
         "timeout": 15
       }
     ]

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import ast
+import functools
 import json
 import os
 import re
 import shutil
 import stat
+import warnings
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -136,7 +138,22 @@ def _is_source_churn_file(relpath: str) -> bool:
     return True
 
 
-def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+def _glob_class(members: str) -> str:
+    """Regex body of a glob class: every member escaped, `-` raw only between two members (a range)."""
+    out: list[str] = []
+    i = 0
+    while i < len(members):
+        out.append(re.escape(members[i]))
+        if i + 2 < len(members) and members[i + 1] == "-":
+            out.append("-" + re.escape(members[i + 2]))
+            i += 3
+        else:
+            i += 1
+    return "".join(out)
+
+
+@functools.lru_cache(maxsize=512)
+def _glob_to_regex(pattern: str, legacy: bool = False) -> re.Pattern[str]:
     norm = _normalize_rel(pattern)
     if pattern.replace("\\", "/").endswith("/"):
         norm = f"{norm}/**" if norm else "**"
@@ -160,7 +177,8 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
             parts.append("[^/]*")
         elif ch == "?":
             parts.append("[^/]")
-        elif ch == "[":
+        elif ch == "[" and legacy:
+            # The class-only translation before P11.U2, kept so a pattern never matches less than it did.
             end = norm.find("]", i + 1)
             if end == -1:
                 parts.append(re.escape(ch))
@@ -170,6 +188,21 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
                     body = "^" + body[1:]
                 parts.append(f"[{body}]")
                 i = end
+        elif ch == "[":
+            end = norm.find("]", i + 1)
+            body = norm[i + 1 : end] if end != -1 else ""
+            negate = body[:1] in ("!", "^")
+            members = body[1:] if negate else body
+            if not members:
+                # An unclosed `[`, or `[]`, `[!]`, `[^]` with no class member, is literal text.
+                stop = i if end == -1 else end
+                parts.append(re.escape(norm[i : stop + 1]))
+                i = stop
+            else:
+                # A bracket expression matches one character of its class, or its own literal text
+                # (`app/users/[id]/page.tsx` names a Next.js dynamic segment).
+                parts.append(f"(?:{re.escape(norm[i : end + 1])}|[{'^' if negate else ''}{_glob_class(members)}])")
+                i = end
         else:
             parts.append(re.escape(ch))
         i += 1
@@ -177,14 +210,31 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
     return re.compile("".join(parts))
 
 
+@functools.lru_cache(maxsize=512)
+def _legacy_glob_regex(pattern: str) -> re.Pattern[str] | None:
+    """The pre-P11.U2 translation of a bracket pattern, or None where it did not compile."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        try:
+            return _glob_to_regex(pattern, legacy=True)
+        except re.error:
+            return None
+
+
 def _matches_glob(relpath: str, pattern: str) -> bool:
     norm_path = _normalize_rel(relpath)
     norm_pat = _normalize_rel(pattern)
     if not norm_pat:
         return False
+    if norm_path == norm_pat:
+        return True
     if not any(ch in norm_pat for ch in "*?[") and not pattern.replace("\\", "/").endswith("/"):
         return norm_path == norm_pat or norm_path.startswith(f"{norm_pat}/")
-    return bool(_glob_to_regex(pattern).match(norm_path))
+    if _glob_to_regex(pattern).match(norm_path):
+        return True
+    # A protected, locked or allowed bracket pattern never covers less than before P11.U2.
+    legacy = _legacy_glob_regex(pattern) if "[" in norm_pat else None
+    return bool(legacy and legacy.match(norm_path))
 
 
 def _list_repo_and_untracked_files(
@@ -338,7 +388,7 @@ def _resolve_targets(
 
     repo_file_set = set(repo_files)
     for raw in raw_targets:
-        has_glob = any(ch in raw for ch in "*?[")
+        has_glob = any(ch in raw for ch in "*?[") and _normalize_rel(raw) not in repo_file_set
         if has_glob:
             prefix = raw.split("*", 1)[0].split("?", 1)[0].split("[", 1)[0].rstrip("/\\")
             if prefix:
@@ -1181,9 +1231,14 @@ def _analyze_packages_and_imports(
     ext_importers_by_pkg: dict[str, set[str]] = defaultdict(set)
     single_target_pkg = target_packages[0] if len(target_packages) == 1 else None
 
+    # Same-package importers of a target (non-test files): the single-package public seam (P11.U2).
+    internal_importers: dict[str, set[str]] = defaultdict(set)
+
     def _record_imports(src_file: str, src_pkg: str, imports: list[tuple[str, str, str | None]]) -> None:
         for spec, dst_pkg, dst_file in imports:
             if dst_pkg == src_pkg:
+                if dst_file in target_set and dst_file != src_file and not is_test_path(src_file):
+                    internal_importers[dst_file].add(src_file)
                 continue
             if src_file in target_set or (dst_file is not None and dst_file in target_set):
                 cross_package_imports.append(
@@ -1229,8 +1284,6 @@ def _analyze_packages_and_imports(
             if src_file in full_parse_files or src_file not in code_file_set:
                 continue
             src_pkg = file_pkg[src_file]
-            if single_target_pkg is not None and src_pkg == single_target_pkg:
-                continue
             suffix = PurePosixPath(src_file).suffix.lower()
             if suffix in _TS_JS_EXTS:
                 imports = _extract_ts_imports_from_lines(
@@ -1244,6 +1297,7 @@ def _analyze_packages_and_imports(
 
     entrypoint_details: dict[str, dict[str, Any]] = {}
     max_external_packages = 0
+    max_internal_importers = 0
     all_external_pkgs: set[str] = set()
 
     for t in target_files:
@@ -1253,18 +1307,25 @@ def _analyze_packages_and_imports(
         if is_declared_ep:
             direct_ext |= ext_importers_by_pkg.get(t_pkg, set())
         direct_ext.discard(t_pkg)
-        if is_declared_ep or direct_ext:
+        internal = sorted(internal_importers.get(t, set()))
+        max_internal_importers = max(max_internal_importers, len(internal))
+        internal_seam = len(internal) >= INTERNAL_FAN_IN_SEAM_MIN
+        if is_declared_ep or direct_ext or internal_seam:
             sorted_ext = sorted(direct_ext)
             entrypoint_details[t] = {
-                "is_entrypoint": is_declared_ep or len(direct_ext) > 0,
+                "is_entrypoint": is_declared_ep or len(direct_ext) > 0 or internal_seam,
                 "external_packages": sorted_ext,
                 "external_package_count": len(sorted_ext),
             }
+            if internal_seam:
+                entrypoint_details[t]["internal_importers"] = internal
+                entrypoint_details[t]["internal_importer_count"] = len(internal)
             max_external_packages = max(max_external_packages, len(sorted_ext))
             all_external_pkgs |= direct_ext
 
     fan_in_summary: dict[str, Any] = {
         "max_external_packages": max_external_packages,
+        "max_internal_importers": max_internal_importers,
         "external_packages": sorted(all_external_pkgs),
         "per_target": entrypoint_details,
     }
@@ -1422,6 +1483,8 @@ SCOPE_REL = ".lcb/scope.json"
 DEFAULT_MAX_NONTEST_FILES = 10
 PLAN_LANE_MIN_FILES = 2
 PLAN_LANE_MAX_FILES = 3
+# Distinct non-test modules of the same package importing a target that make it a public seam (P11.U2).
+INTERNAL_FAN_IN_SEAM_MIN = 5
 # Lanes whose active scope may be narrowed or released on a clean tree; any other lane value is locked.
 RELEASABLE_LANES = frozenset({"direct", "plan", "wave"})
 _GLOB_CHARS = "*?["
@@ -1731,54 +1794,10 @@ def clear_scope_record(root: Path) -> None:
 
 
 def _guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[str, Any] | None:
-    """The active scope a writing triage must not lift or widen, or None (no scope, or no policy).
+    """The active scope a writing triage must not lift or widen (`scope_rules.guarded_active_scope`)."""
+    from .scope_rules import guarded_active_scope  # local import: scope_rules reads triage's helpers
 
-    The policy is read from the scope's base_ref (HEAD when the scope is unreadable). Without a
-    policy the repo runs in legacy mode and re-triage may rewrite the scope as before. A well-formed
-    `stop_for_human` scope is returned (not locked) only to a triage that carries `--approval`; the
-    caller must verify that the approval is for that scope's own request before writing.
-    """
-    from .policy import policy_ref, read_policy_at  # local import: policy imports this module
-
-    scope = read_active_scope(root)
-    if scope is None or read_policy_at(root, policy_ref(scope or None)) is None:
-        return None
-    lane = scope.get("lane")
-    allowed = scope.get("allowed_paths")
-    locked = scope.get("locked_test_paths")
-    cap = scope.get("max_nontest_files")
-    cmd = scope.get("verification_cmd")
-    well_formed = (
-        isinstance(allowed, list)
-        and all(isinstance(p, str) for p in allowed)
-        and isinstance(locked, list)
-        and all(isinstance(p, str) for p in locked)
-        and isinstance(cap, int)
-        and not isinstance(cap, bool)
-        and (cmd is None or isinstance(cmd, str))
-    )
-    if approval_given and lane == "stop_for_human" and well_formed:
-        return scope
-    if lane not in RELEASABLE_LANES or not well_formed:
-        tampered = scope.get("tampered")
-        if isinstance(tampered, str):
-            raise LcbError(
-                f"The active scope is locked: {tampered}, so it stopped for a human; re-running triage cannot "
-                f"lift it. Next: {tamper_next_step(scope)}",
-                EXIT_POLICY_FAIL,
-                code="scope_locked",
-                details={"lane": lane, "scope_path": SCOPE_REL, "tampered": tampered},
-            )
-        raise LcbError(
-            f"The active scope ({SCOPE_REL}, lane {lane!r}) is locked; re-running triage cannot lift it. "
-            "Next: a human signs the approval_request from `scope show` (`git tag -s -m "
-            "\"lcb-approve <id>\" <tag>`), then run `triage --approval <tag>` with the same targets and options, "
-            "so the same stop criteria fire.",
-            EXIT_POLICY_FAIL,
-            code="scope_locked",
-            details={"lane": lane, "scope_path": SCOPE_REL},
-        )
-    return scope
+    return guarded_active_scope(root, approval_given=approval_given)
 
 
 def _widening_patterns(root: Path, current: list[str], new: list[str], targets: list[str]) -> list[str]:
@@ -1987,7 +2006,12 @@ def _handle_triage(args: argparse.Namespace) -> int:
 
     # 5. public_api_or_migration_seam (hard stop -> exit 4 unless --allow-public-api)
     touches_migration = any(_is_migration_path(t) for t in target_files)
-    high_fan_in = int(fan_in["max_external_packages"]) >= 2
+    high_fan_in = (
+        int(fan_in["max_external_packages"]) >= 2
+        or (len(packages) == 1 and int(fan_in.get("max_internal_importers", 0)) >= INTERNAL_FAN_IN_SEAM_MIN)
+    )
+    # One-way door: a public seam or migration needs Expand -> Migrate -> Contract, approved or not.
+    door_kind = "one_way" if (touches_migration or high_fan_in) else "two_way"
     if (touches_migration or high_fan_in) and not allow_public_api:
         stop_criteria.append("public_api_or_migration_seam")
         hard_stop = True
@@ -2031,6 +2055,11 @@ def _handle_triage(args: argparse.Namespace) -> int:
     else:
         lane = "direct"
     plan_required, next_steps = _lane_guidance(lane, verification_cmd=verification_cmd, root=root)
+    if door_kind == "one_way":
+        next_steps.append(
+            "One-way door (public seam or migration): change it in three releasable steps, Expand (add the new "
+            "shape beside the old), Migrate (move every caller and the data), then Contract (remove the old shape)."
+        )
 
     # Build allowed_paths for scope.json.
     if lane == "stop_for_human":
@@ -2121,6 +2150,7 @@ def _handle_triage(args: argparse.Namespace) -> int:
         "planned_targets": sorted(planned_targets),
         "base_ref": scope_base_ref,
         "lane": lane,
+        "door_kind": door_kind,
         "plan_required": plan_required,
         "next_steps": next_steps,
         "raw_churn": raw_churn,

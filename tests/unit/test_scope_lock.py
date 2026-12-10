@@ -125,12 +125,16 @@ def test_release_sees_edits_hidden_by_update_index(tmp_path: Path, run_lcb: Runn
         _write_scope(repo, allowed=["src/**"])
 
 
-def test_legacy_repo_retriage_may_still_widen_and_lift(tmp_path: Path, run_lcb: Runner) -> None:
+def test_legacy_repo_retriage_is_locked_like_a_policy_repo(tmp_path: Path, run_lcb: Runner) -> None:
+    """D1 (P11.U1): an active scope locks re-triage without a policy too."""
     repo = _repo(tmp_path, policy=False)
     _write_scope(repo, allowed=["src/app.py"])
     rc, out = _triage(run_lcb, repo, ["src/app.py"], "--allowed-paths", "**")
-    assert rc == EXIT_OK, out
+    assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "scope_widening_blocked"), out
     _write_scope(repo, allowed=[], lane="stop_for_human")
+    rc, out = _triage(run_lcb, repo, ["src/app.py"], "--allowed-paths", "**")
+    assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "scope_locked"), out
+    (repo / SCOPE).unlink()  # without a policy a human ends the stop by deleting the scope
     rc, out = _triage(run_lcb, repo, ["src/app.py"], "--allowed-paths", "**")
     assert rc == EXIT_OK, out
 

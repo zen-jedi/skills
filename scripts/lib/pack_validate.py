@@ -1,0 +1,235 @@
+"""Skill frontmatter rules shared by `validate` and `pack` (Python 3 stdlib only).
+
+Agent Skills names (`KEBAB_RE`), the strict description window (`DESC_STRICT_LEN`), the description phrasing
+rules and the minimal YAML frontmatter parser live here so `pack.py` keeps only repository and bundle checks.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+KEBAB_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_KEBAB_RE = KEBAB_RE
+_MAX_SKILL_NAME_LEN = 64
+DESC_STRICT_LEN = 245  # the ZCode skill-listing window
+_DESC_STRICT_LEN = DESC_STRICT_LEN
+_DESC_HARD_LEN = 1024
+_BODY_MAX_BYTES = 24_000
+_WORD_TARGET = 400
+_WORD_STRICT_MAX = 450
+
+_FIRST_PERSON_RE = re.compile(
+    r"\b(?:i|i'm|i've|i'll|i'd|me|my|mine|myself|we|we're|we've|we'll|we'd|us|our|ours|ourselves)\b",
+    re.IGNORECASE,
+)
+_WORKFLOW_LEAK_RE = re.compile(
+    r"(?:"
+    r"\bstep\s+\d+\b"
+    r"|\bphase\s+\d+\b"
+    r"|\bworkflow\s*:"
+    r"|(?:^|\s)1\.\s+.*\b2\.\s+"
+    r"|\bthen\s+(?:run|execute|call|edit|commit|write|create|delete|dispatch|invoke|check|verify|apply|output)\b"
+    r"|\bfirst\b[^.]{0,60}\bthen\b"
+    r"|\bfollowed\s+by\b"
+    # "after running X, <verb> ..." is an instruction; "shows up after running benchmarks" is a trigger.
+    # The gap is one sentence, unbounded in length: it stops only at `.`, `!` or `?` followed by whitespace
+    # or the end, except the `.` closing `e.g.` / `i.e.`; `;`, `lcb.py` and `2.4.3` stay inside the sentence.
+    # The three branches never match the same character, and the gap never crosses a later "after running"
+    # (which would match on its own), so the scan stays linear even on a long unpunctuated description.
+    r"|\bafter\s+(?:running|executing|completing)\b"
+    r"(?:(?!\bafter\s+(?:running|executing|completing)\b)(?:[^.!?]|[.!?](?=\S)|\.(?=\s)(?<=\be\.g\.|\bi\.e\.)))*?"
+    r",\s*(?:then\s+)?"
+    r"(?:run|execute|call|edit|commit|write|create|delete|dispatch|invoke|check|verify|apply|output)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _unquote_yaml_scalar(value: str) -> Any:
+    raw = value.strip()
+    if raw == "":
+        return ""
+    if (raw.startswith('"') and raw.endswith('"')) or (raw.startswith("'") and raw.endswith("'")):
+        inner = raw[1:-1]
+        if raw.startswith('"'):
+            inner = inner.replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
+        else:
+            inner = inner.replace("''", "'")
+        return inner
+    # Strip trailing unquoted YAML comment.
+    no_comment = re.split(r"\s+#", raw, maxsplit=1)[0].strip()
+    low = no_comment.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if low in ("null", "~"):
+        return None
+    if no_comment.startswith("[") and no_comment.endswith("]"):
+        inner = no_comment[1:-1].strip()
+        if not inner:
+            return []
+        return [_unquote_yaml_scalar(part) for part in inner.split(",")]
+    if re.fullmatch(r"-?\d+", no_comment):
+        return int(no_comment)
+    return no_comment
+
+
+def _parse_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, int]:
+    """Parse minimal YAML frontmatter from Markdown using stdlib only."""
+    normalized = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    if not lines or lines[0].strip() != "---":
+        return None, normalized, 1
+
+    end_idx: int | None = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() in ("---", "..."):
+            end_idx = idx
+            break
+    if end_idx is None:
+        return None, normalized, 1
+
+    fm_lines = lines[1:end_idx]
+    body = "\n".join(lines[end_idx + 1 :])
+    body_start_line = end_idx + 2
+
+    data: dict[str, Any] = {}
+    i = 0
+    while i < len(fm_lines):
+        line = fm_lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        if line.startswith((" ", "\t")):
+            # Unexpected top-level indentation without parent key
+            return None, body, body_start_line
+        if ":" not in line:
+            return None, body, body_start_line
+
+        key, rest = line.split(":", 1)
+        key = key.strip()
+        if not key:
+            return None, body, body_start_line
+        val_raw = rest.strip()
+
+        if val_raw in (">", ">-", ">+", "|", "|-", "|+"):
+            is_folded = val_raw.startswith(">")
+            chomp = val_raw[1:] if len(val_raw) > 1 else ""
+            block: list[str] = []
+            i += 1
+            base_indent: int | None = None
+            while i < len(fm_lines):
+                nxt = fm_lines[i]
+                if nxt.strip() == "":
+                    block.append("")
+                    i += 1
+                    continue
+                indent = len(nxt) - len(nxt.lstrip(" "))
+                if indent == 0:
+                    break
+                if base_indent is None:
+                    base_indent = indent
+                block.append(nxt[min(indent, base_indent) :])
+                i += 1
+            while block and block[-1] == "":
+                block.pop()
+            if is_folded:
+                paragraphs: list[str] = []
+                cur: list[str] = []
+                for blk_line in block:
+                    if blk_line == "":
+                        if cur:
+                            paragraphs.append(" ".join(cur))
+                            cur = []
+                        paragraphs.append("")
+                    else:
+                        cur.append(blk_line.strip())
+                if cur:
+                    paragraphs.append(" ".join(cur))
+                joined = "\n".join(paragraphs)
+            else:
+                joined = "\n".join(block)
+            if chomp == "+":
+                joined += "\n"
+            data[key] = joined
+            continue
+
+        if val_raw == "":
+            # Nested mapping, block list, or multi-line plain scalar.
+            i += 1
+            items: list[Any] = []
+            mapping: dict[str, Any] = {}
+            plain_parts: list[str] = []
+            kind: str | None = None
+            while i < len(fm_lines):
+                nxt = fm_lines[i]
+                nxt_s = nxt.strip()
+                if nxt_s == "" or nxt_s.startswith("#"):
+                    i += 1
+                    continue
+                if not nxt.startswith((" ", "\t")):
+                    break
+                if nxt_s.startswith("- "):
+                    if kind is None:
+                        kind = "list"
+                    items.append(_unquote_yaml_scalar(nxt_s[2:]))
+                elif ":" in nxt_s and kind in (None, "dict"):
+                    kind = "dict"
+                    sub_k, sub_v = nxt_s.split(":", 1)
+                    mapping[sub_k.strip()] = _unquote_yaml_scalar(sub_v)
+                else:
+                    kind = "scalar"
+                    plain_parts.append(nxt_s)
+                i += 1
+            if kind == "list":
+                data[key] = items
+            elif kind == "dict":
+                data[key] = mapping
+            elif kind == "scalar":
+                data[key] = " ".join(plain_parts)
+            else:
+                data[key] = ""
+            continue
+
+        # Single-line scalar possibly followed by indented plain continuation lines.
+        parts = [val_raw]
+        is_quoted = (val_raw.startswith('"') and val_raw.endswith('"')) or (
+            val_raw.startswith("'") and val_raw.endswith("'")
+        )
+        i += 1
+        if not is_quoted and not (val_raw.startswith("[") and val_raw.endswith("]")):
+            while i < len(fm_lines):
+                nxt = fm_lines[i]
+                nxt_s = nxt.strip()
+                if not nxt.startswith((" ", "\t")):
+                    break
+                if nxt_s == "" or nxt_s.startswith("#") or nxt_s.startswith("- "):
+                    break
+                parts.append(nxt_s)
+                i += 1
+        data[key] = _unquote_yaml_scalar(" ".join(parts))
+
+    return data, body, body_start_line
+
+
+def description_issues(desc: str, *, strict: bool) -> list[tuple[str, str, bool]]:
+    """`(code, message, is_error)` for one non-empty, stripped skill description."""
+    out: list[tuple[str, str, bool]] = []
+    if len(desc) > _DESC_HARD_LEN:
+        out.append(("description_too_long", f"Description length {len(desc)} exceeds hard limit {_DESC_HARD_LEN}", True))
+    elif len(desc) > DESC_STRICT_LEN:
+        out.append(("description_exceeds_strict_limit",
+                    f"Description length {len(desc)} exceeds strict limit {DESC_STRICT_LEN}", strict))
+    if not desc.startswith("Use when"):
+        out.append(("description_must_start_use_when",
+                    "Skill description must be third-person and start with 'Use when...'", True))
+    if _FIRST_PERSON_RE.search(desc):
+        out.append(("description_first_person",
+                    "Skill description must use third-person phrasing (no first-person pronouns)", True))
+    if _WORKFLOW_LEAK_RE.search(desc):
+        out.append(("description_workflow_leak",
+                    "Skill description must describe trigger conditions only, not workflow steps", True))
+    return out

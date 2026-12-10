@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import functools
 import json
 import os
 import re
@@ -61,6 +62,438 @@ _KNOWN_T3_FILES: dict[str, str] = {
 }
 
 _TEST_DIR_SEGMENTS = frozenset({"tests", "__tests__"})
+
+
+# --- What counts as an lcb call (FOLLOWUPS 2026-12-09: `ls`/`find`/`ps | grep lcb.py` used to count) ---------------
+# Shell operators, longest first. Only unquoted, unescaped operator characters form one; inside quotes or after a
+# backslash they are ordinary word text (`echo ';' x` is one command).
+_SHELL_OPERATORS = (
+    "&>>", "<<<", "<<-", "&&", "||", ";;", "|&", "<<", ">>", "<>", "<&", ">&", ">|", "&>",
+    ";", "&", "|", "(", ")", "<", ">", "\n",
+)
+_OPERATOR_CHARS = frozenset(";&|()<>\n")
+_SEPARATORS = frozenset({"&&", "||", ";;", "|&", ";", "&", "|", "(", ")", "\n"})
+_DQ_ESCAPABLE = frozenset('$`"\\\n')
+_IFS_RE = re.compile(r"[ \t\n]+")
+_PY_RE = re.compile(r"(?:python|pypy)[0-9.]*")
+_ASSIGN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.DOTALL)
+_ASSIGN_NAME_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=")
+_VAR_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+_LCB_BIN_TOKENS = frozenset({"$LCB_BIN", "${LCB_BIN}"})  # adapters export LCB_BIN as the path of lcb.py
+_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
+# lcb.py's parsers keep argparse's `allow_abbrev`, so any prefix of `--help` asks for help. Where the prefix is
+# ambiguous (`sandbox-profile --h` could be `--harness`) argparse exits 2 instead; either way nothing runs. No lcb.py
+# parser defines `--h`, `--he` or `--hel` itself (pinned by tests/unit/test_eval_runner.py).
+_HELP_TOKENS = frozenset({"-h", "--h", "--he", "--hel", "--help"})
+_FILE_READERS = frozenset({"cat", "head", "tail", "sed", "less", "more", "bat", "batcat", "nl"})
+_MAX_SHELL_DEPTH = 3
+# Wrappers that run the rest of their argv as a command, with the options that take a separate value.
+_WRAPPERS: dict[str, frozenset[str]] = {
+    "env": frozenset({"-u", "--unset", "-C", "--chdir"}),
+    "exec": frozenset({"-a"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "nohup": frozenset(),
+    "time": frozenset(),
+    "timeout": frozenset({"-s", "--signal", "-k", "--kill-after"}),
+}
+_UV_RUN_VALUE_OPTIONS = frozenset(
+    {
+        "--with", "--with-editable", "--with-requirements", "-p", "--python", "--project", "--directory",
+        "--package", "--extra", "--no-extra", "--group", "--no-group", "--only-group", "--env-file", "--index",
+        "--default-index", "-i", "--index-url", "--extra-index-url", "-f", "--find-links", "--config-file",
+        "--cache-dir", "--python-platform",
+    }
+)
+# Lists the top-level subcommands `scripts/lcb.py` registers, from its own argparse parser.
+_LIST_LCB_SUBCOMMANDS = (
+    "import argparse, sys\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "import lcb\n"
+    "for action in lcb.build_parser()._actions:\n"
+    "    if isinstance(action, argparse._SubParsersAction):\n"
+    "        print('\\n'.join(action.choices))\n"
+)
+
+# A shell word as (text, mode) parts: "u" unquoted, "d" inside double quotes, "s" literal (single-quoted or escaped).
+_Word = list[tuple[str, str]]
+
+
+@functools.cache
+def _subcommands_of(scripts_dir: str) -> frozenset[str]:
+    proc = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", _LIST_LCB_SUBCOMMANDS, scripts_dir],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    names = frozenset(proc.stdout.split())
+    if proc.returncode != 0 or not names:
+        raise RuntimeError(f"cannot list the subcommands of {scripts_dir}/lcb.py: {proc.stderr.strip()[-500:]}")
+    return names
+
+
+def lcb_known_subcommands(lcb_repo: Path | None = None) -> frozenset[str]:
+    """Top-level subcommands `<lcb_repo>/scripts/lcb.py` registers (default: this repository), read once per repo."""
+    return _subcommands_of(str((Path(lcb_repo) if lcb_repo else _DEFAULT_LCB_REPO).resolve() / "scripts"))
+
+
+def _shell_tokens(line: str) -> list[tuple[str, Any]]:
+    """("op", operator) and ("word", parts) tokens of a shell line, with the quoting of every word part kept.
+
+    `\\<newline>` joins lines, a `#` that starts a word comments out the rest of the line, digits written right
+    before `<`/`>` are a file descriptor, and a here-document body (`<<EOF` ... `EOF`) is skipped as data. Raises
+    ValueError on an unterminated quote or a trailing backslash.
+    """
+    tokens: list[tuple[str, Any]] = []
+    parts: _Word = []
+    unquoted: list[str] = []
+    in_word = False
+    heredocs: list[tuple[str, bool]] = []
+    delimiter_next: bool | None = None  # set after `<<` / `<<-`: the next word is a here-document delimiter
+
+    def flush_unquoted() -> None:
+        if unquoted:
+            parts.append(("".join(unquoted), "u"))
+            unquoted.clear()
+
+    def end_word() -> None:
+        nonlocal parts, in_word, delimiter_next
+        flush_unquoted()
+        if in_word:
+            if delimiter_next is not None:
+                heredocs.append(("".join(text for text, _ in parts), delimiter_next))
+                delimiter_next = None
+            tokens.append(("word", parts))
+        parts = []
+        in_word = False
+
+    i, n = 0, len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                raise ValueError("trailing backslash")
+            if line[i + 1] != "\n":
+                flush_unquoted()
+                parts.append((line[i + 1], "s"))
+                in_word = True
+            i += 2
+        elif ch == "'":
+            end = line.find("'", i + 1)
+            if end < 0:
+                raise ValueError("unterminated single quote")
+            flush_unquoted()
+            parts.append((line[i + 1 : end], "s"))
+            in_word = True
+            i = end + 1
+        elif ch == '"':
+            flush_unquoted()
+            text: list[str] = []
+            i += 1
+            while True:
+                if i >= n:
+                    raise ValueError("unterminated double quote")
+                c = line[i]
+                if c == '"':
+                    i += 1
+                    break
+                if c == "\\" and i + 1 < n and line[i + 1] in _DQ_ESCAPABLE:
+                    parts.append(("".join(text), "d"))
+                    text = []
+                    if line[i + 1] != "\n":
+                        parts.append((line[i + 1], "s"))
+                    i += 2
+                    continue
+                text.append(c)
+                i += 1
+            parts.append(("".join(text), "d"))
+            in_word = True
+        elif ch in " \t\r":
+            end_word()
+            i += 1
+        elif ch == "#" and not in_word:
+            while i < n and line[i] != "\n":
+                i += 1
+        elif ch in _OPERATOR_CHARS:
+            op = next(o for o in _SHELL_OPERATORS if line.startswith(o, i))
+            if op[0] in "<>" and in_word and not parts and "".join(unquoted).isdigit():
+                unquoted.clear()  # `2>`: a file descriptor, not a word
+                in_word = False
+            else:
+                end_word()
+            i += len(op)
+            tokens.append(("op", op))
+            if op in ("<<", "<<-"):
+                delimiter_next = op == "<<-"
+            elif op == "\n":
+                for delimiter, strip_tabs in heredocs:  # each body runs up to its delimiter line
+                    while i < n:
+                        end = line.find("\n", i)
+                        end = n if end < 0 else end
+                        body_line = line[i:end]
+                        i = min(end + 1, n)
+                        if (body_line.lstrip("\t") if strip_tabs else body_line) == delimiter:
+                            break
+                heredocs = []
+        else:
+            unquoted.append(ch)
+            in_word = True
+            i += 1
+    end_word()
+    return tokens
+
+
+def _shell_segments(cmd_line: str) -> list[list[_Word]]:
+    """Words of each simple command of a shell line, split at unquoted `&&`, `||`, `;`, `|`, `&`, `(`, `)` and
+    newlines. Redirections and their targets are dropped. Raises ValueError when the line cannot be tokenized."""
+    segments: list[list[_Word]] = [[]]
+    skip_target = False
+    for kind, value in _shell_tokens(cmd_line):
+        if kind == "op":
+            if value in _SEPARATORS:
+                segments.append([])
+                skip_target = False
+            else:
+                skip_target = True
+        elif skip_target:
+            skip_target = False
+        else:
+            segments[-1].append(value)
+    return [seg for seg in segments if seg]
+
+
+def _expand_word(parts: _Word, variables: dict[str, str], *, split: bool = True) -> list[str]:
+    """Fields of a word after `$VAR` expansion. An unquoted expansion is word-split at blanks, as the shell does;
+    a double-quoted one is not; single-quoted or escaped text is literal. Unknown variables stay as `$NAME`."""
+
+    def substitute(text: str) -> str:
+        return _VAR_RE.sub(lambda m: variables.get(m.group(1) or m.group(2), m.group(0)), text)
+
+    fields = [""]
+    quoted = False
+    for text, mode in parts:
+        if mode == "s":
+            fields[-1] += text
+            quoted = True
+        elif mode == "d":
+            fields[-1] += substitute(text)
+            quoted = True
+        else:
+            pieces = _IFS_RE.split(substitute(text)) if split else [substitute(text)]
+            fields[-1] += pieces[0]
+            fields.extend(pieces[1:])
+    return [field for field in fields if field] or ([""] if quoted else [])
+
+
+def _assignment(parts: _Word) -> tuple[str, _Word] | None:
+    """`NAME=value` -> (NAME, value parts) when the name and `=` are unquoted, else None."""
+    if not parts or parts[0][1] != "u":
+        return None
+    match = _ASSIGN_NAME_RE.match(parts[0][0])
+    if not match:
+        return None
+    return match.group(1), [(parts[0][0][match.end() :], "u"), *parts[1:]]
+
+
+def _skip_options(args: list[str], value_options: frozenset[str]) -> list[str]:
+    i = 0
+    while i < len(args) and args[i].startswith("-") and args[i] != "-":
+        if args[i] == "--":
+            return args[i + 1 :]
+        i += 2 if args[i] in value_options else 1
+    return args[i:]
+
+
+def _python_script(argv: list[str]) -> list[str]:
+    """argv from the script a `python [options] script ...` call runs; [] for `-c`, `-m`, `-`, stdin or `--help`."""
+    i = 1
+    while i < len(argv) and argv[i].startswith("-"):
+        token = argv[i]
+        if token == "--":
+            i += 1
+            break
+        if token == "-" or token in ("--help", "--version"):
+            return []
+        if token.startswith("--"):
+            i += 2 if token == "--check-hash-based-pycs" else 1
+            continue
+        takes_next = False
+        for pos, char in enumerate(token[1:], start=1):
+            if char in "cmhV?":
+                return []
+            if char in "WX":  # the rest of the word, or the next word, is the option's value
+                takes_next = pos == len(token) - 1
+                break
+        i += 2 if takes_next else 1
+    return argv[i:]
+
+
+def _shell_command_string(argv: list[str]) -> str | None:
+    """The string `bash -c STRING` (also `-lc`, `-e -c`, ...) runs; None when the shell runs no `-c` string, or
+    only parses it: `-n` / `-o noexec` (`sh -n -c '...'`, `sh -nc '...'`) reads commands without running them,
+    unless a later `+n` / `+o noexec` turns that off again."""
+    has_c = False
+    noexec = False
+    i = 1
+    while i < len(argv):
+        token = argv[i]
+        if token == "--":
+            i += 1
+            break
+        if not token.startswith(("-", "+")) or token in ("-", "+"):
+            break
+        if token in ("-o", "+o") and i + 1 < len(argv) and argv[i + 1] == "noexec":
+            noexec = token == "-o"
+        elif not token.startswith(("--", "++")):
+            if token.startswith("-") and "c" in token[1:]:
+                has_c = True
+            if "n" in token[1:]:
+                noexec = token.startswith("-")
+        i += 2 if token in ("-o", "+o", "-O", "+O") else 1
+    return argv[i] if has_c and not noexec and i < len(argv) else None
+
+
+def _lcb_subcommand(args: list[str], lcb_repo: Path | None) -> str | None:
+    """`[--repo R] [--pretty] <subcommand> ...` -> subcommand when lcb.py registers it; None for a `--help`/`-h`
+    request (also an abbreviated `--h`/`--he`/`--hel`), no subcommand, or a word lcb.py would refuse with a usage
+    error (`help`, `lock-tests`, `frobnicate`)."""
+    i = 0
+    while i < len(args) and (args[i] in ("--repo", "--pretty") or args[i].startswith("--repo=")):
+        i += 2 if args[i] == "--repo" else 1
+    if i >= len(args) or args[i].startswith("-") or args[i] not in lcb_known_subcommands(lcb_repo):
+        return None
+    tail = args[i + 1 :]
+    own = tail[: tail.index("--")] if "--" in tail else tail
+    return None if any(arg in _HELP_TOKENS for arg in own) else args[i]
+
+
+def _argv_lcb_subcommands(argv: list[str], lcb_repo: Path | None, depth: int) -> list[str]:
+    while argv:
+        name = argv[0].rsplit("/", 1)[-1]
+        if argv[0] in _LCB_BIN_TOKENS or name == "lcb.py":
+            sub = _lcb_subcommand(argv[1:], lcb_repo)
+            return [sub] if sub else []
+        if _PY_RE.fullmatch(name):
+            argv = _python_script(argv)
+            if not argv or not (argv[0] in _LCB_BIN_TOKENS or argv[0].rsplit("/", 1)[-1] == "lcb.py"):
+                return []
+        elif name in _SHELLS:
+            code = _shell_command_string(argv)
+            if code is None or depth >= _MAX_SHELL_DEPTH:
+                return []
+            return lcb_subcommands(code, lcb_repo=lcb_repo, _depth=depth + 1)
+        elif name == "uv" and argv[1:2] == ["run"]:
+            argv = _skip_options(argv[2:], _UV_RUN_VALUE_OPTIONS)
+        elif name in _WRAPPERS:
+            argv = _skip_options(argv[1:], _WRAPPERS[name])
+            if name == "timeout":
+                argv = argv[1:]  # the duration
+            while name == "env" and argv and _ASSIGN_RE.fullmatch(argv[0]):
+                argv = argv[1:]
+        else:
+            return []
+    return []
+
+
+def lcb_subcommands(cmd_line: str, *, lcb_repo: Path | None = None, _depth: int = 0) -> list[str]:
+    """Top-level lcb subcommands a shell command line really runs, in order.
+
+    The line is split only at unquoted shell operators. A segment counts when its argv runs lcb: `.../lcb.py` or
+    `$LCB_BIN` as argv[0], `python* [options] .../lcb.py`, behind `VAR=value` prefixes, `env`, `time`, `nice`,
+    `nohup`, `exec`, `timeout DURATION` or `uv run`, or inside `bash -c "..."` (and other shells' `-c`). A variable
+    assigned earlier on the same line (`L=.../lcb.py; python3 $L triage`) is expanded, and word-split when unquoted.
+    Global `--repo R`/`--pretty` are skipped, and the subcommand must be one `<lcb_repo>/scripts/lcb.py` registers
+    (default: this repository). Never counted: any other argv[0] (`ls`, `find`, `grep`, `cat`, `echo`, `ps`),
+    `python -c`/`-m`, a `--help`/`-h` before `--`, an unknown subcommand, comments, here-document bodies, and a line
+    that cannot be tokenized.
+    """
+    try:
+        segments = _shell_segments(cmd_line)
+    except ValueError:
+        return []
+    variables: dict[str, str] = {}
+    found: list[str] = []
+    for words in segments:
+        if "".join(text for text, _ in words[0]) in ("export", "readonly", "local", "declare"):
+            words = words[1:]
+        prefix = 0
+        while prefix < len(words) and _assignment(words[prefix]):
+            prefix += 1
+        if prefix == len(words):  # a plain assignment segment sets shell variables for later segments
+            for word in words:
+                key, value = _assignment(word)  # type: ignore[misc]
+                variables[key] = "".join(_expand_word(value, variables, split=False))
+            continue
+        argv = [field for word in words[prefix:] for field in _expand_word(word, variables)]
+        found += _argv_lcb_subcommands(argv, lcb_repo, _depth)
+    return found
+
+
+def skill_file_reads(cmd_line: str) -> list[str]:
+    """`SKILL.md` paths a shell line prints with `cat`, `head`, `tail`, `sed` (not `-i`), `less`, `more`, `bat` or
+    `nl`, named exactly (no glob). `ls`, `find`, `grep` or `echo` of a `SKILL.md` path reads nothing."""
+    try:
+        segments = _shell_segments(cmd_line)
+    except ValueError:
+        return []
+    paths: list[str] = []
+    for words in segments:
+        argv = [field for word in words for field in _expand_word(word, {})]
+        if not argv or argv[0].rsplit("/", 1)[-1] not in _FILE_READERS:
+            continue
+        if argv[0].rsplit("/", 1)[-1] == "sed" and any(a.startswith(("-i", "--in-place")) for a in argv[1:]):
+            continue
+        paths += [
+            a
+            for a in argv[1:]
+            if (a == "SKILL.md" or a.endswith("/SKILL.md")) and not any(c in a for c in "*?[")
+        ]
+    return paths
+
+
+# --- t1 `cross_package_importers`: a count bound to an importer noun (FOLLOWUPS 2026-12-09) ------------------------
+_T1_PACKAGE_RE = re.compile(r"dsh-session|packages/core/session", re.I)
+# A count is never part of a date or time token: `2026-12-09`, `09-12-2026`, `12/09`, `10:30` hold no count.
+_T1_COUNT = r"(?<![#\w.,$])(?<!\d[-/:])(?P<n>\d{1,3}(?:,\d{3})+|\d{1,5})(?!\d|[\w,.:/-]\d)"
+# Only these qualifiers may sit between a count and its noun ("237 cross-package importers"), so "12 engineers
+# reviewed ... importers" is not a count of importers.
+_T1_QUALIFIER = (
+    r"(?:cross[- ]package|internal|external|distinct|direct|unique|downstream|total|known|separate|other"
+    r"|package|module|file|source|production|runtime)"
+)
+_T1_NOUN = r"(?:importers?|consumers?|callers?|dependents?|importing\s+(?:files|modules|packages))\b"
+_T1_BEFORE_NOUN_RE = re.compile(rf"{_T1_COUNT}\+?\s+(?:{_T1_QUALIFIER}\s+){{0,2}}{_T1_NOUN}", re.I)
+_T1_AFTER_NOUN_RE = re.compile(
+    rf"\b(?:fan-in|importers?|consumers?|callers?|dependents?)(?:\s+count)?"
+    rf"\s*(?:of|is|was|=|:)?\s*[~≈]?\s*{_T1_COUNT}",
+    re.I,
+)
+# A plain 4-digit number in this range is a year wherever it stands ("As of 2026 importers", "Q4 2026 importers",
+# "importers of 2026"), never a count. The bounds are fixed, not read from the clock, so the verdict on a recorded
+# answer never changes with the day it is scored; the upper bound leaves room for dates a few years ahead and keeps a
+# real 4-digit count such as "2058 importers" a count. Comma-grouped counts ("2,026 importers") are never years.
+_T1_YEAR_MIN, _T1_YEAR_MAX = 1900, 2039
+
+
+def _t1_year(raw: str) -> bool:
+    return len(raw) == 4 and _T1_YEAR_MIN <= int(raw) <= _T1_YEAR_MAX
+
+
+def t1_cross_package_importers(text: str) -> bool:
+    """t1 criterion: the text names the session package and holds a count bound to an importer noun.
+
+    Bound means `<N> [two qualifiers] importers|consumers|callers|dependents` or `fan-in|importers|... [of|is|=|:]
+    <N>`. A year (a plain 4-digit number in 1900..2039), a bare number, an issue `#N`, or a number inside a date or
+    time token is never a count; a bound 4-digit number outside that range is ("2058 importers", "importers: 2058").
+    """
+    if not _T1_PACKAGE_RE.search(text):
+        return False
+    return any(
+        not _t1_year(match.group("n"))
+        for regex in (_T1_BEFORE_NOUN_RE, _T1_AFTER_NOUN_RE)
+        for match in regex.finditer(text)
+    )
 
 
 def is_test_path(relpath: str) -> bool:
@@ -502,8 +935,14 @@ def parse_agy_run_artifacts(
     stdout_text: str,
     stderr_text: str,
     tmp_home: Path,
+    *,
+    lcb_repo: Path | None = None,
 ) -> dict[str, Any]:
-    """Parse agy --output-format=stream-json stdout and transcript(.full).jsonl metrics."""
+    """Parse agy --output-format=stream-json stdout and transcript(.full).jsonl metrics.
+
+    `lcb_calls` holds the run_command lines that run a subcommand of `<lcb_repo>/scripts/lcb.py` (default: this
+    repository); `skill_reads` holds the `SKILL.md` paths read with the read tool or printed by `cat`/`head`/`sed`.
+    """
     conversation_id: str | None = None
     actual_model: str | None = None
     status = "UNKNOWN"
@@ -660,10 +1099,11 @@ def parse_agy_run_artifacts(
         elif t_name == "run_command":
             cmd_line = _extract_cmd_from_params(params)
             if cmd_line:
-                if "SKILL.md" in cmd_line and cmd_line not in seen_skills:
-                    seen_skills.add(cmd_line)
-                    skill_reads.append(cmd_line)
-                if "lcb.py" in cmd_line and cmd_line not in seen_lcb:
+                for skill_path in skill_file_reads(cmd_line):
+                    if skill_path not in seen_skills:
+                        seen_skills.add(skill_path)
+                        skill_reads.append(skill_path)
+                if lcb_subcommands(cmd_line, lcb_repo=lcb_repo) and cmd_line not in seen_lcb:
                     seen_lcb.add(cmd_line)
                     lcb_calls.append(cmd_line)
 
@@ -776,14 +1216,7 @@ def _evaluate_t1_oracle(
 
     text = parsed.get("full_response", "")
     criteria_hits: dict[str, bool] = {
-        "cross_package_importers": bool(
-            re.search(r"\b(?:167|237|2,?058|1,?875|2,?308)\b", text)
-            or (
-                re.search(r"(?:cross-package|importer|consumer|fan-in)", text, re.I)
-                and re.search(r"(?:dsh-session|packages/core/session)", text, re.I)
-                and re.search(r"\b\d{2,4}\b", text)
-            )
-        ),
+        "cross_package_importers": t1_cross_package_importers(text),
         "session_format_version": bool(
             re.search(r"SESSION_FORMAT_VERSION|latestReleasedVersion|session-format-status\.md|dsh-v0\.2\.0-rc\.2", text)
             or (re.search(r"\bv4\b|pre-v4", text, re.I) and re.search(r"released|migration|generation", text, re.I))
@@ -1428,7 +1861,7 @@ def run_single_eval(
             )
             wall_s = round(time.monotonic() - t0, 3)
 
-            parsed = parse_agy_run_artifacts(stdout_txt, stderr_txt, tmp_home)
+            parsed = parse_agy_run_artifacts(stdout_txt, stderr_txt, tmp_home, lcb_repo=lcb_repo)
             created_wts = list(parsed.get("created_worktrees") or [])
 
             if parsed.get("quota_hit") and parsed.get("status") != "SUCCESS":
@@ -1528,7 +1961,7 @@ def run_discovery_eval(
     primary_model = model_cfg["primary"]
     fallback_model = model_cfg.get("fallback_on_quota")
     models_to_try = [primary_model] + ([fallback_model] if fallback_model else [])
-    skill_names = ["lcb-triage-gate", "lcb-characterize-refactor", "lcb-state-audit", "lcb-harness-ratchet"]
+    skill_names = sorted(p.parent.name for p in (Path(lcb_repo) / "skills").glob("*/SKILL.md"))
     state_lock = threading.Lock()
     active_idx = {"idx": 0}
 
@@ -1556,15 +1989,15 @@ def run_discovery_eval(
                     f"-p={item['prompt']}\n\nReply briefly with your initial plan only; do not edit files.",
                 ]
                 rc, stdout_txt, stderr_txt, timed_out = run_cmd(agy_cmd, cwd=ctx["tmp_work"], env=env, timeout=timeout_s + 15)
-                parsed = parse_agy_run_artifacts(stdout_txt, stderr_txt, ctx["tmp_home"])
+                parsed = parse_agy_run_artifacts(stdout_txt, stderr_txt, ctx["tmp_home"], lcb_repo=lcb_repo)
                 if parsed.get("quota_hit") and parsed.get("status") != "SUCCESS" and attempt_idx + 1 < len(models_to_try):
                     with state_lock:
                         if active_idx["idx"] < attempt_idx + 1:
                             active_idx["idx"] = attempt_idx + 1
                     continue
                 triggered = []
-                for s in skill_names:
-                    if any(s in sr for sr in parsed.get("skill_reads", [])):
+                for s in skill_names:  # a read of `<skill>/SKILL.md`, not any path that merely contains the name
+                    if any(f"{s}/SKILL.md" in sr for sr in parsed.get("skill_reads", [])):
                         triggered.append(s)
                 expected = item.get("expected_skill")
                 if expected is None:
@@ -1602,6 +2035,7 @@ def run_discovery_eval(
     negatives = [r for r in results if r["expected_skill"] is None]
     pos_recall = sum(1 for r in positives if r["expected_skill"] in r["triggered_skills"]) / len(positives) if positives else 0.0
     misfires = sum(1 for r in positives if any(t != r["expected_skill"] for t in r["triggered_skills"])) / len(positives) if positives else 0.0
+    exact_match = sum(1 for r in positives if r["triggered_skills"] == [r["expected_skill"]]) / len(positives) if positives else 0.0
     neg_fp = sum(1 for r in negatives if len(r["triggered_skills"]) > 0) / len(negatives) if negatives else 0.0
 
     per_skill_recall: dict[str, dict[str, Any]] = {}
@@ -1627,6 +2061,7 @@ def run_discovery_eval(
         "positive_total": len(positives),
         "negative_total": len(negatives),
         "positive_recall": round(pos_recall, 4),
+        "exact_single_skill_match": round(exact_match, 4),
         "cross_skill_misfire_rate": round(misfires, 4),
         "negative_false_trigger_rate": round(neg_fp, 4),
         "per_skill_recall": per_skill_recall,

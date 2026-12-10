@@ -15,6 +15,16 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SCENARIOS_YAML = REPO_ROOT / "tests" / "scenarios" / "test_scenarios.yaml"
 TASKS_JSON = REPO_ROOT / "tests" / "scenarios" / "tasks.json"
 
+CANONICAL_SKILLS = [
+    "lcb-spec-plan",
+    "lcb-triage-gate",
+    "lcb-greenfield-build",
+    "lcb-characterize-refactor",
+    "lcb-state-audit",
+    "lcb-deep-review",
+    "lcb-harness-ratchet",
+]
+
 _FORBIDDEN_PLUGIN_REFS = re.compile(r"\b(?:egm|superpowers|ub-mode|native_swarm)\b", re.IGNORECASE)
 
 
@@ -99,20 +109,15 @@ def _load_scenarios_yaml(path: Path) -> dict[str, Any]:
     return root
 
 
-def test_scenarios_yaml_parses_and_covers_all_four_skills() -> None:
+def test_scenarios_yaml_parses_and_covers_all_seven_skills() -> None:
     assert SCENARIOS_YAML.is_file(), "tests/scenarios/test_scenarios.yaml must exist"
     data = _load_scenarios_yaml(SCENARIOS_YAML)
 
     assert data.get("schema_version") == "1.0"
     skills = data.get("skills")
-    assert isinstance(skills, list) and len(skills) == 4
+    assert isinstance(skills, list) and len(skills) == len(CANONICAL_SKILLS)
 
-    expected_names = {
-        "lcb-triage-gate",
-        "lcb-characterize-refactor",
-        "lcb-state-audit",
-        "lcb-harness-ratchet",
-    }
+    expected_names = set(CANONICAL_SKILLS)
     seen_names: set[str] = set()
     trigger_ids: set[str] = set()
 
@@ -146,11 +151,15 @@ def test_scenarios_yaml_parses_and_covers_all_four_skills() -> None:
             assert isinstance(trig["prompt"], str) and len(trig["prompt"].strip()) >= 20
             assert isinstance(trig.get("assertions"), list) and len(trig["assertions"]) >= 2
 
+        traps = 0
         for trig in neg:
             assert trig["id"] not in trigger_ids
             trigger_ids.add(trig["id"])
-            assert trig["expected_skill"] is None
+            # A negative either fires nothing or is a cross-boundary trap owned by a neighbouring skill.
+            assert trig["expected_skill"] is None or trig["expected_skill"] in set(CANONICAL_SKILLS) - {name}
+            traps += trig["expected_skill"] is not None
             assert isinstance(trig["prompt"], str) and len(trig["prompt"].strip()) >= 15
+        assert traps >= 1, f"{name} needs a cross-boundary negative trigger"
 
     assert seen_names == expected_names
 
@@ -160,23 +169,21 @@ def test_scenarios_yaml_aligns_with_tasks_json_and_strict_validation() -> None:
     task_targets = {t["skill_target"] for t in tasks["tasks"].values()}
     data = _load_scenarios_yaml(SCENARIOS_YAML)
     yaml_skills = {s["name"] for s in data["skills"]}
-    assert yaml_skills == task_targets
+    # Full-eval tasks t1..t4 cover four skills; discovery prompts cover all seven.
+    assert task_targets <= yaml_skills
+    discovery_targets = {p["expected_skill"] for p in tasks["discovery_prompts"]} - {None}
+    assert discovery_targets == yaml_skills
 
     report = validate_repository(REPO_ROOT, strict=True, require_skills=True, builtin_collisions=True)
     assert report["ok"] is True, f"validate --strict failed: {report['errors']}"
     assert report["errors"] == []
     assert report["warnings"] == []
-    assert report["skills_checked"] == 4
+    assert report["skills_checked"] == len(CANONICAL_SKILLS)
 
 
 @pytest.mark.parametrize(
     "skill_name",
-    [
-        "lcb-triage-gate",
-        "lcb-characterize-refactor",
-        "lcb-state-audit",
-        "lcb-harness-ratchet",
-    ],
+    CANONICAL_SKILLS,
 )
 def test_skill_cli_invocation_and_resolution_order(skill_name: str) -> None:
     skill_md = REPO_ROOT / "skills" / skill_name / "SKILL.md"
@@ -196,12 +203,7 @@ _ANCHOR_HARDCODES_RE = re.compile(
 
 @pytest.mark.parametrize(
     "skill_name",
-    [
-        "lcb-triage-gate",
-        "lcb-characterize-refactor",
-        "lcb-state-audit",
-        "lcb-harness-ratchet",
-    ],
+    CANONICAL_SKILLS,
 )
 def test_skill_descriptions_fit_zcode_window_and_avoid_anchor_hardcodes(skill_name: str) -> None:
     skill_md = REPO_ROOT / "skills" / skill_name / "SKILL.md"

@@ -436,13 +436,13 @@ def test_pack_zcode_dir_zip_parity_and_target_all_preserves_gemini_hooks(
     shutil.copytree(REPO_ROOT / "adapters" / "gemini", repo / "adapters" / "gemini")
     expected_sha = hashlib.sha256(skill_path.read_bytes()).hexdigest()
 
-    # Probed target=zcode packs without --allow-unverified in dir format.
+    # P11.U4: target=zcode is unverified and packs only with --allow-unverified in dir format.
     zc_dir = tmp_path / "zcode-dir"
-    dir_res = run_lcb("--repo", str(repo), "pack", "--target", "zcode", "--output", str(zc_dir))
+    dir_res = run_lcb("--repo", str(repo), "pack", "--target", "zcode", "--output", str(zc_dir), "--allow-unverified")
     assert dir_res.returncode == EXIT_OK, dir_res.stdout
     dir_payload = json.loads(dir_res.stdout)
-    assert dir_payload["unverified"] is False
-    assert dir_payload["verification_status"] == "probed"
+    assert dir_payload["unverified"] is True
+    assert dir_payload["verification_status"] == "unverified"
     assert dir_payload["verified_skill_hashes"] == {"skills/lcb-zcode-check/SKILL.md": expected_sha}
     assert (zc_dir / ".zcode-plugin" / "plugin.json").is_file()
     assert (zc_dir / "hooks" / "hooks.json").is_file()
@@ -451,19 +451,19 @@ def test_pack_zcode_dir_zip_parity_and_target_all_preserves_gemini_hooks(
     assert (zc_dir / "schemas" / "pack_manifest.schema.json").is_file()
     zc_manifest = json.loads((zc_dir / "pack_manifest.json").read_text(encoding="utf-8"))
     assert zc_manifest["target"] == "zcode"
-    assert zc_manifest["unverified"] is False
-    assert zc_manifest["verification_status"] == "probed"
+    assert zc_manifest["unverified"] is True
+    assert zc_manifest["verification_status"] == "unverified"
 
     # Deterministic zip SHA-256 parity for target=zcode.
     zip1 = tmp_path / "zcode-one.zip"
     zip2 = tmp_path / "zcode-two.zip"
-    z1 = run_lcb("--repo", str(repo), "pack", "--target", "zcode", "--output", str(zip1), "--format", "zip")
-    z2 = run_lcb("--repo", str(repo), "pack", "--target", "zcode", "--output", str(zip2), "--format", "zip")
+    z1 = run_lcb("--repo", str(repo), "pack", "--target", "zcode", "--output", str(zip1), "--format", "zip", "--allow-unverified")
+    z2 = run_lcb("--repo", str(repo), "pack", "--target", "zcode", "--output", str(zip2), "--format", "zip", "--allow-unverified")
     assert z1.returncode == EXIT_OK and z2.returncode == EXIT_OK
     zp1 = json.loads(z1.stdout)
     zp2 = json.loads(z2.stdout)
-    assert zp1["unverified"] is False
-    assert zp1["verification_status"] == "probed"
+    assert zp1["unverified"] is True
+    assert zp1["verification_status"] == "unverified"
     assert zp1["archive_sha256"] == zp2["archive_sha256"]
     assert hashlib.sha256(zip1.read_bytes()).hexdigest() == zp1["archive_sha256"]
     assert zip1.read_bytes() == zip2.read_bytes()
@@ -522,6 +522,7 @@ def test_pack_real_repo_zcode_passes_zcode_plugin_validator(run_lcb, tmp_path: P
         "zcode",
         "--format",
         "dir",
+        "--allow-unverified",
         "--output",
         str(bundle_dir),
     )

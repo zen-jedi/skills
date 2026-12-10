@@ -190,6 +190,44 @@
             "max_attempts"
           ],
           "additionalProperties": false
+        },
+        "driver": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "claude-cli",
+                "antigravity-cli"
+              ]
+            },
+            "command": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "max_attempts": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20
+            }
+          },
+          "required": [
+            "kind",
+            "command",
+            "max_attempts"
+          ],
+          "additionalProperties": false
+        },
+        "no_progress_rounds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_open_waves": {
+          "type": "integer",
+          "minimum": 1
         }
       },
       "required": [
@@ -201,8 +239,17 @@
       "allOf": [
         {
           "if": {
-            "required": [
-              "opencode"
+            "anyOf": [
+              {
+                "required": [
+                  "opencode"
+                ]
+              },
+              {
+                "required": [
+                  "driver"
+                ]
+              }
             ]
           },
           "then": {
@@ -261,6 +308,13 @@
         "prompt": {
           "type": "string",
           "pattern": "\\S"
+        },
+        "readonly_paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         }
       },
       "required": [
@@ -428,6 +482,15 @@
         },
         "verification": {
           "type": "object"
+        },
+        "exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "error_hash": {
+          "$ref": "#/$defs/digest"
         }
       },
       "required": [
