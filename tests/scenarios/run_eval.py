@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 from collections import defaultdict
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -326,48 +327,67 @@ def _strip_command_keywords(words: list[_Word], reserved: int) -> list[_Word]:
 def _substitution_end(text: str, start: int) -> int:
     """Index just past the `)` that closes the `$(...` starting at `start`, or past the closing backtick when
     `text[start]` is one, honouring the shell quoting and nesting inside the substitution; -1 when it never
-    closes (bash could not run the line)."""
-    backtick = text[start] == "`"
-    i = start + (1 if backtick else 2)
-    depth = 1
-    in_single = in_double = False
+    closes (bash could not run the line). The scan is iterative, with one frame of quoting and parenthesis
+    depth per open substitution, so a line nested far beyond Python's recursion limit still scans instead of
+    raising RecursionError (the outer `_depth` bound of the counter never sees lexical nesting)."""
+    # A frame is (backtick, paren_depth, in_single, in_double); a nested `$(...)` or backtick substitution
+    # pushes one, and each frame keeps its own quoting, as a fresh scan of the nested text would.
+    frames: list[tuple[bool, int, bool, bool]] = [(text[start] == "`", 1, False, False)]
+    i = start + (2 if text[start] == "$" else 1)
     while i < len(text):
+        frame = frames[-1]
+        backtick, depth, in_single, in_double = frame
         ch = text[i]
         if in_single:
             if ch == "'":
-                in_single = False
+                frames[-1] = (backtick, depth, False, in_double)
             i += 1
         elif ch == "\\":
             i += 2
         elif ch == "'" and not in_double:
-            in_single = True
+            frames[-1] = (backtick, depth, True, in_double)
             i += 1
         elif ch == '"':
-            in_double = not in_double
+            frames[-1] = (backtick, depth, in_single, not in_double)
             i += 1
-        elif ch == "`":
-            if backtick and not in_double:
+        elif ch == "`" and backtick and not in_double:
+            frames.pop()
+            if not frames:
                 return i + 1
-            end = _substitution_end(text, i)
-            if end < 0:
-                return -1
-            i = end
-        elif ch == "$" and text[i + 1 : i + 2] == "(":
-            end = _substitution_end(text, i)
-            if end < 0:
-                return -1
-            i = end
+            i += 1
+        elif ch == "`" or (ch == "$" and text[i + 1 : i + 2] == "("):
+            frames.append((ch == "`", 0 if ch == "`" else 1, False, False))
+            i += 2 if ch == "$" else 1
         elif ch == "(" and not backtick and not in_double:
-            depth += 1
+            frames[-1] = (backtick, depth + 1, in_single, in_double)
             i += 1
         elif ch == ")" and not backtick and not in_double:
-            depth -= 1
-            if depth == 0:
-                return i + 1
+            frames[-1] = (backtick, depth - 1, in_single, in_double)
+            if depth == 1:
+                frames.pop()
+                if not frames:
+                    return i + 1
             i += 1
         else:
             i += 1
     return -1
+
+
+def _substitution_spans(text: str) -> Iterator[tuple[int, int]]:
+    """(start, end) of every `$(...)` and backtick command substitution in double-quoted text, in order; the
+    one span scan both consumers of a double-quoted part share. Raises ValueError on a substitution that
+    never closes."""
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "`" or (ch == "$" and text[i + 1 : i + 2] == "("):
+            end = _substitution_end(text, i)
+            if end < 0:
+                raise ValueError("unterminated command substitution")
+            yield i, end
+            i = end
+        else:
+            i += 1
 
 
 def _double_quoted_substitutions(parts: _Word) -> list[str]:
@@ -378,17 +398,7 @@ def _double_quoted_substitutions(parts: _Word) -> list[str]:
     for text, mode in parts:
         if mode != "d":
             continue
-        i = 0
-        while i < len(text):
-            ch = text[i]
-            if ch == "`" or (ch == "$" and text[i + 1 : i + 2] == "("):
-                end = _substitution_end(text, i)
-                if end < 0:
-                    raise ValueError("unterminated command substitution")
-                found.append(text[i + (1 if ch == "`" else 2) : end - 1])
-                i = end
-            else:
-                i += 1
+        found += [text[s + (2 if text[s] == "$" else 1) : e - 1] for s, e in _substitution_spans(text)]
     return found
 
 
@@ -398,18 +408,12 @@ def _blank_substitutions(text: str) -> str:
     cannot know. Keeps the output from being read as a command or a path (`"$(date)"python3` stays one word
     that is not `python3`). Raises ValueError on a substitution that never closes."""
     out: list[str] = []
-    i = 0
-    while i < len(text):
-        ch = text[i]
-        if ch == "`" or (ch == "$" and text[i + 1 : i + 2] == "("):
-            end = _substitution_end(text, i)
-            if end < 0:
-                raise ValueError("unterminated command substitution")
-            out.append("x")
-            i = end
-        else:
-            out.append(ch)
-            i += 1
+    last = 0
+    for start, end in _substitution_spans(text):
+        out.append(text[last:start])
+        out.append("x")
+        last = end
+    out.append(text[last:])
     return "".join(out)
 
 

@@ -1108,3 +1108,25 @@ def test_lcb_subcommands_count_coproc_invocations(cmd: str, expected: list[str])
 )
 def test_lcb_subcommands_count_double_quoted_substitutions(cmd: str, expected: list[str]) -> None:
     assert run_eval.lcb_subcommands(cmd) == expected
+
+
+def test_lcb_subcommands_and_skill_reads_scan_deeply_nested_substitutions_iteratively() -> None:
+    # A substitution nested far past Python's recursion limit used to raise RecursionError through
+    # `_substitution_end` (the outer `_depth` bound never saw it); the scan is iterative now, so the
+    # harmless synthetic line simply counts nothing. No shell runs: only the counter sees the line.
+    deep = 'echo "' + "$(" * 2000 + "true" + ")" * 2000 + '"'
+    assert run_eval.lcb_subcommands(deep) == []
+    assert run_eval.skill_file_reads(deep) == []
+    # Real ordinary counting is unchanged: a moderately nested substitution still runs and counts its line.
+    nested = 'echo "$( $( python3 scripts/lcb.py validate ) )"'
+    assert run_eval.lcb_subcommands(nested) == ["validate"]
+    nested_read = 'echo "$( echo "$(cat skills/x/SKILL.md)" )"'
+    assert run_eval.skill_file_reads(nested_read) == ["skills/x/SKILL.md"]
+
+
+def test_double_quoted_substitution_span_helpers_agree() -> None:
+    # The two consumers share one span scan (`_substitution_spans`): the extracted substitution code and
+    # the blanked text with one `x` per substitution describe the same spans, unchanged by the factoring.
+    text = 'a$(echo b)`cat c`d$(if true; then echo e; fi)f'
+    assert run_eval._double_quoted_substitutions([(text, "d")]) == ["echo b", "cat c", "if true; then echo e; fi"]
+    assert run_eval._blank_substitutions(text) == "axxdxf"
