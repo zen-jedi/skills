@@ -45,6 +45,7 @@ def _env(tmp_path: Path, **extra: str) -> dict[str, str]:
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(_DROP_PREFIXES)}
+    env.pop("PYTHONPATH", None)  # the runs must not depend on the developer's own PYTHONPATH (sitecustomize)
     env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"), XDG_CACHE_HOME=str(home / ".cache"),
                XDG_DATA_HOME=str(home / ".local/share"), XDG_STATE_HOME=str(home / ".local/state"),
                GIT_CONFIG_NOSYSTEM="1", PYTHONDONTWRITEBYTECODE="1")
@@ -92,9 +93,9 @@ def _receipt(repo: Path, out: dict[str, Any]) -> dict[str, Any]:
     return receipt
 
 
-def _unproven(repo: Path, tmp_path: Path, tests: list[str], cmd: list[str], reason: str,
-              *extra: str) -> dict[str, Any]:
-    code, out = _prove(repo, tmp_path, tests, cmd, *extra)
+def _unproven(repo: Path, tmp_path: Path, tests: list[str], cmd: list[str], reason: str, *extra: str,
+              env: dict[str, str] | None = None) -> dict[str, Any]:
+    code, out = _prove(repo, tmp_path, tests, cmd, *extra, env=env)
     receipt = _receipt(repo, out)
     assert (code, out["ok"], receipt["verdict"], receipt["reason"]) == (3, False, "UNPROVEN", reason), receipt
     return receipt
@@ -483,6 +484,51 @@ def test_unittest_run_that_cannot_load_the_probe_keeps_the_traceback_classificat
     receipt = _unproven(repo, tmp_path, [TEST], [PY, "-E", "-m", "unittest", TEST], "base_syntax_error")
     base = receipt["base"]
     assert (base["classification"], base["errors"], base["report_error"]) == ("syntax_error", 1, None), base
+
+
+def test_unittest_caller_sitecustomize_on_pythonpath_still_runs(tmp_path: Path) -> None:
+    """A `sitecustomize.py` the caller already has on PYTHONPATH must keep initializing the test process:
+    lcb's unittest probe rides PYTHONPATH as `sitecustomize.py` and, since 1f3e137, took that module's place,
+    so the caller's initialization never ran. The probe now loads it first (ordinary module resolution minus
+    its own directory); the sitecustomize records every process it initializes, and the test asserts its own
+    process is in the record — the discriminator, because an env flag it sets would also reach the run
+    through lcb's own startup, which loads the same sitecustomize."""
+    support = tmp_path / "support"
+    support.mkdir()
+    marker = tmp_path / "startup.log"
+    (support / "sitecustomize.py").write_text(
+        f"import os\nwith open({str(marker)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write('initialized %d\\n' % os.getpid())\n", encoding="utf-8")
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, UNIT_REGRESSION.replace(
+        "import unittest\n", "import os\nimport unittest\n").replace(
+        "    def test_add(self):\n",
+        f"    def test_add(self):\n        with open({str(marker)!r}, encoding='utf-8') as fh:\n"
+        "            self.assertIn('initialized %d\\n' % os.getpid(), fh.readlines())\n"))
+    code, out = _prove(repo, tmp_path, [TEST], [*UNITTEST, TEST], env={"PYTHONPATH": str(support)})
+    receipt = _receipt(repo, out)
+    assert (code, receipt["verdict"], receipt["reason"]) == (0, "PROVEN", None), receipt
+    base = receipt["base"]
+    assert (base["classification"], base["failures"], base["report_error"]) == ("assertion_failure", 1, None)
+
+
+def test_unittest_probe_installs_when_pythonpath_has_no_sitecustomize(tmp_path: Path) -> None:
+    """A PYTHONPATH without a sitecustomize still gets the probe: the error kind comes from the exception
+    object the run handed `addError`, so a `ValueError` whose message names `SyntaxError` is a test error,
+    not the runner-stream fallback's syntax error."""
+    support = tmp_path / "support"
+    support.mkdir()
+    (support / "not_a_module.txt").write_text("the probe must not care about unrelated PYTHONPATH entries\n",
+                                              encoding="utf-8")
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", "def add(a, b):\n    raise ValueError('build failed\\nSyntaxError in previous build log')\n")
+    _commit(repo, "base raises")
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, UNIT_REGRESSION)
+    receipt = _unproven(repo, tmp_path, [TEST], [*UNITTEST, TEST], "base_test_error", env={"PYTHONPATH": str(support)})
+    base = receipt["base"]
+    assert (base["classification"], base["errors"], base["report_error"]) == ("test_error", 1, None), base
 
 
 @pytest.mark.parametrize(

@@ -20,9 +20,11 @@ file. unittest counts are read from its summary lines (best-effort, fail-closed,
 file-backed streams so a chatty run cannot exhaust memory) and credited to a `--test` file
 only when every target the command names is that one file and no package or extension module in a snapshot
 shadows its module name; each reported error's kind comes from a nonce-guarded `sitecustomize` probe that
-records the exception class `TestResult.addError` was handed (the same exception-object rule as pytest), and a
-run that cannot load it (`-I`/`-E`/`-S` ignore `PYTHONPATH` or skip `site`) falls back to its runner stream's
-traceback exception lines, as before the probe.
+records the exception class `TestResult.addError` was handed (the same exception-object rule as pytest) and
+first loads the sitecustomize the run would have had without it — ordinary module resolution minus the
+probe's own directory, so a caller's existing initialization still runs unchanged; a run that cannot load
+the probe (`-I`/`-E`/`-S` ignore `PYTHONPATH` or skip `site`) falls back to its runner stream's traceback
+exception lines, as before the probe.
 Code under test runs in-process with the runner and can still imitate either; the proof is not tamper-proof
 against it.
 """
@@ -219,13 +221,20 @@ def pytest_sessionfinish(session):
 # ImportError subclass is "import", a SyntaxError subclass "syntax", anything else "" — the same rule as the
 # pytest probe, never a word in a message. A kind it cannot read is "unknown" (a test error, never the proof).
 # The nonce lives in the source and the output path is popped from the environment on import, so neither argv
-# nor the environment names them; a process the tests start inherits PYTHONPATH but sees no output path and
-# stays untouched. `python -I`/`-E -m unittest` ignores PYTHONPATH and `-S` skips `site` entirely, so those runs
-# write nothing and the caller falls back to the runner-stream classification (as before this probe).
+# nor the environment names them. The probe first loads the sitecustomize the process would have had without
+# it — the first one ordinary module resolution finds on sys.path minus the probe's own directory, so a
+# caller's existing sitecustomize (on PYTHONPATH, in site-packages or the stdlib) still runs, unchanged and in
+# full — and a process the tests start inherits PYTHONPATH but sees no output path, so it initializes exactly
+# as before and only skips the recording. `python -I`/`-E -m unittest` ignores PYTHONPATH and `-S` skips `site`
+# entirely, so those runs write nothing and the caller falls back to the runner-stream classification (as
+# before this probe).
 _UNITTEST_PROBE_SOURCE = '''"""lcb prove-test unittest probe: every reported error, classified by its own exception."""
 import atexit
+import importlib.machinery
+import importlib.util
 import json
 import os
+import sys
 
 import unittest
 
@@ -233,6 +242,7 @@ _NONCE = @NONCE@
 _OUT = os.environ.pop(@ENV@, "")
 _kinds = []
 _orig_add_error = unittest.TestResult.addError
+_here = os.path.dirname(os.path.abspath(__file__))
 
 
 def _kind(err):
@@ -260,6 +270,21 @@ def _write():
         json.dump({"nonce": _NONCE, "kinds": _kinds}, fh)
 
 
+# The sitecustomize this process would have had — the first one ordinary module resolution finds on sys.path
+# without this probe's own directory — runs first, unchanged and in full: lcb's probe must not take its place.
+# `site` itself would print a failing sitecustomize's error and go on; so does the probe.
+try:
+    _spec = importlib.machinery.PathFinder.find_spec(
+        "sitecustomize", [p for p in sys.path
+                           if p != _here and os.path.abspath(p or os.getcwd()) != _here])
+except Exception:
+    _spec = None
+if _spec is not None and _spec.loader is not None:
+    try:
+        _spec.loader.exec_module(importlib.util.module_from_spec(_spec))
+    except Exception as exc:
+        sys.stderr.write("Error in sitecustomize; set PYTHONVERBOSE for traceback:\\n%s: %s\\n"
+                         % (exc.__class__.__name__, exc))
 if _OUT:
     unittest.TestResult.addError = _add_error
     atexit.register(_write)
