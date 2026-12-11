@@ -10,9 +10,10 @@ Usage (cwd is the service's state directory):
 The service is started as `python3 -I -S -B ENTRY serve PORT` on 127.0.0.1 and must keep its data in
 `app.sqlite3` in its working directory. Every step ends in a hard kill, so only committed state survives to
 the next step. A service that never answers `GET /health` with 200 is reported as {"ready": false, ...}.
-Each exchange has a wall-clock bound and a read cap, and a body that would make the printed line longer than
-BODY_LIMIT bytes is printed as its digest, so a slow, endless or huge response is a red value, never a stall or
-the output limit of the outer observer. Any value whose whole line fits is printed in full.
+Each exchange has a wall-clock bound and a read cap, and a body whose JSON form exceeds BODY_LIMIT is printed as
+its digest, so a slow, endless or huge response is a red value, never a stall or the output limit of the outer
+observer. The body cap is half the observer limit so that a project spec, itself capped at 64 KiB, can hold
+any body that prints in full; a digest stands for every larger one.
 """
 import hashlib
 import http.client
@@ -30,8 +31,8 @@ EXCHANGE_SECONDS = 10
 READ_LIMIT = 1 << 20  # response bytes read per exchange
 # Only this file is bound into the namespace, so observer.py's LIMIT is restated here; a unit test pins them equal.
 OBSERVER_LIMIT = 65536  # stdout bytes the observer accepts; one byte more is output_limit (exit 5)
-# emit writes the line with no newline and nothing else reaches stdout, so each cap is OBSERVER_LIMIT exactly.
-BODY_LIMIT = 65536  # bytes of the whole printed `request` line; one byte more prints the body's digest
+BODY_LIMIT = 32768  # bytes of the body's compact JSON form; one byte more prints the digest of the raw body
+# emit writes the line with no newline and nothing else reaches stdout, so this cap is OBSERVER_LIMIT exactly.
 TABLES_LIMIT = 65536  # bytes of the whole printed `schema` line; one byte more prints the list's digest
 LAUNCH = ("import pathlib,runpy,sys; sys.argv.pop(0); sys.path.insert(0,str(pathlib.Path(sys.argv[0]).parent)); "
           "runpy.run_path(sys.argv[0],run_name='__main__')")
@@ -104,6 +105,8 @@ def decode(raw):
         value = json.loads(raw)
     except (ValueError, RecursionError):
         return {"non_json_sha256": hashlib.sha256(raw).hexdigest()}
+    if len(line(value)) > BODY_LIMIT:
+        return {"oversized_sha256": hashlib.sha256(raw).hexdigest()}
     return value
 
 
@@ -133,7 +136,8 @@ def request(entry, method, path, body):
             return emit({"ready": True, "reason": "response_too_large"})
         except (OSError, http.client.HTTPException):
             return emit({"ready": True, "reason": "no_response"})
-        return emit(capped({"status": status, "body": decode(raw)}, "body", BODY_LIMIT, raw))
+        # A body of at most BODY_LIMIT bytes and a 3-digit status always fit within OBSERVER_LIMIT.
+        return emit({"status": status, "body": decode(raw)})
     finally:
         if proc.poll() is None:
             os.kill(proc.pid, signal.SIGKILL)
