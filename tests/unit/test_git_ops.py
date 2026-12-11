@@ -270,6 +270,43 @@ def test_json_emit_and_diag(capsys: pytest.CaptureFixture[str]) -> None:
     assert "diagnostic message" in captured.err
 
 
+def test_json_emit_escapes_non_ascii_on_a_stream_that_cannot_carry_it() -> None:
+    """A strict-ASCII stdout (PYTHONIOENCODING=ascii:strict) must not crash mid-emit (CU-06/L174): the
+    same JSON is emitted with \\uXXXX escapes instead."""
+    payload = {"ok": True, "note": "checkpoint café ☕"}
+    for pretty in (False, True):
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="ascii", errors="strict")
+        json_emit(payload, pretty=pretty, stream=stream)
+        stream.flush()
+        text = raw.getvalue().decode("ascii")  # pure ASCII, one JSON document, nothing half-written
+        assert json.loads(text) == payload
+        assert "café" not in text and "\\u00e9" in text
+
+
+def test_json_emit_keeps_raw_characters_on_a_utf8_stream() -> None:
+    """The default (ensure_ascii=False) semantics are unchanged: a UTF-8 stream still carries the raw
+    characters, not their escapes."""
+    payload = {"ok": True, "note": "checkpoint café ☕"}
+    for pretty in (False, True):
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="utf-8")
+        json_emit(payload, pretty=pretty, stream=stream)
+        stream.flush()
+        assert "café ☕" in raw.getvalue().decode("utf-8")
+
+
+def test_the_cli_does_not_crash_on_a_strict_ascii_stdout(tmp_path: Path, run_lcb) -> None:
+    """A refusal naming a non-ASCII path exits with its own code under PYTHONIOENCODING=ascii:strict
+    instead of dying mid-emit (the recorded live failure: `run status` on a checkpoint with an emoji)."""
+    missing = tmp_path / "résumé"
+    res = run_lcb("--repo", str(missing), "scope", "show", env={"PYTHONIOENCODING": "ascii:strict"})
+    assert res.returncode == EXIT_CLI_ERROR, (res.returncode, res.stdout, res.stderr)
+    out = json.loads(res.stdout)  # one JSON document of pure ASCII
+    assert out["code"] == "invalid_repo_path" and out["ok"] is False, out
+    assert "\\u00e9" in res.stdout and "résumé" not in res.stdout
+
+
 def test_exit_code_constants() -> None:
     assert (EXIT_OK, EXIT_INTERNAL, EXIT_CLI_ERROR, EXIT_POLICY_FAIL, EXIT_STOP_FOR_HUMAN, EXIT_MISSING_BINARY) == (
         0,
