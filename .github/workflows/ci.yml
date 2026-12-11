@@ -106,7 +106,7 @@ jobs:
               exit 1
             fi
             acceptance+=("${files[@]}")
-          done < <(ticked | sed -nE 's/^- \[[xX]\] P([0-9]+)\.U([0-9]+).*/\1 \2/p' | sort -un)
+          done < <(ticked | sed -nE 's/^- \[[xX]\] P([0-9]+)\.U([0-9]+).*/\1 \2/p' | sort -u -k1,1n -k2,2n)
           # Not `--ignore=tests/acceptance`: pytest would then drop the explicitly listed files too.
           base=()
           for p in tests/*; do
