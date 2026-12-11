@@ -1566,17 +1566,26 @@ def _parse_scope_bytes(data: bytes) -> dict[str, Any]:
 def _read_legacy_scope(root: Path) -> tuple[dict[str, Any] | None, str | None]:
     """(`.lcb/scope.json` with no record, why its bytes are not a JSON object). The scope is None when
     absent or a sandbox or host placeholder and `{}` when present but not a readable regular file (a
-    device, FIFO or socket is never opened); the problem is set only for a readable regular file whose
-    bytes do not parse as JSON or parse as something other than an object (CU-20/L157: the scope is then
-    still `{}`, so every lane refuses as before, but the guard can name the JSON problem)."""
+    device, FIFO, socket or dangling symlink is never opened); the problem is set only for a readable
+    regular file whose bytes do not parse as JSON or parse as something other than an object (CU-20/L157:
+    the scope is then still `{}`, so every lane refuses as before, but the guard can name the JSON
+    problem)."""
     if is_sandbox_placeholder(root, SCOPE_REL):
         return None, None
+    try:
+        (root / SCOPE_REL).lstat()
+    except FileNotFoundError:
+        return None, None  # no entry at all: truly absent
+    except OSError:
+        return {}, None
     scope_file = realpath_in_repo(root, SCOPE_REL)
     try:
         if not stat.S_ISREG(scope_file.stat().st_mode):
             return {}, None
     except (FileNotFoundError, NotADirectoryError):
-        return None, None
+        # The entry exists (lstat above), so the resolved target is missing or below a file: a dangling
+        # symlink is present but unreadable, like a FIFO, not an absent scope (CU-06, FOLLOWUPS L167).
+        return {}, None
     except OSError:
         return {}, None
     try:
