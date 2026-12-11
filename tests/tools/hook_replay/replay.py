@@ -4,7 +4,9 @@ Not a test module (pytest does not collect it). See README.md in this directory.
 
     python3 tests/tools/hook_replay/replay.py compare OLD_SCRIPTS NEW_SCRIPTS [--corpus FILE] [--keep DIR]
 
-Exit 0 when every call gives byte-identical stdout, stderr and exit code, 1 otherwise.
+Exit 0 when every call gives byte-identical stdout, stderr and exit code, 1 otherwise. Before the
+diff, each copy's own absolute `lcb.py` path (raw or shell-quoted) is replaced by `<lcb.py>`, so identical
+`scripts/` installed at two different locations compare equal; every other difference still counts.
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -105,6 +108,26 @@ def decision(rec: dict[str, Any]) -> str:
     return out.get("decision") or out.get("hookSpecificOutput", {}).get("permissionDecision") or "none"
 
 
+def _normalized(rec: dict[str, Any], scripts: Path) -> dict[str, Any]:
+    """One copy's record with its own absolute `lcb.py` path replaced by `<lcb.py>` in stdout and stderr.
+
+    Identical copies installed at two different locations differ only by that path, which every hint and
+    diagnostic names (FOLLOWUPS L90); the diff normalizes it so they compare equal. Only the executable's
+    own path is rewritten: a different decision, code, exit code or path in a finding still differs, and
+    the `--keep` files are written from the raw records before this."""
+    exe = scripts / "lcb.py"
+    spellings = sorted(
+        {str(exe), str(exe.resolve()), *(shlex.quote(str(p)) for p in (exe, exe.resolve()))},
+        key=len,
+        reverse=True,
+    )
+    out = dict(rec)
+    for field in ("stdout", "stderr"):
+        for spelling in spellings:
+            out[field] = out[field].replace(spelling, "<lcb.py>")
+    return out
+
+
 def compare(old: Path, new: Path, corpus_file: Path, keep: Path | None) -> int:
     corpus = json.loads(corpus_file.read_text(encoding="utf-8"))
     work = Path(tempfile.mkdtemp(prefix="hook-replay-"))
@@ -122,6 +145,8 @@ def compare(old: Path, new: Path, corpus_file: Path, keep: Path | None) -> int:
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
+    before = {key: _normalized(rec, old) for key, rec in before.items()}
+    after = {key: _normalized(rec, new) for key, rec in after.items()}
     fields = ("stdout", "stderr", "rc")
     differ = [k for k in before if any(before[k][f] != after[k][f] for f in fields)]
     print(f"{len(corpus)} commands, {len(before)} hook calls; differing: {len(differ)}")
