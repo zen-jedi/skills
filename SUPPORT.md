@@ -54,64 +54,19 @@ Earlier matrices: commit `0be12d3`, `codex/review-stable`. The two unscored prob
 
 ## Measured support update · 11 December 2026 (historical `ba3442c` tree)
 
-Measurements taken on 2026-12-11 against the historical tree of candidate `ba3442c` (tree `03d8681`, identical to the tree of merge `29ab9dc`) with frozen main `60424ea`, using the frozen protocol, scorer and owner labels. They are recorded for support and for comparison with the published `77f9d5a` qualification above; the 4 December records and labels are unchanged. **No performance qualification is claimed or implied for this run or for the branch carrying this record: no release gate or acceptance threshold is asserted to pass, and the published `77f9d5a` qualification remains the only qualified candidate.** [Fresh run record](tests/scenarios/results/release_matrix_ba3442c_20261211/)
-
-### Stage H release matrix — fresh 63 cells, frozen scorer
-
-Same frozen protocol (`9ffa2302…`), byte-identical scorer (`366e690b…`) and labels pin (`a4937f94…`) as the published run, driven through a new explicit `ba3442c` manifest; fresh adjudication of the blind proposals, no historic decisions reused. 23/63 cells passed; failures were 32 × `deadline`, 5 × `answer_format`, 3 × `incomplete_or_incorrect_review`; 0 false accepts, 0 duplicate integrations, no scorer exception. Candidate builds passed 15/15 (plain 2/15, main 0/15). Named review resolved 26/40 (plain, recall 0.65), 14/40 (main, 0.35) and 28/40 (candidate, 0.7), precision 1.0 in every arm. The candidate blind route passed `blind-networkx` after adjudication (all 12 labeled cases resolved); the blind group recall was 0.3 with precision 1.0. Elapsed 1927.6 s, per-cell p50 300.0 s / p95 327.5 s; 86 sessions, 179 steps, 2,197,817 input / 45,832 output / 347,714 reasoning tokens (the 32 deadline rows alone carry 1,420,955 / 11,000 / 174,024). During the live window at least seven other agent sessions shared the same LAN vLLM frontend; this is recorded only as a potential confound for the elevated deadline rate, with no causal claim. [Summary](tests/scenarios/results/release_matrix_ba3442c_20261211/summary.json) · [63 rows](tests/scenarios/results/release_matrix_ba3442c_20261211/runs.jsonl) · [Fresh decisions](tests/scenarios/results/release_matrix_ba3442c_20261211/decisions.json) · [Pins and digests](tests/scenarios/results/release_matrix_ba3442c_20261211/provenance.json)
+On 2026-12-11 the frozen stage-H release protocol was re-run at the historical tree of candidate `ba3442c` (tree `03d8681`, identical to the tree of merge `29ab9dc`; frozen main `60424ea`): 63 cells at one attempt per cell, byte-identical frozen scorer (`366e690b…`), frozen protocol and labels pin, and a fresh adjudication of this run's blind proposals — no historic decisions reused. 23/63 cells passed; the 40 failures were 32 × `deadline`, 5 × `answer_format` and 3 × `incomplete_or_incorrect_review`, with 0 false accepts and 0 duplicate integrations. Builds passed 15/15 (candidate), 2/15 (plain) and 0/15 (main). The candidate blind route passed 1/3 repositories — `blind-networkx` with all 12 labeled cases resolved, `blind-boltons` on deadline, `blind-more` as an incomplete review — for a blind group recall of 0.3 at precision 1.0; candidate named review resolved 28/40 (recall 0.7, precision 1.0). The elevated deadline rate coincided with other agent sessions sharing the same LAN vLLM frontend during the live window; this is recorded only as a potential confound, with no causal claim. The scope of this record is restricted to support and comparison with the published `77f9d5a` qualification above (the 4 December records and labels are unchanged): **no performance qualification, release gate or acceptance threshold is claimed or implied for this run or for the branch carrying this record, and the published `77f9d5a` qualification remains the only qualified candidate.** [Summary](tests/scenarios/results/release_matrix_ba3442c_20261211/summary.json) · [63 rows](tests/scenarios/results/release_matrix_ba3442c_20261211/runs.jsonl) · [Fresh decisions](tests/scenarios/results/release_matrix_ba3442c_20261211/decisions.json) · [Pins and digests](tests/scenarios/results/release_matrix_ba3442c_20261211/provenance.json)
 
 | Measurement | Published `77f9d5a` run (4 Dec) | Fresh `ba3442c` run (11 Dec) |
 | --- | --- | --- |
 | Pass | 31/63 | 23/63 |
 | Deadline failures | 7 | 32 |
 | Answer-format failures | 18 | 5 |
-| Per-cell p50 / p95 | 125.8 s / 300.0 s | 300.0 s / 327.5 s |
-| Elapsed | 1263.2 s | 1927.6 s |
+| Elapsed / per-cell p50 / p95 | 1263.2 s / 125.8 s / 300.0 s | 1927.6 s / 300.0 s / 327.5 s |
 | Candidate build | 14/15 (1 `contract_failed`) | 15/15 |
-| Candidate blind recall / precision | 1.0 / 1.0 | 0.3 / 1.0 (group) |
+| Candidate blind recall / precision | 1.0 / 1.0 | 0.3 / 1.0 (1/3 cells) |
 | Candidate named recall | 0.7 | 0.7 |
 
-### Phase A paired replay — pi 1.8.0 + glm-5.3
-
-A replay of the existing Phase A scenarios (not a new genuine test suite) with host pi 1.8.0 inside Bubblewrap and the local glm-5.3 model, four cells under an identical paired budget of 180 s: `review-baseline` FAIL 1/8 checks, `review-cli` FAIL 1/8, `greenfield-baseline` PASS 7/7, `greenfield-cli` FAIL 0/7 (timeout at 180.02 s, no deliverable). Both review cells traced both routes correctly and kept the checkout clean, but embedded the required single JSON object in prose, so the frozen judge parsed `{}`; extracting the fenced payload alone yields 8/8 checks (diagnostic, not a verdict). One paired observation (n=1) per cell; no effect claim. [Rows](tests/scenarios/results/phase_a_2026-12-11_pi-glm-5.3.jsonl)
-
-### Mixed-language supplementary live check
-
-21 cells = 7 blinded `simplejson` v3.20.1 snapshots × 3 arms, one attempt per cell (n=1), matched budget (300 s cell, temperature 0.7, 12 agent steps, same model and permissions). Seeded-variant recall: plain 4/4, main 4/4, **candidate 0/4**; zero defect claims on the pristine and control snapshots in every arm. The candidate's 0/4 is explained by this run's qualification surface: Python-doctest discovery produced no confirmable defect options on this corpus (`unconfirmed_mismatch` gaps; `no_source_analyzer: 11` for non-Python files including `_speedups.c`), so each candidate cell endorsed its packet's single replayed guarded control. The corpus is a frozen historic replay holdout (frozen outcome table regenerated byte-identically before sampling), not part of the current genuine release-matrix tests; no generalized language verdict is drawn from this single corpus. [Tally](tests/scenarios/results/polyglot_live_20261211/machine-tally.tsv) · [Pins](tests/scenarios/results/polyglot_live_20261211/provenance.json)
-
-### Confirmed caller semantics on the packed blind route
-
-Measured on 2026-12-11: the packed blind route's public expand output dropped `packet.coverage` and the envelope's `probe_diagnostics`, so an empty ballot gaps list was indistinguishable from complete inspection. On this branch `review expand` now copies both fields verbatim next to `sha`/`text` when the input records them (legacy and named inputs keep the original `{sha, text}` shape). These are recorded mechanical limits of the inspection, not verdicts: deciding a grounded defect or guarded verdict still requires the existing owner contract (`review report` / `project accept`). See [README](README.md).
-
-### Reproduction
-
-The frozen matrix pins and the pinned Phase A fixture verify from a clean checkout:
-
-```sh
-python3 - <<'PY'
-import hashlib, json
-m = json.load(open("tests/scenarios/release_matrix/caller.json"))
-assert hashlib.sha256(open("tests/scenarios/release_matrix/protocol.json", "rb").read()).hexdigest() == m["protocol_sha256"]
-assert hashlib.sha256(open("tests/scenarios/release_matrix/report.py", "rb").read()).hexdigest() == "366e690b47829fe7f076488222e78edcf6bd844aa25a5cf983933a405e0b4f63"
-assert m["labels_sha256"] == "a4937f945da36e42994d4c31fe4ab8de8230e911f558f2c1ddc13655ce315301"
-print("matrix pins verified")
-PY
-python3 - <<'PY'
-import hashlib, sys, tempfile
-from pathlib import Path
-root = Path.cwd()
-sys.path.insert(0, str(root / "tests" / "scenarios"))
-from run_phase_a import prepare, build_clean_subprocess_env
-env = build_clean_subprocess_env(Path(tempfile.mkdtemp()), {
-    "GIT_AUTHOR_DATE": "2001-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2001-01-01T00:00:00Z",
-    "PYTHONDONTWRITEBYTECODE": "1", "GIT_CONFIG_NOSYSTEM": "1"})
-assert prepare("review", Path(tempfile.mkdtemp()) / "review", env) == "3e88e0c9786ce76a602299dd99ee495b24236c20"
-assert hashlib.sha256((root / "tests/scenarios/phase_a/oracle.py").read_bytes()).hexdigest() == "6ba489da20fe8e96ee04ebca44656663551406ff28ac180b7eb15800b88b76b0"
-print("phase A fixture and oracle pins verified")
-PY
-```
-
-The pinned matrix sources and owner material reconstruct with `python3 tests/scenarios/release_matrix/prepare.py WORKSPACE/sources WORKSPACE/owners` (upstream tags over HTTPS), as in the published procedure. A full re-score of the fresh run needs the private audited workspace, which is outside this repository; the committed rows, summary, decisions and digests are the public record. [Run record](tests/scenarios/results/release_matrix_ba3442c_20261211/README.md)
+Two same-day supplementary checks, each a single observation (n=1) per cell under a matched budget, complete the record. The Phase A paired replay (host pi 1.8.0 + local glm-5.3, 180 s paired budget) re-ran the existing scenarios, not a new genuine test suite: `greenfield-baseline` passed 7/7; both review cells failed at 1/8 checks because the required single JSON object was embedded in prose, so the frozen judge parsed `{}` (extracting the fenced payload alone yields 8/8, a diagnostic, not a verdict); `greenfield-cli` timed out at 180.02 s with no deliverable. No effect claim is drawn. The 21-cell mixed-language live check (7 blinded `simplejson` v3.20.1 snapshots × 3 arms, machine-only tally, no verdict) measured seeded-variant recall 4/4 (plain), 4/4 (main) and 0/4 (candidate), with zero defect claims on the pristine and control snapshots in every arm; the candidate's 0/4 reflects this run's qualification surface (Python-doctest discovery produced no confirmable defect options on this corpus, `no_source_analyzer` on non-Python files), not a generalized language verdict. On this branch `review expand` now also carries recorded `coverage` and `probe_diagnostics` through to its public output ([README](README.md)); deciding a grounded defect or guarded verdict still requires the existing owner contract (`review report` / `project accept`). Reproduction commands are recorded once in the run record README; a full re-score needs the private audited workspace outside this repository. [Phase A rows](tests/scenarios/results/phase_a_2026-12-11_pi-glm-5.3.jsonl) · [simplejson tally](tests/scenarios/results/polyglot_live_20261211/machine-tally.tsv) · [Tally pins](tests/scenarios/results/polyglot_live_20261211/provenance.json) · [Run record](tests/scenarios/results/release_matrix_ba3442c_20261211/README.md)
 
 ## Tier 0 Runtime Baseline
 
