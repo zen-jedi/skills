@@ -1,6 +1,7 @@
 """P11.U6 edges: read-only paths, the open-wave cap, the stall rule, worker identity and subprocess workers."""
 
 import concurrent.futures
+import contextlib
 import json
 import os
 import shutil
@@ -652,6 +653,163 @@ def test_a_driver_that_cannot_execute_is_unavailable(tmp_path, monkeypatch):
     worker.cancel()
 
 
+# --- a host process holding descriptors above FD_SETSIZE ------------------------------------------------------
+# `select.select` refuses any descriptor >= FD_SETSIZE (1024) with ValueError; a host that inherited or opened many
+# descriptors gets its worker pipe numbered above it (2ebbc92: `run drive` went from 0 / accepted to 1 /
+# internal_error with 1,024 inherited descriptors).
+
+FD_SETSIZE = 1024
+FD_LIMIT = 4096  # the soft RLIMIT_NOFILE these tests need
+
+
+def _fd_open(fd: int) -> bool:
+    try:
+        os.fstat(fd)
+    except OSError:
+        return False
+    return True
+
+
+def _fd_count() -> int:
+    return len(os.listdir("/proc/self/fd"))
+
+
+def _skip_unless_fd_limit_can_reach(resource) -> tuple[int, int]:
+    """The current RLIMIT_NOFILE; skip when its hard limit is below `FD_LIMIT`."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard != resource.RLIM_INFINITY and hard < FD_LIMIT:
+        pytest.skip(f"RLIMIT_NOFILE hard limit {hard} < {FD_LIMIT}: cannot hold descriptors above {FD_SETSIZE}")
+    return soft, hard
+
+
+def _raise_fd_limit(resource) -> tuple[int, int]:
+    """Raise the soft RLIMIT_NOFILE to at least `FD_LIMIT` (skip when the hard limit is lower); the old limits."""
+    soft, hard = _skip_unless_fd_limit_can_reach(resource)
+    if soft != resource.RLIM_INFINITY and soft < FD_LIMIT:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (FD_LIMIT, hard))
+    return soft, hard
+
+
+@contextlib.contextmanager
+def _fds_above_fd_setsize():
+    """Hold every free descriptor below FD_SETSIZE and one at >= 1100, so the next pipe this process opens is
+    numbered >= 1024; everything is closed and the old limit restored afterwards."""
+    resource = pytest.importorskip("resource")
+    limits = _raise_fd_limit(resource)
+    held = []
+    try:
+        while not held or held[-1] < FD_SETSIZE - 1:  # os.open returns the lowest free descriptor
+            held.append(os.open(os.devnull, os.O_RDONLY))
+        high = next(fd for fd in range(1100, FD_LIMIT) if not _fd_open(fd))
+        held.append(os.dup2(held[0], high, inheritable=False))
+        assert all(_fd_open(fd) for fd in range(FD_SETSIZE)) and _fd_open(high) and high >= 1100
+        yield held
+    finally:
+        for fd in held:
+            os.close(fd)
+        resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+
+
+# The worker sleeps first, so `poll` waits on its pipe (the selector, not only the post-exit drain), then writes
+# about 6 MB in 32 KiB pieces and ends on stderr.
+CHATTY_THEN_EXIT = (
+    "time.sleep(0.3)\n"
+    "for i in range(200):\n    os.write(1, bytes([97 + i % 26]) * 32768)\n    time.sleep(0.001)\n"
+    "os.write(2, b'TAIL-END')\n"
+)
+CHATTY_TAIL = (bytes([97 + 199 % 26]) * 32768 + b"TAIL-END")[-driver_adapters._OUTPUT_TAIL:].decode()
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="reads /proc")
+def test_a_chatty_worker_whose_pipe_is_numbered_above_fd_setsize_finishes_with_its_tail(tmp_path, monkeypatch):
+    with _fds_above_fd_setsize():
+        worker = _started(monkeypatch, tmp_path, CHATTY_THEN_EXIT)
+        try:
+            pipe = worker.proc.stdout.fileno()
+            started = time.monotonic()
+            outcome, data = worker.poll(time.monotonic() + 30)  # 2ebbc92: ValueError, filedescriptor out of range
+            elapsed = time.monotonic() - started
+        finally:
+            worker.cancel()
+    assert pipe >= FD_SETSIZE, pipe
+    assert outcome == "answered" and data["exit_code"] == 0 and elapsed < 25
+    assert data["text"] == CHATTY_TAIL and len(data["text"]) == driver_adapters._OUTPUT_TAIL
+    assert worker.proc.stdout.closed and getattr(worker, "_selector", None) is None
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="reads /proc")
+def test_the_deadline_and_cancel_kill_a_chatty_worker_whose_pipe_is_above_fd_setsize(tmp_path, monkeypatch):
+    with _fds_above_fd_setsize():
+        worker = _started(monkeypatch, tmp_path, CHATTY)
+        pid, pipe = worker.proc.pid, worker.proc.stdout.fileno()
+        try:
+            started = time.monotonic()
+            outcome, data = worker.poll(time.monotonic() + 1.5)
+            elapsed = time.monotonic() - started
+        finally:
+            worker.cancel()
+        assert pipe >= FD_SETSIZE, pipe
+        assert (outcome, data) == ("pending", {"reason": "wait_timeout"}) and elapsed < 10
+        assert worker.proc.returncode is not None and _gone(pid) and worker.proc.stdout.closed
+
+        unpolled = _started(monkeypatch, tmp_path, CHATTY)
+        time.sleep(0.3)
+        unpolled.cancel()
+        assert unpolled.proc.returncode is not None and unpolled.proc.stdout.closed and _gone(unpolled.proc.pid)
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="reads /proc")
+def test_complete_cancelled_and_failed_workers_leak_no_descriptor(tmp_path, monkeypatch):
+    bins = fake_worker(tmp_path, CHATTY_THEN_EXIT.replace("range(200)", "range(20)"))
+    monkeypatch.setenv("PATH", f"{bins}:{os.environ['PATH']}")
+    before = _fd_count()
+    for _ in range(10):  # complete
+        worker = driver_adapters.for_plan(driven_plan())
+        worker.start(tmp_path, {"prompt": "p"}, {})
+        try:
+            assert worker.poll(time.monotonic() + 30)[0] == "answered"
+        finally:
+            worker.cancel()
+    for n in range(10):  # cancelled: half at the deadline, half never polled
+        worker = driver_adapters.for_plan(driven_plan())
+        worker.start(tmp_path, {"prompt": "p"}, {})
+        try:
+            if n % 2:
+                assert worker.poll(time.monotonic() + 0.1)[0] == "pending"
+        finally:
+            worker.cancel()
+        assert worker.proc.returncode is not None and _gone(worker.proc.pid)
+    for _ in range(3):  # poll raised: the caller's cancel still releases everything
+        worker = driver_adapters.for_plan(driven_plan())
+        worker.start(tmp_path, {"prompt": "p"}, {})
+        monkeypatch.setattr(worker, "_exited", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+        with pytest.raises(RuntimeError):
+            try:
+                worker.poll(time.monotonic() + 30)
+            finally:
+                worker.cancel()
+        assert worker.proc.returncode is not None
+    assert _fd_count() == before
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="reads /proc")
+def test_a_start_whose_selector_cannot_open_kills_the_worker_and_leaks_nothing(tmp_path, monkeypatch):
+    pidfile = tmp_path / "started.pid"
+    bins = fake_worker(tmp_path, f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n")
+    monkeypatch.setenv("PATH", f"{bins}:{os.environ['PATH']}")
+
+    def no_selector():
+        raise OSError(24, "Too many open files")
+
+    monkeypatch.setattr(driver_adapters.selectors, "DefaultSelector", no_selector)
+    before = _fd_count()
+    worker = driver_adapters.for_plan(driven_plan())
+    with pytest.raises(OSError):
+        worker.start(tmp_path, {"prompt": "p"}, {})
+    assert worker.proc.returncode is not None and worker.proc.stdout.closed and _fd_count() == before
+    worker.cancel()  # the caller's own cancel stays harmless
+
+
 # --- the coordinator refuses a read-only change before verifying a driven wave ----------------------------------
 
 
@@ -679,3 +837,59 @@ def test_driven_wave_touching_readonly_paths_is_refused_before_verify(tmp_path):
     before = journal(repo)
     assert cli(repo, "run", "drive", "--wait-seconds", "60", rc=3, env=env)["code"] == "readonly_path_modified"
     assert journal(repo) == before
+
+
+def _bwrap_works() -> bool:
+    found = shutil.which("bwrap")
+    return found is not None and subprocess.run(
+        [found, "--unshare-all", "--ro-bind", "/", "/", "/bin/true"], capture_output=True, check=False
+    ).returncode == 0
+
+
+# Fill every descriptor below FD_SETSIZE (inheritable), then exec lcb: it starts holding 1,024 inherited descriptors.
+INHERIT_FDS_THEN_EXEC = (
+    "import os, resource, sys\n"
+    "soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)\n"
+    "resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, int(sys.argv[1])) if soft != resource.RLIM_INFINITY "
+    "else soft, hard))\n"
+    "fd = -1\n"
+    "while fd < int(sys.argv[2]) - 1:\n"
+    "    fd = os.open(os.devnull, os.O_RDONLY)\n    os.set_inheritable(fd, True)\n"
+    "os.execv(sys.executable, [sys.executable, *sys.argv[3:]])\n"
+)
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="reads /proc")
+@pytest.mark.skipif(not _bwrap_works(), reason="host verification needs `bwrap` with user namespaces")
+def test_run_drive_integrates_a_chatty_wave_when_lcb_inherited_1024_descriptors(tmp_path):
+    resource = pytest.importorskip("resource")
+    _skip_unless_fd_limit_can_reach(resource)  # the wrapper raises its own soft limit
+    repo = repo_with(tmp_path)
+    (repo / ".gitignore").write_text(".lcb/\n")
+    git_run(repo, "add", ".gitignore")
+    git_run(repo, "commit", "-qm", "ignore")
+    report = tmp_path / "worker-fds.json"
+    bins = fake_worker(
+        tmp_path,
+        "from pathlib import Path\nsys.stdin.read()\n"
+        + CHATTY_THEN_EXIT
+        + "Path('value').write_text('one')\n"
+        "subprocess.run(['git', 'add', 'value'], check=True)\n"
+        "subprocess.run(['git', 'commit', '-qm', 'w\\n\\nLCB-Wave: ' + os.environ['LCB_WAVE_TOKEN']], check=True)\n"
+        f"Path({str(report)!r}).write_text(json.dumps(sorted(map(int, os.listdir('/proc/self/fd')))))\n",
+    )
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(driven_plan()))
+    cli(repo, "run", "start", "--plan", path)
+    env = {**os.environ, "PATH": f"{bins}:{os.environ['PATH']}"}
+    p = subprocess.run(
+        [sys.executable, "-c", INHERIT_FDS_THEN_EXEC, str(FD_LIMIT), str(FD_SETSIZE),
+         str(REPO_ROOT / "scripts/lcb.py"), "--repo", str(repo), "run", "drive", "--wait-seconds", "60"],
+        capture_output=True, text=True, timeout=120, env=env,
+    )
+    out = json.loads(p.stdout)  # 2ebbc92: rc 1, internal_error (ValueError from select)
+    assert (p.returncode, out.get("status")) == (0, "accepted"), (p.returncode, out, p.stderr[-2000:])
+    assert out["run"]["completed"]["w1"]["worker"] == "claude-cli"
+    assert out["run"]["integrated_sha"] == git_run(repo, "rev-parse", "HEAD").stdout.strip()
+    # The worker itself inherited none of lcb's 1,024 descriptors (its pipe's read end above FD_SETSIZE included).
+    assert max(json.loads(report.read_text())) < 64

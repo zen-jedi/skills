@@ -4,14 +4,15 @@ Usage (cwd is the service's state directory):
   driver.py ENTRY request METHOD PATH [JSON_BODY]   start the service, wait for /health, send one request,
                                                     then SIGKILL it; prints {"status": int, "body": JSON|null}
   driver.py ENTRY schema                            prints {"user_version": int, "tables": [...]} of app.sqlite3;
-                                                    a table list whose JSON form exceeds TABLES_LIMIT is printed
-                                                    as {"oversized_sha256": ...}
+                                                    a table list that would make the printed line longer than
+                                                    TABLES_LIMIT bytes is printed as {"oversized_sha256": ...}
 
 The service is started as `python3 -I -S -B ENTRY serve PORT` on 127.0.0.1 and must keep its data in
 `app.sqlite3` in its working directory. Every step ends in a hard kill, so only committed state survives to
 the next step. A service that never answers `GET /health` with 200 is reported as {"ready": false, ...}.
-Each exchange has a wall-clock bound and a read cap, and a body whose JSON form exceeds BODY_LIMIT is printed as
-its digest, so a slow, endless or huge response is a red value, never a stall of the outer observer.
+Each exchange has a wall-clock bound and a read cap, and a body that would make the printed line longer than
+BODY_LIMIT bytes is printed as its digest, so a slow, endless or huge response is a red value, never a stall or
+the output limit of the outer observer. Any value whose whole line fits is printed in full.
 """
 import hashlib
 import http.client
@@ -27,16 +28,31 @@ import time
 READY_SECONDS = 20
 EXCHANGE_SECONDS = 10
 READ_LIMIT = 1 << 20  # response bytes read per exchange
-BODY_LIMIT = 32768  # printed JSON body bytes; the observer stops at 64 KiB
-TABLES_LIMIT = 32768  # printed JSON table-list bytes; the observer stops at 64 KiB
+# Only this file is bound into the namespace, so observer.py's LIMIT is restated here; a unit test pins them equal.
+OBSERVER_LIMIT = 65536  # stdout bytes the observer accepts; one byte more is output_limit (exit 5)
+# emit writes the line with no newline and nothing else reaches stdout, so each cap is OBSERVER_LIMIT exactly.
+BODY_LIMIT = 65536  # bytes of the whole printed `request` line; one byte more prints the body's digest
+TABLES_LIMIT = 65536  # bytes of the whole printed `schema` line; one byte more prints the list's digest
 LAUNCH = ("import pathlib,runpy,sys; sys.argv.pop(0); sys.path.insert(0,str(pathlib.Path(sys.argv[0]).parent)); "
           "runpy.run_path(sys.argv[0],run_name='__main__')")
 
 
+def line(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
 def emit(value):
-    sys.stdout.write(json.dumps(value, sort_keys=True, separators=(",", ":")))
+    sys.stdout.write(line(value))
     sys.stdout.flush()
     return 0
+
+
+def capped(record, key, limit, source):
+    """record, or record with record[key] as the digest of source when the line emit would write exceeds limit."""
+    # json.dumps escapes non-ASCII, so the UTF-8 length is exactly the number of bytes emit writes.
+    if len(line(record).encode()) > limit:
+        return {**record, key: {"oversized_sha256": hashlib.sha256(source).hexdigest()}}
+    return record
 
 
 def free_port():
@@ -88,8 +104,6 @@ def decode(raw):
         value = json.loads(raw)
     except (ValueError, RecursionError):
         return {"non_json_sha256": hashlib.sha256(raw).hexdigest()}
-    if len(json.dumps(value, sort_keys=True, separators=(",", ":"))) > BODY_LIMIT:
-        return {"oversized_sha256": hashlib.sha256(raw).hexdigest()}
     return value
 
 
@@ -119,7 +133,7 @@ def request(entry, method, path, body):
             return emit({"ready": True, "reason": "response_too_large"})
         except (OSError, http.client.HTTPException):
             return emit({"ready": True, "reason": "no_response"})
-        return emit({"status": status, "body": decode(raw)})
+        return emit(capped({"status": status, "body": decode(raw)}, "body", BODY_LIMIT, raw))
     finally:
         if proc.poll() is None:
             os.kill(proc.pid, signal.SIGKILL)
@@ -136,10 +150,8 @@ def schema():
     finally:
         conn.close()
     # Many or long table names must stay a red value, never the observer's output limit (exit 5).
-    listed = json.dumps(tables, sort_keys=True, separators=(",", ":"))
-    if len(listed) > TABLES_LIMIT:
-        tables = {"oversized_sha256": hashlib.sha256(listed.encode()).hexdigest()}
-    return emit({"user_version": version, "tables": tables})
+    listed = line(tables).encode()
+    return emit(capped({"user_version": version, "tables": tables}, "tables", TABLES_LIMIT, listed))
 
 
 def main(argv):
