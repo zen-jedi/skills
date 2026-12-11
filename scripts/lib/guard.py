@@ -237,6 +237,15 @@ def _active_guard_scope(root: Path, scope_path: Path) -> dict[str, Any] | None:
     if state.tampered is not None:
         return state.scope
     if scope_path == root / SCOPE_REL:
+        if state.malformed is not None:
+            # CU-20/L157: name the JSON problem, not 'missing required keys'; the 'Invalid scope.json'
+            # prefix is the reason shape the hooks' consumers match on.
+            raise LcbError(
+                f"Invalid scope.json: {state.malformed}",
+                EXIT_CLI_ERROR,
+                code="invalid_scope",
+                details={"scope_path": str(scope_path), "error": state.malformed},
+            )
         return None if state.scope is None else _validate_scope(state.scope)
     if not scope_path.is_file():
         return None
@@ -455,7 +464,7 @@ def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
     text = json.dumps(scope, indent=2) + "\n"
     if is_active_scope:
         has_policy = state.recorded or read_policy_at(root, policy_ref(scope)) is not None
-        write_scope(root, text, record=has_policy)
+        write_scope(root, text, record=has_policy, command="scope lock-tests")  # CU-20/L160: hint names it
     else:
         write_state_file(root, _state_rel(root, args.scope), text)
     payload = {
@@ -576,7 +585,8 @@ def run_verification(
     """Run `cmd_list` as `verify` does and return its receipt and whether it is an empty oracle; write nothing.
 
     `isolated` is `run resume`'s own verification (P8.U2, `host_verify`): the run is in its namespace and pytest
-    writes its JUnit report into a file with no name; lcb's own `review check` is re-read, never run."""
+    writes its JUnit report into a file with no name; lcb's own `review check` is re-read and then replayed
+    privately in a namespace (`host_verify.replay_review_check`, P10.U6 — re-read, never trusted alone)."""
     # The policy comes from git: the active scope's base_ref, else HEAD (unreadable scope -> HEAD).
     active_scope = read_active_scope(root)
     ref = policy_ref(active_scope or None)
@@ -613,7 +623,7 @@ def run_verification(
     # Every runner gets a fresh bytecode directory outside the tree; only pytest also gets a report directory.
     caches = nullcontext(host_verify.NS_PYCACHE) if isolated else _fresh_pycache(root, run_env)
     reports = (host_verify.unlinked_report() if isolated else fresh_report_path(root)) if is_pytest else nullcontext()
-    replay: argparse.Namespace | None = None  # lcb's own `review check`: re-read, never run
+    replay: argparse.Namespace | None = None  # lcb's own `review check`: re-read, then replayed in a namespace
     with caches as pycache, reports as report:
         run_argv = _pycache_argv(
             with_pytest_flags(cmd_list, verify_report_args(report, root)) if report is not None else cmd_list,

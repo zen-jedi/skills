@@ -3,8 +3,11 @@
 Checks that a change to `scripts/` leaves every hook decision as it was. It runs the same shell commands
 through two copies of `scripts/` and compares stdout, stderr and exit code byte for byte. The decision and
 the full deny reason are both compared, so a reworded reason, or an `allow` that became `deny`, counts as a
-difference, not only a `deny` that became `allow`. This is a developer tool, not a test: pytest does not
-collect it and no gate runs it.
+difference, not only a `deny` that became `allow`. Before the diff, each copy's own absolute `lcb.py` path
+(raw or shell-quoted) is replaced by `<lcb.py>`: identical copies installed at two different locations
+must compare equal, and only that install path differs between them (FOLLOWUPS L90). Every other
+difference — decision, code, exit status, a path in a finding — still counts. This is a developer tool,
+not a test: pytest does not collect it and no gate runs it.
 
 ## Run it
 

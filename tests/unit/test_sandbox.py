@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
+import shutil
 import stat
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -14,7 +17,7 @@ from typing import Any
 import pytest
 from lcb_worktree import lcb_worktree
 
-from conftest import git_run, init_git_repo
+from conftest import SCRIPTS_DIR, git_run, init_git_repo
 from lib import policy as policy_mod
 from lib import sandbox
 from lib.git_ops import LcbError
@@ -559,6 +562,51 @@ def test_missing_repo_and_unreadable_config(tmp_path: Path, run_lcb: Runner) -> 
     assert "cannot read the git config" in out["error"] and out["error"].count("Next:") == 1, out
 
 
+@pytest.mark.parametrize(
+    "args",
+    [["run", "status"], ["scope", "show"], ["triage", "--targets", "src/app.py", "--verification-cmd", "pytest"]],
+)
+def test_a_repo_path_that_is_a_file_is_a_path_error_not_a_config_error(
+    tmp_path: Path, run_lcb: Runner, args: list[str]
+) -> None:
+    """A --repo that names a file inside a repository is a wrong path (CU-06/L169), not a git-config
+    problem: git cannot run with a file as its directory, and the old refusal told the human to fix the
+    config. The validation is not weakened: the path is still refused before any git call runs."""
+    repo = _repo(tmp_path)
+    rc, out = _lcb(run_lcb, repo / "src" / "app.py", *args)
+    assert rc == 2 and out.get("code") == "invalid_repo_path", (args, out)
+    assert "not a directory" in out["error"] and "git config" not in out["error"], (args, out)
+    assert out["details"]["path"] == str(repo / "src" / "app.py"), out
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root reads a mode-000 config")
+def test_sandbox_profile_names_an_unreadable_own_config(tmp_path: Path, run_lcb: Runner) -> None:
+    """CU-06/L169: git cannot discover a repository whose own config is unreadable, so `sandbox-profile`
+    names the config (as the state commands do), not `not_a_git_repo`; nothing is weakened — the command
+    still refuses, and only the lstat-only `git_dirs` discovery locates the repository for the message."""
+    repo = _repo(tmp_path)
+    config = repo / ".git" / "config"
+    config.chmod(0)
+    try:
+        rc, out = _lcb(run_lcb, repo, "sandbox-profile", "--harness", "claude")
+        assert rc == 3 and out.get("code") == "unsafe_git_config", out
+        assert "git cannot read the git config" in out["error"] and "Next:" in out["error"], out
+        rc, out = _lcb(run_lcb, repo, "triage", "--targets", "src/app.py", "--verification-cmd", "pytest")
+        assert rc == 3 and out.get("code") == "unsafe_git_config", out  # the state commands, unchanged
+    finally:
+        config.chmod(0o644)
+    rc, out = _lcb(run_lcb, repo, "sandbox-profile", "--harness", "claude")
+    assert rc == 0 and out.get("ok") is True, out
+
+
+def test_sandbox_profile_keeps_not_a_git_repo_for_a_real_non_repository(tmp_path: Path, run_lcb: Runner) -> None:
+    """CU-06/L169 control: with no repository above it, `sandbox-profile` keeps exit 2 `not_a_git_repo`."""
+    empty = tmp_path / "not-a-repo"
+    empty.mkdir()
+    rc, out = _lcb(run_lcb, empty, "sandbox-profile", "--harness", "claude")
+    assert (rc, out.get("code")) == (2, "not_a_git_repo"), out
+
+
 def test_name_lcb_commands_pins_the_known_repo(monkeypatch: pytest.MonkeyPatch) -> None:
     root = Path("/srv/repo")
     sandbox.set_hint_root(root)
@@ -569,6 +617,54 @@ def test_name_lcb_commands_pins_the_known_repo(monkeypatch: pytest.MonkeyPatch) 
         once = sandbox.name_lcb_commands(text)
         assert once == f"`{exact} scope show`", (text, once)
         assert sandbox.name_lcb_commands(once) == once
+
+
+def test_lcb_prefix_shell_quotes_paths_that_need_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CU-20/L152: an install path or repository with characters that need quoting must be quoted in every
+    hint, so a pasted command still runs one command; a path that needs no quoting is reproduced exactly."""
+    exe = Path("/opt/lcb tools/scripts/lcb.py")
+    monkeypatch.setattr(sandbox, "lcb_script", lambda: exe)
+    sandbox.set_hint_root(Path("/srv/my repos/demo"))
+    prefix = sandbox.lcb_prefix()
+    assert prefix == "python3 '/opt/lcb tools/scripts/lcb.py' --repo '/srv/my repos/demo'", prefix
+    assert shlex.split(prefix) == ["python3", str(exe), "--repo", "/srv/my repos/demo"]
+    hint = sandbox.name_lcb_commands("Next: run `lcb.py verify` before resume.")
+    assert hint == f"Next: run `{prefix} verify` before resume.", hint
+    assert sandbox.name_lcb_commands(hint) == hint  # idempotent with a quoted prefix
+    body = re.findall(r"`([^`]*)`", hint)[0]
+    assert shlex.split(body)[:3] == ["python3", str(exe), "--repo"]  # the pasted command parses
+
+    monkeypatch.setattr(sandbox, "_hint_root", None)
+    assert sandbox.lcb_prefix() == f"python3 '{exe}'"  # without a known repository
+
+
+def test_lcb_prefix_is_unchanged_for_paths_that_need_no_quoting(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every path _SAFE_PATH_RE accepts is reproduced byte for byte (shlex.quote is the identity on it), so
+    the excludedCommands patterns and the frozen exact-prefix hints do not change."""
+    exe = Path("/opt/lcb-1.2+2026/scripts/lcb.py")
+    monkeypatch.setattr(sandbox, "lcb_script", lambda: exe)
+    prefix = sandbox.lcb_prefix(Path("/srv/repo@2,cont:rib=%1"))
+    assert prefix == "python3 /opt/lcb-1.2+2026/scripts/lcb.py --repo /srv/repo@2,cont:rib=%1", prefix
+
+
+def test_hints_from_an_install_path_with_spaces_are_shell_quoted(tmp_path: Path, run_lcb: Runner) -> None:
+    """The recorded repro (CU-20/L152): lcb run from a copy under 'space pkg/my scripts' pasted a raw
+    unquoted path into the hint, which word-splits in a shell."""
+    copy = tmp_path / "space pkg" / "my scripts"
+    shutil.copytree(SCRIPTS_DIR, copy)
+    repo = _repo(tmp_path)
+    _rc, out = _lcb(run_lcb, repo, "triage", "--targets", "migrations/001.sql", "--verification-cmd", "pytest")
+    assert out.get("lane") == "stop_for_human", out
+    res = subprocess.run(
+        [sys.executable, str(copy / "lcb.py"), "--repo", str(repo), "scope", "release"],
+        capture_output=True, text=True, check=False,
+        env={**os.environ, "HOME": str(tmp_path / "home"), "GIT_CONFIG_NOSYSTEM": "1"},
+    )
+    out = json.loads(res.stdout)
+    assert out["code"] == "approval_required", out
+    body = re.findall(r"`([^`]*)`", out["error"])[0]
+    assert shlex.split(body)[:2] == ["python3", str(copy / "lcb.py")], out["error"]
+    assert str(copy / "lcb.py") in body and "'" in body, out["error"]
 
 
 @pytest.mark.parametrize("extra", [["--repo", "/o"], ["--repo=/o"], ["--rep", "/o"], ["--re=/o"], ["--r", "/o"]])

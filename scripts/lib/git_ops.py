@@ -107,14 +107,27 @@ def json_emit(
     pretty: bool = False,
     stream: TextIO | None = None,
 ) -> None:
-    """Emit compact single-line JSON (or indented JSON when pretty=True) to stdout."""
+    """Emit compact single-line JSON (or indented JSON when pretty=True) to stdout.
+
+    A stream that cannot carry non-ASCII characters (PYTHONIOENCODING=ascii:strict) gets the same JSON
+    with backslash-u escapes instead of crashing mid-emit (CU-06); every other stream keeps the raw
+    characters.
+    """
     out = stream if stream is not None else sys.stdout
-    serialized = (
-        json.dumps(payload, indent=2, ensure_ascii=False)
-        if pretty
-        else json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-    )
-    out.write(f"{serialized}\n")
+
+    def serialize(ensure_ascii: bool) -> str:
+        return (
+            json.dumps(payload, indent=2, ensure_ascii=ensure_ascii)
+            if pretty
+            else json.dumps(payload, separators=(",", ":"), ensure_ascii=ensure_ascii)
+        )
+
+    serialized = serialize(False)
+    try:
+        out.write(f"{serialized}\n")
+    except UnicodeEncodeError:
+        serialized = serialize(True)
+        out.write(f"{serialized}\n")
     out.flush()
 
 

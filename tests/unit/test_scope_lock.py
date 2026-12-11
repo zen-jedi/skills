@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -160,6 +161,23 @@ def test_unreadable_scope_with_policy_fails_closed(tmp_path: Path, run_lcb: Runn
     rc, out = _lcb(run_lcb, repo, "scope", "release")
     assert (rc, out["code"]) == (EXIT_STOP_FOR_HUMAN, "approval_required"), out
     assert (repo / SCOPE).read_text(encoding="utf-8") == "{not json"
+
+
+def test_placeholder_hint_names_the_command_that_hit_it(tmp_path: Path, run_lcb: Runner) -> None:
+    """CU-20/L160: over a sandbox placeholder at <git-dir>/lcb/, `scope lock-tests` says so, not `triage`."""
+    repo = _repo(tmp_path)
+    rc, out = _triage(run_lcb, repo, ["src/app.py"])
+    assert rc == EXIT_OK, out
+    record = Path(git_run(repo, "rev-parse", "--absolute-git-dir").stdout.strip()) / "lcb"
+    shutil.rmtree(record)
+    record.touch()  # what the host sees at the denied path while a sandboxed command runs
+    rc, out = _lcb(run_lcb, repo, "scope", "lock-tests", "--ref", "HEAD")
+    assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "scope_record_placeholder"), out
+    assert "run the same scope lock-tests again" in out["error"], out
+    assert record.read_bytes() == b"" and (repo / SCOPE).is_file()  # nothing was published over it
+    rc, out = _triage(run_lcb, repo, ["src/app.py"])
+    assert (rc, out["code"]) == (EXIT_POLICY_FAIL, "scope_record_placeholder"), out
+    assert "run the same triage again" in out["error"], out
 
 
 def test_release_without_scope_is_a_noop(tmp_path: Path, run_lcb: Runner) -> None:

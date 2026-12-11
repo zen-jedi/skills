@@ -199,7 +199,11 @@ On Linux the adapter runs under the system Python in a fresh Bubblewrap namespac
 | `2` | CLI usage, missing config, or schema/JSON error |
 | `3` | Policy / verification / grounding / worktree gate failure |
 | `4` | Stop-criteria triggered (`stop_for_human`) |
-| `5` | Required external binary missing (`verify` command or `tsc` with `--require-tsc`) |
+| `5` | Required external binary missing (`verify` command or `tsc` with `--require-tsc`) or project-check infrastructure error (`observer_pin_mismatch`) |
+
+### Upgrading an installation
+
+`project` commands verify the installation's checker bytes against `observer-pins.json` committed in the authority's `project-approvals/` repository. Upgrading or reinstalling the installation from a release that changed a pinned checker file, or added one to the pinned set, therefore turns a green signed project into exit 5 `infrastructure_error` with reason `observer_pin_mismatch` until the owner re-reviews the changed files and commits fresh pin digests to the authority (the fail-closed pin design of `docs/specs/phase-9.md`, not a regression). Phase 11 changed the pinned `git_ops.py`, `project_cli.py`, `project_seed.py`, `project.py`, `release.py` and `schemas/project_spec.schema.json`, and grew the pin set with `alignment.py` and `schemas/alignment_review.schema.json`; see [SUPPORT.md](SUPPORT.md) for the full list.
 
 ## System Verification
 

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .git_ops import (
+    EXIT_CLI_ERROR,
     EXIT_OK,
     EXIT_POLICY_FAIL,
     LcbError,
@@ -85,10 +86,15 @@ def set_hint_root(root: Path | None) -> None:
 def lcb_prefix(root: Path | None = None) -> str:
     """The prefix of every hint and `excludedCommands` entry: `python3 <abs lcb.py> --repo <abs root>`.
 
-    Without a known root (not in a repository) it is `python3 <abs lcb.py>`.
+    Without a known root (not in a repository) it is `python3 <abs lcb.py>`. Each path is shell-quoted
+    (CU-20/L152), so a hint pasted into a shell still runs one command when the install path or the
+    repository has characters that need quoting; `shlex.quote` reproduces a path that needs none byte for
+    byte, so the `excludedCommands` patterns (only ever built from `_SAFE_PATH_RE` paths) do not change.
     """
     root = root or _hint_root
-    return f"python3 {lcb_script()}" + (f" --repo {root}" if root is not None else "")
+    return f"python3 {shlex.quote(str(lcb_script()))}" + (
+        f" --repo {shlex.quote(str(root))}" if root is not None else ""
+    )
 
 
 def name_lcb_commands(text: str) -> str:
@@ -157,6 +163,51 @@ def _refuse(message: str, code: str, **details: Any) -> LcbError:
     return LcbError(message, EXIT_POLICY_FAIL, code=code, details=details)
 
 
+def _cannot_read_config(directory: str | Path, stderr: str) -> LcbError:
+    """The exit 3 `unsafe_git_config` refusal for git failing to read a repository's config."""
+    return _refuse(
+        f"git cannot read the git config of {directory} ({stderr}); lcb runs git outside the "
+        "sandbox and only after checking that config. Next: stop and ask a human to fix the config "
+        "(`git config --list --show-origin` shows the error).",
+        "unsafe_git_config",
+        keys=[],
+        origins=[],
+        reason=f"git cannot read the git config of {directory} ({stderr})",
+        next="stop and ask a human to fix the config (`git config --list --show-origin` shows the error)",
+    )
+
+
+def _unreadable_own_config(repo: str | Path, refused: LcbError) -> LcbError | None:
+    """An `unsafe_git_config` refusal when git could not discover the repository because its own config
+    cannot be read (CU-06/L169); None when the `not_a_git_repo` refusal stands.
+
+    Git reads config before discovery, so an unreadable `<git-dir>/config` surfaces as `not_a_git_repo`.
+    The repository is located with `git_dirs` (lstat only: no file the agent can write is read for the
+    decision), and the config is judged from its own metadata, never opened (nothing can block on it):
+    a regular file owned by this user that `os.access` cannot read is the real problem. Nothing runs and
+    nothing proceeds either way — the command refuses — and a real non-repository keeps `not_a_git_repo`.
+    """
+    if refused.code != "not_a_git_repo":
+        return None
+    try:
+        dirs = git_dirs(Path(repo))
+    except (LcbError, OSError):
+        return None
+    if dirs is None:
+        return None
+    config = dirs[1] / "config"
+    try:
+        info = config.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+        return None
+    if os.access(config, os.R_OK, effective_ids=True):
+        return None
+    stderr = str((refused.details or {}).get("stderr", "")).strip()[:200]
+    return _cannot_read_config(repo, stderr)
+
+
 def require_own_git_dir(repo: str | Path) -> None:
     """Refuse a work tree whose git dir is not its own (`foreign_git_dir`).
 
@@ -165,7 +216,13 @@ def require_own_git_dir(repo: str | Path) -> None:
     would let them act on state the sandbox denies. Allowed: `<top>/.git` is that directory, or `<top>/.git`
     is a gitfile for a linked worktree whose `gitdir` backlink names `<top>/.git`.
     """
-    root = repo_root(repo)
+    try:
+        root = repo_root(repo)
+    except LcbError as exc:
+        unreadable = _unreadable_own_config(repo, exc)
+        if unreadable is not None:
+            raise unreadable from exc
+        raise
     res = run_git(root, ["rev-parse", "--absolute-git-dir"])
     git_dir = Path(res.stdout.strip()).resolve() if res.returncode == 0 and res.stdout.strip() else None
     dot_git = root / ".git"
@@ -207,16 +264,7 @@ def unsafe_git_config(directory: str | Path) -> list[tuple[str, str]]:
     """
     res = run_git(directory, ["config", "--list", "--show-scope", "--show-origin", "--includes", "-z"])
     if res.returncode != 0:
-        raise _refuse(
-            f"git cannot read the git config of {directory} ({res.stderr.strip()[:200]}); lcb runs git outside the "
-            "sandbox and only after checking that config. Next: stop and ask a human to fix the config "
-            "(`git config --list --show-origin` shows the error).",
-            "unsafe_git_config",
-            keys=[],
-            origins=[],
-            reason=f"git cannot read the git config of {directory} ({res.stderr.strip()[:200]})",
-            next="stop and ask a human to fix the config (`git config --list --show-origin` shows the error)",
-        )
+        raise _cannot_read_config(directory, res.stderr.strip()[:200])
     fields = res.stdout.split("\0")
     unsafe: list[tuple[str, str]] = []
     for i in range(0, len(fields) - 2, 3):
@@ -232,10 +280,21 @@ def unsafe_git_config(directory: str | Path) -> list[tuple[str, str]]:
 def require_safe_git_config(directory: str | Path) -> None:
     """Exit 3 `unsafe_git_config` when the repository at `directory` has git config that can run a program.
 
-    A missing `directory` has no config to check; the command then fails on the path itself.
+    A missing `directory` has no config to check; the command then fails on the path itself. A path that
+    exists but is not a directory cannot be a repository: it is refused here as exit 2 `invalid_repo_path`
+    (CU-06/L169), not as a config problem, and no git call runs for it either way.
     """
-    if not Path(directory).exists():
+    path = Path(directory)
+    if not path.exists():
         return
+    if not path.is_dir():
+        raise LcbError(
+            f"Repository path is not a directory: {directory}. Next: pass the repository's root directory "
+            "with --repo.",
+            EXIT_CLI_ERROR,
+            code="invalid_repo_path",
+            details={"path": str(directory)},
+        )
     unsafe = unsafe_git_config(directory)
     if not unsafe:
         return

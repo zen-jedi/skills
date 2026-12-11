@@ -238,7 +238,8 @@ def _drive(args, root, lock_fd):
                 resume_args.token = state["claim"]["token"]
                 # Integration only through `run resume --token`: its own host verification and journal write.
                 if run.transition(resume_args)["next"]["action"] == "verify":
-                    raise run._host_verification_failed(task["id"], receipt)  # HEAD or tree moved meanwhile
+                    # HEAD or tree moved meanwhile: the mismatch helper says the command passed
+                    raise run._host_verification_mismatch(task["id"], receipt, root)
                 crash_point("opencode-after-integration")
                 continue
         elif action == "prepare":
@@ -293,7 +294,8 @@ def _drive(args, root, lock_fd):
             if receipt is not None:
                 resume_args.token = state["claim"]["token"]
                 if run.transition(resume_args, host_receipt=receipt)["next"]["action"] == "verify":
-                    raise run._host_verification_failed(task["id"], receipt)  # HEAD or tree moved meanwhile
+                    # HEAD or tree moved meanwhile: the mismatch helper says the command passed
+                    raise run._host_verification_mismatch(task["id"], receipt, root)
                 crash_point("opencode-after-integration")
                 continue
         else:
