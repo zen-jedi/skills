@@ -946,7 +946,67 @@ def test_every_prefix_of_help_is_a_help_request_in_lcb_parsers() -> None:
         "false && L=scripts/lcb.py; python3 $L triage",  # assigned in a skipped branch
         "'$LCB_BIN' triage",  # single-quoted: a file literally named `$LCB_BIN`
         "\\$LCB_BIN triage",  # escaped: the same
+        # docs/FOLLOWUPS.md, "2026-12-11 P11.U5 hotfix (compound commands)": the body of a function that is never
+        # called counts, as the subshell form `f() ( ... )` already did.
+        "f() { python3 scripts/lcb.py triage; }",
+        # docs/FOLLOWUPS.md, "2026-12-11 P11.U5 hotfix review round 2": bash's `time` keyword takes only `-p` and
+        # `--`, so bash runs a command named `-v`; the counter skips any option after `time`, as it did before.
+        "time -v python3 scripts/lcb.py triage",
     ],
 )
 def test_lcb_subcommands_known_over_counts_are_pinned(cmd: str) -> None:
     assert run_eval.lcb_subcommands(cmd) == ["triage"]
+
+
+# --- Hotfix after the external Phase 11 review: lcb calls inside shell compound commands -------------------------
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected"),
+    [
+        # A command after a reserved word is in command position and counts, whichever branch bash takes (the
+        # counter is static, as for both sides of `&&` / `||`). Each first-branch case runs lcb under `bash -x`.
+        ("if python3 scripts/lcb.py validate; then echo ok; fi", ["validate"]),
+        ("if true; then python3 scripts/lcb.py validate; fi", ["validate"]),
+        ("if false; then :; elif python3 scripts/lcb.py validate; then :; fi", ["validate"]),
+        ("if false; then :; else python3 scripts/lcb.py validate; fi", ["validate"]),
+        ("while python3 scripts/lcb.py validate; do break; done", ["validate"]),
+        ("until python3 scripts/lcb.py validate; do :; done", ["validate"]),
+        ("for x in a; do python3 scripts/lcb.py validate; done", ["validate"]),
+        ("x=a; case $x in a|b) python3 scripts/lcb.py validate;; esac", ["validate"]),
+        ("{ python3 scripts/lcb.py validate; }", ["validate"]),
+        ("! python3 scripts/lcb.py validate", ["validate"]),
+        ("time ! python3 scripts/lcb.py validate", ["validate"]),
+        ("! time -p python3 scripts/lcb.py validate", ["validate"]),
+        # `then` / `do` / `else` after a newline, and keywords chained before the command.
+        ("if true\nthen python3 scripts/lcb.py validate\nfi", ["validate"]),
+        ("if true\nthen\n  python3 scripts/lcb.py validate\nelse\n  python3 scripts/lcb.py triage\nfi",
+         ["validate", "triage"]),
+        ("while true\ndo python3 scripts/lcb.py validate; break\ndone", ["validate"]),
+        ("if ! python3 scripts/lcb.py validate; then { python3 scripts/lcb.py triage; }; fi", ["validate", "triage"]),
+        ("if L=scripts/lcb.py; then python3 $L validate; fi", ["validate"]),
+        # Not command position: the `in` list of `for`, an argument, a quoted or prefixed word, a `case` subject.
+        ("for x in python3 scripts/lcb.py triage; do echo; done", []),
+        ("echo if python3 scripts/lcb.py validate", []),
+        ('"if" python3 scripts/lcb.py validate', []),
+        ("A=1 if python3 scripts/lcb.py validate", []),
+        ("case python3 in scripts/lcb.py) echo;; esac", []),
+        ("if true; then echo python3 scripts/lcb.py validate; fi", []),
+        # Review of 0e579b8: every `time` form the `time` wrapper counted before still counts (`--`, and
+        # `/usr/bin/time -v` under `sh -c`), and options after the keyword do not hide a following `!`. A bare
+        # top-level `time -v` is a known over-count, pinned below.
+        ("time -- python3 scripts/lcb.py validate", ["validate"]),
+        ("time -p -- python3 scripts/lcb.py validate", ["validate"]),
+        ('sh -c "time -v python3 scripts/lcb.py validate"', ["validate"]),
+        ("time -p ! python3 scripts/lcb.py validate", ["validate"]),
+        # A word after a leading redirection is never a reserved word: bash runs a command named `if` / `!`. A
+        # redirection after the keyword leaves it reserved.
+        (">log if python3 scripts/lcb.py validate", []),
+        ("2>/dev/null ! python3 scripts/lcb.py validate", []),
+        ("<in { python3 scripts/lcb.py validate; }", []),
+        ("if >log python3 scripts/lcb.py validate; then :; fi", ["validate"]),
+        ("! 2>/dev/null python3 scripts/lcb.py validate", ["validate"]),
+    ],
+)
+def test_lcb_subcommands_count_calls_inside_compound_commands(cmd: str, expected: list[str]) -> None:
+    assert run_eval.lcb_subcommands(cmd) == expected

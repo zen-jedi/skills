@@ -68,8 +68,10 @@ from .shell_guard import _PYTHON_EXE_RE
 
 RECEIPT_REL = ".lcb/prove_receipt.json"
 SCHEMA_VERSION = "1.0"
-_IMPORT_RE = re.compile(r"\b(?:ImportError|ModuleNotFoundError)\b")
-_SYNTAX_RE = re.compile(r"\b(?:SyntaxError|IndentationError|TabError)\b")
+# unittest only: an exception line of a traceback in its runner's stream (stderr), never a word in a message.
+# pytest runs are classified from the exception objects themselves (the probe below).
+_IMPORT_RE = re.compile(r"^(?:ImportError|ModuleNotFoundError)\b", re.MULTILINE)
+_SYNTAX_RE = re.compile(r"^(?:SyntaxError|IndentationError|TabError)\b", re.MULTILINE)
 # unittest's result line: "OK", "OK (skipped=1)", "FAILED (failures=1, errors=2)", "NO TESTS RAN".
 _UNITTEST_RESULT_RE = re.compile(r"^(OK|FAILED|NO TESTS RAN)(?: \(([^)\n]*)\))?\s*$", re.MULTILINE)
 _UNITTEST_RAN_RE = re.compile(r"^Ran \d+ tests? in \d+(?:\.\d+)?s\s*$", re.MULTILINE)
@@ -79,25 +81,107 @@ _GIT_LOCATION_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_D
                      "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX")
 _PROBE_PREFIX = "lcb_prove_probe_"
 _PROBE_ENV = "LCB_PROVE_PROBE_OUT"
-# pytest's own reports per node id: each phase's outcome and whether its failure text names an import or a
-# syntax error (decided here on the whole text, so nothing is lost to truncation). The nonce lives in the
-# source, never in argv or the environment; the output path is popped from the environment on import.
+# pytest's own reports per node id: each phase's outcome and whether it failed on an import or a syntax error.
+# That is decided from the exception objects, never from output text: an `ImportError` (or subclass) or a
+# `SyntaxError` (or subclass) in the raised exception's displayed chain (`__cause__`, else `__context__` unless
+# suppressed, and exception-group members). A collection error is pytest's `CollectError`, raised from the real
+# import's exception. A doctest failure carries its exceptions as data, not as a chain: doctest's
+# `UnexpectedException.exc_info[1]` and the members of pytest's `MultipleDoctestFailures.failures` are walked too.
+# Both types are bound when the probe loads (before any test runs, so a test that later replaces
+# `sys.modules["doctest"]` cannot drop them). Anything the walk cannot read fails closed as `unknown` (a test
+# error, never an assertion): either type missing, an `exc_info` that is not a tuple holding an exception, or
+# `failures` that is not a non-empty list or tuple of exceptions.
+# The kind rides on the report itself, so it survives pytest-xdist's report transport. The
+# nonce lives in the source, never in argv or the environment; the output path is popped from the environment
+# on import.
 _PROBE_SOURCE = '''"""lcb prove-test probe: per node id, each phase's outcome and how it failed."""
+import builtins
 import json
 import os
-import re
+
+import pytest
 
 _NONCE = @NONCE@
 _OUT = os.environ.pop(@ENV@, "")
-_IMPORT = re.compile(@IMPORT@)
-_SYNTAX = re.compile(@SYNTAX@)
+_ATTR = "lcb_prove_kind"
+_GROUP = getattr(builtins, "BaseExceptionGroup", None)
 _tests = {}
 _collect = []
 
 
+def _bind(module, name):
+    try:
+        found = getattr(__import__(module, fromlist=[name]), name)
+    except Exception:
+        return None
+    return found if isinstance(found, type) else None
+
+
+# Bound once, at load: a test cannot swap them out of `sys.modules` before the walk. None fails closed.
+_UNEXPECTED = _bind("doctest", "UnexpectedException")
+_MULTIPLE = _bind("_pytest.doctest", "MultipleDoctestFailures")
+
+
+def _exc_kind(exc):
+    found, todo, seen = set(), [exc], set()
+    if _UNEXPECTED is None or _MULTIPLE is None:
+        found.add("unknown")
+    while todo:
+        cur = todo.pop()
+        if not isinstance(cur, BaseException) or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, ImportError):
+            found.add("import")
+        elif isinstance(cur, SyntaxError):
+            found.add("syntax")
+        if cur.__cause__ is not None:
+            todo.append(cur.__cause__)
+        elif not cur.__suppress_context__:
+            todo.append(cur.__context__)
+        if _GROUP is not None and isinstance(cur, _GROUP):
+            todo.extend(cur.exceptions)
+        if _UNEXPECTED is not None and isinstance(cur, _UNEXPECTED):
+            info = getattr(cur, "exc_info", None)
+            if isinstance(info, tuple) and len(info) > 1 and isinstance(info[1], BaseException):
+                todo.append(info[1])
+            else:
+                found.add("unknown")
+        elif _MULTIPLE is not None and isinstance(cur, _MULTIPLE):
+            failures = getattr(cur, "failures", None)
+            if (isinstance(failures, (list, tuple)) and failures
+                    and all(isinstance(f, BaseException) for f in failures)):
+                todo.extend(failures)
+            else:
+                found.add("unknown")
+    for kind in ("import", "syntax", "unknown"):
+        if kind in found:
+            return kind
+    return ""
+
+
+def _call_kind(call):
+    excinfo = getattr(call, "excinfo", None)
+    return _exc_kind(excinfo.value) if excinfo is not None else ""
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    report = outcome.get_result()
+    if report is not None and report.failed:
+        setattr(report, _ATTR, _call_kind(call))
+
+
+def pytest_exception_interact(node, call, report):
+    # A collection error: called before `pytest_collectreport` (runtest reports are tagged in makereport).
+    if isinstance(report, pytest.CollectReport):
+        setattr(report, _ATTR, _call_kind(call))
+
+
 def _kind(report):
-    text = str(getattr(report, "longreprtext", "") or "")
-    return "import" if _IMPORT.search(text) else "syntax" if _SYNTAX.search(text) else ""
+    kind = getattr(report, _ATTR, "")
+    return kind if kind in ("import", "syntax", "unknown") else ""
 
 
 def pytest_runtest_logreport(report):
@@ -240,11 +324,13 @@ def _read_probe(out: Path, nonce: str) -> dict[str, Any]:
 
 
 def _kind(tag: str, when: str) -> str:
+    """The probe's tag for one failed phase: `import`, `syntax`, `unknown` (a failure the probe could not read,
+    so a test error, never the proof) or empty (a plain failure: an assertion in the call phase)."""
     if tag == "import":
         return "import_error"
     if tag == "syntax":
         return "syntax_error"
-    return "assertion" if when == "call" else "test_error"
+    return "assertion" if when == "call" and not tag else "test_error"
 
 
 def _pytest_result(result: dict[str, Any], report: Path, probe: dict[str, Any] | None, tests: list[str]) -> None:
@@ -353,7 +439,6 @@ def _unittest_result(result: dict[str, Any], cmd: list[str], stdout: str, stderr
     unittest does not say which file ran what, so the run is credited to a `--test` file (its executed count
     and failures) only when every target the command names is that one file and the file is what its module
     name imports (`shadowed`); with two named files, neither is credited."""
-    text = stdout + "\n" + stderr
     lines = _UNITTEST_RESULT_RE.findall(stderr)
     ran_lines = _UNITTEST_RAN_RE.findall(stderr)
     result["tests_executed"] = unittest_tests_ran(cmd, stdout, stderr) or 0
@@ -370,8 +455,8 @@ def _unittest_result(result: dict[str, Any], cmd: list[str], stdout: str, stderr
     elif lines[0][0] == "FAILED" and not (result["failures"] or result["errors"]):
         result["_kinds"].append("test_error")
     if result["errors"]:
-        result["_kinds"].append("import_error" if _IMPORT_RE.search(text) else
-                                "syntax_error" if _SYNTAX_RE.search(text) else "test_error")
+        result["_kinds"].append("import_error" if _IMPORT_RE.search(stderr) else
+                                "syntax_error" if _SYNTAX_RE.search(stderr) else "test_error")
     targets = _unittest_targets(cmd) or []
     mapped = {_unittest_target_file(t, tests) for t in targets}
     credited = next(iter(mapped)) if len(mapped) == 1 and None not in mapped else None
@@ -419,8 +504,7 @@ def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path
     argv = cmd
     if pytest:
         module = _PROBE_PREFIX + secrets.token_hex(8)
-        source = (_PROBE_SOURCE.replace("@NONCE@", repr(nonce)).replace("@ENV@", repr(_PROBE_ENV))
-                  .replace("@IMPORT@", repr(_IMPORT_RE.pattern)).replace("@SYNTAX@", repr(_SYNTAX_RE.pattern)))
+        source = _PROBE_SOURCE.replace("@NONCE@", repr(nonce)).replace("@ENV@", repr(_PROBE_ENV))
         (rundir / "probe" / f"{module}.py").write_text(source, encoding="utf-8")
         env[_PROBE_ENV] = str(probe_out)
         env["PYTHONPATH"] = os.pathsep.join(p for p in (str(rundir / "probe"), env.get("PYTHONPATH")) if p)

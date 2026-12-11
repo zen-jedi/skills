@@ -4,9 +4,13 @@ import concurrent.futures
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+import tracemalloc
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -473,6 +477,140 @@ def test_a_large_unread_prompt_and_a_flood_of_output_do_not_block(tmp_path, monk
     outcome, data = drive_once(monkeypatch, tmp_path, body, prompt="p" * 2_000_000, seconds=30)
     assert outcome == "answered" and time.monotonic() - started < 25
     assert len(data["text"]) <= 2000 and data["text"].endswith("END")
+
+
+def _started(monkeypatch, tmp_path, body, prompt="p"):
+    bins = fake_worker(tmp_path, body)
+    monkeypatch.setenv("PATH", f"{bins}:{os.environ['PATH']}")
+    worker = driver_adapters.for_plan(driven_plan())
+    worker.start(tmp_path, {"prompt": prompt}, {})
+    return worker
+
+
+def test_a_chatty_worker_leaves_no_growing_file_and_lcb_keeps_a_bounded_tail(tmp_path, monkeypatch):
+    # 5 MB through the worker's stdout; the worker then reports what its stdout is and how big it has grown.
+    body = (
+        "import stat\n"
+        "for _ in range(80):\n    sys.stdout.write('x' * 65536)\n"
+        "sys.stdout.flush()\n"
+        "st = os.fstat(1)\n"
+        "sys.stdout.write(json.dumps({'regular': stat.S_ISREG(st.st_mode), 'size': st.st_size}))\n"
+    )
+    created = []
+    real = tempfile.TemporaryFile
+
+    def recording(*args, **kwargs):
+        created.append(real(*args, **kwargs))
+        return created[-1]
+
+    monkeypatch.setattr(driver_adapters.tempfile, "TemporaryFile", recording)
+    worker = _started(monkeypatch, tmp_path, body)
+    try:
+        tracemalloc.start()
+        try:
+            outcome, data = worker.poll(time.monotonic() + 30)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    finally:
+        worker.cancel()
+    report = json.loads(data["text"][data["text"].rindex("{"):])
+    assert outcome == "answered" and data["exit_code"] == 0
+    assert report["regular"] is False and report["size"] <= 65536, report
+    # Only the prompt was a temporary file, and it is closed: nothing lcb holds grows with the output.
+    assert len(created) == 1 and created[0].closed, created
+    assert peak < 1_000_000, peak
+
+
+def test_the_tail_is_the_last_output_bytes_decoded_as_before(tmp_path, monkeypatch):
+    # Numbered lines with a multibyte character, so the 2,000-byte cut lands inside one; stderr comes first.
+    body = (
+        "sys.stderr.write('E' * 100)\nsys.stderr.flush()\n"
+        "sys.stdout.write(''.join(f'{i:07d} \\u00e9\\u20ac\\n' for i in range(400_000)) + 'END1234')\n"
+    )
+    full = b"E" * 100 + "".join(f"{i:07d} \u00e9\u20ac\n" for i in range(400_000)).encode("utf-8") + b"END1234"
+    assert len(full) > 5_000_000 and full[-driver_adapters._OUTPUT_TAIL] & 0xC0 == 0x80  # a continuation byte
+    outcome, data = drive_once(monkeypatch, tmp_path, body, seconds=30)
+    tail = full[-driver_adapters._OUTPUT_TAIL:]
+    assert outcome == "answered" and data["text"] == tail.decode("utf-8", "replace")
+    assert data["text"].startswith("\ufffd")  # the cut split a character, replaced as before
+
+    small = "sys.stderr.write('err\\n')\nsys.stderr.flush()\nsys.stdout.write('ok \\u00e9')\n"
+    assert drive_once(monkeypatch, tmp_path, small)[1]["text"] == "err\nok \u00e9"
+    assert drive_once(monkeypatch, tmp_path, "pass\n")[1]["text"] == ""
+
+
+def test_a_worker_writing_past_the_pipe_buffer_without_reading_stdin_finishes(tmp_path, monkeypatch):
+    body = (
+        "for _ in range(64):\n    os.write(1, b'o' * 16384)\n    os.write(2, b'e' * 16384)\n"
+        "os.write(1, b'DONE')\n"
+    )
+    worker = _started(monkeypatch, tmp_path, body, prompt="p" * 1_000_000)
+    try:
+        time.sleep(0.5)  # the worker blocks on the full pipe until poll drains it
+        started = time.monotonic()
+        outcome, data = worker.poll(time.monotonic() + 20)
+    finally:
+        worker.cancel()
+    assert outcome == "answered" and data["exit_code"] == 0 and time.monotonic() - started < 15
+    assert data["text"].endswith("DONE") and len(data["text"]) == driver_adapters._OUTPUT_TAIL
+
+
+CHATTY = "while True:\n    os.write(1, b'z' * 65536)\n"
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="reads /proc")
+def test_the_deadline_kills_a_chatty_worker_and_closes_its_pipe(tmp_path, monkeypatch):
+    threads = threading.active_count()
+    worker = _started(monkeypatch, tmp_path, CHATTY)
+    pid = worker.proc.pid
+    try:
+        started = time.monotonic()
+        outcome, data = worker.poll(time.monotonic() + 1.5)
+        elapsed = time.monotonic() - started
+    finally:
+        worker.cancel()
+    assert (outcome, data) == ("pending", {"reason": "wait_timeout"}) and elapsed < 10
+    assert worker.proc.returncode is not None and _gone(pid)
+    assert worker.proc.stdout is None or worker.proc.stdout.closed
+    assert threading.active_count() == threads
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="reads /proc")
+def test_cancel_kills_a_chatty_worker_that_was_never_polled(tmp_path, monkeypatch):
+    threads = threading.active_count()
+    worker = _started(monkeypatch, tmp_path, CHATTY)
+    pid = worker.proc.pid
+    time.sleep(0.3)
+    started = time.monotonic()
+    worker.cancel()
+    assert time.monotonic() - started < 10 and worker.proc.returncode is not None
+    assert (worker.proc.stdout is None or worker.proc.stdout.closed) and _gone(pid)
+    assert threading.active_count() == threads
+    worker.cancel()  # a second cancel is harmless
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="reads /proc")
+def test_a_chatty_process_that_left_the_group_does_not_hold_poll(tmp_path, monkeypatch):
+    pidfile = tmp_path / "escaped.pid"
+    body = (
+        f"child = subprocess.Popen([sys.executable, '-c', {CHATTY!r}.replace('while True:\\n', "
+        "'import os\\nwhile True:\\n')], start_new_session=True)\n"
+        f"open({str(pidfile)!r}, 'w').write(str(child.pid))\n"
+        "os.write(1, b'LAST')\n"
+    )
+    try:
+        started = time.monotonic()
+        outcome, data = drive_once(monkeypatch, tmp_path, body)
+        assert outcome == "answered" and data["exit_code"] == 0 and time.monotonic() - started < 10
+        assert len(data["text"]) <= driver_adapters._OUTPUT_TAIL
+    finally:
+        if pidfile.exists():
+            try:
+                os.kill(int(pidfile.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            assert _gone(int(pidfile.read_text()))
 
 
 @pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="reads /proc")

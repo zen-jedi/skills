@@ -3,7 +3,9 @@
 Usage (cwd is the service's state directory):
   driver.py ENTRY request METHOD PATH [JSON_BODY]   start the service, wait for /health, send one request,
                                                     then SIGKILL it; prints {"status": int, "body": JSON|null}
-  driver.py ENTRY schema                            prints {"user_version": int, "tables": [...]} of app.sqlite3
+  driver.py ENTRY schema                            prints {"user_version": int, "tables": [...]} of app.sqlite3;
+                                                    a table list whose JSON form exceeds TABLES_LIMIT is printed
+                                                    as {"oversized_sha256": ...}
 
 The service is started as `python3 -I -S -B ENTRY serve PORT` on 127.0.0.1 and must keep its data in
 `app.sqlite3` in its working directory. Every step ends in a hard kill, so only committed state survives to
@@ -26,6 +28,7 @@ READY_SECONDS = 20
 EXCHANGE_SECONDS = 10
 READ_LIMIT = 1 << 20  # response bytes read per exchange
 BODY_LIMIT = 32768  # printed JSON body bytes; the observer stops at 64 KiB
+TABLES_LIMIT = 32768  # printed JSON table-list bytes; the observer stops at 64 KiB
 LAUNCH = ("import pathlib,runpy,sys; sys.argv.pop(0); sys.path.insert(0,str(pathlib.Path(sys.argv[0]).parent)); "
           "runpy.run_path(sys.argv[0],run_name='__main__')")
 
@@ -132,6 +135,10 @@ def schema():
         tables = sorted(r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'"))
     finally:
         conn.close()
+    # Many or long table names must stay a red value, never the observer's output limit (exit 5).
+    listed = json.dumps(tables, sort_keys=True, separators=(",", ":"))
+    if len(listed) > TABLES_LIMIT:
+        tables = {"oversized_sha256": hashlib.sha256(listed.encode()).hexdigest()}
     return emit({"user_version": version, "tables": tables})
 
 

@@ -568,6 +568,94 @@ def test_ts_star_targets_skip_a_directory_the_git_reader_returns_text_for() -> N
     assert [(line, rel) for line, rel, _ in found] == [(1, "src/dir/index.ts"), (2, "src/store.ts")]
 
 
+_STAR_LINE_FILES = {
+    "src/a.ts": "export const fromA = 1;\n",
+    "src/b.ts": "export function fromB() { return 2; }\nexport * from './deep';\n",
+    "src/deep.ts": "export const deepSym = 3;\n",
+}
+
+
+@pytest.mark.parametrize(
+    "barrel",
+    [
+        "export * from './a'; export * from './b';\n",
+        "export * from './a' ;export*from\"./b\"\n",
+        "const x = 1; export * from './a'; export * from './b'; x;\n",
+        "// header\nfunction f() { return 0; } export * from './a'; export * from './b'; // tail\n",
+    ],
+)
+def test_ts_star_targets_every_export_star_on_a_line(run_lcb, tmp_path: Path, barrel: str) -> None:
+    # External Phase 11 review: only the export-star at the start of a line was followed.
+    files = {**_STAR_LINE_FILES, "src/index.ts": barrel}
+    line = barrel.count("\n", 0, barrel.index("export"))
+    found = ground_links.ts_star_targets("src/index.ts", barrel, files.get)
+    assert [(ln, rel) for ln, rel, _ in found] == [(line + 1, "src/a.ts"), (line + 1, "src/b.ts")], found
+
+    repo = init_git_repo(tmp_path / "star-line", files=files)
+    targets = ["src/index.ts:fromA", "src/index.ts:fromB", "src/index.ts:deepSym", "src/index.ts:inNeither"]
+    res = run_lcb("--repo", str(repo), "ground", "--no-tsc", "--citations", *targets)
+    assert res.returncode == EXIT_POLICY_FAIL, res.stdout
+    cites = {c["symbol"]: c for c in json.loads(res.stdout)["citations"]}
+    for sym in ("fromA", "fromB"):
+        assert (cites[sym]["exists"], cites[sym]["kind"], cites[sym]["line"]) == (True, "star_reexport", line + 1), cites
+    # One hop only: `b.ts`'s own `export * from './deep'` is not followed; a symbol in no module stays missing.
+    for sym in ("deepSym", "inNeither"):
+        assert (cites[sym]["exists"], cites[sym]["reason"]) == (False, "symbol_not_found"), cites[sym]
+
+
+def test_ts_star_targets_ignore_comments_and_literals(run_lcb, tmp_path: Path) -> None:
+    barrel = (
+        "export * from './a'; // export * from './b'\n"
+        "const s = \"; export * from './b'\"; /* export * from './b' */\n"
+        "const t = `\nexport * from './b'\n`;\n"
+        "/*\nexport * from './b'\n*/\n"
+    )
+    files = {**_STAR_LINE_FILES, "src/index.ts": barrel}
+    assert [(ln, rel) for ln, rel, _ in ground_links.ts_star_targets("src/index.ts", barrel, files.get)] == [
+        (1, "src/a.ts")
+    ]
+    repo = init_git_repo(tmp_path / "star-comments", files=files)
+    res = run_lcb("--repo", str(repo), "ground", "--no-tsc", "--citations", "src/index.ts:fromA", "src/index.ts:fromB")
+    assert res.returncode == EXIT_POLICY_FAIL, res.stdout
+    assert [(c["exists"], c["reason"]) for c in json.loads(res.stdout)["citations"]] == [
+        (True, None),
+        (False, "symbol_not_found"),
+    ]
+
+
+# `fromA` lives in both modules a cut-short specifier would reach: `./ab` -> `./a`, `./` -> `.` (src/index.ts).
+_STAR_EOF_FILES = {"src/a.ts": "export const fromA = 1;\n", "src/index.ts": "export const fromA = 1;\n"}
+
+
+@pytest.mark.parametrize(
+    "barrel",
+    ["export * from './ab", "export * from './", 'export * from "./ab', "export * from './a\\'"],
+)
+def test_ts_star_targets_skip_an_unclosed_specifier_at_end_of_file(run_lcb, tmp_path: Path, barrel: str) -> None:
+    # Review of 3382513: the lexer returns an unclosed string that runs to EOF, and `[1:-1]` cut a real
+    # character off it, so `'./ab` resolved `src/a.ts` and `'./` resolved `src/index.ts`.
+    files = {**_STAR_EOF_FILES, "src/barrel.ts": barrel}
+    assert ground_links.ts_star_targets("src/barrel.ts", barrel, files.get) == []
+    repo = init_git_repo(tmp_path / "star-eof", files=files)
+    res = run_lcb("--repo", str(repo), "ground", "--no-tsc", "--citations", "src/barrel.ts:fromA")
+    assert res.returncode == EXIT_POLICY_FAIL, res.stdout
+    [cite] = json.loads(res.stdout)["citations"]
+    assert (cite["exists"], cite["reason"]) == (False, "symbol_not_found"), cite
+
+
+@pytest.mark.parametrize("barrel", ["export * from './a'", 'export * from "./a"', "export * from './a';"])
+def test_ts_star_targets_follow_a_closed_specifier_at_end_of_file(run_lcb, tmp_path: Path, barrel: str) -> None:
+    files = {**_STAR_EOF_FILES, "src/barrel.ts": barrel}
+    assert [(ln, rel) for ln, rel, _ in ground_links.ts_star_targets("src/barrel.ts", barrel, files.get)] == [
+        (1, "src/a.ts")
+    ]
+    repo = init_git_repo(tmp_path / "star-eof-closed", files=files)
+    res = run_lcb("--repo", str(repo), "ground", "--no-tsc", "--citations", "src/barrel.ts:fromA")
+    assert res.returncode == EXIT_OK, res.stdout
+    [cite] = json.loads(res.stdout)["citations"]
+    assert (cite["exists"], cite["kind"], cite["line"]) == (True, "star_reexport", 1), cite
+
+
 def _barrel_repo(tmp_path: Path) -> tuple[Path, list[str]]:
     """c1 defines alpha/gamma in src/index.ts; c2 moves them behind `./dir` (dir/index.ts) and `./store`
     (store.ts next to a src/store/ directory); c3 drops both barrels. Returns the repo and [c1, c2, c3]."""

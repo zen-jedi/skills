@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -34,6 +35,7 @@ GUARD_ENV = ("LCB_REQUIRE_SCOPE", "LCB_ROOT", "LCB_BIN")
 # Tree entries that name more than themselves: a symlink and a gitlink (submodule pointer).
 _LINK_MODES = ("120000", "160000")
 _OUTPUT_TAIL = 2000
+_DRAIN_CHUNKS = 16  # reads of up to 64 KiB per `SubprocessDriver._drain` call
 
 
 def kind(plan: dict) -> str | None:
@@ -230,42 +232,75 @@ def worker_env(extra: dict[str, str]) -> dict[str, str]:
 
 class SubprocessDriver:
     """A CLI worker (Claude CLI, Antigravity CLI) run in the run's worktree in its own process group, with the
-    prompt on stdin (never in argv). The whole group is killed at the deadline and once the worker has exited."""
+    prompt on stdin (never in argv). The whole group is killed at the deadline and once the worker has exited.
+
+    Its stdout and stderr go to one pipe that `poll` drains while it waits, keeping only the last `_OUTPUT_TAIL`
+    bytes: a chatty worker neither blocks on a full pipe nor grows anything lcb stores."""
 
     def __init__(self, plan: dict):
         self.plan = plan
         self.kind = plan["driver"]["kind"]
         self.command = list(plan["driver"]["command"])
         self.proc: subprocess.Popen | None = None
-        self._output = None
+        self._output: int | None = None  # the pipe's read end, non-blocking; None once at EOF or closed
+        self._tail = bytearray()
 
     def start(self, root: Path, attempt: dict, env_extra: dict[str, str]) -> None:
         exe = resolve_command(self.plan)
         env = worker_env(env_extra)
-        # Files, not pipes: a worker that never reads stdin or floods stdout cannot block lcb past its deadline.
+        # The prompt is a file, not a pipe: a worker that never reads stdin cannot block lcb.
         with tempfile.TemporaryFile() as prompt:
             prompt.write(attempt["prompt"].encode("utf-8"))
             prompt.seek(0)
-            self._output = tempfile.TemporaryFile()
             try:
                 self.proc = subprocess.Popen(
                     [exe, *self.command[1:]],
                     cwd=root,
                     env=env,
                     stdin=prompt,
-                    stdout=self._output,
+                    stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
                 )
             except OSError as exc:
-                self._output.close()
-                self._output = None
                 raise LcbError(
                     f"The {self.kind} driver `{exe}` could not start ({exc.strerror or exc}); lcb started no worker.",
                     EXIT_POLICY_FAIL,
                     code="driver_unavailable",
                     details={"kind": self.kind, "command": self.command},
                 ) from exc
+        self._output = self.proc.stdout.fileno()
+        os.set_blocking(self._output, False)
+        self._tail = bytearray()
+
+    def _drain(self, timeout: float) -> bool:
+        """Read what the pipe holds (at most `_DRAIN_CHUNKS` reads, so a worker that writes as fast as lcb reads
+        cannot hold `poll` past its deadline), waiting up to `timeout` for the first byte; keep only the last
+        `_OUTPUT_TAIL` bytes. True when anything was read; at EOF the pipe is closed."""
+        if self._output is None:
+            if timeout > 0:
+                time.sleep(timeout)
+            return False
+        if timeout > 0:
+            select.select([self._output], [], [], timeout)
+        got = False
+        for _ in range(_DRAIN_CHUNKS):
+            try:
+                chunk = os.read(self._output, 65536)
+            except BlockingIOError:
+                return got
+            if not chunk:
+                self._close_output()
+                return got
+            got = True
+            self._tail += chunk[-_OUTPUT_TAIL:]
+            del self._tail[:-_OUTPUT_TAIL]
+        return got
+
+    def _close_output(self) -> None:
+        self._output = None
+        if self.proc is not None and self.proc.stdout is not None:
+            self.proc.stdout.close()
 
     def _exited(self) -> bool:
         """True once the worker has exited, leaving it unreaped where possible so its process group stays ours."""
@@ -280,21 +315,24 @@ class SubprocessDriver:
         return self.proc.poll() is not None
 
     def poll(self, deadline: float) -> tuple[str, dict]:
-        assert self.proc is not None and self._output is not None
+        assert self.proc is not None
         while not self._exited():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self.cancel()
                 return "pending", {"reason": "wait_timeout"}
-            time.sleep(min(0.05, remaining))
+            self._drain(min(0.05, remaining))
         self._kill_group()  # anything the worker left running in its group
         code = self.proc.wait()
-        self._output.seek(0, os.SEEK_END)
-        size = self._output.tell()
-        self._output.seek(max(0, size - _OUTPUT_TAIL))
-        text = self._output.read().decode("utf-8", "replace")
-        self._output.close()
-        self._output = None
+        # The group is gone, so what it wrote is in the pipe; a process that left the group may keep it open (no
+        # EOF) and keep writing, so drain only until the pipe is empty, for at most one second.
+        settle = time.monotonic() + 1.0
+        while self._drain(0) and time.monotonic() < settle:
+            pass
+        if self._output is not None:
+            self._close_output()
+        text = bytes(self._tail).decode("utf-8", "replace")
+        self._tail = bytearray()
         return "answered", {"exit_code": code, "text": text}
 
     def _kill_group(self) -> None:
@@ -309,8 +347,7 @@ class SubprocessDriver:
             self._kill_group()
             self.proc.wait()
         if self._output is not None:
-            self._output.close()
-            self._output = None
+            self._close_output()
 
 
 class OpenCodeDriver:

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import shlex
+from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -25,7 +26,21 @@ from .junit import (
 
 REQUIRED_SCOPE_KEYS = ("lane", "allowed_paths", "locked_test_paths", "max_nontest_files", "base_ref")
 SCOPE_LANES = ("direct", "plan", "wave", "stop_for_human")
-
+# A locked non-`.py` file is a test by its NAME alone (`locked_files`), in any language: `is_test_path(name)`
+# or one of these, matched case-sensitively. The CamelCase forms need `Test`/`Tests`/`Spec` right before a
+# dot (`FooTest.java`, `FooTests.cs`, `FooSpec.scala`), so `TestCase.php` and `TestUtils.java` do not match.
+_TEST_NAME_PATTERNS = (
+    "*_spec.*", "*.spec.*", "*_test.*", "*.test.*", "test_*.*",  # user_spec.rb, format.spec.ts, store_test.go
+    "*Test.*", "*Tests.*", "*Spec.*",  # FooTest.java, FooTests.cs, FooSpec.scala
+    "*.t", "*.t.sol", "*.Tests.ps1", "*.feature",  # Perl t/basic.t, Foundry, Pester, Cucumber
+)
+# A glob-free lock names a file someone runs, unless its suffix is data (`tests/data/fixture.json`).
+_DATA_SUFFIXES = frozenset(
+    ".json .jsonc .json5 .ndjson .jsonl .yaml .yml .toml .ini .cfg .conf .properties .env .txt .csv .tsv .xml "
+    ".html .htm .md .markdown .rst .adoc .snap .lock .log .sql .dump .db .sqlite .sqlite3 .dat .bin .pem .crt "
+    ".key .pub .png .jpg .jpeg .gif .bmp .ico .svg .webp .tif .tiff .pdf .mp3 .mp4 .wav .ogg .woff .woff2 .ttf "
+    ".otf .eot .zip .gz .tgz .tar .bz2 .xz .7z .jar .map .pyi .pyc .gitkeep .keep .gitignore .gitattributes".split()
+)
 
 def _invalid(message: str, **details: Any) -> LcbError:
     return LcbError(f"Invalid scope.json: {message}", EXIT_CLI_ERROR, code="invalid_scope", details=details or None)
@@ -61,7 +76,8 @@ def _unwrap_shell_c(argv: list[str]) -> str | None:
 
 
 def commands_match(receipt_cmd: Any, scope_cmd: str | None) -> bool:
-    """True when the receipt ran `scope_cmd`: same string, same tokens, or `sh|bash -c <scope_cmd>`."""
+    """True when the receipt ran `scope_cmd`: a string receipt by its text, a list receipt by `shlex` tokens
+    (never its space-joined text: `["pytest", "-k", "a b"]` is not `pytest -k a b`) or `sh|bash -c <scope_cmd>`."""
     if not scope_cmd or not scope_cmd.strip():
         return True
     expected = scope_cmd.strip()
@@ -70,7 +86,7 @@ def commands_match(receipt_cmd: Any, scope_cmd: str | None) -> bool:
     if not isinstance(receipt_cmd, list):
         return False
     argv = [str(x) for x in receipt_cmd]
-    if " ".join(argv).strip() == expected or _unwrap_shell_c(argv) == expected:
+    if _unwrap_shell_c(argv) == expected:
         return True
     try:
         return argv == shlex.split(expected)
@@ -106,6 +122,17 @@ def executed_test_files(root: Path, cases: set[tuple[str, str, str]]) -> list[st
     return sorted(files)
 
 
+def is_locked_non_python_test(rel: str, named: set[str]) -> bool:
+    """Whether the locked non-`.py` file `rel` is a required test: its name reads as one in any language
+    (`is_test_path(name)`, the rule before P11.U1's hotfix, or `_TEST_NAME_PATTERNS`: `spec/models/user_spec.rb`,
+    `src/test/java/FooTest.java`, `tests/Foo.Tests.ps1`), or a glob-free lock names it (`named`: `t/basic.t`,
+    `integration/login_check.js`) and its suffix is not data. So the required set only grows from that rule."""
+    name = PurePosixPath(rel).name
+    if is_test_path(name) or any(fnmatchcase(name, pattern) for pattern in _TEST_NAME_PATTERNS):
+        return True
+    return rel in named and (PurePosixPath(rel).suffix or name).lower() not in _DATA_SUFFIXES
+
+
 def locked_files(root: Path, scope: dict[str, Any]) -> list[str]:
     """Locked test files a receipt must have executed: tracked, present in the working tree, matching a
     `locked_test_paths` pattern, and a test file. A `.py` file is one when a glob-free pattern names it
@@ -116,9 +143,9 @@ def locked_files(root: Path, scope: dict[str, Any]) -> list[str]:
     config is committed later and wherever a re-triage moves `base_ref`; that no longer holds once `scope
     lock-tests` moves `locked_tests_base_ref` past the config change, and a subdirectory config is not read
     (docs/FOLLOWUPS.md). `__init__.py`, `conftest.py`, helpers and data under a `tests/**` lock are not
-    required. Another file is one when its name reads as a test (`is_test_path` of the name): no
-    pytest run executes it, so it still refuses. Raises `PytestConfigError` when either base's
-    configuration cannot be read (the caller refuses: fail-closed).
+    required. A non-`.py` file is required by name only (`is_locked_non_python_test`); its directories neither
+    add nor remove. No pytest run executes it, so it still refuses (only `verification_cmd` covers it). Raises
+    `PytestConfigError` when either base's configuration cannot be read (the caller refuses: fail-closed).
     """
     from .triage import _matches_glob, _normalize_rel  # local import: triage imports this module
 
@@ -140,7 +167,7 @@ def locked_files(root: Path, scope: dict[str, Any]) -> list[str]:
 
     def is_test(rel: str) -> bool:
         if not rel.endswith(".py"):
-            return is_test_path(PurePosixPath(rel).name)
+            return is_locked_non_python_test(rel, named)
         if rel in named and PurePosixPath(rel).name not in ("conftest.py", "__init__.py"):
             return True
         return pytest_file_matches(root.resolve() / rel, python_files)
@@ -177,13 +204,21 @@ def oracle_problem(root: Path, receipt: dict[str, Any], scope: dict[str, Any]) -
             "commit, or ends the scope and triages again with --verification-cmd."
         )
     missing = [rel for rel in required if not isinstance(ran, list) or rel not in ran]
-    if missing:
-        return (
-            f"Verification receipt did not execute the locked test file(s) {missing} (executed: {ran!r}); a "
-            "passing run beside the locked tests proves nothing about them. Next: run `verify` with a command "
-            "that runs every locked test, without -k/--deselect/--ignore."
-        )
-    return None
+    if not missing:
+        return None
+    problem = (
+        f"Verification receipt did not execute the locked test file(s) {missing} (executed: {ran!r}); a "
+        "passing run beside the locked tests proves nothing about them. Next: "
+    )
+    other = [rel for rel in missing if not rel.endswith(".py")]
+    if not other:
+        return problem + "run `verify` with a command that runs every locked test, without -k/--deselect/--ignore."
+    return problem + (
+        f"{other} never appear in a receipt's executed_test_files (only pytest's .py files do), so re-triage "
+        "with `--verification-cmd '<the command that runs every locked test>'` (same targets and options, on a "
+        "clean tree: commit or stash the change including untracked files (`git stash -u`) first), then run "
+        "`verify` with that command."
+    )
 
 
 def guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[str, Any] | None:
