@@ -46,17 +46,108 @@ _WORKFLOW_LEAK_RE = re.compile(
 )
 
 
+def _quoted_scalar_text(value: str) -> str | None:
+    """The quoted-scalar part of a value line (quotes kept), or `None` when it is not one.
+
+    The scalar runs from `value[0]` to its closing quote (a `\\`-escaped character in a
+    double-quoted scalar, `''` in a single-quoted one, is not a closing quote); only
+    whitespace and a `#` comment may follow, so a trailing comment never cuts the scalar
+    at an internal `" #"`.
+    """
+    raw = value.strip()
+    if not raw or raw[0] not in ('"', "'"):
+        return None
+    quote = raw[0]
+    i = 1
+    while i < len(raw):
+        ch = raw[i]
+        if quote == '"' and ch == "\\" and i + 1 < len(raw):
+            i += 2
+            continue
+        if ch == quote:
+            if quote == "'" and i + 1 < len(raw) and raw[i + 1] == "'":
+                i += 2
+                continue
+            rest = raw[i + 1 :]
+            return raw[: i + 1] if (not rest or re.match(r"\s+#", rest)) else None
+        i += 1
+    return None
+
+
+# YAML double-quoted escape vocabulary (spec 8.1.2); anything else in a supported
+# double-quoted scalar is malformed and raises ValueError (rejected as invalid
+# frontmatter, never silently kept as literal backslash text).
+_DQ_ESCAPES = {
+    "0": "\x00",
+    "a": "\x07",
+    "b": "\x08",
+    "t": "\t",
+    "\t": "\t",
+    "n": "\n",
+    "v": "\x0b",
+    "f": "\x0c",
+    "r": "\r",
+    "e": "\x1b",
+    " ": " ",
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "N": "\u0085",
+    "_": "\u00a0",
+    "L": "\u2028",
+    "P": "\u2029",
+}
+_DQ_HEX_WIDTHS = {"x": 2, "u": 4, "U": 8}
+
+
+def _decode_dq_escapes(inner: str) -> str:
+    """Decode a double-quoted scalar's escapes in one left-to-right pass.
+
+    Sequential ``str.replace`` calls reorder escapes (``"\\n"`` read its ``\\n``
+    as a newline instead of an escaped backslash before ``n``); a single scan
+    cannot.
+    """
+    if "\\" not in inner:
+        return inner
+    out: list[str] = []
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= len(inner):
+            raise ValueError("double-quoted scalar ends with a lone backslash")
+        esc = inner[i + 1]
+        if esc in _DQ_ESCAPES:
+            out.append(_DQ_ESCAPES[esc])
+            i += 2
+            continue
+        width = _DQ_HEX_WIDTHS.get(esc)
+        if width is None:
+            raise ValueError(f"unsupported double-quoted escape \\{esc}")
+        digits = inner[i + 2 : i + 2 + width]
+        if len(digits) != width or any(c not in "0123456789abcdefABCDEF" for c in digits):
+            raise ValueError(f"malformed \\{esc} escape")
+        out.append(chr(int(digits, 16)))  # chr() rejects scalar values above U+10FFFF
+        i += 2 + width
+    return "".join(out)
+
+
 def _unquote_yaml_scalar(value: str) -> Any:
     raw = value.strip()
     if raw == "":
         return ""
-    if (raw.startswith('"') and raw.endswith('"')) or (raw.startswith("'") and raw.endswith("'")):
-        inner = raw[1:-1]
-        if raw.startswith('"'):
-            inner = inner.replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
-        else:
-            inner = inner.replace("''", "'")
-        return inner
+    if raw.startswith("#"):
+        # The whole value is a comment; YAML reads the key as null.
+        return None
+    quoted = _quoted_scalar_text(raw)
+    if quoted is not None:
+        inner = quoted[1:-1]
+        if quoted[0] == '"':
+            return _decode_dq_escapes(inner)
+        return inner.replace("''", "'")
     # Strip trailing unquoted YAML comment.
     no_comment = re.split(r"\s+#", raw, maxsplit=1)[0].strip()
     low = no_comment.lower()
@@ -76,25 +167,39 @@ def _unquote_yaml_scalar(value: str) -> Any:
     return no_comment
 
 
-def _parse_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, int]:
-    """Parse minimal YAML frontmatter from Markdown using stdlib only."""
-    normalized = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    lines = normalized.split("\n")
-    if not lines or lines[0].strip() != "---":
-        return None, normalized, 1
+def _fold_block_lines(block: list[str]) -> str:
+    """Fold already base-indent-stripped block lines the way YAML `>` does.
 
-    end_idx: int | None = None
-    for idx in range(1, len(lines)):
-        if lines[idx].strip() in ("---", "..."):
-            end_idx = idx
-            break
-    if end_idx is None:
-        return None, normalized, 1
+    A single break between two plain lines folds to a space; ``k`` blank lines
+    between them fold to ``k`` newlines; a break next to a more-indented line
+    (kept with its extra indentation) is never folded. Leading blank lines stay.
+    """
+    out: list[str] = []
+    seen_content = False
+    prev_more_indented = False
+    pending_breaks = 0
+    for line in block:
+        if line == "":
+            pending_breaks += 1
+            continue
+        more_indented = line[0] in " \t"
+        if not seen_content:
+            out.append("\n" * pending_breaks)
+            seen_content = True
+        elif prev_more_indented or more_indented:
+            out.append("\n" * (pending_breaks + 1))
+        elif pending_breaks:
+            out.append("\n" * pending_breaks)
+        else:
+            out.append(" ")
+        out.append(line)
+        prev_more_indented = more_indented
+        pending_breaks = 0
+    return "".join(out)
 
-    fm_lines = lines[1:end_idx]
-    body = "\n".join(lines[end_idx + 1 :])
-    body_start_line = end_idx + 2
 
+def _parse_fm_entries(fm_lines: list[str]) -> dict[str, Any]:
+    """Parse frontmatter entries; raises ValueError on shapes YAML rejects."""
     data: dict[str, Any] = {}
     i = 0
     while i < len(fm_lines):
@@ -105,19 +210,22 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, int]:
             continue
         if line.startswith((" ", "\t")):
             # Unexpected top-level indentation without parent key
-            return None, body, body_start_line
+            raise ValueError("unexpected top-level indentation")
         if ":" not in line:
-            return None, body, body_start_line
+            raise ValueError("frontmatter line without a key")
 
         key, rest = line.split(":", 1)
         key = key.strip()
         if not key:
-            return None, body, body_start_line
+            raise ValueError("empty frontmatter key")
         val_raw = rest.strip()
 
-        if val_raw in (">", ">-", ">+", "|", "|-", "|+"):
-            is_folded = val_raw.startswith(">")
-            chomp = val_raw[1:] if len(val_raw) > 1 else ""
+        # A block header may carry an ordinary trailing '#' comment ("| # note");
+        # YAML drops it and the block still starts (checked against PyYAML 6.0.3).
+        indicator = re.split(r"\s+#", val_raw, maxsplit=1)[0].strip()
+        if indicator in (">", ">-", ">+", "|", "|-", "|+"):
+            is_folded = indicator.startswith(">")
+            chomp = indicator[1:] if len(indicator) > 1 else ""
             block: list[str] = []
             i += 1
             base_indent: int | None = None
@@ -134,25 +242,15 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, int]:
                     base_indent = indent
                 block.append(nxt[min(indent, base_indent) :])
                 i += 1
+            trailing_blanks = 0
             while block and block[-1] == "":
                 block.pop()
-            if is_folded:
-                paragraphs: list[str] = []
-                cur: list[str] = []
-                for blk_line in block:
-                    if blk_line == "":
-                        if cur:
-                            paragraphs.append(" ".join(cur))
-                            cur = []
-                        paragraphs.append("")
-                    else:
-                        cur.append(blk_line.strip())
-                if cur:
-                    paragraphs.append(" ".join(cur))
-                joined = "\n".join(paragraphs)
-            else:
-                joined = "\n".join(block)
-            if chomp == "+":
+                trailing_blanks += 1
+            joined = _fold_block_lines(block) if is_folded else "\n".join(block)
+            has_content = any(block)
+            if chomp == "+":  # keep: every trailing line break stays
+                joined += "\n" * (trailing_blanks + 1) if has_content else "\n" * trailing_blanks
+            elif chomp != "-" and has_content:  # clip: exactly one trailing newline
                 joined += "\n"
             data[key] = joined
             continue
@@ -196,9 +294,7 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, int]:
 
         # Single-line scalar possibly followed by indented plain continuation lines.
         parts = [val_raw]
-        is_quoted = (val_raw.startswith('"') and val_raw.endswith('"')) or (
-            val_raw.startswith("'") and val_raw.endswith("'")
-        )
+        is_quoted = _quoted_scalar_text(val_raw) is not None
         i += 1
         if not is_quoted and not (val_raw.startswith("[") and val_raw.endswith("]")):
             while i < len(fm_lines):
@@ -211,12 +307,44 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, int]:
                 parts.append(nxt_s)
                 i += 1
         value = " ".join(parts)
-        if key == "compatibility" and not is_quoted and not value.startswith(("[", "{")):
-            data[key] = re.split(r"\s+#", value, maxsplit=1)[0].strip()
+        if key == "compatibility" and _quoted_scalar_text(value) is None and not value.startswith(("[", "{")):
+            # Raw text kept (leading zeros and bool/int spellings stay text), with a
+            # trailing comment dropped; a comment-only value is null, as YAML reads it.
+            stripped = value.strip()
+            data[key] = None if stripped.startswith("#") else re.split(r"\s+#", stripped, maxsplit=1)[0].strip()
         else:
             data[key] = _unquote_yaml_scalar(value)
 
-    return data, body, body_start_line
+    return data
+
+
+def _parse_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, int]:
+    """Parse minimal YAML frontmatter from Markdown using stdlib only."""
+    normalized = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    if not lines or lines[0].strip() != "---":
+        return None, normalized, 1
+
+    end_idx: int | None = None
+    for idx in range(1, len(lines)):
+        # Only a column-0 marker closes the frontmatter: an indented '---'/'...'
+        # inside a block scalar is content (PyYAML 6.0.3), not a document end.
+        if not lines[idx].startswith((" ", "\t")) and lines[idx].strip() in ("---", "..."):
+            end_idx = idx
+            break
+    if end_idx is None:
+        return None, normalized, 1
+
+    fm_lines = lines[1:end_idx]
+    body = "\n".join(lines[end_idx + 1 :])
+    body_start_line = end_idx + 2
+
+    try:
+        return _parse_fm_entries(fm_lines), body, body_start_line
+    except ValueError:
+        # A malformed quoted scalar (unsupported escape, bad \x/\u/\U digits) or
+        # broken structure is invalid frontmatter, never literal backslash text.
+        return None, body, body_start_line
 
 
 def description_issues(desc: str, *, strict: bool) -> list[tuple[str, str, bool]]:

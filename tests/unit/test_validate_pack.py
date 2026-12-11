@@ -15,6 +15,7 @@ import pytest
 
 from conftest import REPO_ROOT, SCHEMAS_DIR, init_git_repo
 from lib.git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_POLICY_FAIL
+from lib.pack import _parse_frontmatter
 
 
 def _write_skill(
@@ -231,6 +232,302 @@ def test_compatibility_length_in_validate_and_pack(run_lcb, tmp_path: Path, valu
         assert failure["code"] == "validation_failed"
         assert "invalid_compatibility" in {error["code"] for error in failure["details"]["errors"]}
         assert not output.exists()
+
+
+def test_quoted_frontmatter_scalars_keep_internal_hash_and_drop_trailing_comments(
+    run_lcb, tmp_path: Path
+) -> None:
+    repo = _make_valid_plugin_repo(tmp_path / "quoted-hash")
+    skill = _write_skill(repo, "lcb-sample-skill")
+
+    # A quoted description keeps an internal " #" and only a trailing comment is dropped:
+    # cutting at the internal " #" left a leading quote and failed description checks.
+    for quoted in (
+        '"Use when auditing #237 leaks across coupled modules."  # comment',
+        "'Use when auditing #237 leaks across coupled modules.'  # comment",
+    ):
+        skill.write_text(
+            f"---\nname: lcb-sample-skill\ndescription: {quoted}\n"
+            "---\n\n# Sample Skill\n\nRun `python3 scripts/lcb.py validate --strict`.\n",
+            encoding="utf-8",
+        )
+        desc_res = run_lcb("--repo", str(repo), "validate", "--strict")
+        assert desc_res.returncode == EXIT_OK, desc_res.stdout
+        assert json.loads(desc_res.stdout)["errors"] == []
+
+    # A quoted compatibility with an internal " #" plus a trailing comment: the
+    # 500-character limit applies to the real value, not a comment-cut prefix of it.
+    inner = (("plugin hosts #mixed rule " * 20) + "edge")[:500]
+    assert len(inner) == 500 and " #" in inner
+    for value, expected_exit in ((inner, EXIT_OK), (inner + "x", EXIT_POLICY_FAIL)):
+        skill.write_text(
+            "---\nname: lcb-sample-skill\n"
+            f'compatibility: "{value}"  # trailing comment\n'
+            "description: Use when auditing multi-file invariants before structural edits.\n"
+            "---\n\n# Sample Skill\n\nRun `python3 scripts/lcb.py validate --strict`.\n",
+            encoding="utf-8",
+        )
+        output = tmp_path / f"bundle-{len(value)}"
+        validate = run_lcb("--repo", str(repo), "validate", "--strict")
+        pack = run_lcb("--repo", str(repo), "pack", "--target", "bare", "--format", "dir", "--output", str(output))
+        assert (validate.returncode, pack.returncode) == (expected_exit, expected_exit), (
+            validate.stdout,
+            pack.stdout,
+        )
+        if expected_exit == EXIT_OK:
+            assert (output / skill.relative_to(repo)).read_bytes() == skill.read_bytes()
+        else:
+            assert "invalid_compatibility" in {error["code"] for error in json.loads(validate.stdout)["errors"]}
+            failure = json.loads(pack.stdout)
+            assert failure["code"] == "validation_failed"
+            assert "invalid_compatibility" in {error["code"] for error in failure["details"]["errors"]}
+            assert not output.exists()
+
+
+# A decoded unit carrying a quote, an escaped backslash before p and before n, and spaces:
+# 24 characters once YAML decodes the double-quoted form.
+_DQ_UNIT_DEC = "it's a \"q\" \\p c:\\ntmp v "
+_DQ_UNIT_ENC = "it's a \\\"q\\\" \\\\p c:\\\\ntmp v "
+
+
+def _block_value(
+    header: str,
+    second_len: int,
+    *,
+    blank_line: bool = False,
+    trailing_blank: bool = False,
+    comment: str = "",
+    marker: str | None = None,
+) -> str:
+    """A block-scalar `compatibility:` value: a 250-char line, then a 250-ish char line.
+
+    `comment` puts an ordinary trailing '#' header comment on the indicator line; `marker`
+    embeds an indented document marker ('---'/'...') as content between the two lines.
+    """
+    head = f"{header}{' ' + comment if comment else ''}"
+    mid = f"\n  {marker}\n  " if marker is not None else ("\n\n  " if blank_line else "\n  ")
+    value = f"{head}\n  {'n' * 250}{mid}{'s' * second_len}"
+    return value + "\n" if trailing_blank else value
+
+
+# Each builder returns (encoded, decoded) for a `compatibility` value of one supported
+# syntax form that YAML decodes to exactly `total` characters, so the same parametrized
+# loop can probe every form at the 500/501 boundary.
+
+
+def _f_plain(total: int) -> tuple[str, str]:
+    return "n" * total, "n" * total
+
+
+def _f_single_quoted(total: int) -> tuple[str, str]:
+    body = _DQ_UNIT_DEC * (total // 24) + "x" * (total % 24)
+    return "'" + body.replace("'", "''") + "'", body
+
+
+def _f_dq_escapes(total: int) -> tuple[str, str]:
+    units, rest = divmod(total, 24)
+    return '"' + _DQ_UNIT_ENC * units + "x" * rest + '"', _DQ_UNIT_DEC * units + "x" * rest
+
+
+def _f_dq_newline_escape(total: int) -> tuple[str, str]:
+    head = total // 2
+    return '"' + "n" * head + "\\n" + "s" * (total - head - 1) + '"', "n" * head + "\n" + "s" * (total - head - 1)
+
+
+def _f_dq_unicode_escape(total: int) -> tuple[str, str]:
+    return '"aaaaaaaaa\\u044f' + "b" * (total - 10) + '"', "a" * 9 + "я" + "b" * (total - 10)
+
+
+def _f_literal_strip(total: int) -> tuple[str, str]:
+    second = total - 251  # 250 + the join break + second
+    return _block_value("|-", second), "n" * 250 + "\n" + "s" * second
+
+
+def _f_literal_clip(total: int) -> tuple[str, str]:
+    second = total - 252  # strip shape + exactly one clip newline
+    return _block_value("|", second), "n" * 250 + "\n" + "s" * second + "\n"
+
+
+def _f_literal_keep_blank(total: int) -> tuple[str, str]:
+    second = total - 253  # clip shape + the trailing blank line's extra kept break
+    return _block_value("|+", second, trailing_blank=True), "n" * 250 + "\n" + "s" * second + "\n\n"
+
+
+def _f_folded_strip_blank(total: int) -> tuple[str, str]:
+    second = total - 251  # a blank line folds to one newline, not two
+    return _block_value(">-", second, blank_line=True), "n" * 250 + "\n" + "s" * second
+
+
+def _f_folded_clip_blank(total: int) -> tuple[str, str]:
+    second = total - 252
+    return _block_value(">", second, blank_line=True), "n" * 250 + "\n" + "s" * second + "\n"
+
+
+def _f_folded_more_indented(total: int) -> tuple[str, str]:
+    tail = total - 403  # 200 + break + (extra indent kept + 200) + break + tail
+    return (
+        ">-\n  " + "n" * 200 + "\n   " + "m" * 200 + "\n  " + "s" * tail,
+        "n" * 200 + "\n" + " " + "m" * 200 + "\n" + "s" * tail,
+    )
+
+
+def _f_literal_clip_comment(total: int) -> tuple[str, str]:
+    second = total - 252  # an ordinary '#' header comment is dropped, the block still starts
+    return _block_value("|", second, comment="# ordinary comment"), "n" * 250 + "\n" + "s" * second + "\n"
+
+
+def _f_literal_strip_comment(total: int) -> tuple[str, str]:
+    second = total - 251
+    return _block_value("|-", second, comment="# ordinary comment"), "n" * 250 + "\n" + "s" * second
+
+
+def _f_literal_indented_marker(total: int) -> tuple[str, str]:
+    second = total - 256  # clip shape + the '---' content line and its break
+    return _block_value("|", second, marker="---"), "n" * 250 + "\n---\n" + "s" * second + "\n"
+
+
+# One entry per supported syntax form; the parametrized loop probes each at 500 and 501.
+_BOUNDARY_FORMS = (
+    ("plain", _f_plain),
+    ("single-quoted-doubled", _f_single_quoted),
+    ("dq-escapes", _f_dq_escapes),
+    ("dq-newline-escape", _f_dq_newline_escape),
+    ("dq-unicode-escape", _f_dq_unicode_escape),
+    ("literal-strip", _f_literal_strip),
+    ("literal-clip", _f_literal_clip),
+    ("literal-keep-blank", _f_literal_keep_blank),
+    ("folded-strip-blank", _f_folded_strip_blank),
+    ("folded-clip-blank", _f_folded_clip_blank),
+    ("folded-more-indented", _f_folded_more_indented),
+    ("literal-clip-comment", _f_literal_clip_comment),
+    ("literal-strip-comment", _f_literal_strip_comment),
+    ("literal-indented-marker", _f_literal_indented_marker),
+)
+
+
+@pytest.mark.parametrize(
+    "encoded, decoded, expected_exit, expected_code, compat_last",
+    [
+        pytest.param(*build(500), EXIT_OK, None, False, id=f"{name}-500") for name, build in _BOUNDARY_FORMS
+    ]
+    + [
+        pytest.param(*build(501), EXIT_POLICY_FAIL, "invalid_compatibility", False, id=f"{name}-501")
+        for name, build in _BOUNDARY_FORMS
+    ]
+    + [
+        # Distinct controls that are not 500/501 pairs.
+        # A literal (non-escaped) unicode code point also counts as one decoded char.
+        pytest.param(
+            '"aaaaaaaaaя' + "b" * 490 + '"',
+            "a" * 9 + "я" + "b" * 490,
+            EXIT_OK,
+            None,
+            False,
+            id="dq-unicode-literal-500",
+        ),
+        # Malformed supported encodings are rejected as invalid frontmatter. PyYAML's escape
+        # vocabulary has no \' (backslash-apostrophe), so that escape is malformed too.
+        pytest.param('"a\\qb"', None, EXIT_POLICY_FAIL, "invalid_frontmatter", False, id="dq-unsupported-escape"),
+        pytest.param('"a\\u04"', None, EXIT_POLICY_FAIL, "invalid_frontmatter", False, id="dq-truncated-unicode-escape"),
+        pytest.param('"a\\\'b"', None, EXIT_POLICY_FAIL, "invalid_frontmatter", False, id="dq-apostrophe-escape"),
+        # Block scalars ending at the closing `---` (compatibility last) chomp the same way.
+        pytest.param(*_f_literal_clip(500), EXIT_OK, None, True, id="literal-clip-eof-500"),
+        pytest.param(*_f_literal_clip(501), EXIT_POLICY_FAIL, "invalid_compatibility", True, id="literal-clip-eof-501"),
+        pytest.param(_block_value("|+", 248), "n" * 250 + "\n" + "s" * 248 + "\n", EXIT_OK, None, True, id="literal-keep-eof-500"),
+        # The reported 500-limit bypass shape: compatibility last, an indented '---' inside
+        # the block used to terminate the frontmatter early and truncate the value.
+        pytest.param(
+            *_f_literal_indented_marker(501), EXIT_POLICY_FAIL, "invalid_compatibility", True, id="literal-indented-marker-eof-501"
+        ),
+    ],
+)
+def test_supported_scalar_decoding_boundaries(
+    run_lcb,
+    tmp_path: Path,
+    encoded: str,
+    decoded: str | None,
+    expected_exit: int,
+    expected_code: str | None,
+    compat_last: bool,
+) -> None:
+    """The 500-char compatibility limit counts the YAML-decoded value for every
+    supported scalar form; rejection produces no archive (no PyYAML at runtime)."""
+    repo = _make_valid_plugin_repo(tmp_path / "scalar-boundaries")
+    skill = _write_skill(repo, "lcb-sample-skill")
+    desc = "description: Use when auditing multi-file invariants before structural edits."
+    compat = f"compatibility: {encoded}"
+    first, second = (compat, desc) if not compat_last else (desc, compat)
+    skill.write_text(
+        f"---\nname: lcb-sample-skill\n{first}\n{second}\n"
+        "---\n\n# Sample Skill\n\nRun `python3 scripts/lcb.py validate --strict`.\n",
+        encoding="utf-8",
+    )
+
+    fm, _, _ = _parse_frontmatter(skill.read_text(encoding="utf-8"))
+    if decoded is None:
+        assert fm is None, "a malformed supported encoding must be invalid frontmatter"
+    else:
+        assert fm is not None and fm["compatibility"] == decoded
+        assert len(decoded) in (500, 501)
+
+    output = tmp_path / "bundle"
+    validate = run_lcb("--repo", str(repo), "validate", "--strict")
+    pack = run_lcb("--repo", str(repo), "pack", "--target", "bare", "--format", "dir", "--output", str(output))
+    assert (validate.returncode, pack.returncode) == (expected_exit, expected_exit), (validate.stdout, pack.stdout)
+    if expected_exit == EXIT_OK:
+        assert (output / skill.relative_to(repo)).read_bytes() == skill.read_bytes()
+    else:
+        assert expected_code in {error["code"] for error in json.loads(validate.stdout)["errors"]}
+        failure = json.loads(pack.stdout)
+        assert failure["code"] == "validation_failed"
+        assert expected_code in {error["code"] for error in failure["details"]["errors"]}
+        assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "indicator, expected",
+    [
+        ("|", "aaa\nbbb\n"),
+        ("|-", "aaa\nbbb"),
+        ("|+", "aaa\nbbb\n"),
+        (">", "aaa bbb\n"),
+        (">-", "aaa bbb"),
+        (">+", "aaa bbb\n"),
+    ],
+)
+def test_block_header_comment_keeps_the_block_value(indicator: str, expected: str) -> None:
+    """An ordinary trailing '#' comment on a block header is dropped and the block still
+    starts (PyYAML 6.0.3): the value equals the bare-indicator form, not the '|' text."""
+    commented = f"---\ncompatibility: {indicator} # ordinary comment\n  aaa\n  bbb\n---\n"
+    bare = f"---\ncompatibility: {indicator}\n  aaa\n  bbb\n---\n"
+    fm_commented, _, _ = _parse_frontmatter(commented)
+    fm_bare, _, _ = _parse_frontmatter(bare)
+    assert fm_commented is not None and fm_bare is not None
+    assert fm_commented["compatibility"] == fm_bare["compatibility"] == expected
+
+
+@pytest.mark.parametrize(
+    "indicator, marker, expected",
+    [
+        ("|", "---", "before\n---\nafter\n"),
+        ("|-", "---", "before\n---\nafter"),
+        ("|+", "---", "before\n---\nafter\n"),
+        (">", "---", "before --- after\n"),
+        (">-", "---", "before --- after"),
+        (">+", "---", "before --- after\n"),
+        ("|", "...", "before\n...\nafter\n"),
+        ("|-", "...", "before\n...\nafter"),
+        (">", "...", "before ... after\n"),
+        (">-", "...", "before ... after"),
+    ],
+)
+def test_indented_document_marker_inside_a_block_is_content(indicator: str, marker: str, expected: str) -> None:
+    """An indented '---'/'...' inside a block scalar is content (PyYAML 6.0.3), not a
+    frontmatter terminator; the body still starts after the real column-0 closer."""
+    doc = f"---\ncompatibility: {indicator}\n  before\n  {marker}\n  after\n---\n\nBODY\n"
+    fm, body, _ = _parse_frontmatter(doc)
+    assert fm is not None and fm["compatibility"] == expected
+    assert body == "\nBODY\n"
 
 
 def test_validate_broken_links_at_loads_and_collisions(run_lcb, tmp_path: Path) -> None:
