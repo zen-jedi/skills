@@ -237,6 +237,15 @@ def _active_guard_scope(root: Path, scope_path: Path) -> dict[str, Any] | None:
     if state.tampered is not None:
         return state.scope
     if scope_path == root / SCOPE_REL:
+        if state.malformed is not None:
+            # CU-20/L157: name the JSON problem, not 'missing required keys'; the 'Invalid scope.json'
+            # prefix is the reason shape the hooks' consumers match on.
+            raise LcbError(
+                f"Invalid scope.json: {state.malformed}",
+                EXIT_CLI_ERROR,
+                code="invalid_scope",
+                details={"scope_path": str(scope_path), "error": state.malformed},
+            )
         return None if state.scope is None else _validate_scope(state.scope)
     if not scope_path.is_file():
         return None

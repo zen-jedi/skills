@@ -1544,11 +1544,15 @@ class ScopeState:
     replaced), or why the record itself is unusable; None when it matches or nothing is recorded.
     `scope`: the raw scope (`{}` when present but unreadable, None when absent); when tampered, a
     `stop_for_human` copy of the recorded scope carrying `tampered` (see `_stopped_copy`).
+    `malformed`: why `.lcb/scope.json` (with no record) is a readable regular file whose bytes are not a
+    JSON object (a parse error, or JSON of another type); the scope is then still `{}`, so every lane
+    refuses as before. None in every other case.
     """
 
     scope: dict[str, Any] | None
     recorded: bool
     tampered: str | None
+    malformed: str | None = None
 
 
 def _parse_scope_bytes(data: bytes) -> dict[str, Any]:
@@ -1559,34 +1563,43 @@ def _parse_scope_bytes(data: bytes) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _read_legacy_scope(root: Path) -> dict[str, Any] | None:
-    """`.lcb/scope.json` with no record: None when absent or a sandbox or host placeholder,
-    `{}` when present but not a readable regular file (a device, FIFO or socket is never opened)."""
+def _read_legacy_scope(root: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """(`.lcb/scope.json` with no record, why its bytes are not a JSON object). The scope is None when
+    absent or a sandbox or host placeholder and `{}` when present but not a readable regular file (a
+    device, FIFO or socket is never opened); the problem is set only for a readable regular file whose
+    bytes do not parse as JSON or parse as something other than an object (CU-20/L157: the scope is then
+    still `{}`, so every lane refuses as before, but the guard can name the JSON problem)."""
     if is_sandbox_placeholder(root, SCOPE_REL):
-        return None
+        return None, None
     scope_file = realpath_in_repo(root, SCOPE_REL)
     try:
         if not stat.S_ISREG(scope_file.stat().st_mode):
-            return {}
+            return {}, None
     except (FileNotFoundError, NotADirectoryError):
-        return None
+        return None, None
     except OSError:
-        return {}
+        return {}, None
     try:
         fd = os.open(scope_file, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
         with os.fdopen(fd, "rb") as handle:
             if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                return {}  # swapped for a non-file after the check above
+                return {}, None  # swapped for a non-file after the check above
             data = handle.read()
             if not data:
                 # Check the lexical path after the read, while the descriptor still pins the inode.
                 current = (root / SCOPE_REL).lstat()
                 if (stat.S_ISREG(current.st_mode) and current.st_nlink == 1 and current.st_size == 0
                         and os.path.samestat(current, os.fstat(handle.fileno()))):
-                    return None
-            return _parse_scope_bytes(data)
+                    return None, None
+            try:
+                parsed = json.loads(data.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                return {}, f"malformed JSON at {scope_file}: {exc}"
+            if not isinstance(parsed, dict):
+                return {}, f"expected a JSON object at {scope_file}"
+            return parsed, None
     except OSError:
-        return {}
+        return {}, None
 
 
 # Kept in `<git-dir>/lcb/` beside the scope record, and not part of it.
@@ -1681,7 +1694,8 @@ def scope_state(root: Path) -> ScopeState:
     """
     recorded, record_bytes, problem = _read_record(git_state_dir(root))
     if not recorded:
-        return ScopeState(_read_legacy_scope(root), False, None)
+        scope, malformed = _read_legacy_scope(root)
+        return ScopeState(scope, False, None, malformed)
     if problem is None and record_bytes is not None:
         problem = _current_scope_problem(root, record_bytes)
     if problem is None and record_bytes is not None:

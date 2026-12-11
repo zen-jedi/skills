@@ -81,7 +81,13 @@ def test_anything_else_at_the_scope_file_is_present_but_unreadable(tmp_path: Pat
         path.mkdir()
     else:
         path.write_text({"newline": "\n", "not_json": "{not json", "json_list": "[]"}[kind], encoding="utf-8")
-    assert scope_state(repo) == triage.ScopeState({}, False, None)
+    state = scope_state(repo)
+    assert state.scope == {} and not state.recorded and state.tampered is None, state
+    if kind in ("newline", "not_json", "json_list"):
+        # A readable regular file: CU-20/L157 carries why its bytes are not a JSON object.
+        assert state.malformed, state
+    else:
+        assert state.malformed is None, state
 
 
 def test_a_regular_scope_file_without_a_record_is_read_as_before(tmp_path: Path) -> None:

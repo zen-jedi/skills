@@ -743,6 +743,62 @@ def test_hook_zcode_pretool_write_edit_notebook_and_errors(temp_repo: Path, run_
     _assert_zcode_pretool_deny(stop_human, "stop_for_human")
 
 
+
+
+def _write_legacy_scope(temp_repo: Path, content: str) -> Path:
+    scope_path = temp_repo / ".lcb" / "scope.json"
+    scope_path.parent.mkdir(parents=True, exist_ok=True)
+    scope_path.write_text(content, encoding="utf-8")
+    return scope_path
+
+
+@pytest.mark.parametrize(
+    ("content", "fragment"),
+    [
+        ("{not json", "malformed JSON at"),
+        ("\n", "malformed JSON at"),
+        ("[1, 2]", "expected a JSON object at"),
+        ('"a string"', "expected a JSON object at"),
+    ],
+)
+def test_malformed_legacy_scope_json_is_reported_accurately(
+    temp_repo: Path, run_lcb, content: str, fragment: str
+) -> None:
+    """CU-20/L157: a legacy `.lcb/scope.json` that does not parse (or parses to a non-object) used to be
+    reported as 'missing required keys'; the refusal and its exit code stay, the message names the JSON
+    problem and the path (the 'Invalid scope.json' prefix is the hooks' pinned reason shape)."""
+    scope_path = _write_legacy_scope(temp_repo, content)
+    res = run_lcb("--repo", str(temp_repo), "guard", "--mode", "cli")
+    assert res.returncode == EXIT_CLI_ERROR, (res.returncode, res.stdout, res.stderr)
+    out = json.loads(res.stdout)
+    assert out["code"] == "invalid_scope" and out["ok"] is False, out
+    assert "Invalid scope.json" in out["error"] and fragment in out["error"], out["error"]
+    assert str(scope_path) in out["error"], out["error"]
+    assert "missing required keys" not in out["error"], out["error"]
+
+    hook = run_lcb(
+        "guard",
+        "--mode",
+        "hook-zcode-pretool",
+        stdin=json.dumps({"cwd": str(temp_repo), "tool_name": "Write", "tool_input": {"file_path": "src/app.py"}}),
+    )
+    payload = _assert_zcode_pretool_deny(hook, "malformed scope")
+    assert "Invalid scope.json" in payload["reason"] and fragment in payload["reason"], payload["reason"]
+
+    shown = run_lcb("--repo", str(temp_repo), "scope", "show")
+    assert shown.returncode == EXIT_CLI_ERROR, (shown.returncode, shown.stdout)
+    assert fragment in json.loads(shown.stdout)["error"], shown.stdout
+
+
+def test_legacy_scope_json_missing_keys_keeps_the_schema_message(temp_repo: Path, run_lcb) -> None:
+    """A scope that parses as an object but lacks keys keeps its accurate schema refusal."""
+    _write_legacy_scope(temp_repo, "{}")
+    res = run_lcb("--repo", str(temp_repo), "guard", "--mode", "cli")
+    assert res.returncode == EXIT_CLI_ERROR, (res.returncode, res.stdout)
+    out = json.loads(res.stdout)
+    assert out["code"] == "invalid_scope" and "missing required keys" in out["error"], out
+
+
 def test_hook_zcode_pretool_apply_patch_and_bash(temp_repo: Path, run_lcb) -> None:
     _write_scope(
         temp_repo,
