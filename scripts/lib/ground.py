@@ -417,6 +417,28 @@ def _is_ident_char(ch: str) -> bool:
     return ch.isalnum() or ch in ("_", "$")
 
 
+# ECMAScript line terminators: LF, CR, LS (U+2028) and PS (U+2029); CRLF is one terminator, not two.
+_LINE_TERMINATORS = ("\n", "\r", "\u2028", "\u2029")
+
+
+def _count_line_terminators(text: str, start: int, end: int) -> int:
+    """Line terminators in `text[start:end]` the way ECMAScript counts them: CR, LF, CRLF (one), U+2028 and
+    U+2029, matching the `line_bounds` method's `str.splitlines` for exactly these characters."""
+    count = 0
+    i = start
+    while i < end:
+        ch = text[i]
+        if ch == "\r":
+            count += 1
+            i += 2 if text[i + 1 : i + 2] == "\n" else 1
+        elif ch in _LINE_TERMINATORS:
+            count += 1
+            i += 1
+        else:
+            i += 1
+    return count
+
+
 class _TsLexer:
     """Single-pass lexical scanner for TS/JS/TSX handling regex, nested templates, and JSX."""
 
@@ -431,7 +453,7 @@ class _TsLexer:
 
     def _advance(self, count: int = 1) -> None:
         end = min(self.pos + count, self.n)
-        self.line += self.src.count("\n", self.pos, end)
+        self.line += _count_line_terminators(self.src, self.pos, end)
         self.pos = end
 
     def _skip_ws_and_comments(self) -> None:
@@ -439,17 +461,19 @@ class _TsLexer:
         n = self.n
         while self.pos < n:
             ch = src[self.pos]
-            if ch in (" ", "\t", "\r", "\n", "\v", "\f"):
-                if ch == "\n":
-                    self.line += 1
+            if ch in (" ", "\t", "\v", "\f"):
                 self.pos += 1
+            elif ch in _LINE_TERMINATORS:
+                self.line += 1
+                self.pos += 2 if ch == "\r" and src[self.pos + 1 : self.pos + 2] == "\n" else 1  # CRLF is one
             elif ch == "/" and self.pos + 1 < n and src[self.pos + 1] == "/":
-                nl = src.find("\n", self.pos + 2)
-                if nl == -1:
-                    self.pos = n
-                else:
+                i = self.pos + 2
+                while i < n and src[i] not in _LINE_TERMINATORS:  # any line terminator ends the comment
+                    i += 1
+                if i < n:
                     self.line += 1
-                    self.pos = nl + 1
+                    i += 2 if src[i] == "\r" and src[i + 1 : i + 2] == "\n" else 1
+                self.pos = i
             elif ch == "/" and self.pos + 1 < n and src[self.pos + 1] == "*":
                 close = src.find("*/", self.pos + 2)
                 if close == -1:
@@ -472,11 +496,15 @@ class _TsLexer:
             elif ch == quote:
                 self.pos += 1
                 break
-            elif ch == "\n":
+            elif ch == "\n" or ch == "\r":
                 # Unterminated single-line string; stop safely.
                 self.line += 1
-                self.pos += 1
+                self.pos += 2 if ch == "\r" and src[self.pos + 1 : self.pos + 2] == "\n" else 1
                 break
+            elif ch == "\u2028" or ch == "\u2029":
+                # Legal inside a string literal since ES2019, and still a line terminator.
+                self.line += 1
+                self.pos += 1
             else:
                 self.pos += 1
         self.regex_allowed = False
@@ -494,7 +522,7 @@ class _TsLexer:
         while self.pos < n:
             ch = src[self.pos]
             if ch == "\\":
-                if self.pos + 1 >= n or src[self.pos + 1] in ("\n", "\r"):
+                if self.pos + 1 >= n or src[self.pos + 1] in ("\n", "\r", "\u2028", "\u2029"):
                     break
                 self.pos += 2
             elif ch == "[" and not in_class:
@@ -507,7 +535,7 @@ class _TsLexer:
                 self.pos += 1
                 closed = True
                 break
-            elif ch in ("\n", "\r"):
+            elif ch in _LINE_TERMINATORS:
                 break
             else:
                 self.pos += 1
@@ -539,9 +567,9 @@ class _TsLexer:
             elif ch == "$" and self.pos + 1 < n and src[self.pos + 1] == "{":
                 self.pos += 2
                 self._consume_balanced_expr()
-            elif ch == "\n":
+            elif ch in _LINE_TERMINATORS:
                 self.line += 1
-                self.pos += 1
+                self.pos += 2 if ch == "\r" and src[self.pos + 1 : self.pos + 2] == "\n" else 1
             else:
                 self.pos += 1
         self.regex_allowed = False
@@ -600,9 +628,9 @@ class _TsLexer:
                 self.pos = save_pos
                 self.line = save_line
                 return False
-            elif ch == "\n":
+            elif ch in _LINE_TERMINATORS:
                 self.line += 1
-                self.pos += 1
+                self.pos += 2 if ch == "\r" and self.src[self.pos + 1 : self.pos + 2] == "\n" else 1
             else:
                 self.pos += 1
         self.pos = save_pos
@@ -721,9 +749,9 @@ class _TsLexer:
                         tag_depth += 1
                     elif nested is None:
                         self.pos += 1
-            elif ch == "\n":
+            elif ch in _LINE_TERMINATORS:
                 self.line += 1
-                self.pos += 1
+                self.pos += 2 if ch == "\r" and src[self.pos + 1 : self.pos + 2] == "\n" else 1
             else:
                 self.pos += 1
 

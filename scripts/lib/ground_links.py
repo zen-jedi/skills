@@ -103,7 +103,8 @@ def parse_line_list(spec: str) -> list[tuple[int, int]] | None:
 
 
 def _ts_star_specs(rel_path: str, text: str) -> list[tuple[int, str]]:
-    """`(line, specifier)` for every `export * from '<spec>'` statement in `text`, in source order.
+    """`(line, specifier)` for every `export * from '<spec>'` statement in `text`, in source order, with the
+    specifier's string escapes decoded (Node resolves `'./a\\u002Ejs'` to `./a.js`).
 
     Scans the `ground` TS lexer's tokens, not lines: several statements on one line, statements after
     `;` or other code, and none inside a comment, string, template or regex literal.
@@ -121,18 +122,63 @@ def _ts_star_specs(rel_path: str, text: str) -> list[tuple[int, str]]:
             and target.kind == "string"
             and _closed_string_literal(target.value)
         ):
-            specs.append((export.line, target.value[1:-1]))
+            specs.append((export.line, _decode_js_string(target.value[1:-1])))
     return specs
+
+
+# The single-character escapes of an ECMAScript string literal; `\\<other>` is that character itself.
+_JS_SIMPLE_ESCAPES = {
+    "n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0",
+    "\\": "\\", "'": "'", '"': '"', "`": "`", "/": "/",
+}
+
+
+def _decode_js_string(body: str) -> str:
+    """Value of the body of a one-line `'...'`/`"..."` literal: the single-character escapes, `\\xHH`,
+    `\\uHHHH`, `\\u{H...}` and `\\<other>` as that character itself (NonEscapeCharacter), as ECMAScript
+    defines them for the literal grammar `_closed_string_literal` accepts. A malformed or out-of-range
+    escape (a syntax error in real code) keeps its characters."""
+    out: list[str] = []
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch != "\\" or i + 1 >= n:
+            out.append(ch)
+            i += 1
+            continue
+        esc = body[i + 1]
+        i += 2
+        if esc in _JS_SIMPLE_ESCAPES:
+            out.append(_JS_SIMPLE_ESCAPES[esc])
+            continue
+        digits, after = "", i
+        if esc == "x":
+            digits, after = body[i : i + 2], i + 2
+        elif esc == "u":
+            if body[i : i + 1] == "{":
+                close = body.find("}", i + 1)
+                if close != -1:
+                    digits, after = body[i + 1 : close], close + 1
+            else:
+                digits, after = body[i : i + 4], i + 4
+        if digits and all(c in "0123456789abcdefABCDEF" for c in digits) and int(digits, 16) <= 0x10FFFF:
+            out.append(chr(int(digits, 16)))
+            i = after
+        else:
+            out.append(esc)  # malformed or out of range: an identity escape, the digits stay as text
+    return "".join(out)
 
 
 def _closed_string_literal(value: str) -> bool:
     """True when `value` is a whole one-line `'...'` or `"..."` literal.
 
-    The lexer hands back an unclosed string that runs to a newline or to end of file; cutting its
-    last character off as a quote would turn `'./ab` into `./a`. A final quote preceded by an odd
-    run of backslashes is escaped, so it does not close the literal either.
+    The lexer hands back an unclosed string that runs to a newline (or a carriage return) or to end of
+    file; cutting its last character off as a quote would turn `'./ab` into `./a`. A final quote preceded
+    by an odd run of backslashes is escaped, so it does not close the literal either. U+2028/U+2029 may
+    sit inside the literal (legal since ES2019) and do not make it unclosed.
     """
-    if len(value) < 2 or value[0] not in ("'", '"') or value[-1] != value[0] or "\n" in value:
+    if len(value) < 2 or value[0] not in ("'", '"') or value[-1] != value[0] or "\n" in value or "\r" in value:
         return False
     body = value[1:-1]
     return (len(body) - len(body.rstrip("\\"))) % 2 == 0
