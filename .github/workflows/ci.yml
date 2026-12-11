@@ -72,8 +72,11 @@ jobs:
           print(json.dumps({"ok": True, "range": range_arg, "links_checked": len(data.get("links", []))}))
           PY
 
-      - name: Install bubblewrap
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap
+      - name: Install bubblewrap and the distribution pytest
+        # `review packet`'s paired-test probes run `/usr/bin/python3 -s -P` inside bwrap's read-only
+        # /usr, where setup-python's interpreter (and its pytest) is invisible: the distribution's
+        # python3-pytest is what the frozen P5.U3 replay binds real test votes with.
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap python3-pytest
 
       - name: Probe bubblewrap
         # The same probe as the U4 tests' bwrap_works(). It reports; it never fails the job.
@@ -86,6 +89,28 @@ jobs:
             echo "::warning::$msg"
           fi
           echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Probe the snapshot namespace's pytest
+        # Independently check the real dependency in the same read-only namespace as
+        # findings._bwrap_command() (which /usr, /bin, /lib and /lib64 it binds), invoking the
+        # probe interpreter exactly as discovery.py does (`-s -P`). Unlike the bubblewrap probe
+        # this fails the job: without the distribution pytest the frozen P5.U3 paired-test replay
+        # cannot bind a test vote, so it would fail instead of skipping.
+        run: |
+          args=()
+          for mount in /usr /bin /lib /lib64; do
+            if [ -e "$mount" ]; then
+              args+=(--ro-bind "$mount" "$mount")
+            fi
+          done
+          if bwrap --unshare-all --die-with-parent --new-session "${args[@]}" \
+              --dev /dev --proc /proc --tmpfs /tmp \
+              -- /usr/bin/python3 -s -P -c 'import pytest'; then
+            echo "python3-pytest is importable as /usr/bin/python3 -s -P inside the snapshot namespace: P5.U3's paired-test replay runs" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::python3-pytest is not importable as /usr/bin/python3 -s -P inside the read-only namespace the probes run in"
+            exit 1
+          fi
 
       - name: Test
         # Like the local Stop hook: everything outside tests/acceptance, plus the acceptance file of
@@ -106,7 +131,7 @@ jobs:
               exit 1
             fi
             acceptance+=("${files[@]}")
-          done < <(ticked | sed -nE 's/^- \[[xX]\] P([0-9]+)\.U([0-9]+).*/\1 \2/p' | sort -un)
+          done < <(ticked | sed -nE 's/^- \[[xX]\] P([0-9]+)\.U([0-9]+).*/\1 \2/p' | sort -u -k1,1n -k2,2n)
           # Not `--ignore=tests/acceptance`: pytest would then drop the explicitly listed files too.
           base=()
           for p in tests/*; do
