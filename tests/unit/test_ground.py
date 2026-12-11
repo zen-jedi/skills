@@ -656,6 +656,112 @@ def test_ts_star_targets_follow_a_closed_specifier_at_end_of_file(run_lcb, tmp_p
     assert (cite["exists"], cite["kind"], cite["line"]) == (True, "star_reexport", 1), cite
 
 
+_AMBIENT_STAR_FILES = {"src/a.ts": "export const fromA = 1;\n", "src/b.ts": "export const fromB = 2;\n"}
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "declare module 'pkg' {\n  export * from './a';\n}\n",
+        'declare module "pkg" { export * from \'./a\'; }\n',
+        "module 'pkg' { export * from './a'; }\n",
+        "declare module pkg { export * from './a'; }\n",
+        "declare namespace X { export * from './a'; }\n",
+        "declare global { export * from './a'; }\n",
+        "declare module 'outer' { namespace N { export * from './a'; } }\n",
+        "declare module 'pkg' {\n  function f() { const o = { x: 1 }; }\n  export * from './a';\n}\n",
+    ],
+)
+def test_ts_star_targets_skips_an_export_star_inside_an_ambient_module(block: str) -> None:
+    # FOLLOWUPS 284: an `export * from` inside an ambient module block widens that ambient module, not the
+    # containing file, exactly as `_TsParser._record` refuses ambient exports (`in_ambient_module`); the
+    # top-level `export * from './b'` after the block is still the file's own one-hop re-export.
+    barrel = block + "export * from './b';\n"
+    found = ground_links.ts_star_targets("src/index.ts", barrel, _AMBIENT_STAR_FILES.get)
+    assert [(ln, rel) for ln, rel, _ in found] == [(block.count("\n") + 1, "src/b.ts")], found
+
+
+def test_ts_star_targets_follows_a_star_after_a_bodyless_declare_module() -> None:
+    # A shorthand `declare module 'pkg';` has no block, so a later top-level export star is not ambient.
+    barrel = "declare module 'pkg';\nexport * from './a';\n"
+    found = ground_links.ts_star_targets("src/index.ts", barrel, _AMBIENT_STAR_FILES.get)
+    assert [(ln, rel) for ln, rel, _ in found] == [(2, "src/a.ts")], found
+
+
+@pytest.mark.parametrize(
+    "below",
+    [
+        "namespace N { export * from './a'; }\n",
+        "function f() { export * from './a'; }\n",
+        "const o = { m() { export * from './a'; } };\n",
+    ],
+)
+def test_ts_star_targets_skips_an_export_star_below_top_level(below: str) -> None:
+    # An `export * from` is a module item only at the file's top level: TypeScript refuses one inside a
+    # namespace or function body (TS1194/TS1233) as it does a relative one inside an ambient block
+    # (TS2439), so the brace-depth filter skips every star below top level; the top-level star after
+    # the block is still the file's one-hop re-export (FOLLOWUPS 284, simpler rule).
+    barrel = below + "export * from './b';\n"
+    found = ground_links.ts_star_targets("src/index.ts", barrel, _AMBIENT_STAR_FILES.get)
+    assert [(ln, rel) for ln, rel, _ in found] == [(2, "src/b.ts")], found
+
+
+def test_ts_star_targets_follows_a_top_level_star_after_braces_in_literals_and_jsx() -> None:
+    # Braces inside strings, templates, regexes and ordinary closed blocks never leave the depth open,
+    # and JSX expression/text braces are consumed inside the `jsx` token, so a later top-level star
+    # (the file's real one-hop re-export) stays visible in `.ts` and `.tsx` alike.
+    ts = (
+        "const s = '}{';\n"
+        "const t = `a ${ { x: 1 } } b`;\n"
+        "const r = /a{2,}b{/;\n"
+        "namespace N { export const v = { y: 2 }; }\n"
+        "export * from './b';\n"
+    )
+    found = ground_links.ts_star_targets("src/index.ts", ts, _AMBIENT_STAR_FILES.get)
+    assert [(ln, rel) for ln, rel, _ in found] == [(5, "src/b.ts")], found
+    tsx = "export const E = () => <div className={c}>{'{'}</div>;}\nexport * from './b';\n"
+    found = ground_links.ts_star_targets("src/index.tsx", tsx, _AMBIENT_STAR_FILES.get)
+    assert [(ln, rel) for ln, rel, _ in found] == [(2, "src/b.ts")], found
+
+
+def test_ground_ambient_declare_module_reexport_is_not_the_files_export(run_lcb, tmp_path: Path) -> None:
+    # FOLLOWUPS 284 through the CLI: `src/index.ts:A` must be `symbol_not_found` when `A` is re-exported
+    # only inside `declare module 'pkg'`, while a top-level `export *` and a legitimate (non-declare)
+    # namespace member stay file exports.
+    files = {
+        **_AMBIENT_STAR_FILES,
+        "src/index.ts": (
+            "declare module 'pkg' {\n"
+            "  export * from './a';\n"
+            "  export const ambientOnly = 3;\n"
+            "}\n"
+            "export namespace Outer {\n"
+            "  export const nested = 4;\n"
+            "}\n"
+            "export * from './b';\n"
+        ),
+    }
+    repo = init_git_repo(tmp_path / "ambient-star", files=files)
+    targets = ["src/index.ts:fromA", "src/index.ts:ambientOnly", "src/index.ts:fromB", "src/index.ts:nested"]
+    res = run_lcb("--repo", str(repo), "ground", "--no-tsc", "--citations", *targets)
+    assert res.returncode == EXIT_POLICY_FAIL, res.stdout
+    cites = {c["symbol"]: c for c in json.loads(res.stdout)["citations"]}
+    # The ambient re-export does not put `a.ts`'s symbol in this file (the bug), while a declaration that
+    # really sits inside the ambient block still grounds at its own line (parser behavior, unchanged).
+    assert (cites["fromA"]["exists"], cites["fromA"]["reason"]) == (False, "symbol_not_found"), cites["fromA"]
+    assert (cites["ambientOnly"]["exists"], cites["ambientOnly"]["kind"], cites["ambientOnly"]["line"]) == (
+        True,
+        "variable",
+        3,
+    ), cites["ambientOnly"]
+    # Controls that keep their meaning: a top-level export star is a one-hop re-export, and a member of a
+    # plain (non-`declare`) namespace is a file export.
+    assert (cites["fromB"]["exists"], cites["fromB"]["kind"], cites["fromB"]["line"]) == (True, "star_reexport", 8), cites[
+        "fromB"
+    ]
+    assert (cites["nested"]["exists"], cites["nested"]["kind"]) == (True, "variable"), cites["nested"]
+
+
 def _barrel_repo(tmp_path: Path) -> tuple[Path, list[str]]:
     """c1 defines alpha/gamma in src/index.ts; c2 moves them behind `./dir` (dir/index.ts) and `./store`
     (store.ts next to a src/store/ directory); c3 drops both barrels. Returns the repo and [c1, c2, c3]."""
