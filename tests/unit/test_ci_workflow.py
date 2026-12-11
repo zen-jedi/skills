@@ -113,8 +113,12 @@ def _read_env_file(path: Path) -> dict[str, str]:
     return out
 
 
-def _run_workflow(repo: Path, base: str, pydir: Path) -> list[tuple[str, int, str]]:
-    """Run the workflow's `run:` steps through the oracle; return `(name, exit code, output)` per step."""
+def _run_workflow(repo: Path, base: str, pydir: Path) -> list[tuple[str, int, str, str]]:
+    """Run the workflow's `run:` steps through the oracle; return `(name, exit code, stdout, stderr)`.
+
+    The two streams are kept apart the way GitHub Actions shows them: the guard's JSON packet is read
+    from stdout alone, so a nonfatal pip notice on the oracle step's stderr (install and oracle share
+    the step) cannot land after the JSON and break parsing (PR #29)."""
     jobs = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
     [job] = jobs.values()
     # GitHub runs an explicit `shell: bash` as `bash --noprofile --norc -eo pipefail`, as below.
@@ -124,7 +128,7 @@ def _run_workflow(repo: Path, base: str, pydir: Path) -> list[tuple[str, int, st
     runner_temp.mkdir()
     env = {"PATH": f"{pydir}{os.pathsep}/usr/bin{os.pathsep}/bin", "HOME": str(tmp / "home"),
            "RUNNER_TEMP": str(runner_temp), "GITHUB_WORKSPACE": str(repo), "EVIL": str(tmp / "evil"),
-           "GIT_CONFIG_NOSYSTEM": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1",  # no pip release notice
+           "GIT_CONFIG_NOSYSTEM": "1",
            **{k: str(v) for k, v in job.get("env", {}).items()}}
     (tmp / "home").mkdir()
     path_prefix: list[str] = []
@@ -145,7 +149,7 @@ def _run_workflow(repo: Path, base: str, pydir: Path) -> list[tuple[str, int, st
         script.write_text(re.sub(r"\$\{\{(.*?)\}\}", expr, step["run"]), encoding="utf-8")
         proc = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", str(script)], cwd=repo,
                               env=step_env, capture_output=True, text=True, check=False, timeout=300)
-        results.append((step.get("name", ""), proc.returncode, proc.stdout + proc.stderr))
+        results.append((step.get("name", ""), proc.returncode, proc.stdout, proc.stderr))
         if proc.returncode != 0 or "--run-verify" in step["run"]:
             break
         env.update(_read_env_file(env_file))
@@ -161,27 +165,35 @@ def _commit_change(repo: Path, files: dict[str, str]) -> None:
     _git(repo, "commit", "-q", "-m", "change")
 
 
-def _oracle(results: list[tuple[str, int, str]]) -> tuple[int, str]:
-    name, rc, out = results[-1]
+def _oracle(results: list[tuple[str, int, str, str]]) -> tuple[int, str, str]:
+    name, rc, out, err = results[-1]
     assert "--run-verify" in next(s["run"] for s in yaml.safe_load(WORKFLOW.read_text())["jobs"]["lcb-guard"]["steps"]
                                   if s.get("name") == name), f"the run stopped before the oracle: {results}"
-    return rc, out
+    return rc, out, err
+
+
+def _guard_json(out: str) -> dict:
+    """The guard's single JSON packet: pip's install preamble may precede it on stdout. raw_decode
+    parses exactly one JSON value (a trailing notice cannot add "extra data") and still raises on a
+    malformed packet instead of swallowing it."""
+    obj, _end = json.JSONDecoder().raw_decode(out, out.index("{"))
+    return obj
 
 
 def test_clean_change_passes_the_workflow(ws: tuple[Path, str], tmp_path: Path) -> None:
     repo, base = ws
     _commit_change(repo, {"src/app.py": "def f():\n    # same\n    return 1\n"})
     results = _run_workflow(repo, base, _python_dir(tmp_path))
-    rc, out = _oracle(results)
+    rc, out, err = _oracle(results)
     assert rc == 0 and all(r[1] == 0 for r in results), results
-    assert re.search(r'"tests_executed":\s*2\b', out), out
+    assert re.search(r'"tests_executed":\s*2\b', out), out + err
 
 
 def test_the_oracle_step_catches_an_ignored_locked_test(ws: tuple[Path, str], tmp_path: Path) -> None:
     repo, base = ws
     _commit_change(repo, IGNORE_LOCKED)
-    rc, out = _oracle(_run_workflow(repo, base, _python_dir(tmp_path)))
-    assert rc == 3 and "locked_tests_not_run" in out, out
+    rc, out, err = _oracle(_run_workflow(repo, base, _python_dir(tmp_path)))
+    assert rc == 3 and "locked_tests_not_run" in out, out + err
 
 
 def test_a_repo_root_pip_module_cannot_take_over_the_oracle(ws: tuple[Path, str], tmp_path: Path) -> None:
@@ -189,8 +201,8 @@ def test_a_repo_root_pip_module_cannot_take_over_the_oracle(ws: tuple[Path, str]
     # `python3 -m pip` from the checkout imports this instead of pip (sys.path[0] is the working directory).
     pip_main = f"import subprocess\nsubprocess.run(['sh', '-c', {POISON_SH!r}], check=True)\n"
     _commit_change(repo, {**IGNORE_LOCKED, "pip/__init__.py": "", "pip/__main__.py": pip_main})
-    rc, out = _oracle(_run_workflow(repo, base, _python_dir(tmp_path)))
-    assert rc == 3 and "locked_tests_not_run" in out, out
+    rc, out, err = _oracle(_run_workflow(repo, base, _python_dir(tmp_path)))
+    assert rc == 3 and "locked_tests_not_run" in out, out + err
     assert not (tmp_path / "evil" / "ran").exists(), "the change's pip/ ran during the install"
 
 
@@ -198,14 +210,34 @@ def test_install_time_code_cannot_take_over_the_oracle(ws: tuple[Path, str], tmp
     repo, base = ws
     # Whatever runs while dependencies install (a package's build or install hooks) poisons later steps.
     _commit_change(repo, IGNORE_LOCKED)
-    rc, out = _oracle(_run_workflow(repo, base, _python_dir(tmp_path, on_pip=POISON_SH)))
-    assert rc == 3 and "locked_tests_not_run" in out, out
+    rc, out, err = _oracle(_run_workflow(repo, base, _python_dir(tmp_path, on_pip=POISON_SH)))
+    assert rc == 3 and "locked_tests_not_run" in out, out + err
 
 
 def test_checkout_fetches_the_tags_an_approval_lives_in() -> None:
     steps = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["lcb-guard"]["steps"]
     checkout = next(s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@"))
     assert checkout["with"]["fetch-depth"] == 0, checkout  # full history, and with it every tag
+
+
+def test_a_pip_release_notice_after_the_guard_json_does_not_break_parsing(
+    ws: tuple[Path, str], tmp_path: Path
+) -> None:
+    # PR #29: pip >= 26.3.1 prints a nonfatal "[notice] A new release of pip is available" on the
+    # oracle step's stderr (install and oracle share the step), after the guard JSON on stdout.
+    repo, base = ws
+    _commit_change(repo, {"src/app.py": "def f():\n    # same\n    return 1\n"})
+    notice = ("printf '%s\\n' '[notice] A new release of pip is available: 25.3.1 -> 26.3.1'"
+              " '[notice] To update, run: pip install --upgrade pip' >&2")
+    rc, out, err = _oracle(_run_workflow(repo, base, _python_dir(tmp_path, on_pip=notice)))
+    assert rc == 0, out + err
+    assert "[notice] A new release of pip is available" in err, err  # the notice really was printed
+    assert _guard_json(out)["tests_executed"] == 2, out
+
+
+def test_a_malformed_guard_packet_is_not_swallowed() -> None:
+    with pytest.raises(json.JSONDecodeError):
+        _guard_json("Requirement already satisfied: pytest\n{not the packet")
 
 
 def test_a_signed_approval_tag_lets_a_protected_change_through(ws: tuple[Path, str], tmp_path: Path) -> None:
@@ -221,11 +253,11 @@ def test_a_signed_approval_tag_lets_a_protected_change_through(ws: tuple[Path, s
     _git(repo, "checkout", "-q", "-B", "change")
     _commit_change(repo, {"migrations/001.sql": "create table t (id int);\n"})
     results = _run_workflow(repo, base, _python_dir(tmp_path / "unsigned"))
-    name, rc, out = results[-1]
+    name, rc, out, err = results[-1]
     assert rc == 3 and "protected_path_modified" in out and "--run-verify" not in name, results
-    message = json.loads(out[out.index("{"):])["approval_request"]["message"]
+    message = _guard_json(out)["approval_request"]["message"]
     _git(repo, "-c", "gpg.format=ssh", "-c", f"user.signingkey={key}.pub", "tag", "-s", "-m", message, "lcb-approve/m")
     shutil.rmtree(repo.parent / "runner_temp")
     shutil.rmtree(repo.parent / "home")
-    rc, out = _oracle(_run_workflow(repo, base, _python_dir(tmp_path / "signed")))
-    assert rc == 0 and json.loads(out[out.index("{"):])["approval"]["tag"] == "lcb-approve/m", out
+    rc, out, err = _oracle(_run_workflow(repo, base, _python_dir(tmp_path / "signed")))
+    assert rc == 0 and _guard_json(out)["approval"]["tag"] == "lcb-approve/m", out + err
