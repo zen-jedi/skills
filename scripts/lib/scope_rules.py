@@ -138,14 +138,17 @@ def locked_files(root: Path, scope: dict[str, Any]) -> list[str]:
     `locked_test_paths` pattern, and a test file. A `.py` file is one when a glob-free pattern names it
     exactly (not `conftest.py`/`__init__.py`; pytest runs a named file), when its name matches pytest's
     default `python_files`, or when it matches the root-config `python_files` (`junit.base_pytest_patterns`)
-    at the scope's `base_ref` or at its `locked_tests_base_ref` (skipped when absent or unresolvable). The
+    at the scope's `base_ref` or at its `locked_tests_base_ref`. The
     union only adds, so a module the root config at `locked_tests_base_ref` collects stays required whatever
     config is committed later and wherever a re-triage moves `base_ref`; that no longer holds once `scope
     lock-tests` moves `locked_tests_base_ref` past the config change, and a subdirectory config is not read
     (docs/FOLLOWUPS.md). `__init__.py`, `conftest.py`, helpers and data under a `tests/**` lock are not
     required. A non-`.py` file is required by name only (`is_locked_non_python_test`); its directories neither
     add nor remove. No pytest run executes it, so it still refuses (only `verification_cmd` covers it). Raises
-    `PytestConfigError` when either base's configuration cannot be read (the caller refuses: fail-closed).
+    `PytestConfigError` when either base's configuration cannot be read, or when a configured
+    `locked_tests_base_ref` no longer resolves to a commit (the caller refuses: fail-closed, never a silent
+    coverage drop; a scope with no locked test paths has nothing to waive and returns `[]` before any base
+    is read).
     """
     from .triage import _matches_glob, _normalize_rel  # local import: triage imports this module
 
@@ -164,6 +167,12 @@ def locked_files(root: Path, scope: dict[str, Any]) -> list[str]:
         pinned_sha = resolved.stdout.strip() if resolved.returncode == 0 else ""
         if pinned_sha:
             python_files += base_pytest_patterns(root, pinned_sha)["python_files"]
+        else:
+            # Fail closed the way an unreadable configuration does: a pinned base that no longer resolves
+            # must not read as "no pinned coverage" (the guard's own diff against it already refuses).
+            raise PytestConfigError(
+                f"locked_tests_base_ref {pinned!r} does not resolve to a commit in this repository"
+            )
 
     def is_test(rel: str) -> bool:
         if not rel.endswith(".py"):
