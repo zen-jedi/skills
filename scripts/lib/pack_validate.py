@@ -90,7 +90,6 @@ _DQ_ESCAPES = {
     "e": "\x1b",
     " ": " ",
     '"': '"',
-    "'": "'",
     "\\": "\\",
     "/": "/",
     "N": "\u0085",
@@ -221,9 +220,12 @@ def _parse_fm_entries(fm_lines: list[str]) -> dict[str, Any]:
             raise ValueError("empty frontmatter key")
         val_raw = rest.strip()
 
-        if val_raw in (">", ">-", ">+", "|", "|-", "|+"):
-            is_folded = val_raw.startswith(">")
-            chomp = val_raw[1:] if len(val_raw) > 1 else ""
+        # A block header may carry an ordinary trailing '#' comment ("| # note");
+        # YAML drops it and the block still starts (checked against PyYAML 6.0.3).
+        indicator = re.split(r"\s+#", val_raw, maxsplit=1)[0].strip()
+        if indicator in (">", ">-", ">+", "|", "|-", "|+"):
+            is_folded = indicator.startswith(">")
+            chomp = indicator[1:] if len(indicator) > 1 else ""
             block: list[str] = []
             i += 1
             base_indent: int | None = None
@@ -325,7 +327,9 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, int]:
 
     end_idx: int | None = None
     for idx in range(1, len(lines)):
-        if lines[idx].strip() in ("---", "..."):
+        # Only a column-0 marker closes the frontmatter: an indented '---'/'...'
+        # inside a block scalar is content (PyYAML 6.0.3), not a document end.
+        if not lines[idx].startswith((" ", "\t")) and lines[idx].strip() in ("---", "..."):
             end_idx = idx
             break
     if end_idx is None:

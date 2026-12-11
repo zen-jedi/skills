@@ -285,94 +285,138 @@ def test_quoted_frontmatter_scalars_keep_internal_hash_and_drop_trailing_comment
 
 
 # A decoded unit carrying a quote, an escaped backslash before p and before n, and spaces:
-# 25 characters once YAML decodes the double-quoted form.
-_DQ_UNIT_DEC = "it's a \"q\" \\p c:\\ntmp v "  # 24 chars
+# 24 characters once YAML decodes the double-quoted form.
+_DQ_UNIT_DEC = "it's a \"q\" \\p c:\\ntmp v "
 _DQ_UNIT_ENC = "it's a \\\"q\\\" \\\\p c:\\\\ntmp v "
-# 24 * 20 = 480 decoded chars from the tricky unit, padded to the exact boundary.
-_DQ_TRICKY_500 = _DQ_UNIT_DEC * 20 + "0123456789" * 2
-_DQ_TRICKY_500_ENC = _DQ_UNIT_ENC * 20 + "0123456789" * 2
 
 
-def _block_value(header: str, second_len: int, *, blank_line: bool = False, trailing_blank: bool = False) -> str:
-    """A block-scalar `compatibility:` value: a 250-char line, then a 250-ish char line."""
-    mid = "\n\n  " if blank_line else "\n  "
-    value = f"{header}\n  {'n' * 250}{mid}{'s' * second_len}"
+def _block_value(
+    header: str,
+    second_len: int,
+    *,
+    blank_line: bool = False,
+    trailing_blank: bool = False,
+    comment: str = "",
+    marker: str | None = None,
+) -> str:
+    """A block-scalar `compatibility:` value: a 250-char line, then a 250-ish char line.
+
+    `comment` puts an ordinary trailing '#' header comment on the indicator line; `marker`
+    embeds an indented document marker ('---'/'...') as content between the two lines.
+    """
+    head = f"{header}{' ' + comment if comment else ''}"
+    mid = f"\n  {marker}\n  " if marker is not None else ("\n\n  " if blank_line else "\n  ")
+    value = f"{head}\n  {'n' * 250}{mid}{'s' * second_len}"
     return value + "\n" if trailing_blank else value
+
+
+# Each builder returns (encoded, decoded) for a `compatibility` value of one supported
+# syntax form that YAML decodes to exactly `total` characters, so the same parametrized
+# loop can probe every form at the 500/501 boundary.
+
+
+def _f_plain(total: int) -> tuple[str, str]:
+    return "n" * total, "n" * total
+
+
+def _f_single_quoted(total: int) -> tuple[str, str]:
+    body = _DQ_UNIT_DEC * (total // 24) + "x" * (total % 24)
+    return "'" + body.replace("'", "''") + "'", body
+
+
+def _f_dq_escapes(total: int) -> tuple[str, str]:
+    units, rest = divmod(total, 24)
+    return '"' + _DQ_UNIT_ENC * units + "x" * rest + '"', _DQ_UNIT_DEC * units + "x" * rest
+
+
+def _f_dq_newline_escape(total: int) -> tuple[str, str]:
+    head = total // 2
+    return '"' + "n" * head + "\\n" + "s" * (total - head - 1) + '"', "n" * head + "\n" + "s" * (total - head - 1)
+
+
+def _f_dq_unicode_escape(total: int) -> tuple[str, str]:
+    return '"aaaaaaaaa\\u044f' + "b" * (total - 10) + '"', "a" * 9 + "я" + "b" * (total - 10)
+
+
+def _f_literal_strip(total: int) -> tuple[str, str]:
+    second = total - 251  # 250 + the join break + second
+    return _block_value("|-", second), "n" * 250 + "\n" + "s" * second
+
+
+def _f_literal_clip(total: int) -> tuple[str, str]:
+    second = total - 252  # strip shape + exactly one clip newline
+    return _block_value("|", second), "n" * 250 + "\n" + "s" * second + "\n"
+
+
+def _f_literal_keep_blank(total: int) -> tuple[str, str]:
+    second = total - 253  # clip shape + the trailing blank line's extra kept break
+    return _block_value("|+", second, trailing_blank=True), "n" * 250 + "\n" + "s" * second + "\n\n"
+
+
+def _f_folded_strip_blank(total: int) -> tuple[str, str]:
+    second = total - 251  # a blank line folds to one newline, not two
+    return _block_value(">-", second, blank_line=True), "n" * 250 + "\n" + "s" * second
+
+
+def _f_folded_clip_blank(total: int) -> tuple[str, str]:
+    second = total - 252
+    return _block_value(">", second, blank_line=True), "n" * 250 + "\n" + "s" * second + "\n"
+
+
+def _f_folded_more_indented(total: int) -> tuple[str, str]:
+    tail = total - 403  # 200 + break + (extra indent kept + 200) + break + tail
+    return (
+        ">-\n  " + "n" * 200 + "\n   " + "m" * 200 + "\n  " + "s" * tail,
+        "n" * 200 + "\n" + " " + "m" * 200 + "\n" + "s" * tail,
+    )
+
+
+def _f_literal_clip_comment(total: int) -> tuple[str, str]:
+    second = total - 252  # an ordinary '#' header comment is dropped, the block still starts
+    return _block_value("|", second, comment="# ordinary comment"), "n" * 250 + "\n" + "s" * second + "\n"
+
+
+def _f_literal_strip_comment(total: int) -> tuple[str, str]:
+    second = total - 251
+    return _block_value("|-", second, comment="# ordinary comment"), "n" * 250 + "\n" + "s" * second
+
+
+def _f_literal_indented_marker(total: int) -> tuple[str, str]:
+    second = total - 256  # clip shape + the '---' content line and its break
+    return _block_value("|", second, marker="---"), "n" * 250 + "\n---\n" + "s" * second + "\n"
+
+
+# One entry per supported syntax form; the parametrized loop probes each at 500 and 501.
+_BOUNDARY_FORMS = (
+    ("plain", _f_plain),
+    ("single-quoted-doubled", _f_single_quoted),
+    ("dq-escapes", _f_dq_escapes),
+    ("dq-newline-escape", _f_dq_newline_escape),
+    ("dq-unicode-escape", _f_dq_unicode_escape),
+    ("literal-strip", _f_literal_strip),
+    ("literal-clip", _f_literal_clip),
+    ("literal-keep-blank", _f_literal_keep_blank),
+    ("folded-strip-blank", _f_folded_strip_blank),
+    ("folded-clip-blank", _f_folded_clip_blank),
+    ("folded-more-indented", _f_folded_more_indented),
+    ("literal-clip-comment", _f_literal_clip_comment),
+    ("literal-strip-comment", _f_literal_strip_comment),
+    ("literal-indented-marker", _f_literal_indented_marker),
+)
 
 
 @pytest.mark.parametrize(
     "encoded, decoded, expected_exit, expected_code, compat_last",
     [
-        # Frozen controls: plain and single-quoted ('' doubling) scalars.
-        pytest.param("n" * 500, "n" * 500, EXIT_OK, None, False, id="plain-500"),
-        pytest.param("n" * 501, "n" * 501, EXIT_POLICY_FAIL, "invalid_compatibility", False, id="plain-501"),
-        pytest.param(
-            "'" + _DQ_TRICKY_500.replace("'", "''") + "'",
-            _DQ_TRICKY_500,
-            EXIT_OK,
-            None,
-            False,
-            id="single-quoted-doubled-500",
-        ),
-        pytest.param(
-            "'" + _DQ_TRICKY_500.replace("'", "''") + "v'",
-            _DQ_TRICKY_500 + "v",
-            EXIT_POLICY_FAIL,
-            "invalid_compatibility",
-            False,
-            id="single-quoted-doubled-501",
-        ),
-        # Double-quoted escapes decode in one pass: \" \\ and a backslash before n
-        # (an escaped backslash never turns the following n into a newline).
-        pytest.param(
-            '"' + _DQ_TRICKY_500_ENC + '"',
-            _DQ_TRICKY_500,
-            EXIT_OK,
-            None,
-            False,
-            id="dq-escapes-500",
-        ),
-        pytest.param(
-            '"' + _DQ_TRICKY_500_ENC + 'x"',
-            _DQ_TRICKY_500 + "x",
-            EXIT_POLICY_FAIL,
-            "invalid_compatibility",
-            False,
-            id="dq-escapes-501",
-        ),
-        # A real newline escape and a numeric unicode escape each count as one decoded char.
-        pytest.param(
-            '"' + "n" * 250 + "\\n" + "s" * 249 + '"',
-            "n" * 250 + "\n" + "s" * 249,
-            EXIT_OK,
-            None,
-            False,
-            id="dq-newline-escape-500",
-        ),
-        pytest.param(
-            '"' + "n" * 250 + "\\n" + "s" * 250 + '"',
-            "n" * 250 + "\n" + "s" * 250,
-            EXIT_POLICY_FAIL,
-            "invalid_compatibility",
-            False,
-            id="dq-newline-escape-501",
-        ),
-        pytest.param(
-            '"aaaaaaaaa\\u044f' + "b" * 490 + '"',
-            "a" * 9 + "я" + "b" * 490,
-            EXIT_OK,
-            None,
-            False,
-            id="dq-unicode-escape-500",
-        ),
-        pytest.param(
-            '"aaaaaaaaa\\u044f' + "b" * 491 + '"',
-            "a" * 9 + "я" + "b" * 491,
-            EXIT_POLICY_FAIL,
-            "invalid_compatibility",
-            False,
-            id="dq-unicode-escape-501",
-        ),
+        pytest.param(*build(500), EXIT_OK, None, False, id=f"{name}-500") for name, build in _BOUNDARY_FORMS
+    ]
+    + [
+        pytest.param(*build(501), EXIT_POLICY_FAIL, "invalid_compatibility", False, id=f"{name}-501")
+        for name, build in _BOUNDARY_FORMS
+    ]
+    + [
+        # Distinct controls that are not 500/501 pairs.
+        # A literal (non-escaped) unicode code point also counts as one decoded char.
         pytest.param(
             '"aaaaaaaaaя' + "b" * 490 + '"',
             "a" * 9 + "я" + "b" * 490,
@@ -381,92 +425,20 @@ def _block_value(header: str, second_len: int, *, blank_line: bool = False, trai
             False,
             id="dq-unicode-literal-500",
         ),
-        # Malformed supported encodings are rejected as invalid frontmatter.
+        # Malformed supported encodings are rejected as invalid frontmatter. PyYAML's escape
+        # vocabulary has no \' (backslash-apostrophe), so that escape is malformed too.
         pytest.param('"a\\qb"', None, EXIT_POLICY_FAIL, "invalid_frontmatter", False, id="dq-unsupported-escape"),
         pytest.param('"a\\u04"', None, EXIT_POLICY_FAIL, "invalid_frontmatter", False, id="dq-truncated-unicode-escape"),
-        # Block scalars: the 500-char limit applies to the chomped/folded value.
-        pytest.param(_block_value("|-", 249), "n" * 250 + "\n" + "s" * 249, EXIT_OK, None, False, id="literal-strip-500"),
-        pytest.param(
-            _block_value("|-", 250), "n" * 250 + "\n" + "s" * 250, EXIT_POLICY_FAIL, "invalid_compatibility", False, id="literal-strip-501"
-        ),
-        # Clip keeps exactly one trailing newline: 500 content chars pass, 501 fail.
-        pytest.param(_block_value("|", 248), "n" * 250 + "\n" + "s" * 248 + "\n", EXIT_OK, None, False, id="literal-clip-500"),
-        pytest.param(
-            _block_value("|", 249), "n" * 250 + "\n" + "s" * 249 + "\n", EXIT_POLICY_FAIL, "invalid_compatibility", False, id="literal-clip-501"
-        ),
-        # Keep preserves a trailing blank line's break too.
-        pytest.param(
-            _block_value("|+", 247, trailing_blank=True),
-            "n" * 250 + "\n" + "s" * 247 + "\n\n",
-            EXIT_OK,
-            None,
-            False,
-            id="literal-keep-blank-500",
-        ),
-        pytest.param(
-            _block_value("|+", 248, trailing_blank=True),
-            "n" * 250 + "\n" + "s" * 248 + "\n\n",
-            EXIT_POLICY_FAIL,
-            "invalid_compatibility",
-            False,
-            id="literal-keep-blank-501",
-        ),
-        # Folded: a blank line folds to one newline (not two), clip adds one trailing break.
-        pytest.param(
-            _block_value(">-", 249, blank_line=True),
-            "n" * 250 + "\n" + "s" * 249,
-            EXIT_OK,
-            None,
-            False,
-            id="folded-strip-blank-500",
-        ),
-        pytest.param(
-            _block_value(">-", 250, blank_line=True),
-            "n" * 250 + "\n" + "s" * 250,
-            EXIT_POLICY_FAIL,
-            "invalid_compatibility",
-            False,
-            id="folded-strip-blank-501",
-        ),
-        pytest.param(
-            _block_value(">", 248, blank_line=True),
-            "n" * 250 + "\n" + "s" * 248 + "\n",
-            EXIT_OK,
-            None,
-            False,
-            id="folded-clip-blank-500",
-        ),
-        pytest.param(
-            _block_value(">", 249, blank_line=True),
-            "n" * 250 + "\n" + "s" * 249 + "\n",
-            EXIT_POLICY_FAIL,
-            "invalid_compatibility",
-            False,
-            id="folded-clip-blank-501",
-        ),
-        # A more-indented folded line keeps its break and its extra indentation.
-        pytest.param(
-            ">-\n  " + "n" * 200 + "\n   " + "m" * 200 + "\n  " + "s" * 97,
-            "n" * 200 + "\n" + " " + "m" * 200 + "\n" + "s" * 97,
-            EXIT_OK,
-            None,
-            False,
-            id="folded-more-indented-500",
-        ),
-        pytest.param(
-            ">-\n  " + "n" * 200 + "\n   " + "m" * 200 + "\n  " + "s" * 98,
-            "n" * 200 + "\n" + " " + "m" * 200 + "\n" + "s" * 98,
-            EXIT_POLICY_FAIL,
-            "invalid_compatibility",
-            False,
-            id="folded-more-indented-501",
-        ),
+        pytest.param('"a\\\'b"', None, EXIT_POLICY_FAIL, "invalid_frontmatter", False, id="dq-apostrophe-escape"),
         # Block scalars ending at the closing `---` (compatibility last) chomp the same way.
-        pytest.param(_block_value("|", 248), "n" * 250 + "\n" + "s" * 248 + "\n", EXIT_OK, None, True, id="literal-clip-eof-500"),
-        pytest.param(
-            _block_value("|", 249), "n" * 250 + "\n" + "s" * 249 + "\n", EXIT_POLICY_FAIL, "invalid_compatibility", True, id="literal-clip-eof-501"
-        ),
+        pytest.param(*_f_literal_clip(500), EXIT_OK, None, True, id="literal-clip-eof-500"),
+        pytest.param(*_f_literal_clip(501), EXIT_POLICY_FAIL, "invalid_compatibility", True, id="literal-clip-eof-501"),
         pytest.param(_block_value("|+", 248), "n" * 250 + "\n" + "s" * 248 + "\n", EXIT_OK, None, True, id="literal-keep-eof-500"),
+        # The reported 500-limit bypass shape: compatibility last, an indented '---' inside
+        # the block used to terminate the frontmatter early and truncate the value.
+        pytest.param(
+            *_f_literal_indented_marker(501), EXIT_POLICY_FAIL, "invalid_compatibility", True, id="literal-indented-marker-eof-501"
+        ),
     ],
 )
 def test_supported_scalar_decoding_boundaries(
@@ -510,6 +482,52 @@ def test_supported_scalar_decoding_boundaries(
         assert failure["code"] == "validation_failed"
         assert expected_code in {error["code"] for error in failure["details"]["errors"]}
         assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "indicator, expected",
+    [
+        ("|", "aaa\nbbb\n"),
+        ("|-", "aaa\nbbb"),
+        ("|+", "aaa\nbbb\n"),
+        (">", "aaa bbb\n"),
+        (">-", "aaa bbb"),
+        (">+", "aaa bbb\n"),
+    ],
+)
+def test_block_header_comment_keeps_the_block_value(indicator: str, expected: str) -> None:
+    """An ordinary trailing '#' comment on a block header is dropped and the block still
+    starts (PyYAML 6.0.3): the value equals the bare-indicator form, not the '|' text."""
+    commented = f"---\ncompatibility: {indicator} # ordinary comment\n  aaa\n  bbb\n---\n"
+    bare = f"---\ncompatibility: {indicator}\n  aaa\n  bbb\n---\n"
+    fm_commented, _, _ = _parse_frontmatter(commented)
+    fm_bare, _, _ = _parse_frontmatter(bare)
+    assert fm_commented is not None and fm_bare is not None
+    assert fm_commented["compatibility"] == fm_bare["compatibility"] == expected
+
+
+@pytest.mark.parametrize(
+    "indicator, marker, expected",
+    [
+        ("|", "---", "before\n---\nafter\n"),
+        ("|-", "---", "before\n---\nafter"),
+        ("|+", "---", "before\n---\nafter\n"),
+        (">", "---", "before --- after\n"),
+        (">-", "---", "before --- after"),
+        (">+", "---", "before --- after\n"),
+        ("|", "...", "before\n...\nafter\n"),
+        ("|-", "...", "before\n...\nafter"),
+        (">", "...", "before ... after\n"),
+        (">-", "...", "before ... after"),
+    ],
+)
+def test_indented_document_marker_inside_a_block_is_content(indicator: str, marker: str, expected: str) -> None:
+    """An indented '---'/'...' inside a block scalar is content (PyYAML 6.0.3), not a
+    frontmatter terminator; the body still starts after the real column-0 closer."""
+    doc = f"---\ncompatibility: {indicator}\n  before\n  {marker}\n  after\n---\n\nBODY\n"
+    fm, body, _ = _parse_frontmatter(doc)
+    assert fm is not None and fm["compatibility"] == expected
+    assert body == "\nBODY\n"
 
 
 def test_validate_broken_links_at_loads_and_collisions(run_lcb, tmp_path: Path) -> None:
