@@ -46,13 +46,45 @@ _WORKFLOW_LEAK_RE = re.compile(
 )
 
 
+def _quoted_scalar_text(value: str) -> str | None:
+    """The quoted-scalar part of a value line (quotes kept), or `None` when it is not one.
+
+    The scalar runs from `value[0]` to its closing quote (a `\\`-escaped character in a
+    double-quoted scalar, `''` in a single-quoted one, is not a closing quote); only
+    whitespace and a `#` comment may follow, so a trailing comment never cuts the scalar
+    at an internal `" #"`.
+    """
+    raw = value.strip()
+    if not raw or raw[0] not in ('"', "'"):
+        return None
+    quote = raw[0]
+    i = 1
+    while i < len(raw):
+        ch = raw[i]
+        if quote == '"' and ch == "\\" and i + 1 < len(raw):
+            i += 2
+            continue
+        if ch == quote:
+            if quote == "'" and i + 1 < len(raw) and raw[i + 1] == "'":
+                i += 2
+                continue
+            rest = raw[i + 1 :]
+            return raw[: i + 1] if (not rest or re.match(r"\s+#", rest)) else None
+        i += 1
+    return None
+
+
 def _unquote_yaml_scalar(value: str) -> Any:
     raw = value.strip()
     if raw == "":
         return ""
-    if (raw.startswith('"') and raw.endswith('"')) or (raw.startswith("'") and raw.endswith("'")):
-        inner = raw[1:-1]
-        if raw.startswith('"'):
+    if raw.startswith("#"):
+        # The whole value is a comment; YAML reads the key as null.
+        return None
+    quoted = _quoted_scalar_text(raw)
+    if quoted is not None:
+        inner = quoted[1:-1]
+        if quoted[0] == '"':
             inner = inner.replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
         else:
             inner = inner.replace("''", "'")
@@ -196,9 +228,7 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, int]:
 
         # Single-line scalar possibly followed by indented plain continuation lines.
         parts = [val_raw]
-        is_quoted = (val_raw.startswith('"') and val_raw.endswith('"')) or (
-            val_raw.startswith("'") and val_raw.endswith("'")
-        )
+        is_quoted = _quoted_scalar_text(val_raw) is not None
         i += 1
         if not is_quoted and not (val_raw.startswith("[") and val_raw.endswith("]")):
             while i < len(fm_lines):
@@ -211,8 +241,11 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, int]:
                 parts.append(nxt_s)
                 i += 1
         value = " ".join(parts)
-        if key == "compatibility" and not is_quoted and not value.startswith(("[", "{")):
-            data[key] = re.split(r"\s+#", value, maxsplit=1)[0].strip()
+        if key == "compatibility" and _quoted_scalar_text(value) is None and not value.startswith(("[", "{")):
+            # Raw text kept (leading zeros and bool/int spellings stay text), with a
+            # trailing comment dropped; a comment-only value is null, as YAML reads it.
+            stripped = value.strip()
+            data[key] = None if stripped.startswith("#") else re.split(r"\s+#", stripped, maxsplit=1)[0].strip()
         else:
             data[key] = _unquote_yaml_scalar(value)
 

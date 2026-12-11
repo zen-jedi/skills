@@ -233,6 +233,56 @@ def test_compatibility_length_in_validate_and_pack(run_lcb, tmp_path: Path, valu
         assert not output.exists()
 
 
+def test_quoted_frontmatter_scalars_keep_internal_hash_and_drop_trailing_comments(
+    run_lcb, tmp_path: Path
+) -> None:
+    repo = _make_valid_plugin_repo(tmp_path / "quoted-hash")
+    skill = _write_skill(repo, "lcb-sample-skill")
+
+    # A quoted description keeps an internal " #" and only a trailing comment is dropped:
+    # cutting at the internal " #" left a leading quote and failed description checks.
+    for quoted in (
+        '"Use when auditing #237 leaks across coupled modules."  # comment',
+        "'Use when auditing #237 leaks across coupled modules.'  # comment",
+    ):
+        skill.write_text(
+            f"---\nname: lcb-sample-skill\ndescription: {quoted}\n"
+            "---\n\n# Sample Skill\n\nRun `python3 scripts/lcb.py validate --strict`.\n",
+            encoding="utf-8",
+        )
+        desc_res = run_lcb("--repo", str(repo), "validate", "--strict")
+        assert desc_res.returncode == EXIT_OK, desc_res.stdout
+        assert json.loads(desc_res.stdout)["errors"] == []
+
+    # A quoted compatibility with an internal " #" plus a trailing comment: the
+    # 500-character limit applies to the real value, not a comment-cut prefix of it.
+    inner = (("plugin hosts #mixed rule " * 20) + "edge")[:500]
+    assert len(inner) == 500 and " #" in inner
+    for value, expected_exit in ((inner, EXIT_OK), (inner + "x", EXIT_POLICY_FAIL)):
+        skill.write_text(
+            "---\nname: lcb-sample-skill\n"
+            f'compatibility: "{value}"  # trailing comment\n'
+            "description: Use when auditing multi-file invariants before structural edits.\n"
+            "---\n\n# Sample Skill\n\nRun `python3 scripts/lcb.py validate --strict`.\n",
+            encoding="utf-8",
+        )
+        output = tmp_path / f"bundle-{len(value)}"
+        validate = run_lcb("--repo", str(repo), "validate", "--strict")
+        pack = run_lcb("--repo", str(repo), "pack", "--target", "bare", "--format", "dir", "--output", str(output))
+        assert (validate.returncode, pack.returncode) == (expected_exit, expected_exit), (
+            validate.stdout,
+            pack.stdout,
+        )
+        if expected_exit == EXIT_OK:
+            assert (output / skill.relative_to(repo)).read_bytes() == skill.read_bytes()
+        else:
+            assert "invalid_compatibility" in {error["code"] for error in json.loads(validate.stdout)["errors"]}
+            failure = json.loads(pack.stdout)
+            assert failure["code"] == "validation_failed"
+            assert "invalid_compatibility" in {error["code"] for error in failure["details"]["errors"]}
+            assert not output.exists()
+
+
 def test_validate_broken_links_at_loads_and_collisions(run_lcb, tmp_path: Path) -> None:
     repo = _make_valid_plugin_repo(tmp_path / "links-at")
     _write_skill(
