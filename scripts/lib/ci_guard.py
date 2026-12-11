@@ -216,8 +216,16 @@ def _is_fixture_def(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     return False
 
 
-# Base classes pytest collects through `_pytest/unittest.py`, whatever `python_classes` says.
-_UNITTEST_BASES = ("TestCase", "IsolatedAsyncioTestCase")
+# Base classes pytest collects through `_pytest/unittest.py`, whatever `python_classes` says: the
+# exact stdlib dotted paths only, so a module whose name merely starts with `unittest` never counts.
+_UNITTEST_TESTCASE_PATHS = frozenset(
+    {
+        ("unittest", "TestCase"),
+        ("unittest", "IsolatedAsyncioTestCase"),
+        ("unittest", "case", "TestCase"),
+        ("unittest", "async_case", "IsolatedAsyncioTestCase"),
+    }
+)
 
 
 def _dotted_name(node: ast.expr) -> tuple[str, ...] | None:
@@ -230,22 +238,6 @@ def _dotted_name(node: ast.expr) -> tuple[str, ...] | None:
         parts.append(node.id)
         return tuple(reversed(parts))
     return None
-
-
-def _unittest_roots(tree: ast.Module) -> set[str]:
-    """Local names a class can inherit `unittest.TestCase` through: `import unittest [as u]` gives
-    the root of a `u.TestCase` base, `from unittest[.case] import TestCase [as T]` the alias."""
-    names: set[str] = set()
-    for stmt in tree.body:
-        if isinstance(stmt, ast.Import):
-            for alias in stmt.names:
-                if alias.name == "unittest" or alias.name.startswith("unittest."):
-                    names.add(alias.asname or alias.name)
-        elif isinstance(stmt, ast.ImportFrom) and (stmt.module or "").startswith("unittest"):
-            for alias in stmt.names:
-                if alias.name in _UNITTEST_BASES:
-                    names.add(alias.asname or alias.name)
-    return names
 
 
 def _collection_disabled(body: list[ast.stmt]) -> bool:
@@ -297,18 +289,21 @@ def _static_tests(
 
     Top-level functions matching `functions` (`python_functions`, default `test`) and such methods defined
     in classes matching `classes` (`python_classes`, default `Test`; nested too); fixtures are skipped.
-    A class pytest provably does not collect is skipped like pytest skips it: one that inherits
-    `__init__`/`__new__` from a base class defined in the same module (pytest's `hasinit`/`hasnew`
-    find it), and one whose module or class body leaves `__test__` falsy (the last binding wins,
-    plain or annotated). A `unittest.TestCase` subclass matching `classes` is collected whatever
-    its constructor, and its methods are listed by unittest's `test` prefix, whatever `functions`
-    says; nothing nested inside it is collected (pytest's `UnitTestCase.collect` yields test
-    functions only). Tests pytest finds another way are not listed; a locked file with none listed
-    still needs one executed test (`_locked_test_violations`): methods of a class whose base comes
-    from another module (whether pytest collects the class cannot be read without running that
-    module, so such a class is never listed either), a `TestCase` not matching `classes`, inherited
-    or assigned tests, `if`/`try` blocks, a `runTest`-only TestCase, and `__test__ = True` (nose) on
-    a name `classes` does not match.
+    A class pytest provably does not collect is skipped like pytest skips it: one whose module or class
+    body leaves `__test__` falsy (the last binding wins, plain or annotated), and one that defines
+    `__init__`/`__new__` or inherits it from a same-module base (pytest's `hasinit`/`hasnew` find it).
+    A class provably subclassing the stdlib `unittest.TestCase`/`IsolatedAsyncioTestCase` — an exact
+    absolute import read in definition order (`unittest.TestCase`, `import unittest as u` + `u.TestCase`,
+    `from unittest.case import TestCase [as T]`, or a same-module base so proven; never a module whose
+    name merely starts with `unittest`, a relative import, an alias defined after the class or one
+    rebound later, and a module alias is not the class) — is listed by unittest's `test` prefix,
+    whatever `functions` says and whatever its constructor, with nothing nested inside it collected
+    (pytest's `UnitTestCase.collect` yields test functions only). Every other class keeps the listing it
+    always had: its locally defined matching methods stay listed, because an imported or otherwise
+    unreadable base is no proof that pytest skips the class. Tests pytest finds another way are not
+    listed; a locked file with none listed still needs one executed test (`_locked_test_violations`):
+    a `TestCase` not matching `classes`, inherited or assigned tests, `if`/`try` blocks, a
+    `runTest`-only TestCase, and `__test__ = True` (nose) on a name `classes` does not match.
     """
     try:
         tree = ast.parse(source)
@@ -318,71 +313,99 @@ def _static_tests(
         return set()
     found: set[tuple[tuple[str, ...], str]] = set()
     funcs = (ast.FunctionDef, ast.AsyncFunctionDef)
-    unittest_roots = _unittest_roots(tree)
-    # A class's collection status, by `id` of its `ast.ClassDef`; bases are resolved where they
-    # are defined, so a subclass sees the same verdict however it is nested.
-    status: dict[int, str] = {}
+    # What each local name holds, in definition order: a class's bases are read against the bindings
+    # made before it, a later binding of a name replaces an earlier one, and a lookup takes the last
+    # one. `("module", ("unittest",))` is an `import unittest [as u]`, `("attr", path)` a
+    # `from a.b import c [as x]`, `("class", stmt)` a class defined in this module, and
+    # `("unknown", None)` anything whose value cannot be read (an assignment, a function, a relative
+    # or star import). Bindings made inside a body are dropped when it ends, so they never leak out.
+    bindings: list[tuple[str, tuple]] = []
+    # Each class's kind, by `id` of its `ast.ClassDef`, read once where the class is defined so a
+    # subclass always sees the verdict its base's own definition point gives it.
+    kinds: dict[int, str] = {}
 
-    def class_status(stmt: ast.ClassDef, scopes: list[dict]) -> str:
-        """`testcase` (a provable `unittest.TestCase` subclass), `collected` (plain, provably without
-        a constructor), `skipped` (plain, but pytest warns and collects nothing) or `unprovable`."""
-        if id(stmt) in status:
-            return status[id(stmt)]
-        status[id(stmt)] = "unprovable"  # a base cycle cannot be resolved either
-        result = "collected"
+    def bound(name: str) -> tuple | None:
+        """The last binding made for `name`, innermost body first."""
+        return next((value for bound_name, value in reversed(bindings) if bound_name == name), None)
+
+    def class_kind(stmt: ast.ClassDef) -> str:
+        """`testcase` (a provable stdlib `TestCase` subclass), `constructor` (provably skipped by
+        pytest's `hasinit`/`hasnew`) or `plain` (no proof either way, so the class keeps its usual
+        listing)."""
+        kind = "plain"
         for base in stmt.bases:
             if isinstance(base, ast.Attribute):
                 dotted = _dotted_name(base)
-                if dotted is not None and dotted[-1] in _UNITTEST_BASES and dotted[0] in unittest_roots | {"unittest"}:
-                    result = "testcase"
-                elif result != "testcase":  # another module's class: issubclass cannot be read
-                    result = "unprovable"
-            elif not isinstance(base, ast.Name):  # a subscripted base such as Base[int]
-                if result != "testcase":
-                    result = "unprovable"
-            elif base.id == "object":
-                continue
-            elif base.id in unittest_roots:
-                result = "testcase"
-            else:
-                target = next((scope[base.id] for scope in reversed(scopes) if base.id in scope), None)
-                if target is None:
-                    if result != "testcase":
-                        result = "unprovable"
-                    continue
-                sub = class_status(*target)
-                if sub == "testcase":
-                    result = "testcase"
-                elif result == "collected":
-                    result = sub
-        if result == "collected" and any(
+                holder = bound(dotted[0]) if dotted is not None else None
+                if holder is not None and holder[0] == "module" and (*holder[1], *dotted[1:]) in _UNITTEST_TESTCASE_PATHS:
+                    kind = "testcase"
+            elif isinstance(base, ast.Name):
+                holder = bound(base.id)
+                if holder is not None:
+                    if holder[0] == "attr" and holder[1] in _UNITTEST_TESTCASE_PATHS:
+                        kind = "testcase"
+                    elif holder[0] == "class":
+                        sub = kinds.get(id(holder[1]))
+                        if sub == "testcase" or (sub == "constructor" and kind == "plain"):
+                            kind = sub
+            # a subscripted base (`Base[int]`) or an unreadable name: no proof either way
+        if kind == "plain" and any(
             isinstance(m, funcs) and m.name in ("__init__", "__new__") for m in stmt.body
         ):
-            result = "skipped"
-        status[id(stmt)] = result
-        return result
+            kind = "constructor"
+        kinds[id(stmt)] = kind
+        return kind
 
-    def walk(body: list[ast.stmt], outer: tuple[str, ...], scopes: list[dict]) -> None:
-        scope: dict[str, tuple[ast.ClassDef, list[dict]]] = {}
-        scopes = [*scopes, scope]
+    def walk(body: list[ast.stmt], outer: tuple[str, ...]) -> None:
+        floor = len(bindings)
         for stmt in body:
-            if isinstance(stmt, funcs) and pytest_name_matches(stmt.name, functions) and not _is_fixture_def(stmt):
-                found.add((outer, stmt.name))
+            if isinstance(stmt, funcs):
+                bindings.append((stmt.name, ("unknown", None)))  # a def can shadow a TestCase alias
+                if pytest_name_matches(stmt.name, functions) and not _is_fixture_def(stmt):
+                    found.add((outer, stmt.name))
             elif isinstance(stmt, ast.ClassDef):
-                scope[stmt.name] = (stmt, scopes)
-                if _collection_disabled(stmt.body) or not pytest_name_matches(stmt.name, classes):
-                    continue
-                kind = class_status(stmt, scopes)
-                if kind in ("unprovable", "skipped"):
-                    continue
-                if kind == "testcase":
+                kind = class_kind(stmt)
+                skipped = _collection_disabled(stmt.body) or not pytest_name_matches(stmt.name, classes)
+                if not skipped and kind == "testcase":
                     for m in stmt.body:
                         if isinstance(m, funcs) and m.name.startswith("test"):
                             found.add(((*outer, stmt.name), m.name))
-                else:
-                    walk(stmt.body, (*outer, stmt.name), scopes)
+                elif not skipped and kind != "constructor":
+                    walk(stmt.body, (*outer, stmt.name))
+                # The class name is bound only after its body ran, so a base of the same name (a
+                # redefinition) still resolves to the older class, never to the class itself.
+                bindings.append((stmt.name, ("class", stmt)))
+            elif isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    if alias.asname:
+                        bindings.append((alias.asname, ("module", tuple(alias.name.split(".")))))
+                    else:
+                        root = alias.name.split(".")[0]
+                        bindings.append((root, ("module", (root,))))
+            elif isinstance(stmt, ast.ImportFrom):
+                # A relative import is not an absolute stdlib path and a star import binds nothing
+                # readable, so whatever they bind stays unknown.
+                mod = tuple(stmt.module.split(".")) if stmt.module and stmt.level == 0 else ()
+                for alias in stmt.names:
+                    if alias.name != "*":
+                        value = ("attr", (*mod, alias.name)) if mod else ("unknown", None)
+                        bindings.append((alias.asname or alias.name, value))
+            elif isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        bindings.append((target.id, ("unknown", None)))
+            elif isinstance(stmt, ast.AnnAssign):
+                if stmt.value is not None and isinstance(stmt.target, ast.Name):
+                    bindings.append((stmt.target.id, ("unknown", None)))
+            elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+                bindings.append((stmt.target.id, ("unknown", None)))
+            elif isinstance(stmt, ast.Delete):
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        bindings.append((target.id, ("unknown", None)))
+        del bindings[floor:]
 
-    walk(tree.body, (), [])
+    walk(tree.body, ())
     return found
 
 

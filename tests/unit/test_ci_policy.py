@@ -598,11 +598,13 @@ def test_static_tests_skips_classes_that_inherit_a_constructor() -> None:
     assert _static_tests(
         "class Base:\n    def helper(self): pass\n\nclass TestModel(Base):\n    def test_user(self): pass\n"
     ) == {(("TestModel",), "test_user")}
-    # Whether a class whose base comes from another module is collected cannot be read without
-    # running that module, so its tests are not listed either way (no false `missing_tests`).
+    # An imported base is no proof that pytest skips the class (it may carry no constructor), so
+    # the class keeps the listing it always had: its locally defined matching methods stay listed
+    # (the pre-CU-13 behaviour; a locked file whose base module is edited to add a constructor
+    # then fails closed with `missing_tests` instead of silently losing the per-test check).
     assert _static_tests(
         "from helpers import Plain\n\nclass TestImported(Plain):\n    def test_user(self): pass\n"
-    ) == set()
+    ) == {(("TestImported",), "test_user")}
 
 
 def test_static_tests_honors_annotated_test_false_and_the_last_binding() -> None:
@@ -703,6 +705,64 @@ def test_static_tests_uses_unittests_test_prefix_for_testcase_classes() -> None:
     assert _static_tests(only_check, classes=("Test",), functions=("check",)) == set()
 
 
+def test_static_tests_requires_exact_unittest_aliases_in_definition_order() -> None:
+    # Only an exact absolute stdlib import proves a TestCase, read in definition order: a module
+    # whose name merely starts with `unittest` is not `unittest`, a relative import is not absolute,
+    # a name defined after the class or rebound later no longer holds the alias, and a module alias
+    # (`import unittest as TestCase`) is not the class. All of these keep the class plain, so its
+    # locally defined matching methods stay listed (the conservative listing, as before CU-13).
+    prefix_module = (
+        "import unittest_tools\n\n"
+        "class TestTools(unittest_tools.TestCase):\n"
+        "    def test_a(self): pass\n"
+    )
+    assert _static_tests(prefix_module) == {(("TestTools",), "test_a")}
+    relative = (
+        "from .unittest import TestCase\n\n"
+        "class TestRel(TestCase):\n"
+        "    def check_a(self): pass\n"
+    )
+    assert _static_tests(relative, classes=("Test",), functions=("check",)) == {(("TestRel",), "check_a")}
+    rebound = (
+        "from unittest import TestCase\n"
+        "TestCase = object\n\n"
+        "class TestRebound(TestCase):\n"
+        "    def check_a(self): pass\n"
+    )
+    assert _static_tests(rebound, classes=("Test",), functions=("check",)) == {(("TestRebound",), "check_a")}
+    before_import = (
+        "class TestEarly(TestCase):\n"
+        "    def check_a(self): pass\n\n"
+        "from unittest import TestCase\n"
+    )
+    assert _static_tests(before_import, classes=("Test",), functions=("check",)) == {
+        (("TestEarly",), "check_a")
+    }
+    module_alias = (
+        "import unittest as TestCase\n\n"
+        "class TestMod(TestCase):\n"
+        "    def check_a(self): pass\n"
+    )
+    assert _static_tests(module_alias, classes=("Test",), functions=("check",)) == {(("TestMod",), "check_a")}
+    class_alias_as_module = (
+        "from unittest import TestCase as u\n\n"
+        "class TestAttr(u.TestCase):\n"
+        "    def check_a(self): pass\n"
+    )
+    assert _static_tests(class_alias_as_module, classes=("Test",), functions=("check",)) == {
+        (("TestAttr",), "check_a")
+    }
+    # A redefined class name still refers to the older class while the new body runs, so the new
+    # class inherits the old one instead of looking itself up.
+    redefined = (
+        "class TestA:\n"
+        "    def test_one(self): pass\n"
+        "class TestA(TestA):\n"
+        "    def test_two(self): pass\n"
+    )
+    assert _static_tests(redefined) == {(("TestA",), "test_one"), (("TestA",), "test_two")}
+
+
 def test_static_tests_matches_real_pytest_collection(tmp_path: Path) -> None:
     """Oracle: `_static_tests` equals what a real pytest run collects from the same module."""
     src = (
@@ -745,6 +805,41 @@ def test_static_tests_matches_real_pytest_collection(tmp_path: Path) -> None:
             assert parsed is not None and parsed[0] == "test_oracle.py", line
             collected.add(parsed[1:])
     assert _static_tests(src, functions=("check",)) == collected
+
+
+def test_static_tests_matches_real_pytest_collection_for_mixed_modules(tmp_path: Path) -> None:
+    """Oracle: an ordinary `Test*` class over an imported base keeps its locally defined method
+    listed (the pre-CU-13 behaviour the coordinator review restored), a real `unittest` alias is a
+    TestCase, and a redefined class name inherits the older class — all equal what a real pytest
+    run collects from the same mixed module."""
+    (tmp_path / "helpers.py").write_text("class Plain:\n    pass\n", encoding="utf-8")
+    src = (
+        "from helpers import Plain\n"
+        "from unittest import TestCase as Case\n\n"
+        "class TestImported(Plain):\n"
+        "    def test_user(self): pass\n"
+        "class TestAliased(Case):\n"
+        "    def test_aliased(self): pass\n"
+        "class TestRedefined:\n"
+        "    def test_one(self): pass\n"
+        "class TestRedefined(TestRedefined):\n"
+        "    def test_two(self): pass\n"
+    )
+    (tmp_path / "test_mixed.py").write_text(src, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider"],
+        cwd=str(tmp_path), env=env, capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    collected = set()
+    for line in proc.stdout.splitlines():
+        if line.startswith("test_") and "::" in line:
+            parsed = split_node_id(line)
+            assert parsed is not None and parsed[0] == "test_mixed.py", line
+            collected.add(parsed[1:])
+    assert _static_tests(src) == collected
 
 
 @pytest.mark.parametrize(
