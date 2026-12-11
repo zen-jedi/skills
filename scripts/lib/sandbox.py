@@ -499,8 +499,9 @@ def _glob_warning(key: str, pattern: str, expanded: list[str], unexpanded: list[
     )
     if unexpanded:
         message += (
-            f" These matching paths got no exact rule because Claude Code would read them as patterns, or their "
-            "names are not UTF-8 (shown with U+FFFD): "
+            f" These matching paths got no exact rule because Claude Code would read them as patterns, or "
+            "their names contain U+FFFD: lcb cannot tell a name that is not UTF-8 (git shows it as U+FFFD) "
+            "from one that genuinely contains that character, so an exact rule could name the wrong path: "
             f"{', '.join(unexpanded)}."
         )
     if not expanded and not unexpanded:

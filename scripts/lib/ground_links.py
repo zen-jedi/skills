@@ -103,19 +103,36 @@ def parse_line_list(spec: str) -> list[tuple[int, int]] | None:
 
 
 def _ts_star_specs(rel_path: str, text: str) -> list[tuple[int, str]]:
-    """`(line, specifier)` for every `export * from '<spec>'` statement in `text`, in source order, with the
+    """`(line, specifier)` for every top-level `export * from '<spec>'` statement in `text`, in source order, with the
     specifier's string escapes decoded (Node resolves `'./a\\u002Ejs'` to `./a.js`). A literal that is
     not a legal module string (a malformed or legacy-octal escape) or whose value cannot be a path (a NUL,
     a lone surrogate) yields no specifier, so the statement stays unresolved.
 
     Scans the `ground` TS lexer's tokens, not lines: several statements on one line, statements after
-    `;` or other code, and none inside a comment, string, template or regex literal.
+    `;` or other code, and none inside a comment, string, template or regex literal. An `export * from`
+    is a module item only at the file's top level: below it TypeScript allows one solely inside an
+    ambient module block and only with a non-relative specifier (TS2439; a namespace or function body
+    is refused outright, TS1194/TS1233), and a non-relative specifier is never followed anyway — so a
+    star at any punct-brace depth but 0 is skipped. That also keeps an ambient block's re-exports out
+    of the file's own exports, exactly as `_TsParser._record` refuses exports inside an ambient module
+    (`in_ambient_module`, FOLLOWUPS 284). Template `${...}` and JSX `{...}` braces are consumed inside
+    their literal, never emitted as puncts, so the depth counts only real blocks.
     """
     from .ground import _TsLexer  # deferred: `ground` imports this module at load time
 
     tokens = _TsLexer(text, is_tsx=rel_path.lower().endswith((".tsx", ".jsx"))).tokenize()
     specs: list[tuple[int, str]] = []
+    depth = 0  # punct `{`/`}` nesting; 0 is the file's top level
     for i in range(len(tokens) - 3):
+        tok = tokens[i]
+        if tok.kind == "punct" and tok.value == "{":
+            depth += 1
+            continue
+        if tok.kind == "punct" and tok.value == "}":
+            depth = max(0, depth - 1)  # a stray `}` cannot hide the rest of the file
+            continue
+        if depth:
+            continue
         export, star, from_, target = tokens[i : i + 4]
         if (
             (export.kind, export.value) == ("ident", "export")
@@ -127,7 +144,6 @@ def _ts_star_specs(rel_path: str, text: str) -> list[tuple[int, str]]:
             if (decoded := _decode_js_string(target.value[1:-1])) is not None:
                 specs.append((export.line, decoded))
     return specs
-
 
 # The single-character escapes of an ECMAScript string literal; `\\<other>` is that character itself.
 _JS_SIMPLE_ESCAPES = {
