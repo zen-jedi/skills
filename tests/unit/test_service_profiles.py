@@ -248,7 +248,7 @@ def test_production_bounds_match_the_spec_and_stay_under_the_observer_limit() ->
     queue = {name: value for name, (_, value) in _constants(QUEUE_DRIVER).items()}
     assert (http["READY_SECONDS"], http["EXCHANGE_SECONDS"]) == (20, 10)
     assert (queue["ACK_SECONDS"], queue["EXCHANGE_SECONDS"]) == (20, 10)
-    assert http["BODY_LIMIT"] < OBSERVER_LIMIT and queue["LINE_LIMIT"] <= OBSERVER_LIMIT
+    assert http["BODY_LIMIT"] <= OBSERVER_LIMIT and queue["LINE_LIMIT"] <= OBSERVER_LIMIT
     assert queue["OUTPUT_LIMIT"] == OBSERVER_LIMIT and http["READ_LIMIT"] >= OBSERVER_LIMIT
 
 
@@ -280,7 +280,8 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
             while True:
                 self.wfile.write(b"x" * 65536)
-        size = {"/health": 0, "/big": 200000, "/huge": 3 * 2 ** 20, "/mid": 40000, "/edge": 65500}[self.path]
+        size = {"/health": 0, "/big": 200000, "/huge": 3 * 2 ** 20, "/mid": 40000, "/edge": 65500,
+                "/limit": 65494, "/over": 65495}[self.path]
         data = json.dumps({"ok": True, "pad": "p" * size}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
@@ -356,7 +357,7 @@ BIG_SCHEMAS = {
 
 def test_tables_limit_stays_under_the_observer_limit() -> None:
     http = {name: value for name, (_, value) in _constants(HTTP_DRIVER).items()}
-    assert http["TABLES_LIMIT"] < OBSERVER_LIMIT
+    assert http["TABLES_LIMIT"] <= OBSERVER_LIMIT
 
 
 @pytest.mark.parametrize("case", sorted(BIG_SCHEMAS))
@@ -373,6 +374,7 @@ def test_http_driver_prints_an_oversized_table_list_as_its_digest(tmp_path: Path
 def test_http_driver_caps_the_table_list_at_the_limit_byte(tmp_path: Path) -> None:
     """A list whose printed line is exactly TABLES_LIMIT bytes prints unchanged; one byte more is a digest."""
     limit = {name: value for name, (_, value) in _constants(HTTP_DRIVER).items()}["TABLES_LIMIT"]
+    assert limit == OBSERVER_LIMIT  # the limit byte is the observer's: 65,536 bytes print, 65,537 do not
     at_limit, over = tmp_path / "at", tmp_path / "over"
     at_limit.mkdir()
     over.mkdir()
@@ -413,7 +415,8 @@ def test_http_driver_schema_over_64_kib_stays_under_the_observer_output_limit(tm
 
 # Review of the Phase 11 hotfixes (2ebbc92): the 32 KiB caps turned a correct 32-64 KiB table list or response body
 # into a digest (0 / green on b5153c6, 3 / red on 2ebbc92). A value is now a digest only when the whole printed line
-# would not fit under the observer's LIMIT, less a small margin.
+# would not fit within the observer's LIMIT. Review of b4482a8: its 256-byte margin turned a correct line of 65,281 to
+# 65,536 bytes into a digest; emit writes exactly the bytes capped() measures, so the cap is LIMIT itself.
 
 def _observer():
     loaded = importlib.util.spec_from_file_location("http_sqlite_observer", HTTP_DRIVER.parent / "observer.py")
@@ -438,11 +441,11 @@ def _captured(driver: Path, entry: Path, *argv: str, cwd: Path) -> dict:
 MID_TABLES = [f"table_{i:05d}_" + "n" * 34 for i in range(851)]  # 41,700 bytes of compact JSON
 
 
-def test_http_driver_caps_are_the_observer_limit_less_a_small_margin() -> None:
+def test_http_driver_caps_are_the_observer_limit() -> None:
     http = {name: value for name, (_, value) in _constants(HTTP_DRIVER).items()}
     assert _observer().LIMIT == OBSERVER_LIMIT == http["OBSERVER_LIMIT"]
     assert http["BODY_LIMIT"] == http["TABLES_LIMIT"]
-    assert OBSERVER_LIMIT - 1024 <= http["TABLES_LIMIT"] < OBSERVER_LIMIT
+    assert http["TABLES_LIMIT"] == OBSERVER_LIMIT
 
 
 def test_http_driver_prints_a_41_kb_table_list_in_full(tmp_path: Path) -> None:
@@ -482,6 +485,48 @@ def test_http_driver_digests_a_body_whose_line_would_pass_the_observer_limit(tmp
     sample = _captured(HTTP_DRIVER, _slow_service(tmp_path), "request", "GET", "/edge", cwd=tmp_path)
     assert len(sample["raw"]) < 1024
     assert json.loads(sample["raw"]) == {"status": 200, "body": {"oversized_sha256": hashlib.sha256(raw).hexdigest()}}
+
+
+# The boundary is the observer's own: capture() fails only when len(raw) > LIMIT, so a line of exactly LIMIT bytes
+# must print in full and pass capture() whole, and a line of LIMIT + 1 bytes must print the digest.
+LIMIT_TABLE = "a" * (OBSERVER_LIMIT - 32)  # the schema line is the name plus 32 bytes
+LIMIT_BODY = {"ok": True, "pad": "p" * 65494}  # the request line is the pad plus 42 bytes; served at /limit
+
+
+def _sha(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+@pytest.mark.parametrize("step", ["schema", "request"])
+def test_http_driver_prints_a_line_of_exactly_the_observer_limit_in_full(tmp_path: Path, step: str) -> None:
+    if step == "schema":
+        _schema_db(tmp_path, [LIMIT_TABLE], user_version=1)
+        argv, expected = ("schema",), {"user_version": 1, "tables": [LIMIT_TABLE]}
+    else:
+        argv, expected = ("request", "GET", "/limit"), {"status": 200, "body": LIMIT_BODY}
+    entry = _slow_service(tmp_path)
+    out = _drive(HTTP_DRIVER, entry, *argv, cwd=tmp_path)
+    assert out.returncode == 0 and len(out.stdout) == OBSERVER_LIMIT, len(out.stdout)
+    assert json.loads(out.stdout) == expected
+    sample = _captured(HTTP_DRIVER, entry, *argv, cwd=tmp_path)
+    assert sample["raw"] == out.stdout and len(sample["raw"]) == OBSERVER_LIMIT
+
+
+@pytest.mark.parametrize("step", ["schema", "request"])
+def test_http_driver_digests_a_line_one_byte_over_the_observer_limit(tmp_path: Path, step: str) -> None:
+    if step == "schema":
+        names = [LIMIT_TABLE + "a"]
+        _schema_db(tmp_path, names, user_version=1)
+        printed = {"tables": names, "user_version": 1}
+        argv, expected = ("schema",), {"user_version": 1, "tables": {"oversized_sha256": _tables_digest(names)}}
+    else:
+        raw = json.dumps({"ok": True, "pad": "p" * 65495}).encode()
+        printed = {"body": json.loads(raw), "status": 200}
+        argv, expected = ("request", "GET", "/over"), {"status": 200, "body": {"oversized_sha256": _sha(raw)}}
+    assert len(json.dumps(printed, separators=(",", ":"))) == OBSERVER_LIMIT + 1
+    out = _drive(HTTP_DRIVER, _slow_service(tmp_path), *argv, cwd=tmp_path)
+    assert out.returncode == 0 and len(out.stdout) < 1024, len(out.stdout)
+    assert json.loads(out.stdout) == expected
 
 
 def _script(tmp_path: Path, body: str) -> Path:

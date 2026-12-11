@@ -30,8 +30,9 @@ EXCHANGE_SECONDS = 10
 READ_LIMIT = 1 << 20  # response bytes read per exchange
 # Only this file is bound into the namespace, so observer.py's LIMIT is restated here; a unit test pins them equal.
 OBSERVER_LIMIT = 65536  # stdout bytes the observer accepts; one byte more is output_limit (exit 5)
-BODY_LIMIT = 65280  # bytes of the whole printed `request` line: OBSERVER_LIMIT less a 256-byte margin
-TABLES_LIMIT = 65280  # bytes of the whole printed `schema` line: OBSERVER_LIMIT less a 256-byte margin
+# emit writes the line with no newline and nothing else reaches stdout, so each cap is OBSERVER_LIMIT exactly.
+BODY_LIMIT = 65536  # bytes of the whole printed `request` line; one byte more prints the body's digest
+TABLES_LIMIT = 65536  # bytes of the whole printed `schema` line; one byte more prints the list's digest
 LAUNCH = ("import pathlib,runpy,sys; sys.argv.pop(0); sys.path.insert(0,str(pathlib.Path(sys.argv[0]).parent)); "
           "runpy.run_path(sys.argv[0],run_name='__main__')")
 
