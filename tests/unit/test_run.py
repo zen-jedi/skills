@@ -15,6 +15,8 @@ import pytest
 import lcb
 from conftest import REPO_ROOT, git_run, init_git_repo
 from lib import guard
+from lib import run as run_mod
+from lib.git_ops import compute_tree_hash, head_sha
 
 VERIFY = [sys.executable, "-c", "from pathlib import Path; assert Path('value').read_text() == 'one'"]
 
@@ -62,6 +64,51 @@ def commit(repo, token, *, name="value", value="one"):
 
 def verify(repo):
     return cli(repo, "verify", "--", *VERIFY)
+
+
+def test_host_verification_mismatch_names_a_command_that_passed_while_head_or_tree_moved(tmp_path):
+    """CU-06/L176: the coordinator raises host_verification_failed for a receipt it just watched pass.
+    When only HEAD or the working tree moved after that, the refusal must say the command passed and what
+    moved, not that it 'did not pass for this commit'."""
+    repo = init_git_repo(tmp_path / "repo")
+    head, tree = head_sha(repo), compute_tree_hash(repo)
+    passed = {
+        "cmd": ["pytest", "-q"],
+        "passed": True,
+        "exit_code": 0,
+        "tests_executed": 3,
+        "head_sha": head,
+        "tree_hash": tree,
+        "pre_tree_hash": tree,
+        "tree_mutated": False,
+        "cwd": str(repo),
+    }
+
+    stale_head = run_mod._host_verification_mismatch("w1", {**passed, "head_sha": "0" * 40}, repo)
+    assert (stale_head.code, stale_head.exit_code) == ("host_verification_failed", 3)
+    assert "it passed" in str(stale_head) and "did not pass" not in str(stale_head), str(stale_head)
+    assert "HEAD" in str(stale_head) and "0" * 40 in str(stale_head), str(stale_head)
+    assert stale_head.details["host_receipt"]["passed"] is True and stale_head.details["task"] == "w1"
+
+    stale_tree = run_mod._host_verification_mismatch("w1", {**passed, "tree_hash": "4" * 40}, repo)
+    assert "it passed" in str(stale_tree) and "working tree changed" in str(stale_tree), str(stale_tree)
+
+    # A passing receipt whose head and tree still match (another receipt check failed) keeps the wording.
+    other = run_mod._host_verification_mismatch("w1", passed, repo)
+    assert "did not pass" in str(other), str(other)
+
+
+def test_host_verification_mismatch_keeps_the_generic_wording_for_a_failed_command(tmp_path):
+    repo = init_git_repo(tmp_path / "repo")
+    failed = {
+        "cmd": ["pytest", "-q"],
+        "passed": False,
+        "exit_code": 1,
+        "head_sha": head_sha(repo),
+        "tree_hash": compute_tree_hash(repo),
+    }
+    err = run_mod._host_verification_mismatch("w1", failed, repo)
+    assert "did not pass" in str(err) and "it passed" not in str(err), str(err)
 
 
 def test_restart_before_commit_keeps_the_claim_and_staged_work(tmp_path):

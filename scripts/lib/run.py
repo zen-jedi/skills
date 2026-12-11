@@ -567,6 +567,32 @@ def _host_verification_failed(task: str, receipt: dict) -> LcbError:
     )
 
 
+def _host_verification_mismatch(task: str, receipt: dict, root: Path) -> LcbError:
+    """`host_verification_failed` for a receipt the coordinator just watched pass (CU-06/L176).
+
+    When only HEAD or the working tree moved after that verification, the message says the command passed
+    and what moved; any other reason a passing receipt cannot integrate keeps the generic wording. A failed
+    command always keeps it (that path is `run resume`'s own `_verify_on_host`)."""
+    if receipt.get("passed") is True:
+        head, tree = head_sha(root), compute_tree_hash(root)
+        moved = []
+        if receipt.get("head_sha") != head:
+            moved.append(f"HEAD is now {head}, but the receipt verified {receipt.get('head_sha')}")
+        if receipt.get("tree_hash") != tree or receipt.get("pre_tree_hash") != tree:
+            moved.append("the working tree changed after the verification")
+        if moved:
+            return LcbError(
+                f"lcb ran `{shlex.join(receipt['cmd'])}` itself before integrating {task}, and it passed, but "
+                f"{'; '.join(moved)}, so the receipt no longer proves this commit. The wave is not integrated "
+                "and the journal is unchanged. Next: run `verify` again on the current commit, then `run "
+                "resume`; if `verify` passes and this repeats, stop and ask a human.",
+                EXIT_POLICY_FAIL,
+                code="host_verification_failed",
+                details={"task": task, "host_receipt": receipt, "moved": moved},
+            )
+    return _host_verification_failed(task, receipt)
+
+
 def _status(step: dict, state: dict) -> str:
     """The roadmap's run status, derived from the next step and the state each time; never stored."""
     if step["action"] == "done":

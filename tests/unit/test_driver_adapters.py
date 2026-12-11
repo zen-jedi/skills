@@ -839,6 +839,40 @@ def test_driven_wave_touching_readonly_paths_is_refused_before_verify(tmp_path):
     assert journal(repo) == before
 
 
+def test_a_driven_wave_whose_head_moves_after_a_passing_verification_names_the_move(tmp_path, monkeypatch):
+    """CU-06/L176: the drive's host_verification_failed for a receipt that passed while HEAD moved must
+    say the command passed and what moved (the old text claimed it 'did not pass for this commit')."""
+    repo = repo_with(tmp_path)
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(driven_plan()))
+    cli(repo, "run", "start", "--plan", path)
+    bins = fake_worker(
+        tmp_path,
+        "from pathlib import Path\nsys.stdin.read()\nPath('value').write_text('one')\n"
+        "subprocess.run(['git', 'add', '-A'], check=True)\n"
+        "subprocess.run(['git', 'commit', '-qm', 'w\\n\\nLCB-Wave: ' + os.environ['LCB_WAVE_TOKEN']], check=True)\n",
+    )
+    monkeypatch.setenv("PATH", f"{bins}:{os.environ['PATH']}")
+
+    def stale_receipt(root, run_id, task, attempt, head, lock_fd):
+        parent = git_run(root, "rev-parse", "HEAD~1").stdout.strip()  # where HEAD was before the wave
+        tree = git_run(root, "rev-parse", f"{parent}^{{tree}}").stdout.strip()
+        return {"cmd": task["verify"], "passed": True, "exit_code": 0, "tests_executed": 1,
+                "head_sha": parent, "tree_hash": tree, "pre_tree_hash": tree, "tree_mutated": False,
+                "cwd": str(root)}
+
+    monkeypatch.setattr(coordinator, "_verify_wave", stale_receipt)
+    with pytest.raises(LcbError) as exc:
+        coordinator.drive(SimpleNamespace(repo=str(repo), id="default", wait_seconds=60))
+    err = exc.value
+    assert (err.code, err.exit_code) == ("host_verification_failed", 3), err
+    assert "it passed" in str(err) and "did not pass" not in str(err), str(err)
+    assert "HEAD" in str(err), str(err)
+    assert err.details["host_receipt"]["passed"] is True, err
+    status = cli(repo, "run", "status")
+    assert status["run"]["completed"] == {} and status["next"]["action"] == "verify", status
+
+
 def _bwrap_works() -> bool:
     found = shutil.which("bwrap")
     return found is not None and subprocess.run(
