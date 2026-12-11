@@ -823,3 +823,51 @@ def test_ts_lexer_line_terminators_in_block_comments_and_strings() -> None:
     strings = [t for t in toks if t.kind == "string"]
     assert strings[0].value == '"a\r\n' and (strings[0].line, strings[0].end_line) == (1, 2), strings
     assert [t.line for t in toks if t.kind == "ident" and t.value == "f"] == [3], toks
+
+
+@pytest.mark.parametrize(
+    "barrel",
+    [
+        # A UTF-16 surrogate pair in the specifier is one code point in the value, so it names a real non-BMP
+        # filename; the braced form `\u{...}` writes the same code point.
+        "export * from './st\\uD83D\\uDE00re';\n",
+        "export * from './st\\u{1F600}re';\n",
+    ],
+)
+def test_ts_star_targets_decode_surrogate_pairs_into_real_filenames(barrel: str) -> None:
+    files = {"src/st\U0001F600re.ts": "export class Store {}\n"}
+    found = ground_links.ts_star_targets("src/index.ts", barrel, files.get)
+    assert [(ln, rel) for ln, rel, _ in found] == [(1, "src/st\U0001F600re.ts")], found
+
+
+@pytest.mark.parametrize(
+    "barrel",
+    [
+        "export * from './st\\u12re';\n",  # truncated \u: the fourth hex digit is missing
+        "export * from './st\\x6';\n",  # truncated \x: only one hex digit
+        "export * from './st\\u{}re';\n",  # empty braces hold no digits
+        "export * from './st\\u{1234567}re';\n",  # seven hex digits
+        "export * from './st\\u{110000}re';\n",  # above U+10FFFF
+        "export * from './st\\uD800re';\n",  # a lone high surrogate
+        "export * from './st\\uDC00re';\n",  # a lone low surrogate
+        "export * from './st\\0re';\n",  # a NUL cannot be in a filesystem path
+        "export * from './st\\08re';\n",  # a legacy octal escape, illegal in a module
+    ],
+)
+def test_ts_star_targets_malformed_or_unrepresentable_specs_stay_unresolved(barrel: str) -> None:
+    # A malformed escape is a syntax error in real code, so the specifier must resolve to nothing: the old
+    # decoder kept a truncated escape's digits as plain text and falsely hit a real `src/stu12re.ts`.
+    files = {"src/stu12re.ts": "export class Store {}\n", "src/st6.ts": "export class Store {}\n"}
+    assert ground_links.ts_star_targets("src/index.ts", barrel, files.get) == []
+
+
+@pytest.mark.parametrize("spec", [r"./st\uD800re", r"./st\0re"])
+def test_ts_star_targets_unrepresentable_specs_never_reach_the_filesystem(run_lcb, tmp_path: Path, spec: str) -> None:
+    # A lone surrogate or a NUL from an escape cannot be encoded into a path: reading the base version of a
+    # changed barrel through `git show` used to end in an internal error instead of an unresolved specifier.
+    repo = init_git_repo(tmp_path / "unrep", files={"src/index.ts": f"export * from '{spec}';\nexport class Local {{}}\n"})
+    (repo / "src/index.ts").write_text("export class Local {}\n", encoding="utf-8")
+    git_run(repo, "add", "-A")
+    git_run(repo, "commit", "-m", "clean the barrel")
+    res = run_lcb("--repo", str(repo), "ground", "--no-tsc", "--diff", "HEAD~1")
+    assert res.returncode == EXIT_OK, (spec, res.stdout, res.stderr)
