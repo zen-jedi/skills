@@ -949,6 +949,9 @@ def test_every_prefix_of_help_is_a_help_request_in_lcb_parsers() -> None:
         # docs/FOLLOWUPS.md, "2026-12-11 P11.U5 hotfix (compound commands)": the body of a function that is never
         # called counts, as the subshell form `f() ( ... )` already did.
         "f() { python3 scripts/lcb.py triage; }",
+        # docs/FOLLOWUPS.md, "2026-12-11 P11.U5 hotfix review round 2": bash's `time` keyword takes only `-p` and
+        # `--`, so bash runs a command named `-v`; the counter skips any option after `time`, as it did before.
+        "time -v python3 scripts/lcb.py triage",
     ],
 )
 def test_lcb_subcommands_known_over_counts_are_pinned(cmd: str) -> None:
@@ -990,11 +993,11 @@ def test_lcb_subcommands_known_over_counts_are_pinned(cmd: str) -> None:
         ("case python3 in scripts/lcb.py) echo;; esac", []),
         ("if true; then echo python3 scripts/lcb.py validate; fi", []),
         # Review of 0e579b8: every `time` form the `time` wrapper counted before still counts (`--`, and
-        # `/usr/bin/time -v` under `sh -c`), and options after the keyword do not hide a following `!`.
+        # `/usr/bin/time -v` under `sh -c`), and options after the keyword do not hide a following `!`. A bare
+        # top-level `time -v` is a known over-count, pinned below.
         ("time -- python3 scripts/lcb.py validate", ["validate"]),
         ("time -p -- python3 scripts/lcb.py validate", ["validate"]),
         ('sh -c "time -v python3 scripts/lcb.py validate"', ["validate"]),
-        ("time -v python3 scripts/lcb.py validate", ["validate"]),
         ("time -p ! python3 scripts/lcb.py validate", ["validate"]),
         # A word after a leading redirection is never a reserved word: bash runs a command named `if` / `!`. A
         # redirection after the keyword leaves it reserved.
