@@ -412,11 +412,12 @@ def _static_tests(
 # pytest options whose value comes as the next argv token (`--ignore path`, `-k expr`, `uv run`/`python -m`
 # unwrapped first): that value is never a file pytest was told to collect. `=`-attached (`--ignore=path`) and
 # bundled short (`-pno:cacheprovider`) forms carry the value inside the token and need no entry here. From
-# the live argparse registration of pytest 8/9 plus the plugins a policy may name (xdist, cov, rerun,
-# timeout), including the long aliases of the short options above. An option the table misses can only make
-# lcb count its value as a named file, which adds a required locked file (fail closed), never drops one;
-# listing a flag here instead would fail open (the file after it would be skipped), so only options verified
-# to take a separate value belong here — never a guess about a plugin not installed here.
+# the live argparse registration of pytest 8/9 plus xdist, the only pytest plugin the project's own
+# environment installs, including the long aliases of the short options above. Options of plugins that are
+# not installed here (cov, rerun, timeout, ...) are deliberately absent: an option the table misses can
+# only make lcb count its value as a named file, which adds a required locked file (fail closed), never
+# drops one; listing a flag here instead would fail open (the file after it would be skipped), so only
+# options verified to take a separate value belong here — never a guess about a plugin not installed here.
 _PYTEST_VALUE_OPTS = frozenset(
     (
         # core
@@ -429,12 +430,7 @@ _PYTEST_VALUE_OPTS = frozenset(
         "--log-file-date-format --log-auto-indent --log-disable "
         # xdist
         "-n --numprocesses --maxprocesses --max-worker-restart --dist --tx --px --rsyncdir --rsyncignore "
-        "--testrunuid --maxschedchunk "
-        # pytest-cov
-        "--cov --cov-report --cov-fail-under --cov-context "
-        # pytest-rerunfailures / pytest-timeout
-        "--reruns --reruns-delay --rerun-except --reruns-mode --only-rerun --force-reruns --timeout "
-        "--timeout-method --session-timeout"
+        "--testrunuid --maxschedchunk"
     ).split()
 )
 

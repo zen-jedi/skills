@@ -892,8 +892,10 @@ NAMED_FILE = "def test_named():\n    assert True\n"
 OTHER_FILE = "def test_other():\n    assert True\n"
 
 
-def _named_files_repo(tmp_path: Path, ci_commands: list[list[str]]) -> tuple[Path, str, dict]:
-    repo = tmp_path / "named"
+def _named_files_repo(
+    tmp_path: Path, ci_commands: list[list[str]], subdir: str = "named"
+) -> tuple[Path, str, dict]:
+    repo = tmp_path / subdir
     repo.mkdir()
     _git(repo, "init", "-q", "-b", "main")
     for key, val in (("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")):
@@ -1017,3 +1019,37 @@ def test_flag_before_named_file_keeps_it_a_locked_test_file(tmp_path: Path) -> N
         assert _collect_only(root, ["--xfail-tb", "checks/example.py"]) == {
             ("checks/example.py", (), "test_named")
         }
+
+
+@pytest.mark.parametrize("value_opt", ["--junit-xml", "--junitxml"])
+def test_a_value_option_and_its_alias_take_what_a_flag_leaves_a_target(
+    tmp_path: Path, value_opt: str
+) -> None:
+    """The same explicit file after `--xfail-tb` is a named target, but after a true value option
+    (`--junit-xml`, alias `--junitxml`) it is the option's value, so only the flag's command counts
+    the locked file; the value option's command expects nothing from it."""
+    flag_root, flag_base, flag_policy = _named_files_repo(
+        tmp_path, [[sys.executable, "-m", "pytest", "-q", "--xfail-tb", "data/other.py"]], "flag"
+    )
+    flag_files = set(_git(flag_root, "ls-files").splitlines())
+    assert _named_ci_test_files(flag_root, flag_files, flag_policy) == {"data/other.py"}
+    assert _expected_locked_tests(
+        flag_root, flag_base, flag_policy, base_pytest_patterns(flag_root, flag_base)
+    ) == {"data/other.py": {((), "test_other")}}
+    value_root, value_base, value_policy = _named_files_repo(
+        tmp_path, [[sys.executable, "-m", "pytest", "-q", value_opt, "data/other.py"]], "value"
+    )
+    value_files = set(_git(value_root, "ls-files").splitlines())
+    assert _named_ci_test_files(value_root, value_files, value_policy) == set()
+    assert _expected_locked_tests(
+        value_root, value_base, value_policy, base_pytest_patterns(value_root, value_base)
+    ) == {}
+    # Both behaviours against a real collection: the file after the flag is collected, the file after
+    # the value option is its value (only the later explicit target is collected).
+    if tuple(int(part) for part in pytest.__version__.split(".")[:2]) >= (8, 4):
+        assert _collect_only(flag_root, ["--xfail-tb", "data/other.py"]) == {
+            ("data/other.py", (), "test_other")
+        }
+    assert _collect_only(value_root, [value_opt, "data/other.py", "checks/example.py"]) == {
+        ("checks/example.py", (), "test_named")
+    }
