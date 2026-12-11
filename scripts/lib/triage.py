@@ -221,6 +221,21 @@ def _legacy_glob_regex(pattern: str) -> re.Pattern[str] | None:
             return None
 
 
+def _glob_syntax_problem(pattern: str) -> str | None:
+    """Why `pattern` cannot compile as a glob (a reversed bracket range such as `[z-a]`), or None.
+
+    The shared boundary check for a user-supplied glob: `policy.validate_policy`, `scope_rules.validate_scope`
+    and triage's own target / allowed-path / locked-test inputs refuse it here with an exact code, so no
+    later `_matches_glob` call dies on a runtime `re.error` that denies the whole call unstructured. Only a
+    pattern the matcher cannot compile is refused; valid classes, wildcards and literals are untouched.
+    """
+    try:
+        _glob_to_regex(pattern)
+    except re.error as exc:
+        return str(exc)
+    return None
+
+
 def _matches_glob(relpath: str, pattern: str) -> bool:
     norm_path = _normalize_rel(relpath)
     norm_pat = _normalize_rel(pattern)
@@ -390,10 +405,18 @@ def _resolve_targets(
     for raw in raw_targets:
         has_glob = any(ch in raw for ch in "*?[") and _normalize_rel(raw) not in repo_file_set
         if has_glob:
+            norm_pat = _normalize_rel(raw)
+            problem = _glob_syntax_problem(norm_pat)
+            if problem is not None:
+                raise LcbError(
+                    f"Target glob {raw!r} is not a valid glob: {problem}",
+                    EXIT_CLI_ERROR,
+                    code="invalid_target",
+                    details={"target": raw, "problem": problem},
+                )
             prefix = raw.split("*", 1)[0].split("?", 1)[0].split("[", 1)[0].rstrip("/\\")
             if prefix:
                 realpath_in_repo(root, prefix)
-            norm_pat = _normalize_rel(raw)
             matches = [f for f in repo_files if _matches_glob(f, norm_pat)]
             if not matches:
                 raise LcbError(
@@ -1566,17 +1589,26 @@ def _parse_scope_bytes(data: bytes) -> dict[str, Any]:
 def _read_legacy_scope(root: Path) -> tuple[dict[str, Any] | None, str | None]:
     """(`.lcb/scope.json` with no record, why its bytes are not a JSON object). The scope is None when
     absent or a sandbox or host placeholder and `{}` when present but not a readable regular file (a
-    device, FIFO or socket is never opened); the problem is set only for a readable regular file whose
-    bytes do not parse as JSON or parse as something other than an object (CU-20/L157: the scope is then
-    still `{}`, so every lane refuses as before, but the guard can name the JSON problem)."""
+    device, FIFO, socket or dangling symlink is never opened); the problem is set only for a readable
+    regular file whose bytes do not parse as JSON or parse as something other than an object (CU-20/L157:
+    the scope is then still `{}`, so every lane refuses as before, but the guard can name the JSON
+    problem)."""
     if is_sandbox_placeholder(root, SCOPE_REL):
         return None, None
+    try:
+        (root / SCOPE_REL).lstat()
+    except FileNotFoundError:
+        return None, None  # no entry at all: truly absent
+    except OSError:
+        return {}, None
     scope_file = realpath_in_repo(root, SCOPE_REL)
     try:
         if not stat.S_ISREG(scope_file.stat().st_mode):
             return {}, None
     except (FileNotFoundError, NotADirectoryError):
-        return None, None
+        # The entry exists (lstat above), so the resolved target is missing or below a file: a dangling
+        # symlink is present but unreadable, like a FIFO, not an absent scope (CU-06, FOLLOWUPS L167).
+        return {}, None
     except OSError:
         return {}, None
     try:
@@ -1985,6 +2017,14 @@ def _handle_triage(args: argparse.Namespace) -> int:
 
     locked_tests = [_normalize_rel(p) for p in (carried["locked_tests"] or []) if _normalize_rel(p)]
     for lt in locked_tests:
+        problem = _glob_syntax_problem(lt)
+        if problem is not None:
+            raise LcbError(
+                f"Locked-test glob {lt!r} is not a valid glob: {problem}",
+                EXIT_CLI_ERROR,
+                code="invalid_target",
+                details={"target": lt, "problem": problem},
+            )
         prefix = lt.split("*", 1)[0].split("?", 1)[0].split("[", 1)[0].rstrip("/")
         if prefix:
             realpath_in_repo(root, prefix)
@@ -2088,6 +2128,14 @@ def _handle_triage(args: argparse.Namespace) -> int:
             norm_pat = _normalize_rel(pat)
             if not norm_pat:
                 continue
+            problem = _glob_syntax_problem(norm_pat)
+            if problem is not None:
+                raise LcbError(
+                    f"--allowed-paths value {pat!r} is not a valid glob: {problem}",
+                    EXIT_CLI_ERROR,
+                    code="invalid_target",
+                    details={"target": pat, "problem": problem},
+                )
             prefix = norm_pat.split("*", 1)[0].split("?", 1)[0].split("[", 1)[0].rstrip("/")
             if prefix:
                 realpath_in_repo(root, prefix)

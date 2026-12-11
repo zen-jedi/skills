@@ -16,9 +16,15 @@ and a program that resolves inside the repository is refused (`unsupported_test_
 pytest counts come from an lcb-owned JUnit report whose naming flags lcb forces after the command's own options
 (as `verify` does); which node ran, which failed and how comes from a probe plugin with a per-run module name
 and nonce, so a test that rewrites its JUnit `file`, `classname` or `name` cannot move a failure into a named
-file. unittest is read from its summary lines (best-effort, fail-closed) and credited to a `--test` file only when
-every target the command names is that one file and no package or extension module in a snapshot shadows its
-module name.
+file. unittest counts are read from its summary lines (best-effort, fail-closed, folded piecewise out of
+file-backed streams so a chatty run cannot exhaust memory) and credited to a `--test` file
+only when every target the command names is that one file and no package or extension module in a snapshot
+shadows its module name; each reported error's kind comes from a nonce-guarded `sitecustomize` probe that
+records the exception class `TestResult.addError` was handed (the same exception-object rule as pytest) and
+first loads the sitecustomize the run would have had without it — ordinary module resolution minus the
+probe's own directory, so a caller's existing initialization still runs unchanged; a run that cannot load
+the probe (`-I`/`-E`/`-S` ignore `PYTHONPATH` or skip `site`) falls back to its runner stream's traceback
+exception lines, as before the probe.
 Code under test runs in-process with the runner and can still imitate either; the proof is not tamper-proof
 against it.
 """
@@ -26,6 +32,9 @@ against it.
 from __future__ import annotations
 
 import argparse
+import codecs
+import dataclasses
+import io
 import json
 import os
 import re
@@ -60,7 +69,6 @@ from .junit import (
     _python_m_pytest_args,
     is_pytest_command,
     is_unittest_command,
-    unittest_tests_ran,
     uv_run_command,
     with_pytest_flags,
 )
@@ -68,13 +76,19 @@ from .shell_guard import _PYTHON_EXE_RE
 
 RECEIPT_REL = ".lcb/prove_receipt.json"
 SCHEMA_VERSION = "1.0"
-# unittest only: an exception line of a traceback in its runner's stream (stderr), never a word in a message.
-# pytest runs are classified from the exception objects themselves (the probe below).
+# How much of each captured runner stream is kept (characters, after newline normalisation): the receipt's
+# `output_tail` is the last this many characters of stdout-then-stderr, so each lane keeps only the last this
+# many characters of each stream as it reads them (piecewise, for the summary counts too), never a whole
+# stream in memory.
+_OUTPUT_TAIL = 2000
+# unittest fallback only (no probe output: `python -I`/`-E`/`-S -m unittest` never loads the sitecustomize probe
+# below): an exception line of a traceback in its runner's stream (stderr), never a word in a message. With the
+# probe, both runners classify from the exception objects themselves.
 _IMPORT_RE = re.compile(r"^(?:ImportError|ModuleNotFoundError)\b", re.MULTILINE)
 _SYNTAX_RE = re.compile(r"^(?:SyntaxError|IndentationError|TabError)\b", re.MULTILINE)
 # unittest's result line: "OK", "OK (skipped=1)", "FAILED (failures=1, errors=2)", "NO TESTS RAN".
 _UNITTEST_RESULT_RE = re.compile(r"^(OK|FAILED|NO TESTS RAN)(?: \(([^)\n]*)\))?\s*$", re.MULTILINE)
-_UNITTEST_RAN_RE = re.compile(r"^Ran \d+ tests? in \d+(?:\.\d+)?s\s*$", re.MULTILINE)
+_UNITTEST_RAN_RE = re.compile(r"^Ran (\d+) tests? in \d+(?:\.\d+)?s\s*$", re.MULTILINE)
 _UNITTEST_VALUE_OPTS = ("-k", "--durations")
 # Git variables that would point a `git` the tests start at the repository instead of the snapshot.
 _GIT_LOCATION_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
@@ -202,6 +216,80 @@ def pytest_sessionfinish(session):
             json.dump({"nonce": _NONCE, "tests": _tests, "collect_errors": _collect}, fh)
 '''
 
+# unittest's own probe: `site` imports `sitecustomize` from PYTHONPATH before the runner (or any test) runs, so
+# every error the result reports is classified from the exception object `TestResult.addError` was handed — an
+# ImportError subclass is "import", a SyntaxError subclass "syntax", anything else "" — the same rule as the
+# pytest probe, never a word in a message. A kind it cannot read is "unknown" (a test error, never the proof).
+# The nonce lives in the source and the output path is popped from the environment on import, so neither argv
+# nor the environment names them. The probe first loads the sitecustomize the process would have had without
+# it — the first one ordinary module resolution finds on sys.path minus the probe's own directory, so a
+# caller's existing sitecustomize (on PYTHONPATH, in site-packages or the stdlib) still runs, unchanged and in
+# full — and a process the tests start inherits PYTHONPATH but sees no output path, so it initializes exactly
+# as before and only skips the recording. `python -I`/`-E -m unittest` ignores PYTHONPATH and `-S` skips `site`
+# entirely, so those runs write nothing and the caller falls back to the runner-stream classification (as
+# before this probe).
+_UNITTEST_PROBE_SOURCE = '''"""lcb prove-test unittest probe: every reported error, classified by its own exception."""
+import atexit
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+
+import unittest
+
+_NONCE = @NONCE@
+_OUT = os.environ.pop(@ENV@, "")
+_kinds = []
+_orig_add_error = unittest.TestResult.addError
+_here = os.path.dirname(os.path.abspath(__file__))
+
+
+def _kind(err):
+    # The exception object decides, never a word in its (possibly multi-line) message.
+    try:
+        exc = err[1] if isinstance(err, tuple) and len(err) > 1 else None
+        if not isinstance(exc, BaseException):
+            return "unknown"
+    except Exception:
+        return "unknown"
+    if isinstance(exc, ImportError):
+        return "import"
+    if isinstance(exc, SyntaxError):
+        return "syntax"
+    return ""
+
+
+def _add_error(self, test, err):
+    _kinds.append(_kind(err))
+    return _orig_add_error(self, test, err)
+
+
+def _write():
+    with open(_OUT, "w", encoding="utf-8") as fh:
+        json.dump({"nonce": _NONCE, "kinds": _kinds}, fh)
+
+
+# The sitecustomize this process would have had — the first one ordinary module resolution finds on sys.path
+# without this probe's own directory — runs first, unchanged and in full: lcb's probe must not take its place.
+# `site` itself would print a failing sitecustomize's error and go on; so does the probe.
+try:
+    _spec = importlib.machinery.PathFinder.find_spec(
+        "sitecustomize", [p for p in sys.path
+                           if p != _here and os.path.abspath(p or os.getcwd()) != _here])
+except Exception:
+    _spec = None
+if _spec is not None and _spec.loader is not None:
+    try:
+        _spec.loader.exec_module(importlib.util.module_from_spec(_spec))
+    except Exception as exc:
+        sys.stderr.write("Error in sitecustomize; set PYTHONVERBOSE for traceback:\\n%s: %s\\n"
+                         % (exc.__class__.__name__, exc))
+if _OUT:
+    unittest.TestResult.addError = _add_error
+    atexit.register(_write)
+'''
+
 
 def _snapshot_error(what: str, stderr: str) -> LcbError:
     return LcbError(
@@ -310,15 +398,14 @@ def _junit_counts(report: Path) -> tuple[int, int, int]:
     return executed, failures, errors
 
 
-def _read_probe(out: Path, nonce: str) -> dict[str, Any]:
+def _read_probe(out: Path, nonce: str, shape: dict[str, type]) -> dict[str, Any]:
     try:
         data = json.loads(out.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise JUnitReportError(f"lcb's prove-test probe left no usable output ({exc})") from exc
     if not isinstance(data, dict) or data.get("nonce") != nonce:
         raise JUnitReportError("lcb's prove-test probe output lacks this run's nonce (written by other code)")
-    tests, collect = data.get("tests"), data.get("collect_errors")
-    if not isinstance(tests, dict) or not isinstance(collect, list):
+    if any(not isinstance(data.get(key), typ) for key, typ in shape.items()):
         raise JUnitReportError("lcb's prove-test probe output is malformed")
     return data
 
@@ -432,31 +519,60 @@ def _shadowed_tests(tests: list[str], *trees: set[str]) -> set[str]:
     return out
 
 
-def _unittest_result(result: dict[str, Any], cmd: list[str], stdout: str, stderr: str, tests: list[str],
-                     shadowed: set[str]) -> None:
-    """Fill `result` from unittest's summary lines on stderr (its runner's stream; a test's `print` goes to
-    stdout). The run controls that output, so anything ambiguous (no summary, or more than one) fails closed.
-    unittest does not say which file ran what, so the run is credited to a `--test` file (its executed count
-    and failures) only when every target the command names is that one file and the file is what its module
-    name imports (`shadowed`); with two named files, neither is credited."""
-    lines = _UNITTEST_RESULT_RE.findall(stderr)
-    ran_lines = _UNITTEST_RAN_RE.findall(stderr)
-    result["tests_executed"] = unittest_tests_ran(cmd, stdout, stderr) or 0
-    for _verdict, inner in lines:
-        for part in (inner or "").split(","):
-            key, _, val = part.strip().partition("=")
-            if val.isdigit() and key in ("failures", "errors"):
-                result[key] = max(result[key], int(val))
-            elif val.isdigit() and key == "unexpected successes":
-                result["failures"] = max(result["failures"], int(val))
-    if len(lines) != 1 or len(ran_lines) != 1:
-        result["report_error"] = f"unittest printed {len(ran_lines)} 'Ran N tests' and {len(lines)} result lines"
-        result["_kinds"].append("no_report" if not lines or not ran_lines else "test_error")
-    elif lines[0][0] == "FAILED" and not (result["failures"] or result["errors"]):
+def _unittest_error_kind(probe: dict[str, Any] | None, err_stats: _UnittestStreamStats) -> str:
+    """`import_error`, `syntax_error` or `test_error` for a unittest run that reported errors.
+
+    The probe's record of each error's own exception class decides (an ImportError subclass is an import error,
+    a SyntaxError subclass a syntax error, anything else — including a kind the probe could not read — a test
+    error), so a real `ValueError` whose multi-line message has a line starting `SyntaxError` is a test error.
+    Without a usable probe the run falls back to its runner stream's traceback exception lines (the stderr
+    stats' anchored-exception-prefix flags), as before the probe; that path stays best-effort, and errors are
+    UNPROVEN either way.
+    """
+    if probe is not None:
+        kinds = probe.get("kinds")
+        if isinstance(kinds, list):
+            if "import" in kinds:
+                return "import_error"
+            if "syntax" in kinds:
+                return "syntax_error"
+            return "test_error"
+    return ("import_error" if err_stats.import_error else
+            "syntax_error" if err_stats.syntax_error else "test_error")
+
+
+def _unittest_result(result: dict[str, Any], cmd: list[str], out_stats: _UnittestStreamStats,
+                     err_stats: _UnittestStreamStats, tests: list[str], shadowed: set[str],
+                     probe: dict[str, Any] | None = None) -> None:
+    """Fill `result` from unittest's summary lines, folded piecewise out of both captured streams: the verdict
+    count, the failure/error maxima and the error kind come from stderr alone (its runner's stream; a test's
+    `print` goes to stdout), while the executed count is the smallest credited "Ran N tests" on either stream
+    minus the largest skipped and expected-failure counts on either (`unittest_tests_ran`'s rule, unchanged).
+    The run controls that output, so anything ambiguous (no summary, more than one, or a summary-shaped line
+    the piecewise read could not verify whole) fails closed. `probe` (the sitecustomize record of every error's
+    own exception class) decides an error's kind; without it the traceback exception lines of the same stream
+    do, as before. unittest does not say which file ran what, so the run is credited to a `--test` file (its
+    executed count and failures) only when every target the command names is that one file and the file is what
+    its module name imports (`shadowed`); with two named files, neither is credited."""
+    result["failures"] = max(err_stats.failures, err_stats.unexpected_successes)
+    result["errors"] = err_stats.errors
+    ran = [s.ran_min for s in (out_stats, err_stats) if s.ran_min is not None]
+    result["tests_executed"] = max(0, (min(ran) if ran else 0) - max(out_stats.skipped, err_stats.skipped)
+                                   - max(out_stats.expected_failures, err_stats.expected_failures))
+    if out_stats.ambiguous or err_stats.ambiguous:
+        # A summary-shaped line too long to verify whole (or a count too wide to be one): nothing from that
+        # stream may be credited, so the run fails closed rather than guess what the line said.
+        result["report_error"] = result["report_error"] or "unittest printed a summary line too long to read whole"
+        result["_kinds"].append("test_error")
+    if err_stats.verdict_lines != 1 or err_stats.ran_lines != 1:
+        result["report_error"] = result["report_error"] or (
+            f"unittest printed {err_stats.ran_lines} 'Ran N tests' and {err_stats.verdict_lines} result lines")
+        result["_kinds"].append("no_report" if not err_stats.verdict_lines or not err_stats.ran_lines
+                                else "test_error")
+    elif err_stats.first_verdict == "FAILED" and not (result["failures"] or result["errors"]):
         result["_kinds"].append("test_error")
     if result["errors"]:
-        result["_kinds"].append("import_error" if _IMPORT_RE.search(stderr) else
-                                "syntax_error" if _SYNTAX_RE.search(stderr) else "test_error")
+        result["_kinds"].append(_unittest_error_kind(probe, err_stats))
     targets = _unittest_targets(cmd) or []
     mapped = {_unittest_target_file(t, tests) for t in targets}
     credited = next(iter(mapped)) if len(mapped) == 1 and None not in mapped else None
@@ -488,6 +604,144 @@ def _run(cmd: list[str], root: Path, tree: str, tests: list[str], tmp: Path, sha
                            code="prove_snapshot_failed", details={"path": str(rundir.parent)})
 
 
+def _stream_tail(stream: Any, limit: int = _OUTPUT_TAIL, chunk: int = 8192) -> str:
+    """The last `limit` characters of `stream`'s bytes, decoded as UTF-8 with errors replaced and CRLF and lone
+    CR newlines normalised to LF (what `subprocess.run(text=True)` would have returned), read in fixed-size
+    chunks: only the tail is ever held, so a runner that prints without bound cannot grow this process's
+    memory. A CR at a chunk boundary is held back until the next chunk, so a CRLF split across chunks still
+    normalises to one LF; a multibyte character split across chunks is handled by the incremental decoder."""
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    tail, pending_cr = "", False
+    while True:
+        data = stream.read(chunk)
+        text = "\r" + decoder.decode(data, not data) if pending_cr else decoder.decode(data, not data)
+        pending_cr = bool(data) and text.endswith("\r")
+        if pending_cr:
+            text = text[:-1]
+        tail = (tail + text.replace("\r\n", "\n").replace("\r", "\n"))[-limit:]
+        if not data:
+            return tail
+
+
+# unittest's summary lines, read from a file-backed capture stream one fixed-size `readline` piece at a time:
+# a line longer than one piece is never held whole (only its first piece is, which is long enough for every
+# anchored exception prefix and every summary token — both sit at a line's start), so no runner output can grow
+# this process's memory. An ordinary long log line then simply never reaches the summary counts. A long line
+# that begins with a summary token could be a genuine one padded with unbounded trailing whitespace (both
+# regexes accept `\s*` to the end), which a piecewise read cannot verify, so it flags the stream `ambiguous`
+# instead of being credited or buffered. No real runner prints a count this wide; more digits are overflow, again
+# ambiguous rather than a number a forged line spells.
+_SUMMARY_LINE_PIECE = 8192
+_SUMMARY_TOKENS = ("Ran ", "OK", "FAILED", "NO TESTS RAN")
+_MAX_COUNT_DIGITS = 18
+_VERDICT_KEYS = ("skipped", "expected failures", "failures", "errors", "unexpected successes")
+
+
+@dataclasses.dataclass
+class _UnittestStreamStats:
+    """One captured stream's unittest summary lines, read piecewise. stdout and stderr are read separately
+    (each with its own stats); the caller combines them. `ambiguous` marks a summary-shaped line that could not
+    be verified whole, or a count too wide to be one, so nothing from this stream may be credited."""
+
+    ran_lines: int = 0
+    ran_min: int | None = None  # the smallest "Ran N tests" count; None when no Ran line was credited
+    verdict_lines: int = 0
+    first_verdict: str | None = None
+    skipped: int = 0
+    expected_failures: int = 0
+    failures: int = 0
+    errors: int = 0
+    unexpected_successes: int = 0
+    import_error: bool = False  # a line truly anchored "ImportError"/"ModuleNotFoundError", never a word in one
+    syntax_error: bool = False
+    ambiguous: bool = False
+
+
+def _count_digits(digits: str) -> int | None:
+    """The integer a summary line's count spells, or None when it is too wide to be a real count or not
+    spelled in plain ASCII decimal digits at all (a forged line can spell thousands of digits, or Unicode
+    digits `str.isdigit` accepts that no real runner prints — `int` refuses superscripts and circled digits,
+    and would carry Arabic-Indic ones as a number — so it is ambiguous overflow, never a number to credit)."""
+    if len(digits) > _MAX_COUNT_DIGITS or not (digits.isascii() and digits.isdigit()):
+        return None
+    return int(digits)
+
+
+def _mark_exception_prefixes(stats: _UnittestStreamStats, line: str) -> None:
+    if _IMPORT_RE.search(line):
+        stats.import_error = True
+    if _SYNTAX_RE.search(line):
+        stats.syntax_error = True
+
+
+def _summary_line(stats: _UnittestStreamStats, line: str) -> None:
+    """Fold one complete, held line into `stats`, reusing the runner's own summary grammar (no new one)."""
+    _mark_exception_prefixes(stats, line)
+    ran = _UNITTEST_RAN_RE.match(line)
+    if ran is not None:
+        count = _count_digits(ran.group(1))
+        if count is None:
+            stats.ambiguous = True
+        else:
+            stats.ran_lines += 1
+            stats.ran_min = count if stats.ran_min is None else min(stats.ran_min, count)
+    verdict = _UNITTEST_RESULT_RE.match(line)
+    if verdict is None:
+        return
+    stats.verdict_lines += 1
+    if stats.first_verdict is None:
+        stats.first_verdict = verdict.group(1)
+    for part in (verdict.group(2) or "").split(","):
+        key, _, val = part.strip().partition("=")
+        if key not in _VERDICT_KEYS or not val.isdigit():
+            continue
+        count = _count_digits(val)
+        if count is None:
+            stats.ambiguous = True
+        elif key == "skipped":
+            stats.skipped = max(stats.skipped, count)
+        elif key == "expected failures":
+            stats.expected_failures = max(stats.expected_failures, count)
+        elif key == "failures":
+            stats.failures = max(stats.failures, count)
+        elif key == "errors":
+            stats.errors = max(stats.errors, count)
+        else:
+            stats.unexpected_successes = max(stats.unexpected_successes, count)
+
+
+def _unittest_stream_stats(stream: Any) -> _UnittestStreamStats:
+    """Read a captured runner stream (a binary file positioned at its start) as UTF-8 text with undecodable
+    bytes replaced and CRLF and lone CR normalised to LF, one `readline` piece at a time (the same decoding
+    `subprocess.run(text=True)` would have returned), and fold each line into `_UnittestStreamStats`.
+
+    A line longer than one piece is never held whole: its first piece is kept — enough for the anchored
+    exception prefixes and every summary token — and the rest is drained without being retained, so a runner
+    that prints without bound cannot grow this process's memory. Only when such a line begins with a summary
+    token does it matter at all: it is flagged `ambiguous` and never credited; every other long line is an
+    ordinary log line and simply never reaches the summary counts."""
+    stats = _UnittestStreamStats()
+    text = io.TextIOWrapper(stream, encoding="utf-8", errors="replace", newline=None)
+    try:
+        while True:
+            piece = text.readline(_SUMMARY_LINE_PIECE)
+            if not piece:
+                break
+            if len(piece) < _SUMMARY_LINE_PIECE or piece.endswith("\n"):
+                _summary_line(stats, piece[:-1] if piece.endswith("\n") else piece)
+                continue
+            _mark_exception_prefixes(stats, piece)
+            if piece.startswith(_SUMMARY_TOKENS):
+                stats.ambiguous = True
+            while True:  # drain the rest of the long line, piece by piece, without retaining it
+                rest = text.readline(_SUMMARY_LINE_PIECE)
+                if not rest or len(rest) < _SUMMARY_LINE_PIECE or rest.endswith("\n"):
+                    break
+    finally:
+        text.detach()  # the caller owns the underlying file
+    return stats
+
+
 def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path,
             shadowed: set[str]) -> dict[str, Any]:
     from .ci_guard import _pycache_argv
@@ -506,30 +760,59 @@ def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path
         module = _PROBE_PREFIX + secrets.token_hex(8)
         source = _PROBE_SOURCE.replace("@NONCE@", repr(nonce)).replace("@ENV@", repr(_PROBE_ENV))
         (rundir / "probe" / f"{module}.py").write_text(source, encoding="utf-8")
-        env[_PROBE_ENV] = str(probe_out)
-        env["PYTHONPATH"] = os.pathsep.join(p for p in (str(rundir / "probe"), env.get("PYTHONPATH")) if p)
+    else:
+        # unittest has no flags to append, so the probe rides on PYTHONPATH as sitecustomize.py; the snapshot's
+        # own root comes first on sys.path, so a sitecustomize.py there wins and the run simply has no probe.
+        source = _UNITTEST_PROBE_SOURCE.replace("@NONCE@", repr(nonce)).replace("@ENV@", repr(_PROBE_ENV))
+        (rundir / "probe" / "sitecustomize.py").write_text(source, encoding="utf-8")
+    env[_PROBE_ENV] = str(probe_out)
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(rundir / "probe"), env.get("PYTHONPATH")) if p)
+    if pytest:
         # After the command's own options and `addopts`, so neither can rename a case or drop the probe.
         argv = with_pytest_flags(cmd, [f"--junitxml={report}", "-o", "junit_family=xunit1", "--junit-prefix=",
                                        f"--rootdir={cwd}", "-p", "no:cacheprovider", "-p", module])
     try:
-        proc = subprocess.run(_pycache_argv(argv, str(rundir / "pycache")), cwd=str(cwd), env=env,
-                              capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        # Bounded capture (both lanes): the runner writes to private temporary files, so neither stream is ever
+        # held whole. The pytest lane keeps only each stream's last _OUTPUT_TAIL characters, read in fixed-size
+        # chunks (no second pass: it has no summary lines to count); the unittest lane first reads its summary
+        # lines one fixed-size piece at a time, then rewinds for the same tails. The receipt's tail is still the
+        # last _OUTPUT_TAIL characters of stdout-then-stderr: each stream's tail is a true suffix, so their
+        # concatenation cut to _OUTPUT_TAIL is the same tail a full capture would have produced.
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            proc = subprocess.run(_pycache_argv(argv, str(rundir / "pycache")), cwd=str(cwd), env=env,
+                                  stdout=out, stderr=err, check=False)
+            if pytest:
+                out.seek(0)
+                err.seek(0)
+                output = _stream_tail(out) + _stream_tail(err)
+            else:
+                out.seek(0)
+                err.seek(0)
+                out_stats, err_stats = _unittest_stream_stats(out), _unittest_stream_stats(err)
+                out.seek(0)
+                err.seek(0)
+                output = _stream_tail(out) + _stream_tail(err)
     except FileNotFoundError as exc:
         raise LcbError(f"Test command not found: {cmd[0]}", EXIT_MISSING_BINARY, code="missing_binary",
                        details={"executable": cmd[0], "cmd": cmd}) from exc
-    output = (proc.stdout or "") + (proc.stderr or "")
     result: dict[str, Any] = {"exit_code": proc.returncode, "tests_executed": 0, "failures": 0, "errors": 0,
                               "failed_tests": [], "executed_per_test": dict.fromkeys(tests, 0),
-                              "report_error": None, "output_tail": output[-2000:], "_kinds": [], "_in_tests": 0}
+                              "report_error": None, "output_tail": output[-_OUTPUT_TAIL:], "_kinds": [], "_in_tests": 0}
     if pytest:
         probe = None
         try:
-            probe = _read_probe(probe_out, nonce)
+            probe = _read_probe(probe_out, nonce, {"tests": dict, "collect_errors": list})
         except JUnitReportError as exc:
             result["report_error"] = str(exc)
         _pytest_result(result, report, probe, tests)
     else:
-        _unittest_result(result, cmd, proc.stdout or "", proc.stderr or "", tests, shadowed)
+        # No probe output (`-I`/`-E`/`-S` never load sitecustomize, `os._exit` skips atexit) is not a report
+        # error: the counts still come from the summary lines, and the error kind falls back to them.
+        try:
+            probe = _read_probe(probe_out, nonce, {"kinds": list})
+        except JUnitReportError:
+            probe = None
+        _unittest_result(result, cmd, out_stats, err_stats, tests, shadowed, probe)
     return result
 
 

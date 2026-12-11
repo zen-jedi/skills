@@ -98,6 +98,7 @@ from .triage import (
     RELEASABLE_LANES,
     SCOPE_REL,
     _dirty_status_paths,
+    _glob_syntax_problem,
     _is_lcb_path,
     _matches_glob,
     _normalize_rel,
@@ -253,14 +254,19 @@ def _active_guard_scope(root: Path, scope_path: Path) -> dict[str, Any] | None:
 
 
 def _guard_path(root: Path, raw: str) -> Path:
-    """`realpath_in_repo`, except that a tampered scope (e.g. `.lcb` linked outside the repository) keeps
-    the lexical path, so the guard reports the stop and its way out instead of a path error."""
+    """`realpath_in_repo`, except that a tampered scope (e.g. `.lcb` linked outside the repository) and the
+    active scope path itself keep the lexical path. A symlink at `.lcb/scope.json` (a dangling one included)
+    is then judged by `scope_state` — `invalid_scope`, or the recorded stop — instead of being read as a
+    scope file at its target's path or reported missing there (CU-06, FOLLOWUPS L167)."""
+    lexical = Path(raw) if Path(raw).is_absolute() else root / raw
+    if lexical == root / SCOPE_REL:
+        return Path(os.path.normpath(lexical))
     try:
         return realpath_in_repo(root, raw)
     except LcbError:
         if scope_state(root).tampered is None:
             raise
-        return Path(os.path.normpath(Path(raw) if Path(raw).is_absolute() else root / raw))
+        return Path(os.path.normpath(lexical))
 
 
 def _tamper_error(scope: dict[str, Any]) -> LcbError:
@@ -451,6 +457,14 @@ def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
             norm = _normalize_rel(raw)
             if not norm:
                 continue
+            problem = _glob_syntax_problem(norm)
+            if problem is not None:
+                raise LcbError(
+                    f"--paths value {raw!r} is not a valid glob: {problem}",
+                    EXIT_CLI_ERROR,
+                    code="invalid_target",
+                    details={"target": raw, "problem": problem},
+                )
             prefix = norm.split("*", 1)[0].split("?", 1)[0].split("[", 1)[0].rstrip("/")
             if prefix:
                 realpath_in_repo(root, prefix)

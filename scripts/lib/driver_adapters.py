@@ -148,12 +148,49 @@ def readonly_match(path: str, glob: str) -> bool:
     return _matches_glob(path, glob) or _matches_glob(_fold(path), _fold(glob))
 
 
+def _concrete_segments(norm: str) -> list[str] | None:
+    """The segments of a normalized glob with every wildcard outside a bracket expression made concrete (`x`),
+    bracket text untouched: `_glob_to_regex` reads a bracket expression as a class or as its own literal text,
+    so `tests/[*?]*.py` matches a path spelled `tests/[*?]x.py`. An unclosed `[`, and `[]` / `[!]` / `[^]` with
+    no class member, are literal text with the wildcards after them free. None when a bracket expression spans
+    a `/`, where this segment split cannot follow the matcher."""
+    out: list[str] = []
+    i = 0
+    while i < len(norm):
+        ch = norm[i]
+        if ch == "[":
+            end = norm.find("]", i + 1)
+            body = norm[i + 1 : end] if end != -1 else ""
+            members = body[1:] if body[:1] in ("!", "^") else body
+            if end != -1 and members:
+                if "/" in norm[i : end + 1]:
+                    return None
+                out.append(norm[i : end + 1])
+                i = end + 1
+                continue
+            out.append(ch)
+        elif ch == "*":
+            while i + 1 < len(norm) and norm[i + 1] == "*":
+                i += 1
+            out.append("x")
+        elif ch == "?":
+            out.append("x")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out).split("/")
+
+
 def _covers_below(path: str, glob: str) -> bool:
-    """True when `glob` matches a path under `path`: `path` followed by each tail of the glob's segments, with `*`
-    and `?` made concrete (bracket text matches itself), or by one plain name."""
+    """True when `glob` matches a path under `path`: `path` followed by each tail of the glob's segments, with
+    `*` and `?` outside a bracket expression made concrete and bracket text left to match itself, or by one
+    plain name. A glob whose bracket text spans a `/` cannot be classified against the segment split, so it
+    counts as covering (the read-only check fails closed)."""
     from .triage import _normalize_rel
 
-    segments = [re.sub(r"\*+|\?", "x", segment) for segment in _normalize_rel(glob).split("/")]
+    segments = _concrete_segments(_normalize_rel(glob))
+    if segments is None:
+        return True
     tails = {"x", *("/".join(segments[k:]) for k in range(len(segments)))}
     return any(readonly_match(f"{path}/{tail}", glob) for tail in tails)
 

@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -97,6 +98,38 @@ def test_a_regular_scope_file_without_a_record_is_read_as_before(tmp_path: Path)
     assert read_active_scope(repo) == SCOPE
     os.link(repo / SCOPE_REL, repo / ".lcb" / "hardlink.json")  # a hard-linked legacy file keeps working
     assert read_active_scope(repo) == SCOPE
+
+
+def test_a_dangling_symlink_at_the_scope_file_is_present_but_unreadable(tmp_path: Path) -> None:
+    """A dangling symlink is an existing entry, not an absent scope (CU-06, FOLLOWUPS L167): like a FIFO or
+    a directory it reads as `{}`, so the guard refuses it as `invalid_scope` instead of `missing_scope`."""
+    repo = _repo(tmp_path)
+    (repo / SCOPE_REL).symlink_to(repo / ".lcb" / "no-such-target.json")
+    assert scope_state(repo) == triage.ScopeState({}, False, None)
+
+
+def test_a_symlink_through_a_non_directory_is_present_but_unreadable(tmp_path: Path) -> None:
+    """A symlink whose target sits below a regular file (stat: NotADirectoryError) is present but
+    unreadable too, not an absent scope."""
+    repo = _repo(tmp_path)
+    (repo / SCOPE_REL).symlink_to(repo / "README.md" / "under-a-file")
+    assert scope_state(repo) == triage.ScopeState({}, False, None)
+
+
+def test_guard_refuses_a_dangling_scope_as_invalid_and_an_absent_one_as_missing(
+    tmp_path: Path, run_lcb: Any
+) -> None:
+    """End to end: only a truly absent `.lcb/scope.json` is `missing_scope`; a dangling symlink at the same
+    path is `invalid_scope` (the FIFO/directory refusal), never "no scope"."""
+    repo = _repo(tmp_path)
+    (repo / SCOPE_REL).symlink_to(repo / ".lcb" / "no-such-target.json")
+    proc = run_lcb("--repo", str(repo), "guard", "--mode", "cli")
+    assert proc.returncode == 2, proc.stderr
+    assert json.loads(proc.stdout)["code"] == "invalid_scope", proc.stdout
+    (repo / SCOPE_REL).unlink()
+    proc = run_lcb("--repo", str(repo), "guard", "--mode", "cli")
+    assert proc.returncode == 2, proc.stderr
+    assert json.loads(proc.stdout)["code"] == "missing_scope", proc.stdout
 
 
 def _namespaces_work(tmp_path: Path) -> bool:

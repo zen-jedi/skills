@@ -11,8 +11,23 @@ from pathlib import Path
 import jsonschema
 import pytest
 
+from lib.ci_guard import (
+    _expected_locked_tests,
+    _module_disables_collection,
+    _named_ci_test_files,
+    _named_target_rel,
+    _pytest_target_tokens,
+)
 from lib.guard import _static_tests
-from lib.junit import PROBE_ENV, JUnitReportError, case_is_test, read_probe, split_node_id, write_probe
+from lib.junit import (
+    PROBE_ENV,
+    JUnitReportError,
+    base_pytest_patterns,
+    case_is_test,
+    read_probe,
+    split_node_id,
+    write_probe,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LCB = REPO_ROOT / "scripts" / "lcb.py"
@@ -574,6 +589,273 @@ def test_static_tests_lists_what_pytest_collects_by_default() -> None:
     assert _static_tests("def test_a(:\n") == set()
 
 
+def test_static_tests_skips_classes_that_inherit_a_constructor() -> None:
+    # pytest's `hasinit`/`hasnew` find a constructor inherited from a base class, so such a class
+    # is never collected, however deep the chain and whether it is `__init__` or `__new__`.
+    src = (
+        "class Base:\n"
+        "    def __init__(self, x): pass\n"
+        "class Mid(Base): pass\n"
+        "class TestModel(Mid):\n"
+        "    def test_user(self): pass\n"
+    )
+    assert _static_tests(src) == set()
+    src_new = (
+        "class Base:\n"
+        "    def __new__(cls): return super().__new__(cls)\n"
+        "class TestModel(Base):\n"
+        "    def test_user(self): pass\n"
+    )
+    assert _static_tests(src_new) == set()
+    # A same-module base without a constructor leaves the class collected (inherited test
+    # methods stay unlisted; the file keeps the one-executed-test floor).
+    assert _static_tests(
+        "class Base:\n    def helper(self): pass\n\nclass TestModel(Base):\n    def test_user(self): pass\n"
+    ) == {(("TestModel",), "test_user")}
+    # An imported base is no proof that pytest skips the class (it may carry no constructor), so
+    # the class keeps the listing it always had: its locally defined matching methods stay listed
+    # (the pre-CU-13 behaviour; a locked file whose base module is edited to add a constructor
+    # then fails closed with `missing_tests` instead of silently losing the per-test check).
+    assert _static_tests(
+        "from helpers import Plain\n\nclass TestImported(Plain):\n    def test_user(self): pass\n"
+    ) == {(("TestImported",), "test_user")}
+
+
+def test_static_tests_honors_annotated_test_false_and_the_last_binding() -> None:
+    # `__test__: bool = False` sets the attribute like a plain assignment (pytest skips the
+    # module or class); a later binding wins, and a bare annotation sets nothing.
+    assert _static_tests("__test__: bool = False\ndef test_a(): pass\n") == set()
+    assert _static_tests("__test__: bool\ndef test_a(): pass\n") == {((), "test_a")}
+    assert _static_tests("__test__ = False\n__test__ = True\ndef test_a(): pass\n") == {((), "test_a")}
+    assert _static_tests("__test__ = True\n__test__ = False\ndef test_a(): pass\n") == set()
+    assert _static_tests(
+        "class TestOff:\n    __test__: bool = False\n    def test_no(self): pass\n"
+    ) == set()
+    assert _static_tests(
+        "class TestOn:\n    __test__: bool = False\n    __test__ = True\n    def test_yes(self): pass\n"
+    ) == {(("TestOn",), "test_yes")}
+    # A star import after a falsy binding may rebind `__test__` (`__all__` can export it), so the
+    # module stays checked; before it, the falsy binding is the last one.
+    assert _static_tests("__test__ = False\nfrom helpers import *\n\ndef test_a(): pass\n") == {((), "test_a")}
+    assert _static_tests("from helpers import *\n\n__test__ = False\n\ndef test_a(): pass\n") == set()
+    # `from m import __test__` and a non-constant value leave the final value unreadable.
+    assert _static_tests("__test__ = False\nfrom helpers import __test__\n\ndef test_a(): pass\n") == {
+        ((), "test_a")
+    }
+    assert _static_tests("import os\n__test__ = False\n__test__ = bool(os)\ndef test_a(): pass\n") == {
+        ((), "test_a")
+    }
+
+
+def test_module_disables_collection_follows_the_last_binding() -> None:
+    assert _module_disables_collection("__test__: bool = False\ndef test_a(): pass\n")
+    assert _module_disables_collection("__test__ = False\n__test__ = True\ndef test_a(): pass\n") is False
+    # `del` removes the attribute, so pytest's default (collect) applies again.
+    assert _module_disables_collection("__test__ = False\ndel __test__\ndef test_a(): pass\n") is False
+    # Unparsable modules are never exempt (the file stays checked).
+    assert _module_disables_collection("def test_a(:\n") is False
+
+
+def test_static_tests_uses_unittests_test_prefix_for_testcase_classes() -> None:
+    # A `unittest.TestCase` subclass is collected with unittest's `test` prefix, whatever
+    # `python_functions` says; its `__init__` does not stop collection, `__test__ = False` does,
+    # and nothing nested inside it is collected (pytest's `UnitTestCase.collect` yields only
+    # `TestCaseFunction`s, never a nested collector).
+    src = (
+        "import unittest\n\n"
+        "class TestUserModel(unittest.TestCase):\n"
+        "    def check_name(self): pass\n"
+        "    def test_name(self): pass\n"
+        "    def testhelper(self): pass\n"
+        "    def _test_hidden(self): pass\n"
+    )
+    assert _static_tests(src, classes=("Test",), functions=("check",)) == {
+        (("TestUserModel",), "test_name"),
+        (("TestUserModel",), "testhelper"),
+    }
+    with_init = (
+        "import unittest\n\n"
+        "class TestWithInit(unittest.TestCase):\n"
+        "    def __init__(self, *a, **k): super().__init__(*a, **k)\n"
+        "    def test_runs(self): pass\n"
+    )
+    assert _static_tests(with_init, classes=("Test",), functions=("check",)) == {
+        (("TestWithInit",), "test_runs")
+    }
+    off = (
+        "import unittest\n\n"
+        "class TestOff(unittest.TestCase):\n"
+        "    __test__ = False\n"
+        "    def test_no(self): pass\n"
+    )
+    assert _static_tests(off, classes=("Test",), functions=("check",)) == set()
+    nested = (
+        "import unittest\n\n"
+        "class TestOuter(unittest.TestCase):\n"
+        "    class TestInner(unittest.TestCase):\n"
+        "        def test_inner(self): pass\n"
+        "    def test_outer(self): pass\n"
+    )
+    assert _static_tests(nested) == {(("TestOuter",), "test_outer")}
+    # A same-module base proving TestCase works without naming `unittest` again, and async
+    # methods count (unittest's TestLoader picks them up like plain ones).
+    derived = (
+        "import unittest\n\n"
+        "class Mixin(unittest.TestCase):\n"
+        "    pass\n\n"
+        "class TestDerived(Mixin):\n"
+        "    async def test_async(self): pass\n"
+    )
+    assert _static_tests(derived, classes=("Test",), functions=("check",)) == {
+        (("TestDerived",), "test_async")
+    }
+    # A TestCase class with no `test`-prefixed method collects nothing pytest reports, so
+    # nothing is listed (previously `check_name` was a false `missing_tests`).
+    only_check = (
+        "import unittest\n\n"
+        "class TestChecks(unittest.TestCase):\n"
+        "    def check_name(self): pass\n"
+    )
+    assert _static_tests(only_check, classes=("Test",), functions=("check",)) == set()
+
+
+def test_static_tests_requires_exact_unittest_aliases_in_definition_order() -> None:
+    # Only an exact absolute stdlib import proves a TestCase, read in definition order: a module
+    # whose name merely starts with `unittest` is not `unittest`, a relative import is not absolute,
+    # a name defined after the class or rebound later no longer holds the alias, and a module alias
+    # (`import unittest as TestCase`) is not the class. All of these keep the class plain, so its
+    # locally defined matching methods stay listed (the conservative listing, as before CU-13).
+    prefix_module = (
+        "import unittest_tools\n\n"
+        "class TestTools(unittest_tools.TestCase):\n"
+        "    def test_a(self): pass\n"
+    )
+    assert _static_tests(prefix_module) == {(("TestTools",), "test_a")}
+    relative = (
+        "from .unittest import TestCase\n\n"
+        "class TestRel(TestCase):\n"
+        "    def check_a(self): pass\n"
+    )
+    assert _static_tests(relative, classes=("Test",), functions=("check",)) == {(("TestRel",), "check_a")}
+    rebound = (
+        "from unittest import TestCase\n"
+        "TestCase = object\n\n"
+        "class TestRebound(TestCase):\n"
+        "    def check_a(self): pass\n"
+    )
+    assert _static_tests(rebound, classes=("Test",), functions=("check",)) == {(("TestRebound",), "check_a")}
+    before_import = (
+        "class TestEarly(TestCase):\n"
+        "    def check_a(self): pass\n\n"
+        "from unittest import TestCase\n"
+    )
+    assert _static_tests(before_import, classes=("Test",), functions=("check",)) == {
+        (("TestEarly",), "check_a")
+    }
+    module_alias = (
+        "import unittest as TestCase\n\n"
+        "class TestMod(TestCase):\n"
+        "    def check_a(self): pass\n"
+    )
+    assert _static_tests(module_alias, classes=("Test",), functions=("check",)) == {(("TestMod",), "check_a")}
+    class_alias_as_module = (
+        "from unittest import TestCase as u\n\n"
+        "class TestAttr(u.TestCase):\n"
+        "    def check_a(self): pass\n"
+    )
+    assert _static_tests(class_alias_as_module, classes=("Test",), functions=("check",)) == {
+        (("TestAttr",), "check_a")
+    }
+    # A redefined class name still refers to the older class while the new body runs, so the new
+    # class inherits the old one instead of looking itself up.
+    redefined = (
+        "class TestA:\n"
+        "    def test_one(self): pass\n"
+        "class TestA(TestA):\n"
+        "    def test_two(self): pass\n"
+    )
+    assert _static_tests(redefined) == {(("TestA",), "test_one"), (("TestA",), "test_two")}
+
+
+def test_static_tests_matches_real_pytest_collection(tmp_path: Path) -> None:
+    """Oracle: `_static_tests` equals what a real pytest run collects from the same module."""
+    src = (
+        "import unittest\n"
+        "import pytest\n\n"
+        "def check_not_a_test(): pass\n"
+        "def test_module_fn(): pass\n"
+        "@pytest.fixture\ndef test_fixture(): pass\n"
+        "class Base:\n"
+        "    def __init__(self, x): pass\n"
+        "class TestInheritedInit(Base):\n"
+        "    def test_no(self): pass\n"
+        "class TestOff:\n"
+        "    __test__: bool = False\n"
+        "    def test_no(self): pass\n"
+        "class TestPlain:\n"
+        "    def test_yes(self): pass\n"
+        "    def check_no(self): pass\n"
+        "class TestUser(unittest.TestCase):\n"
+        "    def check_name(self): pass\n"
+        "    def test_name(self): pass\n"
+        "    def testhelper(self): pass\n"
+        "class TestWithInit(unittest.TestCase):\n"
+        "    def __init__(self, *a, **k): super().__init__(*a, **k)\n"
+        "    def test_runs(self): pass\n"
+    )
+    (tmp_path / "test_oracle.py").write_text(src, encoding="utf-8")
+    (tmp_path / "pytest.ini").write_text("[pytest]\npython_functions = check\n", encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider"],
+        cwd=str(tmp_path), env=env, capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    collected = set()
+    for line in proc.stdout.splitlines():
+        if line.startswith("test_") and "::" in line:
+            parsed = split_node_id(line)
+            assert parsed is not None and parsed[0] == "test_oracle.py", line
+            collected.add(parsed[1:])
+    assert _static_tests(src, functions=("check",)) == collected
+
+
+def test_static_tests_matches_real_pytest_collection_for_mixed_modules(tmp_path: Path) -> None:
+    """Oracle: an ordinary `Test*` class over an imported base keeps its locally defined method
+    listed (the pre-CU-13 behaviour the coordinator review restored), a real `unittest` alias is a
+    TestCase, and a redefined class name inherits the older class — all equal what a real pytest
+    run collects from the same mixed module."""
+    (tmp_path / "helpers.py").write_text("class Plain:\n    pass\n", encoding="utf-8")
+    src = (
+        "from helpers import Plain\n"
+        "from unittest import TestCase as Case\n\n"
+        "class TestImported(Plain):\n"
+        "    def test_user(self): pass\n"
+        "class TestAliased(Case):\n"
+        "    def test_aliased(self): pass\n"
+        "class TestRedefined:\n"
+        "    def test_one(self): pass\n"
+        "class TestRedefined(TestRedefined):\n"
+        "    def test_two(self): pass\n"
+    )
+    (tmp_path / "test_mixed.py").write_text(src, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider"],
+        cwd=str(tmp_path), env=env, capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    collected = set()
+    for line in proc.stdout.splitlines():
+        if line.startswith("test_") and "::" in line:
+            parsed = split_node_id(line)
+            assert parsed is not None and parsed[0] == "test_mixed.py", line
+            collected.add(parsed[1:])
+    assert _static_tests(src) == collected
+
+
 @pytest.mark.parametrize(
     ("node_id", "expected"),
     [
@@ -600,3 +882,174 @@ def test_each_probe_has_its_own_name_and_a_nonce_only_in_its_source(tmp_path: Pa
         a.out.write_text(json.dumps(forged), encoding="utf-8")
         with pytest.raises(JUnitReportError, match="nonce"):
             read_probe(a)
+
+
+# TD-17: a locked `.py` file a pytest `ci_commands` entry names as a target is a test file whatever
+# `python_files` says, because pytest collects a file named on its command line (`isinitpath`).
+# Both files below have ordinary names (no `python_files` pattern matches) and one real test each.
+
+NAMED_FILE = "def test_named():\n    assert True\n"
+OTHER_FILE = "def test_other():\n    assert True\n"
+
+
+def _named_files_repo(
+    tmp_path: Path, ci_commands: list[list[str]], subdir: str = "named"
+) -> tuple[Path, str, dict]:
+    repo = tmp_path / subdir
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    for key, val in (("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")):
+        _git(repo, "config", key, val)
+    policy = {**POLICY, "locked_tests": ["checks/example.py", "data/other.py"], "ci_commands": ci_commands}
+    for rel, text in {
+        ".gitignore": "__pycache__/\n",
+        "checks/example.py": NAMED_FILE,
+        "data/other.py": OTHER_FILE,
+        ".lcb-policy.json": json.dumps(policy, indent=2) + "\n",
+    }.items():
+        _write(repo, rel, text)
+    _commit(repo, "base")
+    return repo.resolve(), _git(repo, "rev-parse", "HEAD"), policy
+
+
+def _collect_only(root: Path, pytest_args: list[str]) -> set[tuple[str, tuple[str, ...], str]]:
+    """Node ids a real `pytest --collect-only` reports for `pytest_args` (collection only, nothing runs)."""
+    argv = [
+        sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
+        "--rootdir", ".", *pytest_args,
+    ]
+    proc = subprocess.run(
+        argv, cwd=str(root), env=_env(root.parent), capture_output=True, text=True, check=False
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    collected = set()
+    for line in proc.stdout.splitlines():
+        if line.startswith(("checks/example.py::", "data/other.py::")):
+            parsed = split_node_id(line)
+            assert parsed is not None, line
+            collected.add(parsed)
+    return collected
+
+
+def test_named_ordinary_file_is_expected_locked_test_pytest_really_collects(tmp_path: Path) -> None:
+    # Real pytest collects `checks/example.py` although no `python_files` pattern matches its name ...
+    root, base, policy = _named_files_repo(
+        tmp_path, [[sys.executable, "-m", "pytest", "-q", "checks/example.py"]]
+    )
+    assert _collect_only(root, ["checks/example.py"]) == {("checks/example.py", (), "test_named")}
+    # ... and the guard's expectation agrees: the named locked file is expected with its real test, while
+    # the equally locked but never named `data/other.py` is no test file at all.
+    expected = _expected_locked_tests(root, base, policy, base_pytest_patterns(root, base))
+    assert expected == {"checks/example.py": {((), "test_named")}}
+
+
+@pytest.mark.parametrize(
+    ("pytest_args", "targets"),
+    [
+        # A true flag never swallows the file after it (regression: --xfail-tb was listed as a value option).
+        (["--xfail-tb", "checks/example.py"], ["checks/example.py"]),
+        # A separate option value is never a target pytest collects.
+        (["--ignore", "checks/example.py", "data/other.py"], ["data/other.py"]),
+        (["-k", "named", "checks/example.py"], ["checks/example.py"]),
+        (["-p", "no:cacheprovider", "--rootdir", ".", "checks/example.py"], ["checks/example.py"]),
+        # '='-attached values carry the value inside the token.
+        (["--ignore=checks/example.py", "data/other.py"], ["data/other.py"]),
+        # A node id names the file before its first '::'.
+        (["checks/example.py::test_named"], ["checks/example.py::test_named"]),
+        # After the '--' that ends pytest's options every token is a target.
+        (["--", "checks/example.py"], ["checks/example.py"]),
+        (["-q", "--", "checks/example.py", "data/other.py"], ["checks/example.py", "data/other.py"]),
+        # `uv run` is unwrapped before pytest's arguments are scanned.
+        (["-n", "2", "checks/example.py"], ["checks/example.py"]),
+    ],
+)
+def test_pytest_target_tokens(pytest_args: list[str], targets: list[str]) -> None:
+    assert _pytest_target_tokens([sys.executable, "-m", "pytest", *pytest_args]) == targets
+    assert _pytest_target_tokens(["uv", "run", "pytest", *pytest_args]) == targets
+    assert _pytest_target_tokens(["make", *pytest_args]) == []  # not a pytest command: no targets
+
+
+@pytest.mark.parametrize(
+    ("target", "rel"),
+    [
+        ("checks/example.py", "checks/example.py"),
+        ("./checks//example.py", "checks/example.py"),
+        ("checks/../checks/example.py", "checks/example.py"),
+        ("checks/example.py::test_named", "checks/example.py"),
+        ("missing.py", "missing.py"),  # the caller's base-tree filter decides whether it counts
+        ("../outside.py", None),  # '..' past the repository root names nothing
+        ("::test_named", None),
+    ],
+)
+def test_named_target_rel(tmp_path: Path, target: str, rel: str | None) -> None:
+    assert _named_target_rel(tmp_path, target) == rel
+    assert _named_target_rel(tmp_path, str(tmp_path / "checks/example.py")) == "checks/example.py"
+    assert _named_target_rel(tmp_path, "/elsewhere/example.py") is None
+
+
+@pytest.mark.parametrize(
+    "pytest_args",
+    [
+        ["checks/example.py"],
+        ["--ignore", "checks/example.py", "data/other.py"],
+        ["checks/example.py::test_named"],
+        ["--", "checks/example.py"],
+    ],
+)
+def test_named_files_match_real_pytest_collection(tmp_path: Path, pytest_args: list[str]) -> None:
+    """The files the helper reads off a `ci_commands` entry are exactly those real pytest collects."""
+    argv = [sys.executable, "-m", "pytest", "--collect-only", "-q", *pytest_args]
+    root, base, policy = _named_files_repo(tmp_path, [argv])
+    collected = {node[0] for node in _collect_only(root, pytest_args)}
+    named = _named_ci_test_files(root, set(_git(root, "ls-files").splitlines()), policy)
+    assert named == collected
+    assert set(_expected_locked_tests(root, base, policy, base_pytest_patterns(root, base))) == named
+
+
+def test_flag_before_named_file_keeps_it_a_locked_test_file(tmp_path: Path) -> None:
+    """`--xfail-tb` is a flag (store_true since pytest 8.4), so the file after it stays a named target."""
+    root, base, policy = _named_files_repo(
+        tmp_path, [[sys.executable, "-m", "pytest", "-q", "--xfail-tb", "checks/example.py"]]
+    )
+    files = set(_git(root, "ls-files").splitlines())
+    assert _named_ci_test_files(root, files, policy) == {"checks/example.py"}
+    expected = _expected_locked_tests(root, base, policy, base_pytest_patterns(root, base))
+    assert expected == {"checks/example.py": {((), "test_named")}}
+    if tuple(int(part) for part in pytest.__version__.split(".")[:2]) >= (8, 4):
+        assert _collect_only(root, ["--xfail-tb", "checks/example.py"]) == {
+            ("checks/example.py", (), "test_named")
+        }
+
+
+@pytest.mark.parametrize("value_opt", ["--junit-xml", "--junitxml"])
+def test_a_value_option_and_its_alias_take_what_a_flag_leaves_a_target(
+    tmp_path: Path, value_opt: str
+) -> None:
+    """The same explicit file after `--xfail-tb` is a named target, but after a true value option
+    (`--junit-xml`, alias `--junitxml`) it is the option's value, so only the flag's command counts
+    the locked file; the value option's command expects nothing from it."""
+    flag_root, flag_base, flag_policy = _named_files_repo(
+        tmp_path, [[sys.executable, "-m", "pytest", "-q", "--xfail-tb", "data/other.py"]], "flag"
+    )
+    flag_files = set(_git(flag_root, "ls-files").splitlines())
+    assert _named_ci_test_files(flag_root, flag_files, flag_policy) == {"data/other.py"}
+    assert _expected_locked_tests(
+        flag_root, flag_base, flag_policy, base_pytest_patterns(flag_root, flag_base)
+    ) == {"data/other.py": {((), "test_other")}}
+    value_root, value_base, value_policy = _named_files_repo(
+        tmp_path, [[sys.executable, "-m", "pytest", "-q", value_opt, "data/other.py"]], "value"
+    )
+    value_files = set(_git(value_root, "ls-files").splitlines())
+    assert _named_ci_test_files(value_root, value_files, value_policy) == set()
+    assert _expected_locked_tests(
+        value_root, value_base, value_policy, base_pytest_patterns(value_root, value_base)
+    ) == {}
+    # Both behaviours against a real collection: the file after the flag is collected, the file after
+    # the value option is its value (only the later explicit target is collected).
+    if tuple(int(part) for part in pytest.__version__.split(".")[:2]) >= (8, 4):
+        assert _collect_only(flag_root, ["--xfail-tb", "data/other.py"]) == {
+            ("data/other.py", (), "test_other")
+        }
+    assert _collect_only(value_root, [value_opt, "data/other.py", "checks/example.py"]) == {
+        ("checks/example.py", (), "test_named")
+    }

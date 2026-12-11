@@ -132,6 +132,32 @@ def test_schema_and_stdlib_validator_agree() -> None:
         assert exc.value.code == "invalid_policy"
 
 
+@pytest.mark.parametrize("field", ["protected_paths", "locked_tests"])
+def test_validate_policy_refuses_a_glob_the_matcher_cannot_compile(field: str) -> None:
+    """P11.U2 line (FOLLOWUPS:249): a reversed bracket range in a policy glob is refused at load
+    (`invalid_policy`), not a runtime `re.error` on every match; valid bracket globs pass unchanged."""
+    with pytest.raises(LcbError) as caught:
+        validate_policy(_policy(**{field: ["src/[z-a].ts"]}))
+    assert caught.value.code == "invalid_policy"
+    assert "src/[z-a].ts" in caught.value.message and "bad character range" in caught.value.message
+    good = _policy(
+        **{field: ["app/users/[id]/page.tsx", "app/[...slug]/**", "src/a[]b.ts", "src/[.ts", "src/[a-z]*.ts"]}
+    )
+    assert validate_policy(good) is good
+
+
+@pytest.mark.parametrize(("mode", "write_payload", "_bash"), HOOK_MODES)
+def test_a_reversed_bracket_range_in_the_policy_denies_with_an_exact_code(
+    tmp_path: Path, run_lcb: Runner, mode: str, write_payload: Any, _bash: Any
+) -> None:
+    """Every pretool mode denies a write under a policy whose glob cannot compile, naming the policy and the
+    pattern (the same fail-closed shape as a malformed policy), instead of an unstructured regex error."""
+    repo = _repo(tmp_path, _policy(protected_paths=["src/[z-a].ts"]))
+    decision, reason = _hook(run_lcb, repo, mode, write_payload(repo, "src/app.py"))
+    assert decision == "deny", reason
+    assert POLICY_PATH in reason and "src/[z-a].ts" in reason and "not a valid glob" in reason, reason
+
+
 def test_read_policy_at_ref_ignores_working_tree(tmp_path: Path) -> None:
     repo = _repo(tmp_path, _policy())
     base = head_sha(repo)

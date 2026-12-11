@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from lib.git_ops import LcbError
-from lib.junit import JUnitReportError, executed_tests, fresh_report_path, report_args, with_pytest_flags
+from lib.junit import (
+    JUnitReportError,
+    executed_tests,
+    fresh_report_path,
+    report_args,
+    split_node_id,
+    with_pytest_flags,
+)
 
 # What pytest 9 writes for: 1 passed, 1 skipped, 1 xfail(run=False), 1 xfailed, 1 xpassed.
 PYTEST_REPORT = (
@@ -90,3 +100,63 @@ def test_fresh_report_path_refuses_tmpdir_inside_root(tmp_path: Path, monkeypatc
         pass
     assert exc.value.code == "invalid_tmpdir"
     assert list((root / "tmp").iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("node_id", "expected"),
+    [
+        # A `[` in the locked file name is kept whole; the parameters are cut at the first `[`
+        # after the `::` (class and function names are identifiers, so that `[` opens them).
+        ("tests/test_[gh].py::TestModel::test_user", ("tests/test_[gh].py", ("TestModel",), "test_user")),
+        ("tests/test_[gh].py::test_f", ("tests/test_[gh].py", (), "test_f")),
+        ("tests/test_[gh].py::test_g[p]", ("tests/test_[gh].py", (), "test_g")),
+        ("tests/test_[gh].py::test_g[a::b[1]]", ("tests/test_[gh].py", (), "test_g")),
+        # Parameter ids may hold `[`, `]` and `::`; only the part after the last `::`-separated
+        # identifier is dropped.
+        ("tests/test_app.py::TestX::test_m[a][b]", ("tests/test_app.py", ("TestX",), "test_m")),
+        ("tests/test_app.py::TestX::test_m[a::b[1]]", ("tests/test_app.py", ("TestX",), "test_m")),
+        ("tests/test_app.py", None),
+        ("tests/test_app.py::", None),
+        ("tests/test_[gh].py", None),
+    ],
+)
+def test_split_node_id_keeps_bracketed_file_names(node_id: str, expected: tuple | None) -> None:
+    assert split_node_id(node_id) == expected
+
+
+def test_split_node_id_matches_real_pytest_node_ids(tmp_path: Path) -> None:
+    """Oracle: pytest's own `--collect-only` node ids for a file named with `[` parse back to that file.
+
+    A parametrized test whose ids hold `::` and nested `[` is included, so the cut cannot be at the
+    first `[` of the whole node id (that one belongs to the file name).
+    """
+    fixture = tmp_path / "test_[gh].py"
+    fixture.write_text(
+        "import pytest\n\n\n"
+        "@pytest.mark.parametrize(\n"
+        "    \"pair\", [pytest.param((\"a\", \"b\"), id=\"a::b[x]\"), pytest.param((\"c\", \"d\"), id=\"c]d\")]\n"
+        ")\n"
+        "def test_pair(pair):\n"
+        "    assert pair\n\n\n"
+        "class TestModel:\n"
+        "    @pytest.mark.parametrize(\"n\", [pytest.param(1, id=\"n::1\")])\n"
+        "    def test_user(self, n):\n"
+        "        assert n\n",
+        encoding="utf-8",
+    )
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    # No path argument: pytest refuses one that itself holds `[]` ("path cannot contain []
+    # parametrization"), but collects the file by directory with its name in every node id.
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider"],
+        cwd=str(tmp_path), env=env, capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    node_ids = [line for line in proc.stdout.splitlines() if line.startswith("test_") and "::" in line]
+    assert len(node_ids) == 3, proc.stdout
+    parsed = {split_node_id(nid) for nid in node_ids}
+    assert parsed == {
+        ("test_[gh].py", (), "test_pair"),
+        ("test_[gh].py", ("TestModel",), "test_user"),
+    }

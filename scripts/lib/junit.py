@@ -151,12 +151,22 @@ def node_id_for(rel: str, classes: tuple[str, ...], func: str) -> str:
 
 
 def split_node_id(node_id: str) -> tuple[str, tuple[str, ...], str] | None:
-    """`(file, classes, function)` of a pytest node id, parameters dropped; None without a `::` part."""
-    head = node_id.partition("[")[0]
-    parts = head.split("::")
-    if len(parts) < 2 or not all(parts):
+    """`(file, classes, function)` of a pytest node id, parameters dropped; None without a `::` part.
+
+    The file part is everything before the first `::`, taken whole: a `[` in a locked file name
+    (`tests/test_[gh].py`) is legal and must survive. Parameters are cut at the first `[` after
+    that `::` instead: class and function names are identifiers, so any `[` there opens the
+    parameter list, whose ids may themselves hold `[`, `]` or `::`. A file name containing `::`
+    cannot be told apart from the separator and stays unsupported (the file falls back to the
+    one-executed-test rule).
+    """
+    file, sep, rest = node_id.partition("::")
+    if not sep or not file or not rest:
         return None
-    return parts[0], tuple(parts[1:-1]), parts[-1]
+    names = rest.partition("[")[0].split("::")
+    if not all(names):
+        return None
+    return file, tuple(names[:-1]), names[-1]
 
 
 def node_id_is(node_id: str, base: str) -> bool:

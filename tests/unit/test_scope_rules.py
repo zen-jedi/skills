@@ -12,6 +12,7 @@ import pytest
 
 from conftest import git_run, init_git_repo
 from lib.git_ops import EXIT_CLI_ERROR, LcbError, is_test_path
+from lib.junit import PytestConfigError
 from lib.scope_rules import (
     commands_match,
     executed_test_files,
@@ -65,6 +66,30 @@ def test_validate_scope_accepts_every_schema_lane_and_a_zero_cap() -> None:
         validate_scope({"lane": "direct"})
     assert caught.value.code == "invalid_scope"
     assert "allowed_paths" in caught.value.details["missing"]
+
+
+def test_validate_scope_refuses_a_glob_the_matcher_cannot_compile() -> None:
+    """P11.U2 line (FOLLOWUPS:249): a reversed bracket range in allowed_paths or locked_test_paths is exit 2
+    `invalid_scope` at load, not a runtime `re.error` that denies every guard call; valid bracket globs pass."""
+    for field in ("allowed_paths", "locked_test_paths"):
+        with pytest.raises(LcbError) as caught:
+            validate_scope(_scope(**{field: ["src/[z-a].ts"]}))
+        assert (caught.value.exit_code, caught.value.code) == (EXIT_CLI_ERROR, "invalid_scope")
+        assert caught.value.details == {"field": field, "pattern": "src/[z-a].ts"}, caught.value.details
+    ok = _scope(allowed_paths=["app/[id]/**", "src/[...slug].ts"], locked_test_paths=["tests/[a-z]*.py"])
+    assert validate_scope(ok)["lane"] == "direct"
+
+
+def test_guard_refuses_a_scope_whose_globs_cannot_compile(tmp_path: Path, run_lcb) -> None:
+    """A scope holding a reversed bracket range never reaches matching: guard refuses it at load."""
+    repo = init_git_repo(tmp_path / "repo", files=FILES)
+    scope = _scope(allowed_paths=["src/[z-a].ts"])
+    (repo / ".lcb").mkdir()
+    (repo / ".lcb" / "scope.json").write_text(json.dumps(scope), encoding="utf-8")
+    res = run_lcb("--repo", str(repo), "guard")
+    assert res.returncode == EXIT_CLI_ERROR, res.stdout + res.stderr
+    out = json.loads(res.stdout)
+    assert out["code"] == "invalid_scope" and "src/[z-a].ts" in out["error"], out
 
 
 @pytest.mark.parametrize(
@@ -446,7 +471,7 @@ def test_re_triaged_scope_passes_when_every_locked_module_ran(tmp_path: Path, ru
 
 def test_oracle_problem_refuses_an_unreadable_pinned_pytest_configuration(tmp_path: Path) -> None:
     """A readable base_ref does not pass around an unreadable config at locked_tests_base_ref; an unresolvable
-    locked_tests_base_ref falls back to base_ref alone."""
+    locked_tests_base_ref refuses the same way instead of falling back to base_ref alone."""
     repo = init_git_repo(tmp_path / "repo", files={**FILES, "pytest.ini": "[pytest]\n[pytest]\n"})
     pinned = git_head(repo)
     (repo / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
@@ -457,7 +482,44 @@ def test_oracle_problem_refuses_an_unreadable_pinned_pytest_configuration(tmp_pa
     problem = oracle_problem(repo, _receipt(executed_test_files=both), scope)
     assert problem is not None and "Cannot read the pytest configuration" in problem, problem
     scope["locked_tests_base_ref"] = "0" * 40
-    assert oracle_problem(repo, _receipt(executed_test_files=both), scope) is None
+    problem = oracle_problem(repo, _receipt(executed_test_files=both), scope)
+    assert problem is not None and "Cannot read the pytest configuration" in problem, problem
+    assert "0" * 40 in problem, problem
+
+
+def test_an_unresolvable_locked_tests_base_ref_never_drops_pinned_coverage(tmp_path: Path) -> None:
+    """P11.U1 review round 5: a pinned base that no longer resolves raises the same fail-closed
+    `PytestConfigError` as an unreadable configuration, so `oracle_problem` refuses the receipt; a scope
+    with no locked test paths has nothing to waive, and a resolvable pinned base keeps its behaviour."""
+    repo = init_git_repo(tmp_path / "repo", files=FILES)
+    gone = "0" * 40
+    both = ["tests/test_app.py", "tests/test_other.py"]
+    scope = _scope(base_ref=git_head(repo), locked_tests_base_ref=gone, locked_test_paths=["tests/**"])
+    with pytest.raises(PytestConfigError) as caught:
+        locked_files(repo, scope)
+    assert gone in str(caught.value), caught.value
+    problem = oracle_problem(repo, _receipt(executed_test_files=both), scope)
+    assert problem is not None and "Cannot read the pytest configuration" in problem and gone in problem, problem
+    # An empty configured lock set is distinguished from an unresolvable base: nothing is waived, no
+    # base is read, and an honest receipt still passes (a fresh scope stays valid).
+    assert locked_files(repo, dict(scope, locked_test_paths=[])) == []
+    assert oracle_problem(repo, _receipt(), dict(scope, locked_test_paths=[])) is None
+    # Control: a pinned base that resolves is still read exactly as before.
+    assert locked_files(repo, dict(scope, base_ref="HEAD", locked_tests_base_ref=git_head(repo))) == both
+
+
+def test_guard_fails_closed_on_an_unresolvable_locked_base(tmp_path: Path, run_lcb) -> None:
+    """The guard's own diff against the locked base refuses a scope whose locked_tests_base_ref no longer
+    resolves (exit 2 invalid_base_ref), so the receipt-oracle refusal is never the only lock on it."""
+    repo = init_git_repo(tmp_path / "repo", files=FILES)
+    gone = "0" * 40
+    scope = _scope(base_ref="HEAD", locked_tests_base_ref=gone, locked_test_paths=["tests/**"])
+    (repo / ".lcb").mkdir()
+    (repo / ".lcb" / "scope.json").write_text(json.dumps(scope), encoding="utf-8")
+    res = run_lcb("--repo", str(repo), "guard")
+    assert res.returncode == EXIT_CLI_ERROR, res.stdout + res.stderr
+    out = json.loads(res.stdout)
+    assert out["code"] == "invalid_base_ref" and gone in out["error"], out
 
 
 # --- a locked non-Python test is classified by its name: a Ruby spec stays required, data does not ------------

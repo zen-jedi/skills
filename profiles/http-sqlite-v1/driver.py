@@ -98,11 +98,17 @@ def exchange(port, method, path, body=None, seconds=EXCHANGE_SECONDS):
         conn.close()
 
 
+def _reject_constant(name):
+    # json.loads accepts NaN and ±Infinity by default; they are not JSON, so a body holding one is
+    # non-JSON bytes and must print its digest, never a bare NaN the strict checker rejects.
+    raise ValueError(name)
+
+
 def decode(raw):
     if not raw:
         return None
     try:
-        value = json.loads(raw)
+        value = json.loads(raw, parse_constant=_reject_constant)
     except (ValueError, RecursionError):
         return {"non_json_sha256": hashlib.sha256(raw).hexdigest()}
     if len(line(value)) > BODY_LIMIT:

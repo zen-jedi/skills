@@ -45,6 +45,7 @@ def _env(tmp_path: Path, **extra: str) -> dict[str, str]:
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(_DROP_PREFIXES)}
+    env.pop("PYTHONPATH", None)  # the runs must not depend on the developer's own PYTHONPATH (sitecustomize)
     env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"), XDG_CACHE_HOME=str(home / ".cache"),
                XDG_DATA_HOME=str(home / ".local/share"), XDG_STATE_HOME=str(home / ".local/state"),
                GIT_CONFIG_NOSYSTEM="1", PYTHONDONTWRITEBYTECODE="1")
@@ -92,9 +93,9 @@ def _receipt(repo: Path, out: dict[str, Any]) -> dict[str, Any]:
     return receipt
 
 
-def _unproven(repo: Path, tmp_path: Path, tests: list[str], cmd: list[str], reason: str,
-              *extra: str) -> dict[str, Any]:
-    code, out = _prove(repo, tmp_path, tests, cmd, *extra)
+def _unproven(repo: Path, tmp_path: Path, tests: list[str], cmd: list[str], reason: str, *extra: str,
+              env: dict[str, str] | None = None) -> dict[str, Any]:
+    code, out = _prove(repo, tmp_path, tests, cmd, *extra, env=env)
     receipt = _receipt(repo, out)
     assert (code, out["ok"], receipt["verdict"], receipt["reason"]) == (3, False, "UNPROVEN", reason), receipt
     return receipt
@@ -414,6 +415,122 @@ def test_unittest_error_whose_message_names_an_import_error_is_a_test_error(tmp_
     assert (base["classification"], base["exit_code"], base["failures"], base["errors"]) == ("test_error", 1, 0, 1)
 
 
+# unittest, like pytest since 45d742c, classifies from the exception objects: a multi-line ValueError message
+# whose second line starts with an error-type name was that error before the sitecustomize probe (FOLLOWUPS,
+# 2026-12-11 external review of the Phase 11 hotfixes).
+UNITTEST_MESSAGE_WORDS = ["ImportError", "IndentationError", "ModuleNotFoundError", "SyntaxError", "TabError"]
+
+
+@pytest.mark.parametrize("word", UNITTEST_MESSAGE_WORDS)
+def test_unittest_error_whose_message_names_an_error_type_is_a_test_error(tmp_path: Path, word: str) -> None:
+    """The sitecustomize probe reads the exception class `TestResult.addError` was handed, so a `ValueError`
+    whose message has a line `SyntaxError in previous build log` is a test error, not a syntax error."""
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", f"def add(a, b):\n    raise ValueError('build failed\\n{word} in previous build log')\n")
+    _commit(repo, "base raises")
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, UNIT_REGRESSION)
+    receipt = _unproven(repo, tmp_path, [TEST], [*UNITTEST, TEST], "base_test_error")
+    base = receipt["base"]
+    assert (base["classification"], base["exit_code"], base["failures"], base["errors"]) == ("test_error", 1, 0, 1)
+    assert base["report_error"] is None
+
+
+GENUINE_UNITTEST_ERRORS = {
+    # The test module's own import of the base code fails there (unittest's `_FailedTest` carries the original
+    # ImportError to `addError`), so the probe still sees a real import error.
+    "import_error_on_module_import": (
+        BUGGY, "import unittest\n\nfrom calc import mul\n\n\nclass T(unittest.TestCase):\n"
+        "    def test_mul(self):\n        self.assertEqual(mul(2, 3), 6)\n", "base_import_error"),
+    # A module the change adds, imported inside the test: ModuleNotFoundError in the call phase.
+    "module_not_found_in_call": (
+        BUGGY, "import unittest\n\n\nclass T(unittest.TestCase):\n"
+        "    def test_add(self):\n        from calc_new import add\n        self.assertEqual(add(1, 2), 3)\n", "base_import_error"),
+    # The base code does not compile, imported inside the test: a SyntaxError raised in the call phase.
+    "syntax_error_in_call": (
+        "def add(a, b) return a - b\n", "import unittest\n\n\nclass T(unittest.TestCase):\n"
+        "    def test_add(self):\n        from calc import add\n        self.assertEqual(add(1, 2), 3)\n", "base_syntax_error"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(GENUINE_UNITTEST_ERRORS))
+def test_genuine_unittest_import_and_syntax_errors_keep_their_reason(tmp_path: Path, case: str) -> None:
+    """Guards: through the probe, a real ImportError (module level or in the call) and a real SyntaxError
+    keep the reasons they had under the traceback-line classification."""
+    base_calc, source, reason = GENUINE_UNITTEST_ERRORS[case]
+    repo = _repo(tmp_path)
+    if base_calc != BUGGY:
+        _write(repo, "calc.py", base_calc)
+        _commit(repo, "base calc")
+    _write(repo, "calc.py", FIXED + "\n\ndef mul(a, b):\n    return a * b\n")
+    _write(repo, "calc_new.py", FIXED)
+    _write(repo, TEST, source)
+    receipt = _unproven(repo, tmp_path, [TEST], [*UNITTEST, TEST], reason)
+    base = receipt["base"]
+    assert (base["classification"], base["errors"], base["report_error"]) == (
+        reason.removeprefix("base_"), 1, None), base
+    assert receipt["candidate"]["classification"] == "passed"
+
+
+def test_unittest_run_that_cannot_load_the_probe_keeps_the_traceback_classification(tmp_path: Path) -> None:
+    """`-E` ignores PYTHONPATH, so the sitecustomize probe never loads; the run falls back to its runner
+    stream's traceback lines, as before the probe (best-effort: a message line naming an error type still
+    reads as one)."""
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", "def add(a, b):\n    raise ValueError('build failed\\nSyntaxError in previous build log')\n")
+    _commit(repo, "base raises")
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, UNIT_REGRESSION)
+    receipt = _unproven(repo, tmp_path, [TEST], [PY, "-E", "-m", "unittest", TEST], "base_syntax_error")
+    base = receipt["base"]
+    assert (base["classification"], base["errors"], base["report_error"]) == ("syntax_error", 1, None), base
+
+
+def test_unittest_caller_sitecustomize_on_pythonpath_still_runs(tmp_path: Path) -> None:
+    """A `sitecustomize.py` the caller already has on PYTHONPATH must keep initializing the test process:
+    lcb's unittest probe rides PYTHONPATH as `sitecustomize.py` and, since 1f3e137, took that module's place,
+    so the caller's initialization never ran. The probe now loads it first (ordinary module resolution minus
+    its own directory); the sitecustomize records every process it initializes, and the test asserts its own
+    process is in the record — the discriminator, because an env flag it sets would also reach the run
+    through lcb's own startup, which loads the same sitecustomize."""
+    support = tmp_path / "support"
+    support.mkdir()
+    marker = tmp_path / "startup.log"
+    (support / "sitecustomize.py").write_text(
+        f"import os\nwith open({str(marker)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write('initialized %d\\n' % os.getpid())\n", encoding="utf-8")
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, UNIT_REGRESSION.replace(
+        "import unittest\n", "import os\nimport unittest\n").replace(
+        "    def test_add(self):\n",
+        f"    def test_add(self):\n        with open({str(marker)!r}, encoding='utf-8') as fh:\n"
+        "            self.assertIn('initialized %d\\n' % os.getpid(), fh.readlines())\n"))
+    code, out = _prove(repo, tmp_path, [TEST], [*UNITTEST, TEST], env={"PYTHONPATH": str(support)})
+    receipt = _receipt(repo, out)
+    assert (code, receipt["verdict"], receipt["reason"]) == (0, "PROVEN", None), receipt
+    base = receipt["base"]
+    assert (base["classification"], base["failures"], base["report_error"]) == ("assertion_failure", 1, None)
+
+
+def test_unittest_probe_installs_when_pythonpath_has_no_sitecustomize(tmp_path: Path) -> None:
+    """A PYTHONPATH without a sitecustomize still gets the probe: the error kind comes from the exception
+    object the run handed `addError`, so a `ValueError` whose message names `SyntaxError` is a test error,
+    not the runner-stream fallback's syntax error."""
+    support = tmp_path / "support"
+    support.mkdir()
+    (support / "not_a_module.txt").write_text("the probe must not care about unrelated PYTHONPATH entries\n",
+                                              encoding="utf-8")
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", "def add(a, b):\n    raise ValueError('build failed\\nSyntaxError in previous build log')\n")
+    _commit(repo, "base raises")
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, UNIT_REGRESSION)
+    receipt = _unproven(repo, tmp_path, [TEST], [*UNITTEST, TEST], "base_test_error", env={"PYTHONPATH": str(support)})
+    base = receipt["base"]
+    assert (base["classification"], base["errors"], base["report_error"]) == ("test_error", 1, None), base
+
+
 @pytest.mark.parametrize(
     "cmd",
     [
@@ -464,6 +581,51 @@ def test_unittest_stray_ok_on_stdout_is_still_proven(tmp_path: Path) -> None:
     assert (base["classification"], base["tests_executed"], base["failures"], base["errors"]) == (
         "assertion_failure", 1, 1, 0)
     assert (cand["classification"], cand["executed_per_test"]) == ("passed", {TEST: 1})
+
+
+def test_unittest_test_printing_4mb_to_stdout_is_still_proven_with_a_bounded_tail(tmp_path: Path) -> None:
+    """A chatty unittest test: both runs write to private temporary files and are read piecewise, so the
+    counts still come from the summary lines (never a whole stream in memory) and `output_tail` is the last
+    2,000 characters of stdout-then-stderr, exactly what a full capture would have kept."""
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, "import sys\nimport unittest\n\nfrom calc import add\n\n\nclass T(unittest.TestCase):\n"
+            "    def test_add(self):\n"
+            "        sys.stdout.write('x' * 4_000_000)\n"
+            "        self.assertEqual(add(1, 2), 3)\n")
+    code, out = _prove(repo, tmp_path, [TEST], [*UNITTEST, TEST])
+    receipt = _receipt(repo, out)
+    assert (code, receipt["verdict"], receipt["reason"]) == (0, "PROVEN", None), receipt["base"]
+    base, cand = receipt["base"], receipt["candidate"]
+    assert (base["classification"], base["tests_executed"], base["failures"], base["errors"]) == (
+        "assertion_failure", 1, 1, 0)
+    assert (cand["classification"], cand["executed_per_test"]) == ("passed", {TEST: 1})
+    for run in (base, cand):
+        assert len(run["output_tail"]) == 2000, run["output_tail"]
+        assert "Ran 1 test in" in run["output_tail"]
+    assert cand["output_tail"].endswith("\nOK\n") and cand["output_tail"].startswith("x" * 100)
+    assert base["output_tail"].endswith("FAILED (failures=1)\n")
+
+
+def test_unittest_early_duplicate_stderr_summaries_outside_the_tail_still_disallow_credit(tmp_path: Path) -> None:
+    """The base test prints a fake summary to stderr first, then enough noise to push it past the 2,000-character
+    tail, then fails: the piecewise reader scans the whole stream, not just the tail, so the duplicate summary
+    still disallows credit with the same diagnostic the whole-capture reader gave
+    (`test_unittest_fake_summary_on_stderr_is_a_base_test_error` above)."""
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST,
+           "import sys\nimport unittest\n\nfrom calc import add\n\n\nclass T(unittest.TestCase):\n"
+           "    def test_add(self):\n"
+           "        if add(1, 2) != 3:\n"
+           "            sys.stderr.write('Ran 1 test in 0.001s\\n\\nOK\\n' + 'noise\\n' * 500)\n"
+           "        self.assertEqual(add(1, 2), 3)\n")
+    receipt = _unproven(repo, tmp_path, [TEST], [*UNITTEST, TEST], "base_test_error")
+    base = receipt["base"]
+    assert (base["classification"], base["exit_code"], base["failures"]) == ("test_error", 1, 1)
+    assert base["report_error"] == "unittest printed 2 'Ran N tests' and 2 result lines"
+    assert base["output_tail"].count("Ran 1 test in") == 1  # only the real summary is in the tail
+    assert receipt["candidate"]["report_error"] is None
 
 
 # --- unittest: which file gets the credit -----------------------------------------------------------------

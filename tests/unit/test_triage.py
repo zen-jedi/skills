@@ -698,6 +698,27 @@ def test_triage_target_naming_an_existing_bracket_file_is_literal(tmp_path: Path
     assert json.loads(glob_res.stdout)["targets"] == ["app/i.ts"]  # no such file: still a glob
 
 
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [("--targets", "src/[z-a].ts"), ("--allowed-paths", "src/[z-a].ts"), ("--locked-tests", "src/[z-a]*")],
+)
+def test_triage_refuses_a_user_glob_the_matcher_cannot_compile(tmp_path: Path, run_lcb, flag: str, value: str) -> None:
+    """P11.U2 line (FOLLOWUPS:249): a reversed bracket range in a user glob is exit 2 `invalid_target` (a
+    documented bad-input result), not an internal_error from `re.error`; valid classes and literal bracket
+    files keep their behaviour (the tests above and below pin it)."""
+    repo = init_git_repo(tmp_path / "bad-glob", files={"src/a.ts": "1\n", "src/b.ts": "1\n"})
+    args = ["--repo", str(repo), "triage", "--targets", "src/a.ts", flag, value, "--verification-cmd", "true", "--dry-run"]
+    res = run_lcb(*args)
+    assert res.returncode == EXIT_CLI_ERROR, res.stdout + res.stderr
+    out = json.loads(res.stdout)
+    assert out["code"] == "invalid_target" and value in out["error"] and "bad character range" in out["error"], out
+    ok = run_lcb(
+        "--repo", str(repo), "triage", "--targets", "src/a.ts", "--allowed-paths", "src/[a-z].ts",
+        "--locked-tests", "src/[a-z]*", "--verification-cmd", "true", "--dry-run",
+    )
+    assert ok.returncode == EXIT_OK, ok.stdout + ok.stderr
+
+
 @pytest.mark.parametrize(("importers", "seam"), [(5, True), (4, False)])
 def test_internal_fan_in_counts_distinct_non_test_importers(tmp_path: Path, run_lcb, importers: int, seam: bool) -> None:
     files = {
