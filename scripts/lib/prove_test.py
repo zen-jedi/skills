@@ -29,6 +29,7 @@ against it.
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import os
 import re
@@ -71,6 +72,10 @@ from .shell_guard import _PYTHON_EXE_RE
 
 RECEIPT_REL = ".lcb/prove_receipt.json"
 SCHEMA_VERSION = "1.0"
+# How much of each captured runner stream is kept (characters, after newline normalisation): the receipt's
+# `output_tail` is the last this many characters of stdout-then-stderr, so the pytest lane keeps only the last
+# this many characters of each stream as it reads them, never a whole stream in memory.
+_OUTPUT_TAIL = 2000
 # unittest fallback only (no probe output: `python -I`/`-E`/`-S -m unittest` never loads the sitecustomize probe
 # below): an exception line of a traceback in its runner's stream (stderr), never a word in a message. With the
 # probe, both runners classify from the exception objects themselves.
@@ -563,6 +568,25 @@ def _run(cmd: list[str], root: Path, tree: str, tests: list[str], tmp: Path, sha
                            code="prove_snapshot_failed", details={"path": str(rundir.parent)})
 
 
+def _stream_tail(stream: Any, limit: int = _OUTPUT_TAIL, chunk: int = 8192) -> str:
+    """The last `limit` characters of `stream`'s bytes, decoded as UTF-8 with errors replaced and CRLF and lone
+    CR newlines normalised to LF (what `subprocess.run(text=True)` would have returned), read in fixed-size
+    chunks: only the tail is ever held, so a runner that prints without bound cannot grow this process's
+    memory. A CR at a chunk boundary is held back until the next chunk, so a CRLF split across chunks still
+    normalises to one LF; a multibyte character split across chunks is handled by the incremental decoder."""
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    tail, pending_cr = "", False
+    while True:
+        data = stream.read(chunk)
+        text = "\r" + decoder.decode(data, not data) if pending_cr else decoder.decode(data, not data)
+        pending_cr = bool(data) and text.endswith("\r")
+        if pending_cr:
+            text = text[:-1]
+        tail = (tail + text.replace("\r\n", "\n").replace("\r", "\n"))[-limit:]
+        if not data:
+            return tail
+
+
 def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path,
             shadowed: set[str]) -> dict[str, Any]:
     from .ci_guard import _pycache_argv
@@ -593,15 +617,27 @@ def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path
         argv = with_pytest_flags(cmd, [f"--junitxml={report}", "-o", "junit_family=xunit1", "--junit-prefix=",
                                        f"--rootdir={cwd}", "-p", "no:cacheprovider", "-p", module])
     try:
-        proc = subprocess.run(_pycache_argv(argv, str(rundir / "pycache")), cwd=str(cwd), env=env,
-                              capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        if pytest:
+            # Bounded capture (pytest lane only): the runner writes to private temporary files and only each
+            # stream's last _OUTPUT_TAIL characters, read in fixed-size chunks, are kept. The receipt's tail is
+            # still the last _OUTPUT_TAIL characters of stdout-then-stderr: each stream's tail is a true suffix,
+            # so their concatenation cut to _OUTPUT_TAIL is the same tail a full capture would have produced.
+            with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+                proc = subprocess.run(_pycache_argv(argv, str(rundir / "pycache")), cwd=str(cwd), env=env,
+                                      stdout=out, stderr=err, check=False)
+                out.seek(0)
+                err.seek(0)
+                output = _stream_tail(out) + _stream_tail(err)
+        else:
+            proc = subprocess.run(_pycache_argv(argv, str(rundir / "pycache")), cwd=str(cwd), env=env,
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+            output = (proc.stdout or "") + (proc.stderr or "")
     except FileNotFoundError as exc:
         raise LcbError(f"Test command not found: {cmd[0]}", EXIT_MISSING_BINARY, code="missing_binary",
                        details={"executable": cmd[0], "cmd": cmd}) from exc
-    output = (proc.stdout or "") + (proc.stderr or "")
     result: dict[str, Any] = {"exit_code": proc.returncode, "tests_executed": 0, "failures": 0, "errors": 0,
                               "failed_tests": [], "executed_per_test": dict.fromkeys(tests, 0),
-                              "report_error": None, "output_tail": output[-2000:], "_kinds": [], "_in_tests": 0}
+                              "report_error": None, "output_tail": output[-_OUTPUT_TAIL:], "_kinds": [], "_in_tests": 0}
     if pytest:
         probe = None
         try:
