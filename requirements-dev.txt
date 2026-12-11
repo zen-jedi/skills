@@ -5,3 +5,5 @@ pyyaml>=6
 ruff==0.17.6
 # Runs the real-uv tests in tests/unit/test_runners.py (they skip without it).
 uv==0.13.10
+# Runs the pytest-xdist worker tests in tests/unit/test_prove_test.py (they skip without it).
+pytest-xdist==3.8.0
