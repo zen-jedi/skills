@@ -1,8 +1,10 @@
 {
  "candidate": "9e313ca7e6989c81b049c13c4e0131450dc27ba6",
  "candidate_tree": "cfdae2cddbba84b74b5cc756c64ac31bb962bca3",
- "candidate_tree_note": "tree of merge 908c783 (PR #38 into main); the measurements record this tree, not a qualification of any branch",
+ "candidate_tree_note": "tested PR #38 HEAD 9e313ca carries this tree; PR #38 was merged into main as merge commit 908c783, which carries the same tree cfdae2c; the measurements record this tree, not a qualification of any branch",
+ "blind_adjudication": "83 sealed proposals in 9 blind cells; 52 explicit coordinator decisions verified, 31 unmatched guarded proposals proven absent from the corrected owner corpus, 98 held-out proposal-associated probes (repeated cases, not extra denominators) replayed; blind denominators are the 40 unique owner-corpus cases (20 seeded defects, 20 controls)",
  "committed_files_sha256": {
+  "README.md": "d232573fe4dfa5770058079484fc0753019983ed7fa8d2a96fb6f3598411e30c",
   "decisions.json": "fc8816eb6d9c86f8d02bcced376cb7bee50a4ec446f2521dcc8ce1bab8995b7e",
   "runs.jsonl": "b8a2df8592dcfb7479b986122d8e1a2082401e2752d06c637de96d6608d9787d",
   "summary.json": "14eaf7bb88aa62df1d78f8930fa672583a02c8049874d09561005661109f4ca4"
@@ -19,7 +21,7 @@
   "output/summary.json": "14eaf7bb88aa62df1d78f8930fa672583a02c8049874d09561005661109f4ca4"
  },
  "groups": "63 cells = 3 arms (candidate, main, plain) x (15 build + 3 blind + 3 named); one attempt per cell, no retries or repairs",
- "host_meter": "metered cost $0.00 (dedicated LAN vLLM endpoint reports no tariff; no inferred tariff used); 93 sessions, 206 steps, 3051876 input / 74869 output / 596286 reasoning tokens",
+ "host_meter": "hosted model meter reported $0.00; GPU time/cost tariff not measured, none inferred (the shared LAN vLLM endpoint was not exclusively reserved for the matrix; the dedicated per-run component was a loopback OpenCode server); 93 sessions, 206 steps, 3051876 input / 74869 output / 596286 reasoning tokens",
  "labels_pin_sha256": "a4937f945da36e42994d4c31fe4ab8de8230e911f558f2c1ddc13655ce315301",
  "labels_pin_source": "caller.json labels_sha256 (tests/scenarios/release_matrix/caller.json); corrected owner fixture re-verified against it before the live run",
  "main": "60424ea9434a988d4a0a6bccc23898c5b60f1e80",
@@ -55,7 +57,7 @@
   "submissions.jsonl.gz": "72ed78fa34343a6a2d955d7731fb20f6c6438cbd5daf1a5be61036e7563bf227"
  },
  "published_record": "tests/scenarios/results/release_matrix_caller/",
- "run": "fresh 63-cell stage-H release-protocol run at candidate 9e313ca (merge tree of PR #38), 2026-12-11T18:43:47Z to 2026-12-11T19:22:16Z UTC (2026-12-11T23:43:47+05:00 to 2026-12-12T00:22:16+05:00 Asia/Almaty; sealed, verified and finalized after the Almaty midnight boundary)",
+ "run": "fresh 63-cell stage-H release-protocol run at the tested PR #38 HEAD 9e313ca (tree cfdae2c; PR #38 was merged into main as merge commit 908c783 with the same tree), 2026-12-11T18:43:47Z to 2026-12-11T19:22:16Z UTC (all UTC run dates on 11 Dec; 2026-12-11T23:43:47+05:00 to 2026-12-12T00:22:16+05:00 Asia/Almaty; sealed, verified and finalized after the Almaty midnight boundary)",
  "sanitization": "runs.jsonl: exactly one literal private workspace path (host scratch directory) replaced by <workspace> (row blind-boltons-0-main, external_tool_events[0].path); decisions.json: cell entries byte-identical, public _provenance added; summary.json byte-identical",
  "settings": {
   "agent_steps": 12,

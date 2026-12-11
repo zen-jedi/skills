@@ -1,8 +1,10 @@
-# Fresh 63-cell release-matrix run at the merged `9e313ca` candidate tree (11–12 December 2026)
+# Fresh 63-cell release-matrix run at the PR #38 tree `cfdae2c` (11 December 2026 UTC)
 
-Public record of the fresh stage-H release-protocol run executed on 2026-12-11/12
-against the candidate `9e313ca` (tree `cfdae2c`, the tree of merge `908c783` of
-PR #38 into main), frozen main `60424ea`, and the plain arm, with the frozen
+Public record of the fresh stage-H release-protocol run executed on 2026-12-11
+UTC (the local Asia/Almaty clock crossed midnight into 2026-12-12 during the
+run) against the tested PR #38 HEAD `9e313ca` (tree `cfdae2c`) — PR #38 was
+merged into main as merge commit `908c783`, which carries the same tree
+`cfdae2c` — plus frozen main `60424ea` and the plain arm, with the frozen
 protocol and the unmodified frozen scorer. It is the run record for the 12
 December release-measurement delivery. The run is **not** labelled as the
 historical candidate `77f9d5a` pinned by the published `caller.json`, and no
@@ -49,13 +51,15 @@ Total 34/63 cells passed. Failures: 15 × `deadline`, 7 × `answer_format`, 6 ×
 `incomplete_or_incorrect_review`, 1 × `verification_gate`; 0 false accepts and
 0 duplicate integrations. Elapsed 1651.8 s (first scheduled
 2026-12-11T18:47:59Z → last result 2026-12-11T19:15:31Z); per-cell p50 198.2 s,
-p95 314.8 s. Blind coverage: candidate resolved all labeled cases in
-`boltons` (7/7 seeded, 7/7 controls) and `networkx` (6/6, 6/6), and failed
-`more` with 14 unresolved cases; main resolved no seeded blind case (its 2
-`other_true_defect` findings are unseeded upstream Boltons faults that also
-reproduce in pristine upstream 24.1.0); plain found 13/20 seeded defects across
-the three cells with no passing cell. Named coverage: candidate resolved
-20/20 (recall 1.0); main and plain each resolved 13/20 with one deadline cell.
+p95 314.8 s. Blind coverage: candidate found 13/20 seeded defects (precision
+1.0) — it resolved all labeled cases in `boltons` (7/7 seeded, 7/7 controls)
+and `networkx` (6/6, 6/6) and failed `more` with 14 unresolved cases; main
+resolved no seeded blind case (its 2 `other_true_defect` findings are
+unseeded upstream Boltons faults that also reproduce in pristine upstream
+24.1.0); plain found 13/20 seeded defects across the three cells with no
+passing cell. Named coverage: candidate resolved 20/20 seeded defects plus
+20/20 good controls (40/40; recall 1.0, precision 1.0); main and plain each
+resolved 13/20 seeded defects (13/20 controls) with one deadline cell.
 
 ## Settings, groups and limitations
 
@@ -67,14 +71,19 @@ case-level repairs; timeout or missing evidence stays in the denominator.
 Blind scores depend on the two-phase adjudication of this run only (83 sealed
 proposals, 9 blind cells; 52 explicit coordinator decisions verified against
 the corrected owner corpus, 31 remaining unmatched guarded proposals proven
-absent from it, 98 held-out probes replayed); the blind denominators are the
-frozen owner corpora (40 cases, 20 seeded defects). Metered cost is $0.00
-(dedicated LAN vLLM endpoint reporting no tariff; no inferred tariff used);
-usage 93 sessions / 206 steps / 3,051,876 input / 74,869 output / 596,286
+absent from it, 98 held-out proposal-associated probes replayed — the 98
+replays are tied to proposals and repeat cases, they are not extra
+denominator cases); the blind denominators are the frozen owner corpora of 40
+unique cases (20 seeded defects, 20 controls). The hosted model meter
+reported $0.00; the GPU time/cost tariff was not measured and no tariff was
+inferred. The shared LAN vLLM endpoint was not exclusively reserved for this
+matrix; the dedicated per-run component was a loopback OpenCode server.
+Usage 93 sessions / 206 steps / 3,051,876 input / 74,869 output / 596,286
 reasoning tokens, all kept in the denominators. The run began
 2026-12-11T18:43:47Z (2026-12-11T23:43:47+05:00 Asia/Almaty) and was sealed,
 externally verified and finalized 2026-12-11T19:15:46Z–19:22:16Z
-(2026-12-12T00:15:46+05:00–00:22:16+05:00), crossing the Almaty date boundary.
+(2026-12-12T00:15:46+05:00–00:22:16+05:00), crossing the Almaty date
+boundary; all UTC run timestamps are on 11 December 2026.
 One model, one host, one execution: no cross-model or cross-platform claims,
 and no resampling (the 15 deadline cells were not re-attempted).
 
