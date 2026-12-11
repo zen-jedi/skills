@@ -221,6 +221,21 @@ def _legacy_glob_regex(pattern: str) -> re.Pattern[str] | None:
             return None
 
 
+def _glob_syntax_problem(pattern: str) -> str | None:
+    """Why `pattern` cannot compile as a glob (a reversed bracket range such as `[z-a]`), or None.
+
+    The shared boundary check for a user-supplied glob: `policy.validate_policy`, `scope_rules.validate_scope`
+    and triage's own target / allowed-path / locked-test inputs refuse it here with an exact code, so no
+    later `_matches_glob` call dies on a runtime `re.error` that denies the whole call unstructured. Only a
+    pattern the matcher cannot compile is refused; valid classes, wildcards and literals are untouched.
+    """
+    try:
+        _glob_to_regex(pattern)
+    except re.error as exc:
+        return str(exc)
+    return None
+
+
 def _matches_glob(relpath: str, pattern: str) -> bool:
     norm_path = _normalize_rel(relpath)
     norm_pat = _normalize_rel(pattern)
@@ -390,10 +405,18 @@ def _resolve_targets(
     for raw in raw_targets:
         has_glob = any(ch in raw for ch in "*?[") and _normalize_rel(raw) not in repo_file_set
         if has_glob:
+            norm_pat = _normalize_rel(raw)
+            problem = _glob_syntax_problem(norm_pat)
+            if problem is not None:
+                raise LcbError(
+                    f"Target glob {raw!r} is not a valid glob: {problem}",
+                    EXIT_CLI_ERROR,
+                    code="invalid_target",
+                    details={"target": raw, "problem": problem},
+                )
             prefix = raw.split("*", 1)[0].split("?", 1)[0].split("[", 1)[0].rstrip("/\\")
             if prefix:
                 realpath_in_repo(root, prefix)
-            norm_pat = _normalize_rel(raw)
             matches = [f for f in repo_files if _matches_glob(f, norm_pat)]
             if not matches:
                 raise LcbError(
@@ -1994,6 +2017,14 @@ def _handle_triage(args: argparse.Namespace) -> int:
 
     locked_tests = [_normalize_rel(p) for p in (carried["locked_tests"] or []) if _normalize_rel(p)]
     for lt in locked_tests:
+        problem = _glob_syntax_problem(lt)
+        if problem is not None:
+            raise LcbError(
+                f"Locked-test glob {lt!r} is not a valid glob: {problem}",
+                EXIT_CLI_ERROR,
+                code="invalid_target",
+                details={"target": lt, "problem": problem},
+            )
         prefix = lt.split("*", 1)[0].split("?", 1)[0].split("[", 1)[0].rstrip("/")
         if prefix:
             realpath_in_repo(root, prefix)
@@ -2097,6 +2128,14 @@ def _handle_triage(args: argparse.Namespace) -> int:
             norm_pat = _normalize_rel(pat)
             if not norm_pat:
                 continue
+            problem = _glob_syntax_problem(norm_pat)
+            if problem is not None:
+                raise LcbError(
+                    f"--allowed-paths value {pat!r} is not a valid glob: {problem}",
+                    EXIT_CLI_ERROR,
+                    code="invalid_target",
+                    details={"target": pat, "problem": problem},
+                )
             prefix = norm_pat.split("*", 1)[0].split("?", 1)[0].split("[", 1)[0].rstrip("/")
             if prefix:
                 realpath_in_repo(root, prefix)

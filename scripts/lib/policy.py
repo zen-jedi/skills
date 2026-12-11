@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .git_ops import EXIT_CLI_ERROR, EXIT_POLICY_FAIL, LcbError, run_git
-from .triage import _matches_glob, _normalize_rel
+from .triage import _glob_syntax_problem, _matches_glob, _normalize_rel
 
 POLICY_PATH = ".lcb-policy.json"
 POLICY_SCHEMA_VERSION = "1.0"
@@ -29,7 +29,12 @@ def _invalid(message: str, ref: str) -> LcbError:
 
 
 def validate_policy(data: Any, ref: str = "?") -> dict[str, Any]:
-    """Stdlib mirror of `schemas/policy.schema.json`. Returns the policy or raises `invalid_policy`."""
+    """Stdlib mirror of `schemas/policy.schema.json`. Returns the policy or raises `invalid_policy`.
+
+    Beyond the schema, `protected_paths` and `locked_tests` must compile as triage globs: a pattern the
+    matcher cannot compile (a reversed bracket range such as `[z-a]`) is refused here, at load, with an
+    exact code instead of a runtime `re.error` on every later match.
+    """
     if not isinstance(data, dict):
         raise _invalid("expected a JSON object", ref)
     missing = [k for k in ("schema_version", *_ARGV_LIST_KEYS, *_STR_LIST_KEYS) if k not in data]
@@ -50,6 +55,11 @@ def validate_policy(data: Any, ref: str = "?") -> dict[str, Any]:
         val = data[key]
         if not isinstance(val, list) or not all(isinstance(s, str) and s for s in val):
             raise _invalid(f"{key} must be a list of non-empty strings", ref)
+    for key in ("protected_paths", "locked_tests"):
+        for pattern in data[key]:
+            problem = _glob_syntax_problem(pattern)
+            if problem is not None:
+                raise _invalid(f"{key} pattern {pattern!r} is not a valid glob ({problem})", ref)
     return data
 
 

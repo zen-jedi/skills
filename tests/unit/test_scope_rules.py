@@ -68,6 +68,30 @@ def test_validate_scope_accepts_every_schema_lane_and_a_zero_cap() -> None:
     assert "allowed_paths" in caught.value.details["missing"]
 
 
+def test_validate_scope_refuses_a_glob_the_matcher_cannot_compile() -> None:
+    """P11.U2 line (FOLLOWUPS:249): a reversed bracket range in allowed_paths or locked_test_paths is exit 2
+    `invalid_scope` at load, not a runtime `re.error` that denies every guard call; valid bracket globs pass."""
+    for field in ("allowed_paths", "locked_test_paths"):
+        with pytest.raises(LcbError) as caught:
+            validate_scope(_scope(**{field: ["src/[z-a].ts"]}))
+        assert (caught.value.exit_code, caught.value.code) == (EXIT_CLI_ERROR, "invalid_scope")
+        assert caught.value.details == {"field": field, "pattern": "src/[z-a].ts"}, caught.value.details
+    ok = _scope(allowed_paths=["app/[id]/**", "src/[...slug].ts"], locked_test_paths=["tests/[a-z]*.py"])
+    assert validate_scope(ok)["lane"] == "direct"
+
+
+def test_guard_refuses_a_scope_whose_globs_cannot_compile(tmp_path: Path, run_lcb) -> None:
+    """A scope holding a reversed bracket range never reaches matching: guard refuses it at load."""
+    repo = init_git_repo(tmp_path / "repo", files=FILES)
+    scope = _scope(allowed_paths=["src/[z-a].ts"])
+    (repo / ".lcb").mkdir()
+    (repo / ".lcb" / "scope.json").write_text(json.dumps(scope), encoding="utf-8")
+    res = run_lcb("--repo", str(repo), "guard")
+    assert res.returncode == EXIT_CLI_ERROR, res.stdout + res.stderr
+    out = json.loads(res.stdout)
+    assert out["code"] == "invalid_scope" and "src/[z-a].ts" in out["error"], out
+
+
 @pytest.mark.parametrize(
     "receipt_cmd",
     [

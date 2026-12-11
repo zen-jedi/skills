@@ -98,6 +98,7 @@ from .triage import (
     RELEASABLE_LANES,
     SCOPE_REL,
     _dirty_status_paths,
+    _glob_syntax_problem,
     _is_lcb_path,
     _matches_glob,
     _normalize_rel,
@@ -456,6 +457,14 @@ def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
             norm = _normalize_rel(raw)
             if not norm:
                 continue
+            problem = _glob_syntax_problem(norm)
+            if problem is not None:
+                raise LcbError(
+                    f"--paths value {raw!r} is not a valid glob: {problem}",
+                    EXIT_CLI_ERROR,
+                    code="invalid_target",
+                    details={"target": raw, "problem": problem},
+                )
             prefix = norm.split("*", 1)[0].split("?", 1)[0].split("[", 1)[0].rstrip("/")
             if prefix:
                 realpath_in_repo(root, prefix)

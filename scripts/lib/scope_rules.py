@@ -47,7 +47,14 @@ def _invalid(message: str, **details: Any) -> LcbError:
 
 
 def validate_scope(scope: dict[str, Any]) -> dict[str, Any]:
-    """Return `scope` when guard can enforce it, else raise exit 2 `invalid_scope`."""
+    """Return `scope` when guard can enforce it, else raise exit 2 `invalid_scope`.
+
+    Enforceable includes compilable globs: an `allowed_paths` or `locked_test_paths` pattern the matcher
+    cannot compile (a reversed bracket range such as `[z-a]`) is refused here, at load, instead of a
+    runtime `re.error` on every later match.
+    """
+    from .triage import _glob_syntax_problem  # local import: triage imports this module
+
     missing = [k for k in REQUIRED_SCOPE_KEYS if k not in scope]
     if missing:
         raise LcbError(
@@ -58,6 +65,15 @@ def validate_scope(scope: dict[str, Any]) -> dict[str, Any]:
         )
     if not isinstance(scope["allowed_paths"], list) or not isinstance(scope["locked_test_paths"], list):
         raise _invalid("allowed_paths and locked_test_paths must be lists")
+    for field in ("allowed_paths", "locked_test_paths"):
+        for pattern in scope[field]:
+            problem = _glob_syntax_problem(str(pattern))
+            if problem is not None:
+                raise _invalid(
+                    f"{field} pattern {pattern!r} is not a valid glob ({problem})",
+                    field=field,
+                    pattern=str(pattern),
+                )
     cap = scope["max_nontest_files"]
     if not isinstance(cap, int) or isinstance(cap, bool):
         raise _invalid("max_nontest_files must be an integer", field="max_nontest_files")
