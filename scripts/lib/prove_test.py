@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import dataclasses
+import io
 import json
 import os
 import re
@@ -83,7 +85,7 @@ _IMPORT_RE = re.compile(r"^(?:ImportError|ModuleNotFoundError)\b", re.MULTILINE)
 _SYNTAX_RE = re.compile(r"^(?:SyntaxError|IndentationError|TabError)\b", re.MULTILINE)
 # unittest's result line: "OK", "OK (skipped=1)", "FAILED (failures=1, errors=2)", "NO TESTS RAN".
 _UNITTEST_RESULT_RE = re.compile(r"^(OK|FAILED|NO TESTS RAN)(?: \(([^)\n]*)\))?\s*$", re.MULTILINE)
-_UNITTEST_RAN_RE = re.compile(r"^Ran \d+ tests? in \d+(?:\.\d+)?s\s*$", re.MULTILINE)
+_UNITTEST_RAN_RE = re.compile(r"^Ran (\d+) tests? in \d+(?:\.\d+)?s\s*$", re.MULTILINE)
 _UNITTEST_VALUE_OPTS = ("-k", "--durations")
 # Git variables that would point a `git` the tests start at the repository instead of the snapshot.
 _GIT_LOCATION_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
@@ -585,6 +587,121 @@ def _stream_tail(stream: Any, limit: int = _OUTPUT_TAIL, chunk: int = 8192) -> s
         tail = (tail + text.replace("\r\n", "\n").replace("\r", "\n"))[-limit:]
         if not data:
             return tail
+
+
+# unittest's summary lines, read from a file-backed capture stream one fixed-size `readline` piece at a time:
+# a line longer than one piece is never held whole (only its first piece is, which is long enough for every
+# anchored exception prefix and every summary token — both sit at a line's start), so no runner output can grow
+# this process's memory. An ordinary long log line then simply never reaches the summary counts. A long line
+# that begins with a summary token could be a genuine one padded with unbounded trailing whitespace (both
+# regexes accept `\s*` to the end), which a piecewise read cannot verify, so it flags the stream `ambiguous`
+# instead of being credited or buffered. No real runner prints a count this wide; more digits are overflow, again
+# ambiguous rather than a number a forged line spells.
+_SUMMARY_LINE_PIECE = 8192
+_SUMMARY_TOKENS = ("Ran ", "OK", "FAILED", "NO TESTS RAN")
+_MAX_COUNT_DIGITS = 18
+_VERDICT_KEYS = ("skipped", "expected failures", "failures", "errors", "unexpected successes")
+
+
+@dataclasses.dataclass
+class _UnittestStreamStats:
+    """One captured stream's unittest summary lines, read piecewise. stdout and stderr are read separately
+    (each with its own stats); the caller combines them. `ambiguous` marks a summary-shaped line that could not
+    be verified whole, or a count too wide to be one, so nothing from this stream may be credited."""
+
+    ran_lines: int = 0
+    ran_min: int | None = None  # the smallest "Ran N tests" count; None when no Ran line was credited
+    verdict_lines: int = 0
+    first_verdict: str | None = None
+    skipped: int = 0
+    expected_failures: int = 0
+    failures: int = 0
+    errors: int = 0
+    unexpected_successes: int = 0
+    import_error: bool = False  # a line truly anchored "ImportError"/"ModuleNotFoundError", never a word in one
+    syntax_error: bool = False
+    ambiguous: bool = False
+
+
+def _count_digits(digits: str) -> int | None:
+    """The integer a summary line's count spells, or None when it is too wide to be a real count (a forged
+    line can spell thousands of digits, so it is ambiguous overflow, never a number to credit)."""
+    return int(digits) if len(digits) <= _MAX_COUNT_DIGITS else None
+
+
+def _mark_exception_prefixes(stats: _UnittestStreamStats, line: str) -> None:
+    if _IMPORT_RE.search(line):
+        stats.import_error = True
+    if _SYNTAX_RE.search(line):
+        stats.syntax_error = True
+
+
+def _summary_line(stats: _UnittestStreamStats, line: str) -> None:
+    """Fold one complete, held line into `stats`, reusing the runner's own summary grammar (no new one)."""
+    _mark_exception_prefixes(stats, line)
+    ran = _UNITTEST_RAN_RE.match(line)
+    if ran is not None:
+        count = _count_digits(ran.group(1))
+        if count is None:
+            stats.ambiguous = True
+        else:
+            stats.ran_lines += 1
+            stats.ran_min = count if stats.ran_min is None else min(stats.ran_min, count)
+    verdict = _UNITTEST_RESULT_RE.match(line)
+    if verdict is None:
+        return
+    stats.verdict_lines += 1
+    if stats.first_verdict is None:
+        stats.first_verdict = verdict.group(1)
+    for part in (verdict.group(2) or "").split(","):
+        key, _, val = part.strip().partition("=")
+        if key not in _VERDICT_KEYS or not val.isdigit():
+            continue
+        count = _count_digits(val)
+        if count is None:
+            stats.ambiguous = True
+        elif key == "skipped":
+            stats.skipped = max(stats.skipped, count)
+        elif key == "expected failures":
+            stats.expected_failures = max(stats.expected_failures, count)
+        elif key == "failures":
+            stats.failures = max(stats.failures, count)
+        elif key == "errors":
+            stats.errors = max(stats.errors, count)
+        else:
+            stats.unexpected_successes = max(stats.unexpected_successes, count)
+
+
+def _unittest_stream_stats(stream: Any) -> _UnittestStreamStats:
+    """Read a captured runner stream (a binary file positioned at its start) as UTF-8 text with undecodable
+    bytes replaced and CRLF and lone CR normalised to LF, one `readline` piece at a time (the same decoding
+    `subprocess.run(text=True)` would have returned), and fold each line into `_UnittestStreamStats`.
+
+    A line longer than one piece is never held whole: its first piece is kept — enough for the anchored
+    exception prefixes and every summary token — and the rest is drained without being retained, so a runner
+    that prints without bound cannot grow this process's memory. Only when such a line begins with a summary
+    token does it matter at all: it is flagged `ambiguous` and never credited; every other long line is an
+    ordinary log line and simply never reaches the summary counts."""
+    stats = _UnittestStreamStats()
+    text = io.TextIOWrapper(stream, encoding="utf-8", errors="replace", newline=None)
+    try:
+        while True:
+            piece = text.readline(_SUMMARY_LINE_PIECE)
+            if not piece:
+                break
+            if len(piece) < _SUMMARY_LINE_PIECE or piece.endswith("\n"):
+                _summary_line(stats, piece[:-1] if piece.endswith("\n") else piece)
+                continue
+            _mark_exception_prefixes(stats, piece)
+            if piece.startswith(_SUMMARY_TOKENS):
+                stats.ambiguous = True
+            while True:  # drain the rest of the long line, piece by piece, without retaining it
+                rest = text.readline(_SUMMARY_LINE_PIECE)
+                if not rest or len(rest) < _SUMMARY_LINE_PIECE or rest.endswith("\n"):
+                    break
+    finally:
+        text.detach()  # the caller owns the underlying file
+    return stats
 
 
 def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path,
