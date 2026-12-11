@@ -16,9 +16,12 @@ and a program that resolves inside the repository is refused (`unsupported_test_
 pytest counts come from an lcb-owned JUnit report whose naming flags lcb forces after the command's own options
 (as `verify` does); which node ran, which failed and how comes from a probe plugin with a per-run module name
 and nonce, so a test that rewrites its JUnit `file`, `classname` or `name` cannot move a failure into a named
-file. unittest is read from its summary lines (best-effort, fail-closed) and credited to a `--test` file only when
-every target the command names is that one file and no package or extension module in a snapshot shadows its
-module name.
+file. unittest counts are read from its summary lines (best-effort, fail-closed) and credited to a `--test` file
+only when every target the command names is that one file and no package or extension module in a snapshot
+shadows its module name; each reported error's kind comes from a nonce-guarded `sitecustomize` probe that
+records the exception class `TestResult.addError` was handed (the same exception-object rule as pytest), and a
+run that cannot load it (`-I`/`-E`/`-S` ignore `PYTHONPATH` or skip `site`) falls back to its runner stream's
+traceback exception lines, as before the probe.
 Code under test runs in-process with the runner and can still imitate either; the proof is not tamper-proof
 against it.
 """
@@ -68,8 +71,9 @@ from .shell_guard import _PYTHON_EXE_RE
 
 RECEIPT_REL = ".lcb/prove_receipt.json"
 SCHEMA_VERSION = "1.0"
-# unittest only: an exception line of a traceback in its runner's stream (stderr), never a word in a message.
-# pytest runs are classified from the exception objects themselves (the probe below).
+# unittest fallback only (no probe output: `python -I`/`-E`/`-S -m unittest` never loads the sitecustomize probe
+# below): an exception line of a traceback in its runner's stream (stderr), never a word in a message. With the
+# probe, both runners classify from the exception objects themselves.
 _IMPORT_RE = re.compile(r"^(?:ImportError|ModuleNotFoundError)\b", re.MULTILINE)
 _SYNTAX_RE = re.compile(r"^(?:SyntaxError|IndentationError|TabError)\b", re.MULTILINE)
 # unittest's result line: "OK", "OK (skipped=1)", "FAILED (failures=1, errors=2)", "NO TESTS RAN".
@@ -202,6 +206,57 @@ def pytest_sessionfinish(session):
             json.dump({"nonce": _NONCE, "tests": _tests, "collect_errors": _collect}, fh)
 '''
 
+# unittest's own probe: `site` imports `sitecustomize` from PYTHONPATH before the runner (or any test) runs, so
+# every error the result reports is classified from the exception object `TestResult.addError` was handed — an
+# ImportError subclass is "import", a SyntaxError subclass "syntax", anything else "" — the same rule as the
+# pytest probe, never a word in a message. A kind it cannot read is "unknown" (a test error, never the proof).
+# The nonce lives in the source and the output path is popped from the environment on import, so neither argv
+# nor the environment names them; a process the tests start inherits PYTHONPATH but sees no output path and
+# stays untouched. `python -I`/`-E -m unittest` ignores PYTHONPATH and `-S` skips `site` entirely, so those runs
+# write nothing and the caller falls back to the runner-stream classification (as before this probe).
+_UNITTEST_PROBE_SOURCE = '''"""lcb prove-test unittest probe: every reported error, classified by its own exception."""
+import atexit
+import json
+import os
+
+import unittest
+
+_NONCE = @NONCE@
+_OUT = os.environ.pop(@ENV@, "")
+_kinds = []
+_orig_add_error = unittest.TestResult.addError
+
+
+def _kind(err):
+    # The exception object decides, never a word in its (possibly multi-line) message.
+    try:
+        exc = err[1] if isinstance(err, tuple) and len(err) > 1 else None
+        if not isinstance(exc, BaseException):
+            return "unknown"
+    except Exception:
+        return "unknown"
+    if isinstance(exc, ImportError):
+        return "import"
+    if isinstance(exc, SyntaxError):
+        return "syntax"
+    return ""
+
+
+def _add_error(self, test, err):
+    _kinds.append(_kind(err))
+    return _orig_add_error(self, test, err)
+
+
+def _write():
+    with open(_OUT, "w", encoding="utf-8") as fh:
+        json.dump({"nonce": _NONCE, "kinds": _kinds}, fh)
+
+
+if _OUT:
+    unittest.TestResult.addError = _add_error
+    atexit.register(_write)
+'''
+
 
 def _snapshot_error(what: str, stderr: str) -> LcbError:
     return LcbError(
@@ -310,15 +365,14 @@ def _junit_counts(report: Path) -> tuple[int, int, int]:
     return executed, failures, errors
 
 
-def _read_probe(out: Path, nonce: str) -> dict[str, Any]:
+def _read_probe(out: Path, nonce: str, shape: dict[str, type]) -> dict[str, Any]:
     try:
         data = json.loads(out.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise JUnitReportError(f"lcb's prove-test probe left no usable output ({exc})") from exc
     if not isinstance(data, dict) or data.get("nonce") != nonce:
         raise JUnitReportError("lcb's prove-test probe output lacks this run's nonce (written by other code)")
-    tests, collect = data.get("tests"), data.get("collect_errors")
-    if not isinstance(tests, dict) or not isinstance(collect, list):
+    if any(not isinstance(data.get(key), typ) for key, typ in shape.items()):
         raise JUnitReportError("lcb's prove-test probe output is malformed")
     return data
 
@@ -432,13 +486,35 @@ def _shadowed_tests(tests: list[str], *trees: set[str]) -> set[str]:
     return out
 
 
+def _unittest_error_kind(probe: dict[str, Any] | None, stderr: str) -> str:
+    """`import_error`, `syntax_error` or `test_error` for a unittest run that reported errors.
+
+    The probe's record of each error's own exception class decides (an ImportError subclass is an import error,
+    a SyntaxError subclass a syntax error, anything else — including a kind the probe could not read — a test
+    error), so a real `ValueError` whose multi-line message has a line starting `SyntaxError` is a test error.
+    Without a usable probe the run falls back to its runner stream's traceback exception lines, as before the
+    probe; that path stays best-effort, and errors are UNPROVEN either way.
+    """
+    if probe is not None:
+        kinds = probe.get("kinds")
+        if isinstance(kinds, list):
+            if "import" in kinds:
+                return "import_error"
+            if "syntax" in kinds:
+                return "syntax_error"
+            return "test_error"
+    return "import_error" if _IMPORT_RE.search(stderr) else "syntax_error" if _SYNTAX_RE.search(stderr) else "test_error"
+
+
 def _unittest_result(result: dict[str, Any], cmd: list[str], stdout: str, stderr: str, tests: list[str],
-                     shadowed: set[str]) -> None:
+                     shadowed: set[str], probe: dict[str, Any] | None = None) -> None:
     """Fill `result` from unittest's summary lines on stderr (its runner's stream; a test's `print` goes to
     stdout). The run controls that output, so anything ambiguous (no summary, or more than one) fails closed.
-    unittest does not say which file ran what, so the run is credited to a `--test` file (its executed count
-    and failures) only when every target the command names is that one file and the file is what its module
-    name imports (`shadowed`); with two named files, neither is credited."""
+    `probe` (the sitecustomize record of every error's own exception class) decides an error's kind; without it
+    the traceback exception lines of the same stream do, as before. unittest does not say which file ran what,
+    so the run is credited to a `--test` file (its executed count and failures) only when every target the
+    command names is that one file and the file is what its module name imports (`shadowed`); with two named
+    files, neither is credited."""
     lines = _UNITTEST_RESULT_RE.findall(stderr)
     ran_lines = _UNITTEST_RAN_RE.findall(stderr)
     result["tests_executed"] = unittest_tests_ran(cmd, stdout, stderr) or 0
@@ -455,8 +531,7 @@ def _unittest_result(result: dict[str, Any], cmd: list[str], stdout: str, stderr
     elif lines[0][0] == "FAILED" and not (result["failures"] or result["errors"]):
         result["_kinds"].append("test_error")
     if result["errors"]:
-        result["_kinds"].append("import_error" if _IMPORT_RE.search(stderr) else
-                                "syntax_error" if _SYNTAX_RE.search(stderr) else "test_error")
+        result["_kinds"].append(_unittest_error_kind(probe, stderr))
     targets = _unittest_targets(cmd) or []
     mapped = {_unittest_target_file(t, tests) for t in targets}
     credited = next(iter(mapped)) if len(mapped) == 1 and None not in mapped else None
@@ -506,8 +581,14 @@ def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path
         module = _PROBE_PREFIX + secrets.token_hex(8)
         source = _PROBE_SOURCE.replace("@NONCE@", repr(nonce)).replace("@ENV@", repr(_PROBE_ENV))
         (rundir / "probe" / f"{module}.py").write_text(source, encoding="utf-8")
-        env[_PROBE_ENV] = str(probe_out)
-        env["PYTHONPATH"] = os.pathsep.join(p for p in (str(rundir / "probe"), env.get("PYTHONPATH")) if p)
+    else:
+        # unittest has no flags to append, so the probe rides on PYTHONPATH as sitecustomize.py; the snapshot's
+        # own root comes first on sys.path, so a sitecustomize.py there wins and the run simply has no probe.
+        source = _UNITTEST_PROBE_SOURCE.replace("@NONCE@", repr(nonce)).replace("@ENV@", repr(_PROBE_ENV))
+        (rundir / "probe" / "sitecustomize.py").write_text(source, encoding="utf-8")
+    env[_PROBE_ENV] = str(probe_out)
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(rundir / "probe"), env.get("PYTHONPATH")) if p)
+    if pytest:
         # After the command's own options and `addopts`, so neither can rename a case or drop the probe.
         argv = with_pytest_flags(cmd, [f"--junitxml={report}", "-o", "junit_family=xunit1", "--junit-prefix=",
                                        f"--rootdir={cwd}", "-p", "no:cacheprovider", "-p", module])
@@ -524,12 +605,18 @@ def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path
     if pytest:
         probe = None
         try:
-            probe = _read_probe(probe_out, nonce)
+            probe = _read_probe(probe_out, nonce, {"tests": dict, "collect_errors": list})
         except JUnitReportError as exc:
             result["report_error"] = str(exc)
         _pytest_result(result, report, probe, tests)
     else:
-        _unittest_result(result, cmd, proc.stdout or "", proc.stderr or "", tests, shadowed)
+        # No probe output (`-I`/`-E`/`-S` never load sitecustomize, `os._exit` skips atexit) is not a report
+        # error: the counts still come from the summary lines, and the error kind falls back to them.
+        try:
+            probe = _read_probe(probe_out, nonce, {"kinds": list})
+        except JUnitReportError:
+            probe = None
+        _unittest_result(result, cmd, proc.stdout or "", proc.stderr or "", tests, shadowed, probe)
     return result
 
 

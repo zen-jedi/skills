@@ -414,6 +414,77 @@ def test_unittest_error_whose_message_names_an_import_error_is_a_test_error(tmp_
     assert (base["classification"], base["exit_code"], base["failures"], base["errors"]) == ("test_error", 1, 0, 1)
 
 
+# unittest, like pytest since 45d742c, classifies from the exception objects: a multi-line ValueError message
+# whose second line starts with an error-type name was that error before the sitecustomize probe (FOLLOWUPS,
+# 2026-12-11 external review of the Phase 11 hotfixes).
+UNITTEST_MESSAGE_WORDS = ["ImportError", "IndentationError", "ModuleNotFoundError", "SyntaxError", "TabError"]
+
+
+@pytest.mark.parametrize("word", UNITTEST_MESSAGE_WORDS)
+def test_unittest_error_whose_message_names_an_error_type_is_a_test_error(tmp_path: Path, word: str) -> None:
+    """The sitecustomize probe reads the exception class `TestResult.addError` was handed, so a `ValueError`
+    whose message has a line `SyntaxError in previous build log` is a test error, not a syntax error."""
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", f"def add(a, b):\n    raise ValueError('build failed\\n{word} in previous build log')\n")
+    _commit(repo, "base raises")
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, UNIT_REGRESSION)
+    receipt = _unproven(repo, tmp_path, [TEST], [*UNITTEST, TEST], "base_test_error")
+    base = receipt["base"]
+    assert (base["classification"], base["exit_code"], base["failures"], base["errors"]) == ("test_error", 1, 0, 1)
+    assert base["report_error"] is None
+
+
+GENUINE_UNITTEST_ERRORS = {
+    # The test module's own import of the base code fails there (unittest's `_FailedTest` carries the original
+    # ImportError to `addError`), so the probe still sees a real import error.
+    "import_error_on_module_import": (
+        BUGGY, "import unittest\n\nfrom calc import mul\n\n\nclass T(unittest.TestCase):\n"
+        "    def test_mul(self):\n        self.assertEqual(mul(2, 3), 6)\n", "base_import_error"),
+    # A module the change adds, imported inside the test: ModuleNotFoundError in the call phase.
+    "module_not_found_in_call": (
+        BUGGY, "import unittest\n\n\nclass T(unittest.TestCase):\n"
+        "    def test_add(self):\n        from calc_new import add\n        self.assertEqual(add(1, 2), 3)\n", "base_import_error"),
+    # The base code does not compile, imported inside the test: a SyntaxError raised in the call phase.
+    "syntax_error_in_call": (
+        "def add(a, b) return a - b\n", "import unittest\n\n\nclass T(unittest.TestCase):\n"
+        "    def test_add(self):\n        from calc import add\n        self.assertEqual(add(1, 2), 3)\n", "base_syntax_error"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(GENUINE_UNITTEST_ERRORS))
+def test_genuine_unittest_import_and_syntax_errors_keep_their_reason(tmp_path: Path, case: str) -> None:
+    """Guards: through the probe, a real ImportError (module level or in the call) and a real SyntaxError
+    keep the reasons they had under the traceback-line classification."""
+    base_calc, source, reason = GENUINE_UNITTEST_ERRORS[case]
+    repo = _repo(tmp_path)
+    if base_calc != BUGGY:
+        _write(repo, "calc.py", base_calc)
+        _commit(repo, "base calc")
+    _write(repo, "calc.py", FIXED + "\n\ndef mul(a, b):\n    return a * b\n")
+    _write(repo, "calc_new.py", FIXED)
+    _write(repo, TEST, source)
+    receipt = _unproven(repo, tmp_path, [TEST], [*UNITTEST, TEST], reason)
+    base = receipt["base"]
+    assert (base["classification"], base["errors"], base["report_error"]) == (
+        reason.removeprefix("base_"), 1, None), base
+    assert receipt["candidate"]["classification"] == "passed"
+
+
+def test_unittest_run_that_cannot_load_the_probe_keeps_the_traceback_classification(tmp_path: Path) -> None:
+    """`-E` ignores PYTHONPATH, so the sitecustomize probe never loads; the run falls back to its runner
+    stream's traceback lines, as before the probe (best-effort: a message line naming an error type still
+    reads as one)."""
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", "def add(a, b):\n    raise ValueError('build failed\\nSyntaxError in previous build log')\n")
+    _commit(repo, "base raises")
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, UNIT_REGRESSION)
+    receipt = _unproven(repo, tmp_path, [TEST], [PY, "-E", "-m", "unittest", TEST], "base_syntax_error")
+    base = receipt["base"]
+    assert (base["classification"], base["errors"], base["report_error"]) == ("syntax_error", 1, None), base
+
+
 @pytest.mark.parametrize(
     "cmd",
     [
