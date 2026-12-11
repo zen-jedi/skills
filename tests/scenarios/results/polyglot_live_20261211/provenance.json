@@ -1,0 +1,70 @@
+{
+ "archive_note": "raw replies, packets, prompts and server records remain with the full audited archive outside this repository; the location is recorded only in the delivery scratch record, not in repository documents",
+ "arms": {
+  "candidate": "packed ba3442c2ac5b5f67db1ddd42ad23a89c6f044545 (bare pack)",
+  "main": "historical main 60424ea9434a988d4a0a6bccc23898c5b60f1e80",
+  "plain": "no LCB toolkit"
+ },
+ "committed_files_sha256": {
+  "machine-tally.tsv": "0c14ed51a158c488300f887ae03c37f5d3acf41f8fd30b0350934f9622409738"
+ },
+ "comparison": "mechanical component/line/status matching only (strict and normalized passes); no model-judging, no verdict issued",
+ "corpus": "frozen historic replay holdout: simplejson v3.20.1, upstream pin 390e63335794451ca9f712d26f6d229002db0a3c (public GitHub tag v3.20.1), 7 blinded snapshots: good, c1, c2, ctl-c, p1, p2, ctl-p",
+ "frozen_baseline": {
+  "frozen_inputs_digest": "32bc2ea71518a3b31c6cc45e14a745ab8170a33842d33583c76575abe8770fa5",
+  "note": "all frozen inputs matched the recorded digest and a full offline regeneration of the seven case trees reproduced the frozen outcome table byte-identically before any model sample",
+  "outcomes_sorted_tsv_sha256": "b13943057c9c19cf98f4f406f731617572797907dc73ccdd3a9e62564deb2439"
+ },
+ "matched_budget": {
+  "agent_steps": 12,
+  "cell_seconds": 300,
+  "cells": "7 snapshots x 3 arms = 21, one attempt per cell, n=1 per cell",
+  "harness": "OpenCode 2.4.3, per-cell Bubblewrap-isolated servers on private loopback ports",
+  "model": "vllm/glm-5.3, context 262144, output 32768",
+  "temperature": 0.7
+ },
+ "run": "supplementary mixed-language (polyglot) live check, 2026-12-11, machine-only comparison, no verdict",
+ "seeded_variant_recall": {
+  "candidate": "0/4",
+  "main": "4/4",
+  "plain": "4/4"
+ },
+ "unblinding_map": {
+  "1a875c85": "c2",
+  "25a9e2d3": "c1",
+  "4a1631d5": "ctl-c",
+  "4aa6a5a1": "p1",
+  "66cd6dac": "ctl-p",
+  "7bc27155": "good",
+  "ba1301fd": "p2"
+ },
+ "usage_totals_per_arm": {
+  "candidate": {
+   "answered": 7,
+   "assistant_steps": 7,
+   "cells": 7,
+   "input": 5035,
+   "output": 201,
+   "reasoning": 1004,
+   "wall_seconds": 187.2
+  },
+  "main": {
+   "answered": 7,
+   "assistant_steps": 84,
+   "cells": 7,
+   "input": 2249186,
+   "output": 20515,
+   "reasoning": 42223,
+   "wall_seconds": 1058.0
+  },
+  "plain": {
+   "answered": 7,
+   "assistant_steps": 84,
+   "cells": 7,
+   "input": 2078012,
+   "output": 20060,
+   "reasoning": 37044,
+   "wall_seconds": 896.4
+  }
+ }
+}

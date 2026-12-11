@@ -1,0 +1,24 @@
+{
+ "candidate": "ba3442c2ac5b5f67db1ddd42ad23a89c6f044545",
+ "candidate_tree": "03d868152673f548780ca7e178db2031a0ba9713",
+ "candidate_tree_note": "identical to the tree of merge 29ab9dc; the measurements record this historical tree, not a qualification of any later branch",
+ "committed_files_sha256": {
+  "decisions.json": "4ffbc2072e787ca99c65dd365c981f0ac6d071f678d7808b469cf4ad52915e6c",
+  "runs.jsonl": "e710004ed1d7421c7c41ca0dccf66606052709bbcb7e0597ef23a6a4a122f234",
+  "summary.json": "448c8a7d55979ea1df7f15dcfef9b78ad59a3bb42a126b21d660920edb3bfea8"
+ },
+ "decisions": "fresh adjudication of the current blind proposals; no historic decisions reused",
+ "frozen_protocol_sha256": "9ffa230282be3f36fb9394c520077855e02fcb16d6625be395aecf9c7fdc4ccf",
+ "frozen_scorer_sha256": "366e690b47829fe7f076488222e78edcf6bd844aa25a5cf983933a405e0b4f63",
+ "labels_pin_sha256": "a4937f945da36e42994d4c31fe4ab8de8230e911f558f2c1ddc13655ce315301",
+ "labels_pin_source": "caller.json labels_sha256 (tests/scenarios/release_matrix/caller.json); corrected owner fixture re-verified against it before the live run",
+ "main": "60424ea9434a988d4a0a6bccc23898c5b60f1e80",
+ "public_archive_extracts_note": "blind packet replay and nonsensitive final submission texts of the same run; held with the full audited archive outside this repository (location recorded only in the delivery scratch record, not in repository documents)",
+ "public_archive_extracts_sha256": {
+  "packets.jsonl.gz": "561557501a13e807663c4c5d8994d6383722f7a9d7901240f1d7f2af7e1fac77",
+  "submissions.jsonl.gz": "b12d9bccf3cfe612fb11fca1cef01605f38e47609494fb80216b5eebbbd42e95"
+ },
+ "published_record": "tests/scenarios/results/release_matrix_caller/",
+ "run": "fresh 63-cell stage-H release-protocol repetition at historical candidate ba3442c, 2026-12-11",
+ "superseded_published_candidate": "77f9d5aa077b9e4f10bb4dbca3a00ca53e882ea2"
+}
