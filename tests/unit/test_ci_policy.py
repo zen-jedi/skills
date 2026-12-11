@@ -11,6 +11,7 @@ from pathlib import Path
 import jsonschema
 import pytest
 
+from lib.ci_guard import _module_disables_collection
 from lib.guard import _static_tests
 from lib.junit import PROBE_ENV, JUnitReportError, case_is_test, read_probe, split_node_id, write_probe
 
@@ -572,6 +573,178 @@ def test_static_tests_lists_what_pytest_collects_by_default() -> None:
     }
     assert _static_tests("__test__ = False\ndef test_a(): pass\n") == set()
     assert _static_tests("def test_a(:\n") == set()
+
+
+def test_static_tests_skips_classes_that_inherit_a_constructor() -> None:
+    # pytest's `hasinit`/`hasnew` find a constructor inherited from a base class, so such a class
+    # is never collected, however deep the chain and whether it is `__init__` or `__new__`.
+    src = (
+        "class Base:\n"
+        "    def __init__(self, x): pass\n"
+        "class Mid(Base): pass\n"
+        "class TestModel(Mid):\n"
+        "    def test_user(self): pass\n"
+    )
+    assert _static_tests(src) == set()
+    src_new = (
+        "class Base:\n"
+        "    def __new__(cls): return super().__new__(cls)\n"
+        "class TestModel(Base):\n"
+        "    def test_user(self): pass\n"
+    )
+    assert _static_tests(src_new) == set()
+    # A same-module base without a constructor leaves the class collected (inherited test
+    # methods stay unlisted; the file keeps the one-executed-test floor).
+    assert _static_tests(
+        "class Base:\n    def helper(self): pass\n\nclass TestModel(Base):\n    def test_user(self): pass\n"
+    ) == {(("TestModel",), "test_user")}
+    # Whether a class whose base comes from another module is collected cannot be read without
+    # running that module, so its tests are not listed either way (no false `missing_tests`).
+    assert _static_tests(
+        "from helpers import Plain\n\nclass TestImported(Plain):\n    def test_user(self): pass\n"
+    ) == set()
+
+
+def test_static_tests_honors_annotated_test_false_and_the_last_binding() -> None:
+    # `__test__: bool = False` sets the attribute like a plain assignment (pytest skips the
+    # module or class); a later binding wins, and a bare annotation sets nothing.
+    assert _static_tests("__test__: bool = False\ndef test_a(): pass\n") == set()
+    assert _static_tests("__test__: bool\ndef test_a(): pass\n") == {((), "test_a")}
+    assert _static_tests("__test__ = False\n__test__ = True\ndef test_a(): pass\n") == {((), "test_a")}
+    assert _static_tests("__test__ = True\n__test__ = False\ndef test_a(): pass\n") == set()
+    assert _static_tests(
+        "class TestOff:\n    __test__: bool = False\n    def test_no(self): pass\n"
+    ) == set()
+    assert _static_tests(
+        "class TestOn:\n    __test__: bool = False\n    __test__ = True\n    def test_yes(self): pass\n"
+    ) == {(("TestOn",), "test_yes")}
+    # A star import after a falsy binding may rebind `__test__` (`__all__` can export it), so the
+    # module stays checked; before it, the falsy binding is the last one.
+    assert _static_tests("__test__ = False\nfrom helpers import *\n\ndef test_a(): pass\n") == {((), "test_a")}
+    assert _static_tests("from helpers import *\n\n__test__ = False\n\ndef test_a(): pass\n") == set()
+    # `from m import __test__` and a non-constant value leave the final value unreadable.
+    assert _static_tests("__test__ = False\nfrom helpers import __test__\n\ndef test_a(): pass\n") == {
+        ((), "test_a")
+    }
+    assert _static_tests("import os\n__test__ = False\n__test__ = bool(os)\ndef test_a(): pass\n") == {
+        ((), "test_a")
+    }
+
+
+def test_module_disables_collection_follows_the_last_binding() -> None:
+    assert _module_disables_collection("__test__: bool = False\ndef test_a(): pass\n")
+    assert _module_disables_collection("__test__ = False\n__test__ = True\ndef test_a(): pass\n") is False
+    # `del` removes the attribute, so pytest's default (collect) applies again.
+    assert _module_disables_collection("__test__ = False\ndel __test__\ndef test_a(): pass\n") is False
+    # Unparsable modules are never exempt (the file stays checked).
+    assert _module_disables_collection("def test_a(:\n") is False
+
+
+def test_static_tests_uses_unittests_test_prefix_for_testcase_classes() -> None:
+    # A `unittest.TestCase` subclass is collected with unittest's `test` prefix, whatever
+    # `python_functions` says; its `__init__` does not stop collection, `__test__ = False` does,
+    # and nothing nested inside it is collected (pytest's `UnitTestCase.collect` yields only
+    # `TestCaseFunction`s, never a nested collector).
+    src = (
+        "import unittest\n\n"
+        "class TestUserModel(unittest.TestCase):\n"
+        "    def check_name(self): pass\n"
+        "    def test_name(self): pass\n"
+        "    def testhelper(self): pass\n"
+        "    def _test_hidden(self): pass\n"
+    )
+    assert _static_tests(src, classes=("Test",), functions=("check",)) == {
+        (("TestUserModel",), "test_name"),
+        (("TestUserModel",), "testhelper"),
+    }
+    with_init = (
+        "import unittest\n\n"
+        "class TestWithInit(unittest.TestCase):\n"
+        "    def __init__(self, *a, **k): super().__init__(*a, **k)\n"
+        "    def test_runs(self): pass\n"
+    )
+    assert _static_tests(with_init, classes=("Test",), functions=("check",)) == {
+        (("TestWithInit",), "test_runs")
+    }
+    off = (
+        "import unittest\n\n"
+        "class TestOff(unittest.TestCase):\n"
+        "    __test__ = False\n"
+        "    def test_no(self): pass\n"
+    )
+    assert _static_tests(off, classes=("Test",), functions=("check",)) == set()
+    nested = (
+        "import unittest\n\n"
+        "class TestOuter(unittest.TestCase):\n"
+        "    class TestInner(unittest.TestCase):\n"
+        "        def test_inner(self): pass\n"
+        "    def test_outer(self): pass\n"
+    )
+    assert _static_tests(nested) == {(("TestOuter",), "test_outer")}
+    # A same-module base proving TestCase works without naming `unittest` again, and async
+    # methods count (unittest's TestLoader picks them up like plain ones).
+    derived = (
+        "import unittest\n\n"
+        "class Mixin(unittest.TestCase):\n"
+        "    pass\n\n"
+        "class TestDerived(Mixin):\n"
+        "    async def test_async(self): pass\n"
+    )
+    assert _static_tests(derived, classes=("Test",), functions=("check",)) == {
+        (("TestDerived",), "test_async")
+    }
+    # A TestCase class with no `test`-prefixed method collects nothing pytest reports, so
+    # nothing is listed (previously `check_name` was a false `missing_tests`).
+    only_check = (
+        "import unittest\n\n"
+        "class TestChecks(unittest.TestCase):\n"
+        "    def check_name(self): pass\n"
+    )
+    assert _static_tests(only_check, classes=("Test",), functions=("check",)) == set()
+
+
+def test_static_tests_matches_real_pytest_collection(tmp_path: Path) -> None:
+    """Oracle: `_static_tests` equals what a real pytest run collects from the same module."""
+    src = (
+        "import unittest\n"
+        "import pytest\n\n"
+        "def check_not_a_test(): pass\n"
+        "def test_module_fn(): pass\n"
+        "@pytest.fixture\ndef test_fixture(): pass\n"
+        "class Base:\n"
+        "    def __init__(self, x): pass\n"
+        "class TestInheritedInit(Base):\n"
+        "    def test_no(self): pass\n"
+        "class TestOff:\n"
+        "    __test__: bool = False\n"
+        "    def test_no(self): pass\n"
+        "class TestPlain:\n"
+        "    def test_yes(self): pass\n"
+        "    def check_no(self): pass\n"
+        "class TestUser(unittest.TestCase):\n"
+        "    def check_name(self): pass\n"
+        "    def test_name(self): pass\n"
+        "    def testhelper(self): pass\n"
+        "class TestWithInit(unittest.TestCase):\n"
+        "    def __init__(self, *a, **k): super().__init__(*a, **k)\n"
+        "    def test_runs(self): pass\n"
+    )
+    (tmp_path / "test_oracle.py").write_text(src, encoding="utf-8")
+    (tmp_path / "pytest.ini").write_text("[pytest]\npython_functions = check\n", encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider"],
+        cwd=str(tmp_path), env=env, capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    collected = set()
+    for line in proc.stdout.splitlines():
+        if line.startswith("test_") and "::" in line:
+            parsed = split_node_id(line)
+            assert parsed is not None and parsed[0] == "test_oracle.py", line
+            collected.add(parsed[1:])
+    assert _static_tests(src, functions=("check",)) == collected
 
 
 @pytest.mark.parametrize(

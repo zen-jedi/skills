@@ -216,20 +216,74 @@ def _is_fixture_def(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     return False
 
 
-def _sets_test_false(body: list[ast.stmt]) -> bool:
-    return any(
-        isinstance(stmt, ast.Assign)
-        and any(isinstance(t, ast.Name) and t.id == "__test__" for t in stmt.targets)
-        and isinstance(stmt.value, ast.Constant)
-        and not stmt.value.value
-        for stmt in body
-    )
+# Base classes pytest collects through `_pytest/unittest.py`, whatever `python_classes` says.
+_UNITTEST_BASES = ("TestCase", "IsolatedAsyncioTestCase")
+
+
+def _dotted_name(node: ast.expr) -> tuple[str, ...] | None:
+    """Dotted name of an `ast.Attribute`/`ast.Name` chain (`unittest.TestCase`), else None."""
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+        return tuple(reversed(parts))
+    return None
+
+
+def _unittest_roots(tree: ast.Module) -> set[str]:
+    """Local names a class can inherit `unittest.TestCase` through: `import unittest [as u]` gives
+    the root of a `u.TestCase` base, `from unittest[.case] import TestCase [as T]` the alias."""
+    names: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                if alias.name == "unittest" or alias.name.startswith("unittest."):
+                    names.add(alias.asname or alias.name)
+        elif isinstance(stmt, ast.ImportFrom) and (stmt.module or "").startswith("unittest"):
+            for alias in stmt.names:
+                if alias.name in _UNITTEST_BASES:
+                    names.add(alias.asname or alias.name)
+    return names
+
+
+def _collection_disabled(body: list[ast.stmt]) -> bool:
+    """True when the last `__test__` binding in a module or class body provably leaves it falsy.
+
+    pytest reads the attribute after the body ran, so the last binding wins: a plain or annotated
+    assignment of a falsy constant disables collection (a bare `__test__: bool` annotation sets no
+    attribute), a later truthy constant or `del __test__` re-enables it, and a binding whose final
+    value cannot be read statically (a non-constant assignment, or a star import / `from m import
+    __test__` that may rebind it later) keeps the file checked instead of exempting it.
+    """
+    disabled = False
+    for stmt in body:
+        if isinstance(stmt, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "__test__" for t in stmt.targets
+        ):
+            value: ast.expr | None = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "__test__":
+            value = stmt.value
+        else:
+            if isinstance(stmt, ast.Delete) and any(
+                isinstance(t, ast.Name) and t.id == "__test__" for t in stmt.targets
+            ):
+                disabled = False  # the attribute is gone, so pytest's default (collect) applies
+            elif isinstance(stmt, ast.ImportFrom) and any(
+                a.name in ("*", "__test__") for a in stmt.names
+            ):
+                disabled = False  # may rebind `__test__`; whether it does cannot be read statically
+            continue
+        if value is not None:
+            disabled = isinstance(value, ast.Constant) and not value.value
+    return disabled
 
 
 def _module_disables_collection(source: str) -> bool:
-    """True when the module sets `__test__ = False` at top level (pytest then collects nothing from it)."""
+    """True when the module provably leaves `__test__` falsy (pytest then collects nothing from it)."""
     try:
-        return _sets_test_false(ast.parse(source).body)
+        return _collection_disabled(ast.parse(source).body)
     except (SyntaxError, ValueError):
         return False
 
@@ -242,32 +296,93 @@ def _static_tests(
     """`(classes, function)` of the tests pytest collects from a module, read without running it.
 
     Top-level functions matching `functions` (`python_functions`, default `test`) and such methods defined
-    in classes matching `classes` (`python_classes`, default `Test`; nested too) that have no
-    `__init__`/`__new__`; fixtures and `__test__ = False` are skipped. Tests pytest finds another way
-    (unittest classes not named `Test*`, inherited methods, assignment, `if`/`try` blocks) are not
-    listed; a locked file with none listed still needs one executed test (`_locked_test_violations`).
+    in classes matching `classes` (`python_classes`, default `Test`; nested too); fixtures are skipped.
+    A class pytest provably does not collect is skipped like pytest skips it: one that inherits
+    `__init__`/`__new__` from a base class defined in the same module (pytest's `hasinit`/`hasnew`
+    find it), and one whose module or class body leaves `__test__` falsy (the last binding wins,
+    plain or annotated). A `unittest.TestCase` subclass matching `classes` is collected whatever
+    its constructor, and its methods are listed by unittest's `test` prefix, whatever `functions`
+    says; nothing nested inside it is collected (pytest's `UnitTestCase.collect` yields test
+    functions only). Tests pytest finds another way are not listed; a locked file with none listed
+    still needs one executed test (`_locked_test_violations`): methods of a class whose base comes
+    from another module (whether pytest collects the class cannot be read without running that
+    module, so such a class is never listed either), a `TestCase` not matching `classes`, inherited
+    or assigned tests, `if`/`try` blocks, a `runTest`-only TestCase, and `__test__ = True` (nose) on
+    a name `classes` does not match.
     """
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
         return set()
-    if _sets_test_false(tree.body):
+    if _collection_disabled(tree.body):
         return set()
     found: set[tuple[tuple[str, ...], str]] = set()
     funcs = (ast.FunctionDef, ast.AsyncFunctionDef)
+    unittest_roots = _unittest_roots(tree)
+    # A class's collection status, by `id` of its `ast.ClassDef`; bases are resolved where they
+    # are defined, so a subclass sees the same verdict however it is nested.
+    status: dict[int, str] = {}
 
-    def walk(body: list[ast.stmt], outer: tuple[str, ...]) -> None:
+    def class_status(stmt: ast.ClassDef, scopes: list[dict]) -> str:
+        """`testcase` (a provable `unittest.TestCase` subclass), `collected` (plain, provably without
+        a constructor), `skipped` (plain, but pytest warns and collects nothing) or `unprovable`."""
+        if id(stmt) in status:
+            return status[id(stmt)]
+        status[id(stmt)] = "unprovable"  # a base cycle cannot be resolved either
+        result = "collected"
+        for base in stmt.bases:
+            if isinstance(base, ast.Attribute):
+                dotted = _dotted_name(base)
+                if dotted is not None and dotted[-1] in _UNITTEST_BASES and dotted[0] in unittest_roots | {"unittest"}:
+                    result = "testcase"
+                elif result != "testcase":  # another module's class: issubclass cannot be read
+                    result = "unprovable"
+            elif not isinstance(base, ast.Name):  # a subscripted base such as Base[int]
+                if result != "testcase":
+                    result = "unprovable"
+            elif base.id == "object":
+                continue
+            elif base.id in unittest_roots:
+                result = "testcase"
+            else:
+                target = next((scope[base.id] for scope in reversed(scopes) if base.id in scope), None)
+                if target is None:
+                    if result != "testcase":
+                        result = "unprovable"
+                    continue
+                sub = class_status(*target)
+                if sub == "testcase":
+                    result = "testcase"
+                elif result == "collected":
+                    result = sub
+        if result == "collected" and any(
+            isinstance(m, funcs) and m.name in ("__init__", "__new__") for m in stmt.body
+        ):
+            result = "skipped"
+        status[id(stmt)] = result
+        return result
+
+    def walk(body: list[ast.stmt], outer: tuple[str, ...], scopes: list[dict]) -> None:
+        scope: dict[str, tuple[ast.ClassDef, list[dict]]] = {}
+        scopes = [*scopes, scope]
         for stmt in body:
             if isinstance(stmt, funcs) and pytest_name_matches(stmt.name, functions) and not _is_fixture_def(stmt):
                 found.add((outer, stmt.name))
-            elif isinstance(stmt, ast.ClassDef) and pytest_name_matches(stmt.name, classes):
-                if _sets_test_false(stmt.body) or any(
-                    isinstance(m, funcs) and m.name in ("__init__", "__new__") for m in stmt.body
-                ):
+            elif isinstance(stmt, ast.ClassDef):
+                scope[stmt.name] = (stmt, scopes)
+                if _collection_disabled(stmt.body) or not pytest_name_matches(stmt.name, classes):
                     continue
-                walk(stmt.body, (*outer, stmt.name))
+                kind = class_status(stmt, scopes)
+                if kind in ("unprovable", "skipped"):
+                    continue
+                if kind == "testcase":
+                    for m in stmt.body:
+                        if isinstance(m, funcs) and m.name.startswith("test"):
+                            found.add(((*outer, stmt.name), m.name))
+                else:
+                    walk(stmt.body, (*outer, stmt.name), scopes)
 
-    walk(tree.body, ())
+    walk(tree.body, (), [])
     return found
 
 
