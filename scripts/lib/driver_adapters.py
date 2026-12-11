@@ -10,7 +10,7 @@ import hashlib
 import json
 import os
 import re
-import select
+import selectors
 import shutil
 import signal
 import subprocess
@@ -235,7 +235,9 @@ class SubprocessDriver:
     prompt on stdin (never in argv). The whole group is killed at the deadline and once the worker has exited.
 
     Its stdout and stderr go to one pipe that `poll` drains while it waits, keeping only the last `_OUTPUT_TAIL`
-    bytes: a chatty worker neither blocks on a full pipe nor grows anything lcb stores."""
+    bytes: a chatty worker neither blocks on a full pipe nor grows anything lcb stores. The wait for output is a
+    `selectors` selector (epoll on Linux), not `select.select`, which refuses any descriptor at or above
+    `FD_SETSIZE` (1024): a host process holding many descriptors gets a pipe numbered above it."""
 
     def __init__(self, plan: dict):
         self.plan = plan
@@ -243,6 +245,7 @@ class SubprocessDriver:
         self.command = list(plan["driver"]["command"])
         self.proc: subprocess.Popen | None = None
         self._output: int | None = None  # the pipe's read end, non-blocking; None once at EOF or closed
+        self._selector: selectors.BaseSelector | None = None  # watches `_output`; closed with it
         self._tail = bytearray()
 
     def start(self, root: Path, attempt: dict, env_extra: dict[str, str]) -> None:
@@ -270,8 +273,14 @@ class SubprocessDriver:
                     details={"kind": self.kind, "command": self.command},
                 ) from exc
         self._output = self.proc.stdout.fileno()
-        os.set_blocking(self._output, False)
         self._tail = bytearray()
+        try:
+            os.set_blocking(self._output, False)
+            self._selector = selectors.DefaultSelector()
+            self._selector.register(self._output, selectors.EVENT_READ)
+        except BaseException:
+            self.cancel()  # no worker, pipe or selector outlives a start that failed
+            raise
 
     def _drain(self, timeout: float) -> bool:
         """Read what the pipe holds (at most `_DRAIN_CHUNKS` reads, so a worker that writes as fast as lcb reads
@@ -282,7 +291,8 @@ class SubprocessDriver:
                 time.sleep(timeout)
             return False
         if timeout > 0:
-            select.select([self._output], [], [], timeout)
+            assert self._selector is not None
+            self._selector.select(timeout)
         got = False
         for _ in range(_DRAIN_CHUNKS):
             try:
@@ -298,9 +308,19 @@ class SubprocessDriver:
         return got
 
     def _close_output(self) -> None:
-        self._output = None
-        if self.proc is not None and self.proc.stdout is not None:
-            self.proc.stdout.close()
+        """Unregister the pipe, close the selector, then close the pipe; safe to call on any path."""
+        fd, self._output = self._output, None
+        selector, self._selector = self._selector, None
+        try:
+            if selector is not None:
+                try:
+                    if fd is not None and fd in selector.get_map():
+                        selector.unregister(fd)
+                finally:
+                    selector.close()
+        finally:
+            if self.proc is not None and self.proc.stdout is not None:
+                self.proc.stdout.close()
 
     def _exited(self) -> bool:
         """True once the worker has exited, leaving it unreaped where possible so its process group stays ours."""
@@ -346,7 +366,7 @@ class SubprocessDriver:
         if self.proc is not None and self.proc.returncode is None:
             self._kill_group()
             self.proc.wait()
-        if self._output is not None:
+        if self._output is not None or self._selector is not None:
             self._close_output()
 
 
