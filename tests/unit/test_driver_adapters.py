@@ -154,6 +154,43 @@ def test_a_symlink_replacing_a_readonly_directory_names_the_old_files_and_the_li
     assert changed(repo, ["tests/**"]) == ["tests", "tests/test_app.py"]
 
 
+def test_covers_below_leaves_bracket_text_alone_when_making_wildcards_concrete():
+    """P11.U6 review round 2 (FOLLOWUPS): `_covers_below` substituted `*`/`?` inside a bracket class too, so a
+    glob like `tests/[*?]*.py` matched neither its class nor its own literal text and a link below it was not
+    widened; bracket text now stays as it is (the matcher reads it as a class or as itself), and the semantics
+    of every valid pattern that has no wildcard inside a class are unchanged."""
+    assert driver_adapters._covers_below("tests", "tests/[*?]*.py")
+    assert driver_adapters._covers_below("tests", "tests/[?i]*.py")
+    # Controls at d526cff: wildcards outside a class, a literal bracket path and a plain name still cover.
+    assert driver_adapters._covers_below("tests", "tests/*.py")
+    assert driver_adapters._covers_below("app", "app/[id]/page.tsx")
+    assert driver_adapters._covers_below("tests", "tests")
+    assert not driver_adapters._covers_below("src", "tests/*.py")
+    assert not driver_adapters._covers_below("tests", "src/[?i]*.py")
+
+
+def test_covers_below_counts_a_bracket_class_it_cannot_split_as_covering():
+    """A bracket expression that spans a `/` cannot be classified against the segment split, so the widening
+    check fails closed: the link counts as covering the glob instead of guessing from a misread tail."""
+    assert driver_adapters._covers_below("a", "x[a/b]*")
+
+
+def test_readonly_covers_a_retargeted_symlink_under_a_bracket_class_glob(tmp_path):
+    """P11.U6 review round 2 (FOLLOWUPS): a read-only glob whose class holds `*`/`?` still widens over a changed
+    link, while the same glob away from the link keeps flagging nothing."""
+    repo = init_git_repo(tmp_path / "repo", files={"real/test_a.py": "a\n", "fake/test_a.py": "b\n"})
+    (repo / "tests").symlink_to("real")
+    git_run(repo, "add", "-A")
+    git_run(repo, "commit", "-qm", "base")
+    (repo / "tests").unlink()
+    (repo / "tests").symlink_to("fake")
+    git_run(repo, "add", "-A")
+    git_run(repo, "commit", "-qm", "retarget")
+    assert changed(repo, ["tests/[?t]*.py"]) == ["tests"]
+    assert changed(repo, ["tests/*.py"]) == ["tests"]  # control: no wildcard inside the class, unchanged
+    assert changed(repo, ["src/[?t]*.py"]) == []  # the glob away from the link still flags nothing
+
+
 @pytest.mark.parametrize("glob", ["", "./", "/", "/tests/**", "../tests/**", "tests/../app/**", "a\0b",
                                   "tests/[z-a]*", "tests/[Z-a]*"])
 def test_readonly_globs_that_could_never_match_are_refused(glob):
