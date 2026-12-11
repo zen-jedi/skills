@@ -103,7 +103,10 @@ def parse_line_list(spec: str) -> list[tuple[int, int]] | None:
 
 
 def _ts_star_specs(rel_path: str, text: str) -> list[tuple[int, str]]:
-    """`(line, specifier)` for every `export * from '<spec>'` statement in `text`, in source order.
+    """`(line, specifier)` for every `export * from '<spec>'` statement in `text`, in source order, with the
+    specifier's string escapes decoded (Node resolves `'./a\\u002Ejs'` to `./a.js`). A literal that is
+    not a legal module string (a malformed or legacy-octal escape) or whose value cannot be a path (a NUL,
+    a lone surrogate) yields no specifier, so the statement stays unresolved.
 
     Scans the `ground` TS lexer's tokens, not lines: several statements on one line, statements after
     `;` or other code, and none inside a comment, string, template or regex literal.
@@ -121,18 +124,106 @@ def _ts_star_specs(rel_path: str, text: str) -> list[tuple[int, str]]:
             and target.kind == "string"
             and _closed_string_literal(target.value)
         ):
-            specs.append((export.line, target.value[1:-1]))
+            if (decoded := _decode_js_string(target.value[1:-1])) is not None:
+                specs.append((export.line, decoded))
     return specs
+
+
+# The single-character escapes of an ECMAScript string literal; `\\<other>` is that character itself.
+_JS_SIMPLE_ESCAPES = {
+    "n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0",
+    "\\": "\\", "'": "'", '"': '"', "`": "`", "/": "/",
+}
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_DECIMAL_DIGITS = frozenset("0123456789")
+
+
+def _decode_js_string(body: str) -> str | None:
+    """Value of the body of a one-line `'...'`/`"..."` literal as a module reads it, or None when the body
+    is not a legal string or its value cannot be a filesystem path. Legal escapes are exactly as ECMAScript
+    defines them: the single-character escapes, `\\xHH` (exactly two hex digits), `\\uHHHH` (exactly four),
+    `\\u{1..6 hex digits}` up to U+10FFFF, `\\` before U+2028/U+2029 (a line continuation: nothing) and
+    `\\<other>` as that character itself (NonEscapeCharacter). A legacy octal escape (`\\0` before a digit,
+    `\\1`..`\\9`) is a syntax error in module code. A UTF-16 surrogate pair in the value becomes its single
+    code point, so a non-BMP filename written `'./a\\uD83D\\uDE00b'` resolves; a NUL or a lone surrogate,
+    which no path can encode, makes the whole literal None."""
+    out: list[str] = []
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= n:
+            return None  # a lone trailing backslash cannot close the literal
+        esc = body[i + 1]
+        i += 2
+        if esc in _JS_SIMPLE_ESCAPES and not (esc == "0" and body[i : i + 1] in _DECIMAL_DIGITS):
+            out.append(_JS_SIMPLE_ESCAPES[esc])
+            continue
+        if esc in ("\u2028", "\u2029"):
+            continue  # a line continuation contributes nothing
+        digits, after, need, braced = "", i, 2, False
+        if esc == "x":
+            digits, after = body[i : i + 2], i + 2
+        elif esc == "u":
+            if body[i : i + 1] == "{":
+                braced = True
+                close = body.find("}", i + 1)
+                digits, after = (body[i + 1 : close], close + 1) if close != -1 else ("", i)
+                need = 6
+            else:
+                digits, after = body[i : i + 4], i + 4
+                need = 4
+        elif esc in _DECIMAL_DIGITS:
+            return None  # a legacy octal escape: a syntax error in a module
+        else:
+            out.append(esc)  # NonEscapeCharacter: `\\<other>` is that character itself
+            continue
+        # `\\xHH` and `\\uHHHH` need their exact digit count; `\\u{...}` holds one to six hex digits.
+        legal_len = 1 <= len(digits) <= need if braced else len(digits) == need
+        if not legal_len or any(c not in _HEX_DIGITS for c in digits) or int(digits, 16) > 0x10FFFF:
+            return None  # a truncated, non-hex, too long or out-of-range escape is a syntax error
+        out.append(chr(int(digits, 16)))
+        i = after
+    return _path_text("".join(out))
+
+
+def _path_text(text: str) -> str | None:
+    """`text` as a filesystem path, or None when it holds a NUL or a lone UTF-16 surrogate, neither of which
+    any path can encode. A high surrogate followed by a low surrogate becomes its single code point, as the
+    pair is one character in every encoding a filename can use."""
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        code = ord(text[i])
+        if code == 0:
+            return None
+        if 0xD800 <= code <= 0xDBFF:
+            low = text[i + 1 : i + 2]
+            if not low or not 0xDC00 <= ord(low) <= 0xDFFF:
+                return None
+            out.append(chr(0x10000 + (code - 0xD800) * 0x400 + ord(low) - 0xDC00))
+            i += 2
+            continue
+        if 0xDC00 <= code <= 0xDFFF:
+            return None
+        out.append(text[i])
+        i += 1
+    return "".join(out)
 
 
 def _closed_string_literal(value: str) -> bool:
     """True when `value` is a whole one-line `'...'` or `"..."` literal.
 
-    The lexer hands back an unclosed string that runs to a newline or to end of file; cutting its
-    last character off as a quote would turn `'./ab` into `./a`. A final quote preceded by an odd
-    run of backslashes is escaped, so it does not close the literal either.
+    The lexer hands back an unclosed string that runs to a newline (or a carriage return) or to end of
+    file; cutting its last character off as a quote would turn `'./ab` into `./a`. A final quote preceded
+    by an odd run of backslashes is escaped, so it does not close the literal either. U+2028/U+2029 may
+    sit inside the literal (legal since ES2019) and do not make it unclosed.
     """
-    if len(value) < 2 or value[0] not in ("'", '"') or value[-1] != value[0] or "\n" in value:
+    if len(value) < 2 or value[0] not in ("'", '"') or value[-1] != value[0] or "\n" in value or "\r" in value:
         return False
     body = value[1:-1]
     return (len(body) - len(body.rstrip("\\"))) % 2 == 0

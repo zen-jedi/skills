@@ -844,13 +844,23 @@ def packet_command(args):
 
 def expand_command(args):
     try:
-        packet = json.loads(args.packet.read_text())["packet"]
+        envelope = json.loads(args.packet.read_text())
+        packet = envelope["packet"]
         if args.run_result:
             reply = journal_reply(packet, json.loads(args.run_result.read_text()), args.task)
         else:
             reply = args.reply.read_text()
         result = expand(packet, reply, from_journal=bool(args.run_result))
-        json_emit({"sha": packet["sha"], "text": json.dumps(result, ensure_ascii=False)}, pretty=args.pretty)
+        # Recorded mechanical limits travel next to the ballot verdict so an empty
+        # gaps list cannot be read as complete inspection. They are copied, never
+        # invented: legacy and named inputs without these fields keep the original
+        # {sha, text} shape, and a grounded defect still needs the owner contract.
+        emitted = {"sha": packet["sha"], "text": json.dumps(result, ensure_ascii=False)}
+        if "coverage" in packet:
+            emitted["coverage"] = packet["coverage"]
+        if "probe_diagnostics" in envelope:
+            emitted["probe_diagnostics"] = envelope["probe_diagnostics"]
+        json_emit(emitted, pretty=args.pretty)
     except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
         raise LcbError(str(exc), EXIT_CLI_ERROR, code="invalid_packet_reply") from exc
     return 0

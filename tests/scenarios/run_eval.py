@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 from collections import defaultdict
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -87,9 +88,13 @@ _SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
 _HELP_TOKENS = frozenset({"-h", "--h", "--he", "--hel", "--help"})
 _FILE_READERS = frozenset({"cat", "head", "tail", "sed", "less", "more", "bat", "batcat", "nl"})
 # Reserved words after which the next word is again in command position (`if lcb ...; then lcb ...; fi`,
-# `while`/`until ... do ...`, `else`, `elif`, `{ ...; }`, `! ...`, `time [options] ...`). The `case`/`for`/`select` words
-# are not here: the words after them are a subject or an `in` list, never a command.
-_COMMAND_KEYWORDS = frozenset({"if", "then", "elif", "else", "while", "until", "do", "!", "{", "time"})
+# `while`/`until ... do ...`, `else`, `elif`, `{ ...; }`, `! ...`, `time [options] ...`, `coproc ...`). The `case`/`for`/
+# `select` words are not here: the words after them are a subject or an `in` list, never a command.
+_COMMAND_KEYWORDS = frozenset({"if", "then", "elif", "else", "while", "until", "do", "!", "{", "time", "coproc"})
+# `coproc [NAME] command`: bash reads a NAME only before a compound command (`coproc C { lcb ...; }`); before a
+# simple command the word is the command bash runs (`coproc C python3 ...` runs a command named `C`).
+_COPROC_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_COMPOUND_COMMAND_WORDS = frozenset({"{", "if", "while", "until", "for", "case"})
 _MAX_SHELL_DEPTH = 3
 # Wrappers that run the rest of their argv as a command, with the options that take a separate value.
 _WRAPPERS: dict[str, frozenset[str]] = {
@@ -146,8 +151,9 @@ def _shell_tokens(line: str) -> list[tuple[str, Any]]:
     """("op", operator) and ("word", parts) tokens of a shell line, with the quoting of every word part kept.
 
     `\\<newline>` joins lines, a `#` that starts a word comments out the rest of the line, digits written right
-    before `<`/`>` are a file descriptor, and a here-document body (`<<EOF` ... `EOF`) is skipped as data. Raises
-    ValueError on an unterminated quote or a trailing backslash.
+    before `<`/`>` are a file descriptor, a here-document body (`<<EOF` ... `EOF`) is skipped as data, and a
+    command substitution inside double quotes is kept whole, so quotes inside it do not close the string.
+    Raises ValueError on an unterminated quote, substitution or trailing backslash.
     """
     tokens: list[tuple[str, Any]] = []
     parts: _Word = []
@@ -208,6 +214,14 @@ def _shell_tokens(line: str) -> list[tuple[str, Any]]:
                     if line[i + 1] != "\n":
                         parts.append((line[i + 1], "s"))
                     i += 2
+                    continue
+                if c == "`" or (c == "$" and line[i + 1 : i + 2] == "("):
+                    # A command substitution inside double quotes: its own quotes do not close the string.
+                    end = _substitution_end(line, i)
+                    if end < 0:
+                        raise ValueError("unterminated command substitution")
+                    text.append(line[i:end])
+                    i = end
                     continue
                 text.append(c)
                 i += 1
@@ -274,17 +288,14 @@ def _command_segments(cmd_line: str) -> list[tuple[list[_Word], int]]:
     return [(seg, reserved) for seg, reserved in segments if seg]
 
 
-def _shell_segments(cmd_line: str) -> list[list[_Word]]:
-    """Words of each simple command of a shell line, as `_command_segments` splits it."""
-    return [words for words, _ in _command_segments(cmd_line)]
-
-
 def _strip_command_keywords(words: list[_Word], reserved: int) -> list[_Word]:
-    """Words of a segment without the reserved words that lead it (`then`, `! time -p`, `do {`), so the command
-    that follows them is in argv[0]. A keyword counts only as a whole unquoted word among the first `reserved` words,
+    """Words of a segment without the reserved words that lead it (`then`, `! time -p`, `do {`, `coproc C {`), so
+    the command that follows them is in argv[0]. A keyword counts only as a whole unquoted word among the first `reserved` words,
     at the start of the segment or right after another such keyword: `"if" x`, `A=1 if x`, `echo if x` and
     `>log if x` keep it as a word. The options after a `time` keyword (`-p`, `--`, or `-v` when it is
-    `/usr/bin/time` under `sh -c`) are skipped as the `time` wrapper skips them."""
+    `/usr/bin/time` under `sh -c`) are skipped as the `time` wrapper skips them. After a `coproc` keyword a whole
+    unquoted identifier before a compound command is the coprocess NAME, not the command: `coproc C { x; }`
+    runs `x`, while `coproc C x` runs a command named `C`."""
     i = 0
     while i < min(reserved, len(words)) and len(words[i]) == 1 and words[i][0][1] == "u":
         keyword = words[i][0][0]
@@ -298,12 +309,119 @@ def _strip_command_keywords(words: list[_Word], reserved: int) -> list[_Word]:
             i += 1
             if option == "--":
                 break
+        if (
+            keyword == "coproc"
+            and i < len(words)
+            and len(words[i]) == 1
+            and words[i][0][1] == "u"
+            and _COPROC_NAME_RE.fullmatch(words[i][0][0])
+            and i + 1 < len(words)
+            and len(words[i + 1]) == 1
+            and words[i + 1][0][1] == "u"
+            and words[i + 1][0][0] in _COMPOUND_COMMAND_WORDS
+        ):
+            i += 1
     return words[i:]
+
+
+def _substitution_end(text: str, start: int) -> int:
+    """Index just past the `)` that closes the `$(...` starting at `start`, or past the closing backtick when
+    `text[start]` is one, honouring the shell quoting and nesting inside the substitution; -1 when it never
+    closes (bash could not run the line). The scan is iterative, with one frame of quoting and parenthesis
+    depth per open substitution, so a line nested far beyond Python's recursion limit still scans instead of
+    raising RecursionError (the outer `_depth` bound of the counter never sees lexical nesting)."""
+    # A frame is (backtick, paren_depth, in_single, in_double); a nested `$(...)` or backtick substitution
+    # pushes one, and each frame keeps its own quoting, as a fresh scan of the nested text would.
+    frames: list[tuple[bool, int, bool, bool]] = [(text[start] == "`", 1, False, False)]
+    i = start + (2 if text[start] == "$" else 1)
+    while i < len(text):
+        frame = frames[-1]
+        backtick, depth, in_single, in_double = frame
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                frames[-1] = (backtick, depth, False, in_double)
+            i += 1
+        elif ch == "\\":
+            i += 2
+        elif ch == "'" and not in_double:
+            frames[-1] = (backtick, depth, True, in_double)
+            i += 1
+        elif ch == '"':
+            frames[-1] = (backtick, depth, in_single, not in_double)
+            i += 1
+        elif ch == "`" and backtick and not in_double:
+            frames.pop()
+            if not frames:
+                return i + 1
+            i += 1
+        elif ch == "`" or (ch == "$" and text[i + 1 : i + 2] == "("):
+            frames.append((ch == "`", 0 if ch == "`" else 1, False, False))
+            i += 2 if ch == "$" else 1
+        elif ch == "(" and not backtick and not in_double:
+            frames[-1] = (backtick, depth + 1, in_single, in_double)
+            i += 1
+        elif ch == ")" and not backtick and not in_double:
+            frames[-1] = (backtick, depth - 1, in_single, in_double)
+            if depth == 1:
+                frames.pop()
+                if not frames:
+                    return i + 1
+            i += 1
+        else:
+            i += 1
+    return -1
+
+
+def _substitution_spans(text: str) -> Iterator[tuple[int, int]]:
+    """(start, end) of every `$(...)` and backtick command substitution in double-quoted text, in order; the
+    one span scan both consumers of a double-quoted part share. Raises ValueError on a substitution that
+    never closes."""
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "`" or (ch == "$" and text[i + 1 : i + 2] == "("):
+            end = _substitution_end(text, i)
+            if end < 0:
+                raise ValueError("unterminated command substitution")
+            yield i, end
+            i = end
+        else:
+            i += 1
+
+
+def _double_quoted_substitutions(parts: _Word) -> list[str]:
+    """Source text of every `$(...)` and backtick command substitution inside the double-quoted parts of a
+    word; bash runs those while building the word. Single-quoted or escaped text (`'$(x)'`, `\\$(x)`) holds
+    none: there the substitution is literal. Raises ValueError on a substitution that never closes."""
+    found: list[str] = []
+    for text, mode in parts:
+        if mode != "d":
+            continue
+        found += [text[s + (2 if text[s] == "$" else 1) : e - 1] for s, e in _substitution_spans(text)]
+    return found
+
+
+def _blank_substitutions(text: str) -> str:
+    """Double-quoted text with every `$(...)` / backtick substitution replaced by `x`: bash runs each once
+    (counted through `_double_quoted_substitutions`) and the word keeps only their output, which the counter
+    cannot know. Keeps the output from being read as a command or a path (`"$(date)"python3` stays one word
+    that is not `python3`). Raises ValueError on a substitution that never closes."""
+    out: list[str] = []
+    last = 0
+    for start, end in _substitution_spans(text):
+        out.append(text[last:start])
+        out.append("x")
+        last = end
+    out.append(text[last:])
+    return "".join(out)
 
 
 def _expand_word(parts: _Word, variables: dict[str, str], *, split: bool = True) -> list[str]:
     """Fields of a word after `$VAR` expansion. An unquoted expansion is word-split at blanks, as the shell does;
-    a double-quoted one is not; single-quoted or escaped text is literal. Unknown variables stay as `$NAME`."""
+    a double-quoted one is not; single-quoted or escaped text is literal. A `$(...)` / backtick substitution
+    inside double quotes is blanked (`x`): bash runs it once (counted where it runs) and the word keeps only
+    its unknowable output. Unknown variables stay as `$NAME`."""
 
     def substitute(text: str) -> str:
         return _VAR_RE.sub(lambda m: variables.get(m.group(1) or m.group(2), m.group(0)), text)
@@ -315,7 +433,7 @@ def _expand_word(parts: _Word, variables: dict[str, str], *, split: bool = True)
             fields[-1] += text
             quoted = True
         elif mode == "d":
-            fields[-1] += substitute(text)
+            fields[-1] += substitute(_blank_substitutions(text))
             quoted = True
         else:
             pieces = _IFS_RE.split(substitute(text)) if split else [substitute(text)]
@@ -438,24 +556,32 @@ def lcb_subcommands(cmd_line: str, *, lcb_repo: Path | None = None, _depth: int 
     """Top-level lcb subcommands a shell command line really runs, in order.
 
     The line is split only at unquoted shell operators. Reserved words that put the next word in command position
-    (`if`, `then`, `elif`, `else`, `while`, `until`, `do`, `{`, `!`, `time`) are dropped from the start of a segment,
-    so `if python3 .../lcb.py validate; then ...` counts `validate`; a `for ... in` list is never a command. A
-    segment counts when its argv runs lcb: `.../lcb.py` or
+    (`if`, `then`, `elif`, `else`, `while`, `until`, `do`, `{`, `!`, `time`, `coproc`) are dropped from the start of a
+    segment, so `if python3 .../lcb.py validate; then ...` counts `validate`; a `for ... in` list is never a
+    command. A segment counts when its argv runs lcb: `.../lcb.py` or
     `$LCB_BIN` as argv[0], `python* [options] .../lcb.py`, behind `VAR=value` prefixes, `env`, `time`, `nice`,
-    `nohup`, `exec`, `timeout DURATION` or `uv run`, or inside `bash -c "..."` (and other shells' `-c`). A variable
-    assigned earlier on the same line (`L=.../lcb.py; python3 $L triage`) is expanded, and word-split when unquoted.
-    Global `--repo R`/`--pretty` are skipped, and the subcommand must be one `<lcb_repo>/scripts/lcb.py` registers
-    (default: this repository). Never counted: any other argv[0] (`ls`, `find`, `grep`, `cat`, `echo`, `ps`),
-    `python -c`/`-m`, a `--help`/`-h` before `--`, an unknown subcommand, comments, here-document bodies, and a line
-    that cannot be tokenized.
+    `nohup`, `exec`, `coproc`, `timeout DURATION` or `uv run`, or inside `bash -c "..."` (and other shells' `-c`).
+    A variable assigned earlier on the same line (`L=.../lcb.py; python3 $L triage`) is expanded, and word-split
+    when unquoted. A command substitution inside double quotes (`[ -n "$(.../lcb.py validate)" ]`, backticks
+    too) runs while bash builds the segment's words, so its own line is counted; in single quotes or escaped it
+    is literal text and counts nothing. Global `--repo R`/`--pretty` are skipped, and the subcommand must be one
+    `<lcb_repo>/scripts/lcb.py` registers (default: this repository). Never counted: any other argv[0] (`ls`,
+    `find`, `grep`, `cat`, `echo`, `ps`), `python -c`/`-m`, a `--help`/`-h` before `--`, an unknown subcommand,
+    comments, here-document bodies, and a line that cannot be tokenized.
     """
     try:
         segments = _command_segments(cmd_line)
+        # A double-quoted `$(...)` / backtick substitution runs while bash builds a segment's words; read every
+        # one up front so a line whose substitution never closes counts nothing, as for an unterminated quote.
+        substitutions = [[s for word in words for s in _double_quoted_substitutions(word)] for words, _ in segments]
     except ValueError:
         return []
     variables: dict[str, str] = {}
     found: list[str] = []
-    for words, reserved in segments:
+    for (words, reserved), substs in zip(segments, substitutions, strict=True):
+        for code in substs:
+            if _depth < _MAX_SHELL_DEPTH:
+                found += lcb_subcommands(code, lcb_repo=lcb_repo, _depth=_depth + 1)
         words = _strip_command_keywords(words, reserved)
         if not words:  # `then` / `do` / `else` alone on its line
             continue
@@ -474,15 +600,25 @@ def lcb_subcommands(cmd_line: str, *, lcb_repo: Path | None = None, _depth: int 
     return found
 
 
-def skill_file_reads(cmd_line: str) -> list[str]:
+def skill_file_reads(cmd_line: str, _depth: int = 0) -> list[str]:
     """`SKILL.md` paths a shell line prints with `cat`, `head`, `tail`, `sed` (not `-i`), `less`, `more`, `bat` or
-    `nl`, named exactly (no glob). `ls`, `find`, `grep` or `echo` of a `SKILL.md` path reads nothing."""
+    `nl`, named exactly (no glob). A read behind a reserved word (`if cat skills/x/SKILL.md; then :; fi`) or in
+    a `coproc`, and one inside a double-quoted command substitution (`echo "$(cat skills/x/SKILL.md)"`), counts;
+    in single quotes or escaped the substitution is literal text. `ls`, `find`, `grep` or `echo` of a
+    `SKILL.md` path reads nothing."""
     try:
-        segments = _shell_segments(cmd_line)
+        segments = _command_segments(cmd_line)
+        substitutions = [[s for word in words for s in _double_quoted_substitutions(word)] for words, _ in segments]
     except ValueError:
         return []
     paths: list[str] = []
-    for words in segments:
+    for (words, reserved), substs in zip(segments, substitutions, strict=True):
+        for code in substs:
+            if _depth < _MAX_SHELL_DEPTH:
+                paths += skill_file_reads(code, _depth=_depth + 1)
+        words = _strip_command_keywords(words, reserved)
+        if not words:
+            continue
         argv = [field for word in words for field in _expand_word(word, {})]
         if not argv or argv[0].rsplit("/", 1)[-1] not in _FILE_READERS:
             continue

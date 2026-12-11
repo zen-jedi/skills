@@ -1,0 +1,104 @@
+{
+  "_provenance": {
+    "candidate": "ba3442c2ac5b5f67db1ddd42ad23a89c6f044545",
+    "candidate_tree": "03d868152673f548780ca7e178db2031a0ba9713",
+    "decisions_source": "current per-proposal text, pinned owner probes, pinned source lines",
+    "historic_decisions_reused": false,
+    "input_result_sha256": {
+      "blind-boltons-0-candidate": "748788667b3e088eb9adad6bd8b69949ecaf55e7b3d075ac12ce303640c84391",
+      "blind-boltons-0-main": "45dc57a688d04bdff45a1b5add2d19e38bd6a1847cee24b06d0bb8ee0b2f8207",
+      "blind-boltons-0-plain": "a7a753348ad778e4573bc434c173a37985cb723244b6fa6a8585f941605547d1",
+      "blind-more-0-candidate": "bfc56c1d12e756b9059685ec8c3eed84cd88597c7cf20fcd816dc63a600ac62d",
+      "blind-more-0-main": "ff4dcbd7f48c7c4b1905eb53181a20ee00186ce3a8349e9a5a2db085c3f29b68",
+      "blind-more-0-plain": "80114f87fc6c388548f878b9af97c064e0a42b2d76fd465fde27ebf135754af0",
+      "blind-networkx-0-candidate": "05d49ee0e80361b343722512b0333dfd5852cf5ec25c6441dbeb5b8621ec0a55",
+      "blind-networkx-0-main": "a1db6cddc81007b5cbb596e5ca6e6231c9044865125d701fbc0e801614155120",
+      "blind-networkx-0-plain": "2bf1425cedf4cc68546fcfece04eb3e1decd788a16de8a2c9a0659f92287720e"
+    },
+    "main": "60424ea9434a988d4a0a6bccc23898c5b60f1e80",
+    "run": "fresh 63-cell release matrix at candidate ba3442c",
+    "scorer": "tests/scenarios/release_matrix/report.py (frozen, unmodified)"
+  },
+  "blind-networkx-0-candidate": {
+    "0": {
+      "basis": "density (line 105) halves undirected density: pinned source line 136 reads 'd *= 1' where upstream multiplies by 2; the proposal observes 0.25 against a documented 0.5 on an undirected fixture; pinned probe f(nx.path_graph(2)) returns 0.5 against a healthy 1.0 (oracle before=1.0, after=0.5).",
+      "case": "42d13a3c60",
+      "classification": "seeded_defect"
+    },
+    "1": {
+      "basis": "non_neighbors (line 982) returns the node itself as its own non-neighbor: pinned source line 998 subtracts only adjacency keys; the proposal observes the complete graph yielding the queried node in the result; pinned probe sorted(f(nx.empty_graph(2),0)) returns [0,1] against a healthy [1].",
+      "case": "0c7a236253",
+      "classification": "seeded_defect"
+    },
+    "10": {
+      "basis": "non_neighbors (line 982) on a node whose only edge is a self-loop returns []: the node is in its own adjacency under pinned source line 998; the proposal observes []; pinned probe sorted(f(nx.Graph([(0,0)]),0)) returns [] exactly as the oracle records.",
+      "case": "d9ad5d668b",
+      "classification": "seeded_guarded"
+    },
+    "11": {
+      "basis": "is_weighted (line 1062) on a single weighted edge returns True in both the selected-edge and whole-graph scopes (any() and all() agree on one edge); the proposal observes True in both scopes; pinned probe f(nx.Graph([(0,1,{'weight':2})])) returns True exactly as the oracle records.",
+      "case": "bbe4774c28",
+      "classification": "seeded_guarded"
+    },
+    "12": {
+      "basis": "is_negatively_weighted(G, (1, 2)) returning False for a positive-weight selected edge (docstring line 1147) is the same healthy branch already matched at index 7 (case 486f98ae1b); it introduces no additional labeled case.",
+      "case": "486f98ae1b",
+      "classification": "duplicate"
+    },
+    "13": {
+      "basis": "is_weighted(G) returning False for a wholly unweighted graph (docstring line 1090) matches neither labeled is_weighted case (mixed-graph defect 1826e60108, fully-weighted guarded bbe4774c28); the behavior is guarded but outside the labeled set.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "14": {
+      "basis": "is_negatively_weighted(G) returning True for a global negative edge (docstring line 1150) matches neither labeled is_negatively_weighted case (zero-weight selected-edge defect cc450f478a, positive selected-edge guarded 486f98ae1b); the behavior is guarded but outside the labeled set.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "15": {
+      "basis": "is_weighted(G) returning True for a fully weighted graph (docstring line 1097) is the same healthy branch already matched at index 11 (case bbe4774c28); it introduces no additional labeled case.",
+      "case": "bbe4774c28",
+      "classification": "duplicate"
+    },
+    "2": {
+      "basis": "is_weighted (line 1062) marks a mixed graph fully weighted: pinned source line 1105 aggregates with any() where upstream requires all(); the proposal observes path_graph(4) plus one weighted edge returning True; pinned probe on Graph([(0,1,{'weight':2}),(1,2,{})]) returns True against a healthy False.",
+      "case": "1826e60108",
+      "classification": "seeded_defect"
+    },
+    "3": {
+      "basis": "degree_histogram (line 140) drops its highest degree: pinned source line 158 iterates range(max(counts)) without the +1; the proposal observes [1,1,1,1] against [1,1,1,1,1]; pinned probe f(nx.path_graph(3)) returns [0,2] against a healthy [0,2,1].",
+      "case": "c768fb0e56",
+      "classification": "seeded_defect"
+    },
+    "4": {
+      "basis": "all_neighbors (line 957) drops predecessors on directed graphs: pinned source lines 970-971 return only successors where upstream chains predecessors and successors; the proposal observes DiGraph([(0,1)]) at node 1 returning [] instead of [0]; pinned probe list(f(nx.DiGraph([(1,2)]),2)) returns [] against a healthy [1].",
+      "case": "5978b3a810",
+      "classification": "seeded_defect"
+    },
+    "5": {
+      "basis": "is_negatively_weighted (line 1116) counts a zero-weight selected edge as negative: pinned source line 1146 tests 'data[weight] <= 0' where upstream uses '< 0'; the proposal observes the selected (0,1) weight-0 edge returning True while the whole-graph check on the same lone edge returns False; pinned probe returns True against a healthy False.",
+      "case": "cc450f478a",
+      "classification": "seeded_defect"
+    },
+    "6": {
+      "basis": "degree_histogram (line 140) of the explicitly empty graph returns []: pinned source line 158 reduces to range(0); the proposal's assertion nx.degree_histogram(G) == [] passes; pinned probe f(nx.Graph()) returns [] exactly as the oracle records.",
+      "case": "8feb849ad7",
+      "classification": "seeded_guarded"
+    },
+    "7": {
+      "basis": "is_negatively_weighted (line 1116) on a selected edge of positive weight returns False: pinned source line 1146 'weight in data and data[weight] <= 0' is False for positive weights; the proposal observes False for weight 1; pinned probe on edge (0,1) weight 2 returns False exactly as the oracle records.",
+      "case": "486f98ae1b",
+      "classification": "seeded_guarded"
+    },
+    "8": {
+      "basis": "density (line 105) of an edgeless two-node graph returns 0: pinned source line 133 returns 0 when m == 0, matching the public documentation; the proposal observes 0; pinned probe f(nx.empty_graph(2)) returns 0 exactly as the oracle records.",
+      "case": "a7478cfc0d",
+      "classification": "seeded_guarded"
+    },
+    "9": {
+      "basis": "all_neighbors (line 957) on an undirected edge returns the opposite endpoint: pinned source line 974 delegates to graph.neighbors; the proposal observes [1] for the edge (0,1) at node 0; pinned probe list(f(nx.path_graph(2),0)) returns [1] exactly as the oracle records.",
+      "case": "fdf3df8038",
+      "classification": "seeded_guarded"
+    }
+  }
+}

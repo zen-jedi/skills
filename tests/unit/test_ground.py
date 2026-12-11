@@ -12,7 +12,7 @@ import pytest
 from conftest import git_run, init_git_repo
 from lib import ground_links
 from lib.git_ops import EXIT_MISSING_BINARY, EXIT_OK, EXIT_POLICY_FAIL
-from lib.ground import _extract_markdown_links, _extract_python_symbols, _extract_symbols_for_text
+from lib.ground import _extract_markdown_links, _extract_python_symbols, _extract_symbols_for_text, _TsLexer
 
 
 def test_ground_python_ast_and_citation_variants(run_lcb, tmp_path: Path) -> None:
@@ -721,3 +721,153 @@ def test_init_py_relative_imports_are_reexports_only_without_all() -> None:
     assert not exports & {"Foo", "sub", "Baz", "path"}, exports
     _syms, exports, _err = _extract_python_symbols(text + "__all__ = ['Foo']\n", filename="pkg/__init__.py")
     assert exports == {"Foo"}, exports
+
+
+# --- 2026-12-11 reporting debt: ECMAScript line terminators, escaped module specifiers ----------------------------
+
+
+@pytest.mark.parametrize(
+    "barrel",
+    [
+        "export * from './store';\n",  # ordinary path: unchanged
+        "export * from './st\\u006fre';\n",
+        "export * from './st\\x6fre';\n",
+        "export * from '.\\u002Fstore';\n",
+        "export * from './st\\u006fre'; export * from './st\\x6fre';\n",
+    ],
+)
+def test_ts_star_targets_decode_module_specifier_escapes(barrel: str) -> None:
+    # docs/FOLLOWUPS.md, "2026-12-11 External review of the Phase 11 hotfixes": the specifier is a string
+    # literal, so its escapes are decoded before the path resolves (Node resolves `'./a\u002Ejs'` to `./a.js`).
+    files = {"src/store.ts": "export class Store {}\n"}
+    found = ground_links.ts_star_targets("src/index.ts", barrel, files.get)
+    assert [(ln, rel) for ln, rel, _ in found] == [(1, "src/store.ts")] * barrel.count("export * from"), found
+
+
+@pytest.mark.parametrize(
+    "barrel",
+    [
+        "export * from './no\\u0070e';\n",  # decodes to `./nope`: no such file
+        "export * from '.\\\\store';\n",  # decodes to `.\store`: a backslash, not a separator
+        "export * as ns from './st\\u006fre';\n",  # namespace re-export is left to the TS parser
+    ],
+)
+def test_ts_star_targets_escaped_specs_still_need_a_real_file(barrel: str) -> None:
+    files = {"src/store.ts": "export class Store {}\n"}
+    assert ground_links.ts_star_targets("src/index.ts", barrel, files.get) == []
+
+
+def test_ts_star_targets_escaped_spec_citation_and_control(run_lcb, tmp_path: Path) -> None:
+    files = {
+        "src/store.ts": "export class Store {}\n",
+        "src/index.ts": "export * from './st\\u006fre';\n",
+    }
+    repo = init_git_repo(tmp_path / "star-esc", files=files)
+    res = run_lcb("--repo", str(repo), "ground", "--no-tsc", "--citations", "src/index.ts:Store",
+                  "src/index.ts:inNeither")
+    assert res.returncode == EXIT_POLICY_FAIL, res.stdout
+    cites = {c["symbol"]: c for c in json.loads(res.stdout)["citations"]}
+    assert (cites["Store"]["exists"], cites["Store"]["kind"], cites["Store"]["line"]) == (True, "star_reexport", 1)
+    assert (cites["inNeither"]["exists"], cites["inNeither"]["reason"]) == (False, "symbol_not_found")
+
+
+@pytest.mark.parametrize(
+    "sep",
+    ["\n", "\r", "\r\n", "\u2028", "\u2029"],
+)
+def test_ts_lexer_counts_every_ecmascript_line_terminator_once(sep: str) -> None:
+    # docs/FOLLOWUPS.md, "2026-12-11 External review of the Phase 11 hotfixes": CR, CRLF (one line), U+2028 and
+    # U+2029 are line terminators, so a declaration after any of them sits on the next line.
+    src = f"export const A = 1{sep}export const B = 2"
+    symbols, _exports, _method, _err = _extract_symbols_for_text(Path("src/a.ts"), src)
+    assert (symbols["A"].line, symbols["B"].line) == (1, 2), (sep, symbols)
+
+
+def test_ts_lexer_line_terminators_end_line_comments(run_lcb, tmp_path: Path) -> None:
+    # A `//` comment ends at any line terminator, so code after U+2028/U+2029 is real code on the next line,
+    # while commented code before a plain newline is never attributed.
+    src = "// export const Fake = 1\u2028export const Real = 2\n// export const AlsoFake = 3\n"
+    symbols, _exports, _method, _err = _extract_symbols_for_text(Path("src/a.ts"), src)
+    assert "Fake" not in symbols and "AlsoFake" not in symbols
+    assert (symbols["Real"].line, symbols["Real"].kind) == (2, "variable")
+
+    src_ps = "// export const Fake = 1\u2029export const Real = 2\n"
+    symbols_ps, *_ = _extract_symbols_for_text(Path("src/a.ts"), src_ps)
+    assert "Fake" not in symbols_ps and symbols_ps["Real"].line == 2
+
+    repo = init_git_repo(tmp_path / "ls-comment", files={"src/a.ts": src})
+    res = run_lcb("--repo", str(repo), "ground", "--no-tsc", "--citations", "src/a.ts:Real", "src/a.ts:Fake",
+                  "src/a.ts:2")
+    assert res.returncode == EXIT_POLICY_FAIL, res.stdout
+    cites = {c["symbol"] or c["kind"]: c for c in json.loads(res.stdout)["citations"]}
+    assert (cites["Real"]["exists"], cites["Real"]["line"]) == (True, 2), cites
+    assert (cites["Fake"]["exists"], cites["Fake"]["reason"]) == (False, "symbol_not_found")
+    assert (cites["line"]["exists"], cites["line"]["line"]) == (True, 2), cites
+
+
+def test_ts_lexer_line_terminators_in_block_comments_and_strings() -> None:
+    # A block comment spans U+2028; a string literal may contain U+2028/U+2029 (ES2019) without ending, and the
+    # line count still advances, as Python's `str.splitlines` (the `line_bounds` method) already does.
+    block = "/* c1\u2028c2 */ export const A = 1"
+    symbols, *_ = _extract_symbols_for_text(Path("src/a.ts"), block)
+    assert symbols["A"].line == 2
+
+    string = 'export const s = "a\u2028b"\nexport function f() {}'
+    symbols, *_ = _extract_symbols_for_text(Path("src/a.ts"), string)
+    assert (symbols["s"].line, symbols["f"].line) == (1, 3), symbols
+
+    # A raw CR or CRLF cannot sit in a string literal (a syntax error); the lexer stops the string safely at
+    # the CR and counts the CRLF as one line, so later tokens keep their real line numbers.
+    crlf = 'const s = "a\r\nb"\nfunction f() {}'
+    toks = _TsLexer(crlf, is_tsx=False).tokenize()
+    strings = [t for t in toks if t.kind == "string"]
+    assert strings[0].value == '"a\r\n' and (strings[0].line, strings[0].end_line) == (1, 2), strings
+    assert [t.line for t in toks if t.kind == "ident" and t.value == "f"] == [3], toks
+
+
+@pytest.mark.parametrize(
+    "barrel",
+    [
+        # A UTF-16 surrogate pair in the specifier is one code point in the value, so it names a real non-BMP
+        # filename; the braced form `\u{...}` writes the same code point.
+        "export * from './st\\uD83D\\uDE00re';\n",
+        "export * from './st\\u{1F600}re';\n",
+    ],
+)
+def test_ts_star_targets_decode_surrogate_pairs_into_real_filenames(barrel: str) -> None:
+    files = {"src/st\U0001F600re.ts": "export class Store {}\n"}
+    found = ground_links.ts_star_targets("src/index.ts", barrel, files.get)
+    assert [(ln, rel) for ln, rel, _ in found] == [(1, "src/st\U0001F600re.ts")], found
+
+
+@pytest.mark.parametrize(
+    "barrel",
+    [
+        "export * from './st\\u12re';\n",  # truncated \u: the fourth hex digit is missing
+        "export * from './st\\x6';\n",  # truncated \x: only one hex digit
+        "export * from './st\\u{}re';\n",  # empty braces hold no digits
+        "export * from './st\\u{1234567}re';\n",  # seven hex digits
+        "export * from './st\\u{110000}re';\n",  # above U+10FFFF
+        "export * from './st\\uD800re';\n",  # a lone high surrogate
+        "export * from './st\\uDC00re';\n",  # a lone low surrogate
+        "export * from './st\\0re';\n",  # a NUL cannot be in a filesystem path
+        "export * from './st\\08re';\n",  # a legacy octal escape, illegal in a module
+    ],
+)
+def test_ts_star_targets_malformed_or_unrepresentable_specs_stay_unresolved(barrel: str) -> None:
+    # A malformed escape is a syntax error in real code, so the specifier must resolve to nothing: the old
+    # decoder kept a truncated escape's digits as plain text and falsely hit a real `src/stu12re.ts`.
+    files = {"src/stu12re.ts": "export class Store {}\n", "src/st6.ts": "export class Store {}\n"}
+    assert ground_links.ts_star_targets("src/index.ts", barrel, files.get) == []
+
+
+@pytest.mark.parametrize("spec", [r"./st\uD800re", r"./st\0re"])
+def test_ts_star_targets_unrepresentable_specs_never_reach_the_filesystem(run_lcb, tmp_path: Path, spec: str) -> None:
+    # A lone surrogate or a NUL from an escape cannot be encoded into a path: reading the base version of a
+    # changed barrel through `git show` used to end in an internal error instead of an unresolved specifier.
+    repo = init_git_repo(tmp_path / "unrep", files={"src/index.ts": f"export * from '{spec}';\nexport class Local {{}}\n"})
+    (repo / "src/index.ts").write_text("export class Local {}\n", encoding="utf-8")
+    git_run(repo, "add", "-A")
+    git_run(repo, "commit", "-m", "clean the barrel")
+    res = run_lcb("--repo", str(repo), "ground", "--no-tsc", "--diff", "HEAD~1")
+    assert res.returncode == EXIT_OK, (spec, res.stdout, res.stderr)
