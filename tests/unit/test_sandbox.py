@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
+import shutil
 import stat
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -14,7 +17,7 @@ from typing import Any
 import pytest
 from lcb_worktree import lcb_worktree
 
-from conftest import git_run, init_git_repo
+from conftest import SCRIPTS_DIR, git_run, init_git_repo
 from lib import policy as policy_mod
 from lib import sandbox
 from lib.git_ops import LcbError
@@ -586,6 +589,54 @@ def test_name_lcb_commands_pins_the_known_repo(monkeypatch: pytest.MonkeyPatch) 
         once = sandbox.name_lcb_commands(text)
         assert once == f"`{exact} scope show`", (text, once)
         assert sandbox.name_lcb_commands(once) == once
+
+
+def test_lcb_prefix_shell_quotes_paths_that_need_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CU-20/L152: an install path or repository with characters that need quoting must be quoted in every
+    hint, so a pasted command still runs one command; a path that needs no quoting is reproduced exactly."""
+    exe = Path("/opt/lcb tools/scripts/lcb.py")
+    monkeypatch.setattr(sandbox, "lcb_script", lambda: exe)
+    sandbox.set_hint_root(Path("/srv/my repos/demo"))
+    prefix = sandbox.lcb_prefix()
+    assert prefix == "python3 '/opt/lcb tools/scripts/lcb.py' --repo '/srv/my repos/demo'", prefix
+    assert shlex.split(prefix) == ["python3", str(exe), "--repo", "/srv/my repos/demo"]
+    hint = sandbox.name_lcb_commands("Next: run `lcb.py verify` before resume.")
+    assert hint == f"Next: run `{prefix} verify` before resume.", hint
+    assert sandbox.name_lcb_commands(hint) == hint  # idempotent with a quoted prefix
+    body = re.findall(r"`([^`]*)`", hint)[0]
+    assert shlex.split(body)[:3] == ["python3", str(exe), "--repo"]  # the pasted command parses
+
+    monkeypatch.setattr(sandbox, "_hint_root", None)
+    assert sandbox.lcb_prefix() == f"python3 '{exe}'"  # without a known repository
+
+
+def test_lcb_prefix_is_unchanged_for_paths_that_need_no_quoting(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every path _SAFE_PATH_RE accepts is reproduced byte for byte (shlex.quote is the identity on it), so
+    the excludedCommands patterns and the frozen exact-prefix hints do not change."""
+    exe = Path("/opt/lcb-1.2+2026/scripts/lcb.py")
+    monkeypatch.setattr(sandbox, "lcb_script", lambda: exe)
+    prefix = sandbox.lcb_prefix(Path("/srv/repo@2,cont:rib=%1"))
+    assert prefix == "python3 /opt/lcb-1.2+2026/scripts/lcb.py --repo /srv/repo@2,cont:rib=%1", prefix
+
+
+def test_hints_from_an_install_path_with_spaces_are_shell_quoted(tmp_path: Path, run_lcb: Runner) -> None:
+    """The recorded repro (CU-20/L152): lcb run from a copy under 'space pkg/my scripts' pasted a raw
+    unquoted path into the hint, which word-splits in a shell."""
+    copy = tmp_path / "space pkg" / "my scripts"
+    shutil.copytree(SCRIPTS_DIR, copy)
+    repo = _repo(tmp_path)
+    _rc, out = _lcb(run_lcb, repo, "triage", "--targets", "migrations/001.sql", "--verification-cmd", "pytest")
+    assert out.get("lane") == "stop_for_human", out
+    res = subprocess.run(
+        [sys.executable, str(copy / "lcb.py"), "--repo", str(repo), "scope", "release"],
+        capture_output=True, text=True, check=False,
+        env={**os.environ, "HOME": str(tmp_path / "home"), "GIT_CONFIG_NOSYSTEM": "1"},
+    )
+    out = json.loads(res.stdout)
+    assert out["code"] == "approval_required", out
+    body = re.findall(r"`([^`]*)`", out["error"])[0]
+    assert shlex.split(body)[:2] == ["python3", str(copy / "lcb.py")], out["error"]
+    assert str(copy / "lcb.py") in body and "'" in body, out["error"]
 
 
 @pytest.mark.parametrize("extra", [["--repo", "/o"], ["--repo=/o"], ["--rep", "/o"], ["--re=/o"], ["--r", "/o"]])

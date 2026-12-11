@@ -86,10 +86,15 @@ def set_hint_root(root: Path | None) -> None:
 def lcb_prefix(root: Path | None = None) -> str:
     """The prefix of every hint and `excludedCommands` entry: `python3 <abs lcb.py> --repo <abs root>`.
 
-    Without a known root (not in a repository) it is `python3 <abs lcb.py>`.
+    Without a known root (not in a repository) it is `python3 <abs lcb.py>`. Each path is shell-quoted
+    (CU-20/L152), so a hint pasted into a shell still runs one command when the install path or the
+    repository has characters that need quoting; `shlex.quote` reproduces a path that needs none byte for
+    byte, so the `excludedCommands` patterns (only ever built from `_SAFE_PATH_RE` paths) do not change.
     """
     root = root or _hint_root
-    return f"python3 {lcb_script()}" + (f" --repo {root}" if root is not None else "")
+    return f"python3 {shlex.quote(str(lcb_script()))}" + (
+        f" --repo {shlex.quote(str(root))}" if root is not None else ""
+    )
 
 
 def name_lcb_commands(text: str) -> str:
