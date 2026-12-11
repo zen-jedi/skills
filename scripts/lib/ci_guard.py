@@ -409,6 +409,114 @@ def _static_tests(
     return found
 
 
+# pytest options whose value comes as the next argv token (`--ignore path`, `-k expr`, `uv run`/`python -m`
+# unwrapped first): that value is never a file pytest was told to collect. `=`-attached (`--ignore=path`) and
+# bundled short (`-pno:cacheprovider`) forms carry the value inside the token and need no entry here. From
+# the live argparse registration of pytest 8/9 plus the plugins a policy may name (xdist, cov, rerun,
+# timeout), including the long aliases of the short options above. An option the table misses can only make
+# lcb count its value as a named file, which adds a required locked file (fail closed), never drops one;
+# listing a flag here instead would fail open (the file after it would be skipped), so only options verified
+# to take a separate value belong here — never a guess about a plugin not installed here.
+_PYTEST_VALUE_OPTS = frozenset(
+    (
+        # core
+        "-k -m -r -p -c -W -o --override-ini --config-file --rootdir --maxfail --lfnf --last-failed-no-failures "
+        "--cache-show --capture --pdbcls --tb --show-capture --color --code-highlight --pastebin --durations "
+        "--durations-min --verbosity --ignore --ignore-glob --deselect --confcutdir --import-mode --basetemp "
+        "--doctest-glob --doctest-report --assert --junitxml --junit-xml --junit-prefix --junitprefix "
+        "--report-chars --pythonwarnings --log-level --log-format --log-date-format --log-cli-level "
+        "--log-cli-format --log-cli-date-format --log-file --log-file-mode --log-file-level --log-file-format "
+        "--log-file-date-format --log-auto-indent --log-disable "
+        # xdist
+        "-n --numprocesses --maxprocesses --max-worker-restart --dist --tx --px --rsyncdir --rsyncignore "
+        "--testrunuid --maxschedchunk "
+        # pytest-cov
+        "--cov --cov-report --cov-fail-under --cov-context "
+        # pytest-rerunfailures / pytest-timeout
+        "--reruns --reruns-delay --rerun-except --reruns-mode --only-rerun --force-reruns --timeout "
+        "--timeout-method --session-timeout"
+    ).split()
+)
+
+
+def _pytest_target_tokens(argv: list[str]) -> list[str]:
+    """The positional target tokens of a pytest command: everything that is not an option or an option's
+    separate value, from where pytest's own arguments start (`pytest_runner` unwraps `uv run` and
+    `<python> -m pytest`) and after a `--` that ends pytest's options. A directory, a node id
+    (`checks/example.py::test_a`) or a dotted `--pyargs` module may appear; `_named_target_rel` decides
+    what each names. Not a pytest command: no tokens (non-pytest `ci_commands` entries are ignored)."""
+    start = pytest_runner(argv)[1]
+    if start is None:
+        return []
+    targets: list[str] = []
+    positional_only = False
+    i = start
+    while i < len(argv):
+        arg = argv[i]
+        if positional_only:
+            targets.append(arg)
+        elif arg == "--":
+            positional_only = True
+        elif arg.startswith("-") and arg != "-":
+            name = arg.partition("=")[0]
+            if "=" not in arg and name in _PYTEST_VALUE_OPTS:
+                i += 1  # the option's value is a separate token, never a target pytest collects
+        else:
+            targets.append(arg)
+        i += 1
+    return targets
+
+
+def _named_target_rel(root: Path, target: str) -> str | None:
+    """Repo-relative path a pytest target token names, or None when it names nothing in the repository.
+
+    A node id names the file before its first `::` (the selector itself is dropped); a relative path is
+    normalised (`./`, `a//b`, `a/../b`) without touching the file system; `..` past the repository root and
+    an absolute path outside it name nothing. The caller checks the result against the base tree, so a
+    directory, a `--pyargs` module or a missing file just never matches.
+    """
+    path = target.split("::", 1)[0]
+    if not path:
+        return None
+    if path.startswith("/"):
+        try:
+            return Path(path).relative_to(root.resolve()).as_posix()
+        except ValueError:
+            return None
+    parts: list[str] = []
+    for part in path.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                return None
+            parts.pop()
+        else:
+            parts.append(part)
+    return "/".join(parts) or None
+
+
+def _named_ci_test_files(root: Path, base_files: set[str], policy: dict[str, Any]) -> set[str]:
+    """Repo-relative `.py` files the base policy's pytest `ci_commands` entries name as targets.
+
+    pytest collects a file named on its command line whatever `python_files` says (`isinitpath`, also for
+    `conftest.py`/`__init__.py` and through a `::` node selector), so such a file is a test file for the
+    entries that name it even outside the base patterns (TD-17: the named-file follow-up of P0.U7's
+    `locked_tests_not_run`). Only tokens that name a file in the repository's base tree count — a directory,
+    an option's value (`--ignore`, `-c`, ...), a module under `--pyargs` or a path that exists only in the
+    change names no base file — and the caller
+    still applies the `locked_tests` patterns, so the expected set only grows. Read from the base policy
+    (never the working tree) and without running anything: the commands are only parsed.
+    """
+    named: set[str] = set()
+    for argv in policy.get("ci_commands") or []:
+        for target in _pytest_target_tokens([str(part) for part in argv]):
+            rel = _named_target_rel(root, target)
+            if rel is not None and rel in base_files:
+                named.add(rel)
+    return named
+
+
 def _expected_locked_tests(
     root: Path, base_sha: str, policy: dict[str, Any], patterns: dict[str, tuple[str, ...]]
 ) -> dict[str, set[tuple[tuple[str, ...], str]]]:
@@ -419,16 +527,23 @@ def _expected_locked_tests(
     Read from the base commit, not the working tree, so the change under review cannot shrink the list.
     A file is kept even when nothing is listed (unparsable, a symlink, tests pytest finds another way),
     unless its base copy sets module-level `__test__ = False`, so pytest collects nothing from it by design.
+    A locked `.py` file named as a target in a pytest `ci_commands` entry is a test file too, whatever
+    `python_files` says: pytest collects a named file (`isinitpath`; TD-17), so without this a conftest
+    could deselect its tests unnoticed (fail open).
     """
     if not policy["locked_tests"]:
         return {}
     files = _git_z_list(root, ["ls-tree", "-r", "-z", "--name-only", base_sha], "base files")
+    named = _named_ci_test_files(root, set(files), policy)
     expected: dict[str, set[tuple[tuple[str, ...], str]]] = {}
     for rel in files:
         if not any(_matches_glob(rel, pat) for pat in policy["locked_tests"]):
             continue
-        # pytest only collects `.py` files by `python_files` (a pattern such as `test_*` names data files too).
-        if not rel.endswith(".py") or not pytest_file_matches(root.resolve() / rel, patterns["python_files"]):
+        # pytest only collects `.py` files by `python_files` (a pattern such as `test_*` names data files too)
+        # or when a pytest `ci_commands` entry names the file itself.
+        if not rel.endswith(".py") or (
+            rel not in named and not pytest_file_matches(root.resolve() / rel, patterns["python_files"])
+        ):
             continue
         blob = run_git(root, ["cat-file", "blob", f"{base_sha}:{rel}"])
         if blob.returncode == 0 and _module_disables_collection(blob.stdout):

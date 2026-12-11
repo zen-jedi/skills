@@ -11,9 +11,23 @@ from pathlib import Path
 import jsonschema
 import pytest
 
-from lib.ci_guard import _module_disables_collection
+from lib.ci_guard import (
+    _expected_locked_tests,
+    _module_disables_collection,
+    _named_ci_test_files,
+    _named_target_rel,
+    _pytest_target_tokens,
+)
 from lib.guard import _static_tests
-from lib.junit import PROBE_ENV, JUnitReportError, case_is_test, read_probe, split_node_id, write_probe
+from lib.junit import (
+    PROBE_ENV,
+    JUnitReportError,
+    base_pytest_patterns,
+    case_is_test,
+    read_probe,
+    split_node_id,
+    write_probe,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LCB = REPO_ROOT / "scripts" / "lcb.py"
@@ -868,3 +882,138 @@ def test_each_probe_has_its_own_name_and_a_nonce_only_in_its_source(tmp_path: Pa
         a.out.write_text(json.dumps(forged), encoding="utf-8")
         with pytest.raises(JUnitReportError, match="nonce"):
             read_probe(a)
+
+
+# TD-17: a locked `.py` file a pytest `ci_commands` entry names as a target is a test file whatever
+# `python_files` says, because pytest collects a file named on its command line (`isinitpath`).
+# Both files below have ordinary names (no `python_files` pattern matches) and one real test each.
+
+NAMED_FILE = "def test_named():\n    assert True\n"
+OTHER_FILE = "def test_other():\n    assert True\n"
+
+
+def _named_files_repo(tmp_path: Path, ci_commands: list[list[str]]) -> tuple[Path, str, dict]:
+    repo = tmp_path / "named"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    for key, val in (("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")):
+        _git(repo, "config", key, val)
+    policy = {**POLICY, "locked_tests": ["checks/example.py", "data/other.py"], "ci_commands": ci_commands}
+    for rel, text in {
+        ".gitignore": "__pycache__/\n",
+        "checks/example.py": NAMED_FILE,
+        "data/other.py": OTHER_FILE,
+        ".lcb-policy.json": json.dumps(policy, indent=2) + "\n",
+    }.items():
+        _write(repo, rel, text)
+    _commit(repo, "base")
+    return repo.resolve(), _git(repo, "rev-parse", "HEAD"), policy
+
+
+def _collect_only(root: Path, pytest_args: list[str]) -> set[tuple[str, tuple[str, ...], str]]:
+    """Node ids a real `pytest --collect-only` reports for `pytest_args` (collection only, nothing runs)."""
+    argv = [
+        sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
+        "--rootdir", ".", *pytest_args,
+    ]
+    proc = subprocess.run(
+        argv, cwd=str(root), env=_env(root.parent), capture_output=True, text=True, check=False
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    collected = set()
+    for line in proc.stdout.splitlines():
+        if line.startswith(("checks/example.py::", "data/other.py::")):
+            parsed = split_node_id(line)
+            assert parsed is not None, line
+            collected.add(parsed)
+    return collected
+
+
+def test_named_ordinary_file_is_expected_locked_test_pytest_really_collects(tmp_path: Path) -> None:
+    # Real pytest collects `checks/example.py` although no `python_files` pattern matches its name ...
+    root, base, policy = _named_files_repo(
+        tmp_path, [[sys.executable, "-m", "pytest", "-q", "checks/example.py"]]
+    )
+    assert _collect_only(root, ["checks/example.py"]) == {("checks/example.py", (), "test_named")}
+    # ... and the guard's expectation agrees: the named locked file is expected with its real test, while
+    # the equally locked but never named `data/other.py` is no test file at all.
+    expected = _expected_locked_tests(root, base, policy, base_pytest_patterns(root, base))
+    assert expected == {"checks/example.py": {((), "test_named")}}
+
+
+@pytest.mark.parametrize(
+    ("pytest_args", "targets"),
+    [
+        # A true flag never swallows the file after it (regression: --xfail-tb was listed as a value option).
+        (["--xfail-tb", "checks/example.py"], ["checks/example.py"]),
+        # A separate option value is never a target pytest collects.
+        (["--ignore", "checks/example.py", "data/other.py"], ["data/other.py"]),
+        (["-k", "named", "checks/example.py"], ["checks/example.py"]),
+        (["-p", "no:cacheprovider", "--rootdir", ".", "checks/example.py"], ["checks/example.py"]),
+        # '='-attached values carry the value inside the token.
+        (["--ignore=checks/example.py", "data/other.py"], ["data/other.py"]),
+        # A node id names the file before its first '::'.
+        (["checks/example.py::test_named"], ["checks/example.py::test_named"]),
+        # After the '--' that ends pytest's options every token is a target.
+        (["--", "checks/example.py"], ["checks/example.py"]),
+        (["-q", "--", "checks/example.py", "data/other.py"], ["checks/example.py", "data/other.py"]),
+        # `uv run` is unwrapped before pytest's arguments are scanned.
+        (["-n", "2", "checks/example.py"], ["checks/example.py"]),
+    ],
+)
+def test_pytest_target_tokens(pytest_args: list[str], targets: list[str]) -> None:
+    assert _pytest_target_tokens([sys.executable, "-m", "pytest", *pytest_args]) == targets
+    assert _pytest_target_tokens(["uv", "run", "pytest", *pytest_args]) == targets
+    assert _pytest_target_tokens(["make", *pytest_args]) == []  # not a pytest command: no targets
+
+
+@pytest.mark.parametrize(
+    ("target", "rel"),
+    [
+        ("checks/example.py", "checks/example.py"),
+        ("./checks//example.py", "checks/example.py"),
+        ("checks/../checks/example.py", "checks/example.py"),
+        ("checks/example.py::test_named", "checks/example.py"),
+        ("missing.py", "missing.py"),  # the caller's base-tree filter decides whether it counts
+        ("../outside.py", None),  # '..' past the repository root names nothing
+        ("::test_named", None),
+    ],
+)
+def test_named_target_rel(tmp_path: Path, target: str, rel: str | None) -> None:
+    assert _named_target_rel(tmp_path, target) == rel
+    assert _named_target_rel(tmp_path, str(tmp_path / "checks/example.py")) == "checks/example.py"
+    assert _named_target_rel(tmp_path, "/elsewhere/example.py") is None
+
+
+@pytest.mark.parametrize(
+    "pytest_args",
+    [
+        ["checks/example.py"],
+        ["--ignore", "checks/example.py", "data/other.py"],
+        ["checks/example.py::test_named"],
+        ["--", "checks/example.py"],
+    ],
+)
+def test_named_files_match_real_pytest_collection(tmp_path: Path, pytest_args: list[str]) -> None:
+    """The files the helper reads off a `ci_commands` entry are exactly those real pytest collects."""
+    argv = [sys.executable, "-m", "pytest", "--collect-only", "-q", *pytest_args]
+    root, base, policy = _named_files_repo(tmp_path, [argv])
+    collected = {node[0] for node in _collect_only(root, pytest_args)}
+    named = _named_ci_test_files(root, set(_git(root, "ls-files").splitlines()), policy)
+    assert named == collected
+    assert set(_expected_locked_tests(root, base, policy, base_pytest_patterns(root, base))) == named
+
+
+def test_flag_before_named_file_keeps_it_a_locked_test_file(tmp_path: Path) -> None:
+    """`--xfail-tb` is a flag (store_true since pytest 8.4), so the file after it stays a named target."""
+    root, base, policy = _named_files_repo(
+        tmp_path, [[sys.executable, "-m", "pytest", "-q", "--xfail-tb", "checks/example.py"]]
+    )
+    files = set(_git(root, "ls-files").splitlines())
+    assert _named_ci_test_files(root, files, policy) == {"checks/example.py"}
+    expected = _expected_locked_tests(root, base, policy, base_pytest_patterns(root, base))
+    assert expected == {"checks/example.py": {((), "test_named")}}
+    if tuple(int(part) for part in pytest.__version__.split(".")[:2]) >= (8, 4):
+        assert _collect_only(root, ["--xfail-tb", "checks/example.py"]) == {
+            ("checks/example.py", (), "test_named")
+        }
