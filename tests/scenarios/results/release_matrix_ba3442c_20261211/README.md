@@ -3,7 +3,10 @@
 Public record of the fresh stage-H release-protocol repetition run executed on
 2026-12-11 against the historical candidate `ba3442c` (tree `03d8681`, identical
 to the tree of merge `29ab9dc`), frozen main `60424ea`, and the plain arm, with
-the frozen protocol and the unmodified frozen scorer. The run is **not**
+the frozen protocol and the unmodified frozen scorer. It is the run record for
+the 11 December measured support delivery, which also carries the
+[phase A paired replay rows](../phase_a_2026-12-11_pi-glm-5.3.jsonl) and the
+[mixed-language live check](../polyglot_live_20261211/). The run is **not**
 labelled as the historical candidate `77f9d5a` pinned by the published
 `caller.json`, and no historic decisions were reused: the blind proposals of
 this run were adjudicated freshly. **No release gate, acceptance threshold or
@@ -43,7 +46,7 @@ print("frozen protocol, scorer and labels pins verified")
 PY
 ```
 
-The pinned review sources and owner material are reconstructed exactly as in
+The pinned matrix sources and owner material are reconstructed exactly as in
 the published procedure (upstream tags fetched over HTTPS):
 
 ```sh
@@ -55,3 +58,27 @@ records and the new explicit `ba3442c` manifest), which is not part of this
 repository; its location is recorded only in the delivery scratch record. The
 committed `runs.jsonl`, `summary.json` and `decisions.json` are the public
 record of the run; their digests are pinned in `provenance.json`.
+
+## Phase A paired replay pins (same delivery)
+
+The delivery's phase A rows (`../phase_a_2026-12-11_pi-glm-5.3.jsonl`) pin the
+review fixture commit, brief and oracle digests; the pinned fixture
+reconstructs deterministically from the in-repo queue sources:
+
+```sh
+python3 - <<'PY'
+import hashlib, sys, tempfile
+from pathlib import Path
+root = Path.cwd()
+sys.path.insert(0, str(root / "tests" / "scenarios"))
+from run_phase_a import prepare, build_clean_subprocess_env
+env = build_clean_subprocess_env(Path(tempfile.mkdtemp()), {
+    "GIT_AUTHOR_DATE": "2001-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2001-01-01T00:00:00Z",
+    "PYTHONDONTWRITEBYTECODE": "1", "GIT_CONFIG_NOSYSTEM": "1"})
+assert prepare("review", Path(tempfile.mkdtemp()) / "review", env) == "3e88e0c9786ce76a602299dd99ee495b24236c20"
+assert hashlib.sha256((root / "tests/scenarios/phase_a/oracle.py").read_bytes()).hexdigest() == "6ba489da20fe8e96ee04ebca44656663551406ff28ac180b7eb15800b88b76b0"
+assert hashlib.sha256((root / "tests/scenarios/phase_a/review.md").read_bytes()).hexdigest() == "1ac2dc4d184c28ac4efac0514acf7436cd944461a37b5b140ab3a7bfce1aa389"
+assert hashlib.sha256((root / "tests/scenarios/phase_a/greenfield.md").read_bytes()).hexdigest() == "d286e56609d01b0af054ecc48e9e48aa1c3673b4f5fc461beab0e42e495600d2"
+print("phase A fixture, oracle and brief pins verified")
+PY
+```
