@@ -33,7 +33,8 @@ def validate_policy(data: Any, ref: str = "?") -> dict[str, Any]:
 
     Beyond the schema, `protected_paths` and `locked_tests` must compile as triage globs: a pattern the
     matcher cannot compile (a reversed bracket range such as `[z-a]`) is refused here, at load, with an
-    exact code instead of a runtime `re.error` on every later match.
+    exact code instead of a runtime `re.error` on every later match. Both lists are repository-relative:
+    an entry starting with `/` is refused for the same reason.
     """
     if not isinstance(data, dict):
         raise _invalid("expected a JSON object", ref)
@@ -60,6 +61,12 @@ def validate_policy(data: Any, ref: str = "?") -> dict[str, Any]:
             problem = _glob_syntax_problem(pattern)
             if problem is not None:
                 raise _invalid(f"{key} pattern {pattern!r} is not a valid glob ({problem})", ref)
+            if pattern.startswith("/"):
+                raise _invalid(
+                    f"{key} pattern {pattern!r} must be repository-relative; "
+                    "remove the leading '/'",
+                    ref,
+                )
     return data
 
 

@@ -15,7 +15,9 @@ import os
 import py_compile
 import subprocess
 import sys
+import types
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -780,3 +782,48 @@ def test_runners_from_the_repository_or_snapshot_are_unsupported(tmp_path: Path,
     else:
         cmd = ["uv", "run", "tests/pytest", "-q", TEST]
     _refused(repo, tmp_path, [TEST], cmd, 2, "unsupported_test_runner", env=env)
+
+
+# --- TD-31: a failed call report with no exception metadata is a test error, never an assertion ------------
+# Direct, in-memory classification by the probe's own code (no run, no fixture): a failed pytest call report
+# whose `call` carries no `excinfo` is unreadable, so its kind is `unknown` (a test error), never the empty tag
+# of a plain assertion. Real exception metadata keeps its existing classification.
+
+
+def _probe() -> types.ModuleType:
+    from lib.prove_test import _PROBE_SOURCE
+
+    source = _PROBE_SOURCE.replace("@NONCE@", repr("nonce")).replace("@ENV@", repr("LCB_PROBE_TEST_ENV"))
+    module = types.ModuleType("lcb_prove_probe_for_test")
+    exec(compile(source, "<probe>", "exec"), module.__dict__)  # noqa: S102 - lcb's own probe source
+    return module
+
+
+def _call_with(value: BaseException | None) -> SimpleNamespace:
+    return SimpleNamespace(excinfo=None if value is None else SimpleNamespace(value=value))
+
+
+def test_probe_failed_call_without_excinfo_is_unknown(tmp_path: Path) -> None:
+    probe = _probe()
+    # No attribute at all, and an explicit None: both are absent metadata, not a failed assertion.
+    assert probe._call_kind(SimpleNamespace()) == "unknown"
+    assert probe._call_kind(_call_with(None)) == "unknown"
+
+
+def test_probe_real_assertion_and_supported_exceptions_keep_their_kinds(tmp_path: Path) -> None:
+    from lib.prove_test import _kind
+
+    probe = _probe()
+    # A real AssertionError: a plain failure, the empty tag; the consumer calls it an assertion in the call phase.
+    assert probe._call_kind(_call_with(AssertionError("1 + 1 != 3"))) == ""
+    assert _kind("", "call") == "assertion"
+    # pytest.fail: the existing contract keeps its `Failed` as a plain call-phase failure.
+    probe.pytest.fail.Exception  # noqa: B018 - attribute exists once pytest is imported by the probe
+    assert probe._call_kind(_call_with(probe.pytest.fail.Exception("explicit"))) == ""
+    # A doctest-style output mismatch rides on the exception's data, walked by the probe: still a plain failure.
+    unexpected = probe._UNEXPECTED("t", "t", (AssertionError, AssertionError("mismatch"), None))
+    assert probe._call_kind(_call_with(unexpected)) == ""
+    # An ImportError and a SyntaxError stay import/syntax errors, and `unknown` maps to a test error.
+    assert probe._call_kind(_call_with(ImportError("no calc"))) == "import"
+    assert probe._call_kind(_call_with(SyntaxError("bad"))) == "syntax"
+    assert _kind("unknown", "call") == "test_error"

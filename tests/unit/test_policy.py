@@ -146,6 +146,19 @@ def test_validate_policy_refuses_a_glob_the_matcher_cannot_compile(field: str) -
     assert validate_policy(good) is good
 
 
+@pytest.mark.parametrize("field", ["protected_paths", "locked_tests"])
+def test_validate_policy_refuses_a_rooted_path_entry(field: str) -> None:
+    """TD-11: `protected_paths` and `locked_tests` are repository-relative; an entry with a leading
+    `/` is refused at load (`invalid_policy`) naming the field, instead of being silently kept."""
+    with pytest.raises(LcbError) as caught:
+        validate_policy(_policy(**{field: ["/docs/notes.md"]}))
+    assert caught.value.code == "invalid_policy"
+    assert field in caught.value.message and "/docs/notes.md" in caught.value.message
+    assert "repository-relative" in caught.value.message
+    good = _policy(**{field: ["docs/notes.md"]})
+    assert validate_policy(good) is good
+
+
 @pytest.mark.parametrize(("mode", "write_payload", "_bash"), HOOK_MODES)
 def test_a_reversed_bracket_range_in_the_policy_denies_with_an_exact_code(
     tmp_path: Path, run_lcb: Runner, mode: str, write_payload: Any, _bash: Any

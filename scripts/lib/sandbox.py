@@ -444,8 +444,9 @@ def _policy_rules(pattern: str) -> list[str]:
 
 _WILDCARDS = "*?["
 # A tracked path with one of these gets no exact rule: Claude Code would read it as a pattern or misparse it.
-# U+FFFD stands for a name that is not UTF-8 (`run_git` decodes with errors="replace"): a rule would name another path.
-_UNSAFE_RULE_PATH_RE = re.compile(r"[*?\[\]()\\\x00-\x1f\x7f\ufffd]")
+# U+FFFD is not on the list: `_tracked_at_head` decodes UTF-8 exactly, so a name that genuinely contains it keeps
+# its own spelling. A name that is not UTF-8 is kept out by its per-entry flag, not by a character class.
+_UNSAFE_RULE_PATH_RE = re.compile(r"[*?\[\]()\\\x00-\x1f\x7f]")
 GLOB_WARNING = "glob_not_enforced_by_sandbox"
 
 
@@ -477,16 +478,30 @@ def profile_denied_paths(root: Path) -> set[str]:
     return paths
 
 
-def _tracked_at_head(root: Path) -> list[str]:
-    """Every path tracked at `HEAD` (`ls-tree -r`, symlinks included), never the working tree or the index."""
-    res = run_git(root, ["-c", "core.quotePath=false", "ls-tree", "-r", "-z", "--name-only", "HEAD"])
+def _tracked_at_head(root: Path) -> list[tuple[str, bool]]:
+    """Every path tracked at `HEAD` (`ls-tree -r`, symlinks included), never the working tree or the index.
+
+    Raw bytes, so valid UTF-8 keeps its exact spelling (a genuine U+FFFD included) with `True`; a name that is
+    not UTF-8 decodes lossily to U+FFFD, as git shows it, with `False` (CU-19: with the old `errors="replace"`
+    decoding the two were indistinguishable, so no U+FFFD name could get an exact rule)."""
+    res = run_git(root, ["-c", "core.quotePath=false", "ls-tree", "-r", "-z", "--name-only", "HEAD"],
+                  binary_output=True)
     if res.returncode != 0:
+        stderr = res.stderr.decode("utf-8", "replace").strip()[:200]
         raise _refuse(
-            f"git ls-tree HEAD failed ({res.stderr.strip()[:200]}), so the policy's globs cannot be expanded. "
+            f"git ls-tree HEAD failed ({stderr}), so the policy's globs cannot be expanded. "
             "Next: stop and ask a human to check the repository with `git ls-tree -r HEAD`.",
             "git_failed",
         )
-    return [p for p in res.stdout.split("\0") if p]
+    tracked: list[tuple[str, bool]] = []
+    for raw in res.stdout.split(b"\0"):
+        if not raw:
+            continue
+        try:
+            tracked.append((raw.decode("utf-8"), True))
+        except UnicodeDecodeError:
+            tracked.append((raw.decode("utf-8", "replace"), False))
+    return tracked
 
 
 def _glob_warning(key: str, pattern: str, expanded: list[str], unexpanded: list[str]) -> dict[str, Any]:
@@ -500,8 +515,9 @@ def _glob_warning(key: str, pattern: str, expanded: list[str], unexpanded: list[
     if unexpanded:
         message += (
             f" These matching paths got no exact rule because Claude Code would read them as patterns, or "
-            "their names contain U+FFFD: lcb cannot tell a name that is not UTF-8 (git shows it as U+FFFD) "
-            "from one that genuinely contains that character, so an exact rule could name the wrong path: "
+            "their names are not valid UTF-8 (git shows such a name as U+FFFD, which is also how it is listed "
+            "here; a tracked name that genuinely contains U+FFFD is valid UTF-8 and gets its exact rule unless "
+            "a metacharacter also in it independently prevents one): "
             f"{', '.join(unexpanded)}."
         )
     if not expanded and not unexpanded:
@@ -521,9 +537,23 @@ def _expand_globs(root: Path, policy: dict[str, Any]) -> tuple[list[str], list[d
     rules: list[str] = []
     warnings: list[dict[str, Any]] = []
     for key, pattern in sorted(globs):
-        matched = sorted(p for p in tracked if _matches_glob(p, pattern))  # the glob as written, as the hooks match it
-        expanded = [p for p in matched if not _UNSAFE_RULE_PATH_RE.search(p)]
-        unexpanded = [p for p in matched if _UNSAFE_RULE_PATH_RE.search(p)]
+        # the glob as written, as the hooks match it; a lossy (non-UTF-8) name matches under its U+FFFD spelling.
+        # One `_matches_glob` pass per tracked path: a matched name goes to `expanded` unless it is not valid
+        # UTF-8 or contains a metacharacter, so a genuine U+FFFD only stays unexpanded if another character
+        # (a metacharacter) independently prevents an exact rule.
+        expanded: list[str] = []
+        unexpanded: list[str] = []
+        for path, is_utf8 in tracked:
+            if not _matches_glob(path, pattern):
+                continue
+            if not is_utf8 or _UNSAFE_RULE_PATH_RE.search(path):
+                unexpanded.append(path)
+            else:
+                expanded.append(path)
+        # Stable sort: two distinct encodings with the same display (a genuine U+FFFD and a lossy-decoded
+        # name) keep git's ls-tree order, and the per-entry byte distinction decides which list each is in.
+        expanded.sort()
+        unexpanded.sort()
         rules.extend(f"Edit(./{p})" for p in expanded)
         warnings.append(_glob_warning(key, pattern, expanded, unexpanded))
     return rules, warnings
