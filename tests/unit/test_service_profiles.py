@@ -557,6 +557,47 @@ def test_http_driver_digests_a_65_kb_body_whose_line_would_fit_the_observer_limi
     assert sample["raw"] == b'{"body":{"oversized_sha256":"' + _sha(raw).encode() + b'"},"status":200}'
 
 
+def _raw_body_service(tmp_path: Path, bodies: dict[str, bytes]) -> Path:
+    """A service that answers each path with fixed raw bytes (health included, so the driver sees it ready)."""
+    entry = tmp_path / "service.py"
+    entry.write_text(
+        "import sys\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\n\n"
+        f"BODIES = {bodies!r}\n\n\nclass H(BaseHTTPRequestHandler):\n"
+        "    def log_message(self, *args):\n        pass\n\n"
+        "    def do_GET(self):\n"
+        "        data = BODIES.get(self.path, b'')\n"
+        "        self.send_response(200)\n"
+        "        self.send_header('Content-Length', str(len(data)))\n"
+        "        self.end_headers()\n"
+        "        self.wfile.write(data)\n\n\n"
+        "HTTPServer(('127.0.0.1', int(sys.argv[2])), H).serve_forever()\n",
+        encoding="utf-8")
+    return entry
+
+
+# FOLLOWUPS (2026-12-11, PR #31 review): `NaN` and ±Infinity pass json.loads, so the driver printed a bare
+# `NaN` the strict checker rejects as invalid_json_sha256; they are not JSON, so such a body is non-JSON bytes.
+NON_JSON_CONSTANT_BODIES = [b"NaN", b"Infinity", b"-Infinity", b'{"ok": true, "v": [1, NaN]}',
+                            b'{"ok": false, "v": {"x": -Infinity}}']
+
+
+@pytest.mark.parametrize("body", NON_JSON_CONSTANT_BODIES)
+def test_http_driver_digests_a_body_holding_nan_or_infinity(tmp_path: Path, body: bytes) -> None:
+    entry = _raw_body_service(tmp_path, {"/health": b'{"ok": true}', "/body": body})
+    out = _drive(HTTP_DRIVER, entry, "request", "GET", "/body", cwd=tmp_path)
+    assert out.returncode == 0
+    assert json.loads(out.stdout) == {"status": 200, "body": {"non_json_sha256": _sha(body)}}, out.stdout[:200]
+
+
+@pytest.mark.parametrize(("path", "body"), [("/health", b'{"ok": true}'), ("/empty", b"")])
+def test_http_driver_still_decodes_proper_json_and_an_empty_body(tmp_path: Path, path: str, body: bytes) -> None:
+    """Control for the NaN fix: real JSON still prints in full, an empty body still prints as null."""
+    entry = _raw_body_service(tmp_path, {"/health": b'{"ok": true}', path: body})
+    out = _drive(HTTP_DRIVER, entry, "request", "GET", path, cwd=tmp_path)
+    assert out.returncode == 0
+    assert json.loads(out.stdout) == {"status": 200, "body": json.loads(body) if body else None}, out.stdout[:200]
+
+
 # Bytes the b5153c6 driver printed for these responses (length, sha256 of stdout), recorded by running it against
 # SLOW_SERVICE; the request step must print exactly the same bytes for every body.
 B5153C6_REQUEST_OUTPUT = {
