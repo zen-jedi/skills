@@ -104,7 +104,8 @@ _PROBE_ENV = "LCB_PROVE_PROBE_OUT"
 # Both types are bound when the probe loads (before any test runs, so a test that later replaces
 # `sys.modules["doctest"]` cannot drop them). Anything the walk cannot read fails closed as `unknown` (a test
 # error, never an assertion): either type missing, an `exc_info` that is not a tuple holding an exception, or
-# `failures` that is not a non-empty list or tuple of exceptions.
+# `failures` that is not a non-empty list or tuple of exceptions. A failed report whose call carries no
+# exception metadata at all (`excinfo` absent or None) is likewise unreadable and fails closed as `unknown`.
 # The kind rides on the report itself, so it survives pytest-xdist's report transport. The
 # nonce lives in the source, never in argv or the environment; the output path is popped from the environment
 # on import.
@@ -175,8 +176,12 @@ def _exc_kind(exc):
 
 
 def _call_kind(call):
+    # A failed report with no exception metadata is not evidence of a failed assertion: the kind is
+    # unreadable, so it fails closed as `unknown` (a test error, never the proof).
     excinfo = getattr(call, "excinfo", None)
-    return _exc_kind(excinfo.value) if excinfo is not None else ""
+    if excinfo is None:
+        return "unknown"
+    return _exc_kind(excinfo.value)
 
 
 @pytest.hookimpl(hookwrapper=True)
