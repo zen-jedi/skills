@@ -210,7 +210,11 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, int]:
                     break
                 parts.append(nxt_s)
                 i += 1
-        data[key] = _unquote_yaml_scalar(" ".join(parts))
+        value = " ".join(parts)
+        if key == "compatibility" and not is_quoted and not value.startswith(("[", "{")):
+            data[key] = re.split(r"\s+#", value, maxsplit=1)[0].strip()
+        else:
+            data[key] = _unquote_yaml_scalar(value)
 
     return data, body, body_start_line
 

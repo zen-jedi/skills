@@ -204,6 +204,35 @@ def test_validate_skill_frontmatter_size_and_word_budgets(run_lcb, tmp_path: Pat
     assert "body_exceeds_word_budget" in {e["code"] for e in json.loads(fail_460.stdout)["errors"]}
 
 
+@pytest.mark.parametrize(
+    "value, expected_exit",
+    [
+        pytest.param("я" * 500, EXIT_OK, id="cyrillic-500"),
+        pytest.param("я" * 501, EXIT_POLICY_FAIL, id="cyrillic-501"),
+        pytest.param("0" * 499 + "1", EXIT_OK, id="leading-zeros-500"),
+        pytest.param("0" * 500 + "1", EXIT_POLICY_FAIL, id="leading-zeros-501"),
+    ],
+)
+def test_compatibility_length_in_validate_and_pack(run_lcb, tmp_path: Path, value: str, expected_exit: int) -> None:
+    repo = _make_valid_plugin_repo(tmp_path / "source")
+    skill = _write_skill(repo, "lcb-sample-skill")
+    content = skill.read_text(encoding="utf-8")
+    skill.write_text(content.replace("description:", f"compatibility: {value}\ndescription:", 1), encoding="utf-8")
+
+    output = tmp_path / "bundle"
+    validate = run_lcb("--repo", str(repo), "validate", "--strict")
+    pack = run_lcb("--repo", str(repo), "pack", "--target", "bare", "--format", "dir", "--output", str(output))
+    assert (validate.returncode, pack.returncode) == (expected_exit, expected_exit), (validate.stdout, pack.stdout)
+    if expected_exit == EXIT_OK:
+        assert (output / skill.relative_to(repo)).read_bytes() == skill.read_bytes()
+    else:
+        assert "invalid_compatibility" in {error["code"] for error in json.loads(validate.stdout)["errors"]}
+        failure = json.loads(pack.stdout)
+        assert failure["code"] == "validation_failed"
+        assert "invalid_compatibility" in {error["code"] for error in failure["details"]["errors"]}
+        assert not output.exists()
+
+
 def test_validate_broken_links_at_loads_and_collisions(run_lcb, tmp_path: Path) -> None:
     repo = _make_valid_plugin_repo(tmp_path / "links-at")
     _write_skill(
