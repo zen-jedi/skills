@@ -623,6 +623,17 @@ def _validate_skills(
             for code, message, is_error in description_issues(desc.strip(), strict=strict):
                 (errors if is_error else warnings).append(_issue(code, message, path=skill_rel))
 
+        if "compatibility" in fm:
+            compatibility = fm["compatibility"]
+            if not isinstance(compatibility, str) or len(compatibility) > 500:
+                errors.append(
+                    _issue(
+                        "invalid_compatibility",
+                        "Frontmatter compatibility must be a string of at most 500 characters",
+                        path=skill_rel,
+                    )
+                )
+
         body_bytes = len(body.encode("utf-8"))
         if body_bytes >= _BODY_MAX_BYTES:
             target_list = errors if strict else warnings
