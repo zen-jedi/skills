@@ -1730,8 +1730,11 @@ def read_active_scope(root: Path) -> dict[str, Any] | None:
     return scope_state(root).scope
 
 
-def _reserve_scope_record_dir(record_dir: Path) -> bool:
-    """Reserve the directory before publishing the scope. Return whether we created it."""
+def _reserve_scope_record_dir(record_dir: Path, command: str = "triage") -> bool:
+    """Reserve the directory before publishing the scope. Return whether we created it.
+
+    `command` names the lcb command the recovery hint tells the operator to re-run
+    (CU-20/L160: `scope lock-tests` publishes through here too)."""
     while True:
         recheck_git_dirs()
         try:
@@ -1747,17 +1750,18 @@ def _reserve_scope_record_dir(record_dir: Path) -> bool:
         if is_empty_mount_point(st):
             raise LcbError(
                 f"The sandbox has a mount point at {record_dir}. "
-                "Next: run the same triage again after the sandboxed command ends.",
+                f"Next: run the same {command} again after the sandboxed command ends.",
                 EXIT_POLICY_FAIL,
                 code="scope_record_placeholder",
             )
         raise LcbError(f"Not a real record directory: {record_dir}", EXIT_POLICY_FAIL, code="invalid_path")
 
 
-def write_scope(root: Path, text: str, *, record: bool) -> Path:
+def write_scope(root: Path, text: str, *, record: bool, command: str = "triage") -> Path:
     """Write `.lcb/scope.json` (never through a symlink) and, when `record`, the copy under `<git-dir>/lcb/`.
 
-    Without `record` a stale record is cleared, so it cannot stop the scope just written.
+    Without `record` a stale record is cleared, so it cannot stop the scope just written. `command` names
+    the originating lcb command for the sandbox-placeholder recovery hint (CU-20/L160).
     """
     if not record:
         path = write_state_file(root, SCOPE_REL, text)
@@ -1765,7 +1769,7 @@ def write_scope(root: Path, text: str, *, record: bool) -> Path:
         return path
 
     record_dir = git_state_dir(root)
-    created = _reserve_scope_record_dir(record_dir)
+    created = _reserve_scope_record_dir(record_dir, command)
     try:
         path = write_state_file(root, SCOPE_REL, text)
     except BaseException:

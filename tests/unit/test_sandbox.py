@@ -579,6 +579,34 @@ def test_a_repo_path_that_is_a_file_is_a_path_error_not_a_config_error(
     assert out["details"]["path"] == str(repo / "src" / "app.py"), out
 
 
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root reads a mode-000 config")
+def test_sandbox_profile_names_an_unreadable_own_config(tmp_path: Path, run_lcb: Runner) -> None:
+    """CU-06/L169: git cannot discover a repository whose own config is unreadable, so `sandbox-profile`
+    names the config (as the state commands do), not `not_a_git_repo`; nothing is weakened — the command
+    still refuses, and only the lstat-only `git_dirs` discovery locates the repository for the message."""
+    repo = _repo(tmp_path)
+    config = repo / ".git" / "config"
+    config.chmod(0)
+    try:
+        rc, out = _lcb(run_lcb, repo, "sandbox-profile", "--harness", "claude")
+        assert rc == 3 and out.get("code") == "unsafe_git_config", out
+        assert "git cannot read the git config" in out["error"] and "Next:" in out["error"], out
+        rc, out = _lcb(run_lcb, repo, "triage", "--targets", "src/app.py", "--verification-cmd", "pytest")
+        assert rc == 3 and out.get("code") == "unsafe_git_config", out  # the state commands, unchanged
+    finally:
+        config.chmod(0o644)
+    rc, out = _lcb(run_lcb, repo, "sandbox-profile", "--harness", "claude")
+    assert rc == 0 and out.get("ok") is True, out
+
+
+def test_sandbox_profile_keeps_not_a_git_repo_for_a_real_non_repository(tmp_path: Path, run_lcb: Runner) -> None:
+    """CU-06/L169 control: with no repository above it, `sandbox-profile` keeps exit 2 `not_a_git_repo`."""
+    empty = tmp_path / "not-a-repo"
+    empty.mkdir()
+    rc, out = _lcb(run_lcb, empty, "sandbox-profile", "--harness", "claude")
+    assert (rc, out.get("code")) == (2, "not_a_git_repo"), out
+
+
 def test_name_lcb_commands_pins_the_known_repo(monkeypatch: pytest.MonkeyPatch) -> None:
     root = Path("/srv/repo")
     sandbox.set_hint_root(root)
