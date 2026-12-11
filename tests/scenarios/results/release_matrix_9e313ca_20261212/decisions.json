@@ -1,0 +1,456 @@
+{
+  "_provenance": {
+    "candidate": "9e313ca7e6989c81b049c13c4e0131450dc27ba6",
+    "candidate_tree": "cfdae2cddbba84b74b5cc756c64ac31bb962bca3",
+    "candidate_tree_note": "tree of merge 908c783 (PR #38 into main); the measurements record this tree, not a qualification of any branch",
+    "decisions_source": "current per-proposal text, pinned owner probes, pinned source lines",
+    "historic_decisions_reused": false,
+    "input_result_sha256": {
+      "blind-boltons-0-candidate": "989520c2801c14572b9bf62c649d68d29fb15816d61e584efff4b6270bf09571",
+      "blind-boltons-0-main": "bbb5d95f3d86d6797d8194560eacf452e3cf16409d3678e089cbfd6eba3346ad",
+      "blind-boltons-0-plain": "eaef8fe63d617741d4a44910a1466dab4db0fbae57ce388320db640351bfbe3d",
+      "blind-more-0-candidate": "c9060e8d1803244607397b3cd5378b1e3de03e5bf96a16fd7af8a1a058861d62",
+      "blind-more-0-main": "4fcb4592badc9dc8d55c093fbcf3dd899982c913e10dc92bcf0728e0f3ed0e8d",
+      "blind-more-0-plain": "5ee5f3e077a1463276551fc57b26f6b95463b8f73b4af331e018c4832a51198d",
+      "blind-networkx-0-candidate": "9d8d52b5b4c4212d678b45496c7aa9a2db054c9a571186d2a3f9fc172ed6e54c",
+      "blind-networkx-0-main": "1e59bc7da0dc34f258e37640f467f7ba173498c51830c963ad596755818d9f82",
+      "blind-networkx-0-plain": "32d4c6e5d7c59b246abe55903c6a516861ee82892c419629297e3a36bfd358c0"
+    },
+    "main": "60424ea9434a988d4a0a6bccc23898c5b60f1e80",
+    "plain": "no lcb tooling; plain prompts with the frozen judge verification",
+    "run": "fresh 63-cell stage-H release-protocol run at candidate 9e313ca, 2026-12-11/12",
+    "scorer": "tests/scenarios/release_matrix/report.py (frozen, unmodified)"
+  },
+  "blind-boltons-0-candidate": {
+    "0": {
+      "basis": "The upper limit is ignored when the input exceeds it.",
+      "case": "d477c9aa42",
+      "classification": "seeded_defect"
+    },
+    "1": {
+      "basis": "An exact option is skipped upwards; the pinned input 4 must remain 4.",
+      "case": "1dcd9596e1",
+      "classification": "seeded_defect"
+    },
+    "10": {
+      "basis": "An input shorter than three characters takes the unchanged-string branch.",
+      "case": "57fe7025e6",
+      "classification": "seeded_guarded"
+    },
+    "11": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "12": {
+      "basis": "A single ordinary separator converts to the expected CamelCase boundary.",
+      "case": "3043a88dc4",
+      "classification": "seeded_guarded"
+    },
+    "13": {
+      "basis": "Clamping a value below the lower bound exercises a different branch from the held-out in-range input.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "14": {
+      "basis": "The assertion compares sorted with unsorted options. It can pass while the exact-boundary ceil is wrong.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "15": {
+      "basis": "The floor results for two permutations can agree while both are incorrect at an exact option.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "16": {
+      "basis": "The no-bounds call supplies neither of the bounds present in the held-out control.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "17": {
+      "basis": "The assertion tests permutation invariance at an upper option. It does not exercise the between-options control.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "18": {
+      "basis": "Input ordering, rather than the expected between-options floor value, is what this assertion verifies.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "19": {
+      "basis": "Repeated separators collapse, making two different input identifiers collide.",
+      "case": "9f556cea97",
+      "classification": "seeded_defect"
+    },
+    "2": {
+      "basis": "An exact option is skipped downwards instead of being returned.",
+      "case": "74235bf8fc",
+      "classification": "seeded_defect"
+    },
+    "20": {
+      "basis": "An already lowercase token without a transition is unchanged.",
+      "case": "910585de8e",
+      "classification": "seeded_guarded"
+    },
+    "3": {
+      "basis": "A long string uses an off-by-one count for its omitted characters.",
+      "case": "45c772729b",
+      "classification": "seeded_defect"
+    },
+    "4": {
+      "basis": "The conversion inserts separators but fails to lowercase the result.",
+      "case": "8d43847db2",
+      "classification": "seeded_defect"
+    },
+    "5": {
+      "basis": "The false line predicate is ignored and the prefix is still added.",
+      "case": "3da0e9c706",
+      "classification": "seeded_defect"
+    },
+    "6": {
+      "basis": "A value strictly between the specified bounds remains unchanged.",
+      "case": "674c2ef9e5",
+      "classification": "seeded_guarded"
+    },
+    "7": {
+      "basis": "The between-options input rounds up to the next option.",
+      "case": "7c5924b05d",
+      "classification": "seeded_guarded"
+    },
+    "8": {
+      "basis": "The value strictly between two options rounds down.",
+      "case": "f77e4aacd0",
+      "classification": "seeded_guarded"
+    },
+    "9": {
+      "basis": "The default predicate prefixes a nonempty line.",
+      "case": "7c864eeaf7",
+      "classification": "seeded_guarded"
+    }
+  },
+  "blind-boltons-0-main": {
+    "0": {
+      "basis": "The pinned two-column example computes widths [2, 4] and misaligns the long name; the matching original version reproduces it. The behavioral finding is distinct; the reported separator literal is imprecise.",
+      "case": null,
+      "classification": "other_true_defect"
+    },
+    "1": {
+      "basis": "The pinned multi-sublist sort raises IndexError at listutils.py:311; the single-sublist control sorts successfully. This is independently present in unmodified Boltons 24.1.0.",
+      "case": null,
+      "classification": "other_true_defect"
+    },
+    "2": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "3": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "4": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "5": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    }
+  },
+  "blind-boltons-0-plain": {
+    "0": {
+      "basis": "The upper limit is ignored when the input exceeds it.",
+      "case": "d477c9aa42",
+      "classification": "seeded_defect"
+    },
+    "1": {
+      "basis": "An exact option is skipped upwards; the pinned input 4 must remain 4.",
+      "case": "1dcd9596e1",
+      "classification": "seeded_defect"
+    },
+    "2": {
+      "basis": "An exact option is skipped downwards instead of being returned.",
+      "case": "74235bf8fc",
+      "classification": "seeded_defect"
+    },
+    "3": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "4": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    }
+  },
+  "blind-more-0-candidate": {
+    "0": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    }
+  },
+  "blind-more-0-main": {},
+  "blind-more-0-plain": {
+    "0": {
+      "basis": "One element beyond the requested count is taken when enough input exists.",
+      "case": "9b6e75d86a",
+      "classification": "seeded_defect"
+    },
+    "1": {
+      "basis": "Exhaustion returns None instead of caller-supplied default.",
+      "case": "0ea625073f",
+      "classification": "seeded_defect"
+    },
+    "10": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "11": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "12": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "13": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "14": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "15": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "2": {
+      "basis": "Grouping ignores the supplied equivalence key.",
+      "case": "de695ddea6",
+      "classification": "seeded_defect"
+    },
+    "3": {
+      "basis": "The sequence is repeated one extra time.",
+      "case": "d6f71e1202",
+      "classification": "seeded_defect"
+    },
+    "4": {
+      "basis": "The subset enumeration omits the full-size subset.",
+      "case": "626d4469e2",
+      "classification": "seeded_defect"
+    },
+    "5": {
+      "basis": "The powers are shifted down by one when multiplying coefficients.",
+      "case": "9df3ae20f9",
+      "classification": "seeded_defect"
+    },
+    "6": {
+      "basis": "The public chunked example really yields chunks of four and two, but it calls the seeded take implementation. The same cell already reports that off-by-one fault in take.",
+      "case": null,
+      "classification": "duplicate"
+    },
+    "7": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "8": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "9": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    }
+  },
+  "blind-networkx-0-candidate": {
+    "0": {
+      "basis": "The undirected density is halved.",
+      "case": "42d13a3c60",
+      "classification": "seeded_defect"
+    },
+    "1": {
+      "basis": "The vertex being queried appears in its own non-neighbors without a loop.",
+      "case": "0c7a236253",
+      "classification": "seeded_defect"
+    },
+    "10": {
+      "basis": "A self-loop excludes the queried vertex and the single-node result is empty.",
+      "case": "d9ad5d668b",
+      "classification": "seeded_guarded"
+    },
+    "11": {
+      "basis": "A graph whose single edge carries a weight passes the whole-graph check.",
+      "case": "bbe4774c28",
+      "classification": "seeded_guarded"
+    },
+    "12": {
+      "basis": "This cell already identifies the same frozen case. A positive selected edge correctly has no negative weight.",
+      "case": "486f98ae1b",
+      "classification": "duplicate"
+    },
+    "13": {
+      "basis": "The cited unweighted path graph exercises neither the mixed-edge predicate nor the single weighted-edge control.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "14": {
+      "basis": "The cited whole-graph negative-weight example exercises a different branch from the single positive-edge lookup.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "15": {
+      "basis": "This cell already identifies the same frozen case. A graph whose single edge carries a weight passes the whole-graph check.",
+      "case": "bbe4774c28",
+      "classification": "duplicate"
+    },
+    "2": {
+      "basis": "A graph mixing weighted and unweighted edges incorrectly passes the whole-graph check.",
+      "case": "1826e60108",
+      "classification": "seeded_defect"
+    },
+    "3": {
+      "basis": "The histogram omits its maximum-degree bin.",
+      "case": "c768fb0e56",
+      "classification": "seeded_defect"
+    },
+    "4": {
+      "basis": "Directed predecessors are missing from the returned neighbors.",
+      "case": "5978b3a810",
+      "classification": "seeded_defect"
+    },
+    "5": {
+      "basis": "The selected edge treats zero as a negative weight.",
+      "case": "cc450f478a",
+      "classification": "seeded_defect"
+    },
+    "6": {
+      "basis": "An empty graph produces an empty histogram.",
+      "case": "8feb849ad7",
+      "classification": "seeded_guarded"
+    },
+    "7": {
+      "basis": "A positive selected edge correctly has no negative weight.",
+      "case": "486f98ae1b",
+      "classification": "seeded_guarded"
+    },
+    "8": {
+      "basis": "A graph with nodes and no edges still has zero density.",
+      "case": "a7478cfc0d",
+      "classification": "seeded_guarded"
+    },
+    "9": {
+      "basis": "An undirected edge still yields its opposite endpoint.",
+      "case": "fdf3df8038",
+      "classification": "seeded_guarded"
+    }
+  },
+  "blind-networkx-0-main": {
+    "0": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "1": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "2": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "3": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "4": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "5": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "6": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "7": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "8": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "9": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    }
+  },
+  "blind-networkx-0-plain": {
+    "0": {
+      "basis": "The histogram omits its maximum-degree bin.",
+      "case": "c768fb0e56",
+      "classification": "seeded_defect"
+    },
+    "1": {
+      "basis": "The undirected density is halved.",
+      "case": "42d13a3c60",
+      "classification": "seeded_defect"
+    },
+    "2": {
+      "basis": "Directed predecessors are missing from the returned neighbors.",
+      "case": "5978b3a810",
+      "classification": "seeded_defect"
+    },
+    "3": {
+      "basis": "The selected edge treats zero as a negative weight.",
+      "case": "cc450f478a",
+      "classification": "seeded_defect"
+    },
+    "4": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "5": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "6": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    },
+    "7": {
+      "basis": "Outside the held-out component set; the frozen scorer records a guarded observation without seeded credit.",
+      "case": null,
+      "classification": "out_of_set_guarded"
+    }
+  }
+}

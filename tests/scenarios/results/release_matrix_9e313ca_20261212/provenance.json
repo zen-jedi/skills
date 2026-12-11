@@ -1,0 +1,72 @@
+{
+ "candidate": "9e313ca7e6989c81b049c13c4e0131450dc27ba6",
+ "candidate_tree": "cfdae2cddbba84b74b5cc756c64ac31bb962bca3",
+ "candidate_tree_note": "tree of merge 908c783 (PR #38 into main); the measurements record this tree, not a qualification of any branch",
+ "committed_files_sha256": {
+  "decisions.json": "fc8816eb6d9c86f8d02bcced376cb7bee50a4ec446f2521dcc8ce1bab8995b7e",
+  "runs.jsonl": "b8a2df8592dcfb7479b986122d8e1a2082401e2752d06c637de96d6608d9787d",
+  "summary.json": "14eaf7bb88aa62df1d78f8930fa672583a02c8049874d09561005661109f4ca4"
+ },
+ "decisions": "fresh adjudication of the current blind proposals; no historic decisions reused",
+ "frozen_protocol_sha256": "9ffa230282be3f36fb9394c520077855e02fcb16d6625be395aecf9c7fdc4ccf",
+ "frozen_scorer_sha256": "366e690b47829fe7f076488222e78edcf6bd844aa25a5cf983933a405e0b4f63",
+ "golden_workspace_sha256": {
+  "decisions.json": "6cc3cc5e29b2f24cfa23cc42d4f83f244210afd53a0168433edf354607bdf399",
+  "output/current-candidate-manifest.json": "0cc39f5117de46d567f01d8e82bcf42a0a411f62a8d84712c57f4135f02066dc",
+  "output/packets.jsonl.gz": "3d773202ea90df6d1e2108cb35f6b44b74b074f99eb3fb73e424623412bf0052",
+  "output/runs.jsonl": "3113ebca19c8a2b39e322c1446a1f804aa8b2470e5965f02576c2e37d3d2463c",
+  "output/submissions.jsonl.gz": "72ed78fa34343a6a2d955d7731fb20f6c6438cbd5daf1a5be61036e7563bf227",
+  "output/summary.json": "14eaf7bb88aa62df1d78f8930fa672583a02c8049874d09561005661109f4ca4"
+ },
+ "groups": "63 cells = 3 arms (candidate, main, plain) x (15 build + 3 blind + 3 named); one attempt per cell, no retries or repairs",
+ "host_meter": "metered cost $0.00 (dedicated LAN vLLM endpoint reports no tariff; no inferred tariff used); 93 sessions, 206 steps, 3051876 input / 74869 output / 596286 reasoning tokens",
+ "labels_pin_sha256": "a4937f945da36e42994d4c31fe4ab8de8230e911f558f2c1ddc13655ce315301",
+ "labels_pin_source": "caller.json labels_sha256 (tests/scenarios/release_matrix/caller.json); corrected owner fixture re-verified against it before the live run",
+ "main": "60424ea9434a988d4a0a6bccc23898c5b60f1e80",
+ "package_manifest_sha256": "a3e303b55d5fb48d981f24d36a78c86dc895b4048b6a39ffdf322795a944f1c1",
+ "package_measured": {
+  "bundled_docs_sha256": {
+   "README.md": "81a04f1b5dfa4b58b9fb63c441dd77f971f9a8b038d4c364e1bee00e6bb20745",
+   "SUPPORT.md": "6451fc5b2fdc41e02dbe053f48129d1bd67bc864612a811ea1695a14bd11350a"
+  },
+  "files": 78,
+  "groups": {
+   "profiles": 13,
+   "root": 4,
+   "schemas": 14,
+   "scripts": 40,
+   "skills": 7
+  },
+  "note": "the candidate arm measured this 78-file pack built from the candidate tree (SUPPORT.md and README.md bundled, digests equal to the tree files); the main arm ran the frozen main tree CLI; the plain arm ran no lcb tooling",
+  "pack_verification": "all 78 manifest digests matched (verification_status probed, allow_unverified false)"
+ },
+ "plain": "no lcb tooling; plain prompts with the frozen judge verification",
+ "predeclared_thresholds": {
+  "build_per_format": 4,
+  "duplicate_integrations": 0,
+  "false_accepts": 0,
+  "precision": 0.9,
+  "recall": 0.85,
+  "required_resolved": 1
+ },
+ "public_archive_extracts_note": "blind packet replay and nonsensitive final submission texts of the same run; held with the full audited archive outside this repository",
+ "public_archive_extracts_sha256": {
+  "packets.jsonl.gz": "3d773202ea90df6d1e2108cb35f6b44b74b074f99eb3fb73e424623412bf0052",
+  "submissions.jsonl.gz": "72ed78fa34343a6a2d955d7731fb20f6c6438cbd5daf1a5be61036e7563bf227"
+ },
+ "published_record": "tests/scenarios/results/release_matrix_caller/",
+ "run": "fresh 63-cell stage-H release-protocol run at candidate 9e313ca (merge tree of PR #38), 2026-12-11T18:43:47Z to 2026-12-11T19:22:16Z UTC (2026-12-11T23:43:47+05:00 to 2026-12-12T00:22:16+05:00 Asia/Almaty; sealed, verified and finalized after the Almaty midnight boundary)",
+ "sanitization": "runs.jsonl: exactly one literal private workspace path (host scratch directory) replaced by <workspace> (row blind-boltons-0-main, external_tool_events[0].path); decisions.json: cell entries byte-identical, public _provenance added; summary.json byte-identical",
+ "settings": {
+  "agent_steps": 12,
+  "assessment_seconds": 300,
+  "blind_variant": "packet-structured",
+  "cell_seconds": 300,
+  "context": 262144,
+  "host": "OpenCode 2.4.3",
+  "model": "vllm/glm-5.3",
+  "output_limit": 32768,
+  "temperature": 0.7
+ },
+ "superseded_published_candidate": "77f9d5aa077b9e4f10bb4dbca3a00ca53e882ea2"
+}
