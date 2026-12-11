@@ -179,13 +179,54 @@ def test_glob_expansion_gives_no_rule_to_a_name_that_is_not_utf8(tmp_path: Path)
     assert not [r for r in settings["permissions"]["deny"] if "\ufffd" in r]
 
 
-def test_glob_warning_does_not_call_a_genuine_replacement_character_non_utf8() -> None:
-    # FOLLOWUPS L116: a tracked name that genuinely contains U+FFFD (valid UTF-8) sits in `unexpanded`
-    # beside a lossy-decoded non-UTF-8 name; the message must not claim it is not UTF-8.
-    warning = sandbox._glob_warning("protected_paths", "db/*.sql", ["db/a.sql"], ["db/\ufffd.sql"])
+def test_glob_warning_explains_a_lossy_name_without_condemning_genuine_replacement_characters() -> None:
+    # CU-19: a genuine U+FFFD in a tracked name is valid UTF-8 and now gets its exact rule, so the warning
+    # must not claim a listed unexpanded name is not UTF-8 merely because it contains U+FFFD.
+    warning = sandbox._glob_warning("protected_paths", "db/*.sql", ["db/a.sql", "db/\ufffd.sql"],
+                                    ["db/\ufffd.sql"])
+    assert warning["expanded"] == ["db/a.sql", "db/\ufffd.sql"]
     assert warning["unexpanded"] == ["db/\ufffd.sql"]
     assert "names are not UTF-8" not in warning["message"]
     assert "U+FFFD" in warning["message"]
+    assert "not valid UTF-8" in warning["message"]
+
+
+def test_a_tracked_name_with_a_genuine_replacement_character_gets_its_exact_rule(tmp_path: Path) -> None:
+    # CU-19: `_tracked_at_head` reads git's bytes, so `db/\ufffd.sql` (valid UTF-8, real U+FFFD) keeps its
+    # spelling and is expanded like `db/b.sql`; a same-shaped lossy name stays unexpanded (previous test).
+    policy = {**POLICY, "protected_paths": ["db/*.sql"]}
+    repo = init_git_repo(tmp_path / "repo", files={".lcb-policy.json": json.dumps(policy) + "\n", "db/a.sql": "1\n"})
+    (repo / "db" / "\ufffd.sql").write_text("2\n", encoding="utf-8")
+    (repo / "db" / "b.sql").write_text("3\n", encoding="utf-8")
+    git_run(repo, "add", "db/\ufffd.sql", "db/b.sql")
+    git_run(repo, "commit", "-q", "-m", "genuine")
+    settings, warnings = sandbox.build_profile_and_warnings(repo)
+    deny = settings["permissions"]["deny"]
+    assert warnings[0]["expanded"] == ["db/a.sql", "db/b.sql", "db/\ufffd.sql"], warnings[0]
+    assert warnings[0]["unexpanded"] == []
+    assert "Edit(./db/\ufffd.sql)" in deny, deny
+
+def test_two_same_display_names_are_split_by_their_bytes_not_their_display(tmp_path: Path) -> None:
+    # CU-19 narrowed review: a genuine `db/\ufffd.sql` and an undecodable `db/\xff.sql` both display as
+    # `db/\ufffd.sql`; one pass over the tracked entries keeps them distinct — the genuine one is expanded
+    # with an exact rule, the lossy one stays unexpanded — with a stable sort of each list.
+    policy = {**POLICY, "protected_paths": ["db/*.sql"]}
+    repo = init_git_repo(tmp_path / "repo", files={".lcb-policy.json": json.dumps(policy) + "\n", "db/a.sql": "1\n"})
+    (repo / "db" / "\ufffd.sql").write_text("2\n", encoding="utf-8")
+    try:
+        with open(os.fsencode(repo) + b"/db/\xff.sql", "wb") as fh:
+            fh.write(b"3\n")
+    except OSError:
+        pytest.skip("the filesystem refuses a name that is not UTF-8")
+    subprocess.run([b"git", b"-C", os.fsencode(repo), b"add", b"db/\xef\xbf\xbd.sql", b"db/\xff.sql"],
+                   check=True)
+    git_run(repo, "commit", "-q", "-m", "same display")
+    settings, warnings = sandbox.build_profile_and_warnings(repo)
+    deny = settings["permissions"]["deny"]
+    assert warnings[0]["expanded"] == ["db/a.sql", "db/\ufffd.sql"], warnings[0]
+    assert warnings[0]["unexpanded"] == ["db/\ufffd.sql"], warnings[0]
+    assert deny.count("Edit(./db/\ufffd.sql)") == 1, deny
+    assert not [r for r in deny if "\udcff" in r or "\ufffd\ufffd" in r], deny
 
 
 @pytest.mark.parametrize(
