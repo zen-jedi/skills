@@ -179,6 +179,15 @@ def test_glob_expansion_gives_no_rule_to_a_name_that_is_not_utf8(tmp_path: Path)
     assert not [r for r in settings["permissions"]["deny"] if "\ufffd" in r]
 
 
+def test_glob_warning_does_not_call_a_genuine_replacement_character_non_utf8() -> None:
+    # FOLLOWUPS L116: a tracked name that genuinely contains U+FFFD (valid UTF-8) sits in `unexpanded`
+    # beside a lossy-decoded non-UTF-8 name; the message must not claim it is not UTF-8.
+    warning = sandbox._glob_warning("protected_paths", "db/*.sql", ["db/a.sql"], ["db/\ufffd.sql"])
+    assert warning["unexpanded"] == ["db/\ufffd.sql"]
+    assert "names are not UTF-8" not in warning["message"]
+    assert "U+FFFD" in warning["message"]
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
