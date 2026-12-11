@@ -14,8 +14,14 @@ import pytest
 from referencing import Registry, Resource
 
 from conftest import SCHEMAS_DIR, git_run, init_git_repo
+from lib import triage as triage_module
 from lib.git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_POLICY_FAIL, EXIT_STOP_FOR_HUMAN
-from lib.triage import _glob_to_regex, _matches_glob, _normalize_rel
+from lib.triage import (
+    _analyze_packages_and_imports,
+    _glob_to_regex,
+    _matches_glob,
+    _normalize_rel,
+)
 
 
 def _schema_validator(schema_name: str) -> jsonschema.Draft202012Validator:
@@ -748,3 +754,77 @@ def test_internal_fan_in_counts_distinct_non_test_importers(tmp_path: Path, run_
         assert res.returncode == EXIT_OK
         assert "internal_importers" not in fan_in["per_target"].get("app/core.py", {}), fan_in
         assert not any("Expand" in step for step in out["next_steps"]), out["next_steps"]
+
+
+def _single_package_importer_files(lang: str, importers: int) -> dict[str, str]:
+    """A one-package repo whose target has `importers` same-package non-test importers (P11.U2 seam)."""
+    files: dict[str, str] = {}
+    if lang == "py":
+        files["pyproject.toml"] = '[project]\nname = "app"\nversion = "0.1"\n'
+        files["app/__init__.py"] = ""
+        files["app/core.py"] = "def helper():\n    return 1\n"
+        for i in range(importers):
+            files[f"app/m{i}.py"] = f"from app.core import helper\n\n\ndef f{i}():\n    return helper()\n"
+    else:
+        files["package.json"] = '{"name": "app", "version": "0.1.0"}\n'
+        files["src/core.ts"] = "export function helper(): number { return 1 }\n"
+        for i in range(importers):
+            files[f"src/m{i}.ts"] = f"import {{ helper }} from './core'\nexport const f{i} = () => helper()\n"
+    return files
+
+
+@pytest.mark.parametrize("lang", ["py", "ts"])
+def test_triage_counts_untracked_same_package_importers(tmp_path: Path, run_lcb, lang: str) -> None:
+    """FOLLOWUPS 252: `git grep` cannot see an untracked file, so it is parsed whole from
+    `full_parse_files`; the single-package skip dropped it before `_record_imports`, muting the seam."""
+    files = _single_package_importer_files(lang, 4)
+    repo = init_git_repo(tmp_path / f"untracked-fan-{lang}", files=files)
+    # Two more same-package importers left untracked: `git grep` never matches them.
+    full = _single_package_importer_files(lang, 6)
+    for i in (4, 5):
+        rel = f"app/m{i}.py" if lang == "py" else f"src/m{i}.ts"
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(full[rel], encoding="utf-8")
+    target = "app/core.py" if lang == "py" else "src/core.ts"
+    res = run_lcb("--repo", str(repo), "triage", "--targets", target, "--verification-cmd", "true", "--dry-run")
+    assert res.returncode == EXIT_STOP_FOR_HUMAN, res.stdout + res.stderr
+    out = json.loads(res.stdout)
+    _validate_triage_and_scope(out)
+    fan_in = out["entrypoint_fan_in"]
+    prefix = "app/m" if lang == "py" else "src/m"
+    suffix = ".py" if lang == "py" else ".ts"
+    assert fan_in["max_internal_importers"] == 6, fan_in
+    assert fan_in["per_target"][target]["internal_importers"] == [f"{prefix}{i}{suffix}" for i in range(6)], fan_in
+    assert "public_api_or_migration_seam" in out["stop_criteria_triggered"], out
+
+
+def test_triage_fallback_without_git_grep_counts_same_package_importers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FOLLOWUPS 252: when `git grep` errors, the fallback loop skipped every same-package non-target file
+    before `_record_imports`, so `max_internal_importers` stayed 0 and the seam could not fire; the
+    fallback must count the same importers (tracked and untracked) as the grep-driven path."""
+    files = _single_package_importer_files("py", 4)
+    repo = init_git_repo(tmp_path / "fallback-fan", files=files)
+    untracked = ["app/m4.py", "app/m5.py"]
+    for rel, text in _single_package_importer_files("py", 6).items():
+        if rel in untracked:
+            (repo / rel).write_text(text, encoding="utf-8")
+    repo_files = sorted(files) + untracked
+
+    packages, cross_pkg_imports, fan_grep = _analyze_packages_and_imports(
+        repo, ["app/core.py"], repo_files, untracked_files=untracked
+    )
+    assert packages == ["."] and not cross_pkg_imports, (packages, cross_pkg_imports)
+    assert fan_grep["max_internal_importers"] == 6, fan_grep
+
+    monkeypatch.setattr(triage_module, "_git_grep_matching_lines", lambda root, patterns: None)
+    _pkgs, _cross, fan_fallback = _analyze_packages_and_imports(
+        repo, ["app/core.py"], repo_files, untracked_files=untracked
+    )
+    assert fan_fallback["max_internal_importers"] == fan_grep["max_internal_importers"] == 6, fan_fallback
+    target_entry = fan_fallback["per_target"]["app/core.py"]
+    assert target_entry["internal_importers"] == fan_grep["per_target"]["app/core.py"]["internal_importers"], (
+        fan_fallback
+    )
+    assert target_entry["internal_importer_count"] == 6 and target_entry["is_entrypoint"] is True, target_entry

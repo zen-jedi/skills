@@ -1252,7 +1252,6 @@ def _analyze_packages_and_imports(
     # Track distinct external packages importing each file OR importing a package entrypoint.
     ext_importers_by_file: dict[str, set[str]] = defaultdict(set)
     ext_importers_by_pkg: dict[str, set[str]] = defaultdict(set)
-    single_target_pkg = target_packages[0] if len(target_packages) == 1 else None
 
     # Same-package importers of a target (non-test files): the single-package public seam (P11.U2).
     internal_importers: dict[str, set[str]] = defaultdict(set)
@@ -1279,10 +1278,11 @@ def _analyze_packages_and_imports(
                 ext_importers_by_file[dst_file].add(src_pkg)
 
     if grep_lines is None:
+        # No `git grep`: parse every code file (tracked and untracked). Same-package non-target files are
+        # parsed too: they are the only source of `internal_importers`, so skipping them would keep
+        # `max_internal_importers` at 0 and mute the single-package fan-in seam (FOLLOWUPS 252).
         for src_file in code_files:
             src_pkg = file_pkg[src_file]
-            if single_target_pkg is not None and src_pkg == single_target_pkg and src_file not in target_set:
-                continue
             _record_imports(
                 src_file,
                 src_pkg,
@@ -1293,10 +1293,10 @@ def _analyze_packages_and_imports(
         if untracked_files:
             full_parse_files |= {f for f in untracked_files if f in code_file_set}
 
+        # `git grep` cannot see untracked files, so targets and untracked code files are parsed whole;
+        # an untracked same-package importer is an internal importer like a tracked one (FOLLOWUPS 252).
         for src_file in sorted(full_parse_files):
             src_pkg = file_pkg[src_file]
-            if single_target_pkg is not None and src_pkg == single_target_pkg and src_file not in target_set:
-                continue
             _record_imports(
                 src_file,
                 src_pkg,
