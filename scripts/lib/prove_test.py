@@ -658,9 +658,13 @@ class _UnittestStreamStats:
 
 
 def _count_digits(digits: str) -> int | None:
-    """The integer a summary line's count spells, or None when it is too wide to be a real count (a forged
-    line can spell thousands of digits, so it is ambiguous overflow, never a number to credit)."""
-    return int(digits) if len(digits) <= _MAX_COUNT_DIGITS else None
+    """The integer a summary line's count spells, or None when it is too wide to be a real count or not
+    spelled in plain ASCII decimal digits at all (a forged line can spell thousands of digits, or Unicode
+    digits `str.isdigit` accepts that no real runner prints — `int` refuses superscripts and circled digits,
+    and would carry Arabic-Indic ones as a number — so it is ambiguous overflow, never a number to credit)."""
+    if len(digits) > _MAX_COUNT_DIGITS or not (digits.isascii() and digits.isdigit()):
+        return None
+    return int(digits)
 
 
 def _mark_exception_prefixes(stats: _UnittestStreamStats, line: str) -> None:

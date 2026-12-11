@@ -86,6 +86,15 @@ def test_overwide_counts_are_overflow_not_numbers() -> None:
     assert stats == _UnittestStreamStats(verdict_lines=1, first_verdict="OK", ambiguous=True)
 
 
+def test_non_ascii_digit_counts_are_ambiguous_not_numbers_or_exceptions() -> None:
+    # A plain malformed summary — a count spelled with a Unicode digit `str.isdigit` accepts but no real
+    # runner prints — yields no credit rather than an exception: `int` refuses superscripts and circled
+    # digits (a ValueError out of the reader), and would carry Arabic-Indic digits as a number, so every
+    # count not spelled in plain ASCII decimal digits is ambiguous overflow, fail closed.
+    stats = _stats("OK (skipped=²)\nFAILED (failures=①)\nRan ٥ tests in 0.001s\n".encode())
+    assert stats == _UnittestStreamStats(verdict_lines=2, first_verdict="OK", ambiguous=True)
+
+
 def test_last_line_without_a_trailing_newline_is_still_read() -> None:
     stats = _stats(b"Ran 2 tests in 0.42s\n\nOK (skipped=1)")  # the runner died before the final newline
     assert stats == _UnittestStreamStats(ran_lines=1, ran_min=2, verdict_lines=1, first_verdict="OK", skipped=1)
