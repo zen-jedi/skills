@@ -1010,3 +1010,101 @@ def test_lcb_subcommands_known_over_counts_are_pinned(cmd: str) -> None:
 )
 def test_lcb_subcommands_count_calls_inside_compound_commands(cmd: str, expected: list[str]) -> None:
     assert run_eval.lcb_subcommands(cmd) == expected
+
+
+# --- 2026-12-11 reporting debt: skill reads behind reserved words, coproc, double-quoted substitutions ------------
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected"),
+    [
+        # docs/FOLLOWUPS.md, "2026-12-11 P11.U5 hotfix (compound commands)": a read behind a reserved word is in
+        # command position and counts, as `lcb_subcommands` already did for lcb calls.
+        ("if cat skills/x/SKILL.md; then :; fi", ["skills/x/SKILL.md"]),
+        ("if false; then :; elif head skills/lcb-triage-gate/SKILL.md; then :; fi", ["skills/lcb-triage-gate/SKILL.md"]),
+        ("while tail -n 5 skills/lcb-deep-review/SKILL.md; do break; done", ["skills/lcb-deep-review/SKILL.md"]),
+        ("until sed -n 1p skills/lcb-state-audit/SKILL.md; do :; done", ["skills/lcb-state-audit/SKILL.md"]),
+        ("for x in a; do cat skills/lcb-spec-plan/SKILL.md; done", ["skills/lcb-spec-plan/SKILL.md"]),
+        ("! nl skills/lcb-greenfield-build/SKILL.md", ["skills/lcb-greenfield-build/SKILL.md"]),
+        ("{ cat skills/lcb-harness-ratchet/SKILL.md; }", ["skills/lcb-harness-ratchet/SKILL.md"]),
+        ("time cat skills/x/SKILL.md", ["skills/x/SKILL.md"]),
+        ("time -p cat skills/x/SKILL.md", ["skills/x/SKILL.md"]),
+        # `coproc cmd ...` runs cmd (bash: `coproc NAME cmd` would run a command named NAME), and a `coproc NAME
+        # { cmd; }` runs the compound command.
+        ("coproc cat skills/x/SKILL.md", ["skills/x/SKILL.md"]),
+        ("coproc C { cat skills/x/SKILL.md; }", ["skills/x/SKILL.md"]),
+        ("coproc C ( cat skills/x/SKILL.md )", ["skills/x/SKILL.md"]),
+        # A substitution inside double quotes runs, as one building the word (`$(...)` or backticks); through
+        # `skill_file_reads` the inner command is read like a line of its own.
+        ('echo "$(cat skills/x/SKILL.md)"', ["skills/x/SKILL.md"]),
+        ('echo "`cat skills/x/SKILL.md`"', ["skills/x/SKILL.md"]),
+        # Not command position, or the quoting keeps the text literal: no read.
+        ("echo if cat skills/x/SKILL.md", []),
+        ('"if" cat skills/x/SKILL.md', []),
+        ("A=1 if cat skills/x/SKILL.md", []),
+        (">log if cat skills/x/SKILL.md", []),
+        ("for x in cat skills/x/SKILL.md; do :; done", []),
+        ("coproc C cat skills/x/SKILL.md", []),  # bash runs a command named `C`, not `cat`
+        ('"coproc" cat skills/x/SKILL.md', []),
+        ("coproc echo skills/x/SKILL.md", []),  # `echo` reads nothing
+        ("echo '$(cat skills/x/SKILL.md)'", []),  # single quotes: literal text, bash runs nothing
+        ("echo '\\$(cat skills/x/SKILL.md)'", []),  # escaped `$`: literal text
+        ("echo '\\`cat skills/x/SKILL.md\\`'", []),  # escaped backtick: literal text
+        ("sed -i s/a/b/ skills/x/SKILL.md", []),  # in-place edit, not a read
+    ],
+)
+def test_skill_file_reads_command_position_and_substitutions(cmd: str, expected: list[str]) -> None:
+    assert run_eval.skill_file_reads(cmd) == expected
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected"),
+    [
+        # docs/FOLLOWUPS.md, "2026-12-11 P11.U5 review of 0e579b8": `coproc cmd ...` runs cmd in a coprocess.
+        ("coproc python3 scripts/lcb.py validate", ["validate"]),
+        ("coproc C { python3 scripts/lcb.py validate; }", ["validate"]),
+        ("coproc C ( python3 scripts/lcb.py validate )", ["validate"]),
+        ("time coproc python3 scripts/lcb.py validate", ["validate"]),
+        ("coproc python3 scripts/lcb.py --repo . triage --targets a", ["triage"]),
+        # Controls: a NAME before a simple command is the command bash runs (`coproc C python3 ...` runs `C`);
+        # a quoted `coproc` is a plain word; an argument position is never command position.
+        ("coproc C python3 scripts/lcb.py validate", []),
+        ('"coproc" python3 scripts/lcb.py validate', []),
+        ("echo coproc python3 scripts/lcb.py validate", []),
+        ("coproc python3 scripts/lcb.py --help", []),
+    ],
+)
+def test_lcb_subcommands_count_coproc_invocations(cmd: str, expected: list[str]) -> None:
+    assert run_eval.lcb_subcommands(cmd) == expected
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected"),
+    [
+        # docs/FOLLOWUPS.md, "2026-12-11 External review of the Phase 11 hotfixes": a command substitution inside
+        # double quotes runs (bash performs `$(...)` and backtick substitution there), so its line is counted.
+        ('if [ -n "$(python3 scripts/lcb.py validate)" ]; then :; fi', ["validate"]),
+        ('echo "out: $(python3 scripts/lcb.py --repo . triage --targets a)"', ["triage"]),
+        ('if [ -n "`python3 scripts/lcb.py validate`" ]; then :; fi', ["validate"]),
+        ('echo "`python3 scripts/lcb.py triage` and $(python3 scripts/lcb.py guard)"', ["triage", "guard"]),
+        # The substitution runs while bash builds the segment's own arguments, before the command itself.
+        ('python3 scripts/lcb.py triage "$(python3 scripts/lcb.py validate)"', ["validate", "triage"]),
+        # An assignment prefix and an assignment-only segment still run the substitution.
+        ('X="$(python3 scripts/lcb.py validate)"; true', ["validate"]),
+        ('X="$(python3 scripts/lcb.py validate)" python3 scripts/lcb.py guard', ["validate", "guard"]),
+        # Nested: the inner double quotes belong to the substitution's own shell text, so they do not close
+        # the outer string (checked with `bash -x`).
+        ('echo "$(if true; then python3 scripts/lcb.py validate; fi)"', ["validate"]),
+        ('echo "$( if true; then echo \"$(python3 scripts/lcb.py validate)\"; fi )"', ["validate"]),
+        ('bash -c "echo \\"$(python3 scripts/lcb.py validate)\\""', ["validate"]),
+        # Controls: single quotes and an escaped `$` / backtick keep the text literal, and text after a
+        # substitution is argument text of the outer command, never a command of its own.
+        ("if [ -n '$(python3 scripts/lcb.py validate)' ]; then :; fi", []),
+        ('if [ -n "\\$(python3 scripts/lcb.py validate)" ]; then :; fi', []),
+        ('echo "\\`python3 scripts/lcb.py validate\\`"', []),
+        ('echo "$(date)"python3 scripts/lcb.py triage', []),  # one word: `$(date)` output + `python3...`
+        ('echo "$(date) python3 scripts/lcb.py triage"', []),  # quoted text after the substitution
+    ],
+)
+def test_lcb_subcommands_count_double_quoted_substitutions(cmd: str, expected: list[str]) -> None:
+    assert run_eval.lcb_subcommands(cmd) == expected
