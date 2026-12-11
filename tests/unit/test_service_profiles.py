@@ -248,7 +248,7 @@ def test_production_bounds_match_the_spec_and_stay_under_the_observer_limit() ->
     queue = {name: value for name, (_, value) in _constants(QUEUE_DRIVER).items()}
     assert (http["READY_SECONDS"], http["EXCHANGE_SECONDS"]) == (20, 10)
     assert (queue["ACK_SECONDS"], queue["EXCHANGE_SECONDS"]) == (20, 10)
-    assert http["BODY_LIMIT"] <= OBSERVER_LIMIT and queue["LINE_LIMIT"] <= OBSERVER_LIMIT
+    assert http["BODY_LIMIT"] * 2 <= OBSERVER_LIMIT and queue["LINE_LIMIT"] <= OBSERVER_LIMIT
     assert queue["OUTPUT_LIMIT"] == OBSERVER_LIMIT and http["READ_LIMIT"] >= OBSERVER_LIMIT
 
 
@@ -280,8 +280,15 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
             while True:
                 self.wfile.write(b"x" * 65536)
+        if self.path == "/text":
+            data = b"plain text, not JSON"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            return self.wfile.write(data)
         size = {"/health": 0, "/big": 200000, "/huge": 3 * 2 ** 20, "/mid": 40000, "/edge": 65500,
-                "/limit": 65494, "/over": 65495}[self.path]
+                "/limit": 32748, "/over": 32749, "/review": 65482, "/small": 10}[self.path]
         data = json.dumps({"ok": True, "pad": "p" * size}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
@@ -413,10 +420,12 @@ def test_http_driver_schema_over_64_kib_stays_under_the_observer_output_limit(tm
     assert json.loads(sample["raw"]) == {"user_version": 7, "tables": {"oversized_sha256": _tables_digest(names)}}
 
 
-# Review of the Phase 11 hotfixes (2ebbc92): the 32 KiB caps turned a correct 32-64 KiB table list or response body
-# into a digest (0 / green on b5153c6, 3 / red on 2ebbc92). A value is now a digest only when the whole printed line
-# would not fit within the observer's LIMIT. Review of b4482a8: its 256-byte margin turned a correct line of 65,281 to
-# 65,536 bytes into a digest; emit writes exactly the bytes capped() measures, so the cap is LIMIT itself.
+# Review of the Phase 11 hotfixes (2ebbc92): the 32 KiB cap turned a correct 32-64 KiB table list into a digest
+# (0 / green on b5153c6, 3 / red on 2ebbc92). A table list is now a digest only when the whole printed line would not
+# fit within the observer's LIMIT. Review of b4482a8: its 256-byte margin turned a correct line of 65,281 to 65,536
+# bytes into a digest; emit writes exactly the bytes capped() measures, so the cap is LIMIT itself.
+# External review of PR #31: the response body keeps the b5153c6 rule (compact JSON form > 32,768 bytes prints the
+# digest of the raw body). A signed spec is itself capped at 64 KiB, so it can hold a 33-64 KiB body only as its digest.
 
 def _observer():
     loaded = importlib.util.spec_from_file_location("http_sqlite_observer", HTTP_DRIVER.parent / "observer.py")
@@ -441,10 +450,10 @@ def _captured(driver: Path, entry: Path, *argv: str, cwd: Path) -> dict:
 MID_TABLES = [f"table_{i:05d}_" + "n" * 34 for i in range(851)]  # 41,700 bytes of compact JSON
 
 
-def test_http_driver_caps_are_the_observer_limit() -> None:
+def test_http_driver_caps_against_the_observer_limit() -> None:
     http = {name: value for name, (_, value) in _constants(HTTP_DRIVER).items()}
     assert _observer().LIMIT == OBSERVER_LIMIT == http["OBSERVER_LIMIT"]
-    assert http["BODY_LIMIT"] == http["TABLES_LIMIT"]
+    assert http["BODY_LIMIT"] * 2 == http["TABLES_LIMIT"] and http["BODY_LIMIT"] == 32768
     assert http["TABLES_LIMIT"] == OBSERVER_LIMIT
 
 
@@ -472,9 +481,10 @@ def test_http_driver_digests_a_table_list_whose_line_would_pass_the_observer_lim
     assert json.loads(sample["raw"]) == {"user_version": 1, "tables": {"oversized_sha256": _tables_digest(names)}}
 
 
-def test_http_driver_prints_a_40_kb_body_in_full(tmp_path: Path) -> None:
+def test_http_driver_digests_a_40_kb_body(tmp_path: Path) -> None:
+    raw = json.dumps({"ok": True, "pad": "p" * 40000}).encode()
     out = _drive(HTTP_DRIVER, _slow_service(tmp_path), "request", "GET", "/mid", cwd=tmp_path)
-    assert (out.returncode, out.stdout) == (0, b'{"body":{"ok":true,"pad":"' + b"p" * 40000 + b'"},"status":200}')
+    assert (out.returncode, out.stdout) == (0, b'{"body":{"oversized_sha256":"' + _sha(raw).encode() + b'"},"status":200}')
     sample = _captured(HTTP_DRIVER, _slow_service(tmp_path), "request", "GET", "/mid", cwd=tmp_path)
     assert sample["raw"] == out.stdout
 
@@ -487,10 +497,13 @@ def test_http_driver_digests_a_body_whose_line_would_pass_the_observer_limit(tmp
     assert json.loads(sample["raw"]) == {"status": 200, "body": {"oversized_sha256": hashlib.sha256(raw).hexdigest()}}
 
 
-# The boundary is the observer's own: capture() fails only when len(raw) > LIMIT, so a line of exactly LIMIT bytes
-# must print in full and pass capture() whole, and a line of LIMIT + 1 bytes must print the digest.
+# The schema boundary is the observer's own: capture() fails only when len(raw) > LIMIT, so a line of exactly LIMIT
+# bytes must print in full and pass capture() whole, and a line of LIMIT + 1 bytes must print the digest. The request
+# boundary is b5153c6's: a body whose compact JSON form is exactly BODY_LIMIT bytes prints in full, one byte more is
+# the digest; the line around it is 22 bytes longer and always fits.
+BODY_LIMIT = 32768
 LIMIT_TABLE = "a" * (OBSERVER_LIMIT - 32)  # the schema line is the name plus 32 bytes
-LIMIT_BODY = {"ok": True, "pad": "p" * 65494}  # the request line is the pad plus 42 bytes; served at /limit
+LIMIT_BODY = {"ok": True, "pad": "p" * 32748}  # the compact body is the pad plus 20 bytes; served at /limit
 
 
 def _sha(raw: bytes) -> str:
@@ -502,14 +515,17 @@ def test_http_driver_prints_a_line_of_exactly_the_observer_limit_in_full(tmp_pat
     if step == "schema":
         _schema_db(tmp_path, [LIMIT_TABLE], user_version=1)
         argv, expected = ("schema",), {"user_version": 1, "tables": [LIMIT_TABLE]}
+        size = OBSERVER_LIMIT
     else:
+        assert len(json.dumps(LIMIT_BODY, separators=(",", ":"))) == BODY_LIMIT
         argv, expected = ("request", "GET", "/limit"), {"status": 200, "body": LIMIT_BODY}
+        size = BODY_LIMIT + 22  # {"body":...,"status":200}
     entry = _slow_service(tmp_path)
     out = _drive(HTTP_DRIVER, entry, *argv, cwd=tmp_path)
-    assert out.returncode == 0 and len(out.stdout) == OBSERVER_LIMIT, len(out.stdout)
+    assert out.returncode == 0 and len(out.stdout) == size, len(out.stdout)
     assert json.loads(out.stdout) == expected
     sample = _captured(HTTP_DRIVER, entry, *argv, cwd=tmp_path)
-    assert sample["raw"] == out.stdout and len(sample["raw"]) == OBSERVER_LIMIT
+    assert sample["raw"] == out.stdout and len(sample["raw"]) == size
 
 
 @pytest.mark.parametrize("step", ["schema", "request"])
@@ -519,14 +535,45 @@ def test_http_driver_digests_a_line_one_byte_over_the_observer_limit(tmp_path: P
         _schema_db(tmp_path, names, user_version=1)
         printed = {"tables": names, "user_version": 1}
         argv, expected = ("schema",), {"user_version": 1, "tables": {"oversized_sha256": _tables_digest(names)}}
+        bound = OBSERVER_LIMIT
     else:
-        raw = json.dumps({"ok": True, "pad": "p" * 65495}).encode()
-        printed = {"body": json.loads(raw), "status": 200}
+        raw = json.dumps({"ok": True, "pad": "p" * 32749}).encode()
+        printed = json.loads(raw)
         argv, expected = ("request", "GET", "/over"), {"status": 200, "body": {"oversized_sha256": _sha(raw)}}
-    assert len(json.dumps(printed, separators=(",", ":"))) == OBSERVER_LIMIT + 1
+        bound = BODY_LIMIT
+    assert len(json.dumps(printed, separators=(",", ":"))) == bound + 1
     out = _drive(HTTP_DRIVER, _slow_service(tmp_path), *argv, cwd=tmp_path)
     assert out.returncode == 0 and len(out.stdout) < 1024, len(out.stdout)
     assert json.loads(out.stdout) == expected
+
+
+def test_http_driver_digests_a_65_kb_body_whose_line_would_fit_the_observer_limit(tmp_path: Path) -> None:
+    """External review of PR #31: a 33-64 KiB body printed in full, so a signed spec holding its digest went red."""
+    raw = json.dumps({"ok": True, "pad": "p" * 65482}).encode()
+    full = json.dumps({"status": 200, "body": json.loads(raw)}, sort_keys=True, separators=(",", ":"))
+    assert len(json.dumps(json.loads(raw), separators=(",", ":"))) == 65502 and len(full) == 65524 <= OBSERVER_LIMIT
+    sample = _captured(HTTP_DRIVER, _slow_service(tmp_path), "request", "GET", "/review", cwd=tmp_path)
+    assert json.loads(sample["raw"]) == {"status": 200, "body": {"oversized_sha256": _sha(raw)}}
+    assert sample["raw"] == b'{"body":{"oversized_sha256":"' + _sha(raw).encode() + b'"},"status":200}'
+
+
+# Bytes the b5153c6 driver printed for these responses (length, sha256 of stdout), recorded by running it against
+# SLOW_SERVICE; the request step must print exactly the same bytes for every body.
+B5153C6_REQUEST_OUTPUT = {
+    "/small": (52, "ffb73281fec15ca35dc377678338fe38316535367ed16961ea31e1b0f9ad401d"),  # printed in full
+    "/limit": (32790, "28c4645a3187326c2235ba52a981f5b42111c969aed7189badb2393fd223e319"),  # 32,768: in full
+    "/over": (109, "6cb76526b2739124b5dc65d5c2d910e96f89146d2f5fb2d486aefe207dab0892"),  # 32,769: digest
+    "/mid": (109, "b351201ca321dec5faab57619e8d28593f13a7baedf81877fc418b3402a29c30"),  # 40,020: digest
+    "/review": (109, "9adcd1c72f2de018bbab1fee361c8e963ae775c4ffe3476dc9975bbb30edd2b0"),  # 65,502: digest
+    "/text": (108, "ed5410e98d3581405c0ce0ce456f9cd4ed43f621db29338e37375ddd44968d3e"),  # non_json_sha256
+}
+
+
+@pytest.mark.parametrize("path", sorted(B5153C6_REQUEST_OUTPUT))
+def test_http_driver_request_output_is_byte_identical_to_b5153c6(tmp_path: Path, path: str) -> None:
+    out = _drive(HTTP_DRIVER, _slow_service(tmp_path), "request", "GET", path, cwd=tmp_path)
+    assert out.returncode == 0
+    assert (len(out.stdout), _sha(out.stdout)) == B5153C6_REQUEST_OUTPUT[path], out.stdout[:200]
 
 
 def _script(tmp_path: Path, body: str) -> Path:
