@@ -559,6 +559,23 @@ def test_missing_repo_and_unreadable_config(tmp_path: Path, run_lcb: Runner) -> 
     assert "cannot read the git config" in out["error"] and out["error"].count("Next:") == 1, out
 
 
+@pytest.mark.parametrize(
+    "args",
+    [["run", "status"], ["scope", "show"], ["triage", "--targets", "src/app.py", "--verification-cmd", "pytest"]],
+)
+def test_a_repo_path_that_is_a_file_is_a_path_error_not_a_config_error(
+    tmp_path: Path, run_lcb: Runner, args: list[str]
+) -> None:
+    """A --repo that names a file inside a repository is a wrong path (CU-06/L169), not a git-config
+    problem: git cannot run with a file as its directory, and the old refusal told the human to fix the
+    config. The validation is not weakened: the path is still refused before any git call runs."""
+    repo = _repo(tmp_path)
+    rc, out = _lcb(run_lcb, repo / "src" / "app.py", *args)
+    assert rc == 2 and out.get("code") == "invalid_repo_path", (args, out)
+    assert "not a directory" in out["error"] and "git config" not in out["error"], (args, out)
+    assert out["details"]["path"] == str(repo / "src" / "app.py"), out
+
+
 def test_name_lcb_commands_pins_the_known_repo(monkeypatch: pytest.MonkeyPatch) -> None:
     root = Path("/srv/repo")
     sandbox.set_hint_root(root)

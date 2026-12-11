@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .git_ops import (
+    EXIT_CLI_ERROR,
     EXIT_OK,
     EXIT_POLICY_FAIL,
     LcbError,
@@ -232,10 +233,21 @@ def unsafe_git_config(directory: str | Path) -> list[tuple[str, str]]:
 def require_safe_git_config(directory: str | Path) -> None:
     """Exit 3 `unsafe_git_config` when the repository at `directory` has git config that can run a program.
 
-    A missing `directory` has no config to check; the command then fails on the path itself.
+    A missing `directory` has no config to check; the command then fails on the path itself. A path that
+    exists but is not a directory cannot be a repository: it is refused here as exit 2 `invalid_repo_path`
+    (CU-06/L169), not as a config problem, and no git call runs for it either way.
     """
-    if not Path(directory).exists():
+    path = Path(directory)
+    if not path.exists():
         return
+    if not path.is_dir():
+        raise LcbError(
+            f"Repository path is not a directory: {directory}. Next: pass the repository's root directory "
+            "with --repo.",
+            EXIT_CLI_ERROR,
+            code="invalid_repo_path",
+            details={"path": str(directory)},
+        )
     unsafe = unsafe_git_config(directory)
     if not unsafe:
         return
