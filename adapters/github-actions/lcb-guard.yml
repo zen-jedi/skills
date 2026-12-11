@@ -72,8 +72,16 @@ jobs:
           REPO="$PWD"
           GUARD="$LCB"
           if [ -n "$BASE_ARGS" ] && git cat-file -e "$BASE_SHA:requirements-dev.txt" 2>/dev/null; then
-            git show "$BASE_SHA:requirements-dev.txt" > "$RUNNER_TEMP/requirements-dev.txt"
-            (cd "$RUNNER_TEMP" && "$LCB_PY" -I -m pip install -r requirements-dev.txt)
+            # A real base working tree, not `git archive`: `export-ignore` / `export-subst` in
+            # .gitattributes must not drop or rewrite base dependency metadata (a nested
+            # `-r requirements-base.txt` the change's tests still need). A fresh mktemp -d under
+            # RUNNER_TEMP and a detached depth-1 fetch of the base commit only; the copy stays
+            # alive through verification, so a base `-e .` (relative) keeps pointing at it.
+            BASE_SRC="$(mktemp -d "$RUNNER_TEMP/lcb-base-src.XXXXXX")"
+            git init -q "$BASE_SRC"
+            git -C "$BASE_SRC" fetch -q --no-tags --depth=1 "$REPO" "$BASE_SHA"
+            git -C "$BASE_SRC" checkout -q --detach FETCH_HEAD
+            (cd "$BASE_SRC" && "$LCB_PY" -I -m pip install -r requirements-dev.txt)
           fi
           if [ "$GUARD" != scripts/lcb.py ]; then
             rm -rf "$RUNNER_TEMP/lcb-oracle"
