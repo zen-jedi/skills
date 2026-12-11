@@ -15,6 +15,7 @@ import pytest
 
 from conftest import REPO_ROOT, SCHEMAS_DIR, init_git_repo
 from lib.git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_POLICY_FAIL
+from lib.pack import _parse_frontmatter
 
 
 def _write_skill(
@@ -281,6 +282,234 @@ def test_quoted_frontmatter_scalars_keep_internal_hash_and_drop_trailing_comment
             assert failure["code"] == "validation_failed"
             assert "invalid_compatibility" in {error["code"] for error in failure["details"]["errors"]}
             assert not output.exists()
+
+
+# A decoded unit carrying a quote, an escaped backslash before p and before n, and spaces:
+# 25 characters once YAML decodes the double-quoted form.
+_DQ_UNIT_DEC = "it's a \"q\" \\p c:\\ntmp v "  # 24 chars
+_DQ_UNIT_ENC = "it's a \\\"q\\\" \\\\p c:\\\\ntmp v "
+# 24 * 20 = 480 decoded chars from the tricky unit, padded to the exact boundary.
+_DQ_TRICKY_500 = _DQ_UNIT_DEC * 20 + "0123456789" * 2
+_DQ_TRICKY_500_ENC = _DQ_UNIT_ENC * 20 + "0123456789" * 2
+
+
+def _block_value(header: str, second_len: int, *, blank_line: bool = False, trailing_blank: bool = False) -> str:
+    """A block-scalar `compatibility:` value: a 250-char line, then a 250-ish char line."""
+    mid = "\n\n  " if blank_line else "\n  "
+    value = f"{header}\n  {'n' * 250}{mid}{'s' * second_len}"
+    return value + "\n" if trailing_blank else value
+
+
+@pytest.mark.parametrize(
+    "encoded, decoded, expected_exit, expected_code, compat_last",
+    [
+        # Frozen controls: plain and single-quoted ('' doubling) scalars.
+        pytest.param("n" * 500, "n" * 500, EXIT_OK, None, False, id="plain-500"),
+        pytest.param("n" * 501, "n" * 501, EXIT_POLICY_FAIL, "invalid_compatibility", False, id="plain-501"),
+        pytest.param(
+            "'" + _DQ_TRICKY_500.replace("'", "''") + "'",
+            _DQ_TRICKY_500,
+            EXIT_OK,
+            None,
+            False,
+            id="single-quoted-doubled-500",
+        ),
+        pytest.param(
+            "'" + _DQ_TRICKY_500.replace("'", "''") + "v'",
+            _DQ_TRICKY_500 + "v",
+            EXIT_POLICY_FAIL,
+            "invalid_compatibility",
+            False,
+            id="single-quoted-doubled-501",
+        ),
+        # Double-quoted escapes decode in one pass: \" \\ and a backslash before n
+        # (an escaped backslash never turns the following n into a newline).
+        pytest.param(
+            '"' + _DQ_TRICKY_500_ENC + '"',
+            _DQ_TRICKY_500,
+            EXIT_OK,
+            None,
+            False,
+            id="dq-escapes-500",
+        ),
+        pytest.param(
+            '"' + _DQ_TRICKY_500_ENC + 'x"',
+            _DQ_TRICKY_500 + "x",
+            EXIT_POLICY_FAIL,
+            "invalid_compatibility",
+            False,
+            id="dq-escapes-501",
+        ),
+        # A real newline escape and a numeric unicode escape each count as one decoded char.
+        pytest.param(
+            '"' + "n" * 250 + "\\n" + "s" * 249 + '"',
+            "n" * 250 + "\n" + "s" * 249,
+            EXIT_OK,
+            None,
+            False,
+            id="dq-newline-escape-500",
+        ),
+        pytest.param(
+            '"' + "n" * 250 + "\\n" + "s" * 250 + '"',
+            "n" * 250 + "\n" + "s" * 250,
+            EXIT_POLICY_FAIL,
+            "invalid_compatibility",
+            False,
+            id="dq-newline-escape-501",
+        ),
+        pytest.param(
+            '"aaaaaaaaa\\u044f' + "b" * 490 + '"',
+            "a" * 9 + "я" + "b" * 490,
+            EXIT_OK,
+            None,
+            False,
+            id="dq-unicode-escape-500",
+        ),
+        pytest.param(
+            '"aaaaaaaaa\\u044f' + "b" * 491 + '"',
+            "a" * 9 + "я" + "b" * 491,
+            EXIT_POLICY_FAIL,
+            "invalid_compatibility",
+            False,
+            id="dq-unicode-escape-501",
+        ),
+        pytest.param(
+            '"aaaaaaaaaя' + "b" * 490 + '"',
+            "a" * 9 + "я" + "b" * 490,
+            EXIT_OK,
+            None,
+            False,
+            id="dq-unicode-literal-500",
+        ),
+        # Malformed supported encodings are rejected as invalid frontmatter.
+        pytest.param('"a\\qb"', None, EXIT_POLICY_FAIL, "invalid_frontmatter", False, id="dq-unsupported-escape"),
+        pytest.param('"a\\u04"', None, EXIT_POLICY_FAIL, "invalid_frontmatter", False, id="dq-truncated-unicode-escape"),
+        # Block scalars: the 500-char limit applies to the chomped/folded value.
+        pytest.param(_block_value("|-", 249), "n" * 250 + "\n" + "s" * 249, EXIT_OK, None, False, id="literal-strip-500"),
+        pytest.param(
+            _block_value("|-", 250), "n" * 250 + "\n" + "s" * 250, EXIT_POLICY_FAIL, "invalid_compatibility", False, id="literal-strip-501"
+        ),
+        # Clip keeps exactly one trailing newline: 500 content chars pass, 501 fail.
+        pytest.param(_block_value("|", 248), "n" * 250 + "\n" + "s" * 248 + "\n", EXIT_OK, None, False, id="literal-clip-500"),
+        pytest.param(
+            _block_value("|", 249), "n" * 250 + "\n" + "s" * 249 + "\n", EXIT_POLICY_FAIL, "invalid_compatibility", False, id="literal-clip-501"
+        ),
+        # Keep preserves a trailing blank line's break too.
+        pytest.param(
+            _block_value("|+", 247, trailing_blank=True),
+            "n" * 250 + "\n" + "s" * 247 + "\n\n",
+            EXIT_OK,
+            None,
+            False,
+            id="literal-keep-blank-500",
+        ),
+        pytest.param(
+            _block_value("|+", 248, trailing_blank=True),
+            "n" * 250 + "\n" + "s" * 248 + "\n\n",
+            EXIT_POLICY_FAIL,
+            "invalid_compatibility",
+            False,
+            id="literal-keep-blank-501",
+        ),
+        # Folded: a blank line folds to one newline (not two), clip adds one trailing break.
+        pytest.param(
+            _block_value(">-", 249, blank_line=True),
+            "n" * 250 + "\n" + "s" * 249,
+            EXIT_OK,
+            None,
+            False,
+            id="folded-strip-blank-500",
+        ),
+        pytest.param(
+            _block_value(">-", 250, blank_line=True),
+            "n" * 250 + "\n" + "s" * 250,
+            EXIT_POLICY_FAIL,
+            "invalid_compatibility",
+            False,
+            id="folded-strip-blank-501",
+        ),
+        pytest.param(
+            _block_value(">", 248, blank_line=True),
+            "n" * 250 + "\n" + "s" * 248 + "\n",
+            EXIT_OK,
+            None,
+            False,
+            id="folded-clip-blank-500",
+        ),
+        pytest.param(
+            _block_value(">", 249, blank_line=True),
+            "n" * 250 + "\n" + "s" * 249 + "\n",
+            EXIT_POLICY_FAIL,
+            "invalid_compatibility",
+            False,
+            id="folded-clip-blank-501",
+        ),
+        # A more-indented folded line keeps its break and its extra indentation.
+        pytest.param(
+            ">-\n  " + "n" * 200 + "\n   " + "m" * 200 + "\n  " + "s" * 97,
+            "n" * 200 + "\n" + " " + "m" * 200 + "\n" + "s" * 97,
+            EXIT_OK,
+            None,
+            False,
+            id="folded-more-indented-500",
+        ),
+        pytest.param(
+            ">-\n  " + "n" * 200 + "\n   " + "m" * 200 + "\n  " + "s" * 98,
+            "n" * 200 + "\n" + " " + "m" * 200 + "\n" + "s" * 98,
+            EXIT_POLICY_FAIL,
+            "invalid_compatibility",
+            False,
+            id="folded-more-indented-501",
+        ),
+        # Block scalars ending at the closing `---` (compatibility last) chomp the same way.
+        pytest.param(_block_value("|", 248), "n" * 250 + "\n" + "s" * 248 + "\n", EXIT_OK, None, True, id="literal-clip-eof-500"),
+        pytest.param(
+            _block_value("|", 249), "n" * 250 + "\n" + "s" * 249 + "\n", EXIT_POLICY_FAIL, "invalid_compatibility", True, id="literal-clip-eof-501"
+        ),
+        pytest.param(_block_value("|+", 248), "n" * 250 + "\n" + "s" * 248 + "\n", EXIT_OK, None, True, id="literal-keep-eof-500"),
+    ],
+)
+def test_supported_scalar_decoding_boundaries(
+    run_lcb,
+    tmp_path: Path,
+    encoded: str,
+    decoded: str | None,
+    expected_exit: int,
+    expected_code: str | None,
+    compat_last: bool,
+) -> None:
+    """The 500-char compatibility limit counts the YAML-decoded value for every
+    supported scalar form; rejection produces no archive (no PyYAML at runtime)."""
+    repo = _make_valid_plugin_repo(tmp_path / "scalar-boundaries")
+    skill = _write_skill(repo, "lcb-sample-skill")
+    desc = "description: Use when auditing multi-file invariants before structural edits."
+    compat = f"compatibility: {encoded}"
+    first, second = (compat, desc) if not compat_last else (desc, compat)
+    skill.write_text(
+        f"---\nname: lcb-sample-skill\n{first}\n{second}\n"
+        "---\n\n# Sample Skill\n\nRun `python3 scripts/lcb.py validate --strict`.\n",
+        encoding="utf-8",
+    )
+
+    fm, _, _ = _parse_frontmatter(skill.read_text(encoding="utf-8"))
+    if decoded is None:
+        assert fm is None, "a malformed supported encoding must be invalid frontmatter"
+    else:
+        assert fm is not None and fm["compatibility"] == decoded
+        assert len(decoded) in (500, 501)
+
+    output = tmp_path / "bundle"
+    validate = run_lcb("--repo", str(repo), "validate", "--strict")
+    pack = run_lcb("--repo", str(repo), "pack", "--target", "bare", "--format", "dir", "--output", str(output))
+    assert (validate.returncode, pack.returncode) == (expected_exit, expected_exit), (validate.stdout, pack.stdout)
+    if expected_exit == EXIT_OK:
+        assert (output / skill.relative_to(repo)).read_bytes() == skill.read_bytes()
+    else:
+        assert expected_code in {error["code"] for error in json.loads(validate.stdout)["errors"]}
+        failure = json.loads(pack.stdout)
+        assert failure["code"] == "validation_failed"
+        assert expected_code in {error["code"] for error in failure["details"]["errors"]}
+        assert not output.exists()
 
 
 def test_validate_broken_links_at_loads_and_collisions(run_lcb, tmp_path: Path) -> None:
