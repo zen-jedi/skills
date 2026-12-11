@@ -128,7 +128,7 @@ def _run_workflow(repo: Path, base: str, pydir: Path) -> list[tuple[str, int, st
     runner_temp.mkdir()
     env = {"PATH": f"{pydir}{os.pathsep}/usr/bin{os.pathsep}/bin", "HOME": str(tmp / "home"),
            "RUNNER_TEMP": str(runner_temp), "GITHUB_WORKSPACE": str(repo), "EVIL": str(tmp / "evil"),
-           "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_NOSYSTEM": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1",
            **{k: str(v) for k, v in job.get("env", {}).items()}}
     (tmp / "home").mkdir()
     path_prefix: list[str] = []
@@ -173,11 +173,10 @@ def _oracle(results: list[tuple[str, int, str, str]]) -> tuple[int, str, str]:
 
 
 def _guard_json(out: str) -> dict:
-    """The guard's single JSON packet: pip's install preamble may precede it on stdout. raw_decode
-    parses exactly one JSON value (a trailing notice cannot add "extra data") and still raises on a
-    malformed packet instead of swallowing it."""
-    obj, _end = json.JSONDecoder().raw_decode(out, out.index("{"))
-    return obj
+    """The guard's single JSON packet: pip's install preamble may precede it on stdout. json.loads
+    over the text from the first expected `{` through EOF enforces exactly one complete packet and
+    rejects a malformed packet, trailing garbage, or a second packet instead of swallowing it."""
+    return json.loads(out[out.index("{"):])
 
 
 def test_clean_change_passes_the_workflow(ws: tuple[Path, str], tmp_path: Path) -> None:
@@ -235,9 +234,18 @@ def test_a_pip_release_notice_after_the_guard_json_does_not_break_parsing(
     assert _guard_json(out)["tests_executed"] == 2, out
 
 
-def test_a_malformed_guard_packet_is_not_swallowed() -> None:
+@pytest.mark.parametrize("stdout", [
+    # pip's install preamble may precede the packet on stdout, but nothing may follow it: the packet
+    # must be exactly one complete JSON value, or the oracle result is not trusted.
+    pytest.param("Requirement already satisfied: pytest\n{not the packet", id="invalid-json"),
+    pytest.param('Requirement already satisfied: pytest\n{"tests_executed": 2}\ntrailing junk',
+                 id="trailing-junk"),
+    pytest.param('Requirement already satisfied: pytest\n{"tests_executed": 2}\n{"second": "packet"}',
+                 id="second-packet"),
+])
+def test_a_malformed_guard_packet_is_not_swallowed(stdout: str) -> None:
     with pytest.raises(json.JSONDecodeError):
-        _guard_json("Requirement already satisfied: pytest\n{not the packet")
+        _guard_json(stdout)
 
 
 def test_a_signed_approval_tag_lets_a_protected_change_through(ws: tuple[Path, str], tmp_path: Path) -> None:

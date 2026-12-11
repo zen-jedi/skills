@@ -50,8 +50,13 @@ def test_a_historically_ticked_units_planted_failure_fails_the_test_step(tmp_pat
     git_run(repo, "commit", "-q", "-m", "untick U2")
     proc = _run_test_step(repo, tmp_path)
     out = proc.stdout + proc.stderr
-    # Inclusion, not nodeid order: 2 passed plus the named failing file show both units' files ran.
+    # Inclusion, not nodeid order: `1 failed, 2 passed` shows both units' files ran. The failed
+    # node is asserted as pytest actually prints it under the step's `-q -rs`: the FAILURES header
+    # names the test, the traceback its file (the `FAILED <nodeid>` summary line would need -rf,
+    # which the step does not pass) - never a `:line` position, which edits to the planted file
+    # would silently break.
     assert proc.returncode != 0, out
-    assert "tests/acceptance/phase1/test_u2_unit.py:6: AssertionError" in out, out
+    assert "tests/acceptance/phase1/test_u2_unit.py" in out, out
+    assert "test_u2_planted" in out, out
     assert "AssertionError: planted failure in the historically ticked unit" in out, out
     assert "1 failed, 2 passed" in out, out
