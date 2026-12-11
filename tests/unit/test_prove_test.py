@@ -537,6 +537,51 @@ def test_unittest_stray_ok_on_stdout_is_still_proven(tmp_path: Path) -> None:
     assert (cand["classification"], cand["executed_per_test"]) == ("passed", {TEST: 1})
 
 
+def test_unittest_test_printing_4mb_to_stdout_is_still_proven_with_a_bounded_tail(tmp_path: Path) -> None:
+    """A chatty unittest test: both runs write to private temporary files and are read piecewise, so the
+    counts still come from the summary lines (never a whole stream in memory) and `output_tail` is the last
+    2,000 characters of stdout-then-stderr, exactly what a full capture would have kept."""
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, "import sys\nimport unittest\n\nfrom calc import add\n\n\nclass T(unittest.TestCase):\n"
+            "    def test_add(self):\n"
+            "        sys.stdout.write('x' * 4_000_000)\n"
+            "        self.assertEqual(add(1, 2), 3)\n")
+    code, out = _prove(repo, tmp_path, [TEST], [*UNITTEST, TEST])
+    receipt = _receipt(repo, out)
+    assert (code, receipt["verdict"], receipt["reason"]) == (0, "PROVEN", None), receipt["base"]
+    base, cand = receipt["base"], receipt["candidate"]
+    assert (base["classification"], base["tests_executed"], base["failures"], base["errors"]) == (
+        "assertion_failure", 1, 1, 0)
+    assert (cand["classification"], cand["executed_per_test"]) == ("passed", {TEST: 1})
+    for run in (base, cand):
+        assert len(run["output_tail"]) == 2000, run["output_tail"]
+        assert "Ran 1 test in" in run["output_tail"]
+    assert cand["output_tail"].endswith("\nOK\n") and cand["output_tail"].startswith("x" * 100)
+    assert base["output_tail"].endswith("FAILED (failures=1)\n")
+
+
+def test_unittest_early_duplicate_stderr_summaries_outside_the_tail_still_disallow_credit(tmp_path: Path) -> None:
+    """The base test prints a fake summary to stderr first, then enough noise to push it past the 2,000-character
+    tail, then fails: the piecewise reader scans the whole stream, not just the tail, so the duplicate summary
+    still disallows credit with the same diagnostic the whole-capture reader gave
+    (`test_unittest_fake_summary_on_stderr_is_a_base_test_error` above)."""
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST,
+           "import sys\nimport unittest\n\nfrom calc import add\n\n\nclass T(unittest.TestCase):\n"
+           "    def test_add(self):\n"
+           "        if add(1, 2) != 3:\n"
+           "            sys.stderr.write('Ran 1 test in 0.001s\\n\\nOK\\n' + 'noise\\n' * 500)\n"
+           "        self.assertEqual(add(1, 2), 3)\n")
+    receipt = _unproven(repo, tmp_path, [TEST], [*UNITTEST, TEST], "base_test_error")
+    base = receipt["base"]
+    assert (base["classification"], base["exit_code"], base["failures"]) == ("test_error", 1, 1)
+    assert base["report_error"] == "unittest printed 2 'Ran N tests' and 2 result lines"
+    assert base["output_tail"].count("Ran 1 test in") == 1  # only the real summary is in the tail
+    assert receipt["candidate"]["report_error"] is None
+
+
 # --- unittest: which file gets the credit -----------------------------------------------------------------
 
 

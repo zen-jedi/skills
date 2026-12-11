@@ -16,7 +16,8 @@ and a program that resolves inside the repository is refused (`unsupported_test_
 pytest counts come from an lcb-owned JUnit report whose naming flags lcb forces after the command's own options
 (as `verify` does); which node ran, which failed and how comes from a probe plugin with a per-run module name
 and nonce, so a test that rewrites its JUnit `file`, `classname` or `name` cannot move a failure into a named
-file. unittest counts are read from its summary lines (best-effort, fail-closed) and credited to a `--test` file
+file. unittest counts are read from its summary lines (best-effort, fail-closed, folded piecewise out of
+file-backed streams so a chatty run cannot exhaust memory) and credited to a `--test` file
 only when every target the command names is that one file and no package or extension module in a snapshot
 shadows its module name; each reported error's kind comes from a nonce-guarded `sitecustomize` probe that
 records the exception class `TestResult.addError` was handed (the same exception-object rule as pytest), and a
@@ -66,7 +67,6 @@ from .junit import (
     _python_m_pytest_args,
     is_pytest_command,
     is_unittest_command,
-    unittest_tests_ran,
     uv_run_command,
     with_pytest_flags,
 )
@@ -75,8 +75,9 @@ from .shell_guard import _PYTHON_EXE_RE
 RECEIPT_REL = ".lcb/prove_receipt.json"
 SCHEMA_VERSION = "1.0"
 # How much of each captured runner stream is kept (characters, after newline normalisation): the receipt's
-# `output_tail` is the last this many characters of stdout-then-stderr, so the pytest lane keeps only the last
-# this many characters of each stream as it reads them, never a whole stream in memory.
+# `output_tail` is the last this many characters of stdout-then-stderr, so each lane keeps only the last this
+# many characters of each stream as it reads them (piecewise, for the summary counts too), never a whole
+# stream in memory.
 _OUTPUT_TAIL = 2000
 # unittest fallback only (no probe output: `python -I`/`-E`/`-S -m unittest` never loads the sitecustomize probe
 # below): an exception line of a traceback in its runner's stream (stderr), never a word in a message. With the
@@ -493,14 +494,15 @@ def _shadowed_tests(tests: list[str], *trees: set[str]) -> set[str]:
     return out
 
 
-def _unittest_error_kind(probe: dict[str, Any] | None, stderr: str) -> str:
+def _unittest_error_kind(probe: dict[str, Any] | None, err_stats: _UnittestStreamStats) -> str:
     """`import_error`, `syntax_error` or `test_error` for a unittest run that reported errors.
 
     The probe's record of each error's own exception class decides (an ImportError subclass is an import error,
     a SyntaxError subclass a syntax error, anything else — including a kind the probe could not read — a test
     error), so a real `ValueError` whose multi-line message has a line starting `SyntaxError` is a test error.
-    Without a usable probe the run falls back to its runner stream's traceback exception lines, as before the
-    probe; that path stays best-effort, and errors are UNPROVEN either way.
+    Without a usable probe the run falls back to its runner stream's traceback exception lines (the stderr
+    stats' anchored-exception-prefix flags), as before the probe; that path stays best-effort, and errors are
+    UNPROVEN either way.
     """
     if probe is not None:
         kinds = probe.get("kinds")
@@ -510,35 +512,42 @@ def _unittest_error_kind(probe: dict[str, Any] | None, stderr: str) -> str:
             if "syntax" in kinds:
                 return "syntax_error"
             return "test_error"
-    return "import_error" if _IMPORT_RE.search(stderr) else "syntax_error" if _SYNTAX_RE.search(stderr) else "test_error"
+    return ("import_error" if err_stats.import_error else
+            "syntax_error" if err_stats.syntax_error else "test_error")
 
 
-def _unittest_result(result: dict[str, Any], cmd: list[str], stdout: str, stderr: str, tests: list[str],
-                     shadowed: set[str], probe: dict[str, Any] | None = None) -> None:
-    """Fill `result` from unittest's summary lines on stderr (its runner's stream; a test's `print` goes to
-    stdout). The run controls that output, so anything ambiguous (no summary, or more than one) fails closed.
-    `probe` (the sitecustomize record of every error's own exception class) decides an error's kind; without it
-    the traceback exception lines of the same stream do, as before. unittest does not say which file ran what,
-    so the run is credited to a `--test` file (its executed count and failures) only when every target the
-    command names is that one file and the file is what its module name imports (`shadowed`); with two named
-    files, neither is credited."""
-    lines = _UNITTEST_RESULT_RE.findall(stderr)
-    ran_lines = _UNITTEST_RAN_RE.findall(stderr)
-    result["tests_executed"] = unittest_tests_ran(cmd, stdout, stderr) or 0
-    for _verdict, inner in lines:
-        for part in (inner or "").split(","):
-            key, _, val = part.strip().partition("=")
-            if val.isdigit() and key in ("failures", "errors"):
-                result[key] = max(result[key], int(val))
-            elif val.isdigit() and key == "unexpected successes":
-                result["failures"] = max(result["failures"], int(val))
-    if len(lines) != 1 or len(ran_lines) != 1:
-        result["report_error"] = f"unittest printed {len(ran_lines)} 'Ran N tests' and {len(lines)} result lines"
-        result["_kinds"].append("no_report" if not lines or not ran_lines else "test_error")
-    elif lines[0][0] == "FAILED" and not (result["failures"] or result["errors"]):
+def _unittest_result(result: dict[str, Any], cmd: list[str], out_stats: _UnittestStreamStats,
+                     err_stats: _UnittestStreamStats, tests: list[str], shadowed: set[str],
+                     probe: dict[str, Any] | None = None) -> None:
+    """Fill `result` from unittest's summary lines, folded piecewise out of both captured streams: the verdict
+    count, the failure/error maxima and the error kind come from stderr alone (its runner's stream; a test's
+    `print` goes to stdout), while the executed count is the smallest credited "Ran N tests" on either stream
+    minus the largest skipped and expected-failure counts on either (`unittest_tests_ran`'s rule, unchanged).
+    The run controls that output, so anything ambiguous (no summary, more than one, or a summary-shaped line
+    the piecewise read could not verify whole) fails closed. `probe` (the sitecustomize record of every error's
+    own exception class) decides an error's kind; without it the traceback exception lines of the same stream
+    do, as before. unittest does not say which file ran what, so the run is credited to a `--test` file (its
+    executed count and failures) only when every target the command names is that one file and the file is what
+    its module name imports (`shadowed`); with two named files, neither is credited."""
+    result["failures"] = max(err_stats.failures, err_stats.unexpected_successes)
+    result["errors"] = err_stats.errors
+    ran = [s.ran_min for s in (out_stats, err_stats) if s.ran_min is not None]
+    result["tests_executed"] = max(0, (min(ran) if ran else 0) - max(out_stats.skipped, err_stats.skipped)
+                                   - max(out_stats.expected_failures, err_stats.expected_failures))
+    if out_stats.ambiguous or err_stats.ambiguous:
+        # A summary-shaped line too long to verify whole (or a count too wide to be one): nothing from that
+        # stream may be credited, so the run fails closed rather than guess what the line said.
+        result["report_error"] = result["report_error"] or "unittest printed a summary line too long to read whole"
+        result["_kinds"].append("test_error")
+    if err_stats.verdict_lines != 1 or err_stats.ran_lines != 1:
+        result["report_error"] = result["report_error"] or (
+            f"unittest printed {err_stats.ran_lines} 'Ran N tests' and {err_stats.verdict_lines} result lines")
+        result["_kinds"].append("no_report" if not err_stats.verdict_lines or not err_stats.ran_lines
+                                else "test_error")
+    elif err_stats.first_verdict == "FAILED" and not (result["failures"] or result["errors"]):
         result["_kinds"].append("test_error")
     if result["errors"]:
-        result["_kinds"].append(_unittest_error_kind(probe, stderr))
+        result["_kinds"].append(_unittest_error_kind(probe, err_stats))
     targets = _unittest_targets(cmd) or []
     mapped = {_unittest_target_file(t, tests) for t in targets}
     credited = next(iter(mapped)) if len(mapped) == 1 and None not in mapped else None
@@ -734,21 +743,26 @@ def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path
         argv = with_pytest_flags(cmd, [f"--junitxml={report}", "-o", "junit_family=xunit1", "--junit-prefix=",
                                        f"--rootdir={cwd}", "-p", "no:cacheprovider", "-p", module])
     try:
-        if pytest:
-            # Bounded capture (pytest lane only): the runner writes to private temporary files and only each
-            # stream's last _OUTPUT_TAIL characters, read in fixed-size chunks, are kept. The receipt's tail is
-            # still the last _OUTPUT_TAIL characters of stdout-then-stderr: each stream's tail is a true suffix,
-            # so their concatenation cut to _OUTPUT_TAIL is the same tail a full capture would have produced.
-            with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-                proc = subprocess.run(_pycache_argv(argv, str(rundir / "pycache")), cwd=str(cwd), env=env,
-                                      stdout=out, stderr=err, check=False)
+        # Bounded capture (both lanes): the runner writes to private temporary files, so neither stream is ever
+        # held whole. The pytest lane keeps only each stream's last _OUTPUT_TAIL characters, read in fixed-size
+        # chunks (no second pass: it has no summary lines to count); the unittest lane first reads its summary
+        # lines one fixed-size piece at a time, then rewinds for the same tails. The receipt's tail is still the
+        # last _OUTPUT_TAIL characters of stdout-then-stderr: each stream's tail is a true suffix, so their
+        # concatenation cut to _OUTPUT_TAIL is the same tail a full capture would have produced.
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            proc = subprocess.run(_pycache_argv(argv, str(rundir / "pycache")), cwd=str(cwd), env=env,
+                                  stdout=out, stderr=err, check=False)
+            if pytest:
                 out.seek(0)
                 err.seek(0)
                 output = _stream_tail(out) + _stream_tail(err)
-        else:
-            proc = subprocess.run(_pycache_argv(argv, str(rundir / "pycache")), cwd=str(cwd), env=env,
-                                  capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
-            output = (proc.stdout or "") + (proc.stderr or "")
+            else:
+                out.seek(0)
+                err.seek(0)
+                out_stats, err_stats = _unittest_stream_stats(out), _unittest_stream_stats(err)
+                out.seek(0)
+                err.seek(0)
+                output = _stream_tail(out) + _stream_tail(err)
     except FileNotFoundError as exc:
         raise LcbError(f"Test command not found: {cmd[0]}", EXIT_MISSING_BINARY, code="missing_binary",
                        details={"executable": cmd[0], "cmd": cmd}) from exc
@@ -769,7 +783,7 @@ def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path
             probe = _read_probe(probe_out, nonce, {"kinds": list})
         except JUnitReportError:
             probe = None
-        _unittest_result(result, cmd, proc.stdout or "", proc.stderr or "", tests, shadowed, probe)
+        _unittest_result(result, cmd, out_stats, err_stats, tests, shadowed, probe)
     return result
 
 
