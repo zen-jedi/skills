@@ -72,6 +72,31 @@ Two same-day supplementary checks, each a single observation (n=1) per cell unde
 
 On 11 December 2026 UTC (the local Asia/Almaty clock crossed midnight into 12 December during the run) the frozen stage-H release protocol was re-run at tree `cfdae2c`: the tested PR #38 HEAD was `9e313ca`, and PR #38 was merged into main as merge commit `908c783`, which carries the same tree `cfdae2c` (frozen main `60424ea`; plain arm) — 63 cells at one attempt per cell with the byte-identical frozen scorer and a fresh adjudication of this run's blind proposals. 34/63 cells passed; the candidate arm built 15/15 and resolved named review 40/40 (20/20 seeded defects plus 20/20 controls; recall 1.0, precision 1.0), but its blind route found 13/20 seeded defects (recall 0.65, precision 1.00), below the predeclared ≥0.85 (85%) threshold — so this run claims no qualification, gate or universal support conclusion; the main and plain arms met neither the build nor the recall thresholds. Failures were 15 × `deadline`, 7 × `answer_format`, 6 × `incomplete_or_incorrect_review` and 1 × `verification_gate`, with 0 false accepts and 0 duplicate integrations. The hosted model meter reported $0.00; the GPU time/cost tariff was not measured, and the shared LAN vLLM endpoint was not exclusively reserved for this matrix (the dedicated per-run component was a loopback OpenCode server). The scope of this record is restricted to support and comparison (the 4 December and 11 December records above are unchanged); the published `77f9d5a` qualification remains the only qualified candidate. [Run record](tests/scenarios/results/release_matrix_9e313ca_20261212/README.md) · [Summary](tests/scenarios/results/release_matrix_9e313ca_20261212/summary.json) · [63 rows](tests/scenarios/results/release_matrix_9e313ca_20261212/runs.jsonl) · [Fresh decisions](tests/scenarios/results/release_matrix_9e313ca_20261212/decisions.json) · [Pins and digests](tests/scenarios/results/release_matrix_9e313ca_20261212/provenance.json)
 
+## F3 product integration · 12 December 2026 (OpenCode 2.5.1, ZCode 0.18.4)
+
+Interactive-plugin integration for the actual installed hosts, via documented supported
+extension interfaces only ([docs/F3-INTEGRATION.md](docs/F3-INTEGRATION.md)):
+
+- **OpenCode 2.5.1** (`adapters/opencode/server.mjs`, `{id, setup(input)}` via the adapter
+  directory's `exports["./server"]`): the packed `--target opencode` bundle loads on the
+  real 2.5.1 host. Live routes verified with a local vLLM `glm-5.3` provider in an
+  isolated `$HOME`: benign in-scope edit allowed; a synthetic out-of-scope `README.md`
+  edit **blocked** through `tool.hook("execute.before")` with the guard reason in the
+  tool error (file unchanged); the stop guard **blocked** on a stale verify receipt via
+  `session.hook("experimental.idle")` and injected the reason with `session.prompt`
+  (the model re-ran `verify`, next idle allowed). `shell.env` does not exist on 2.5.1
+  and is not claimed; the legacy `session.idle` event is not emitted by 2.5.1. The 1.x
+  load path (`index.mjs`) is unchanged; both share `adapters/opencode/guard-core.mjs`.
+  Trusted root: `input.location.project.canonical` → `--project-root`.
+- **ZCode 0.18.4 / Desktop 4.2.0**: `adapters/zcode/hooks/hooks.json` verified against
+  the 0.18.4 hook Zod schema in `zcode.cjs`; `zcode.cjs plugins validate` accepts the
+  packed bundle (exit 0). `${ZCODE_PLUGIN_ROOT}` (0.18.4 alias) and
+  `${CLAUDE_PLUGIN_ROOT}` are both expanded. No live hook session ran (Desktop needs X;
+  headless `-p` needs Desktop's provider config), so the adapter stays `unverified`.
+- **Pack release status unchanged**: `opencode` and `zcode` remain in
+  `_UNVERIFIED_TARGETS` (`--allow-unverified` required); the single local live run is
+  not a release qualification and no live or pack release claim is made.
+
 ## Tier 0 Runtime Baseline
 
 | Component | Requirement | Status | Notes |
