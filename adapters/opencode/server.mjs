@@ -82,34 +82,30 @@ export default {
     // Stop hook: on `session.idle`, run the stop guard and, when it blocks, prompt the
     // same session with the reason (continuation-suppressed once per block).
     const stopNotified = new Set();
-    input?.event?.subscribe?.({ types: ["session.idle"] }, (event) => {
-      if (!event || event.type !== "session.idle") {
+    // 2.x stop surface: `session.hook("experimental.idle", cb)` fires with
+    // `{sessionID, background}` when a session stops. (`session.idle` is a legacy event
+    // name that 2.5.1 does not emit; the v2 stream publishes `session.execution.*`.)
+    input?.session?.hook?.("experimental.idle", async (info) => {
+      const sessionID = info?.sessionID || "default";
+      if (!core.isGuarded(core.baseCwd)) {
         return;
       }
-      const sessionID = event.sessionID || "default";
-      void (async () => {
-        if (!core.isGuarded(core.baseCwd)) {
-          return;
-        }
-        const res = await core.runGuard("hook-opencode-stop", {
-          cwd: core.baseCwd,
-          continuationActive: stopNotified.has(sessionID),
-        });
-        if (res.decision !== "allow") {
-          stopNotified.add(sessionID);
-          if (typeof input?.session?.prompt === "function" && sessionID !== "default") {
-            try {
-              await input.session.prompt({ sessionID, text: res.reason });
-            } catch {
-              // prompt rejection must never crash the host event stream
-            }
+      const res = await core.runGuard("hook-opencode-stop", {
+        cwd: core.baseCwd,
+        continuationActive: stopNotified.has(sessionID),
+      });
+      if (res.decision !== "allow") {
+        stopNotified.add(sessionID);
+        if (typeof input?.session?.prompt === "function" && sessionID !== "default") {
+          try {
+            await input.session.prompt({ sessionID, text: res.reason });
+          } catch {
+            // prompt rejection must never crash the host hook chain
           }
-        } else {
-          stopNotified.delete(sessionID);
         }
-      })();
+      } else {
+        stopNotified.delete(sessionID);
+      }
     });
-
-    return core.dispose?.();
   },
 };
