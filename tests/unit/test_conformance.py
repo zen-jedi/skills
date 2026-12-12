@@ -238,11 +238,17 @@ def test_qualified_record_requires_output_artifacts_and_measured_mode(tmp_path: 
                        str(_write(tmp_path, "obs-n.json", _observation_doc(attempts=no_output))),
                        "--output", str(tmp_path / "n.json"), "--preregistration", str(prereg_path))
     assert (rc, payload["code"]) == (2, "invalid_counts"), payload
+    # an `unavailable` row (reason, zero attempts) records as the unmeasured bound state (frozen
+    # phase-13 record table); carrying attempts alongside `unavailable` under a preregistration
+    # bound to a measured mode is data for another mode and is refused identity_mismatch
     rc, payload = _lcb(run_lcb, repo, "record", "--observation",
                        str(_write(tmp_path, "obs-u.json", _observation_doc(state="unavailable", reason="blocked",
                                                                           attempts=[]))),
                        "--output", str(tmp_path / "u.json"), "--preregistration", str(prereg_path))
-    assert (rc, payload["code"]) == (3, "identity_mismatch"), payload
+    assert rc == 0 and payload["ok"] is True, payload
+    unmeasured = json.loads((tmp_path / "u.json").read_text(encoding="utf-8"))
+    assert (unmeasured["state"], unmeasured["reason"], unmeasured["attempts"]) == (
+        "unavailable", "blocked", [])
     # data for the other measured mode is refused on ingestion, not silently re-labeled
     rc, payload = _lcb(run_lcb, repo, "record", "--observation",
                        str(_write(tmp_path, "obs-h.json", _observation_doc(state="hermetic"))),
@@ -426,12 +432,20 @@ def test_adjudicate_refuses_unavailable_and_unqualified_evidence(tmp_path: Path,
                        "--records", str(row_path))
     assert (rc, payload["code"]) == (3, "identity_drift"), payload
     assert "registration_digest" in payload["details"]["fields"]
-    # unavailable evidence is never accepted for a preregistered live/hermetic cell on ingestion
+    # an `unavailable` row records as the unmeasured bound state (frozen phase-13): it never
+    # yields a verdict and never carries counts; the cell reports gate_verdict null, not a failure
     rc, payload = _lcb(run_lcb, repo, "record", "--observation",
                        str(_write(tmp_path, "obs-u.json", _observation_doc(
                            state="unavailable", reason="blocked model gate", attempts=[]))),
                        "--output", str(tmp_path / "urow.json"), "--preregistration", str(prereg_path))
-    assert (rc, payload["code"]) == (3, "identity_mismatch"), payload
+    assert rc == 0 and payload["ok"] is True, payload
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(tmp_path / "urow.json"))
+    cell = payload["cells"][0]
+    # the recorded unmeasured bound state is a complete outcome: no refusal, no verdict, ok stays
+    # true only because no other covered cell lacks evidence and no gate failed
+    assert rc == 0 and cell["gate_verdict"] is None and cell["measured"] is False, payload
+    assert cell["failures"] == ["unavailable_run"]
 
 
 def test_adjudicate_refuses_missing_run_and_extra_cells(tmp_path: Path, run_lcb: Runner) -> None:
@@ -462,7 +476,8 @@ def test_adjudicate_refuses_missing_run_and_extra_cells(tmp_path: Path, run_lcb:
     _, claude_row = _record(run_lcb, repo, tmp_path, "claude-only.json", preregistration=only)
     rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(only),
                        "--records", str(claude_row))
-    assert (rc, payload["code"]) == (3, "insufficient_attempts"), payload
+    # a covered cell with no recorded run refuses as missing_run_inference (frozen phase-13)
+    assert (rc, payload["code"]) == (3, "missing_run_inference"), payload
     cells = {c["cell"]: c for c in payload["cells"]}
     # the good cell keeps its own true verdict; the missing one is unmeasured, not a failure
     assert cells["claude-bwrap-cli-json-v1"]["gate_verdict"] is True
@@ -682,3 +697,174 @@ def test_adjudicate_emits_exactly_one_json_result(tmp_path: Path, run_lcb: Runne
     assert len(lines) == 1, lines
     payload = json.loads(lines[0])
     assert payload["ok"] is False and payload["cells"][0]["gate_verdict"] is False
+
+
+def test_incomplete_cell_reports_measured_zero_distinct_from_missing_evidence(tmp_path: Path, run_lcb: Runner) -> None:
+    """Partial evidence keeps the same report shape in both comparisons: a measured zero on the
+    available attempts is reported as 0, not None; only entirely missing evidence (no attempt
+    rows) keeps the null of true absence."""
+    repo = _repo(tmp_path)
+    _, prereg_path = _preregister(run_lcb, repo, tmp_path, "partial.json")
+    zero_hits = [{**ATTEMPTS[0], "hits": 0, "invalid_rows": 0, "claimed": [], "confirmed": []}]
+    rc, payload = _lcb(run_lcb, repo, "record", "--observation",
+                       str(_write(tmp_path, "obs-z.json", _observation_doc(attempts=zero_hits))),
+                       "--output", str(tmp_path / "z.json"), "--preregistration", str(prereg_path))
+    assert rc == 0, payload
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(tmp_path / "z.json"))
+    assert (rc, payload["code"]) == (3, "insufficient_attempts"), payload
+    cell = payload["cells"][0]
+    assert cell["measured"] is False and cell["gate_verdict"] is None
+    assert (cell["numerator"], cell["denominator"]) == (0, 4)  # measured zero, not absence
+    # true absence: an unavailable row contributes no attempt rows at all
+    rc, payload = _lcb(run_lcb, repo, "record", "--observation",
+                       str(_write(tmp_path, "obs-u.json", _observation_doc(
+                           state="unavailable", reason="blocked", attempts=[]))),
+                       "--output", str(tmp_path / "u.json"), "--preregistration", str(prereg_path))
+    assert rc == 0, payload
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(tmp_path / "u.json"))
+    cell = payload["cells"][0]
+    assert "numerator" not in cell and "denominator" not in cell  # entirely missing evidence
+
+
+# --- frozen phase-12/13 corrections: precedence, bound unmeasured state, control-only attempts ----
+
+
+def test_incomplete_evidence_takes_precedence_over_a_measured_failure(tmp_path: Path, run_lcb: Runner) -> None:
+    """Exit 3 (insufficient_attempts) when any covered cell lacks complete measured evidence, even
+    when another cell also measured below its threshold (frozen phase-13 precedence rule)."""
+    repo = _repo(tmp_path)
+    cells = {"cells": [
+        _cells_doc()["cells"][0],
+        {**_cells_doc()["cells"][0], "cell": {"host": "gemini", "backend": "none", "profile": "http-sqlite-v1"}},
+    ]}
+    cells["cells"][0]["metrics"] = {"recall": {"threshold": 0.5}}       # passes at 0.625
+    cells["cells"][1]["metrics"] = {"recall": {"threshold": 0.99}}      # measured failure
+    (repo / "corpus" / "gemini-1.out").write_text("g1\n")
+    (repo / "corpus" / "gemini-2.out").write_text("g2\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "gemini outputs")
+    prereg_path = tmp_path / "two.json"
+    rc, payload = _lcb(run_lcb, repo, "preregister", "--cells",
+                       str(_write(tmp_path, "cells-two.json", cells)), "--output", str(prereg_path))
+    assert rc == 0, payload
+    # the claude cell is missing its second attempt: incomplete evidence
+    partial = [ATTEMPTS[0]]
+    rc, payload = _lcb(run_lcb, repo, "record", "--observation",
+                       str(_write(tmp_path, "obs-partial.json", _observation_doc(attempts=partial))),
+                       "--output", str(tmp_path / "partial.json"), "--preregistration", str(prereg_path))
+    assert rc == 0, payload
+    doc = _observation_doc()
+    doc["cell"] = {"host": "gemini", "backend": "none", "profile": "http-sqlite-v1"}
+    doc["attempts"] = [{**ATTEMPTS[0], "output": "corpus/gemini-1.out"},
+                       {**ATTEMPTS[1], "output": "corpus/gemini-2.out"}]
+    rc, payload = _lcb(run_lcb, repo, "record", "--observation",
+                       str(_write(tmp_path, "obs-gemini.json", doc)),
+                       "--output", str(tmp_path / "gemini.json"), "--preregistration", str(prereg_path))
+    assert rc == 0, payload
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(tmp_path / "partial.json"), str(tmp_path / "gemini.json"))
+    # NOT exit 4: the incomplete cell forces exit 3 while the measured failure stays visible
+    assert (rc, payload["code"]) == (3, "insufficient_attempts"), payload
+    assert payload["details"]["cells"] == ["claude-bwrap-cli-json-v1"]
+    assert payload["details"]["missing"] == [2], payload["details"]
+    verdicts = {c["cell"]: c["gate_verdict"] for c in payload["cells"]}
+    assert verdicts["claude-bwrap-cli-json-v1"] is None
+    assert verdicts["gemini-none-http-sqlite-v1"] is False  # its own measured outcome retained
+
+
+def test_missing_run_is_reported_as_missing_run_inference(tmp_path: Path, run_lcb: Runner) -> None:
+    """A covered cell with no recorded run refuses as exit 3 missing_run_inference (frozen
+    phase-13 refusal code), with the report still emitted and no fabricated verdict."""
+    repo = _repo(tmp_path)
+    cells = {"cells": [
+        _cells_doc()["cells"][0],
+        {**_cells_doc()["cells"][0], "cell": {"host": "gemini", "backend": "none", "profile": "http-sqlite-v1"}},
+    ]}
+    prereg_path = tmp_path / "two.json"
+    rc, payload = _lcb(run_lcb, repo, "preregister", "--cells",
+                       str(_write(tmp_path, "cells-two.json", cells)), "--output", str(prereg_path))
+    assert rc == 0, payload
+    _, claude_row = _record(run_lcb, repo, tmp_path, "claude.json", preregistration=prereg_path)
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(claude_row))
+    assert (rc, payload["code"]) == (3, "missing_run_inference"), payload
+    assert payload["details"]["cells"] == ["gemini-none-http-sqlite-v1"]
+    assert payload["details"]["missing"] == [1, 2], payload["details"]
+
+
+def test_control_only_attempt_is_observed_without_a_recall_denominator(tmp_path: Path, run_lcb: Runner) -> None:
+    """A correctly recorded control-only attempt has seeded 0 and reports as observed; a cell whose
+    every attempt seeds zero refuses as typed zero_denominator (never fabricated counts)."""
+    repo = _repo(tmp_path)
+    _, prereg_path = _preregister(run_lcb, repo, tmp_path, "ctrl.json",
+                                  metrics={"recall": {"threshold": 0.5}, "control_quality": {"threshold": 0.5}})
+    control_only = [
+        {"attempt": 1, "seeded": 0, "hits": 0, "invalid_rows": 0, "claimed": [], "confirmed": [],
+         "output": "corpus/attempt-1.out", "controls_total": 2, "controls_ok": 2},
+        {"attempt": 2, "seeded": 0, "hits": 0, "invalid_rows": 0, "claimed": [], "confirmed": [],
+         "output": "corpus/attempt-2.out", "controls_total": 2, "controls_ok": 2},
+    ]
+    row, row_path = _record(run_lcb, repo, tmp_path, "ctrl-row.json", preregistration=prereg_path,
+                            observation=_observation_doc(attempts=control_only))
+    assert [(a["seeded"], a["hits"], a["controls_ok"]) for a in row["attempts"]] == [(0, 0, 2), (0, 0, 2)]
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(row_path))
+    assert (rc, payload["code"]) == (2, "zero_denominator"), payload
+    # a mixed cell scores only its defined attempts; the control-only attempt is null, not 0
+    mixed = [dict(ATTEMPTS[0], controls_total=2, controls_ok=2), dict(control_only[1])]
+    _, mixed_row = _record(run_lcb, repo, tmp_path, "mixed.json", preregistration=prereg_path,
+                           observation=_observation_doc(attempts=mixed))
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(mixed_row))
+    assert rc == 0 and payload["ok"] is True, payload
+    cell = payload["cells"][0]
+    assert (cell["numerator"], cell["denominator"]) == (3, 4)  # only the defined attempt counts
+    assert cell["variation"]["per_attempt_recall"] == [0.75, None]  # undefined stays null, not 0
+    assert cell["scores"]["control_quality"] == 1.0 and cell["gate_verdict"] is True
+
+
+def test_registered_metric_without_data_is_reported_not_crashed(tmp_path: Path, run_lcb: Runner) -> None:
+    """A preregistered metric with no supporting data reports value/met null and a named failure;
+    no KeyError, no traceback, no silently passed or failed gate."""
+    repo = _repo(tmp_path)
+    _, prereg_path = _preregister(run_lcb, repo, tmp_path, "nodata.json",
+                                  metrics={"precision": {"threshold": 0.5}, "control_quality": {"threshold": 0.5}})
+    no_data = [
+        {"attempt": 1, "seeded": 4, "hits": 3, "invalid_rows": 0, "claimed": [], "confirmed": [],
+         "output": "corpus/attempt-1.out"},
+        {"attempt": 2, "seeded": 4, "hits": 3, "invalid_rows": 0, "claimed": [], "confirmed": [],
+         "output": "corpus/attempt-2.out"},
+    ]
+    _, row_path = _record(run_lcb, repo, tmp_path, "nodata-row.json", preregistration=prereg_path,
+                          observation=_observation_doc(attempts=no_data))
+    res = run_lcb("--repo", str(repo), "conformance", "adjudicate", "--preregistration", str(prereg_path),
+                  "--records", str(row_path))
+    assert res.returncode == 4, (res.stdout, res.stderr)
+    assert "Traceback" not in res.stderr, res.stderr
+    payload = json.loads(res.stdout.strip().splitlines()[-1])
+    cell = payload["cells"][0]
+    assert cell["gates"]["control_quality"] == {"value": None, "threshold": 0.5, "met": None}
+    assert cell["gates"]["precision"] == {"value": None, "threshold": 0.5, "met": None}
+    assert "metric_not_measured:control_quality" in cell["failures"]
+    assert "metric_not_measured:precision" in cell["failures"]
+    assert cell["gate_verdict"] is False
+
+
+def test_explicit_zero_control_score_stays_zero_not_null(tmp_path: Path, run_lcb: Runner) -> None:
+    """Observed controls scoring 0 keep the explicit 0.0 (met false); only absent data is null."""
+    repo = _repo(tmp_path)
+    _, prereg_path = _preregister(run_lcb, repo, tmp_path, "zero.json",
+                                  metrics={"recall": {"threshold": 0.5}, "control_quality": {"threshold": 0.5}})
+    zero_controls = [dict(ATTEMPTS[0], controls_total=2, controls_ok=0),
+                     dict(ATTEMPTS[1], controls_total=2, controls_ok=0)]
+    _, row_path = _record(run_lcb, repo, tmp_path, "zero-row.json", preregistration=prereg_path,
+                          observation=_observation_doc(attempts=zero_controls))
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(row_path))
+    assert (rc, payload["code"]) == (4, "threshold_not_met"), payload
+    cell = payload["cells"][0]
+    assert cell["scores"]["control_quality"] == 0.0  # explicit zero, never null and never dropped
+    assert cell["gates"]["control_quality"]["met"] is False
+    assert cell["gate_verdict"] is False

@@ -101,6 +101,15 @@ def test_record_refuses_unknown_inventory_and_unavailable_without_reason(tmp_pat
         "unavailable", "blocked model gate", "unavailable")
 
 
+def test_record_refuses_unavailable_with_attempts(tmp_path: Path) -> None:
+    """`unavailable` is unmeasured (docs/specs/phase-12.md): a reason plus zero attempts
+    records; carrying live attempts alongside the reason is refused rather than re-labeled."""
+    repo = _repo(tmp_path / "repo")
+    rc, payload, _ = _record(repo, tmp_path, "bad-unavail.json", _observation(
+        state="unavailable", reason="blocked model gate"))
+    assert (rc, payload["code"]) == (2, "invalid_conformance_args"), payload
+
+
 def test_record_is_idempotent_and_never_overwrites(tmp_path: Path) -> None:
     """Re-recording the same identity is idempotent; different evidence at the same
     path is exit 3 `immutable_evidence` and the file keeps its bytes."""

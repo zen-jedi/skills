@@ -274,7 +274,11 @@ def test_adjudicate_threshold_failure_exits_four_per_cell(tmp_path: Path) -> Non
     assert (rc, payload["code"]) == (4, "threshold_not_met"), payload
     verdicts = {c["cell"]: c["gate_verdict"] for c in payload["cells"]}
     assert verdicts["claude-bwrap-cli-json-v1"] is True
-    assert verdicts["gemini-none-http-sqlite-v1"] is None
+    # spec: a fully measured cell that misses its numeric threshold is False
+    # (None is reserved for insufficient/unavailable evidence), and the failing
+    # cell id plus its numeric gate facts are reported verbatim.
+    assert verdicts["gemini-none-http-sqlite-v1"] is False
+    assert verdicts["gemini-none-http-sqlite-v1"] is not None  # negative control
     assert payload["details"]["cells"] == ["gemini-none-http-sqlite-v1"]
 
 
