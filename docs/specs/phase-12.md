@@ -108,6 +108,39 @@ and `SUPPORT.md` rows for the new subcommand, new unit tests, this spec.
 (behavioral, CLI as subprocess, benign synthetic corpus files; the F11 checks
 run on the integration worker once the production CLI lands).
 
+### P12.U3 — F2 shard graph and bounded total read budget (merge candidate, contingent on final verification)
+
+**Contract.** `review start --ref <rev>` partitions the **actual git inventory**
+(`git ls-tree -r`) of the resolved snapshot exactly: the plan's shard membership, shard
+ids, digests and union are byte-stable, and for a selected shard the reported
+`selected + shard_excluded + omitted` boundary set equals the full tracked set, disjoint,
+with no gaps or duplicates (independently checkable). A numeric `--shard K` selector and
+the full shard id select byte-identical payloads. Invalid selectors (`--shard` beyond the
+last shard, a malformed id, `--shard` without `--shard-size`, `--shard-size 0`) exit `2`
+with the typed codes `invalid_shard` / `invalid_shard_size`, never a silent full scan.
+Selecting one shard bounds **total** blob reads across every analysable language to that
+shard's paths — observed through real `git`'s `GIT_TRACE` of `git cat-file blob`, not
+self-report — while the legacy unsharded run reads the whole snapshot; an omitted
+boundary (no source analyzer, e.g. `README.md`) has its blob never read. `--budget`
+within the shard caps inspection (`budget_selected`), reported disjointly from
+`budget_exhausted`, without disturbing the shard's excluded set.
+
+**Integration status.** RED at the frozen base `788ef35`: the pinned revision ships only
+the unbounded `--budget` mode. The product surface lives in the `phase12-review-graph`
+family (review `f5c044a` lineage) and is verified by an external, self-contained control:
+a pinned clone, frozen 501/5001-file oracle repos, an independent exact-partition
+checker, and GIT_TRACE read receipts (see
+`/var/tmp/lcb-f9f10-bgLEeRnW/shard-selection/REPORT.md`, reproducible on any host with
+git and Python). This unit adds the user-visible contract only; it is a merge candidate
+contingent on the family's final verification.
+
+**May touch.** This unit adds the acceptance file and this spec section only.
+
+**Acceptance.** `tests/acceptance/phase12/test_u3_shard_graph_budget.py` (behavioral: the
+public CLI as a subprocess on benign synthetic repos spanning Python, TS/JS, storage and
+manifest files; GIT_TRACE as the external read observer; no network; no new
+dependencies).
+
 ## Explicitly not delivered by the first release
 
 - **Remaining conformance cells.** No host-matrix cell moves out of its

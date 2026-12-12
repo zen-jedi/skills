@@ -566,8 +566,11 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False, sh
             analysable.add(path)
             # Only the built-in analyser knows the counted reader; custom analysers
             # (discovery inventory) keep their existing signature.
-            extra = {"read": _read_blob} if analyse is _analyse else {}
-            edges.extend(analyse(root, path, oid, files, packages, area, index=index, **extra))
+            # `index` and `read` are the built-in analyser's polyglot/counted-reader
+            # hooks; custom analysers (the discovery inventory cache) keep their
+            # historical signature and never see them.
+            extra = {"index": index, "read": _read_blob} if analyse is _analyse else {}
+            edges.extend(analyse(root, path, oid, files, packages, area, **extra))
 
     polyglot_pending = sorted(path for path, area in areas.items() if area.get("reason") == "polyglot_unbudgeted")
     edges.extend(_queue_handoffs(areas, edges))

@@ -90,8 +90,11 @@ def test_record_refuses_unknown_inventory_and_unavailable_without_reason(tmp_pat
                              _observation(state="unavailable"))
     assert (rc, payload["code"]) == (2, "invalid_conformance_args"), payload
 
+    # Unavailable is unmeasured: the frozen spec requires zero attempts (the fixture
+    # therefore clears the shared ATTEMPTS), exactly as the independent final oracle's
+    # obs-b-unavail.json does.
     rc, payload, out = _record(repo, tmp_path, "unavail.json", _observation(
-        state="unavailable", reason="blocked model gate"))
+        state="unavailable", reason="blocked model gate", attempts=[]))
     assert rc == 0, payload
     row = json.loads(out.read_text())
     assert (row["state"], row["reason"], row["identity"]["mode"]) == (
@@ -134,7 +137,7 @@ def test_show_reports_the_exact_state_enum_read_only(tmp_path: Path) -> None:
     repo = _repo(tmp_path / "repo")
     _, _, live = _record(repo, tmp_path, "live.json")
     _, _, unavail = _record(repo, tmp_path, "unavail.json", _observation(
-        state="unavailable", reason="blocked model gate"))
+        state="unavailable", reason="blocked model gate", attempts=[]))
     before_live, before_unavail = live.read_bytes(), unavail.read_bytes()
     rc, payload = lcb(repo, "conformance", "show", "--input", str(live), str(unavail))
     assert rc == 0 and payload["ok"] is True, payload
