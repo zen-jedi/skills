@@ -162,7 +162,4 @@ for name in junit.xml pytest-node.log; do
   [ -f "$f" ] && [ ! -L "$f" ] || die "missing or non-regular receipt $name"
   cp -f -- "$f" "$out/$name"
 done
-# The optional namespace-preflight receipt (present exactly when the product probe failed).
-pf="$ROOTDIR/home/f12test/receipts/preflight.log"
-[ -f "$pf" ] && [ ! -L "$pf" ] && cp -f -- "$pf" "$out/preflight.log" || true
 step "done"

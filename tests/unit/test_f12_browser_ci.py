@@ -1169,6 +1169,10 @@ def test_the_pivot_happens_in_a_private_child_mount_namespace_only() -> None:
     receipts = _bootstrap()[_bootstrap().index('step "receipts"'):]
     assert 'f="$ROOTDIR/home/f12test/receipts/$name"' in receipts, \
         "the parent still reaches the guest receipts through the ORIGINAL un-pivoted paths"
+    assert 'for name in junit.xml pytest-node.log; do' in receipts, \
+        "the runner upload carries exactly the two contracted receipt files"
+    assert "preflight.log" not in receipts, \
+        "the parent never copies the diagnostics-only preflight log into the upload"
 
 
 def test_every_mount_and_umount_failure_is_fatal_never_silent() -> None:
@@ -1230,7 +1234,7 @@ def test_root_never_runs_subject_python_and_all_bootstrap_paths_are_validated() 
 
 def test_the_qualification_payload_is_unprivileged_only_and_confined() -> None:
     """The tracked payload refuses to run as root, never escalates, and keeps the two real
-    receipts: the pytest JUnit report and the node log (plus the preflight log on failure)."""
+    receipts: the pytest JUnit report and the node log."""
     source = PAYLOAD.read_text(encoding="utf-8")
     assert '[ "$(id -u)" -ne 0 ]' in source, "the payload itself refuses a root run"
     assert "sudo" not in source and "unshare" not in source and "setpriv" not in source, \
