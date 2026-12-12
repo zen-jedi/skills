@@ -153,8 +153,10 @@ writers (`PKG-INFO` present, all names from `PKG-INFO`, `SOURCES.txt`, `dependen
 `eager_resources.txt`, `entry_points.txt`, `namespace_packages.txt`, `requires.txt`, `top_level.txt`,
 `zip-safe`, `not-zip-safe`). A `pip install -e .` step leaves such directories untracked and unignored, so
 counting them tripped the cap without any project change (docs/FOLLOWUPS.md, P0.U7 re-review D). Only git's
-untracked list is consulted: a tracked or staged `PKG-INFO` never exempts the directory, and nested paths,
-symlinks, arbitrary untracked `.py` files and every other untracked file still count. The raw change
+untracked list is consulted, and only a path with no committed, staged or unstaged change is exempt (a
+staged `git rm --cached` also leaves the path untracked, yet still counts): nested paths, symlinks,
+arbitrary untracked `.py` files, every other untracked file and any tracked change to an identically
+named path still count. The raw change
 inventory is unchanged: `changed_files`, `nontest_files`, `nontest_count`, the tree hash and the receipt
 freshness checks still see the metadata, and every mode with a scope, and every other guard mode, is
 unchanged.
