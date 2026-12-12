@@ -220,6 +220,82 @@ jobs:
           PY
           python -m pytest -q -p no:cacheprovider tests/oci_isolation_live_check.py
 
+      - name: Qualify F6 deployment identity (three POSIX roles, disposable runner only)
+        # The Phase 12 F6 deployment-qualification live control. The deploy-qualify subcommand
+        # is read-only and unit-tested everywhere (tests/unit/test_deploy_qualify.py, including
+        # the same-account overlay refusal); this step is its real three-identity evidence on
+        # a disposable GitHub-hosted Linux runner only.
+        #
+        #   1. Cheap prechecks have already run above (lint, validate, ground). This step is
+        #      restricted to the hosted runner matrix cell 3.11 and never runs anywhere else:
+        #      the subject must stay single-account there (an honest red, not a skip).
+        #   2. Fixture provisioning (scripts/ci/deploy_identity_fixture.py, this step only,
+        #      never a test): normal least-privilege POSIX role provisioning strictly inside a
+        #      fresh disposable fixture directory — two throwaway system accounts (install
+        #      owner, authority owner) that own only fixture paths, plus the executor's own
+        #      workspace. No existing account is modified, nothing is granted outside the
+        #      fixture, no host configuration changes; the accounts die with the job.
+        #   3. The subject: tests/deploy_identity_live_check.py, deliberately not named
+        #      test_*.py so ordinary collection never picks it up — it runs only here, by
+        #      exact path, with no skip path. It invokes the ordinary public CLI
+        #      (deploy-qualify) as the unprivileged executor on the genuine packed
+        #      installation with actually committed observer pins, under `env -i` (no runner
+        #      credentials or capabilities in the subject environment), and asserts the
+        #      three-UID, wrong-pin and same-account-overlay receipts. Sanitized receipts are
+        #      retained as a short artifact for machine verification.
+        if: matrix.python-version == '3.11'
+        run: |
+          set -euo pipefail
+          fixture_root="$(mktemp -d)"
+          cleanup() {
+            # The fixture accounts are disposable job-local system accounts; remove only
+            # what this step created, then the fixture tree.
+            for name in lcb-authority lcb-install; do
+              if id "$name" >/dev/null 2>&1; then
+                sudo -n userdel "$name" 2>/dev/null || true
+              fi
+            done
+            rm -rf "$fixture_root"
+          }
+          trap cleanup EXIT
+          mkdir -p "$fixture_root/home"
+          # Genuine packed installation from this checkout (the public pack path).
+          python scripts/lcb.py pack --target bare --output "$fixture_root/bundle" --format dir
+          # Executor workspace (owned by the runner account; the subject is unprivileged).
+          mkdir -p "$fixture_root/ws" && cd "$fixture_root/ws" && git init -q -b main . \
+            && echo x > f && git -c user.email=e@example.org -c user.name=executor add f \
+            && git -c user.email=e@example.org -c user.name=executor commit -qm ws
+          # Provision the three-identity fixture (roles own fixture paths only) with
+          # genuinely committed observer pins, then the same-account overlay control.
+          cd "$GITHUB_WORKSPACE"
+          python scripts/ci/deploy_identity_fixture.py "$fixture_root"
+          overlay_root="$(mktemp -d)"
+          python scripts/lcb.py pack --target bare --output "$overlay_root/bundle" --format dir >/dev/null
+          mkdir -p "$overlay_root/ws" && cd "$overlay_root/ws" && git init -q -b main . \
+            && echo x > f && git -c user.email=e@example.org -c user.name=executor add f \
+            && git -c user.email=e@example.org -c user.name=executor commit -qm ws
+          cd "$GITHUB_WORKSPACE"
+          python scripts/ci/deploy_identity_fixture.py "$overlay_root" --overlay
+          # The offline subject: the public CLI as the unprivileged executor,
+          # credential-free (env -i: no runner tokens, no capability variables).
+          env -i PATH="$PATH" HOME="$fixture_root/home" GIT_CONFIG_NOSYSTEM=1 \
+            F6_FIXTURE_ROOT="$fixture_root" F6_OVERLAY_FIXTURE_ROOT="$overlay_root" \
+            python -m pytest -q -rs -p no:cacheprovider tests/deploy_identity_live_check.py
+          # Known-wrong committed digest (ordinary negative control) in the main fixture.
+          python scripts/ci/deploy_identity_fixture.py "$fixture_root" --wrong-pins
+          # Retain the sanitized receipts for machine verification.
+          mkdir -p "$GITHUB_WORKSPACE/f6-receipts"
+          cp "$fixture_root"/receipts/*.json "$overlay_root"/receipts/*.json \
+             "$GITHUB_WORKSPACE/f6-receipts/"
+      - name: Retain F6 deployment receipts
+        if: matrix.python-version == '3.11'
+        uses: actions/upload-artifact@v4
+        with:
+          name: f6-deployment-receipts
+          path: f6-receipts/
+          retention-days: 7
+          if-no-files-found: error
+
       - name: Test
         # Like the local Stop hook: everything outside tests/acceptance, plus the acceptance file of
         # every unit ever ticked in docs/PROGRESS.md (unticking a unit does not drop its tests).

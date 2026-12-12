@@ -60,9 +60,14 @@ The committed authority pins are labeled exactly from
 
 The overall verdict comes from `qualified | unisolated | incomplete`. A `qualified`
 verdict requires both protected zones `verified` (distinct observed ownership, not just
-non-writability), the workspace `usable`, and the committed pins `matching`. Anything not
-independently measurable — a missing or unreadable authority, mismatched pins, a
-chmod-only shield, an unobservable zone — is `incomplete`.
+non-writability), the workspace `usable`, the committed pins `matching`, **and the two
+protected zones owned by identities distinct from each other** — three independent roles
+(operator/install-owner, authority-owner, executor). An overlay where a single account
+owns both the controller install and the approval authority is measurably shared
+(`protected_zones_share_account: true`) and reads `unisolated`, never `qualified`, even
+with matching pins and `verified` zones. Anything not independently measurable — a
+missing or unreadable authority, mismatched pins, a chmod-only shield, an unobservable
+zone — is `incomplete`.
 
 ### What is deliberately NOT evidence
 
@@ -128,6 +133,43 @@ them and never reports them as delivered:
 5. **Re-run this qualification as the agent account** after provisioning; a `qualified`
    verdict from the agent's own account is the acceptance signal. Record the receipt
    (it is deterministic given the same files and ownership).
+
+## CI evidence: the disposable three-identity qualification step
+
+The repository's normal CI (`.github/workflows/ci.yml`) gains one separate step,
+`Qualify F6 deployment identity`, restricted to a single disposable GitHub-hosted Linux
+runner cell (Python 3.11) and placed after the cheap prechecks (lint, validate, ground)
+and before the ordinary `Test` step. It changes no existing OCI test. The step has two
+strictly separate halves:
+
+1. **Fixture provisioning** (`scripts/ci/deploy_identity_fixture.py`, the step only,
+   never a test): normal least-privilege POSIX role provisioning strictly inside a fresh
+   disposable fixture directory — two throwaway system accounts (no login shell, no
+   home) that own only fixture paths (install-owner for the packed installation,
+   authority-owner for the approval authority and its committed observer pins), plus
+   the runner's own account as the unprivileged executor with its workspace. No existing
+   account is modified, nothing is granted outside the fixture, no host configuration
+   changes, and the accounts are removed when the job ends.
+2. **The subject** (`tests/deploy_identity_live_check.py`, deliberately not named
+   `test_*.py` so ordinary collection never runs it): the ordinary public CLI
+   (`deploy-qualify`) invoked as the unprivileged executor on the genuine packed
+   installation with actually committed pins, under a sanitized environment (`env -i`,
+   fixed `PATH`, disposable `HOME` — no runner credentials or capability variables).
+   It has no skip path. It asserts externally: three mutually distinct kernel UIDs
+   (install-owner, authority-owner, executor), both protected zones `verified`, the
+   workspace `usable`, pins `matching`, verdict `qualified`; a known wrong committed
+   digest is `incomplete` with the named `observer_pin_mismatch` cause; and a
+   same-account topology (one account owning both protected zones, matching pins) is
+   `unisolated` and never `qualified`. Sanitized receipts are retained as a short
+   (7-day) artifact, `f6-deployment-receipts`.
+
+Support boundary: this step qualifies the *observable identity* contract only — kernel
+uid ownership of the declared zone roots and the committed authority pins. A distinct
+uid proves a separate identity number, not separate jobs, storage or contents; a real
+private deployment still needs the operator prerequisites below. The step runs only on
+the disposable hosted runner: on any single-account host the multi-UID measurement is
+deferred to the actual hosted run and never claimed locally (the local controls are the
+unit tests plus an honest red from the live check's missing-fixture failure).
 
 ## Evidence needed from CI / the integrating checkout
 
