@@ -1977,6 +1977,14 @@ def test_browser_driver_render_needs_a_real_engine_or_reports_it_red(tmp_path: P
     assert json.loads(out.stdout) == {"loaded": False, "reason": "engine_exited"}
 
 
+def _engine_spec_or_skip(observer) -> dict:
+    """Unpack the observer's (spec, reason) pair: typed (None, reason) skips, else the spec dict."""
+    spec, reason = observer.engine_spec()
+    if spec is None:
+        pytest.skip(reason)
+    return spec
+
+
 def test_browser_driver_render_runs_where_a_qualified_engine_is_pinned(tmp_path: Path) -> None:
     """Native-QA hook: with the trusted engine config present, the full render runs against the real engine.
     On a host without one (this isolated backend) the case skips with the exact prerequisite."""
@@ -1986,9 +1994,7 @@ def test_browser_driver_render_runs_where_a_qualified_engine_is_pinned(tmp_path:
     loaded = importlib.util.spec_from_file_location("browser_observer_native", BROWSER_OBSERVER)
     observer = importlib.util.module_from_spec(loaded)
     loaded.loader.exec_module(observer)
-    spec = observer.engine_spec()
-    if spec is None:
-        pytest.skip("the pinned engine at /etc/lcb/browser-engine.json does not verify; re-pin it")
+    spec = _engine_spec_or_skip(observer)
     driver = _browser_driver_copy(tmp_path, engine=str(spec["path"]))
     entry = tmp_path / "page.html"
     entry.write_text("<html><head><title>T</title></head><body><h1 id=a>Hi</h1>"
@@ -2001,6 +2007,27 @@ def test_browser_driver_render_runs_where_a_qualified_engine_is_pinned(tmp_path:
     assert value["title"] == "T" and value["values"] == ["JS ran"]
     # The digest must reflect the post-script DOM, which a plain HTML parser cannot compute.
     assert "JS ran" in value["digest"] or len(value["digest"]) == 64
+
+
+def test_browser_engine_spec_pair_is_unpacked_as_a_pair_not_indexed_as_a_dict(tmp_path: Path,
+                                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    """GH 49022890614: a consumer that indexed the (spec, reason) tuple as a dict ("spec"/"reason"
+    keys) crashed with TypeError; the real consumer helper must unpack the genuine tuple instead."""
+    sim = _SimulatedRootInstall(tmp_path)
+    sim.write_config()
+
+    # The valid ({path: Path(...)}, None) return, without any /etc requirement.
+    observer = sim.load_observer("browser_observer_consumer_valid")
+    sim.patch(observer, monkeypatch)
+    spec = _engine_spec_or_skip(observer)
+    assert spec == {"path": sim.engine, "sha256": sim._digest}
+
+    # The typed (None, reason) skip, with its reason.
+    observer = sim.load_observer("browser_observer_consumer_missing")
+    sim.patch(observer, monkeypatch)
+    sim.config.unlink()
+    with pytest.raises(pytest.skip.Exception, match="engine_config_missing"):
+        _engine_spec_or_skip(observer)
 
 
 def test_browser_driver_reports_an_engine_that_never_answers_as_red_not_infrastructure(tmp_path: Path) -> None:
