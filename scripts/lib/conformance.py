@@ -705,8 +705,11 @@ def _handle_adjudicate(args: argparse.Namespace) -> int:
                 "cell": cell_id, "registration_digest": prereg["registration_digest"],
                 "attempts": len(attempts), "expected_attempts": binding["expected_attempts"],
                 "attempt_gaps": attempt_gaps,
-                "numerator": sum(a["hits"] for a in attempts) or None,
-                "denominator": sum(a["seeded"] for a in attempts) or None,
+                # A measured zero on available attempts is a real measurement and stays 0; only
+                # entirely missing evidence (no attempt rows at all, e.g. unavailable-only or
+                # unqualified rows) keeps the null of true absence.
+                "numerator": sum(a["hits"] for a in attempts) if attempts else None,
+                "denominator": sum(a["seeded"] for a in attempts) if attempts else None,
                 "measured": False, "failures": failures, "gate_verdict": None,
             })
             incomplete.append(cell_id)

@@ -277,6 +277,7 @@ def test_adjudicate_threshold_failure_exits_four_per_cell(tmp_path: Path) -> Non
     # measured below a preregistered threshold: `false`, per the phase-13 spec's enum
     # (null is reserved for unmet evidence: no run or only `unavailable` records)
     assert verdicts["gemini-none-http-sqlite-v1"] is False
+    assert verdicts["gemini-none-http-sqlite-v1"] is not None  # negative control
     assert payload["details"]["cells"] == ["gemini-none-http-sqlite-v1"]
 
 
