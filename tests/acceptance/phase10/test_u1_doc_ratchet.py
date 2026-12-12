@@ -181,7 +181,7 @@ def test_support_md_reconciles_schema_and_subcommand_counts() -> None:
     assert f"JSON Schema drafts (`{len(actual_schemas)}` files)" in support
     schema_row = next((ln for ln in support.splitlines() if "`schemas/`" in ln and "Covers" in ln), "")
     assert schema_row, "SUPPORT.md missing schemas/ row"
-    listed_stems = re.findall(r"`([a-z0-9_]+)`", schema_row.split("Covers", 1)[1].split("|", 1)[0])
+    listed_stems = re.findall(r"`([a-z0-9_.-]+)`", schema_row.split("Covers", 1)[1].split("|", 1)[0])
     assert sorted(listed_stems) == actual_schemas
 
     actual_cmds = _help_subcommands()

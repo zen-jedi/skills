@@ -110,3 +110,16 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P11.U5 Seven orthogonal canonical skills and an honest `run_eval.py`
 - [x] P11.U6 Multi-driver worktree coordinator, stall detector, `max_open_waves`, and per-wave `readonly_paths`
 - [x] P11.U7 Clean-room `http-sqlite-v1` and `queue-worker-v1` profiles
+
+## Phase 12 (docs/specs/phase-12.md)
+
+- [x] P12.U1 F5 skill-frontmatter YAML-subset conformance table
+- [x] P12.U2 F11 conformance `record` and `show`
+- [x] P12.U3 F2 shard graph and bounded total read budget
+- [x] P12.U7 F12 versioned profile specs, 2.0 frozen / 2.1 additive
+
+## Phase 13 (docs/specs/phase-13.md)
+
+- [x] P13.U1 F11 conformance preregistration and adjudication
+- [x] P12.U4 F1 explicit rootless-OCI isolation backend (`scripts/lib/isolation.py`; live control `tests/oci_isolation_live_check.py`)
+- [x] P12.U8 F6 deployment qualification on real observable identity and committed pins (`scripts/lib/deploy_qualify.py`; measured boundary in `docs/specs/phase-12.md`)

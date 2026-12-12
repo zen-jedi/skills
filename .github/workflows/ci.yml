@@ -112,6 +112,202 @@ jobs:
             exit 1
           fi
 
+      - name: Qualify the OCI isolation backend (rootless podman, 3.11 only)
+        # The Phase 12 F1 OCI backend is fail-closed and unit-tested against a CLI contract
+        # double; this step is its real-host evidence. Two strictly separate halves:
+        #
+        #   1. Fixture provisioning (scripts/ci/oci_isolation_fixture.py, this step only,
+        #      never a test): preloads the official python image at a verified immutable
+        #      digest into this step's fresh disposable HOME — the engine's own normal
+        #      per-user rootless store under that HOME, shared with the product's podman
+        #      client because both run with the same HOME. No host configuration is
+        #      touched, nothing is privileged, and the store dies with the tempdir.
+        #
+        #   2. The offline subject: tests/oci_isolation_live_check.py, a file deliberately
+        #      not named test_*.py so ordinary collection (local Stop hook, `pytest tests`,
+        #      the Test step) never collects it — it runs only here, by exact path. It has
+        #      no skip path: with the fixture provisioned, every check must actually pass,
+        #      including the wrong-result negative controls; a regression in the argv
+        #      shape or the product path is red here, never a green skip.
+        #
+        # The product itself stays local-digest-only: `podman run --pull=never` with a
+        # digest-pinned reference; no pull, no provisioning, no network ever happens
+        # inside scripts/lib/isolation.py.
+        if: matrix.python-version == '3.11'
+        run: |
+          set -euo pipefail
+          fixture_root="$(mktemp -d)"
+          # A fresh disposable HOME is this step's one and only store accommodation:
+          # both the fixture pull and the product's podman client run with HOME pointed
+          # here, so the engine uses its own normal per-user rootless layout
+          # ($HOME/.local/share/containers) with a unique cache — one throwaway store
+          # shared by both halves, and no CONTAINERS_* environment variables at all
+          # (the product's client env stays the ordinary minimal PATH/HOME/
+          # XDG_RUNTIME_DIR, so no personal or arbitrary containers.conf is ever
+          # recognized). XDG_RUNTIME_DIR is preserved: the rootless engine needs the
+          # runner's real runtime socket directory; only HOME is replaced.
+          export HOME="$fixture_root/home"
+          mkdir -p "$HOME"
+          # Cleanup touches only this step's own disposable directory. The per-user
+          # store is populated through the subordinate-UID mapping, so plain `rm -rf`
+          # from the runner account hits EPERM on those subuid-owned files. We never
+          # chown or widen permissions and never touch any shared or host-owned state:
+          # podman's own rootless namespace rewrites exactly this one directory back to
+          # the invoking user (`podman unshare`), and only then is the tempdir removed.
+          # The step's real exit status is preserved through the trap either way.
+          step_status=0
+          cleanup() {
+            local status=$?
+            if [ "$status" -ne 0 ]; then step_status=$status; fi
+            podman unshare -- rm -rf "$HOME/.local/share/containers" || true
+            rm -rf "$fixture_root"
+            return "$step_status"
+          }
+          trap cleanup EXIT
+          # Provision the fixture: the digest is the committed pin in
+          # scripts/ci/oci_isolation_fixture_pin.json (same fixed linux/amd64 manifest
+          # every run until a reviewed source change updates it; tag lookups live only
+          # in the manual --update-pin path, never run by CI). The pull itself still
+          # needs the public registry. Prints the pinned name@digest reference on
+          # stdout after verifying it resolves locally and its interpreter works.
+          fixture_image="$(python scripts/ci/oci_isolation_fixture.py)"
+          echo "Fixture image: $fixture_image (official python, digest-pinned, local)"
+          # The offline subject: the exact product paths with the qualified fixture.
+          export LCB_ISOLATION_BACKEND=podman
+          export LCB_ISOLATION_IMAGE="$fixture_image"
+          export LCB_ISOLATION_TOOL=/usr/local/bin/python3
+          # Sanitized diagnostics from the actual qualified client environment, before
+          # any check runs (reporting only: rootless, published info shape, engine
+          # version; never credentials or paths). The qualification below stays
+          # mandatory and unconditionally checks everything.
+          python - <<'PY'
+          import json, sys
+          sys.path.insert(0, "scripts")
+          from lib import isolation
+          print("oci client diagnostics: " + json.dumps(isolation.client_diagnostics(), sort_keys=True))
+          PY
+          # Targeted runner diagnostic: run the production-built bounded benign
+          # interpreter preflight exactly as the product builds it (same mounts, flags
+          # and sanitized client env; no credential or environment dumping) and print
+          # its sanitized status/rc/stderr tail, so a hosted control failure shows its
+          # exact cause even once, instead of a bare typed refusal. Reporting only:
+          # it never replaces the qualification below.
+          # One explicit, named diagnostic directory holds both the benign mount
+          # source and the cidfile; the heredoc takes exactly that one argument, so
+          # no positional index can silently run off the end again.
+          diag_dir="$(mktemp -d)"
+          mkdir -p "$diag_dir/snap"
+          python - "$diag_dir" <<'PY'
+          import pathlib, sys
+          diag = pathlib.Path(sys.argv[1]).resolve()
+          snap = diag / "snap"
+          if not diag.is_dir() or not snap.is_dir():
+              raise SystemExit("diagnostic directory must exist")
+          cidfile = diag / "diag.cid"
+          sys.path.insert(0, "scripts")
+          from lib import isolation
+          # A locally typed-unavailable engine is allowed here (this is reporting
+          # only); the mandatory controls below are never skipped and never see this.
+          try:
+              probe = isolation._interpreter_probe(
+                  isolation._podman_binary(), isolation.image_reference(),
+                  isolation.tool_path(), {}, isolation._mounts(snap, None, None, None),
+                  cidfile)
+              print(f"preflight diagnostic: benign preflight ok={probe}")
+          except (OSError, ValueError) as exc:
+              print(f"preflight diagnostic: launch failed: {type(exc).__name__}")
+          isolation._cleanup(isolation._podman_binary(), cidfile)
+          PY
+          python -m pytest -q -p no:cacheprovider tests/oci_isolation_live_check.py
+
+      - name: Qualify F6 deployment identity (three POSIX roles, disposable runner only)
+        # The Phase 12 F6 deployment-qualification live control. The deploy-qualify subcommand
+        # is read-only and unit-tested everywhere (tests/unit/test_deploy_qualify.py, including
+        # the same-account overlay refusal); this step is its real three-identity evidence on
+        # a disposable GitHub-hosted Linux runner only.
+        #
+        #   1. Cheap prechecks have already run above (lint, validate, ground). This step is
+        #      restricted to the hosted runner matrix cell 3.11 and never runs anywhere else:
+        #      the subject must stay single-account there (an honest red, not a skip).
+        #   2. Fixture provisioning (scripts/ci/deploy_identity_fixture.py, this step only,
+        #      never a test): normal least-privilege POSIX role provisioning strictly inside a
+        #      fresh disposable fixture directory — two throwaway system accounts (install
+        #      owner, authority owner) that own only fixture paths, plus the executor's own
+        #      workspace. No existing account is modified, nothing is granted outside the
+        #      fixture, no host configuration changes; the accounts die with the job.
+        #   3. The subject: tests/deploy_identity_live_check.py, deliberately not named
+        #      test_*.py so ordinary collection never picks it up — it runs only here, by
+        #      exact path, with no skip path. It invokes the ordinary public CLI
+        #      (deploy-qualify) as the unprivileged executor on the genuine packed
+        #      installation with actually committed observer pins, under `env -i` (no runner
+        #      credentials or capabilities in the subject environment), and asserts the
+        #      three-UID, wrong-pin and same-account-overlay receipts. Sanitized receipts are
+        #      retained as a short artifact for machine verification.
+        if: matrix.python-version == '3.11'
+        run: |
+          set -euo pipefail
+          fixture_root="$(mktemp -d)"
+          overlay_root=""
+          # No step cleanup of the fixture trees: their protected zones are owned by
+          # the fixture roles, so unprivileged deletion can only fail with Permission
+          # denied (the exact hosted failure of the 750 run), and the fix must never
+          # be privileged deletion, a chmod, or any lingering on a shared host.
+          # Instead, exactly like the job-local role accounts, both fixture roots live
+          # only for the life of this ephemeral job VM under /tmp and are removed by
+          # the VM's own teardown with the rest of the job (this job runs only on
+          # GitHub-hosted, never self-hosted, runners — runs-on: ubuntu-latest only).
+          mkdir -p "$fixture_root/home"
+          # Genuine packed installation from this checkout (the public pack path).
+          python scripts/lcb.py pack --target bare --output "$fixture_root/bundle" --format dir
+          # Executor workspace (owned by the runner account; the subject is unprivileged).
+          mkdir -p "$fixture_root/ws" && cd "$fixture_root/ws" && git init -q -b main . \
+            && echo x > f && git -c user.email=e@example.org -c user.name=executor add f \
+            && git -c user.email=e@example.org -c user.name=executor commit -qm ws
+          # Provision the three-identity fixture (roles own fixture paths only) with
+          # genuinely committed observer pins, then the same-account overlay control.
+          cd "$GITHUB_WORKSPACE"
+          python scripts/ci/deploy_identity_fixture.py "$fixture_root" \
+            || { python scripts/ci/deploy_identity_fixture.py "$fixture_root" --diagnose; exit 1; }
+          overlay_root="$(mktemp -d)"
+          python scripts/lcb.py pack --target bare --output "$overlay_root/bundle" --format dir >/dev/null
+          mkdir -p "$overlay_root/ws" && cd "$overlay_root/ws" && git init -q -b main . \
+            && echo x > f && git -c user.email=e@example.org -c user.name=executor add f \
+            && git -c user.email=e@example.org -c user.name=executor commit -qm ws
+          cd "$GITHUB_WORKSPACE"
+          # The same-account overlay: the install-owner owns both protected zones of the
+          # second fixture (same two roles, reused — never new account names).
+          python scripts/ci/deploy_identity_fixture.py "$overlay_root" --overlay \
+            || { python scripts/ci/deploy_identity_fixture.py "$overlay_root" --diagnose; exit 1; }
+          # The offline subject: the public CLI as the unprivileged executor,
+          # credential-free (env -i: no runner tokens, no capability variables). Each
+          # receipt is written into its own fixture's receipts/ directory by the subject.
+          env -i PATH="$PATH" HOME="$fixture_root/home" GIT_CONFIG_NOSYSTEM=1 \
+            F6_FIXTURE_ROOT="$fixture_root" F6_OVERLAY_FIXTURE_ROOT="$overlay_root" \
+            python -m pytest -q -rs -p no:cacheprovider \
+            "tests/deploy_identity_live_check.py::test_qualified_three_identity_receipt" \
+            "tests/deploy_identity_live_check.py::test_same_account_sharing_never_qualifies" \
+            "tests/deploy_identity_live_check.py::test_no_skip_path_exists_in_this_file"
+          # Known-wrong committed digest (ordinary negative control) in the main fixture,
+          # then its subject control — after the positive receipt is captured.
+          python scripts/ci/deploy_identity_fixture.py "$fixture_root" --wrong-pins \
+            || { python scripts/ci/deploy_identity_fixture.py "$fixture_root" --diagnose; exit 1; }
+          env -i PATH="$PATH" HOME="$fixture_root/home" GIT_CONFIG_NOSYSTEM=1 \
+            F6_FIXTURE_ROOT="$fixture_root" \
+            python -m pytest -q -rs -p no:cacheprovider \
+            "tests/deploy_identity_live_check.py::test_wrong_committed_digest_is_incomplete_with_named_cause"
+          # Retain the sanitized receipts for machine verification (both fixtures').
+          mkdir -p "$GITHUB_WORKSPACE/f6-receipts"
+          cp "$fixture_root"/receipts/*.json "$GITHUB_WORKSPACE/f6-receipts/"
+          cp "$overlay_root"/receipts/*.json "$GITHUB_WORKSPACE/f6-receipts/"
+      - name: Retain F6 deployment receipts
+        if: matrix.python-version == '3.11'
+        uses: actions/upload-artifact@v4
+        with:
+          name: f6-deployment-receipts
+          path: f6-receipts/
+          retention-days: 7
+          if-no-files-found: error
+
       - name: Test
         # Like the local Stop hook: everything outside tests/acceptance, plus the acceptance file of
         # every unit ever ticked in docs/PROGRESS.md (unticking a unit does not drop its tests).
