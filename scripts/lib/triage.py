@@ -12,6 +12,7 @@ import shutil
 import stat
 import warnings
 from collections import defaultdict
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from fnmatch import fnmatch
@@ -1820,9 +1821,15 @@ def clear_scope_record(root: Path) -> None:
     """Remove the scope record in `<git-dir>/lcb/` (a symlink there is unlinked, never followed).
 
     `lcb worktree create`'s worktree records stay; the directory goes when nothing else is left in it.
+    A legacy policy-free Stop block (`<git-dir>/lcb-stop-block.json`) is removed with it, so an ordinary
+    release/retriage leaves no stale budget behind.
     """
     recheck_git_dirs()  # never lift a scope on git reads a planted `commondir` redirected
     record_dir = git_state_dir(root)
+    from .guard import LEGACY_STOP_BLOCK  # local import: guard reads triage's helpers
+
+    with suppress(OSError):
+        (record_dir.parent / LEGACY_STOP_BLOCK).unlink()
     try:
         st = record_dir.lstat()
     except FileNotFoundError:
