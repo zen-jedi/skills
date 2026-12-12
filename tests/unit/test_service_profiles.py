@@ -2044,6 +2044,47 @@ def test_browser_serve_answers_only_the_entry(tmp_path: Path) -> None:
             proc.kill()
 
 
+def test_browser_serve_is_threaded_and_serves_two_concurrent_gets(tmp_path: Path) -> None:
+    """A normal browser holds a connection open before sending its request (the http.server docs
+    recommend ThreadingHTTPServer for real browsers), so the fixture server must be threaded."""
+    import socketserver
+
+    src = BROWSER_SERVE.read_text(encoding="utf-8")
+    assert "class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):" in src
+    # The real server class: threaded with daemon threads, as http.server documents for real browsers.
+    body = src.rsplit("Server((", 1)[0]  # exec only the definitions, never the serve_forever() call
+    namespace = {"__name__": "browser_static_serve"}
+    exec(compile("import http.server, socketserver, sys\n" + body, str(BROWSER_SERVE), "exec"), namespace)
+    server_cls = namespace["Server"]
+    assert issubclass(server_cls, socketserver.ThreadingMixIn)
+    assert server_cls.daemon_threads is True
+    assert server_cls.address_family == socket.AF_INET  # loopback-only, unchanged
+
+    entry = tmp_path / "page.html"
+    entry.write_text("<html><title>Hi</title></html>", encoding="utf-8")
+    with subprocess.Popen([sys.executable, "-I", "-S", "-B", str(BROWSER_SERVE), str(entry), "8123"],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
+        try:
+            import urllib.request
+            from concurrent.futures import ThreadPoolExecutor
+
+            for _ in range(50):
+                try:
+                    urllib.request.urlopen("http://127.0.0.1:8123/", timeout=2).read()
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            else:
+                pytest.fail("page server never answered")
+            # Two healthy concurrent GETs of the same authored entry both return its bytes.
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                bodies = list(pool.map(
+                    lambda _: urllib.request.urlopen("http://127.0.0.1:8123/", timeout=2).read(), range(2)))
+            assert bodies == [entry.read_bytes()] * 2
+        finally:
+            proc.kill()
+
+
 def test_browser_driver_rejects_bad_usage(tmp_path: Path) -> None:
     out = _drive(BROWSER_DRIVER, tmp_path / "page.html", "observe", cwd=tmp_path)
     assert out.returncode == 2 and out.stdout == b""
