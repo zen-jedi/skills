@@ -25,3 +25,7 @@ node /opt/ZCode/resources/glm/zcode.cjs plugins validate <dir>
 ## Local Marketplace Installation
 
 Register the packed directory in a local `marketplace.json` catalog and install it through ZCode **Settings → Plugin Management**.
+
+## Trusted project root
+
+ZCode has no verified built-in variable that names the session's repository, so the packed hooks use the default: the repository comes from the payload's `cwd`, and a `cwd` outside every repository guards nothing. A host that can supply a trusted absolute project root (for example a wrapper that starts `zcode` in the repository and knows that root) should add `--project-root <absolute repository root>` to the `args` of both hook entries in `hooks/hooks.json`. The guard then takes the repository from that directory wherever the payload's `cwd` sits, and a misconfigured root (not a directory, or in no repository while `cwd` is in an lcb work tree) denies PreToolUse and blocks Stop with a typed reason (`invalid_project_root` / `project_not_a_repo`) instead of falling back. Never point `--project-root` at a directory the agent can create or rewrite; it is trusted exactly like Claude Code's `$CLAUDE_PROJECT_DIR`.

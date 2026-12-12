@@ -76,9 +76,13 @@ function isGuarded(startDir) {
   }
 }
 
-function runGuard(cliPath, mode, payload) {
+function runGuard(cliPath, mode, payload, projectRoot) {
+  const guardArgs = ["guard", "--mode", mode];
+  if (projectRoot && typeof projectRoot === "string" && projectRoot.trim()) {
+    guardArgs.push("--project-root", projectRoot);
+  }
   try {
-    const stdout = execFileSync("python3", [cliPath, "guard", "--mode", mode], {
+    const stdout = execFileSync("python3", [cliPath, ...guardArgs], {
       input: JSON.stringify(payload),
       encoding: "utf8",
       timeout: 15000,
@@ -118,6 +122,10 @@ export default async function lcbOpenCodePlugin(ctx = {}, options = {}) {
       ? resolve(options.lcbCliPath)
       : LCB_CLI_PATH;
   const baseCwd = ctx?.directory || ctx?.worktree || process.cwd();
+  // The host context names the worktree it started the session in: an absolute root trusted like
+  // Claude Code's $CLAUDE_PROJECT_DIR. The guard then judges every tool call against that repository
+  // wherever the payload's cwd sits; `ctx.directory` only resolves relative paths.
+  const projectRoot = typeof ctx?.worktree === "string" && ctx.worktree.trim() ? ctx.worktree : null;
   const stopNotified = new Set();
 
   return {
@@ -172,7 +180,7 @@ export default async function lcbOpenCodePlugin(ctx = {}, options = {}) {
           output?.args && typeof output.args === "object" && !Array.isArray(output.args)
             ? output.args
             : {},
-      });
+      }, projectRoot);
       if (res.decision !== "allow") {
         throw new Error(
           res.reason ||
@@ -193,7 +201,7 @@ export default async function lcbOpenCodePlugin(ctx = {}, options = {}) {
       const res = runGuard(cliPath, "hook-opencode-stop", {
         cwd,
         continuationActive: stopNotified.has(sessionID),
-      });
+      }, projectRoot);
       if (res.decision !== "allow") {
         stopNotified.add(sessionID);
         if (typeof ctx?.client?.session?.prompt === "function" && sessionID !== "default") {

@@ -75,6 +75,7 @@ from .policy import (
 )
 from .sandbox import (
     inside_an_lcb_worktree,
+    invalid_project_root,
     name_lcb_commands,
     project_not_a_repo,
     require_project_at_lcb_root,
@@ -1373,17 +1374,43 @@ def _claude_project_dir(mode: str) -> str | None:
     return project or None
 
 
+def _hook_host(mode: str) -> str:
+    """The host the hook payload came from, for messages naming whose project directory/root it is."""
+    for prefix, host in (
+        ("hook-claude-", "Claude Code"),
+        ("hook-zcode-", "ZCode"),
+        ("hook-opencode-", "OpenCode"),
+        ("hook-pretool", "Antigravity"),
+        ("hook-stop", "Antigravity"),
+    ):
+        if mode.startswith(prefix) or mode == prefix:
+            return host
+    return "the harness"
+
+
+def _hook_project_dir(args: argparse.Namespace, mode: str) -> str | None:
+    """The authoritative project directory: `$CLAUDE_PROJECT_DIR` for Claude modes, else `--project-root`."""
+    if mode.startswith("hook-claude-"):
+        return _claude_project_dir(mode)
+    return getattr(args, "project_root", None) or None
+
+
 def _resolve_hook_repo_and_scope(
     cwd_raw: str | None,
     fallback_repo: str,
     scope_arg: str,
     project_dir: str | None = None,
+    host: str = "Claude Code",
 ) -> tuple[Path | None, Path | None, Path]:
     """(root, scope file, directory relative paths resolve from).
 
     With `project_dir` the root is that directory's repository and the payload's `cwd` only resolves relative
-    paths: git never runs in a repository the agent may have made (a nested one under `cwd`).
+    paths: git never runs in a repository the agent may have made (a nested one under `cwd`). A `project_dir`
+    that names no directory, or a plain file, is a typed failure — never a silent fallback to `cwd` or
+    `--repo`, which would judge the tool call against a repository the host did not point at.
     """
+    if project_dir and not Path(project_dir).is_dir():
+        raise invalid_project_root(project_dir, "is not a directory that can hold a repository", host)
     base_dir = Path(cwd_raw) if cwd_raw else Path(project_dir or fallback_repo)
     if not base_dir.exists():  # a deleted or misspelled cwd is judged against the hook's repo, not allowed
         base_dir = Path(project_dir or fallback_repo)
@@ -1393,7 +1420,7 @@ def _resolve_hook_repo_and_scope(
         if project_dir and inside_an_lcb_worktree(base_dir):
             if exc.code not in {"not_a_git_repo", "invalid_repo_path"}:
                 raise
-            raise project_not_a_repo(project_dir, base_dir) from None
+            raise project_not_a_repo(project_dir, base_dir, host) from None
         return None, None, base_dir
     set_hint_root(root)
     scope_file = _guard_path(root, scope_arg)
@@ -1499,7 +1526,15 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
-    root, scope_file, base_cwd = _resolve_hook_repo_and_scope(cwd_raw, args.repo, args.scope)
+    try:
+        root, scope_file, base_cwd = _resolve_hook_repo_and_scope(
+            cwd_raw, args.repo, args.scope, _hook_project_dir(args, args.mode), _hook_host(args.mode)
+        )
+    except LcbError as exc:
+        if exc.code in ("project_not_a_repo", "invalid_project_root"):
+            raise  # `_hook_failure` gives its own one-hint reason
+        json_emit(_plain_deny(_state_error_reason(exc)), pretty=bool(getattr(args, "pretty", False)))
+        return EXIT_OK
     if root is None:
         json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
         return EXIT_OK
@@ -1589,7 +1624,18 @@ def _handle_hook_stop(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
-    root, scope_file, _base_cwd = _resolve_hook_repo_and_scope(cwd_raw, args.repo, args.scope)
+    try:
+        root, scope_file, _base_cwd = _resolve_hook_repo_and_scope(
+            cwd_raw, args.repo, args.scope, _hook_project_dir(args, args.mode), _hook_host(args.mode)
+        )
+    except LcbError as exc:
+        if exc.code in ("project_not_a_repo", "invalid_project_root"):
+            raise  # `_hook_failure` gives its own one-hint reason
+        json_emit(
+            {"decision": "continue", "reason": _stop_error_reason(exc.message)},
+            pretty=bool(getattr(args, "pretty", False)),
+        )
+        return EXIT_OK
     if root is None or scope_file is None:
         json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
         return EXIT_OK
@@ -1733,10 +1779,10 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
     cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     try:
         root, scope_file, base_cwd = _resolve_hook_repo_and_scope(
-            cwd_raw, args.repo, args.scope, _claude_project_dir(args.mode)
+            cwd_raw, args.repo, args.scope, _hook_project_dir(args, args.mode), _hook_host(args.mode)
         )
     except LcbError as exc:
-        if exc.code == "project_not_a_repo":
+        if exc.code in ("project_not_a_repo", "invalid_project_root"):
             raise  # `_hook_failure` gives its own one-hint reason
         json_emit(deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
@@ -1894,10 +1940,10 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
     cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     try:
         root, scope_file, _base_cwd = _resolve_hook_repo_and_scope(
-            cwd_raw, args.repo, args.scope, _claude_project_dir(args.mode)
+            cwd_raw, args.repo, args.scope, _hook_project_dir(args, args.mode), _hook_host(args.mode)
         )
     except LcbError as exc:
-        if exc.code == "project_not_a_repo":
+        if exc.code in ("project_not_a_repo", "invalid_project_root"):
             if repeat_stop:
                 json_emit({}, pretty=pretty)
                 return EXIT_OK
@@ -1982,8 +2028,12 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
 
     cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     try:
-        root, scope_file, base_cwd = _resolve_hook_repo_and_scope(cwd_raw, args.repo, args.scope)
+        root, scope_file, base_cwd = _resolve_hook_repo_and_scope(
+            cwd_raw, args.repo, args.scope, _hook_project_dir(args, args.mode), _hook_host(args.mode)
+        )
     except LcbError as exc:
+        if exc.code in ("project_not_a_repo", "invalid_project_root"):
+            raise  # `_hook_failure` gives its own one-hint reason
         json_emit(_plain_deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
 
@@ -2131,8 +2181,12 @@ def _handle_hook_opencode_stop(args: argparse.Namespace) -> int:
 
     cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     try:
-        root, scope_file, _base_cwd = _resolve_hook_repo_and_scope(cwd_raw, args.repo, args.scope)
+        root, scope_file, _base_cwd = _resolve_hook_repo_and_scope(
+            cwd_raw, args.repo, args.scope, _hook_project_dir(args, args.mode), _hook_host(args.mode)
+        )
     except LcbError as exc:
+        if exc.code in ("project_not_a_repo", "invalid_project_root"):
+            raise  # `_hook_failure` gives its own one-hint reason
         json_emit(
             {"decision": "block", "reason": _stop_error_reason(exc.message)},
             pretty=pretty,
@@ -2183,9 +2237,9 @@ _HOOK_HANDLERS = {
 }
 
 
-def _hook_config_dir(raw: str, fallback_repo: str, mode: str) -> str:
+def _hook_config_dir(raw: str, fallback_repo: str, mode: str, project_dir: str | None = None) -> str:
     """The directory whose repository the hook will run git in (as `_resolve_hook_repo_and_scope`)."""
-    project = _claude_project_dir(mode)
+    project = _claude_project_dir(mode) if project_dir is None else project_dir
     if project:
         return project
     try:
@@ -2227,8 +2281,9 @@ def _handle_guard(args: argparse.Namespace) -> int:
         try:
             raw = sys.stdin.read()
             sys.stdin = io.StringIO(raw)  # the handler reads the same payload
-            require_project_at_lcb_root(_claude_project_dir(args.mode))  # file system only, before any git
-            require_safe_git_config(_hook_config_dir(raw, args.repo, args.mode))  # before any other git call
+            bound_root = _hook_project_dir(args, args.mode)
+            require_project_at_lcb_root(bound_root, _hook_host(args.mode))  # file system only, before any git
+            require_safe_git_config(_hook_config_dir(raw, args.repo, args.mode, bound_root))  # before any git call
             return hook(args)
         except Exception as exc:  # noqa: BLE001 - any crash must still deny, with a Next: hint
             json_emit(_hook_failure(args.mode, exc), pretty=bool(getattr(args, "pretty", False)))
@@ -2351,6 +2406,15 @@ def register_subparsers(subparsers: Any) -> None:
         ],
         default="cli",
         help="Enforcement surface mode (default: cli)",
+    )
+    guard_parser.add_argument(
+        "--project-root",
+        default=None,
+        metavar="DIR",
+        help=(
+            "Hook modes only: the absolute project-root directory the host invocation trusts; its repository "
+            "is guarded wherever the payload's cwd is (Claude Code modes use $CLAUDE_PROJECT_DIR instead)"
+        ),
     )
     guard_parser.add_argument(
         "--no-require-verify",

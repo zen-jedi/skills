@@ -14,6 +14,10 @@ The guard's output is passed through unchanged. If it prints nothing (`python3` 
 
 The commands do not use `$PLUGIN_ROOT`, because `agy plugin validate --strict` warns on it.
 
+## Trusted project root
+
+Antigravity passes no verified variable that names the workspace's repository, so the hook commands use the default: the repository comes from the payload's `cwd`. A host that can supply a trusted absolute project root should add `--project-root <absolute repository root>` to the `guard` invocation in both commands of `hooks.json` (after `--mode hook-pretool` / `--mode hook-stop`). The guard then takes the repository from that directory wherever the payload's `cwd` sits — a `cwd` outside every repository no longer silently guards nothing — and a misconfigured root (not a directory, or in no repository while `cwd` is in an lcb work tree) fails with the hook's typed denial (`invalid_project_root` / `project_not_a_repo`) instead of falling back. Never point `--project-root` at a directory the agent can create or rewrite; it is trusted exactly like Claude Code's `$CLAUDE_PROJECT_DIR`.
+
 ## Limits
 
 - Whether Antigravity runs hook commands through a POSIX shell was last checked with `agy` 1.5.18; the resolution chain needs one.
