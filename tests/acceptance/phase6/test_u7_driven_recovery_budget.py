@@ -88,8 +88,17 @@ def _budget_spy(seen: list[float]):
     return mock.patch.object(host_verify, "driven_host_verification", wrapper)
 
 
-def _drive(repo: Path, bins: Path, *extra: str) -> dict:
+def _drive(repo: Path, bins: Path, *extra: str,
+           monkeypatch: pytest.MonkeyPatch | None = None) -> dict:
     env = {**os.environ, "PATH": f"{bins}:{os.environ['PATH']}"}
+    # The verifier below sleeps only inside lcb's isolated trusted namespace, where the allowlisted
+    # environment sets PYTEST_ADDOPTS empty; drop any ambient PYTEST_ADDOPTS from this fixture's own
+    # drive environment (the in-process os.environ via monkeypatch, and the subprocess copy) so the
+    # ordinary first wave check cannot see that empty value and sleep too. The isolated trusted second
+    # verifier still supplies its real allowlisted empty value.
+    env.pop("PYTEST_ADDOPTS", None)
+    if monkeypatch is not None:
+        monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
     old_path = os.environ["PATH"]
     os.environ["PATH"] = env["PATH"]
     import contextlib
@@ -107,7 +116,8 @@ def _drive(repo: Path, bins: Path, *extra: str) -> dict:
 
 
 @pytest.mark.skipif(not _bwrap_works(), reason="the trusted verifier runs in lcb's Bubblewrap namespace")
-def test_an_interrupted_driven_run_resumes_under_the_default_budget_for_real(tmp_path: Path) -> None:
+def test_an_interrupted_driven_run_resumes_under_the_default_budget_for_real(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """End to end with the real supervised trusted child (needs namespaces): a verifier that sleeps only
     inside lcb's isolated namespace cuts the drive at its supplied budget; the ordinary `run resume` after
     it — with and without the token, no budget override — recovers under `DEFAULT_VERIFY_SECONDS`."""
@@ -137,7 +147,7 @@ def test_an_interrupted_driven_run_resumes_under_the_default_budget_for_real(tmp
     # can exceed 3 s under load — see PR46 evidence); the second, trusted child's genuine
     # 120 s sleep then cuts the drive at the budget it supplied: the typed
     # `verification_timeout` envelope, never a passing receipt.
-    out = _drive(repo, bins, "--verify-seconds", "30")
+    out = _drive(repo, bins, "--verify-seconds", "30", monkeypatch=monkeypatch)
     assert out["_rc"] == 4 and out.get("code") == "verification_timeout", out
     token = run.transition(SimpleNamespace(repo=repo, id="default",
                                            operation="status"))["run"]["claim"]["token"]
