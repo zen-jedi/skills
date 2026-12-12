@@ -476,10 +476,19 @@ def test_a_driven_second_verification_over_budget_errors_without_integrating(tmp
     assert "timed_out" not in receipt and "verify_budget_seconds" not in receipt, receipt
 
 
-def test_a_driven_verifier_over_budget_blocks_the_attempt_and_releases_the_lock(tmp_path, monkeypatch):
-    """The wave verifier sleeps past `--verify-seconds`: the attempt is blocked as `verification_timeout` (not
-    `verification_failed`, no error identity, nothing integrated), the drive returns in bounded time, and the
-    coordinator lock is free for a second driver."""
+def test_a_driven_verifier_over_budget_blocks_the_attempt_and_releases_the_lock(tmp_path):
+    """Two separately controlled observations of one coordinator rule, so neither depends on racing a short
+    verify deadline against CLI startup.
+
+    1. The wave verifier sleeps past `--verify-seconds` (a genuinely timed-out short run): the attempt is
+       blocked as `verification_timeout` (not `verification_failed`, no error identity, nothing integrated),
+       the drive returns in bounded time and the lock is demonstrably free again — checked after the timeout,
+       through the stock CLI, and independently through a nonblocking OS flock on the coordinator's own lock
+       file.
+    2. A real cooperative verifier writes a ready marker and blocks on a test-controlled release marker
+       (only a generous watchdog deadline above it). While that handshake holds — the first driver is
+       provably live — a real second `run drive` gets exactly the typed `coordinator_busy`. After the
+       release the first driver completes its normal terminal state and its lock is reacquirable."""
     repo = repo_with(tmp_path)
     bins = fake_worker(
         tmp_path,
@@ -489,13 +498,15 @@ def test_a_driven_verifier_over_budget_blocks_the_attempt_and_releases_the_lock(
         "subprocess.run(['git', 'add', '-A'], check=True)\n"
         "subprocess.run(['git', 'commit', '-qm', 'w\\n\\nLCB-Wave: ' + os.environ['LCB_WAVE_TOKEN']], check=True)\n",
     )
+    env = {**os.environ, "PATH": f"{bins}:{os.environ['PATH']}"}
+
+    # --- Observation 1: a genuinely timed-out short verify run, lock availability checked afterwards ----
     sleeping = [sys.executable, "-c", "import time; time.sleep(120)"]
     plan = driven_plan()
     plan["tasks"][0]["verify"] = sleeping
     path = tmp_path / "plan.json"
     path.write_text(json.dumps(plan))
     cli(repo, "run", "start", "--plan", path)
-    env = {**os.environ, "PATH": f"{bins}:{os.environ['PATH']}"}
     started = time.monotonic()
     out = cli(repo, "run", "drive", "--wait-seconds", "30", "--verify-seconds", "2", rc=4, env=env)
     assert time.monotonic() - started < 60, "the drive returned in bounded time"
@@ -507,43 +518,74 @@ def test_a_driven_verifier_over_budget_blocks_the_attempt_and_releases_the_lock(
     assert verification["cmd"] == sleeping and verification["exit_code"] is None, verification
     assert "error_hash" not in attempt, "a timeout is not a failure identity"
     assert out["run"]["completed"] == {} and out["run"]["integrated_sha"] == out["run"]["base_sha"], out
-    # Real lock contention through the regular CLI: a fresh run, the initial wedged drive started
-    # asynchronously, its verifier plants a private marker outside the checkout before sleeping, so the
-    # second CLI provably overlaps the live first driver (no polling another drive into acquiring the lock).
+    status = cli(repo, "run", "status", rc=4)
+    assert status["run"]["completed"] == {}, "the sleeping verifier never proved anything"
+    # The first driver has fully returned, so its lock must be free: a real second CLI call acquires it
+    # (not `coordinator_busy`) and independently a nonblocking flock on the coordinator's own lock file
+    # (the common git directory the stock code flocks) succeeds. No near-deadline race is involved.
+    second = cli(repo, "run", "drive", "--wait-seconds", "5", "--verify-seconds", "2", rc=4, env=env)
+    assert second.get("code") != "coordinator_busy", second
+    import fcntl
+    common_dir = Path(git_run(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
+    lock_fd = os.open(common_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # raises BlockingIOError if still held
+    finally:
+        os.close(lock_fd)
+
+    # --- Observation 2: a cooperative verifier holds the lock while provably live, then fails ----------
     repo2 = repo_with(tmp_path, name="repo2")
-    marker = tmp_path / "wedged-verifier-started"
-    sleeping_marker = [
+    ready = tmp_path / "cooperative-verifier-ready"
+    release = tmp_path / "cooperative-verifier-release"
+    cooperative = [
         sys.executable, "-c",
-        "import pathlib, time\n"
-        "pathlib.Path(" + repr(str(marker)) + ").write_text('x')\n"
-        "time.sleep(120)\n",
+        "import pathlib, sys, time\n"
+        "pathlib.Path(" + repr(str(ready)) + ").write_text('x')\n"
+        "while not pathlib.Path(" + repr(str(release)) + ").exists():\n"
+        "    time.sleep(0.05)\n"
+        "sys.exit(7)\n",
     ]
-    plan2 = driven_plan()
-    plan2["tasks"][0]["verify"] = sleeping_marker
+    plan2 = driven_plan(max_attempts=1)  # one attempt: the run stops after this verifier's verdict
+    plan2["tasks"][0]["verify"] = cooperative
     plan2_path = tmp_path / "plan2.json"
     plan2_path.write_text(json.dumps(plan2))
     cli(repo2, "run", "start", "--plan", plan2_path)
     with subprocess.Popen(
         [sys.executable, str(REPO_ROOT / "scripts/lcb.py"), "--repo", str(repo2), "run", "drive",
-         "--wait-seconds", "30", "--verify-seconds", "2"],
+         "--wait-seconds", "180", "--verify-seconds", "120"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
-    ) as wedged_driver:
-        deadline = time.monotonic() + 30  # startup headroom: interpreter, journal and worker come first
-        while not marker.exists() and time.monotonic() < deadline:
+    ) as first_driver:
+        # Only a generous safety watchdog (startup plus normal work); the verifier itself blocks on the
+        # test-controlled release marker, so no short deadline can race normal CLI startup.
+        deadline = time.monotonic() + 120
+        while not ready.exists() and time.monotonic() < deadline:
             time.sleep(0.1)
-        assert marker.exists(), "the wedged verifier started (its marker exists)"
-        busy = cli(repo2, "run", "drive", "--wait-seconds", "1", rc=4, env=env)
-        assert busy["code"] == "coordinator_busy", busy  # the first driver is live and holds the lock
-        wedged_driver.wait(timeout=90)  # its own budget cuts the verifier; it exits in bounded time
-        first = json.loads(wedged_driver.stdout.read())
-    assert first["reason"] == "verification_timeout", first
-    assert first["run"]["claim"]["attempts"][-1]["reason"] == "verification_timeout", first
-    # The lock is free again: the same regular CLI command acquires it (not `coordinator_busy`) and the run
-    # still shows nothing integrated: the sleeping verifier never proved anything.
-    second = cli(repo2, "run", "drive", "--wait-seconds", "5", "--verify-seconds", "2", rc=4, env=env)
-    assert second.get("code") != "coordinator_busy", second
-    status = cli(repo2, "run", "status", rc=4)
-    assert status["run"]["completed"] == {}, "the sleeping verifier never proved anything"
+        assert ready.exists(), "the cooperative verifier started (its ready marker exists)"
+        try:
+            # Real lock contention through the regular CLI while the first driver is provably live.
+            busy = cli(repo2, "run", "drive", "--wait-seconds", "1", rc=4, env=env)
+            assert busy["code"] == "coordinator_busy", busy
+        finally:
+            release.write_text("x")  # always release the cooperative verifier
+        first_out, _first_err = first_driver.communicate(timeout=150)  # generous: only finishing remains
+    # One explicit normal terminal state: the ordinary verification_failed of the released verifier's
+    # exit code 7 — no timeout, no error misclassification, nothing integrated.
+    first = json.loads(first_out)
+    assert first["ok"] is False and first["reason"] == "host_budget_exhausted", first
+    first_attempt = first["run"]["claim"]["attempts"][-1]
+    assert first_attempt["status"] == "failed" and first_attempt["reason"] == "verification_failed", first_attempt
+    verification = first_attempt["verification"]
+    assert verification["exit_code"] == 7 and verification["passed"] is False, verification
+    assert verification.get("timed_out") is not True, verification
+    assert first["run"]["completed"] == {} and first["run"]["integrated_sha"] == first["run"]["base_sha"], first
+    assert len(first["run"]["claim"]["attempts"]) == 1, first
+    status2 = cli(repo2, "run", "status", rc=4)
+    assert status2["reason"] == "host_budget_exhausted" and status2["run"]["completed"] == {}, status2
+    # Its lock is free again: a real second CLI call acquires it (never `coordinator_busy`) and reads back
+    # the same durable failed state without redoing anything.
+    third = cli(repo2, "run", "drive", "--wait-seconds", "5", rc=4, env=env)
+    assert third.get("code") != "coordinator_busy", third
+    assert third["reason"] == "host_budget_exhausted", third
 
 
 # --- stall rule -------------------------------------------------------------------------------------------------
