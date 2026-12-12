@@ -127,7 +127,7 @@ _WRITE_TOOLS = frozenset(
 _ZCODE_WRITE_TOOLS = frozenset({"write", "edit", "notebookedit"})
 _PATCH_TOOLS = frozenset({"applypatch", "apply_patch", "patch"})
 _ZCODE_PATCH_TOOLS = _PATCH_TOOLS
-_ZCODE_SHELL_TOOLS = frozenset({"bash", "run_command"})
+_ZCODE_SHELL_TOOLS = frozenset({"bash", "run_command", "shell", "local_shell"})  # shell/local_shell: Codex CLI
 _OPENCODE_MULTIEDIT_TOOLS = frozenset({"multiedit"})
 _PATH_ARG_KEYS = ("Path", "path", "file_path", "filePath", "notebook_path", "TargetFile", "target_file")
 _APPLY_PATCH_TEXT_KEYS = ("patchText", "patch", "input", "diff", "patch_text", "raw_patch")
@@ -1819,10 +1819,19 @@ def _claude_pretool_deny(reason: str) -> dict[str, Any]:
     }
 
 
+def _codex_pretool_deny(reason: str) -> dict[str, Any]:
+    """Codex CLI deny: `decision: "block"` + hookSpecificOutput deny (`"allow"`/`continue: false` rejected)."""
+    reason = _deny_reason(reason)
+    return {"decision": "block", "reason": reason, "hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}
+
+
 def _pretool_output(mode: str) -> tuple[Callable[[], dict[str, Any]], Callable[[str], dict[str, Any]]]:
     """(allow, deny) builders. Claude Code: no objection prints `{}`, since `"allow"` skips its permission prompt."""
     if mode == "hook-claude-pretool":
         return dict, _claude_pretool_deny
+    if mode == "hook-codex-pretool":
+        return dict, _codex_pretool_deny
     return _zcode_pretool_allow, _zcode_pretool_deny
 
 
@@ -1934,6 +1943,8 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
         cmd_line = ""
         for key in ("command", "CommandLine", "cmd"):
             val = tool_input.get(key)
+            if isinstance(val, list):  # Codex CLI's shell tool sends an argv array
+                val = " ".join(str(part) for part in val)
             if isinstance(val, str) and val.strip():
                 cmd_line = val
                 break
@@ -2356,6 +2367,9 @@ _HOOK_HANDLERS = {
     "hook-opencode-pretool": _handle_hook_opencode_pretool,
     "hook-opencode-stop": _handle_hook_opencode_stop,
     "hook-gemini-stop": _handle_hook_gemini_stop,
+    # Codex CLI shares the zcode payload; only the printed decisions differ.
+    "hook-codex-pretool": _handle_hook_zcode_pretool,
+    "hook-codex-stop": _handle_hook_zcode_stop,
 }
 
 
@@ -2388,6 +2402,8 @@ def _hook_failure(mode: str, exc: Exception) -> dict[str, Any]:
         )
     if mode == "hook-claude-pretool":
         return _claude_pretool_deny(reason)
+    if mode == "hook-codex-pretool":
+        return _codex_pretool_deny(reason)
     if mode == "hook-zcode-pretool":
         return _zcode_pretool_deny(reason)
     if mode.endswith("-pretool"):
@@ -2526,6 +2542,8 @@ def register_subparsers(subparsers: Any) -> None:
             "hook-opencode-pretool",
             "hook-opencode-stop",
             "hook-gemini-stop",
+            "hook-codex-pretool",
+            "hook-codex-stop",
         ],
         default="cli",
         help="Enforcement surface mode (default: cli)",

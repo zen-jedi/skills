@@ -1,0 +1,38 @@
+{
+  "PreToolUse": [
+    {
+      "matcher": "shell|apply_patch",
+      "hooks": [
+        {
+          "type": "Command",
+          "command": [
+            "python3",
+            "${PLUGIN_ROOT}/scripts/lcb.py",
+            "guard",
+            "--mode",
+            "hook-codex-pretool",
+            "--no-require-verify"
+          ]
+        }
+      ]
+    }
+  ],
+  "Stop": [
+    {
+      "matcher": "*",
+      "hooks": [
+        {
+          "type": "Command",
+          "command": [
+            "python3",
+            "${PLUGIN_ROOT}/scripts/lcb.py",
+            "guard",
+            "--mode",
+            "hook-codex-stop",
+            "--no-require-verify"
+          ]
+        }
+      ]
+    }
+  ]
+}

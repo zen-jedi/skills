@@ -1487,7 +1487,22 @@ def _collect_pack_entries(
 
     if target in ("codex", "all"):
         codex_dir = root / "adapters" / "codex"
-        if codex_dir.is_dir():
+        if (codex_dir / ".codex-plugin" / "plugin.json").is_file():
+            # The adapter dir ships a real manifest and hooks config (unverified host).
+            entries[".codex-plugin/plugin.json"] = (
+                _read_repo_file_bytes(root, "adapters/codex/.codex-plugin/plugin.json"),
+                0o644,
+            )
+            entries["hooks/hooks.json"] = (
+                _read_repo_file_bytes(root, "adapters/codex/hooks/hooks.json"),
+                0o644,
+            )
+            if (codex_dir / "README.md").is_file():
+                entries["adapters/codex/README.md"] = (
+                    _read_repo_file_bytes(root, "adapters/codex/README.md"),
+                    0o644,
+                )
+        elif codex_dir.is_dir():
             _stage_adapter_dir_preserving_subpath(root, codex_dir, "adapters/codex", entries)
         else:
             codex_stub = {
