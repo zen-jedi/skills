@@ -151,13 +151,60 @@ class Wave(unittest.TestCase):
 '''
 DRIVER_COPY = "tests/lcb_profile_driver.py"
 
+# browser-static-v1: the vendored driver needs a qualified engine bound at /engine/chrome, which exists only
+# inside the pinned observer's namespace. On an ordinary host the public test first asks the driver for the
+# engine's identity and skips with the exact deployment prerequisite when none is pinned.
+BROWSER_PUBLIC = '''import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+{decoder}
+
+ENTRY = Path(__file__).resolve().parents[1] / {entry}
+DRIVER = Path(__file__).resolve().with_name("lcb_profile_driver.py")
+CASES = {cases}
+
+
+def _engine_ready():
+    p = subprocess.run([sys.executable, "-I", "-S", "-B", str(DRIVER), str(ENTRY), "engine"],
+                       capture_output=True, timeout=60)
+    return p.returncode == 0 and b"engine_version_raw" in p.stdout
+
+
+class Wave(unittest.TestCase):
+    def test_examples(self):
+        if not _engine_ready():
+            self.skipTest("browser-static-v1 needs a qualified pinned engine "
+                          "(/etc/lcb/browser-engine.json with a verified Chromium-family executable); "
+                          "run where the deployment pins one")
+        for case in CASES:
+            with tempfile.TemporaryDirectory() as state:
+                for step in case:
+                    cmd = [sys.executable, "-I", "-S", "-B", str(DRIVER), str(ENTRY), *step["argv"]]
+                    p = subprocess.run(cmd, cwd=state, capture_output=True, timeout=90)
+                    self.assertEqual(p.returncode, step["exit"])
+                    if step["expect"] == "empty":
+                        self.assertEqual(p.stdout, b"")
+                    else:
+                        try:
+                            value = load_json(p.stdout)
+                        except ValueError as exc:
+                            self.fail(str(exc))
+                        actual = json.dumps(value, sort_keys=True, allow_nan=False)
+                        self.assertEqual(actual, json.dumps(step["value"], sort_keys=True, allow_nan=False))
+'''
+
 
 def files(spec, approval):
     outputs = {spec["entrypoint"]: "raise SystemExit(0)\n"}
     decoder = STRICT_JSON_DECODER
     tests, commands = [], []
     service = spec["profile"] != project_cli.CLI_PROFILE
-    template = SERVICE_PUBLIC if service else PUBLIC
+    browser = spec["profile"] == project_cli.BROWSER_PROFILE
+    template = BROWSER_PUBLIC if browser else (SERVICE_PUBLIC if service else PUBLIC)
     protected = ["project/contract.json"]
     if service:
         # The public tests run the same driver the pinned observer binds into the namespace.

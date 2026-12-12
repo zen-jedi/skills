@@ -58,6 +58,10 @@ def wave_order(data):
         order.extend(ready)
     if not any(data["entrypoint"] in wave["paths"] for wave in waves.values()):
         raise invalid("The entrypoint belongs in the declared paths")
+    wanted = ".html" if data["profile"] == "browser-static-v1" else ".py"
+    for wave in waves.values():
+        if any(not path.endswith(wanted) for path in wave["paths"]):
+            raise invalid(f"Every wave path of this profile ends in {wanted}")
     return order
 
 

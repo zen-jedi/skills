@@ -15,10 +15,13 @@ LAUNCH = "import runpy,sys; sys.argv.pop(0); sys.path.insert(0, '/snapshot'); ru
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 CLI_PROFILE = "cli-json-v1"
 # Service profiles run a pinned in-namespace driver (`profiles/<id>/driver.py`) that their observer launches.
-SERVICE_PROFILES = ("http-sqlite-v1", "queue-worker-v1", "python-library-v1")
+SERVICE_PROFILES = ("http-sqlite-v1", "queue-worker-v1", "python-library-v1", "browser-static-v1")
 KNOWN_PROFILES = (CLI_PROFILE, *SERVICE_PROFILES)
 DRIVER = "/profile/driver.py"
 DEFAULT_SPEC_VERSION = "2.0"
+# browser-static-v1 additionally pins a loopback page server and runs a trusted pinned engine.
+BROWSER_PROFILE = "browser-static-v1"
+BROWSER_FILES = ("observer.py", "driver.py", "serve.py")
 
 
 def pins_file(profile=CLI_PROFILE, version=DEFAULT_SPEC_VERSION):
@@ -44,7 +47,8 @@ def checker_paths(seed=False, profile=CLI_PROFILE, version=DEFAULT_SPEC_VERSION)
         observers = [OBSERVER]
     elif profile in SERVICE_PROFILES:
         base = project_spec.INSTALL / "profiles" / profile
-        observers = [base / "observer.py", base / "driver.py"]
+        profile_files = BROWSER_FILES if profile == BROWSER_PROFILE else ("observer.py", "driver.py")
+        observers = [base / name for name in profile_files]
     else:
         raise ValueError("unknown_profile")
     return [Path(__file__).with_name(name + ".py") for name in names] + observers + [schema_path(version),
@@ -106,6 +110,9 @@ def sampler(revision, seed, profile=CLI_PROFILE, contents=None, version=DEFAULT_
     try:
         name = str(OBSERVER) if profile == CLI_PROFILE else f"profiles/{profile}/observer.py"
         exec(compile(source, name, "exec"), implementation)
+        if profile == BROWSER_PROFILE:
+            # The engine contract (engine_spec/verify_engine) ships with the pinned observer bytes.
+            implementation["engine_spec"] = getattr(implementation.get("__module__", None), "engine_spec", None)
         return implementation["observe"], digests
     except (Exception, SystemExit) as exc:  # Loading a provisioned observer is a plugin boundary.
         raise ValueError("observer_unavailable") from exc
@@ -113,6 +120,29 @@ def sampler(revision, seed, profile=CLI_PROFILE, contents=None, version=DEFAULT_
 
 def failure(status, reason):
     return {"status": status, "reason": reason, "checks": []}, 5 if status == "infrastructure_error" else 3
+
+
+def _browser_engine(contents):
+    """Resolve and identity-verify the trusted pinned engine via the pinned observer bytes, or None.
+
+    The observer source (already pinned by `verify_pins`) is executed in a scratch namespace to expose
+    `engine_spec`/`verify_engine`; the engine must come from the trusted installation config
+    (`/etc/lcb/browser-engine.json`), hash to its pinned digest, and report a Chromium-family version.
+    """
+    implementation = {}
+    try:
+        exec(compile(contents["observer.py"], "profiles/browser-static-v1/observer.py", "exec"), implementation)
+        spec = implementation["engine_spec"]()
+    except (Exception, SystemExit, KeyError):
+        return None
+    if not spec:
+        return None
+    identity = implementation["verify_engine"](spec)
+    return {**spec, "identity": identity} if identity else None
+
+
+ENGINE_MOUNT = "/engine/chrome"
+SERVE_MOUNT = "/serve.py"
 
 
 def run_sample(observe, namespace, state, arguments):
@@ -167,9 +197,27 @@ def check(root, sha, spec, approval, *, seed=False, checker_hashes=None):
             # Bind the driver bytes that were just pinned, never a later read of the installed file.
             (Path(aux) / "driver.py").write_bytes(contents["driver.py"])
             namespace = [*namespace, "--ro-bind", str(Path(aux) / "driver.py"), DRIVER]
-        build = ("from pathlib import Path\n"
-                 "for path in Path('/snapshot').rglob('*.py'):\n"
-                 " if path.is_file() and not path.is_symlink(): compile(path.read_bytes(), str(path), 'exec')")
+        if profile == BROWSER_PROFILE:
+            # A real headless engine is a deployment prerequisite, not a property of the subject: without a
+            # qualified pinned engine the check is typed unavailable infrastructure, never red or green.
+            engine = _browser_engine(contents)
+            if engine is None:
+                return failure("infrastructure_error", "engine_unavailable")
+            (Path(aux) / "serve.py").write_bytes(contents["serve.py"])
+            # The engine's own process sandbox stays on; only its binary and a fresh profile dir are added.
+            namespace = [*namespace, "--ro-bind", str(engine["path"]), ENGINE_MOUNT,
+                         "--ro-bind", str(Path(aux) / "serve.py"), SERVE_MOUNT]
+        if profile == BROWSER_PROFILE:
+            build = ("from pathlib import Path\n"
+                     "for path in Path('/snapshot').rglob('*.html'):\n"
+                     " if path.is_file() and not path.is_symlink():\n"
+                     "  data = path.read_bytes()\n"
+                     "  assert len(data) <= (1 << 20)\n"
+                     "  data.decode('utf-8')")
+        else:
+            build = ("from pathlib import Path\n"
+                     "for path in Path('/snapshot').rglob('*.py'):\n"
+                     " if path.is_file() and not path.is_symlink(): compile(path.read_bytes(), str(path), 'exec')")
         with tempfile.TemporaryDirectory() as state:
             built = run_sample(observe, namespace, state, ["-c", build])
         if "error" in built:

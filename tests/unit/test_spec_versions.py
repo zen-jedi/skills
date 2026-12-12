@@ -70,8 +70,9 @@ def test_unknown_version_is_rejected_before_any_schema_lookup() -> None:
 
 def test_v20_schema_is_the_byte_frozen_parent() -> None:
     """The 2.0 schema keeps the exact bytes the P11.U7 release pinned (regression control)."""
+    # Frozen against the P13 commit (bc15a05) whose schema is blob b8eae1f; `HEAD^` moves with merges.
     assert (ROOT / "schemas/project_spec.schema.json").read_bytes() == pytest.importorskip(
-        "subprocess").run(["git", "-C", str(ROOT), "show", "HEAD^:schemas/project_spec.schema.json"],
+        "subprocess").run(["git", "-C", str(ROOT), "show", "bc15a05:schemas/project_spec.schema.json"],
                           capture_output=True, check=True).stdout
 
 

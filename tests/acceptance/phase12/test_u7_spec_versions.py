@@ -154,12 +154,13 @@ def _subject(repo: Path, source: str) -> str:
 
 def test_v20_schema_is_byte_frozen_and_v21_extends_it() -> None:
     v20 = (ROOT / "schemas/project_spec.schema.json").read_bytes()
-    assert v20 == subprocess.run(["git", "-C", str(ROOT), "show", "HEAD^:schemas/project_spec.schema.json"],
+    # Frozen against the P13 commit (bc15a05) whose schema is blob b8eae1f; `HEAD^` moves with merges.
+    assert v20 == subprocess.run(["git", "-C", str(ROOT), "show", "bc15a05:schemas/project_spec.schema.json"],
                                  capture_output=True, check=True).stdout
     v21 = json.loads((ROOT / "schemas/project_spec-v2.1.schema.json").read_text(encoding="utf-8"))
     assert v21["properties"]["version"] == {"const": "2.1"}
     assert v21["properties"]["profile"]["enum"] == [
-        "cli-json-v1", "http-sqlite-v1", "queue-worker-v1", LIB_PROFILE]
+        "cli-json-v1", "http-sqlite-v1", "queue-worker-v1", LIB_PROFILE, "browser-static-v1"]
 
 
 def test_unknown_version_is_exit_2_invalid_spec(owner_v21: Owner, tmp_path: Path) -> None:

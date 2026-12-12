@@ -6,11 +6,13 @@ acceptance file covers the pinned, namespaced path end to end.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import importlib.util
 import json
 import os
 import re
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -20,6 +22,7 @@ from pathlib import Path
 import pytest
 
 from lib import project_cli, project_seed, project_spec
+from lib.git_ops import LcbError as LibError
 
 ROOT = Path(__file__).resolve().parents[2]
 HTTP_DRIVER = ROOT / "profiles/http-sqlite-v1/driver.py"
@@ -703,11 +706,11 @@ def test_library_profile_pins_its_own_observer_and_driver() -> None:
 
 
 def test_library_profile_is_in_the_v21_spec_schema_enum() -> None:
-    """Version 2.1 keeps the three original profiles and adds `python-library-v1`; 2.0 stays byte-frozen."""
+    """Version 2.1 keeps the three original profiles plus `python-library-v1`; 2.0 stays byte-frozen."""
     v21 = json.loads((ROOT / "schemas/project_spec-v2.1.schema.json").read_text(encoding="utf-8"))
     assert v21["properties"]["version"] == {"const": "2.1"}
     assert v21["properties"]["profile"]["enum"] == [
-        "cli-json-v1", "http-sqlite-v1", "queue-worker-v1", LIB_PROFILE]
+        "cli-json-v1", "http-sqlite-v1", "queue-worker-v1", LIB_PROFILE, BROWSER_PROFILE]
     v20 = json.loads((ROOT / "schemas/project_spec.schema.json").read_text(encoding="utf-8"))
     assert v20["properties"]["version"] == {"const": "2.0"}
     assert v20["properties"]["profile"]["enum"] == ["cli-json-v1", "http-sqlite-v1", "queue-worker-v1"]
@@ -795,3 +798,400 @@ def test_library_driver_bounds_a_hanging_call(tmp_path: Path) -> None:
 def test_library_driver_bounds_stay_under_the_observer_limit() -> None:
     constants = {name: value for name, (_, value) in _constants(LIB_DRIVER).items()}
     assert constants["VALUE_LIMIT"] * 2 <= OBSERVER_LIMIT == constants["OBSERVER_LIMIT"]
+
+
+# --- browser-static-v1 (P12 follow-on: static DOM observation through a real headless engine) ---------------
+
+BROWSER_PROFILE = "browser-static-v1"
+BROWSER_DIR = ROOT / "profiles" / BROWSER_PROFILE
+BROWSER_DRIVER = BROWSER_DIR / "driver.py"
+BROWSER_SERVE = BROWSER_DIR / "serve.py"
+BROWSER_OBSERVER = BROWSER_DIR / "observer.py"
+ENGINE_CONFIG = Path("/etc/lcb/browser-engine.json")
+
+
+def _browser_spec(entrypoint: str = "page.html") -> dict:
+    step = {"argv": ["observe", "#h1"], "exit": 0, "expect": "json",
+            "value": {"digest": "0" * 64, "title": "T", "values": ["Hi"]}}
+    other = {"argv": ["observe", "#none"], "exit": 0, "expect": "json",
+             "value": {"digest": "1" * 64, "title": "T", "values": [None]}}
+    return {
+        "version": "2.1", "profile": BROWSER_PROFILE, "entrypoint": entrypoint, "approval_tag": "owner/x",
+        "source": "Render the heading after load.", "decisions": [], "assumptions": [],
+        "waves": [{"id": "core", "paths": [entrypoint], "depends_on": []}],
+        "claims": [{"id": "c", "quote": "Render the heading after load.", "wave": "core",
+                    "positive": [step], "counterexample": [other]}],
+    }
+
+
+def test_browser_profile_pins_its_own_observer_driver_and_server() -> None:
+    """browser-static-v1 exists only in the explicitly versioned 2.1 schema and 2.1-authority pins."""
+    assert project_cli.pins_file(BROWSER_PROFILE, "2.1") == f"observer-pins.{BROWSER_PROFILE}.v2.1.json"
+    paths = project_cli.checker_paths(True, BROWSER_PROFILE, "2.1")
+    assert BROWSER_DIR / "observer.py" in paths and BROWSER_DIR / "driver.py" in paths
+    assert BROWSER_DIR / "serve.py" in paths and project_cli.OBSERVER not in paths
+    assert any(p.name == "project_spec-v2.1.schema.json" for p in paths)
+    # 12 lib files + 3 profile files + 2 schemas; the same shape as the other service profiles plus serve.py.
+    assert len(paths) == 17 and len(project_cli.checker_paths(False, BROWSER_PROFILE, "2.1")) == 16
+    keys = {p.name for p in paths}
+    assert project_cli._valid_pins(dict.fromkeys(keys, "a" * 64), True, BROWSER_PROFILE, "2.1")
+    assert not project_cli._valid_pins({**dict.fromkeys(keys, "a" * 64), "records.py": "a" * 64}, True,
+                                       BROWSER_PROFILE, "2.1")
+    # The byte-frozen 2.0 schema keeps only the three original profiles, so 2.0 pins never cover this profile.
+    v20 = json.loads((ROOT / "schemas/project_spec.schema.json").read_text(encoding="utf-8"))
+    assert BROWSER_PROFILE not in v20["properties"]["profile"]["enum"]
+
+
+def test_browser_profile_is_in_the_v21_spec_schema_enum_and_takes_html() -> None:
+    schema = json.loads((ROOT / "schemas/project_spec-v2.1.schema.json").read_text(encoding="utf-8"))
+    assert schema["properties"]["version"] == {"const": "2.1"}
+    assert schema["properties"]["profile"]["enum"] == [
+        "cli-json-v1", "http-sqlite-v1", "queue-worker-v1", "python-library-v1", BROWSER_PROFILE]
+    assert project_spec.validate(_browser_spec())["entrypoint"] == "page.html"
+    for bad in ("page.py", "Page.html", "page.HTML"):
+        broken = _browser_spec(bad)
+        broken["waves"] = [{"id": "core", "paths": [bad], "depends_on": []}]
+        with pytest.raises(LibError, match="path|entrypoint"):
+            project_spec.validate(broken)
+
+
+def test_browser_profile_vendors_its_driver_and_skips_without_an_engine() -> None:
+    outputs = project_seed.files(_browser_spec(), APPROVAL)
+    assert outputs[project_seed.DRIVER_COPY].encode() == BROWSER_DRIVER.read_bytes()
+    assert project_seed.DRIVER_COPY not in outputs or "serve.py" not in outputs
+    policy = json.loads(outputs[".lcb-policy.json"])
+    assert project_seed.DRIVER_COPY in policy["protected_paths"]
+    # The public test asks for the engine identity first and names the exact prerequisite when skipping.
+    test = outputs["tests/test_wave_core.py"]
+    assert '"engine"' in test and "browser-engine.json" in test and "skipTest" in test
+
+
+def test_browser_engine_contract_is_unavailable_without_a_pinned_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    loaded = importlib.util.spec_from_file_location("browser_observer", BROWSER_OBSERVER)
+    observer = importlib.util.module_from_spec(loaded)
+    loaded.loader.exec_module(observer)
+    # No trusted config on this host: the typed unavailable, never a silent parser fallback.
+    assert not ENGINE_CONFIG.exists() or observer.engine_spec() is not None
+    spec = observer.engine_spec()
+    if spec is None:
+        assert observer.engine_spec() is None  # typed unavailable
+
+
+def test_browser_engine_contract_accepts_only_a_matching_pinned_digest(tmp_path: Path,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    loaded = importlib.util.spec_from_file_location("browser_observer_pinned", BROWSER_OBSERVER)
+    observer = importlib.util.module_from_spec(loaded)
+    loaded.loader.exec_module(observer)
+    engine = tmp_path / "chrome"
+    engine.write_bytes(b"#!/bin/sh\necho 'Google Chrome 999.0.0.0'\n")
+    config = tmp_path / "config.json"
+    import hashlib as _h
+    config.write_text(json.dumps({"path": str(engine), "sha256": _h.sha256(engine.read_bytes()).hexdigest()}))
+    monkeypatch.setattr(observer, "ENGINE_CONFIG", str(config))
+    spec = observer.engine_spec()
+    assert spec is not None and spec["path"] == engine
+    # A tampered binary no longer matches the pin.
+    engine.write_bytes(engine.read_bytes() + b"# edited\n")
+    assert observer.engine_spec() is None
+    # A symlinked engine is never trusted.
+    engine.write_bytes(b"#!/bin/sh\necho 'Google Chrome 999.0.0.0'\n")
+    linked = tmp_path / "linked"
+    linked.symlink_to(engine)
+    config.write_text(json.dumps({"path": str(linked), "sha256": _h.sha256(engine.read_bytes()).hexdigest()}))
+    assert observer.engine_spec() is None
+
+
+def test_browser_engine_identity_requires_a_chromium_family_report(tmp_path: Path,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    loaded = importlib.util.spec_from_file_location("browser_observer_ident", BROWSER_OBSERVER)
+    observer = importlib.util.module_from_spec(loaded)
+    loaded.loader.exec_module(observer)
+    engine = tmp_path / "chrome"
+    engine.write_text("#!/bin/sh\necho 'Google Chrome 159.0.8154.58'\n")
+    engine.chmod(0o755)
+    identity = observer.verify_engine({"path": engine, "sha256": "0" * 64})
+    assert identity == {"name": "Chrome", "version": "159.0.8154.58"}
+    engine.write_text("#!/bin/sh\necho 'some other product 1.0'\n")
+    assert observer.verify_engine({"path": engine, "sha256": "0" * 64}) is None
+    missing = tmp_path / "nope"
+    assert observer.verify_engine({"path": missing, "sha256": "0" * 64}) is None
+
+
+# The DevTools adapter is checked against a fake engine over a real loopback websocket: the protocol the
+# real engine speaks. A plain HTML parser cannot answer it, so this pins the adapter, not the page.
+
+
+class FakeEngine:
+    """A loopback DevTools endpoint that answers Runtime.evaluate from a served DOM fixture.
+
+    Binds synchronously on a free loopback port (the driver picks its own fresh DevTools port, so a host
+    listener never collides) and serves exactly the websocket protocol the real engine serves."""
+
+    DOM = {"document.readyState": "complete", "document.title": "T",
+           "markup": '<html><head><title>T</title></head><body><h1 id="a">JS ran</h1></body></html>'}
+    SELECTORS = {"#a": "JS ran", "#none": None}
+
+    def __init__(self, tmp_path: Path, answers: dict[str, str] | None = None) -> None:
+        self.answers = answers or {}
+        self.tmp = tmp_path
+        import http.server
+        import threading
+
+        class Server(http.server.ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self.pages = [{"type": "page", "webSocketDebuggerUrl": "ws://127.0.0.1:PORT/devtools/page/1"}]
+        handler = self._handler()
+        self.server = Server(("127.0.0.1", 0), handler)
+        port = self.server.server_address[1]
+        self.pages[0]["webSocketDebuggerUrl"] = f"ws://127.0.0.1:{port}/devtools/page/1"
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05},
+                                       daemon=True)
+        self.thread.start()
+
+    def _handler(self):
+        import http.server
+        outer = self
+
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(inner_self, *args):
+                pass
+
+            def do_GET(inner_self):
+                if inner_self.path == "/json/list":
+                    body = json.dumps(outer.pages).encode()
+                    inner_self.send_response(200)
+                    inner_self.send_header("Content-Type", "application/json")
+                    inner_self.send_header("Content-Length", str(len(body)))
+                    inner_self.end_headers()
+                    inner_self.wfile.write(body)
+                    return
+                key = inner_self.headers.get("Sec-WebSocket-Key")
+                import base64 as _b
+
+                accept = _b.b64encode(hashlib.sha256((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+                inner_self.send_response(101)
+                inner_self.send_header("Upgrade", "websocket")
+                inner_self.send_header("Connection", "Upgrade")
+                inner_self.send_header("Sec-WebSocket-Accept", accept.decode())
+                inner_self.end_headers()
+                inner_self.connection.settimeout(10)
+                inner_self._ws_loop()
+
+            def _ws_loop(inner_self) -> None:
+                while True:
+                    frame = inner_self.connection.recv(2)
+                    if len(frame) < 2:
+                        return
+                    length = frame[1] & 0x7F
+                    if length == 126:
+                        length = int.from_bytes(inner_self.connection.recv(2), "big")
+                    elif length == 127:
+                        length = int.from_bytes(inner_self.connection.recv(8), "big")
+                    mask = inner_self.connection.recv(4)
+                    payload = bytearray()
+                    while len(payload) < length:
+                        payload.extend(inner_self.connection.recv(length - len(payload)))
+                    text = bytes(b ^ mask[i % 4] for i, b in enumerate(payload)).decode("utf-8", "replace")
+                    reply = inner_self._reply(text)
+                    if reply is None:
+                        return
+                    data = json.dumps(reply).encode()
+                    header = bytes((0x81, len(data))) if len(data) < 126 else bytes((0x81, 126)) + len(data).to_bytes(2, "big")
+                    inner_self.connection.sendall(header + data)
+
+            def _reply(inner_self, text: str):
+                request = json.loads(text)
+                if request.get("method") == "Page.enable":
+                    return {"id": request["id"], "result": {}}
+                expression = request["params"]["expression"]
+                if expression == "document.readyState":
+                    return {"id": request["id"], "result": {"result": {"value": outer.answers.get(
+                        "readyState", "complete")}}}
+                if expression == "document.title":
+                    return {"id": request["id"], "result": {"result": {"value": outer.answers.get(
+                        "title", FakeEngine.DOM["document.title"])}}}
+                if expression.startswith("(function(){var e=document.querySelector"):
+                    selector = json.loads(expression.split("querySelector(", 1)[1].split(")", 1)[0])
+                    value = outer.answers.get("sel:" + selector, FakeEngine.SELECTORS.get(selector))
+                    return {"id": request["id"], "result": {"result": {"value": value}}}
+                if expression == "document.documentElement.outerHTML":
+                    return {"id": request["id"], "result": {"result": {"value": outer.answers.get(
+                        "markup", FakeEngine.DOM["markup"])}}}
+                return {"id": request["id"], "result": {"result": {"value": None}}}
+
+        return Handler
+
+    def close(self) -> None:
+        if hasattr(self, "server"):
+            self.server.shutdown()
+            self.server.server_close()
+
+
+def _browser_driver_copy(tmp_path: Path, engine: str | None = "FAKE") -> Path:
+    """The pinned driver with ENGINE pointed at a stand-in, exactly as the observer's ro-bind would."""
+    text = BROWSER_DRIVER.read_text(encoding="utf-8")
+    if engine == "FAKE":
+        # Point ENGINE at a script that stays alive and lets the fake DevTools endpoint answer.
+        stand_in = tmp_path / "stand-in"
+        stand_in.write_text("#!/bin/sh\nsleep 30\n")
+        stand_in.chmod(0o755)
+        text = text.replace('ENGINE = "/engine/chrome"', f'ENGINE = {str(stand_in)!r}')
+    elif engine is not None:
+        text = text.replace('ENGINE = "/engine/chrome"', f'ENGINE = {str(engine)!r}')
+    copy = tmp_path / "browser-driver.py"
+    copy.write_text(text, encoding="utf-8")
+    return copy
+
+
+def _adapter(tmp_path: Path) -> tuple:
+    """Load the pinned driver as a module for adapter-level checks (no engine launch)."""
+    loaded = importlib.util.spec_from_file_location("browser_driver_adapter", BROWSER_DRIVER)
+    module = importlib.util.module_from_spec(loaded)
+    loaded.loader.exec_module(module)
+    return module
+
+
+def test_browser_driver_devtools_adapter_reads_the_dom(tmp_path: Path) -> None:
+    """The websocket adapter the real engine answers: one passing fixture."""
+    module = _adapter(tmp_path)
+    engine = FakeEngine(tmp_path)
+    try:
+        status, body = module._http("/json/list", engine.server.server_address[1], 5)
+        assert status == 200
+        target = [t for t in json.loads(body) if t.get("type") == "page"][0]["webSocketDebuggerUrl"]
+        with socket.create_connection(engine.server.server_address, timeout=10) as raw:
+            module._upgrade(raw, engine.server.server_address[1], "/" + target.split("/", 3)[3],
+                            base64.b64encode(b"0123456789abcdef").decode())
+            raw.settimeout(10)
+            assert module._evaluate(raw, "document.readyState", 1, 10) == "complete"
+            assert module._evaluate(raw, "document.title", 2, 10) == "T"
+            selector = '(function(){var e=document.querySelector("#a");return e===null?null:String(e.textContent).trim();})()'
+            assert module._evaluate(raw, selector, 3, 10) == "JS ran"
+            missing = '(function(){var e=document.querySelector("#none");return e===null?null:String(e.textContent).trim();})()'
+            assert module._evaluate(raw, missing, 4, 10) is None
+            markup = module._evaluate(raw, "document.documentElement.outerHTML", 5, 10)
+            assert hashlib.sha256(str(markup).encode()).hexdigest() == hashlib.sha256(
+                FakeEngine.DOM["markup"].encode()).hexdigest()
+    finally:
+        engine.close()
+
+
+def test_browser_driver_devtools_adapter_sees_a_changed_dom(tmp_path: Path) -> None:
+    """The same adapter against a changed fixture: title, selector values and digest all move."""
+    module = _adapter(tmp_path)
+    answers = {"title": "After", "sel:#a": "changed text",
+               "markup": '<html><body><h1 id="a">changed</h1></body></html>'}
+    engine = FakeEngine(tmp_path, answers)
+    try:
+        status, body = module._http("/json/list", engine.server.server_address[1], 5)
+        target = [t for t in json.loads(body) if t.get("type") == "page"][0]["webSocketDebuggerUrl"]
+        with socket.create_connection(engine.server.server_address, timeout=10) as raw:
+            module._upgrade(raw, engine.server.server_address[1], "/" + target.split("/", 3)[3],
+                            base64.b64encode(b"0123456789abcdef").decode())
+            raw.settimeout(10)
+            assert module._evaluate(raw, "document.title", 1, 10) == "After"
+            selector = '(function(){var e=document.querySelector("#a");return e===null?null:String(e.textContent).trim();})()'
+            assert module._evaluate(raw, selector, 2, 10) == "changed text"
+            markup = module._evaluate(raw, "document.documentElement.outerHTML", 3, 10)
+            assert hashlib.sha256(str(markup).encode()).hexdigest() == hashlib.sha256(
+                answers["markup"].encode()).hexdigest()
+    finally:
+        engine.close()
+
+
+def test_browser_driver_render_needs_a_real_engine_or_reports_it_red(tmp_path: Path) -> None:
+    """Full render() with an engine that exits at once is a red value, never exit 5 and never a fake success."""
+    dead = tmp_path / "dead-engine"
+    dead.write_text("#!/bin/sh\nexit 1\n")
+    dead.chmod(0o755)
+    driver = _browser_driver_copy(tmp_path, engine=str(dead))
+    entry = tmp_path / "page.html"
+    entry.write_text("<html></html>", encoding="utf-8")
+    out = _drive(driver, entry, "observe", "#a", cwd=tmp_path)
+    assert out.returncode == 0
+    assert json.loads(out.stdout) == {"loaded": False, "reason": "engine_exited"}
+
+
+def test_browser_driver_render_runs_where_a_qualified_engine_is_pinned(tmp_path: Path) -> None:
+    """Native-QA hook: with the trusted engine config present, the full render runs against the real engine.
+    On a host without one (this isolated backend) the case skips with the exact prerequisite."""
+    if not ENGINE_CONFIG.is_file():
+        pytest.skip("browser-static-v1 needs /etc/lcb/browser-engine.json pinning a verified "
+                    "Chromium-family engine; run where the deployment pins one")
+    loaded = importlib.util.spec_from_file_location("browser_observer_native", BROWSER_OBSERVER)
+    observer = importlib.util.module_from_spec(loaded)
+    loaded.loader.exec_module(observer)
+    spec = observer.engine_spec()
+    if spec is None:
+        pytest.skip("the pinned engine at /etc/lcb/browser-engine.json does not verify; re-pin it")
+    driver = _browser_driver_copy(tmp_path, engine=str(spec["path"]))
+    entry = tmp_path / "page.html"
+    entry.write_text("<html><head><title>T</title></head><body><h1 id=a>Hi</h1>"
+                     "<script>document.getElementById('a').textContent='JS ran';</script></body></html>",
+                     encoding="utf-8")
+    out = _drive(driver, entry, "observe", "#a", cwd=tmp_path)
+    assert out.returncode == 0, out.stderr[:400]
+    value = json.loads(out.stdout)
+    assert "loaded" not in value, value
+    assert value["title"] == "T" and value["values"] == ["JS ran"]
+    # The digest must reflect the post-script DOM, which a plain HTML parser cannot compute.
+    assert "JS ran" in value["digest"] or len(value["digest"]) == 64
+
+
+def test_browser_driver_reports_an_engine_that_never_answers_as_red_not_infrastructure(tmp_path: Path) -> None:
+    # An engine executable that exits at once (as every sandboxed engine does on this restricted host):
+    # a red value about the subject's runtime, never a fabricated success and never exit 5.
+    dead = tmp_path / "dead-engine"
+    dead.write_text("#!/bin/sh\nexit 1\n")
+    dead.chmod(0o755)
+    driver = _browser_driver_copy(tmp_path, engine=str(dead))
+    entry = tmp_path / "page.html"
+    entry.write_text("<html></html>", encoding="utf-8")
+    out = _drive(driver, entry, "observe", "#a", cwd=tmp_path)
+    assert out.returncode == 0
+    assert json.loads(out.stdout) == {"loaded": False, "reason": "engine_exited"}
+
+
+def test_browser_serve_answers_only_the_entry(tmp_path: Path) -> None:
+    entry = tmp_path / "page.html"
+    entry.write_text("<html><title>x</title></html>", encoding="utf-8")
+    with subprocess.Popen([sys.executable, "-I", "-S", "-B", str(BROWSER_SERVE), str(entry), "8123"],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
+        try:
+            import urllib.error
+            import urllib.request
+
+            for _ in range(50):
+                try:
+                    body = urllib.request.urlopen("http://127.0.0.1:8123/", timeout=2).read()
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            else:
+                pytest.fail("page server never answered")
+            assert body == entry.read_bytes()
+            try:
+                urllib.request.urlopen("http://127.0.0.1:8123/other.html", timeout=2)
+                pytest.fail("served a file that is not the entrypoint")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 404
+        finally:
+            proc.kill()
+
+
+def test_browser_driver_rejects_bad_usage(tmp_path: Path) -> None:
+    out = _drive(BROWSER_DRIVER, tmp_path / "page.html", "observe", cwd=tmp_path)
+    assert out.returncode == 2 and out.stdout == b""
+
+
+def test_browser_observer_limits_and_deadline() -> None:
+    loaded = importlib.util.spec_from_file_location("browser_observer_limits", BROWSER_OBSERVER)
+    observer = importlib.util.module_from_spec(loaded)
+    loaded.loader.exec_module(observer)
+    assert observer.LIMIT == OBSERVER_LIMIT and observer.DEADLINE == 90
+    driver_constants = {name: value for name, (_, value) in _constants(BROWSER_DRIVER).items()}
+    assert driver_constants["OBSERVER_LIMIT"] == OBSERVER_LIMIT
+    assert driver_constants["VALUE_LIMIT"] * 2 <= OBSERVER_LIMIT

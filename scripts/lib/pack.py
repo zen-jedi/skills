@@ -1357,6 +1357,10 @@ def _collect_pack_entries(
             if (root / service / name).is_file():
                 _add(f"{service}/{name}", 0o644)
 
+    for name in ("observer.py", "driver.py", "serve.py"):
+        if (root / "profiles/browser-static-v1" / name).is_file():
+            _add(f"profiles/browser-static-v1/{name}", 0o644)
+
     profile = "profiles/records-cli-v1"
     if (root / profile).is_dir():
         for name in (

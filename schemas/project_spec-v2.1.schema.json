@@ -23,7 +23,8 @@
         "cli-json-v1",
         "http-sqlite-v1",
         "queue-worker-v1",
-        "python-library-v1"
+        "python-library-v1",
+        "browser-static-v1"
       ]
     },
     "source": {
@@ -32,8 +33,7 @@
       "maxLength": 4096
     },
     "entrypoint": {
-      "type": "string",
-      "pattern": "^[a-z][a-z0-9_]{0,47}\\.py(?![\\s\\S])"
+      "type": "string"
     },
     "approval_tag": {
       "type": "string",
@@ -112,8 +112,14 @@
         "paths": {
           "type": "array",
           "items": {
-            "type": "string",
-            "pattern": "^[a-z][a-z0-9_]{0,47}\\.py(?![\\s\\S])"
+            "anyOf": [
+              {
+                "$ref": "#/$defs/path_py"
+              },
+              {
+                "$ref": "#/$defs/path_html"
+              }
+            ]
           },
           "minItems": 1
         }
@@ -190,6 +196,64 @@
         "value": {}
       },
       "additionalProperties": false
+    },
+    "entry_py": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,47}\\.py(?![\\s\\S])"
+    },
+    "entry_html": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,47}\\.html(?![\\s\\S])"
+    },
+    "path_py": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,47}\\.py(?![\\s\\S])"
+    },
+    "path_html": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,47}\\.html(?![\\s\\S])"
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "profile": {
+            "const": "browser-static-v1"
+          }
+        },
+        "required": [
+          "profile"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entrypoint": {
+            "$ref": "#/$defs/entry_html"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "profile": {
+            "not": {
+              "const": "browser-static-v1"
+            }
+          }
+        },
+        "required": [
+          "profile"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entrypoint": {
+            "$ref": "#/$defs/entry_py"
+          }
+        }
+      }
+    }
+  ]
 }
