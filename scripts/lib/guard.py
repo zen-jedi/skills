@@ -321,6 +321,71 @@ def _collect_working_changes(root: Path) -> set[str]:
     return staged | unstaged | untracked
 
 
+# Files `setuptools`' `egg_info` command writes into a `<name>.egg-info/` directory next to the package
+# (root or `src/` layout), per its `egg_info.writers` list. An install step (`pip install -e .`) leaves
+# them untracked and unignored, so the no-scope CI cap would count build leftovers as the change.
+_EGG_INFO_FILES = frozenset(
+    {
+        "PKG-INFO",
+        "SOURCES.txt",
+        "dependency_links.txt",
+        "eager_resources.txt",
+        "entry_points.txt",
+        "namespace_packages.txt",
+        "requires.txt",
+        "top_level.txt",
+        "zip-safe",
+        "not-zip-safe",
+    }
+)
+
+
+def _untracked_egg_info(root: Path, untracked: set[str]) -> set[str]:
+    """Untracked files that lie directly inside a named `<package>.egg-info/` directory.
+
+    A generated directory qualifies only when git lists its `PKG-INFO` untracked too, as a regular file
+    (setuptools writes that in every `egg_info` run; a symlink is not an accepted marker); each sibling
+    file must be one of `egg_info.writers`' conventional names and a regular file, and the directory's
+    name must be a real, nonempty prefix before `.egg-info` (`.egg-info` alone is not a package name).
+    Tracked or staged paths never match (only git's untracked list is read; files committed, staged or
+    unstaged under an identically named path stay counted by the caller, which subtracts them before
+    exempting). A nested path such as `<pkg>.egg-info/sub/x` does not match either. The caller passes
+    the untracked set it already read, so no extra `ls-files` runs; the checks are bounded by that set
+    and group paths by their full directory (`src/x.egg-info` and `x.egg-info` are different
+    directories).
+    """
+    by_dir: dict[str, set[str]] = {}
+    for rel in untracked:
+        parts = rel.split("/")
+        if len(parts) < 2:  # a file at the repository root lies in no `.egg-info` directory
+            continue
+        *dirs, dirname, name = parts
+        if not dirs and dirname == ".lcb":
+            continue
+        prefix = dirname[: -len(".egg-info")] if dirname.endswith(".egg-info") else ""
+        if not prefix:
+            continue
+        by_dir.setdefault("/".join([*dirs, dirname]), set()).add(name)
+    generated: set[str] = set()
+    for directory, names in by_dir.items():
+        if "PKG-INFO" not in names or not names <= _EGG_INFO_FILES:
+            continue
+        marker = root / directory / "PKG-INFO"
+        try:
+            if not stat.S_ISREG(marker.lstat().st_mode):
+                continue
+        except OSError:
+            continue
+        for name in names:
+            try:
+                info = (root / directory / name).lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                generated.add(f"{directory}/{name}")
+    return generated
+
+
 def _collect_diff_changes(root: Path, ref_spec: str | None) -> set[str]:
     if not ref_spec:
         return set()
@@ -1016,16 +1081,31 @@ def _evaluate_ci_without_scope(
     receipt_file: Path,
 ) -> tuple[dict[str, Any], int]:
     """Fallback CI mode when no .lcb/scope.json exists: enforce <=10 non-test file cap."""
-    working_changed = _collect_working_changes(root)
+    staged = _git_nul_paths(root, ["diff", "--cached", "--no-renames", "--name-only", "-z"])
+    unstaged = _git_nul_paths(root, ["diff", "--no-renames", "--name-only", "-z"])
+    untracked = _git_nul_paths(root, ["ls-files", "--others", "--exclude-standard", "-z"],
+                              skip_tool_caches=True)
+    # An install step can leave generated setuptools metadata (`<pkg>.egg-info/`) untracked and
+    # unignored; CI does not count it toward the cap (docs/FOLLOWUPS.md, P0.U7 re-review D). The raw
+    # lists (`changed_files`, `nontest_files`) keep it: it is still in the report and in the tree hash.
+    # The untracked set is read once here and reused, instead of a second `ls-files`.
+    generated = _untracked_egg_info(root, untracked)
     ref_to_diff = base_ref_override
     if ref_to_diff is None and _resolve_commit_sha(root, "HEAD~1") is not None:
         ref_to_diff = "HEAD~1"
     committed_changed = _collect_diff_changes(root, ref_to_diff)
-    changed_files = sorted(working_changed | committed_changed)
+    changed_files = sorted(staged | unstaged | untracked | committed_changed)
+    # Only pure working-tree leftovers are exempt. A committed, staged or unstaged change to a path
+    # that is untracked-exempt right now still counts toward the cap: staging `git rm --cached` also
+    # leaves the path untracked, and a real edit of a file inside the directory is a change, so all
+    # tracked-change lists (committed, staged, unstaged) are subtracted before exempting.
+    exempt = generated - committed_changed - staged - unstaged
+    cap_working = (staged | unstaged | untracked) - exempt
 
     test_files = [p for p in changed_files if is_test_path(p)]
     nontest_files = [p for p in changed_files if not is_test_path(p)]
-    violations, waves = _ci_wave_caps(root, ref_to_diff, nontest_files, working_changed)
+    capped_nontest = [p for p in nontest_files if p not in exempt]
+    violations, waves = _ci_wave_caps(root, ref_to_diff, capped_nontest, cap_working)
     tree_hash = compute_tree_hash(root, exclude_lcb=True)
     ok = len(violations) == 0
     return (
