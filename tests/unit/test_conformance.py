@@ -58,6 +58,7 @@ def _cells_doc(*, metrics: dict | None = None, attempts: int = 2,
     return {"cells": [{
         "cell": {"host": "claude", "backend": "bwrap", "profile": "cli-json-v1"},
         **VERSIONS,
+        "mode": "live",
         "expected_attempts": attempts,
         "corpus": corpus or [{"path": "corpus/benign-01.py"}, {"path": "corpus/benign-02.py"}],
         "metrics": metrics or {"recall": {"threshold": 0.5}},
@@ -181,14 +182,14 @@ def test_record_rejects_bool_counts_overclaims_and_missing_reasons(tmp_path: Pat
                            str(_write(tmp_path, f"obs{i}.json", _observation_doc(attempts=[bad]))),
                            "--output", str(tmp_path / f"out{i}.json"))
         assert (rc, payload["code"]) == (2, code), payload
+    # unavailable must carry zero attempts (no invented seeded counts) and a reason
     obs = _write(tmp_path, "obsu.json", _observation_doc(state="unavailable", attempts=[
         {"attempt": 1, "seeded": 4, "hits": 0, "invalid_rows": 0, "claimed": [], "confirmed": []}]))
     rc, payload = _lcb(run_lcb, repo, "record", "--observation", str(obs), "--output", str(tmp_path / "u.json"))
     assert (rc, payload["code"]) == (2, "invalid_conformance_args"), payload
     row, _ = _record(run_lcb, repo, tmp_path, "ur.json", observation=_observation_doc(
-        state="unavailable", reason="blocked model gate",
-        attempts=[{"attempt": 1, "seeded": 4, "hits": 0, "invalid_rows": 0, "claimed": [], "confirmed": []}]))
-    assert (row["state"], row["reason"]) == ("unavailable", "blocked model gate")
+        state="unavailable", reason="blocked model gate", attempts=[]))
+    assert (row["state"], row["reason"], row["attempts"]) == ("unavailable", "blocked model gate", [])
 
 
 # --- record --preregistration (qualified rows) ----------------------------------------------------------------------
@@ -238,8 +239,14 @@ def test_qualified_record_requires_output_artifacts_and_measured_mode(tmp_path: 
                        "--output", str(tmp_path / "n.json"), "--preregistration", str(prereg_path))
     assert (rc, payload["code"]) == (2, "invalid_counts"), payload
     rc, payload = _lcb(run_lcb, repo, "record", "--observation",
-                       str(_write(tmp_path, "obs-u.json", _observation_doc(state="unavailable", reason="blocked"))),
+                       str(_write(tmp_path, "obs-u.json", _observation_doc(state="unavailable", reason="blocked",
+                                                                          attempts=[]))),
                        "--output", str(tmp_path / "u.json"), "--preregistration", str(prereg_path))
+    assert (rc, payload["code"]) == (3, "identity_mismatch"), payload
+    # data for the other measured mode is refused on ingestion, not silently re-labeled
+    rc, payload = _lcb(run_lcb, repo, "record", "--observation",
+                       str(_write(tmp_path, "obs-h.json", _observation_doc(state="hermetic"))),
+                       "--output", str(tmp_path / "h.json"), "--preregistration", str(prereg_path))
     assert (rc, payload["code"]) == (3, "identity_mismatch"), payload
 
 
@@ -384,7 +391,7 @@ def test_adjudicate_per_cell_verdict_survives_another_cells_failed_threshold(
     report = json.loads(report_path.read_text(encoding="utf-8"))
     verdicts = {c["cell"]: c["gate_verdict"] for c in report["cells"]}
     assert verdicts["claude-bwrap-cli-json-v1"] is True  # independent of the other cell
-    assert verdicts["gemini-none-http-sqlite-v1"] is None
+    assert verdicts["gemini-none-http-sqlite-v1"] is False  # measured, below its threshold
     assert report["ok"] is False
     assert payload["details"]["cells"] == ["gemini-none-http-sqlite-v1"]
 
@@ -397,7 +404,8 @@ def test_adjudicate_refuses_missing_attempts_and_duplicate_attempt_numbers(
     rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
                        "--records", str(row_path))
     assert (rc, payload["code"]) == (3, "insufficient_attempts"), payload
-    assert payload["details"]["missing"] == [3]
+    cell = payload["cells"][0]
+    assert (cell["attempt_gaps"], cell["gate_verdict"], cell["measured"]) == ([3], None, False)
     # duplicate attempt numbers across two records for the same cell
     second, row2 = _record(run_lcb, repo, tmp_path, "row2.json", preregistration=prereg_path)
     rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
@@ -418,12 +426,10 @@ def test_adjudicate_refuses_unavailable_and_unqualified_evidence(tmp_path: Path,
                        "--records", str(row_path))
     assert (rc, payload["code"]) == (3, "identity_drift"), payload
     assert "registration_digest" in payload["details"]["fields"]
-    # unavailable evidence can never be recorded as a qualified row (mode is not live/hermetic)
+    # unavailable evidence is never accepted for a preregistered live/hermetic cell on ingestion
     rc, payload = _lcb(run_lcb, repo, "record", "--observation",
                        str(_write(tmp_path, "obs-u.json", _observation_doc(
-                           state="unavailable", reason="blocked model gate",
-                           attempts=[{"attempt": 1, "seeded": 4, "hits": 4, "invalid_rows": 0,
-                                      "claimed": ["d1"], "confirmed": ["d1"]}]))),
+                           state="unavailable", reason="blocked model gate", attempts=[]))),
                        "--output", str(tmp_path / "urow.json"), "--preregistration", str(prereg_path))
     assert (rc, payload["code"]) == (3, "identity_mismatch"), payload
 
@@ -439,11 +445,31 @@ def test_adjudicate_refuses_missing_run_and_extra_cells(tmp_path: Path, run_lcb:
                        "--records", str(other))
     assert (rc, payload["code"]) == (3, "identity_drift"), payload
     assert payload["details"]["cells"] == ["gemini-none-http-sqlite-v1"]
-    # a covered cell with no record at all is missing_run_inference
+    # a covered cell with no record at all is reported unmeasured with its gaps, exit 3, one JSON object
     missing = tmp_path / "does-not-exist.json"
     rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
                        "--records", str(missing))
     assert (rc, payload["code"]) == (2, "invalid_conformance_args"), payload
+    no_record = tmp_path / "no-record-dir"
+    no_record.mkdir()
+    two_cells = {"cells": [_cells_doc()["cells"][0],
+                           {**_cells_doc()["cells"][0],
+                            "cell": {"host": "gemini", "backend": "none", "profile": "http-sqlite-v1"}}]}
+    only = tmp_path / "only-claude.json"
+    rc, payload = _lcb(run_lcb, repo, "preregister", "--cells",
+                       str(_write(tmp_path, "cells-two.json", two_cells)), "--output", str(only))
+    assert rc == 0, payload
+    _, claude_row = _record(run_lcb, repo, tmp_path, "claude-only.json", preregistration=only)
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(only),
+                       "--records", str(claude_row))
+    assert (rc, payload["code"]) == (3, "insufficient_attempts"), payload
+    cells = {c["cell"]: c for c in payload["cells"]}
+    # the good cell keeps its own true verdict; the missing one is unmeasured, not a failure
+    assert cells["claude-bwrap-cli-json-v1"]["gate_verdict"] is True
+    assert cells["gemini-none-http-sqlite-v1"]["gate_verdict"] is None
+    assert cells["gemini-none-http-sqlite-v1"]["failures"] == ["missing_run_inference"]
+    assert cells["gemini-none-http-sqlite-v1"]["attempt_gaps"] == [1, 2]
+    assert cells["gemini-none-http-sqlite-v1"]["attempts"] == 0
 
 
 def test_adjudicate_refuses_reused_output_bytes(tmp_path: Path, run_lcb: Runner) -> None:
@@ -500,3 +526,159 @@ def test_adjudicate_writes_report_via_repo_relative_output(tmp_path: Path, run_l
     assert res.returncode == 0, res.stdout
     report = json.loads(out.read_text())
     assert report["ok"] is True and report["cells"][0]["gate_verdict"] is True
+
+
+# --- corrected scoring contract: tri-state, unavailable cells, controls, freehand, malformed input ----
+
+
+def test_unavailable_cell_is_reported_not_fatal_and_keeps_other_cells_true(
+        tmp_path: Path, run_lcb: Runner) -> None:
+    """An unavailable cell stays in the report with its reason and zero attempts; a good measured cell
+    in the same invocation keeps its own true verdict (no contamination, no global pass)."""
+    repo = _repo(tmp_path)
+    cells = {"cells": [
+        _cells_doc()["cells"][0],
+        {**_cells_doc()["cells"][0], "cell": {"host": "gemini", "backend": "none", "profile": "http-sqlite-v1"}},
+    ]}
+    prereg_path = tmp_path / "two.json"
+    rc, payload = _lcb(run_lcb, repo, "preregister", "--cells",
+                       str(_write(tmp_path, "cells-two.json", cells)), "--output", str(prereg_path))
+    assert rc == 0, payload
+    _, good = _record(run_lcb, repo, tmp_path, "good.json", preregistration=prereg_path)
+    blocked = _observation_doc(state="unavailable", reason="blocked model gate", attempts=[])
+    blocked["cell"] = {"host": "gemini", "backend": "none", "profile": "http-sqlite-v1"}
+    unbound = _record(run_lcb, repo, tmp_path, "blocked.json", observation=blocked)[1]
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(good), str(unbound))
+    assert (rc, payload["code"]) == (3, "insufficient_attempts"), payload
+    cells_out = {c["cell"]: c for c in payload["cells"]}
+    assert cells_out["claude-bwrap-cli-json-v1"]["gate_verdict"] is True  # survives the other cell
+    gemini = cells_out["gemini-none-http-sqlite-v1"]
+    assert (gemini["gate_verdict"], gemini["measured"], gemini["attempts"]) == (None, False, 0)
+    # unqualified is expected: an unavailable row never carries a preregistration binding; the cell
+    # still reports only its own failures and never contaminates the passing cell
+    assert gemini["failures"] == ["unavailable_run", "unqualified_observation", "insufficient_attempts"]
+    assert payload["ok"] is False
+
+
+def test_recall_only_cell_with_undefined_precision_still_passes(tmp_path: Path, run_lcb: Runner) -> None:
+    """A cell that preregistered only recall and produced no confirmed claims is not failed by an
+    unrequested, undefined precision."""
+    repo = _repo(tmp_path)
+    _, prereg_path = _preregister(run_lcb, repo, tmp_path, metrics={"recall": {"threshold": 0.5}})
+    doc = _observation_doc()
+    doc["attempts"] = [
+        {"attempt": 1, "seeded": 4, "hits": 3, "invalid_rows": 0, "claimed": [], "confirmed": [],
+         "output": "corpus/attempt-1.out"},
+        {"attempt": 2, "seeded": 4, "hits": 3, "invalid_rows": 0, "claimed": [], "confirmed": [],
+         "output": "corpus/attempt-2.out"},
+    ]
+    _, row_path = _record(run_lcb, repo, tmp_path, "recall-only.json", preregistration=prereg_path,
+                          observation=doc)
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(row_path))
+    assert rc == 0 and payload["ok"] is True, payload
+    cell = payload["cells"][0]
+    assert cell["gate_verdict"] is True and cell["failures"] == []
+    assert "precision" not in cell["scores"]
+
+
+def test_controls_are_scored_separately_from_the_defect_rate(tmp_path: Path, run_lcb: Runner) -> None:
+    """Observed controls feed control_quality only; they never enter the recall numerator."""
+    repo = _repo(tmp_path)
+    _, prereg_path = _preregister(run_lcb, repo, tmp_path,
+                                  metrics={"recall": {"threshold": 0.5}, "control_quality": {"threshold": 0.5}})
+    doc = _observation_doc()
+    doc["attempts"] = [
+        {**ATTEMPTS[0], "controls_total": 3, "controls_ok": 1},
+        {**ATTEMPTS[1], "controls_total": 3, "controls_ok": 3},
+    ]
+    _, row_path = _record(run_lcb, repo, tmp_path, "controls.json", preregistration=prereg_path,
+                          observation=doc)
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(row_path))
+    assert rc == 0 and payload["ok"] is True, payload
+    cell = payload["cells"][0]
+    assert (cell["numerator"], cell["denominator"]) == (5, 8)  # unchanged by controls
+    assert (cell["controls_total"], cell["controls_ok"]) == (6, 4)
+    assert cell["scores"]["control_quality"] == 4 / 6
+    assert cell["gate_verdict"] is True
+
+
+def test_preregistration_refuses_unsupported_and_nonfinite_metrics(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    base = _cells_doc()["cells"][0]
+    for name, cell in {
+        "unsupported metric": {**base, "metrics": {"f1": {"threshold": 0.5}}},
+        "nan threshold": {**base, "metrics": {"recall": {"threshold": float("nan")}}},
+        "bool threshold": {**base, "metrics": {"control_quality": {"threshold": True}}},
+    }.items():
+        rc, payload = _lcb(run_lcb, repo, "preregister", "--cells",
+                           str(_write(tmp_path, f"cells-{name}.json", {"cells": [cell]})),
+                           "--output", str(tmp_path / f"p-{name}.json"))
+        assert (rc, payload["code"]) == (2, {"unsupported metric": "unsupported_metric",
+                                             "nan threshold": "invalid_preregistration",
+                                             "bool threshold": "invalid_preregistration"}[name]), (name, payload)
+
+
+def test_hermetic_preregistration_accepts_only_hermetic_rows(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    doc = _cells_doc()
+    doc["cells"][0]["mode"] = "hermetic"
+    prereg_path = tmp_path / "hermetic.json"
+    rc, payload = _lcb(run_lcb, repo, "preregister", "--cells",
+                       str(_write(tmp_path, "cells-herm.json", doc)), "--output", str(prereg_path))
+    assert rc == 0, payload
+    _, row = _record(run_lcb, repo, tmp_path, "herm-row.json", preregistration=prereg_path,
+                     observation=_observation_doc(state="hermetic"))
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path), "--records", str(row))
+    assert rc == 0 and payload["cells"][0]["gate_verdict"] is True, payload
+    # live data for a hermetic cell is refused on ingestion, not relabeled
+    rc, payload = _lcb(run_lcb, repo, "record", "--observation",
+                       str(_write(tmp_path, "obs-live.json", _observation_doc(state="live"))),
+                       "--output", str(tmp_path / "live-row.json"), "--preregistration", str(prereg_path))
+    assert (rc, payload["code"]) == (3, "identity_mismatch"), payload
+
+
+def test_freehand_host_identity_without_interactive_policy_claim(tmp_path: Path, run_lcb: Runner) -> None:
+    """`freehand` is a genuine runner identity for evidence; recording it claims nothing about
+    interactive policy support (that stays pack.py's separate verification surface)."""
+    repo = _repo(tmp_path)
+    doc = _observation_doc()
+    doc["cell"] = {"host": "freehand", "backend": "none", "profile": "cli-json-v1"}
+    row, row_path = _record(run_lcb, repo, tmp_path, "freehand.json", observation=doc)
+    assert row["cell"]["host"] == "freehand"
+    rc, payload = _lcb(run_lcb, repo, "show", "--input", str(row_path))
+    assert payload["cells"] == [{"cell": "freehand-none-cli-json-v1", "state": "live", "qualified": False}]
+    # and it is not a pack target with a policy-support implication
+    rc, payload = run_lcb("--repo", str(repo), "pack", "--target", "freehand"), None
+    assert rc.returncode == 2, rc.stdout  # not a shipped pack target at all
+
+
+def test_malformed_inputs_fail_without_traceback(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json", encoding="utf-8")
+    for args in (("record", "--observation", str(bad), "--output", str(tmp_path / "o.json")),
+                 ("preregister", "--cells", str(bad), "--output", str(tmp_path / "p.json")),
+                 ("show", "--input", str(bad)),
+                 ("adjudicate", "--preregistration", str(bad), "--records", str(bad))):
+        res = run_lcb("--repo", str(repo), "conformance", *args)
+        assert res.returncode == 2, (args, res.stdout, res.stderr)
+        payload = json.loads(res.stdout.strip().splitlines()[-1])
+        assert payload["code"] in ("invalid_observation", "invalid_preregistration", "invalid_conformance_row")
+        assert "Traceback" not in res.stderr, res.stderr
+
+
+def test_adjudicate_emits_exactly_one_json_result(tmp_path: Path, run_lcb: Runner) -> None:
+    """Exit 4 (measured gate failure) still prints exactly one machine-readable JSON object."""
+    repo = _repo(tmp_path)
+    _, prereg_path = _preregister(run_lcb, repo, tmp_path, metrics={"recall": {"threshold": 0.99}})
+    _, row_path = _record(run_lcb, repo, tmp_path, preregistration=prereg_path)
+    res = run_lcb("--repo", str(repo), "conformance", "adjudicate", "--preregistration", str(prereg_path),
+                  "--records", str(row_path))
+    assert res.returncode == 4, res.stdout
+    lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
+    assert len(lines) == 1, lines
+    payload = json.loads(lines[0])
+    assert payload["ok"] is False and payload["cells"][0]["gate_verdict"] is False

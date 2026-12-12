@@ -142,7 +142,7 @@
     },
     "attempts": {
       "type": "array",
-      "minItems": 1,
+      "minItems": 0,
       "items": {
         "type": "object",
         "required": [
@@ -195,6 +195,15 @@
           },
           "note": {
             "type": "string"
+          },
+          "controls_total": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Observed working controls, kept separate from the defect score."
+          },
+          "controls_ok": {
+            "type": "integer",
+            "minimum": 0
           }
         },
         "additionalProperties": false

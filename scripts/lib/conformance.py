@@ -42,7 +42,13 @@ VERSION = "1.0"
 STATES = ("live", "hermetic", "unavailable")
 MEASURED_STATES = ("live", "hermetic")
 # Shipped inventories (SUPPORT.md host matrix, profiles/): no speculative combinations.
-HOSTS = frozenset({"agy", "claude", "codex", "cursor", "aider", "gemini", "muse", "omp", "opencode", "pi", "zcode"})
+# `freehand` is a genuine runner identity for conformance evidence only: recording a cell for it
+# never claims interactive policy support for that host (that is pack.py's verification surface).
+HOSTS = frozenset({"agy", "claude", "codex", "cursor", "aider", "freehand", "gemini", "muse",
+                   "omp", "opencode", "pi", "zcode"})
+# Metrics the adjudicator can actually compute. Anything else is refused at preregistration, not
+# silently scored as unmeasured after a run.
+SUPPORTED_METRICS = frozenset({"recall", "precision", "control_quality"})
 BACKENDS = frozenset({"bwrap", "none"})
 PROFILES = frozenset({"cli-json-v1", "http-sqlite-v1", "python-public-api", "queue-worker-v1", "records-cli-v1"})
 _SOURCE_SUBDIRS = ("scripts", "skills", "adapters", "schemas", "profiles")
@@ -182,6 +188,15 @@ def _validate_attempt(attempt: Any, where: str) -> None:
     if hits + invalid_rows > seeded:
         raise LcbError(f"{where}: hits {hits} + invalid_rows {invalid_rows} exceed seeded {seeded}",
                        EXIT_CLI_ERROR, code="overclaimed_hits")
+    # Observed controls stay separate from the defect score: they never enter seeded/hits.
+    for key in ("controls_total", "controls_ok"):
+        if key in attempt and attempt[key] is not None:
+            _count(attempt, key, where)
+    controls_total = attempt.get("controls_total") or 0
+    controls_ok = attempt.get("controls_ok") or 0
+    if controls_ok > controls_total:
+        raise LcbError(f"{where}: controls_ok {controls_ok} exceeds controls_total {controls_total}",
+                       EXIT_CLI_ERROR, code="invalid_counts")
     claimed = _count_list(attempt, "claimed", where)
     confirmed = _count_list(attempt, "confirmed", where)
     if len(confirmed) > len(claimed):
@@ -209,8 +224,17 @@ def _validate_row(row: Any, path: str) -> None:
         raise LcbError(f"{path}: state 'unavailable' requires a non-empty reason",
                        EXIT_CLI_ERROR, code="invalid_conformance_args")
     attempts = row.get("attempts")
-    if not isinstance(attempts, list) or not attempts:
-        raise LcbError(f"{path}: attempts must be a nonempty array", EXIT_CLI_ERROR, code="invalid_conformance_args")
+    if not isinstance(attempts, list):
+        raise LcbError(f"{path}: attempts must be an array", EXIT_CLI_ERROR, code="invalid_conformance_args")
+    if state == "unavailable":
+        # Unavailable is unmeasured: zero actual attempts, no invented seeded counts.
+        if attempts:
+            raise LcbError(f"{path}: state 'unavailable' must carry zero attempts, not {len(attempts)}",
+                           EXIT_CLI_ERROR, code="invalid_conformance_args")
+        return
+    if not attempts:
+        raise LcbError(f"{path}: a measured state needs at least one attempt",
+                       EXIT_CLI_ERROR, code="invalid_conformance_args")
     numbers = []
     digests = []
     for attempt in attempts:
@@ -304,8 +328,13 @@ def _binding(cell_entry: Any, corpus: list[tuple[str, str]]) -> dict[str, Any]:
     """The canonical bound content of one preregistered cell (the digest is taken over this shape)."""
     if not isinstance(cell_entry, dict):
         raise LcbError("each preregistered cell must be an object", EXIT_CLI_ERROR, code="invalid_preregistration")
+    mode = cell_entry.get("mode")
+    if mode not in MEASURED_STATES:
+        raise LcbError(f"preregistered cell must pin mode 'live' or 'hermetic', not {mode!r}",
+                       EXIT_CLI_ERROR, code="invalid_preregistration")
     return {
         "cell": _cell(cell_entry.get("cell", {}), "preregistration"),
+        "mode": mode,
         "host_version": cell_entry.get("host_version"),
         "backend_version": cell_entry.get("backend_version"),
         "profile_version": cell_entry.get("profile_version"),
@@ -352,10 +381,11 @@ def _handle_record(args: argparse.Namespace) -> int:
                 EXIT_POLICY_FAIL,
                 code="identity_mismatch",
             )
-        if raw["state"] not in MEASURED_STATES:
+        if raw["state"] != binding["mode"]:
+            # data for another mode is refused on ingestion, not patched into the preregistered one
             raise LcbError(
-                f"a qualified row must be live or hermetic, not {raw['state']!r} (record without "
-                "--preregistration to keep an unbound observation)",
+                f"cell {_cell_id(cell)} was recorded as {raw['state']!r} but preregistered as "
+                f"{binding['mode']!r} (record without --preregistration to keep an unbound observation)",
                 EXIT_POLICY_FAIL,
                 code="identity_mismatch",
             )
@@ -381,6 +411,9 @@ def _handle_record(args: argparse.Namespace) -> int:
     attempts = []
     for attempt in raw["attempts"]:
         entry = {k: attempt[k] for k in ("attempt", "seeded", "hits", "invalid_rows", "claimed", "confirmed")}
+        for key in ("controls_total", "controls_ok"):
+            if attempt.get(key) is not None:
+                entry[key] = attempt[key]
         if "note" in attempt:
             entry["note"] = attempt["note"]
         if attempt.get("output") is not None:
@@ -473,6 +506,10 @@ def _handle_preregister(args: argparse.Namespace) -> int:
             if not isinstance(cell_entry.get(key), str) or not cell_entry[key].strip():
                 raise LcbError(f"{cells_path}: cell is missing the identity field {key}",
                                EXIT_CLI_ERROR, code="invalid_preregistration")
+        mode = cell_entry.get("mode")
+        if mode not in MEASURED_STATES:
+            raise LcbError(f"{cells_path}: cell must pin mode 'live' or 'hermetic', not {mode!r}",
+                           EXIT_CLI_ERROR, code="invalid_preregistration")
         attempts = cell_entry.get("expected_attempts")
         if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1:
             raise LcbError(f"{cells_path}: expected_attempts must be an integer >= 1",
@@ -494,6 +531,10 @@ def _handle_preregister(args: argparse.Namespace) -> int:
             raise LcbError(f"{cells_path}: cell needs prespecified metrics with thresholds",
                            EXIT_CLI_ERROR, code="invalid_preregistration")
         for name, spec in metrics.items():
+            if name not in SUPPORTED_METRICS:
+                raise LcbError(f"{cells_path}: metric {name!r} is not supported; choose from "
+                               f"{sorted(SUPPORTED_METRICS)}",
+                               EXIT_CLI_ERROR, code="unsupported_metric")
             threshold = spec.get("threshold") if isinstance(spec, dict) else None
             if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold):
                 raise LcbError(f"{cells_path}: metric {name} needs a finite numeric threshold",
@@ -526,7 +567,42 @@ def _handle_preregister(args: argparse.Namespace) -> int:
 # --- adjudicate -----------------------------------------------------------------------------------------------------
 
 
+def _identity_drift(cell_rows: list[dict[str, Any]], binding: dict[str, Any],
+                    registration_digest: str) -> list[str]:
+    """Fields on which a cell's recorded rows differ from the preregistered identity.
+
+    Only measured rows are held to the full binding (mode, sha, tree, registration and corpus
+    digests): an unavailable row records no data, so its gaps become the cell's own
+    ``unavailable_run`` failure instead of aborting every other cell's verdict.
+    """
+    identity_fields = ("host_version", "backend_version", "profile_version", "model", "model_version",
+                       "limits")
+    drift = []
+    for row in cell_rows:
+        drift.extend(f for f in identity_fields if row["identity"].get(f) != binding.get(f))
+        if row["state"] not in MEASURED_STATES:
+            continue
+        if row["identity"].get("mode") != binding.get("mode"):
+            drift.append("mode")
+        if row["identity"].get("sha") != binding["sha"]:
+            drift.append("sha")
+        if row["identity"].get("tree") != binding["tree"]:
+            drift.append("tree")
+        if row.get("registration_digest") != registration_digest:
+            drift.append("registration_digest")
+        if row.get("corpus_digests") != {p: d for p, d in binding["corpus"]}:
+            drift.append("corpus")
+    return drift
+
+
 def _handle_adjudicate(args: argparse.Namespace) -> int:
+    """Score recorded rows against a published preregistration.
+
+    Per-cell outcomes use an exact tri-state: ``true`` only for a measured pass, ``false`` for a
+    measured below-threshold failure, ``null`` for an unmeasured cell (missing, unavailable or
+    unqualified). A partial or failed cell never changes another cell's verdict and never lets the
+    whole run report success. Every invocation prints exactly one machine-readable JSON object.
+    """
     root = repo_root(args.repo)
     prereg_path = Path(args.preregistration)
     prereg, by_cell = _load_preregistration(prereg_path, root)
@@ -545,7 +621,7 @@ def _handle_adjudicate(args: argparse.Namespace) -> int:
         cell_id = _cell_id(row["cell"])
         by_row_cell.setdefault(cell_id, []).append(row)
         if row["state"] == "unavailable":
-            continue  # unmeasured: its attempts' output digests are not qualifications
+            continue  # unmeasured: its attempts are empty and its output digests are not qualifications
         for attempt in row["attempts"]:
             digest = attempt.get("output_digest")
             if digest is None:
@@ -560,63 +636,53 @@ def _handle_adjudicate(args: argparse.Namespace) -> int:
         raise LcbError(f"records name cells the preregistration does not cover: {extra}",
                        EXIT_POLICY_FAIL, code="identity_drift", details={"cells": extra})
     report_cells = []
-    gate_failed = False
+    incomplete: list[str] = []
+    gate_failed: list[str] = []
     for cell_id in sorted(by_cell):
         binding = by_cell[cell_id]
         cell_rows = by_row_cell.get(cell_id, [])
         failures: list[str] = []
         if not cell_rows:
-            raise LcbError(f"cell {cell_id} has no recorded run; a verdict cannot be inferred from an absent run",
-                           EXIT_POLICY_FAIL, code="missing_run_inference", details={"cell": cell_id})
+            # a covered cell with no record at all is unmeasured, never inferred, never a success
+            report_cells.append({
+                "cell": cell_id, "registration_digest": prereg["registration_digest"],
+                "attempts": 0, "expected_attempts": binding["expected_attempts"],
+                "attempt_gaps": list(range(1, binding["expected_attempts"] + 1)),
+                "measured": False, "failures": ["missing_run_inference"], "gate_verdict": None,
+            })
+            incomplete.append(cell_id)
+            continue
+        if any(row["state"] == "unavailable" for row in cell_rows):
+            failures.append("unavailable_run")
         unqualified = [row for row in cell_rows if not row.get("qualified")]
         if unqualified:
             # an unbound observation cannot qualify a preregistered cell
             failures.append("unqualified_observation")
-        identity_fields = ("host_version", "backend_version", "profile_version", "model", "model_version", "limits")
-        for row in cell_rows:
-            drift = [f for f in identity_fields if row["identity"].get(f) != binding.get(f)]
-            if row["identity"].get("sha") != binding["sha"]:
-                drift.append("sha")
-            if row["identity"].get("tree") != binding["tree"]:
-                drift.append("tree")
-            if row.get("registration_digest") != prereg["registration_digest"]:
-                drift.append("registration_digest")
-            if row.get("corpus_digests") != {p: d for p, d in binding["corpus"]}:
-                drift.append("corpus")
-            if row["identity"].get("mode") not in MEASURED_STATES:
-                drift.append("mode")
-            if drift:
-                raise LcbError(f"cell {cell_id}: recorded identity differs from the preregistered one "
-                               f"({', '.join(drift)})", EXIT_POLICY_FAIL, code="identity_drift",
-                               details={"cell": cell_id, "fields": drift})
+        drift = _identity_drift(cell_rows, binding, prereg["registration_digest"])
+        if drift and all(row["state"] in MEASURED_STATES for row in cell_rows):
+            raise LcbError(f"cell {cell_id}: recorded identity differs from the preregistered one "
+                           f"({', '.join(sorted(set(drift)))})", EXIT_POLICY_FAIL, code="identity_drift",
+                           details={"cell": cell_id, "fields": sorted(set(drift))})
         attempts = [a for row in cell_rows if row["state"] in MEASURED_STATES for a in row["attempts"]]
         numbers = sorted(a["attempt"] for a in attempts)
         if len(set(numbers)) != len(numbers):
             raise LcbError(f"cell {cell_id}: attempt numbers repeat across records",
                            EXIT_POLICY_FAIL, code="cross_cell_reuse", details={"cell": cell_id})
-        if any(row["state"] == "unavailable" for row in cell_rows):
-            failures.append("unavailable_run")
         expected = list(range(1, binding["expected_attempts"] + 1))
+        attempt_gaps = sorted(set(expected) - set(numbers))
         if numbers != expected:
-            missing = sorted(set(expected) - set(numbers))
-            raise LcbError(
-                f"cell {cell_id}: attempts {numbers} do not match the preregistered attempts {expected}"
-                + (f" (missing {missing})" if missing else ""),
-                EXIT_POLICY_FAIL,
-                code="insufficient_attempts",
-                details={"cell": cell_id, "missing": missing},
-            )
-        if attempts and all(a["seeded"] == 0 for a in attempts):
-            raise LcbError(f"cell {cell_id}: the denominator is zero", EXIT_CLI_ERROR, code="zero_denominator")
+            failures.append("insufficient_attempts")
         if failures:
-            # unmeasured or unbound evidence: partial counts only, never a verdict, never a success
+            # unmeasured or unbound evidence: partial counts only, verdict null, never a success
             report_cells.append({
                 "cell": cell_id, "registration_digest": prereg["registration_digest"],
                 "attempts": len(attempts), "expected_attempts": binding["expected_attempts"],
-                "numerator": sum(a["hits"] for a in attempts),
-                "denominator": sum(a["seeded"] for a in attempts),
-                "failures": failures, "gate_verdict": None,
+                "attempt_gaps": attempt_gaps,
+                "numerator": sum(a["hits"] for a in attempts) or None,
+                "denominator": sum(a["seeded"] for a in attempts) or None,
+                "measured": False, "failures": failures, "gate_verdict": None,
             })
+            incomplete.append(cell_id)
             continue
         numerator = sum(a["hits"] for a in attempts)
         denominator = sum(a["seeded"] for a in attempts)
@@ -624,43 +690,55 @@ def _handle_adjudicate(args: argparse.Namespace) -> int:
             raise LcbError(f"cell {cell_id}: the denominator is zero", EXIT_CLI_ERROR, code="zero_denominator")
         precision_num = sum(len(a["confirmed"]) for a in attempts)
         precision_den = sum(len(a["claimed"]) for a in attempts)
+        controls_total = sum(a.get("controls_total") or 0 for a in attempts)
+        controls_ok = sum(a.get("controls_ok") or 0 for a in attempts)
         per_attempt = [a["hits"] / a["seeded"] for a in attempts]
-        scores = {"recall": _finite_score(numerator / denominator, cell_id)}
+        scores: dict[str, float] = {"recall": _finite_score(numerator / denominator, cell_id)}
         if precision_den:
+            # an unrequested precision that is undefined never silently fails a recall-only cell
             scores["precision"] = _finite_score(precision_num / precision_den, cell_id)
-        else:
-            failures.append("no_confirmed_claims")
+        if controls_total:
+            scores["control_quality"] = _finite_score(controls_ok / controls_total, cell_id)
         gates = {}
         for name, spec in sorted(binding["metrics"].items()):
-            if name not in scores:
-                failures.append(f"metric_not_measured:{name}")
-                continue
             met = scores[name] >= spec["threshold"]
             gates[name] = {"value": scores[name], "threshold": spec["threshold"], "met": met}
             if not met:
                 failures.append(f"threshold_not_met:{name}")
         cell_failed = bool(failures)
-        gate_failed = gate_failed or cell_failed
+        if cell_failed:
+            gate_failed.append(cell_id)
         report_cells.append({
             "cell": cell_id, "registration_digest": prereg["registration_digest"],
             "attempts": len(attempts), "expected_attempts": binding["expected_attempts"],
-            "numerator": numerator, "denominator": denominator, "scores": scores, "gates": gates,
+            "attempt_gaps": [], "numerator": numerator, "denominator": denominator,
+            "controls_total": controls_total or None, "controls_ok": controls_ok or None,
+            "measured": True, "scores": scores, "gates": gates,
             "variation": {"per_attempt_recall": per_attempt,
                           "recall_spread": (max(per_attempt) - min(per_attempt)) if per_attempt else None},
-            "failures": failures, "gate_verdict": (not cell_failed) or None,
+            "failures": failures, "gate_verdict": not cell_failed,  # measured: False, not null
         })
-    payload = {"ok": not gate_failed, "registration_digest": prereg["registration_digest"], "cells": report_cells}
+    if gate_failed:
+        # a measured below-threshold failure: the report stays machine-readable, exit 4 follows
+        code = "threshold_not_met"
+        exit_code = EXIT_STOP_FOR_HUMAN
+        details = {"cells": gate_failed, "incomplete_cells": incomplete}
+    elif incomplete:
+        code = "insufficient_attempts"
+        exit_code = EXIT_POLICY_FAIL
+        details = {"cells": incomplete, "missing": True}
+    else:
+        code = None
+        exit_code = 0
+        details = None
+    payload = {"ok": not (gate_failed or incomplete), "registration_digest": prereg["registration_digest"],
+               "cells": report_cells, **({"code": code, "details": details} if code else {})}
     if args.output:
         output = Path(args.output)
         _check_output_path(root, output)
         _atomic_write(output, payload)
-        payload["output"] = str(output)
     json_emit(payload, pretty=bool(args.pretty))
-    if gate_failed:
-        raise LcbError("a preregistered threshold was not met", EXIT_STOP_FOR_HUMAN, code="threshold_not_met",
-                       details={"cells": [c["cell"] for c in report_cells
-                                          if any(f.startswith("threshold_not_met") for f in c["failures"])]})
-    return 0
+    return exit_code
 
 
 def register_subparsers(subparsers: Any) -> None:
