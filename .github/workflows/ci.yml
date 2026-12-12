@@ -192,24 +192,31 @@ jobs:
           # its sanitized status/rc/stderr tail, so a hosted control failure shows its
           # exact cause even once, instead of a bare typed refusal. Reporting only:
           # it never replaces the qualification below.
+          # One explicit, named diagnostic directory holds both the benign mount
+          # source and the cidfile; the heredoc takes exactly that one argument, so
+          # no positional index can silently run off the end again.
           diag_dir="$(mktemp -d)"
           mkdir -p "$diag_dir/snap"
-          # a benign empty snapshot directory: the mount source only needs to exist
           python - "$diag_dir" <<'PY'
-          import subprocess, sys, pathlib
+          import pathlib, sys
+          diag = pathlib.Path(sys.argv[1]).resolve()
+          snap = diag / "snap"
+          if not diag.is_dir() or not snap.is_dir():
+              raise SystemExit("diagnostic directory must exist")
+          cidfile = diag / "diag.cid"
           sys.path.insert(0, "scripts")
           from lib import isolation
-          podman = isolation._podman_binary()
-          image, tool = isolation.image_reference(), isolation.tool_path()
-          argv = [podman, *isolation._run_argv(image, tool, {}, isolation._mounts(pathlib.Path(sys.argv[1] + "/snap"), None, None, None), sys.argv[2] + "/diag.cid", ["-I", "-S", "-c", "pass"])]
+          # A locally typed-unavailable engine is allowed here (this is reporting
+          # only); the mandatory controls below are never skipped and never see this.
           try:
-              probe = subprocess.run(argv, capture_output=True, timeout=isolation._PROBE_TIMEOUT,
-                                      env=isolation._client_env())
-              err = probe.stderr.decode("utf-8", "replace")[-2000:]
-              print(f"preflight diagnostic: rc={probe.returncode} stderr_tail={err!r}")
-          except (OSError, subprocess.SubprocessError) as exc:
+              probe = isolation._interpreter_probe(
+                  isolation._podman_binary(), isolation.image_reference(),
+                  isolation.tool_path(), {}, isolation._mounts(snap, None, None, None),
+                  cidfile)
+              print(f"preflight diagnostic: benign preflight ok={probe}")
+          except (OSError, ValueError) as exc:
               print(f"preflight diagnostic: launch failed: {type(exc).__name__}")
-          isolation._cleanup(podman, pathlib.Path(sys.argv[2] + "/diag.cid"))
+          isolation._cleanup(isolation._podman_binary(), cidfile)
           PY
           python -m pytest -q -p no:cacheprovider tests/oci_isolation_live_check.py
 

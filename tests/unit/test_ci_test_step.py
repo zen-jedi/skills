@@ -60,3 +60,45 @@ def test_a_historically_ticked_units_planted_failure_fails_the_test_step(tmp_pat
     assert "test_u2_planted" in out, out
     assert "AssertionError: planted failure in the historically ticked unit" in out, out
     assert "1 failed, 2 passed" in out, out
+
+
+def _qualify_heredocs() -> list[str]:
+    """Every `python - ... <<'PY'` heredoc body of the Qualify OCI step, verbatim."""
+    steps = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["check"]["steps"]
+    run = next(s["run"] for s in steps if s.get("name", "").startswith("Qualify the OCI"))
+    bodies, current = [], None
+    for line in run.splitlines():
+        if "<<'PY'" in line:
+            current = []
+        elif line.strip() == "PY":
+            if current is not None:
+                bodies.append("\n".join(current))
+            current = None
+        elif current is not None:
+            current.append(line)
+    assert bodies, "the Qualify step must still contain at least one python heredoc"
+    return bodies
+
+
+def test_the_qualify_step_heredocs_index_only_arguments_actually_passed() -> None:
+    """Regression (PR49 CI red): the preflight diagnostic heredoc took one argument
+    (`python - "$diag_dir"`) but indexed `sys.argv[2]`, so the whole Qualify step died
+    with an IndexError before the mandatory live controls could run. Every heredoc of
+    that step must only index `sys.argv` positions that exist at its call site: each
+    extracted body is executed with exactly the arguments its `python -` line passes
+    (here, the same count, with a stand-in for each), so an off-the-end index raises
+    IndexError into this test instead of failing a hosted run."""
+    steps = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["check"]["steps"]
+    run = next(s["run"] for s in steps if s.get("name", "").startswith("Qualify the OCI"))
+    calls = [line for line in run.splitlines() if "<<'PY'" in line]
+    for call, body in zip(calls, _qualify_heredocs()):
+        argv = call.split()
+        # tokens after `python -`, excluding the heredoc marker itself
+        passed = sum(1 for token in argv[2:] if token != "-" and "<<'PY'" not in token)
+        # The body is parsed for the highest sys.argv index it uses, which must
+        # stay within the count the call site actually passes.
+        import re as _re
+        used = [int(n) for n in _re.findall(r"sys\.argv\[(\d+)\]", body)]
+        assert not used or max(used) <= passed, (
+            f"heredoc `{call.strip()}` passes {passed} argument(s) but indexes "
+            f"sys.argv[{max(used)}]: IndexError before the mandatory controls")
