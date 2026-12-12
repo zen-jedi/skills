@@ -274,7 +274,9 @@ def test_adjudicate_threshold_failure_exits_four_per_cell(tmp_path: Path) -> Non
     assert (rc, payload["code"]) == (4, "threshold_not_met"), payload
     verdicts = {c["cell"]: c["gate_verdict"] for c in payload["cells"]}
     assert verdicts["claude-bwrap-cli-json-v1"] is True
-    assert verdicts["gemini-none-http-sqlite-v1"] is None
+    # measured below a preregistered threshold: `false`, per the phase-13 spec's enum
+    # (null is reserved for unmet evidence: no run or only `unavailable` records)
+    assert verdicts["gemini-none-http-sqlite-v1"] is False
     assert payload["details"]["cells"] == ["gemini-none-http-sqlite-v1"]
 
 

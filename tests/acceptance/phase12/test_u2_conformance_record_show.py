@@ -45,6 +45,12 @@ def _observation(**overrides: Any) -> dict[str, Any]:
     doc: dict[str, Any] = {"cell": CELL, "state": "live", **VERSIONS,
                            "attempts": ATTEMPTS, "artifacts": ["corpus/benign-01.py"]}
     doc.update(overrides)
+    if doc.get("state") == "unavailable":
+        # the published CLI contract: `unavailable` is unmeasured, so zero attempts
+        # and no invented seeded counts (unless the case explicitly overrides again)
+        doc.setdefault("attempts", [])
+        if "attempts" not in overrides:
+            doc["attempts"] = []
     return doc
 
 

@@ -108,6 +108,66 @@ and `SUPPORT.md` rows for the new subcommand, new unit tests, this spec.
 (behavioral, CLI as subprocess, benign synthetic corpus files; the F11 checks
 run on the integration worker once the production CLI lands).
 
+### P12.U5 — F7 trusted operator project root, F8 mandatory committed policy, F4 bounded ordinary guard decisions (merge candidate, contingent on final verification)
+
+**Contract.** F7: the project root a hook invocation guards is the trusted host
+invocation's own (`--project-root`, defaulting to the payload `cwd`); a subject payload
+or an environment variable under the subject's control can neither select nor move it.
+F8: only the trusted invocation can enroll a repository in mandatory committed policy
+(`guard --require-policy`): an enrolled repository with no valid committed
+`.lcb-policy.json` at `HEAD` is denied at every pretool and blocked at stop; a valid
+committed policy passes benign reads; an uncommitted-only policy is refused; a malformed
+committed policy is a typed refusal; and without the flag the legacy policy-optional
+default is byte-for-byte unchanged (frozen behavior). F4: ordinary guard decisions stay
+bounded and exact — in-scope write tools and benign commands allowed, out-of-scope,
+locked-test and traversal writes denied — with the shell guard's bounds refusing
+unsupported constructs instead of partially evaluating them.
+
+**Integration status.** Delivered here: `scripts/lib/guard.py` carries
+`--require-policy`/`--project-root` (and `--no-require-verify`), the shell-guard
+bounds live in `scripts/lib/shell_guard.py`, and the focused unit tests are
+`tests/unit/test_require_policy_enrollment.py` and
+`tests/unit/test_shell_guard_bounds.py`. At the frozen contract base `788ef35`
+neither flag nor the bounds surface existed; both are now part of this branch.
+
+**May touch.** This unit adds the acceptance file and this spec section only.
+
+**Acceptance.** `tests/acceptance/phase12/test_u5_u6_host_guard_contracts.py`
+(behavioral: the public `guard --mode hook-*` CLI as a subprocess on benign synthetic
+repos with real hook payloads on stdin; benign ordinary file fixtures only; no policy
+evasion attempted; no new dependencies).
+
+### P12.U6 — F3 host-specific evidence on actually supported callbacks (merge candidate, contingent on final verification)
+
+**Contract.** Host-specific evidence is reported per host and only for callbacks that
+host actually supports and that were exercised in a measured run: each measured host
+names its host version, the exact callback route used, and the observed positive and
+negative behavior; every unmeasured host (Gemini, Codex, ZCode, …) stays an honest
+`unavailable`-class row with its per-host limit stated — never a hard-coded untested
+outcome presented as verified. Per-host limits that the measurement itself exposed (for
+example a stop-hook continuation not observable in CLI run mode) are recorded as
+limitations, not smoothed over.
+
+**Integration status.** The shipped evidence is `docs/F3-INTEGRATION.md` in this
+repository, backed by two recorded live probes (the same-machine host-ABI
+investigation and the F3 OpenCode run whose receipts the doc links): the official
+installed OpenCode 2.5.1 binary, plugin load verified in host logs, one allowed
+in-scope edit and one blocked out-of-scope edit, the deny coming from the plugin's
+`execute.before` hook and not the model; the 2.5.1 stop route uses
+`session.hook("experimental.idle")`. The legacy `session.idle` event is not emitted by
+2.5.1 and `shell.env` injection does not exist on 2.5.1 — both recorded as limits, not
+smoothed over. ZCode 0.18.4 (Desktop 4.2.0) is schema-conformant for packaging but
+carries no live hook run (headless mode is blocked by model selection; Desktop needs a
+display), and Gemini/Codex live workers remain incomplete: no Gemini, Codex or ZCode
+outcome is claimed or hard-coded anywhere; their rows stay honest `unavailable`-class
+rows with the per-host limit stated.
+
+**May touch.** This unit adds the acceptance file and this spec section only.
+
+**Acceptance.** `tests/acceptance/phase12/test_u5_u6_host_guard_contracts.py`
+(the host-evidence control asserts the shipped evidence names the measured host and
+carries no verified claim for untested hosts).
+
 ## Explicitly not delivered by the first release
 
 - **Remaining conformance cells.** No host-matrix cell moves out of its

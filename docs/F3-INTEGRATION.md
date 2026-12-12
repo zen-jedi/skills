@@ -5,12 +5,18 @@ settings were changed, no host trust/auth/approval surfaces were bypassed, no ne
 publishing. All probes ran in isolated `$HOME` directories against the legitimately
 installed public binaries on this host:
 
-- OpenCode: `@opencode/cli` **2.5.1** (nvm globals; `opencode --version` → `opencode v2.5.1`)
-- ZCode: headless CLI **0.18.4** (`node /opt/ZCode/resources/glm/zcode.cjs`), Desktop **4.2.0** (`zcode doctor` exit 0)
+- OpenCode: `@opencode/cli` **2.5.1** (the user-installed `opencode` binary on `PATH`;
+  `opencode --version` → `opencode v2.5.1`)
+- ZCode: headless CLI **0.18.4** (the installed ZCode desktop app's bundled `zcode.cjs`
+  launcher), Desktop **4.2.0** (`zcode doctor` exit 0)
 
-Host inventory cross-check: `/var/tmp/lcb-f9f10-bgLEeRnW/host-inventory-verified.md`
-(verified presence + `--version`, shipped local schema/source). The `host-abi` probe
-directory supplies the local `glm-5.3` vLLM provider config used for live model runs.
+Host inventory cross-check: the same-machine host-ABI investigation (dated 2026-12-12)
+verified installed presence and `--version` for both hosts plus their shipped local
+schemas/sources; it also supplies the local `glm-5.3` vLLM provider config used for the
+live model runs. Its receipts (`evidence/receipt-opencode.json`,
+`evidence/receipt-zcode.json`, hook-trigger records keyed to the live session/message
+IDs, and the ZCode plugin manifest validation output) are quoted by value in the route
+tables above; nothing in this document depends on a machine-local path.
 
 ## Method
 
@@ -46,7 +52,8 @@ Trusted root: `input.location.project.canonical` is passed to the guard as
 
 | Route | Interface used | Outcome |
 |---|---|---|
-| Plugin packaging | `.zcode-plugin/plugin.json` + `hooks/hooks.json` (`PreToolUse`/`Stop`, `type:"process"`, `${CLAUDE_PLUGIN_ROOT}` args) | **Supported, schema-verified**: `node /opt/ZCode/resources/glm/zcode.cjs plugins validate <packed bundle>` → exit 0, "Plugin manifest is valid" |
+| Plugin packaging | `.zcode-plugin/plugin.json` + `hooks/hooks.json` (`PreToolUse`/`Stop`, `type:"process"`, `${CLAUDE_PLUGIN_ROOT}` args) | **Supported, schema-verified**: `zcode plugins validate <packed bundle>` (through the
+  installed app's bundled CLI launcher) → exit 0, "Plugin manifest is valid" |
 | Hook schema conformance | discriminated `type: process\|command`, optional `matcher`, positive `timeoutMs` | **Verified** against the 0.18.4 Zod schema in `zcode.cjs`; `pack --target zcode` stages the entries unchanged |
 | PreToolUse deny | exit-2 / `permissionDecision:"deny"` + `permissionDecisionReason` | Supported per binary analysis (hook output Zod `O5r`-style checks and the deny-block path in `zcode.cjs`); **no live hook run in this pass** — the adapter stays `unverified` |
 | Plugin variables | `${CLAUDE_PLUGIN_ROOT}` (and the 0.18.4 alias `${ZCODE_PLUGIN_ROOT}`) in hook `args` | Both forms are expanded by 0.18.4 (`replaceAll` on `t.loaded.rootPath`); the shipped hooks use the `CLAUDE_PLUGIN_ROOT` form that 0.18.0 also accepted |
