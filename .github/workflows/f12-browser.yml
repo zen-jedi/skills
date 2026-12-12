@@ -54,6 +54,18 @@ jobs:
             exit 1
           fi
 
+      # CI-only package provisioning, as its own explicit step: the GHA stock image preinstalls
+      # Chrome with a writable mode (untrusted bytes). The helper downloads one fresh
+      # authenticated google-chrome-stable .deb through a temporary private apt source list
+      # naming only the official signed dl.google.com repository (empty sourceparts, private
+      # lists/cache/status, no system repo change; the signed-by keyring is the verified
+      # current Google primary exported from the official HTTPS linux_signing_key.pub), then
+      # reinstalls that exact file with
+      # sudo -n dpkg --install and verifies the installed engine bytes against the package's
+      # own engine member digest.
+      - name: Provision a fresh authenticated official Chrome package
+        run: python scripts/ci/f12_provision_chrome.py
+
       - name: Qualify browser-static-v1 on the real pinned engine
         run: python scripts/ci/f12_browser_gh.py
         env:

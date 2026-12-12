@@ -909,14 +909,21 @@ def test_browser_profile_vendors_its_driver_contract_and_server() -> None:
     assert '"engine"' in test and "browser-engine.json" in test and "skipTest" in test
 
 
-def _mkdir_755(path: Path) -> None:
-    """Create `path` and any missing parents as 0755 (a real installation directory mode)."""
+def _mkdir_755(path: Path, fixture_root: Path) -> None:
+    """Create `path` and any missing parents as 0755 (a real installation directory mode).
+
+    The chmod walk is strictly bounded by `fixture_root`, a directory this very test created inside
+    tmp_path: never chmod the pytest-owned fixture root itself, any actual ancestor of it (/tmp,
+    /var/tmp, ...), or any pre-existing node. Ancestors at or above the fixture root are instead
+    simulated as trusted 0755 root-owned host directories by `_SimulatedRootInstall.patch`, whose
+    injected lstat facts are the single place those modes are read, so no real chmod is needed there.
+    """
     path.mkdir(parents=True, exist_ok=True)
-    walk = path
-    while True:
-        walk.chmod(0o755 | (walk.stat().st_mode & 0o170000))
-        if walk.parent == walk:
-            break
+    root = fixture_root.resolve()
+    walk = path.resolve()
+    assert root == walk or root in walk.parents, "fixture root must contain the path being created"
+    while walk != root:
+        walk.chmod(0o755)
         walk = walk.parent
 
 
@@ -937,12 +944,12 @@ class _SimulatedRootInstall:
         # backend's umask 0o002 would otherwise make the fresh fixture directories group-writable,
         # which the simulated-root mapping faithfully reports as a writable (untrusted) directory.
         self.install = install if install is not None else tmp_path / "opt" / "google" / "chrome"
-        _mkdir_755(self.install)
+        _mkdir_755(self.install, self.tmp)
         self.engine = self.install / "chrome"
         self.engine.write_bytes(b"#!/bin/sh\necho 'Google Chrome 999.0.0.0'\n")
         self.engine.chmod(0o755)
         self.config_dir = tmp_path / "etc" / "lcb"
-        _mkdir_755(self.config_dir)
+        _mkdir_755(self.config_dir, self.tmp)
         self.config = self.config_dir / "browser-engine.json"
         self._digest = hashlib.sha256(self.engine.read_bytes()).hexdigest()
 
@@ -978,12 +985,14 @@ class _SimulatedRootInstall:
             if _st.S_ISLNK(st.st_mode):
                 _RootOwned.st_mode = st.st_mode
             elif _st.S_ISDIR(st.st_mode):
-                # The fixture tree under tmp_path stands for the simulated host's filesystem: its
-                # directories are the real 0755 root-owned installation directories (plus any
-                # group/other write bit the fixture carries, which is the case under test). Paths
-                # outside the fixture tree (the backend's /tmp ancestors, mode 0700/1777 here) are
-                # simulated as the host root "/" a real installation hangs from: 0755, root-owned.
-                in_sim = target == simulated.tmp or str(target).startswith(str(simulated.tmp) + os.sep)
+                # The fixture tree under the test-owned fixture root stands for the simulated host's
+                # filesystem: its directories are the real 0755 root-owned installation directories
+                # (plus any group/other write bit the fixture carries, which is the case under
+                # test). The fixture root itself and every path outside it (the pytest-owned tmp_path
+                # and the backend's /tmp ancestors, mode 0700/1777 here, which must never be
+                # chmod'ed) are simulated as the host root "/" a real installation hangs from:
+                # 0755, root-owned.
+                in_sim = str(target).startswith(str(simulated.tmp) + os.sep)
                 if not in_sim:
                     _RootOwned.st_mode = _st.S_IFDIR | 0o755
                 else:
@@ -1153,6 +1162,59 @@ def test_browser_engine_contract_enforces_the_published_trust_contract(tmp_path:
     assert spec is None and reason == "engine_config_shape"
 
 
+def test_fixture_never_chmods_outside_its_own_fixture_root(tmp_path: Path,
+                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: _mkdir_755 once ascended to (and chmod'ed) / itself, breaking every stock test
+    on hosts where /tmp is not chmoddable by the test user. The fixture must only ever chmod nodes
+    it just created below its own test-owned fixture root inside tmp_path; the simulated-root lstat
+    injection already supplies the trusted 0755 facts for everything above it, so no real chmod is
+    needed there — and the trust contract still accepts the benign install (no faked trust: the
+    positive engine/parent/ownership assertions of the stock tests still hold through it)."""
+    # A private sentry parent at a known, unusual mode, plus sentinels for real pre-existing nodes.
+    sentry = tmp_path / "sentry"
+    sentry.mkdir()
+    sentry.chmod(0o741)
+    unrelated_file = tmp_path / "unrelated.txt"
+    unrelated_file.write_text("not mine", encoding="utf-8")
+    unrelated_file.chmod(0o604)
+    unrelated_dir = tmp_path / "unrelated"
+    unrelated_dir.mkdir()
+    unrelated_dir.chmod(0o701)
+    before = {target: target.lstat().st_mode for target in
+              (sentry, unrelated_file, unrelated_dir, tmp_path,
+               Path("/tmp"), Path("/var/tmp"), Path("/"))}
+
+    # Guarded monkeypatch: any chmod aimed at the sentry, an unrelated node, tmp_path itself, or
+    # any actual ancestor of the fixture root fails the test immediately (even a no-op chmod mode).
+    original_chmod = Path.chmod
+
+    def guarded_chmod(self, mode):
+        try:
+            resolved = Path(self).resolve()
+        except OSError:
+            resolved = Path(self)
+        if resolved in (sentry, unrelated_file, unrelated_dir, tmp_path) or not (
+                resolved == tmp_path or tmp_path in resolved.parents):
+            raise AssertionError(f"fixture attempted chmod on out-of-bound node {self!r} ({mode:o})")
+        return original_chmod(self, mode)
+
+    monkeypatch.setattr(Path, "chmod", guarded_chmod)
+
+    # The full stock flow against a fixture rooted below the sentry: build, patch, resolve.
+    sim = _SimulatedRootInstall(sentry / "case")
+    observer = sim.load_observer("browser_observer_boundary")
+    sim.patch(observer, monkeypatch)
+    sim.write_config()
+    spec, reason = observer.engine_spec()
+    assert spec is not None and spec["path"] == sim.engine and reason is None, reason
+
+    monkeypatch.undo()  # the guard never fired; now verify the actual on-disk originals
+    for target, mode in before.items():
+        assert target.lstat().st_mode == mode, f"{target} was chmod'ed by the fixture"
+    # And the sentry itself is still a usable (never targeted) fixture parent at its known mode.
+    assert (sentry.stat().st_mode & 0o777) == 0o741
+
+
 def test_browser_check_flow_fails_closed_on_untrusted_engine_facts(monkeypatch: pytest.MonkeyPatch,
                                                                     tmp_path: Path) -> None:
     """The pinned observer bytes resolve the engine exactly as project_cli._browser_engine runs them.
@@ -1237,7 +1299,7 @@ def test_browser_engine_resources_allowlist_is_bounded_and_fail_closed(tmp_path:
     (sim.install / "resources.pak").unlink()  # restore a regular file
     (sim.install / "resources.pak").write_bytes(b"pak")
     (sim.install / "resources.pak").chmod(0o644)
-    _mkdir_755(sim.install / "locales")
+    _mkdir_755(sim.install / "locales", sim.tmp)
     (sim.install / "locales" / "en-US.pak").write_bytes(b"pak")
     (sim.install / "locales" / "en-US.pak").chmod(0o644)
     resources, reason = observer.engine_resources(spec)
@@ -1247,7 +1309,7 @@ def test_browser_engine_resources_allowlist_is_bounded_and_fail_closed(tmp_path:
     (sim.install / "locales").chmod(0o775)
     resources, reason = observer.engine_resources(spec)
     assert resources is None and reason == "engine_resource_parent_writable:locales/en-US.pak"
-    _mkdir_755(sim.install / "nested")
+    _mkdir_755(sim.install / "nested", sim.tmp)
     (sim.install / "locales").replace(sim.install / "nested" / "locales")
 
 

@@ -6,7 +6,10 @@ tools first, then runs this script. It qualifies the real product route against 
 runner's packaged official Chrome ELF:
 
   1. pin the engine job-locally (`/etc/lcb/browser-engine.json`, digest-verified, real
-     ELF under /opt or /usr, official version string checked);
+     ELF under /opt or /usr, official version string checked); a preinstalled engine that
+     fails the unprivileged trust precheck is replaced by the CI-only provisioning helper
+     (`scripts/ci/f12_provision_chrome.py`: dedicated signed-by official dl.google.com
+     source, purge + fresh authenticated install, package-hash-verified engine bytes);
   2. positive: the real product driver renders a benign authored static page and the
      observation equals the authored ground truth;
   3. negative: a deliberately wrong expected DOM goes through the SAME external project
@@ -15,9 +18,10 @@ runner's packaged official Chrome ELF:
   4. wrong-pin control: a tampered engine pin makes the pinned observer's `engine_spec()`
      return None, so `project check` is typed `engine_unavailable` infrastructure — never
      a green or fake pass;
-  5. the public project route end to end: `pack`, `spec-check --require-approval`,
-     `project init` (typed `invalid_red_baseline` refusal on the all-green fixture) and
-     `project check` green, then the generated public test passes on the real engine.
+  5. the public project route end to end: `pack`, `spec-check --require-approval`, an approved
+     `project init` on a fresh target publishing the documented red baseline (`initialized=true`,
+     `status=red`, nonzero exit), `project check` green once ONLY the entrypoint carries the
+     authored fixture, then the genuinely generated public test passes on the real engine.
 
 The subject runs under the observer's own bwrap namespace with a sanitized environment
 (no secrets or tokens reach it), the engine keeps its own process sandbox (no
@@ -29,6 +33,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -38,18 +43,36 @@ ROOT = next(p for p in Path(__file__).resolve().parents if (p / "scripts/lcb.py"
 sys.path.insert(0, str(ROOT))
 
 ENGINE_CONFIG = "/etc/lcb/browser-engine.json"
+# The published layout of the official google-chrome-stable package.
+ENGINE_PATH = Path("/opt/google/chrome/chrome")
 PIN_FILE = "observer-pins.browser-static-v1.v2.1.json"
 LIB = ("release", "project", "project_cli", "project_spec", "schema_check", "findings",
        "git_ops", "approval", "policy", "sandbox", "alignment", "project_seed")
 BROWSER_FILES = ("observer.py", "driver.py", "serve.py", "engine_contract.py")
-PAGE = ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
-        '<title>Static Observation Fixture</title></head><body>'
-        '<h1 id="headline">Benign static headline</h1>'
-        '<p class="note">Rendered by a real engine.</p>'
-        '<p class="absent" data-kind="missing"></p></body></html>')
+# The authored fixture, expressed as its own canonical HTML root element plus the external doctype:
+# the exact object a real engine parses and re-serializes as `document.documentElement.outerHTML`
+# (the driver's digest input), so the expected digest is derived from the authored root alone and
+# never copied from an observed run, a driver, a model or any output.
+HTML_ROOT = ('<html lang="en"><head><meta charset="utf-8">'
+             '<title>Static Observation Fixture</title></head><body>'
+             '<h1 id="headline">Benign static headline</h1>'
+             '<p class="note">Rendered by a real engine.</p>'
+             '<p class="absent" data-kind="missing"></p></body></html>')
+DOCTYPE = "<!doctype html>"
+PAGE = DOCTYPE + HTML_ROOT
+# SHA-256 of the authored HTML_ROOT bytes (UTF-8), computed here at import time, independent of the
+# driver, the model and any observed output. Chrome's serializer reproduces this root byte for byte
+# for this authored shape (element order, quoting and attribute order are stable), which is why the
+# positive and negative controls below prove the comparison is the comparator's, not a string check.
+ROOT_DIGEST = hashlib.sha256(HTML_ROOT.encode("utf-8")).hexdigest()
 GROUND_TRUTH = {"title": "Static Observation Fixture",
                 "values": ["Benign static headline", "Rendered by a real engine.", "", None],
-                "digest": "af2fa6f3333176cbacea0e58ce15b1bc26e8d313d6d2fad92e8ae5f1daf91bd2"}
+                "digest": ROOT_DIGEST}
+# The original unprivileged account the disposable tester drops back to inside the network-only
+# namespace: recorded before anything escalates, so the test subject is never run as root. Both are
+# verified numeric and nonroot before any subject command is built.
+ORIG_UID = os.getuid()
+ORIG_GID = os.getgid()
 
 
 def note(step: str, **facts: object) -> None:
@@ -70,16 +93,88 @@ def sanitize() -> dict[str, str]:
 
 
 def engine() -> Path:
-    """The runner's packaged official Chrome ELF, verified real and official."""
+    """A stock Chrome binary candidate, selected by provenance only — never executed and never
+    fully read here. An untrusted stock candidate is never run, not even for `--version`: the
+    bytes of a writable host binary are untrusted until the ONE shared contract verifies them,
+    and the ELF magic is checked with a bounded 4-byte read, not a whole-file read. The version
+    is recorded only after the shared contract has verified the engine end to end.
+    """
     candidates = [Path("/opt/google/chrome/chrome"), Path("/usr/bin/google-chrome-stable")]
     for path in candidates:
-        if path.is_file() and path.read_bytes()[:4] == b"\x7fELF":
-            resolved = path.resolve()
-            if resolved.as_posix().startswith(("/opt/", "/usr/")) and resolved.is_file():
-                version = run([str(resolved), "--version"]).stdout.strip()
-                if "Google Chrome" in version:
-                    return resolved
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        # Bounded magic read: exactly four bytes, never the whole ELF just to compare them.
+        if stat.S_ISREG(st.st_mode) and st.st_size >= 4:
+            with path.open("rb") as stream:
+                if stream.read(4) == b"\x7fELF":
+                    return path
     raise SystemExit("no packaged official Chrome ELF on this runner")
+
+
+def _trusted_component(st: os.stat_result | None, kind: int) -> bool:
+    """One lstat result is a root-owned, non-symlink, non-group/other-writable node of `kind`."""
+    return bool(st is not None and stat.S_ISLNK(st.st_mode) is False and stat.S_IFMT(st.st_mode) == kind
+                and st.st_uid == 0 and not (st.st_mode & 0o022))
+
+
+def _engine_trusted(path: Path) -> bool:
+    """True only when the engine binary AND every parent component are root-owned, non-symlink
+    and not group/other-writable (the binary additionally regular and executable) — the simple
+    provenance precheck before the shared product trust checks that follow; the full contract
+    (layout, digest, identity) is still enforced by the pinned observer bytes."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not (_trusted_component(st, stat.S_IFREG) and st.st_mode & 0o111):
+        return False
+    walk = path.parent
+    while walk != walk.parent:
+        try:
+            pst = os.lstat(walk)
+        except OSError:
+            return False
+        if not _trusted_component(pst, stat.S_IFDIR):
+            return False
+        walk = walk.parent
+    return True
+
+
+def _sudo() -> list[str]:
+    return [] if os.geteuid() == 0 else ["sudo"]
+
+
+def provision_engine() -> tuple[Path, dict[str, str]]:
+    """Delegate engine provisioning to the CI-only helper `scripts/ci/f12_provision_chrome.py`.
+
+    The GHA stock image preinstalls Chrome with an untrusted mode, which the shared product
+    trust checks correctly reject (`engine_writable`); the bytes of an initially writable host
+    binary are never trusted and never chmod'd into trust. On this disposable hosted job only,
+    the small helper downloads one fresh authenticated official package through a private apt
+    source list, reinstalls it and verifies the installed engine bytes against the package's
+    own engine member digest — every check unprivileged and fail-closed. This helper stays
+    thin: it neither duplicates the product path verifier nor trusts apt policy from
+    unrelated repositories; the helper's own narrow tests pin that contract.
+    """
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        raise SystemExit("engine_provisioning_refused: installing Chrome is only for a disposable "
+                         "GitHub-hosted job; a workstation engine must be pinned by its operator")
+    proc = run([sys.executable, str(ROOT / "scripts/ci/f12_provision_chrome.py")], timeout=1200)
+    if proc.returncode != 0:
+        raise SystemExit("engine_provisioning_failed: the CI-only official Chrome provisioning "
+                         "helper failed; refusing to trust any preinstalled engine bytes")
+    metadata: dict[str, str] = {}
+    for line in (proc.stdout or "").splitlines():
+        if line.startswith('{"step": "engine-installed"'):
+            payload = json.loads(line)
+            metadata = {k: str(v) for k, v in payload.items() if k != "step"}
+            break
+    if not metadata:
+        raise SystemExit("engine_provisioning_failed: the provisioning helper reported no "
+                         "verified installed engine")
+    return ENGINE_PATH, metadata
 
 
 def write_pin(path: Path, digest: str) -> None:
@@ -160,9 +255,24 @@ def main() -> int:
     env = sanitize()
     work = Path(tempfile.mkdtemp(prefix="f12-qual-"))
     chrome = engine()
+    engine_metadata: dict[str, str] = {}
+    if not _engine_trusted(chrome):
+        # The measured GHA stock image defect: the preinstalled Chrome binary is writable, which
+        # the shared product trust checks correctly reject (`engine_writable`). An untrusted
+        # candidate is never executed, not even for `--version`: on this disposable hosted job
+        # only, a freshly authenticated official package replaces it; on any other host this is
+        # a fail-closed typed error (no workstation change, no chmod-into-trust of host bytes).
+        note("engine-preinstalled-untrusted", path=str(chrome))
+        chrome, engine_metadata = provision_engine()
+    if not _engine_trusted(chrome):
+        note("engine-still-untrusted", path=str(chrome))
+        return 1
     digest = _sha(chrome)
-    note("engine", path=str(chrome), sha256=digest, version=run([str(chrome), "--version"]).stdout.strip())
     write_pin(chrome, digest)
+    # Only now that the engine is trusted (root-owned, non-writable, verified parents) may it be
+    # executed to record its actual version; the pinned contract verifies the digest again.
+    version = run([str(chrome), "--version"], timeout=60).stdout.strip()
+    note("engine", path=str(chrome), sha256=digest, version=version, **engine_metadata)
 
     # A standalone bundle install with its own authority (the qualification never touches the checkout).
     # The pack refusal is never swallowed: a non-zero exit prints the typed refusal JSON so the
@@ -193,28 +303,37 @@ def main() -> int:
         sign(authority, key, spec_path)
         proc = run(lcb + ["--repo", str(subject), "project", "check", "--spec", str(spec_path), "--ref", "HEAD"],
                    env=env)
-        try:
-            payload = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip() else {}
-        except ValueError:
-            payload = {}
-        return proc.returncode, payload
+        # One real JSON document exactly as the CLI emitted it (json_emit writes one compact line;
+        # no --pretty is used here). A missing or ill-typed receipt is None — never a guessed {} —
+        # so every status assertion on it fails closed.
+        return proc.returncode, _receipt(proc)
 
     # 2. Positive: the real engine's observation equals the authored ground truth, green.
     rc, payload = check_spec(GROUND_TRUTH)
-    note("positive", rc=rc, status=payload.get("status"))
-    if rc != 0 or payload.get("status") != "green":
+    note("positive", rc=rc, status=payload.get("status") if payload else None)
+    if rc != 0 or payload is None or payload.get("status") != "green":
         note("positive-failed", payload=payload)
         stage = engine_stage(install)
         note("engine-diagnostic", **stage,
              child_render="unverified" if stage["stage"] == "ok" else "not-reached")
         return 1
 
-    # 3. Negative: a deliberately wrong expected DOM through the SAME project comparator.
-    wrong = {**GROUND_TRUTH, "title": "Ordinary Wrong Title"}
-    rc, payload = check_spec(wrong)
-    note("negative", rc=rc, status=payload.get("status"))
-    if rc == 0 or payload.get("status") == "green":
-        note("negative-did-not-fail", payload=payload)
+    # 3. Negative controls: deliberately wrong expectations through the SAME project comparator.
+    # 3a. wrong title: the observation is real, the expectation is not.
+    wrong_title = {**GROUND_TRUTH, "title": "Ordinary Wrong Title"}
+    rc, payload = check_spec(wrong_title)
+    note("negative-wrong-title", rc=rc, status=payload.get("status") if payload else None)
+    if rc == 0 or payload is None or payload.get("status") == "green":
+        note("negative-wrong-title-did-not-fail", payload=payload)
+        return 1
+    # 3b. known-wrong DOM digest: the exact title and selector values are right, but the expected
+    # digest is a known-wrong constant, so the comparator must go red on the digest mismatch alone —
+    # this proves the digest comparison is a real check, not a decoration next to the values.
+    wrong_digest = {**GROUND_TRUTH, "digest": "f" * 64}
+    rc, payload = check_spec(wrong_digest)
+    note("negative-wrong-digest", rc=rc, status=payload.get("status") if payload else None)
+    if rc == 0 or payload is None or payload.get("status") == "green":
+        note("negative-wrong-digest-did-not-fail", payload=payload)
         return 1
 
     # 4. Wrong-pin control: tamper the digest; the comparator must be typed unavailable.
@@ -222,15 +341,18 @@ def main() -> int:
     backup.write_text(Path(ENGINE_CONFIG).read_text())
     write_pin_text(json.dumps({"path": str(chrome), "sha256": "0" * 64}))
     rc, payload = check_spec(GROUND_TRUTH)
-    note("wrong-pin", rc=rc, status=payload.get("status"), reason=payload.get("reason"))
-    if payload.get("reason") != "engine_unavailable" or payload.get("status") != "infrastructure_error":
+    note("wrong-pin", rc=rc, status=payload.get("status") if payload else None,
+         reason=payload.get("reason") if payload else None)
+    if (payload is None or payload.get("reason") != "engine_unavailable"
+            or payload.get("status") != "infrastructure_error"):
         note("wrong-pin-not-typed-unavailable", payload=payload)
         note("engine-diagnostic", **engine_stage(install), child_render="not-reached")
         return 1
     write_pin_text(backup.read_text())
 
-    # 5. Public project route: spec-check, init (typed red-baseline refusal), check green,
-    #    and the generated public test passing on the real engine.
+    # 5. Public project route: spec-check, an approved `project init` publishing the red baseline on the
+    #    authored benign fixture, a green `project check` after the fixture entrypoint replaces the stub,
+    #    and the genuinely generated public test passing on the real engine.
     spec_path = work / "spec.json"  # already signed with the ground truth
     proc = run(lcb + ["--repo", str(subject), "project", "spec-check", "--spec", str(spec_path),
                       "--require-approval", "--pretty"], env=env)
@@ -241,38 +363,58 @@ def main() -> int:
 
     target = work / "init-target"
     target.mkdir()
-    proc = run(lcb + ["--repo", str(target), "project", "init", "--spec", str(spec_path)], env=env)
-    note("init", rc=proc.returncode)
-    if proc.returncode != 3 or "invalid_red_baseline" not in (proc.stdout or ""):
-        note("init-not-typed-red-baseline", out=proc.stdout[-2000:], err=proc.stderr[-2000:])
+    proc = run(lcb + ["--repo", str(target), "project", "init", "--spec", str(spec_path), "--pretty"], env=env)
+    # `project init --pretty` emits one multi-line indented JSON document (json_emit, indent=2):
+    # the receipt is the WHOLE stdout parsed as exactly one JSON value, never a last-line loads
+    # (which would misread the indented output) and never a guessed default on a parse error.
+    payload = _receipt(proc)
+    note("init", rc=proc.returncode, status=payload.get("status") if payload else None,
+         initialized=payload.get("initialized") if payload else None)
+    # The documented contract of a successful initialization (docs/drafts/phase9/unit-u4.md): a nonzero
+    # exit 3 with `initialized=true` and `status=red` — the stub entrypoint observes red, never green.
+    if (proc.returncode != 3 or payload is None or payload.get("initialized") is not True
+            or payload.get("status") != "red"):
+        note("init-did-not-publish-a-red-baseline", out=proc.stdout[-2000:], err=proc.stderr[-2000:])
+        return 1
+    generated = target / "tests" / "test_wave_first.py"
+    if not generated.is_file():
+        note("init-missing-generated-test", target=str(generated))
         return 1
 
-    proc = run(lcb + ["--repo", str(subject), "project", "check", "--spec", str(spec_path), "--ref", "HEAD"],
+    # Change ONLY the target app entrypoint from the generated stub to the exact authored fixture, commit
+    # with a local test identity, and let the real packed product comparator go green on the result.
+    try:
+        contract = json.loads((target / "project" / "contract.json").read_text())
+        entry = target / contract["spec"]["entrypoint"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        note("init-contract-unreadable", error=str(exc))
+        return 1
+    if not entry.is_file():
+        note("init-contract-entrypoint-missing", entry=str(entry))
+        return 1
+    entry.write_text(PAGE)
+    genv = {**env, "GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+            "GIT_COMMITTER_NAME": "fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"}
+    gt = ["git", "-C", str(target)]
+    run([*gt, "add", "-A"], check=True, env=genv)
+    run([*gt, "commit", "-qm", "the authored benign static fixture (offline)"], check=True, env=genv)
+    proc = run(lcb + ["--repo", str(target), "project", "check", "--spec", str(spec_path), "--ref", "HEAD"],
                env=env)
-    green = "green" in (proc.stdout or "")
-    note("check", rc=proc.returncode, green=green)
-    if proc.returncode != 0 or not green:
+    checked = _receipt(proc)
+    note("check", rc=proc.returncode, status=checked.get("status") if checked else None)
+    if (proc.returncode != 0 or checked is None or checked.get("status") != "green"):
+        note("check-failed", out=proc.stdout[-2000:], err=proc.stderr[-2000:])
         return 1
 
-    # The seeded project files come from the generator itself (`project_seed.files`): `init` refused to
-    # publish them (the fixture is all-green), but the generated public test is exactly what `init`
-    # would have written.
-    seeded = work / "public"
-    seeded.mkdir()
-    from scripts.lib import project_spec as ps  # identical bytes to the packed install
-    specd = ps.read(spec_path, approved=False)[0]
-    from scripts.lib import project_seed
-    for rel, text in project_seed.files(specd, {"tag": "owner/browser-static", "id": "0" * 40,
-                                                "signer_fingerprint": "SHA256:x"}).items():
-        out = seeded / rel
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(text)
-    # The generated public test runs in the same namespace shape the product uses: the vendored driver
-    # expects the pinned engine at /engine/chrome and the page server at /serve.py, exactly as
-    # `project check` binds them (findings._bwrap_command plus the browser binds), never a patched copy.
-    proc = run_public_test(install, seeded, env)
-    note("public-test", rc=proc.returncode, ok="OK" in (proc.stdout or ""))
-    if proc.returncode != 0 or "OK" not in (proc.stdout or "") or "skipped" in (proc.stdout or "").lower():
+    # The generated public test runs as an ordinary unprivileged runner in its own engine sandbox, own
+    # temp home and no credentials (the sanitized env), on the disposable host's public route: the
+    # vendored driver resolves the public host engine path through the ONE shared engine contract
+    # (source "host"), the vendored serve.py serves the page over loopback, and the engine keeps its
+    # own process sandbox. Counts come from the runner's own structured result, so a skip, a failure or
+    # an error can never masquerade as a pass.
+    proc, counts = run_public_test(target)
+    note("public-test", rc=proc.returncode, **counts)
+    if not _verdict(proc, counts):
         note("public-test-failed", out=proc.stdout[-3000:], err=proc.stderr[-3000:])
         # The child-render stage: the staged engine checks all passed, so a public-test failure here
         # is a child render outcome (closed field only; the log above already carries the test output).
@@ -282,36 +424,30 @@ def main() -> int:
     return 0
 
 
+def _receipt(proc: subprocess.CompletedProcess) -> dict | None:
+    """The one JSON document a real lcb CLI wrote to stdout, or None when it is missing/ill-typed.
+
+    Every `json_emit` call (compact or --pretty, indent=2) writes exactly one JSON document followed
+    by one newline; `_run_rechecked` flushes that whole document before the process exits. So the
+    receipt is stdout parsed as exactly one JSON value — whole-document, not a last-line loads
+    (which cannot read the indented pretty form and would misread multi-record compact output).
+    Anything else (empty stdout, trailing data, a non-object, wrong types) is None, and every
+    caller's status assertion on it then fails closed: no guessed {}, no permissive default.
+    """
+    try:
+        value = json.loads(proc.stdout or "")
+    except ValueError:
+        return None
+    if not isinstance(value, dict):
+        return None
+    return value
+
+
 def write_pin_text(cfg: str) -> None:
     if os.geteuid() == 0:
         Path(ENGINE_CONFIG).write_text(cfg)
         return
     run(["sudo", "tee", ENGINE_CONFIG], input=cfg, check=True)
-
-
-def _resource_relative(resource: Path, root: Path) -> str:
-    """The resource's layout under /engine relative to the engine's own installation directory,
-    preserving its subdirectory structure (e.g. locales/en-US.pak), never a parent directory."""
-    return resource.relative_to(root).as_posix()
-
-
-def engine_resource_binds(install: Path) -> list[str]:
-    """The same named, individually trust-checked read-only resource allowlist `project check` binds
-    (project_cli.check), resolved through the pinned observer bytes of the packed install."""
-    sys.path.insert(0, str(install / "scripts"))
-    try:
-        from scripts.lib import project_cli
-    finally:
-        sys.path.pop(0)
-    contents = {"observer.py": (install / "profiles/browser-static-v1" / "observer.py").read_bytes(),
-                "engine_contract.py": (install / "profiles/browser-static-v1" / "engine_contract.py").read_bytes()}
-    engine = project_cli._browser_engine(contents)
-    if engine is None:
-        raise SystemExit("the pinned engine no longer verifies; public-test namespace cannot be built")
-    root = engine["path"].parent
-    return [arg for resource in engine["resources"]
-            for arg in ("--ro-bind", str(resource),
-                        f"/engine/{_resource_relative(resource, root)}")]
 
 
 def engine_stage(install: Path) -> dict[str, object]:
@@ -338,20 +474,98 @@ def engine_stage(install: Path) -> dict[str, object]:
     return {"stage": "ok", "reason": None}
 
 
-def run_public_test(install: Path, seeded: Path, env: dict[str, str]) -> subprocess.CompletedProcess:
-    """Run the generated public test in a namespace that carries ONLY the engine's trust-checked named
-    resource/helper files under /engine (no engine mount at /engine/chrome): the public driver must
-    resolve the public host path itself through the vendored shared engine contract, which is the
-    exact trust parity under test — the same code path the observer uses, not a patched copy."""
-    sys.path.insert(0, str(install / "scripts"))
-    try:
-        from scripts.lib import findings
-    finally:
-        sys.path.pop(0)
-    namespace = findings._bwrap_command(seeded)
-    namespace += [*engine_resource_binds(install), "--"]
-    return run([*namespace, "/usr/bin/python3", "-B", "-m", "unittest", "discover",
-                "-s", "tests", "-p", "test_wave_first.py", "-v"], cwd=str(seeded), env=env, timeout=600)
+def _subject_python() -> str:
+    """The absolute interpreter of this (already running, repo-supported 3.11+) qualifier.
+
+    The public test must run on the same supported Python the qualification itself runs on:
+    Ubuntu 22.04's stock system python3 is 3.10, which the repo does not support, so the absolute
+    path of sys.executable is used — never a PATH lookup, and never /usr/bin/python3, which on
+    Jammy is the unsupported stock interpreter. It must be an existing absolute executable file.
+    """
+    candidate = Path(sys.executable)
+    if not candidate.is_absolute() or not candidate.is_file() or not os.access(candidate, os.X_OK):
+        raise SystemExit(f"public-test runner unavailable: {candidate} is not an absolute executable")
+    return str(candidate)
+
+
+# The ONE shell string ever executed for the public test: a constant with no interpolation and no
+# Python repr in it. It only brings loopback up inside the fresh network-only namespace and then
+# `exec`s its positional arguments verbatim, so the subject command stays a real argv list passed
+# by the parent (paths with spaces, newlines or quotes are never re-parsed by a shell).
+NETNS_SCRIPT = "ip link set lo up; exec \"$@\""
+
+
+def run_public_test(seeded: Path) -> tuple[subprocess.CompletedProcess, dict]:
+    """Run the genuinely generated, unmodified public unittest on the normal public host path.
+
+    This is deliberately a different consumer interface from `project check` (which keeps its
+    unchanged product bwrap mount isolation): the public driver resolves the public host engine
+    path itself through the ONE shared engine contract (source "host") from `/etc/lcb`, so no
+    bwrap namespace, no widened mounts, no copied or simulated trust source and no ownership
+    spoofing are involved. The only isolation added is a private network-only namespace on this
+    disposable tester: `sudo unshare --net` runs ONE constant shell string — `ip link set lo up;
+    exec "$@"`, with the subject passed as real positional argv, never interpolated or repr'd into
+    the shell text — and setpriv drops to the verified original numeric nonroot UID/GID BEFORE any
+    subject Python, test or Chrome runs. The runner is the original unprivileged account with an
+    empty temporary HOME and a closed, credential-free `env -i` environment naming only the
+    required safe variables: HOME (the disposable temp home), PATH (/usr/bin:/bin) and LC_ALL
+    (C.UTF-8) — nothing else is carried, and no code on this route reads any other variable.
+    unittest's own structured TextTestRunner supplies the counts, so a skip, a failure or an
+    error can never masquerade as a pass.
+    """
+    if not (isinstance(ORIG_UID, int) and isinstance(ORIG_GID, int) and ORIG_UID > 0 and ORIG_GID > 0):
+        raise SystemExit("public-test runner unavailable: the qualification must run as a nonroot user")
+    home = Path(tempfile.mkdtemp(prefix="f12-public-home-"))
+    # The runner program is a single argv ELEMENT handed to the subject interpreter — never text
+    # interpolated or repr'd into a shell string (there is no shell between setpriv and Python).
+    # It runs the real unittest discovery and reports the runner's own structured counts on one
+    # receipt line, exiting nonzero unless at least one test ran and all of them passed, so the
+    # parent's verdict never has to guess from prose.
+    program = (
+        "import json, sys, unittest\n"
+        "suite = unittest.TestLoader().discover('tests', pattern='test_wave_*.py')\n"
+        "result = unittest.TextTestRunner(verbosity=2).run(suite)\n"
+        "print('F12COUNTS ' + json.dumps({'tests': result.testsRun, 'skipped': len(result.skipped),\n"
+        " 'failures': len(result.failures), 'errors': len(result.errors),\n"
+        " 'ok': int(result.wasSuccessful())}))\n"
+        "sys.exit(0 if result.wasSuccessful() and result.testsRun > 0 else 1)\n"
+    )
+    subject = ["/usr/bin/setpriv", f"--reuid={ORIG_UID}", f"--regid={ORIG_GID}", "--clear-groups",
+               "/usr/bin/env", "-i",
+               f"HOME={home}", "PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8",
+               _subject_python(), "-B", "-c", program]
+    # The outer command is a real argv list too: the constant NETNS_SCRIPT is the only shell text,
+    # and everything after `sh` is positional. The parent itself runs with a closed empty env.
+    unshare = ["/usr/bin/unshare", "--net", "/bin/sh", "-ec", NETNS_SCRIPT, "sh", *subject]
+    argv = (["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8", "HOME=/tmp", *unshare]
+            if os.geteuid() == 0 else ["sudo", *unshare])
+    proc = run(argv, cwd=str(seeded), env={}, timeout=1200)
+    return proc, _counts(proc)
+
+
+def _counts(proc: subprocess.CompletedProcess) -> dict:
+    """The structured counts from the runner's own result line; all -1 (never zero) when absent
+    or ill-typed, so a missing or malformed receipt can never look like a pass."""
+    counts = {"tests": -1, "skipped": -1, "failures": -1, "errors": -1, "ok": 0}
+    for line in (proc.stdout or "").splitlines():
+        if line.startswith("F12COUNTS "):
+            try:
+                found = json.loads(line.split(" ", 1)[1])
+            except ValueError:
+                break
+            if (isinstance(found, dict)
+                    and all(isinstance(found.get(k), int) for k in
+                            ("tests", "skipped", "failures", "errors", "ok"))):
+                counts = found
+            break
+    return counts
+
+
+def _verdict(proc: subprocess.CompletedProcess, counts: dict) -> bool:
+    """Accepted only with a zero exit and the runner's own counts: discovered tests > 0 and zero
+    skips, failures and errors — a synthetic skip or failed result is rejected."""
+    return (proc.returncode == 0 and counts.get("tests", 0) > 0
+            and not counts.get("skipped") and not counts.get("failures") and not counts.get("errors"))
 
 
 if __name__ == "__main__":
