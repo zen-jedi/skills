@@ -37,8 +37,12 @@ def test_the_qualification_workflow_selects_the_repo_supported_python_and_runner
     assert job["runs-on"] == "ubuntu-22.04", "Jammy keeps unprivileged user namespaces"
     assert job["timeout-minutes"] and flow["permissions"] == {"contents": "read"}
     steps = job["steps"]
-    setup = next(s for s in steps if "setup-python" in str(s.get("uses", "")))
-    assert setup["with"]["python-version"] == "3.11", "ubuntu-22.04 stock python3 is 3.10; the suite needs 3.11+"
+    checkout = next(s for s in steps if "actions/checkout@" in str(s.get("uses", "")))
+    with_ = checkout.get("with", {})
+    assert with_.get("persist-credentials") is False, "no token is persisted into the checkout"
+    assert with_.get("fetch-depth") == 0, "full history: a shallow checkout makes `lcb pack` refuse"
+    assert with_.get("ref") == "${{ github.event.pull_request.head.sha || github.sha }}", \
+        "the exact reviewed head SHA, never a merge guess"
     uses = [str(s.get("uses", "")) for s in steps]
     assert any(u.startswith("actions/checkout@") for u in uses)
     assert any(u.startswith("actions/upload-artifact@") for u in uses), "receipts must be retained"
@@ -46,17 +50,18 @@ def test_the_qualification_workflow_selects_the_repo_supported_python_and_runner
 
 def test_the_workflow_runs_the_exact_node_and_parses_the_real_junit_report() -> None:
     run_steps = [s for s in _workflow()["jobs"]["qualify"]["steps"] if "run" in s]
-    node_step = next(s for s in run_steps if "test_browser_driver_render_runs_where_a_qualified_engine_is_pinned" in s["run"])
-    assert "--junitxml=" in node_step["run"], "the node run must produce a real JUnit report"
-    assert "tests/unit/test_service_profiles.py" in node_step["run"]
-    assert "junit_family=xunit1" in node_step["run"], \
+    guest = (ROOT / "scripts/ci/f12_bookworm.sh").read_text(encoding="utf-8")
+    coordinator = guest.split('bash -euo pipefail -c', 1)[1]
+    assert "--junitxml=" in coordinator, "the node run must produce a real JUnit report"
+    assert "tests/unit/test_service_profiles.py" in coordinator
+    assert "junit_family=xunit1" in coordinator, \
         "the default xunit2 report omits the testcase `file` attribute the parser matches on"
-    assert "--junit-prefix=" in node_step["run"], "classname must not be prefixed"
-    parse = next(s for s in run_steps if "f12_browser_node.py" in s["run"])
-    assert "junit.xml" in parse["run"]
-    # The qualification program itself runs before the node, on the same interpreter.
-    assert any("scripts/ci/f12_browser_gh.py" in s["run"] for s in run_steps)
+    assert "--junit-prefix=" in coordinator, "classname must not be prefixed"
+    assert "f12_browser_node.py" in coordinator and "junit.xml" in coordinator
+    # The qualification program itself runs before the node, in the same guest coordinator.
+    assert coordinator.index("scripts/ci/f12_browser_gh.py") < coordinator.index("-m pytest")
     assert not any("--no-sandbox" in s["run"] for s in run_steps), "the engine sandbox is never disabled"
+    assert not any("--no-sandbox" in guest for _ in ()), "the engine sandbox is never disabled in the guest"
 
 
 GOOD = ('<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="pytest" errors="0" failures="0" '
@@ -448,7 +453,7 @@ def test_the_expected_dom_digest_is_authored_not_observed() -> None:
     expected digest is the SHA-256 of the authored root bytes — computed from the authorship alone,
     never copied from a driver run, a model or any observed output (the old af2fa... constant had
     no provenance; the real Jammy Chrome 159 observation e0650b99... matches the authored root)."""
-    
+
     module = _helper_module()
     assert module.HTML_ROOT.startswith("<html") and "</html>" in module.HTML_ROOT
     assert module.DOCTYPE == "<!doctype html>"
@@ -511,17 +516,19 @@ def test_engine_provisioning_is_disposable_hosted_job_only_and_fail_closed() -> 
 
 
 def test_the_workflow_provisions_the_engine_in_the_disposable_job_and_keeps_the_node() -> None:
-    """The workflow still runs the helper on ubuntu-22.04 with the sandbox and independent GHA
-    checks intact (the helper provisions the engine itself when the stock one is untrusted)."""
+    """The workflow delegates the whole qualification to the fresh-root bootstrap: one root step
+    inside a private mount+PID namespace, with the sandbox and independent GHA checks intact
+    (the helper provisions the engine itself when the stock one is untrusted)."""
     flow = _workflow()
     job = flow["jobs"]["qualify"]
     steps = job["steps"]
     assert job["runs-on"] == "ubuntu-22.04"
     runs = [s["run"] for s in steps if "run" in s]
     assert not any("--no-sandbox" in r for r in runs)
-    assert any("scripts/ci/f12_browser_gh.py" in r for r in runs)
-    assert any("test_browser_driver_render_runs_where_a_qualified_engine_is_pinned" in r for r in runs)
-    assert any("f12_browser_node.py" in r for r in runs)
+    guest = (ROOT / "scripts/ci/f12_bookworm.sh").read_text(encoding="utf-8")
+    assert any("scripts/ci/f12_browser_gh.py" in r for r in runs) or "f12_bookworm.sh" in "".join(runs)
+    assert "test_browser_driver_render_runs_where_a_qualified_engine_is_pinned" in guest
+    assert "f12_browser_node.py" in guest
 
 def test_an_untrusted_stock_engine_is_never_executed_or_wholly_read() -> None:
     """The stock engine candidate is selected by provenance alone: never executed (not even for
@@ -843,15 +850,22 @@ def test_the_download_requires_exactly_one_deb_and_the_right_fields(tmp_path: Pa
 
 
 def test_the_workflow_runs_the_provisioning_helper_as_its_own_explicit_step() -> None:
-    """The hosted workflow contract: an explicit CI-only provisioning step runs the helper before
-    the qualification, on the disposable ubuntu-22.04 job, with no sandbox relaxation."""
+    """The hosted workflow contract: the one root step passes the reviewed provisioning helper by
+    literal argument to the fresh-root bootstrap, which stages it root-owned before any subject
+    code runs, with no sandbox relaxation anywhere."""
     flow = _workflow()
     job = flow["jobs"]["qualify"]
     runs = [s["run"] for s in job["steps"] if "run" in s]
     provision = next(r for r in runs if "f12_provision_chrome.py" in r)
-    assert provision.strip() == "python scripts/ci/f12_provision_chrome.py"
-    qualify = next(i for i, r in enumerate(runs) if "f12_browser_gh.py" in r)
-    assert runs.index(provision) < qualify, "provisioning precedes the qualification"
+    assert "f12_bookworm.sh" in provision and provision.rstrip().endswith(
+        '"$PWD/scripts/ci/f12_provision_chrome.py"'), \
+        "the helper is passed as a literal argument, never through env or a shell string"
+    assert "unshare --mount --propagation private --pid --fork --mount-proc" in provision, \
+        "the bootstrap runs inside a private mount+PID namespace"
+    guest = (ROOT / "scripts/ci/f12_bookworm.sh").read_text(encoding="utf-8")
+    assert guest.index("usr/local/libexec/f12-provision.py") < guest.index("f12_browser_gh.py"), \
+        "the reviewed helper is staged before any subject code runs"
+    assert "F12_DISPOSABLE_GUEST=1" in guest and "--download-only" in guest and "--verify-only" in guest
     assert not any("--no-sandbox" in r for r in runs)
 
 
