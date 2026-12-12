@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import stat
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -41,10 +42,19 @@ def _fake_ruff(path: Path, version: str, product: str = "ruff") -> Path:
 
 
 def _with_path_ruff(repo: Path, exe: Path | None):
+    # Patches the real shutil.which (the loaded hook shares it), so every patch is undone after each test.
     mod = _load(repo)
-    monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(mod.shutil, "which", lambda name: str(exe) if exe else None)
+    patcher = mock.patch.object(mod.shutil, "which", lambda name: str(exe) if exe else None)
+    patcher.start()
+    _WHICH_PATCHES.append(patcher)
     return mod
+
+
+@pytest.fixture(autouse=True)
+def _undo_which_patches():
+    yield
+    while _WHICH_PATCHES:
+        _WHICH_PATCHES.pop().stop()
 
 
 def _resolve(repo: Path) -> object:
@@ -58,6 +68,7 @@ def _blocks(repo: Path, method: str = "_resolve_ruff") -> None:
 
 
 REQS = f"pytest>=8\nruff=={PIN}\n"
+_WHICH_PATCHES: list = []
 
 
 def test_repo_venv_ruff_is_preferred(tmp_path: Path) -> None:
@@ -119,6 +130,18 @@ def test_requirements_dev_pin_parsing(tmp_path: Path, reqs: str, ok: bool) -> No
         assert _load(repo)._ruff_pin() == PIN
     else:
         _blocks(repo, "_ruff_pin")
+
+
+def test_an_existing_requirements_dir_instead_of_the_file_blocks(tmp_path: Path) -> None:
+    repo = _tree(tmp_path, None)
+    (repo / "requirements-dev.txt").mkdir()  # exists, but reads as a directory (OSError), not missing
+    _blocks(repo, "_ruff_pin")
+
+
+def test_invalid_utf8_requirements_dev_blocks(tmp_path: Path) -> None:
+    repo = _tree(tmp_path, None)
+    (repo / "requirements-dev.txt").write_bytes(b"ruff==\xff\xfe\x00bad\n")  # exists, not UTF-8
+    _blocks(repo, "_ruff_pin")
 
 
 def test_pre_p0u1_tree_without_requirements_accepts_any_ruff(tmp_path: Path) -> None:

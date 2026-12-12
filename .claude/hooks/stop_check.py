@@ -72,8 +72,13 @@ def _ruff_pin() -> str | None:
     """The exact `ruff==` pin from requirements-dev.txt; None only when the file is absent."""
     try:
         text = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
-    except OSError:
+    except FileNotFoundError:
         return None  # pre-P0.U1 tree: no requirements-dev.txt, any PATH ruff was accepted
+    except (OSError, UnicodeError) as exc:
+        # The file exists (an unreadable permissions problem, a directory in its place, invalid UTF-8), so
+        # this is not the historical tree: fail closed instead of silently linting with an unknown tool.
+        block("requirements-dev.txt exists but cannot be read as UTF-8 text.",
+              f"{exc}. Fix its permissions or restore it with `git checkout HEAD -- requirements-dev.txt`.")
     pins: list[str] = []
     for raw in text.splitlines():
         line = raw.split("#", 1)[0].strip()

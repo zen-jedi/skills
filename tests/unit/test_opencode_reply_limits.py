@@ -1,8 +1,9 @@
 """TD-13 (docs/FOLLOWUPS.md, the bba4943 debt): OpenCode reply metadata the run journal could never save is
 refused where the reply is read (`opencode.observe`, P7.U4's path), as `invalid_opencode_response` with a blocked
 attempt, instead of surfacing as `unsavable_run_state` at every later save. The limits are the checkpoint's own
-(`schema_check.load_json`): finite doubles, signed 64-bit integers, at most 64 levels of arrays and objects, UTF-8
-text. Loopback networking only: phase 6's fake OpenCode server."""
+(`schema_check.load_json`): finite doubles, signed 64-bit integers, UTF-8 text, and nesting counted from the
+reply's deepest published position (the journal wraps each reply field in its containers; the completed record
+is the deepest), not in isolation. Loopback networking only: phase 6's fake OpenCode server."""
 
 from __future__ import annotations
 
@@ -84,13 +85,54 @@ def test_an_ordinary_reply_fits_the_run_contract_and_is_returned_unchanged() -> 
     ('{"input": NaN}', "holds NaN, which is not JSON"),
     ('{"input": 9223372036854775808}', "holds an integer outside the signed 64-bit range"),
     ('{"meta": ' + "[" * 63 + '"leaf"' + "]" * 63 + "}", "nests arrays and objects more than 64 deep"),
-], ids=["beyond-a-double", "not-a-number", "beyond-int64", "too-deep"])
+], ids=["beyond-a-double", "not-a-number", "beyond-int64", "too-deep-in-itself"])
 def test_a_reply_the_journal_could_never_save_is_refused_where_it_is_read(tokens: str, problem: str) -> None:
     host = _host(_answered_body(tokens))
     with pytest.raises(opencode.HostError) as exc:
         host.observe(ATTEMPT)
     assert exc.value.transient is False and str(exc.value) == REASON, exc.value
     assert exc.value.error == _refusal(problem), exc.value.error
+
+
+# Nesting against the reply's published positions: the journal wraps each reply field in its containers (root,
+# `claim`/`completed`, the task, `attempts`, the attempt), so the completed record is the deepest position.
+@pytest.mark.parametrize("levels", [57, 58], ids=["63-at-the-deepest-position", "64-at-the-deepest-position"])
+def test_a_reply_that_fits_the_deepest_journal_position_is_kept(levels: int) -> None:
+    """`tokens` nested 57 or 58 levels sit at 63 and 64 in the completed record; both are legal and the reply is
+    returned unchanged, so the exact boundary (both int64 ends inside) survives."""
+    sent = {"meta": _nested(levels), "low": -(2**63), "high": 2**63 - 1}
+    status, data = _host(_answered_body(json.dumps(sent))).observe(ATTEMPT)
+    assert status == "answered" and data["tokens"] == sent, data
+
+
+@pytest.mark.parametrize(("levels", "position"), [(59, "completed"), (60, "active")],
+                         ids=["65-once-completed", "65-already-in-the-claim"])
+def test_a_reply_too_deep_for_its_deepest_position_is_refused_where_it_is_read(levels: int, position: str) -> None:
+    """`tokens` nested 59 levels fit the active claim (64) but need 65 once completed; 60 does not even fit the
+    claim. Both are refused at observation with the depth problem, before anything is saved or verified."""
+    sent = {"meta": _nested(levels)}
+    with pytest.raises(opencode.HostError) as exc:
+        _host(_answered_body(json.dumps(sent))).observe(ATTEMPT)
+    assert str(exc.value) == REASON and exc.value.error == _refusal(schema_check.DEPTH_ERROR), exc.value.error
+
+
+def _nested(levels: int) -> Any:
+    value: Any = "leaf"
+    for _ in range(levels):
+        value = [value]
+    return value
+
+
+def test_a_reply_whose_encoding_itself_recurses_too_deeply_is_refused_uniformly() -> None:
+    """`json.dumps` of a legal host response can hit the interpreter recursion limit before any check runs; the
+    refusal is the same typed one, not a crash."""
+    tokens: Any = "leaf"
+    for _ in range(20000):
+        tokens = [tokens]
+    with pytest.raises(opencode.HostError) as exc:
+        _host(_answered_body(json.dumps(tokens))).observe(ATTEMPT)
+    assert str(exc.value) == REASON, exc.value
+    assert exc.value.error == _refusal(schema_check.DEPTH_ERROR), exc.value.error
 
 
 def test_a_failed_turn_with_unsavable_error_metadata_is_refused_too() -> None:

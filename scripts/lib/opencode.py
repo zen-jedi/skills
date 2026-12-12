@@ -139,20 +139,23 @@ class OpenCode:
             data = {"text": text, "reply_id": reply["id"], "tokens": reply.get("tokens")}
         # Validate the journal fields together, including strings nested in tokens or an error: the reply
         # must be UTF-8 text and fit the portable limits of every checkpoint (`schema_check.load_json`, the
-        # reader `run._save` reads its own bytes back through), or no journal could ever hold it.
+        # reader `run._save` reads its own bytes back through), or no journal could ever hold it. The journal
+        # wraps the reply's fields in containers, so the reply's own depth is not the checkpoint's: they are
+        # decoded once with `initial_depth` at the deepest position lcb publishes them at (`JOURNAL_WRAP_DEPTH`,
+        # the completed attempt), which refuses exactly what no checkpoint could hold.
         try:
             encoded = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        except RecursionError as exc:
+            detail = (f"The OpenCode reply {schema_check.DEPTH_ERROR}, so the run journal cannot save it; "
+                      "lcb neither saves nor verifies it.")
+            raise HostError("invalid_opencode_response", error=detail) from exc
         except UnicodeEncodeError as exc:
             point = ord(exc.object[exc.start])
             detail = (f"The OpenCode reply contains a lone surrogate (U+{point:04X}), so it is not UTF-8 text; "
                       "lcb neither saves nor verifies it.")
             raise HostError("invalid_opencode_response", error=detail) from exc
         try:
-            schema_check.load_json(encoded)
-        except RecursionError as exc:
-            detail = (f"The OpenCode reply {schema_check.DEPTH_ERROR}, so the run journal cannot save it; "
-                      "lcb neither saves nor verifies it.")
-            raise HostError("invalid_opencode_response", error=detail) from exc
+            schema_check.load_json(encoded, initial_depth=schema_check.JOURNAL_WRAP_DEPTH)
         except ValueError as exc:
             detail = (f"The OpenCode reply {exc}, so the run journal cannot save it; "
                       "lcb neither saves nor verifies it.")
