@@ -1667,8 +1667,11 @@ class FakeEngine:
             self.server.server_close()
 
 
-def _browser_driver_copy(tmp_path: Path, engine: str | None = "FAKE") -> Path:
-    """The pinned driver with ENGINE pointed at a stand-in, exactly as the observer's ro-bind would."""
+def _browser_driver_copy(tmp_path: Path, engine: str | None = "FAKE", serve: bool = True) -> Path:
+    """The pinned driver with ENGINE pointed at a stand-in, exactly as the observer's ro-bind would,
+    vendored as the public test does: the shared engine contract AND the pinned page server ride
+    next to the driver copy, so a render genuinely launches the engine instead of refusing on a
+    missing server (a missing `serve` models the incomplete fixture, not the driver)."""
     text = BROWSER_DRIVER.read_text(encoding="utf-8")
     if engine == "FAKE":
         # Point ENGINE at a script that stays alive and lets the fake DevTools endpoint answer.
@@ -1682,6 +1685,8 @@ def _browser_driver_copy(tmp_path: Path, engine: str | None = "FAKE") -> Path:
     copy = tmp_path / "browser-driver.py"
     copy.write_text(text, encoding="utf-8")
     (tmp_path / "engine_contract.py").write_bytes(BROWSER_CONTRACT.read_bytes())
+    if serve:
+        (tmp_path / "lcb_profile_serve.py").write_bytes(BROWSER_SERVE.read_bytes())
     return copy
 
 
@@ -1965,16 +1970,22 @@ def test_browser_driver_devtools_adapter_sees_a_changed_dom(tmp_path: Path) -> N
 
 
 def test_browser_driver_render_needs_a_real_engine_or_reports_it_red(tmp_path: Path) -> None:
-    """Full render() with an engine that exits at once is a red value, never exit 5 and never a fake success."""
+    """Full render() with an engine that exits at once is a red value, never exit 5 and never a fake
+    success. With the complete public fixture (driver, contract and the pinned serve.py it looks for
+    next to itself), the render genuinely launches the engine; with the server missing the same red
+    value is reported before any launch (the old incomplete fixture's shape)."""
     dead = tmp_path / "dead-engine"
     dead.write_text("#!/bin/sh\nexit 1\n")
     dead.chmod(0o755)
-    driver = _browser_driver_copy(tmp_path, engine=str(dead))
     entry = tmp_path / "page.html"
     entry.write_text("<html></html>", encoding="utf-8")
-    out = _drive(driver, entry, "observe", "#a", cwd=tmp_path)
-    assert out.returncode == 0
-    assert json.loads(out.stdout) == {"loaded": False, "reason": "engine_exited"}
+    for serve in (True, False):
+        target = tmp_path / ("state" if serve else "state-noserver")
+        target.mkdir()
+        driver = _browser_driver_copy(target, engine=str(dead), serve=serve)
+        out = _drive(driver, entry, "observe", "#a", cwd=target)
+        assert out.returncode == 0
+        assert json.loads(out.stdout) == {"loaded": False, "reason": "engine_exited"}
 
 
 def _engine_spec_or_skip(observer) -> dict:
@@ -1986,21 +1997,24 @@ def _engine_spec_or_skip(observer) -> dict:
 
 
 def test_browser_driver_render_runs_where_a_qualified_engine_is_pinned(tmp_path: Path) -> None:
-    """Native-QA hook: with the trusted engine config present, the full render runs against the real engine.
-    On a host without one (this isolated backend) the case skips with the exact prerequisite."""
+    """Native-QA hook: with the trusted engine config present, the full render runs against the real
+    engine through the immutable canonical driver itself (never a rewritten copy), with its adjacent
+    production serve.py and engine_contract.py and a genuine temporary working directory. On a host
+    without a trusted pin the case skips with the exact prerequisite."""
     if not ENGINE_CONFIG.is_file():
         pytest.skip("browser-static-v1 needs /etc/lcb/browser-engine.json pinning a verified "
                     "Chromium-family engine; run where the deployment pins one")
     loaded = importlib.util.spec_from_file_location("browser_observer_native", BROWSER_OBSERVER)
     observer = importlib.util.module_from_spec(loaded)
     loaded.loader.exec_module(observer)
-    spec = _engine_spec_or_skip(observer)
-    driver = _browser_driver_copy(tmp_path, engine=str(spec["path"]))
+    _engine_spec_or_skip(observer)  # skip (or prove) the trusted pin; the driver resolves it itself
+    state = tmp_path / "step-state"
+    state.mkdir()
     entry = tmp_path / "page.html"
     entry.write_text("<html><head><title>T</title></head><body><h1 id=a>Hi</h1>"
                      "<script>document.getElementById('a').textContent='JS ran';</script></body></html>",
                      encoding="utf-8")
-    out = _drive(driver, entry, "observe", "#a", cwd=tmp_path)
+    out = _drive(BROWSER_DRIVER, entry, "observe", "#a", cwd=state)
     assert out.returncode == 0, out.stderr[:400]
     value = json.loads(out.stdout)
     assert "loaded" not in value, value
