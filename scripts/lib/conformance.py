@@ -741,12 +741,12 @@ def _handle_adjudicate(args: argparse.Namespace) -> int:
     return exit_code
 
 
-def register_subparsers(subparsers: Any) -> None:
-    """Register the `conformance` subcommand family (record, show, preregister, adjudicate)."""
-    parser = subparsers.add_parser(
-        "conformance",
-        help="Record and qualify per-cell distribution conformance and preregistered measurement evidence",
-    )
+def register_subparsers(parser: Any) -> None:
+    """Attach the `conformance` child commands (record, show, preregister, adjudicate).
+
+    The top-level `conformance` parser is registered by the CLI registrar (see
+    `lib/review.py`) so `scripts/lcb.py` keeps its canonical module loop.
+    """
     sub = parser.add_subparsers(dest="operation", metavar="{record,show,preregister,adjudicate}")
 
     record = sub.add_parser("record", help="Bind one factual per-cell row to the exact revision and supplied files")
