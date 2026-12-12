@@ -630,8 +630,9 @@ def test_refusal_names_the_verification_cmd_way_out_only_for_a_non_python_lock(t
 
 
 def test_guard_refusal_for_a_locked_ruby_spec_names_the_verification_cmd_way_out(tmp_path: Path, run_lcb) -> None:
-    """End to end under `spec/**`: no pytest receipt covers the spec, the refusal says to re-triage with
-    `--verification-cmd` on a clean tree, and doing so (a pytest command stands in for rspec) lets guard pass."""
+    """End to end under `spec/**`: no pytest receipt covers the spec, the refusal (F9: a scope cannot gain
+    `--verification-cmd`) says to release the scope on a clean tree and triage again, and doing so (a pytest
+    command stands in for rspec) lets guard pass."""
     repo = init_git_repo(tmp_path / "repo", files=POLYGLOT_FILES)
     triage = ["--repo", str(repo), "triage", "--targets", "src/app.py", "--allowed-paths", "src/**",
               "--locked-tests", "spec/**"]
@@ -641,9 +642,11 @@ def test_guard_refusal_for_a_locked_ruby_spec_names_the_verification_cmd_way_out
     cmd = [*PYTEST, "tests"]
     message = _refusal(_verify_then_guard(repo, run_lcb, cmd))
     assert "['spec/models/user_spec.rb']" in message and "spec/fixtures/users.yml" not in message, message
-    assert "re-triage with `--verification-cmd" in message and "commit or stash" in message, message
-    assert "including untracked files (`git stash -u`)" in message, message
+    assert "release the scope" in message and "--verification-cmd" in message, message
+    assert "commit or stash" in message and "including untracked files (`git stash -u`)" in message, message
     git_run(repo, "stash", "-q")
+    res = run_lcb(*["--repo", str(repo), "scope", "release"])
+    assert res.returncode == 0, res.stdout + res.stderr
     res = run_lcb(*triage, "--verification-cmd", shlex.join(cmd))
     assert res.returncode == 0, res.stdout + res.stderr
     git_run(repo, "stash", "pop", "-q")

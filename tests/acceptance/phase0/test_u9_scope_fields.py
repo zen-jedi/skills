@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import p0_helpers as h
+import pytest
 
 SCOPE = Path(".lcb") / "scope.json"
 OTHER_CMD = f"{h.PYTEST_CMD}/test_app.py"
@@ -90,3 +91,41 @@ def test_lock_tests_cannot_move_base_past_an_edit_of_a_locked_file(tmp_path: Pat
     assert rc == 3, out
     assert out.get("code") == "scope_widening_blocked", out
     assert (repo / SCOPE).read_bytes() == before
+
+
+# --- F9: verification_cmd is fixed for an active scope's lifetime, null mode included ----------------------
+
+
+@pytest.mark.parametrize("policy", [True, False], ids=["policy", "no_policy"])
+def test_retriage_cannot_set_a_command_where_there_was_none(tmp_path: Path, policy: bool) -> None:
+    """F9: the scope is created by a real initial triage with no verification_cmd (null mode); a writing
+    re-triage supplying a newly otherwise-valid benign runner is refused with exit 3
+    scope_widening_blocked and leaves the scope file and its git-dir record byte-identical. After a clean
+    normal release, a new triage with that runner passes. The policy case uses the policy-allowed
+    PYTEST_CMD (recorded, since a policy is committed); the policy-free case uses the same command."""
+    repo = h.make_repo(tmp_path, with_policy=h.policy() if policy else None)
+    rc, out = h.lcb(repo, "triage", "--targets", "src/app.py", "--allowed-paths", "src/**", "tests/**")
+    assert rc == 0, out
+    assert h.read_scope(repo)["verification_cmd"] is None, out
+    before = (repo / SCOPE).read_bytes()
+    record = repo / ".git" / "lcb" / "scope.json"
+    record_before = record.read_bytes() if policy else None
+    rc, out = h.lcb(
+        repo, "triage", "--targets", "src/app.py", "--allowed-paths", "src/**", "tests/**",
+        "--verification-cmd", h.PYTEST_CMD,
+    )
+    assert (rc, out.get("code")) == (3, "scope_widening_blocked"), (policy, out)
+    assert (repo / SCOPE).read_bytes() == before, "a refused re-triage must not rewrite the scope"
+    if policy:
+        assert record_before == before, "the record must mirror the scope"
+        assert record.read_bytes() == record_before, "record rewritten"
+    else:
+        assert not record.is_file(), "no mirror may exist without a policy"
+    rc, out = h.lcb(repo, "scope", "release")
+    assert rc == 0, out
+    rc, out = h.lcb(
+        repo, "triage", "--targets", "src/app.py", "--allowed-paths", "src/**", "tests/**",
+        "--verification-cmd", h.PYTEST_CMD,
+    )
+    assert rc == 0, out
+    assert h.read_scope(repo)["verification_cmd"] == h.PYTEST_CMD, out

@@ -8,6 +8,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from conftest import git_run, init_git_repo
 from lib.git_ops import EXIT_OK, EXIT_POLICY_FAIL, head_sha
 
@@ -81,12 +83,50 @@ def test_adding_locked_paths_and_lowering_cap_are_allowed(tmp_path: Path, run_lc
     assert scope["max_nontest_files"] == 4
 
 
-def test_setting_a_command_where_there_was_none_is_allowed(tmp_path: Path, run_lcb: Runner) -> None:
+@pytest.mark.parametrize("policy", [True, False], ids=["policy", "no_policy"])
+@pytest.mark.parametrize("prior", [None, "", "   \n"], ids=["null", "empty", "blank"])
+def test_setting_a_command_where_there_was_none_is_refused(
+    tmp_path: Path, run_lcb: Runner, prior: Any, policy: bool
+) -> None:
+    """F9: a missing or blank effective command is the null mode; an active scope cannot leave it, with
+    or without a policy (the no-policy case uses `python -m pytest`, the policy case the allowed `pytest`)."""
+    repo = _repo(tmp_path, policy=policy)
+    _write_scope(repo, verification_cmd=prior)
+    before = (repo / SCOPE).read_bytes()
+    cmd = "pytest" if policy else "python -m pytest"
+    rc, out = _retriage(run_lcb, repo, "--verification-cmd", cmd)
+    assert (rc, out.get("code")) == (EXIT_POLICY_FAIL, "scope_widening_blocked"), (prior, policy, out)
+    assert any("changes verification_cmd from None" in str(x) for x in out["details"]["loosened"]), out
+    assert (repo / SCOPE).read_bytes() == before, "a refused re-triage must not rewrite the scope"
+
+
+def test_omitted_command_keeps_the_null_mode(tmp_path: Path, run_lcb: Runner) -> None:
     repo = _repo(tmp_path)
     _write_scope(repo, verification_cmd=None)
+    rc, out = _retriage(run_lcb, repo)
+    assert rc == EXIT_OK, out
+    assert _scope(repo)["verification_cmd"] is None
+
+
+def test_after_a_clean_release_any_policy_permitted_command_may_be_set(tmp_path: Path, run_lcb: Runner) -> None:
+    """F9: release-then-set is the way out; the new scope is initial setup again."""
+    repo = _repo(tmp_path)
+    _write_scope(repo, verification_cmd=None)
+    rc, out = _lcb(run_lcb, repo, "scope", "release")
+    assert rc == EXIT_OK, out
     rc, out = _retriage(run_lcb, repo, "--verification-cmd", "pytest -q")
     assert rc == EXIT_OK, out
     assert _scope(repo)["verification_cmd"] == "pytest -q"
+
+
+def test_stopped_scope_still_needs_an_approval_to_set_a_command(tmp_path: Path, run_lcb: Runner) -> None:
+    """F9 keeps the stopped lane's approval requirement: a set command cannot buy a lift without a signature."""
+    repo = _repo(tmp_path, policy=False)
+    _write_scope(repo, verification_cmd=None, lane="stop_for_human", allowed_paths=[])
+    before = (repo / SCOPE).read_bytes()
+    rc, out = _retriage(run_lcb, repo, "--verification-cmd", "pytest")
+    assert (rc, out.get("code")) == (EXIT_POLICY_FAIL, "scope_locked"), out
+    assert (repo / SCOPE).read_bytes() == before
 
 
 def test_cap_above_ten_counts_as_raising_a_cap_of_ten(tmp_path: Path, run_lcb: Runner) -> None:

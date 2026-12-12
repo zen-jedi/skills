@@ -219,7 +219,8 @@ def oracle_problem(root: Path, receipt: dict[str, Any], scope: dict[str, Any]) -
         return (
             f"Verification receipt executed no test lcb can count (tests_executed={executed!r}); under an active "
             "scope without verification_cmd the oracle must be a pytest or unittest run. Next: run `verify` with "
-            "the test command, or set it with `triage --verification-cmd`."
+            "the test command; a command cannot be set for the active scope, so release it on a clean tree "
+            "(`scope release`) and triage again with `--verification-cmd` if you need one."
         )
     ran = receipt.get("executed_test_files")
     try:
@@ -227,8 +228,9 @@ def oracle_problem(root: Path, receipt: dict[str, Any], scope: dict[str, Any]) -
     except PytestConfigError as exc:
         return (
             f"Cannot read the pytest configuration at the scope's base_ref or locked_tests_base_ref ({exc}), so "
-            "lcb cannot tell which locked files are test files (python_files). Next: a human fixes it in a reviewed "
-            "commit, or ends the scope and triages again with --verification-cmd."
+            "lcb cannot tell which locked files are test files (python_files). Next: a human fixes it in a "
+            "reviewed commit, or releases the scope on a clean tree (`scope release`) and triages again with "
+            "--verification-cmd."
         )
     missing = [rel for rel in required if not isinstance(ran, list) or rel not in ran]
     if not missing:
@@ -241,10 +243,10 @@ def oracle_problem(root: Path, receipt: dict[str, Any], scope: dict[str, Any]) -
     if not other:
         return problem + "run `verify` with a command that runs every locked test, without -k/--deselect/--ignore."
     return problem + (
-        f"{other} never appear in a receipt's executed_test_files (only pytest's .py files do), so re-triage "
-        "with `--verification-cmd '<the command that runs every locked test>'` (same targets and options, on a "
-        "clean tree: commit or stash the change including untracked files (`git stash -u`) first), then run "
-        "`verify` with that command."
+        f"{other} never appear in a receipt's executed_test_files (only pytest's .py files do), so release "
+        "the scope (commit or stash the change including untracked files (`git stash -u`) first, then "
+        "`scope release`) and triage again with `--verification-cmd '<the command that runs every locked "
+        "test>'` (same targets and options), then run `verify` with that command."
     )
 
 

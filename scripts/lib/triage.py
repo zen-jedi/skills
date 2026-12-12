@@ -1913,9 +1913,11 @@ def _loosened_fields(
         prior_cap = DEFAULT_MAX_NONTEST_FILES
     if cap > min(prior_cap, 10):
         loosened.append(f"raises max_nontest_files from {prior_cap} to {cap}")
+    # The effective command: a missing or blank value is the null mode, not a set command (F9), so
+    # leaving null (either direction) is a change and blocked like any other.
     prior_cmd = active_scope.get("verification_cmd")
     prior_cmd = prior_cmd.strip() if isinstance(prior_cmd, str) and prior_cmd.strip() else None
-    if prior_cmd is not None and verification_cmd != prior_cmd:
+    if verification_cmd != prior_cmd:
         loosened.append(f"changes verification_cmd from {prior_cmd!r} to {verification_cmd!r}")
     return loosened
 
@@ -2179,8 +2181,9 @@ def _handle_triage(args: argparse.Namespace) -> int:
         if loosened:
             raise LcbError(
                 "Re-running triage would loosen the active scope (" + "; ".join(loosened) + "). It may only "
-                "add locked tests, lower max_nontest_files, or set a verification_cmd where there was none. "
-                "Release the scope on a clean tree with `scope release`, then run `triage` again.",
+                "add locked tests or lower max_nontest_files; verification_cmd is fixed for the scope's "
+                "lifetime (a missing or blank one is the null mode). Release the scope on a clean tree with "
+                "`scope release`, then run `triage` again with the command you need.",
                 EXIT_POLICY_FAIL,
                 code="scope_widening_blocked",
                 details={"loosened": loosened},
