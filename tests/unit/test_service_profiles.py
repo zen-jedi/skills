@@ -1702,16 +1702,17 @@ def test_browser_driver_devtools_adapter_reads_the_dom(tmp_path: Path) -> None:
         assert status == 200
         target = [t for t in json.loads(body) if t.get("type") == "page"][0]["webSocketDebuggerUrl"]
         with socket.create_connection(engine.server.server_address, timeout=10) as raw:
-            module._upgrade(raw, engine.server.server_address[1], "/" + target.split("/", 3)[3],
-                            base64.b64encode(b"0123456789abcdef").decode())
+            spill = module._upgrade(raw, engine.server.server_address[1], "/" + target.split("/", 3)[3],
+                                    base64.b64encode(b"0123456789abcdef").decode())
             raw.settimeout(10)
-            assert module._evaluate(raw, "document.readyState", 1, 10) == "complete"
-            assert module._evaluate(raw, "document.title", 2, 10) == "T"
+            ws = module._Reader(raw, spill)
+            assert module._evaluate(ws, "document.readyState", 1, 10) == "complete"
+            assert module._evaluate(ws, "document.title", 2, 10) == "T"
             selector = '(function(){var e=document.querySelector("#a");return e===null?null:String(e.textContent).trim();})()'
-            assert module._evaluate(raw, selector, 3, 10) == "JS ran"
+            assert module._evaluate(ws, selector, 3, 10) == "JS ran"
             missing = '(function(){var e=document.querySelector("#none");return e===null?null:String(e.textContent).trim();})()'
-            assert module._evaluate(raw, missing, 4, 10) is None
-            markup = module._evaluate(raw, "document.documentElement.outerHTML", 5, 10)
+            assert module._evaluate(ws, missing, 4, 10) is None
+            markup = module._evaluate(ws, "document.documentElement.outerHTML", 5, 10)
             assert hashlib.sha256(str(markup).encode()).hexdigest() == hashlib.sha256(
                 FakeEngine.DOM["markup"].encode()).hexdigest()
     finally:
@@ -1859,6 +1860,86 @@ def test_browser_driver_http_classifies_a_bad_chunked_framing_as_refused(tmp_pat
         server.server_close()
 
 
+def test_browser_driver_reads_frames_split_across_tcp_segments(tmp_path: Path) -> None:
+    """Regression: a websocket frame legally arrives in small TCP pieces (and the 101 handshake can be
+    coalesced with the first frame). The reader must assemble it exactly instead of failing as
+    `short frame` or silently discarding the engine's first reply."""
+    import threading
+
+    module = _adapter(tmp_path)
+    first = json.dumps({"id": 0, "result": {}}).encode()
+    title = json.dumps({"id": 7, "result": {"result": {"value": "T"}}}).encode()
+
+    def frame(data: bytes) -> bytes:
+        if len(data) < 126:
+            return bytes((0x81, len(data))) + data
+        return bytes((0x81, 126)) + len(data).to_bytes(2, "big") + data
+
+    def rx(conn, count: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < count:
+            chunk = conn.recv(count - len(buf))
+            if not chunk:
+                raise EOFError
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def serve(conn):
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        req = bytearray()
+        while b"\r\n\r\n" not in req:
+            req.extend(conn.recv(4096))
+        key = [ln.split(b":", 1)[1].strip() for ln in bytes(req).split(b"\r\n")
+               if ln.lower().startswith(b"sec-websocket-key:")][0].decode()
+        accept = base64.b64encode(hashlib.sha256(
+            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        head = ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                "Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n").encode()
+        # Handshake and first reply coalesced, then every byte-pair written separately: a legal
+        # TCP segmentation the reader must assemble exactly.
+        stream = head + frame(first)
+        for i in range(0, len(stream), 2):
+            conn.sendall(stream[i:i + 2])
+        while True:
+            try:
+                hdr = rx(conn, 2)
+                n = hdr[1] & 0x7F
+                if n == 126:
+                    n = int.from_bytes(rx(conn, 2), "big")
+                elif n == 127:
+                    n = int.from_bytes(rx(conn, 8), "big")
+                mask = rx(conn, 4)
+                payload = rx(conn, n)
+            except EOFError:
+                return
+            msg = json.loads(bytes(b ^ mask[j % 4] for j, b in enumerate(payload)).decode())
+            out = frame(title if msg.get("params", {}).get("expression") == "document.title" else
+                        json.dumps({"id": msg["id"], "result": {"result": {"value": None}}}).encode())
+            for i in range(0, len(out), 2):
+                conn.sendall(out[i:i + 2])
+
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+
+    def acceptor():
+        try:
+            serve(listener.accept()[0])
+        except OSError:
+            pass
+
+    threading.Thread(target=acceptor, daemon=True).start()
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+        raw.settimeout(10)
+        spill = module._upgrade(raw, port, "/devtools/page/1",
+                                base64.b64encode(b"0123456789abcdef").decode())
+        # The coalesced first frame is not lost: the upgrade's spill feeds the next read.
+        assert json.loads(module._handshake(module._Reader(raw, spill))) == {"id": 0, "result": {}}
+        assert module._evaluate(module._Reader(raw), "document.title", 7, 10) == "T"
+
+
 def test_browser_driver_devtools_adapter_sees_a_changed_dom(tmp_path: Path) -> None:
     """The same adapter against a changed fixture: title, selector values and digest all move."""
     module = _adapter(tmp_path)
@@ -1869,13 +1950,14 @@ def test_browser_driver_devtools_adapter_sees_a_changed_dom(tmp_path: Path) -> N
         status, body = module._http("/json/list", engine.server.server_address[1], 5)
         target = [t for t in json.loads(body) if t.get("type") == "page"][0]["webSocketDebuggerUrl"]
         with socket.create_connection(engine.server.server_address, timeout=10) as raw:
-            module._upgrade(raw, engine.server.server_address[1], "/" + target.split("/", 3)[3],
-                            base64.b64encode(b"0123456789abcdef").decode())
+            spill = module._upgrade(raw, engine.server.server_address[1], "/" + target.split("/", 3)[3],
+                                    base64.b64encode(b"0123456789abcdef").decode())
             raw.settimeout(10)
-            assert module._evaluate(raw, "document.title", 1, 10) == "After"
+            ws = module._Reader(raw, spill)
+            assert module._evaluate(ws, "document.title", 1, 10) == "After"
             selector = '(function(){var e=document.querySelector("#a");return e===null?null:String(e.textContent).trim();})()'
-            assert module._evaluate(raw, selector, 2, 10) == "changed text"
-            markup = module._evaluate(raw, "document.documentElement.outerHTML", 3, 10)
+            assert module._evaluate(ws, selector, 2, 10) == "changed text"
+            markup = module._evaluate(ws, "document.documentElement.outerHTML", 3, 10)
             assert hashlib.sha256(str(markup).encode()).hexdigest() == hashlib.sha256(
                 answers["markup"].encode()).hexdigest()
     finally:
