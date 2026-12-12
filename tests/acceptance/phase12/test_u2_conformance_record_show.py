@@ -45,12 +45,10 @@ def _observation(**overrides: Any) -> dict[str, Any]:
     doc: dict[str, Any] = {"cell": CELL, "state": "live", **VERSIONS,
                            "attempts": ATTEMPTS, "artifacts": ["corpus/benign-01.py"]}
     doc.update(overrides)
-    if doc.get("state") == "unavailable":
+    if doc.get("state") == "unavailable" and "attempts" not in overrides:
         # the published CLI contract: `unavailable` is unmeasured, so zero attempts
-        # and no invented seeded counts (unless the case explicitly overrides again)
-        doc.setdefault("attempts", [])
-        if "attempts" not in overrides:
-            doc["attempts"] = []
+        # and no invented seeded counts (unless the case wants to test the refusal)
+        doc["attempts"] = []
     return doc
 
 
@@ -112,7 +110,7 @@ def test_record_refuses_unavailable_with_attempts(tmp_path: Path) -> None:
     records; carrying live attempts alongside the reason is refused rather than re-labeled."""
     repo = _repo(tmp_path / "repo")
     rc, payload, _ = _record(repo, tmp_path, "bad-unavail.json", _observation(
-        state="unavailable", reason="blocked model gate"))
+        state="unavailable", reason="blocked model gate", attempts=ATTEMPTS))
     assert (rc, payload["code"]) == (2, "invalid_conformance_args"), payload
 
 
