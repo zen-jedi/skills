@@ -153,6 +153,9 @@ DRIVER_COPY = "tests/lcb_profile_driver.py"
 # browser-static-v1 also vendors the pinned page server, so the generated public test can run the
 # same loopback serve-render-read flow the observer binds into the namespace.
 BROWSER_SERVE_COPY = "tests/lcb_profile_serve.py"
+# The ONE engine trust contract is vendored too: the public driver resolves the public host path
+# through exactly the shared implementation the observer uses, never a private weaker parser.
+BROWSER_CONTRACT_COPY = "tests/lcb_profile_engine_contract.py"
 
 # browser-static-v1: the vendored driver needs a qualified engine bound at /engine/chrome, which exists only
 # inside the pinned observer's namespace. On an ordinary host the public test first asks the driver for the
@@ -218,6 +221,10 @@ def files(spec, approval):
         # The vendored driver serves the page through the pinned serve.py next to itself.
         outputs[BROWSER_SERVE_COPY] = (
             project_spec.INSTALL / "profiles" / "browser-static-v1" / "serve.py").read_text(encoding="utf-8")
+        outputs[BROWSER_CONTRACT_COPY] = (
+            project_spec.INSTALL / "profiles" / "browser-static-v1" / "engine_contract.py"
+        ).read_text(encoding="utf-8")
+        protected.append(BROWSER_CONTRACT_COPY)
         protected.append(BROWSER_SERVE_COPY)
     for wave in spec["waves"]:
         name = wave["id"]

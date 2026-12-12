@@ -38,11 +38,10 @@ ROOT = next(p for p in Path(__file__).resolve().parents if (p / "scripts/lcb.py"
 sys.path.insert(0, str(ROOT))
 
 ENGINE_CONFIG = "/etc/lcb/browser-engine.json"
-ENGINE_MOUNT_PATH = ""  # resolved in main() to the pinned engine
 PIN_FILE = "observer-pins.browser-static-v1.v2.1.json"
 LIB = ("release", "project", "project_cli", "project_spec", "schema_check", "findings",
        "git_ops", "approval", "policy", "sandbox", "alignment", "project_seed")
-BROWSER_FILES = ("observer.py", "driver.py", "serve.py")
+BROWSER_FILES = ("observer.py", "driver.py", "serve.py", "engine_contract.py")
 PAGE = ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<title>Static Observation Fixture</title></head><body>'
         '<h1 id="headline">Benign static headline</h1>'
@@ -163,8 +162,6 @@ def main() -> int:
     chrome = engine()
     digest = _sha(chrome)
     note("engine", path=str(chrome), sha256=digest, version=run([str(chrome), "--version"]).stdout.strip())
-    global ENGINE_MOUNT_PATH
-    ENGINE_MOUNT_PATH = chrome
     write_pin(chrome, digest)
 
     # A standalone bundle install with its own authority (the qualification never touches the checkout).
@@ -285,6 +282,12 @@ def write_pin_text(cfg: str) -> None:
     run(["sudo", "tee", ENGINE_CONFIG], input=cfg, check=True)
 
 
+def _resource_relative(resource: Path, root: Path) -> str:
+    """The resource's layout under /engine relative to the engine's own installation directory,
+    preserving its subdirectory structure (e.g. locales/en-US.pak), never a parent directory."""
+    return resource.relative_to(root).as_posix()
+
+
 def engine_resource_binds(install: Path) -> list[str]:
     """The same named, individually trust-checked read-only resource allowlist `project check` binds
     (project_cli.check), resolved through the pinned observer bytes of the packed install."""
@@ -293,26 +296,29 @@ def engine_resource_binds(install: Path) -> list[str]:
         from scripts.lib import project_cli
     finally:
         sys.path.pop(0)
-    contents = {"observer.py": (install / "profiles/browser-static-v1" / "observer.py").read_bytes()}
+    contents = {"observer.py": (install / "profiles/browser-static-v1" / "observer.py").read_bytes(),
+                "engine_contract.py": (install / "profiles/browser-static-v1" / "engine_contract.py").read_bytes()}
     engine = project_cli._browser_engine(contents)
     if engine is None:
         raise SystemExit("the pinned engine no longer verifies; public-test namespace cannot be built")
+    root = engine["path"].parent
     return [arg for resource in engine["resources"]
-            for arg in ("--ro-bind", str(resource), f"/engine/{resource.name}")]
+            for arg in ("--ro-bind", str(resource),
+                        f"/engine/{_resource_relative(resource, root)}")]
 
 
 def run_public_test(install: Path, seeded: Path, env: dict[str, str]) -> subprocess.CompletedProcess:
-    """Run the generated public test in the observer's namespace shape: the hash-verified engine binary
-    plus its trust-checked named resource allowlist under /engine, and the pinned page server the
-    generated test vendors next to the driver, exactly as `project check` binds them."""
+    """Run the generated public test in a namespace that carries ONLY the engine's trust-checked named
+    resource/helper files under /engine (no engine mount at /engine/chrome): the public driver must
+    resolve the public host path itself through the vendored shared engine contract, which is the
+    exact trust parity under test — the same code path the observer uses, not a patched copy."""
     sys.path.insert(0, str(install / "scripts"))
     try:
         from scripts.lib import findings
     finally:
         sys.path.pop(0)
     namespace = findings._bwrap_command(seeded)
-    namespace += ["--ro-bind", str(ENGINE_MOUNT_PATH), "/engine/chrome",
-                  *engine_resource_binds(install), "--"]
+    namespace += [*engine_resource_binds(install), "--"]
     return run([*namespace, "/usr/bin/python3", "-B", "-m", "unittest", "discover",
                 "-s", "tests", "-p", "test_wave_first.py", "-v"], cwd=str(seeded), env=env, timeout=600)
 

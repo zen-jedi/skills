@@ -40,7 +40,10 @@ import subprocess
 import sys
 import time
 
-ENGINE = "/engine/chrome"
+ENGINE = "/engine/chrome"  # the trusted in-namespace mount: exists only inside the observer's namespace
+CONFIG = "/etc/lcb/browser-engine.json"  # the public host pin, resolved only through the shared contract
+ROOTS = ("/opt/google/chrome",)  # the supported official installation layout (shared default)
+LIMIT_CONFIG = 4096  # bytes of the pinned config this driver ever reads (limit+1 bounded read)
 IDENTITY_SECONDS = 20  # the engine must answer --version within this bound
 RENDER_SECONDS = 30  # load event plus DOM read, wall clock, per step
 READ_LIMIT = 1 << 20  # bytes of one websocket message the driver accepts from the engine
@@ -194,7 +197,9 @@ def _read_eval(ws, expression, call):
 def render(entry, selectors):
     engine_path = _engine()
     if engine_path is None:
-        return emit({"error": "engine_unavailable"})
+        # The initial failure cause from the real engine contract (a typed string such as
+        # engine_config_missing or engine_digest_mismatch), never a fabricated observation.
+        return emit(_engine_unavailable())
     port = free_port()
     probe = free_port()
     # The pinned page server: bound into the namespace at /serve.py by the observer, or the copy
@@ -291,40 +296,58 @@ def render(entry, selectors):
             proc.wait()
 
 
-def _engine():
-    """The engine executable: the observer's in-namespace mount when present, else the trusted
-    installation config's hash-verified path (the generated public-test route on a deployment that
-    pins one). The config is the same root-owned /etc/lcb/browser-engine.json the observer verifies:
-    a regular non-symlink file whose SHA-256 matches the pin; nothing is downloaded and no PATH
-    lookup is trusted, so the public route uses exactly the engine the deployment pinned."""
-    if os.path.isfile(ENGINE) and os.access(ENGINE, os.X_OK):
-        return ENGINE
-    import hashlib
-    import re
+def _contract():
+    """Load the ONE shared engine_contract.py next to this driver (vendored as
+    lcb_profile_engine_contract.py on the public-test route) — the same file the observer uses."""
+    import importlib.util
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in ("engine_contract.py", "lcb_profile_engine_contract.py"):
+        path = os.path.join(here, name)
+        if os.path.isfile(path):
+            spec = importlib.util.spec_from_file_location("lcb_browser_engine_contract", path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+    return None
 
-    try:
-        with open("/etc/lcb/browser-engine.json", "rb") as stream:
-            raw = stream.read()
-        if len(raw) > 4096:
-            return None
-        data = json.loads(raw)
-        path = data["path"]
-        if not isinstance(path, str) or not path.startswith("/") or os.path.islink(path):
-            return None
-        if not re.fullmatch(r"[0-9a-f]{64}", data["sha256"]):
-            return None
-        with open(path, "rb") as stream:
-            if hashlib.sha256(stream.read()).hexdigest() != data["sha256"]:
-                return None
-    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+
+def _engine():
+    """The engine executable: the trusted in-namespace mount when present (the observer verified and
+    ro-bound exactly that file into this namespace), else the public host path resolved through the
+    ONE shared trust contract (root ownership/modes/path components, dedicated layout, bounded config
+    read, bounded streaming digest). The two sources are distinguished by who names the file, never by
+    re-parsing the config under weaker rules; any failed check is the typed engine_unavailable."""
+    contract = _contract()
+    if contract is None:
         return None
-    return path if os.path.isfile(path) and os.access(path, os.X_OK) else None
+    path, source, reason = contract.resolve(ENGINE, _engine_parameters())
+    if path is None:
+        # The initial failure cause, typed and useful (e.g. engine_config_missing,
+        # engine_digest_mismatch): never a silent parser fallback and never exit 5.
+        _engine_reason.append(reason)
+    return path
+
+
+_engine_reason = []
+
+
+def _engine_unavailable():
+    """The typed initial failure cause: the shared contract's stable reason when it has one."""
+    return {"error": "engine_unavailable",
+            "reason": _engine_reason[-1] if _engine_reason else "engine_unavailable"}
+
+
+def _engine_parameters():
+    """The public route's parameters for the shared contract (patched by the parity tests)."""
+    return {"ENGINE_CONFIG": globals()["CONFIG"], "ENGINE_ROOTS": globals()["ROOTS"],
+            "ENGINE_RESOURCES": (), "ENGINE_CONFIG_LIMIT": globals()["LIMIT_CONFIG"],
+            "ENGINE_STREAM_CHUNK": globals()["LIMIT_CONFIG"]}
 
 
 def identity():
     engine = _engine()
     if engine is None:
-        return emit({"error": "engine_unavailable"})
+        return emit(_engine_unavailable())
     try:
         out = subprocess.run([engine, "--version"], capture_output=True, timeout=IDENTITY_SECONDS,
                              stdin=subprocess.DEVNULL)

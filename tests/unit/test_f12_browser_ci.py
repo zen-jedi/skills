@@ -44,6 +44,9 @@ def test_the_workflow_runs_the_exact_node_and_parses_the_real_junit_report() -> 
     node_step = next(s for s in run_steps if "test_browser_driver_render_runs_where_a_qualified_engine_is_pinned" in s["run"])
     assert "--junitxml=" in node_step["run"], "the node run must produce a real JUnit report"
     assert "tests/unit/test_service_profiles.py" in node_step["run"]
+    assert "junit_family=xunit1" in node_step["run"], \
+        "the default xunit2 report omits the testcase `file` attribute the parser matches on"
+    assert "--junit-prefix=" in node_step["run"], "classname must not be prefixed"
     parse = next(s for s in run_steps if "f12_browser_node.py" in s["run"])
     assert "junit.xml" in parse["run"]
     # The qualification program itself runs before the node, on the same interpreter.
@@ -61,9 +64,12 @@ BAD = GOOD.replace('failures="0"', 'failures="1"').replace(
 MISSING = ('<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="pytest" errors="0" failures="0" '
            'skipped="0" tests="1"><testcase classname="t" name="test_other" file="tests/unit/test_other.py"/>'
            '</testsuite></testsuites>')
+# Same file, but only a test whose name merely starts with the node's: the parser must
+# match the exact name (or a parametrized instance), never a prefix.
+SIMILAR = GOOD.replace(f'name="{NODE_ID[1]}" file=', f'name="{NODE_ID[1]}_suffix" file=')
 
 
-@pytest.mark.parametrize("report,rc", [(GOOD, 0), (SKIPPED, 1), (BAD, 1), (MISSING, 1)])
+@pytest.mark.parametrize("report,rc", [(GOOD, 0), (SKIPPED, 1), (BAD, 1), (MISSING, 1), (SIMILAR, 1)])
 def test_the_node_parser_conforms_on_correct_skipped_failed_and_missing(tmp_path: Path, report: str, rc: int) -> None:
     path = tmp_path / "report.xml"
     path.write_text(report, encoding="utf-8")

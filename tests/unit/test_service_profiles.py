@@ -807,7 +807,26 @@ BROWSER_DIR = ROOT / "profiles" / BROWSER_PROFILE
 BROWSER_DRIVER = BROWSER_DIR / "driver.py"
 BROWSER_SERVE = BROWSER_DIR / "serve.py"
 BROWSER_OBSERVER = BROWSER_DIR / "observer.py"
+BROWSER_CONTRACT = BROWSER_DIR / "engine_contract.py"
 ENGINE_CONFIG = Path("/etc/lcb/browser-engine.json")
+
+
+def _load_browser_module(name: str, path: Path):
+    """Load a pinned profile file as a module (the observer or the shared engine contract)."""
+    loaded = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(loaded)
+    loaded.loader.exec_module(module)
+    return module
+
+
+def _contract():
+    """The ONE shared engine_contract.py, loaded once for the injection-point tests."""
+    return _load_browser_module("lcb_browser_engine_contract", BROWSER_CONTRACT)
+
+
+ENGINE_CONTRACT_MODULE = _contract()
+ENGINE_CONTRACT_RESOURCES = ("chrome_crashpad_handler", "chrome_100_percent.pak", "chrome_200_percent.pak",
+                             "resources.pak", "icudtl.dat", "v8_context_snapshot.bin", "locales/en-US.pak")
 
 
 def _browser_spec(entrypoint: str = "page.html") -> dict:
@@ -830,9 +849,10 @@ def test_browser_profile_pins_its_own_observer_driver_and_server() -> None:
     paths = project_cli.checker_paths(True, BROWSER_PROFILE, "2.1")
     assert BROWSER_DIR / "observer.py" in paths and BROWSER_DIR / "driver.py" in paths
     assert BROWSER_DIR / "serve.py" in paths and project_cli.OBSERVER not in paths
-    assert any(p.name == "project_spec-v2.1.schema.json" for p in paths)
-    # 12 lib files + 3 profile files + 2 schemas; the same shape as the other service profiles plus serve.py.
-    assert len(paths) == 17 and len(project_cli.checker_paths(False, BROWSER_PROFILE, "2.1")) == 16
+    assert BROWSER_CONTRACT in paths and any(p.name == "project_spec-v2.1.schema.json" for p in paths)
+    # 12 lib files + 4 profile files + 2 schemas: the other service profiles' shape plus serve.py and
+    # the ONE shared engine contract (observer, driver, serve, engine_contract).
+    assert len(paths) == 18 and len(project_cli.checker_paths(False, BROWSER_PROFILE, "2.1")) == 17
     keys = {p.name for p in paths}
     assert project_cli._valid_pins(dict.fromkeys(keys, "a" * 64), True, BROWSER_PROFILE, "2.1")
     assert not project_cli._valid_pins({**dict.fromkeys(keys, "a" * 64), "records.py": "a" * 64}, True,
@@ -855,12 +875,14 @@ def test_browser_profile_is_in_the_v21_spec_schema_enum_and_takes_html() -> None
             project_spec.validate(broken)
 
 
-def test_browser_profile_vendors_its_driver_and_skips_without_an_engine() -> None:
+def test_browser_profile_vendors_its_driver_contract_and_server() -> None:
     outputs = project_seed.files(_browser_spec(), APPROVAL)
     assert outputs[project_seed.DRIVER_COPY].encode() == BROWSER_DRIVER.read_bytes()
-    assert project_seed.DRIVER_COPY not in outputs or "serve.py" not in outputs
+    # The vendored public driver resolves the public host path through the SAME contract bytes.
+    assert outputs[project_seed.BROWSER_CONTRACT_COPY].encode() == BROWSER_CONTRACT.read_bytes()
     policy = json.loads(outputs[".lcb-policy.json"])
-    assert project_seed.DRIVER_COPY in policy["protected_paths"]
+    assert project_seed.BROWSER_CONTRACT_COPY in policy["protected_paths"]
+    assert outputs[project_seed.BROWSER_SERVE_COPY].encode() == BROWSER_SERVE.read_bytes()
     # The public test asks for the engine identity first and names the exact prerequisite when skipping.
     test = outputs["tests/test_wave_core.py"]
     assert '"engine"' in test and "browser-engine.json" in test and "skipTest" in test
@@ -958,16 +980,26 @@ class _SimulatedRootInstall:
                 _RootOwned.st_mode = st.st_mode
             return _RootOwned()
 
-        # An exec() namespace of the pinned bytes is a plain dict; a loaded module needs setattr.
+        # The ONE shared contract's single injection point: the ownership facts a real root-owned
+        # installation has, simulated because this unprivileged backend cannot create them. Each
+        # observer (fresh module or exec()ed pinned bytes) loads its own contract module through
+        # contract(); patch that instance's single owner/mode reader. The exec() namespace has no
+        # __file__, so it gets the authenticated contract bytes exactly as project_cli._browser_engine
+        # injects them (CONTRACT_SOURCE) — never a lookup relative to an arbitrary cwd.
         if isinstance(observer, dict):
-            monkeypatch.setitem(observer, "_trust_lstat", fake_lstat)
-            monkeypatch.setitem(observer, "ENGINE_CONFIG", str(simulated.config))
-            # The layout allowlist is consulted against the simulated installation directory.
-            monkeypatch.setitem(observer, "ENGINE_ROOTS", (str(simulated.install),))
+            observer["ENGINE_CONFIG"] = str(simulated.config)
+            observer["ENGINE_ROOTS"] = (str(simulated.install),)
+            observer.setdefault("CONTRACT_SOURCE", BROWSER_CONTRACT.read_bytes())
+            observer["_CONTRACT"] = None
+            shared = observer["contract"]()
+            shared._lstat = fake_lstat
         else:
-            monkeypatch.setattr(observer, "_trust_lstat", fake_lstat)
             monkeypatch.setattr(observer, "ENGINE_CONFIG", str(simulated.config))
             monkeypatch.setattr(observer, "ENGINE_ROOTS", (str(simulated.install),))
+            monkeypatch.setattr(observer, "CONTRACT_FILE", str(BROWSER_CONTRACT))
+            monkeypatch.setattr(observer, "_CONTRACT", None)
+            shared = observer.contract()
+            shared._lstat = fake_lstat
 
     def load_observer(self, name: str):
         loaded = importlib.util.spec_from_file_location(name, BROWSER_OBSERVER)
@@ -1052,7 +1084,8 @@ def test_browser_engine_contract_enforces_the_published_trust_contract(tmp_path:
     # A non-root-owned engine (owner uid != 0) is refused.
     sim, observer = fresh("browser_observer_owner")
     sim.write_config()
-    base = observer._trust_lstat
+    shared = observer.contract()
+    base = shared._lstat
 
     def not_root_engine(target):
         st = base(target)
@@ -1068,7 +1101,7 @@ def test_browser_engine_contract_enforces_the_published_trust_contract(tmp_path:
             return _NotRoot()
         return st
 
-    monkeypatch.setattr(observer, "_trust_lstat", not_root_engine)
+    shared._lstat = not_root_engine
     spec, reason = observer.engine_spec()
     assert spec is None and reason == "engine_not_root_owned"
 
@@ -1194,6 +1227,113 @@ def test_browser_engine_identity_requires_a_chromium_family_report(tmp_path: Pat
     assert observer.verify_engine({"path": engine, "sha256": "0" * 64}) is None
     missing = tmp_path / "nope"
     assert observer.verify_engine({"path": missing, "sha256": "0" * 64}) is None
+
+
+def test_browser_public_driver_and_observer_share_the_engine_trust_contract(tmp_path: Path,
+                                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    """Public/observer parity (review of 99f202f): the vendored public driver resolves the public host
+    path through the SAME shared implementation the observer's engine_spec uses — same ownership/mode/
+    component checks, same dedicated layout, same bounded config read (at most limit+1), same bounded
+    streaming executable hash. A benign simulated root-owned install resolves identically on both
+    routes; a missing pin is the typed engine_unavailable on both, with the same reason."""
+    sim = _SimulatedRootInstall(tmp_path)
+
+    # The observer route: the pinned observer bytes, as project_cli._browser_engine exec()s them.
+    implementation = {"CONTRACT_SOURCE": BROWSER_CONTRACT.read_bytes()}
+    exec(compile(BROWSER_OBSERVER.read_bytes(), "profiles/browser-static-v1/observer.py", "exec"),
+         implementation)
+    sim.patch(implementation, monkeypatch)
+
+    # The public driver route: the vendored copies exactly as project_seed.files ships them.
+    outputs = project_seed.files(_browser_spec(), APPROVAL)
+    public = tmp_path / "public"
+    for rel, text_value in outputs.items():
+        target = public / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text_value, encoding="utf-8")
+    module = _load_browser_module("public_driver", public / project_seed.DRIVER_COPY)
+    # The public route's pin and layout, exactly as the vendored driver names them.
+    monkeypatch.setattr(module, "CONFIG", str(sim.config))
+    monkeypatch.setattr(module, "ROOTS", (str(sim.install),))
+    driver_contract = module._contract()
+    driver_contract._lstat = implementation["contract"]()._lstat  # the same simulated-root facts
+
+    def public_engine():
+        return driver_contract.resolve(module.ENGINE, module._engine_parameters())[:2]
+
+    # Benign simulated root-owned install: both routes resolve the same trusted host path.
+    sim.write_config()
+    spec, reason = implementation["engine_spec"]()
+    path, source = public_engine()
+    assert spec is not None and reason is None, reason
+    assert str(spec["path"]) == str(sim.engine) and path == str(sim.engine) and source == "host"
+
+    # Missing pin: both routes are the typed engine_unavailable with the same reason, never a verdict.
+    sim.config.unlink()
+    spec, reason = implementation["engine_spec"]()
+    path, source = public_engine()
+    assert spec is None and path is None and source is None
+    assert reason == "engine_config_missing"
+
+    # The trusted in-namespace mount is honored only when present, and is distinguished by source.
+    mounted = tmp_path / "mounted-engine"
+    mounted.write_text("#!/bin/sh\nexit 0\n")
+    mounted.chmod(0o755)
+    path, source, _ = driver_contract.resolve(str(mounted), module._engine_parameters())
+    assert path == str(mounted) and source == "mount"
+
+
+def test_browser_observer_never_resolves_the_contract_from_an_arbitrary_cwd(tmp_path: Path) -> None:
+    """The host route (project_cli._browser_engine execs the pinned bytes into a dict) must load the
+    ONE shared contract from the authenticated pinned bytes in `contents`, never from a file named
+    engine_contract.py relative to the current working directory: a missing __file__ is not a license
+    to trust an attacker-controlled directory."""
+    from scripts.lib import project_cli
+
+    evil = tmp_path / "evil"
+    evil.mkdir()
+    (evil / "engine_contract.py").write_text(
+        "def engine_spec(p): return {'path': __import__('pathlib').Path('/bin/sh'), 'sha256': 'x'}, None\n"
+        "def engine_resources(s, p): return [], None\n"
+        "def verify_engine(s): return {'name': 'Chrome', 'version': '1'}\n",
+        encoding="utf-8")
+    (evil / "observer.py").write_bytes(b"")  # decoy; the pinned bytes below are what runs
+    monkey_cwd = pytest.MonkeyPatch()
+    monkey_cwd.chdir(evil)
+    try:
+        contents = {"observer.py": BROWSER_OBSERVER.read_bytes(),
+                    "engine_contract.py": BROWSER_CONTRACT.read_bytes()}
+        # With no trusted pin available here the result is the typed unavailable — and crucially the
+        # decoy contract in cwd is never executed (it would have "resolved" /bin/sh as trusted).
+        assert project_cli._browser_engine(contents) is None
+        # Without the authenticated contract bytes the observer fails closed, never falls back to cwd.
+        assert project_cli._browser_engine({"observer.py": contents["observer.py"]}) is None
+    finally:
+        monkey_cwd.undo()
+    assert (evil / "engine_contract.py").read_text(encoding="utf-8").startswith("def engine_spec")
+
+
+def test_browser_driver_reports_a_missing_pin_as_typed_engine_unavailable(tmp_path: Path) -> None:
+    """No shared contract vendored next to the driver and no mount: the typed unavailable, never a
+    fabricated engine path (the old public route parsed the config with weaker rules)."""
+    copy = tmp_path / "lonely-driver.py"
+    copy.write_text(BROWSER_DRIVER.read_text(encoding="utf-8"), encoding="utf-8")
+    entry = tmp_path / "page.html"
+    entry.write_text("<html></html>", encoding="utf-8")
+    out = _drive(copy, entry, "observe", "#a", cwd=tmp_path)
+    assert out.returncode == 0
+    value = json.loads(out.stdout)
+    assert value["error"] == "engine_unavailable" and isinstance(value.get("reason"), str)
+
+
+def test_browser_engine_resources_allowlist_is_narrow_named_files(tmp_path: Path,
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    """The official Chrome layout: only narrowly named helper/resource files (crashpad handler,
+    pak files, icudtl.dat, V8 snapshot, en-US locale) are ever bound — never a directory."""
+    assert "chrome_crashpad_handler" in ENGINE_CONTRACT_RESOURCES
+    assert "locales/en-US.pak" in ENGINE_CONTRACT_RESOURCES
+    assert all("/" not in name or name.startswith("locales/") for name in ENGINE_CONTRACT_RESOURCES)
+    assert not any(name.endswith("/") for name in ENGINE_CONTRACT_RESOURCES)
 
 
 # The DevTools adapter is checked against a fake engine over a real loopback websocket: the protocol the
@@ -1332,8 +1472,10 @@ def _browser_driver_copy(tmp_path: Path, engine: str | None = "FAKE") -> Path:
         text = text.replace('ENGINE = "/engine/chrome"', f'ENGINE = {str(stand_in)!r}')
     elif engine is not None:
         text = text.replace('ENGINE = "/engine/chrome"', f'ENGINE = {str(engine)!r}')
+    # The vendored public test layout: the shared engine contract rides next to the driver copy.
     copy = tmp_path / "browser-driver.py"
     copy.write_text(text, encoding="utf-8")
+    (tmp_path / "engine_contract.py").write_bytes(BROWSER_CONTRACT.read_bytes())
     return copy
 
 

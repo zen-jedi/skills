@@ -21,6 +21,7 @@ from lib.junit import (  # noqa: E402
     JUnitReportError,
     _load_suites,
     executed_tests,
+    node_id_is,
 )
 
 NODE_FILE = "tests/unit/test_service_profiles.py"
@@ -41,7 +42,7 @@ def main(argv: list[str]) -> int:
     cases = []
     for suite in suites:
         for case in suite.iter("testcase"):
-            if (case.get("file") or "") == NODE_FILE and (case.get("name") or "").startswith(NODE_NAME):
+            if (case.get("file") or "") == NODE_FILE and node_id_is(case.get("name") or "", NODE_NAME):
                 cases.append(case)
     if len(cases) != 1:
         print(f"::error::expected exactly one {NODE_FILE}::{NODE_NAME} case, found {len(cases)}", file=sys.stderr)

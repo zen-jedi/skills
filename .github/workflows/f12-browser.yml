@@ -64,7 +64,11 @@ jobs:
       - name: Run the exact pinned-engine pytest node
         run: |
           mkdir -p "$F12_RECEIPTS"
+          # junit_family=xunit1: the default xunit2 report omits the per-case `file`
+          # attribute the verification below matches on; --junit-prefix= and the repo
+          # as rootdir keep `file` relative to the checkout.
           python -m pytest -v -p no:cacheprovider \
+            -o junit_family=xunit1 --junit-prefix= --rootdir="$GITHUB_WORKSPACE" \
             --junitxml="$F12_RECEIPTS/junit.xml" \
             "tests/unit/test_service_profiles.py::test_browser_driver_render_runs_where_a_qualified_engine_is_pinned" \
             2>&1 | tee "$F12_RECEIPTS/pytest-node.log"

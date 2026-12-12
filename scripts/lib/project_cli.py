@@ -21,7 +21,7 @@ DRIVER = "/profile/driver.py"
 DEFAULT_SPEC_VERSION = "2.0"
 # browser-static-v1 additionally pins a loopback page server and runs a trusted pinned engine.
 BROWSER_PROFILE = "browser-static-v1"
-BROWSER_FILES = ("observer.py", "driver.py", "serve.py")
+BROWSER_FILES = ("observer.py", "driver.py", "serve.py", "engine_contract.py")
 
 
 def pins_file(profile=CLI_PROFILE, version=DEFAULT_SPEC_VERSION):
@@ -132,8 +132,11 @@ def _browser_engine(contents):
     a supported official layout, digest match), its bounded read-only resource allowlist must verify,
     and it must report a Chromium-family version. Any failure is the typed unavailable.
     """
-    implementation = {}
+    implementation = {"CONTRACT_SOURCE": contents.get("engine_contract.py")}
     try:
+        # No __file__ and no cwd are involved: the observer loads the ONE contract from the same
+        # authenticated pinned bytes (CONTRACT_SOURCE), never a lookup relative to the working
+        # directory — the contract verifies the engine with the same trust boundary as the profile.
         exec(compile(contents["observer.py"], "profiles/browser-static-v1/observer.py", "exec"), implementation)
         spec, reason = implementation["engine_spec"]()
     except (Exception, SystemExit, KeyError, ValueError):
@@ -145,6 +148,12 @@ def _browser_engine(contents):
         return None
     identity = implementation["verify_engine"](spec)
     return {**spec, "resources": resources, "identity": identity} if identity else None
+
+
+def _resource_relative(resource, root):
+    """The resource's layout under /engine relative to the engine's own installation directory,
+    preserving its subdirectory structure (e.g. locales/en-US.pak), never a parent directory."""
+    return Path(resource).relative_to(root).as_posix()
 
 
 ENGINE_MOUNT = "/engine/chrome"
@@ -217,13 +226,20 @@ def check(root, sha, spec, approval, *, seed=False, checker_hashes=None):
             if engine is None:
                 return failure("infrastructure_error", "engine_unavailable")
             (Path(aux) / "serve.py").write_bytes(contents["serve.py"])
+            # The pinned engine contract rides next to the pinned driver inside the namespace: the
+            # driver resolves the trusted in-namespace mount through the SAME shared implementation.
+            (Path(aux) / "engine_contract.py").write_bytes(contents["engine_contract.py"])
             # The engine's own process sandbox stays on; the dedicated read-only /engine tree holds
             # only the hash-verified binary and its trust-checked resource allowlist, and the page
             # server is bound next to it. Nothing writable, no host parent directory, no privilege.
+            root = Path(engine["path"]).parent
             binds = [arg for resource in engine["resources"]
-                     for arg in ("--ro-bind", str(resource), f"{ENGINE_TREE_MOUNT}/{resource.name}")]
+                     for arg in ("--ro-bind", str(resource),
+                                 f"{ENGINE_TREE_MOUNT}/{_resource_relative(resource, root)}")]
             namespace = [*namespace, "--ro-bind", str(engine["path"]), ENGINE_MOUNT,
-                         *binds, "--ro-bind", str(Path(aux) / "serve.py"), SERVE_MOUNT]
+                         *binds, "--ro-bind", str(Path(aux) / "serve.py"), SERVE_MOUNT,
+                         "--ro-bind", str(Path(aux) / "engine_contract.py"),
+                         f"{ENGINE_TREE_MOUNT}/engine_contract.py"]
         if profile == BROWSER_PROFILE:
             build = ("from pathlib import Path\n"
                      "for path in Path('/snapshot').rglob('*.html'):\n"
