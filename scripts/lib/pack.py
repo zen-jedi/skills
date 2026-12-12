@@ -17,7 +17,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from . import schema_check
+from . import host_hooks, schema_check
 from .git_ops import (
     EXIT_CLI_ERROR,
     EXIT_OK,
@@ -1401,7 +1401,9 @@ def _collect_pack_entries(
             oc_cfg = json.loads(_read_repo_file_bytes(root, "adapters/opencode/opencode.json").decode("utf-8"))
             if isinstance(oc_cfg, dict):
                 oc_cfg["skills"] = {"paths": ["./skills"]}
-                oc_cfg["plugin"] = ["./adapters/opencode/index.mjs"]
+                # 2.x resolves plugin directories via package `exports` (`./server.mjs`);
+                # 1.x accepted the `index.mjs` file path but does not load this bundle.
+                oc_cfg["plugin"] = ["./adapters/opencode"]
                 entries["opencode.json"] = (
                     (json.dumps(oc_cfg, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"),
                     0o644,
@@ -1485,7 +1487,32 @@ def _collect_pack_entries(
 
     if target in ("codex", "all"):
         codex_dir = root / "adapters" / "codex"
-        if codex_dir.is_dir():
+        if (codex_dir / ".codex-plugin" / "plugin.json").is_file():
+            # The adapter dir ships a real manifest and hooks config (unverified host).
+            entries[".codex-plugin/plugin.json"] = (
+                _read_repo_file_bytes(root, "adapters/codex/.codex-plugin/plugin.json"),
+                0o644,
+            )
+            # Single source of truth: the relocatable plugin-bundled hooks document is
+            # rendered from the same trusted stdlib module (`lib.host_hooks`) that the
+            # public `lcb.py hook codex-install` adapter uses. Plugin-bundled hooks are
+            # inert on Codex CLI 0.176.0-alpha.10 (Agent Plugins ignores manifest
+            # hooks/skills); the dispatched route is an explicit `$CODEX_HOME/hooks.json`
+            # rendered by the shipped helper from a trusted install root.
+            plugin_hooks = json.dumps(
+                host_hooks.codex_plugin_hooks_template(),
+                indent=2,
+                sort_keys=True,
+                ensure_ascii=False,
+            ) + "\n"
+
+            entries["hooks/hooks.json"] = (plugin_hooks.encode("utf-8"), 0o644)
+            if (codex_dir / "README.md").is_file():
+                entries["adapters/codex/README.md"] = (
+                    _read_repo_file_bytes(root, "adapters/codex/README.md"),
+                    0o644,
+                )
+        elif codex_dir.is_dir():
             _stage_adapter_dir_preserving_subpath(root, codex_dir, "adapters/codex", entries)
         else:
             codex_stub = {

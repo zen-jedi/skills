@@ -438,7 +438,39 @@ _NEXT_STATE_SHELL = (
 )
 
 
+# Bounded-analysis limits: past these the guard stops expanding and refuses instead of analyzing a
+# truncated view of the command. Both are far above any documented maintenance command.
+_MAX_SEGMENTS = 256
+_MAX_GLOB_EXPANSION = 4096
+
 _BRACE_RE = re.compile(r"\{([^{}]*,[^{}]*)\}")
+_HEREDOC_RE = re.compile(r"(?:^|[\s;&|])<<<?\s*\S")
+
+
+def _has_unsupported_constructs(seg: str) -> bool:
+    """True when `seg` uses shell syntax the token-level analysis cannot represent: command or process
+    substitution, or a heredoc feeding a segment that also writes a file. Such a segment is never
+    classified read-only; the guard refuses rather than guessing an interpretation."""
+    if any(tok in seg for tok in ("$(", "`", "<(", ">(")):
+        return True
+    if _HEREDOC_RE.search(seg):
+        for match in _REDIRECT_RE.finditer(seg):
+            if not (match.group(1).startswith("&") or match.group(1) in ("/dev/null", "/dev/stdout", "/dev/stderr")):
+                return True
+    return False
+
+
+def _glob_expand_words(operand: str, seg_cwd: Path) -> list[str] | None:
+    """Brace- and glob-expand one operand the way the removal/state checks do; None when the expansion
+    exceeds `_MAX_GLOB_EXPANSION` words, so the caller refuses instead of checking a partial view."""
+    expanded = _brace_expand(operand)
+    for word in list(expanded):
+        if any(ch in word for ch in "*?["):
+            pattern = Path(word) if Path(word).is_absolute() else seg_cwd / word
+            expanded.extend(sorted(glob.glob(str(pattern), recursive=True)))  # `*` skips dotfiles
+        if len(expanded) > _MAX_GLOB_EXPANSION:
+            return None
+    return expanded
 
 
 def _brace_expand(word: str, limit: int = 64) -> list[str]:
@@ -530,7 +562,7 @@ def _mentions_lcb_state(root: Path, cmd_line: str) -> bool:
 def _command_is_read_only(cmd_line: str) -> bool:
     """Every segment only reads (a plain reader, a non-destructive `find`, a safe git subcommand, or lcb
     itself), without command substitution, variable assignments, or redirects to files."""
-    if any(tok in cmd_line for tok in ("$(", "`", "<(", ">(")):
+    if _has_unsupported_constructs(cmd_line):
         return False
     for seg in (s.strip() for s in _SHELL_SPLIT_RE.split(cmd_line) if s.strip()):
         for match in _REDIRECT_RE.finditer(seg):
@@ -667,6 +699,19 @@ def _lcb_state_segment_denial(
     )):  # fmt: skip
         pos = [a for a in rest if not a.startswith("-")]
         operands = pos[-1:]  # a recursive copy into a directory above the state can replace it
+        if operands:
+            dest = operands[0]
+            if not any(ch in dest for ch in _DYNAMIC_PATH_CHARS + ("*", "?", "[")):
+                cand = Path(dest) if Path(dest).is_absolute() else (seg_cwd / dest)
+                try:
+                    if not cand.resolve(strict=False).is_relative_to(root.resolve()):
+                        return _with_next(
+                            f"Blocked recursive `{cmd}` destination '{dest}' escaping repository root",
+                            "copy inside the repository; a human can allow an outside directory with "
+                            "LCB_ALLOW_EXTERNAL_WRITE_PATHS.",
+                        )
+                except (OSError, RuntimeError):
+                    pass
     for operand in operands:
         if any(ch in operand for ch in _DYNAMIC_PATH_CHARS):
             return _with_next(
@@ -675,11 +720,12 @@ def _lcb_state_segment_denial(
                 "use a literal path below the repository root.",
             )
     for operand in operands:
-        expanded = _brace_expand(operand)
-        for word in list(expanded):
-            if any(ch in word for ch in "*?["):
-                pattern = Path(word) if Path(word).is_absolute() else seg_cwd / word
-                expanded += sorted(glob.glob(str(pattern), recursive=True))  # shell rules: `*` skips dotfiles
+        expanded = _glob_expand_words(operand, seg_cwd)
+        if expanded is None:
+            return _with_next(
+                f"Blocked oversized `{cmd}` operand '{operand}': the guard cannot see all its targets",
+                "run it on fewer, literal paths below the repository root.",
+            )
         if any(
             _hits_lcb_state(root, seg_cwd, item, ancestors=True) or _hits_git_dir(root, seg_cwd, item) for item in expanded
         ):
@@ -806,11 +852,23 @@ def _check_run_command(
     prospective_nontest = set(existing_nontest)
 
     segments = [seg.strip() for seg in _SHELL_SPLIT_RE.split(cmd_line) if seg.strip()]
+    if len(segments) > _MAX_SEGMENTS:
+        return _with_next(
+            "Blocked oversized command: the guard cannot see all its targets",
+            "run it on fewer, literal paths below the repository root.",
+        )
     for seg in segments:
         try:
             raw_tokens = shlex.split(seg)
         except ValueError:
+            # Ambiguous quoting: fall back for unguarded target extraction, but a segment that names
+            # LCB state under a scope or policy is never read-only on the strength of this fallback.
             raw_tokens = seg.split()
+            if (scope is not None or policy is not None) and _mentions_lcb_state(root, seg):
+                return _with_next(
+                    "Blocked command with ambiguous quoting that names LCB state (.lcb/ or <git-dir>/lcb/)",
+                    _NEXT_STATE_SHELL,
+                )
         tokens = _strip_env_prefix(raw_tokens)
         cmd = Path(tokens[0]).name if tokens else ""
         rest = tokens[1:] if tokens else []
@@ -858,6 +916,16 @@ def _check_run_command(
             for c_dir in c_dirs:
                 cand_c = Path(c_dir) if Path(c_dir).is_absolute() else (seg_cwd / c_dir)
                 seg_cwd = cand_c.resolve(strict=False)
+                if scope is not None and write_targets:
+                    try:
+                        if not seg_cwd.is_relative_to(root.resolve()):
+                            return _with_next(
+                                f"Blocked path escaping repository root: {c_dir}",
+                                "keep the write inside the repository; a human can allow an outside directory "
+                                "with LCB_ALLOW_EXTERNAL_WRITE_PATHS.",
+                            )
+                    except (OSError, RuntimeError):
+                        pass
             # Bypass checks apply only under a scope lock; policy-only mode checks write targets below.
             if scope is not None:
                 for opt_name, opt_val in global_opts:
@@ -938,6 +1006,11 @@ def _check_run_command(
             if has_glob:
                 pat_path = Path(target) if Path(target).is_absolute() else (seg_cwd / target)
                 matches = sorted(glob.glob(str(pat_path), recursive=True))
+                if len(matches) > _MAX_GLOB_EXPANSION:
+                    return _with_next(
+                        f"Blocked oversized write pattern '{target}': the guard cannot see all its targets",
+                        "run it on fewer, literal paths below the repository root.",
+                    )
                 if matches:
                     for match_path in matches:
                         denial = check_write(

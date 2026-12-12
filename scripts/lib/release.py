@@ -238,7 +238,9 @@ def _accept_spec(args):
                 rc = 5
                 report["observation"] = project_cli.failure("infrastructure_error", alignment_problem)[0]
                 report["problems"].extend([alignment_problem, "incomplete_oracle"])
-        if alignment_rc != EXIT_MISSING_BINARY and base_ok:
+        # F4: only regenerate and compare seed files against a proven root project base; a
+        # non-root or non-ancestor base keeps the fail-closed partial receipt without enumerating.
+        if base_ok:
             from . import project_seed
 
             for name, contents in project_seed.files(spec, approval).items():

@@ -399,6 +399,85 @@ def test_opencode_still_stops_on_a_damaged_record_alone(tmp_path: Path) -> None:
 
 
 @needs_node
+@pytest.mark.parametrize("entry", ["index", "server"], ids=["1.x_index", "2.x_server"])
+def test_opencode_policy_only_repo_invokes_guard_on_both_load_paths(tmp_path: Path, entry: str) -> None:
+    """P1.U7's frozen wording says the adapter "must also trigger on a committed policy". The marker check
+    legitimately moved into the shared `guard-core.mjs` helper when the 2.5.1 `server.mjs` route was added
+    (one implementation, both load paths), so this verifies the real property behind that wording, deeper
+    and for both host shapes: with only `.lcb-policy.json` at the repo top (no scope, no record), each load
+    path's `isGuarded` probe returns true and the plugin starts the real guard per guarded tool call and at
+    idle — exactly the historical behaviour the 1.x entry had when the marker lived in `index.mjs`."""
+    repo = _repo(tmp_path, with_policy=True)
+    assert not _scope(repo).exists() and not _record_dir(repo).exists()
+    entry_uri = (OPENCODE_PLUGIN if entry == "index" else ROOT / "adapters" / "opencode" / "server.mjs").as_uri()
+    env, log = _shim(tmp_path)
+    log.unlink(missing_ok=True)
+    script = tmp_path / "drive_policy_only.mjs"
+    script.write_text(
+        f"""
+const mod = await import({json.dumps(entry_uri)});
+const entry = {json.dumps(entry)};
+const repo = {json.dumps(str(repo))};
+const prompts = [];
+const results = [];
+let toolHook = null;
+let idleHook = null;
+if (entry === "index") {{
+  const ctx = {{ directory: repo, worktree: repo,
+    client: {{ session: {{ prompt: async (req) => {{ prompts.push(req.body.parts[0].text); }} }} }} }};
+  const hooks = await mod.default(ctx, {{}});
+  toolHook = (tool, args) => hooks["tool.execute.before"]({{ tool, sessionID: "s1" }}, {{ args }});
+  idleHook = () => hooks.event({{ event: {{ type: "session.idle", properties: {{ sessionID: "s1" }} }} }});
+}} else {{
+  let registered = {{}};
+  const input = {{
+    options: {{}},
+    location: {{ directory: repo, project: {{ canonical: repo }} }},
+    tool: {{ hook: (name, cb) => {{ registered[name] = cb; }} }},
+    session: {{
+      hook: (name, cb) => {{ registered[name] = cb; }},
+      prompt: async (req) => {{ prompts.push(req.text); }},
+    }},
+  }};
+  await mod.default.setup(input);
+  toolHook = (tool, args) => registered["execute.before"]({{ tool, input: args, sessionID: "s1" }});
+  idleHook = () => registered["experimental.idle"]({{ sessionID: "s1" }});
+}}
+for (const [tool, args] of {json.dumps([WRITE_SRC, WRITE_MIGRATION])}) {{
+  try {{
+    await toolHook(tool, args);
+    results.push({{ tool, decision: "allow" }});
+  }} catch (err) {{
+    results.push({{ tool, decision: "deny", reason: String(err && err.message) }});
+  }}
+}}
+await idleHook();
+// the documented helper is genuinely available from the 1.x entry point, and is the shared implementation
+const core = await import({json.dumps((ROOT / "adapters" / "opencode" / "guard-core.mjs").as_uri())});
+console.log(JSON.stringify({{ results, prompts, helper_is_shared: mod.isGuarded === core.isGuarded }}));
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run([str(NODE), str(script)], cwd=repo, env=env, capture_output=True, text=True,
+                          timeout=120, check=False)
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    out["guard_calls"] = len(_calls(log))
+    # two tool calls + one idle, each starting the real guard on a policy-only repo
+    assert out["guard_calls"] == 3, out
+    assert _decisions(out) == ["allow", "deny"], out
+    assert "protected path" in out["results"][1]["reason"], out
+    # policy-only stop: the guard itself allows without a scope (no stop prompt) — it decided,
+    # the plugin merely invoked it
+    assert out["prompts"] == [], out
+    if entry == "index":
+        assert out["helper_is_shared"] is True, "index.mjs must re-export the guard-core isGuarded"
+    calls = _calls(log)
+    assert f"{ROOT / 'scripts' / 'lcb.py'} guard --mode hook-opencode-pretool" in calls[0], calls
+    assert f"{ROOT / 'scripts' / 'lcb.py'} guard --mode hook-opencode-stop" in calls[-1], calls
+
+
+@needs_node
 def test_opencode_asks_guard_while_the_placeholder_is_there(tmp_path: Path) -> None:
     """What the chosen design costs: the plugin still starts `guard` for the placeholder (it does not repeat
     P6.U6's test in JavaScript), so a broken lcb install denies in that window, as it does under a policy."""

@@ -1,15 +1,30 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+// OpenCode 1.19.x plugin load path (`tool.execute.before` / `session.idle` / `config` /
+// `shell.env`). OpenCode 2.x does not load this entry: it resolves plugin directories via
+// package `exports` or `./server.<ext>` and requires `export default { id, setup(input) }` —
+// see `adapters/opencode/plugin-251.mjs`, which `package.json` `exports` points at 2.x hosts.
+// Guard logic is shared with the 2.5.1 plugin through `adapters/opencode/guard-core.mjs`.
+//
+// isGuarded is this plugin's scope/policy probe, re-exported below from the shared
+// guard-core so both load paths stay single-source: it walks up from the session
+// directory to the nearest repository root and returns true when the repo uses lcb —
+// `.lcb/scope.json`, a committed `.lcb-policy.json` (policy-only repos still run the
+// guard), or triage's record under `<git-dir>/lcb/` (a missing/replaced scope file at a
+// recorded root is a stop the guard must see, not "no scope"). `guard`, not this
+// adapter, decides what is a scope.
+import {
+  LCB_CLI_PATH,
+  PACKAGE_ROOT,
+  SCRIPTS_DIR,
+  SKILLS_DIR,
+  isGuarded,
+  openCodeGuardCore,
+} from "./guard-core.mjs";
 
-const ADAPTER_DIR = dirname(fileURLToPath(import.meta.url));
-const PACKAGE_ROOT = resolve(ADAPTER_DIR, "..", "..");
-const SKILLS_DIR = existsSync(resolve(PACKAGE_ROOT, "skills"))
-  ? resolve(PACKAGE_ROOT, "skills")
-  : resolve(ADAPTER_DIR, "skills");
-const SCRIPTS_DIR = resolve(PACKAGE_ROOT, "scripts");
-const LCB_CLI_PATH = resolve(PACKAGE_ROOT, "scripts", "lcb.py");
+// Compatibility re-export: `adapters/opencode/index.mjs:isGuarded` is the documented
+// helper for this 1.x entry point; the implementation lives once in guard-core.mjs and
+// is the same function both load paths call. The `.lcb-policy.json` marker it honours
+// means a policy-only repository still invokes the guard.
+export { isGuarded };
 
 const GUARDED_TOOLS = new Set([
   "write",
@@ -22,102 +37,20 @@ const GUARDED_TOOLS = new Set([
   "notebookedit",
   "bash",
   "run_command",
+  "shell",
 ]);
 
-function lexists(path) {
-  try {
-    lstatSync(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-// `<git-dir>/lcb` of the repository whose top level is `dir` (`.git` is a directory, or a file
-// `gitdir: <path>` in a linked worktree); null when it cannot be read.
-function scopeRecordDir(dir) {
-  const dotGit = join(dir, ".git");
-  try {
-    const st = lstatSync(dotGit);
-    if (st.isDirectory()) {
-      return join(dotGit, "lcb");
-    }
-    const match = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, "utf8"));
-    return match ? join(resolve(dir, match[1]), "lcb") : null;
-  } catch {
-    return null;
-  }
-}
-
-// The guard runs when the repository uses lcb: a committed `.lcb-policy.json` at its top (enforced
-// without any scope), `.lcb/scope.json`, or triage's record under `<git-dir>/lcb/` (then a missing or
-// replaced scope file is a stop the guard must see, not "no scope").
-function isGuarded(startDir) {
-  if (!startDir || typeof startDir !== "string") {
-    return false;
-  }
-  let cur = resolve(startDir);
-  while (true) {
-    if (lexists(join(cur, ".lcb", "scope.json"))) {
-      return true;
-    }
-    if (existsSync(join(cur, ".git"))) {
-      if (lexists(join(cur, ".lcb-policy.json"))) {
-        return true;
-      }
-      const record = scopeRecordDir(cur);
-      return record !== null && lexists(record);
-    }
-    const parent = dirname(cur);
-    if (parent === cur) {
-      return false;
-    }
-    cur = parent;
-  }
-}
-
-function runGuard(cliPath, mode, payload) {
-  try {
-    const stdout = execFileSync("python3", [cliPath, "guard", "--mode", mode], {
-      input: JSON.stringify(payload),
-      encoding: "utf8",
-      timeout: 15000,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const parsed = JSON.parse(stdout);
-    if (parsed && typeof parsed === "object" && typeof parsed.decision === "string") {
-      return parsed;
-    }
-    return {
-      decision: "deny",
-      reason: `LCB guard (${mode}) returned malformed payload. Next: run python3 ${cliPath} guard to check the scope, and fix the lcb install if the guard does not print JSON.`,
-    };
-  } catch (err) {
-    const rawOut = err && typeof err.stdout === "string" ? err.stdout.trim() : "";
-    if (rawOut.startsWith("{")) {
-      try {
-        const parsed = JSON.parse(rawOut);
-        if (parsed && typeof parsed === "object" && typeof parsed.decision === "string") {
-          return parsed;
-        }
-      } catch {
-        // fall through to fail-closed deny
-      }
-    }
-    const detail = err instanceof Error ? err.message : String(err);
-    return {
-      decision: "deny",
-      reason: `LCB guard (${mode}) execution failed: ${detail}. Next: check that python3 and ${cliPath} run, then retry the tool call.`,
-    };
-  }
-}
-
 export default async function lcbOpenCodePlugin(ctx = {}, options = {}) {
-  const cliPath =
-    typeof options?.lcbCliPath === "string" && options.lcbCliPath.trim()
-      ? resolve(options.lcbCliPath)
-      : LCB_CLI_PATH;
-  const baseCwd = ctx?.directory || ctx?.worktree || process.cwd();
+  const core = openCodeGuardCore({
+    options,
+    // The host context names the worktree it started the session in: an absolute root trusted like
+    // Claude Code's $CLAUDE_PROJECT_DIR. The guard then judges every tool call against that repository
+    // wherever the payload's cwd sits; `ctx.directory` only resolves relative paths.
+    projectRoot: typeof ctx?.worktree === "string" && ctx.worktree.trim() ? ctx.worktree : null,
+    baseCwd: ctx?.directory || ctx?.worktree || process.cwd(),
+  });
+  const cliPath = core.cliPath;
+  const projectRoot = core.projectRoot;
   const stopNotified = new Set();
 
   return {
@@ -165,7 +98,7 @@ export default async function lcbOpenCodePlugin(ctx = {}, options = {}) {
       if (!isGuarded(cwd)) {
         return;
       }
-      const res = runGuard(cliPath, "hook-opencode-pretool", {
+      const res = core.runGuard("hook-opencode-pretool", {
         cwd,
         tool,
         args:
@@ -185,12 +118,12 @@ export default async function lcbOpenCodePlugin(ctx = {}, options = {}) {
       if (event?.type !== "session.idle") {
         return;
       }
-      const cwd = ctx?.directory || ctx?.worktree || baseCwd;
+      const cwd = ctx?.directory || ctx?.worktree || core.baseCwd;
       if (!isGuarded(cwd)) {
         return;
       }
       const sessionID = event?.properties?.sessionID || event?.sessionID || "default";
-      const res = runGuard(cliPath, "hook-opencode-stop", {
+      const res = core.runGuard("hook-opencode-stop", {
         cwd,
         continuationActive: stopNotified.has(sessionID),
       });

@@ -6,7 +6,7 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
 
 ### Tier Architecture
 
-- **Tier 0 (Bare Host)**: Python 3 stdlib-only CLI ([`scripts/lcb.py`](scripts/lcb.py)), 14 JSON schemas ([`schemas/`](schemas/)), POSIX Git hooks ([`adapters/git-hooks/`](adapters/git-hooks/)), CI workflow ([`adapters/github-actions/lcb-guard.yml`](adapters/github-actions/lcb-guard.yml)), and canonical [`skills/lcb-*/SKILL.md`](skills/). Requires only `python3` (`3.11+`), `git`, and POSIX `sh`.
+- **Tier 0 (Bare Host)**: Python 3 stdlib-only CLI ([`scripts/lcb.py`](scripts/lcb.py)), 16 JSON schemas ([`schemas/`](schemas/)), POSIX Git hooks ([`adapters/git-hooks/`](adapters/git-hooks/)), CI workflow ([`adapters/github-actions/lcb-guard.yml`](adapters/github-actions/lcb-guard.yml)), and canonical [`skills/lcb-*/SKILL.md`](skills/). Requires only `python3` (`3.11+`), `git`, and POSIX `sh`.
 - **Tier 1 (Portable Goldfish)**: File-mediated `.lcb/goldfish_bundle.json` handoffs and grounded `[file:symbol]` / `[file:line]` verification via `lcb.py ground`. Fails closed (`GOLDFISH_UNAVAILABLE` / `NOT_RUN`) when no fresh-context child spawn exists, and never relies on host instruction exclusion (`#237`).
 - **Tier 2 (Host Hook Enforcement)**: Thin host-specific wrappers under [`adapters/`](adapters/) backed by Tier 0 `lcb.py guard` (`PreToolUse` / `BeforeTool` / `Stop`). See [`SUPPORT.md`](SUPPORT.md) for live-probed vs `UNVERIFIED` hosts.
 
@@ -37,7 +37,7 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
 
 ## Skills (`skills/`)
 
-All `7` canonical skills (`<= 450` words strict; byte budgets and SHA-256 digests are owned by `validate` and `pack_manifest.json`):
+All `7` canonical skills (`<= 450` words strict; byte budgets and SHA-256 digests are owned by `validate` and `pack_manifest.json`; the exact YAML frontmatter subset a `SKILL.md` may use is in [`docs/frontmatter-yaml-subset.md`](docs/frontmatter-yaml-subset.md)):
 
 | Skill | Purpose |
 |---|---|
@@ -169,7 +169,9 @@ python3 tests/scenarios/run_opencode_build.py --case recovery --server http://12
 
 `python3 scripts/lcb.py --repo /path/to/project review start --ref HEAD` prints a JSON map. Save the returned `sha` and pass it to `--ref` to reproduce the map with the same LCB version, Python runtime and available Git history. Output goes to stdout. For a limited survey, add `--budget 20`. The budget counts the supported source files (Python, JavaScript and TypeScript within the size limit) whose evidence the map reports, parse failures included. The inventory still names every tracked path, and `remaining` lists files deferred by the budget. Deferred files carry no evidence, and edges found in them are left out.
 
-Each area carries its Git object ID, package, status, reason, and incoming consumers found in the snapshot. The Python analyzer records candidate calls, literal handler registrations, dynamic dispatch, and queue handoffs with source lines. A handoff links two called functions when their queue operations use positional parameters and the caller passes the same named argument. Runtime routing, mutable registrations and outside callers require further investigation. JavaScript and TypeScript files have import-level coverage, including committed relative dependencies. Other languages, submodules, symlinks and sources larger than 1 MiB have explicit coverage boundaries.
+Each area carries its Git object ID, package, status, reason, and incoming consumers found in the snapshot. The Python analyzer records candidate calls, literal handler registrations, dynamic dispatch, and queue handoffs with source lines. A handoff links two called functions when their queue operations use positional parameters and the caller passes the same named argument. Runtime routing, mutable registrations and outside callers require further investigation. JavaScript and TypeScript files have import-level coverage, including committed relative dependencies. Submodules, symlinks and sources larger than 1 MiB have explicit coverage boundaries. Other languages stay at the `no_source_analyzer` boundary unless you pass `--polyglot`.
+
+Add `--polyglot` to also map Go, Rust, Java and SQL call edges. That mode is opt-in and additive: the default output is unchanged, and every area the default mode maps is mapped identically. The polyglot analyzers work on the same committed blobs and recognize only direct, unambiguous in-project routine calls — same-file calls and simple qualified cross-file calls (Go import aliases or package names, Rust `crate::`/`self::`/`super::`/`use` paths, Java unique `Class.method` and `new Class` constructor calls, SQL `CALL` and unique routine invocations, including calls inside `$$` and `$tag$` dollar-quoted routine bodies). Method calls with unknown receivers, dynamic dispatch, overloads and anything ambiguous or unsupported are recorded as bounded `unresolved_call` evidence (at most 12 itemized per file plus a count) — never as a confirmed edge; a Rust name is never resolved to a same-named function in an unrelated file without an import relationship. Go method declarations and calls, Rust trait/`impl` method calls, Java instance-receiver calls and SQL routines defined outside the snapshot are the main known limits. Comments, string bodies and raw strings are masked before matching, so text inside them cannot produce an edge. The polyglot pass reads source text only: it never executes or imports project code and never fetches dependencies. `--budget` also bounds polyglot blob reads: when the candidates exceed the budget, a deterministic path-sorted selected-file scope is read, the map reports `blob_reads` and `polyglot_pending`, and every polyglot file outside the scope is a `polyglot_unbudgeted` boundary with `unresolved_import` evidence and status `partial` — never a silent drop.
 
 Every area's `priority` comes from a static pass over the whole snapshot, whatever the budget: impact signals (entrypoint, queue, dynamic dispatch, registry, storage), distinct neighbouring files and uncertainty. Churn is not part of it. Areas are sorted by descending priority, then by descending touches within the last 64 first-parent commits, then by path, and the budget is spent in that order. A scarce budget therefore reads a cold handler on the critical chain before a frequently edited file with no signals. To reproduce the delivery-chain check, run `python -m pytest -q tests/scenarios/test_review_start.py`.
 
@@ -189,6 +191,38 @@ Each contract case names a component, claim, impact, contractual requirement and
 On Linux the adapter runs under the system Python in a fresh Bubblewrap namespace with a read-only copy of committed files, a private temporary directory and no network. It reads a JSON request containing the map and the case identifiers, components and contracts. Its stdout supplies the snapshot SHA and proposals with a case ID, file:line citations and optional map edges in traversal order. LCB validates their sources, checks the cross-component chain and independently executes the trusted contract commands in fresh namespaces. Before the reviewer runs, LCB starts a no-op in the same kind of namespace: if Bubblewrap is missing or cannot create it (for example inside an outer sandbox that forbids nesting), the review is partial with `isolation_unavailable` and nothing runs. Each process has its own timeout. The result directory preserves the contract, snapshot, reviewer output with adapter digest, and final findings.
 
 `guarded` means the replay matched the expected observation for that case. A reproduced counterexample or witnessed forbidden dependency yields `defect`. Missing support, an unexpected observation, a stale SHA or an unavailable reviewer leaves the review partial. Findings sharing a contract and cause retain each case and its evidence under one finding. `review check` exits 0 for a completed review, including one that found a defect, and 3 for a partial review. The saved `review replay` command exits 3 for the reproduced defect, 0 for the expected observation and 4 for an inconclusive run. Its `contract.json` argument is relative to the evidence directory.
+
+### Record per-cell conformance evidence
+
+Phase 12/13 deliver a `conformance` subcommand family for capability-scoped distribution evidence (`docs/specs/phase-12.md`, `docs/specs/phase-13.md`). One cell is one `(host, backend, profile)` combination and carries exactly one state from `live | hermetic | unavailable` — no synonyms. `live` is a real end-to-end run observed at a pinned revision; `hermetic` is a deterministic replay of pinned fixtures; `unavailable` is unmeasured and requires a non-empty reason, carries zero attempts and no counts.
+
+```bash
+# 1. Preregister before any run: bind cells, held-out corpus digests, attempts, thresholds
+python3 scripts/lcb.py --repo . conformance preregister \
+    --cells cells.json --output evidence/preregistration.json
+
+# 2. Record one factual row per cell; --preregistration makes it a qualified row
+python3 scripts/lcb.py --repo . conformance record \
+    --observation observation.json \
+    --output evidence/claude-bwrap-cli-json-v1.json \
+    --preregistration evidence/preregistration.json
+
+# 3. Inspect recorded rows (read-only; unbound observations stay readable but cannot qualify)
+python3 scripts/lcb.py --repo . conformance show --input evidence/claude-bwrap-cli-json-v1.json
+
+# 4. Adjudicate against the published preregistration
+python3 scripts/lcb.py --repo . conformance adjudicate \
+    --preregistration evidence/preregistration.json \
+    --records evidence/claude-bwrap-cli-json-v1.json \
+    --output evidence/adjudication.json
+```
+
+Bounded language, by design:
+
+- **Evidence levels are exact.** `live` means a real run at a pinned commit; `hermetic` means a deterministic fixture replay at a pinned commit; `unavailable` means the run could not be made. Nothing else is claimed and a state is never inferred from another cell.
+- **Freehand is an evidence producer only.** Recording a cell for a host — `freehand` included — is an evidence statement about one run, never a claim of interactive policy support for that host; that claim belongs to `pack`'s separate verification surface and the `SUPPORT.md` host matrix, which stay unchanged.
+- **Chronology and independence are operator prerequisites, not CLI guarantees.** The registration digest is a pure function of the bound content (cell order, corpus order and date independent); turning "preregistered" into a dated fact still requires the operator to publish `registration_digest` out-of-band before any run. Distinct attempt numbers and distinct output digests are consistent with, not proof of, independent executions.
+- **No cell is qualified by this mechanism.** Recording a row is possible for any shipped cell; qualifying every shipped host-matrix cell is not claimed, and `pack --target` verification flags are unchanged.
 
 ### Exit Codes
 

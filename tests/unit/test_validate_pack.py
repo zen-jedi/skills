@@ -530,6 +530,34 @@ def test_indented_document_marker_inside_a_block_is_content(indicator: str, mark
     assert body == "\nBODY\n"
 
 
+def test_typed_scalars_flat_lists_and_compatibility_raw_text() -> None:
+    """The shared stdlib scalar reader's typed reads (PyYAML-checked subset) have no
+    regression yet: bool/null/int/flat-list on a non-compatibility key, and the
+    documented compatibility raw-text special case (docs/frontmatter-yaml-subset.md)."""
+    doc = (
+        "---\n"
+        "notes: true\n"
+        "other: false\n"
+        "third: null\n"
+        "fourth: ~\n"
+        "fifth: 42\n"
+        "sixth: -7\n"
+        "tags: [a, b, c]\n"
+        "empty: []\n"
+        "compatibility: 007\n"
+        "---\n\nBODY\n"
+    )
+    fm, body, _ = _parse_frontmatter(doc)
+    assert fm is not None
+    assert (fm["notes"], fm["other"], fm["third"], fm["fourth"]) == (True, False, None, None)
+    assert (fm["fifth"], fm["sixth"]) == (42, -7)
+    assert fm["tags"] == ["a", "b", "c"]
+    assert fm["empty"] == []
+    # The compatibility special case: raw text, not the typed/int reads above.
+    assert fm["compatibility"] == "007"
+    assert body == "\nBODY\n"
+
+
 def test_validate_broken_links_at_loads_and_collisions(run_lcb, tmp_path: Path) -> None:
     repo = _make_valid_plugin_repo(tmp_path / "links-at")
     _write_skill(
@@ -828,6 +856,7 @@ def test_pack_zcode_dir_zip_parity_and_target_all_preserves_gemini_hooks(
     assert "Stop" in all_zc_hooks["hooks"]
     all_gem_hooks = json.loads((all_dir / "hooks" / "hooks.json").read_text(encoding="utf-8"))
     assert "BeforeTool" in all_gem_hooks["hooks"]
+    assert "AfterAgent" in all_gem_hooks["hooks"]
 
 
 def test_pack_real_repo_zcode_passes_zcode_plugin_validator(run_lcb, tmp_path: Path) -> None:

@@ -537,6 +537,59 @@ def test_claude_stop_keeps_blocking_when_stop_hook_active(tmp_path: Path) -> Non
     assert _lcb(repo, "guard", "--mode", "hook-zcode-stop", stdin=active)[1] == {}
 
 
+def test_claude_stop_legacy_budget_without_a_record_dir(tmp_path: Path) -> None:
+    # docs/FOLLOWUPS.md, "2026-12-02 P1.U2 (fix)": a legacy policy-free scope has no `<git-dir>/lcb/`, so
+    # the blocked tree is kept in the private git-admin file instead; an unchanged repeat is let through,
+    # and no empty (ambiguous) scope record directory is ever created.
+    repo = _repo(tmp_path)
+    _scope(repo)  # no policy, no record dir
+    (repo / "README.md").write_text("# edited\n", encoding="utf-8")
+    active = json.dumps({"cwd": str(repo), "stop_hook_active": True})
+    first = _lcb(repo, "guard", "--mode", "hook-claude-stop", stdin=active)[1]
+    assert first.get("decision") == "block", first
+    git_dir = subprocess.run(["git", "-C", str(repo), "rev-parse", "--absolute-git-dir"],
+                             capture_output=True, text=True, check=True).stdout.strip()
+    assert not (Path(git_dir) / "lcb").exists()  # no record dir, no ambiguity for `scope_state`
+    legacy = Path(git_dir) / "lcb-stop-block.json"
+    assert legacy.is_file(), legacy
+    repeat = _lcb(repo, "guard", "--mode", "hook-claude-stop", stdin=active)[1]
+    assert repeat.get("decision") != "block", repeat  # tree unchanged since lcb's own block
+    (repo / "README.md").write_text("# edited again\n", encoding="utf-8")
+    again = _lcb(repo, "guard", "--mode", "hook-claude-stop", stdin=active)[1]
+    assert again.get("decision") == "block", again
+    fresh = _lcb(repo, "guard", "--mode", "hook-claude-stop",
+                 stdin=json.dumps({"cwd": str(repo), "stop_hook_active": False}))[1]
+    assert fresh.get("decision") == "block", fresh  # a new turn always runs the guard
+
+
+def test_claude_stop_legacy_budget_cleared_by_release_and_retriage(tmp_path: Path) -> None:
+    # An ordinary release/retriage removes the legacy block with the record, so no stale budget survives.
+    repo = _repo(tmp_path)
+    _scope(repo)
+    (repo / "README.md").write_text("# edited\n", encoding="utf-8")
+    active = json.dumps({"cwd": str(repo), "stop_hook_active": True})
+    assert _lcb(repo, "guard", "--mode", "hook-claude-stop", stdin=active)[1].get("decision") == "block"
+    git_dir = Path(subprocess.run(["git", "-C", str(repo), "rev-parse", "--absolute-git-dir"],
+                                  capture_output=True, text=True, check=True).stdout.strip())
+    legacy = git_dir / "lcb-stop-block.json"
+    assert legacy.is_file()
+    # An ordinary release (the scope has no approval, so it is the clean lane) removes the legacy block
+    # with the record: no stale budget survives an ordinary retriage from a scope-free tree.
+    (repo / "README.md").write_text("# r\n", encoding="utf-8")  # release wants a clean tree
+    rc, out = _lcb(repo, "scope", "release")
+    assert rc == 0, out
+    assert not (repo / ".lcb" / "scope.json").exists() and not legacy.exists()
+    rc, out = _lcb(repo, "triage", "--targets", "src/app.py", "--verification-cmd", f"{sys.executable} -m pytest -q tests",
+                   "--allowed-paths", "src/**", "tests/**")
+    assert rc == 0, out
+    # The fixture has a `.lcb-policy.json`, so this triage is policy-backed: the blocked tree now lives in
+    # the published record dir, and the legacy file stays gone (a release already removed it above).
+    assert not legacy.exists()
+    (repo / "README.md").write_text("# edited again\n", encoding="utf-8")
+    repeat = _lcb(repo, "guard", "--mode", "hook-claude-stop", stdin=active)[1]
+    assert repeat.get("decision") == "block", repeat  # the fresh scope blocks again on its own merits
+
+
 def test_claude_stop_lets_a_repeat_through_on_tampered_scope_only(tmp_path: Path) -> None:
     # Only a human can restore removed scope state; an edit the agent can revert keeps blocking.
     repo = _repo(tmp_path)
@@ -600,5 +653,10 @@ def test_hook_matchers_cover_every_edit_tool() -> None:
     gemini = (root / "adapters" / "gemini" / "hooks" / "hooks.json").read_text(encoding="utf-8")
     assert "Next:" in gemini
     opencode = (root / "adapters" / "opencode" / "index.mjs").read_text(encoding="utf-8")
-    assert '"multiedit"' in opencode and opencode.count("Next:") >= 3
+    guard_core = (root / "adapters" / "opencode" / "guard-core.mjs").read_text(encoding="utf-8")
+    # The 1.x entry and the shared guard core together keep the tool set and the
+    # actionable "Next:" reasons; the 2.x entry (server.mjs) reuses the same core.
+    server = (root / "adapters" / "opencode" / "server.mjs").read_text(encoding="utf-8")
+    assert '"multiedit"' in opencode
+    assert (opencode.count("Next:") + guard_core.count("Next:") + server.count("Next:")) >= 3
     assert 'res.decision !== "allow"' in opencode.split('"session.idle"', 1)[1]

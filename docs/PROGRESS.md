@@ -110,3 +110,15 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P11.U5 Seven orthogonal canonical skills and an honest `run_eval.py`
 - [x] P11.U6 Multi-driver worktree coordinator, stall detector, `max_open_waves`, and per-wave `readonly_paths`
 - [x] P11.U7 Clean-room `http-sqlite-v1` and `queue-worker-v1` profiles
+
+## Phase 12 (docs/specs/phase-12.md)
+
+- [x] P12.U1 F5 skill-frontmatter YAML-subset conformance table
+- [x] P12.U2 F11 conformance `record` and `show`
+- [x] P12.U3 F2 shard graph and bounded total read budget
+- [x] P12.U5 F7/F8/F4 trusted operator project root, mandatory committed policy, bounded ordinary guard decisions (external control: phase12-host-guard family unit tests)
+- [x] P12.U6 F3 host-specific evidence on actually supported callbacks (external control: `docs/F3-INTEGRATION.md` live evidence)
+
+## Phase 13 (docs/specs/phase-13.md)
+
+- [x] P13.U1 F11 conformance preregistration and adjudication
