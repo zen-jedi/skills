@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 from pathlib import PurePosixPath
 
 from .git_ops import EXIT_CLI_ERROR, LcbError, is_test_path, json_emit, repo_root, run_git
+from .polyglot_graph import POLYGLOT_SUFFIXES, PolyglotIndex
 from .triage import (
     _PKG_MANIFESTS,
     _TS_COMMENT_BLOCK_RE,
@@ -328,13 +329,22 @@ def _example_inventory(module, source):
     return documented, sorted(leads, key=lambda lead: -lead["rank"])[:4]
 
 
-def _analyse(root, path, oid, files, packages, area, *, discovery=False):
-    """Read one supported source file from the snapshot; return its edges."""
+def _analyse(root, path, oid, files, packages, area, *, discovery=False, index=None):
+    """Read one supported source file from the snapshot; return its edges.
+
+    With `index` (an opt-in `--polyglot` `PolyglotIndex` already finalized over the whole
+    snapshot), Go/Rust/Java/SQL files resolve direct, unambiguous in-project routine
+    calls; everything ambiguous, dynamic or unsupported stays bounded incomplete evidence.
+    """
     name = PurePosixPath(path)
     source = run_git(root, ["cat-file", "blob", oid], check=True).stdout
     if "\ufffd" in source:
         area.update(status="boundary", reason="uncertain_source_encoding")
         return []
+    if name.suffix in POLYGLOT_SUFFIXES:
+        if index is None or path not in index.blobs:  # e.g. the discovery inventory
+            return []
+        return index.analyse(path, index.blobs[path], area)
     if name.suffix in _TS_JS_EXTS:
         return list(_js_imports(path, source, files, area))
     try:
@@ -355,8 +365,13 @@ def _analyse(root, path, oid, files, packages, area, *, discovery=False):
     return scan.edges
 
 
-def snapshot_map(root, ref, budget=None, *, analyse=_analyse):
-    """Map the committed snapshot `ref` resolves to; `review start`, `goldfish pack --ref` and `review check` share it."""
+def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False):
+    """Map the committed snapshot `ref` resolves to; `review start`, `goldfish pack --ref` and `review check` share it.
+
+    `polyglot=True` (the opt-in `review start --polyglot` mode) additionally reads Go/Rust/Java/SQL
+    sources and emits direct, unambiguous in-project call edges for them. The default output and
+    behaviour are unchanged: without the flag, those files keep the `no_source_analyzer` boundary.
+    """
     if budget is not None and budget < 0:
         raise LcbError("Budget must be nonnegative", EXIT_CLI_ERROR, code="invalid_review_budget")
     sha, entries, history = _snapshot(root, ref)
@@ -364,6 +379,28 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse):
     manifests = _collect_manifest_dirs(list(files))
     packages = {p: _find_package_root(root, p, manifest_dirs=manifests) for p in files}
     roots = set(packages.values())
+    index = None
+    if polyglot:
+        # Definitions are collected from the same committed blobs the call pass reads. The
+        # read set matches the analysable set below (regular files of the supported
+        # languages within the size limit), so a budget can never force extra blob reads:
+        # only files the ordered budget will inspect are collected at all.
+        candidates = [
+            path
+            for path, (mode, oid, size) in sorted(entries.items())
+            if mode in {"100644", "100755"}
+            and PurePosixPath(path).suffix in POLYGLOT_SUFFIXES
+            and size <= MAX_SOURCE_BYTES
+        ]
+        blobs = {
+            path: blob
+            for path in candidates
+            if "\ufffd" not in (blob := run_git(root, ["cat-file", "blob", entries[path][1]], check=True).stdout)
+        }
+        index = PolyglotIndex(candidates, blobs)
+        for path, blob in sorted(blobs.items()):
+            index.collect(path, blob)
+        index.finalize()
     areas, edges, analysable = {}, [], set()
     # Static pass over the whole snapshot, whatever the budget: priority must not depend on it.
     for path in sorted(files):
@@ -390,13 +427,15 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse):
             area["roles"].append("storage")
         if mode not in {"100644", "100755"}:
             area.update(status="boundary", reason="submodule" if mode == "160000" else "symlink")
-        elif name.suffix not in {".py", ".pyi"} and name.suffix not in _TS_JS_EXTS:
+        elif name.suffix not in {".py", ".pyi"} and name.suffix not in _TS_JS_EXTS and not (
+            polyglot and name.suffix in POLYGLOT_SUFFIXES
+        ):
             area.update(status="boundary", reason="no_source_analyzer")
         elif size > MAX_SOURCE_BYTES:
             area.update(status="boundary", reason="source_size_limit")
         else:
             analysable.add(path)
-            edges.extend(analyse(root, path, oid, files, packages, area))
+            edges.extend(analyse(root, path, oid, files, packages, area, index=index))
 
     edges.extend(_queue_handoffs(areas, edges))
     adjacent = defaultdict(set)
@@ -451,7 +490,7 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse):
 
 
 def _review(args):
-    json_emit(snapshot_map(repo_root(args.repo), args.ref, args.budget), pretty=args.pretty)
+    json_emit(snapshot_map(repo_root(args.repo), args.ref, args.budget, polyglot=args.polyglot), pretty=args.pretty)
     return 0
 
 
@@ -470,4 +509,9 @@ def register_subparsers(subparsers):
     start = actions.add_parser("start", help="Map review areas and edges")
     start.add_argument("--ref", required=True, help="Git revision to resolve once")
     start.add_argument("--budget", type=int, help="Maximum source files to inspect")
+    start.add_argument(
+        "--polyglot",
+        action="store_true",
+        help="Also map Go, Rust, Java and SQL call edges (opt-in; default output is unchanged)",
+    )
     start.set_defaults(func=_review)
