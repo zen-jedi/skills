@@ -79,6 +79,10 @@ class Owner:
                      self.install / "schemas/alignment_review.schema.json"]
         cli = self._digests([*lib, self.install / "profiles/cli-json-v1/observer.py", *schemas20])
         write(self.authority, "observer-pins.json", json.dumps(cli))
+        if self.pin_v21:
+            # The same cli-json-v1 authority, separately namespaced 2.1 pin file (the 2.1 schema key).
+            cli21 = self._digests([*lib, self.install / "profiles/cli-json-v1/observer.py", *schemas21])
+            write(self.authority, "observer-pins.v2.1.json", json.dumps(cli21))
         for profile in (*SERVICE_PROFILES, LIB_PROFILE):
             base = self.install / "profiles" / profile
             pins = self._digests([*lib, base / "observer.py", base / "driver.py", *schemas20])
