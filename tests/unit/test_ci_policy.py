@@ -310,7 +310,12 @@ def test_locked_file_with_unlistable_tests_is_still_checked(repo: tuple[Path, st
     rc, out = _ci(root, base, "--run-verify")
     assert rc == 3, out
     [v] = [v for v in out["violations"] if v["code"] == "locked_tests_not_run"]
-    assert v["path"] == "tests/test_extra.py" and v["missing_tests"] == [], v
+    # Since the TD-16 fix, an AST-proven `unittest.TestCase` with any name is statically listed,
+    # so the unittest case reports the typed missing id; the other unlistable texts keep the
+    # one-executed-ordinary-test floor and report an empty list.
+    expected_missing = (["tests/test_extra.py::UserModelTests::test_x"]
+                        if text and "unittest.TestCase" in text else [])
+    assert v["path"] == "tests/test_extra.py" and v["missing_tests"] == expected_missing, v
 
 
 # TD-16: a locked file whose tests `ast` cannot enumerate is now checked test-by-test from the run's
@@ -472,6 +477,156 @@ def test_mixed_file_split_into_explicit_node_ids_still_passes(repo: tuple[Path, 
     base = _new_base(root, {"tests/test_extra.py": MIXED}, ci_commands=ci,
                      locked_tests=["tests/test_app.py", "tests/test_extra.py"])
     _write(root, "src/app.py", "def f():\n    # same\n    return 1\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 0, out
+
+
+# TD-16 fix: an explicitly selected doctest (`--doctest-modules FILE::module.function`) runs alone
+# and never deselects, so the deselection hook is silent; the ordinary tests of the locked file must
+# still show as missing, and a lone doctest cannot satisfy the one-executed-test floor either.
+
+UNITS_SRC = (
+    "import unittest\n\n\n"
+    "class UnitModelTests(unittest.TestCase):\n"
+    "    def test_model_a(self):\n        self.assertTrue(True)\n\n"
+    "    def test_model_b(self):\n        self.assertTrue(True)\n\n\n"
+    "class UnitServiceTests(unittest.TestCase):\n"
+    "    def test_service_a(self):\n        self.assertTrue(True)\n"
+)
+UNITS_IDS = [
+    "tests/test_units.py::UnitModelTests::test_model_a",
+    "tests/test_units.py::UnitModelTests::test_model_b",
+    "tests/test_units.py::UnitServiceTests::test_service_a",
+]
+
+
+def _units_repo(repo: Path, ci: list[list[str]]) -> str:
+    """Base with one locked `tests/test_units.py` (module doctest + the unittest classes above)."""
+    return _new_base(
+        repo,
+        {"tests/test_units.py": '"""\n>>> sum([1, 2])\n3\n"""\n\n\n' + UNITS_SRC},
+        ci_commands=ci, locked_tests=["tests/test_units.py"],
+    )
+
+
+def test_doctest_only_explicit_selection_leaves_ordinary_tests_missing(repo: tuple[Path, str]) -> None:
+    """`--doctest-modules tests/test_units.py::test_units` collects only the doctest; the guard must
+    exit `3` with every ordinary unittest id in `missing_tests` (a doctest is not an ordinary item)."""
+    root, _ = repo
+    ci = [[sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+           "--doctest-modules", "tests/test_units.py::test_units"]]
+    base = _units_repo(root, ci)
+    _write(root, "src/app.py", "def f():\n    # same\n    return 1\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3, out
+    [v] = [v for v in out["violations"] if v["code"] == "locked_tests_not_run" and v["path"] == "tests/test_units.py"]
+    assert v["missing_tests"] == UNITS_IDS, v
+    assert v["not_executed_tests"] == [], v
+
+
+def test_doctest_only_explicit_deselection_of_ordinary_tests_leaves_them_missing(repo: tuple[Path, str]) -> None:
+    """The same file with the doctest run through `--deselect` of each ordinary test: the ids are
+    typed evidence of deselection, so they are missing even though the deselection hook and the
+    collection hook both saw them."""
+    root, _ = repo
+    ci = [[sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--doctest-modules",
+           "--deselect", "tests/test_units.py::UnitModelTests::test_model_a",
+           "--deselect", "tests/test_units.py::UnitModelTests::test_model_b",
+           "--deselect", "tests/test_units.py::UnitServiceTests::test_service_a",
+           "tests/test_units.py"]]
+    base = _units_repo(root, ci)
+    _write(root, "src/app.py", "def f():\n    # same\n    return 1\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3, out
+    [v] = [v for v in out["violations"] if v["code"] == "locked_tests_not_run" and v["path"] == "tests/test_units.py"]
+    assert v["missing_tests"] == UNITS_IDS, v
+
+
+def test_full_run_of_units_file_with_doctest_still_passes(repo: tuple[Path, str]) -> None:
+    """The same fixture, collected and run in full (`--doctest-modules tests`): exit `0`."""
+    root, _ = repo
+    ci = [[sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--doctest-modules", "tests"]]
+    base = _units_repo(root, ci)
+    _write(root, "src/app.py", "def f():\n    # same\n    return 1\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 0, out
+
+
+def test_doctest_split_off_the_ordinary_tests_still_passes(repo: tuple[Path, str]) -> None:
+    """Split selection stays allowed: the doctest by its explicit node id in one command, every
+    ordinary test in another; together they cover the locked file, so exit `0`."""
+    root, _ = repo
+    ci = [
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+         "--doctest-modules", "tests/test_units.py::test_units"],
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_units.py"],
+    ]
+    base = _units_repo(root, ci)
+    _write(root, "src/app.py", "def f():\n    # same\n    return 1\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 0, out
+
+
+def test_runtest_only_and_assigned_tests_need_an_ordinary_execution(repo: tuple[Path, str]) -> None:
+    """A `runTest`-only TestCase and an assigned test are ordinary items `ast` cannot list; a run
+    that executes only their file's doctest (explicit node id, silent deselection) must fail, and
+    the full run must pass: the floor demands an executed ordinary test, a doctest never qualifies."""
+    root, _ = repo
+    src = (
+        '"""\n>>> 1 + 1\n2\n"""\n\n\n'
+        "import unittest\n\n\n"
+        "class Single(unittest.TestCase):\n"
+        "    def runTest(self):\n        self.assertTrue(True)\n\n\n"
+        "def _case():\n    assert True\n\n\ntest_dyn = _case\n"
+    )
+    ci = [
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+         "--doctest-modules", "tests/test_dyn2.py::tests.test_dyn2"],
+    ]
+    base = _new_base(root, {"tests/test_dyn2.py": src}, ci_commands=ci,
+                     locked_tests=["tests/test_dyn2.py"])
+    _write(root, "src/app.py", "def f():\n    # same\n    return 1\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3, out
+    [v] = [v for v in out["violations"] if v["code"] == "locked_tests_not_run" and v["path"] == "tests/test_dyn2.py"]
+    assert v["missing_tests"] == [] and v["not_executed_tests"] == [], v
+    # The same file, run in full: the runTest and assigned tests are ordinary items and satisfy it.
+    ci_full = [[sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--doctest-modules", "tests"]]
+    base_full = _new_base(root, {"tests/test_dyn2.py": src}, ci_commands=ci_full,
+                          locked_tests=["tests/test_dyn2.py"])
+    _write(root, "src/app.py", "def f():\n    # same\n    return 1\n")
+    _commit(root)
+    rc, out = _ci(root, base_full, "--run-verify")
+    assert rc == 0, out
+
+
+def test_testcase_with_arbitrary_name_is_statically_listed(repo: tuple[Path, str]) -> None:
+    """An AST-proven stdlib `TestCase` with a name no `python_classes` pattern matches is listed
+    with its `test`-prefixed methods anyway (pytest collects unittest classes whatever their name),
+    so partial deselection is caught by the static path; `__test__ = False` still disables it."""
+    root, _ = repo
+    base = _new_base(root, {"tests/test_named.py": UNITS_SRC},
+                     locked_tests=["tests/test_app.py", "tests/test_named.py"])
+    _write(root, "pytest.ini", "[pytest]\naddopts = -k 'not UnitServiceTests'\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3, out
+    [v] = [v for v in out["violations"] if v["code"] == "locked_tests_not_run" and v["path"] == "tests/test_named.py"]
+    assert v["missing_tests"] == ["tests/test_named.py::UnitServiceTests::test_service_a"], v
+
+
+def test_testcase_with_arbitrary_name_and_disabled_test_is_not_listed(repo: tuple[Path, str]) -> None:
+    """`__test__ = False` in the module disables collection, so a provable TestCase is not listed."""
+    root, _ = repo
+    base = _new_base(root, {"tests/test_named.py": UNITS_SRC + "\n\n__test__ = False\n"},
+                     locked_tests=["tests/test_app.py", "tests/test_named.py"])
+    _write(root, "pytest.ini", "[pytest]\naddopts = --ignore=tests/test_named.py\n")
     _commit(root)
     rc, out = _ci(root, base, "--run-verify")
     assert rc == 0, out
@@ -1045,12 +1200,14 @@ def test_each_probe_has_its_own_name_and_a_nonce_only_in_its_source(tmp_path: Pa
     assert a.module != b.module and a.nonce != b.nonce
     assert a.nonce in (tmp_path / f"{a.module}.py").read_text(encoding="utf-8")
     a.out.write_text(
-        json.dumps({"nonce": a.nonce, "reported": ["t.py::x"], "executed": [], "deselected": ["t.py::y"]}),
+        json.dumps({"nonce": a.nonce, "reported": ["t.py::x"], "executed": [], "deselected": ["t.py::y"],
+                    "ordinary": ["t.py::x"]}),
         encoding="utf-8",
     )
-    assert read_probe(a) == ({"t.py::x"}, set(), {"t.py::y"})
-    for forged in ({"reported": ["t.py::x"], "executed": ["t.py::x"], "deselected": []},
-                   {"nonce": b.nonce, "reported": ["t.py::x"], "executed": ["t.py::x"], "deselected": []}):
+    assert read_probe(a) == ({"t.py::x"}, set(), {"t.py::y"}, {"t.py::x"})
+    for forged in ({"reported": ["t.py::x"], "executed": ["t.py::x"], "deselected": [], "ordinary": []},
+                   {"nonce": b.nonce, "reported": ["t.py::x"], "executed": ["t.py::x"], "deselected": [],
+                    "ordinary": []}):
         a.out.write_text(json.dumps(forged), encoding="utf-8")
         with pytest.raises(JUnitReportError, match="nonce"):
             read_probe(a)

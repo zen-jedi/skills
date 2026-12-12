@@ -185,15 +185,18 @@ def case_is_test(case: tuple[str, str, str], rel: str, classes: tuple[str, ...],
 PROBE_PREFIX = "lcb_ci_probe_"
 # The nonce is part of the module source, never in the environment or argv: code that only shadows
 # the module name (a repo-root module, `pythonpath` in pytest config) cannot know it.
-_PROBE_SOURCE = '''"""lcb CI probe: reported/executed node ids, and those deselected after collection."""
+_PROBE_SOURCE = '''"""lcb CI probe: reported/executed node ids, deselected ones, ordinary items."""
 import json
 import os
+
+import pytest
 
 _NONCE = @NONCE@
 _OUT = @OUT@
 _reported = set()
 _executed = set()
 _deselected = set()
+_ordinary = set()
 
 
 def pytest_runtest_logreport(report):
@@ -207,6 +210,18 @@ def pytest_deselected(items):
     # reports its leftovers through the hook land here, before the run starts, in the controller
     # process (xdist workers only run tests, never deselect them).
     _deselected.update(item.nodeid for item in items)
+    for item in items:
+        if isinstance(item, pytest.Function):
+            _ordinary.add(item.nodeid)
+
+
+def pytest_collection_finish(session):
+    # Every collected ordinary item (`pytest.Function`, unittest tests included) whether it runs,
+    # is deselected, or is skipped by a marker: a doctest item can never stand in for the ordinary
+    # tests of a locked file, and this never depends on the deselection hook firing.
+    for item in session.items:
+        if isinstance(item, pytest.Function):
+            _ordinary.add(item.nodeid)
 
 
 def pytest_sessionfinish(session):
@@ -215,7 +230,8 @@ def pytest_sessionfinish(session):
     if _OUT:
         with open(_OUT, "a", encoding="utf-8") as fh:
             fh.write(json.dumps({"nonce": _NONCE, "reported": sorted(_reported),
-                                 "executed": sorted(_executed), "deselected": sorted(_deselected)})
+                                 "executed": sorted(_executed), "deselected": sorted(_deselected),
+                                 "ordinary": sorted(_ordinary)})
                      + chr(10))
 '''
 
@@ -235,9 +251,11 @@ def write_probe(directory: Path) -> Probe:
     Node ids come from pytest's own reports, which a test fixture cannot rewrite the way it can
     rewrite JUnit attributes. A random name per run means no module in the change can be imported
     in its place; code inside the pytest process can still find and imitate it. The probe also
-    records what pytest deselected after collection (`pytest_deselected`): each deselected node id
-    is typed evidence, so a locked file whose tests static analysis cannot fully enumerate can
-    still be checked test-by-test instead of by the one-executed-test fallback.
+    records what pytest deselected after collection (`pytest_deselected`) and every collected
+    ordinary item (`pytest_collection_finish`, `pytest.Function`, unittest tests included): each
+    such node id is typed evidence, so a locked file whose tests static analysis cannot fully
+    enumerate can be checked test-by-test instead of by the one-executed-test fallback, and a
+    doctest item alone can never stand in for the file's ordinary tests.
     """
     module = PROBE_PREFIX + secrets.token_hex(8)
     nonce = secrets.token_hex(16)
@@ -246,9 +264,9 @@ def write_probe(directory: Path) -> Probe:
     return Probe(module, directory / "probe.json", nonce)
 
 
-def read_probe(probe: Probe) -> tuple[set[str], set[str], set[str]]:
-    """`(reported, executed, deselected)` node ids from the probe's output; JUnitReportError when
-    missing, malformed or written without this run's nonce."""
+def read_probe(probe: Probe) -> tuple[set[str], set[str], set[str], set[str]]:
+    """`(reported, executed, deselected, ordinary)` node ids from the probe's output;
+    JUnitReportError when missing, malformed or written without this run's nonce."""
     try:
         lines = probe.out.read_text(encoding="utf-8").splitlines()
     except OSError as exc:
@@ -271,7 +289,7 @@ def read_probe(probe: Probe) -> tuple[set[str], set[str], set[str]]:
     if not records:
         raise JUnitReportError("lcb's pytest probe left no usable output (empty)")
     out: list[set[str]] = []
-    for key in ("reported", "executed", "deselected"):
+    for key in ("reported", "executed", "deselected", "ordinary"):
         union: set[str] = set()
         for data in records:
             val = data.get(key)
@@ -279,7 +297,7 @@ def read_probe(probe: Probe) -> tuple[set[str], set[str], set[str]]:
                 raise JUnitReportError(f"lcb's pytest probe output has no list of strings {key!r}")
             union |= set(val)
         out.append(union)
-    return out[0], out[1], out[2]
+    return out[0], out[1], out[2], out[3]
 
 
 # `python -<flags>m <module>`: flags that take no argument may be bundled before `m`.

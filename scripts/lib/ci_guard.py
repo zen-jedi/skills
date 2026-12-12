@@ -296,8 +296,10 @@ def _static_tests(
     `from unittest.case import TestCase [as T]`, or a same-module base so proven; never a module whose
     name merely starts with `unittest`, a relative import, an alias defined after the class or one
     rebound later, and a module alias is not the class) — is listed by unittest's `test` prefix,
-    whatever `functions` says and whatever its constructor, with nothing nested inside it collected
-    (pytest's `UnitTestCase.collect` yields test functions only). Every other class keeps the listing it
+    whatever `functions` says, whatever `python_classes` matches (pytest collects a unittest class
+    under any name) and whatever its constructor, with nothing nested inside it collected (pytest's
+    `UnitTestCase.collect` yields test functions only); a falsy `__test__` still disables it. Every
+    other class keeps the listing it
     always had: its locally defined matching methods stay listed, because an imported or otherwise
     unreadable base is no proof that pytest skips the class. Tests pytest finds another way are not
     listed; a locked file with none listed still needs one executed test (`_locked_test_violations`):
@@ -364,13 +366,17 @@ def _static_tests(
                     found.add((outer, stmt.name))
             elif isinstance(stmt, ast.ClassDef):
                 kind = class_kind(stmt)
-                skipped = _collection_disabled(stmt.body) or not pytest_name_matches(stmt.name, classes)
-                if not skipped and kind == "testcase":
+                disabled = _collection_disabled(stmt.body)
+                # A provable stdlib TestCase is collected whatever `python_classes` says (pytest's
+                # UnitTestCase collect ignores the pattern); only a disabled module/class stops it.
+                if not disabled and kind == "testcase":
                     for m in stmt.body:
                         if isinstance(m, funcs) and m.name.startswith("test"):
                             found.add(((*outer, stmt.name), m.name))
-                elif not skipped and kind != "constructor":
-                    walk(stmt.body, (*outer, stmt.name))
+                else:
+                    skipped = disabled or not pytest_name_matches(stmt.name, classes)
+                    if not skipped and kind != "constructor":
+                        walk(stmt.body, (*outer, stmt.name))
                 # The class name is bound only after its body ran, so a base of the same name (a
                 # redefinition) still resolves to the older class, never to the class itself.
                 bindings.append((stmt.name, ("class", stmt)))
@@ -585,6 +591,7 @@ def _locked_test_violations(
     reported: set[str],
     executed: set[str],
     deselected: set[str],
+    ordinary: set[str],
     cases: set[tuple[str, str, str]],
     probe_errors: list[str],
 ) -> list[dict[str, Any]]:
@@ -597,13 +604,21 @@ def _locked_test_violations(
     misses — a `TestCase` class with any name, imported or inherited tests, `--doctest-modules`
     items, a test made by assignment next to declared ones) must execute exactly like a statically
     listed test, in a purely dynamic file and in a mixed one alike; a run that shows nothing from a
-    file `ast` cannot enumerate at all still needs one executed test from it, whatever its name.
-    All runs are a union (`reported`, `executed`, `deselected`, `cases` joined over `ci_commands`),
-    so a full run plus filtered runs that together cover every locked test still pass.
+    file `ast` cannot enumerate at all still needs one executed ordinary test from it (`pytest.Function`,
+    unittest tests included) — a doctest item alone cannot stand in for the file's ordinary tests.
+    All runs are a union (`reported`, `executed`, `deselected`, `ordinary`, `cases` joined over
+    `ci_commands`), so a full run plus filtered runs that together cover every locked test still pass.
     """
     def _ran(rel: str, classes: tuple[str, ...], func: str) -> bool:
         node_id = node_id_for(rel, classes, func)
         return any(node_id_is(nid, node_id) for nid in executed) and any(
+            case_is_test(case, rel, classes, func) for case in cases
+        )
+
+    def _was_run(rel: str, classes: tuple[str, ...], func: str, executed_ids: set[str]) -> bool:
+        """Like `_ran` but taking the executed ids to use, for the ordinary-item floor."""
+        node_id = node_id_for(rel, classes, func)
+        return any(node_id_is(nid, node_id) for nid in executed_ids) and any(
             case_is_test(case, rel, classes, func) for case in cases
         )
 
@@ -649,7 +664,8 @@ def _locked_test_violations(
         missing, not_executed = sorted(missing), sorted(not_executed)
         enumerated = tests or dynamic
         if not missing and not not_executed and (enumerated or any(
-            _ran(rel, c, f) for c, f in _executed_in_file(rel, executed)
+            _ran(rel, c, f)
+            for c, f in _executed_in_file(rel, ordinary) if _was_run(rel, c, f, executed)
         )):
             continue
         if missing:
@@ -659,7 +675,8 @@ def _locked_test_violations(
         elif len(not_executed) < len(enumerated):
             why = f"{len(not_executed)} of its {len(enumerated)} tests did not execute (skipped, xfailed or errored)"
         else:
-            why = "none of its tests executed (all skipped, xfailed or errored before the call)"
+            why = ("none of its ordinary tests executed (all skipped, xfailed or errored before the "
+                   "call, or only a doctest ran)")
         violations.append(
             {
                 "code": "locked_tests_not_run",
@@ -708,6 +725,7 @@ def _run_ci_commands(
     reported: set[str] = set()
     executed: set[str] = set()
     deselected: set[str] = set()
+    ordinary: set[str] = set()
     probe_errors: list[str] = []
     ran_pytest = False
     for rel in _sourceless_bytecode(root):
@@ -751,10 +769,11 @@ def _run_ci_commands(
                 except JUnitReportError as exc:
                     report_error = str(exc)
                 try:
-                    run_reported, run_executed, run_deselected = read_probe(probe)
+                    run_reported, run_executed, run_deselected, run_ordinary = read_probe(probe)
                     reported |= run_reported
                     executed |= run_executed
                     deselected |= run_deselected
+                    ordinary |= run_ordinary
                 except JUnitReportError as exc:
                     hint = " (python -I/-E ignores PYTHONPATH)" if _python_ignores_pythonpath(argv) else ""
                     probe_errors.append(f"{argv}: {exc}{hint}")
@@ -800,7 +819,9 @@ def _run_ci_commands(
             }
         )
     elif ran_pytest:
-        violations.extend(_locked_test_violations(expected, reported, executed, deselected, cases, probe_errors))
+        violations.extend(
+            _locked_test_violations(expected, reported, executed, deselected, ordinary, cases, probe_errors)
+        )
     return results, violations
 
 
