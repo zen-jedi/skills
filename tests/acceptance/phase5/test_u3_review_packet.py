@@ -362,3 +362,64 @@ def test_public_algebraic_checks_depend_on_the_operation_and_input():
     assert algebraic_control(derivative, [[9]], [0])[1] and algebraic_control(derivative, [[9]], [])[1]
     repeat = "returns the sequence elements *n* times"
     assert algebraic_control(repeat, [[], 4], [9]) == ("repeating an empty sequence yields no elements", False)
+
+
+def test_packet_keeps_earlier_observations_when_a_later_example_exceeds_the_timeout(tmp_path):
+    """A slow later doctest must not discard a module's earlier finished observations.
+
+    Real `review packet` discovery on synthetic stdlib-style docstrings: one module
+    with a fast documented example and a slow later example class, plus a good
+    control module. The packet keeps the fast module's validated observation and
+    records the timeout as a coverage gap; the control stays intact. Requires
+    nested user namespaces and the system pytest (skipped otherwise).
+    """
+    repo = init_git_repo(
+        tmp_path / "stream",
+        files={
+            "ledger.py": (
+                "def aaa_fee(x):\n"
+                '    """\n    >>> aaa_fee(0)\n    1\n    """\n'
+                "    return 1\n\n"
+                "def zzz_tail(x):\n"
+                '    """\n    >>> zzz_tail(0)\n    0\n    """\n'
+                "    import time\n"
+                "    time.sleep(30)\n"
+                "    return x\n"
+            ),
+            "control.py": 'def rate(x, scale=2):\n    """Double x, ignoring scale.\n\n    >>> rate(2)\n    4\n    """\n    return x * 2\n',
+        },
+    )
+    r = subprocess.run(
+        [
+            sys.executable,
+            LCB_ENTRYPOINT,
+            "--repo",
+            repo,
+            "review",
+            "packet",
+            "--ref",
+            "HEAD",
+            "--budget",
+            "4",
+            "--timeout",
+            "6",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    report = json.loads(r.stdout)
+    packet = report["packet"]
+    if packet["coverage"].get("isolation_unavailable"):
+        pytest.skip("requires nested user namespaces; run natively at node "
+                    "tests/acceptance/phase5/test_u3_review_packet.py::"
+                    "test_packet_keeps_earlier_observations_when_a_later_example_exceeds_the_timeout")
+    gaps = report.get("probe_diagnostics", {})
+    components = {o["component"] for o in packet["options"]}
+    # The fast documented example is a fully validated, replayed row.
+    assert "ledger.py::aaa_fee" in components
+    assert "control.py::rate" in components
+    # The interruption stays visible as a mechanical limit, never silently complete.
+    assert gaps.get("timeout", 0) >= 1
+    # The slow example class itself is not credited as an observation.
+    assert "ledger.py::zzz_tail" not in components

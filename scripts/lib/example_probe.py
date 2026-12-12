@@ -169,9 +169,16 @@ def paired_observations(request):
         tests = pool.submit(
             collect_stream, [sys.executable, "-s", "-P", "-B", "/probe_helper.py"], test, deadline, "paired_tests_unavailable"
         )
-        examples, gaps = docs.result()
-        verified, skipped = tests.result()
-    return {"examples": examples + verified, "gaps": gaps + skipped}
+        # Each observer publishes its finished records as it completes, whichever
+        # finishes first: an outer wall-clock cutoff can then never discard the
+        # records a second time. The final summary carries no rows, so a stream
+        # interrupted in between cannot re-emit them. Emission order between the
+        # two observers is canonicalized downstream: replays are matched by
+        # observation identity, not position, and the packet re-sorts its rows.
+        for future in concurrent.futures.as_completed((docs, tests)):
+            examples, gaps = future.result()
+            print(json.dumps({"examples": examples, "gaps": gaps}), file=sys.__stdout__, flush=True)
+    return {"examples": [], "gaps": []}
 
 
 def inspect(request, stream=None):
@@ -220,12 +227,13 @@ if __name__ == "__main__":
     try:
         with contextlib.redirect_stdout(io.StringIO()):
             request = json.load(sys.stdin)
-            if sys.argv[1:] == ["--docs"]:
+            if sys.argv[1:] == ["--docs"] or not request.get("test"):
+                # Stream every completed record, with or without a paired test:
+                # one slow later example must not discard the module's earlier
+                # finished observations when the replay is interrupted.
                 report = inspect(request, sys.__stdout__)
-            elif request.get("test"):
-                report = paired_observations(request)
             else:
-                report = inspect(request)
+                report = paired_observations(request)
     except Exception as exc:
         report = {"error": "probe_error", "detail": type(exc).__name__ + ": " + str(exc)[:300]}
     print(json.dumps(report, allow_nan=False))
