@@ -1,4 +1,14 @@
-"""Host-side sampler for one driver invocation of a service profile, with a bounded stdout pipe."""
+"""browser-static-v1 observer: the pinned checker's sampler and the ONE engine trust contract.
+
+The host-side `capture/parse_status/observe` sampler below is the pinned observer the checker runs.
+The engine trust contract (root ownership/modes/path components, dedicated layout, bounded config
+read, bounded streaming executable hash, resource allowlist) lives in `engine_contract.py`: one
+shared implementation imported here by path (host side, next to this file) and vendored next to the
+driver for the in-namespace public route. The constants this module names are the contract's
+parameters, so the trusted in-namespace mount (`ENGINE_MOUNT`, present only inside the observer's
+namespace) and the public host path resolved from `ENGINE_CONFIG` are verified by the same code
+before either is executed.
+"""
 import json
 import os
 import selectors
@@ -85,57 +95,87 @@ def observe(namespace, state, argv):
 
 ENGINE_CONFIG = "/etc/lcb/browser-engine.json"
 ENGINE_MOUNT = "/engine/chrome"
+# The only installation layout a resolved engine may come from, and the resource/helper files a
+# Chromium-family executable needs next to itself (resolved relative to the executable's own
+# directory, never from a host search path): the crashpad helper and the en-US locale pack, each
+# named individually. The allowlist is closed: a name not in it is never bound.
+ENGINE_ROOTS = ("/opt/google/chrome",)
+ENGINE_RESOURCES = ("chrome_crashpad_handler", "chrome_100_percent.pak", "chrome_200_percent.pak",
+                    "resources.pak", "icudtl.dat", "v8_context_snapshot.bin", "locales/en-US.pak")
+ENGINE_TREE_MOUNT = "/engine"
+ENGINE_CONFIG_LIMIT = 4096
+ENGINE_STREAM_CHUNK = 1 << 20
+
+CONTRACT_FILE = "engine_contract.py"
+_CONTRACT = None
+
+
+def contract():
+    """Load the ONE shared engine contract once, from authenticated bytes only.
+
+    When this module is imported from the pinned profile file, the contract is the file next to
+    `__file__`. When the pinned observer bytes are exec()ed into a namespace (the host route
+    `project_cli._browser_engine` uses), there is no `__file__`: the authenticated contract SOURCE
+    must be injected into that namespace by the loader (as CONTRACT_SOURCE, from the same pinned
+    contents the observer bytes came from) and is compiled here. The contract is NEVER resolved
+    from an arbitrary working directory: a missing `__file__` without CONTRACT_SOURCE is the typed
+    engine_unavailable, not a lookup relative to cwd.
+    """
+    global _CONTRACT
+    if _CONTRACT is None:
+        import importlib.util
+        source = globals().get("__file__")
+        if source:
+            path = os.path.join(os.path.dirname(os.path.abspath(source)), globals()["CONTRACT_FILE"])
+            spec = importlib.util.spec_from_file_location("lcb_browser_engine_contract", path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        else:
+            code = globals().get("CONTRACT_SOURCE")
+            if not isinstance(code, (bytes, str)):
+                raise ValueError("engine_contract_unavailable")
+            import types
+            module = types.ModuleType("lcb_browser_engine_contract")
+            exec(compile(code if isinstance(code, str) else bytes(code), "<engine_contract>", "exec"),
+                 module.__dict__)
+        _CONTRACT = module
+    return _CONTRACT
+
+
+def _parameters():
+    """This profile's parameters for the shared contract (the tests patch these module globals)."""
+    return {"ENGINE_CONFIG": globals()["ENGINE_CONFIG"], "ENGINE_ROOTS": globals()["ENGINE_ROOTS"],
+            "ENGINE_RESOURCES": globals()["ENGINE_RESOURCES"],
+            "ENGINE_CONFIG_LIMIT": globals()["ENGINE_CONFIG_LIMIT"],
+            "ENGINE_STREAM_CHUNK": globals()["ENGINE_STREAM_CHUNK"]}
 
 
 def engine_spec():
-    """Resolve the qualified pinned engine from trusted installation config, or None.
+    """(spec, reason) with the full published trust contract, from the shared implementation."""
+    return contract().engine_spec(_parameters())
 
-    The config is a JSON object {"path": "/abs/chrome", "sha256": "<64 hex>"} owned by the installation
-    (root-owned, outside the user tree). The executable must exist, be a regular file, not a symlink, and
-    hash to the pinned digest; only then does it count as a trusted engine. Nothing is downloaded and no
-    PATH lookup is trusted.
-    """
-    import hashlib
-    import json as _json
-    from pathlib import Path
 
-    try:
-        config = Path(ENGINE_CONFIG)
-        if config.is_symlink() or not config.is_file():
-            return None
-        raw = config.read_bytes()
-        if len(raw) > 4096:
-            return None
-        data = _json.loads(raw)
-        path = Path(data["path"])
-        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
-            return None
-        import re
-
-        if not re.fullmatch(r"[0-9a-f]{64}", data["sha256"]):
-            return None
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        if digest != data["sha256"]:
-            return None
-    except (OSError, ValueError, KeyError, TypeError, RecursionError):
-        return None
-    return {"path": path, "sha256": data["sha256"]}
+def engine_resources(spec):
+    """The bounded named read-only resource allowlist, from the shared implementation."""
+    return contract().engine_resources(spec, _parameters())
 
 
 def verify_engine(spec):
-    """Ask the engine for its identity before any page is loaded; None when it cannot prove one."""
-    import re
-    import subprocess
+    """The engine's own reported identity (Chromium family), from the shared implementation."""
+    return contract().verify_engine(spec)
 
-    try:
-        out = subprocess.run([str(spec["path"]), "--version"], capture_output=True, timeout=20,
-                             stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if out.returncode != 0:
-        return None
-    text = out.stdout.decode("utf-8", "replace")
-    match = re.search(r"(Chrom[eIUM]|Edge|Brave)[ /]?([0-9][0-9.]*)", text)
-    if not match:
-        return None
-    return {"name": match.group(1), "version": match.group(2)}
+
+def _trusted_lstat(target):
+    return contract()._trusted_lstat(target)
+
+
+def _trusted_file(target, reason_prefix, executable=False):
+    return contract()._trusted_file(target, reason_prefix, executable)
+
+
+def _trusted_directory(target, reason_prefix):
+    return contract()._trusted_directory(target, reason_prefix)
+
+
+def _unresolved_components(target):
+    return contract()._unresolved_components(target)

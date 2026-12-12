@@ -132,5 +132,3 @@ class _Owner:
         payload = json.loads(proc.stdout) if proc.stdout.strip() else {}
         assert proc.returncode == rc, (proc.returncode, rc, payload, proc.stderr[-2000:])
         return payload
-
-
