@@ -24,8 +24,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from p12_helpers import LCB, PY, clean_env, git, lcb, new_repo  # noqa: E402
 
