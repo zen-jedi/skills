@@ -193,10 +193,55 @@ import pytest
 
 _NONCE = @NONCE@
 _OUT = @OUT@
+_LOCKED = frozenset(@LOCKED@)  # absolute paths of this run's locked test files; empty: tracking is off
 _reported = set()
 _executed = set()
 _deselected = set()
 _ordinary = set()
+_inventory_errors = []  # {"file": locked path, "nodeid": collector, "why": diagnostic}
+# Locked-file child collectors a collection report exposed and pytest has not collected itself;
+# holding the objects keeps them alive, and a set needs no id() bookkeeping.
+_pending = set()
+
+
+def _locked_path(node):
+    """The locked file `node` itself sits in, or None (a child of a locked module shares its path)."""
+    path = getattr(node, "path", None)
+    return os.fspath(path) if path is not None and os.fspath(path) in _LOCKED else None
+
+
+def _note_children(rep):
+    """Record the locked-file children a collection report of a locked collector exposed.
+
+    Ordinary `pytest.Function` children are expected ordinary items the moment they appear:
+    pytest's node selection may discard a collected sibling (`FILE::Cls::test_a` drops
+    `Cls::test_b` of the same class) without ever reporting or deselecting it. Child
+    collectors go to `_pending` until pytest collects them itself.
+    """
+    children = getattr(rep, "result", None)
+    if not isinstance(children, list):
+        return
+    for child in children:
+        if _locked_path(child) is None:
+            continue
+        if isinstance(child, pytest.Function):
+            _ordinary.add(child.nodeid)
+        elif isinstance(child, pytest.Collector):
+            _pending.add(child)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_make_collect_report(collector):
+    # Every collector pytest collects passes here before node selection prunes branches, so the
+    # children its report exposes are known even when pytest never descends into them. Only
+    # collectors that themselves sit in a locked file are tracked: a directory report mentioning
+    # a locked module does not make its unrelated siblings interesting.
+    rep = yield
+    if _LOCKED and _locked_path(collector) is not None:
+        _pending.discard(collector)
+        if rep is not None:
+            _note_children(rep)
+    return rep
 
 
 def pytest_runtest_logreport(report):
@@ -222,6 +267,27 @@ def pytest_collection_finish(session):
     for item in session.items:
         if isinstance(item, pytest.Function):
             _ordinary.add(item.nodeid)
+    if _LOCKED:
+        _inventory_omitted_branches()
+
+
+def _inventory_omitted_branches():
+    # A locked-file collector pytest's node selection pruned never got a report of its own, so
+    # walking it through the same public hook (`pytest_make_collect_report`, our wrapper above
+    # recording its deeper children) collects nothing twice and runs no test: only collection
+    # happens, and only in branches pytest chose not to enter.
+    while _pending:
+        col = _pending.pop()
+        try:
+            rep = col.ihook.pytest_make_collect_report(collector=col)
+        except Exception as exc:
+            _inventory_errors.append({"file": _locked_path(col) or "", "nodeid": col.nodeid,
+                                      "why": f"collection raised {exc!r}"})
+            continue
+        if getattr(rep, "outcome", None) != "passed":
+            why = getattr(rep, "longreprtext", None) or f"report outcome {getattr(rep, 'outcome', None)!r}"
+            _inventory_errors.append({"file": _locked_path(col) or "", "nodeid": col.nodeid,
+                                      "why": str(why)[:400]})
 
 
 def pytest_sessionfinish(session):
@@ -231,10 +297,12 @@ def pytest_sessionfinish(session):
         with open(_OUT, "a", encoding="utf-8") as fh:
             fh.write(json.dumps({"nonce": _NONCE, "reported": sorted(_reported),
                                  "executed": sorted(_executed), "deselected": sorted(_deselected),
-                                 "ordinary": sorted(_ordinary)})
+                                 "ordinary": sorted(_ordinary),
+                                 "inventory_errors": [
+                                     {"file": e["file"], "nodeid": e["nodeid"], "why": e["why"]}
+                                     for e in _inventory_errors]})
                      + chr(10))
 '''
-
 
 @dataclass(frozen=True)
 class Probe:
@@ -245,7 +313,7 @@ class Probe:
     nonce: str
 
 
-def write_probe(directory: Path) -> Probe:
+def write_probe(directory: Path, locked_files: tuple[str, ...] = ()) -> Probe:
     """Write a probe plugin with a random module name and nonce into `directory` (put it on PYTHONPATH).
 
     Node ids come from pytest's own reports, which a test fixture cannot rewrite the way it can
@@ -256,23 +324,34 @@ def write_probe(directory: Path) -> Probe:
     such node id is typed evidence, so a locked file whose tests static analysis cannot fully
     enumerate can be checked test-by-test instead of by the one-executed-test fallback, and a
     doctest item alone can never stand in for the file's ordinary tests.
+
+    `locked_files` (absolute paths of this run's locked test files) additionally lets the probe
+    inventory branches of those files pytest's node selection pruned before collecting them: it
+    tracks the locked-file child collectors collection reports expose plus their ordinary items,
+    then walks the never-visited ones through the same public hook, recording their ordinary items
+    as expected (`ordinary`), never as reported or executed, and never collecting one twice. A
+    branch that cannot be collected is returned as `inventory_errors`, which the caller treats as
+    a failure, not as an absent test. With no `locked_files` the probe behaves exactly as before.
     """
     module = PROBE_PREFIX + secrets.token_hex(8)
     nonce = secrets.token_hex(16)
-    source = _PROBE_SOURCE.replace("@NONCE@", repr(nonce)).replace("@OUT@", repr(str(directory / "probe.json")))
+    source = (
+        _PROBE_SOURCE.replace("@NONCE@", repr(nonce))
+        .replace("@OUT@", repr(str(directory / "probe.json")))
+        .replace("@LOCKED@", repr(tuple(os.fspath(p) for p in locked_files)))
+    )
     (directory / f"{module}.py").write_text(source, encoding="utf-8")
     return Probe(module, directory / "probe.json", nonce)
 
 
-def read_probe(probe: Probe) -> tuple[set[str], set[str], set[str], set[str]]:
-    """`(reported, executed, deselected, ordinary)` node ids from the probe's output;
-    JUnitReportError when missing, malformed or written without this run's nonce."""
+def _read_probe_records(probe: Probe) -> list[dict[str, Any]]:
+    """Every nonce-valid JSON record the probe's output holds (one per pytest process)."""
     try:
         lines = probe.out.read_text(encoding="utf-8").splitlines()
     except OSError as exc:
         raise JUnitReportError(f"lcb's pytest probe left no usable output ({exc})") from exc
     # One line per pytest process (plain runs write one; pytest-xdist writes one per worker plus the
-    # controller); every line must carry this run's nonce and the unions are returned.
+    # controller); every line must carry this run's nonce.
     records: list[dict[str, Any]] = []
     for line in lines:
         if not line.strip():
@@ -288,6 +367,21 @@ def read_probe(probe: Probe) -> tuple[set[str], set[str], set[str], set[str]]:
         records.append(data)
     if not records:
         raise JUnitReportError("lcb's pytest probe left no usable output (empty)")
+    return records
+
+
+def read_probe(
+    probe: Probe, errors: dict[str, list[dict[str, str]]] | None = None
+) -> tuple[set[str], set[str], set[str], set[str]]:
+    """`(reported, executed, deselected, ordinary)` node ids from the probe's output;
+    JUnitReportError when missing, malformed or written without this run's nonce.
+
+    Each JSON record is read and validated once. A record without `deselected` (pre-TD-16
+    output) is an error; `inventory_errors` is optional (its absence reads as no error), and
+    with `errors` given its validated `{file: [{nodeid, why}, ...]}` entries are added there
+    keyed by the file path the probe recorded.
+    """
+    records = _read_probe_records(probe)
     out: list[set[str]] = []
     for key in ("reported", "executed", "deselected", "ordinary"):
         union: set[str] = set()
@@ -297,6 +391,19 @@ def read_probe(probe: Probe) -> tuple[set[str], set[str], set[str], set[str]]:
                 raise JUnitReportError(f"lcb's pytest probe output has no list of strings {key!r}")
             union |= set(val)
         out.append(union)
+    if errors is not None:
+        for data in records:
+            val = data.get("inventory_errors", [])
+            if not isinstance(val, list):
+                raise JUnitReportError("lcb's pytest probe output has no list of objects 'inventory_errors'")
+            for entry in val:
+                if not isinstance(entry, dict) or not all(
+                    isinstance(entry.get(k), str) for k in ("file", "nodeid", "why")
+                ):
+                    raise JUnitReportError("lcb's pytest probe output has a malformed 'inventory_errors' entry")
+                errors.setdefault(entry["file"], []).append(
+                    {"file": entry["file"], "nodeid": entry["nodeid"], "why": entry["why"]}
+                )
     return out[0], out[1], out[2], out[3]
 
 

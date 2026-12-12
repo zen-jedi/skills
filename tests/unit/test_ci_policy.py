@@ -595,7 +595,9 @@ def test_runtest_only_and_assigned_tests_need_an_ordinary_execution(repo: tuple[
     rc, out = _ci(root, base, "--run-verify")
     assert rc == 3, out
     [v] = [v for v in out["violations"] if v["code"] == "locked_tests_not_run" and v["path"] == "tests/test_dyn2.py"]
-    assert v["missing_tests"] == [] and v["not_executed_tests"] == [], v
+    assert v["missing_tests"] == ["tests/test_dyn2.py::Single::runTest",
+                                  "tests/test_dyn2.py::test_dyn"], v
+    assert v["not_executed_tests"] == [], v
     # The same file, run in full: the runTest and assigned tests are ordinary items and satisfy it.
     ci_full = [[sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--doctest-modules", "tests"]]
     base_full = _new_base(root, {"tests/test_dyn2.py": src}, ci_commands=ci_full,
@@ -1382,3 +1384,88 @@ def test_a_value_option_and_its_alias_take_what_a_flag_leaves_a_target(
     assert _collect_only(value_root, [value_opt, "data/other.py", "checks/example.py"]) == {
         ("checks/example.py", (), "test_named")
     }
+
+
+# TD-16 polish: locked files whose tests `ast` cannot list but the probe inventories as ordinary
+# items, because pytest's node selection (`FILE::Cls::test_a`) prunes collected siblings of a
+# locked file without reporting or deselecting them.
+
+FACTORY_SRC = """\
+import unittest
+from pathlib import Path
+
+
+def recorded(name):
+    def body(self):
+        with Path(__file__).with_suffix(".calls").open("a") as log:
+            print(name, file=log)
+    return body
+
+
+TestFirst = type("TestFirst", (unittest.TestCase,), {"test_a": recorded("a"), "test_b": recorded("b")})
+TestOther = type("TestOther", (unittest.TestCase,), {"test_c": recorded("c")})
+"""
+
+
+@pytest.mark.parametrize(
+    ("split", "xdist"), [(False, False), (True, False), (True, True)],
+    ids=["partial", "split", "split-xdist"],
+)
+def test_partial_and_split_selection_of_a_factory_made_locked_file(
+    repo: tuple[Path, str], split: bool, xdist: bool
+) -> None:
+    """`ast` lists nothing of a file whose classes are made by `type()`; a first command that
+    selects only `TestFirst::test_a` leaves b and c missing (node ids pytest pruned silently),
+    and a second command that selects them covers the file across the split."""
+    if xdist:
+        pytest.importorskip("xdist")
+    root, _ = repo
+    prefix = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+    if xdist:
+        prefix += ["-n", "2"]
+    ci = [prefix + ["tests/test_factory.py::TestFirst::test_a"]]
+    if split:
+        ci.append(prefix + ["tests/test_factory.py::TestFirst::test_b",
+                            "tests/test_factory.py::TestOther::test_c"])
+    base = _new_base(root, {"tests/test_factory.py": FACTORY_SRC}, ci_commands=ci,
+                     locked_tests=["tests/test_factory.py"])
+    _write(root, "src/app.py", "def f():\n    # same\n    return 1\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == (3 if not split else 0), out
+    if not split:
+        [v] = [v for v in out["violations"]
+               if v["code"] == "locked_tests_not_run" and v["path"] == "tests/test_factory.py"]
+        assert v["missing_tests"] == ["tests/test_factory.py::TestFirst::test_b",
+                                      "tests/test_factory.py::TestOther::test_c"], v
+    calls = sorted((root / "tests/test_factory.calls").read_text().split())
+    assert calls == (["a"] if not split else ["a", "b", "c"])
+
+
+OMITTED_SRC = (
+    "import pytest\n\n\n"
+    "def test_good():\n    assert True\n\n\n"
+    "def _meth(self):\n    assert True\n\n\n"
+    'TestOmitted = type("TestOmitted", (), {"test_param": pytest.mark.parametrize("x", [1, 2])(_meth)})\n'
+)
+
+
+def test_an_uncollectable_pruned_class_is_reported_with_its_own_diagnostic(repo: tuple[Path, str]) -> None:
+    """The same pruning walks `TestOmitted` for inventory; `pytest.mark.parametrize` on a method
+    that uses no argument `x` cannot collect, so the file fails with the branch's own diagnostic
+    and both id lists stay empty, while the raw stock command over the file succeeds."""
+    root, _ = repo
+    ci = [[sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+           "tests/test_factory.py::test_good"]]
+    base = _new_base(root, {"tests/test_factory.py": OMITTED_SRC}, ci_commands=ci,
+                     locked_tests=["tests/test_factory.py"])
+    _write(root, "src/app.py", "def f():\n    # same\n    return 1\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3, out
+    [v] = [v for v in out["violations"]
+           if v["code"] == "locked_tests_not_run" and v["path"] == "tests/test_factory.py"]
+    assert "TestOmitted" in v["message"], v
+    assert v["missing_tests"] == [] and v["not_executed_tests"] == [], v
+    stock = subprocess.run(ci[0], cwd=root, env=_env(root.parent), capture_output=True, text=True)
+    assert stock.returncode == 0, stock.stdout + stock.stderr

@@ -594,8 +594,14 @@ def _locked_test_violations(
     ordinary: set[str],
     cases: set[tuple[str, str, str]],
     probe_errors: list[str],
+    inventory_errors: dict[str, list[dict[str, str]]] | None = None,
 ) -> list[dict[str, Any]]:
     """`locked_tests_not_run` for each locked file with a missing test or a listed test that did not execute.
+
+    `ordinary` includes the omitted-branch inventory: ordinary items of locked files the probe
+    walked after pytest's node selection pruned them, expected but never reported nor executed.
+    `inventory_errors` (a branch of a locked file the probe could not collect) fails the affected
+    file as `locked_tests_not_run` with the branch's own diagnostic instead of guessing.
 
     Missing: no pytest report at all for a test the base file defines (deselected or not collected).
     Executed: the probe saw its call phase run unskipped and the JUnit report agrees. Tests `ast`
@@ -622,9 +628,24 @@ def _locked_test_violations(
             case_is_test(case, rel, classes, func) for case in cases
         )
 
+    inventory = inventory_errors or {}
     violations: list[dict[str, Any]] = []
     for rel in sorted(expected):
         tests = sorted(expected[rel])
+        if rel in inventory:  # a pruned branch of this locked file could not be collected
+            shown = "; ".join(f"{e['nodeid']}: {e['why']}" for e in inventory[rel])[:400]
+            violations.append(
+                {
+                    "code": "locked_tests_not_run",
+                    "message": f"Locked test file '{rel}': a branch of it that pytest's selection pruned "
+                    f"could not be collected for inventory ({shown}). Next: make every test in the locked "
+                    "file collectable, or run the whole file.",
+                    "path": rel,
+                    "missing_tests": [],
+                    "not_executed_tests": [],
+                }
+            )
+            continue
         if probe_errors:
             violations.append(
                 {
@@ -647,12 +668,17 @@ def _locked_test_violations(
             if node_id_for(rel, classes, func) not in missing and not _ran(rel, classes, func)
         ]
         # Dynamically listed tests: node ids the run itself saw for this file (reported, or
-        # deselected after collection) beyond what static analysis lists. In a file `ast` cannot
-        # enumerate at all they replace the one-executed-test fallback; in a mixed file they are
-        # checked next to the statically listed ones, so deselecting only the dynamic part fails.
+        # deselected after collection, or inventoried from a pruned branch of the file) beyond
+        # what static analysis lists. In a file `ast` cannot enumerate at all they replace the
+        # one-executed-test fallback; in a mixed file they are checked next to the statically
+        # listed ones, so deselecting only the dynamic part fails.
         dynamic = sorted({
             (classes, func)
-            for classes, func in _executed_in_file(rel, reported) + _executed_in_file(rel, deselected)
+            for classes, func in (
+                _executed_in_file(rel, reported)
+                + _executed_in_file(rel, deselected)
+                + _executed_in_file(rel, ordinary)
+            )
             if node_id_for(rel, classes, func) not in {node_id_for(rel, c, f) for c, f in tests}
         })
         for classes, func in dynamic:
@@ -716,6 +742,10 @@ def _run_ci_commands(
                 }
             )
     expected = _expected_locked_tests(root, base_sha, policy, patterns)
+    # Absolute paths, so the probe's omitted-branch inventory never looks outside the locked
+    # files; errors come back keyed by them and are mapped back to repo-relative paths.
+    rel_by_abs = {str(root.resolve() / rel): rel for rel in expected}
+    locked_paths = tuple(sorted(rel_by_abs))
     base_env = without_crash_hook(without_graft_env(os.environ.copy()))
     for key in ("GIT_NO_REPLACE_OBJECTS",):
         base_env.pop(key, None)
@@ -727,6 +757,7 @@ def _run_ci_commands(
     deselected: set[str] = set()
     ordinary: set[str] = set()
     probe_errors: list[str] = []
+    inventory_errors: dict[str, list[dict[str, str]]] = {}
     ran_pytest = False
     for rel in _sourceless_bytecode(root):
         violations.append({"code": "sourceless_bytecode", "path": rel, "message": f"'{rel}' is bytecode outside "
@@ -742,7 +773,7 @@ def _run_ci_commands(
             run_argv = list(argv)
             probe: Probe | None = None
             if report is not None:
-                probe = write_probe(report.parent)
+                probe = write_probe(report.parent, locked_paths)
                 run_argv = with_pytest_flags(argv, ci_report_args(report, root, probe.module))
                 env["PYTHONPATH"] = os.pathsep.join(p for p in (str(report.parent), env.get("PYTHONPATH")) if p)
             try:
@@ -769,11 +800,11 @@ def _run_ci_commands(
                 except JUnitReportError as exc:
                     report_error = str(exc)
                 try:
-                    run_reported, run_executed, run_deselected, run_ordinary = read_probe(probe)
-                    reported |= run_reported
-                    executed |= run_executed
-                    deselected |= run_deselected
-                    ordinary |= run_ordinary
+                    reported_, executed_, deselected_, ordinary_ = read_probe(probe, inventory_errors)
+                    reported |= reported_
+                    executed |= executed_
+                    deselected |= deselected_
+                    ordinary |= ordinary_
                 except JUnitReportError as exc:
                     hint = " (python -I/-E ignores PYTHONPATH)" if _python_ignores_pythonpath(argv) else ""
                     probe_errors.append(f"{argv}: {exc}{hint}")
@@ -820,7 +851,10 @@ def _run_ci_commands(
         )
     elif ran_pytest:
         violations.extend(
-            _locked_test_violations(expected, reported, executed, deselected, ordinary, cases, probe_errors)
+            _locked_test_violations(
+                expected, reported, executed, deselected, ordinary, cases, probe_errors,
+                {rel_by_abs.get(path, path): errs for path, errs in inventory_errors.items()},
+            )
         )
     return results, violations
 
