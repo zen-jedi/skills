@@ -196,14 +196,12 @@ jobs:
           set -euo pipefail
           fixture_root="$(mktemp -d)"
           cleanup() {
-            # The fixture accounts are disposable job-local system accounts; remove only
-            # what this step created, then the fixture tree.
-            for name in lcb-authority lcb-install; do
-              if id "$name" >/dev/null 2>&1; then
-                sudo -n userdel "$name" 2>/dev/null || true
-              fi
-            done
-            rm -rf "$fixture_root"
+            # No account deletion: the roles are disposable job-local system accounts and
+            # the ephemeral job VM's own teardown removes every account it created; a
+            # step-side `userdel` could only hit a name this step does not own (and the
+            # provisioning script already refuses to adopt any unrelated pre-existing
+            # role). Cleanup here is limited to the fixture trees this step created.
+            rm -rf "$fixture_root" "$overlay_root"
           }
           trap cleanup EXIT
           mkdir -p "$fixture_root/home"
@@ -223,26 +221,29 @@ jobs:
             && echo x > f && git -c user.email=e@example.org -c user.name=executor add f \
             && git -c user.email=e@example.org -c user.name=executor commit -qm ws
           cd "$GITHUB_WORKSPACE"
+          # The same-account overlay: the install-owner owns both protected zones of the
+          # second fixture (same two roles, reused — never new account names).
           python scripts/ci/deploy_identity_fixture.py "$overlay_root" --overlay
-          # The offline subject, in two phases so the wrong-digest commit lands between
-          # them: phase A asserts the qualified three-UID receipt and the overlay control;
-          # then the authority commits a known-wrong digest; phase B asserts the
-          # incomplete/mismatch receipt. The public CLI runs as the unprivileged
-          # executor, credential-free (env -i: no runner tokens, no capability variables).
+          # The offline subject: the public CLI as the unprivileged executor,
+          # credential-free (env -i: no runner tokens, no capability variables). Each
+          # receipt is written into its own fixture's receipts/ directory by the subject.
           env -i PATH="$PATH" HOME="$fixture_root/home" GIT_CONFIG_NOSYSTEM=1 \
             F6_FIXTURE_ROOT="$fixture_root" F6_OVERLAY_FIXTURE_ROOT="$overlay_root" \
             python -m pytest -q -rs -p no:cacheprovider \
-            tests/deploy_identity_live_check.py \
-            -k "qualified_three_identity or same_account_sharing or no_skip_path"
+            "tests/deploy_identity_live_check.py::test_qualified_three_identity_receipt" \
+            "tests/deploy_identity_live_check.py::test_same_account_sharing_never_qualifies" \
+            "tests/deploy_identity_live_check.py::test_no_skip_path_exists_in_this_file"
+          # Known-wrong committed digest (ordinary negative control) in the main fixture,
+          # then its subject control — after the positive receipt is captured.
           python scripts/ci/deploy_identity_fixture.py "$fixture_root" --wrong-pins
           env -i PATH="$PATH" HOME="$fixture_root/home" GIT_CONFIG_NOSYSTEM=1 \
             F6_FIXTURE_ROOT="$fixture_root" \
             python -m pytest -q -rs -p no:cacheprovider \
-            tests/deploy_identity_live_check.py -k wrong_committed_digest
-          # Retain the sanitized receipts for machine verification.
+            "tests/deploy_identity_live_check.py::test_wrong_committed_digest_is_incomplete_with_named_cause"
+          # Retain the sanitized receipts for machine verification (both fixtures').
           mkdir -p "$GITHUB_WORKSPACE/f6-receipts"
-          cp "$fixture_root"/receipts/*.json "$overlay_root"/receipts/*.json \
-             "$GITHUB_WORKSPACE/f6-receipts/"
+          cp "$fixture_root"/receipts/*.json "$GITHUB_WORKSPACE/f6-receipts/"
+          cp "$overlay_root"/receipts/*.json "$GITHUB_WORKSPACE/f6-receipts/"
       - name: Retain F6 deployment receipts
         if: matrix.python-version == '3.11'
         uses: actions/upload-artifact@v4

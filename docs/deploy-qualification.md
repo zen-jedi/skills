@@ -117,10 +117,17 @@ $ python3 scripts/lcb.py deploy-qualify
 These are **owner/operator actions outside this repository**; lcb will never perform
 them and never reports them as delivered:
 
-1. **Separate OS account for the installation and authority.** Create a dedicated
-   account (e.g. `lcb-owner`); move or re-clone the lcb installation and its
-   `project-approvals` authority under it; grant the developer account read-only access
-   (mode `0o5xx` directories, `0o4xx` files, no group/other write).
+1. **Three separate OS roles.** A `qualified` verdict requires *three* independent
+   identities: one account owning the lcb installation, a *different* account owning the
+   `project-approvals` authority, and the executor (agent) account owning only its
+   workspace. Create two dedicated accounts (e.g. `lcb-install` and `lcb-authority`); put
+   the installation under the install-owner and the authority under the
+   authority-owner; grant the executor read-only access to both (mode `0o5xx`
+   directories, `0o4xx` files, no group/other write). A single shared owner account for
+   the installation *and* the authority — one account owning both protected zones — is
+   the identity overlay this qualification refuses: it reads `unisolated`
+   (`protected_zones_share_account: true`), never `qualified`, even with matching pins
+   and otherwise-`verified` zones.
 2. **Independent CI jobs and accounts with separate storage.** Run CI checks as
    separate jobs under separate runner credentials, each with its own storage
    (workspace, caches, artifacts) — not merely separate path strings. The approval

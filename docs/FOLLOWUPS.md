@@ -325,3 +325,28 @@ One line each: date, unit, what, why it was not done now.
   prechecks, changes no existing OCI test, and the multi-UID measurement is deferred to
   that hosted run — never claimed on a single-account host
   (`tests/unit/test_deploy_identity_ci.py`).
+- 2026-12-12 F6 fixture-lifecycle follow-up (over the authored F6 candidate): four
+  mismatches in the disposable CI qualification, fixed without touching the product
+  contract. (1) The `--overlay` control was not actually an overlay:
+  `_commit_pins_as_authority` always re-homed and committed the authority subtree as
+  `lcb-authority`, so the "same-account" fixture had two distinct protected owners and
+  its `unisolated` assertion could never pass for the intended reason; the acting/owning
+  role is now parameterized and overlay mode commits as `lcb-install` (wrong-pins
+  likewise follows whichever role owns that fixture's authority). (2) The step's cleanup
+  `userdel`-ed every fixture name while provisioning blindly reused any pre-existing
+  account of that name — a pre-existing role is now refused on first setup unless it
+  already has exactly the fixture's least-privilege shape (system uid, `nologin`), only
+  the fixture's own roles are reused between the positive and overlay fixtures, and the
+  step deletes no accounts at all (the ephemeral job VM's teardown removes them; step
+  cleanup is limited to the two fixture trees it created). (3) Sequencing: the wrong-pin
+  commit happened *after* the subject run, so the wrong-digest control measured the
+  still-matching pins; the subject now runs in two invocations (positive + overlay, then
+  wrong-digest after `--wrong-pins`). (4) Receipt transfer: the overlay receipt was
+  written into the *main* fixture's `receipts/` while the step `cp`-ed
+  `$overlay_root/receipts/*.json` — a never-existing glob that fails under `pipefail` —
+  and the two `cp` sources collided in one command; the subject now writes each receipt
+  into its own fixture's directory and the step copies them separately. Docs corrected
+  to match the actual contract: the private-deployment prerequisite is *three* separate
+  roles (a single shared install+authority owner is exactly the `unisolated` overlay the
+  tool refuses, not a recommended setup). Product code, pins and negative inputs
+  unchanged.

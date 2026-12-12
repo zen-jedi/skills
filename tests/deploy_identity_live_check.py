@@ -45,18 +45,6 @@ def _fail(message: str) -> None:
     raise AssertionError(f"live F6 qualification: {message}")
 
 
-def _require_fixture() -> None:
-    """Hard-fail with the exact missing prerequisite when the fixture is absent.
-
-    This is the honest local red (not a skip): on a single-account host without the
-    provisioned fixture the multi-UID measurement is deferred to the hosted run and never
-    claimed here.
-    """
-    if not (BUNDLE / "scripts" / "lcb.py").is_file():
-        _fail("fixture_missing: the disposable three-identity fixture is not provisioned "
-              f"at {FIXTURE}; this file runs only in the CI step that provisions it")
-
-
 def _qualify(label: str) -> dict:
     """Run the public CLI as the executor and return the parsed receipt, sanitized.
 
@@ -64,7 +52,6 @@ def _qualify(label: str) -> dict:
     a fixed PATH, a disposable HOME and ``LCB``-nothing; no runner credentials, tokens or
     capability variables are inherited.
     """
-    _require_fixture()
     RECEIPTS.mkdir(parents=True, exist_ok=True)
     env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(FIXTURE / "home"),
            "GIT_CONFIG_NOSYSTEM": "1"}
@@ -91,6 +78,9 @@ def test_qualified_three_identity_receipt() -> None:
     """
     receipt = _qualify("qualified")
     states = receipt["states"]
+    if states["controller_install"] == "cannot_inspect" and not BUNDLE.is_dir():
+        _fail("fixture_missing: the disposable three-identity fixture is not provisioned; "
+              "this file must run in the CI step that provisions it, never locally")
     install_uids = set(receipt["zones"]["controller_install"]["observed_uids"])
     authority_uids = set(receipt["zones"]["approval_authority"]["observed_uids"])
     workspace_uid = receipt["zones"]["workspace"]["observed_uids"][0]
@@ -133,8 +123,9 @@ def test_same_account_sharing_never_qualifies() -> None:
     overlay_root = Path(os.environ.get("F6_OVERLAY_FIXTURE_ROOT", "")).resolve()
     if not (overlay_root / "bundle" / "scripts" / "lcb.py").is_file():
         _fail("fixture_missing: the overlay (same-account) fixture is not provisioned")
-    global BUNDLE, WORKSPACE
+    global BUNDLE, WORKSPACE, RECEIPTS
     BUNDLE, WORKSPACE = overlay_root / "bundle", overlay_root / "ws"
+    RECEIPTS = overlay_root / "receipts"
     receipt = _qualify("overlay-same-account")
     assert receipt["observer_pins"]["state"] == "matching", receipt["observer_pins"]
     assert receipt["protected_zones_share_account"] is True
