@@ -94,14 +94,6 @@
       "items": {"type": "string"},
       "description": "Environment variables (PYTEST_ADDOPTS, PYTEST_PLUGINS) removed before running the command because a policy applies."
     },
-    "timed_out": {
-      "type": "boolean",
-      "description": "True when the verification was stopped at its driven budget (TD-28): passed is false and there is no exit code or test count."
-    },
-    "verify_budget_seconds": {
-      "type": "number",
-      "description": "The positive finite budget a driven verification was run under when it timed out (TD-28)."
-    },
     "output_tail": {
       "type": "string"
     }

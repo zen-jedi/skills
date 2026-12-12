@@ -549,13 +549,22 @@ def _verify_on_host(root: Path, state: dict, step: dict, ref: str, retry: str | 
     """Run the task's pinned verification in lcb's own namespace and return its receipt (P8.U2). A journal this
     process cannot write is refused first, so nothing runs for a write that would be denied. `verify_timeout`
     (TD-28) is the driven re-verification budget: this path runs while the coordinator holds its lock, so the
-    coordinator passes its explicit positive finite budget; a verifier cut at it records a typed timeout."""
+    whole second verification — preparation, the `review check` replay and the command — is supervised as one
+    trusted child under that positive finite budget (`host_verify.driven_host_verification`); a verifier cut
+    at it raises a typed `verification_timeout` with an attempt diagnostic, never a passing receipt, and the
+    stale `.lcb/verify_receipt.json` is never trusted. None (a manual `run resume`) keeps the unbounded run."""
     denied = ref_write_denied(root, ref)
     if denied:
         raise JournalDenied(denied, retry, host_shell=hosted)
     task = next(task for task in state["plan"]["tasks"] if task["id"] == step["task"])
     reply = state["claim"]["attempts"][-1]["text"] if "opencode" in state["plan"] else None
-    return run_verification(root, task["verify"], reply=reply, isolated=True, verify_timeout=verify_timeout)[0]
+    if verify_timeout is None:
+        return run_verification(root, task["verify"], reply=reply, isolated=True)[0]
+    from . import host_verify
+
+    return host_verify.driven_host_verification(
+        root, task["verify"], reply=reply, allow_tree_mutation=False, budget=verify_timeout,
+    )
 
 
 def _host_verification_failed(task: str, receipt: dict) -> LcbError:
