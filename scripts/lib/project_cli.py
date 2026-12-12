@@ -18,6 +18,10 @@ CLI_PROFILE = "cli-json-v1"
 SERVICE_PROFILES = ("http-sqlite-v1", "queue-worker-v1", "python-library-v1", "browser-static-v1")
 KNOWN_PROFILES = (CLI_PROFILE, *SERVICE_PROFILES)
 DRIVER = "/profile/driver.py"
+# The ONE shared engine contract rides NEXT TO the pinned driver inside the namespace: the driver
+# resolves it by looking beside its own `__file__`, so the in-namespace bind destination must be
+# the driver's own directory — never a separate tree the driver would never find.
+CONTRACT_MOUNT = "/profile/engine_contract.py"
 DEFAULT_SPEC_VERSION = "2.0"
 # browser-static-v1 additionally pins a loopback page server and runs a trusted pinned engine.
 BROWSER_PROFILE = "browser-static-v1"
@@ -226,8 +230,9 @@ def check(root, sha, spec, approval, *, seed=False, checker_hashes=None):
             if engine is None:
                 return failure("infrastructure_error", "engine_unavailable")
             (Path(aux) / "serve.py").write_bytes(contents["serve.py"])
-            # The pinned engine contract rides next to the pinned driver inside the namespace: the
-            # driver resolves the trusted in-namespace mount through the SAME shared implementation.
+            # The pinned engine contract is ro-bound NEXT TO the pinned driver (the driver loads it
+            # from its own directory) and the driver resolves the trusted in-namespace engine mount
+            # through the SAME shared implementation.
             (Path(aux) / "engine_contract.py").write_bytes(contents["engine_contract.py"])
             # The engine's own process sandbox stays on; the dedicated read-only /engine tree holds
             # only the hash-verified binary and its trust-checked resource allowlist, and the page
@@ -238,8 +243,7 @@ def check(root, sha, spec, approval, *, seed=False, checker_hashes=None):
                                  f"{ENGINE_TREE_MOUNT}/{_resource_relative(resource, root)}")]
             namespace = [*namespace, "--ro-bind", str(engine["path"]), ENGINE_MOUNT,
                          *binds, "--ro-bind", str(Path(aux) / "serve.py"), SERVE_MOUNT,
-                         "--ro-bind", str(Path(aux) / "engine_contract.py"),
-                         f"{ENGINE_TREE_MOUNT}/engine_contract.py"]
+                         "--ro-bind", str(Path(aux) / "engine_contract.py"), CONTRACT_MOUNT]
         if profile == BROWSER_PROFILE:
             build = ("from pathlib import Path\n"
                      "for path in Path('/snapshot').rglob('*.html'):\n"

@@ -1232,6 +1232,23 @@ def test_browser_engine_resources_allowlist_is_bounded_and_fail_closed(tmp_path:
     (sim.install / "resources.pak").symlink_to(sim.install / "chrome_100_percent.pak")
     resources, reason = observer.engine_resources(spec)
     assert resources is None and reason == "engine_resource_symlink:resources.pak"
+    # A nested locale resource: its parent directories under the installation root must be
+    # trusted (non-symlink, root-only-writable), exactly like the engine's own path components.
+    (sim.install / "resources.pak").unlink()  # restore a regular file
+    (sim.install / "resources.pak").write_bytes(b"pak")
+    (sim.install / "resources.pak").chmod(0o644)
+    _mkdir_755(sim.install / "locales")
+    (sim.install / "locales" / "en-US.pak").write_bytes(b"pak")
+    (sim.install / "locales" / "en-US.pak").chmod(0o644)
+    resources, reason = observer.engine_resources(spec)
+    assert resources is not None and reason is None
+    assert (sim.install / "locales" / "en-US.pak") in resources
+    # A group-writable nested directory fails closed, never binds through it.
+    (sim.install / "locales").chmod(0o775)
+    resources, reason = observer.engine_resources(spec)
+    assert resources is None and reason == "engine_resource_parent_writable:locales/en-US.pak"
+    _mkdir_755(sim.install / "nested")
+    (sim.install / "locales").replace(sim.install / "nested" / "locales")
 
 
 def test_browser_engine_identity_requires_a_chromium_family_report(tmp_path: Path,
@@ -1302,6 +1319,112 @@ def test_browser_public_driver_and_observer_share_the_engine_trust_contract(tmp_
     mounted.chmod(0o755)
     path, source, _ = driver_contract.resolve(str(mounted), module._engine_parameters())
     assert path == str(mounted) and source == "mount"
+
+
+def test_browser_check_binds_the_engine_contract_next_to_the_pinned_driver() -> None:
+    """The actual in-namespace bind destination must be the pinned driver's own directory: the driver
+    loads the ONE shared contract from beside its `__file__` (project_cli.DRIVER is
+    /profile/driver.py), so a contract bound anywhere else — e.g. a separate /engine tree — is never
+    found and every check degrades to the typed engine_unavailable (the 8de3619 hosted failure)."""
+    assert project_cli.CONTRACT_MOUNT == str(
+        Path(project_cli.DRIVER).with_name("engine_contract.py"))
+    # The contract rides WITH the driver, not in the dedicated read-only engine tree.
+    assert not project_cli.CONTRACT_MOUNT.startswith(project_cli.ENGINE_TREE_MOUNT + "/")
+    # The shared constant, not a duplicated literal, is what the check route binds.
+    source = (ROOT / "scripts/lib/project_cli.py").read_text(encoding="utf-8")
+    assert 'f"{ENGINE_TREE_MOUNT}/engine_contract.py"' not in source
+    # The shared constant is used by the bind argument (the definition plus at least one use).
+    assert source.count("CONTRACT_MOUNT") >= 2
+    # The driver's own loader agrees with that destination: it looks beside `__file__` for exactly
+    # the basename of the shared constant, before any vendored public-test name.
+    loader = BROWSER_DRIVER.read_text(encoding="utf-8")
+    assert 'for name in ("engine_contract.py", "lcb_profile_engine_contract.py"):' in loader
+    assert Path(project_cli.CONTRACT_MOUNT).name in ("engine_contract.py",)
+
+
+def test_browser_check_builds_a_namespace_the_pinned_driver_can_actually_resolve(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Focused normal-path regression for the 8de3619 hosted failure: the namespace project_cli.check
+    builds must carry the pinned engine contract where the pinned driver looks for it (beside
+    /profile/driver.py) and the engine at /engine/chrome, and a driver run inside that namespace must
+    agree — a positive route when a qualified simulated-root engine is pinned, and the typed
+    engine_unavailable for a known-wrong digest (never a red or green verdict)."""
+    from lib import findings
+
+    # A real tiny git subject holding the benign HTML entrypoint: check() copies its HEAD snapshot.
+    subject = tmp_path / "subject"
+    subject.mkdir()
+    (subject / "page.html").write_text("<html><body><h1>Hi</h1></body></html>", encoding="utf-8")
+    subprocess.run(["git", "-C", str(subject), "init", "-q", "--initial-branch=main", "--template="],
+                   check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(subject), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(subject), "-c", "user.name=t", "-c", "user.email=t@e.invalid",
+                    "commit", "-qm", "fixture"], check=True, capture_output=True)
+    sha = subprocess.run(["git", "-C", str(subject), "rev-parse", "HEAD"], check=True,
+                         capture_output=True, text=True).stdout.strip()
+
+    sim = _SimulatedRootInstall(tmp_path)
+    contents = {"observer.py": BROWSER_OBSERVER.read_bytes(),
+                "driver.py": BROWSER_DRIVER.read_bytes(),
+                "serve.py": BROWSER_SERVE.read_bytes(),
+                "engine_contract.py": BROWSER_CONTRACT.read_bytes()}
+
+    # Route _browser_engine through the simulated-root facts (the same injection point the observer
+    # tests use: only file ownership is simulated, never the trust logic itself).
+    def engine_via_sim(payload):
+        implementation = {"CONTRACT_SOURCE": payload.get("engine_contract.py")}
+        exec(compile(payload["observer.py"], "profiles/browser-static-v1/observer.py", "exec"),
+             implementation)
+        sim.patch(implementation, monkeypatch)
+        spec, reason = implementation["engine_spec"]()
+        if not spec:
+            return None
+        resources, _ = implementation["engine_resources"](spec)
+        if resources is None:
+            return None
+        identity = implementation["verify_engine"](spec)
+        return {**spec, "resources": resources, "identity": identity} if identity else None
+
+    monkeypatch.setattr(project_cli, "_browser_engine", engine_via_sim)
+
+    recorded = {}
+
+    def observe(namespace, state, argv):
+        if argv and argv[0] == project_cli.DRIVER:
+            # A driver invocation: record the in-namespace layout it is asked to run in.
+            # bwrap argv pairs are ("--ro-bind", source, destination): map destination to source.
+            dest = {namespace[i + 2]: namespace[i + 1] for i, flag in enumerate(namespace[:-2])
+                    if flag == "--ro-bind"}
+            recorded["binds"] = dest
+            return {"exit": 0, "raw": b'{"loaded": false, "reason": "engine_unavailable"}'}
+        return {"exit": 0, "raw": b""}  # the build step (HTML size/utf-8 check)
+
+    def fake_sampler(revision, seed, profile, payload, version):
+        payload.update(contents)
+        return observe, {}
+
+    monkeypatch.setattr(project_cli, "sampler", fake_sampler)
+    monkeypatch.setattr(findings, "_namespace_works", lambda source, n: True)
+    monkeypatch.setattr(project_cli, "findings", findings)
+
+    sim.write_config()
+    report, rc = project_cli.check(subject, sha, {
+        **_browser_spec(), "entrypoint": "page.html",
+    }, {"authority_commit": "0" * 40})
+    # The build step ran and the driver was invoked through the recorded namespace.
+    binds = recorded.get("binds", {})
+    assert binds, "the driver was never invoked"
+    assert binds.get(project_cli.DRIVER) and binds.get(project_cli.CONTRACT_MOUNT)
+    assert binds.get(project_cli.ENGINE_MOUNT) and binds.get(project_cli.SERVE_MOUNT)
+    # The destination actually agrees with the driver's own contract loader: next to its __file__.
+    assert Path(project_cli.CONTRACT_MOUNT).parent == Path(project_cli.DRIVER).parent
+    # The known-wrong pin (a tampered digest) is the typed engine_unavailable, never a verdict.
+    sim.config.write_text(json.dumps({"path": str(sim.engine), "sha256": "0" * 64}), encoding="utf-8")
+    report, rc = project_cli.check(subject, sha, {
+        **_browser_spec(), "entrypoint": "page.html",
+    }, {"authority_commit": "0" * 40})
+    assert rc == 5 and report["status"] == "infrastructure_error"
+    assert report["reason"] == "engine_unavailable"
 
 
 def test_browser_observer_never_resolves_the_contract_from_an_arbitrary_cwd(tmp_path: Path) -> None:

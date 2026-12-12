@@ -204,6 +204,9 @@ def main() -> int:
     note("positive", rc=rc, status=payload.get("status"))
     if rc != 0 or payload.get("status") != "green":
         note("positive-failed", payload=payload)
+        stage = engine_stage(install)
+        note("engine-diagnostic", **stage,
+             child_render="unverified" if stage["stage"] == "ok" else "not-reached")
         return 1
 
     # 3. Negative: a deliberately wrong expected DOM through the SAME project comparator.
@@ -222,6 +225,7 @@ def main() -> int:
     note("wrong-pin", rc=rc, status=payload.get("status"), reason=payload.get("reason"))
     if payload.get("reason") != "engine_unavailable" or payload.get("status") != "infrastructure_error":
         note("wrong-pin-not-typed-unavailable", payload=payload)
+        note("engine-diagnostic", **engine_stage(install), child_render="not-reached")
         return 1
     write_pin_text(backup.read_text())
 
@@ -270,6 +274,9 @@ def main() -> int:
     note("public-test", rc=proc.returncode, ok="OK" in (proc.stdout or ""))
     if proc.returncode != 0 or "OK" not in (proc.stdout or "") or "skipped" in (proc.stdout or "").lower():
         note("public-test-failed", out=proc.stdout[-3000:], err=proc.stderr[-3000:])
+        # The child-render stage: the staged engine checks all passed, so a public-test failure here
+        # is a child render outcome (closed field only; the log above already carries the test output).
+        note("engine-diagnostic", **engine_stage(install), child_render="failed")
         return 1
     note("qualified", engine=digest)
     return 0
@@ -305,6 +312,30 @@ def engine_resource_binds(install: Path) -> list[str]:
     return [arg for resource in engine["resources"]
             for arg in ("--ro-bind", str(resource),
                         f"/engine/{_resource_relative(resource, root)}")]
+
+
+def engine_stage(install: Path) -> dict[str, object]:
+    """Which staged trust check of the pinned engine failed: closed diagnostic fields only.
+
+    The staged resolution (spec -> resources -> identity) is the exact trusted code
+    `project check` runs (the pinned observer bytes of the packed install, with the same
+    injected contract source). Only the closed stage name and the typed failure reason
+    are reported — never an environment dump, a URL or a credential — and the ordinary
+    positive fixture needs no re-run: this reads the same pinned components.
+    """
+    contents = {"observer.py": (install / "profiles/browser-static-v1" / "observer.py").read_bytes(),
+                "engine_contract.py": (install / "profiles/browser-static-v1" / "engine_contract.py").read_bytes()}
+    implementation: dict[str, object] = {"CONTRACT_SOURCE": contents["engine_contract.py"]}
+    exec(compile(contents["observer.py"], "profiles/browser-static-v1/observer.py", "exec"), implementation)
+    spec, reason = implementation["engine_spec"]()
+    if not spec:
+        return {"stage": "spec", "reason": reason}
+    resources, reason = implementation["engine_resources"](spec)
+    if resources is None:
+        return {"stage": "resources", "reason": reason}
+    if not implementation["verify_engine"](spec):
+        return {"stage": "identity", "reason": None}
+    return {"stage": "ok", "reason": None}
 
 
 def run_public_test(install: Path, seeded: Path, env: dict[str, str]) -> subprocess.CompletedProcess:

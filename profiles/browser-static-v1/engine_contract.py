@@ -194,6 +194,16 @@ def engine_resources(spec, parameters, lstat=None):
         if reason:
             # Keep the published reason shape (e.g. engine_resource_symlink:resources.pak).
             return None, f"{reason}:{name}"
+        # A nested resource (e.g. locales/en-US.pak) also needs its intermediate directories
+        # under the installation root to be absolute, non-symlink, root-owned and root-only-writable
+        # — the same trust the engine executable's own path components get, so an untrusted
+        # subdirectory can never smuggle a resource into the read-only /engine tree.
+        for component in _unresolved_components(target):
+            if component == directory:
+                break  # the installation root itself was already verified with the engine path
+            _, reason = _trusted_directory(component, "engine_resource_parent", lstat=lstat)
+            if reason:
+                return None, f"{reason}:{name}"
         resources.append(target)
     return resources, None
 
