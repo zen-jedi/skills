@@ -64,12 +64,14 @@ def _correct_pins() -> dict[str, str]:
     return digests
 
 
-def _patch_foreign_uid(monkeypatch: pytest.MonkeyPatch, uid: int) -> None:
-    """Report a kernel-style identity: foreign uid for protected-zone paths, real for the rest."""
+def _patch_foreign_uid(monkeypatch: pytest.MonkeyPatch, install_uid: int, authority_uid: int) -> None:
+    """Report a kernel-style identity: foreign uids (per protected zone) for protected-zone
+    paths, the real identity for the rest. Install and authority may be given the same or
+    distinct foreign uids — the exact overlay the three-independent-roles contract splits."""
     real = deploy_qualify._stat_identity
 
     def fake(path: Path):
-        for base in (project_spec.AUTHORITY, project_spec.INSTALL):
+        for base, uid in ((project_spec.AUTHORITY, authority_uid), (project_spec.INSTALL, install_uid)):
             try:
                 if path == base or base in path.parents:
                     return {"mode": "0o555", "uid": uid, "gid": uid}
@@ -115,11 +117,14 @@ def test_missing_authority_is_cannot_inspect(single_account_install: Path, tmp_p
 def test_committed_pins_matching_with_distinct_uid_qualifies(authority_repo: Path,
                                                              tmp_path: Path,
                                                              monkeypatch: pytest.MonkeyPatch) -> None:
-    """Positive control: committed pins match the checkout and protected zones are owned by a
-    distinct observed uid, the workspace is the executor's own — the only `qualified` shape."""
+    """Positive control: committed pins match the checkout, both protected zones are `verified`
+    with a distinct observed uid each (install 4242, authority 4343 — distinct from each other
+    and from the executor), and the workspace is the executor's own — the only `qualified`
+    shape (spec P12.U8: three independent roles)."""
     _commit_pins(authority_repo, _correct_pins())
-    _patch_foreign_uid(monkeypatch, 4242)
+    _patch_foreign_uid(monkeypatch, 4242, 4343)
     report = deploy_qualify.qualify(str(tmp_path))
+    assert report["protected_zones_share_account"] is False
     assert report["states"]["controller_install"] == "verified"
     assert report["states"]["approval_authority"] == "verified"
     assert report["states"]["workspace"] == "usable"
@@ -214,7 +219,7 @@ def test_read_only_workspace_still_usable(authority_repo: Path, tmp_path: Path,
     """Role-specific control: a workspace the executor cannot write is still `usable` (and a
     writable one, below) — only sharing an account with a protected zone is `shared_account`."""
     _commit_pins(authority_repo, _correct_pins())
-    _patch_foreign_uid(monkeypatch, 4242)
+    _patch_foreign_uid(monkeypatch, 4242, 4343)
     workspace = tmp_path / "ws"
     workspace.mkdir()
     os.chmod(workspace, 0o555)
@@ -228,7 +233,7 @@ def test_writable_workspace_of_own_account_is_usable(authority_repo: Path, tmp_p
                                                      monkeypatch: pytest.MonkeyPatch) -> None:
     """A writable workspace owned by the executor (not by the protected zones) is `usable`."""
     _commit_pins(authority_repo, _correct_pins())
-    _patch_foreign_uid(monkeypatch, 4242)
+    _patch_foreign_uid(monkeypatch, 4242, 4343)
     workspace = tmp_path / "ws"
     workspace.mkdir()
     report = deploy_qualify.qualify(str(workspace))
@@ -259,6 +264,40 @@ def test_inspection_is_bounded_and_deduplicated(single_account_install: Path,
     authority = report["zones"]["approval_authority"]
     assert authority["inspected"] == [".", "observer-pins.json", ".lcb-policy.json", ".git"]
     assert set(authority["identities"]) <= {".", "observer-pins.json", ".lcb-policy.json", ".git"}
+
+
+def test_overlay_identity_between_protected_zones_is_unisolated(authority_repo: Path,
+                                                                  tmp_path: Path,
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    """Meaningful wrong-role pair (spec P12.U8): one foreign account owns *both* protected
+    zones (install and authority the same uid, distinct from the executor). Both zones read
+    `verified` with matching pins, yet the roles are overlaid — the shared ownership is
+    measured, reported `protected_zones_share_account: true`, and the verdict is
+    `unisolated`, never `qualified` (a prior false positive, now closed)."""
+    _commit_pins(authority_repo, _correct_pins())
+    _patch_foreign_uid(monkeypatch, 4242, 4242)
+    report = deploy_qualify.qualify(str(tmp_path))
+    assert report["states"]["controller_install"] == "verified"
+    assert report["states"]["approval_authority"] == "verified"
+    assert report["states"]["workspace"] == "usable"
+    assert report["observer_pins"]["state"] == "matching"
+    assert report["protected_zones_share_account"] is True
+    assert report["verdict"] == "unisolated"
+    assert report["verdict"] != "qualified"
+
+
+def test_overlay_identity_with_wrong_pins_stays_incomplete(authority_repo: Path,
+                                                            tmp_path: Path,
+                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not-measurable states dominate: an overlaid pair with a wrong committed digest is
+    `incomplete` (the named pin cause), never upgraded to `unisolated` or `qualified`."""
+    _commit_pins(authority_repo, {**_correct_pins(), "findings.py": "0" * 64})
+    _patch_foreign_uid(monkeypatch, 4242, 4242)
+    report = deploy_qualify.qualify(str(tmp_path))
+    assert report["protected_zones_share_account"] is True
+    assert report["observer_pins"]["state"] == "mismatch"
+    assert report["observer_pins"]["problems"] == ["observer_pin_mismatch"]
+    assert report["verdict"] == "incomplete"
 
 
 def test_cli_honors_global_and_subcommand_repo(tmp_path: Path) -> None:
