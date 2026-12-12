@@ -7,15 +7,14 @@ snapshot. The controls below are behavioral (the public CLI as a subprocess, ben
 synthetic repos) and use real `git`'s own `GIT_TRACE` output as the read observer, so the
 budget is proven by an external process trace, not self-report.
 
-Integration status: **RED**. The pinned revision (`788ef35`) ships only the unbounded
-`--budget` mode of `review start`; `--shard-size` / `--shard` selection, per-shard
-coverage classes and the cross-language read bound do not exist yet (they land in the
-`phase12-review-graph` family). `pytest.raises(AssertionError)` below therefore encodes
-the required product surface: the test fails until the flag pair exists and behaves. See
-`docs/specs/phase-12.md` P12.U3 for the contract and the external control at
-`/var/tmp/lcb-f9f10-bgLEeRnW/shard-selection/REPORT.md` (self-contained: pinned clone,
-frozen oracle repos, independent checker and GIT_TRACE receipts) for the measured
-behavior this unit requires.
+Normative contract: see `docs/specs/phase-12.md` P12.U3. Shard selection is explicit
+opt-in via `--shard`/`--shard-size`; the unselected default is byte-identical to the
+legacy whole-snapshot behavior and asserts nothing about read counts. The read bound
+below is proven by real `git`'s own `GIT_TRACE` object-body trace (`cat-file blob`
+lines), kept separate from lcb's self-reported `blob_reads` counter. The bound and the
+exact-partition property were additionally measured on a frozen 500/5001-file oracle
+repository by an external control whose report (with its `REPRODUCE.md`) lives outside
+this repository and is not embedded here.
 """
 
 from __future__ import annotations
@@ -86,8 +85,8 @@ def test_unpartitioned_plan_reads_whole_inventory(tmp_path: Path) -> None:
 def test_shard_partition_is_exact_and_selection_bounded(tmp_path: Path) -> None:
     """Selected-shard run: exact partition of the git inventory and a bounded read set.
 
-    RED at the pinned revision: `--shard-size`/`--shard` do not exist there. The
-    assertions describe the operator contract the external control measured:
+    The assertions describe the operator contract, as measured by the external
+    control and enforced on the tested version:
 
     - the selected shard's areas, ids, membership and union digests are identical to the
       same shard in the full plan (numeric index == full shard id);
