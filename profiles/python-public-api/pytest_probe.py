@@ -183,7 +183,16 @@ def _test_rows(path, target, boundary=False):
             print(json.dumps({"examples": [row]}), file=stream, flush=True)
 
     # Resolve the collection root and traceback source locations consistently.
+    # A conventional src-layout module lives under the snapshot's src/ root and
+    # is imported through that fixed package root -- never through the project's
+    # pytest config, which stays unloaded. Source paths directly inside src and
+    # nested namespace packages are both ordinary layouts, so no __init__ walk
+    # is needed. Every other module keeps the snapshot root as its only import
+    # root, with the same precedence as before.
+    src = ROOT / "src"
     sys.path.insert(0, str(ROOT))
+    if src in path.parents:
+        sys.path.insert(1, str(src))
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         code = pytest.main(
             [

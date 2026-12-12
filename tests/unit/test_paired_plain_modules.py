@@ -258,3 +258,69 @@ def test_cli_packet_keeps_plain_repo_without_tests_as_a_gap(tmp_path):
     )
     coverage = json.loads(call.stdout)["packet"]["coverage"]
     assert coverage == {"no_executable_docstring": 1}
+
+
+def _src_repo(path, wrong):
+    """A conventional src-layout package whose paired test imports it absolutely.
+
+    The project pyproject declares `pythonpath = ["src"]` for pytest, which the
+    isolated probe deliberately never loads: the module's own path must supply
+    the import root instead.
+    """
+    return init_git_repo(
+        path,
+        files={
+            "pyproject.toml": '[tool.pytest.ini_options]\npythonpath = ["src"]\n',
+            "src/tinyled/__init__.py": "",
+            "src/tinyled/blink.py": "def pulse(brightness, steps):\n"
+            '    """Spread a brightness change over steps."""\n'
+            "    return [round(brightness * i / steps, 2) for i in range(1, steps + 1)]\n",
+            "tests/test_blink.py": (
+                "from tinyled.blink import pulse\n\n"
+                "def test_pulse():\n"
+                f"    assert pulse(6, 3) == {[0.0, 4.0, 8.0] if wrong else [2.0, 4.0, 6.0]}\n"
+            ),
+        },
+    )
+
+
+def test_src_layout_wrong_paired_assertion_is_reported(monkeypatch, tmp_path):
+    repo = _src_repo(tmp_path / "src-wrong", wrong=True)
+    report = _run(monkeypatch, tmp_path, repo)
+    assert report["selected"] == ["src/tinyled/blink.py"]
+    defects = [r for r in report["findings"] if r["status"] == "defect"]
+    assert len(defects) == 1 and defects[0]["name"] == "pulse"
+    assert defects[0]["source"] == "test"
+    assert defects[0]["test"] == "tests/test_blink.py::test_pulse"
+    # The real observed value of the healthy public API appears in the record.
+    assert "2.0" in defects[0]["observed"] and "pulse(6, 3)" in defects[0]["expression"]
+    reasons = {g["reason"] for g in report["gaps"]}
+    assert "paired_tests_unavailable" not in reasons and "isolation_unavailable" not in reasons
+
+
+def test_src_layout_correct_paired_assertion_is_guarded(monkeypatch, tmp_path):
+    repo = _src_repo(tmp_path / "src-right", wrong=False)
+    report = _run(monkeypatch, tmp_path, repo)
+    assert report["selected"] == ["src/tinyled/blink.py"]
+    guarded = [r for r in report["findings"] if r["status"] == "guarded" and r.get("source") == "test"]
+    assert guarded and {r["name"] for r in guarded} == {"pulse"}
+    assert all(r["test"] == "tests/test_blink.py::test_pulse" for r in guarded)
+    assert all(r["observed"] == "assertion passed" for r in guarded)
+    reasons = {g["reason"] for g in report["gaps"]}
+    assert "paired_tests_unavailable" not in reasons and "isolation_unavailable" not in reasons
+
+
+def test_src_layout_isolation_gap_is_recorded_when_unsupported(monkeypatch, tmp_path):
+    """Where the host cannot create the namespace, the src-layout module surfaces the
+    existing explicit isolation gap -- never a fabricated finding."""
+    repo = _src_repo(tmp_path / "src-iso", wrong=True)
+    _passthrough(monkeypatch, tmp_path, repo)
+    monkeypatch.setattr(discovery, "_namespace_works", lambda *a, **k: False)
+    args = types.SimpleNamespace(
+        scope="public-api", budget=8, timeout=20, paired_tests=True,
+        repo=str(repo), ref="HEAD", cache_dir=None, pretty=False,
+    )
+    report = discovery.discover(args)
+    assert report["selected"] == ["src/tinyled/blink.py"]
+    assert report["findings"] == []
+    assert {"path": "src/tinyled/blink.py", "reason": "isolation_unavailable"} in report["gaps"]
