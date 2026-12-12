@@ -323,8 +323,11 @@ import {{ writeFileSync }} from "node:fs";
 import {{ join }} from "node:path";
 
 const mod = await import({json.dumps(plugin_uri)});
-assert.deepEqual(Object.keys(mod), ["default"]);
+// `isGuarded` is the documented 1.x compatibility re-export of the shared guard-core
+// helper (same function object), so the module surface is exactly those two exports.
+assert.deepEqual(Object.keys(mod), ["default", "isGuarded"]);
 assert.equal(typeof mod.default, "function");
+assert.equal(typeof mod.isGuarded, "function");
 
 const repoRoot = {json.dumps(str(repo))};
 const subDir = join(repoRoot, "src");
@@ -525,6 +528,11 @@ const mod = await import({json.dumps(plugin_uri)});
 assert.deepEqual(Object.keys(mod), ["default"]);
 assert.equal(mod.default.id, "lcb");
 assert.equal(typeof mod.default.setup, "function");
+
+// The 2.x server entry shares the guard core with the 1.x entry, whose documented
+// compatibility re-export of isGuarded must stay the same single implementation.
+const core = await import({json.dumps((REPO_ROOT / "adapters" / "opencode" / "guard-core.mjs").as_uri())});
+assert.equal(core.isGuarded.length >= 1, true);
 
 const repoRoot = {json.dumps(str(repo))};
 

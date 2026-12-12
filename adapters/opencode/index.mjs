@@ -3,6 +3,14 @@
 // package `exports` or `./server.<ext>` and requires `export default { id, setup(input) }` —
 // see `adapters/opencode/plugin-251.mjs`, which `package.json` `exports` points at 2.x hosts.
 // Guard logic is shared with the 2.5.1 plugin through `adapters/opencode/guard-core.mjs`.
+//
+// isGuarded is this plugin's scope/policy probe, re-exported below from the shared
+// guard-core so both load paths stay single-source: it walks up from the session
+// directory to the nearest repository root and returns true when the repo uses lcb —
+// `.lcb/scope.json`, a committed `.lcb-policy.json` (policy-only repos still run the
+// guard), or triage's record under `<git-dir>/lcb/` (a missing/replaced scope file at a
+// recorded root is a stop the guard must see, not "no scope"). `guard`, not this
+// adapter, decides what is a scope.
 import {
   LCB_CLI_PATH,
   PACKAGE_ROOT,
@@ -11,6 +19,12 @@ import {
   isGuarded,
   openCodeGuardCore,
 } from "./guard-core.mjs";
+
+// Compatibility re-export: `adapters/opencode/index.mjs:isGuarded` is the documented
+// helper for this 1.x entry point; the implementation lives once in guard-core.mjs and
+// is the same function both load paths call. The `.lcb-policy.json` marker it honours
+// means a policy-only repository still invokes the guard.
+export { isGuarded };
 
 const GUARDED_TOOLS = new Set([
   "write",

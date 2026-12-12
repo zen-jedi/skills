@@ -23,10 +23,12 @@ Status:
 
 ## Overview
 
-Thin native OpenCode plugin adapter referencing canonical `../../skills/` and `../../scripts/lcb.py` with zero copied skills and zero npm dependencies. Both load paths share `[adapters/opencode/guard-core.mjs]` so `1.x` and `2.x` enforce the exact same `scripts/lcb.py guard` decisions:
+Thin native OpenCode plugin adapter referencing canonical `../../skills/` and `../../scripts/lcb.py` with zero copied skills and zero npm dependencies. An empty `.lcb/scope.json` with no record is no scope: on the host, Claude Code's Linux sandbox leaves an empty file there while a sandboxed command runs, and `guard`, not the adapter, decides.
+
+Both load paths share `[adapters/opencode/guard-core.mjs]` so `1.x` and `2.x` enforce the exact same `scripts/lcb.py guard` decisions:
 
 - `adapters/opencode/server.mjs` (`export default { id: "lcb", setup(input) }`) — the 2.x plugin: `tool.hook("execute.before")` PreToolUse guard, `session.hook("experimental.idle")` stop guard with `session.prompt` continuation, trusted `--project-root` from `input.location.project.canonical`.
-- `adapters/opencode/index.mjs` (`export default async function lcbOpenCodePlugin(ctx, options)`) — the 1.x hook-object load path (`config`, `"shell.env"`, `"tool.execute.before"`, `session.idle` `event`), unchanged behavior.
+- `adapters/opencode/index.mjs` (`export default async function lcbOpenCodePlugin(ctx, options)`) — the 1.x hook-object load path (`config`, `"shell.env"`, `"tool.execute.before"`, `session.idle` `event`), unchanged behavior; it re-exports the shared helper `[adapters/opencode/index.mjs:isGuarded]` (`guard-core.mjs`'s `isGuarded`, one implementation for both load paths) so consumers importing the 1.x entry get the same probe: `.lcb/scope.json`, a committed `.lcb-policy.json` (policy-only repos invoke the guard), or `<git-dir>/lcb`.
 
 ## Interface
 
