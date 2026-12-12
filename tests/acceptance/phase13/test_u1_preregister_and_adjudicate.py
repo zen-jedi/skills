@@ -217,10 +217,18 @@ def test_unqualified_row_cannot_qualify_and_unavailable_never_qualifies(tmp_path
                              "--records", str(row_path))
     assert (rc, payload["code"]) == (3, "identity_drift"), payload
     assert "registration_digest" in payload["details"]["fields"], payload
-    rc, payload, _ = _record(repo, tmp_path, "u.json", preregistration=prereg_path,
-                             observation=_observation(state="unavailable", reason="blocked gate", attempts=[]),
-                             check=False)
-    assert (rc, payload["code"]) == (3, "identity_mismatch"), payload
+    rc, payload, row_path = _record(repo, tmp_path, "u.json", preregistration=prereg_path,
+                                    observation=_observation(state="unavailable", reason="blocked gate", attempts=[]),
+                                    check=False)
+    # An unavailable row (reason, zero attempts) records as the unmeasured bound state ...
+    assert (rc, payload.get("ok"), payload.get("state"), payload.get("qualified")) == (0, True, "unavailable", True), payload
+    assert json.loads(row_path.read_text())["attempts"] == []
+    # ... but it never becomes a measured green cell: adjudication reports the complete
+    # unmeasured bound outcome with a null gate verdict, not a measured pass.
+    rc, payload = _adjudicate(repo, "--preregistration", str(prereg_path),
+                             "--records", str(row_path))
+    assert rc == 0, payload
+    assert payload["cells"][0]["gate_verdict"] is None, payload
 
 
 # --- adjudicate -----------------------------------------------------------------------------------------------------
