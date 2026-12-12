@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -165,6 +166,11 @@ def bin_search_path() -> str:
 
 WORKTREE_RECORDS = "worktrees"  # `<common dir>/lcb/worktrees/<key>.json`: each worktree `lcb worktree create` made
 
+# Name of the per-creation generation marker written inside a recorded worktree's git admin dir, and the shape
+# of the token itself (`secrets.token_hex(16)`: 32 lowercase hex digits of cryptographic randomness).
+GENERATION_MARKER = "lcb-generation"
+_VALID_GENERATION = re.compile(r"[0-9a-f]{32}\Z")
+
 
 def _foreign_git_dir(top: Path, why: str) -> LcbError:
     reason = f"lcb cannot tell which git dir belongs to {top}: {why}"
@@ -229,6 +235,19 @@ def _recorded_worktree_git_dirs(top: Path) -> tuple[Path, Path]:
         raise _foreign_git_dir(top, f"the worktree record under {common / 'lcb'} does not name its git dir")
     if record.get("git_dir_id") != _dir_id(own):  # a plain `git worktree add` reusing the name gets a new dir
         raise _foreign_git_dir(top, f"{own} is not the git dir `lcb worktree create` recorded for it")
+    # New records carry a per-creation generation token, mirrored by a private marker file in the admin dir:
+    # a git admin dir recreated at the same path with the same inode would no longer carry the marker. Records
+    # without the field (written before the token existed) keep their previous behaviour.
+    if "generation" in record:  # only an absent key is legacy; an explicit null is malformed
+        generation = record["generation"]
+        if not isinstance(generation, str) or not _VALID_GENERATION.fullmatch(generation):
+            raise _foreign_git_dir(top, f"the worktree record under {common / 'lcb'} has an invalid generation token")
+        try:
+            marker = read_regular_file(own / GENERATION_MARKER).decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            marker = None
+        if marker != generation + "\n":
+            raise _foreign_git_dir(top, f"{own / GENERATION_MARKER} does not match the recorded generation token")
     try:
         backlink = Path(read_regular_file(own / "gitdir").decode("utf-8").strip())
     except (OSError, UnicodeDecodeError):
@@ -253,9 +272,11 @@ def record_worktree(top: Path, own: Path, common: Path) -> None:
         raise LcbError("HOME is not an absolute path, so lcb cannot record the worktree it made", EXIT_CLI_ERROR,
                        code="no_worktree_index", details={"path": str(top)})
     key = worktree_key(top)
+    generation = secrets.token_hex(16)  # fresh per creation: never a timestamp, ref name or git activity
+    write_state_file(own, GENERATION_MARKER, generation + "\n")
     write_state_file(common, f"lcb/{WORKTREE_RECORDS}/{key}.json",
-                     json.dumps({"path": str(top), "git_dir": str(own), "git_dir_id": _dir_id(own)},
-                                sort_keys=True) + "\n")
+                     json.dumps({"path": str(top), "git_dir": str(own), "git_dir_id": _dir_id(own),
+                                 "generation": generation}, sort_keys=True) + "\n")
     index.mkdir(parents=True, exist_ok=True)
     write_state_file(index, f"{key}.json", json.dumps({"path": str(top), "git_common_dir": str(common)},
                                                       sort_keys=True) + "\n")

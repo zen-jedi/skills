@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -12,7 +13,7 @@ import pytest
 from lcb_worktree import lcb_worktree
 
 from conftest import git_run, init_git_repo
-from lib.git_ops import git_dirs, worktree_index_dir, worktree_key
+from lib.git_ops import git_dirs, read_regular_file, worktree_index_dir, worktree_key
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 POLICY = {"schema_version": "1.0", "verify_commands": [["pytest"]], "ci_commands": [["pytest"]],
@@ -45,14 +46,47 @@ def test_create_records_path_and_git_dir(made: tuple[Path, Path, Path]) -> None:
     repo, wt, record = made
     own = (repo / ".git" / "worktrees" / "beta").resolve()
     st = own.lstat()
-    assert json.loads(record.read_text(encoding="utf-8")) == {
-        "path": str(wt), "git_dir": str(own), "git_dir_id": f"{st.st_dev}:{st.st_ino}"
-    }
+    data = json.loads(record.read_text(encoding="utf-8"))
+    assert set(data) == {"path", "git_dir", "git_dir_id", "generation"}
+    assert data["path"] == str(wt) and data["git_dir"] == str(own)
+    assert data["git_dir_id"] == f"{st.st_dev}:{st.st_ino}"
+    # an additive opaque per-creation generation token: hex, cryptographically random per creation ...
+    assert isinstance(data["generation"], str) and re.fullmatch(r"[0-9a-f]{32}", data["generation"])
+    # ... mirrored by a privately written regular marker in the worktree's git admin dir
+    marker = own / "lcb-generation"
+    assert marker.is_file() and not marker.is_symlink()
+    assert read_regular_file(marker).decode("utf-8").strip() == data["generation"]
     index = worktree_index_dir()
     assert index is not None
     entry = json.loads((index / f"{worktree_key(wt)}.json").read_text(encoding="utf-8"))
     assert entry == {"path": str(wt), "git_common_dir": str((repo / ".git").resolve())}
     assert git_dirs(wt) == (wt, own, (repo / ".git").resolve())
+
+
+def test_a_record_without_the_generation_field_still_works(made: tuple[Path, Path, Path], run_lcb: Runner) -> None:
+    _repo_dir, wt, record = made  # a legitimate record written before the field existed
+    own = (repo_git_dir := git_dirs(wt))[1]
+    assert (own / "lcb-generation").is_file()
+    (own / "lcb-generation").unlink()  # the marker only backs the field when the field is present
+    data = json.loads(record.read_text(encoding="utf-8"))
+    del data["generation"]
+    record.write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
+    assert _triage(run_lcb, wt)[0] == 0  # benign routine roundtrip on a legacy record
+    rc, out = _lcb(run_lcb, wt, "scope", "show")
+    assert rc == 0 and out.get("ok") is True, out
+    assert git_dirs(wt) == repo_git_dir
+
+
+def test_a_record_with_a_null_generation_field_is_refused(
+    made: tuple[Path, Path, Path], run_lcb: Runner
+) -> None:
+    _repo_dir, wt, record = made  # only an absent key is legacy; an explicit null is malformed
+    data = json.loads(record.read_text(encoding="utf-8"))
+    data["generation"] = None
+    record.write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
+    rc, out = _lcb(run_lcb, wt, "scope", "show")
+    assert rc == 3 and out.get("code") == "foreign_git_dir", out
+    assert "invalid generation token" in out["error"], out
 
 
 def test_worktree_records_are_not_a_scope_record_and_survive_a_release(

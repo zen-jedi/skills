@@ -827,3 +827,84 @@ def test_probe_real_assertion_and_supported_exceptions_keep_their_kinds(tmp_path
     assert probe._call_kind(_call_with(ImportError("no calc"))) == "import"
     assert probe._call_kind(_call_with(SyntaxError("bad"))) == "syntax"
     assert _kind("unknown", "call") == "test_error"
+
+
+# --- F10: a strict XPASS outcome on a native pytest run is a base test error, never the proof ----------------
+# End-to-end on the real CLI with the project interpreter's own pytest (no fabricated plugin): pytest's
+# hookwrappers hand the probe the call report of an XPASS(strict) with no excinfo, so the kind is `unknown`
+# and the base run is a test error. A genuine assertion failure and an explicit `pytest.fail()` keep the proof.
+
+
+def test_strict_xpass_on_the_base_is_a_base_test_error(tmp_path: Path) -> None:
+    # The committed base has no `mul`, so the strict condition is False there: the test runs and passes, an
+    # XPASS(strict) failure whose call report carries no exception metadata. The candidate adds `mul`, so the
+    # condition is True and the test is xfailed there: the run is UNPROVEN on the base, never PROVEN.
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST,
+           "import calc\nimport pytest\n\nfrom calc import add\n\n\n"
+           "@pytest.mark.xfail(condition=not hasattr(calc, 'mul'), reason='mul is coming', strict=True)\n"
+           "def test_add():\n    assert add(1, 2) == 3\n")
+    _commit(repo, "base has no mul")
+    _write(repo, "calc.py", FIXED + "\n\n\ndef mul(a, b):\n    return a * b\n")
+    receipt = _unproven(repo, tmp_path, [TEST], [*PYTEST, TEST], "base_test_error")
+    base = receipt["base"]
+    assert (base["classification"], base["exit_code"], base["failures"]) == ("test_error", 1, 1), base
+    assert base["failed_tests"] == []  # never counted as an assertion in the named file
+    assert receipt["candidate"]["classification"] == "passed"
+
+
+def test_an_explicit_pytest_fail_base_still_proves(tmp_path: Path) -> None:
+    # `pytest.fail()` in the call phase carries a `Failed` exception: a plain failure, the proof holds.
+    repo = _repo(tmp_path)
+    _write(repo, TEST, "import pytest\n\nfrom calc import add\n\n\n"
+                       "def test_add():\n    if add(1, 2) != 3:\n        pytest.fail('old code')\n")
+    _write(repo, "calc.py", FIXED)
+    receipt = _assert_proven(repo, tmp_path, [*PYTEST, TEST])
+    assert receipt["base"]["failed_tests"] == [f"{TEST}::test_add"]
+
+
+def test_probe_unreadable_exception_metadata_and_report_tags_are_unknown() -> None:
+    """Pure data shapes of the probe's own classification (no run, no fixture): metadata the probe cannot
+    read fails closed as `unknown`, and a report tag is honoured only when lcb's own probe wrote it."""
+    probe = _probe()
+    # excinfo without a value, a None value and a non-exception value: no evidence of an assertion.
+    assert probe._call_kind(SimpleNamespace(excinfo=SimpleNamespace())) == "unknown"
+    assert probe._call_kind(_call_with(None)) == "unknown"
+    assert probe._call_kind(SimpleNamespace(excinfo=SimpleNamespace(value="not an exception"))) == "unknown"
+    # A report tag: "" (explicitly recorded ordinary failure), import, syntax and unknown keep their kinds.
+    assert [probe._kind(SimpleNamespace(lcb_prove_kind=tag)) for tag in ("", "import", "syntax", "unknown")] == [
+        "", "import", "syntax", "unknown"]
+    # A missing report tag (no attribute at all) or an unrecognized one is unreadable.
+    assert probe._kind(SimpleNamespace()) == "unknown"
+    assert probe._kind(SimpleNamespace(lcb_prove_kind="mystery")) == "unknown"
+
+
+def test_receiver_failed_phase_with_missing_kind_is_a_test_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A real call to the receiver (`_pytest_result`) over serialized probe data: a failed phase whose kind
+    is missing or invalid appends a conservative test error (never an assertion, never silently skipped), an
+    empty entry does not raise, and a well-formed `["failed", ""]` stays a recognized assertion."""
+    from lib import prove_test
+
+    monkeypatch.setattr(prove_test, "_junit_counts", lambda report: (1, 1, 0))
+    node = f"{TEST}::test_add"
+    result: dict[str, Any] = {"exit_code": 1, "tests_executed": 0, "failures": 0, "errors": 0, "failed_tests": [],
+                              "executed_per_test": {TEST: 0}, "report_error": None, "output_tail": "",
+                              "_kinds": [], "_in_tests": 0}
+    probe = {"tests": {node: {"call": []}}, "collect_errors": []}
+    prove_test._pytest_result(result, Path("unused-report.xml"), probe, [TEST])
+    assert result["_kinds"] == [] and result["failed_tests"] == []  # an empty entry is skipped, not a crash
+
+    for entry in (["failed"], ["failed", None], ["failed", "mystery"]):
+        result: dict[str, Any] = {**result, "_kinds": [], "_in_tests": 0, "failed_tests": [],
+                                  "executed_per_test": {TEST: 0}}
+        probe = {"tests": {node: {"call": entry}}, "collect_errors": []}
+        prove_test._pytest_result(result, Path("unused-report.xml"), probe, [TEST])
+        assert result["_kinds"] == ["test_error"], (entry, result["_kinds"])
+        assert result["failed_tests"] == [] and result["_in_tests"] == 0
+
+    result = {**result, "_kinds": [], "_in_tests": 0, "failed_tests": [], "executed_per_test": {TEST: 0}}
+    probe = {"tests": {node: {"call": ["failed", ""]}}, "collect_errors": []}
+    prove_test._pytest_result(result, Path("unused-report.xml"), probe, [TEST])
+    assert result["_kinds"] == ["assertion"]
+    assert result["failed_tests"] == [node] and result["_in_tests"] == 1
