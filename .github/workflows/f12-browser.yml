@@ -19,10 +19,13 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 25
     steps:
+      # fetch-depth: 0, not 1: a depth-1 fetch leaves `.git/shallow`, which `lcb pack`
+      # (and every non-CI lcb command) refuses with exit 3 `unexpected_shallow` — the
+      # qualification packs the bundle from this very checkout, so it must not be shallow.
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-          fetch-depth: 1
+          fetch-depth: 0
 
       # The suite's oldest supported Python is 3.11 (tomllib); ubuntu-22.04's stock
       # python3 is 3.10, so the repo-supported interpreter is selected explicitly and

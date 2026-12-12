@@ -168,9 +168,14 @@ def main() -> int:
     write_pin(chrome, digest)
 
     # A standalone bundle install with its own authority (the qualification never touches the checkout).
+    # The pack refusal is never swallowed: a non-zero exit prints the typed refusal JSON so the
+    # hosted log shows exactly why (e.g. `unexpected_shallow` on a depth-1 checkout).
     install = work / "lcb"
-    run([sys.executable, str(ROOT / "scripts/lcb.py"), "--repo", str(ROOT), "pack", "--target", "bare",
-         "--format", "dir", "--output", str(install)], check=True, env=env)
+    pack = run([sys.executable, str(ROOT / "scripts/lcb.py"), "--repo", str(ROOT), "pack", "--target", "bare",
+                "--format", "dir", "--output", str(install)], env=env)
+    if pack.returncode != 0:
+        note("pack-refused", rc=pack.returncode, out=pack.stdout[-4000:], err=pack.stderr[-4000:])
+        return 1
     authority, key = provision_authority(install, work)
 
     # The offline fixture subject: one benign authored static page, no credentials.

@@ -73,3 +73,19 @@ def test_the_node_parser_conforms_on_correct_skipped_failed_and_missing(tmp_path
         assert "passed" in proc.stdout
     else:
         assert "::error::" in proc.stderr
+
+
+def test_the_qualification_checkout_is_not_shallow() -> None:
+    """`lcb pack` refuses a depth-1 checkout (exit 3 `unexpected_shallow`), and the qualification
+    packs the bundle from that very checkout, so it must fetch full history."""
+    checkout = next(s for s in _workflow()["jobs"]["qualify"]["steps"] if "actions/checkout@" in str(s.get("uses", "")))
+    assert checkout.get("with", {}).get("fetch-depth") == 0, \
+        "a shallow checkout makes `lcb pack` exit 3 `unexpected_shallow`; fetch full history"
+
+
+def test_the_helper_prints_the_typed_pack_refusal_instead_of_a_traceback() -> None:
+    """A refused pack surfaces the typed refusal JSON (`pack-refused`), never a swallowed generic exit."""
+    source = (ROOT / "scripts/ci/f12_browser_gh.py").read_text(encoding="utf-8")
+    assert '"pack-refused"' in source and "pack.returncode != 0" in source
+    pack_call = source.split("pack = run(", 1)[1].split("env=env)", 1)[0]
+    assert "check" not in pack_call, "the pack call must not raise CalledProcessError on refusal"
