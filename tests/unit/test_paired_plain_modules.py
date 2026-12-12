@@ -324,3 +324,220 @@ def test_src_layout_isolation_gap_is_recorded_when_unsupported(monkeypatch, tmp_
     assert report["selected"] == ["src/tinyled/blink.py"]
     assert report["findings"] == []
     assert {"path": "src/tinyled/blink.py", "reason": "isolation_unavailable"} in report["gaps"]
+
+
+def _param_repo(path, wrong):
+    """A committed module plus a parametrized paired test over two inputs."""
+    return init_git_repo(
+        path,
+        files={
+            "invoice.py": (
+                "def total(price, tax_rate):\n"
+                '    """Add the tax to a price."""\n'
+                "    return round(price + price * tax_rate, 2)\n"
+            ),
+            "tests/test_invoice.py": (
+                "import pytest\n"
+                "from invoice import total\n\n"
+                "@pytest.mark.parametrize('price,rate,want', "
+                f"[(100, 0.07, {999.0 if wrong else 107.0}), (50, 0.1, 55.0)])\n"
+                "def test_total(price, rate, want):\n"
+                "    assert total(price, rate) == want\n"
+            ),
+        },
+    )
+
+
+def test_parametrized_passing_inputs_get_distinct_verified_witnesses(monkeypatch, tmp_path):
+    repo = _param_repo(tmp_path / "param-right", wrong=False)
+    report = _run(monkeypatch, tmp_path, repo)
+    assert report["selected"] == ["invoice.py"]
+    rows = [r for r in report["findings"] if r.get("source") == "test"]
+    # Two distinct parametrized inputs of the same assertion line each carry a
+    # verified concrete call witness naming the actual input exercised.
+    assert {r.get("witness") for r in rows} == {"total(100, 0.07)", "total(50, 0.1)"}
+    assert all(r["observed"] == "assertion passed" for r in rows)
+    assert all(r["test"].startswith("tests/test_invoice.py::test_total[") for r in rows)
+
+
+def test_plain_literal_case_keeps_its_witness(monkeypatch, tmp_path):
+    repo = init_git_repo(
+        tmp_path / "plain-literal",
+        files={
+            "invoice.py": (
+                "def total(price, tax_rate):\n"
+                '    """Add the tax to a price."""\n'
+                "    return round(price + price * tax_rate, 2)\n"
+            ),
+            "tests/test_invoice.py": (
+                "from invoice import total\n\n"
+                "def test_total():\n"
+                "    assert total(100, 0.07) == 107.0\n"
+            ),
+        },
+    )
+    report = _run(monkeypatch, tmp_path, repo)
+    rows = [r for r in report["findings"] if r.get("source") == "test"]
+    assert rows and rows[0]["witness"] == "total(100, 0.07)"
+
+
+def test_parametrized_failure_keeps_assertion_and_carries_witness(monkeypatch, tmp_path):
+    repo = _param_repo(tmp_path / "param-wrong", wrong=True)
+    report = _run(monkeypatch, tmp_path, repo)
+    defects = [r for r in report["findings"] if r["status"] == "defect"]
+    assert len(defects) == 1 and defects[0]["source"] == "test"
+    assert defects[0]["witness"] == "total(100, 0.07)"
+    assert "107.0" in defects[0]["observed"]
+    assert defects[0]["expected"].startswith("assert ")
+
+
+def test_unsupported_shapes_keep_the_existing_evidence(monkeypatch, tmp_path):
+    """Ambiguous or dynamic shapes -- a second call on one line, a compound
+    condition, a call/lambda equality oracle, an indirect call -- keep the
+    existing evidence with no witness at all."""
+    repo = init_git_repo(
+        tmp_path / "unsupported",
+        files={
+            "invoice.py": (
+                "def total(price, tax_rate):\n"
+                '    """Add the tax to a price."""\n'
+                "    return round(price + price * tax_rate, 2)\n"
+            ),
+            "tests/test_invoice.py": (
+                "from invoice import total\n\n"
+                "def oracle(x):\n"
+                "    return x\n\n"
+                "def test_total():\n"
+                "    assert total(100, 0.07) == total(100, 0.07)\n"
+                "    assert total(100, 0.07) == 107.0 or total(100, 0.0) == 100.0\n"
+                "    assert total(100, 0.07) == oracle(107.0)\n"
+                "    helper = lambda v: v\n"
+                "    assert total(100, 0.07) == helper(107.0)\n"
+            ),
+        },
+    )
+    report = _run(monkeypatch, tmp_path, repo)
+    rows = [r for r in report["findings"] if r.get("source") == "test"]
+    assert rows and all("witness" not in r for r in rows)
+    assert all(r["observed"] == "assertion passed" for r in rows)
+
+
+def test_witness_prefix_and_distinct_inputs_in_packet(monkeypatch, tmp_path):
+    from lib import review_packet
+
+    repo = _param_repo(tmp_path / "param-packet", wrong=False)
+    report = _run(monkeypatch, tmp_path, repo)
+    # Both distinct previously verified concrete inputs stay discoverable in the
+    # packet within existing budgets: the witness is the behavior prefix and the
+    # distinct witness keeps the rows from being deduplicated away.
+    packet = review_packet.blind(repo, report)
+    behaviors = [o["behavior"] for o in packet["options"] if o["status"] == "guarded" and o.get("test")]
+    assert any(b.startswith("total(100, 0.07) | ") for b in behaviors)
+    assert any(b.startswith("total(50, 0.1) | ") for b in behaviors)
+    assert all("assert total(price, rate) == want" in b for b in behaviors)
+
+
+def test_witness_literal_rendering_is_bounded_and_exact(monkeypatch, tmp_path):
+    """Exact builtin scalars and containers render as literals; anything else --
+    oversized, non-finite, or a custom object -- keeps the existing evidence."""
+    repo = init_git_repo(
+        tmp_path / "bounded",
+        files={
+            "ar.py": (
+                "def scale(points, factor):\n"
+                '    """Scale points by a factor."""\n'
+                "    if isinstance(points, dict):\n"
+                "        return {k: [round(v * factor, 2) for v in vs] for k, vs in points.items()}\n"
+                "    if points and isinstance(points[0], (list, tuple)):\n"
+                "        return [type(row)([round(v * factor, 2) for v in row]) for row in points]\n"
+                "    if isinstance(points, tuple):\n"
+                "        return tuple(round(p * factor, 2) for p in points)\n"
+                "    return [round(p * factor, 2) for p in points]\n"
+            ),
+            "tests/test_ar.py": (
+                "from ar import scale\n\n"
+                "def test_scale():\n"
+                "    assert scale([1, 2], 0.5) == [0.5, 1.0]\n"
+                "    assert scale(list(range(100)), 1) == list(range(100))\n"
+                "    assert scale({'k': [1]}, 1) == {'k': [1]}\n"
+                "    assert scale([(1, 2)], 2) == [(2.0, 4.0)]\n"
+                "    assert scale((5,), 2) == (10.0,)\n"
+                "    assert scale((), 2) == ()\n"
+                "    assert scale([], float('nan')) == []\n"
+            ),
+        },
+    )
+    report = _run(monkeypatch, tmp_path, repo)
+    rows = [r for r in report["findings"] if r.get("source") == "test"]
+    witnessed = {r.get("witness") for r in rows if r.get("witness")}
+    assert "scale([1, 2], 0.5)" in witnessed
+    assert "scale({'k': [1]}, 1)" in witnessed
+    assert "scale([(1, 2)], 2)" in witnessed
+    # Tuples keep their parenthesized exact form, singletons included.
+    assert "scale((5,), 2)" in witnessed
+    assert "scale((), 2)" in witnessed
+    # Over-wide inputs, a dynamic equality oracle and non-finite floats keep the
+    # existing evidence instead of a lossy or unbounded rendering.
+    assert len(witnessed) == 5
+
+
+def test_custom_metaclass_object_is_never_hashed_or_rendered(monkeypatch, tmp_path):
+    """An untrusted custom object, even one whose metaclass would misbehave on
+    hashing, is treated as unsupported: no witness is produced and the run keeps
+    the original evidence instead of executing any subject code."""
+    repo = init_git_repo(
+        tmp_path / "custom-meta",
+        files={
+            "meta.py": (
+                "def probe(value, label=None):\n"
+                '    """Name the kind of a value or echo its label."""\n'
+                "    return label if label is not None else type(value).__name__\n"
+            ),
+            "tests/test_meta.py": (
+                "from meta import probe\n\n"
+                "class Meta(type):\n"
+                "    def __hash__(self):\n"
+                "        raise RuntimeError('hashed')\n"
+                "    def __eq__(self, other):\n"
+                "        raise RuntimeError('compared')\n\n"
+                "class Odd(metaclass=Meta):\n"
+                "    pass\n\n"
+                "def test_probe():\n"
+                "    assert probe(Odd, 'ok') == 'ok'\n"
+                "    assert probe(3, 'int') == 'int'\n"
+            ),
+        },
+    )
+    report = _run(monkeypatch, tmp_path, repo)
+    rows = {r["test_line"]: r for r in report["findings"] if r.get("source") == "test"}
+    # The custom-metaclass argument keeps the original evidence with no witness,
+    # while the ordinary supported call in the same test keeps its positive control.
+    assert rows and "witness" not in rows[13]
+    assert rows[14]["witness"] == "probe(3, 'int')"
+    assert all(r["observed"] == "assertion passed" for r in rows.values())
+
+
+def test_huge_string_argument_is_declined_before_repr(monkeypatch, tmp_path):
+    """A str or bytes longer than the 96-character scalar cap keeps the existing
+    evidence, so no oversized repr is ever allocated for it."""
+    repo = init_git_repo(
+        tmp_path / "huge-string",
+        files={
+            "echo.py": (
+                "def tag(value):\n"
+                '    """Return the value unchanged."""\n'
+                "    return value\n"
+            ),
+            "tests/test_echo.py": (
+                "from echo import tag\n\n"
+                "def test_tag():\n"
+                "    assert tag('short') == 'short'\n"
+                "    assert tag('x' * 97) == 'x' * 97\n"
+            ),
+        },
+    )
+    report = _run(monkeypatch, tmp_path, repo)
+    rows = {r["test_line"]: r for r in report["findings"] if r.get("source") == "test"}
+    assert rows[4]["witness"] == "tag('short')"
+    assert "witness" not in rows[5]
+    assert all(r["observed"] == "assertion passed" for r in rows.values())

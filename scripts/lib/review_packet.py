@@ -211,10 +211,11 @@ def blind(root, report):
         # failing inputs. Guarded rows stay deduplicated by their expected literal; defect
         # rows are keyed by the concrete failing input, so an identical replay of the
         # same input is still a duplicate but a distinct input is real evidence.
-        key = component, r["status"], r["expected"] if r["status"] == "guarded" else (
+        key = component, r["status"], r["expected"] if r["status"] == "guarded" and not r.get("witness") else (
             r["expression"],
             r["expected"],
             r["observed"],
+            r.get("witness"),
         )
         if key in seen or name == module or not qualname:
             continue
@@ -227,11 +228,17 @@ def blind(root, report):
             options.extend(projected_controls(r, component))
         # Replays are the confirmed guarded rows themselves; projected controls on
         # defect components are inference artifacts and never fill spare capacity.
+        behavior = f"{r['expression']} | expected {r['expected']!r} | observed {r['observed']!r}"
+        if isinstance(r.get("witness"), str) and r["witness"]:
+            # A verified concrete call witness leads with the parseable
+            # function(literals) form of the single traced invocation; the
+            # original assertion and its replay provenance follow unchanged.
+            behavior = f"{r['witness']} | {behavior}"
         option = {
             "component": component,
             "line": r["line"],
             "status": r["status"],
-            "behavior": f"{r['expression']} | expected {r['expected']!r} | observed {r['observed']!r}",
+            "behavior": behavior,
             **({"contract_probe": True} if r.get("contract_probe") else {}),
             **({"test": r["test"], "test_line": r["test_line"]} if "test" in r else {}),
         }

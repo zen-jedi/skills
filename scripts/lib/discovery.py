@@ -107,6 +107,8 @@ def _probe(source, path, timeout, local, test=None, boundary=False):
             isinstance(row.get(k), str) for k in ("status", "name", "expression", "expected", "observed")
         ):
             return {"error": "invalid_probe_output"}
+        if "witness" in row and not isinstance(row["witness"], str):
+            return {"error": "invalid_probe_output"}
         edges = row.get("edges")
         if (
             type(row.get("line")) is not int

@@ -13,6 +13,7 @@ ROOT = Path("/snapshot")
 def _test_rows(path, target, boundary=False):
     """Observe the paired test module with the distribution's optional pytest, in the snapshot namespace."""
     import ast
+    import math
     import os
     import re
 
@@ -53,6 +54,149 @@ def _test_rows(path, target, boundary=False):
                 return True
         return False
 
+    def _witness_literal(value, depth, budget):
+        """Render an exact builtin value as a literal; None when unsupported.
+
+        Only identity checks on ``type(value)`` run, so no subject-defined
+        ``__hash__``, ``__eq__`` or ``repr`` can execute; scalars are bounded,
+        containers are bounded in width and depth, and ``budget`` (a mutable
+        remaining-character count) stops construction before growth.
+        """
+        kind = type(value)
+        if kind is bool or kind is type(None):
+            text = repr(value)
+        elif kind is int:
+            if value.bit_length() > 64:
+                return None
+            text = repr(value)
+        elif kind is float:
+            if not math.isfinite(value):
+                return None
+            text = repr(value)
+        elif kind is str or kind is bytes:
+            if len(value) > 96:
+                return None
+            text = repr(value)
+        elif kind is list or kind is tuple or kind is dict:
+            if depth >= 3 or len(value) > 16:
+                return None
+            # Structural delimiters and separators are charged up front so a
+            # container that cannot fit the overall output cap is declined
+            # before any element is rendered.
+            width = len(value)
+            if kind is dict:
+                charge = 2 + 2 * width + 2 * max(width - 1, 0)
+            else:
+                charge = 2 + 2 * max(width - 1, 0) + (1 if width == 1 and kind is tuple else 0)
+            if charge > budget[0]:
+                return None
+            budget[0] -= charge
+            if kind is dict:
+                parts = []
+                for key, item in value.items():
+                    k = _witness_literal(key, depth + 1, budget)
+                    v = _witness_literal(item, depth + 1, budget)
+                    if k is None or v is None:
+                        return None
+                    parts.append(f"{k}: {v}")
+                return "{" + ", ".join(parts) + "}"
+            parts = []
+            for item in value:
+                part = _witness_literal(item, depth + 1, budget)
+                if part is None:
+                    return None
+                parts.append(part)
+            if kind is tuple:
+                return "(" + ", ".join(parts) + ("," if len(parts) == 1 else "") + ")"
+            return "[" + ", ".join(parts) + "]"
+        else:
+            return None
+        if len(text) > budget[0]:
+            return None
+        budget[0] -= len(text)
+        return text
+
+    def _witness_oracle(node, params):
+        """Whether an equality's opposite side is a literal or a parametrized param."""
+        if isinstance(node, ast.Name):
+            return node.id in params
+        if isinstance(node, ast.Constant):
+            return True
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            return all(_witness_oracle(e, params) for e in node.elts)
+        if isinstance(node, ast.Dict):
+            return all(
+                k is not None and _witness_oracle(k, params) and _witness_oracle(v, params)
+                for k, v in zip(node.keys, node.values, strict=False)
+            )
+        if (
+            isinstance(node, ast.UnaryOp)
+            and isinstance(node.op, (ast.UAdd, ast.USub))
+            and isinstance(node.operand, ast.Constant)
+        ):
+            kind = type(node.operand.value)
+            return kind is int or kind is float
+        return False
+
+    def _witness_args(frame, name, statement, params):
+        """Actual positional arguments of one direct same-line call of the owned function.
+
+        The values come from the traced call itself, never from re-execution. Any
+        unsupported shape -- keywords, varargs, keyword-only parameters, a default
+        value, a second call of the same symbol, a compound condition, a dynamic
+        equality oracle, or an unsafe or unbounded value -- yields None so the
+        existing evidence is kept.
+        """
+        if not statement.startswith(("assert ", "self.assertEqual(")) or len(statement) >= 200:
+            return None
+        try:
+            tree = ast.parse(statement)
+        except SyntaxError:
+            return None
+        if any(isinstance(n, (ast.BoolOp, ast.IfExp)) for n in ast.walk(tree)):
+            return None
+        head = tree.body[0]
+        head = head.test if isinstance(head, ast.Assert) else head.value
+        if isinstance(head, ast.Compare):
+            if len(head.ops) != 1 or not isinstance(head.ops[0], ast.Eq):
+                return None
+            sides = [head.left, *head.comparators]
+        elif (
+            isinstance(head, ast.Call)
+            and isinstance(head.func, ast.Attribute)
+            and head.func.attr == "assertEqual"
+            and len(head.args) == 2
+            and not head.keywords
+        ):
+            sides = head.args
+        else:
+            return None
+        calls = [
+            n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "attr", getattr(n.func, "id", None)) == name
+        ]
+        if len(calls) != 1 or calls[0] not in sides or calls[0].keywords:
+            return None
+        call = calls[0]
+        if any(isinstance(a, ast.Starred) for a in call.args):
+            return None
+        other = sides[1] if call is sides[0] else sides[0]
+        if not _witness_oracle(other, params):
+            return None
+        code = frame.f_code
+        if code.co_flags & 0x0C or code.co_kwonlyargcount or len(call.args) != code.co_argcount:
+            return None
+        budget = [256]
+        parts = []
+        for param in code.co_varnames[: code.co_argcount]:
+            if param not in frame.f_locals:
+                return None
+            literal = _witness_literal(frame.f_locals[param], 0, budget)
+            if literal is None:
+                return None
+            parts.append(literal)
+        witness = f"{name}({', '.join(parts)})"
+        return witness if len(witness) <= 256 else None
+
     class Plugin:
         def pytest_collection_modifyitems(self, items):
             # An executable contract must identify the reviewed API. Unrelated tests
@@ -80,6 +224,9 @@ def _test_rows(path, target, boundary=False):
         def pytest_runtest_call(self, item):
             name = self.owners[item.nodeid]
             self.call_lines = set()
+            self.witnesses = {}
+            callspec = getattr(item, "callspec", None)
+            self.params = frozenset(getattr(callspec, "params", ()) or ())
 
             def trace(frame, event, arg):
                 if event == "call" and frame.f_code.co_name == name and frame.f_code.co_filename == str(path):
@@ -90,6 +237,10 @@ def _test_rows(path, target, boundary=False):
                         caller = caller.f_back
                     if caller:
                         self.call_lines.add(caller.f_lineno)
+                        direct = caller is frame.f_back
+                        witness = _witness_args(frame, name, source_lines[caller.f_lineno - 1].strip(), self.params) if direct else None
+                        # A second invocation on the same line stays ambiguous, so that line keeps no witness.
+                        self.witnesses[caller.f_lineno] = witness if caller.f_lineno not in self.witnesses else None
 
             import random
 
@@ -115,20 +266,21 @@ def _test_rows(path, target, boundary=False):
                         and len(statement) < 200
                         and consumes_api(statement, name)
                     ):
-                        rows.append(
-                            {
-                                "name": name,
-                                "line": definitions[name].lineno,
-                                "source": "test",
-                                "test": report.nodeid,
-                                "test_line": i,
-                                "expression": statement,
-                                "expected": statement,
-                                "observed": "assertion passed",
-                                "edges": [],
-                                "status": "guarded",
-                            }
-                        )
+                        row = {
+                            "name": name,
+                            "line": definitions[name].lineno,
+                            "source": "test",
+                            "test": report.nodeid,
+                            "test_line": i,
+                            "expression": statement,
+                            "expected": statement,
+                            "observed": "assertion passed",
+                            "edges": [],
+                            "status": "guarded",
+                        }
+                        if self.witnesses.get(i):
+                            row["witness"] = self.witnesses[i]
+                        rows.append(row)
                 if rows:
                     print(json.dumps({"examples": rows}), file=stream, flush=True)
             if report.when != "call" or not report.failed or not getattr(self, "call_lines", None):
@@ -179,6 +331,8 @@ def _test_rows(path, target, boundary=False):
                 "status": "defect",
                 "edges": [],
             }
+            if self.witnesses.get(crash.lineno):
+                row["witness"] = self.witnesses[crash.lineno]
 
             print(json.dumps({"examples": [row]}), file=stream, flush=True)
 
