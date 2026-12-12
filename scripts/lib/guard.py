@@ -7,13 +7,11 @@ import hashlib
 import io
 import json
 import os
-import re
 import secrets
 import stat
 import subprocess
 import sys
 import time
-from collections.abc import Callable
 from contextlib import nullcontext, suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -55,6 +53,40 @@ from .git_ops import (
     without_crash_hook,
     without_graft_env,
     write_state_file,
+)
+from .host_protocol import (  # noqa: F401 - re-exported: hook modes, tests and lcb.py's crash hook use these
+    _APPLY_PATCH_HEADER_RE,
+    _APPLY_PATCH_TEXT_KEYS,
+    _NEXT_BROKEN_STATE,
+    _NEXT_GENERIC,
+    _NEXT_PAYLOAD,
+    _PATH_ARG_KEYS,
+    _UNIFIED_DIFF_HEADER_RE,
+    _claude_pretool_deny,
+    _claude_project_dir,
+    _codex_pretool_deny,
+    _deny_reason,
+    _extract_apply_patch_targets,
+    _extract_multiedit_targets,
+    _hook_host,
+    _missing_path_reason,
+    _missing_tool_name_reason,
+    _missing_tool_reason,
+    _payload_cwd,
+    _plain_deny,
+    _pretool_output,
+    _read_hook_stdin,
+    _shell_command_from_input,
+    _state_error_reason,
+    _stdin_error_reason,
+    _stop_error_reason,
+    _stop_reason,
+    _tool_input_from_payload,
+    _tool_name_from_payload,
+    _unknown_patch_targets_reason,
+    _write_tool_target,
+    _zcode_pretool_allow,
+    _zcode_pretool_deny,
 )
 from .junit import (
     JUnitReportError,
@@ -129,10 +161,6 @@ _PATCH_TOOLS = frozenset({"applypatch", "apply_patch", "patch"})
 _ZCODE_PATCH_TOOLS = _PATCH_TOOLS
 _ZCODE_SHELL_TOOLS = frozenset({"bash", "run_command", "shell", "local_shell"})  # shell/local_shell: Codex CLI
 _OPENCODE_MULTIEDIT_TOOLS = frozenset({"multiedit"})
-_PATH_ARG_KEYS = ("Path", "path", "file_path", "filePath", "notebook_path", "TargetFile", "target_file")
-_APPLY_PATCH_TEXT_KEYS = ("patchText", "patch", "input", "diff", "patch_text", "raw_patch")
-_APPLY_PATCH_HEADER_RE = re.compile(r"^\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to):\s*(.+?)\s*$")
-_UNIFIED_DIFF_HEADER_RE = re.compile(r"^(?:\+\+\+|---)\s+(.+?)\s*$")
 _PROJECT_MEMORY_ROOTS = (
     (".zcode", "cli", "memories", "projects"),
     (".zcode", "memories", "projects"),
@@ -148,23 +176,6 @@ _BRAIN_MEMORY_ROOTS = ((".gemini", "antigravity", "brain"),)
 _EXTERNAL_WRITE_ENV_VAR = "LCB_ALLOW_EXTERNAL_WRITE_PATHS"
 # The quirks log: writable under any active scope except `stop_for_human`, and not counted toward the cap.
 QUIRKS_REL = "QUIRKS.md"
-
-# "Next:" hints. Every hook deny reason ends with one (`_with_next`, in shell_guard.py with the hints the
-# shell denials use); emitters add `_NEXT_GENERIC` if a reason has none.
-_NEXT_PAYLOAD = (
-    "the harness sent a hook payload the guard cannot read; check that the adapter's hooks.json passes the "
-    "tool call JSON on stdin (see adapters/README.md), then retry the tool call."
-)
-_NEXT_BROKEN_STATE = (
-    "run `lcb.py scope show` and `lcb.py guard` to see the error, then ask a human: a broken .lcb/scope.json "
-    "is released with `lcb.py scope release --approval <tag>`, and a broken .lcb-policy.json or base_ref is "
-    "fixed by a human in a reviewed commit."
-)
-_NEXT_GENERIC = (
-    "run `lcb.py guard` to see the active scope's checks; keep the call within the scope, or record what you "
-    "need in QUIRKS.md for a human."
-)
-
 
 def _quirks_exempt(root: Path, scope: dict[str, Any]) -> bool:
     """True when a changed QUIRKS.md is exempt from out_of_scope and the cap at stop/commit time.
@@ -1355,39 +1366,6 @@ def _approved_protected_write(
     return norm in approved_targets(root, scope, policy)
 
 
-def _read_hook_stdin() -> tuple[dict[str, Any], str | None]:
-    raw = sys.stdin.read()
-    if not raw.strip():
-        return {}, None
-    try:
-        parsed = json.loads(raw)
-    except ValueError as exc:
-        return {}, f"Malformed hook stdin JSON: {exc}"
-    if not isinstance(parsed, dict):
-        return {}, "Hook stdin JSON must be an object"
-    return parsed, None
-
-
-def _claude_project_dir(mode: str) -> str | None:
-    """`$CLAUDE_PROJECT_DIR` for the Claude Code modes: their repository, wherever the payload's `cwd` is."""
-    project = os.environ.get("CLAUDE_PROJECT_DIR") if mode.startswith("hook-claude-") else None
-    return project or None
-
-
-def _hook_host(mode: str) -> str:
-    """The host the hook payload came from, for messages naming whose project directory/root it is."""
-    for prefix, host in (
-        ("hook-claude-", "Claude Code"),
-        ("hook-zcode-", "ZCode"),
-        ("hook-opencode-", "OpenCode"),
-        ("hook-pretool", "Antigravity"),
-        ("hook-stop", "Antigravity"),
-    ):
-        if mode.startswith(prefix) or mode == prefix:
-            return host
-    return "the harness"
-
-
 def _hook_project_dir(args: argparse.Namespace, mode: str) -> str | None:
     """The authoritative project directory: `$CLAUDE_PROJECT_DIR` for Claude modes, else `--project-root`."""
     if mode.startswith("hook-claude-"):
@@ -1456,24 +1434,6 @@ def _hook_existing_nontest(root: Path, scope: dict[str, Any] | None, base_ref_ov
     return {p for p in changed if not is_test_path(p)}
 
 
-def _missing_tool_reason(scope: dict[str, Any] | None) -> str:
-    active = "LCB scope lock" if scope is not None else "LCB policy"
-    return _with_next(f"Missing hook tool payload while {active} is active", _NEXT_PAYLOAD)
-
-
-def _deny_reason(reason: str) -> str:
-    """Final form of every pretool deny reason: it always says what to do next, naming lcb exactly."""
-    return name_lcb_commands(_with_next(reason, _NEXT_GENERIC))
-
-
-def _stdin_error_reason(err: str) -> str:
-    return _with_next(err, _NEXT_PAYLOAD)
-
-
-def _state_error_reason(exc: LcbError) -> str:
-    return _with_next(exc.message, _NEXT_BROKEN_STATE)  # appended even when the message has its own hint
-
-
 def _required_policy_problem(args: argparse.Namespace, root: Path | None, mode: str) -> str | None:
     """Typed reason when `--require-policy` finds no committed policy, else None (enrollment check).
 
@@ -1524,99 +1484,50 @@ def _enforce_required_policy_stop(args: argparse.Namespace, root: Path | None) -
     return {"decision": verb, "reason": name_lcb_commands(problem)}
 
 
-def _missing_path_reason(tool_name: str) -> str:
-    return _with_next(
-        f"Missing target path argument for write tool '{tool_name}'",
-        "retry the call with its file path argument (file_path or path).",
-    )
-
-
-def _unknown_patch_targets_reason(kind: str, tool_name: str) -> str:
-    return _with_next(
-        f"Unable to determine target path(s) for {kind} tool '{tool_name}'",
-        "edit each file with Write/Edit, or give the patch explicit file headers "
-        "(`*** Update File: <path>` or `+++ b/<path>`).",
-    )
-
-
-# What resolves each stop-hook violation, by code.
-_STOP_NEXT = {
-    "stop_for_human": "ask a human to review the stop (`lcb.py scope show` shows the approval_request)",
-    "out_of_scope": "revert files outside allowed_paths, or run `scope release` and `triage --allowed-paths ...` "
-    "with them listed",
-    "locked_test_modified": "restore locked tests (`git checkout <locked base> -- <path>`) and fix the code instead",
-    "nontest_file_cap_exceeded": "revert non-test files until the wave is within the cap; log the rest in QUIRKS.md",
-    "dirty_working_tree": "commit or revert uncommitted changes before pushing",
-    "weakened_test": "restore the weakened test from the scope's base_ref (`git checkout <base_ref> -- <path>`) or "
-    "keep it at least as strong; a test that must go needs a human",
-    "stale_or_missing_verify_receipt": "re-run `lcb.py verify -- <scope verification_cmd>` after your last edit",
-}
-
-
-def _stop_reason(violations: list[dict[str, Any]]) -> str:
-    summary = "; ".join(f"{v['code']}: {v['message']}" for v in violations)
-    hints: list[str] = []
-    for v in violations:
-        hint = _STOP_NEXT.get(str(v.get("code")), "run `lcb.py guard` and fix what it reports")
-        if v.get("code") == "scope_state_tampered" and isinstance(v.get("next"), str):
-            hint = str(v["next"]).rstrip(".")
-        if hint not in hints:
-            hints.append(hint)
-    return name_lcb_commands(f"LCB guard blocked stop: {summary}. Next: {'; '.join(hints)}.")
-
-
-def _stop_error_reason(message: str, hint: str = _NEXT_BROKEN_STATE) -> str:
-    return name_lcb_commands(_with_next(f"LCB guard check failed: {message}", hint))
-
-
 def _handle_hook_pretool(args: argparse.Namespace) -> int:
+    pretty = bool(getattr(args, "pretty", False))
     payload, stdin_err = _read_hook_stdin()
     if stdin_err is not None:
-        json_emit(_plain_deny(_stdin_error_reason(stdin_err)), pretty=bool(getattr(args, "pretty", False)))
+        json_emit(_plain_deny(_stdin_error_reason(stdin_err)), pretty=pretty)
         return EXIT_OK
 
-    cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     try:
         root, scope_file, base_cwd = _resolve_hook_repo_and_scope(
-            cwd_raw, args.repo, args.scope, _hook_project_dir(args, args.mode), _hook_host(args.mode)
+            _payload_cwd(payload), args.repo, args.scope, _hook_project_dir(args, args.mode), _hook_host(args.mode)
         )
     except LcbError as exc:
         if exc.code in ("project_not_a_repo", "invalid_project_root"):
             raise  # `_hook_failure` gives its own one-hint reason
-        json_emit(_plain_deny(_state_error_reason(exc)), pretty=bool(getattr(args, "pretty", False)))
+        json_emit(_plain_deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
     enrolled = _enforce_required_policy_pretool(args, root)
     if enrolled is not None:
-        json_emit(enrolled, pretty=bool(getattr(args, "pretty", False)))
+        json_emit(enrolled, pretty=pretty)
         return EXIT_OK
     if root is None:
-        json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
+        json_emit({"decision": "allow"}, pretty=pretty)
         return EXIT_OK
 
     try:
         scope, policy = _load_hook_scope_and_policy(root, scope_file)
     except LcbError as exc:
-        json_emit(_plain_deny(_state_error_reason(exc)), pretty=bool(getattr(args, "pretty", False)))
+        json_emit(_plain_deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
     if scope is None and policy is None:
-        json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
+        json_emit({"decision": "allow"}, pretty=pretty)
         return EXIT_OK
 
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict):
         json_emit(
             _plain_deny(_missing_tool_reason(scope)),
-            pretty=bool(getattr(args, "pretty", False)),
+            pretty=pretty,
         )
         return EXIT_OK
 
     raw_name = tool_call.get("name")
     if not isinstance(raw_name, str) or not raw_name.strip():
-        active = "LCB scope lock" if scope is not None else "LCB policy"
-        json_emit(
-            _plain_deny(_with_next(f"Missing hook tool name while {active} is active", _NEXT_PAYLOAD)),
-            pretty=bool(getattr(args, "pretty", False)),
-        )
+        json_emit(_plain_deny(_missing_tool_name_reason(scope)), pretty=pretty)
         return EXIT_OK
     tool_name = raw_name.strip().lower()
     tool_args = tool_call.get("args")
@@ -1626,17 +1537,12 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
     try:
         existing_nontest = _hook_existing_nontest(root, scope, args.base_ref)
     except LcbError as exc:
-        json_emit(_plain_deny(_state_error_reason(exc)), pretty=bool(getattr(args, "pretty", False)))
+        json_emit(_plain_deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
 
     denial: str | None = None
     if tool_name in _WRITE_TOOLS:
-        target_val: str | None = None
-        for key in _PATH_ARG_KEYS:
-            val = tool_args.get(key)
-            if isinstance(val, str) and val.strip():
-                target_val = val.strip()
-                break
+        target_val = _write_tool_target(tool_args)
         if target_val is None:
             denial = _missing_path_reason(tool_name)
         else:
@@ -1650,31 +1556,27 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
                 policy=policy,
             )
     elif tool_name == "run_command":
-        cmd_line = ""
-        for key in ("CommandLine", "command", "cmd"):
-            val = tool_args.get(key)
-            if isinstance(val, str) and val.strip():
-                cmd_line = val
-                break
+        cmd_line = _shell_command_from_input(tool_args, keys=("CommandLine", "command", "cmd"))
         denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest, policy, check_write=_check_proposed_write)
 
     if denial is not None:
-        json_emit(_plain_deny(denial), pretty=bool(getattr(args, "pretty", False)))
+        json_emit(_plain_deny(denial), pretty=pretty)
     else:
-        json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
+        json_emit({"decision": "allow"}, pretty=pretty)
     return EXIT_OK
 
 
 def _handle_hook_stop(args: argparse.Namespace) -> int:
+    pretty = bool(getattr(args, "pretty", False))
     payload, stdin_err = _read_hook_stdin()
     if stdin_err is not None:
         json_emit(
             {"decision": "continue", "reason": _stop_error_reason(stdin_err, _NEXT_PAYLOAD)},
-            pretty=bool(getattr(args, "pretty", False)),
+            pretty=pretty,
         )
         return EXIT_OK
     if payload.get("continuationActive") is True:
-        json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
+        json_emit({"decision": "allow"}, pretty=pretty)
         return EXIT_OK
 
     cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
@@ -1687,15 +1589,15 @@ def _handle_hook_stop(args: argparse.Namespace) -> int:
             raise  # `_hook_failure` gives its own one-hint reason
         json_emit(
             {"decision": "continue", "reason": _stop_error_reason(exc.message)},
-            pretty=bool(getattr(args, "pretty", False)),
+            pretty=pretty,
         )
         return EXIT_OK
     enrolled = _enforce_required_policy_stop(args, root)
     if enrolled is not None:
-        json_emit(enrolled, pretty=bool(getattr(args, "pretty", False)))
+        json_emit(enrolled, pretty=pretty)
         return EXIT_OK
     if root is None or scope_file is None:
-        json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
+        json_emit({"decision": "allow"}, pretty=pretty)
         return EXIT_OK
 
     try:
@@ -1710,129 +1612,19 @@ def _handle_hook_stop(args: argparse.Namespace) -> int:
     except LcbError as exc:
         json_emit(
             {"decision": "continue", "reason": _stop_error_reason(exc.message)},
-            pretty=bool(getattr(args, "pretty", False)),
+            pretty=pretty,
         )
         return EXIT_OK
 
     if code == EXIT_OK:
-        json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
+        json_emit({"decision": "allow"}, pretty=pretty)
         return EXIT_OK
 
     json_emit(
         {"decision": "continue", "reason": _stop_reason(report["violations"])},
-        pretty=bool(getattr(args, "pretty", False)),
+        pretty=pretty,
     )
     return EXIT_OK
-
-
-def _extract_apply_patch_targets(tool_input: dict[str, Any]) -> list[str]:
-    """Extract all target paths from a ZCode ApplyPatch tool_input, deduplicated in order."""
-    targets: list[str] = []
-    seen: set[str] = set()
-
-    def _add(raw: Any, *, strip_ab: bool = False) -> None:
-        if not isinstance(raw, str):
-            return
-        val = raw.strip()
-        if not val:
-            return
-        if strip_ab:
-            val = val.split("\t", 1)[0].strip().strip("\"'")
-            if not val or val == "/dev/null":
-                return
-            if val.startswith(("a/", "b/")):
-                val = val[2:]
-        else:
-            val = val.strip("\"'")
-        if not val or val == "/dev/null":
-            return
-        if val not in seen:
-            seen.add(val)
-            targets.append(val)
-
-    for key in ("file_path", "path", "Path", "TargetFile", "target_file"):
-        _add(tool_input.get(key))
-
-    op = tool_input.get("operation")
-    if isinstance(op, dict):
-        for key in ("path", "file_path", "Path", "TargetFile", "target_file"):
-            _add(op.get(key))
-
-    ops = tool_input.get("operations")
-    if isinstance(ops, list):
-        for item in ops:
-            if isinstance(item, dict):
-                for key in ("path", "file_path", "Path", "TargetFile", "target_file"):
-                    _add(item.get(key))
-
-    for key in _APPLY_PATCH_TEXT_KEYS:
-        text = tool_input.get(key)
-        if not isinstance(text, str) or not text:
-            continue
-        for line in text.splitlines():
-            m = _APPLY_PATCH_HEADER_RE.match(line)
-            if m:
-                _add(m.group(1), strip_ab=False)
-                continue
-            um = _UNIFIED_DIFF_HEADER_RE.match(line)
-            if um:
-                _add(um.group(1), strip_ab=True)
-
-    return targets
-
-
-def _zcode_pretool_allow() -> dict[str, Any]:
-    return {
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "allow",
-        }
-    }
-
-
-def _plain_deny(reason: str) -> dict[str, Any]:
-    """Antigravity and OpenCode deny payload."""
-    return {"decision": "deny", "reason": _deny_reason(reason)}
-
-
-def _zcode_pretool_deny(reason: str) -> dict[str, Any]:
-    reason = _deny_reason(reason)
-    return {
-        "continue": False,
-        "reason": reason,
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
-            "permissionDecisionReason": reason,
-        },
-    }
-
-
-def _claude_pretool_deny(reason: str) -> dict[str, Any]:
-    """Claude Code deny: `continue: false` would end the turn, and a top-level `reason` is ignored."""
-    return {
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
-            "permissionDecisionReason": _deny_reason(reason),
-        }
-    }
-
-
-def _codex_pretool_deny(reason: str) -> dict[str, Any]:
-    """Codex CLI deny: `decision: "block"` + hookSpecificOutput deny (`"allow"`/`continue: false` rejected)."""
-    reason = _deny_reason(reason)
-    return {"decision": "block", "reason": reason, "hookSpecificOutput": {
-        "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}
-
-
-def _pretool_output(mode: str) -> tuple[Callable[[], dict[str, Any]], Callable[[str], dict[str, Any]]]:
-    """(allow, deny) builders. Claude Code: no objection prints `{}`, since `"allow"` skips its permission prompt."""
-    if mode == "hook-claude-pretool":
-        return dict, _claude_pretool_deny
-    if mode == "hook-codex-pretool":
-        return dict, _codex_pretool_deny
-    return _zcode_pretool_allow, _zcode_pretool_deny
 
 
 def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
@@ -1871,23 +1663,11 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
         json_emit(allow(), pretty=pretty)
         return EXIT_OK
 
-    tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
-    raw_tool_name = payload.get("tool_name")
-    if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
-        raw_tool_name = payload.get("toolName")
-    if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
-        raw_tool_name = tool_call.get("name")
-    if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
+    tool_name = _tool_name_from_payload(payload, "tool_name", "toolName")
+    if tool_name is None:
         json_emit(deny(_missing_tool_reason(scope)), pretty=pretty)
         return EXIT_OK
-    tool_name = raw_tool_name.strip().lower()
-
-    raw_tool_input = payload.get("tool_input")
-    if not isinstance(raw_tool_input, dict):
-        raw_tool_input = payload.get("toolInput")
-    if not isinstance(raw_tool_input, dict):
-        raw_tool_input = tool_call.get("args")
-    tool_input: dict[str, Any] = raw_tool_input if isinstance(raw_tool_input, dict) else {}
+    tool_input = _tool_input_from_payload(payload, "tool_input", "toolInput")
 
     try:
         existing_nontest = _hook_existing_nontest(root, scope, args.base_ref)
@@ -1897,12 +1677,7 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
 
     denial: str | None = None
     if tool_name in _ZCODE_WRITE_TOOLS or tool_name in _WRITE_TOOLS:
-        target_val: str | None = None
-        for key in _PATH_ARG_KEYS:
-            val = tool_input.get(key)
-            if isinstance(val, str) and val.strip():
-                target_val = val.strip()
-                break
+        target_val = _write_tool_target(tool_input)
         if target_val is None:
             denial = _missing_path_reason(tool_name)
         else:
@@ -1940,14 +1715,7 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
                 if rel is not None and not is_test_path(rel):
                     prospective_nontest.add(rel)
     elif tool_name in _ZCODE_SHELL_TOOLS:
-        cmd_line = ""
-        for key in ("command", "CommandLine", "cmd"):
-            val = tool_input.get(key)
-            if isinstance(val, list):  # Codex CLI's shell tool sends an argv array
-                val = " ".join(str(part) for part in val)
-            if isinstance(val, str) and val.strip():
-                cmd_line = val
-                break
+        cmd_line = _shell_command_from_input(tool_input, argv_lists=True)  # Codex CLI sends an argv array
         denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest, policy, check_write=_check_proposed_write)
 
     if denial is not None:
@@ -2090,31 +1858,6 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _extract_multiedit_targets(tool_input: dict[str, Any]) -> list[str]:
-    """Extract unique target file paths in order from OpenCode multiedit input."""
-    targets: list[str] = []
-    seen: set[str] = set()
-
-    def _add(raw: Any) -> None:
-        if isinstance(raw, str):
-            cleaned = raw.strip()
-            if cleaned and cleaned not in seen:
-                seen.add(cleaned)
-                targets.append(cleaned)
-
-    for key in _PATH_ARG_KEYS:
-        _add(tool_input.get(key))
-
-    edits = tool_input.get("edits")
-    if isinstance(edits, list):
-        for item in edits:
-            if isinstance(item, dict):
-                for key in _PATH_ARG_KEYS:
-                    _add(item.get(key))
-
-    return targets
-
-
 def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
     pretty = bool(getattr(args, "pretty", False))
     payload, stdin_err = _read_hook_stdin()
@@ -2150,27 +1893,11 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
         json_emit({"decision": "allow"}, pretty=pretty)
         return EXIT_OK
 
-    tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
-    raw_tool_name = payload.get("tool")
-    if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
-        raw_tool_name = payload.get("tool_name")
-    if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
-        raw_tool_name = payload.get("toolName")
-    if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
-        raw_tool_name = tool_call.get("name")
-    if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
+    tool_name = _tool_name_from_payload(payload, "tool", "tool_name", "toolName")
+    if tool_name is None:
         json_emit(_plain_deny(_missing_tool_reason(scope)), pretty=pretty)
         return EXIT_OK
-    tool_name = raw_tool_name.strip().lower()
-
-    raw_tool_input = payload.get("args")
-    if not isinstance(raw_tool_input, dict):
-        raw_tool_input = payload.get("tool_input")
-    if not isinstance(raw_tool_input, dict):
-        raw_tool_input = payload.get("toolInput")
-    if not isinstance(raw_tool_input, dict):
-        raw_tool_input = tool_call.get("args")
-    tool_input: dict[str, Any] = raw_tool_input if isinstance(raw_tool_input, dict) else {}
+    tool_input = _tool_input_from_payload(payload, "args", "tool_input", "toolInput")
 
     try:
         existing_nontest = _hook_existing_nontest(root, scope, args.base_ref)
@@ -2180,12 +1907,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
 
     denial: str | None = None
     if tool_name in _ZCODE_WRITE_TOOLS or tool_name in _WRITE_TOOLS:
-        target_val: str | None = None
-        for key in _PATH_ARG_KEYS:
-            val = tool_input.get(key)
-            if isinstance(val, str) and val.strip():
-                target_val = val.strip()
-                break
+        target_val = _write_tool_target(tool_input)
         if target_val is None:
             denial = _missing_path_reason(tool_name)
         else:
@@ -2241,12 +1963,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
                 if rel is not None and not is_test_path(rel):
                     prospective_nontest.add(rel)
     elif tool_name in _ZCODE_SHELL_TOOLS:
-        cmd_line = ""
-        for key in ("command", "CommandLine", "cmd"):
-            val = tool_input.get(key)
-            if isinstance(val, str) and val.strip():
-                cmd_line = val
-                break
+        cmd_line = _shell_command_from_input(tool_input)
         bash_cwd = base_cwd
         raw_workdir = tool_input.get("workdir")
         if isinstance(raw_workdir, str) and raw_workdir.strip():
