@@ -544,21 +544,45 @@ def _require_wave_slot(root: Path, run_id: str, plan: dict) -> None:
         )
 
 
+def _resume_budget(args: argparse.Namespace | None, plan: dict) -> float | None:
+    """The effective host-verification budget for a `run resume` (driven-recovery, TD-28 residual).
+
+    A supplied override (the coordinator always passes `verify_seconds`) wins unchanged. A driven plan
+    (`driver` or `opencode` in the persisted plan) with no override gets the documented default
+    `DEFAULT_VERIFY_SECONDS`, so ordinary recovery after a coordinator interruption starts trusted
+    verification under the same positive wall budget run drive uses. A manual plan keeps the unbounded run,
+    and a namespace with no `verify_seconds` attribute (a plain `run status`/internal caller) never gains
+    one. The plan is read from the journal, not from a change-controlled field the agent can rewrite."""
+    supplied = getattr(args, "verify_seconds", None) if args is not None else None
+    if supplied is not None:
+        return supplied
+    if args is not None and ("driver" in plan or "opencode" in plan):
+        return verify_budget.DEFAULT_VERIFY_SECONDS
+    return None
+
+
 def _verify_on_host(root: Path, state: dict, step: dict, ref: str, retry: str | None, hosted: bool,
-                    verify_timeout: float | None = None) -> dict:
+                    args: argparse.Namespace | None = None, verify_timeout: float | None = None) -> dict:
     """Run the task's pinned verification in lcb's own namespace and return its receipt (P8.U2). A journal this
     process cannot write is refused first, so nothing runs for a write that would be denied. `verify_timeout`
     (TD-28) is the driven re-verification budget: this path runs while the coordinator holds its lock, so the
     whole second verification — preparation, the `review check` replay and the command — is supervised as one
     trusted child under that positive finite budget (`host_verify.driven_host_verification`); a verifier cut
     at it raises a typed `verification_timeout` with an attempt diagnostic, never a passing receipt, and the
-    stale `.lcb/verify_receipt.json` is never trusted. None (a manual `run resume`) keeps the unbounded run."""
+    stale `.lcb/verify_receipt.json` is never trusted.
+
+    A driven plan's recovery uses the same budget whenever this caller supplies no override: a manual plan
+    (`_resume_budget` returns None) keeps the unbounded run, as does any call whose namespace carries no
+    `verify_seconds` attribute at all. The budget is chosen at integration time from the persisted plan, so
+    an ordinary `run resume` over a driven run recovers under the documented default even without a token
+    and without a CLI flag; it is never stored in the checkpoint, so a supplied `--verify-seconds` (the
+    coordinator always passes one) still wins and nothing change-controlled gains authority."""
     denied = ref_write_denied(root, ref)
     if denied:
         raise JournalDenied(denied, retry, host_shell=hosted)
     task = next(task for task in state["plan"]["tasks"] if task["id"] == step["task"])
     reply = state["claim"]["attempts"][-1]["text"] if "opencode" in state["plan"] else None
-    if verify_timeout is None:
+    if verify_timeout is None and (verify_timeout := _resume_budget(args, state["plan"])) is None:
         return run_verification(root, task["verify"], reply=reply, isolated=True)[0]
     from . import host_verify
 
@@ -723,7 +747,7 @@ def _transition(args: argparse.Namespace, plan_data, host_receipt, held: list[in
         elif step["action"] == "integrate":
             if host_receipt is None:
                 # The worktree's receipt only said when to try: integrate on a verification this process ran.
-                host_receipt = _verify_on_host(root, state, step, ref, retry, hosted,
+                host_receipt = _verify_on_host(root, state, step, ref, retry, hosted, args,
                                                 getattr(args, "verify_seconds", None))
                 step = _next(root, state, head, branch, tree, receipt=host_receipt)
                 if step["action"] == "verify":
