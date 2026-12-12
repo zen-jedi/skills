@@ -154,10 +154,12 @@ jobs:
           EOF
           export CONTAINERS_STORAGE_CONF="$fixture_root/storage.conf"
           export CONTAINERS_REGISTRIES_CONF="$fixture_root/registries.conf"
-          # Provision the fixture (public registry, anonymous pull-scope token only, never
-          # printed; or pass --pin sha256:... to stay fully offline). Prints the pinned
-          # name@digest reference on stdout after verifying it resolves locally and its
-          # interpreter works.
+          # Provision the fixture: the digest is the committed pin in
+          # scripts/ci/oci_isolation_fixture_pin.json (same fixed linux/amd64 manifest
+          # every run until a reviewed source change updates it; tag lookups live only
+          # in the manual --update-pin path, never run by CI). The pull itself still
+          # needs the public registry. Prints the pinned name@digest reference on
+          # stdout after verifying it resolves locally and its interpreter works.
           fixture_image="$(python scripts/ci/oci_isolation_fixture.py)"
           echo "Fixture image: $fixture_image (official python, digest-pinned, local)"
           # The offline subject: the exact product paths with the qualified fixture.

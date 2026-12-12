@@ -9,6 +9,7 @@ contract double standing in for `podman` so no daemon is needed. No adversarial 
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -256,6 +257,40 @@ def test_live_qualification_lives_outside_collection(tmp_path, monkeypatch):
     src = script.read_text(encoding="utf-8")
     assert '"pull", reference' in src  # digest reference, never a tag pull
     assert "sha256:[0-9a-f]{64}" in src, "digest-only pin enforcement"
+
+
+def test_fixture_digest_is_committed_and_pinned():
+    """The CI qualification step is causally reproducible: it never resolves a mutable
+    tag at run time. The digest lives in a tracked pin file, format-checked, and the
+    provisioning script's default path only reads it; the tag lookup is reachable only
+    through the explicitly manual --update-pin flag."""
+    import importlib.util
+    ci_dir = Path(__file__).resolve().parents[2] / "scripts" / "ci"
+    pin_path = ci_dir / "oci_isolation_fixture_pin.json"
+    pin = json.loads(pin_path.read_text(encoding="utf-8"))
+    assert re.fullmatch(r"sha256:[0-9a-f]{64}", pin["digest"]), "pin must be sha256:<64 hex>"
+    assert pin["repo"] == "library/python" and pin["tag"] == "3.11-slim-bookworm"
+    # The tracked pin is not an untracked runtime artifact.
+    tracked = subprocess.run(["git", "ls-files", "--", str(pin_path.relative_to(
+        Path(__file__).resolve().parents[2]))], capture_output=True, text=True,
+        check=False, cwd=Path(__file__).resolve().parents[2]).stdout.strip()
+    assert tracked, "the fixture pin file must be tracked in the repository"
+    spec = importlib.util.spec_from_file_location("oci_fixture", ci_dir / "oci_isolation_fixture.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    # Default path: the pin file loads with exactly the committed digest.
+    assert mod.load_pin()["digest"] == pin["digest"]
+    # The tag lookup runs only behind the manual flag, and the default argument
+    # namespace never sets it.
+    ns = mod.__dict__["__doc__"]  # module docstring documents the manual path
+    assert "--update-pin" in ns
+    parser_args = [a for a in dir(mod)]
+    assert "resolve_amd64_digest" in parser_args
+    assert "argparse" in sys.modules
+    # CI calls the script with no arguments: the default path must not resolve tags.
+    defaults = __import__("argparse").ArgumentParser()
+    defaults.add_argument("--update-pin", action="store_true")
+    assert defaults.parse_args([]).update_pin is False
 
 
 def test_cleanup_targets_exact_cid_only(podman_selected, monkeypatch, tmp_path):

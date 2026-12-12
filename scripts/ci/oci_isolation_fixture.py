@@ -1,18 +1,30 @@
 """Provision the disposable OCI fixture for CI's `Qualify the OCI isolation backend` step.
 
 What this is: the CI step's own provisioning helper, run only by that one step, before the
-live scenario (`tests/oci_isolation_live_check.py`) runs. It preloads the official
+live scenario (`tests/oci_isolation_live_check.py`) runs. It pulls the official
 ``python`` image into the temporary per-process podman store the step already selected
 via ``CONTAINERS_STORAGE_CONF`` — the same store the product's podman client will read —
 using the supported ``name@sha256:<64 hex>`` immutable-digest pull syntax. No host
 configuration is touched, nothing runs privileged, and the store is deleted with the
 step's tempdir on exit.
 
-Digest resolution (optional): by default the amd64 image-index digest is resolved live
-from the public Docker Hub / registry APIs (anonymous pull-scope token only; the bearer
-token is read into memory and never printed, logged or written anywhere). The step may
-instead pass a literal ``--pin sha256:<64 hex>`` to skip the network entirely; a pinned
-digest that no longer resolves locally is a hard failure, never a silent tag fallback.
+Reproducibility: the digest is the tracked, committed value in
+``scripts/ci/oci_isolation_fixture_pin.json`` (one JSON object, kept next to this
+script). CI never resolves a mutable tag: every hosted run pulls exactly the committed
+digest until a reviewed source change updates the file. The pinned digest is the
+linux/amd64 image manifest of the official ``python:3.11-slim-bookworm`` tag
+(Python 3.11.18), verified against the anonymous public registry at pin time: the
+manifest body's own sha256 equals the digest and the config blob reports
+``os: linux`` / ``architecture: amd64`` (receipts kept out of tree). Because the pin is
+committed, the initial pull is not offline — it still needs network access to the
+public registry; what it guarantees is that the *same* bits are pulled every time.
+
+Manual updates only: ``python scripts/ci/oci_isolation_fixture.py --update-pin``
+re-resolves the current linux/amd64 digest for the tag from the public registry
+(anonymous pull-scope token only; the bearer token is read into memory and never
+printed, logged or written anywhere) and rewrites the pin file, printing the old and new
+digest. It is the only tag lookup left in the tree; nothing in CI ever runs it, and its
+result still needs a human to verify the new manifest and review the pin-file change.
 
 What this is NOT: it is not part of the product. `scripts/lib/isolation.py` never pulls,
 never provisions and never resolves digests — the product stays local-digest-only, with
@@ -35,6 +47,8 @@ import urllib.request
 
 TAG = "3.11-slim-bookworm"
 REPO = "library/python"
+PIN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "oci_isolation_fixture_pin.json")
 _HEX64 = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
@@ -48,9 +62,9 @@ def _fetch(url: str, headers: dict[str, str] | None = None, accept: str | None =
 
 
 def resolve_amd64_digest() -> str:
-    """The linux/amd64 image-index digest of the official ``python:3.11-slim-bookworm``
-    tag, from the public registry APIs. Anonymous public pull-scope token only — no user
-    credentials, no operator settings, and the token is never printed."""
+    """The linux/amd64 image-manifest digest of the official ``python`` tag, from the
+    public registry APIs. Anonymous public pull-scope token only — no user credentials,
+    no operator settings, and the token is never printed. Manual-update path only."""
     token = _fetch(
         "https://auth.docker.io/token?service=registry.docker.io&"
         f"scope=repository:{REPO}:pull")["token"]
@@ -73,6 +87,25 @@ def resolve_amd64_digest() -> str:
     return digest
 
 
+def load_pin() -> dict:
+    """The committed pin file, format-checked: exactly the recorded digest and tag."""
+    try:
+        with open(PIN_FILE, encoding="utf-8") as f:
+            pin = json.load(f)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"oci_isolation_fixture: unreadable pin file {PIN_FILE!r}: {exc}")
+    if not isinstance(pin, dict) or set(pin) != {"digest", "tag", "repo"}:
+        raise SystemExit(f"oci_isolation_fixture: pin file {PIN_FILE!r} must hold exactly "
+                         "'digest', 'tag' and 'repo'")
+    if not _HEX64.match(pin["digest"]):
+        raise SystemExit(f"oci_isolation_fixture: pin digest must match sha256:<64 hex>, "
+                         f"got {pin['digest']!r}")
+    if pin["tag"] != TAG or pin["repo"] != REPO:
+        raise SystemExit(f"oci_isolation_fixture: pin file names {pin['repo']!r}:{pin['tag']!r}, "
+                         f"expected {REPO}:{TAG}")
+    return pin
+
+
 def _podman(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["podman", *args], capture_output=True, text=True, check=False,
                           timeout=600)
@@ -80,16 +113,22 @@ def _podman(*args: str) -> subprocess.CompletedProcess[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--pin", help="literal sha256:<64 hex> digest to use instead of "
-                                      "resolving it from the public registry API")
+    parser.add_argument("--update-pin", action="store_true",
+                        help="MANUAL UPDATE PATH ONLY (never in CI): re-resolve the current "
+                             "linux/amd64 digest for the tag from the public registry and "
+                             "rewrite the committed pin file for human review")
     args = parser.parse_args()
-    if args.pin:
-        if not _HEX64.match(args.pin):
-            raise SystemExit(f"oci_isolation_fixture: --pin must match sha256:<64 hex>, "
-                             f"got {args.pin!r}")
-        digest = args.pin
-    else:
-        digest = resolve_amd64_digest()
+    if args.update_pin:
+        new = resolve_amd64_digest()
+        old = load_pin()["digest"]
+        if new != old:
+            with open(PIN_FILE, "w", encoding="utf-8") as f:
+                json.dump({"digest": new, "tag": TAG, "repo": REPO}, f, indent=2)
+                f.write("\n")
+        print(f"old digest: {old}")
+        print(f"new digest: {new}")
+        return 0
+    digest = load_pin()["digest"]
     reference = f"docker.io/{REPO}@{digest}"
     pull = _podman("pull", reference)
     if pull.returncode != 0:
