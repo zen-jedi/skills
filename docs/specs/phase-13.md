@@ -97,4 +97,13 @@ The same limits as Phase 12 apply, sharpened for this phase:
 
 The historical H measurement stays evidence at its measured revisions only;
 Phase 13 re-measures under preregistration rather than reusing its numbers.
-All non-F11 Phase 12/13 vectors stay pending in `docs/drafts/phase-12-13.md`.
+The remaining Phase 12/13 work — and only that work — stays pending in
+`docs/drafts/phase-12-13.md` (the F4 hook-bypass option and key spellings are closed
+in `scripts/lib/shell_guard.py` per the phase-12 crosswalk row, not pending);
+the effective cumulative status of every accepted F1–F12 vector, frozen unit,
+implementation and evidence boundary is the single authoritative crosswalk at
+the end of `docs/specs/phase-12.md` (each row scopes its evidence exactly as
+far as it exists, including the live-measured CI cells). The proposed R1–R4
+roadmap thresholds stay proposals: each becomes a preregistered, scoped,
+small-sample gate or is not adopted; no global criterion is claimed by this
+phase.

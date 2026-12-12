@@ -20,7 +20,7 @@ from typing import Any
 
 from .git_ops import LcbError, git_state_dir, is_test_path, realpath_in_repo, run_git
 from .policy import inline_write_regex, protected_tracked_files, relative_target_may_hit
-from .triage import _normalize_rel, tamper_next_step
+from .triage import _glob_to_regex, _normalize_rel, tamper_next_step
 
 # `check_write(root, cwd, scope, raw_target, existing_nontest, *, allow_outside_tmp, policy)`: a deny
 # reason for writing `raw_target`, or None.
@@ -117,6 +117,136 @@ _GIT_ATTACHED_VAL_PREFIXES = (
     "--exec-path=",
     "--list-cmds=",
 )
+
+
+# Protected Git hook-policy options: `--no-verify` and `core.hooksPath`. Git's documented behavior at
+# the parser position decides, and the two token kinds are matched differently. A long option is
+# accepted when its spelling is a prefix of exactly one known long option; because the guard cannot
+# re-run Git's parser to learn the ambiguity set, option names are matched conservatively as any
+# prefix of the protected spelling. A configuration key, by contrast, is compared as the exact
+# case-insensitive key before `=`: prefixes and differently dashed spellings are distinct keys, and
+# values are never parsed as keys. An attached `=value` is stripped before comparing, so the decision
+# is on the token name, not the value.
+_NO_VERIFY = "--no-verify"
+_HOOKS_PATH_KEY = "core.hookspath"  # compared lowercased; prefixes and dash variants are distinct keys
+
+
+def _is_no_verify_spelling(arg: str) -> bool:
+    """True when `arg` could be Git's `--no-verify` option: an exact, abbreviated or
+    `=value`-attached spelling, conservatively including any prefix Git might resolve to it."""
+    if not arg.startswith("--"):
+        return False
+    name = arg.split("=", 1)[0]
+    return _NO_VERIFY.startswith(name) and name != "--"
+
+
+def _hits_hooks_path(token: str) -> bool:
+    """True when `token` names Git's `core.hooksPath` config key exactly: the case-insensitive key
+    portion before `=`. Prefixes and differently dashed spellings are distinct keys and stay benign;
+    a value after `=` is never parsed as a key; long options are never keys."""
+    key = token.split("=", 1)[0].lower()
+    if key.startswith("-") or key == "":
+        return False
+    return key == _HOOKS_PATH_KEY
+
+
+def _git_hooks_path_option(opt_name: str, opt_val: str) -> bool:
+    """True when one parsed global option could set `core.hooksPath` (`-c`, attached `-c`,
+    `--config-env`, attached `--config-env`)."""
+    if opt_name in ("-c", "--config-env") and _hits_hooks_path(opt_val):
+        return True
+    if opt_name.startswith("--config-env=") and _hits_hooks_path(opt_val):
+        return True
+    return False
+
+
+# `git config` grammar, from `git config -h` (safe, read-only): options that take exactly one
+# value, in detached (`-f x`) or attached (`-f=x`, `--file=x`) spelling; and the read verbs.
+# Everything else in the verb set is a mutation verb (`set`, `unset`, `rename-section`,
+# `remove-section`, `edit`, and their legacy option spellings). Keys are compared exactly, so a
+# key prefix or a differently dashed spelling stays benign (the no-config-key-prefix policy).
+_GIT_CONFIG_VALUE_OPTS = frozenset(
+    {"-f", "--file", "--blob", "-t", "--type", "--value", "--default", "--url", "--comment"}
+)
+_GIT_CONFIG_READ_VERBS = frozenset(
+    {"list", "get", "--list", "-l", "--get", "--get-all", "--get-regexp", "--get-colorbool", "--get-color"}
+)
+_GIT_CONFIG_VERBS = _GIT_CONFIG_READ_VERBS | frozenset(
+    {"set", "unset", "rename-section", "remove-section", "edit",
+     "--set", "--unset", "--unset-all", "--replace-all", "--add", "--rename-section",
+     "--remove-section", "--edit"}
+)
+
+
+def _parse_git_config_args(sub_args: list[str]) -> tuple[str | None, list[str]]:
+    """Classify `git config` sub-arguments by the documented grammar: `(verb, operands)`.
+
+    The first non-option token is the modern subcommand verb when it is one (`set`, `get`, ...);
+    the legacy forms spell their verb as an option (`--get`, `--add`, ...) and leave the verb
+    position to the key. Only that first positional token can be the verb: after it the key has
+    been collected and ordinary value words (`get`, `set`, `list`, ...) are operands. `--` ends
+    option recognition only, so every later token is an operand.
+    A value-taking option consumes exactly one operand in detached spelling and none attached,
+    including the common short forms `-f`/`-t` (detached and attached).
+    """
+    verb: str | None = None
+    operands: list[str] = []
+    opts_done = False
+    idx = 0
+    while idx < len(sub_args):
+        arg = sub_args[idx]
+        if not opts_done and arg == "--":
+            opts_done = True
+            idx += 1
+            continue
+        if not opts_done and arg.startswith("-") and arg != "-":
+            name = arg.split("=", 1)[0]
+            if name in _GIT_CONFIG_VERBS:
+                if verb is None:
+                    verb = name
+                idx += 1
+            elif arg.startswith("--"):
+                idx += 1 if (name not in _GIT_CONFIG_VALUE_OPTS or "=" in arg) else 2
+            else:  # short option: a valued one consumes its value detached or attached
+                idx += 1 if arg not in ("-f", "-t") else 2  # an exact match has no `=value`
+            continue
+        if not opts_done and verb is None and not operands and arg in _GIT_CONFIG_VERBS:
+            verb = arg
+            idx += 1
+            continue
+        operands.append(arg)
+        idx += 1
+    return verb, operands
+
+
+def _git_hooks_path_config_arg(sub_args: list[str]) -> bool:
+    """True when `git config` could write the `core.hooksPath` key.
+
+    Read verbs (`get`, `list`, `--get`, ...) read the key and never set it. For every other form
+    the key is the first operand; a later operand is a value and is never parsed as a key. The
+    historical bare-key refusal (the key spelling with no value) is preserved, and `--` ends
+    option recognition only, so operands after it are still classified.
+    """
+    verb, operands = _parse_git_config_args(sub_args)
+    if verb in _GIT_CONFIG_READ_VERBS:
+        return False
+    if not operands:
+        return False
+    if verb in ("rename-section", "--rename-section") and len(operands) >= 2:
+        return _hits_hooks_path(operands[0]) or _hits_hooks_path(operands[1])
+    return _hits_hooks_path(operands[0])
+
+
+def _git_option_tokens(sub_args: list[str]) -> list[str]:
+    """Option tokens of a git subcommand before `--`: the terminator ends option recognition
+    only, so later tokens stay benign positional names (paths, refspecs, messages)."""
+    out: list[str] = []
+    for arg in sub_args:
+        if arg == "--":
+            break
+        if arg.startswith("-") and arg != "-":
+            out.append(arg)
+    return out
 
 
 def _parse_git_invocation(
@@ -261,17 +391,34 @@ def _extract_shell_write_targets(segment: str) -> tuple[list[str], bool]:
             if arg in _FIND_WRITE_ACTIONS and idx + 1 < len(rest):
                 mutating = True
                 targets.append(rest[idx + 1])
+            if (
+                arg in _FIND_EXEC_ACTIONS
+                and idx + 1 < len(rest)
+                and Path(rest[idx + 1]).name not in _READ_ONLY_CMDS - {"cd"}
+            ):
+                # A found-path write through -exec/-execdir/-ok/-okdir: the payload's explicit
+                # destination operands become write targets; the selected paths it copies or
+                # removes are covered by the traversal denial in `_check_run_command`.
+                mutating = True
+                targets.extend(_find_exec_write_targets(rest, idx))
     elif cmd == "xargs":
         if _xargs_command(rest) not in _READ_ONLY_CMDS:
             mutating = True
     elif cmd == "mv":
         mutating = True
-        pos = [arg for arg in rest if not arg.startswith("-")]
-        targets.extend(pos)
+        dest_dir, pos = _copy_destination_dir(rest)
+        if dest_dir is not None:
+            targets.extend(f"{dest_dir.rstrip('/')}/{Path(arg).name}" for arg in pos if arg)
+        else:
+            targets.extend(pos)
     elif cmd in ("cp", "install"):
         mutating = True
-        pos = [arg for arg in rest if not arg.startswith("-")]
-        if pos:
+        dest_dir, pos = _copy_destination_dir(rest)
+        if dest_dir is not None:
+            # With a destination-directory option, each operand's basename child of that
+            # directory becomes a write target, derived without re-running the shell.
+            targets.extend(f"{dest_dir.rstrip('/')}/{Path(arg).name}" for arg in pos if arg)
+        elif pos:
             targets.append(pos[-1])
     elif cmd == "dd":
         mutating = True
@@ -283,14 +430,15 @@ def _extract_shell_write_targets(segment: str) -> tuple[list[str], bool]:
             mutating = True
     elif cmd == "git" and rest:
         _c_dirs, _global_opts, sub, sub_rest = _parse_git_invocation(tokens)
-        if sub in ("mv", "rm", "restore"):
+        if sub in ("mv", "rm"):
             mutating = True
             targets.extend(arg for arg in sub_rest if not arg.startswith("-") and arg != "--")
-        elif sub == "checkout":
+        elif sub in _GIT_PATHRESTORE_SUBS:
+            # Path restoration: only the explicit path operands after `--` name files; before it,
+            # operands name refs or trees, whose files are unknown at argv level, and the dedicated
+            # locked-file check below compares the explicit path operands against the lock.
             mutating = True
-            if "--" in sub_rest:
-                dash_idx = sub_rest.index("--")
-                targets.extend(arg for arg in sub_rest[dash_idx + 1 :] if arg)
+            targets.extend(_git_path_restore_operands(sub, sub_rest))
         elif sub in ("commit", "push", "reset", "clean", "apply", "am"):
             mutating = True
 
@@ -426,6 +574,7 @@ _STATE_SAFE_GIT = frozenset({"status", "log", "diff", "show", "rev-parse", "ls-f
 _FIND_EXEC_ACTIONS = ("-exec", "-execdir", "-ok", "-okdir")
 _FIND_WRITE_ACTIONS = ("-fprint", "-fprint0", "-fprintf", "-fls")
 _XARGS_VALUE_OPTS = frozenset({"-I", "-n", "-P", "-d", "-E", "-L", "-s", "-a"})
+_COPY_DEST_LONG_PREFIX = re.compile(r"--target-director(?:y)?(?:=.*)?$")
 _LCB_DIR_MENTION_RE = re.compile(r"(?<![\w.-])\.lcb(?![\w-])", re.IGNORECASE)
 _LCB_WORD_RE = re.compile(r"(?<![\w.-])lcb(?![\w.-])", re.IGNORECASE)
 _GIT_DIR_MENTION_RE = re.compile(
@@ -516,6 +665,105 @@ def _find_start_points(args: list[str]) -> list[str]:
             break
         starts.append(arg)
     return starts or ["."]
+
+
+_COPY_DEST_VALUE_OPTS = frozenset({"-t", "--target-directory"})
+_COPY_DEST_ATTACHED_PREFIXES = ("--target-directory=",)
+_GIT_PATHRESTORE_SUBS = frozenset({"restore", "checkout", "switch"})
+
+
+def _copy_destination_dir(rest: list[str]) -> tuple[str | None, list[str]]:
+    """Explicit destination directory of `cp`/`install`/`mv`: the value of `-t`/`--target-directory`
+    in detached or attached spelling, together with the remaining operand list.
+
+    The destination-directory option decides the destination only when it appears in the option
+    position (before the first operand): one detached value or one attached value is consumed,
+    `--` ends option recognition, and only a prefix of the long spelling counts, so a differently
+    spelled option can never be read as one of these.
+    """
+    dest: str | None = None
+    operands: list[str] = []
+    idx = 0
+    while idx < len(rest):
+        arg = rest[idx]
+        if arg == "--":
+            operands.extend(rest[idx + 1 :])
+            break
+        if arg in _COPY_DEST_VALUE_OPTS:
+            dest = rest[idx + 1] if idx + 1 < len(rest) else ""
+            idx += 2
+            continue
+        if arg.startswith(_COPY_DEST_ATTACHED_PREFIXES):
+            dest = arg.split("=", 1)[1]
+            idx += 1
+            continue
+        if arg.startswith("--") and _COPY_DEST_LONG_PREFIX.match(arg):
+            if "=" in arg:
+                dest = arg.split("=", 1)[1]
+                idx += 1
+            else:
+                dest = rest[idx + 1] if idx + 1 < len(rest) else ""
+                idx += 2
+            continue
+        if arg.startswith("-") and arg != "-":
+            idx += 1
+            continue
+        operands.append(arg)
+        idx += 1
+    return dest, operands
+
+
+def _git_path_restore_operands(sub: str, sub_args: list[str]) -> list[str]:
+    """The explicit path operands of `git restore`/`checkout`/`switch`, by the documented grammar.
+
+    A `--` always ends option recognition, and the operands after it are paths for every verb.
+    Without one: `restore` takes pathspecs only, so every non-option operand is a path;
+    `checkout` takes one optional tree-ish/commit first, so the operands after the first are
+    paths (a lone operand is a branch or commit, not a path); `switch` takes only a branch, so
+    it has no path operands. These operands are what the active locked-file lock compares."""
+    if "--" in sub_args:
+        return [a for a in sub_args[sub_args.index("--") + 1 :] if a]
+    non_opts = [a for a in sub_args if not a.startswith("-") and a]
+    if sub == "restore":
+        return non_opts
+    if sub == "switch":
+        return []
+    return non_opts[1:] if len(non_opts) >= 2 else []
+
+
+
+def _find_exec_write_targets(args: list[str], exec_idx: int) -> list[str]:
+    """Write targets an `find -exec` payload's verbs name, expressed as selected paths.
+
+    The selected paths are the traversal's start points (a selected directory conservatively
+    covers every path under it, including protected descendants). The payload is scanned as a
+    plain token list up to the terminating `;` or `+`; option-driven destination directories (`cp`/`mv`/`install`
+    `-t`/`--target-directory`, detached or attached) resolve through the same centralized helper,
+    and a plain destination operand resolves to the selected path's basename child. `{}` stands
+    for a selected path and is kept as the generic selected-path token.
+    """
+    end = len(args)
+    for j in range(exec_idx + 1, len(args)):
+        if args[j] in (";", "+", "\\"):
+            end = j
+            break
+    payload = args[exec_idx + 1 : end]
+    if not payload:
+        return []
+    name = Path(payload[0]).name
+    body = payload[1:]
+    out: list[str] = []
+    if name in ("cp", "mv", "install", "ln"):
+        dest_dir, pos = _copy_destination_dir(body)
+        if dest_dir is not None:
+            # Copies of the selected paths land in the destination directory.
+            out.append(dest_dir)
+        elif pos:
+            out.append(pos[-1])
+    elif name in ("rsync", "tar", "cpio"):
+        if body:
+            out.append(body[-1])
+    return out
 
 
 def _xargs_command(args: list[str]) -> str:
@@ -650,12 +898,14 @@ def _git_state_denial(sub: str | None, sub_args: list[str]) -> str | None:
     if sub == "init":
         return _with_next("Blocked git init while an LCB scope is active: it can move the git dir",
                           "ask a human.")  # fmt: skip
-    if sub == "config" and any(k in a.lower() for a in sub_args for k in ("core.bare", "core.worktree")):
-        return _with_next(
-            "Blocked git config core.bare/core.worktree while an LCB scope is active: it changes where the guard "
-            "finds the repository",
-            "ask a human.",
-        )
+    if sub == "config":
+        _verb, _operands = _parse_git_config_args(sub_args)
+        if _operands and any(k in a.lower() for a in _operands for k in ("core.bare", "core.worktree")):
+            return _with_next(
+                "Blocked git config core.bare/core.worktree while an LCB scope is active: it changes where the "
+                "guard finds the repository",
+                "ask a human.",
+            )
     return None
 
 
@@ -733,6 +983,78 @@ def _lcb_state_segment_denial(
                 f"Blocked `{cmd}` on '{operand}': it would remove or move LCB state (.lcb/ or <git-dir>/lcb/)",
                 _NEXT_STATE_SHELL,
             )
+    return None
+
+
+def _glob_literal_prefix(pattern: str) -> str:
+    """The leading portion of a glob pattern before its first glob character; conservative for
+    `find` traversal coverage: a selected directory at or under it may hold matching files."""
+    for idx, ch in enumerate(pattern):
+        if ch in "*?[":
+            return _normalize_rel(pattern[:idx].rstrip("/"))
+    return _normalize_rel(pattern)
+
+
+def _locked_traversal_denial(
+    root: Path, scope: dict[str, Any] | None, seg_cwd: Path, tokens: list[str]
+) -> str | None:
+    """Deny a destructive traversal whose selected directory conservatively covers a locked file.
+
+    A selected start point cannot be reduced to exact paths without walking the tree at decision
+    time, so a start point that covers (equals or contains) a locked test's literal path, or whose
+    glob may match one, fails closed under the active lock: the locked file may live anywhere
+    under it. Only the explicit path operands are used, as with the locked-file check for
+    path-restoration commands.
+    """
+    locked = [str(p) for p in (scope or {}).get("locked_test_paths") or []]
+    if not locked or not tokens:
+        return None
+    cmd, rest = Path(tokens[0]).name, tokens[1:]
+    operands: list[str] = []
+    if cmd == "find" and _find_is_destructive(rest):
+        operands = _find_start_points(rest)
+    if not operands:
+        return None
+    for operand in operands:
+        if any(ch in operand for ch in _DYNAMIC_PATH_CHARS):
+            return _with_next(
+                f"Blocked destructive `{cmd}` traversal on '{operand}' while locked tests are active: the path "
+                "depends on a variable or expansion, so the guard cannot see which files it covers",
+                "run it on literal paths below the repository root.",
+            )
+        expanded = _glob_expand_words(operand, seg_cwd)
+        if expanded is None:
+            return _with_next(
+                f"Blocked oversized `{cmd}` operand '{operand}': the guard cannot see all its targets",
+                "run it on fewer, literal paths below the repository root.",
+            )
+        for word in expanded:
+            rel, err = _resolve_hook_target_rel(root, seg_cwd, word)
+            if err is not None or rel is None:
+                continue  # outside the root: the LCB/git-dir state checks own that boundary
+            for pat in locked:
+                if not any(ch in pat for ch in "*?["):
+                    if rel == pat or rel.startswith(f"{pat}/") or pat.startswith(f"{rel}/"):
+                        return _with_next(
+                            f"Blocked destructive `{cmd}` traversal on '{operand}': it covers locked test path "
+                            f"'{pat}' (it may live anywhere under the selected directory)",
+                            "leave the locked test unchanged; delete specific files with `rm <path>` below the "
+                            "repository root.",
+                        )
+                else:
+                    prefix = _glob_literal_prefix(pat)
+                    covered = (
+                        bool(prefix)
+                        and (rel == prefix or rel.startswith(f"{prefix}/"))
+                        or _glob_to_regex(pat).match(rel) is not None
+                    )
+                    if covered:
+                        return _with_next(
+                        f"Blocked destructive `{cmd}` traversal on '{operand}': it may cover locked test pattern "
+                        f"'{pat}' (it may live anywhere under the selected directory)",
+                        "leave the locked tests unchanged; delete specific files with `rm <path>` below the "
+                        "repository root.",
+                    )
     return None
 
 
@@ -929,12 +1251,12 @@ def _check_run_command(
             # Bypass checks apply only under a scope lock; policy-only mode checks write targets below.
             if scope is not None:
                 for opt_name, opt_val in global_opts:
-                    if opt_name == "-c" and "core.hookspath" in opt_val.lower():
+                    if _git_hooks_path_option(opt_name, opt_val):
                         return _with_next(
                             "Blocked git -c core.hooksPath override while LCB scope lock is active", _NEXT_NO_BYPASS
                         )
 
-                if sub in ("commit", "push") and "--no-verify" in sub_args:
+                if sub in ("commit", "push") and any(_is_no_verify_spelling(a) for a in _git_option_tokens(sub_args)):
                     return _with_next("Blocked git --no-verify while LCB scope lock is active", _NEXT_NO_BYPASS)
                 if sub == "commit" and any(
                     a == "-n" or (a.startswith("-") and not a.startswith("--") and "n" in a[1:])
@@ -954,7 +1276,7 @@ def _check_run_command(
                             "Blocked force push while LCB scope lock is active",
                             "push without force; if history must be rewritten, ask a human.",
                         )
-                if sub == "config" and any("core.hookspath" in a.lower() for a in sub_args):
+                if sub == "config" and _git_hooks_path_config_arg(sub_args):
                     return _with_next(
                         "Blocked git config core.hooksPath modification while LCB scope lock is active",
                         _NEXT_NO_BYPASS,
@@ -970,6 +1292,9 @@ def _check_run_command(
             state_denial = _lcb_state_segment_denial(root, seg_cwd, tokens, git_sub, git_args)
             if state_denial is not None:
                 return state_denial
+            traversal_denial = _locked_traversal_denial(root, scope, seg_cwd, tokens)
+            if traversal_denial is not None:
+                return traversal_denial
 
         if scope is None and policy is not None:
             # Policy-only mode: no scope lock, but protected paths must stay untouched.
