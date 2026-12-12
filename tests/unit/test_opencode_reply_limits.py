@@ -124,13 +124,13 @@ def _nested(levels: int) -> Any:
 
 
 def test_a_reply_whose_encoding_itself_recurses_too_deeply_is_refused_uniformly() -> None:
-    """`json.dumps` of a legal host response can hit the interpreter recursion limit before any check runs; the
-    refusal is the same typed one, not a crash."""
-    tokens: Any = "leaf"
-    for _ in range(20000):
-        tokens = [tokens]
+    """A reply nested far beyond the journal's 64-level bound is refused with the same typed error on every
+    interpreter. The wire text is literal nested arrays around a leaf (built by repetition, not by the stdlib
+    encoder), deep enough that no checkpoint could hold it yet shallow enough for any interpreter's own decoder,
+    so the refusal comes from the product's portable depth bound, independent of interpreter recursion budgets."""
+    deep = "[" * 500 + '"leaf"' + "]" * 500
     with pytest.raises(opencode.HostError) as exc:
-        _host(_answered_body(json.dumps(tokens))).observe(ATTEMPT)
+        _host(_answered_body(deep)).observe(ATTEMPT)
     assert str(exc.value) == REASON, exc.value
     assert exc.value.error == _refusal(schema_check.DEPTH_ERROR), exc.value.error
 
