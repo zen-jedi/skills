@@ -32,17 +32,26 @@ After unpacking the bundle to a trusted location, run the shipped helper from th
 python3 scripts/lcb.py hook codex-install <trusted-install-root> --output <new-file>
 ```
 
-- Dry run: without `--output`/`--apply` it only prints the JSON envelope and touches nothing.
-- `--output <file>` writes a **new** file (it refuses to overwrite an existing one).
-- `--apply <file>` merges into an existing hooks.json and preserves every existing event,
-  matcher group and handler (nothing is removed or overwritten; a `.lcb-backup` copy of the
-  previous file is kept next to it). Re-running is idempotent.
-- The rendered commands are shell-quoted single strings, so install roots containing
-  spaces work; the bundle itself stays deterministic and never bakes in an install path.
+- Dry run: without `--output` it only prints the JSON envelope and touches nothing.
+- `--output <file>` creates a **new** file exclusively. It refuses to overwrite anything
+  that already exists — including a symlink or a dangling destination — and never modifies
+  or backs up an existing hooks file. This helper never mutates an existing operator hook
+  configuration in place.
+- If `$CODEX_HOME/hooks.json` (or any destination) already exists, install **additively by
+  hand**: read the rendered document, copy the LCB matcher groups/handlers into your
+  existing file yourself, and keep your own events, matchers and handlers intact. The
+  tool deliberately offers no automatic merge for existing configurations.
+- The rendered commands are POSIX shell-quoted single strings, so install roots containing
+  spaces or quotes work; the bundle itself stays deterministic and never bakes in an
+  install path.
 - The rendered handlers run the same supported guard core as every other host:
   `guard --mode hook-codex-pretool --no-require-verify` and `guard --mode hook-codex-stop
   --no-require-verify`, preserving the full operator/project guard scope, environment
   hardening and retry policy. No external dependency is introduced (Python 3 stdlib only).
+- The document shape and the guard arguments come from one trusted distributable
+  definition (`scripts/lib/host_hooks.py`), the same module `pack --target codex` uses for
+  the relocatable plugin-bundled hooks template; nothing is loaded from the caller's
+  working tree.
 
 Then copy/merge the rendered file into `$CODEX_HOME/hooks.json` yourself — the adapter
 never assumes the install location and never touches the live home/config.
@@ -63,5 +72,6 @@ never assumes the install location and never touches the live home/config.
   generated command passes `--project-root` (F7 CU-15) for an explicit trusted root.
 
 Build a Codex bundle with `python3 scripts/lcb.py pack --target codex --output <new_dir> --allow-unverified`.
-The bundle additionally ships `adapters/codex/hooks/home-hooks.template.json`, the exact
-wrapper shape above for reference.
+The bundle ships `hooks/hooks.json` (the relocatable plugin-bundled template, rendered from
+`scripts/lib/host_hooks.py`) and the `lcb.py hook codex-install` helper that renders the
+dispatched `$CODEX_HOME/hooks.json` shape for a trusted install root.

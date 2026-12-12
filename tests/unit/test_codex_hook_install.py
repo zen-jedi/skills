@@ -3,13 +3,17 @@
 F3 qualification (Codex CLI 0.176.0-alpha.10) proved the only dispatched hooks route is an
 explicit `$CODEX_HOME/hooks.json` whose handlers are lowercase `type: "command"` with a
 single shell-quoted string `command`; plugin-bundled hooks are inert. These tests validate
-the packed artifact and the helper that renders/merges the real file, including duplicate
-config preservation. They run the real entrypoint `scripts/lcb.py`.
+the packed artifact and the helper that renders the real file. The helper only creates a
+new output file exclusively; it never mutates an existing operator hooks configuration, so
+an existing destination (including a symlink or a race-created file) must remain unchanged
+and manual additive installation is the documented path when hooks already exist. They run
+the real entrypoint `scripts/lcb.py`.
 """
 
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -35,17 +39,24 @@ def _bundle(tmp_path: Path) -> Path:
     return bundle
 
 
-def test_bundle_ships_inert_plugin_hooks_and_template_and_helper(tmp_path: Path) -> None:
+def test_bundle_ships_inert_plugin_hooks_template_and_helper(tmp_path: Path) -> None:
     bundle = _bundle(tmp_path)
-    # The plugin-bundled hooks use the verified loader shape (lowercase command string).
+    # The plugin-bundled hooks use the verified loader shape (lowercase command string)
+    # and are rendered from the same single definition (`scripts/lib/host_hooks.py`) the
+    # public adapter uses — no duplicate JSON truth in the repo tree.
     bundled = json.loads((bundle / "hooks" / "hooks.json").read_text(encoding="utf-8"))
     handler = bundled["PreToolUse"][0]["hooks"][0]
     assert handler["type"] == "command" and isinstance(handler["command"], str), handler
     assert bundled["PreToolUse"][0]["matcher"] == "*", "verified wildcard matcher on 0.176.0-alpha.10"
-    # The wrapper template documents the only dispatched route.
-    tpl = json.loads((bundle / "adapters/codex/hooks/home-hooks.template.json").read_text(encoding="utf-8"))
-    assert set(tpl) == {"description", "hooks"} and set(tpl["hooks"]) == {"PreToolUse", "Stop"}
-    # The helper itself ships in the bundle.
+    assert "${LCB_INSTALL_ROOT}" in handler["command"], "bundle stays relocatable (no baked-in path)"
+    sys.path.insert(0, str(bundle / "scripts"))
+    try:
+        from lib import host_hooks
+        assert bundled == host_hooks.codex_plugin_hooks_template()
+    finally:
+        sys.path.remove(str(bundle / "scripts"))
+    # The single-definition module and the helper itself ship in the bundle.
+    assert (bundle / "scripts" / "lib" / "host_hooks.py").is_file()
     assert (bundle / "scripts" / "lcb.py").is_file()
     manifest = json.loads((bundle / "pack_manifest.json").read_text(encoding="utf-8"))
     assert manifest["verification_status"] == "unverified", manifest
@@ -57,7 +68,7 @@ def test_render_is_dry_run_and_never_touches_live_home(tmp_path: Path) -> None:
     sentinel.mkdir()
     rc, out = _run("hook", "codex-install", str(bundle), repo=sentinel)
     assert rc == 0 and out["ok"] is True, out
-    assert out["output"] is None and out["merged_into_existing"] is None, out
+    assert out["output"] is None, out
     assert list(sentinel.iterdir()) == [], "dry run must not write anything"
     assert set(out["hooks"]) == {"description", "hooks"}, out
     for event in ("PreToolUse", "Stop"):
@@ -95,7 +106,7 @@ def test_output_refuses_overwrite_and_writes_new_file(tmp_path: Path) -> None:
     assert rc != 0 and again["code"] == "output_exists", again
 
 
-def test_apply_preserves_existing_user_hooks_and_is_idempotent(tmp_path: Path) -> None:
+def test_existing_destination_is_never_mutated(tmp_path: Path) -> None:
     bundle = _bundle(tmp_path)
     target = tmp_path / "hooks.json"
     existing = {
@@ -111,41 +122,55 @@ def test_apply_preserves_existing_user_hooks_and_is_idempotent(tmp_path: Path) -
         },
     }
     target.write_text(json.dumps(existing) + "\n", encoding="utf-8")
+    # There is no merge/apply path: an existing destination is refused, untouched, and no
+    # backup artifact is created (manual additive installation is the documented route).
+    rc, out = _run("hook", "codex-install", str(bundle), "--output", str(target), repo=tmp_path)
+    assert rc != 0 and out["code"] == "output_exists", out
+    assert json.loads(target.read_text(encoding="utf-8")) == existing
+    assert list(tmp_path.glob("*.lcb-backup")) == [], "no backup artifacts without in-place mutation"
+    # The unreleased --apply flag no longer exists; argparse rejects it and the
+    # existing file is still untouched.
     rc, out = _run("hook", "codex-install", str(bundle), "--apply", str(target), repo=tmp_path)
-    assert rc == 0 and out["ok"] is True, out
-    merged = json.loads(target.read_text(encoding="utf-8"))
-    assert merged["description"] == "user's own hooks"
-    stop_groups = merged["hooks"]["Stop"]
-    assert {g["matcher"] for g in stop_groups} == {"*", "other"}, stop_groups
-    star = next(g for g in stop_groups if g["matcher"] == "*")
-    commands = [h["command"] for h in star["hooks"]]
-    assert "echo user-stop" in commands and any("hook-codex-stop" in c for c in commands), commands
-    pre = merged["hooks"]["PreToolUse"]
-    assert any(g["matcher"] == "shell" and "echo user-pretool" in json.dumps(g) for g in pre), pre
-    assert any(g["matcher"] == "*" for g in pre), pre
-    # A pre-existing file is backed up once.
-    backup = target.with_name(target.name + ".lcb-backup")
-    assert backup.is_file() and json.loads(backup.read_text(encoding="utf-8")) == existing
-    # Re-applying neither duplicates handlers nor replaces the backup.
-    rc, out = _run("hook", "codex-install", str(bundle), "--apply", str(target), repo=tmp_path)
-    assert rc == 0, out
-    remerged = json.loads(target.read_text(encoding="utf-8"))
-    restar = next(g for g in remerged["hooks"]["Stop"] if g["matcher"] == "*")
-    assert len(restar["hooks"]) == 2, restar
-    assert json.loads(backup.read_text(encoding="utf-8")) == existing
+    assert rc != 0, out
+    assert json.loads(target.read_text(encoding="utf-8")) == existing
 
 
-def test_apply_creates_a_new_file_when_absent(tmp_path: Path) -> None:
+def test_output_refuses_symlink_destination_and_creates_exclusively(tmp_path: Path) -> None:
     bundle = _bundle(tmp_path)
+    victim = tmp_path / "victim.json"
+    victim.write_text("{}\n", encoding="utf-8")
+    link = tmp_path / "link.json"
+    link.symlink_to(victim)
+    rc, out = _run("hook", "codex-install", str(bundle), "--output", str(link), repo=tmp_path)
+    assert rc != 0 and out["code"] == "output_exists", out
+    assert victim.read_text(encoding="utf-8") == "{}\n", "symlink target must remain unchanged"
+    # Dangling symlinks are refused too (they exist as destinations).
+    dangling = tmp_path / "dangling.json"
+    dangling.symlink_to(tmp_path / "nope.json")
+    rc, out = _run("hook", "codex-install", str(bundle), "--output", str(dangling), repo=tmp_path)
+    assert rc != 0 and out["code"] == "output_exists", out
+    assert not (tmp_path / "nope.json").exists()
+    # A brand-new destination is created exactly once via exclusive create.
     target = tmp_path / "deep" / "hooks.json"
-    rc, out = _run("hook", "codex-install", str(bundle), "--apply", str(target), repo=tmp_path)
-    assert rc == 0 and out["ok"] is True and out["merged_into_existing"] is None, out
+    rc, out = _run("hook", "codex-install", str(bundle), "--output", str(target), repo=tmp_path)
+    assert rc == 0 and out["output"] == str(target), out
     written = json.loads(target.read_text(encoding="utf-8"))
-    # The merge keeps what existed (nothing) plus the new wrapper's events.
-    assert written["hooks"] == out["hooks"]["hooks"], written
+    assert written == out["hooks"], written
+    rc, again = _run("hook", "codex-install", str(bundle), "--output", str(target), repo=tmp_path)
+    assert rc != 0 and again["code"] == "output_exists", again
 
 
-def test_output_and_apply_are_mutually_exclusive(tmp_path: Path) -> None:
-    bundle = _bundle(tmp_path)
-    rc, out = _run("hook", "codex-install", str(bundle), "--output", "a", "--apply", "b", repo=tmp_path)
-    assert rc != 0 and out["code"] == "invalid_argument", out
+def test_render_quotes_paths_with_spaces_and_double_quotes(tmp_path: Path) -> None:
+    root = tmp_path / 'root "quoted" with space'
+    (root / "scripts").mkdir(parents=True)
+    (root / "scripts" / "lcb.py").write_text("# stub\n", encoding="utf-8")
+    rc, out = _run("hook", "codex-install", str(root), repo=tmp_path)
+    assert rc == 0 and out["ok"] is True, out
+    commands = [
+        out["hooks"]["hooks"][event][0]["hooks"][0]["command"]
+        for event in ("PreToolUse", "Stop")
+    ]
+    for command in commands:
+        assert str(root) in command and shlex.quote(str(root / "scripts" / "lcb.py")) in command, command
+        # The rendered command is exactly one shell string that survives round-tripping.
+        assert shlex.split(command)[1] == str(root / "scripts" / "lcb.py"), command

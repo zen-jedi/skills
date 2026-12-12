@@ -9,7 +9,6 @@ import json
 import os
 import re
 import secrets
-import shlex
 import stat
 import subprocess
 import sys
@@ -20,7 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import host_verify
+from . import host_hooks, host_verify
 from .approval import approved_targets, request_for_id, scope_request_id, verify_approval
 from .ci_guard import (
     _PYTEST_ENV_OVERRIDES,
@@ -2462,60 +2461,13 @@ def _handle_guard(args: argparse.Namespace) -> int:
 
 
 
-def _shell_quote(value: str) -> str:
-    """POSIX shell quoting (stdlib `shlex.quote`)."""
-    return shlex.quote(value)
-
-
-def _codex_install_hooks_document() -> dict[str, Any]:
-    """The exact `$CODEX_HOME/hooks.json` shape Codex CLI 0.176.0-alpha.10 dispatches:
-    wrapper object with `description` + per-event arrays; handler `type` is the lowercase
-    string `command`; `command` is a single shell string; the matcher is a regex string.
-    This shape was verified as true native callbacks (PreToolUse allow/deny, Stop
-    deny/accept) in the codex-hook-qualification F3 run."""
-    return {
-        "PreToolUse": [
-            {
-                "matcher": "*",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": (
-                            "python3 "
-                            + _shell_quote("${LCB_INSTALL_ROOT}/scripts/lcb.py")
-                            + " guard --mode hook-codex-pretool --no-require-verify"
-                        ),
-                    }
-                ],
-            }
-        ],
-        "Stop": [
-            {
-                "matcher": "*",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": (
-                            "python3 "
-                            + _shell_quote("${LCB_INSTALL_ROOT}/scripts/lcb.py")
-                            + " guard --mode hook-codex-stop --no-require-verify"
-                        ),
-                    }
-                ],
-            }
-        ],
-    }
-
-
 def _codex_install_render(install_root: Path) -> dict[str, Any]:
-    """Render the hooks document for an explicit, already-trusted install root.
+    """Render the `$CODEX_HOME/hooks.json` document for an explicit, already-trusted install root.
 
-    The guard never writes to or reads the user's live `$CODEX_HOME`; the maintainer chooses
-    both the root (must contain `scripts/lcb.py`) and the output file. `$LCB_INSTALL_ROOT`
-    placeholders are substituted with the shell-quoted absolute path, so relocatable
-    bundles stay deterministic (identical bytes for identical root and version) and paths
-    with spaces quote correctly. The command stays a single string: that is the only
-    `command` form Codex CLI 0.176.0-alpha.10 parses (an argv array does not load).
+    The guard never writes to or reads the user's live `$CODEX_HOME`; the operator chooses
+    both the root (must contain `scripts/lcb.py`) and the output file. The document shape and
+    the guard arguments come from the single trusted definition in `lib.host_hooks`, which is
+    also what the packed bundle ships; nothing is loaded from the caller's working tree.
     """
     lcb_entry = install_root / "scripts" / "lcb.py"
     if not lcb_entry.is_file():
@@ -2525,80 +2477,26 @@ def _codex_install_render(install_root: Path) -> dict[str, Any]:
             code="codex_install_root",
             details={"install_root": str(install_root), "expected_entry": "scripts/lcb.py"},
         )
-    doc = _codex_install_hooks_document()
-    for groups in doc.values():
-        for group in groups:
-            for handler in group["hooks"]:
-                if handler.get("type") == "command" and isinstance(handler.get("command"), str):
-                    handler["command"] = handler["command"].replace(
-                        _shell_quote("${LCB_INSTALL_ROOT}/scripts/lcb.py"),
-                        _shell_quote(str(lcb_entry)),
-                    )
     # Codex CLI 0.176.0-alpha.10 only parses the wrapper shape: unknown top-level fields
     # (a bare per-event document) are a config parse error and disable hooks entirely.
-    return {"description": "LCB guard hooks", "hooks": doc}
-
-
-def _codex_install_merge(existing: dict[str, Any], new_doc: dict[str, Any]) -> dict[str, Any]:
-    """Safe merge: existing events/matcher groups/handlers are preserved; only the LCB
-    handler is appended (an identical command is not duplicated). Nothing is removed or
-    overwritten, so unrelated user hooks keep working."""
-    merged = dict(existing)
-    merged.setdefault("hooks", {})
-    # `new_doc` is either the raw per-event document or a full `{"hooks": ...}` wrapper.
-    incoming = new_doc.get("hooks", new_doc) if isinstance(new_doc, dict) else new_doc
-    for event, groups in incoming.items():
-        existing_groups = merged["hooks"].setdefault(event, [])
-        if not isinstance(existing_groups, list):
-            raise LcbError(
-                f"existing hooks.json event {event!r} is not a list; merge refused",
-                EXIT_CLI_ERROR,
-                code="codex_install_merge_conflict",
-                details={"event": event},
-            )
-        for group in groups:
-            match = next(
-                (g for g in existing_groups if g.get("matcher") == group["matcher"] and isinstance(g, dict)),
-                None,
-            )
-            if match is None:
-                existing_groups.append(json.loads(json.dumps(group)))
-                continue
-            hooks_list = match.setdefault("hooks", [])
-            if not isinstance(hooks_list, list):
-                raise LcbError(
-                    f"existing hooks.json matcher group for {event!r} has a non-list hooks entry; merge refused",
-                    EXIT_CLI_ERROR,
-                    code="codex_install_merge_conflict",
-                    details={"event": event},
-                )
-            for handler in group["hooks"]:
-                if handler not in hooks_list:
-                    hooks_list.append(handler)
-    return merged
+    return host_hooks.codex_home_hooks(str(lcb_entry))
 
 
 def _handle_hook_codex_install(args: argparse.Namespace) -> int:
     """Handle `lcb.py hook codex-install`.
 
     Renders (and optionally writes) the `$CODEX_HOME/hooks.json` document for the explicit
-    trusted install root. Without `--output`/`--apply` it only prints the JSON envelope,
-    so a dry run never touches any file; `--output` must not already exist (the CLI never
-    overwrites); `--apply` merges into an existing file, preserving every existing event,
-    matcher group and handler.
+    trusted install root. Without `--output` it only prints the JSON envelope, so a dry run
+    never touches any file. With `--output` it creates a **new** file exclusively
+    (`os.open` with `O_CREAT|O_EXCL`): an existing file, including a symlink or a dangling
+    destination, is never opened, overwritten or mutated — this helper performs no in-place
+    merge into existing operator hook configurations. If hooks already exist, the operator
+    installs additively by hand (see the adapter README).
     """
     install_root = Path(args.install_root).expanduser().resolve()
     new_doc = _codex_install_render(install_root)
     output = getattr(args, "output", None)
-    apply_path = getattr(args, "apply", None)
-    if output is not None and apply_path is not None:
-        raise LcbError(
-            "--output and --apply are mutually exclusive",
-            EXIT_CLI_ERROR,
-            code="invalid_argument",
-        )
     written_path: str | None = None
-    merged_existing: dict[str, Any] | None = None
     if output is not None:
         out_path = Path(output)
         if out_path.exists() or out_path.is_symlink():
@@ -2609,46 +2507,29 @@ def _handle_hook_codex_install(args: argparse.Namespace) -> int:
                 details={"output": str(out_path)},
             )
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(new_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        payload = json.dumps(new_doc, indent=2, sort_keys=True) + "\n"
+        try:
+            fd = os.open(
+                out_path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o644,
+            )
+        except FileExistsError as exc:
+            raise LcbError(
+                f"Refusing to overwrite existing output destination: {out_path}",
+                EXIT_POLICY_FAIL,
+                code="output_exists",
+                details={"output": str(out_path)},
+            ) from exc
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
         written_path = str(out_path)
-    elif apply_path is not None:
-        apply = Path(apply_path)
-        existing: dict[str, Any] = {}
-        if apply.exists() or apply.is_symlink():
-            try:
-                loaded = json.loads(apply.read_text(encoding="utf-8"))
-            except ValueError as exc:
-                raise LcbError(
-                    f"existing hooks file is not valid JSON: {apply}",
-                    EXIT_CLI_ERROR,
-                    code="codex_install_merge_conflict",
-                    details={"path": str(apply)},
-                ) from exc
-            if not isinstance(loaded, dict):
-                raise LcbError(
-                    f"existing hooks file is not a JSON object: {apply}",
-                    EXIT_CLI_ERROR,
-                    code="codex_install_merge_conflict",
-                    details={"path": str(apply)},
-                )
-            existing = loaded
-        merged = _codex_install_merge(existing, new_doc)
-        payload_bytes = json.dumps(merged, indent=2, sort_keys=True) + "\n"
-        if apply.exists():
-            backup = apply.with_name(apply.name + ".lcb-backup")
-            if not backup.exists():
-                backup.write_bytes(apply.read_bytes())
-        apply.parent.mkdir(parents=True, exist_ok=True)
-        apply.write_text(payload_bytes, encoding="utf-8")
-        written_path = str(apply)
-        merged_existing = existing if existing else None
     json_emit(
         {
             "ok": True,
             "install_root": str(install_root),
             "hooks": new_doc,
             "output": written_path,
-            "merged_into_existing": merged_existing,
         },
         pretty=bool(getattr(args, "pretty", False)),
     )
@@ -2671,13 +2552,7 @@ def register_subparsers(subparsers: Any) -> None:
     codex_install.add_argument(
         "--output",
         default=None,
-        help="New file to write (refuses to overwrite an existing file); omit for a dry-run print",
-    )
-    codex_install.add_argument(
-        "--apply",
-        default=None,
-        metavar="FILE",
-        help="Merge into an existing hooks.json (preserves all existing events, matchers and handlers)",
+        help="New file to create exclusively (never overwrites an existing file or symlink); omit for a dry-run print",
     )
     codex_install.set_defaults(func=_handle_hook_codex_install)
 
