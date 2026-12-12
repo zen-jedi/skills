@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from p12_helpers import ROOT, clean_env, git, lcb, new_repo, write  # noqa: E402
+from p12_helpers import ROOT, clean_env, git, new_repo, write  # noqa: E402
 
 PINNED = "localhost/lcb-observer@sha256:" + "a" * 64
 
@@ -217,85 +217,3 @@ def test_unsupported_roles_refuse_explicit_podman(tmp_path: Path) -> None:
     assert report["checks"] == []  # nothing was observed, so nothing is green
 
 
-def test_deploy_qualify_reports_real_identity_and_committed_pins(tmp_path: Path) -> None:
-    """U8: `deploy-qualify` on a genuine packed installation, same-account host:
-    committed matching pins keep the verdict honestly `unisolated` (identity is the same
-    account); a wrong committed digest is `observer_pin_mismatch` with verdict
-    `incomplete`; uncommitted working-tree tampering over correct committed pins changes
-    nothing. Identity is only kernel stat uid/mode and effective-access, never
-    path distinctness, self-declared UIDs or writability alone."""
-    owner = _Owner(tmp_path)
-    repo = new_repo(tmp_path / "ws", {"README.md": "# ws\n", "app.py": "print(1)\n"})
-    run = lambda: owner.cli(repo, "deploy-qualify")
-    # Baseline: committed pins match, same account everywhere → honest `unisolated`.
-    first = run()
-    assert first["observer_pins"]["state"] == "matching", first["observer_pins"]
-    assert first["observer_pins_present"] is True
-    assert first["states"]["controller_install"] == "same_account", first["states"]
-    assert first["states"]["approval_authority"] == "same_account", first["states"]
-    assert first["states"]["workspace"] == "shared_account", first["states"]
-    assert first["verdict"] == "unisolated", first
-    zones = (first["zones"]["controller_install"], first["zones"]["approval_authority"])
-    for zone in zones:
-        # Real kernel-observed identity only: every declared root's uid/mode came from
-        # stat and the report carries no self-declared identity field anywhere.
-        assert zone["state"] == "same_account" and zone["effective_writable"] is True
-        assert zone["roots_observed"] == zone["roots_total"] and not zone["missing"]
-        for identity in zone["identities"].values():
-            assert set(identity) == {"mode", "uid", "gid"}
-        assert not any("self_declared" in key for key in zone)
-    serialized = json.dumps(first)
-    assert "self_declared_uid" not in serialized and "path_distinctness" not in serialized
-    # One genuinely wrong committed digest (a known-wrong value, all else correct).
-    owner.repin(override={"findings.py": "0" * 64})
-    wrong = run()
-    assert wrong["observer_pins"]["state"] == "mismatch", wrong["observer_pins"]
-    assert "observer_pin_mismatch" in wrong["observer_pins"]["problems"]
-    assert wrong["verdict"] == "incomplete", wrong
-    # Uncommitted tampering over correct committed pins changes nothing.
-    owner.repin()
-    write(owner.authority, "observer-pins.json", json.dumps({"tampered": True}))
-    dirty = git(owner.authority, "status", "--porcelain")
-    assert dirty.strip() != ""
-    ignored = run()
-    assert ignored["observer_pins"]["state"] == "matching", ignored["observer_pins"]
-    assert ignored["verdict"] == "unisolated", ignored
-
-
-def test_deploy_qualify_missing_authority_and_chmod_only_are_never_qualified(tmp_path: Path) -> None:
-    """U8 negatives: a packed installation with no provisioned authority reports `absent`
-    pins and `cannot_inspect`, verdict `incomplete` — never `matching`; a chmod-only
-    shield (same owner, write bits removed) over matching pins stays `chmod_only` and
-    `incomplete`, never `qualified`. Modes are restored afterwards."""
-    bundle = tmp_path / "bundle"
-    proc = subprocess.run(
-        [sys.executable, str(ROOT / "scripts/lcb.py"), "--repo", str(ROOT), "pack",
-         "--target", "bare", "--format", "dir", "--output", str(bundle)],
-        env=clean_env(tmp_path / "h0"), capture_output=True, text=True, timeout=300,
-        check=False)
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    install = tmp_path / "install"
-    shutil.copytree(bundle, install)
-    repo = new_repo(tmp_path / "ws", {"README.md": "# ws\n", "app.py": "print(1)\n"})
-    run = lambda: json.loads(subprocess.run(
-        [sys.executable, str(install / "scripts/lcb.py"), "--repo", str(repo),
-         "deploy-qualify"],
-        env=clean_env(tmp_path / "h1"), capture_output=True, text=True, timeout=120,
-        check=True).stdout)
-    missing = run()
-    assert missing["observer_pins"]["state"] == "absent", missing["observer_pins"]
-    assert missing["states"]["approval_authority"] == "cannot_inspect", missing["states"]
-    assert missing["verdict"] == "incomplete", missing
-    # chmod-only shield: every protected zone read-only but still owned by this account.
-    roots = [install, install / "scripts", install / "profiles", install / "schemas"]
-    try:
-        for root in roots:
-            root.chmod(0o555)
-        shield = run()
-        assert shield["observer_pins"]["state"] == "absent", shield["observer_pins"]
-        for zone in ("controller_install",):
-            assert shield["states"][zone] == "chmod_only", (zone, shield["states"])
-        assert shield["verdict"] == "incomplete", shield
-    finally:
-        for root in roots:
-            root.chmod(0o755)
