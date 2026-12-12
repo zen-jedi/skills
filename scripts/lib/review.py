@@ -26,22 +26,35 @@ MAX_SOURCE_BYTES = 1024 * 1024
 HISTORY_COMMITS = 64
 
 
-def _snapshot(root, ref):
+def _snapshot(root, ref, *, sizes=True):
+    """Resolve `ref` once and enumerate its tree.
+
+    With `sizes=False` (the single-shard mode) the listing drops `-l`: `git ls-tree -l`
+    opens and inflates every tracked blob just to print its size, which would read the
+    whole snapshot's file bodies. Sizes are then unknown (`None`) and every size-based
+    decision is taken after a counted read instead of before it.
+    """
     resolved = run_git(root, ["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"])
     if resolved.returncode:
         raise LcbError(f"Cannot resolve commit {ref!r}", EXIT_CLI_ERROR, code="invalid_review_ref")
     sha = resolved.stdout.strip()
     entries = {}
-    tree = run_git(root, ["ls-tree", "-r", "-l", "-z", sha], check=True).stdout
+    tree = run_git(root, ["ls-tree", "-r", "-z"] + (["-l"] if sizes else []) + [sha], check=True).stdout
     for entry in tree.split("\0"):
         if entry:
             meta, path = entry.split("\t", 1)
-            mode, _, oid, size = meta.split()
+            parts = meta.split()
+            if sizes:
+                mode, _, oid, size = parts
+                size = int(size) if size != "-" else 0
+            else:
+                mode, _, oid = parts
+                size = None
             if "\ufffd" in path:
                 raise LcbError(
                     "Cannot represent path losslessly in review map", EXIT_CLI_ERROR, code="invalid_review_path"
                 )
-            entries[path] = (mode, oid, int(size) if size != "-" else 0)
+            entries[path] = (mode, oid, size)
     log = run_git(
         root,
         [
@@ -340,7 +353,13 @@ def _analyse(root, path, oid, files, packages, area, *, discovery=False, index=N
     actual blob read is instrumented.
     """
     name = PurePosixPath(path)
-    source = read(path) if read is not None else run_git(root, ["cat-file", "blob", oid], check=True).stdout
+    # Every supported language goes through the counted reader when one is supplied: the
+    # selected-shard budget caps tracked source blob reads across all languages, Python
+    # and TS/JS included.
+    if read is not None:
+        source = read(path)
+    else:
+        source = run_git(root, ["cat-file", "blob", oid], check=True).stdout
     if "\ufffd" in source:
         area.update(status="boundary", reason="uncertain_source_encoding")
         return []
@@ -383,10 +402,18 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False, sh
     remaining analysable files are inventoried from tree metadata only and marked `deferred` with
     reason `shard_selection`, so a single worker can analyze exactly one shard at the pinned
     revision. Every other consumer passes `shard_paths=None` and is unchanged.
+
+    In the single-shard mode a `budget` bounds the total tracked source blob reads across all
+    languages (Python and TS/JS included, not just the polyglot set): a deterministic
+    metadata-only pre-read selection (path-sorted prefix of the shard's analysable files, the
+    same basis the plan's `budget_selected` discloses) is read and every other shard file is
+    deferred unread (`budget_exhausted`). Without a shard selection the budget keeps its
+    historic meaning (inspection order over the whole snapshot, whose static pass reads
+    analysable bodies) — only the opt-in selected-shard mode is read-capped.
     """
     if budget is not None and budget < 0:
         raise LcbError("Budget must be nonnegative", EXIT_CLI_ERROR, code="invalid_review_budget")
-    sha, entries, history = _snapshot(root, ref)
+    sha, entries, history = _snapshot(root, ref, sizes=shard_paths is None)
     files = set(entries)
     manifests = _collect_manifest_dirs(list(files))
     packages = {p: _find_package_root(root, p, manifest_dirs=manifests) for p in files}
@@ -394,12 +421,46 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False, sh
     shard_paths = set(shard_paths) if shard_paths is not None else None
     blob_cache = {}
 
+    selected_mode = shard_paths is not None
+    selection = None
+    if selected_mode and budget is not None:
+        # Deterministic metadata-only pre-read selection (disclosed in `budget_selected`):
+        # the path-sorted analysable files of the selected shard, first `budget` of them.
+        # Basis: path order only — size is unknown without reading a blob (the tree
+        # listing itself must not read every body), and priority is metadata-light by
+        # design (impact/linkage/uncertainty) but only known after analysis. Files
+        # beyond the cap are never read and are marked deferred (`budget_exhausted`).
+        def _analysable(path):
+            mode, oid, size = entries[path]
+            name = PurePosixPath(path)
+            return (
+                mode in {"100644", "100755"}
+                and (name.suffix in {".py", ".pyi"} or name.suffix in _TS_JS_EXTS
+                     or (polyglot and name.suffix in POLYGLOT_SUFFIXES))
+                and path in shard_paths
+            )
+
+        selection = set(sorted(p for p in files if _analysable(p))[:budget])
+
     def _read_blob(path):
         # One counted, cached read per blob: the index pass and the analyser pass share it.
-        if path not in blob_cache:
-            if read_counter is not None:
-                read_counter(path)
-            blob_cache[path] = run_git(root, ["cat-file", "blob", entries[path][1]], check=True).stdout
+        # In the selected-shard mode with a budget this is the only reader, so the budget
+        # caps actual tracked blob reads across all languages.
+        if path in blob_cache:
+            return blob_cache[path]
+        known_size = entries[path][2]
+        if selected_mode and budget is not None and len(blob_cache) >= budget:
+            raise LcbError(
+                f"Selected-shard budget overrun while reading {path}", EXIT_INTERNAL, code="shard_read_overrun"
+            )
+        if read_counter is not None:
+            read_counter(path)
+        blob_cache[path] = run_git(root, ["cat-file", "blob", entries[path][1]], check=True).stdout
+        if known_size is None and len(blob_cache[path]) > MAX_SOURCE_BYTES:
+            del blob_cache[path]
+            raise LcbError(
+                f"{path} exceeds the source size limit", EXIT_CLI_ERROR, code="invalid_review_path"
+            )
         return blob_cache[path]
 
     blob_reads = 0
@@ -420,12 +481,17 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False, sh
             for path, (mode, oid, size) in sorted(entries.items())
             if mode in {"100644", "100755"}
             and PurePosixPath(path).suffix in POLYGLOT_SUFFIXES
-            and size <= MAX_SOURCE_BYTES
+            and (size is None or size <= MAX_SOURCE_BYTES)
             and (shard_paths is None or path in shard_paths)
         ]
         n_candidates = len(candidates)
         overrun = bool(budget is not None and n_candidates > budget)
-        if overrun:
+        if selected_mode and budget is not None:
+            # The selected-shard total budget already caps reads across languages:
+            # the polyglot candidates are exactly the shard's selected set.
+            selected = set(selection)
+            overrun = bool(candidates and not set(candidates) <= selection)
+        elif overrun:
             # Deterministic selected-file scope: commit-order (path-sorted) prefix of
             # the polyglot candidates, independent of priority (which the budget
             # bounds only for inspection order).
@@ -434,12 +500,14 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False, sh
             selected = set(candidates)
         blobs = {path: blob for path in candidates if path in selected and "\ufffd" not in (blob := _read_blob(path))}
         blob_reads += len(blobs)
-        index = PolyglotIndex(selected, blobs)
+        index = PolyglotIndex(selected if selection is None else set(blobs), blobs)
         for path, blob in sorted(blobs.items()):
             index.collect(path, blob)
         index.finalize()
     areas, edges, analysable = {}, [], set()
-    # Static pass over the whole snapshot, whatever the budget: priority must not depend on it.
+    # Static pass over the whole snapshot (whole-snapshot modes): priority must not
+    # depend on the budget. In the selected-shard budget mode the pre-read selection
+    # below is the read scope, and this pass only inventories deferred files.
     for path in sorted(files):
         mode, oid, size = entries[path]
         name = PurePosixPath(path)
@@ -470,13 +538,18 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False, sh
             and not (polyglot and name.suffix in POLYGLOT_SUFFIXES)
         ):
             area.update(status="boundary", reason="no_source_analyzer")
-        elif size > MAX_SOURCE_BYTES:
+        elif size is not None and size > MAX_SOURCE_BYTES:
             area.update(status="boundary", reason="source_size_limit")
         elif shard_paths is not None and path not in shard_paths:
             # Selected-out shard file: inventoried from tree metadata only, never read.
             # This takes precedence over the polyglot scope: a file of another shard is
             # skipped by the shard selection, not by the budget, and carries no evidence.
             area.update(status="deferred", reason="shard_selection", evidence=[])
+        elif selection is not None and path not in selection:
+            # In the selected-shard budget mode the pre-read selection above is the
+            # only scope: files of this shard beyond the budget are deferred unread
+            # (bounded-incomplete), inventoried from tree metadata alone.
+            area.update(status="deferred", reason="budget_exhausted", evidence=[])
         elif polyglot and name.suffix in POLYGLOT_SUFFIXES and index is not None and path not in index.files:
             # Selected out of the budget-bounded polyglot scope: read order, not priority.
             area.update(status="boundary", reason="polyglot_unbudgeted")
@@ -520,10 +593,14 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False, sh
     # the shard selection, not by the budget.
     inspected, remaining, shard_excluded = 0, [], []
     for area in ordered:
-        if area["path"] not in analysable:
-            continue
         if area["status"] == "deferred" and area["reason"] == "shard_selection":
             shard_excluded.append(area["path"])
+            continue
+        if area["status"] == "deferred" and area["reason"] == "budget_exhausted":
+            # Selected-shard budget mode: the pre-read selection already deferred it.
+            remaining.append(area["path"])
+            continue
+        if area["path"] not in analysable:
             continue
         if budget is None or inspected < budget:
             inspected += 1

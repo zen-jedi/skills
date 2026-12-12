@@ -338,13 +338,16 @@ def test_shard_selection_with_polyglot_and_budget_bounds_reads_to_their_intersec
     out = _start(repo, "--shard-size", "2", "--shard", "1", "--polyglot", "--budget", "1")
     selected = set(out["shards"]["selected"]["paths"])
     assert selected == {"f1.go", "f2.go"}
-    # exactly one polyglot blob read, and it stays inside the selected shard
+    # exactly one blob read TOTAL across languages (the selected-shard budget), and
+    # it stays inside the selected shard
     assert out["blob_reads"] == ["f1.go"]
     assert out["blob_reads"] == sorted(p for p in out["blob_reads"] if p in selected)
-    assert out["polyglot_pending"] == ["f2.go"]
+    # f2.go was skipped by the total budget, not by a polyglot-only scope: it is
+    # deferred unread (bounded-incomplete) rather than mislabelled polyglot-unbudgeted
+    assert out["polyglot_pending"] == []
     unbudgeted = next(a for a in out["areas"] if a["path"] == "f2.go")
-    assert unbudgeted["status"] == "boundary" and unbudgeted["reason"] == "polyglot_unbudgeted"
-    assert any(e["kind"] == "unresolved_import" for e in unbudgeted["evidence"])
+    assert unbudgeted["status"] == "deferred" and unbudgeted["reason"] == "budget_exhausted"
+    assert unbudgeted["evidence"] == []
     # every other-shard file is shard_selection deferred with no evidence or consumers
     excluded = {a["path"] for a in out["areas"] if a.get("reason") == "shard_selection"}
     assert excluded == {"f0.go", "f3.go", "e.py"}
@@ -354,3 +357,71 @@ def test_shard_selection_with_polyglot_and_budget_bounds_reads_to_their_intersec
     # no edge or evidence survives for any path outside the selected shard
     assert all(edge["path"] in selected for edge in out["edges"])
     assert ("f1.go", 3, "f1.go::F1") in {(e["path"], e["line"], e["target"]) for e in out["edges"]}
+
+
+# --- selected-shard total read budget: actual tracked source blob reads, all languages ---
+
+
+def test_selected_shard_budget_caps_total_reads_across_languages(tmp_path: Path) -> None:
+    # Positive regression: `--budget B` in the selected-shard mode grants at most B
+    # actual tracked *source* blob reads TOTAL across languages, Python included.
+    # Before the fix the static pass read every analysable file of the shard
+    # (50 reads for budget 17 on the frozen 500-file fixture) and the tree listing
+    # itself opened every tracked blob through `ls-tree -l`.
+    files = {f"s/f{i:02}.py": f"def f{i}():\n    pass\n" for i in range(10)}
+    files["s/a.go"] = "package s\n\nfunc G() int { return 1 }\n"
+    repo = _repo(tmp_path, files)
+    for budget in (0, 1, 3, 11):
+        out = _start(repo, "--shard-size", "11", "--shard", "0", "--polyglot", "--budget", str(budget))
+        sel = set(out["shards"]["selected"]["paths"])
+        reads = set(out["blob_reads"])
+        assert len(reads) == min(budget, len(sel)), (budget, out["blob_reads"])
+        assert reads <= sel  # no duplicate reads, none outside the shard
+        assert out["inspected"] == len(reads)
+        # omitted files are disclosed as deferred, never claimed inspected
+        deferred = {a["path"] for a in out["areas"] if a.get("reason") == "budget_exhausted"}
+        assert deferred == sel - reads  # every non-read shard analysable file disclosed
+        assert set(out["shards"]["budget_selected"]) == reads
+        assert set(out["shards"]["budget_deferred"]) == deferred
+
+
+def test_selected_shard_budget_selection_basis_is_disclosed_and_deterministic(tmp_path: Path) -> None:
+    # The pre-read selection is metadata-only and deterministic: the path-sorted
+    # prefix of the shard's analysable files (the basis `budget_selected` discloses).
+    files = {f"s/f{i:02}.py": f"def f{i}():\n    pass\n" for i in range(5)}
+    repo = _repo(tmp_path, files)
+    a = _start(repo, "--shard-size", "5", "--shard", "0", "--budget", "2")
+    b = _start(repo, "--shard-size", "5", "--shard", "0", "--budget", "2")
+    assert a == b
+    assert a["shards"]["budget_selected"] == ["s/f00.py", "s/f01.py"]  # path-sorted prefix
+    assert a["shards"]["budget_deferred"] == ["s/f02.py", "s/f03.py", "s/f04.py"]
+    for area in a["areas"]:
+        if area["path"] in a["shards"]["budget_deferred"]:
+            assert area["status"] == "deferred" and area["evidence"] == []
+    # without a budget the whole shard is still read (selection only applies to budgets)
+    full = _start(repo, "--shard-size", "5", "--shard", "0")
+    assert set(full["blob_reads"]) == {"s/f00.py", "s/f01.py", "s/f02.py", "s/f03.py", "s/f04.py"}
+    assert full["inspected"] == 5 and full["remaining"] == []
+
+
+def test_selected_shard_budget_never_reads_unselected_bodies(tmp_path: Path) -> None:
+    # Negative regression: with a Python-heavy shard and budget 1, exactly one source
+    # blob body is read; no unselected shard file, no other-shard file and no
+    # non-analysable file is ever fetched (the map's blob_reads is the counted
+    # instrument, cross-checkable externally against git object opens).
+    files = {f"s/f{i:02}.py": f"def f{i}():\n    pass\n" for i in range(6)}
+    files["other/g.py"] = "package other\n\nfunc H() int { return 2 }\n"
+    repo = _repo(tmp_path, files)
+    out = _start(repo, "--shard-size", "5", "--shard", "1", "--polyglot", "--budget", "1")
+    # path-sorted inventory: [other/g.py, s/f00..f05.py]; shard 1 = s/f04.py, s/f05.py
+    sel = set(out["shards"]["selected"]["paths"])
+    assert sel == {"s/f04.py", "s/f05.py"}
+    assert out["blob_reads"] == ["s/f04.py"]  # one read total, a Python file
+    assert out["inspected"] == 1
+    assert out["remaining"] == ["s/f05.py"]  # disclosed bounded-incomplete omission
+    excluded = {a["path"] for a in out["areas"] if a.get("reason") == "shard_selection"}
+    assert excluded == {"other/g.py", "s/f00.py", "s/f01.py", "s/f02.py", "s/f03.py"}
+    # nothing read outside the counted instrument: every deferred area has no evidence
+    for area in out["areas"]:
+        if area["path"] != "s/f01.py" and area["status"] == "deferred":
+            assert area["evidence"] == []
