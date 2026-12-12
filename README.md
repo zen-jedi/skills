@@ -205,6 +205,11 @@ On Linux the adapter runs under the system Python in a fresh Bubblewrap namespac
 
 `project` commands verify the installation's checker bytes against `observer-pins.json` committed in the authority's `project-approvals/` repository. Upgrading or reinstalling the installation from a release that changed a pinned checker file, or added one to the pinned set, therefore turns a green signed project into exit 5 `infrastructure_error` with reason `observer_pin_mismatch` until the owner re-reviews the changed files and commits fresh pin digests to the authority (the fail-closed pin design of `docs/specs/phase-9.md`, not a regression). Phase 11 changed the pinned `git_ops.py`, `project_cli.py`, `project_seed.py`, `project.py`, `release.py` and `schemas/project_spec.schema.json`, and grew the pin set with `alignment.py` and `schemas/alignment_review.schema.json`; see [SUPPORT.md](SUPPORT.md) for the full list.
 
+### Deployment qualification (F6, read-only)
+
+`python3 scripts/lcb.py deploy-qualify [--repo PATH] [--pretty]` is an operator-invoked, read-only probe of the three deployment zones (controller install, approval authority, workspace). It reports kernel-observed ownership and effective-account writability plus the installed trusted-verifier pin digests, with an explicit per-zone state from `verified | same_account | cannot_inspect` and an honest overall verdict (`qualified | unisolated | incomplete`) — isolation is never inferred from path strings or a self-declared UID, and a same-account deployment never shows green. It provisions nothing; see [`docs/deploy-qualification.md`](docs/deploy-qualification.md) for the operational prerequisites for a real multi-account private deployment and the evidence CI must record.
+
+
 ## System Verification
 
 ```bash
