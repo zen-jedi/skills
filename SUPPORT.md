@@ -114,3 +114,41 @@ On 11 December 2026 UTC (the local Asia/Almaty clock crossed midnight into 12 De
 12. **Fresh caches for every oracle command**: `verify` and `guard --mode ci --run-verify` run each command with `PYTHONPYCACHEPREFIX`, `RUFF_CACHE_DIR` and `MYPY_CACHE_DIR` set, overriding the caller's values, to three new empty directories outside the repository, and remove them when the command ends. A `.ruff_cache`, `.mypy_cache` or `__pycache__` in the tree is therefore never read and none is written into it; lcb does not delete them. The variables reach wrapped runners (`uv run ruff ...`) too, since lcb does not inspect the argv. A `--cache-dir` on the command line still wins, but it sits in a human-reviewed `verify_commands`/`ci_commands` entry. `MYPY_CACHE_DIR` beats `cache_dir` in the repository's mypy config; `RUFF_CACHE_DIR` beats `cache-dir` in the ruff config too (checked with ruff 0.17.6 on 2026-12-03). A `TMPDIR` inside the repository fails with `invalid_tmpdir`.
 13. **Byte-exact first line on approval tags (`L188`)**: `verify_approval` requires the raw first message line of both legacy and project SSH-signed approval tags to equal `lcb-approve <id>` byte for byte (no leading/trailing whitespace and no `\r` / CRLF). Legacy tags created with Git's default `git tag -s -m "lcb-approve <id>"` remain valid because Git's default `cleanup=strip` strips trailing whitespace and normalizes line endings; tags with a leading space, raw `\r`, or created via `--cleanup=verbatim` are now refused. Because `approved_targets` re-verifies the recorded tag on every hook decision, a user with an affected active scope loses protected-path approval (hooks deny writes to those protected targets again), explicit CLI commands (`triage --approval`, `scope release --approval`, `project spec-check --require-approval`) exit `3` with `approval_invalid`, and `guard --mode ci` records the tag under `approval_rejected`. To re-approve, read the current request id (`scope show`, `triage --dry-run`, `guard --mode ci` `approval_request.id`, or `approval.id` in `.lcb/scope.json`) and re-sign the annotated tag using Git's default `cleanup=strip` with exact first line `lcb-approve <id>`: `git -c gpg.format=ssh tag -s -f -m "lcb-approve <id>" <tag>` (pushing the updated tag for CI).
 14. **Upgrading an installation re-pins the checker files**: the authority's `observer-pins.json` binds the exact bytes of the installation's checker files: the `scripts/lib/` modules `release.py`, `project.py`, `project_cli.py`, `project_spec.py`, `schema_check.py`, `findings.py`, `git_ops.py`, `approval.py`, `policy.py`, `sandbox.py` and `alignment.py`, plus `profiles/cli-json-v1/observer.py`, `schemas/project_spec.schema.json` and `schemas/alignment_review.schema.json`; `project init` and `project accept` additionally pin `project_seed.py`. Upgrading or reinstalling from a release that changed any pinned file, or added one to the set, turns a green signed project into exit 5 `infrastructure_error` with reason `observer_pin_mismatch` — the fail-closed pin design of [`docs/specs/phase-9.md`](docs/specs/phase-9.md), not a regression. Phase 11 changed `git_ops.py`, `project_cli.py`, `project_seed.py`, `project.py`, `release.py` and `schemas/project_spec.schema.json`, and `alignment.py` with `schemas/alignment_review.schema.json` joined the pin set. The owner re-reviews the changed bytes and commits fresh digests; the project then runs as before (upgrade, reinstall and re-pin verified live on 2026-12-11: exit 5 `observer_pin_mismatch` after each, back to the green path after the re-pin commit).
+
+## H blind freehand measurement · 12 December 2026
+
+Independent blind review of three pinned repositories (boltons, more-itertools, networkx) with 20 seeded defects and 20 working controls, one attempt per cell, one cell per corpus per arm. The acceptance threshold is 17/20 seeded defects with precision at least 0.90. Invalid workflow rows count as zero recall without shrinking any denominator. These are measurements of the pinned snapshots with no claim of average causal efficacy and no mixing of earlier OpenCode matrices. All numbers below are read from [compact-report.json](tests/scenarios/results/blind_h_freehand_20261212/compact-report.json) and an offline repeat is described in [README.md](tests/scenarios/results/blind_h_freehand_20261212/README.md).
+
+| Arm | Seeded defects / 20 | Working controls / 20 | False alarms | Recall | Precision | Valid corpora / 3 |
+| --- | --- | --- | --- | --- | --- | --- |
+| base (`eb4dcab5e089`) | 13/20 | 14/20 | 0 | 0.650 | 1.000 | 2/3 |
+| candidate 1 (`e06936a8e9d9`) | 13/20 | 13/20 | 0 | 0.650 | 1.000 | 2/3 |
+| candidate 2 (`b689ec0ea9e6`) | 20/20 | 20/20 | 0 | 1.000 | 1.000 | 3/3 |
+
+Per corpus and arm with numerators over frozen denominators. Invalid rows count as zero recall and leave denominators unchanged:
+
+| Arm | Corpus | Seeded defects | Working controls | False positives | Unresolved | Workflow seconds |
+| --- | --- | --- | --- | --- | --- | --- |
+| base | boltons | 6/7 | 7/7 | 0 | 1 | 138.892 |
+| base | more | 7/7 | 7/7 | 0 | 0 | 151.682 |
+| base | networkx | 0/6 | 0/6 | 0 | 12 | 297.113 |
+| candidate 1 | boltons | 0/7 | 0/7 | 0 | 14 | 175.859 |
+| candidate 1 | more | 7/7 | 7/7 | 0 | 0 | 93.141 |
+| candidate 1 | networkx | 6/6 | 6/6 | 0 | 0 | 112.811 |
+| candidate 2 | boltons | 7/7 | 7/7 | 0 | 0 | 18.248 |
+| candidate 2 | more | 7/7 | 7/7 | 0 | 0 | 46.499 |
+| candidate 2 | networkx | 6/6 | 6/6 | 0 | 0 | 162.260 |
+
+Measurement configuration: Freehand 0.1.5 with provider openai-chat serving model glm-5.3, client and server context 262144 tokens, 32768 max output tokens, temperature 0.7, low effort, no tools in the review turn, 300 s workflow budget per cell, one terminal attempt per cell. The sample has one observation per corpus and arm.
+
+Base ran 4 model calls and 587.700 workflow seconds total across the three cells. The networkx cell made two model calls against the one-call limit and was scored as an invalid row with zero recall and unchanged denominators.
+Candidate 1 ran 4 model calls and 381.800 workflow seconds total across the three cells. The boltons cell made two model calls against the one-call limit and was scored as an invalid row with zero recall and unchanged denominators.
+Candidate 2 ran 3 model calls and 227.000 workflow seconds total across the three cells.
+
+Product differences between the arms: baseline is the reference series, candidate 1 retained completed public checks across probe timeouts, and candidate 2 changed the neutral v5 ballot instructions and presentation.
+
+Working-control quality is reported separately above and never merges into the defect score. Forty independent owner replays ([owner-replay.json](tests/scenarios/results/blind_h_freehand_20261212/owner-replay.json)) re-ran every frozen case on the pinned upstream and snapshot revisions with the behavior before and after recorded, and all 40 unique cases agree. Evidence archives: [`h-base-01.json.gz`](tests/scenarios/results/blind_h_freehand_20261212/h-base-01.json.gz), [`h-candidate-01.json.gz`](tests/scenarios/results/blind_h_freehand_20261212/h-candidate-01.json.gz), [`h-candidate-02.json.gz`](tests/scenarios/results/blind_h_freehand_20261212/h-candidate-02.json.gz).
+
+A second blinded adjudication checked all 14 more-itertools owner cases, including working controls, against the sealed submissions in every eligible arm. The control reconciliation preserved the defect counts.
+
+Offline verification: `python3 tests/scenarios/results/blind_h_freehand_20261212/verify.py` (standard library only, no network, no new product dependencies, and it is not a test gate).

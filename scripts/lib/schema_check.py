@@ -16,6 +16,10 @@ KEYWORDS = frozenset({
     "items", "prefixItems", "allOf", "anyOf", "not", "if", "then", "else",
 })
 MAX_DEPTH = 64
+# Containers the run journal wraps around an OpenCode reply's data at its deepest published position: the
+# reply's fields sit in the attempt itself, the fifth container of the completed record (root, `completed`,
+# the task, `attempts`, the attempt); the active claim is one shallower.
+JOURNAL_WRAP_DEPTH = 4
 DEPTH_ERROR = f"nests arrays and objects more than {MAX_DEPTH} deep"
 _TYPES = {"object", "array", "string", "null", "boolean", "number", "integer"}
 _REF = re.compile(r"#/\$defs/([^/~]+)")
@@ -269,13 +273,15 @@ def _object(pairs: list) -> dict:
     return result
 
 
-def load_json(data: bytes) -> Any:
-    """Decode one portable checkpoint, bounding depth before Python enters its recursive decoder."""
+def load_json(data: bytes, *, initial_depth: int = 0) -> Any:
+    """Decode one portable checkpoint, bounding depth before Python enters its recursive decoder.
+    `initial_depth` is the number of containers the caller will wrap this document in (the journal's positions
+    around an OpenCode reply's data), so a document nested too deeply for that position is refused the same way."""
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError(f"is not UTF-8 text (byte {exc.start})") from None
-    depth = 0
+    depth = initial_depth
     quoted = False
     skip = -1
     for match in _STRUCTURE.finditer(text):

@@ -82,7 +82,7 @@ from .sandbox import (
     set_hint_root,
 )
 from .scope_rules import commands_match as _commands_match  # noqa: F401  (goldfish imports it from here)
-from .scope_rules import executed_test_files, oracle_problem, verify_report_args
+from .scope_rules import executed_test_files, oracle_problem, resolve_audit_base, verify_report_args
 from .scope_rules import validate_scope as _validate_scope
 from .shell_guard import (
     _NEXT_LCB_STATE,
@@ -109,6 +109,7 @@ from .triage import (
     tamper_next_step,
     write_scope,
 )
+from .wave_caps import ci_wave_caps as _ci_wave_caps
 from .weakened_tests import audit_change
 
 _WRITE_TOOLS = frozenset(
@@ -321,11 +322,79 @@ def _collect_working_changes(root: Path) -> set[str]:
     return staged | unstaged | untracked
 
 
+# Files `setuptools`' `egg_info` command writes into a `<name>.egg-info/` directory next to the package
+# (root or `src/` layout), per its `egg_info.writers` list. An install step (`pip install -e .`) leaves
+# them untracked and unignored, so the no-scope CI cap would count build leftovers as the change.
+_EGG_INFO_FILES = frozenset(
+    {
+        "PKG-INFO",
+        "SOURCES.txt",
+        "dependency_links.txt",
+        "eager_resources.txt",
+        "entry_points.txt",
+        "namespace_packages.txt",
+        "requires.txt",
+        "top_level.txt",
+        "zip-safe",
+        "not-zip-safe",
+    }
+)
+
+
+def _untracked_egg_info(root: Path, untracked: set[str]) -> set[str]:
+    """Untracked files that lie directly inside a named `<package>.egg-info/` directory.
+
+    A generated directory qualifies only when git lists its `PKG-INFO` untracked too, as a regular file
+    (setuptools writes that in every `egg_info` run; a symlink is not an accepted marker); each sibling
+    file must be one of `egg_info.writers`' conventional names and a regular file, and the directory's
+    name must be a real, nonempty prefix before `.egg-info` (`.egg-info` alone is not a package name).
+    Tracked or staged paths never match (only git's untracked list is read; files committed, staged or
+    unstaged under an identically named path stay counted by the caller, which subtracts them before
+    exempting). A nested path such as `<pkg>.egg-info/sub/x` does not match either. The caller passes
+    the untracked set it already read, so no extra `ls-files` runs; the checks are bounded by that set
+    and group paths by their full directory (`src/x.egg-info` and `x.egg-info` are different
+    directories).
+    """
+    by_dir: dict[str, set[str]] = {}
+    for rel in untracked:
+        parts = rel.split("/")
+        if len(parts) < 2:  # a file at the repository root lies in no `.egg-info` directory
+            continue
+        *dirs, dirname, name = parts
+        if not dirs and dirname == ".lcb":
+            continue
+        prefix = dirname[: -len(".egg-info")] if dirname.endswith(".egg-info") else ""
+        if not prefix:
+            continue
+        by_dir.setdefault("/".join([*dirs, dirname]), set()).add(name)
+    generated: set[str] = set()
+    for directory, names in by_dir.items():
+        if "PKG-INFO" not in names or not names <= _EGG_INFO_FILES:
+            continue
+        marker = root / directory / "PKG-INFO"
+        try:
+            if not stat.S_ISREG(marker.lstat().st_mode):
+                continue
+        except OSError:
+            continue
+        for name in names:
+            try:
+                info = (root / directory / name).lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                generated.add(f"{directory}/{name}")
+    return generated
+
+
 def _collect_diff_changes(root: Path, ref_spec: str | None) -> set[str]:
     if not ref_spec:
         return set()
-    if ".." in ref_spec and "..." not in ref_spec:
-        left, right = ref_spec.split("..", 1)
+    if ".." in ref_spec:
+        # A range as given: `A..B` or `A...B`; both sides must name commits (the guard resolves the
+        # audit base itself, so an ambiguous range never silently reads as no change there).
+        sep = "..." if "..." in ref_spec else ".."
+        left, _, right = ref_spec.partition(sep)
         if not left or not right:
             return set()
         if _resolve_commit_sha(root, left) is None or _resolve_commit_sha(root, right) is None:
@@ -859,9 +928,12 @@ def _evaluate_guard(
     scope = active
     effective_base_ref = base_ref_override if base_ref_override is not None else str(scope["base_ref"])
     locked_base_ref = scope.get("locked_tests_base_ref") or effective_base_ref
+    # An immutable basis for the audit (ranges keep their antecedent; a legacy unborn `HEAD` scope pins
+    # its initial-work baseline), so a resolvable history never silently loses its test audit.
+    diff_spec, audit_base = resolve_audit_base(root, effective_base_ref, explicit=base_ref_override is not None)
 
     working_changed = _collect_working_changes(root)
-    committed_changed = _collect_diff_changes(root, effective_base_ref)
+    committed_changed = _collect_diff_changes(root, diff_spec)
     changed_files = sorted(working_changed | committed_changed)
 
     locked_committed_changed = _collect_diff_changes(root, str(locked_base_ref) if locked_base_ref else None)
@@ -937,9 +1009,8 @@ def _evaluate_guard(
             )
 
     # CI runs the same audit against its own base in `_evaluate_ci_policy`, where an approval can waive it.
-    audit_base = _resolve_commit_sha(root, str(effective_base_ref)) if effective_base_ref and mode != "ci" else None
     audit = None
-    if audit_base is not None:
+    if audit_base is not None and mode != "ci":
         # Each mode vouches for what it hands on: a commit takes the index, a push takes HEAD, the rest the tree.
         snapshot = {"pre-commit": "index", "pre-push": "head"}.get(mode, "working_tree")
         audit = audit_change(
@@ -1016,16 +1087,31 @@ def _evaluate_ci_without_scope(
     receipt_file: Path,
 ) -> tuple[dict[str, Any], int]:
     """Fallback CI mode when no .lcb/scope.json exists: enforce <=10 non-test file cap."""
-    working_changed = _collect_working_changes(root)
+    staged = _git_nul_paths(root, ["diff", "--cached", "--no-renames", "--name-only", "-z"])
+    unstaged = _git_nul_paths(root, ["diff", "--no-renames", "--name-only", "-z"])
+    untracked = _git_nul_paths(root, ["ls-files", "--others", "--exclude-standard", "-z"],
+                              skip_tool_caches=True)
+    # An install step can leave generated setuptools metadata (`<pkg>.egg-info/`) untracked and
+    # unignored; CI does not count it toward the cap (docs/FOLLOWUPS.md, P0.U7 re-review D). The raw
+    # lists (`changed_files`, `nontest_files`) keep it: it is still in the report and in the tree hash.
+    # The untracked set is read once here and reused, instead of a second `ls-files`.
+    generated = _untracked_egg_info(root, untracked)
     ref_to_diff = base_ref_override
     if ref_to_diff is None and _resolve_commit_sha(root, "HEAD~1") is not None:
         ref_to_diff = "HEAD~1"
     committed_changed = _collect_diff_changes(root, ref_to_diff)
-    changed_files = sorted(working_changed | committed_changed)
+    changed_files = sorted(staged | unstaged | untracked | committed_changed)
+    # Only pure working-tree leftovers are exempt. A committed, staged or unstaged change to a path
+    # that is untracked-exempt right now still counts toward the cap: staging `git rm --cached` also
+    # leaves the path untracked, and a real edit of a file inside the directory is a change, so all
+    # tracked-change lists (committed, staged, unstaged) are subtracted before exempting.
+    exempt = generated - committed_changed - staged - unstaged
+    cap_working = (staged | unstaged | untracked) - exempt
 
     test_files = [p for p in changed_files if is_test_path(p)]
     nontest_files = [p for p in changed_files if not is_test_path(p)]
-    violations, waves = _ci_wave_caps(root, ref_to_diff, nontest_files, working_changed)
+    capped_nontest = [p for p in nontest_files if p not in exempt]
+    violations, waves = _ci_wave_caps(root, ref_to_diff, capped_nontest, cap_working)
     tree_hash = compute_tree_hash(root, exclude_lcb=True)
     ok = len(violations) == 0
     return (
@@ -1048,147 +1134,6 @@ def _evaluate_ci_without_scope(
         EXIT_OK if ok else EXIT_POLICY_FAIL,
     )
 
-
-_WAVE_TOKEN = re.compile(r"[0-9a-f]{32}")  # run.schema.json `$defs/token`: what `uuid.uuid4().hex` gives
-_WAVE_REFUSALS = {
-    "merge_commit": "a merge commit",
-    "several_trailers": "more than one LCB-Wave trailer",
-    "token_format": "the token is not 32 lowercase hex digits",
-}
-
-
-class _WaveHistoryUnreadable(Exception):
-    def __init__(self, what: str, stderr: str, commit: str | None) -> None:
-        super().__init__(what)
-        self.what, self.stderr, self.commit = what, stderr, commit
-
-
-def _wave_group(token: str | None, commit: str | None, paths: set[str]) -> dict[str, Any]:
-    return {"token": token, "commit": commit, "nontest_count": len(paths), "nontest_files": sorted(paths)}
-
-
-def _wave_history(
-    root: Path, ref: str | None, nontest: set[str]
-) -> tuple[list[tuple[str, list[str], list[str]]], dict[str, set[str]]]:
-    """`(commits, touched)`: each commit in `ref..HEAD` (range order) with its parents and `LCB-Wave` values, and
-    for each commit with at most one parent the non-test files of `nontest` its own diff names."""
-    base = _resolve_commit_sha(root, ref) if ref and ".." not in ref else None
-    cur = head_sha(root)
-    commits: list[tuple[str, list[str], list[str]]] = []
-    touched: dict[str, set[str]] = {}
-    if not (base and cur):
-        return commits, touched
-    fmt = "--format=%H %P%x1f%(trailers:key=LCB-Wave,valueonly,unfold)"
-    log = run_git(root, ["log", "-z", "--no-show-signature", "--reverse", "--topo-order", fmt, f"{base}..{cur}"])
-    if log.returncode != 0:
-        raise _WaveHistoryUnreadable(f"the commits after {ref}", log.stderr, None)
-    for record in filter(None, log.stdout.split("\0")):
-        ids, _, values = record.partition("\x1f")
-        sha, *parents = ids.split()
-        # One line per trailer: "" is no trailer, "\n" is one empty value.
-        commits.append((sha, parents, values.removesuffix("\n").split("\n") if values else []))
-        if len(parents) <= 1:
-            args = ["-c", "core.quotePath=false", "diff-tree", "--no-commit-id", "-r", "--root", "--no-renames",
-                    "--name-only", "-z", sha]
-            res = run_git(root, args)
-            if res.returncode != 0:
-                raise _WaveHistoryUnreadable(f"the diff of commit {sha}", res.stderr, sha)
-            touched[sha] = {_normalize_rel(p) for p in res.stdout.split("\0") if p} & nontest
-    return commits, touched
-
-
-def _wave_cap_violations(waves: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    violations: list[dict[str, Any]] = []
-    for group in waves:
-        if group["nontest_count"] <= 10:
-            continue
-        if group["token"] is not None:
-            violations.append({
-                "code": "nontest_file_cap_exceeded",
-                "message": f"LCB-Wave {group['token']} (commit {group['commit']}) modified {group['nontest_count']} "
-                "non-test files, exceeding cap 10",
-                "path": None,
-                "wave": group["token"],
-                "commit": group["commit"],
-            })
-        else:
-            where = " outside LCB waves" if len(waves) > 1 else ""
-            violations.append({
-                "code": "nontest_file_cap_exceeded",
-                "message": f"Modified {group['nontest_count']} non-test files{where}, exceeding cap 10",
-                "path": None,
-            })
-    return violations
-
-
-def _ci_wave_caps(
-    root: Path, ref: str | None, nontest_files: list[str], working_changed: set[str]
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Cap each wave commit in `ref..HEAD` at 10 non-test files, and everything else together at 10.
-
-    A wave is a commit with at most one parent and exactly one well-formed `LCB-Wave` token that no other commit
-    in the range carries (lcb makes one commit per claim; the first wave of an unborn run is a root commit).
-    Each path of the final change counts in every group whose commits name it; a path no such commit names
-    and every uncommitted change count in the shared group, so no path escapes every cap. A history lcb
-    cannot read is refused, and the whole change then gets one cap, as before waves.
-    """
-    nontest = set(nontest_files)
-    try:
-        commits, touched = _wave_history(root, ref, nontest)
-    except _WaveHistoryUnreadable as exc:
-        waves = [_wave_group(None, None, nontest)]
-        unreadable = {
-            "code": "wave_history_unreadable",
-            "message": f"Cannot read {exc.what} ({exc.stderr.strip() or 'git failed'}), so lcb cannot attribute "
-            "files to waves; the whole change gets one cap of 10",
-            "path": None,
-            "commit": exc.commit,
-        }
-        return [unreadable, *_wave_cap_violations(waves)], waves
-    violations: list[dict[str, Any]] = []
-    by_token: dict[str, list[str]] = {}  # every commit that yields exactly one well-formed token, merges included
-    refused: set[str] = set()
-    for sha, parents, tokens in commits:
-        well_formed = len(tokens) == 1 and _WAVE_TOKEN.fullmatch(tokens[0]) is not None
-        if well_formed:
-            by_token.setdefault(tokens[0], []).append(sha)
-        reason = None
-        if len(parents) > 1 and tokens:
-            reason = "merge_commit"
-        elif len(tokens) > 1:
-            reason = "several_trailers"
-        elif tokens and not well_formed:
-            reason = "token_format"
-        if reason is not None:
-            refused.add(sha)
-            violations.append({
-                "code": "invalid_wave_trailer",
-                "message": f"Commit {sha} has an LCB-Wave trailer lcb does not write ({_WAVE_REFUSALS[reason]}); "
-                "its files count with the commits without a trailer",
-                "path": None,
-                "commit": sha,
-                "reason": reason,
-            })
-    wave_of: dict[str, str] = {}
-    for tok, shas in by_token.items():
-        if len(shas) == 1:
-            if shas[0] not in refused:
-                wave_of[shas[0]] = tok
-            continue
-        violations.append({
-            "code": "wave_token_reused",
-            "message": f"LCB-Wave {tok} is on {len(shas)} commits, and lcb writes each token on one commit; their "
-            "files count with the commits without a trailer",
-            "path": None,
-            "wave": tok,
-            "commits": shas,
-        })
-    waves = [_wave_group(wave_of[sha], sha, touched[sha]) for sha, _p, _t in commits if sha in wave_of]
-    shared = nontest - set().union(*touched.values())
-    shared |= nontest & working_changed
-    shared |= set().union(*(paths for sha, paths in touched.items() if sha not in wave_of))
-    waves.append(_wave_group(None, None, shared))
-    return violations + _wave_cap_violations(waves), waves
 
 
 def _safe_home() -> Path | None:
@@ -1477,7 +1422,10 @@ def _hook_existing_nontest(root: Path, scope: dict[str, Any] | None, base_ref_ov
     if scope is None:
         return set()
     effective_base = base_ref_override if base_ref_override is not None else str(scope["base_ref"])
-    changed = _collect_working_changes(root) | _collect_diff_changes(root, effective_base)
+    changed = (
+        _collect_working_changes(root)
+        | _collect_diff_changes(root, resolve_audit_base(root, effective_base, explicit=base_ref_override is not None)[0])
+    )
     return {p for p in changed if not is_test_path(p)}
 
 

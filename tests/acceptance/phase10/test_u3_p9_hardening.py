@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -254,12 +255,15 @@ def test_schema_check_comment_edit_preserves_older_baseline_acceptance(
     # Add a benign comment inside schema_check.load_json and re-pin (simulating a reviewed checker upgrade).
     sc_path = u3_owner.install / "scripts/lib/schema_check.py"
     text = sc_path.read_text(encoding="utf-8")
-    updated = text.replace(
-        "def load_json(data: bytes) -> Any:\n",
-        "def load_json(data: bytes) -> Any:\n    # Reviewed Phase 10 comment inside load_json.\n",
-        1,
-    )
-    assert updated != text
+    # Insert a genuine Python comment just before the first statement of `load_json` (inside the function,
+    # after its docstring) without depending on exact signature or documentation text, so any innocuous edit
+    # to either still yields a real comment, not a docstring or string change.
+    module = ast.parse(text)
+    function = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "load_json")
+    lines = text.splitlines(keepends=True)
+    insert_at = function.body[0].lineno - 1  # 0-based index of the first statement, docstring included
+    updated = "".join(lines[:insert_at] + ["    # Reviewed Phase 10 comment inside load_json.\n"] + lines[insert_at:])
+    assert updated != text and ast.dump(module) == ast.dump(ast.parse(updated))
     sc_path.write_text(updated, encoding="utf-8")
     u3_owner.pin()
     _commit(u3_owner.authority, "Provision reviewed schema_check comment edit")

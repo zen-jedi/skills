@@ -86,10 +86,15 @@ def _probe(source, path, timeout, local, test=None, boundary=False):
             "timeout": timeout,
             "deadline": time.monotonic() + timeout,
         },
+        stream_events=True,
     )
     if "error" in result:
         return {"error": result["error"]}
     output = result["output"]
+    if result.get("timed_out"):
+        # Every record flushed before the deadline is a finished observation; the
+        # interruption itself stays visible as a gap, never as a silent partial result.
+        output = dict(output, gaps=[*output["gaps"], {"reason": "timeout"}])
     if not isinstance(output, dict):
         return {"error": "invalid_probe_output"}
     if isinstance(output.get("error"), str):

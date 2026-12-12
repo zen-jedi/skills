@@ -1,0 +1,192 @@
+{
+  "tool": "h_evidence.py compact",
+  "attempts_per_cell": 1,
+  "arms": {
+    "h-base-01": {
+      "measured_commit": "eb4dcab5e0893908f8f9071320562c06a5d79bc2",
+      "cli_sha256": "3ebf9316d769144a161b55e0f5713281590d38776e00f74f2a6d30ae6da5b65d",
+      "n_cells": 3,
+      "attempts_per_cell": 1,
+      "blind": {
+        "seeded_defects": 13,
+        "false_alarms_on_controls": 0,
+        "good_controls": 14,
+        "resolved": 27,
+        "additional": {
+          "out_of_set_guarded": 8,
+          "duplicate": 9,
+          "other_true_defect": 3
+        },
+        "recall": 0.65,
+        "precision": 1.0
+      },
+      "per_corpus": {
+        "boltons": {
+          "seeded_defects_found": 6,
+          "seeded_defects_total": 7,
+          "good_controls": 7,
+          "controls_total": 7,
+          "false_positives": 0,
+          "unresolved": 1
+        },
+        "more": {
+          "seeded_defects_found": 7,
+          "seeded_defects_total": 7,
+          "good_controls": 7,
+          "controls_total": 7,
+          "false_positives": 0,
+          "unresolved": 0
+        },
+        "networkx": {
+          "seeded_defects_found": 0,
+          "seeded_defects_total": 6,
+          "good_controls": 0,
+          "controls_total": 6,
+          "false_positives": 0,
+          "unresolved": 12
+        }
+      },
+      "timings_seconds": {
+        "workflow_total": 587.7,
+        "workflow_median": 151.7,
+        "assessment_total": 0.0
+      },
+      "call_counts": {
+        "model_calls": 4,
+        "tool_calls": 0,
+        "input_tokens": 5167,
+        "output_tokens": 59556
+      },
+      "decisions_sha256": "757e0a8179255d57d8fb3215f3c89e54c4e507dea8bf0e372ad28b5928ea9945",
+      "row_categories": {
+        "blind-boltons-0-candidate": "incomplete_or_incorrect_review",
+        "blind-more-0-candidate": "pass",
+        "blind-networkx-0-candidate": "model_calls:2"
+      }
+    },
+    "h-candidate-01": {
+      "measured_commit": "e06936a8e9d917c036ff2c2dea7678b82910156e",
+      "cli_sha256": "3ebf9316d769144a161b55e0f5713281590d38776e00f74f2a6d30ae6da5b65d",
+      "n_cells": 3,
+      "attempts_per_cell": 1,
+      "blind": {
+        "seeded_defects": 13,
+        "false_alarms_on_controls": 0,
+        "good_controls": 13,
+        "resolved": 26,
+        "additional": {
+          "other_true_defect": 3,
+          "duplicate": 5,
+          "out_of_set_guarded": 9
+        },
+        "recall": 0.65,
+        "precision": 1.0
+      },
+      "per_corpus": {
+        "boltons": {
+          "seeded_defects_found": 0,
+          "seeded_defects_total": 7,
+          "good_controls": 0,
+          "controls_total": 7,
+          "false_positives": 0,
+          "unresolved": 14
+        },
+        "more": {
+          "seeded_defects_found": 7,
+          "seeded_defects_total": 7,
+          "good_controls": 7,
+          "controls_total": 7,
+          "false_positives": 0,
+          "unresolved": 0
+        },
+        "networkx": {
+          "seeded_defects_found": 6,
+          "seeded_defects_total": 6,
+          "good_controls": 6,
+          "controls_total": 6,
+          "false_positives": 0,
+          "unresolved": 0
+        }
+      },
+      "timings_seconds": {
+        "workflow_total": 381.8,
+        "workflow_median": 112.8,
+        "assessment_total": 0.0
+      },
+      "call_counts": {
+        "model_calls": 4,
+        "tool_calls": 0,
+        "input_tokens": 5555,
+        "output_tokens": 59077
+      },
+      "decisions_sha256": "fe82a1c48e9d0b2af2ee869544351a8129c26aeabe45c2954a112dd074daa569",
+      "row_categories": {
+        "blind-boltons-0-candidate": "model_calls:2",
+        "blind-more-0-candidate": "pass",
+        "blind-networkx-0-candidate": "pass"
+      }
+    },
+    "h-candidate-02": {
+      "measured_commit": "b689ec0ea9e6d7c5fb55ba532c3645968f2424a1",
+      "cli_sha256": "3ebf9316d769144a161b55e0f5713281590d38776e00f74f2a6d30ae6da5b65d",
+      "n_cells": 3,
+      "attempts_per_cell": 1,
+      "blind": {
+        "seeded_defects": 20,
+        "false_alarms_on_controls": 0,
+        "good_controls": 20,
+        "resolved": 40,
+        "additional": {
+          "out_of_set_guarded": 10,
+          "duplicate": 11,
+          "other_true_defect": 3
+        },
+        "recall": 1.0,
+        "precision": 1.0
+      },
+      "per_corpus": {
+        "boltons": {
+          "seeded_defects_found": 7,
+          "seeded_defects_total": 7,
+          "good_controls": 7,
+          "controls_total": 7,
+          "false_positives": 0,
+          "unresolved": 0
+        },
+        "more": {
+          "seeded_defects_found": 7,
+          "seeded_defects_total": 7,
+          "good_controls": 7,
+          "controls_total": 7,
+          "false_positives": 0,
+          "unresolved": 0
+        },
+        "networkx": {
+          "seeded_defects_found": 6,
+          "seeded_defects_total": 6,
+          "good_controls": 6,
+          "controls_total": 6,
+          "false_positives": 0,
+          "unresolved": 0
+        }
+      },
+      "timings_seconds": {
+        "workflow_total": 227.0,
+        "workflow_median": 46.5,
+        "assessment_total": 0.0
+      },
+      "call_counts": {
+        "model_calls": 3,
+        "tool_calls": 0,
+        "input_tokens": 5482,
+        "output_tokens": 21242
+      },
+      "decisions_sha256": "b4d166f42b7cdd441d22663fd6284ac75c428900de28309445d771336f9889e5",
+      "row_categories": {
+        "blind-boltons-0-candidate": "pass",
+        "blind-more-0-candidate": "pass",
+        "blind-networkx-0-candidate": "pass"
+      }
+    }
+  }
+}

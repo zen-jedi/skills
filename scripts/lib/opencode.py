@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import schema_check
 from .git_ops import EXIT_POLICY_FAIL, LcbError
 
 MODEL = {"id": "glm-5.3", "providerID": "vllm"}
@@ -36,6 +37,13 @@ class HostError(Exception):
         super().__init__(reason)
         self.transient = transient
         self.error = error
+
+
+def _depth_refusal() -> str:
+    """The portable explanation for a reply no checkpoint could save, shared by the reader's decoder and the
+    observer's encoder so a too-deep reply is refused the same typed way at either boundary."""
+    return (f"The OpenCode reply {schema_check.DEPTH_ERROR}, so the run journal cannot save it; "
+            "lcb neither saves nor verifies it.")
 
 
 class OpenCode:
@@ -70,6 +78,10 @@ class OpenCode:
             raise HostError(type(exc).__name__, transient=True) from exc
         except (ValueError, TypeError, KeyError) as exc:
             raise HostError("invalid_opencode_response") from exc
+        except RecursionError as exc:
+            # A reply too deep for this interpreter's own decoder is the same depth problem the observer
+            # refuses when encoding it, so it gets the same portable typed refusal, not an escaping crash.
+            raise HostError("invalid_opencode_response", error=_depth_refusal()) from exc
         finally:
             conn.close()
 
@@ -136,12 +148,25 @@ class OpenCode:
                 raise HostError("opencode_empty_reply")
             status = "answered"
             data = {"text": text, "reply_id": reply["id"], "tokens": reply.get("tokens")}
-        # Validate the journal fields together, including strings nested in tokens or an error.
+        # Validate the journal fields together, including strings nested in tokens or an error: the reply
+        # must be UTF-8 text and fit the portable limits of every checkpoint (`schema_check.load_json`, the
+        # reader `run._save` reads its own bytes back through), or no journal could ever hold it. The journal
+        # wraps the reply's fields in containers, so the reply's own depth is not the checkpoint's: they are
+        # decoded once with `initial_depth` at the deepest position lcb publishes them at (`JOURNAL_WRAP_DEPTH`,
+        # the completed attempt), which refuses exactly what no checkpoint could hold.
         try:
-            json.dumps(data, ensure_ascii=False).encode("utf-8")
+            encoded = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        except RecursionError as exc:
+            raise HostError("invalid_opencode_response", error=_depth_refusal()) from exc
         except UnicodeEncodeError as exc:
             point = ord(exc.object[exc.start])
             detail = (f"The OpenCode reply contains a lone surrogate (U+{point:04X}), so it is not UTF-8 text; "
+                      "lcb neither saves nor verifies it.")
+            raise HostError("invalid_opencode_response", error=detail) from exc
+        try:
+            schema_check.load_json(encoded, initial_depth=schema_check.JOURNAL_WRAP_DEPTH)
+        except ValueError as exc:
+            detail = (f"The OpenCode reply {exc}, so the run journal cannot save it; "
                       "lcb neither saves nor verifies it.")
             raise HostError("invalid_opencode_response", error=detail) from exc
         return status, data

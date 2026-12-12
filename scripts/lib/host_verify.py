@@ -1,7 +1,11 @@
 """`run resume`'s own verification (P8.U2): the Bubblewrap namespace a verifier runs in, and lcb's own
 `review check`, whose published result is re-read and then replayed privately in a namespace (P10.U6).
 `guard.run_verification` calls `prepare_isolated` and `replay_review_check`; the receipt is built there as for
-`verify`."""
+`verify`.
+
+The driven budget (TD-28) supervises the whole second verification — preparation, the replay and the command
+— as one trusted child (`driven_host_verification` + `_driven_child`): nothing inside it is changed, only its
+process boundary is bounded, so a wedged verifier can no longer hold the coordinator lock forever."""
 
 from __future__ import annotations
 
@@ -21,8 +25,18 @@ from contextlib import contextmanager, redirect_stdout, suppress
 from pathlib import Path
 from typing import Any
 
+from . import verify_budget
 from .ci_guard import _PYTEST_ENV_OVERRIDES
-from .git_ops import EXIT_MISSING_BINARY, EXIT_POLICY_FAIL, LcbError, git_dirs, json_emit, system_binary
+from .git_ops import (
+    EXIT_INTERNAL,
+    EXIT_MISSING_BINARY,
+    EXIT_POLICY_FAIL,
+    EXIT_STOP_FOR_HUMAN,
+    LcbError,
+    git_dirs,
+    json_emit,
+    system_binary,
+)
 
 # `run resume`'s own verification (P8.U2) runs in a Bubblewrap namespace that sees nothing of the host by default:
 # these system trees and /etc entries, the checkout, its git dirs and the verifier's own Python installation, all
@@ -405,3 +419,99 @@ def prepare_isolated(root: Path, cmd: list[str], run_argv: list[str], run_env: d
     env = _allowed_env(run_env, TMPDIR=_NS_TMP, HOME=_NS_TMP, **_NS_CACHES)
     extra = ((_LCB_ROOT, _LCB_ROOT),) if own is not None else ()  # `review start`: lcb's tree
     return _host_namespace(root, [str(executable), *run_argv[1:]], env, extra), {**launch, "env": {}}, None
+
+
+# --- TD-28: the driven second verification, supervised as one trusted child -------------------------------------
+
+
+def _driven_child() -> int:
+    """The private child half of `driven_host_verification` (never a registered subcommand).
+
+    Reads one JSON request ({"cmd": [...], "reply": str | null, "allow_tree_mutation": bool}) on stdin, runs
+    exactly `guard.run_verification` with `isolated=True` (preparation, the `review check` replay and the
+    command, unchanged), and writes one JSON envelope on stdout: {"receipt": ..., "empty_oracle": bool} on
+    success, or the typed {"lcb_error": <exc.to_dict()>} of the first refusal. The exit code is 0 in both
+    cases (the envelope carries the outcome); anything else is a crash of the child itself.
+    """
+    from . import guard
+
+    request = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+    # Exactly the host verification `run resume` runs: nothing is written to the worktree, so the
+    # `.lcb/verify_receipt.json` hint is left exactly as it was (only `verify` writes a receipt).
+    receipt, empty_oracle = guard.run_verification(
+        Path(request["root"]), list(request["cmd"]), reply=request["reply"],
+        allow_tree_mutation=bool(request["allow_tree_mutation"]), isolated=True,
+    )
+    json_emit({"receipt": receipt, "empty_oracle": empty_oracle})
+    return 0
+
+
+def _child_main() -> int:
+    """`_driven_child` wrapped so every refusal is the typed envelope, not a crash."""
+    try:
+        return _driven_child()
+    except LcbError as exc:
+        json_emit({"lcb_error": exc.to_dict()})
+        return 0
+    except Exception as exc:  # the child crashed; the supervisor reports it as its own infrastructure error
+        json_emit({"lcb_error": {"ok": False, "error": str(exc), "code": "internal_error",
+                                 "exit_code": 5}})
+        return 0
+
+
+def timeout_diagnostic(cmd: list[str], output_tail: str, budget: float) -> dict[str, Any]:
+    """The attempt diagnostic for a second verification that hit its budget (TD-28). Not a verify receipt and
+    never written as one: `passed` is false, `timed_out` is true, and no exit code, tree hash or test count is
+    invented — the verification was cut, not judged."""
+    return {"cmd": list(cmd), "passed": False, "timed_out": True, "verify_budget_seconds": budget,
+            "output_tail": output_tail[-4000:]}
+
+
+def driven_host_verification(root: Path, cmd_list: list[str], *, reply: str | None,
+                             allow_tree_mutation: bool, budget: float) -> dict[str, Any]:
+    """`guard.run_verification(root, cmd, reply=..., isolated=True)` under a positive finite `budget` (TD-28).
+
+    The whole trusted second verification — `prepare_isolated`, the `review check` replay and the command
+    itself — runs unchanged inside one child of this process, reusing the exact code `run resume` already
+    trusts; only its process boundary is bounded. The request and the envelope travel on the child's
+    stdin/stdout through `verify_budget.run_bounded` (temporary files: no pipe can block). The child never
+    writes `.lcb/verify_receipt.json` (the isolated host path never did), so any receipt already on disk from
+    the wave check's own `verify` run remains as it was: a timeout can neither replace it nor trust it.
+
+    Returns the receipt dict, or raises `LcbError` with the child's own typed error. A timeout raises
+    `LcbError` code `verification_timeout`: it is an attempt diagnostic, never a passing receipt, so nothing
+    integrates and no stale receipt is trusted."""
+    argv = [sys.executable, "-I", "-B",
+            str(Path(__file__).resolve().parents[1] / "host_verify_child.py")]
+    request = json.dumps({"root": str(root), "cmd": list(cmd_list), "reply": reply,
+                          "allow_tree_mutation": allow_tree_mutation})
+    code, out, _err, hit = verify_budget.run_bounded(argv, budget, cwd=root,
+                                                     input_bytes=request.encode("utf-8"))
+    if hit:
+        raise LcbError(
+            "lcb's own verification of this wave ran longer than the coordinator's --verify-seconds budget "
+            f"({budget} s) and was stopped; nothing was integrated and no receipt was written. Next: raise "
+            "--verify-seconds for a slow verifier and repeat `run drive --id`.",
+            EXIT_STOP_FOR_HUMAN, code="verification_timeout",
+            details={"timeout": timeout_diagnostic(cmd_list, out, budget)},
+        )
+    if code != 0:
+        raise LcbError(
+            f"lcb's own verification child exited {code} without an answer; nothing was integrated.",
+            EXIT_INTERNAL, code="internal_error",
+        )
+    try:
+        envelope = json.loads(out)
+    except (ValueError, RecursionError):
+        envelope = None
+    if not isinstance(envelope, dict):
+        raise LcbError(
+            "lcb's own verification child produced no readable answer; nothing was integrated.",
+            EXIT_INTERNAL, code="internal_error",
+        )
+    if "lcb_error" in envelope:
+        failure = envelope["lcb_error"]
+        raise LcbError(failure.get("error", "verification failed"),
+                       int(failure.get("exit_code", EXIT_POLICY_FAIL)), code=failure.get("code", "verify_failed"),
+                       details=failure.get("details") if failure.get("details") is not None else {})
+    return envelope["receipt"]

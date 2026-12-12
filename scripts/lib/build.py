@@ -13,7 +13,7 @@ import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import findings, opencode, project, release, run
+from . import findings, opencode, project, release, run, verify_budget
 from .git_ops import EXIT_CLI_ERROR, LcbError, compute_tree_hash, crash_point, git_dirs, head_sha, run_git
 from .sandbox import require_safe_git_config, set_hint_root
 
@@ -329,6 +329,7 @@ def _build_or_resume(args):
         or not opencode.valid_server(args.server)
         or not 1 <= args.max_attempts <= 20
         or not 1 <= args.wait_seconds <= 86400
+        or not verify_budget.valid_budget(getattr(args, "verify_seconds", None))
     ):
         raise LcbError(
             "Invalid build ID, local OpenCode server or attempt limit.", EXIT_CLI_ERROR, code="invalid_build"
@@ -357,6 +358,9 @@ def register_build(actions):
     command.add_argument("--server", required=True, help="Loopback OpenCode 2.4 API URL")
     command.add_argument("--max-attempts", default=3, type=int)
     command.add_argument("--wait-seconds", type=int, default=300)
+    command.add_argument("--verify-seconds", type=float, default=verify_budget.DEFAULT_VERIFY_SECONDS,
+                         help="Positive finite budget in seconds for each verification this coordinator runs "
+                              "itself")
     command.add_argument("--brief", type=Path)
     command.add_argument("--id", default="default")
     command.set_defaults(func=_build)

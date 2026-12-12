@@ -447,35 +447,59 @@ def _review_drive(tmp_path: Path, tokens: str) -> tuple[Path, int, dict[str, Any
     return repo, rc, out
 
 
-def test_a_drive_stops_before_it_publishes_a_checkpoint_it_could_not_read(tmp_path: Path) -> None:
-    """OpenCode answers with `1e400` in `tokens`. `run drive` stops with `unsavable_run_state` instead of publishing
-    `Infinity`; the journal keeps the last checkpoint it published, and the next `run status` reads it."""
+def test_a_drive_blocks_an_unsavable_reply_where_it_is_read_and_stays_recoverable(tmp_path: Path) -> None:
+    """OpenCode answers with `1e400` in `tokens`. `run drive` refuses the reply where it is read (a blocked attempt
+    with `invalid_opencode_response` and an `error` naming Infinity), saves that checkpoint, publishes nothing from
+    the defective reply, and the next `run status` reads the saved journal and stays stopped."""
     from lib import schema_check
 
-    repo, rc, out = _review_drive(tmp_path, '{"input": 1e400}')
-    assert (rc, out["code"]) == (3, "unsavable_run_state"), out
-    assert out["details"] == {"reader_code": INVALID, "pointer": "", "keyword": None}, out
-    assert out["error"] == ("lcb would save a run checkpoint that it would refuse to read (invalid_run_state): "
-                            "state.json holds Infinity, which is not JSON; it saved nothing. Next: stop and report "
-                            "this as an lcb defect.")
+    host = h.FakeOpenCode()
+    _reply_tokens(host, '{"input": 1e400}')
+    with host.running():
+        repo = h.make_repo(tmp_path, with_policy=h.review_policy())
+        rc, out = h.lcb(repo, "run", "start", "--plan",
+                        str(h.review_plan(tmp_path / "review.json", host.url)))
+        assert rc == 0 and out["event"] == "started", out
+        rc, out = h.drive(repo, "--wait-seconds", "20")
+        assert host.options["prompt_posts"] == 1, "the prompt reached the host"
+    assert (rc, out.get("code")) == (4, None), out
+    assert out["ok"] is False and out["status"] == "waiting_for_input", out
+    assert out["reason"] == out["next"]["reason"] == out["run"]["stop_reason"] == "invalid_opencode_response", out
+    assert out["next"]["action"] == "stop" and out["next"]["task"] == "only", out
+    attempt = out["run"]["claim"]["attempts"][-1]
+    assert attempt["status"] == "blocked" and attempt["reason"] == "invalid_opencode_response", attempt
+    assert attempt["error"] == ("The OpenCode reply holds Infinity, which is not JSON, so the run journal cannot "
+                                "save it; lcb neither saves nor verifies it."), attempt
+    assert "tokens" not in attempt and "text" not in attempt and "reply_id" not in attempt, attempt
+    assert out["run"]["completed"] == {} and out["run"]["integrated_sha"] == out["run"]["base_sha"], out
     for sha in _checkpoints(repo):
         data = _git_bytes(repo, "show", f"{sha}:state.json")
-        assert b"Infinity" not in data, sha
+        # Every checkpoint is one strict portable JSON document: no `Infinity` number token can survive in one,
+        # so nothing from the defective reply is saved; the word appears only in the blocked attempt's `error`.
         jsonschema.validate(schema_check.load_json(data), _schema())
+    journal = h.rev(repo, h.JOURNAL)
+    state = json.loads(h.git(repo, "show", f"{journal}:state.json").stdout)
+    assert state == out["run"], "the journal holds exactly what the drive printed"
     rc, out = h.lcb(repo, "run", "status")
-    assert rc in (0, 4) and "code" not in out, out
-    assert out["next"]["action"] == "dispatch" and out["run"]["claim"]["attempts"][-1]["status"] == "pending", out
-    assert "tokens" not in out["run"]["claim"]["attempts"][-1], out
+    assert rc == 4 and "code" not in out, out
+    assert out["next"]["action"] == "stop" and out["reason"] == "invalid_opencode_response", out
+    assert out["run"]["claim"]["attempts"][-1]["status"] == "blocked", out
+    assert h.rev(repo, h.JOURNAL) == journal, "a stopped run is not written again"
 
 
 # In a review drive the reply's `tokens` sit 5 levels down in the claim (root, `claim`, `attempts`, the attempt,
-# `tokens`), and 6 once the task is completed (root, `completed`, `only`, `attempts`, the attempt, `tokens`).
-@pytest.mark.parametrize(("levels", "kept"), [(58, True), (60, False)], ids=["64 levels", "65 levels"])
-def test_a_drive_saves_64_levels_and_both_int64_ends_and_stops_at_65(tmp_path: Path, levels: int,
-                                                                    kept: bool) -> None:
-    """The fake OpenCode's `tokens` hold nested arrays and the two ends of the signed 64-bit range. With 64 levels
-    at the deepest checkpoint the drive is accepted and every checkpoint reads back with the values as sent; with 65
-    at the first save after the reply it stops with `unsavable_run_state` and publishes nothing deeper than 64."""
+# `tokens`) and 6 once the task is completed (root, `completed`, `only`, `attempts`, the attempt, `tokens`), so a
+# reply of at most 64 minus 6 = 58 nesting levels inside `tokens` fits every published position and one deeper
+# fits none: the completed record is the limit lcb refuses at observation, before verification (TD-13 revision).
+@pytest.mark.parametrize(("levels", "kept"), [(57, True), (58, True), (59, False)], ids=["63 levels", "64 levels",
+                                                                                        "65 levels"])
+def test_a_drive_saves_64_levels_and_both_int64_ends_and_refuses_65_at_observation(
+        tmp_path: Path, levels: int, kept: bool) -> None:
+    """The fake OpenCode's `tokens` hold nested arrays and the two ends of the signed 64-bit range. When the deepest
+    published position (the completed attempt, 64 levels with the reply) fits, the drive is accepted and every
+    checkpoint reads back with the values as sent; one level deeper lcb refuses the reply where it is read: a
+    blocked attempt with `invalid_opencode_response` naming the depth, nothing saved or verified from it, and the
+    next `run status`/`run drive` stays stopped without asking the host again."""
     from lib import schema_check
 
     tokens = {"meta": _nested(levels), "low": -(2**63), "high": 2**63 - 1}
@@ -484,17 +508,53 @@ def test_a_drive_saves_64_levels_and_both_int64_ends_and_stops_at_65(tmp_path: P
               for sha in _checkpoints(repo)]
     if kept:
         assert rc == 0 and out["status"] == "accepted", out
-        assert max(depths) == 64, depths
+        assert max(depths) <= 64, depths
         assert _state(repo)["completed"]["only"]["attempts"][-1]["tokens"] == tokens
         _replay(repo)
         return
-    assert (rc, out["code"]) == (3, "unsavable_run_state"), out
-    assert out["details"] == {"reader_code": INVALID, "pointer": "", "keyword": None}, out
-    assert out["error"].startswith("lcb would save a run checkpoint that it would refuse to read (invalid_run_state): "
-                                   "state.json nests arrays and objects more than 64 deep; it saved nothing."), out
+    assert (rc, out.get("code")) == (4, None), out
+    assert out["ok"] is False and out["status"] == "waiting_for_input", out
+    assert out["reason"] == out["next"]["reason"] == out["run"]["stop_reason"] == "invalid_opencode_response", out
+    assert out["next"]["action"] == "stop" and out["next"]["task"] == "only", out
+    attempt = out["run"]["claim"]["attempts"][-1]
+    assert attempt["status"] == "blocked" and attempt["reason"] == "invalid_opencode_response", attempt
+    assert attempt["error"] == ("The OpenCode reply nests arrays and objects more than 64 deep, so the run journal "
+                                "cannot save it; lcb neither saves nor verifies it."), attempt
+    assert "tokens" not in attempt and "text" not in attempt and "reply_id" not in attempt, attempt
+    assert out["run"]["completed"] == {} and out["run"]["integrated_sha"] == out["run"]["base_sha"], out
     assert max(depths) <= 64, depths
+    for sha in _checkpoints(repo):
+        data = _git_bytes(repo, "show", f"{sha}:state.json")
+        jsonschema.validate(schema_check.load_json(data), _schema())
+    journal = h.rev(repo, h.JOURNAL)
+    state = json.loads(h.git(repo, "show", f"{journal}:state.json").stdout)
+    assert state == out["run"], "the journal holds exactly what the drive printed"
     rc, out = h.lcb(repo, "run", "status")
-    assert rc in (0, 4) and "code" not in out and out["next"]["action"] == "dispatch", out
+    assert rc == 4 and "code" not in out, out
+    assert out["next"]["action"] == "stop" and out["reason"] == "invalid_opencode_response", out
+    assert out["run"]["claim"]["attempts"][-1]["status"] == "blocked", out
+    assert h.rev(repo, h.JOURNAL) == journal, "a stopped run is not written again"
+
+
+# A reply deep enough for the active claim (root, `claim`, `attempts`, the attempt: 64 levels) but not for the
+# completed record (65) is refused at observation too: the deepest position lcb will publish decides.
+def test_a_reply_that_fits_the_active_claim_but_not_the_completed_record_is_refused(tmp_path: Path) -> None:
+    """`tokens` nested 59 levels sit at 64 in the active claim and 65 once completed; `run drive` refuses the reply
+    where it is read (blocked, `invalid_opencode_response`, the depth problem), publishes nothing from it, and the
+    journal stays readable and stopped."""
+    from lib import schema_check
+
+    tokens = {"meta": _nested(59)}
+    repo, rc, out = _review_drive(tmp_path, json.dumps(tokens))
+    assert (rc, out.get("code")) == (4, None), out
+    assert out["reason"] == "invalid_opencode_response" and out["next"]["action"] == "stop", out
+    attempt = out["run"]["claim"]["attempts"][-1]
+    assert attempt["status"] == "blocked" and "tokens" not in attempt, attempt
+    assert attempt["error"].startswith("The OpenCode reply nests arrays and objects more than 64 deep"), attempt
+    for sha in _checkpoints(repo):
+        assert _depth(schema_check.load_json(_git_bytes(repo, "show", f"{sha}:state.json"))) <= 64, sha
+    rc, out = h.lcb(repo, "run", "status")
+    assert rc == 4 and "code" not in out and out["next"]["action"] == "stop", out
 
 
 @pytest.mark.parametrize("depth", [64, 65])

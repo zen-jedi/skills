@@ -64,6 +64,53 @@ def tree_signature() -> str:
 
 SIGNATURE = ""
 
+_RUFF_PIN = re.compile(r"ruff\s*==\s*(\S+)")
+_PIN_MSG = "requirements-dev.txt must pin exactly one exact ruff version (ruff==X.Y.Z)."
+
+
+def _ruff_pin() -> str | None:
+    """The exact `ruff==` pin from requirements-dev.txt; None only when the file is absent."""
+    try:
+        text = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None  # pre-P0.U1 tree: no requirements-dev.txt, any PATH ruff was accepted
+    except (OSError, UnicodeError) as exc:
+        # The file exists (an unreadable permissions problem, a directory in its place, invalid UTF-8), so
+        # this is not the historical tree: fail closed instead of silently linting with an unknown tool.
+        block("requirements-dev.txt exists but cannot be read as UTF-8 text.",
+              f"{exc}. Fix its permissions or restore it with `git checkout HEAD -- requirements-dev.txt`.")
+    pins: list[str] = []
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line.startswith("ruff"):
+            continue
+        m = _RUFF_PIN.fullmatch(line)
+        if m is None:
+            block(_PIN_MSG, f"Offending line: {line}")
+        pins.append(m.group(1))
+    if len(pins) != 1:
+        block(_PIN_MSG, f"Found {len(pins)} ruff pins.")
+    return pins[0]
+
+
+def _resolve_ruff() -> str:
+    """One ruff path: the repo venv's own when present, else PATH; verified against the pin."""
+    venv = ROOT / ".venv" / "bin" / "ruff"
+    ruff = str(venv) if venv.is_file() else shutil.which("ruff")
+    if ruff is None:
+        block("ruff not found. Install dev deps (requirements-dev.txt, or pytest jsonschema pyyaml ruff before P0.U1).")
+    pin = _ruff_pin()
+    if pin is None:
+        return ruff
+    try:
+        res = run([ruff, "--version"])
+    except OSError as exc:  # non-executable or otherwise unusable
+        block(f"ruff at {ruff} cannot be executed.", str(exc))
+    if res.returncode != 0 or res.stdout.split()[:2] != ["ruff", pin]:
+        block(f"ruff at {ruff} is not the ruff=={pin} pinned in requirements-dev.txt.",
+              (res.stdout + res.stderr).strip() + f"\nExpected `ruff {pin}`; install dev deps from requirements-dev.txt")
+    return ruff
+
 
 def block(title: str, detail: str = "") -> None:
     print(f"STOP HOOK: {title}", file=sys.stderr)
@@ -126,9 +173,7 @@ def main() -> None:
             "\n".join(changed + untracked),
         )
 
-    ruff = shutil.which("ruff")
-    if ruff is None:
-        block("ruff not found. Install dev deps (requirements-dev.txt, or pytest jsonschema pyyaml ruff before P0.U1).")
+    ruff = _resolve_ruff()
     res = run([ruff, "check", "scripts", "tests"])
     if res.returncode != 0:
         block("ruff check scripts tests failed.", res.stdout + res.stderr)

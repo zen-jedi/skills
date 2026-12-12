@@ -19,6 +19,7 @@ from lib.scope_rules import (
     is_locked_non_python_test,
     locked_files,
     oracle_problem,
+    resolve_audit_base,
     validate_scope,
 )
 
@@ -765,3 +766,135 @@ def test_guard_refuses_a_receipt_whose_arguments_only_join_to_verification_cmd(t
         codes = {v.get("code") for v in out.get("violations", [])}
         assert guard.returncode == rc, (scope_cmd, out)
         assert ("stale_or_missing_verify_receipt" in codes) is (rc == 3), (scope_cmd, out)
+
+
+# --- resolve_audit_base (TD24): the immutable baseline every guard mode shares -------------------------
+
+
+def _commit(repo: Path, message: str, files: dict[str, str]) -> str:
+    from conftest import git_run
+
+    for rel, text in files.items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    git_run(repo, "add", "-A")
+    git_run(repo, "commit", "-m", message)
+    return git_run(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+def _repo_with_history(tmp_path: Path) -> tuple[Path, str, str]:
+    """A repo whose scope-stored `base_ref` is the literal `HEAD` written before the first commit, plus a
+    later commit: the legacy scope's baseline must pin to the unique root, not follow HEAD."""
+    repo = init_git_repo(tmp_path / "repo", initial_commit=False)
+    gd = repo / ".git" / "lcb"
+    gd.mkdir(parents=True)
+    (gd / "scope.json").write_text(json.dumps(_scope()), encoding="utf-8")
+    root = _commit(repo, "initial", {"src/app.py": "x = 1\n", "tests/test_a.py": "def test_a():\n    assert 1\n"})
+    later = _commit(repo, "later", {"src/other.py": "y = 2\n"})
+    return repo, root, later
+
+
+def test_audit_base_pins_a_scope_stored_head_to_the_unique_root(tmp_path: Path) -> None:
+    repo, root, later = _repo_with_history(tmp_path)
+    diff_spec, audit = resolve_audit_base(repo, "HEAD")
+    assert audit == root and audit != later, (audit, root, later)
+    assert diff_spec == f"{root}..HEAD"
+
+
+def test_audit_base_an_explicit_head_override_resolves_the_current_head(tmp_path: Path) -> None:
+    repo, _root, later = _repo_with_history(tmp_path)
+    diff_spec, audit = resolve_audit_base(repo, "HEAD", explicit=True)
+    assert audit == later
+    assert diff_spec == f"{later}..HEAD"
+
+
+def test_audit_base_of_an_unborn_repository_has_no_baseline(tmp_path: Path) -> None:
+    repo = init_git_repo(tmp_path / "repo", initial_commit=False)
+    assert resolve_audit_base(repo, "HEAD") == ("", None)
+    assert resolve_audit_base(repo, "HEAD", explicit=True) == ("", None)
+    assert resolve_audit_base(repo, None) == ("", None)
+
+
+def test_audit_base_refuses_a_scope_head_with_several_roots(tmp_path: Path) -> None:
+    # Two roots joined by a merge (like a repo that pulled unrelated history): HEAD reaches both.
+    repo = init_git_repo(tmp_path / "repo", initial_commit=False)
+    first = _commit(repo, "first", {"a.txt": "a\n"})
+    git_run(repo, "checkout", "-q", "--orphan", "other")
+    (repo / "b.txt").write_text("b\n", encoding="utf-8")
+    git_run(repo, "rm", "-q", "--cached", "a.txt")
+    (repo / "a.txt").unlink()
+    git_run(repo, "add", "-A")
+    git_run(repo, "commit", "-m", "second root")
+    git_run(repo, "merge", "-q", "--no-edit", "--allow-unrelated-histories", first)
+    assert len(git_run(repo, "rev-list", "--max-parents=0", "HEAD").stdout.split()) == 2
+    with pytest.raises(LcbError) as caught:
+        resolve_audit_base(repo, "HEAD")
+    assert (caught.value.exit_code, caught.value.code) == (EXIT_CLI_ERROR, "invalid_base_ref")
+    # An explicit `--base-ref HEAD` still names a commit: it never reads as the unborn legacy form.
+    assert resolve_audit_base(repo, "HEAD", explicit=True)[1] is not None
+    assert first
+
+
+def test_audit_base_resolves_a_plain_ref_and_refuses_an_unresolvable_one(tmp_path: Path) -> None:
+    repo, root, _later = _repo_with_history(tmp_path)
+    diff_spec, audit = resolve_audit_base(repo, root)
+    assert (diff_spec, audit) == (f"{root}..HEAD", root)
+    with pytest.raises(LcbError) as caught:
+        resolve_audit_base(repo, "does-not-exist")
+    assert (caught.value.exit_code, caught.value.code) == (EXIT_CLI_ERROR, "invalid_base_ref")
+
+
+def test_audit_base_keeps_the_antecedent_of_a_two_dot_range(tmp_path: Path) -> None:
+    repo, root, later = _repo_with_history(tmp_path)
+    diff_spec, audit = resolve_audit_base(repo, f"{root}..{later}")
+    assert diff_spec == f"{root}..{later}" and audit == root
+
+
+def test_audit_base_of_a_three_dot_range_is_the_unique_merge_base(tmp_path: Path) -> None:
+    repo, root, _later = _repo_with_history(tmp_path)
+    git_run(repo, "checkout", "-q", "-b", "side", root)
+    side = _commit(repo, "side", {"src/side.py": "s = 1\n"})
+    git_run(repo, "checkout", "-q", "main")
+    diff_spec, audit = resolve_audit_base(repo, f"{side}...main")
+    assert audit == root and diff_spec == f"{side}...main"
+
+
+def test_audit_base_refuses_a_three_dot_range_with_several_merge_bases(tmp_path: Path) -> None:
+    # A criss-cross: each merge commit is a common ancestor of the other, so `merge-base --all` names two.
+    repo = init_git_repo(tmp_path / "repo", initial_commit=False)
+    base = _commit(repo, "base", {"f.txt": "b\n"})
+    git_run(repo, "checkout", "-q", "-b", "l1")
+    left = _commit(repo, "l1", {"l1.txt": "1\n"})
+    git_run(repo, "checkout", "-q", "main")
+    git_run(repo, "checkout", "-q", "-b", "l2")
+    right = _commit(repo, "l2", {"l2.txt": "2\n"})
+    git_run(repo, "merge", "-q", "--no-edit", left)
+    m1 = git_run(repo, "rev-parse", "HEAD").stdout.strip()
+    git_run(repo, "checkout", "-q", right)
+    git_run(repo, "merge", "-q", "--no-edit", base)
+    git_run(repo, "merge", "-q", "--no-edit", left)
+    m2 = git_run(repo, "rev-parse", "HEAD").stdout.strip()
+    git_run(repo, "checkout", "-q", m1)
+    git_run(repo, "merge", "-q", "--no-edit", right)
+    m1 = git_run(repo, "rev-parse", "HEAD").stdout.strip()
+    bases = git_run(repo, "merge-base", "--all", m1, m2).stdout.split()
+    assert len(bases) == 2, bases  # the fixture really is ambiguous
+    with pytest.raises(LcbError) as caught:
+        resolve_audit_base(repo, f"{m1}...{m2}")
+    assert (caught.value.exit_code, caught.value.code) == (EXIT_CLI_ERROR, "invalid_base_ref")
+    assert caught.value.details["merge_bases"] == bases
+
+
+def test_audit_base_refuses_unrelated_and_malformed_ranges(tmp_path: Path) -> None:
+    repo = init_git_repo(tmp_path / "repo")
+    orphan = init_git_repo(tmp_path / "orphan")
+    other = git_run(orphan, "commit", "--allow-empty", "-m", "orphan").stdout.strip() or \
+        git_run(orphan, "rev-parse", "HEAD").stdout.strip()
+    with pytest.raises(LcbError) as caught:  # no shared history: no merge base, and B does not resolve here
+        resolve_audit_base(repo, f"HEAD...{other}")
+    assert caught.value.code == "invalid_base_ref"
+    for bad in ("..HEAD", "HEAD..", "...", "HEAD..."):
+        with pytest.raises(LcbError) as caught:
+            resolve_audit_base(repo, bad)
+        assert caught.value.code == "invalid_base_ref"

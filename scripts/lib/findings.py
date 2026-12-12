@@ -266,7 +266,58 @@ def _saved_response(path, sha, cases):
         return {"response_sha256": digest, "error": "invalid_saved_review"}
 
 
-def _isolated(source, argv, timeout, *, reviewer=None, helper=None, sampler=None, request=None, review_json=False):
+def merge_events(text, *, truncated=False):
+    """Merge a line-oriented stream of JSON event records into one observation object.
+
+    Isolated probes flush each completed observation record as soon as it is
+    produced, so a slow or interrupted replay still leaves every finished record
+    on disk. `ValueError` on malformation: a completed stream must be well formed
+    everywhere, and only a writer killed mid-line (`truncated`) may leave one
+    partial record at the very end. `ValueError` when no record parses at all.
+    """
+    lines = text.splitlines()
+    examples, gaps, error, parsed = [], [], None, False
+    for index, line in enumerate(lines):
+        try:
+            event = json.loads(line)
+        except (ValueError, UnicodeDecodeError):
+            # An interrupted writer may leave one unterminated partial record at
+            # the very end; anything else is a malformed stream, not data.
+            if truncated and index == len(lines) - 1 and not text.endswith(("\n", "\r")):
+                continue
+            raise ValueError("malformed observation event") from None
+        if not isinstance(event, dict):
+            raise ValueError("malformed observation event")
+        parsed = True
+        if isinstance(event.get("error"), str):
+            error = error or {"error": event["error"], "detail": event.get("detail")}
+            continue
+        # An emitter may omit an empty container, but a present field of the
+        # wrong type is a malformed record, never plausible data.
+        rows, missing = event.get("examples", []), event.get("gaps", [])
+        if not isinstance(rows, list) or not isinstance(missing, list):
+            raise ValueError("malformed observation event")
+        examples.extend(rows)
+        gaps.extend(missing)
+    if error:
+        return error
+    if not parsed:
+        raise ValueError("no observation events")
+    return {"examples": examples, "gaps": gaps}
+
+
+def _isolated(
+    source,
+    argv,
+    timeout,
+    *,
+    reviewer=None,
+    helper=None,
+    sampler=None,
+    request=None,
+    review_json=False,
+    stream_events=False,
+):
     command = _bwrap_command(source, reviewer, helper, sampler)
     env = dict(_ENV)
     if reviewer:
@@ -283,15 +334,31 @@ def _isolated(source, argv, timeout, *, reviewer=None, helper=None, sampler=None
 
     try:
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-            result = subprocess.run(
-                [*command, "--", *argv],
-                input=json.dumps(request).encode() if request else b"",
-                stdout=out,
-                stderr=err,
-                timeout=timeout,
-                preexec_fn=limit_output,
-                env=env,
-            )
+            try:
+                result = subprocess.run(
+                    [*command, "--", *argv],
+                    input=json.dumps(request).encode() if request else b"",
+                    stdout=out,
+                    stderr=err,
+                    timeout=timeout,
+                    preexec_fn=limit_output,
+                    env=env,
+                )
+            except subprocess.TimeoutExpired:
+                # A killed event-streaming probe has already flushed its completed
+                # observation records to disk. Merge them here, in the one place
+                # that also merges a completed stream, and hand the caller the
+                # same {"output": ...} shape plus `timed_out` so the interruption
+                # stays visible. Without streamed events the timeout stays total.
+                if stream_events:
+                    out.seek(0)
+                    try:
+                        observation = merge_events(out.read().decode(errors="replace"), truncated=True)
+                        json.dumps(observation, allow_nan=False)
+                    except (ValueError, RecursionError):
+                        return {"error": "timeout"}
+                    return {"output": observation, "timed_out": True}
+                raise
             out.seek(0)
             err.seek(0)
             output = out.read()
@@ -299,7 +366,10 @@ def _isolated(source, argv, timeout, *, reviewer=None, helper=None, sampler=None
             if result.returncode or len(output) == MAX_OUTPUT:
                 return {**record, "error": "process_failed", "stdout_tail": output[-4096:].decode(errors="replace")}
             try:
-                observation = decode_review_json(output.decode()) if review_json else json.loads(output)
+                if stream_events:
+                    observation = merge_events(output.decode())
+                else:
+                    observation = decode_review_json(output.decode()) if review_json else json.loads(output)
                 json.dumps(observation, allow_nan=False)
             except (ValueError, RecursionError):
                 return {**record, "error": "invalid_json_output"}

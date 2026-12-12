@@ -23,7 +23,6 @@ from typing import Any
 from .approval import apply_ci_approval
 from .git_ops import EXIT_CLI_ERROR, LcbError, _display_path, head_sha, run_git, without_crash_hook, without_graft_env
 from .junit import (
-    PROBE_ENV,
     PYTEST_COLLECT_DEFAULTS,
     JUnitReportError,
     Probe,
@@ -297,8 +296,10 @@ def _static_tests(
     `from unittest.case import TestCase [as T]`, or a same-module base so proven; never a module whose
     name merely starts with `unittest`, a relative import, an alias defined after the class or one
     rebound later, and a module alias is not the class) — is listed by unittest's `test` prefix,
-    whatever `functions` says and whatever its constructor, with nothing nested inside it collected
-    (pytest's `UnitTestCase.collect` yields test functions only). Every other class keeps the listing it
+    whatever `functions` says, whatever `python_classes` matches (pytest collects a unittest class
+    under any name) and whatever its constructor, with nothing nested inside it collected (pytest's
+    `UnitTestCase.collect` yields test functions only); a falsy `__test__` still disables it. Every
+    other class keeps the listing it
     always had: its locally defined matching methods stay listed, because an imported or otherwise
     unreadable base is no proof that pytest skips the class. Tests pytest finds another way are not
     listed; a locked file with none listed still needs one executed test (`_locked_test_violations`):
@@ -365,13 +366,17 @@ def _static_tests(
                     found.add((outer, stmt.name))
             elif isinstance(stmt, ast.ClassDef):
                 kind = class_kind(stmt)
-                skipped = _collection_disabled(stmt.body) or not pytest_name_matches(stmt.name, classes)
-                if not skipped and kind == "testcase":
+                disabled = _collection_disabled(stmt.body)
+                # A provable stdlib TestCase is collected whatever `python_classes` says (pytest's
+                # UnitTestCase collect ignores the pattern); only a disabled module/class stops it.
+                if not disabled and kind == "testcase":
                     for m in stmt.body:
                         if isinstance(m, funcs) and m.name.startswith("test"):
                             found.add(((*outer, stmt.name), m.name))
-                elif not skipped and kind != "constructor":
-                    walk(stmt.body, (*outer, stmt.name))
+                else:
+                    skipped = disabled or not pytest_name_matches(stmt.name, classes)
+                    if not skipped and kind != "constructor":
+                        walk(stmt.body, (*outer, stmt.name))
                 # The class name is bound only after its body ran, so a base of the same name (a
                 # redefinition) still resolves to the older class, never to the class itself.
                 bindings.append((stmt.name, ("class", stmt)))
@@ -585,18 +590,35 @@ def _locked_test_violations(
     expected: dict[str, set[tuple[tuple[str, ...], str]]],
     reported: set[str],
     executed: set[str],
+    deselected: set[str],
+    ordinary: set[str],
     cases: set[tuple[str, str, str]],
     probe_errors: list[str],
 ) -> list[dict[str, Any]]:
     """`locked_tests_not_run` for each locked file with a missing test or a listed test that did not execute.
 
     Missing: no pytest report at all for a test the base file defines (deselected or not collected).
-    Executed: the probe saw its call phase run unskipped and the JUnit report agrees. A file whose
-    tests `ast` cannot list needs one such test from that file, whatever its name.
+    Executed: the probe saw its call phase run unskipped and the JUnit report agrees. Tests `ast`
+    cannot list are enumerated from the run itself: every node id pytest reported or deselected for
+    the file (the probe's `pytest_deselected` hook supplies typed ids for what static analysis
+    misses — a `TestCase` class with any name, imported or inherited tests, `--doctest-modules`
+    items, a test made by assignment next to declared ones) must execute exactly like a statically
+    listed test, in a purely dynamic file and in a mixed one alike; a run that shows nothing from a
+    file `ast` cannot enumerate at all still needs one executed ordinary test from it (`pytest.Function`,
+    unittest tests included) — a doctest item alone cannot stand in for the file's ordinary tests.
+    All runs are a union (`reported`, `executed`, `deselected`, `ordinary`, `cases` joined over
+    `ci_commands`), so a full run plus filtered runs that together cover every locked test still pass.
     """
     def _ran(rel: str, classes: tuple[str, ...], func: str) -> bool:
         node_id = node_id_for(rel, classes, func)
         return any(node_id_is(nid, node_id) for nid in executed) and any(
+            case_is_test(case, rel, classes, func) for case in cases
+        )
+
+    def _was_run(rel: str, classes: tuple[str, ...], func: str, executed_ids: set[str]) -> bool:
+        """Like `_ran` but taking the executed ids to use, for the ordinary-item floor."""
+        node_id = node_id_for(rel, classes, func)
+        return any(node_id_is(nid, node_id) for nid in executed_ids) and any(
             case_is_test(case, rel, classes, func) for case in cases
         )
 
@@ -624,17 +646,37 @@ def _locked_test_violations(
             for classes, func in tests
             if node_id_for(rel, classes, func) not in missing and not _ran(rel, classes, func)
         ]
-        ran = not not_executed if tests else any(_ran(rel, c, f) for c, f in _executed_in_file(rel, executed))
-        if not missing and ran:
+        # Dynamically listed tests: node ids the run itself saw for this file (reported, or
+        # deselected after collection) beyond what static analysis lists. In a file `ast` cannot
+        # enumerate at all they replace the one-executed-test fallback; in a mixed file they are
+        # checked next to the statically listed ones, so deselecting only the dynamic part fails.
+        dynamic = sorted({
+            (classes, func)
+            for classes, func in _executed_in_file(rel, reported) + _executed_in_file(rel, deselected)
+            if node_id_for(rel, classes, func) not in {node_id_for(rel, c, f) for c, f in tests}
+        })
+        for classes, func in dynamic:
+            node_id = node_id_for(rel, classes, func)
+            if not any(node_id_is(nid, node_id) for nid in reported):
+                missing.append(node_id)
+            elif not _ran(rel, classes, func):
+                not_executed.append(node_id)
+        missing, not_executed = sorted(missing), sorted(not_executed)
+        enumerated = tests or dynamic
+        if not missing and not not_executed and (enumerated or any(
+            _ran(rel, c, f)
+            for c, f in _executed_in_file(rel, ordinary) if _was_run(rel, c, f, executed)
+        )):
             continue
         if missing:
             shown = ", ".join(missing[:_MISSING_SHOWN])
             more = f" and {len(missing) - _MISSING_SHOWN} more" if len(missing) > _MISSING_SHOWN else ""
-            why = f"{len(missing)} of its {len(tests)} tests never reached pytest's reports ({shown}{more})"
-        elif tests and len(not_executed) < len(tests):
-            why = f"{len(not_executed)} of its {len(tests)} tests did not execute (skipped, xfailed or errored)"
+            why = f"{len(missing)} of its {len(enumerated)} tests never reached pytest's reports ({shown}{more})"
+        elif len(not_executed) < len(enumerated):
+            why = f"{len(not_executed)} of its {len(enumerated)} tests did not execute (skipped, xfailed or errored)"
         else:
-            why = "none of its tests executed (all skipped, xfailed or errored before the call)"
+            why = ("none of its ordinary tests executed (all skipped, xfailed or errored before the "
+                   "call, or only a doctest ran)")
         violations.append(
             {
                 "code": "locked_tests_not_run",
@@ -675,13 +717,15 @@ def _run_ci_commands(
             )
     expected = _expected_locked_tests(root, base_sha, policy, patterns)
     base_env = without_crash_hook(without_graft_env(os.environ.copy()))
-    for key in (PROBE_ENV, "GIT_NO_REPLACE_OBJECTS"):
+    for key in ("GIT_NO_REPLACE_OBJECTS",):
         base_env.pop(key, None)
     base_env.update(dict.fromkeys(_PYTEST_ENV_OVERRIDES, ""))  # empty, so `uv run --env-file` cannot set them
     results: list[dict[str, Any]] = []
     cases: set[tuple[str, str, str]] = set()
     reported: set[str] = set()
     executed: set[str] = set()
+    deselected: set[str] = set()
+    ordinary: set[str] = set()
     probe_errors: list[str] = []
     ran_pytest = False
     for rel in _sourceless_bytecode(root):
@@ -700,7 +744,6 @@ def _run_ci_commands(
             if report is not None:
                 probe = write_probe(report.parent)
                 run_argv = with_pytest_flags(argv, ci_report_args(report, root, probe.module))
-                env[PROBE_ENV] = str(probe.out)
                 env["PYTHONPATH"] = os.pathsep.join(p for p in (str(report.parent), env.get("PYTHONPATH")) if p)
             try:
                 proc = subprocess.run(
@@ -726,9 +769,11 @@ def _run_ci_commands(
                 except JUnitReportError as exc:
                     report_error = str(exc)
                 try:
-                    run_reported, run_executed = read_probe(probe)
+                    run_reported, run_executed, run_deselected, run_ordinary = read_probe(probe)
                     reported |= run_reported
                     executed |= run_executed
+                    deselected |= run_deselected
+                    ordinary |= run_ordinary
                 except JUnitReportError as exc:
                     hint = " (python -I/-E ignores PYTHONPATH)" if _python_ignores_pythonpath(argv) else ""
                     probe_errors.append(f"{argv}: {exc}{hint}")
@@ -774,7 +819,9 @@ def _run_ci_commands(
             }
         )
     elif ran_pytest:
-        violations.extend(_locked_test_violations(expected, reported, executed, cases, probe_errors))
+        violations.extend(
+            _locked_test_violations(expected, reported, executed, deselected, ordinary, cases, probe_errors)
+        )
     return results, violations
 
 

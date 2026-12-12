@@ -13,7 +13,7 @@ from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Any
 
-from . import driver_adapters, opencode, schema_check
+from . import driver_adapters, opencode, schema_check, verify_budget
 from .git_ops import (
     EXIT_CLI_ERROR,
     EXIT_OK,
@@ -544,15 +544,27 @@ def _require_wave_slot(root: Path, run_id: str, plan: dict) -> None:
         )
 
 
-def _verify_on_host(root: Path, state: dict, step: dict, ref: str, retry: str | None, hosted: bool) -> dict:
+def _verify_on_host(root: Path, state: dict, step: dict, ref: str, retry: str | None, hosted: bool,
+                    verify_timeout: float | None = None) -> dict:
     """Run the task's pinned verification in lcb's own namespace and return its receipt (P8.U2). A journal this
-    process cannot write is refused first, so nothing runs for a write that would be denied."""
+    process cannot write is refused first, so nothing runs for a write that would be denied. `verify_timeout`
+    (TD-28) is the driven re-verification budget: this path runs while the coordinator holds its lock, so the
+    whole second verification — preparation, the `review check` replay and the command — is supervised as one
+    trusted child under that positive finite budget (`host_verify.driven_host_verification`); a verifier cut
+    at it raises a typed `verification_timeout` with an attempt diagnostic, never a passing receipt, and the
+    stale `.lcb/verify_receipt.json` is never trusted. None (a manual `run resume`) keeps the unbounded run."""
     denied = ref_write_denied(root, ref)
     if denied:
         raise JournalDenied(denied, retry, host_shell=hosted)
     task = next(task for task in state["plan"]["tasks"] if task["id"] == step["task"])
     reply = state["claim"]["attempts"][-1]["text"] if "opencode" in state["plan"] else None
-    return run_verification(root, task["verify"], reply=reply, isolated=True)[0]
+    if verify_timeout is None:
+        return run_verification(root, task["verify"], reply=reply, isolated=True)[0]
+    from . import host_verify
+
+    return host_verify.driven_host_verification(
+        root, task["verify"], reply=reply, allow_tree_mutation=False, budget=verify_timeout,
+    )
 
 
 def _host_verification_failed(task: str, receipt: dict) -> LcbError:
@@ -711,7 +723,8 @@ def _transition(args: argparse.Namespace, plan_data, host_receipt, held: list[in
         elif step["action"] == "integrate":
             if host_receipt is None:
                 # The worktree's receipt only said when to try: integrate on a verification this process ran.
-                host_receipt = _verify_on_host(root, state, step, ref, retry, hosted)
+                host_receipt = _verify_on_host(root, state, step, ref, retry, hosted,
+                                                getattr(args, "verify_seconds", None))
                 step = _next(root, state, head, branch, tree, receipt=host_receipt)
                 if step["action"] == "verify":
                     raise _host_verification_failed(claim["task"], host_receipt)
@@ -784,6 +797,10 @@ def register_subparsers(subparsers: Any) -> None:
     driver = actions.add_parser("drive", help="Run or recover journaled OpenCode review or build tasks")
     driver.add_argument("--id", default="default")
     driver.add_argument("--wait-seconds", type=int, default=120, help="Host wait budget per invocation")
+    driver.add_argument("--verify-seconds", type=float, default=verify_budget.DEFAULT_VERIFY_SECONDS,
+                        help="Positive finite budget in seconds for each verification this coordinator runs "
+                             "itself; a verifier over it is stopped and the attempt blocks as "
+                             f"verification_timeout (default {verify_budget.DEFAULT_VERIFY_SECONDS})")
     driver.set_defaults(func=drive)
     for parser in (start, status, resume):
         parser.add_argument("--id", default="default", help="Run identifier within this worktree")
