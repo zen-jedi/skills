@@ -117,7 +117,7 @@ def _run(monkeypatch, tmp_path, repo, **overrides):
     _passthrough(monkeypatch, tmp_path, repo)
     args = types.SimpleNamespace(
         scope="public-api", budget=8, timeout=20, paired_tests=True,
-        repo=str(repo), ref="HEAD", cache_dir=None, pretty=False,
+        repo=str(repo), ref="HEAD", cache_dir=None, pretty=False, ballot_version=5,
     )
     for key, value in overrides.items():
         setattr(args, key, value)
@@ -126,7 +126,7 @@ def _run(monkeypatch, tmp_path, repo, **overrides):
 
 def test_wrong_paired_assertion_is_reported_with_test_provenance(monkeypatch, tmp_path):
     repo = _repo(tmp_path / "wrong", wrong=True)
-    report = _run(monkeypatch, tmp_path, repo)
+    report = _run(monkeypatch, tmp_path, repo, ballot_version=6)
     assert report["selected"] == ["invoice.py"]
     rows = report["findings"]
     defects = [r for r in rows if r["status"] == "defect"]
@@ -141,7 +141,7 @@ def test_wrong_paired_assertion_is_reported_with_test_provenance(monkeypatch, tm
 
 def test_correct_paired_assertion_is_confirmed_as_a_guarded_replay(monkeypatch, tmp_path):
     repo = _repo(tmp_path / "right", wrong=False)
-    report = _run(monkeypatch, tmp_path, repo)
+    report = _run(monkeypatch, tmp_path, repo, ballot_version=6)
     assert report["selected"] == ["invoice.py"]
     # A passing paired assertion is observed as a guarded behavior, never a fabricated pass.
     rows = report["findings"]
@@ -177,7 +177,7 @@ def test_same_stem_in_another_package_does_not_pair(monkeypatch, tmp_path):
             "    assert total(100, 0.07) == 200.0\n",
         },
     )
-    report = _run(monkeypatch, tmp_path, repo)
+    report = _run(monkeypatch, tmp_path, repo, ballot_version=6)
     # The far-away same-stem test is still canonically the closest match by path
     # distance, so the module is selected; but the replay never fabricates a
     # finding -- the import failure stays visible as a gap.
@@ -200,17 +200,17 @@ def test_documented_modules_claim_the_budget_first(monkeypatch, tmp_path):
             "    assert total(100, 0.07) == 200.0\n",
         },
     )
-    report = _run(monkeypatch, tmp_path, repo, budget=1)
+    report = _run(monkeypatch, tmp_path, repo, budget=1, ballot_version=6)
     # The documented module keeps its historical claim on the budget.
     assert report["selected"] == ["a.py"]
     assert {"path": "invoice.py", "reason": "budget_exhausted"} in report["gaps"]
 
 
-def _cli_packet(repo):
-    call = subprocess.run(
-        [sys.executable, LCB_ENTRYPOINT, "--repo", repo, "review", "packet", "--ref", "HEAD"],
-        capture_output=True, text=True, check=True,
-    )
+def _cli_packet(repo, ballot_version=None):
+    argv = [sys.executable, LCB_ENTRYPOINT, "--repo", repo, "review", "packet", "--ref", "HEAD"]
+    if ballot_version is not None:
+        argv += ["--ballot-version", str(ballot_version)]
+    call = subprocess.run(argv, capture_output=True, text=True, check=True)
     return json.loads(call.stdout)
 
 
@@ -220,7 +220,7 @@ def test_cli_packet_selects_plain_module_for_paired_replay(tmp_path):
     correct-behavior guarded replay, both with test provenance. Only when the existing
     capability probe establishes that isolation is unavailable is that separate expected
     gap asserted -- never a blind skip."""
-    envelope = _cli_packet(_repo(tmp_path / "cli", wrong=True))
+    envelope = _cli_packet(_repo(tmp_path / "cli", wrong=True), ballot_version=6)
     packet = envelope["packet"]
     assert packet["selected"] == ["invoice.py"]
     diagnostics = envelope["probe_diagnostics"]
@@ -234,7 +234,7 @@ def test_cli_packet_selects_plain_module_for_paired_replay(tmp_path):
         assert not diagnostics.get("isolation_unavailable")
         # Correct behavior: the passing variant of the same paired assertion is a guarded
         # replay option with the same test provenance, not a silent pass or a skip.
-        right = _cli_packet(_repo(tmp_path / "cli-right", wrong=False))["packet"]
+        right = _cli_packet(_repo(tmp_path / "cli-right", wrong=False), ballot_version=6)["packet"]
         guarded = [o for o in right["options"] if o["status"] == "guarded" and o.get("test")]
         assert guarded and {o["component"] for o in guarded} == {"invoice.py::total"}
         assert all(o["test"] == "tests/test_invoice.py::test_total" for o in guarded)
@@ -286,7 +286,7 @@ def _src_repo(path, wrong):
 
 def test_src_layout_wrong_paired_assertion_is_reported(monkeypatch, tmp_path):
     repo = _src_repo(tmp_path / "src-wrong", wrong=True)
-    report = _run(monkeypatch, tmp_path, repo)
+    report = _run(monkeypatch, tmp_path, repo, ballot_version=6)
     assert report["selected"] == ["src/tinyled/blink.py"]
     defects = [r for r in report["findings"] if r["status"] == "defect"]
     assert len(defects) == 1 and defects[0]["name"] == "pulse"
@@ -300,7 +300,7 @@ def test_src_layout_wrong_paired_assertion_is_reported(monkeypatch, tmp_path):
 
 def test_src_layout_correct_paired_assertion_is_guarded(monkeypatch, tmp_path):
     repo = _src_repo(tmp_path / "src-right", wrong=False)
-    report = _run(monkeypatch, tmp_path, repo)
+    report = _run(monkeypatch, tmp_path, repo, ballot_version=6)
     assert report["selected"] == ["src/tinyled/blink.py"]
     guarded = [r for r in report["findings"] if r["status"] == "guarded" and r.get("source") == "test"]
     assert guarded and {r["name"] for r in guarded} == {"pulse"}
@@ -318,7 +318,7 @@ def test_src_layout_isolation_gap_is_recorded_when_unsupported(monkeypatch, tmp_
     monkeypatch.setattr(discovery, "_namespace_works", lambda *a, **k: False)
     args = types.SimpleNamespace(
         scope="public-api", budget=8, timeout=20, paired_tests=True,
-        repo=str(repo), ref="HEAD", cache_dir=None, pretty=False,
+        repo=str(repo), ref="HEAD", cache_dir=None, pretty=False, ballot_version=6,
     )
     report = discovery.discover(args)
     assert report["selected"] == ["src/tinyled/blink.py"]
@@ -350,7 +350,7 @@ def _param_repo(path, wrong):
 
 def test_parametrized_passing_inputs_get_distinct_verified_witnesses(monkeypatch, tmp_path):
     repo = _param_repo(tmp_path / "param-right", wrong=False)
-    report = _run(monkeypatch, tmp_path, repo)
+    report = _run(monkeypatch, tmp_path, repo, ballot_version=6)
     assert report["selected"] == ["invoice.py"]
     rows = [r for r in report["findings"] if r.get("source") == "test"]
     # Two distinct parametrized inputs of the same assertion line each carry a
@@ -376,14 +376,14 @@ def test_plain_literal_case_keeps_its_witness(monkeypatch, tmp_path):
             ),
         },
     )
-    report = _run(monkeypatch, tmp_path, repo)
+    report = _run(monkeypatch, tmp_path, repo, ballot_version=6)
     rows = [r for r in report["findings"] if r.get("source") == "test"]
     assert rows and rows[0]["witness"] == "total(100, 0.07)"
 
 
 def test_parametrized_failure_keeps_assertion_and_carries_witness(monkeypatch, tmp_path):
     repo = _param_repo(tmp_path / "param-wrong", wrong=True)
-    report = _run(monkeypatch, tmp_path, repo)
+    report = _run(monkeypatch, tmp_path, repo, ballot_version=6)
     defects = [r for r in report["findings"] if r["status"] == "defect"]
     assert len(defects) == 1 and defects[0]["source"] == "test"
     assert defects[0]["witness"] == "total(100, 0.07)"
@@ -416,7 +416,7 @@ def test_unsupported_shapes_keep_the_existing_evidence(monkeypatch, tmp_path):
             ),
         },
     )
-    report = _run(monkeypatch, tmp_path, repo)
+    report = _run(monkeypatch, tmp_path, repo, ballot_version=6)
     rows = [r for r in report["findings"] if r.get("source") == "test"]
     assert rows and all("witness" not in r for r in rows)
     assert all(r["observed"] == "assertion passed" for r in rows)
@@ -426,11 +426,11 @@ def test_witness_prefix_and_distinct_inputs_in_packet(monkeypatch, tmp_path):
     from lib import review_packet
 
     repo = _param_repo(tmp_path / "param-packet", wrong=False)
-    report = _run(monkeypatch, tmp_path, repo)
+    report = _run(monkeypatch, tmp_path, repo, ballot_version=6)
     # Both distinct previously verified concrete inputs stay discoverable in the
     # packet within existing budgets: the witness is the behavior prefix and the
     # distinct witness keeps the rows from being deduplicated away.
-    packet = review_packet.blind(repo, report)
+    packet = review_packet.blind(repo, report, 6)
     behaviors = [o["behavior"] for o in packet["options"] if o["status"] == "guarded" and o.get("test")]
     assert any(b.startswith("total(100, 0.07) | ") for b in behaviors)
     assert any(b.startswith("total(50, 0.1) | ") for b in behaviors)
@@ -467,7 +467,7 @@ def test_witness_literal_rendering_is_bounded_and_exact(monkeypatch, tmp_path):
             ),
         },
     )
-    report = _run(monkeypatch, tmp_path, repo)
+    report = _run(monkeypatch, tmp_path, repo, ballot_version=6)
     rows = [r for r in report["findings"] if r.get("source") == "test"]
     witnessed = {r.get("witness") for r in rows if r.get("witness")}
     assert "scale([1, 2], 0.5)" in witnessed
@@ -508,7 +508,7 @@ def test_custom_metaclass_object_is_never_hashed_or_rendered(monkeypatch, tmp_pa
             ),
         },
     )
-    report = _run(monkeypatch, tmp_path, repo)
+    report = _run(monkeypatch, tmp_path, repo, ballot_version=6)
     rows = {r["test_line"]: r for r in report["findings"] if r.get("source") == "test"}
     # The custom-metaclass argument keeps the original evidence with no witness,
     # while the ordinary supported call in the same test keeps its positive control.
@@ -536,7 +536,7 @@ def test_huge_string_argument_is_declined_before_repr(monkeypatch, tmp_path):
             ),
         },
     )
-    report = _run(monkeypatch, tmp_path, repo)
+    report = _run(monkeypatch, tmp_path, repo, ballot_version=6)
     rows = {r["test_line"]: r for r in report["findings"] if r.get("source") == "test"}
     assert rows[4]["witness"] == "tag('short')"
     assert "witness" not in rows[5]

@@ -15,6 +15,14 @@ from .findings import decode_review_json
 from .git_ops import EXIT_CLI_ERROR, LcbError, json_emit, repo_root, run_git
 from .review import MAX_SOURCE_BYTES, _snapshot
 
+# Released ballot generations of the blind review packet. The default public
+# ballot stays at 5: v5 is the released ordinary-pytest selection policy (the
+# pre-#52 behavior), and v6 explicitly opts into the richer extended policy
+# (verified concrete call witnesses, defect-input breadth and spare-control
+# fill) without changing the schema or any existing v5 seal.
+BALLOT_VERSIONS = (0, 1, 2, 3, 4, 5, 6)
+DEFAULT_BALLOT_VERSION = 5
+
 
 def source_nodes(root, sha, path):
     source = run_git(root, ["cat-file", "blob", f"{sha}:{path}"], check=True).stdout
@@ -193,61 +201,22 @@ def _defect_selection(defects, cap=16):
     return chosen[:cap]
 
 
-def blind(root, report):
-
-    options, replays, seen = [], [], set()
-    rows = sorted(
-        (r for r in report["findings"] if r["status"] in ("defect", "guarded")),
-        key=lambda r: (r["status"] != "defect", r.get("source") != "test"),
-    )
-    implicated = {(r["path"], r["name"].split(".")[-1]) for r in rows if r["status"] == "defect"}
-    rows.sort(key=lambda r: (r["status"] != "defect", (r["path"], r["name"].split(".")[-1]) not in implicated))
-    for r in rows:
-        path, name = r["path"], r["name"]
-        module = ".".join(PurePosixPath(path).with_suffix("").parts)
-        qualname = name.removeprefix(module + ".")
-        component = path + "::" + qualname
-        # A defect component can have several genuinely independently replayed distinct
-        # failing inputs. Guarded rows stay deduplicated by their expected literal; defect
-        # rows are keyed by the concrete failing input, so an identical replay of the
-        # same input is still a duplicate but a distinct input is real evidence.
-        key = component, r["status"], r["expected"] if r["status"] == "guarded" and not r.get("witness") else (
-            r["expression"],
-            r["expected"],
-            r["observed"],
-            r.get("witness"),
-        )
-        if key in seen or name == module or not qualname:
-            continue
-        if r["status"] == "defect" and _same_literal(r["expected"], r["observed"]):
-            continue
-        if len(r["expression"]) > 650 or max(len(r["expected"]), len(r["observed"])) > 650:
-            continue
-        seen.add(key)
-        if r["status"] == "defect":
-            options.extend(projected_controls(r, component))
-        # Replays are the confirmed guarded rows themselves; projected controls on
-        # defect components are inference artifacts and never fill spare capacity.
-        behavior = f"{r['expression']} | expected {r['expected']!r} | observed {r['observed']!r}"
-        if isinstance(r.get("witness"), str) and r["witness"]:
-            # A verified concrete call witness leads with the parseable
-            # function(literals) form of the single traced invocation; the
-            # original assertion and its replay provenance follow unchanged.
-            behavior = f"{r['witness']} | {behavior}"
-        option = {
-            "component": component,
-            "line": r["line"],
-            "status": r["status"],
-            "behavior": behavior,
-            **({"contract_probe": True} if r.get("contract_probe") else {}),
-            **({"test": r["test"], "test_line": r["test_line"]} if "test" in r else {}),
-        }
-        options.append(option)
-        if r["status"] == "guarded":
-            replays.append(option)
-    defects = _defect_selection([o for o in options if o["status"] == "defect"])
+def _packet_leads(root, report, defects):
+    """Static inspection leads outside the selected defect components."""
     affected = {o["component"] for o in defects}
-    leads = [c for c in _clues(root, report) if c["component"] not in affected]
+    return [c for c in _clues(root, report) if c["component"] not in affected]
+
+
+def _control_selection(options, replays, defects, leads, extended):
+    """Choose guarded controls for the ballot.
+
+    The classic v5 policy is the released one: controls are limited to related
+    components, reserved three per component round-robin and capped at 28, with
+    the historical two-row fallback. The extended v6 policy keeps that core and
+    additionally fills unused capacity with confirmed guarded replays from
+    other components, one per distinct component before any repeats.
+    """
+    affected = {o["component"] for o in defects}
     related = affected | {c["component"] for c in leads[:4]}
     related_controls = [o for o in options if o["status"] == "guarded" and (not related or o["component"] in related)]
     if not related_controls:
@@ -260,6 +229,8 @@ def blind(root, report):
     for o in controls:
         grouped[o["component"]].append(o)
     controls = [items[i] for i in range(3) for items in grouped.values() if len(items) > i][:28]
+    if not extended:
+        return controls
     # Unused control capacity is filled with confirmed guarded replays from other
     # components, one per distinct component before repeating any, so a reviewer
     # still sees genuine checks for healthy APIs instead of an underfull ballot.
@@ -279,7 +250,71 @@ def blind(root, report):
         controls.append(items.pop(0))
         if items:
             grouped.append(items)
-    selected = defects[:16] + controls
+    return controls
+
+
+def blind(root, report, version=DEFAULT_BALLOT_VERSION):
+    if version not in BALLOT_VERSIONS:
+        raise ValueError(f"Unsupported ballot version: {version}")
+    # The extended policy is the ordinary-pytest refinement of generation 6; the
+    # default (5) keeps the released classic selection byte-for-byte.
+    extended = version >= 6
+    options, replays, seen = [], [], set()
+    rows = sorted(
+        (r for r in report["findings"] if r["status"] in ("defect", "guarded")),
+        key=lambda r: (r["status"] != "defect", r.get("source") != "test"),
+    )
+    implicated = {(r["path"], r["name"].split(".")[-1]) for r in rows if r["status"] == "defect"}
+    rows.sort(key=lambda r: (r["status"] != "defect", (r["path"], r["name"].split(".")[-1]) not in implicated))
+    for r in rows:
+        path, name = r["path"], r["name"]
+        module = ".".join(PurePosixPath(path).with_suffix("").parts)
+        qualname = name.removeprefix(module + ".")
+        component = path + "::" + qualname
+        # A defect component can have several genuinely independently replayed distinct
+        # failing inputs. Guarded rows stay deduplicated by their expected literal; defect
+        # rows are keyed by the concrete failing input, so an identical replay of the
+        # same input is still a duplicate but a distinct input is real evidence.
+        key = component, r["status"], (
+            r["expected"]
+            if r["status"] == "guarded" and not (extended and r.get("witness"))
+            else (r["expression"], r["expected"], r["observed"], r.get("witness") if extended else None)
+        )
+        if key in seen or name == module or not qualname:
+            continue
+        if r["status"] == "defect" and _same_literal(r["expected"], r["observed"]):
+            continue
+        if len(r["expression"]) > 650 or max(len(r["expected"]), len(r["observed"])) > 650:
+            continue
+        seen.add(key)
+        if r["status"] == "defect":
+            options.extend(projected_controls(r, component))
+        # Replays are the confirmed guarded rows themselves; projected controls on
+        # defect components are inference artifacts and never fill spare capacity.
+        behavior = f"{r['expression']} | expected {r['expected']!r} | observed {r['observed']!r}"
+        if extended and isinstance(r.get("witness"), str) and r["witness"]:
+            # A verified concrete call witness leads with the parseable
+            # function(literals) form of the single traced invocation; the
+            # original assertion and its replay provenance follow unchanged.
+            behavior = f"{r['witness']} | {behavior}"
+        option = {
+            "component": component,
+            "line": r["line"],
+            "status": r["status"],
+            "behavior": behavior,
+            **({"contract_probe": True} if r.get("contract_probe") else {}),
+            **({"test": r["test"], "test_line": r["test_line"]} if "test" in r else {}),
+        }
+        options.append(option)
+        if r["status"] == "guarded":
+            replays.append(option)
+    defects = (
+        _defect_selection([o for o in options if o["status"] == "defect"])
+        if extended
+        else [o for o in options if o["status"] == "defect"]
+    )
+    leads = _packet_leads(root, report, defects)
+    selected = defects[:16] + _control_selection(options, replays, defects, leads, extended)
     relations = [
         {
             "component": r["path"] + "::" + r["name"],
@@ -305,6 +340,7 @@ def blind(root, report):
         coverage["static_leads_outside_packet"] = len(leads) - 4
     topics = []
     sources = {}
+    affected = {o["component"] for o in defects}
     affected_names = {c.rsplit("::", 1)[-1] for c in affected}
     targets = [o["component"] for o in defects + relations] + [c["component"] for c in leads[:4]]
     for component in dict.fromkeys(targets):
@@ -346,7 +382,7 @@ def blind(root, report):
         )
     return {
         "mode": "blind",
-        "ballot_version": 5,
+        "ballot_version": version,
         "sha": report["sha"],
         "options": selected,
         "topics": topics,
@@ -424,7 +460,7 @@ def ballots(packet):
 
 
 def contract_prompt(packet):
-    v5 = packet.get("ballot_version") == 5
+    v5 = packet.get("ballot_version") in (5, 6)
     rows = ballots(packet)
     if v5:
         # One self-contained, neutral decision contract: a schema-valid empty
@@ -474,7 +510,7 @@ def contract_prompt(packet):
                 "results determine its status. Endorse the transcript with PUBLIC, omitting any unsupported P IDs in omit. "
                 "There are no additional boundary decisions. Answer directly."
             )
-    transcript = packet.get("ballot_version") in (3, 4)
+    transcript = packet.get("ballot_version") in (3, 4, 6)
     if not v5 and transcript and packet["relations"]:
         lines.append(
             "For each paired API, consider the practical effect on its documented use. "
@@ -509,7 +545,7 @@ def contract_prompt(packet):
                 lines.append(t["component"] + " line " + str(t["line"]) + " contract: " + doc)
             else:
                 lines.append(t["component"].split("::")[-1] + " contract: " + doc)
-    if packet.get("ballot_version") in (4, 5):
+    if packet.get("ballot_version") in (4, 5, 6):
         # The plan agent has no filesystem tools on this route. Supply the cited
         # implementation alongside the executed relation and boundary evidence.
         for t in packet["topics"]:
@@ -529,7 +565,7 @@ def contract_prompt(packet):
 
 
 def ballot_prompt(packet):
-    if packet.get("ballot_version") in (2, 3, 4, 5):
+    if packet.get("ballot_version") in (2, 3, 4, 5, 6):
         return contract_prompt(packet)
     rows = ballots(packet)
     lines = [
@@ -660,7 +696,7 @@ def expand_ballot(packet, data):
             name = t["component"].split("::", 1)[1]
             by_name[name] = t if name not in by_name else None
         extra = data["extra"]
-        if packet.get("ballot_version") not in (3, 4, 5):
+        if packet.get("ballot_version") not in (3, 4, 5, 6):
             unverified_extra.extend(extra_findings(packet, extra, by_name))
         elif not isinstance(extra, list):
             unresolved.append("Invalid extra findings array")
@@ -679,7 +715,7 @@ def expand_ballot(packet, data):
 
 
 def prompt(packet):
-    if packet.get("ballot_version") in (1, 2, 3, 4, 5):
+    if packet.get("ballot_version") in (1, 2, 3, 4, 5, 6):
         return ballot_prompt(packet)
     if packet["mode"] == "named":
         instruction = (
@@ -791,7 +827,7 @@ def expand(packet, reply, *, from_journal=False):
     data = decode_review_json(reply)
     if ("packet" in data or not from_journal) and data.get("packet") != packet_id(packet):
         raise ValueError("Reply belongs to a different review packet")
-    if packet.get("ballot_version") in (1, 2, 3, 4, 5):
+    if packet.get("ballot_version") in (1, 2, 3, 4, 5, 6):
         return expand_ballot(packet, data)
     if packet["mode"] == "named":
         votes = data["votes"]
@@ -873,9 +909,18 @@ def expand(packet, reply, *, from_journal=False):
     return {"findings": findings, "unverified_extra": unverified_extra, "gaps": gaps}
 
 
+def ballot_version(args):
+    version = getattr(args, "ballot_version", None)
+    if version is None:
+        return DEFAULT_BALLOT_VERSION
+    if version not in BALLOT_VERSIONS:
+        raise ValueError(f"Unsupported ballot version: {version}")
+    return version
+
+
 def blind_envelope(root, args):
     report = discovery.discover(args)
-    packet = blind(root, report)
+    packet = blind(root, report, ballot_version(args))
     # Replay timings and rejected observations are execution diagnostics. Bind
     # the ballot to included claims and the explicitly uncovered source scope.
     diagnostics = packet["coverage"]
@@ -890,7 +935,7 @@ def blind_envelope(root, args):
 
 def sealed_envelope(root, args):
     sha, _, _ = _snapshot(root, args.ref)
-    spec = {"sha": sha, "budget": args.budget, "timeout": args.timeout, "ballot_version": 5}
+    spec = {"sha": sha, "budget": args.budget, "timeout": args.timeout, "ballot_version": ballot_version(args)}
     path = args.seal
     if not path.exists():
         args.ref = sha
@@ -973,6 +1018,13 @@ def register(actions):
     cmd.add_argument("--cases", type=Path, help="Public named case briefs; omit for blind discovery")
     cmd.add_argument("--budget", type=int, default=16)
     cmd.add_argument("--timeout", type=float, default=15)
+    cmd.add_argument(
+        "--ballot-version",
+        type=int,
+        default=DEFAULT_BALLOT_VERSION,
+        choices=BALLOT_VERSIONS,
+        help="Ballot generation of the public review packet (default: 5, the released selection)",
+    )
     cmd.set_defaults(func=packet_command, scope="public-api", cache_dir=None, paired_tests=True)
     cmd = actions.add_parser("expand", help="Resolve review votes against the packet used for the model turn")
     cmd.add_argument("--packet", type=Path, required=True)

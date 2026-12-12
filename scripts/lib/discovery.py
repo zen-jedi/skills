@@ -18,6 +18,11 @@ LIB = Path(__file__).parent
 PROBE = LIB / "example_probe.py"
 FIELDS = ("status", "reason", "evidence", "documented_examples", "example_leads")
 
+# Cache schema of the static inventory. Generation 2 adds the review ballot
+# generation to the cache identity so an extended (v6) run never reuses or
+# mutates entries written by the released v5 default, and vice versa.
+CACHE_SCHEMA_VERSION = 2
+
 
 def _hash(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
@@ -26,13 +31,18 @@ def _hash(value):
 class Inventory:
     """Cache only static facts. Name resolution depends on the complete tracked path layout."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, schema=CACHE_SCHEMA_VERSION):
         self.directory = directory
         self.layout = None
         self.hits = []
         self.parsed = []
+        # The caller-supplied schema separates cache generations: the released
+        # v5 review default and the extended v6 review profile never share or
+        # rewrite each other's entries, even for an identical repo SHA.
         self.version = _hash(
             [
+                CACHE_SCHEMA_VERSION,
+                schema,
                 sys.version,
                 *(
                     hashlib.sha256((LIB / name).read_bytes()).hexdigest()
@@ -70,7 +80,7 @@ class Inventory:
         return edges
 
 
-def _probe(source, path, timeout, local, test=None, boundary=False):
+def _probe(source, path, timeout, local, test=None, boundary=False, witness=False):
     result = _isolated(
         source,
         ["/usr/bin/python3", "-s", "-P", "-B", "/reviewer.py"],
@@ -83,6 +93,9 @@ def _probe(source, path, timeout, local, test=None, boundary=False):
             "local": local,
             "boundary": boundary,
             "test": test,
+            # The extended (v6) review profile asks the paired-test observer for
+            # verified concrete call witnesses; the released v5 default never does.
+            "witness": witness,
             "timeout": timeout,
             "deadline": time.monotonic() + timeout,
         },
@@ -129,8 +142,8 @@ def _probe(source, path, timeout, local, test=None, boundary=False):
     return output
 
 
-def _observe(source, path, timeout, findings, gaps, local, test=None, boundary=False):
-    first = _probe(source, path, timeout, local, test, boundary)
+def _observe(source, path, timeout, findings, gaps, local, test=None, boundary=False, witness=False):
+    first = _probe(source, path, timeout, local, test, boundary, witness)
     if "error" in first:
         gaps.append({"path": path, "reason": first["error"], "detail": first.get("detail")})
         return
@@ -140,7 +153,7 @@ def _observe(source, path, timeout, findings, gaps, local, test=None, boundary=F
             {"path": path, "reason": "no_observed_public_oracle" if local else "no_observed_cross_package_oracle"}
         )
         return
-    second = _probe(source, path, timeout, local, test, boundary)
+    second = _probe(source, path, timeout, local, test, boundary, witness)
     if "error" in second:
         gaps.append({"path": path, "reason": "replay_failed", "detail": second["error"]})
         return
@@ -223,7 +236,8 @@ def discover(args):
             directory.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise LcbError(str(exc), EXIT_CLI_ERROR, code="invalid_cache_dir") from exc
-    inventory = Inventory(directory)
+    schema = f"review-ballot-{getattr(args, 'ballot_version', None) or 'default'}" if args.scope == "public-api" else CACHE_SCHEMA_VERSION
+    inventory = Inventory(directory, schema=schema)
     mapped = snapshot_map(root, args.ref, analyse=inventory.analyse)
     sha = mapped["sha"]
     planned, findings, gaps = [], [], []
@@ -239,6 +253,10 @@ def discover(args):
                 area["path"],
             ),
         )
+    # The extended review profile (explicit ballot version 6) uses the richer
+    # ordinary-pytest pairing; the released default (v5) keeps the pre-#52
+    # selection and canonical pairing of documented modules only.
+    extended_pairing = local and getattr(args, "paired_tests", False) and getattr(args, "ballot_version", 0) == 6
     # One index of test paths by filename: pairing a module never rescans the inventory.
     test_names = {}
     if getattr(args, "paired_tests", False):
@@ -260,7 +278,7 @@ def discover(args):
     # and documented modules keep their historical claim on the budget first, so the
     # paired-test-only candidates fill remaining slots in the same stable area order.
     paired_only = {}
-    if local and test_names:
+    if extended_pairing:
         for area in areas:
             path = area["path"]
             module = Path(path)
@@ -318,13 +336,28 @@ def discover(args):
             problem = _copy_snapshot(root, sha, source)
             if not problem and not _namespace_works(source, args.timeout):
                 problem = "isolation_unavailable"
+            all_paths = [a["path"] for a in areas]
             for path in planned:
                 if problem:
                     gaps.append({"path": path, "reason": problem})
                 else:
-                    test = _paired_test(path, candidates(path)) if test_names else None
+                    if test_names:
+                        test = _paired_test(path, candidates(path) if extended_pairing else all_paths)
+                    else:
+                        test = None
+                    # The released default passes the paired-tests flag as the
+                    # boundary flag, exactly as before; the extended profile
+                    # additionally requests verified concrete call witnesses.
                     _observe(
-                        source, path, args.timeout, findings, gaps, local, test, getattr(args, "paired_tests", False)
+                        source,
+                        path,
+                        args.timeout,
+                        findings,
+                        gaps,
+                        local,
+                        test,
+                        boundary=getattr(args, "paired_tests", False),
+                        witness=extended_pairing,
                     )
     return {
         "schema_version": "1.0",

@@ -73,7 +73,7 @@ def test_unused_capacity_fills_breadth_first_without_touching_existing_rows(tmp_
     rows = [_row("bad.py", "gamma", 3, "defect", "gamma(5)", "10", "6")]
     rows += [_row(f"h{i:02d}.py", f"f_h{i:02d}", 3, "guarded") for i in range(1, 9)]
     repo, sha = _repo(tmp_path, rows)
-    packet = review_packet.blind(str(repo), _report(rows, sha))
+    packet = review_packet.blind(str(repo), _report(rows, sha), 6)
     guarded = _components(packet)
     # The first two guarded rows (old fallback) keep their positions.
     assert guarded[:2] == ["h01.py::f_h01", "h02.py::f_h02"]
@@ -93,7 +93,7 @@ def test_fill_respects_round_robin_breadth_ordering(tmp_path):
         ]
     rows += [_row("h3.py", "f_h3", 3, "guarded")]
     repo, sha = _repo(tmp_path, rows)
-    packet = review_packet.blind(str(repo), _report(rows, sha))
+    packet = review_packet.blind(str(repo), _report(rows, sha), 6)
     guarded = _components(packet)
     # The historical fallback [:2] picked the first two guarded rows in row order, both
     # from h1; they are preserved verbatim. The fill then adds one row per remaining
@@ -105,14 +105,14 @@ def test_fill_stops_at_the_28_guarded_cap(tmp_path):
     rows = [_row("bad.py", "gamma", 3, "defect", "gamma(5)", "10", "6")]
     rows += [_row(f"h{i:02d}.py", f"f_h{i:02d}", 3, "guarded") for i in range(1, 41)]
     repo, sha = _repo(tmp_path, rows)
-    packet = review_packet.blind(str(repo), _report(rows, sha))
+    packet = review_packet.blind(str(repo), _report(rows, sha), 6)
     assert sum(1 for o in packet["options"] if o["status"] == "guarded") == 28
 
 
 def test_no_remaining_candidates_leaves_packet_unchanged(tmp_path):
     rows = [_row("only.py", "f", 3, "defect", "f(2)", "4", "3")]
     repo, sha = _repo(tmp_path, rows)
-    packet = review_packet.blind(str(repo), _report(rows, sha))
+    packet = review_packet.blind(str(repo), _report(rows, sha), 6)
     assert [(o["status"], o["component"]) for o in packet["options"]] == [("defect", "only.py::f")]
 
 
@@ -125,7 +125,7 @@ def test_full_capacity_packet_matches_historical_selection(tmp_path):
         for k, line in enumerate((7, 11, 15), start=1):
             rows.append(_row(f"c{i:02d}.py", f"f_c{i:02d}", line, "guarded", f"f({k})", str(2 * k), str(2 * k)))
     repo, sha = _repo(tmp_path, rows)
-    packet = review_packet.blind(str(repo), _report(rows, sha))
+    packet = review_packet.blind(str(repo), _report(rows, sha), 6)
     guarded = _components(packet)
     assert len(guarded) == 28
     # Round-robin over ten affected components, three rows each, truncated at 28:
@@ -140,7 +140,7 @@ def test_fully_healthy_snapshot_keeps_existing_selection(tmp_path):
     the remaining confirmed guarded observations breadth-first."""
     rows = [_row(f"h{i:02d}.py", f"f_h{i:02d}", 3, "guarded") for i in range(1, 7)]
     repo, sha = _repo(tmp_path, rows)
-    packet = review_packet.blind(str(repo), _report(rows, sha))
+    packet = review_packet.blind(str(repo), _report(rows, sha), 6)
     assert _components(packet) == [f"h{i:02d}.py::f_h{i:02d}" for i in range(1, 7)]
 
 
@@ -150,7 +150,7 @@ def test_prior_saved_packet_bytes_still_expand(tmp_path):
     rows = [_row("bad.py", "gamma", 3, "defect", "gamma(5)", "10", "6")]
     rows += [_row(f"h{i:02d}.py", f"f_h{i:02d}", 3, "guarded") for i in range(1, 4)]
     repo, sha = _repo(tmp_path, rows)
-    packet = review_packet.blind(str(repo), _report(rows, sha))
+    packet = review_packet.blind(str(repo), _report(rows, sha), 6)
     # Simulate a baseline-era envelope: only the first two guarded rows were selected.
     legacy = dict(packet, options=packet["options"][:3])
     legacy_id = review_packet.packet_id(legacy)

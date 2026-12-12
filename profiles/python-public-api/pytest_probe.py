@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path("/snapshot")
 
 
-def _test_rows(path, target, boundary=False):
+def _test_rows(path, target, boundary=False, witness=False):
     """Observe the paired test module with the distribution's optional pytest, in the snapshot namespace."""
     import ast
     import math
@@ -278,7 +278,7 @@ def _test_rows(path, target, boundary=False):
                             "edges": [],
                             "status": "guarded",
                         }
-                        if self.witnesses.get(i):
+                        if witness and self.witnesses.get(i):
                             row["witness"] = self.witnesses[i]
                         rows.append(row)
                 if rows:
@@ -331,22 +331,19 @@ def _test_rows(path, target, boundary=False):
                 "status": "defect",
                 "edges": [],
             }
-            if self.witnesses.get(crash.lineno):
+            if witness and self.witnesses.get(crash.lineno):
                 row["witness"] = self.witnesses[crash.lineno]
 
             print(json.dumps({"examples": [row]}), file=stream, flush=True)
 
     # Resolve the collection root and traceback source locations consistently.
-    # A conventional src-layout module lives under the snapshot's src/ root and
-    # is imported through that fixed package root -- never through the project's
-    # pytest config, which stays unloaded. Source paths directly inside src and
-    # nested namespace packages are both ordinary layouts, so no __init__ walk
-    # is needed. Every other module keeps the snapshot root as its only import
-    # root, with the same precedence as before.
-    src = ROOT / "src"
+    # Every module keeps the snapshot root as its only import root, with the
+    # same precedence as before; the project's pytest config stays unloaded.
+    # The extended profile additionally imports a conventional src-layout module
+    # through the snapshot's fixed src root, which the released default never did.
     sys.path.insert(0, str(ROOT))
-    if src in path.parents:
-        sys.path.insert(1, str(src))
+    if witness and ROOT / "src" in path.parents:
+        sys.path.insert(1, str(ROOT / "src"))
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         code = pytest.main(
             [
@@ -369,4 +366,13 @@ def _test_rows(path, target, boundary=False):
 
 if __name__ == "__main__":
     request = json.load(sys.stdin)
-    print(json.dumps(_test_rows(Path(request["path"]), ROOT / request["test"], request.get("boundary", False))))
+    print(
+        json.dumps(
+            _test_rows(
+                Path(request["path"]),
+                ROOT / request["test"],
+                request.get("boundary", False),
+                request.get("witness", False),
+            )
+        )
+    )

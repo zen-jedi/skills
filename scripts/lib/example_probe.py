@@ -161,7 +161,12 @@ def paired_observations(request):
     # Both observers share the same wall clock and namespace. The parent can
     # return a finished public assertion when the doctest stream times out.
     deadline = request.get("deadline", time.monotonic() + request["timeout"]) - 0.7
-    test = {"path": str(ROOT / request["path"]), "test": request["test"], "boundary": request.get("boundary", False)}
+    test = {
+        "path": str(ROOT / request["path"]),
+        "test": request["test"],
+        "boundary": request.get("boundary", False),
+        "witness": request.get("witness", False),
+    }
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         docs = pool.submit(
             collect_stream, [sys.executable, "-s", "-P", "-B", __file__, "--docs"], request, deadline, "doctest_incomplete"

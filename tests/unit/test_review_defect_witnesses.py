@@ -74,7 +74,7 @@ def test_distinct_failing_inputs_on_one_component_are_all_kept(tmp_path):
         _row("bad.py", "scale", 7, "defect", "scale(12)", "24", "17"),
     ]
     repo, sha = _repo(tmp_path, rows)
-    packet = review_packet.blind(str(repo), _report(rows, sha))
+    packet = review_packet.blind(str(repo), _report(rows, sha), 6)
     behaviors = [o["behavior"] for o in _defects(packet)]
     assert len(behaviors) == 3
     assert all(f"scale({n})" in b for n, b in zip((10, 11, 12), behaviors, strict=True))
@@ -83,7 +83,7 @@ def test_distinct_failing_inputs_on_one_component_are_all_kept(tmp_path):
 def test_identical_replay_of_one_failing_input_stays_deduplicated(tmp_path):
     row = _row("bad.py", "scale", 3, "defect", "scale(10)", "20", "15")
     repo, sha = _repo(tmp_path, [row])
-    packet = review_packet.blind(str(repo), _report([row, dict(row)], sha))
+    packet = review_packet.blind(str(repo), _report([row, dict(row)], sha), 6)
     assert len(_defects(packet)) == 1
 
 
@@ -95,14 +95,14 @@ def test_first_distinct_components_keep_order_before_spare_capacity(tmp_path):
         _row("a.py", "fa", 7, "defect", "fa(3)", "6", "9"),
     ]
     repo, sha = _repo(tmp_path, rows)
-    packet = review_packet.blind(str(repo), _report(rows, sha))
+    packet = review_packet.blind(str(repo), _report(rows, sha), 6)
     assert [o["component"] for o in _defects(packet)] == ["a.py::fa", "b.py::fb", "a.py::fa", "a.py::fa"]
 
 
 def test_defect_cap_of_16_still_holds(tmp_path):
     rows = [_row("a.py", "fa", 3, "defect", f"fa({i})", str(2 * i), "9") for i in range(1, 30)]
     repo, sha = _repo(tmp_path, rows)
-    packet = review_packet.blind(str(repo), _report(rows, sha))
+    packet = review_packet.blind(str(repo), _report(rows, sha), 6)
     defects = _defects(packet)
     assert len(defects) == 16
     # First row of the only component first, then fair spare capacity for distinct inputs.
@@ -138,7 +138,7 @@ def test_single_defect_component_packet_unchanged_from_baseline(tmp_path):
         _row("bad.py", "scale", 5, "guarded", "scale(2)", "4", "4"),
     ]
     repo, sha = _repo(tmp_path, rows)
-    packet = review_packet.blind(str(repo), _report(rows, sha))
+    packet = review_packet.blind(str(repo), _report(rows, sha), 6)
     assert [(o["status"], o["behavior"]) for o in packet["options"]] == [
         ("defect", "scale(10) | expected '20' | observed '15'"),
         ("guarded", "scale(2) | expected '4' | observed '4'"),
@@ -151,7 +151,7 @@ def test_legacy_persisted_packet_still_expands_with_same_id_and_findings(tmp_pat
         _row("bad.py", "scale", 5, "defect", "scale(11)", "22", "16"),
     ]
     repo, sha = _repo(tmp_path, rows)
-    packet = review_packet.blind(str(repo), _report(rows, sha))
+    packet = review_packet.blind(str(repo), _report(rows, sha), 6)
     # A baseline-era envelope carried only the first defect row per component.
     legacy = dict(packet, options=packet["options"][:1])
     legacy_id = review_packet.packet_id(legacy)
