@@ -699,6 +699,35 @@ def test_adjudicate_emits_exactly_one_json_result(tmp_path: Path, run_lcb: Runne
     assert payload["ok"] is False and payload["cells"][0]["gate_verdict"] is False
 
 
+def test_incomplete_cell_reports_measured_zero_distinct_from_missing_evidence(tmp_path: Path, run_lcb: Runner) -> None:
+    """Partial evidence keeps the same report shape in both comparisons: a measured zero on the
+    available attempts is reported as 0, not None; only entirely missing evidence (no attempt
+    rows) keeps the null of true absence."""
+    repo = _repo(tmp_path)
+    _, prereg_path = _preregister(run_lcb, repo, tmp_path, "partial.json")
+    zero_hits = [{**ATTEMPTS[0], "hits": 0, "invalid_rows": 0, "claimed": [], "confirmed": []}]
+    rc, payload = _lcb(run_lcb, repo, "record", "--observation",
+                       str(_write(tmp_path, "obs-z.json", _observation_doc(attempts=zero_hits))),
+                       "--output", str(tmp_path / "z.json"), "--preregistration", str(prereg_path))
+    assert rc == 0, payload
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(tmp_path / "z.json"))
+    assert (rc, payload["code"]) == (3, "insufficient_attempts"), payload
+    cell = payload["cells"][0]
+    assert cell["measured"] is False and cell["gate_verdict"] is None
+    assert (cell["numerator"], cell["denominator"]) == (0, 4)  # measured zero, not absence
+    # true absence: an unavailable row contributes no attempt rows at all
+    rc, payload = _lcb(run_lcb, repo, "record", "--observation",
+                       str(_write(tmp_path, "obs-u.json", _observation_doc(
+                           state="unavailable", reason="blocked", attempts=[]))),
+                       "--output", str(tmp_path / "u.json"), "--preregistration", str(prereg_path))
+    assert rc == 0, payload
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(tmp_path / "u.json"))
+    cell = payload["cells"][0]
+    assert "numerator" not in cell and "denominator" not in cell  # entirely missing evidence
+
+
 # --- frozen phase-12/13 corrections: precedence, bound unmeasured state, control-only attempts ----
 
 
