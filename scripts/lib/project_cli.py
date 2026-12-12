@@ -15,7 +15,7 @@ LAUNCH = "import runpy,sys; sys.argv.pop(0); sys.path.insert(0, '/snapshot'); ru
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 CLI_PROFILE = "cli-json-v1"
 # Service profiles run a pinned in-namespace driver (`profiles/<id>/driver.py`) that their observer launches.
-SERVICE_PROFILES = ("http-sqlite-v1", "queue-worker-v1")
+SERVICE_PROFILES = ("http-sqlite-v1", "queue-worker-v1", "python-library-v1")
 DRIVER = "/profile/driver.py"
 
 

@@ -681,3 +681,111 @@ def test_queue_driver_cli_relays_stdout_bytes_exactly(tmp_path: Path) -> None:
     entry = _script(tmp_path, "sys.stdout.buffer.write(b'\\xff not json\\n' * 1000); sys.exit(3)\n")
     out = _drive(QUEUE_DRIVER, entry, "cli", "query", cwd=tmp_path)
     assert (out.returncode, out.stdout) == (3, b"\xff not json\n" * 1000)
+
+
+# --- python-library-v1 (P12: JSON-callable library profile) ---------------------------------------------------
+
+LIB_DRIVER = ROOT / "profiles/python-library-v1/driver.py"
+LIB_PROFILE = "python-library-v1"
+
+
+def test_library_profile_pins_its_own_observer_and_driver() -> None:
+    assert project_cli.pins_file(LIB_PROFILE) == f"observer-pins.{LIB_PROFILE}.json"
+    paths = project_cli.checker_paths(True, LIB_PROFILE)
+    base = project_spec.INSTALL / "profiles" / LIB_PROFILE
+    assert base / "observer.py" in paths and base / "driver.py" in paths
+    assert project_cli.OBSERVER not in paths
+    assert len(paths) == 16 and len(project_cli.checker_paths(False, LIB_PROFILE)) == 15
+    keys = {p.name for p in paths}
+    assert project_cli._valid_pins(dict.fromkeys(keys, "a" * 64), True, LIB_PROFILE)
+    assert not project_cli._valid_pins({**dict.fromkeys(keys, "a" * 64), "records.py": "a" * 64}, True, LIB_PROFILE)
+
+
+def test_library_profile_is_in_the_spec_schema_enum() -> None:
+    schema = json.loads((ROOT / "schemas/project_spec.schema.json").read_text(encoding="utf-8"))
+    assert schema["properties"]["profile"]["enum"] == [
+        "cli-json-v1", "http-sqlite-v1", "queue-worker-v1", LIB_PROFILE]
+
+
+def test_library_profile_vendors_its_driver_as_protected() -> None:
+    outputs = project_seed.files(_spec(LIB_PROFILE), APPROVAL)
+    driver = project_spec.INSTALL / "profiles" / LIB_PROFILE / "driver.py"
+    assert outputs[project_seed.DRIVER_COPY].encode() == driver.read_bytes()
+    policy = json.loads(outputs[".lcb-policy.json"])
+    assert project_seed.DRIVER_COPY in policy["protected_paths"]
+
+
+def test_library_driver_observes_supported_surface(tmp_path: Path) -> None:
+    entry = tmp_path / "calc.py"
+    entry.write_text(
+        "def add(a, b):\n    return a + b\n\n"
+        "def greet(name, punctuation='!'):\n    return 'hello ' + name + punctuation\n\n"
+        "def bad():\n    raise ValueError('no')\n\n"
+        "def off():\n    raise TypeError('shape')\n\n"
+        "def missing():\n    raise KeyError('k')\n",
+        encoding="utf-8")
+    calls = [
+        ("add", '{"args": [2, 3]}', {"return": 5}),
+        ("greet", '{"args": ["bob"], "kwargs": {"punctuation": "?"}}', {"return": "hello bob?"}),
+        ("greet", '{"args": ["ann"]}', {"return": "hello ann!"}),
+        ("bad", "{}", {"exception": "ValueError"}),
+        ("off", "{}", {"exception": "TypeError"}),
+        ("missing", "{}", {"exception": "KeyError"}),
+    ]
+    for name, args, expected in calls:
+        out = _drive(LIB_DRIVER, entry, "call", name, args, cwd=tmp_path)
+        assert out.returncode == 0, out.stderr
+        assert json.loads(out.stdout) == expected, (name, out.stdout)
+
+
+def test_library_driver_reports_an_unsupported_exception_as_red(tmp_path: Path) -> None:
+    entry = tmp_path / "odd.py"
+    entry.write_text("def odd():\n    raise RuntimeError('nope')\n", encoding="utf-8")
+    out = _drive(LIB_DRIVER, entry, "call", "odd", "{}", cwd=tmp_path)
+    assert (out.returncode, json.loads(out.stdout)) == (0, {"error": "internal_exception"})
+
+
+def test_library_driver_digests_an_oversized_return(tmp_path: Path) -> None:
+    entry = tmp_path / "big.py"
+    entry.write_text("def big():\n    return {'pad': 'p' * 40000}\n", encoding="utf-8")
+    out = _drive(LIB_DRIVER, entry, "call", "big", "{}", cwd=tmp_path)
+    raw = json.dumps({"pad": "p" * 40000}, sort_keys=True, separators=(",", ":")).encode()
+    assert out.returncode == 0 and len(out.stdout) < 1024, len(out.stdout)
+    assert json.loads(out.stdout) == {"return": {"oversized_sha256": hashlib.sha256(raw).hexdigest()}}
+
+
+def test_library_driver_digests_a_non_json_return(tmp_path: Path) -> None:
+    entry = tmp_path / "obj.py"
+    entry.write_text("class T:\n    pass\n\n\ndef obj():\n    return T()\n", encoding="utf-8")
+    out = _drive(LIB_DRIVER, entry, "call", "obj", "{}", cwd=tmp_path)
+    assert out.returncode == 0
+    assert set(json.loads(out.stdout)["return"]) == {"non_json_sha256"}
+
+
+def test_library_driver_lookup_and_missing_paths(tmp_path: Path) -> None:
+    entry = tmp_path / "mod.py"
+    entry.write_text("def f():\n    return 1\n\n\nCONST = 2\n", encoding="utf-8")
+    assert json.loads(_drive(LIB_DRIVER, entry, "lookup", "f", cwd=tmp_path).stdout) == {"callable": True}
+    assert json.loads(_drive(LIB_DRIVER, entry, "lookup", "CONST", cwd=tmp_path).stdout) == {"callable": False}
+    out = _drive(LIB_DRIVER, entry, "lookup", "nope", cwd=tmp_path)
+    assert out.returncode == 4 and out.stdout == b""
+    out = _drive(LIB_DRIVER, entry, "call", "f", "not json", cwd=tmp_path)
+    assert out.returncode == 2 and out.stdout == b""
+
+
+def test_library_driver_bounds_a_hanging_call(tmp_path: Path) -> None:
+    entry = tmp_path / "slow.py"
+    entry.write_text("def slow():\n    import time\n    time.sleep(60)\n    return 1\n", encoding="utf-8")
+    text = LIB_DRIVER.read_text(encoding="utf-8")
+    assert text.count("CALL_SECONDS = 20\n") == 1
+    copy = tmp_path / "bounded.py"
+    copy.write_text(text.replace("CALL_SECONDS = 20\n", "CALL_SECONDS = 1\n"), encoding="utf-8")
+    start = time.monotonic()
+    out = _drive(copy, entry, "call", "slow", "{}", cwd=tmp_path)
+    assert time.monotonic() - start < 15
+    assert (out.returncode, json.loads(out.stdout)) == (0, {"error": "timeout"})
+
+
+def test_library_driver_bounds_stay_under_the_observer_limit() -> None:
+    constants = {name: value for name, (_, value) in _constants(LIB_DRIVER).items()}
+    assert constants["VALUE_LIMIT"] * 2 <= OBSERVER_LIMIT == constants["OBSERVER_LIMIT"]

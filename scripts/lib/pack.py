@@ -1352,7 +1352,7 @@ def _collect_pack_entries(
     if (root / observer).is_file():
         _add(observer, 0o644)
 
-    for service in ("profiles/http-sqlite-v1", "profiles/queue-worker-v1"):
+    for service in ("profiles/http-sqlite-v1", "profiles/queue-worker-v1", "profiles/python-library-v1"):
         for name in ("observer.py", "driver.py"):
             if (root / service / name).is_file():
                 _add(f"{service}/{name}", 0o644)
