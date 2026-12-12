@@ -118,7 +118,10 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P12.U3 F2 shard graph and bounded total read budget
 - [x] P12.U5 F7/F8/F4 trusted operator project root, mandatory committed policy, bounded ordinary guard decisions (external control: phase12-host-guard family unit tests)
 - [x] P12.U6 F3 host-specific evidence on actually supported callbacks (external control: `docs/F3-INTEGRATION.md` live evidence)
+- [x] P12.U7 F12 versioned profile specs, 2.0 frozen / 2.1 additive
 
 ## Phase 13 (docs/specs/phase-13.md)
 
 - [x] P13.U1 F11 conformance preregistration and adjudication
+- [x] P12.U4 F1 explicit rootless-OCI isolation backend (`scripts/lib/isolation.py`; live control `tests/oci_isolation_live_check.py`)
+- [x] P12.U8 F6 deployment qualification on real observable identity and committed pins (`scripts/lib/deploy_qualify.py`; measured boundary in `docs/specs/phase-12.md`)

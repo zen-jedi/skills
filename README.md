@@ -6,7 +6,7 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
 
 ### Tier Architecture
 
-- **Tier 0 (Bare Host)**: Python 3 stdlib-only CLI ([`scripts/lcb.py`](scripts/lcb.py)), 16 JSON schemas ([`schemas/`](schemas/)), POSIX Git hooks ([`adapters/git-hooks/`](adapters/git-hooks/)), CI workflow ([`adapters/github-actions/lcb-guard.yml`](adapters/github-actions/lcb-guard.yml)), and canonical [`skills/lcb-*/SKILL.md`](skills/). Requires only `python3` (`3.11+`), `git`, and POSIX `sh`.
+- **Tier 0 (Bare Host)**: Python 3 stdlib-only CLI ([`scripts/lcb.py`](scripts/lcb.py)), 17 JSON schemas ([`schemas/`](schemas/)), POSIX Git hooks ([`adapters/git-hooks/`](adapters/git-hooks/)), CI workflow ([`adapters/github-actions/lcb-guard.yml`](adapters/github-actions/lcb-guard.yml)), and canonical [`skills/lcb-*/SKILL.md`](skills/). Requires only `python3` (`3.11+`), `git`, and POSIX `sh`.
 - **Tier 1 (Portable Goldfish)**: File-mediated `.lcb/goldfish_bundle.json` handoffs and grounded `[file:symbol]` / `[file:line]` verification via `lcb.py ground`. Fails closed (`GOLDFISH_UNAVAILABLE` / `NOT_RUN`) when no fresh-context child spawn exists, and never relies on host instruction exclusion (`#237`).
 - **Tier 2 (Host Hook Enforcement)**: Thin host-specific wrappers under [`adapters/`](adapters/) backed by Tier 0 `lcb.py guard` (`PreToolUse` / `BeforeTool` / `Stop`). See [`SUPPORT.md`](SUPPORT.md) for live-probed vs `UNVERIFIED` hosts.
 
@@ -238,6 +238,11 @@ Bounded language, by design:
 ### Upgrading an installation
 
 `project` commands verify the installation's checker bytes against `observer-pins.json` committed in the authority's `project-approvals/` repository. Upgrading or reinstalling the installation from a release that changed a pinned checker file, or added one to the pinned set, therefore turns a green signed project into exit 5 `infrastructure_error` with reason `observer_pin_mismatch` until the owner re-reviews the changed files and commits fresh pin digests to the authority (the fail-closed pin design of `docs/specs/phase-9.md`, not a regression). Phase 11 changed the pinned `git_ops.py`, `project_cli.py`, `project_seed.py`, `project.py`, `release.py` and `schemas/project_spec.schema.json`, and grew the pin set with `alignment.py` and `schemas/alignment_review.schema.json`; see [SUPPORT.md](SUPPORT.md) for the full list.
+
+### Deployment qualification (F6, read-only)
+
+`python3 scripts/lcb.py [--repo PATH] deploy-qualify [--repo PATH] [--pretty]` (the global `--repo` before and the standard form after the subcommand are honored identically) is an operator-invoked, read-only probe of the three deployment zones (controller install, approval authority, workspace). It reports kernel-observed ownership, effective-account writability over a bounded, declared root set, and the *committed* authority pin file at the authority's HEAD (read via the trusted P9 APIs and compared against the actual installed checkout digests), with role-specific per-zone states — `verified | same_account | chmod_only | cannot_inspect` for the two protected zones, `usable | shared_account | cannot_inspect` for the workspace — and an honest overall verdict (`qualified | unisolated | incomplete`). Isolation is never inferred from path strings, a self-declared UID, or writability alone (a chmod-only shield reads `chmod_only`, never `qualified`), and the workspace may legitimately be executor-writable. It provisions nothing; see [`docs/deploy-qualification.md`](docs/deploy-qualification.md) for the operational prerequisites for a real multi-account private deployment, the three-independent-roles requirement (an account owning both protected zones reads `unisolated`, never `qualified`), and the disposable hosted CI step that measures the three-identity shape.
+
 
 ## System Verification
 

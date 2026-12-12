@@ -147,6 +147,110 @@ exact-partition checker, an external read counter over git's own object-body ope
 recorded traces, all outside this repository's source of truth; `REPRODUCE.md` next to
 that report documents the host-independent steps (a pinned clone, the frozen oracle repo
 and the counter script) to repeat the measurement with git and Python only.
+### P12.U7 — F12 versioned profile specs: 2.0 frozen, 2.1 additive
+
+**Contract.** The project-spec schema is versioned. `2.0`
+(`schemas/project_spec.schema.json`) stays byte-frozen: its `version` const and its
+profile enum (`cli-json-v1`, `http-sqlite-v1`, `queue-worker-v1`) never change, and an
+existing 2.0 owner's approvals and pin files keep working unchanged. `2.1`
+(`schemas/project_spec-v2.1.schema.json`) is additive: it pins `version` to `2.1`,
+names every 2.0 profile plus `python-library-v1` (callable rules: `call <name>` with
+JSON args and expected return) and `browser-static-v1` (static DOM observation rules),
+drops no 2.0-required key, and changes no other 2.0 property rule. Each 2.1 profile is
+real on disk (shipped `observer.py` and `driver.py`). A 2.0 spec naming a 2.1-only
+profile and any unknown version are exit `2` `invalid_project_spec` — fail closed, no
+silent 2.0 fallback; a 2.1 pin file that pins the 2.0 schema bytes under the 2.1 name is
+an infrastructure error, never a fallback read. Positive and negative acceptance for
+both profiles runs through the existing owner workflow file
+`tests/acceptance/phase12/test_u7_spec_versions.py`
+(packed install, ssh-signed approval tag, bwrap-gated runs, 2.0-regression control) —
+this unit does not duplicate it.
+
+**Integration status.** Integrated in this repository: both schema versions ship and both
+2.1 profiles are real on disk. The end-to-end owner workflow (positive 2.1 library green
+through `check`/`init`/`accept`, wrong-schema-pin refusal, 2.0-owner regression, one
+authority serving both versions) is covered by
+`tests/acceptance/phase12/test_u7_spec_versions.py`; this unit adds the versioning
+contract only.
+
+**May touch.** This unit adds the acceptance file and this spec section only.
+
+**Acceptance.** `tests/acceptance/phase12/test_u7_spec_version_contracts.py`
+(behavioral: public `project spec-check` as a subprocess on benign synthetic spec files
+plus direct checks of the shipped schemas and profile directories; bwrap not required;
+no new dependencies).
+
+### P12.U4 — F1 explicit rootless-OCI isolation backend (first release)
+
+**Contract.** The isolation backend is selected only by the owner's environment, never by
+a plan, agent or project manifest: `LCB_ISOLATION_BACKEND` unset/empty/`bwrap` (the
+default everywhere) or `podman`. A `podman` selection additionally requires
+`LCB_ISOLATION_IMAGE`, a strictly local, digest-pinned image reference
+(`name@sha256:<64 hex>`): mutable tags and malformed digests are typed refusals, no pull
+ever happens (`--pull=never`), and a missing image or binary is a typed refusal — never a
+silent fallback. `LCB_ISOLATION_TOOL` names the absolute interpreter path inside the
+image (never resolved on the host). The OCI invocation shape puts every run option
+(network-less, read-only root, no capabilities, workdir, mounts, enforced timeout)
+strictly before IMAGE and the subject's operands after it — no bwrap `--` separator, no
+second interpreter, no argv remapping beyond dropping the subject's first token.
+Unsupported roles (host verification, profile observers) refuse an explicit `podman`
+selection with the existing typed `isolation_unavailable`; nothing runs unisolated. The
+frozen bwrap contracts are unchanged and remain the default
+(`docs/operations/isolation-backend.md`).
+
+**Measured support boundary.** The deterministic contract is
+`tests/unit/test_isolation_backend.py` (a strict CLI contract double stands in for
+`podman`, so no daemon is needed). The live rootless-podman positive/negative control is
+`tests/oci_isolation_live_check.py`, run only by the CI qualification step that first
+preloads the digest-pinned fixture image (`scripts/ci/oci_isolation_fixture.py` with the
+committed `scripts/ci/oci_isolation_fixture_pin.json`); no host-matrix cell moves out of
+its current state by this unit.
+
+**May touch.** `scripts/lib/isolation.py`, `docs/operations/isolation-backend.md`, the
+CI qualification step, unit tests, this spec.
+
+**Acceptance.** `tests/acceptance/phase12/test_u4_oci_isolation_backend.py`
+(behavioral: public CLI subprocess on benign synthetic repos; bwrap-gated controls skip
+honestly where user namespaces are unavailable; no daemon, no privileged setups, no
+exploit testing, no new dependencies). The shared benign fixtures (synthetic repo/
+contract/reviewer, packed `_Owner` installation) live in
+`tests/acceptance/phase12/u48_isolation_helpers.py`, split out when the former combined
+file was split per unit.
+
+### P12.U8 — F6 deployment qualification on real observable identity (first release)
+
+**Contract.** `deploy-qualify` reports, for a bounded and declared root set
+(controller install, approval authority, workspace), only real observable identity:
+kernel stat uid/mode and `os.access(..., effective_ids=True)` — never path distinctness,
+self-declared UIDs, or non-writability alone as isolation evidence. Authority is the
+**committed** pin file at the authority's HEAD (`observer-pins*.json` read through the
+trusted P9 APIs), never uncommitted working-tree bytes and never installation bytes: a
+matching pin set under a same-account topology is honestly `unisolated`; a wrong
+committed digest is `observer_pin_mismatch` with verdict `incomplete`; a dirty working
+tree over correct committed pins changes nothing; a missing authority, an unborn HEAD or
+unreadable storage is `absent`/`cannot_inspect`, never `matching`. `qualified` requires
+matching pins **and** protected zones owned by genuinely distinct effective identities —
+a chmod-only shield (same owner, write bits removed) is `chmod_only` and never
+qualifies. Same-account vs distinct zones stay distinguishable and honestly labeled
+(`docs/deploy-qualification.md`).
+
+**Measured support boundary.** Verified live on a single-account host with the real
+public CLI and a disposable packed installation: genuine receipts for
+committed-matching (`unisolated`), committed-mismatch (`incomplete`),
+uncommitted-tamper-ignored and chmod-only shapes (recorded in `docs/FOLLOWUPS.md`, F6
+entry). The distinct-UID `qualified` path has **no safe live fixture on a single-account
+host** and stays an explicit unmet live requirement: it is exercised deterministically
+only by `tests/unit/test_deploy_qualify.py` (patched `_stat_identity`, labeled
+simulation), and a runner-side recipe — never a repository workflow — is documented in
+the F6 record. No deployment, rollout or qualified production topology is claimed.
+
+**May touch.** `scripts/lib/deploy_qualify.py`, `docs/deploy-qualification.md`, unit
+tests, this spec.
+
+**Acceptance.** `tests/acceptance/phase12/test_u8_deploy_qualification.py`
+(behavioral, benign synthetic repos and a genuine packed installation only, no
+privileged setups; shares the same benign fixtures as U4 through
+`tests/acceptance/phase12/u48_isolation_helpers.py`).
 
 ### P12.U5 — F7 trusted operator project root, F8 mandatory committed policy, F4 bounded ordinary guard decisions
 

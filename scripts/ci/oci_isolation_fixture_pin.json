@@ -1,0 +1,5 @@
+{
+  "digest": "sha256:0f6686ddd2ccdb042d2b5b15f1cc6f015b2fdf5dc159fcccd9d4ad9d70904898",
+  "tag": "3.11-slim-bookworm",
+  "repo": "library/python"
+}
