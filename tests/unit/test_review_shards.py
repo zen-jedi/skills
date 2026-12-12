@@ -319,3 +319,38 @@ def test_shard_selection_ignores_dirty_tree_and_untracked_files(tmp_path: Path) 
     (repo / "a.py").write_text("def dirty():\n    pass\n", encoding="utf-8")
     (repo / "untracked.py").write_text("def new():\n    pass\n", encoding="utf-8")
     assert _start(repo, "--shard-size", "1", "--shard", "0") == committed
+
+
+def test_shard_selection_with_polyglot_and_budget_bounds_reads_to_their_intersection(tmp_path: Path) -> None:
+    # The intersection of all three scopes: the shard bounds which paths are candidates,
+    # the polyglot budget bounds how many of the shard's polyglot blobs are read, and no
+    # read may escape either bound. Unselected shard files keep the honest
+    # polyglot_unbudgeted boundary; other shards' files stay shard_selection deferred
+    # with no evidence, never mislabelled as unbudgeted.
+    files = {
+        "f0.go": "package m0\n\nfunc F0() int { return 0 }\n",
+        "f1.go": "package m1\n\nfunc caller() int { return F1() }\nfunc F1() int { return 1 }\n",
+        "f2.go": "package m2\n\nfunc F2() int { return 2 }\n",
+        "f3.go": "package m3\n\nfunc F3() int { return 3 }\n",
+        "e.py": "def run():\n    pass\n",
+    }
+    repo = _repo(tmp_path, files)
+    out = _start(repo, "--shard-size", "2", "--shard", "1", "--polyglot", "--budget", "1")
+    selected = set(out["shards"]["selected"]["paths"])
+    assert selected == {"f1.go", "f2.go"}
+    # exactly one polyglot blob read, and it stays inside the selected shard
+    assert out["blob_reads"] == ["f1.go"]
+    assert out["blob_reads"] == sorted(p for p in out["blob_reads"] if p in selected)
+    assert out["polyglot_pending"] == ["f2.go"]
+    unbudgeted = next(a for a in out["areas"] if a["path"] == "f2.go")
+    assert unbudgeted["status"] == "boundary" and unbudgeted["reason"] == "polyglot_unbudgeted"
+    assert any(e["kind"] == "unresolved_import" for e in unbudgeted["evidence"])
+    # every other-shard file is shard_selection deferred with no evidence or consumers
+    excluded = {a["path"] for a in out["areas"] if a.get("reason") == "shard_selection"}
+    assert excluded == {"f0.go", "f3.go", "e.py"}
+    by_path = {a["path"]: a for a in out["areas"]}
+    for path in excluded:
+        assert by_path[path]["evidence"] == [] and by_path[path]["consumers"] == []
+    # no edge or evidence survives for any path outside the selected shard
+    assert all(edge["path"] in selected for edge in out["edges"])
+    assert ("f1.go", 3, "f1.go::F1") in {(e["path"], e["line"], e["target"]) for e in out["edges"]}

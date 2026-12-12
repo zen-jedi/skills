@@ -6,19 +6,27 @@ Deliberate language matrix (supported constructs and limits):
   Bare in-package calls and import-qualified cross-package calls (parsed ``import``
   statements, alias or package-name qualifier, longest unambiguous directory suffix
   match) resolve. Method calls (``receiver.Name(``), chained calls and names that are
-  not package-unique stay incomplete.
+  not package-unique stay incomplete; a receiver that is not a resolved import
+  qualifier always leaves ``method call .Name() receiver unknown`` evidence, whether
+  or not a same-named routine exists anywhere in the snapshot.
 - **Rust**: every ``fn`` item and the crate module tree (``mod x;`` declarations walked
-  from each ``lib.rs``/``main.rs`` root) are indexed. Same-file, unique-project and
-  module-qualified calls (``crate::``/``self::``/``super::``/bare, plus single-target
-  ``use`` imports) resolve. Trait and ``impl`` method calls, associated functions on
-  unknown types and glob ``use`` stay incomplete.
+  from each ``lib.rs``/``main.rs`` root) are indexed. Same-file and module-qualified
+  calls (``crate::``/``self::``/``super::``/bare) plus single-target ``use`` imports
+  (module tree, or a unique file-suffix match for a path the tree does not declare)
+  resolve. A bare name is never resolved to a same-named function in an unrelated file
+  without an import relationship. Trait and ``impl`` method calls, associated functions
+  on unknown types and glob ``use`` stay incomplete.
 - **Java**: classes and methods (including constructors) are indexed. Same-file calls,
   ``this.``-qualified calls and unique ``Class.method(`` calls resolve. Instance
   receiver calls, overloaded names and ambiguous classes stay incomplete.
 - **SQL**: ``CREATE [OR REPLACE] FUNCTION|PROCEDURE`` names are indexed (schema-qualified
   and quoted names normalised to the last lower-cased segment). ``CALL proc`` and direct
-  unique ``name(`` invocations resolve. Calls to routines defined outside the snapshot
-  stay incomplete only for explicit ``CALL``.
+  unique ``name(`` invocations resolve. Untagged ``$$ ... $$`` and tagged
+  ``$tag$ ... $tag$`` dollar-quoted routine bodies are treated identically: the body
+  text stays analysable so calls inside it resolve like calls anywhere else, while
+  comments, string literals and nested differently-tagged dollar literals inside the
+  body stay inert. Calls to routines defined outside the analysed scope stay incomplete
+  only for explicit ``CALL``.
 
 Every match runs on *masked* source: comments and string bodies are blanked (newlines
 preserved) before any identifier match, so text inside a comment or literal can never
@@ -40,6 +48,11 @@ MAX_DIAGNOSTICS = 12
 _GO_BUILTINS = frozenset(
     "append cap clear close complex copy delete imag len make max min new panic print println real recover".split()
 )
+# Keywords that can directly precede `(` and must never be treated as a call name.
+_GO_KEYWORDS = frozenset(
+    "break case chan const continue default defer else fallthrough for func go goto if import interface "
+    "map package range return select struct switch type var".split()
+)
 # Masking: one alternation per language, comments and strings blanked in a single
 # left-to-right pass so a quote inside a comment (or a comment marker inside a string)
 # can never pair with later code.
@@ -49,7 +62,8 @@ _GO_MASK = re.compile(
 _JAVA_MASK = re.compile(
     r"/\*.*?\*/|//[^\n]*|\"\"\".*?\"\"\"|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'", re.DOTALL
 )
-_SQL_MASK = re.compile(r"--[^\n]*|/\*.*?\*/|\$\$.*?\$\$|'(?:[^']|'')*'|\"[^\"]*\"", re.DOTALL)
+_SQL_SIMPLE_MASK = re.compile(r"--[^\n]*|/\*.*?\*/|'(?:[^']|'')*'|\"[^\"]*\"", re.DOTALL)
+_SQL_DOLLAR_OPEN = re.compile(r"\$(?P<tag>[A-Za-z_][A-Za-z_0-9]*)\$|\$\$")
 
 _GO_FUNC = re.compile(r"(?m)^func\s+(?P<recv>\([^)\n]*\)\s*)?(?P<name>[A-Za-z_]\w*)\s*\(")
 _GO_PACKAGE = re.compile(r"(?m)^package\s+([A-Za-z_]\w*)")
@@ -93,7 +107,64 @@ def _mask_java(source: str) -> str:
 
 
 def _mask_sql(source: str) -> str:
-    return _SQL_MASK.sub(_blanked, source)
+    """Blank comments and string literals; keep dollar-quoted routine bodies analysable.
+
+    Untagged ``$$ ... $$`` and tagged ``$tag$ ... $tag$`` bodies are handled by the same
+    rule (the delimiters are blanked, the body text survives so its calls are analysed),
+    while comments, ``'...'``/``"..."`` literals and nested differently-tagged dollar
+    literals inside a body are blanked like any other inert text.
+    """
+    return _sql_mask(source, body=False)
+
+
+def _sql_mask(source: str, *, body: bool) -> str:
+    out: list[str] = []
+    i, n = 0, len(source)
+    while i < n:
+        c = source[i]
+        if c == "$":
+            m = _SQL_DOLLAR_OPEN.match(source, i)
+            if m is not None:
+                tag = m.group("tag") or ""
+                close = f"${tag}$"
+                k = source.find(close, m.end())
+                end = n if k < 0 else k + len(close)
+                if body:
+                    # A nested differently-tagged dollar literal inside a routine body
+                    # is a literal, not another body: blank it whole.
+                    out.append(_blanked_raw(source[i:end]))
+                else:
+                    out.append(" " * (len(tag) + 2))
+                    out.append(_sql_mask(source[m.end() : k if k >= 0 else n], body=True))
+                    out.append(" " * (len(tag) + 2))
+                i = end
+                continue
+        if source.startswith("--", i):
+            j = source.find("\n", i)
+            j = n if j < 0 else j
+            out.append(_blanked_raw(source[i:j]))
+            i = j
+        elif source.startswith("/*", i):
+            j = source.find("*/", i + 2)
+            end = n if j < 0 else j + 2
+            out.append(_blanked_raw(source[i:end]))
+            i = end
+        elif c == "'" or c == '"':
+            j = i + 1
+            while j < n:
+                if c == "'" and source[j] == "'" and j + 1 < n and source[j + 1] == "'":
+                    j += 2
+                    continue
+                if source[j] == c:
+                    j += 1
+                    break
+                j += 1
+            out.append(_blanked_raw(source[i:j]))
+            i = j
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
 
 
 def _mask_rust(source: str) -> str:
@@ -269,7 +340,7 @@ class PolyglotIndex:
         self.go_dirs: set[str] = set()
         self.go_package: dict[str, str | None] = {}
         self.go_func_dir: dict[str, dict[str, str]] = {}
-        self.go_methods: set[str] = set()
+        self.go_method_file: dict[str, set[str]] = {}
         self.go_imports: dict[str, list[tuple[str | None, str]]] = {}
         # Rust
         self.rust_fn: dict[str, dict[str, str]] = {}
@@ -277,6 +348,7 @@ class PolyglotIndex:
         self.rust_module: dict[tuple[str, ...], str] = {}
         self.rust_file_module: dict[str, tuple[str, ...]] = {}
         self.rust_uses: dict[str, dict[str, tuple[str, str]]] = {}
+        self.rust_fn_paths: list[str] = []
         self._rust_use_raw: dict[str, list[tuple[list[str], str | None]]] = {}
         # Java
         self.java_class: dict[str, dict[str, str]] = {}
@@ -326,7 +398,7 @@ class PolyglotIndex:
         self.go_imports[path] = specs
         for m in _GO_FUNC.finditer(masked):
             if m.group("recv") is not None:
-                self.go_methods.add(m.group("name"))
+                self.go_method_file.setdefault(path, set()).add(m.group("name"))
             else:
                 self.go_func_dir.setdefault(m.group("name"), {}).setdefault(cur, path)
 
@@ -358,8 +430,22 @@ class PolyglotIndex:
         for m in _SQL_DEF.finditer(masked):
             self.sql_def.setdefault(_sql_name(m.group(1)), {}).setdefault(path, path)
 
+    def _rust_path_module(self, path: str) -> tuple[str, ...]:
+        """Module path of a rust file: the declared tree entry, else its path segments
+        with ``mod.rs`` collapsed (``src/inner/mod.rs`` -> ``("inner",)``)."""
+        declared = self.rust_file_module.get(path)
+        if declared is not None:
+            return declared
+        parts = PurePosixPath(path).parts
+        if parts and parts[-1] == "mod.rs":
+            parts = parts[:-1]
+        elif parts and parts[-1].endswith(".rs"):
+            parts = (*parts[:-1], parts[-1][: -len(".rs")])
+        return parts
+
     def finalize(self) -> None:
         """Build the Rust module tree and resolve single-target `use` imports."""
+        self.rust_fn_paths = sorted({file for target in self.rust_fn.values() for file in target})
         for root in sorted(f for f in self.rust_mods if PurePosixPath(f).name in ("lib.rs", "main.rs")):
             if root in self.rust_file_module:
                 continue
@@ -383,8 +469,16 @@ class PolyglotIndex:
             current = self.rust_file_module.get(path, ())
             for segs, alias in raw:
                 module_file = self._resolve_rust_module(segs[:-1], current)
-                if module_file is None:
-                    continue
+                if module_file is None and len(segs) > 1:
+                    # The module tree does not declare this path (an out-of-tree file).
+                    # An explicit `use` is still an import relationship, so accept it
+                    # when exactly one rust file's module path matches the used
+                    # segments; never a bare project-unique name.
+                    prefix = segs[:-1]
+                    matches = [file for file in sorted(self.rust_fn_paths) if list(self._rust_path_module(file)[-len(prefix):]) == prefix]
+                    if len(matches) != 1:
+                        continue
+                    module_file = matches[0]
                 resolved[alias or segs[-1]] = (module_file, segs[-1])
             self.rust_uses[path] = resolved
 
@@ -421,37 +515,47 @@ class PolyglotIndex:
         for m in _GO_FUNC.finditer(masked):
             def_positions.add(m.start("name"))
             scan.definition(m.group("name"), m.start("name"))
+        resolved: list[tuple[int, int]] = []
         for m in _GO_DOT.finditer(masked):
             qualifier, name, pos = m.group(1), m.group(2), m.start(2)
             if pos in def_positions:
                 continue
+            resolved.append((m.start(2), m.end(2) + 1))
             status, target_dir = self._go_import_dir(path, qualifier, scan, pos)
             if status == "ok":
                 candidate = self.go_func_dir.get(name, {})
                 if target_dir in candidate:
                     scan.call(candidate[target_dir], name, pos)
-                elif name in self.go_methods:
-                    scan.unresolved(f"method {qualifier}.{name} not resolved", pos)
                 else:
                     scan.unresolved(f"{qualifier}.{name} not defined in {target_dir}", pos)
-            elif name in self.go_methods:
+            else:
+                # Not an import qualifier, so the receiver is a value, type or method
+                # value: unsupported regardless of whether a same-named routine exists.
                 scan.unresolved(f"method call .{name}() receiver unknown", pos)
         for m in _GO_CALL.finditer(masked):
             name, pos = m.group(1), m.start(1)
-            if pos in def_positions or name in _GO_BUILTINS:
+            if pos in def_positions or name in _GO_BUILTINS or name in _GO_KEYWORDS:
                 continue
             if _prev_nonspace(masked, pos) in ".)":
-                if name in self.go_methods:
-                    scan.unresolved(f"method call .{name}() receiver unknown", pos)
+                # Only the tail of a call or a field/selector expression: the _GO_DOT
+                # pass above owns anything with a `x.name(` shape, so nothing here may
+                # duplicate or contradict it.
                 continue
             candidate = self.go_func_dir.get(name, {})
             if cur in candidate:
                 scan.call(candidate[cur], name, pos)
+            elif not _covered(resolved, pos):
+                # A bare function name used outside the current package: evidence, not
+                # silence (Go requires a qualifier or a dot-import for that).
+                scan.unresolved(f"call {name} not resolved in package {cur}", pos)
         return scan.finish()
 
     def _go_import_dir(self, path: str, qualifier: str, scan: _Scan, pos: int) -> tuple[str, str | None]:
         """("ok", dir) for a resolved import, ("ambiguous"/"missing", None) otherwise, or
-        ("none", None) when the qualifier is not an import of this file (a value receiver)."""
+        ("none", None) when the qualifier is not an import of this file (a value receiver).
+        Only an import whose alias or package name matches is considered, so a receiver
+        that merely shares a name with a package elsewhere in the snapshot never changes
+        the outcome."""
         for alias, spec in self.go_imports.get(path, ()):
             if alias in (".", "_"):
                 continue
@@ -533,8 +637,10 @@ class PolyglotIndex:
             candidate = self.rust_fn.get(name, {})
             if path in candidate:
                 scan.call(path, name, pos)
-            elif len(candidate) == 1:
-                scan.call(next(iter(candidate.values())), name, pos)
+            elif candidate:
+                # The name exists elsewhere in the crate but nothing imports it into
+                # this scope: incomplete evidence, never an invented cross-module edge.
+                scan.unresolved(f"call {name} not in scope in {path}", pos)
         return scan.finish()
 
     def _analyse_java(self, path: str, source: str, area: dict) -> list[dict]:

@@ -93,8 +93,13 @@ def test_go_external_import_and_dynamic_call_stay_incomplete(tmp_path: Path) -> 
     }
     out = _start(_repo(tmp_path, files), "--polyglot")
     assert _calls(out) == set()  # never invent an edge for `fmt` or a dynamic receiver
-    evidence = _area(out, "main.go")["evidence"]
-    assert all(item["kind"] == "definition" for item in evidence)
+    unresolved = [e for e in _area(out, "main.go")["evidence"] if e["kind"] == "unresolved_call"]
+    # Unsupported receivers leave bounded incomplete evidence whether or not a
+    # same-named routine exists anywhere in the snapshot (no name-collision gate).
+    assert [(e["line"], e["detail"]) for e in unresolved] == [
+        (6, "method call .Println() receiver unknown"),
+        (7, "method call .Do() receiver unknown"),
+    ]
 
 
 def test_go_comment_and_string_bodies_cannot_fake_edges(tmp_path: Path) -> None:
@@ -223,8 +228,14 @@ def test_sql_comments_and_dollar_bodies_cannot_fake_edges(tmp_path: Path) -> Non
         "other.sql": "SELECT 1;\n",
     }
     out = _start(_repo(tmp_path, files), "--polyglot")
-    assert _calls(out) == set()
-    assert not [e for e in _area(out, "schema.sql")["evidence"] if e["kind"] != "definition"]
+    assert _calls(out) == set()  # `calc` is not defined: never invent an edge
+    # Untagged `$$` and tagged `$tag$` bodies behave identically: the body stays
+    # analysable, so the unresolvable CALL inside it leaves bounded evidence instead
+    # of being silently swallowed. Comments still produce nothing.
+    unresolved = [e for e in _area(out, "schema.sql")["evidence"] if e["kind"] != "definition"]
+    assert [(e["line"], e["detail"]) for e in unresolved] == [
+        (3, "CALL calc not resolved in the snapshot")
+    ]
 
 
 def test_default_mode_is_unchanged_and_boundary_stays(tmp_path: Path) -> None:
@@ -292,3 +303,240 @@ def _blob(tmp_path: Path, out: dict, path: str) -> str:
     repo = tmp_path / "repo"
     return _git(repo, "rev-parse", f"{out['sha']}:{path}").strip()
 
+
+
+# --- budgeted polyglot reads: the budget bounds blob reads, not silently the graph ---
+
+
+def test_polyglot_budget_bounds_blob_reads(tmp_path: Path) -> None:
+    files = {
+        "a.go": "package a\n\nfunc A() int { return 1 }\n",
+        "b.rs": "pub fn b() -> i32 { 2 }\n",
+        "c.java": "public class C { public static int c() { return 3; } }\n",
+        "d.sql": "CREATE FUNCTION d() RETURNS int AS $$ BEGIN RETURN 4; END $$ LANGUAGE plpgsql;\n",
+        "e.py": "def run():\n    pass\n",
+    }
+    repo = _repo(tmp_path, files)
+    out = _start(repo, "--polyglot", "--budget", "2")
+    assert out["status"] == "partial"
+    assert out["inspected"] == 2
+    # A real read budget: 4 polyglot candidates against budget 2 means exactly 2
+    # polyglot blob reads (plus the inspectable Python file), never all candidates.
+    assert out["blob_reads"] == 2
+    assert len(out["polyglot_pending"]) == 2
+    unbudgeted = [a for a in out["areas"] if a["reason"] == "polyglot_unbudgeted"]
+    assert sorted(a["path"] for a in unbudgeted) == ["c.java", "d.sql"]  # path-sorted prefix selected
+    assert all(a["status"] == "boundary" for a in unbudgeted)
+    assert all(
+        any(e["kind"] == "unresolved_import" for e in a["evidence"]) for a in unbudgeted
+    )
+    # No edge or definition evidence survives for files outside the read scope.
+    for edge in out["edges"]:
+        assert edge["path"] in {"a.go", "b.rs", "e.py"}
+    for area in unbudgeted:
+        assert all(e["kind"] == "unresolved_import" for e in area["evidence"])
+
+
+def test_polyglot_budget_zero_reads_nothing_and_reports_everything_pending(tmp_path: Path) -> None:
+    files = {"a.go": "package a\n\nfunc A() int { return 1 }\n", "e.py": "def run():\n    pass\n"}
+    out = _start(_repo(tmp_path, files), "--polyglot", "--budget", "0")
+    assert out["status"] == "partial"
+    assert out["inspected"] == 0
+    assert out["blob_reads"] == 0
+    assert out["polyglot_pending"] == ["a.go"]
+    assert _area(out, "a.go")["reason"] == "polyglot_unbudgeted"
+    assert out["edges"] == []
+
+
+def test_polyglot_budget_equal_or_above_candidates_reads_all(tmp_path: Path) -> None:
+    files = {"a.go": "package a\n\nfunc A() int { return 1 }\n", "e.py": "def run():\n    pass\n"}
+    repo = _repo(tmp_path, files)
+    exact = _start(repo, "--polyglot", "--budget", "2")
+    assert exact["blob_reads"] == 1 and exact["polyglot_pending"] == []
+    assert exact["status"] == "inventoried"  # every analysable file was inspected
+    above = _start(repo, "--polyglot", "--budget", "9")
+    assert above["blob_reads"] == 1 and above["polyglot_pending"] == []
+
+
+def test_polyglot_without_budget_keeps_full_graph_and_default_reads_no_polyglot_blobs(tmp_path: Path) -> None:
+    files = {
+        "a/a.go": "package a\n\nfunc A() int { return 1 }\n",
+        "main.go": "package main\n\nimport \"example.com/app/a\"\n\nfunc main() { _ = a.A() }\n",
+        "e.py": "def run():\n    pass\n",
+    }
+    repo = _repo(tmp_path, files)
+    poly = _start(repo, "--polyglot")
+    assert poly["status"] == "inventoried"
+    assert poly["blob_reads"] == 2  # every polyglot candidate, once
+    assert ("main.go", 5, "a/a.go::A") in _calls(poly)
+    assert poly["inspected"] == 3  # both polyglot files plus the Python file
+    default = _start(repo)
+    assert default["blob_reads"] == 0
+    assert _area(default, "main.go")["reason"] == "no_source_analyzer"
+    default_budget = _start(repo, "--budget", "1")
+    assert default_budget["blob_reads"] == 0  # budgeted default never reads polyglot blobs
+    assert default_budget["polyglot_pending"] == []
+
+
+def test_polyglot_selected_file_scope_is_deterministic(tmp_path: Path) -> None:
+    files = {
+        "m1/m1.go": "package m1\n\nfunc caller() int { return F1() }\nfunc F1() int { return 1 }\n",
+        "m2/m2.go": "package m2\n\nfunc caller() int { return F2() }\nfunc F2() int { return 2 }\n",
+        "m3/m3.go": "package m3\n\nfunc F3() int { return 3 }\n",
+        "e.py": "def run():\n    pass\n",
+    }
+    repo = _repo(tmp_path, files)
+    first = _start(repo, "--polyglot", "--budget", "2")
+    second = _start(repo, "--polyglot", "--budget", "2")
+    assert first == second  # stable across runs, not priority- or time-dependent
+    assert first["polyglot_pending"] == ["m3/m3.go"]  # the path-sorted suffix stays out
+    assert first["blob_reads"] == 2
+    # Both selected files resolve their same-package calls; the unselected file
+    # contributes no edge and no definition evidence at all.
+    assert ("m1/m1.go", 3, "m1/m1.go::F1") in _calls(first)
+    assert all(e["path"] != "m3/m3.go" for e in first["edges"])
+
+
+# --- instrumented reads: no candidate blob is ever read outside the budget ---
+
+
+def test_polyglot_blob_reads_are_instrumented_and_bounded(tmp_path: Path) -> None:
+    """Count every `git cat-file blob` the polyglot pass performs; the budget caps it."""
+    files = {
+        "a/a.go": "package a\n\nfunc A() int { return 1 }\n",
+        "b.rs": "pub fn b() -> i32 { 2 }\n",
+        "c.java": "public class C { public static int c() { return 3; } }\n",
+        "d.sql": "CREATE FUNCTION d() RETURNS int AS $$ BEGIN RETURN 4; END $$ LANGUAGE plpgsql;\n",
+        "e.py": "def run():\n    pass\n",
+    }
+    repo = _repo(tmp_path, files)
+    for budget in (0, 1, 2, 3):
+        out = _start(repo, "--polyglot", "--budget", str(budget))
+        assert out["blob_reads"] == budget, (budget, out["blob_reads"])
+        assert len(out["polyglot_pending"]) == 4 - budget
+    full = _start(repo, "--polyglot")
+    assert full["blob_reads"] == 4 and full["polyglot_pending"] == []
+
+
+# --- Go diagnostics: resolved calls never emit contradictory evidence ---
+
+
+def test_go_resolved_qualified_call_has_no_contradictory_unresolved(tmp_path: Path) -> None:
+    files = {
+        "util/util.go": "package util\n\nfunc Helper(x int) int { return x + 1 }\n",
+        "main.go": (
+            "package main\n\nimport u \"example.com/app/util\"\n\n"
+            "func main() {\n\t_ = u.Helper(2)\n}\n\n"
+            "type thing struct{}\n\nfunc (t thing) Helper(x int) int { return x }\n"
+        ),
+    }
+    out = _start(_repo(tmp_path, files), "--polyglot")
+    assert _calls(out) == {("main.go", 6, "util/util.go::Helper")}
+    evidence = _area(out, "main.go")["evidence"]
+    # No unresolved diagnostic on the line of a successfully resolved call, and the
+    # method definition site is never re-reported as an unresolved call.
+    unresolved = [e for e in evidence if e["kind"] == "unresolved_call"]
+    assert unresolved == []
+
+
+def test_go_unknown_method_receiver_is_reported_without_any_name_collision(tmp_path: Path) -> None:
+    # Diagnostics are receiver-driven, not name-collision-driven: `obj.Pub(1)` with no
+    # same-named function anywhere in the snapshot still leaves evidence.
+    files = {
+        "main.go": "package main\n\nfunc main() {\n\tvar obj thing\n\tobj.Pub(1)\n}\n\ntype thing struct{}\n",
+    }
+    out = _start(_repo(tmp_path, files), "--polyglot")
+    assert _calls(out) == set()
+    unresolved = [e for e in _area(out, "main.go")["evidence"] if e["kind"] == "unresolved_call"]
+    assert [(e["line"], e["detail"]) for e in unresolved] == [(5, "method call .Pub() receiver unknown")]
+
+
+def test_go_method_declaration_line_is_not_an_unresolved_call(tmp_path: Path) -> None:
+    files = {"a.go": "package a\n\ntype thing struct{}\n\nfunc (t thing) Pub(x int) int { return x }\n"}
+    out = _start(_repo(tmp_path, files), "--polyglot")
+    assert _calls(out) == set()
+    assert [e for e in _area(out, "a.go")["evidence"] if e["kind"] != "definition"] == []
+
+
+def test_go_import_whose_package_name_differs_still_reports_the_failed_call(tmp_path: Path) -> None:
+    files = {
+        "main.go": 'package main\n\nimport "example.com/proj/dup"\n\nfunc main() { _ = dup.Pub(3) }\n',
+        "other/dir/util.go": "package util\n\nfunc Pub() int { return 1 }\n",
+    }
+    out = _start(_repo(tmp_path, files), "--polyglot")
+    assert _calls(out) == set()
+    unresolved = [e for e in _area(out, "main.go")["evidence"] if e["kind"] == "unresolved_call"]
+    assert [(e["line"], e["detail"]) for e in unresolved] == [(5, "method call .Pub() receiver unknown")]
+
+
+# --- Rust: no unproved unique-name edges for out-of-scope symbols ---
+
+
+def test_rust_out_of_scope_symbol_never_resolves_by_unique_project_name(tmp_path: Path) -> None:
+    files = {
+        "src/lib.rs": "pub fn glob_fn(x: i32) -> i32 { x + 1 }\n",
+        "src/main.rs": "fn main() {\n    let a = glob_fn(9);\n}\n",
+    }
+    out = _start(_repo(tmp_path, files), "--polyglot")
+    assert _calls(out) == set()  # no import relationship: never an invented edge
+    unresolved = [e for e in _area(out, "src/main.rs")["evidence"] if e["kind"] == "unresolved_call"]
+    assert [(e["line"], e["detail"]) for e in unresolved] == [(2, "call glob_fn not in scope in src/main.rs")]
+
+
+def test_rust_glob_use_does_not_overclaim_but_same_name_out_of_tree_stays_incomplete(tmp_path: Path) -> None:
+    files = {
+        "src/inner/mod.rs": "pub fn glob_fn(x: i32) -> i32 { x + 1 }\n",
+        "src/main.rs": "mod inner;\n\nfn main() {\n    let a = inner::glob_fn(9);\n}\n",
+    }
+    out = _start(_repo(tmp_path, files), "--polyglot")
+    assert _calls(out) == {("src/main.rs", 4, "src/inner/mod.rs::glob_fn")}
+
+
+# --- SQL: untagged and tagged dollar-quoted bodies behave identically ---
+
+
+def test_sql_untagged_and_tagged_dollar_bodies_resolve_calls_identically(tmp_path: Path) -> None:
+    files = {
+        "schema.sql": (
+            "CREATE FUNCTION add_one(x integer) RETURNS integer AS $$\n"
+            "BEGIN\n"
+            "    RETURN x + 1;\n"
+            "END;\n"
+            "$$ LANGUAGE plpgsql;\n"
+            "\n"
+            "CREATE PROCEDURE tagged() AS $body$\n"
+            "BEGIN\n"
+            "    CALL add_one(5);\n"
+            "END;\n"
+            "$body$ LANGUAGE plpgsql;\n"
+        ),
+        "run.sql": "CREATE PROCEDURE run_all() AS $$\nBEGIN\n    CALL add_one(7);\n    CALL missing_proc(6);\nEND;\n$$ LANGUAGE plpgsql;\n",
+    }
+    out = _start(_repo(tmp_path, files), "--polyglot")
+    assert _calls(out) == {
+        ("schema.sql", 9, "schema.sql::add_one"),
+        ("run.sql", 3, "schema.sql::add_one"),
+    }
+    unresolved = [e for e in _area(out, "run.sql")["evidence"] if e["kind"] == "unresolved_call"]
+    assert [(e["line"], e["detail"]) for e in unresolved] == [
+        (4, "CALL missing_proc not resolved in the snapshot")
+    ]
+
+
+def test_sql_dollar_body_literals_and_comments_stay_inert(tmp_path: Path) -> None:
+    files = {
+        "schema.sql": (
+            "CREATE FUNCTION keep() RETURNS void AS $outer$\n"
+            "BEGIN\n"
+            "    -- CALL commented(1);\n"
+            "    /* CALL commented(2); */\n"
+            "    PERFORM 'CALL stringed(3)';\n"
+            "    PERFORM $nested$ CALL nested(4); $nested$;\n"
+            "END;\n"
+            "$outer$ LANGUAGE plpgsql;\n"
+        ),
+    }
+    out = _start(_repo(tmp_path, files), "--polyglot")
+    assert _calls(out) == set()
+    definitions = [e for e in _area(out, "schema.sql")["evidence"] if e["kind"] != "definition"]
+    assert definitions == []

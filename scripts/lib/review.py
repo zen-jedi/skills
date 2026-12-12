@@ -8,7 +8,7 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import PurePosixPath
 
-from .git_ops import EXIT_CLI_ERROR, LcbError, is_test_path, json_emit, repo_root, run_git
+from .git_ops import EXIT_CLI_ERROR, EXIT_INTERNAL, LcbError, is_test_path, json_emit, repo_root, run_git
 from .polyglot_graph import POLYGLOT_SUFFIXES, PolyglotIndex
 from .triage import (
     _PKG_MANIFESTS,
@@ -345,7 +345,9 @@ def _analyse(root, path, oid, files, packages, area, *, discovery=False, index=N
         area.update(status="boundary", reason="uncertain_source_encoding")
         return []
     if name.suffix in POLYGLOT_SUFFIXES:
-        if index is None or path not in index.blobs:  # e.g. the discovery inventory
+        if index is None or path not in index.files:  # e.g. the discovery inventory
+            return []
+        if path not in index.blobs:  # a non-UTF8 blob: excluded from the index
             return []
         return index.analyse(path, index.blobs[path], area)
     if name.suffix in _TS_JS_EXTS:
@@ -390,19 +392,29 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False, sh
     packages = {p: _find_package_root(root, p, manifest_dirs=manifests) for p in files}
     roots = set(packages.values())
     shard_paths = set(shard_paths) if shard_paths is not None else None
+    blob_cache = {}
 
     def _read_blob(path):
-        if read_counter is not None:
-            read_counter(path)
-        return run_git(root, ["cat-file", "blob", entries[path][1]], check=True).stdout
+        # One counted, cached read per blob: the index pass and the analyser pass share it.
+        if path not in blob_cache:
+            if read_counter is not None:
+                read_counter(path)
+            blob_cache[path] = run_git(root, ["cat-file", "blob", entries[path][1]], check=True).stdout
+        return blob_cache[path]
 
+    blob_reads = 0
     index = None
     if polyglot:
-        # Definitions are collected from the same committed blobs the call pass reads. The
-        # read set matches the analysable set below (regular files of the supported
-        # languages within the size limit), so a budget can never force extra blob reads:
-        # only files the ordered budget will inspect are collected at all.
-        # A shard selection narrows that set further: only the selected shard's blobs are read.
+        # Definitions are collected from the same committed blobs the call pass reads (one
+        # cached read per blob). The read set matches the analysable set below (regular
+        # files of the supported languages within the size limit), so the two passes never
+        # read a blob twice. A budget bounds how many polyglot blobs are read: when the
+        # candidates exceed the budget, a deterministic selected-file scope (path-sorted
+        # prefix) is read and the rest is reported: each unselected file gets the
+        # `polyglot_unbudgeted` boundary plus `unresolved_import` evidence, and the map
+        # summary reports `blob_reads` and `polyglot_pending` with status `partial`.
+        # A shard selection narrows the candidate set first: only the selected shard's
+        # polyglot blobs are ever candidates, so no blob outside the shard is read.
         candidates = [
             path
             for path, (mode, oid, size) in sorted(entries.items())
@@ -411,8 +423,18 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False, sh
             and size <= MAX_SOURCE_BYTES
             and (shard_paths is None or path in shard_paths)
         ]
-        blobs = {path: blob for path in candidates if "\ufffd" not in (blob := _read_blob(path))}
-        index = PolyglotIndex(candidates, blobs)
+        n_candidates = len(candidates)
+        overrun = bool(budget is not None and n_candidates > budget)
+        if overrun:
+            # Deterministic selected-file scope: commit-order (path-sorted) prefix of
+            # the polyglot candidates, independent of priority (which the budget
+            # bounds only for inspection order).
+            selected = set(sorted(candidates)[: budget])
+        else:
+            selected = set(candidates)
+        blobs = {path: blob for path in candidates if path in selected and "\ufffd" not in (blob := _read_blob(path))}
+        blob_reads += len(blobs)
+        index = PolyglotIndex(selected, blobs)
         for path, blob in sorted(blobs.items()):
             index.collect(path, blob)
         index.finalize()
@@ -450,17 +472,30 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False, sh
             area.update(status="boundary", reason="no_source_analyzer")
         elif size > MAX_SOURCE_BYTES:
             area.update(status="boundary", reason="source_size_limit")
+        elif shard_paths is not None and path not in shard_paths:
+            # Selected-out shard file: inventoried from tree metadata only, never read.
+            # This takes precedence over the polyglot scope: a file of another shard is
+            # skipped by the shard selection, not by the budget, and carries no evidence.
+            area.update(status="deferred", reason="shard_selection", evidence=[])
+        elif polyglot and name.suffix in POLYGLOT_SUFFIXES and index is not None and path not in index.files:
+            # Selected out of the budget-bounded polyglot scope: read order, not priority.
+            area.update(status="boundary", reason="polyglot_unbudgeted")
+            area["evidence"].append(
+                dict(
+                    kind="unresolved_import",
+                    owner=path,
+                    line=1,
+                    detail="polyglot analysis outside the inspection budget",
+                )
+            )
         else:
             analysable.add(path)
-            if shard_paths is None or path in shard_paths:
-                # Only the built-in analyser knows the counted reader; custom analysers
-                # (discovery inventory) keep their existing signature.
-                extra = {"read": _read_blob} if analyse is _analyse else {}
-                edges.extend(analyse(root, path, oid, files, packages, area, index=index, **extra))
-            else:
-                # Selected-out shard file: inventoried from tree metadata only, never read.
-                area.update(status="deferred", reason="shard_selection", evidence=[])
+            # Only the built-in analyser knows the counted reader; custom analysers
+            # (discovery inventory) keep their existing signature.
+            extra = {"read": _read_blob} if analyse is _analyse else {}
+            edges.extend(analyse(root, path, oid, files, packages, area, index=index, **extra))
 
+    polyglot_pending = sorted(path for path, area in areas.items() if area.get("reason") == "polyglot_unbudgeted")
     edges.extend(_queue_handoffs(areas, edges))
     adjacent = defaultdict(set)
     for edge in edges:
@@ -509,10 +544,12 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False, sh
         ok=True,
         schema_version="1.0",
         sha=sha,
-        status="partial" if remaining else "inventoried",
+        status="partial" if remaining or polyglot_pending else "inventoried",
         budget=budget,
         inspected=inspected,
         remaining=remaining,
+        blob_reads=blob_reads,
+        polyglot_pending=polyglot_pending,
         packages=sorted(roots),
         areas=ordered,
         edges=sorted(edges, key=lambda e: (e["path"], e["line"], e["kind"], e["target"])),
