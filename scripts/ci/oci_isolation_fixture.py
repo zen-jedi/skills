@@ -93,7 +93,9 @@ def load_pin() -> dict:
         with open(PIN_FILE, encoding="utf-8") as f:
             pin = json.load(f)
     except (OSError, ValueError) as exc:
-        raise SystemExit(f"oci_isolation_fixture: unreadable pin file {PIN_FILE!r}: {exc}")
+        raise SystemExit(
+            f"oci_isolation_fixture: unreadable pin file {PIN_FILE!r}: {exc}"
+        ) from exc
     if not isinstance(pin, dict) or set(pin) != {"digest", "tag", "repo"}:
         raise SystemExit(f"oci_isolation_fixture: pin file {PIN_FILE!r} must hold exactly "
                          "'digest', 'tag' and 'repo'")
