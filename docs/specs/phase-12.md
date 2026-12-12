@@ -108,6 +108,74 @@ and `SUPPORT.md` rows for the new subcommand, new unit tests, this spec.
 (behavioral, CLI as subprocess, benign synthetic corpus files; the F11 checks
 run on the integration worker once the production CLI lands).
 
+### P12.U4 — F1 explicit rootless-OCI isolation backend (first release)
+
+**Contract.** The isolation backend is selected only by the owner's environment, never by
+a plan, agent or project manifest: `LCB_ISOLATION_BACKEND` unset/empty/`bwrap` (the
+default everywhere) or `podman`. A `podman` selection additionally requires
+`LCB_ISOLATION_IMAGE`, a strictly local, digest-pinned image reference
+(`name@sha256:<64 hex>`): mutable tags and malformed digests are typed refusals, no pull
+ever happens (`--pull=never`), and a missing image or binary is a typed refusal — never a
+silent fallback. `LCB_ISOLATION_TOOL` names the absolute interpreter path inside the
+image (never resolved on the host). The OCI invocation shape puts every run option
+(network-less, read-only root, no capabilities, workdir, mounts, enforced timeout)
+strictly before IMAGE and the subject's operands after it — no bwrap `--` separator, no
+second interpreter, no argv remapping beyond dropping the subject's first token.
+Unsupported roles (host verification, profile observers) refuse an explicit `podman`
+selection with the existing typed `isolation_unavailable`; nothing runs unisolated. The
+frozen bwrap contracts are unchanged and remain the default
+(`docs/operations/isolation-backend.md`).
+
+**Measured support boundary.** The deterministic contract is
+`tests/unit/test_isolation_backend.py` (a strict CLI contract double stands in for
+`podman`, so no daemon is needed). The live rootless-podman positive/negative control is
+`tests/oci_isolation_live_check.py`, run only by the CI qualification step that first
+preloads the digest-pinned fixture image (`scripts/ci/oci_isolation_fixture.py` with the
+committed `scripts/ci/oci_isolation_fixture_pin.json`); no host-matrix cell moves out of
+its current state by this unit.
+
+**May touch.** `scripts/lib/isolation.py`, `docs/operations/isolation-backend.md`, the
+CI qualification step, unit tests, this spec.
+
+**Acceptance.** `tests/acceptance/phase12/test_u4_u8_isolation_and_deployment.py`
+(behavioral: public CLI subprocess on benign synthetic repos; bwrap-gated controls skip
+honestly where user namespaces are unavailable; no daemon, no privileged setups, no
+exploit testing, no new dependencies).
+
+### P12.U8 — F6 deployment qualification on real observable identity (first release)
+
+**Contract.** `deploy-qualify` reports, for a bounded and declared root set
+(controller install, approval authority, workspace), only real observable identity:
+kernel stat uid/mode and `os.access(..., effective_ids=True)` — never path distinctness,
+self-declared UIDs, or non-writability alone as isolation evidence. Authority is the
+**committed** pin file at the authority's HEAD (`observer-pins*.json` read through the
+trusted P9 APIs), never uncommitted working-tree bytes and never installation bytes: a
+matching pin set under a same-account topology is honestly `unisolated`; a wrong
+committed digest is `observer_pin_mismatch` with verdict `incomplete`; a dirty working
+tree over correct committed pins changes nothing; a missing authority, an unborn HEAD or
+unreadable storage is `absent`/`cannot_inspect`, never `matching`. `qualified` requires
+matching pins **and** protected zones owned by genuinely distinct effective identities —
+a chmod-only shield (same owner, write bits removed) is `chmod_only` and never
+qualifies. Same-account vs distinct zones stay distinguishable and honestly labeled
+(`docs/deploy-qualification.md`).
+
+**Measured support boundary.** Verified live on a single-account host with the real
+public CLI and a disposable packed installation: genuine receipts for
+committed-matching (`unisolated`), committed-mismatch (`incomplete`),
+uncommitted-tamper-ignored and chmod-only shapes (recorded in `docs/FOLLOWUPS.md`, F6
+entry). The distinct-UID `qualified` path has **no safe live fixture on a single-account
+host** and stays an explicit unmet live requirement: it is exercised deterministically
+only by `tests/unit/test_deploy_qualify.py` (patched `_stat_identity`, labeled
+simulation), and a runner-side recipe — never a repository workflow — is documented in
+the F6 record. No deployment, rollout or qualified production topology is claimed.
+
+**May touch.** `scripts/lib/deploy_qualify.py`, `docs/deploy-qualification.md`, unit
+tests, this spec.
+
+**Acceptance.** `tests/acceptance/phase12/test_u4_u8_isolation_and_deployment.py`
+(same file as U4; behavioral, benign synthetic repos and a genuine packed installation
+only, no privileged setups).
+
 ## Explicitly not delivered by the first release
 
 - **Remaining conformance cells.** No host-matrix cell moves out of its
