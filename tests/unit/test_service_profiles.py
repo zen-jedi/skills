@@ -862,6 +862,27 @@ def test_browser_profile_pins_its_own_observer_driver_and_server() -> None:
     assert BROWSER_PROFILE not in v20["properties"]["profile"]["enum"]
 
 
+def test_pack_stages_every_browser_profile_runtime_asset_from_the_canonical_list() -> None:
+    """The packed browser profile membership is BROWSER_FILES verbatim: no stale or extra runtime
+    file (the 49004498711 failure packed observer/driver/serve but silently dropped the pinned
+    engine contract the authority provisioner hashes on the host)."""
+    import subprocess
+    import tarfile
+    import tempfile
+
+    out = Path(tempfile.mkdtemp(prefix="lcb-browser-pack-")) / "bundle.tar.gz"
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/lcb.py"), "--repo", str(ROOT),
+         "pack", "--target", "bare", "--format", "tar.gz", "--output", str(out)],
+        capture_output=True, text=True, check=True)
+    assert json.loads(res.stdout)["ok"] is True, res.stdout
+    with tarfile.open(out, "r:gz") as tf:
+        names = {m.name for m in tf.getmembers() if m.name.startswith(f"profiles/{BROWSER_PROFILE}/")}
+        packed = tf.extractfile(f"profiles/{BROWSER_PROFILE}/engine_contract.py").read()
+    assert names == {f"profiles/{BROWSER_PROFILE}/{name}" for name in project_cli.BROWSER_FILES}
+    assert hashlib.sha256(packed).hexdigest() == hashlib.sha256(BROWSER_CONTRACT.read_bytes()).hexdigest()
+
+
 def test_browser_profile_is_in_the_v21_spec_schema_enum_and_takes_html() -> None:
     schema = json.loads((ROOT / "schemas/project_spec-v2.1.schema.json").read_text(encoding="utf-8"))
     assert schema["properties"]["version"] == {"const": "2.1"}
