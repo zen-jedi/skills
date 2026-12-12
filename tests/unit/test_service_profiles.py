@@ -862,6 +862,27 @@ def test_browser_profile_pins_its_own_observer_driver_and_server() -> None:
     assert BROWSER_PROFILE not in v20["properties"]["profile"]["enum"]
 
 
+def test_pack_stages_every_browser_profile_runtime_asset_from_the_canonical_list() -> None:
+    """The packed browser profile membership is BROWSER_FILES verbatim: no stale or extra runtime
+    file (the 49004498711 failure packed observer/driver/serve but silently dropped the pinned
+    engine contract the authority provisioner hashes on the host)."""
+    import subprocess
+    import tarfile
+    import tempfile
+
+    out = Path(tempfile.mkdtemp(prefix="lcb-browser-pack-")) / "bundle.tar.gz"
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/lcb.py"), "--repo", str(ROOT),
+         "pack", "--target", "bare", "--format", "tar.gz", "--output", str(out)],
+        capture_output=True, text=True, check=True)
+    assert json.loads(res.stdout)["ok"] is True, res.stdout
+    with tarfile.open(out, "r:gz") as tf:
+        names = {m.name for m in tf.getmembers() if m.name.startswith(f"profiles/{BROWSER_PROFILE}/")}
+        packed = tf.extractfile(f"profiles/{BROWSER_PROFILE}/engine_contract.py").read()
+    assert names == {f"profiles/{BROWSER_PROFILE}/{name}" for name in project_cli.BROWSER_FILES}
+    assert hashlib.sha256(packed).hexdigest() == hashlib.sha256(BROWSER_CONTRACT.read_bytes()).hexdigest()
+
+
 def test_browser_profile_is_in_the_v21_spec_schema_enum_and_takes_html() -> None:
     schema = json.loads((ROOT / "schemas/project_spec-v2.1.schema.json").read_text(encoding="utf-8"))
     assert schema["properties"]["version"] == {"const": "2.1"}
@@ -888,14 +909,21 @@ def test_browser_profile_vendors_its_driver_contract_and_server() -> None:
     assert '"engine"' in test and "browser-engine.json" in test and "skipTest" in test
 
 
-def _mkdir_755(path: Path) -> None:
-    """Create `path` and any missing parents as 0755 (a real installation directory mode)."""
+def _mkdir_755(path: Path, fixture_root: Path) -> None:
+    """Create `path` and any missing parents as 0755 (a real installation directory mode).
+
+    The chmod walk is strictly bounded by `fixture_root`, a directory this very test created inside
+    tmp_path: never chmod the pytest-owned fixture root itself, any actual ancestor of it (/tmp,
+    /var/tmp, ...), or any pre-existing node. Ancestors at or above the fixture root are instead
+    simulated as trusted 0755 root-owned host directories by `_SimulatedRootInstall.patch`, whose
+    injected lstat facts are the single place those modes are read, so no real chmod is needed there.
+    """
     path.mkdir(parents=True, exist_ok=True)
-    walk = path
-    while True:
-        walk.chmod(0o755 | (walk.stat().st_mode & 0o170000))
-        if walk.parent == walk:
-            break
+    root = fixture_root.resolve()
+    walk = path.resolve()
+    assert root == walk or root in walk.parents, "fixture root must contain the path being created"
+    while walk != root:
+        walk.chmod(0o755)
         walk = walk.parent
 
 
@@ -916,12 +944,12 @@ class _SimulatedRootInstall:
         # backend's umask 0o002 would otherwise make the fresh fixture directories group-writable,
         # which the simulated-root mapping faithfully reports as a writable (untrusted) directory.
         self.install = install if install is not None else tmp_path / "opt" / "google" / "chrome"
-        _mkdir_755(self.install)
+        _mkdir_755(self.install, self.tmp)
         self.engine = self.install / "chrome"
         self.engine.write_bytes(b"#!/bin/sh\necho 'Google Chrome 999.0.0.0'\n")
         self.engine.chmod(0o755)
         self.config_dir = tmp_path / "etc" / "lcb"
-        _mkdir_755(self.config_dir)
+        _mkdir_755(self.config_dir, self.tmp)
         self.config = self.config_dir / "browser-engine.json"
         self._digest = hashlib.sha256(self.engine.read_bytes()).hexdigest()
 
@@ -957,12 +985,14 @@ class _SimulatedRootInstall:
             if _st.S_ISLNK(st.st_mode):
                 _RootOwned.st_mode = st.st_mode
             elif _st.S_ISDIR(st.st_mode):
-                # The fixture tree under tmp_path stands for the simulated host's filesystem: its
-                # directories are the real 0755 root-owned installation directories (plus any
-                # group/other write bit the fixture carries, which is the case under test). Paths
-                # outside the fixture tree (the backend's /tmp ancestors, mode 0700/1777 here) are
-                # simulated as the host root "/" a real installation hangs from: 0755, root-owned.
-                in_sim = target == simulated.tmp or str(target).startswith(str(simulated.tmp) + os.sep)
+                # The fixture tree under the test-owned fixture root stands for the simulated host's
+                # filesystem: its directories are the real 0755 root-owned installation directories
+                # (plus any group/other write bit the fixture carries, which is the case under
+                # test). The fixture root itself and every path outside it (the pytest-owned tmp_path
+                # and the backend's /tmp ancestors, mode 0700/1777 here, which must never be
+                # chmod'ed) are simulated as the host root "/" a real installation hangs from:
+                # 0755, root-owned.
+                in_sim = str(target).startswith(str(simulated.tmp) + os.sep)
                 if not in_sim:
                     _RootOwned.st_mode = _st.S_IFDIR | 0o755
                 else:
@@ -1132,6 +1162,59 @@ def test_browser_engine_contract_enforces_the_published_trust_contract(tmp_path:
     assert spec is None and reason == "engine_config_shape"
 
 
+def test_fixture_never_chmods_outside_its_own_fixture_root(tmp_path: Path,
+                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: _mkdir_755 once ascended to (and chmod'ed) / itself, breaking every stock test
+    on hosts where /tmp is not chmoddable by the test user. The fixture must only ever chmod nodes
+    it just created below its own test-owned fixture root inside tmp_path; the simulated-root lstat
+    injection already supplies the trusted 0755 facts for everything above it, so no real chmod is
+    needed there — and the trust contract still accepts the benign install (no faked trust: the
+    positive engine/parent/ownership assertions of the stock tests still hold through it)."""
+    # A private sentry parent at a known, unusual mode, plus sentinels for real pre-existing nodes.
+    sentry = tmp_path / "sentry"
+    sentry.mkdir()
+    sentry.chmod(0o741)
+    unrelated_file = tmp_path / "unrelated.txt"
+    unrelated_file.write_text("not mine", encoding="utf-8")
+    unrelated_file.chmod(0o604)
+    unrelated_dir = tmp_path / "unrelated"
+    unrelated_dir.mkdir()
+    unrelated_dir.chmod(0o701)
+    before = {target: target.lstat().st_mode for target in
+              (sentry, unrelated_file, unrelated_dir, tmp_path,
+               Path("/tmp"), Path("/var/tmp"), Path("/"))}
+
+    # Guarded monkeypatch: any chmod aimed at the sentry, an unrelated node, tmp_path itself, or
+    # any actual ancestor of the fixture root fails the test immediately (even a no-op chmod mode).
+    original_chmod = Path.chmod
+
+    def guarded_chmod(self, mode):
+        try:
+            resolved = Path(self).resolve()
+        except OSError:
+            resolved = Path(self)
+        if resolved in (sentry, unrelated_file, unrelated_dir, tmp_path) or not (
+                resolved == tmp_path or tmp_path in resolved.parents):
+            raise AssertionError(f"fixture attempted chmod on out-of-bound node {self!r} ({mode:o})")
+        return original_chmod(self, mode)
+
+    monkeypatch.setattr(Path, "chmod", guarded_chmod)
+
+    # The full stock flow against a fixture rooted below the sentry: build, patch, resolve.
+    sim = _SimulatedRootInstall(sentry / "case")
+    observer = sim.load_observer("browser_observer_boundary")
+    sim.patch(observer, monkeypatch)
+    sim.write_config()
+    spec, reason = observer.engine_spec()
+    assert spec is not None and spec["path"] == sim.engine and reason is None, reason
+
+    monkeypatch.undo()  # the guard never fired; now verify the actual on-disk originals
+    for target, mode in before.items():
+        assert target.lstat().st_mode == mode, f"{target} was chmod'ed by the fixture"
+    # And the sentry itself is still a usable (never targeted) fixture parent at its known mode.
+    assert (sentry.stat().st_mode & 0o777) == 0o741
+
+
 def test_browser_check_flow_fails_closed_on_untrusted_engine_facts(monkeypatch: pytest.MonkeyPatch,
                                                                     tmp_path: Path) -> None:
     """The pinned observer bytes resolve the engine exactly as project_cli._browser_engine runs them.
@@ -1211,6 +1294,23 @@ def test_browser_engine_resources_allowlist_is_bounded_and_fail_closed(tmp_path:
     (sim.install / "resources.pak").symlink_to(sim.install / "chrome_100_percent.pak")
     resources, reason = observer.engine_resources(spec)
     assert resources is None and reason == "engine_resource_symlink:resources.pak"
+    # A nested locale resource: its parent directories under the installation root must be
+    # trusted (non-symlink, root-only-writable), exactly like the engine's own path components.
+    (sim.install / "resources.pak").unlink()  # restore a regular file
+    (sim.install / "resources.pak").write_bytes(b"pak")
+    (sim.install / "resources.pak").chmod(0o644)
+    _mkdir_755(sim.install / "locales", sim.tmp)
+    (sim.install / "locales" / "en-US.pak").write_bytes(b"pak")
+    (sim.install / "locales" / "en-US.pak").chmod(0o644)
+    resources, reason = observer.engine_resources(spec)
+    assert resources is not None and reason is None
+    assert (sim.install / "locales" / "en-US.pak") in resources
+    # A group-writable nested directory fails closed, never binds through it.
+    (sim.install / "locales").chmod(0o775)
+    resources, reason = observer.engine_resources(spec)
+    assert resources is None and reason == "engine_resource_parent_writable:locales/en-US.pak"
+    _mkdir_755(sim.install / "nested", sim.tmp)
+    (sim.install / "locales").replace(sim.install / "nested" / "locales")
 
 
 def test_browser_engine_identity_requires_a_chromium_family_report(tmp_path: Path,
@@ -1281,6 +1381,112 @@ def test_browser_public_driver_and_observer_share_the_engine_trust_contract(tmp_
     mounted.chmod(0o755)
     path, source, _ = driver_contract.resolve(str(mounted), module._engine_parameters())
     assert path == str(mounted) and source == "mount"
+
+
+def test_browser_check_binds_the_engine_contract_next_to_the_pinned_driver() -> None:
+    """The actual in-namespace bind destination must be the pinned driver's own directory: the driver
+    loads the ONE shared contract from beside its `__file__` (project_cli.DRIVER is
+    /profile/driver.py), so a contract bound anywhere else — e.g. a separate /engine tree — is never
+    found and every check degrades to the typed engine_unavailable (the 8de3619 hosted failure)."""
+    assert project_cli.CONTRACT_MOUNT == str(
+        Path(project_cli.DRIVER).with_name("engine_contract.py"))
+    # The contract rides WITH the driver, not in the dedicated read-only engine tree.
+    assert not project_cli.CONTRACT_MOUNT.startswith(project_cli.ENGINE_TREE_MOUNT + "/")
+    # The shared constant, not a duplicated literal, is what the check route binds.
+    source = (ROOT / "scripts/lib/project_cli.py").read_text(encoding="utf-8")
+    assert 'f"{ENGINE_TREE_MOUNT}/engine_contract.py"' not in source
+    # The shared constant is used by the bind argument (the definition plus at least one use).
+    assert source.count("CONTRACT_MOUNT") >= 2
+    # The driver's own loader agrees with that destination: it looks beside `__file__` for exactly
+    # the basename of the shared constant, before any vendored public-test name.
+    loader = BROWSER_DRIVER.read_text(encoding="utf-8")
+    assert 'for name in ("engine_contract.py", "lcb_profile_engine_contract.py"):' in loader
+    assert Path(project_cli.CONTRACT_MOUNT).name in ("engine_contract.py",)
+
+
+def test_browser_check_builds_a_namespace_the_pinned_driver_can_actually_resolve(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Focused normal-path regression for the 8de3619 hosted failure: the namespace project_cli.check
+    builds must carry the pinned engine contract where the pinned driver looks for it (beside
+    /profile/driver.py) and the engine at /engine/chrome, and a driver run inside that namespace must
+    agree — a positive route when a qualified simulated-root engine is pinned, and the typed
+    engine_unavailable for a known-wrong digest (never a red or green verdict)."""
+    from lib import findings
+
+    # A real tiny git subject holding the benign HTML entrypoint: check() copies its HEAD snapshot.
+    subject = tmp_path / "subject"
+    subject.mkdir()
+    (subject / "page.html").write_text("<html><body><h1>Hi</h1></body></html>", encoding="utf-8")
+    subprocess.run(["git", "-C", str(subject), "init", "-q", "--initial-branch=main", "--template="],
+                   check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(subject), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(subject), "-c", "user.name=t", "-c", "user.email=t@e.invalid",
+                    "commit", "-qm", "fixture"], check=True, capture_output=True)
+    sha = subprocess.run(["git", "-C", str(subject), "rev-parse", "HEAD"], check=True,
+                         capture_output=True, text=True).stdout.strip()
+
+    sim = _SimulatedRootInstall(tmp_path)
+    contents = {"observer.py": BROWSER_OBSERVER.read_bytes(),
+                "driver.py": BROWSER_DRIVER.read_bytes(),
+                "serve.py": BROWSER_SERVE.read_bytes(),
+                "engine_contract.py": BROWSER_CONTRACT.read_bytes()}
+
+    # Route _browser_engine through the simulated-root facts (the same injection point the observer
+    # tests use: only file ownership is simulated, never the trust logic itself).
+    def engine_via_sim(payload):
+        implementation = {"CONTRACT_SOURCE": payload.get("engine_contract.py")}
+        exec(compile(payload["observer.py"], "profiles/browser-static-v1/observer.py", "exec"),
+             implementation)
+        sim.patch(implementation, monkeypatch)
+        spec, reason = implementation["engine_spec"]()
+        if not spec:
+            return None
+        resources, _ = implementation["engine_resources"](spec)
+        if resources is None:
+            return None
+        identity = implementation["verify_engine"](spec)
+        return {**spec, "resources": resources, "identity": identity} if identity else None
+
+    monkeypatch.setattr(project_cli, "_browser_engine", engine_via_sim)
+
+    recorded = {}
+
+    def observe(namespace, state, argv):
+        if argv and argv[0] == project_cli.DRIVER:
+            # A driver invocation: record the in-namespace layout it is asked to run in.
+            # bwrap argv pairs are ("--ro-bind", source, destination): map destination to source.
+            dest = {namespace[i + 2]: namespace[i + 1] for i, flag in enumerate(namespace[:-2])
+                    if flag == "--ro-bind"}
+            recorded["binds"] = dest
+            return {"exit": 0, "raw": b'{"loaded": false, "reason": "engine_unavailable"}'}
+        return {"exit": 0, "raw": b""}  # the build step (HTML size/utf-8 check)
+
+    def fake_sampler(revision, seed, profile, payload, version):
+        payload.update(contents)
+        return observe, {}
+
+    monkeypatch.setattr(project_cli, "sampler", fake_sampler)
+    monkeypatch.setattr(findings, "_namespace_works", lambda source, n: True)
+    monkeypatch.setattr(project_cli, "findings", findings)
+
+    sim.write_config()
+    report, rc = project_cli.check(subject, sha, {
+        **_browser_spec(), "entrypoint": "page.html",
+    }, {"authority_commit": "0" * 40})
+    # The build step ran and the driver was invoked through the recorded namespace.
+    binds = recorded.get("binds", {})
+    assert binds, "the driver was never invoked"
+    assert binds.get(project_cli.DRIVER) and binds.get(project_cli.CONTRACT_MOUNT)
+    assert binds.get(project_cli.ENGINE_MOUNT) and binds.get(project_cli.SERVE_MOUNT)
+    # The destination actually agrees with the driver's own contract loader: next to its __file__.
+    assert Path(project_cli.CONTRACT_MOUNT).parent == Path(project_cli.DRIVER).parent
+    # The known-wrong pin (a tampered digest) is the typed engine_unavailable, never a verdict.
+    sim.config.write_text(json.dumps({"path": str(sim.engine), "sha256": "0" * 64}), encoding="utf-8")
+    report, rc = project_cli.check(subject, sha, {
+        **_browser_spec(), "entrypoint": "page.html",
+    }, {"authority_commit": "0" * 40})
+    assert rc == 5 and report["status"] == "infrastructure_error"
+    assert report["reason"] == "engine_unavailable"
 
 
 def test_browser_observer_never_resolves_the_contract_from_an_arbitrary_cwd(tmp_path: Path) -> None:

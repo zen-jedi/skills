@@ -41,6 +41,7 @@ from .pack_validate import (  # noqa: F401 - re-exported for callers of lib.pack
     _unquote_yaml_scalar,
     description_issues,
 )
+from .project_cli import BROWSER_FILES, BROWSER_PROFILE
 
 LIB_README_REL = "scripts/lib/README.md"
 LIB_README_WORD_CEILING = 8700
@@ -1357,9 +1358,12 @@ def _collect_pack_entries(
             if (root / service / name).is_file():
                 _add(f"{service}/{name}", 0o644)
 
-    for name in ("observer.py", "driver.py", "serve.py"):
-        if (root / "profiles/browser-static-v1" / name).is_file():
-            _add(f"profiles/browser-static-v1/{name}", 0o644)
+    # browser-static-v1: BROWSER_FILES is the same canonical asset list the profile's pins and the
+    # qualification helper hash, so every runtime file (including engine_contract.py) is packed.
+    browser_dir = root / "profiles" / BROWSER_PROFILE
+    for name in BROWSER_FILES:
+        if (browser_dir / name).is_file():
+            _add(f"profiles/{BROWSER_PROFILE}/{name}", 0o644)
 
     profile = "profiles/records-cli-v1"
     if (root / profile).is_dir():
