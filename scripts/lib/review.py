@@ -7,6 +7,7 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import PurePosixPath
 
+from . import conformance
 from .git_ops import EXIT_CLI_ERROR, LcbError, is_test_path, json_emit, repo_root, run_git
 from .triage import (
     _PKG_MANIFESTS,
@@ -467,6 +468,14 @@ def register_subparsers(subparsers):
     register_discover(actions)
     register_check(actions)
     register_report(actions)
+    # `conformance` is registered here so `scripts/lcb.py` keeps its canonical module loop
+    # (AST subcommand discovery reads that literal); children/options live in conformance.py.
+    conf_parser = subparsers.add_parser(
+        "conformance",
+        help="Record and qualify per-cell distribution conformance and preregistered measurement evidence",
+    )
+    conformance.register_subparsers(conf_parser)
+
     start = actions.add_parser("start", help="Map review areas and edges")
     start.add_argument("--ref", required=True, help="Git revision to resolve once")
     start.add_argument("--budget", type=int, help="Maximum source files to inspect")
