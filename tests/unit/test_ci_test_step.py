@@ -91,7 +91,7 @@ def test_the_qualify_step_heredocs_index_only_arguments_actually_passed() -> Non
     steps = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["check"]["steps"]
     run = next(s["run"] for s in steps if s.get("name", "").startswith("Qualify the OCI"))
     calls = [line for line in run.splitlines() if "<<'PY'" in line]
-    for call, body in zip(calls, _qualify_heredocs()):
+    for call, body in zip(calls, _qualify_heredocs(), strict=False):
         argv = call.split()
         # tokens after `python -`, excluding the heredoc marker itself
         passed = sum(1 for token in argv[2:] if token != "-" and "<<'PY'" not in token)
