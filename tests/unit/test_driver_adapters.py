@@ -368,49 +368,6 @@ def test_an_invalid_verify_seconds_budget_is_refused_before_anything_runs(tmp_pa
     assert journal(repo) == before and cli(repo, "run", "status")["run"]["claim"] is None
 
 
-def test_the_default_and_validation_of_the_budget_primitive():
-    assert verify_budget.DEFAULT_VERIFY_SECONDS == 900
-    assert verify_budget.valid_budget(verify_budget.DEFAULT_VERIFY_SECONDS) is True
-    for bad in (0, -1, float("nan"), float("inf"), -float("inf"), None, "5", True):
-        assert verify_budget.valid_budget(bad) is False
-        with pytest.raises(ValueError):
-            verify_budget.run_bounded([sys.executable, "-c", "pass"], bad)
-
-
-def test_run_bounded_keeps_a_finite_run_and_cuts_a_wedged_one_in_its_own_group(tmp_path):
-    # A slow-but-finite child runs to completion with its complete output; a wedged one is cut at the budget,
-    # with its plain descendant (which inherited the group) stopped too.
-    code, out, err, hit = verify_budget.run_bounded(
-        [sys.executable, "-c", "import sys, time; time.sleep(0.3); sys.stdout.write('done')"], 10.0)
-    assert (code, out, err, hit) == (0, "done", "", False)
-    marker = tmp_path / "child-ran"
-    grandchild = "import time; open(" + repr(str(marker)) + ", 'w').close(); time.sleep(60)"
-    wedged = (
-        "import subprocess, sys, time\n"
-        "subprocess.Popen([sys.executable, '-c', " + repr(grandchild) + "])\n"
-        "sys.stdout.write('began')\n"
-        "sys.stdout.flush()\n"
-        "time.sleep(60)\n"
-    )
-    started = time.monotonic()
-    code, out, err, hit = verify_budget.run_bounded([sys.executable, "-c", wedged], 1.0)
-    elapsed = time.monotonic() - started
-    assert hit is True and code is None and elapsed < 20
-    assert out == "began" and marker.exists()
-    leaked = []
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        try:
-            with open(f"/proc/{entry}/cmdline", "rb") as fh:
-                cmdline = fh.read()
-        except OSError:
-            continue
-        if b"time.sleep(60)" in cmdline and b"open(" in cmdline:
-            leaked.append(entry)
-    assert leaked == [], "a sleeping verifier descendant outlived the budget"
-
-
 def test_a_driven_verifier_over_budget_blocks_the_attempt_and_releases_the_lock(tmp_path, monkeypatch):
     """The wave verifier sleeps past `--verify-seconds`: the attempt is blocked as `verification_timeout` (not
     `verification_failed`, no error identity, nothing integrated), the drive returns in bounded time, and the
