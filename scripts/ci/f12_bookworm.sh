@@ -51,6 +51,7 @@ mount -t tmpfs tmpfs "$ROOTDIR/dev"
 mkdir -p "$ROOTDIR/dev/shm"; chmod 1777 "$ROOTDIR/dev/shm"
 mknod -m 666 "$ROOTDIR/dev/null" c 1 3
 mknod -m 666 "$ROOTDIR/dev/zero" c 1 5
+mknod -m 666 "$ROOTDIR/dev/full" c 1 7   # bwrap bind-mounts /oldroot/dev/full into the sandbox
 mknod -m 666 "$ROOTDIR/dev/random" c 1 8
 mknod -m 666 "$ROOTDIR/dev/urandom" c 1 9
 mknod -m 666 "$ROOTDIR/dev/tty" c 5 0
