@@ -433,8 +433,11 @@ def test_scripts_stdlib_only_and_manifest_schemas() -> None:
         "review_finding.schema.json",
         "release_receipt.schema.json",
         "project_spec.schema.json",
+        "project_spec-v2.1.schema.json",
         "alignment_review.schema.json",
         "prove_receipt.schema.json",
+        "conformance_record.schema.json",
+        "adjudication.schema.json",
     }
     assert {p.name for p in SCHEMAS_DIR.glob("*.json")} == expected_schemas
     for schema_path in SCHEMAS_DIR.glob("*.json"):

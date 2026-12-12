@@ -1129,7 +1129,7 @@ def _validate_doc_drift(
                 for line in support_text.splitlines():
                     if "`schemas/`" in line and "Covers" in line:
                         covers_part = line.split("Covers", 1)[1].split("|", 1)[0]
-                        listed_stems = re.findall(r"`([a-z0-9_]+)`", covers_part)
+                        listed_stems = re.findall(r"`([a-z0-9_.-]+)`", covers_part)
                         if listed_stems and (
                             len(listed_stems) != len(set(listed_stems))
                             or set(listed_stems) != set(actual_schema_stems)
@@ -1352,10 +1352,14 @@ def _collect_pack_entries(
     if (root / observer).is_file():
         _add(observer, 0o644)
 
-    for service in ("profiles/http-sqlite-v1", "profiles/queue-worker-v1"):
+    for service in ("profiles/http-sqlite-v1", "profiles/queue-worker-v1", "profiles/python-library-v1"):
         for name in ("observer.py", "driver.py"):
             if (root / service / name).is_file():
                 _add(f"{service}/{name}", 0o644)
+
+    for name in ("observer.py", "driver.py", "serve.py"):
+        if (root / "profiles/browser-static-v1" / name).is_file():
+            _add(f"profiles/browser-static-v1/{name}", 0o644)
 
     profile = "profiles/records-cli-v1"
     if (root / profile).is_dir():

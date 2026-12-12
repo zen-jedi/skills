@@ -298,17 +298,9 @@ def qualify(repo: str = ".") -> dict[str, Any]:
             "verdict_set": list(VERDICTS)}
 
 
-def register_subparsers(subparsers: argparse._SubParsersAction) -> None:
-    """Register the read-only `deploy-qualify` subcommand (operator-invoked diagnostic)."""
-    parser = subparsers.add_parser(
-        "deploy-qualify",
-        help="Read-only three-zone deployment qualification (F6); never provisions anything",
-        description="Report observable identities, permissions and the committed authority "
-                    "pins for the controller install, approval authority and workspace, with "
-                    "an honest verdict (qualified | unisolated | incomplete). Read-only; no "
-                    "account, ownership, mode or service changes; no secrets are read or "
-                    "emitted.",
-    )
+def register_subparsers(parser: argparse.ArgumentParser) -> None:
+    """Attach the `deploy-qualify` options; the parser is registered by the CLI registrar
+    (see `lib/project.py`) so `scripts/lcb.py` keeps its canonical module loop."""
     # `--repo` and `--pretty` come from lcb.py's global option attachment (root and every
     # subparser), so both `lcb.py --repo X deploy-qualify` and
     # `lcb.py deploy-qualify --repo X` are honored identically; declaring them here too

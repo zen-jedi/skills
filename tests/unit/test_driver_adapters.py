@@ -450,8 +450,16 @@ def test_a_driven_second_verification_over_budget_errors_without_integrating(tmp
     )
     bins2 = fake_worker(tmp_path, worker_body)
     env2 = {**os.environ, "PATH": f"{bins2}:{os.environ['PATH']}"}
+    # The verifier above sleeps only inside the trusted namespace, where the allowlisted environment sets
+    # PYTEST_ADDOPTS empty; drop any ambient PYTEST_ADDOPTS from this fixture's own drive subprocess so the
+    # ordinary first check (which inherits this environment) cannot see that empty value and sleep too. The
+    # trusted second verifier still supplies its real allowlisted empty value.
+    env2.pop("PYTEST_ADDOPTS", None)
+    # The budget must clear the first check's own cost — the whole `lcb.py verify` CLI child (policy read,
+    # tree hash, receipt), several seconds even for a no-op verifier — with headroom for a loaded host or a
+    # tracing gate, while the second verifier's 120 s sleep still forces a genuine timeout well inside it.
     started = time.monotonic()
-    out = cli(repo2, "run", "drive", "--wait-seconds", "60", "--verify-seconds", "3", rc=4, env=env2)
+    out = cli(repo2, "run", "drive", "--wait-seconds", "60", "--verify-seconds", "30", rc=4, env=env2)
     elapsed = time.monotonic() - started
     assert elapsed < 90, "the drive returned in bounded time"
     # The drive's answer is the typed error envelope (no `run` payload): the durable state proves the rest.
