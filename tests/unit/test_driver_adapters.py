@@ -448,15 +448,25 @@ def test_a_driven_second_verification_over_budget_errors_without_integrating(tmp
     out = cli(repo2, "run", "drive", "--wait-seconds", "60", "--verify-seconds", "3", rc=4, env=env2)
     elapsed = time.monotonic() - started
     assert elapsed < 90, "the drive returned in bounded time"
+    # The drive's answer is the typed error envelope (no `run` payload): the durable state proves the rest.
     assert out["code"] == "verification_timeout", out
     diagnostic = out["details"]["timeout"]
     assert diagnostic["timed_out"] is True and diagnostic["passed"] is False, diagnostic
     assert diagnostic["cmd"] == slow_second and "exit_code" not in diagnostic, diagnostic
     assert "tree_hash" not in diagnostic and "post_tree_hash" not in diagnostic, diagnostic
-    assert out["run"]["completed"] == {} and out["run"]["integrated_sha"] == out["run"]["base_sha"], out
-    assert not (repo2 / ".lcb" / "verify_receipt.json").exists(), "no receipt was written or trusted"
+    # Stock `run status` reads the journal: nothing integrated, the wave stays open and recoverable.
     status = cli(repo2, "run", "status", rc=4)
-    assert status["run"]["completed"] == {} and status["next"]["action"] in ("verify", "integrate"), status
+    assert status["run"]["completed"] == {} and status["run"]["integrated_sha"] == status["run"]["base_sha"], status
+    assert status["next"]["action"] in ("verify", "integrate"), status
+    # The first checker ran the real `verify` command, so a genuine ordinary receipt exists on disk. The
+    # second verifier's timeout must not have replaced it with a typed one (or a new passing one): the file
+    # is still that ordinary receipt, and even with its prior pass nothing integrated.
+    receipt_path = repo2 / ".lcb" / "verify_receipt.json"
+    assert receipt_path.exists(), "the first checker's receipt is on disk"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["cmd"] == slow_second and receipt["passed"] is True, receipt
+    assert isinstance(receipt["exit_code"], int) and receipt["exit_code"] == 0, receipt
+    assert "timed_out" not in receipt and "verify_budget_seconds" not in receipt, receipt
 
 
 def test_a_driven_verifier_over_budget_blocks_the_attempt_and_releases_the_lock(tmp_path, monkeypatch):
@@ -490,30 +500,42 @@ def test_a_driven_verifier_over_budget_blocks_the_attempt_and_releases_the_lock(
     assert verification["cmd"] == sleeping and verification["exit_code"] is None, verification
     assert "error_hash" not in attempt, "a timeout is not a failure identity"
     assert out["run"]["completed"] == {} and out["run"]["integrated_sha"] == out["run"]["base_sha"], out
-    # Real lock contention through the regular CLI: while a driver is wedged on its sleeping verifier, a
-    # concurrent second driver on the same worktree gets `coordinator_busy`; once the budget cuts the verifier
-    # and the drive exits, that same regular CLI command acquires the lock and recovers the run.
+    # Real lock contention through the regular CLI: a fresh run, the initial wedged drive started
+    # asynchronously, its verifier plants a private marker outside the checkout before sleeping, so the
+    # second CLI provably overlaps the live first driver (no polling another drive into acquiring the lock).
+    repo2 = repo_with(tmp_path, name="repo2")
+    marker = tmp_path / "wedged-verifier-started"
+    sleeping_marker = [
+        sys.executable, "-c",
+        "import pathlib, time\n"
+        "pathlib.Path(" + repr(str(marker)) + ").write_text('x')\n"
+        "time.sleep(120)\n",
+    ]
+    plan2 = driven_plan()
+    plan2["tasks"][0]["verify"] = sleeping_marker
+    plan2_path = tmp_path / "plan2.json"
+    plan2_path.write_text(json.dumps(plan2))
+    cli(repo2, "run", "start", "--plan", plan2_path)
     with subprocess.Popen(
-        [sys.executable, str(REPO_ROOT / "scripts/lcb.py"), "--repo", str(repo), "run", "drive",
+        [sys.executable, str(REPO_ROOT / "scripts/lcb.py"), "--repo", str(repo2), "run", "drive",
          "--wait-seconds", "30", "--verify-seconds", "2"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
     ) as wedged_driver:
-        deadline = time.monotonic() + 15
-        busy = None
-        while time.monotonic() < deadline:  # the driver holds the lock once it reaches its verification
-            p = subprocess.run(
-                [sys.executable, str(REPO_ROOT / "scripts/lcb.py"), "--repo", str(repo), "run", "drive",
-                 "--wait-seconds", "1"], capture_output=True, text=True, timeout=60, env=env,
-            )
-            busy = json.loads(p.stdout)
-            if busy.get("code") == "coordinator_busy":
-                break  # rc 3 while the lock is held; rc 4 (`verification_timeout`) once the budget cut it
-            time.sleep(0.2)
-        assert busy.get("code") == "coordinator_busy", busy
+        deadline = time.monotonic() + 30  # startup headroom: interpreter, journal and worker come first
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert marker.exists(), "the wedged verifier started (its marker exists)"
+        busy = cli(repo2, "run", "drive", "--wait-seconds", "1", rc=4, env=env)
+        assert busy["code"] == "coordinator_busy", busy  # the first driver is live and holds the lock
         wedged_driver.wait(timeout=90)  # its own budget cuts the verifier; it exits in bounded time
-    second = cli(repo, "run", "drive", "--wait-seconds", "5", "--verify-seconds", "2", rc=4, env=env)
+        first = json.loads(wedged_driver.stdout.read())
+    assert first["reason"] == "verification_timeout", first
+    assert first["run"]["claim"]["attempts"][-1]["reason"] == "verification_timeout", first
+    # The lock is free again: the same regular CLI command acquires it (not `coordinator_busy`) and the run
+    # still shows nothing integrated: the sleeping verifier never proved anything.
+    second = cli(repo2, "run", "drive", "--wait-seconds", "5", "--verify-seconds", "2", rc=4, env=env)
     assert second.get("code") != "coordinator_busy", second
-    status = cli(repo, "run", "status", rc=4)
+    status = cli(repo2, "run", "status", rc=4)
     assert status["run"]["completed"] == {}, "the sleeping verifier never proved anything"
 
 
