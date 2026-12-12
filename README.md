@@ -6,7 +6,7 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
 
 ### Tier Architecture
 
-- **Tier 0 (Bare Host)**: Python 3 stdlib-only CLI ([`scripts/lcb.py`](scripts/lcb.py)), 15 JSON schemas ([`schemas/`](schemas/)), POSIX Git hooks ([`adapters/git-hooks/`](adapters/git-hooks/)), CI workflow ([`adapters/github-actions/lcb-guard.yml`](adapters/github-actions/lcb-guard.yml)), and canonical [`skills/lcb-*/SKILL.md`](skills/). Requires only `python3` (`3.11+`), `git`, and POSIX `sh`.
+- **Tier 0 (Bare Host)**: Python 3 stdlib-only CLI ([`scripts/lcb.py`](scripts/lcb.py)), 17 JSON schemas ([`schemas/`](schemas/)), POSIX Git hooks ([`adapters/git-hooks/`](adapters/git-hooks/)), CI workflow ([`adapters/github-actions/lcb-guard.yml`](adapters/github-actions/lcb-guard.yml)), and canonical [`skills/lcb-*/SKILL.md`](skills/). Requires only `python3` (`3.11+`), `git`, and POSIX `sh`.
 - **Tier 1 (Portable Goldfish)**: File-mediated `.lcb/goldfish_bundle.json` handoffs and grounded `[file:symbol]` / `[file:line]` verification via `lcb.py ground`. Fails closed (`GOLDFISH_UNAVAILABLE` / `NOT_RUN`) when no fresh-context child spawn exists, and never relies on host instruction exclusion (`#237`).
 - **Tier 2 (Host Hook Enforcement)**: Thin host-specific wrappers under [`adapters/`](adapters/) backed by Tier 0 `lcb.py guard` (`PreToolUse` / `BeforeTool` / `Stop`). See [`SUPPORT.md`](SUPPORT.md) for live-probed vs `UNVERIFIED` hosts.
 
@@ -37,7 +37,7 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
 
 ## Skills (`skills/`)
 
-All `7` canonical skills (`<= 450` words strict; byte budgets and SHA-256 digests are owned by `validate` and `pack_manifest.json`):
+All `7` canonical skills (`<= 450` words strict; byte budgets and SHA-256 digests are owned by `validate` and `pack_manifest.json`; the exact YAML frontmatter subset a `SKILL.md` may use is in [`docs/frontmatter-yaml-subset.md`](docs/frontmatter-yaml-subset.md)):
 
 | Skill | Purpose |
 |---|---|
@@ -189,6 +189,38 @@ Each contract case names a component, claim, impact, contractual requirement and
 On Linux the adapter runs under the system Python in a fresh Bubblewrap namespace with a read-only copy of committed files, a private temporary directory and no network. It reads a JSON request containing the map and the case identifiers, components and contracts. Its stdout supplies the snapshot SHA and proposals with a case ID, file:line citations and optional map edges in traversal order. LCB validates their sources, checks the cross-component chain and independently executes the trusted contract commands in fresh namespaces. Before the reviewer runs, LCB starts a no-op in the same kind of namespace: if Bubblewrap is missing or cannot create it (for example inside an outer sandbox that forbids nesting), the review is partial with `isolation_unavailable` and nothing runs. Each process has its own timeout. The result directory preserves the contract, snapshot, reviewer output with adapter digest, and final findings.
 
 `guarded` means the replay matched the expected observation for that case. A reproduced counterexample or witnessed forbidden dependency yields `defect`. Missing support, an unexpected observation, a stale SHA or an unavailable reviewer leaves the review partial. Findings sharing a contract and cause retain each case and its evidence under one finding. `review check` exits 0 for a completed review, including one that found a defect, and 3 for a partial review. The saved `review replay` command exits 3 for the reproduced defect, 0 for the expected observation and 4 for an inconclusive run. Its `contract.json` argument is relative to the evidence directory.
+
+### Record per-cell conformance evidence
+
+Phase 12/13 deliver a `conformance` subcommand family for capability-scoped distribution evidence (`docs/specs/phase-12.md`, `docs/specs/phase-13.md`). One cell is one `(host, backend, profile)` combination and carries exactly one state from `live | hermetic | unavailable` — no synonyms. `live` is a real end-to-end run observed at a pinned revision; `hermetic` is a deterministic replay of pinned fixtures; `unavailable` is unmeasured and requires a non-empty reason, carries zero attempts and no counts.
+
+```bash
+# 1. Preregister before any run: bind cells, held-out corpus digests, attempts, thresholds
+python3 scripts/lcb.py --repo . conformance preregister \
+    --cells cells.json --output evidence/preregistration.json
+
+# 2. Record one factual row per cell; --preregistration makes it a qualified row
+python3 scripts/lcb.py --repo . conformance record \
+    --observation observation.json \
+    --output evidence/claude-bwrap-cli-json-v1.json \
+    --preregistration evidence/preregistration.json
+
+# 3. Inspect recorded rows (read-only; unbound observations stay readable but cannot qualify)
+python3 scripts/lcb.py --repo . conformance show --input evidence/claude-bwrap-cli-json-v1.json
+
+# 4. Adjudicate against the published preregistration
+python3 scripts/lcb.py --repo . conformance adjudicate \
+    --preregistration evidence/preregistration.json \
+    --records evidence/claude-bwrap-cli-json-v1.json \
+    --output evidence/adjudication.json
+```
+
+Bounded language, by design:
+
+- **Evidence levels are exact.** `live` means a real run at a pinned commit; `hermetic` means a deterministic fixture replay at a pinned commit; `unavailable` means the run could not be made. Nothing else is claimed and a state is never inferred from another cell.
+- **Freehand is an evidence producer only.** Recording a cell for a host — `freehand` included — is an evidence statement about one run, never a claim of interactive policy support for that host; that claim belongs to `pack`'s separate verification surface and the `SUPPORT.md` host matrix, which stay unchanged.
+- **Chronology and independence are operator prerequisites, not CLI guarantees.** The registration digest is a pure function of the bound content (cell order, corpus order and date independent); turning "preregistered" into a dated fact still requires the operator to publish `registration_digest` out-of-band before any run. Distinct attempt numbers and distinct output digests are consistent with, not proof of, independent executions.
+- **No cell is qualified by this mechanism.** Recording a row is possible for any shipped cell; qualifying every shipped host-matrix cell is not claimed, and `pack --target` verification flags are unchanged.
 
 ### Exit Codes
 
