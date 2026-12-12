@@ -1294,3 +1294,15 @@ def test_the_trusted_close_fds_wrapper_actually_closes_an_inherited_descriptor()
     assert child.returncode == 0, child.stderr
     assert child.stdout.strip() == "closed", \
         "the inherited fd 3 must be closed for the started command, not merely claimed closed"
+
+
+def test_the_guest_dev_tmpfs_provides_the_standard_full_node_bwrap_needs() -> None:
+    """The fresh guest mounts its OWN dev tmpfs, so the ephemeral /oldroot/dev the bwrap
+    preflight bind-mounts from has no inherited /dev/full unless we create it: bwrap fails
+    with `Can't bind mount /oldroot/dev/full` (rc 1) without this standard char node."""
+    guest = (ROOT / "scripts/ci/f12_bookworm.sh").read_text(encoding="utf-8")
+    mounts = guest[guest.index('mount -t tmpfs tmpfs "$ROOTDIR/dev"'):guest.index('step "distro packages"')]
+    assert 'mknod -m 666 "$ROOTDIR/dev/full" c 1 7' in mounts, \
+        "full (1,7) is created in the owned dev tmpfs, next to null and zero"
+    for node, spec in (("null", "c 1 3"), ("zero", "c 1 5"), ("full", "c 1 7")):
+        assert f'mknod -m 666 "$ROOTDIR/dev/{node}" {spec}' in mounts
