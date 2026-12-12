@@ -8,12 +8,26 @@ import os
 import re
 import tempfile
 import textwrap
+from collections import namedtuple
 from pathlib import Path, PurePosixPath
 
 from . import discovery
 from .findings import decode_review_json
 from .git_ops import EXIT_CLI_ERROR, LcbError, json_emit, repo_root, run_git
 from .review import MAX_SOURCE_BYTES, _snapshot
+
+# Every ballot version the expand path can still read. Versions 0..4 are
+# read/expand compatibility only: they are legacy packets from earlier
+# releases and are never a valid choice for new generation.
+BALLOT_VERSIONS = (0, 1, 2, 3, 4, 5, 6)
+# The ballot generations that may be generated today: the released default 5
+# and the explicitly opted-in extended 6 (verified concrete call witnesses,
+# defect-input breadth and spare-control fill) without changing the schema or
+# any existing v5 seal. Validation of the generator and the CLI uses this
+# generation-specific set so no legacy version can label a new packet.
+Generation = namedtuple("Generation", ("default", "extended"))
+GENERATION_VERSIONS = Generation(5, 6)
+DEFAULT_BALLOT_VERSION = GENERATION_VERSIONS.default
 
 
 def source_nodes(root, sha, path):
@@ -165,8 +179,93 @@ def representative_cases(samples, code):
     return cases[:8]
 
 
-def blind(root, report):
-    options, seen = [], set()
+def _grouped_components(rows):
+    """Group confirmed rows by component, preserving first-seen order."""
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(row["component"], []).append(row)
+    return list(grouped.values())
+
+
+def _defect_selection(defects, cap=16):
+    """One defect per distinct component in current order, then fair spare capacity
+    for additional confirmed distinct failing inputs, bounded by the existing cap.
+
+    The first failing input of every distinct component is selected before any
+    component contributes a second input, so a packet that previously carried one
+    defect per component keeps its rows and their order unchanged; genuinely
+    independently replayed distinct inputs then fill unused defect capacity.
+    """
+    grouped = _grouped_components(defects)
+    chosen = [items.pop(0) for items in grouped]
+    queue = [items for items in grouped if items]
+    while len(chosen) < cap and queue:
+        items = queue.pop(0)
+        chosen.append(items.pop(0))
+        if items:
+            queue.append(items)
+    return chosen[:cap]
+
+
+def _packet_leads(root, report, defects):
+    """Static inspection leads outside the selected defect components."""
+    affected = {o["component"] for o in defects}
+    return [c for c in _clues(root, report) if c["component"] not in affected]
+
+
+def _control_selection(options, replays, defects, leads, extended):
+    """Choose guarded controls for the ballot.
+
+    The classic v5 policy is the released one: controls are limited to related
+    components, reserved three per component round-robin and capped at 28, with
+    the historical two-row fallback. The extended v6 policy keeps that core and
+    additionally fills unused capacity with confirmed guarded replays from
+    other components, one per distinct component before any repeats.
+    """
+    affected = {o["component"] for o in defects}
+    related = affected | {c["component"] for c in leads[:4]}
+    related_controls = [o for o in options if o["status"] == "guarded" and (not related or o["component"] in related)]
+    if not related_controls:
+        related_controls = [o for o in options if o["status"] == "guarded"][:2]
+    # Reserve space for controls on every affected API before adding more examples.
+    grouped = {o["component"]: [] for o in related_controls}
+    # Literal public examples give an actual expected value; e.g. a comparison
+    # between two permutations can pass even if both calls return a wrong value.
+    controls = sorted(related_controls, key=lambda o: (not o.get("contract_probe", False), "test" in o))
+    for o in controls:
+        grouped[o["component"]].append(o)
+    controls = [items[i] for i in range(3) for items in grouped.values() if len(items) > i][:28]
+    if not extended:
+        return controls
+    # Unused control capacity is filled with confirmed guarded replays from other
+    # components, one per distinct component before repeating any, so a reviewer
+    # still sees genuine checks for healthy APIs instead of an underfull ballot.
+    chosen = {(o["component"], o["line"], o["behavior"]) for o in controls}
+    represented = {o["component"] for o in controls}
+    grouped = _grouped_components([o for o in replays if (o["component"], o["line"], o["behavior"]) not in chosen])
+    # Genuinely unrepresented components are covered before any component repeats.
+    for items in grouped:
+        if len(controls) >= 28:
+            break
+        if items[0]["component"] not in represented:
+            represented.add(items[0]["component"])
+            controls.append(items.pop(0))
+    grouped = [items for items in grouped if items]
+    while len(controls) < 28 and grouped:
+        items = grouped.pop(0)
+        controls.append(items.pop(0))
+        if items:
+            grouped.append(items)
+    return controls
+
+
+def blind(root, report, version=DEFAULT_BALLOT_VERSION):
+    if version not in GENERATION_VERSIONS:
+        raise ValueError(f"Unsupported ballot generation: {version}")
+    # The extended policy is the ordinary-pytest refinement of generation 6; the
+    # default (5) keeps the released classic selection byte-for-byte.
+    extended = version == GENERATION_VERSIONS.extended
+    options, replays, seen = [], [], set()
     rows = sorted(
         (r for r in report["findings"] if r["status"] in ("defect", "guarded")),
         key=lambda r: (r["status"] != "defect", r.get("source") != "test"),
@@ -178,7 +277,15 @@ def blind(root, report):
         module = ".".join(PurePosixPath(path).with_suffix("").parts)
         qualname = name.removeprefix(module + ".")
         component = path + "::" + qualname
-        key = component, r["status"], r["expected"] if r["status"] == "guarded" else ""
+        # A defect component can have several genuinely independently replayed distinct
+        # failing inputs. Guarded rows stay deduplicated by their expected literal; defect
+        # rows are keyed by the concrete failing input, so an identical replay of the
+        # same input is still a duplicate but a distinct input is real evidence.
+        key = component, r["status"], (
+            r["expected"]
+            if r["status"] == "guarded" and not (extended and r.get("witness"))
+            else (r["expression"], r["expected"], r["observed"], r.get("witness") if extended else None)
+        )
         if key in seen or name == module or not qualname:
             continue
         if r["status"] == "defect" and _same_literal(r["expected"], r["observed"]):
@@ -188,32 +295,32 @@ def blind(root, report):
         seen.add(key)
         if r["status"] == "defect":
             options.extend(projected_controls(r, component))
-        options.append(
-            {
-                "component": component,
-                "line": r["line"],
-                "status": r["status"],
-                "behavior": f"{r['expression']} | expected {r['expected']!r} | observed {r['observed']!r}",
-                **({"contract_probe": True} if r.get("contract_probe") else {}),
-                **({"test": r["test"], "test_line": r["test_line"]} if "test" in r else {}),
-            }
-        )
-    defects = [o for o in options if o["status"] == "defect"]
-    affected = {o["component"] for o in defects}
-    leads = [c for c in _clues(root, report) if c["component"] not in affected]
-    related = affected | {c["component"] for c in leads[:4]}
-    controls = [o for o in options if o["status"] == "guarded" and (not related or o["component"] in related)]
-    if not controls:
-        controls = [o for o in options if o["status"] == "guarded"][:2]
-    # Reserve space for controls on every affected API before adding more examples.
-    grouped = {o["component"]: [] for o in controls}
-    # Literal public examples give an actual expected value; e.g. a comparison
-    # between two permutations can pass even if both calls return a wrong value.
-    controls.sort(key=lambda o: (not o.get("contract_probe", False), "test" in o))
-    for o in controls:
-        grouped[o["component"]].append(o)
-    controls = [items[i] for i in range(3) for items in grouped.values() if len(items) > i]
-    selected = defects[:16] + controls[:28]
+        # Replays are the confirmed guarded rows themselves; projected controls on
+        # defect components are inference artifacts and never fill spare capacity.
+        behavior = f"{r['expression']} | expected {r['expected']!r} | observed {r['observed']!r}"
+        if extended and isinstance(r.get("witness"), str) and r["witness"]:
+            # A verified concrete call witness leads with the parseable
+            # function(literals) form of the single traced invocation; the
+            # original assertion and its replay provenance follow unchanged.
+            behavior = f"{r['witness']} | {behavior}"
+        option = {
+            "component": component,
+            "line": r["line"],
+            "status": r["status"],
+            "behavior": behavior,
+            **({"contract_probe": True} if r.get("contract_probe") else {}),
+            **({"test": r["test"], "test_line": r["test_line"]} if "test" in r else {}),
+        }
+        options.append(option)
+        if r["status"] == "guarded":
+            replays.append(option)
+    defects = (
+        _defect_selection([o for o in options if o["status"] == "defect"])
+        if extended
+        else [o for o in options if o["status"] == "defect"]
+    )
+    leads = _packet_leads(root, report, defects)
+    selected = defects[:16] + _control_selection(options, replays, defects, leads, extended)
     relations = [
         {
             "component": r["path"] + "::" + r["name"],
@@ -239,8 +346,9 @@ def blind(root, report):
         coverage["static_leads_outside_packet"] = len(leads) - 4
     topics = []
     sources = {}
+    affected = {o["component"] for o in defects}
     affected_names = {c.rsplit("::", 1)[-1] for c in affected}
-    targets = [o["component"] for o in defects[:16] + relations] + [c["component"] for c in leads[:4]]
+    targets = [o["component"] for o in defects + relations] + [c["component"] for c in leads[:4]]
     for component in dict.fromkeys(targets):
         path, name = component.split("::", 1)
         if path not in sources:
@@ -280,7 +388,7 @@ def blind(root, report):
         )
     return {
         "mode": "blind",
-        "ballot_version": 5,
+        "ballot_version": version,
         "sha": report["sha"],
         "options": selected,
         "topics": topics,
@@ -358,7 +466,7 @@ def ballots(packet):
 
 
 def contract_prompt(packet):
-    v5 = packet.get("ballot_version") == 5
+    v5 = packet.get("ballot_version") in (5, 6)
     rows = ballots(packet)
     if v5:
         # One self-contained, neutral decision contract: a schema-valid empty
@@ -408,7 +516,7 @@ def contract_prompt(packet):
                 "results determine its status. Endorse the transcript with PUBLIC, omitting any unsupported P IDs in omit. "
                 "There are no additional boundary decisions. Answer directly."
             )
-    transcript = packet.get("ballot_version") in (3, 4)
+    transcript = packet.get("ballot_version") in (3, 4, 6)
     if not v5 and transcript and packet["relations"]:
         lines.append(
             "For each paired API, consider the practical effect on its documented use. "
@@ -443,7 +551,7 @@ def contract_prompt(packet):
                 lines.append(t["component"] + " line " + str(t["line"]) + " contract: " + doc)
             else:
                 lines.append(t["component"].split("::")[-1] + " contract: " + doc)
-    if packet.get("ballot_version") in (4, 5):
+    if packet.get("ballot_version") in (4, 5, 6):
         # The plan agent has no filesystem tools on this route. Supply the cited
         # implementation alongside the executed relation and boundary evidence.
         for t in packet["topics"]:
@@ -463,7 +571,7 @@ def contract_prompt(packet):
 
 
 def ballot_prompt(packet):
-    if packet.get("ballot_version") in (2, 3, 4, 5):
+    if packet.get("ballot_version") in (2, 3, 4, 5, 6):
         return contract_prompt(packet)
     rows = ballots(packet)
     lines = [
@@ -594,7 +702,7 @@ def expand_ballot(packet, data):
             name = t["component"].split("::", 1)[1]
             by_name[name] = t if name not in by_name else None
         extra = data["extra"]
-        if packet.get("ballot_version") not in (3, 4, 5):
+        if packet.get("ballot_version") not in (3, 4, 5, 6):
             unverified_extra.extend(extra_findings(packet, extra, by_name))
         elif not isinstance(extra, list):
             unresolved.append("Invalid extra findings array")
@@ -613,7 +721,7 @@ def expand_ballot(packet, data):
 
 
 def prompt(packet):
-    if packet.get("ballot_version") in (1, 2, 3, 4, 5):
+    if packet.get("ballot_version") in (1, 2, 3, 4, 5, 6):
         return ballot_prompt(packet)
     if packet["mode"] == "named":
         instruction = (
@@ -725,7 +833,7 @@ def expand(packet, reply, *, from_journal=False):
     data = decode_review_json(reply)
     if ("packet" in data or not from_journal) and data.get("packet") != packet_id(packet):
         raise ValueError("Reply belongs to a different review packet")
-    if packet.get("ballot_version") in (1, 2, 3, 4, 5):
+    if packet.get("ballot_version") in (1, 2, 3, 4, 5, 6):
         return expand_ballot(packet, data)
     if packet["mode"] == "named":
         votes = data["votes"]
@@ -807,9 +915,18 @@ def expand(packet, reply, *, from_journal=False):
     return {"findings": findings, "unverified_extra": unverified_extra, "gaps": gaps}
 
 
+def ballot_version(args):
+    version = getattr(args, "ballot_version", None)
+    if version is None:
+        return DEFAULT_BALLOT_VERSION
+    if version not in GENERATION_VERSIONS:
+        raise ValueError(f"Unsupported ballot generation: {version}")
+    return version
+
+
 def blind_envelope(root, args):
     report = discovery.discover(args)
-    packet = blind(root, report)
+    packet = blind(root, report, ballot_version(args))
     # Replay timings and rejected observations are execution diagnostics. Bind
     # the ballot to included claims and the explicitly uncovered source scope.
     diagnostics = packet["coverage"]
@@ -824,7 +941,7 @@ def blind_envelope(root, args):
 
 def sealed_envelope(root, args):
     sha, _, _ = _snapshot(root, args.ref)
-    spec = {"sha": sha, "budget": args.budget, "timeout": args.timeout, "ballot_version": 5}
+    spec = {"sha": sha, "budget": args.budget, "timeout": args.timeout, "ballot_version": ballot_version(args)}
     path = args.seal
     if not path.exists():
         args.ref = sha
@@ -907,6 +1024,13 @@ def register(actions):
     cmd.add_argument("--cases", type=Path, help="Public named case briefs; omit for blind discovery")
     cmd.add_argument("--budget", type=int, default=16)
     cmd.add_argument("--timeout", type=float, default=15)
+    cmd.add_argument(
+        "--ballot-version",
+        type=int,
+        default=DEFAULT_BALLOT_VERSION,
+        choices=GENERATION_VERSIONS,
+        help="Ballot generation of the public review packet (default: 5, the released selection)",
+    )
     cmd.set_defaults(func=packet_command, scope="public-api", cache_dir=None, paired_tests=True)
     cmd = actions.add_parser("expand", help="Resolve review votes against the packet used for the model turn")
     cmd.add_argument("--packet", type=Path, required=True)
