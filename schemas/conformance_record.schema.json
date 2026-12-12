@@ -1,0 +1,237 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lcb.local/schemas/conformance_record.schema.json",
+  "title": "LCB Conformance Record (one per-cell row, factual observation only)",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "cell",
+    "state",
+    "identity",
+    "attempts"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "cell": {
+      "type": "object",
+      "required": [
+        "host",
+        "backend",
+        "profile"
+      ],
+      "properties": {
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]*$"
+        },
+        "backend": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]*$"
+        },
+        "profile": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]*$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "state": {
+      "type": "string",
+      "enum": [
+        "live",
+        "hermetic",
+        "unavailable"
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1
+    },
+    "identity": {
+      "type": "object",
+      "required": [
+        "sha",
+        "tree",
+        "host",
+        "backend",
+        "profile",
+        "host_version",
+        "backend_version",
+        "profile_version",
+        "model",
+        "model_version",
+        "mode",
+        "limits"
+      ],
+      "properties": {
+        "sha": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "tree": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "host": {
+          "type": "string"
+        },
+        "backend": {
+          "type": "string"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "host_version": {
+          "type": "string"
+        },
+        "backend_version": {
+          "type": "string"
+        },
+        "profile_version": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "model_version": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "live",
+            "hermetic",
+            "unavailable"
+          ]
+        },
+        "limits": {
+          "type": "object",
+          "required": [
+            "timeout_seconds",
+            "max_output_tokens"
+          ],
+          "properties": {
+            "timeout_seconds": {
+              "type": "number",
+              "minimum": 0
+            },
+            "max_output_tokens": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "temperature": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "context_tokens": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "attempts": {
+      "type": "array",
+      "minItems": 0,
+      "items": {
+        "type": "object",
+        "required": [
+          "attempt",
+          "seeded",
+          "hits",
+          "invalid_rows",
+          "claimed",
+          "confirmed"
+        ],
+        "properties": {
+          "attempt": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "seeded": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Seeded rows in this attempt; 0 is a correctly recorded control-only attempt (observed, no recall denominator)."
+          },
+          "hits": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "invalid_rows": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "claimed": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true
+          },
+          "confirmed": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true
+          },
+          "output": {
+            "type": "string"
+          },
+          "output_digest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "note": {
+            "type": "string"
+          },
+          "controls_total": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Observed working controls, kept separate from the defect score."
+          },
+          "controls_ok": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "artifact_digests": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+      }
+    },
+    "qualified": {
+      "type": "boolean",
+      "description": "True when the row was recorded against a published preregistration."
+    },
+    "registration_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "corpus_digests": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+      }
+    }
+  },
+  "additionalProperties": false
+}
