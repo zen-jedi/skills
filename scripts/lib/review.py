@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import sys
 from collections import Counter, defaultdict
 from pathlib import PurePosixPath
@@ -427,8 +428,10 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False):
             area["roles"].append("storage")
         if mode not in {"100644", "100755"}:
             area.update(status="boundary", reason="submodule" if mode == "160000" else "symlink")
-        elif name.suffix not in {".py", ".pyi"} and name.suffix not in _TS_JS_EXTS and not (
-            polyglot and name.suffix in POLYGLOT_SUFFIXES
+        elif (
+            name.suffix not in {".py", ".pyi"}
+            and name.suffix not in _TS_JS_EXTS
+            and not (polyglot and name.suffix in POLYGLOT_SUFFIXES)
         ):
             area.update(status="boundary", reason="no_source_analyzer")
         elif size > MAX_SOURCE_BYTES:
@@ -489,8 +492,104 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False):
     )
 
 
+SHARD_UNION_PATH_LIMIT = 5000
+"""Maximum number of paths echoed in the plan-level union listing; larger unions report
+count and digest only, with `truncated: true`. Per-shard path lists are never truncated:
+downstream replay of a single shard needs every path."""
+
+
+def _digest_paths(paths):
+    """Stable digest of an ordered path list (newline-joined; NUL cannot appear in a path)."""
+    h = hashlib.sha256()
+    for p in paths:
+        h.update(p.encode("utf-8", "surrogatepass"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def _coverage_class(area):
+    """Classify one mapped area into the shard coverage sets.
+
+    `inspected` files were actually read at this commit (the shard never advertises an
+    uninspected file as reviewed); `deferred` files were analysable but skipped by the
+    budget; `omitted` files are non-reviewable in this milestone (boundary status such as
+    `no_source_analyzer`, `submodule`, `symlink`, `source_size_limit`, ...).
+    """
+    if area["status"] in {"mapped", "limited"}:
+        return "inspected"
+    if area["status"] == "deferred":
+        return "deferred"
+    return "omitted"
+
+
+def review_shards(review_map, size):
+    """Deterministic F2 shard plan over the review inventory of an already-built map.
+
+    Membership is the ordered set of inventory paths of the pinned commit's map (the same
+    inventory `review start --ref` declares). Sharding is a pure partition computed from
+    that ordered list plus the map's per-path coverage classes; it reads no file bodies
+    and changes nothing about which files are inspected. A dirty working tree or
+    untracked files change nothing (the map is commit-pinned). Each shard is
+    self-describing (pinned ref/sha, universe digest, index, path list) so a single shard
+    can be selected and replayed downstream without rescanning unrelated file bodies.
+    """
+    if size is None:
+        return None
+    if size <= 0:
+        raise LcbError("Shard size must be a positive integer", EXIT_CLI_ERROR, code="invalid_shard_size")
+    areas = sorted(review_map["areas"], key=lambda a: a["path"])
+    paths = [a["path"] for a in areas]
+    coverage = {a["path"]: _coverage_class(a) for a in areas}
+    universe_digest = _digest_paths(paths)
+    chunks = [paths[i : i + size] for i in range(0, len(paths), size)] or [[]]
+    shards = []
+    for i, chunk in enumerate(chunks):
+        counts = Counter(coverage[p] for p in chunk)
+        shards.append(
+            {
+                "shard_id": f"{review_map['sha'][:12]}/{universe_digest[:12]}/{i:04d}",
+                "index": i,
+                "count": len(chunk),
+                "digest": _digest_paths(chunk),
+                "coverage": {kind: counts.get(kind, 0) for kind in ("inspected", "deferred", "omitted")},
+                "paths": chunk,
+            }
+        )
+    union_paths = [p for chunk in chunks for p in chunk]
+    truncated = len(union_paths) > SHARD_UNION_PATH_LIMIT
+    return {
+        "sha": review_map["sha"],
+        "shard_size": size,
+        "file_count": len(paths),
+        "universe_digest": universe_digest,
+        "shard_count": len(shards),
+        "shards": shards,
+        "coverage": {
+            kind: sum(1 for p in paths if coverage[p] == kind) for kind in ("inspected", "deferred", "omitted")
+        },
+        "budget": review_map["budget"],
+        "budget_selected": [p for p in paths if coverage[p] == "inspected"],
+        "budget_deferred": review_map["remaining"],
+        "union": {
+            "count": len(union_paths),
+            "digest": _digest_paths(union_paths),
+            "truncated": truncated,
+            "paths": union_paths[:SHARD_UNION_PATH_LIMIT],
+            **(
+                {"truncated_note": f"{len(union_paths) - SHARD_UNION_PATH_LIMIT} paths omitted from this listing only"}
+                if truncated
+                else {}
+            ),
+        },
+    }
+
+
 def _review(args):
-    json_emit(snapshot_map(repo_root(args.repo), args.ref, args.budget, polyglot=args.polyglot), pretty=args.pretty)
+    payload = snapshot_map(repo_root(args.repo), args.ref, args.budget, polyglot=args.polyglot)
+    shards = review_shards(payload, args.shard_size)
+    if shards is not None:
+        payload["shards"] = shards
+    json_emit(payload, pretty=args.pretty)
     return 0
 
 
@@ -509,6 +608,11 @@ def register_subparsers(subparsers):
     start = actions.add_parser("start", help="Map review areas and edges")
     start.add_argument("--ref", required=True, help="Git revision to resolve once")
     start.add_argument("--budget", type=int, help="Maximum source files to inspect")
+    start.add_argument(
+        "--shard-size",
+        type=int,
+        help="Deterministically partition the review file inventory into shards of N paths (opt-in; default unchanged)",
+    )
     start.add_argument(
         "--polyglot",
         action="store_true",
