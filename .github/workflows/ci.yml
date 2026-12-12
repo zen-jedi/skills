@@ -247,6 +247,7 @@ jobs:
         run: |
           set -euo pipefail
           fixture_root="$(mktemp -d)"
+          overlay_root=""
           cleanup() {
             # No account deletion: the roles are disposable job-local system accounts and
             # the ephemeral job VM's own teardown removes every account it created; a

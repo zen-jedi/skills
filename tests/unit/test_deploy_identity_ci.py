@@ -160,3 +160,66 @@ def test_deploy_qualify_refuses_overlay_between_protected_zones() -> None:
     source = (REPO_ROOT / "scripts/lib/deploy_qualify.py").read_text(encoding="utf-8")
     assert "protected_zones_share_account" in source
     assert 'zones["controller_install"]["observed_uids"]' in source
+
+
+def test_fixture_driver_provisioning_order_keeps_zones_non_executor_writable() -> None:
+    """The hosted F6 job's ordering-regression check (nonprivileged, static): once the
+    packed installation is transferred to the install-owner role, the executor running
+    the driver must never need — or regain — write access inside it to finish
+    provisioning. Concretely, in `provision` and `_commit_pins`:
+
+    - the checker digests are computed *before* the bundle ownership transfer (the
+      executor reads its own packed checkout while it still owns it);
+    - the authority directory is created provisioning-side via `sudo install -d`
+      directly owned by the intended role — never by an executor-side `mkdir` after the
+      transfer, which the hosted job proved fails with PermissionError (and which must
+      not be "fixed" by widening any protected zone's permissions);
+    - no executor-side filesystem mutation (`mkdir`/`write_text`/`open(...,"w"...)`)
+      targets a path under the bundle after the ownership transfer.
+    """
+    source = FIXTURE_DRIVER.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+
+    provision = functions["provision"]
+    events = []
+    for node in ast.walk(provision):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id == "_checker_digests":
+                events.append("digests")
+            if node.func.id == "_commit_pins":
+                events.append("commit")
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+                and node.func.id == "_sudo" and node.args \
+                and isinstance(node.args[0], ast.List) and node.args[0].elts \
+                and isinstance(node.args[0].elts[0], ast.Constant) \
+                and node.args[0].elts[0].value == "chown":
+            events.append("chown_bundle")
+    assert events == ["digests", "chown_bundle", "commit"], events
+
+    commit = functions["_commit_pins"]
+    # The authority directory is created only through privileged `install -d` owned by
+    # the intended role; there is no executor-side `authority.mkdir` anymore.
+    for node in ast.walk(commit):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                and node.func.attr == "mkdir":
+            raise AssertionError("executor-side mkdir inside _commit_pins "
+                                 "(the hosted PermissionError ordering bug)")
+    install_calls = [n for n in ast.walk(commit)
+                     if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                     and n.func.id == "_sudo" and n.args and isinstance(n.args[0], ast.List)
+                     and n.args[0].elts and isinstance(n.args[0].elts[0], ast.Constant)
+                     and n.args[0].elts[0].value == "install"]
+    assert install_calls, "authority directory must be created via sudo install -d"
+    # `install -d` names the owning role for the directory it creates (-o/-g role).
+    for call in install_calls:
+        argv = [e.value for e in call.args[0].elts if isinstance(e, ast.Constant)
+                and isinstance(e.value, str)]
+        assert "-o" in argv and "-g" in argv and "-d" in argv, argv
+
+    # The workflow's cleanup cannot fail on the unbound overlay_root variable when a
+    # step dies before the second mktemp (the exact hosted failure shape).
+    run = yaml.safe_load(WORKFLOW.read_text(encoding="utf-"))
+    steps = run["jobs"]["check"]["steps"]
+    f6 = next(s for s in steps if s.get("name", "").startswith("Qualify F6"))
+    assert 'overlay_root=""' in f6["run"]

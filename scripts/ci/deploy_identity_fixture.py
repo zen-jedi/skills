@@ -123,9 +123,17 @@ def _commit_pins(bundle: Path, digests_json: str, message: str, role: str) -> st
     P9 APIs. ``role`` is the authority-owner in the positive fixture and the
     install-owner in the overlay fixture (the same account then owns both protected
     zones — the control that must never qualify).
+
+    Sequencing: by the time this runs, the packed installation has already moved
+    under the install-owner role, so the executor running this script can no longer
+    create anything inside it — and must never regain that right (the protected zones
+    stay non-executor-writable throughout). The authority directory is therefore
+    created provisioning-side, directly owned by the intended authority/install role
+    (never by the executor, never mode-open), before that role writes anything to it.
     """
     authority = bundle / AUTHORITY
-    authority.mkdir(parents=True, exist_ok=True)
+    if not authority.is_dir():
+        _sudo(["install", "-d", "-o", role, "-g", role, str(authority)])
     _sudo(["chown", "-R", f"{role}:{role}", str(authority)])
     _sudo(["chmod", "u+rwx", str(authority)])
     if not (authority / ".git").is_dir():
@@ -150,11 +158,12 @@ def provision(root: Path, overlay: bool) -> dict[str, object]:
     digests_json = _checker_digests(bundle)
     # The whole packed install moves under the install-owner role...
     _sudo(["chown", "-R", "lcb-install:lcb-install", str(bundle)])
-    # ...then the authority subtree is re-homed to the authority-owner role (distinct
-    # identities), or — in overlay mode — committed and left with the *install-owner*,
-    # so that one account genuinely owns both protected zones (the same-account
-    # control; committing as a different role would silently make it a positive
-    # fixture instead of the refused topology).
+    # ...then the authority subtree is created and committed *as* its owning role — the
+    # authority-owner in the positive fixture (distinct identities), or the
+    # install-owner in overlay mode, so that one account genuinely owns both protected
+    # zones (the same-account control; committing as a different role would silently
+    # make it a positive fixture instead of the refused topology). The executor never
+    # creates or writes inside either protected zone at any point after the transfer.
     authority_role = "lcb-install" if overlay else "lcb-authority"
     revision = _commit_pins(bundle, digests_json, "committed observer pins", authority_role)
     # Least privilege for both roles: no group/other write anywhere in the fixture.
