@@ -73,6 +73,8 @@ _IGNORED_WALK_DIRS = frozenset(
     {".git", ".lcb", "dist", "__pycache__", ".pytest_cache", ".venv", "node_modules"}
 )
 _FORBIDDEN_ROOT_PATHS = ("AGENTS.md", "GEMINI.md", "hooks/hooks.json")
+# Codex hook events the `$CODEX_HOME/hooks.json` wrapper may carry (see `lcb.py hook codex-install`).
+_CODEX_HOOK_EVENT_KEYS = ("PreToolUse", "Stop")
 _EXCLUDED_BUNDLE_SEGMENTS = frozenset(
     {"tests", "dist", ".lcb", ".git", "__pycache__", ".pytest_cache", ".venv", "node_modules"}
 )
@@ -1502,6 +1504,20 @@ def _collect_pack_entries(
                     _read_repo_file_bytes(root, "adapters/codex/README.md"),
                     0o644,
                 )
+            # The only hooks route dispatched by Codex CLI 0.176.0-alpha.10 is an explicit
+            # `$CODEX_HOME/hooks.json`; plugin-bundled hooks are ignored (see
+            # codex-hook-qualification F3). Ship a maintainer helper that renders the real
+            # hooks.json from an explicit, trusted install root, never touching the user's
+            # live config: `python3 scripts/lcb.py hook codex-install <root> --output <file>`
+            # (JSON envelope) or `--apply` to merge into an existing file.
+            hook_tpl_data = json.loads(_read_repo_file_bytes(root, "adapters/codex/hooks/hooks.json"))
+            hook_wrapper = json.dumps(
+                {"description": "LCB guard hooks (render with `lcb.py hook codex-install`)", "hooks": hook_tpl_data},
+                indent=2,
+                sort_keys=True,
+                ensure_ascii=False,
+            ) + "\n"
+            entries["adapters/codex/hooks/home-hooks.template.json"] = (hook_wrapper.encode("utf-8"), 0o644)
         elif codex_dir.is_dir():
             _stage_adapter_dir_preserving_subpath(root, codex_dir, "adapters/codex", entries)
         else:

@@ -1,18 +1,11 @@
 {
   "PreToolUse": [
     {
-      "matcher": "shell|apply_patch",
+      "matcher": "*",
       "hooks": [
         {
-          "type": "Command",
-          "command": [
-            "python3",
-            "${PLUGIN_ROOT}/scripts/lcb.py",
-            "guard",
-            "--mode",
-            "hook-codex-pretool",
-            "--no-require-verify"
-          ]
+          "type": "command",
+          "command": "python3 \"${LCB_INSTALL_ROOT}/scripts/lcb.py\" guard --mode hook-codex-pretool --no-require-verify"
         }
       ]
     }
@@ -22,15 +15,8 @@
       "matcher": "*",
       "hooks": [
         {
-          "type": "Command",
-          "command": [
-            "python3",
-            "${PLUGIN_ROOT}/scripts/lcb.py",
-            "guard",
-            "--mode",
-            "hook-codex-stop",
-            "--no-require-verify"
-          ]
+          "type": "command",
+          "command": "python3 \"${LCB_INSTALL_ROOT}/scripts/lcb.py\" guard --mode hook-codex-stop --no-require-verify"
         }
       ]
     }
