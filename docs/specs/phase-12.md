@@ -209,10 +209,13 @@ its current state by this unit.
 **May touch.** `scripts/lib/isolation.py`, `docs/operations/isolation-backend.md`, the
 CI qualification step, unit tests, this spec.
 
-**Acceptance.** `tests/acceptance/phase12/test_u4_isolation_backend.py` (U4) and `tests/acceptance/phase12/test_u8_deployment_qualification.py` (U8)
+**Acceptance.** `tests/acceptance/phase12/test_u4_oci_isolation_backend.py`
 (behavioral: public CLI subprocess on benign synthetic repos; bwrap-gated controls skip
 honestly where user namespaces are unavailable; no daemon, no privileged setups, no
-exploit testing, no new dependencies).
+exploit testing, no new dependencies). The shared benign fixtures (synthetic repo/
+contract/reviewer, packed `_Owner` installation) live in
+`tests/acceptance/phase12/u48_isolation_helpers.py`, split out when the former combined
+file was split per unit.
 
 ### P12.U8 — F6 deployment qualification on real observable identity (first release)
 
@@ -244,9 +247,10 @@ the F6 record. No deployment, rollout or qualified production topology is claime
 **May touch.** `scripts/lib/deploy_qualify.py`, `docs/deploy-qualification.md`, unit
 tests, this spec.
 
-**Acceptance.** `tests/acceptance/phase12/test_u4_isolation_backend.py` (U4) and `tests/acceptance/phase12/test_u8_deployment_qualification.py` (U8)
-(same file as U4; behavioral, benign synthetic repos and a genuine packed installation
-only, no privileged setups).
+**Acceptance.** `tests/acceptance/phase12/test_u8_deploy_qualification.py`
+(behavioral, benign synthetic repos and a genuine packed installation only, no
+privileged setups; shares the same benign fixtures as U4 through
+`tests/acceptance/phase12/u48_isolation_helpers.py`).
 
 ## Explicitly not delivered by the first release
 
