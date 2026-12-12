@@ -115,6 +115,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 - [x] P12.U1 F5 skill-frontmatter YAML-subset conformance table
 - [x] P12.U2 F11 conformance `record` and `show`
+- [x] P12.U3 F2 shard graph and bounded total read budget
 
 ## Phase 13 (docs/specs/phase-13.md)
 
