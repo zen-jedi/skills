@@ -1848,6 +1848,10 @@ def _only_a_human_can_help(violations: list[dict[str, Any]]) -> bool:
 
 
 _STOP_BLOCK = "stop_block.json"  # in <git-dir>/lcb/, never created by lcb (without scope.json it reads as tampered)
+# The same Claude Stop budget for a legacy policy-free scope, where `<git-dir>/lcb/` does not exist: the
+# blocked tree is kept in a private git-admin file directly in the git dir, so lcb never creates an empty
+# (or otherwise ambiguous) scope record directory. `clear_scope_record` removes it with the record.
+LEGACY_STOP_BLOCK = "lcb-stop-block.json"
 
 
 def _stop_tree(root: Path) -> str | None:
@@ -1858,19 +1862,34 @@ def _stop_tree(root: Path) -> str | None:
 
 
 def _swap_stop_record(root: Path, tree: str | None) -> str | None:
-    """Replace lcb's Claude Stop record with `tree` (None or a failed write removes it); return the old one."""
+    """Replace lcb's Claude Stop record with `tree` (None or a failed write removes it); return the old one.
+
+    With `<git-dir>/lcb/` present (a policy-backed or otherwise recorded scope) the record is
+    `lcb/stop_block.json` as before. With the record directory absent — a legacy policy-free scope — it is
+    `LEGACY_STOP_BLOCK` directly in the git dir, so the blocked tree is still stored and compared without
+    creating a directory `scope_state` would read as a tampered record. A `lcb` entry that exists but is not
+    a directory stays unusable, as before. `tree=None` always removes whichever record is in use."""
     try:
-        record = git_state_dir(root) / _STOP_BLOCK
-        if not stat.S_ISDIR(record.parent.lstat().st_mode):
-            return None
+        state_dir = git_state_dir(root)
+        try:
+            st = state_dir.lstat()
+        except FileNotFoundError:
+            st = None
     except (LcbError, OSError):
         return None
+    if st is not None:
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        base, rel = state_dir, _STOP_BLOCK
+    else:
+        base, rel = state_dir.parent, LEGACY_STOP_BLOCK
+    record = base / rel
     old = None
     with suppress(OSError, UnicodeDecodeError):
         old = read_regular_file(record).decode()
     with suppress(LcbError, OSError):
         if tree is not None:
-            write_state_file(record.parent, _STOP_BLOCK, tree)  # no mkdir: the directory is the base
+            write_state_file(base, rel, tree)  # no mkdir: the base directory already exists
             return old
     with suppress(OSError):
         record.unlink()  # a symlink is unlinked, never followed
