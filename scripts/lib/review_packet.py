@@ -165,8 +165,17 @@ def representative_cases(samples, code):
     return cases[:8]
 
 
+def _grouped_components(rows):
+    """Group confirmed rows by component, preserving first-seen order."""
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(row["component"], []).append(row)
+    return list(grouped.values())
+
+
 def blind(root, report):
-    options, seen = [], set()
+
+    options, replays, seen = [], [], set()
     rows = sorted(
         (r for r in report["findings"] if r["status"] in ("defect", "guarded")),
         key=lambda r: (r["status"] != "defect", r.get("source") != "test"),
@@ -188,32 +197,54 @@ def blind(root, report):
         seen.add(key)
         if r["status"] == "defect":
             options.extend(projected_controls(r, component))
-        options.append(
-            {
-                "component": component,
-                "line": r["line"],
-                "status": r["status"],
-                "behavior": f"{r['expression']} | expected {r['expected']!r} | observed {r['observed']!r}",
-                **({"contract_probe": True} if r.get("contract_probe") else {}),
-                **({"test": r["test"], "test_line": r["test_line"]} if "test" in r else {}),
-            }
-        )
+        # Replays are the confirmed guarded rows themselves; projected controls on
+        # defect components are inference artifacts and never fill spare capacity.
+        option = {
+            "component": component,
+            "line": r["line"],
+            "status": r["status"],
+            "behavior": f"{r['expression']} | expected {r['expected']!r} | observed {r['observed']!r}",
+            **({"contract_probe": True} if r.get("contract_probe") else {}),
+            **({"test": r["test"], "test_line": r["test_line"]} if "test" in r else {}),
+        }
+        options.append(option)
+        if r["status"] == "guarded":
+            replays.append(option)
     defects = [o for o in options if o["status"] == "defect"]
     affected = {o["component"] for o in defects}
     leads = [c for c in _clues(root, report) if c["component"] not in affected]
     related = affected | {c["component"] for c in leads[:4]}
-    controls = [o for o in options if o["status"] == "guarded" and (not related or o["component"] in related)]
-    if not controls:
-        controls = [o for o in options if o["status"] == "guarded"][:2]
+    related_controls = [o for o in options if o["status"] == "guarded" and (not related or o["component"] in related)]
+    if not related_controls:
+        related_controls = [o for o in options if o["status"] == "guarded"][:2]
     # Reserve space for controls on every affected API before adding more examples.
-    grouped = {o["component"]: [] for o in controls}
+    grouped = {o["component"]: [] for o in related_controls}
     # Literal public examples give an actual expected value; e.g. a comparison
     # between two permutations can pass even if both calls return a wrong value.
-    controls.sort(key=lambda o: (not o.get("contract_probe", False), "test" in o))
+    controls = sorted(related_controls, key=lambda o: (not o.get("contract_probe", False), "test" in o))
     for o in controls:
         grouped[o["component"]].append(o)
-    controls = [items[i] for i in range(3) for items in grouped.values() if len(items) > i]
-    selected = defects[:16] + controls[:28]
+    controls = [items[i] for i in range(3) for items in grouped.values() if len(items) > i][:28]
+    # Unused control capacity is filled with confirmed guarded replays from other
+    # components, one per distinct component before repeating any, so a reviewer
+    # still sees genuine checks for healthy APIs instead of an underfull ballot.
+    chosen = {(o["component"], o["line"], o["behavior"]) for o in controls}
+    represented = {o["component"] for o in controls}
+    grouped = _grouped_components([o for o in replays if (o["component"], o["line"], o["behavior"]) not in chosen])
+    # Genuinely unrepresented components are covered before any component repeats.
+    for items in grouped:
+        if len(controls) >= 28:
+            break
+        if items[0]["component"] not in represented:
+            represented.add(items[0]["component"])
+            controls.append(items.pop(0))
+    grouped = [items for items in grouped if items]
+    while len(controls) < 28 and grouped:
+        items = grouped.pop(0)
+        controls.append(items.pop(0))
+        if items:
+            grouped.append(items)
+    selected = defects[:16] + controls
     relations = [
         {
             "component": r["path"] + "::" + r["name"],
