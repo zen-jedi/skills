@@ -22,13 +22,27 @@ fetch() { # as f12fetch, the isolated provisioning-only account
     /usr/bin/env -i HOME=/home/f12fetch F12_DISPOSABLE_GUEST=1 PATH=/usr/sbin:/usr/bin:/sbin:/bin "$@"
 }
 
-ROOTDIR="$(mktemp -d /var/tmp/f12-guest.XXXXXX)"   # parent 0700 from mktemp, kept
-chmod 0755 "$ROOTDIR"; chown 0:0 "$ROOTDIR"
+scratch="$(mktemp -d /var/tmp/f12-guest.XXXXXX)"   # 0700 from mktemp, never loosened
+ROOTDIR="$scratch/root"
+install -d -m 0755 "$ROOTDIR"   # only the guest root is 0755 root-owned
 step "scratch $ROOTDIR"
+
+# Jammy's default debian-archive-keyring (2021.1.1ubuntu1/2) yields zero valid bookworm InRelease signatures;
+# Ubuntu's pinned 2025.1ubuntu1 package proved all three genuine signatures in this same Jammy environment
+# (source: Ubuntu signed archive catalog, https://archive.ubuntu.com/ubuntu).
+archive_deb="$scratch/debian-archive-keyring_2025.1ubuntu1_all.deb"
+curl --fail --show-error --silent --location --output "$archive_deb" \
+  https://archive.ubuntu.com/ubuntu/pool/universe/d/debian-archive-keyring/debian-archive-keyring_2025.1ubuntu1_all.deb
+printf '%s  %s\n' b5f307b91c4491fc6f83d0a2dbd91a876244363a4910681db0177833656f6037 "$archive_deb" | sha256sum --check -
+archive_dir="$scratch/debian-archive-keyring_2025.1ubuntu1"
+install -d -o root -g root -m 0755 "$archive_dir"
+dpkg-deb --extract "$archive_deb" "$archive_dir"
+archive_keyring="$archive_dir/usr/share/keyrings/debian-archive-keyring.gpg"
+test -r "$archive_keyring"
 
 step "debootstrap bookworm"
 debootstrap --variant=minbase --include=ca-certificates \
-  --keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
+  --keyring="$archive_keyring" \
   bookworm "$ROOTDIR" https://deb.debian.org/debian
 
 step "guest mounts"
@@ -44,6 +58,9 @@ ln -sf /proc/self/fd "$ROOTDIR/dev/fd"
 ln -sf /proc/self/fd/0 "$ROOTDIR/dev/stdin"
 ln -sf /proc/self/fd/1 "$ROOTDIR/dev/stdout"
 ln -sf /proc/self/fd/2 "$ROOTDIR/dev/stderr"
+mkdir -p "$ROOTDIR/dev/pts"
+mount -t devpts -o newinstance,gid=5,mode=0620,ptmxmode=0666 devpts "$ROOTDIR/dev/pts"
+ln -sf pts/ptmx "$ROOTDIR/dev/ptmx"   # distro sudo use_pty needs a private devpts with ptmx
 
 step "distro packages"
 root apt-get -qq update
@@ -55,16 +72,22 @@ root /opt/f12-venv/bin/pip install 'pytest>=8'
 step "guest accounts, staged source and helper"
 root useradd -m -s /bin/bash f12fetch
 root useradd -m -s /bin/bash f12test
-install -o root -g root -m 0755 "$provision_helper" "$ROOTDIR/usr/local/libexec/f12-provision.py"
+install -D -o root -g root -m 0755 "$provision_helper" "$ROOTDIR/usr/local/libexec/f12-provision.py"
 install -o root -g root -m 0444 "$bundle" "$ROOTDIR/usr/local/share/f12.bundle"
 
 step "isolated provisioning download (as f12fetch, before any subject code)"
 fetch /bin/sh -ec 'mkdir -p ~/packages && cd ~/packages && \
   python3 -I -B /usr/local/libexec/f12-provision.py --download-only' || die "download-only failed"
-found="$(find "$ROOTDIR/home/f12fetch/packages" -maxdepth 1 -name '*.deb' -type f | wc -l)"
-[ "$found" -eq 1 ] || die "expected exactly one regular .deb, found $found"
-deb_rel="$(cd "$ROOTDIR/home/f12fetch/packages" && echo *.deb)"
-install -o root -g root -m 0644 "$ROOTDIR/home/f12fetch/packages/$deb_rel" "$ROOTDIR/var/cache/f12/chrome.deb"
+pkgs="$ROOTDIR/home/f12fetch/packages"
+debs=()
+shopt -s nullglob
+for f in "$pkgs"/google-chrome-stable_*.deb; do
+  [ -f "$f" ] && [ ! -L "$f" ] && debs+=("$f")
+done
+shopt -u nullglob
+[ "${#debs[@]}" -eq 1 ] || die "expected exactly one regular google-chrome-stable .deb, found ${#debs[@]}"
+install -D -o root -g root -m 0644 "${debs[0]}" "$ROOTDIR/var/cache/f12/chrome.deb"
+deb_rel="$(basename "${debs[0]}")"
 step "staged $(basename "$deb_rel")"
 
 step "signed distro install of the staged package"

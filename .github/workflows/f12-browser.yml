@@ -17,9 +17,7 @@ permissions:
 jobs:
   qualify:
     runs-on: ubuntu-22.04
-    timeout-minutes: 25
-    env:
-      F12_RECEIPTS: ${{ runner.temp }}/f12-receipts
+    timeout-minutes: 40
     steps:
       # fetch-depth: 0 (never shallow: `lcb pack` refuses depth-1 with exit 3
       # `unexpected_shallow`), no persisted credentials, and the exact head SHA of
@@ -33,16 +31,18 @@ jobs:
 
       # The distro tools of the fresh bookworm root are provided by the signed
       # runner apt; nothing is installed from any unsigned or third-party source
-      # and no runner directory mode is changed.
+      # and no runner directory mode is changed. The bootstrap script itself
+      # fetches and checksum-verifies the pinned distro keyring it needs, so the
+      # stale runner-packaged debian-archive-keyring is never installed.
       - name: Install the distro bootstrap tools
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends
-             debootstrap debian-archive-keyring
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends debootstrap
 
       - name: Prepare the job-local bundle, SHA and receipt directory
         run: |
           echo "F12_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-          mkdir -p "$F12_RECEIPTS"
-          bundle="$RUNNER_TEMP/f12-$(basename "$F12_RECEIPTS").bundle"
+          echo "F12_RECEIPTS=${RUNNER_TEMP}/f12-receipts" >> "$GITHUB_ENV"
+          mkdir -p "${RUNNER_TEMP}/f12-receipts"
+          bundle="${RUNNER_TEMP}/f12-receipts.bundle"
           git bundle create "$bundle" --all HEAD
           echo "F12_BUNDLE=$bundle" >> "$GITHUB_ENV"
 
