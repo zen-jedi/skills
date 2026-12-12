@@ -73,7 +73,7 @@ _SHELL_OPERATORS = (
     ";", "&", "|", "(", ")", "<", ">", "\n",
 )
 _OPERATOR_CHARS = frozenset(";&|()<>\n")
-_SEPARATORS = frozenset({"&&", "||", ";;", "|&", ";", "&", "|", "(", ")", "\n"})
+_SEPARATORS = frozenset({"&&", "||", ";;", "|&", ";", "&", "|", "(", ")", "`", "\n"})
 _DQ_ESCAPABLE = frozenset('$`"\\\n')
 _IFS_RE = re.compile(r"[ \t\n]+")
 _PY_RE = re.compile(r"(?:python|pypy)[0-9.]*")
@@ -178,10 +178,29 @@ def _shell_tokens(line: str) -> list[tuple[str, Any]]:
         parts = []
         in_word = False
 
+    backtick_closes: list[int] = []  # indexes of closing backticks of open unquoted substitutions
+
     i, n = 0, len(line)
     while i < n:
         ch = line[i]
-        if ch == "\\":
+        if backtick_closes and backtick_closes[-1] == i:
+            backtick_closes.pop()  # the closing backtick of the substitution opened last
+            end_word()
+            tokens.append(("op", "`"))
+            i += 1
+        elif ch == "`":
+            # An unquoted backtick substitution: like the unquoted `$(...)` form, it splits the line into
+            # segments (the `(`/`)` operators already do), so its own command is counted, once, on the same
+            # terms. Its closing backtick is the index `_substitution_end` names, kept on a stack so a
+            # nested substitution closes its own.
+            end = _substitution_end(line, i)
+            if end < 0:
+                raise ValueError("unterminated command substitution")
+            backtick_closes.append(end - 1)
+            end_word()
+            tokens.append(("op", "`"))
+            i += 1
+        elif ch == "\\":
             if i + 1 >= n:
                 raise ValueError("trailing backslash")
             if line[i + 1] != "\n":
@@ -558,7 +577,10 @@ def lcb_subcommands(cmd_line: str, *, lcb_repo: Path | None = None, _depth: int 
     The line is split only at unquoted shell operators. Reserved words that put the next word in command position
     (`if`, `then`, `elif`, `else`, `while`, `until`, `do`, `{`, `!`, `time`, `coproc`) are dropped from the start of a
     segment, so `if python3 .../lcb.py validate; then ...` counts `validate`; a `for ... in` list is never a
-    command. A segment counts when its argv runs lcb: `.../lcb.py` or
+    command. An unquoted backtick substitution splits the line into segments at its opening and closing
+    backtick, exactly as the unquoted `$(...)` form always did through the `(`/`)` operators, so its own
+    command is counted once on the same terms ('' + '`echo `python3 .../lcb.py validate``' + '' counts
+    `validate`). A segment counts when its argv runs lcb: `.../lcb.py` or
     `$LCB_BIN` as argv[0], `python* [options] .../lcb.py`, behind `VAR=value` prefixes, `env`, `time`, `nice`,
     `nohup`, `exec`, `coproc`, `timeout DURATION` or `uv run`, or inside `bash -c "..."` (and other shells' `-c`).
     A variable assigned earlier on the same line (`L=.../lcb.py; python3 $L triage`) is expanded, and word-split
