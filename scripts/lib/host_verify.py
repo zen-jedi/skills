@@ -474,13 +474,15 @@ def driven_host_verification(root: Path, cmd_list: list[str], *, reply: str | No
     The whole trusted second verification — `prepare_isolated`, the `review check` replay and the command
     itself — runs unchanged inside one child of this process, reusing the exact code `run resume` already
     trusts; only its process boundary is bounded. The request and the envelope travel on the child's
-    stdin/stdout through `verify_budget.run_bounded` (temporary files: no pipe can block). The stale
-    `.lcb/verify_receipt.json` is removed first in the child, so a timeout can never leave one behind.
+    stdin/stdout through `verify_budget.run_bounded` (temporary files: no pipe can block). The child never
+    writes `.lcb/verify_receipt.json` (the isolated host path never did), so any receipt already on disk from
+    the wave check's own `verify` run remains as it was: a timeout can neither replace it nor trust it.
 
     Returns the receipt dict, or raises `LcbError` with the child's own typed error. A timeout raises
     `LcbError` code `verification_timeout`: it is an attempt diagnostic, never a passing receipt, so nothing
     integrates and no stale receipt is trusted."""
-    argv = [sys.executable, str(Path(__file__).resolve().parents[1] / "host_verify_child.py")]
+    argv = [sys.executable, "-I", "-B",
+            str(Path(__file__).resolve().parents[1] / "host_verify_child.py")]
     request = json.dumps({"root": str(root), "cmd": list(cmd_list), "reply": reply,
                           "allow_tree_mutation": allow_tree_mutation})
     code, out, _err, hit = verify_budget.run_bounded(argv, budget, cwd=root,
@@ -511,5 +513,5 @@ def driven_host_verification(root: Path, cmd_list: list[str], *, reply: str | No
         failure = envelope["lcb_error"]
         raise LcbError(failure.get("error", "verification failed"),
                        int(failure.get("exit_code", EXIT_POLICY_FAIL)), code=failure.get("code", "verify_failed"),
-                       details={"child": failure} if failure.get("details") is None else failure.get("details"))
+                       details=failure.get("details") if failure.get("details") is not None else {})
     return envelope["receipt"]

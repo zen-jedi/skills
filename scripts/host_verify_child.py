@@ -2,7 +2,7 @@
 """The private child half of lcb's driven second verification (TD-28); never a registered subcommand.
 
 Launched only by `lib.host_verify.driven_host_verification` as a fresh trusted interpreter: it reads one JSON
-request on stdin (the checkout, the verify command, the saved reply, the receipt path), re-runs exactly
+request on stdin (the checkout, the verify command, the saved reply), re-runs exactly
 `guard.run_verification` with `isolated=True` — the same preparation, Bubblewrap namespace and `review check`
 replay `run resume` already trusts, unchanged — and answers with one JSON envelope on stdout: the receipt and
 its empty-oracle flag, or the typed LcbError of the first refusal. Its own process group is bounded by the

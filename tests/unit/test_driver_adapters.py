@@ -406,6 +406,12 @@ def test_the_second_verifier_supervisor_maps_timeout_crash_and_typed_errors(tmp_
             host_verify.driven_host_verification(repo, ["cmd"], reply=None, allow_tree_mutation=False, budget=5)
         assert (exc.value.code, exc.value.exit_code, exc.value.details) == \
             ("missing_binary", 5, {"executable": "x"}), exc.value
+    # A child refusal with no details keeps them empty ({}), never a fabricated nested wrapper.
+    bare = json.dumps({"lcb_error": {"ok": False, "error": "m", "code": "missing_binary", "exit_code": 5}})
+    with mock.patch.object(host_verify.verify_budget, "run_bounded", return_value=(0, bare, "", False)):
+        with pytest.raises(Err) as exc:
+            host_verify.driven_host_verification(repo, ["cmd"], reply=None, allow_tree_mutation=False, budget=5)
+        assert (exc.value.code, exc.value.exit_code, exc.value.details) == ("missing_binary", 5, {}), exc.value
     receipt = {"cmd": ["cmd"], "passed": True, "exit_code": 0}
     good = json.dumps({"receipt": receipt, "empty_oracle": False})
     with mock.patch.object(host_verify.verify_budget, "run_bounded", return_value=(0, good, "", False)):
@@ -454,10 +460,11 @@ def test_a_driven_second_verification_over_budget_errors_without_integrating(tmp
     assert diagnostic["timed_out"] is True and diagnostic["passed"] is False, diagnostic
     assert diagnostic["cmd"] == slow_second and "exit_code" not in diagnostic, diagnostic
     assert "tree_hash" not in diagnostic and "post_tree_hash" not in diagnostic, diagnostic
-    # Stock `run status` reads the journal: nothing integrated, the wave stays open and recoverable.
-    status = cli(repo2, "run", "status", rc=4)
+    # Stock `run status` reads the journal: the wave is the expected recoverable one — still running, not a
+    # published completion — so rc 0 with next.action=integrate, nothing integrated, base unchanged.
+    status = cli(repo2, "run", "status", rc=0)
+    assert status["status"] == "running" and status["next"]["action"] == "integrate", status
     assert status["run"]["completed"] == {} and status["run"]["integrated_sha"] == status["run"]["base_sha"], status
-    assert status["next"]["action"] in ("verify", "integrate"), status
     # The first checker ran the real `verify` command, so a genuine ordinary receipt exists on disk. The
     # second verifier's timeout must not have replaced it with a typed one (or a new passing one): the file
     # is still that ordinary receipt, and even with its prior pass nothing integrated.
