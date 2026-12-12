@@ -1,0 +1,695 @@
+"""F11 distribution/qualification evidence: per-cell conformance rows, preregistration and adjudication.
+
+One command family (`lcb conformance record|show|preregister|adjudicate`) with explicit input and
+output paths. A factual row binds the exact Git SHA and the actual Git tree object, host/model/backend/
+profile pins, run mode, limits and digests computed from the actually supplied files; the single state
+enum is ``live | hermetic | unavailable`` (a reason is mandatory for ``unavailable``, which counts as
+unmeasured). Preregistration binds immutable cell definitions, held-out corpus hashes, expected attempt
+counts, prespecified metrics and thresholds into a registration digest that is independent of cell order
+and recording date; adjudication checks that digest plus record identity, refuses incomplete or reused
+evidence, and reports per-cell numerator/denominator, failure reasons and score variability. Owner
+labels (confirmed findings) stay separate from raw observation fields. A row recorded with
+``--preregistration`` binds that preregistration's digest, corpus digests and declared mode; only such
+a row can qualify. No chronology is claimed from local timestamps: the binding is the published
+registration digest plus the row's own digests.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from . import schema_check
+from .git_ops import (
+    EXIT_CLI_ERROR,
+    EXIT_POLICY_FAIL,
+    EXIT_STOP_FOR_HUMAN,
+    LcbError,
+    head_sha,
+    json_emit,
+    repo_root,
+    run_git,
+)
+
+VERSION = "1.0"
+STATES = ("live", "hermetic", "unavailable")
+MEASURED_STATES = ("live", "hermetic")
+# Shipped inventories (SUPPORT.md host matrix, profiles/): no speculative combinations.
+HOSTS = frozenset({"agy", "claude", "codex", "cursor", "aider", "gemini", "muse", "omp", "opencode", "pi", "zcode"})
+BACKENDS = frozenset({"bwrap", "none"})
+PROFILES = frozenset({"cli-json-v1", "http-sqlite-v1", "python-public-api", "queue-worker-v1", "records-cli-v1"})
+_SOURCE_SUBDIRS = ("scripts", "skills", "adapters", "schemas", "profiles")
+_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_REL_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._/-]*$")
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _schema(name: str) -> dict[str, Any]:
+    path = Path(__file__).resolve().parents[2] / "schemas" / name
+    try:
+        return schema_check.read_schema(path)
+    except schema_check.SchemaError as exc:
+        raise LcbError(
+            f"lcb cannot use {path} to check conformance evidence: {exc}. Next: reinstall lcb.",
+            EXIT_CLI_ERROR,
+            code="conformance_schema_unsupported",
+        ) from exc
+
+
+def _load(path: Path, code: str) -> Any:
+    try:
+        return schema_check.load_json(path.read_bytes())
+    except (OSError, ValueError, RecursionError) as exc:
+        raise LcbError(f"{path} is not one strict JSON document ({exc})", EXIT_CLI_ERROR, code=code) from exc
+
+
+def _check(instance: Any, schema: dict[str, Any], path: str, code: str) -> None:
+    failure = schema_check.first_failure(instance, schema)
+    if failure:
+        raise LcbError(f"{path} {failure[0]} {failure[2]}", EXIT_CLI_ERROR, code=code,
+                       details={"pointer": failure[0], "keyword": failure[1]})
+
+
+def _repo_file(root: Path, rel: Any, code: str, what: str) -> Path:
+    """Resolve one repo-relative evidence path from untrusted input; refuse anything else."""
+    if not isinstance(rel, str) or not _REL_RE.fullmatch(rel) or rel.startswith("/") or ".." in Path(rel).parts:
+        raise LcbError(f"{what} path {rel!r} is not a safe repo-relative path", EXIT_CLI_ERROR, code=code)
+    source = root / rel
+    # A symlink or special file is never accepted as supplied evidence bytes.
+    if not source.is_file() or source.is_symlink():
+        raise LcbError(f"{what} {rel} is not a regular file in the repository", EXIT_CLI_ERROR, code=code)
+    return source
+
+
+def _tree_oid(root: Path, sha: str) -> str:
+    """The actual Git tree object of commit `sha` (not a working-state hash)."""
+    res = run_git(root, ["rev-parse", f"{sha}^{{tree}}"])
+    if res.returncode != 0:
+        raise LcbError(f"cannot resolve the Git tree object of commit {sha}", EXIT_POLICY_FAIL,
+                       code="identity_mismatch")
+    tree = res.stdout.strip()
+    if not _SHA_RE.fullmatch(tree):
+        raise LcbError(f"git returned a noncommit tree id for {sha}", EXIT_POLICY_FAIL, code="identity_mismatch")
+    return tree
+
+
+def _bound_sha(root: Path) -> str:
+    sha = head_sha(root)
+    if sha is None or not _SHA_RE.fullmatch(sha or ""):
+        raise LcbError("the repository has no commit to bind evidence to", EXIT_POLICY_FAIL, code="identity_mismatch")
+    return sha
+
+
+def _cell(cell: Any, path: str) -> dict[str, Any]:
+    if not isinstance(cell, dict):
+        raise LcbError(f"{path}: cell must be an object", EXIT_CLI_ERROR, code="invalid_conformance_args")
+    for key in ("host", "backend", "profile"):
+        value = cell.get(key)
+        if not isinstance(value, str):
+            raise LcbError(f"{path}: cell.{key} must be a string", EXIT_CLI_ERROR, code="invalid_conformance_args")
+    unknown = []
+    if cell["host"] not in HOSTS:
+        unknown.append(f"host {cell['host']!r}")
+    if cell["backend"] not in BACKENDS:
+        unknown.append(f"backend {cell['backend']!r}")
+    if cell["profile"] not in PROFILES:
+        unknown.append(f"profile {cell['profile']!r}")
+    if unknown:
+        raise LcbError(
+            f"{path}: {' and '.join(unknown)} not in the shipped inventories",
+            EXIT_CLI_ERROR,
+            code="invalid_conformance_args",
+            details={"hosts": sorted(HOSTS), "backends": sorted(BACKENDS), "profiles": sorted(PROFILES)},
+        )
+    return {"host": cell["host"], "backend": cell["backend"], "profile": cell["profile"]}
+
+
+def _cell_id(cell: dict[str, Any]) -> str:
+    return f"{cell['host']}-{cell['backend']}-{cell['profile']}"
+
+
+def _count(attempt: dict[str, Any], key: str, where: str, minimum: int = 0) -> int:
+    """One integer count: booleans, floats and nonfinite values are refused."""
+    value = attempt.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise LcbError(f"{where}: {key} must be an integer count, not {type(value).__name__}",
+                       EXIT_CLI_ERROR, code="invalid_counts")
+    if value < minimum:
+        raise LcbError(f"{where}: {key} must be >= {minimum}", EXIT_CLI_ERROR, code="invalid_counts")
+    return value
+
+
+def _count_list(attempt: dict[str, Any], key: str, where: str) -> list[str]:
+    value = attempt.get(key)
+    if not isinstance(value, list) or not all(isinstance(i, str) and i for i in value):
+        raise LcbError(f"{where}: {key} must be an array of finding ids", EXIT_CLI_ERROR, code="invalid_counts")
+    if len(set(value)) != len(value):
+        raise LcbError(f"{where}: {key} repeats an id", EXIT_CLI_ERROR, code="invalid_counts")
+    return value
+
+
+def _validate_attempt(attempt: Any, where: str) -> None:
+    """One raw observation attempt: honest integer counts, ids within claims, and actual output bytes.
+
+    Shared by both readers (`record` and `adjudicate`), so a row is validated identically wherever
+    it enters.
+    """
+    if not isinstance(attempt, dict):
+        raise LcbError(f"{where}: each attempt must be an object", EXIT_CLI_ERROR, code="invalid_conformance_args")
+    _count(attempt, "attempt", where, minimum=1)
+    seeded = _count(attempt, "seeded", where, minimum=1)
+    hits = _count(attempt, "hits", where)
+    invalid_rows = _count(attempt, "invalid_rows", where)
+    if hits + invalid_rows > seeded:
+        raise LcbError(f"{where}: hits {hits} + invalid_rows {invalid_rows} exceed seeded {seeded}",
+                       EXIT_CLI_ERROR, code="overclaimed_hits")
+    claimed = _count_list(attempt, "claimed", where)
+    confirmed = _count_list(attempt, "confirmed", where)
+    if len(confirmed) > len(claimed):
+        raise LcbError(f"{where}: {len(confirmed)} confirmed ids exceed {len(claimed)} claimed ids",
+                       EXIT_CLI_ERROR, code="overclaimed_hits")
+    over = sorted(set(confirmed) - set(claimed))
+    if over:
+        raise LcbError(f"{where}: confirmed ids not among the claimed ids: {over}",
+                       EXIT_CLI_ERROR, code="overclaimed_hits")
+
+
+def _validate_row(row: Any, path: str) -> None:
+    """Typed checks beyond the schema: exact state enum, mandatory reasons, per-attempt honesty.
+
+    Shared by both readers (`record` writes only rows that pass, `show`/`adjudicate` read only rows
+    that pass).
+    """
+    if not isinstance(row, dict):
+        raise LcbError(f"{path} must hold one object", EXIT_CLI_ERROR, code="invalid_conformance_row")
+    state = row.get("state")
+    if state not in STATES:
+        raise LcbError(f"{path}: state must be one of {list(STATES)}, not {state!r}",
+                       EXIT_CLI_ERROR, code="invalid_conformance_args")
+    if state == "unavailable" and not str(row.get("reason") or "").strip():
+        raise LcbError(f"{path}: state 'unavailable' requires a non-empty reason",
+                       EXIT_CLI_ERROR, code="invalid_conformance_args")
+    attempts = row.get("attempts")
+    if not isinstance(attempts, list) or not attempts:
+        raise LcbError(f"{path}: attempts must be a nonempty array", EXIT_CLI_ERROR, code="invalid_conformance_args")
+    numbers = []
+    digests = []
+    for attempt in attempts:
+        where = f"{path}: attempt {attempt.get('attempt') if isinstance(attempt, dict) else attempt!r}"
+        _validate_attempt(attempt, where)
+        numbers.append(attempt["attempt"])
+        digest = attempt.get("output_digest")
+        if digest is not None and (not isinstance(digest, str) or not _HEX64_RE.fullmatch(digest)):
+            raise LcbError(f"{where}: output_digest is malformed", EXIT_CLI_ERROR, code="invalid_counts")
+        if isinstance(digest, str):
+            digests.append(digest)
+    if len(set(numbers)) != len(numbers):
+        raise LcbError(f"{path}: attempt numbers repeat", EXIT_CLI_ERROR, code="invalid_counts")
+    if len(set(digests)) != len(digests):
+        raise LcbError(f"{path}: attempt output digests repeat (the same bytes counted twice)",
+                       EXIT_CLI_ERROR, code="invalid_counts")
+
+
+def _atomic_write(path: Path, data: dict[str, Any]) -> None:
+    payload = json.dumps(data, sort_keys=True, ensure_ascii=False) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=str(path.parent), delete=False, encoding="utf-8") as temp:
+        temp.write(payload)
+        temp.flush()
+        os.fsync(temp.fileno())
+        temp_path = Path(temp.name)
+    try:
+        try:
+            os.link(temp_path, path)  # never overwrite: an existing path keeps its bytes
+        except FileExistsError:
+            existing = path.read_text(encoding="utf-8")
+            if existing != payload:
+                raise LcbError(
+                    f"{path} already holds different evidence; lcb never overwrites immutable evidence",
+                    EXIT_POLICY_FAIL,
+                    code="immutable_evidence",
+                ) from None
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def _check_output_path(root: Path, output: Path) -> None:
+    try:
+        rel = output.resolve().relative_to(root.resolve())
+    except ValueError:
+        return  # outside the repository: allowed, an explicit evidence directory
+    if rel.parts and rel.parts[0] in _SOURCE_SUBDIRS:
+        raise LcbError(
+            f"--output {output} is inside the installed source tree ({rel.parts[0]}/)",
+            EXIT_CLI_ERROR,
+            code="invalid_output_path",
+        )
+
+
+def _finite_score(value: float, where: str) -> float:
+    if not math.isfinite(value):
+        raise LcbError(f"{where}: score is not finite", EXIT_CLI_ERROR, code="invalid_counts")
+    return value
+
+
+# --- preregistration loading (shared by record --preregistration and adjudicate) -------------------------------------
+
+
+def _load_preregistration(path: Path, root: Path) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Load and fully verify a published preregistration: schema, digest, and the actual tree object."""
+    prereg = _load(path, "invalid_preregistration")
+    _check(prereg, _schema("adjudication.schema.json"), str(path), "invalid_preregistration")
+    if not isinstance(prereg, dict) or not isinstance(prereg.get("cells"), list) or not prereg["cells"]:
+        raise LcbError(f"{path} must hold a nonempty cells array", EXIT_CLI_ERROR, code="invalid_preregistration")
+    bindings = sorted(
+        (_binding(c, [(i["path"], i["sha256"]) for i in c["corpus"]]) for c in prereg["cells"]),
+        key=lambda b: _cell_id(b["cell"]),
+    )
+    registration = {"schema": "lcb-preregistration-v1", "cells": bindings}
+    if prereg.get("registration_digest") != _digest(registration):
+        raise LcbError(f"{path}: registration_digest does not match the preregistered content",
+                       EXIT_POLICY_FAIL, code="preregistration_digest_mismatch")
+    by_cell: dict[str, dict[str, Any]] = {}
+    for binding in bindings:
+        cell_id = _cell_id(binding["cell"])
+        if cell_id in by_cell:
+            raise LcbError(f"{path}: cell {cell_id} is preregistered twice",
+                           EXIT_CLI_ERROR, code="invalid_preregistration")
+        # the preregistered commit must resolve to the tree object it names
+        binding["tree"] = _tree_oid(root, binding["sha"])
+        by_cell[cell_id] = binding
+    return prereg, by_cell
+
+
+def _binding(cell_entry: Any, corpus: list[tuple[str, str]]) -> dict[str, Any]:
+    """The canonical bound content of one preregistered cell (the digest is taken over this shape)."""
+    if not isinstance(cell_entry, dict):
+        raise LcbError("each preregistered cell must be an object", EXIT_CLI_ERROR, code="invalid_preregistration")
+    return {
+        "cell": _cell(cell_entry.get("cell", {}), "preregistration"),
+        "host_version": cell_entry.get("host_version"),
+        "backend_version": cell_entry.get("backend_version"),
+        "profile_version": cell_entry.get("profile_version"),
+        "model": cell_entry.get("model"),
+        "model_version": cell_entry.get("model_version"),
+        "limits": cell_entry.get("limits"),
+        "sha": cell_entry.get("sha"),
+        "corpus": sorted(corpus),
+        "expected_attempts": cell_entry.get("expected_attempts"),
+        "metrics": cell_entry.get("metrics"),
+    }
+
+
+# --- record ---------------------------------------------------------------------------------------------------------
+
+
+def _handle_record(args: argparse.Namespace) -> int:
+    root = repo_root(args.repo)
+    observation_path = Path(args.observation)
+    raw = _load(observation_path, "invalid_observation")
+    if not isinstance(raw, dict):
+        raise LcbError(f"{observation_path} must hold one object", EXIT_CLI_ERROR, code="invalid_observation")
+    cell = _cell(raw.get("cell", {}), str(observation_path))
+    _validate_row(raw, str(observation_path))
+    sha = _bound_sha(root)
+    tree = _tree_oid(root, sha)
+    prereg = None
+    binding = None
+    if args.preregistration:
+        prereg, by_cell = _load_preregistration(Path(args.preregistration), root)
+        binding = by_cell.get(_cell_id(cell))
+        if binding is None:
+            raise LcbError(
+                f"the preregistration does not cover cell {_cell_id(cell)}",
+                EXIT_POLICY_FAIL,
+                code="identity_mismatch",
+                details={"preregistered": sorted(by_cell)},
+            )
+        # the row must be recorded at the preregistered commit: exact SHA and the actual tree object
+        if sha != binding["sha"] or tree != binding["tree"]:
+            raise LcbError(
+                f"cell {_cell_id(cell)} is recorded at {sha[:12]} (tree {tree[:12]}) but preregistered at "
+                f"{binding['sha'][:12]} (tree {binding['tree'][:12]})",
+                EXIT_POLICY_FAIL,
+                code="identity_mismatch",
+            )
+        if raw["state"] not in MEASURED_STATES:
+            raise LcbError(
+                f"a qualified row must be live or hermetic, not {raw['state']!r} (record without "
+                "--preregistration to keep an unbound observation)",
+                EXIT_POLICY_FAIL,
+                code="identity_mismatch",
+            )
+    output = Path(args.output)
+    _check_output_path(root, output)
+    artifacts: dict[str, str] = {}
+    for rel in raw.get("artifacts", []):
+        source = _repo_file(root, rel, "invalid_observation", "artifact")
+        artifacts[rel] = _sha256_file(source)
+    corpus_digests: dict[str, str] = {}
+    if binding is not None:
+        # re-hash the actual supplied corpus bytes: a changed corpus cannot be called observed
+        for path, expected in binding["corpus"]:
+            source = _repo_file(root, path, "invalid_observation", "corpus file")
+            actual = _sha256_file(source)
+            if actual != expected:
+                raise LcbError(
+                    f"corpus file {path} hashes to {actual[:12]} but the preregistration binds {expected[:12]}",
+                    EXIT_POLICY_FAIL,
+                    code="identity_mismatch",
+                )
+            corpus_digests[path] = actual
+    attempts = []
+    for attempt in raw["attempts"]:
+        entry = {k: attempt[k] for k in ("attempt", "seeded", "hits", "invalid_rows", "claimed", "confirmed")}
+        if "note" in attempt:
+            entry["note"] = attempt["note"]
+        if attempt.get("output") is not None:
+            # every named output artifact is digested from the actual file; a qualified row requires one
+            source = _repo_file(root, attempt["output"], "invalid_observation", "attempt output")
+            entry["output"] = attempt["output"]
+            entry["output_digest"] = _sha256_file(source)
+        elif binding is not None:
+            raise LcbError(
+                f"attempt {attempt['attempt']} of a qualified row has no output artifact",
+                EXIT_CLI_ERROR,
+                code="invalid_counts",
+            )
+        attempts.append(entry)
+    row: dict[str, Any] = {
+        "schema_version": VERSION,
+        "cell": cell,
+        "state": raw["state"],
+        "identity": {
+            "sha": sha,
+            "tree": tree,
+            "host": cell["host"],
+            "host_version": raw["host_version"],
+            "backend": cell["backend"],
+            "backend_version": raw["backend_version"],
+            "profile": cell["profile"],
+            "profile_version": raw["profile_version"],
+            "model": raw["model"],
+            "model_version": raw["model_version"],
+            "mode": raw["state"],
+            "limits": raw["limits"],
+        },
+        "attempts": attempts,
+        "artifact_digests": artifacts,
+        "qualified": binding is not None,
+    }
+    if binding is not None:
+        row["registration_digest"] = prereg["registration_digest"]
+        row["corpus_digests"] = corpus_digests
+    if raw.get("reason"):
+        row["reason"] = raw["reason"]
+    _check(row, _schema("conformance_record.schema.json"), "the new row", "invalid_observation")
+    _validate_row(row, "the new row")
+    _atomic_write(output, row)
+    json_emit({"ok": True, "cell": _cell_id(cell), "state": row["state"], "qualified": row["qualified"],
+               "output": str(output), "sha": sha, "tree": tree, "artifact_digests": artifacts,
+               **({"registration_digest": prereg["registration_digest"]} if binding is not None else {})},
+              pretty=bool(args.pretty))
+    return 0
+
+
+# --- show -----------------------------------------------------------------------------------------------------------
+
+
+def _handle_show(args: argparse.Namespace) -> int:
+    cells = []
+    for given in args.input:
+        path = Path(given)
+        if not path.is_file():
+            raise LcbError(f"{path} is not a file", EXIT_CLI_ERROR, code="invalid_conformance_args")
+        row = _load(path, "invalid_conformance_row")
+        _check(row, _schema("conformance_record.schema.json"), str(path), "invalid_conformance_row")
+        _validate_row(row, str(path))
+        entry = {"cell": _cell_id(row["cell"]), "state": row["state"], "qualified": bool(row.get("qualified"))}
+        if row.get("reason"):
+            entry["reason"] = row["reason"]
+        cells.append(entry)
+    json_emit({"ok": True, "cells": cells, "states": list(STATES)}, pretty=bool(args.pretty))
+    return 0
+
+
+# --- preregister ----------------------------------------------------------------------------------------------------
+
+
+def _handle_preregister(args: argparse.Namespace) -> int:
+    root = repo_root(args.repo)
+    cells_path = Path(args.cells)
+    doc = _load(cells_path, "invalid_preregistration")
+    if not isinstance(doc, dict) or not isinstance(doc.get("cells"), list) or not doc["cells"]:
+        raise LcbError(f"{cells_path} must hold an object with a nonempty cells array",
+                       EXIT_CLI_ERROR, code="invalid_preregistration")
+    sha = _bound_sha(root)
+    tree = _tree_oid(root, sha)
+    bindings = []
+    for cell_entry in doc["cells"]:
+        if not isinstance(cell_entry, dict):
+            raise LcbError(f"{cells_path}: each cell must be an object",
+                           EXIT_CLI_ERROR, code="invalid_preregistration")
+        for key in ("host_version", "backend_version", "profile_version", "model", "model_version"):
+            if not isinstance(cell_entry.get(key), str) or not cell_entry[key].strip():
+                raise LcbError(f"{cells_path}: cell is missing the identity field {key}",
+                               EXIT_CLI_ERROR, code="invalid_preregistration")
+        attempts = cell_entry.get("expected_attempts")
+        if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1:
+            raise LcbError(f"{cells_path}: expected_attempts must be an integer >= 1",
+                           EXIT_CLI_ERROR, code="invalid_preregistration")
+        corpus_in = cell_entry.get("corpus")
+        if not isinstance(corpus_in, list) or not corpus_in:
+            raise LcbError(f"{cells_path}: cell "
+                           f"{_cell_id(_cell(cell_entry.get('cell', {}), 'preregistration'))} "
+                           "has no held-out corpus files", EXIT_CLI_ERROR, code="invalid_preregistration")
+        corpus = []
+        for item in corpus_in:
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                raise LcbError(f"{cells_path}: each corpus entry needs a path",
+                               EXIT_CLI_ERROR, code="invalid_preregistration")
+            source = _repo_file(root, item["path"], "invalid_preregistration", "corpus file")
+            corpus.append({"path": item["path"], "sha256": _sha256_file(source)})
+        metrics = cell_entry.get("metrics")
+        if not isinstance(metrics, dict) or not metrics:
+            raise LcbError(f"{cells_path}: cell needs prespecified metrics with thresholds",
+                           EXIT_CLI_ERROR, code="invalid_preregistration")
+        for name, spec in metrics.items():
+            threshold = spec.get("threshold") if isinstance(spec, dict) else None
+            if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold):
+                raise LcbError(f"{cells_path}: metric {name} needs a finite numeric threshold",
+                               EXIT_CLI_ERROR, code="invalid_preregistration")
+        cell_entry = dict(cell_entry)
+        cell_entry["sha"] = sha
+        bindings.append(_binding(cell_entry, [(item["path"], item["sha256"]) for item in corpus]))
+    ids = [_cell_id(b["cell"]) for b in bindings]
+    if len(set(ids)) != len(ids):
+        raise LcbError(f"{cells_path}: a cell is preregistered twice",
+                       EXIT_CLI_ERROR, code="invalid_preregistration")
+    # The registration digest is a pure function of the bound content: cell order and date never change it.
+    registration = {"schema": "lcb-preregistration-v1", "cells": sorted(bindings, key=lambda b: _cell_id(b["cell"]))}
+    payload = {
+        "schema_version": VERSION,
+        "registration_digest": _digest(registration),
+        "cells": [
+            {**b, "corpus": [{"path": p, "sha256": d} for p, d in b["corpus"]]} for b in registration["cells"]
+        ],
+    }
+    _check(payload, _schema("adjudication.schema.json"), "the new preregistration", "invalid_preregistration")
+    output = Path(args.output)
+    _check_output_path(root, output)
+    _atomic_write(output, payload)
+    json_emit({"ok": True, "registration_digest": payload["registration_digest"], "cells": ids,
+               "sha": sha, "tree": tree, "output": str(output)}, pretty=bool(args.pretty))
+    return 0
+
+
+# --- adjudicate -----------------------------------------------------------------------------------------------------
+
+
+def _handle_adjudicate(args: argparse.Namespace) -> int:
+    root = repo_root(args.repo)
+    prereg_path = Path(args.preregistration)
+    prereg, by_cell = _load_preregistration(prereg_path, root)
+    rows = []
+    for given in args.records:
+        path = Path(given)
+        if not path.is_file():
+            raise LcbError(f"{path} is not a file", EXIT_CLI_ERROR, code="invalid_conformance_args")
+        row = _load(path, "invalid_conformance_row")
+        _check(row, _schema("conformance_record.schema.json"), str(path), "invalid_conformance_row")
+        _validate_row(row, str(path))
+        rows.append(row)
+    by_row_cell: dict[str, list[dict[str, Any]]] = {}
+    seen_outputs: dict[str, str] = {}
+    for row in rows:
+        cell_id = _cell_id(row["cell"])
+        by_row_cell.setdefault(cell_id, []).append(row)
+        if row["state"] == "unavailable":
+            continue  # unmeasured: its attempts' output digests are not qualifications
+        for attempt in row["attempts"]:
+            digest = attempt.get("output_digest")
+            if digest is None:
+                continue
+            owner = f"{cell_id}#{attempt['attempt']}"
+            if digest in seen_outputs and seen_outputs[digest] != owner:
+                raise LcbError(f"output digest {digest} is reused by {owner} and {seen_outputs[digest]}",
+                               EXIT_POLICY_FAIL, code="cross_cell_reuse")
+            seen_outputs[digest] = owner
+    extra = sorted(set(by_row_cell) - set(by_cell))
+    if extra:
+        raise LcbError(f"records name cells the preregistration does not cover: {extra}",
+                       EXIT_POLICY_FAIL, code="identity_drift", details={"cells": extra})
+    report_cells = []
+    gate_failed = False
+    for cell_id in sorted(by_cell):
+        binding = by_cell[cell_id]
+        cell_rows = by_row_cell.get(cell_id, [])
+        failures: list[str] = []
+        if not cell_rows:
+            raise LcbError(f"cell {cell_id} has no recorded run; a verdict cannot be inferred from an absent run",
+                           EXIT_POLICY_FAIL, code="missing_run_inference", details={"cell": cell_id})
+        unqualified = [row for row in cell_rows if not row.get("qualified")]
+        if unqualified:
+            # an unbound observation cannot qualify a preregistered cell
+            failures.append("unqualified_observation")
+        identity_fields = ("host_version", "backend_version", "profile_version", "model", "model_version", "limits")
+        for row in cell_rows:
+            drift = [f for f in identity_fields if row["identity"].get(f) != binding.get(f)]
+            if row["identity"].get("sha") != binding["sha"]:
+                drift.append("sha")
+            if row["identity"].get("tree") != binding["tree"]:
+                drift.append("tree")
+            if row.get("registration_digest") != prereg["registration_digest"]:
+                drift.append("registration_digest")
+            if row.get("corpus_digests") != {p: d for p, d in binding["corpus"]}:
+                drift.append("corpus")
+            if row["identity"].get("mode") not in MEASURED_STATES:
+                drift.append("mode")
+            if drift:
+                raise LcbError(f"cell {cell_id}: recorded identity differs from the preregistered one "
+                               f"({', '.join(drift)})", EXIT_POLICY_FAIL, code="identity_drift",
+                               details={"cell": cell_id, "fields": drift})
+        attempts = [a for row in cell_rows if row["state"] in MEASURED_STATES for a in row["attempts"]]
+        numbers = sorted(a["attempt"] for a in attempts)
+        if len(set(numbers)) != len(numbers):
+            raise LcbError(f"cell {cell_id}: attempt numbers repeat across records",
+                           EXIT_POLICY_FAIL, code="cross_cell_reuse", details={"cell": cell_id})
+        if any(row["state"] == "unavailable" for row in cell_rows):
+            failures.append("unavailable_run")
+        expected = list(range(1, binding["expected_attempts"] + 1))
+        if numbers != expected:
+            missing = sorted(set(expected) - set(numbers))
+            raise LcbError(
+                f"cell {cell_id}: attempts {numbers} do not match the preregistered attempts {expected}"
+                + (f" (missing {missing})" if missing else ""),
+                EXIT_POLICY_FAIL,
+                code="insufficient_attempts",
+                details={"cell": cell_id, "missing": missing},
+            )
+        if attempts and all(a["seeded"] == 0 for a in attempts):
+            raise LcbError(f"cell {cell_id}: the denominator is zero", EXIT_CLI_ERROR, code="zero_denominator")
+        if failures:
+            # unmeasured or unbound evidence: partial counts only, never a verdict, never a success
+            report_cells.append({
+                "cell": cell_id, "registration_digest": prereg["registration_digest"],
+                "attempts": len(attempts), "expected_attempts": binding["expected_attempts"],
+                "numerator": sum(a["hits"] for a in attempts),
+                "denominator": sum(a["seeded"] for a in attempts),
+                "failures": failures, "gate_verdict": None,
+            })
+            continue
+        numerator = sum(a["hits"] for a in attempts)
+        denominator = sum(a["seeded"] for a in attempts)
+        if denominator == 0:
+            raise LcbError(f"cell {cell_id}: the denominator is zero", EXIT_CLI_ERROR, code="zero_denominator")
+        precision_num = sum(len(a["confirmed"]) for a in attempts)
+        precision_den = sum(len(a["claimed"]) for a in attempts)
+        per_attempt = [a["hits"] / a["seeded"] for a in attempts]
+        scores = {"recall": _finite_score(numerator / denominator, cell_id)}
+        if precision_den:
+            scores["precision"] = _finite_score(precision_num / precision_den, cell_id)
+        else:
+            failures.append("no_confirmed_claims")
+        gates = {}
+        for name, spec in sorted(binding["metrics"].items()):
+            if name not in scores:
+                failures.append(f"metric_not_measured:{name}")
+                continue
+            met = scores[name] >= spec["threshold"]
+            gates[name] = {"value": scores[name], "threshold": spec["threshold"], "met": met}
+            if not met:
+                failures.append(f"threshold_not_met:{name}")
+        cell_failed = bool(failures)
+        gate_failed = gate_failed or cell_failed
+        report_cells.append({
+            "cell": cell_id, "registration_digest": prereg["registration_digest"],
+            "attempts": len(attempts), "expected_attempts": binding["expected_attempts"],
+            "numerator": numerator, "denominator": denominator, "scores": scores, "gates": gates,
+            "variation": {"per_attempt_recall": per_attempt,
+                          "recall_spread": (max(per_attempt) - min(per_attempt)) if per_attempt else None},
+            "failures": failures, "gate_verdict": (not cell_failed) or None,
+        })
+    payload = {"ok": not gate_failed, "registration_digest": prereg["registration_digest"], "cells": report_cells}
+    if args.output:
+        output = Path(args.output)
+        _check_output_path(root, output)
+        _atomic_write(output, payload)
+        payload["output"] = str(output)
+    json_emit(payload, pretty=bool(args.pretty))
+    if gate_failed:
+        raise LcbError("a preregistered threshold was not met", EXIT_STOP_FOR_HUMAN, code="threshold_not_met",
+                       details={"cells": [c["cell"] for c in report_cells
+                                          if any(f.startswith("threshold_not_met") for f in c["failures"])]})
+    return 0
+
+
+def register_subparsers(subparsers: Any) -> None:
+    """Register the `conformance` subcommand family (record, show, preregister, adjudicate)."""
+    parser = subparsers.add_parser(
+        "conformance",
+        help="Record and qualify per-cell distribution conformance and preregistered measurement evidence",
+    )
+    sub = parser.add_subparsers(dest="operation", metavar="{record,show,preregister,adjudicate}")
+
+    record = sub.add_parser("record", help="Bind one factual per-cell row to the exact revision and supplied files")
+    record.add_argument("--observation", required=True, type=Path, help="Raw observation JSON for one cell")
+    record.add_argument("--output", required=True, type=Path,
+                        help="Row output path (never inside scripts/, skills/, adapters/, schemas/, profiles/)")
+    record.add_argument("--preregistration", default=None, type=Path,
+                        help="Published preregistration; binds its digest, corpus and mode (a qualified row)")
+    record.set_defaults(func=_handle_record)
+
+    show = sub.add_parser("show", help="Show the per-cell state from recorded rows (read-only)")
+    show.add_argument("--input", required=True, nargs="+", type=Path, help="Recorded row files")
+    show.set_defaults(func=_handle_show)
+
+    prereg = sub.add_parser("preregister", help="Bind cell definitions, corpus hashes and thresholds into a digest")
+    prereg.add_argument("--cells", required=True, type=Path, help="Cell definitions JSON")
+    prereg.add_argument("--output", required=True, type=Path, help="Preregistration output path")
+    prereg.set_defaults(func=_handle_preregister)
+
+    adjudicate = sub.add_parser("adjudicate", help="Score recorded rows against a preregistration")
+    adjudicate.add_argument("--preregistration", required=True, type=Path, help="Published preregistration file")
+    adjudicate.add_argument("--records", required=True, nargs="+", type=Path, help="Recorded row files")
+    adjudicate.add_argument("--output", default=None, type=Path, help="Optional adjudication report output path")
+    adjudicate.set_defaults(func=_handle_adjudicate)

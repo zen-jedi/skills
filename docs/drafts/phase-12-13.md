@@ -4,13 +4,13 @@ Status: **draft for owner review (Round 1), not frozen**. Based on `5a6c288d6493
 
 This document separates **selected contract** (what an owner decision has chosen to build) from **delivered status** (what a green run has observed). Nothing below is marked delivered by this draft. There is no Phase 14 and no speculative roadmap here.
 
-## One exact state set
+## One exact state set (owner-aligned, Round 2)
 
-Every conformance cell — one (host, backend, profile) combination — carries exactly one state from `live | hermetic | not_run`, with no synonyms anywhere in the repository's reporting:
+Every conformance cell — one (host, backend, profile) combination — carries exactly one state from `live | hermetic | unavailable`, with no synonyms anywhere in the repository's reporting:
 
 - `live` — a real end-to-end run observed at a pinned revision.
 - `hermetic` — a deterministic replay of pinned fixtures observed at a pinned revision.
-- `not_run` — no observed run; the row carries the blocking reason and stays visible. It is never removed and never inferred from another cell.
+- `unavailable` — the run could not be made (blocked model gate, missing credentials, isolation unavailable); the reason is mandatory and the cell counts as unmeasured. The row stays visible; it is never removed, never turned into a success, and never inferred from another cell.
 
 ## Exit (selected contract)
 
@@ -24,15 +24,46 @@ At exit of Phase 13: each preregistered cell reports `attempts`, `valid_runs`, `
 
 | Invocation | Success | Refusals and evidence |
 |---|---|---|
-| `conformance record --host H --backend B --profile P --mode live\|hermetic` (new `scripts/lib/conformance.py`; subcommand registration follows the `register_subparsers` pattern every module in `scripts/lcb.py`'s loop uses) | Exit `0` writing one row to `tests/scenarios/results/conformance/<host>-<backend>-<profile>.json` with an immutable identity: Git SHA and tree hash (`scripts/lib/git_ops.py::compute_tree_hash`), observed host and model version strings, sandbox/backend name and whether isolation actually ran (`isolation_tested`), resource limits, run receipt digest and artifact digests. Re-recording the same identity is idempotent. | Exit `2` `invalid_conformance_args` for a name not in the shipped host/backend/profile inventories (no speculative combinations). Exit `3` `identity_mismatch` when a row's identity fields differ from the observed run. A backend that could not be isolated records `isolation_tested: false`; the cell stays `not_run` with its reason. |
-| `conformance show` | Exit `0` with the per-cell state from the exact set above. | Read-only; none. |
-| `preregister --cells FILE` (new `scripts/lib/adjudicate.py`, schema `schemas/adjudication.schema.json`) | Exit `0` writing `tests/scenarios/results/adjudication/preregistration.json`: per cell, corpus digests (reusing `scripts/lib/review_packet.py::packet_id` and the snapshot blob digests `scripts/lib/findings.py::_snapshot_blobs` computes), model identity, fixed attempt count, preregistered thresholds and the declared conclusion bound. | Exit `2` `invalid_preregistration` for a cell without corpus digests or attempt count. Exit `3` `preregistered_after_runs` when a run for that cell predates the preregistration. |
-| `adjudicate --preregistration FILE` | Exit `0` with per-cell `numerator`, `denominator` (invalid workflow rows count in the denominator and never shrink it), `variation` and `failures[]`. Exit `4` `threshold_not_met` when a scoped gate fails. | Exit `3` `insufficient_attempts`, `cross_cell_reuse`, `missing_run_inference` (a verdict attempted from an absent run), or `identity_drift` (a run whose model or corpus identity differs from the preregistered one). |
+| `conformance record --observation FILE --output FILE` (new `scripts/lib/conformance.py`, schema `schemas/conformance_record.schema.json`; subcommand registration follows the `register_subparsers` pattern every module in `scripts/lcb.py`'s loop uses) | Exit `0` writing one row to the explicit `--output` path with a factual identity bound to actual supplied files: Git SHA and tree hash (`scripts/lib/git_ops.py::compute_tree_hash`), observed host/model/backend/profile pins and version strings, run mode (the exact state set), resource limits, and SHA-256 digests of every artifact and attempt-output file computed from the files as supplied. Recording the same identity to the same path is idempotent; a row never lands inside the installed source tree (`scripts/`, `skills/`, `adapters/`, `schemas/`, `profiles/`). Raw observation fields stay separate from owner labels (`confirmed[]` vs `claimed[]`). | Exit `2` `invalid_conformance_args` for a name not in the shipped host/backend/profile inventories (no speculative combinations), for a bad output path (`invalid_output_path`) or a non-strict-JSON observation (`invalid_observation`). Exit `3` `identity_mismatch` without a commit to bind; `immutable_evidence` (3) when the output path already holds different bytes — lcb never overwrites existing immutable evidence by default. A cell whose run could not be made records `state: "unavailable"` with a mandatory reason. |
+| `conformance show --input FILE...` | Exit `0` with the per-cell state from the exact set above (each row schema-checked through `scripts/lib/schema_check` and the existing error conventions). | Read-only; exit `2` `invalid_conformance_row` for a malformed row. |
+| `conformance preregister --cells FILE --output FILE` (schema `schemas/adjudication.schema.json`) | Exit `0` writing the preregistration to the explicit `--output` path: per cell, held-out benign corpus file paths with SHA-256 digests computed from the actual files, model/host/backend/profile identity and pins, limits, expected distinct attempt count, and prespecified metrics with thresholds, all bound into a `registration_digest` that is a pure function of that content (cell order and date independent; sorted cells, sorted corpus pairs). The digest is binding: published preregistration + receipt digest establishes what was measured, local self-reported time alone cannot establish priority. | Exit `2` `invalid_preregistration` for a cell without corpus digests, attempt count, metrics or thresholds, for a corpus file not in the repository, for a duplicate cell, or for a non-finite/boolean threshold. Exit `3` `identity_mismatch` without a commit. |
+| `conformance adjudicate --preregistration FILE --records FILE... [--output FILE]` | Exit `0` with per-cell `numerator`, `denominator` (invalid workflow rows count in the denominator and never shrink it), `variation` (per-attempt recall and its spread), `failures[]` and the gate verdict. Checks the registration digest against the preregistered content, the exact record identity per cell, unique attempt numbers and unique attempt-output digests (a reused output across cells or attempts is refused), rejects booleans for counts, nonfinite scores, overclaimed hits (confirmed ids outside claimed, or hits + invalid_rows exceeding seeded), duplicate or missing rows, and zero denominators. | Exit `2` for malformed or schema-failing rows (`invalid_conformance_row`, `invalid_counts`, `zero_denominator`, `overclaimed_hits`) and a tampered preregistration (`preregistration_digest_mismatch` is 3). Exit `3` `insufficient_attempts` (as a per-cell failure plus a partial-counts report), `cross_cell_reuse`, `missing_run_inference` (a verdict attempted from an absent run), or `identity_drift` (a run whose model or corpus identity differs from the preregistered one). Exit `4` `threshold_not_met` when a preregistered gate fails. Missing or unavailable cells never turn into success: they carry their failure reason and report no gate verdict, only the partial counts. |
 | `review start --ref R [--budget N]` with polyglot scope (F2, owner-selected) | Opt-in only: direct static in-project call edges for Go, Rust, Java and SQL when the analyzer is enabled; today's `imports_only` (`scripts/lib/review.py:258`) and `no_source_analyzer` (`scripts/lib/review.py:394`) diagnostics remain the default for unselected languages, and every not-yet-analyzed area stays visible with an explicit incomplete diagnostic — never silently omitted. Deterministic coverage and sharding for 500–5,000-file repositories: shard assignment is a pure function of the file path set and shard count, so two runs on one SHA produce identical shards. | Existing `invalid_review_budget` (negative `--budget`) is unchanged. An analyzer that cannot run records its reason in the area row; no partial result is upgraded to complete. Default (opt-out) behavior is byte-identical to Phase 11. |
 | `project init/check/accept --spec` with `profile: python-library-v1` or a browser-app profile (F12) | Green or accepted only under that profile's own pinned observer and driver, on the `V-profile-pattern` mechanism (`profiles/http-sqlite-v1/`, `profiles/queue-worker-v1/`, `scripts/lib/project_cli.py::checker_paths`, `schemas/project_spec.schema.json`). `python-library-v1` gets its own library-observer interface; a browser-app profile gets an independently versioned browser interface. Execution of observed behavior happens only inside the isolated pinned profile (the Phase 9 `cli-json-v1` bubblewrap isolation and the Phase 11 pin/refusal contracts), never on the host. | Existing exit `5` `observer_pin_mismatch` / `missing_checker:<basename>` before `init` creates a target or `accept` compares files; the `cli-json-v1` pin set stays byte-identical. Each profile unit ships only with real evidence of its observer running; a profile without observed evidence stays a proposal here and is not delivered. |
 | Committed `.lcb-policy.json` with an enrollment marker (F8) | Without the marker, or without any policy, behavior is byte-identical to Phase 11 (D1's default compatibility). | With the marker, operational commands refuse a missing committed policy with exit `3` `enrollment_requires_policy`. The marker itself is subject to the existing `scripts/lib/policy.py::protected_write_reason` rules for `.lcb-policy.json`. |
 | `triage` under an active scope with null `verification_cmd` (F9) | A null→set change to the effective verification command is accepted only through one of the two owner-chosen #44 contracts: a signed owner approval (the existing `scripts/lib/approval.py::verify_approval` tag route) or a command proven to execute the locked tests (the `scripts/lib/scope_rules.py::locked_files` coverage rule). | Null→set outside both contracts exits `3` `scope_widening_blocked` with the two accepted routes named, so D1's tests-executed and locked-file coverage rules cannot be skipped by `--verification-cmd true`. |
 | `prove-test` and the typed evidence path (F10) | Failure classification is typed from the exception object (pytest via the probe, unittest via the `addError` result), extending the TD-31/#41 rule; a failure report without usable typed evidence fails closed as a test error. | Each residue class the owner accepts instead is named explicitly in `docs/FOLLOWUPS.md`; no unclassified failure can yield `PROVEN`. |
+
+### Usage examples (delivered surface, `scripts/lib/conformance.py`)
+
+```
+# 1. Preregister before any run: bind cells, held-out corpus bytes, attempts, thresholds
+python3 scripts/lcb.py --repo . conformance preregister \
+    --cells cells.json --output evidence/preregistration.json
+
+# 2. Record one factual row per cell; --preregistration makes it a qualified row
+python3 scripts/lcb.py --repo . conformance record \
+    --observation observation.json \
+    --output evidence/claude-bwrap-cli-json-v1.json \
+    --preregistration evidence/preregistration.json
+
+# 3. Inspect recorded rows (read-only; unbound observations stay readable but cannot qualify)
+python3 scripts/lcb.py --repo . conformance show --input evidence/claude-bwrap-cli-json-v1.json
+
+# 4. Adjudicate against the published preregistration
+python3 scripts/lcb.py --repo . conformance adjudicate \
+    --preregistration evidence/preregistration.json \
+    --records evidence/claude-bwrap-cli-json-v1.json \
+    --output evidence/adjudication.json
+```
+
+`cells.json` names the cell, host/model/backend/profile pins, limits, expected distinct attempt
+count, held-out corpus paths (lcb hashes the actual bytes) and the prespecified metric thresholds.
+`observation.json` names the cell, state (`live`/`hermetic`; `unavailable` needs a reason and is
+never qualified), limits and per-attempt raw counts plus owner labels (`claimed[]` vs
+`confirmed[]`), with the attempt output artifacts and other artifacts digested from the actual
+files. Every output path is explicit and never inside the installed source tree; existing evidence
+files are never overwritten (`immutable_evidence`).
 
 ### Scoped acceptance gates (F11)
 
@@ -51,8 +82,8 @@ Selected contracts are separated from delivered status. Each unit ends in a fini
 
 | Order | Unit | Vector | Finite decision/outcome |
 |---|---|---|---|
-| 1 | `P12.U1` conformance recorder, identity and the exact state set | F11 | One command, one row type, the `live \| hermetic \| not_run` set; nothing else. |
-| 2 | `P12.U2` host matrix states | F3 | Per host — `gemini`, `zcode`, `codex`, the OpenCode 2.x plugin, each considered separately with its own evidence — a cell moves out of `not_run` only on an observed run for that host. One host's missing credentials or blocked model gate (the `agy` live legs) is recorded as that host's reason only and never generalized to the others. `scripts/lib/pack.py:84` `_UNVERIFIED_TARGETS` and `SUPPORT.md:85` stay the default until each host's own run is recorded. |
+| 1 | `P12.U1` conformance recorder, identity and the exact state set | F11 | One command, one row type, the `live \| hermetic \| unavailable` set; nothing else. |
+| 2 | `P12.U2` host matrix states | F3 | Per host — `gemini`, `zcode`, `codex`, the OpenCode 2.x plugin, each considered separately with its own evidence — a cell moves out of `unavailable` only on an observed run for that host. One host's missing credentials or blocked model gate (the `agy` live legs) is recorded as that host's reason only and never generalized to the others. `scripts/lib/pack.py:84` `_UNVERIFIED_TARGETS` and `SUPPORT.md:85` stay the default until each host's own run is recorded. |
 | 3 | `P12.U3` profile versioning | F12 (pattern delivered as `V-profile-pattern`) | Each new profile is independently versioned and pinned; no shared pin movement. |
 | 4 | `P12.U4` `python-library-v1` observer | F12 | Library-observer interface plus pinned observer/driver; delivered only with observed evidence of the observer running in isolation. |
 | 5 | `P12.U5` browser-app profile | F12 | An independently versioned browser interface on the same pin/isolation contracts; same evidence rule as U4. |

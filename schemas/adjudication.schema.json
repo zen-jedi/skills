@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lcb.local/schemas/adjudication.schema.json",
+  "title": "LCB F11 Preregistration (binding cell definitions, corpora, thresholds)",
+  "type": "object",
+  "required": ["schema_version", "registration_digest", "cells"],
+  "properties": {
+    "schema_version": {"type": "string", "const": "1.0"},
+    "registration_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "cells": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["cell", "sha", "corpus", "expected_attempts", "metrics", "host_version",
+                      "backend_version", "profile_version", "model", "model_version", "limits"],
+        "properties": {
+          "cell": {
+            "type": "object",
+            "required": ["host", "backend", "profile"],
+            "properties": {
+              "host": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$"},
+              "backend": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$"},
+              "profile": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$"}
+            },
+            "additionalProperties": false
+          },
+          "sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+          "corpus": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["path", "sha256"],
+              "properties": {
+                "path": {"type": "string", "minLength": 1},
+                "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+              },
+              "additionalProperties": false
+            }
+          },
+          "expected_attempts": {"type": "integer", "minimum": 1},
+          "metrics": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "required": ["threshold"],
+              "properties": {
+                "threshold": {"type": "number", "minimum": 0, "maximum": 1}
+              },
+              "additionalProperties": false
+            }
+          },
+          "host_version": {"type": "string", "minLength": 1},
+          "backend_version": {"type": "string", "minLength": 1},
+          "model": {"type": "string", "minLength": 1},
+          "model_version": {"type": "string", "minLength": 1},
+          "profile_version": {"type": "string", "minLength": 1},
+          "limits": {
+            "type": "object",
+            "required": ["timeout_seconds", "max_output_tokens"],
+            "properties": {
+              "timeout_seconds": {"type": "number", "minimum": 0},
+              "max_output_tokens": {"type": "integer", "minimum": 0},
+              "temperature": {"type": ["number", "null"]},
+              "context_tokens": {"type": ["integer", "null"]}
+            },
+            "additionalProperties": true
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}
