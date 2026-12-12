@@ -210,3 +210,112 @@ def test_shard_plan_is_replayable_without_rescanning_bodies(tmp_path: Path) -> N
     # a downstream consumer can verify one shard against the pinned commit alone
     listing = _git(repo, "ls-tree", "-r", "--name-only", out["sha"]).split()
     assert listing == sorted(p for sh in plan["shards"] for p in sh["paths"])
+
+
+def _start_raw(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(LCB_ENTRYPOINT), "--repo", str(repo), "review", "start", "--ref", "HEAD", *args],
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_shard_selection_reads_only_the_selected_shard(tmp_path: Path) -> None:
+    # real selected files: every inspected area is a member of the selected shard, and the
+    # instrumented read list proves only that shard's blobs were fetched.
+    files = {f"src/file{i:02}.py": f"def f{i}():\n    pass\n" for i in range(12)}
+    repo = _repo(tmp_path, files)
+    out = _start(repo, "--shard-size", "4", "--shard", "2")
+    plan = out["shards"]
+    selected = plan["shards"][2]
+    assert plan["selected"]["shard_id"] == selected["shard_id"]
+    assert plan["selected"]["index"] == 2
+    assert plan["selected"]["paths"] == selected["paths"]
+    sel = set(selected["paths"])
+    inspected = {a["path"] for a in out["areas"] if a["status"] in ("mapped", "limited")}
+    assert inspected == sel  # exactly the selected shard's analysable files
+    assert set(out["blob_reads"]) == inspected  # bounded: no blob outside the shard was read
+    excluded = {a["path"] for a in out["areas"] if a.get("reason") == "shard_selection"}
+    assert excluded == set().union(*(set(s["paths"]) for s in plan["shards"])) - sel
+    assert not (excluded & sel)  # disjoint
+    # cross-shard edges stay unknown: no evidence or consumers fabricated for deferred files
+    for a in out["areas"]:
+        if a["path"] in excluded:
+            assert a["evidence"] == [] and a["consumers"] == []
+
+
+def test_shard_selection_by_stable_id_and_plan_stability(tmp_path: Path) -> None:
+    files = {f"src/file{i:02}.py": f"def f{i}():\n    pass\n" for i in range(8)}
+    repo = _repo(tmp_path, files)
+    plan = _start(repo, "--shard-size", "3")["shards"]
+    shard_id = plan["shards"][1]["shard_id"]
+    by_id = _start(repo, "--shard-size", "3", "--shard", shard_id)
+    assert by_id["shards"]["selected"]["shard_id"] == shard_id
+    # plan identity (sha, universe digest, membership, ids/digests) is stable across runs;
+    # coverage classes legitimately reflect this run's inspection, so they are compared
+    # through the selection invariants instead (below and in the read-bounds test).
+    def identity(p):
+        return dict(
+            sha=p["sha"],
+            shard_size=p["shard_size"],
+            file_count=p["file_count"],
+            universe_digest=p["universe_digest"],
+            shard_count=p["shard_count"],
+            union=p["union"],
+            shards=[
+                {k: s[k] for k in ("shard_id", "index", "count", "digest", "paths")}
+                for s in p["shards"]
+            ],
+        )
+
+    assert identity(by_id["shards"]) == identity(plan)
+    # a second selection run is byte-stable
+    assert _start(repo, "--shard-size", "3", "--shard", "1") == _start(repo, "--shard-size", "3", "--shard", "1")
+
+
+def test_shard_selection_rejects_bad_ids_explicitly(tmp_path: Path) -> None:
+    repo = _repo(tmp_path, FILES)
+    proc = _start_raw(repo, "--shard-size", "2", "--shard", "99")
+    assert proc.returncode != 0
+    assert "invalid_shard" in proc.stdout
+    assert "No shard 99" in json.loads(proc.stdout)["error"]
+    proc = _start_raw(repo, "--shard-size", "2", "--shard", "not-an-id")
+    assert proc.returncode != 0
+    assert "invalid_shard" in proc.stdout
+    proc = _start_raw(repo, "--shard", "1")  # selector without a plan
+    assert proc.returncode != 0
+    assert "invalid_shard" in proc.stdout
+
+
+def test_shard_selection_supports_empty_shard_and_budget(tmp_path: Path) -> None:
+    repo = _repo(tmp_path, {"a.py": "def a():\n    pass\n"})  # one file, one shard
+    out = _start(repo, "--shard-size", "5", "--shard", "0")
+    assert out["shards"]["selected"]["paths"] == ["a.py"]
+    assert out["blob_reads"] == ["a.py"]
+    (tmp_path / "e").mkdir()
+    empty = _repo(tmp_path / "e", {"notes.md": "# nothing analysable\n"})
+    out = _start(empty, "--shard-size", "5", "--shard", "0")
+    # the single shard exists and is selectable, but holds no analysable file: zero reads
+    assert out["shards"]["selected"]["paths"] == ["notes.md"]
+    assert out["blob_reads"] == []
+    # budget interacts: caps inspected areas within the shard; as in the default mode the
+    # static pass still reads the shard's analysable blobs, and never reads outside it
+    (tmp_path / "m").mkdir()
+    multi = _repo(tmp_path / "m", {f"src/f{i:02}.py": f"def f{i}():\n    pass\n" for i in range(6)})
+    out = _start(multi, "--shard-size", "3", "--shard", "0", "--budget", "2")
+    sel = set(out["shards"]["selected"]["paths"])
+    assert set(out["blob_reads"]) <= sel  # bounded to the selected shard
+    assert out["inspected"] == 2 and set(out["remaining"]) <= sel
+    assert set(out["shards"]["budget_deferred"]) == set(out["remaining"])
+    plain_budget = _start(multi, "--budget", "2")
+    assert plain_budget["inspected"] == out["inspected"]  # budget behaviour unchanged
+    poly = _start(multi, "--shard-size", "3", "--shard", "1", "--polyglot")
+    assert set(poly["blob_reads"]) == set(poly["shards"]["selected"]["paths"])
+
+
+def test_shard_selection_ignores_dirty_tree_and_untracked_files(tmp_path: Path) -> None:
+    repo = _repo(tmp_path, {"a.py": "def a():\n    pass\n", "b.py": "def b():\n    pass\n"})
+    committed = _start(repo, "--shard-size", "1", "--shard", "0")
+    (repo / "a.py").write_text("def dirty():\n    pass\n", encoding="utf-8")
+    (repo / "untracked.py").write_text("def new():\n    pass\n", encoding="utf-8")
+    assert _start(repo, "--shard-size", "1", "--shard", "0") == committed

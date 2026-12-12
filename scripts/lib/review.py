@@ -330,15 +330,17 @@ def _example_inventory(module, source):
     return documented, sorted(leads, key=lambda lead: -lead["rank"])[:4]
 
 
-def _analyse(root, path, oid, files, packages, area, *, discovery=False, index=None):
+def _analyse(root, path, oid, files, packages, area, *, discovery=False, index=None, read=None):
     """Read one supported source file from the snapshot; return its edges.
 
     With `index` (an opt-in `--polyglot` `PolyglotIndex` already finalized over the whole
     snapshot), Go/Rust/Java/SQL files resolve direct, unambiguous in-project routine
     calls; everything ambiguous, dynamic or unsupported stays bounded incomplete evidence.
+    `read` (the single-shard mode's counted reader) replaces the direct blob fetch so every
+    actual blob read is instrumented.
     """
     name = PurePosixPath(path)
-    source = run_git(root, ["cat-file", "blob", oid], check=True).stdout
+    source = read(path) if read is not None else run_git(root, ["cat-file", "blob", oid], check=True).stdout
     if "\ufffd" in source:
         area.update(status="boundary", reason="uncertain_source_encoding")
         return []
@@ -366,12 +368,19 @@ def _analyse(root, path, oid, files, packages, area, *, discovery=False, index=N
     return scan.edges
 
 
-def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False):
+def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False, shard_paths=None, read_counter=None):
     """Map the committed snapshot `ref` resolves to; `review start`, `goldfish pack --ref` and `review check` share it.
 
     `polyglot=True` (the opt-in `review start --polyglot` mode) additionally reads Go/Rust/Java/SQL
     sources and emits direct, unambiguous in-project call edges for them. The default output and
     behaviour are unchanged: without the flag, those files keep the `no_source_analyzer` boundary.
+
+    `shard_paths` (the opt-in `review start --shard-size N --shard K` single-shard mode) restricts
+    which analysable files are actually read: only paths in that set have their blobs fetched
+    (`read_counter`, when provided, is a callable that records every actual blob read). The
+    remaining analysable files are inventoried from tree metadata only and marked `deferred` with
+    reason `shard_selection`, so a single worker can analyze exactly one shard at the pinned
+    revision. Every other consumer passes `shard_paths=None` and is unchanged.
     """
     if budget is not None and budget < 0:
         raise LcbError("Budget must be nonnegative", EXIT_CLI_ERROR, code="invalid_review_budget")
@@ -380,24 +389,29 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False):
     manifests = _collect_manifest_dirs(list(files))
     packages = {p: _find_package_root(root, p, manifest_dirs=manifests) for p in files}
     roots = set(packages.values())
+    shard_paths = set(shard_paths) if shard_paths is not None else None
+
+    def _read_blob(path):
+        if read_counter is not None:
+            read_counter(path)
+        return run_git(root, ["cat-file", "blob", entries[path][1]], check=True).stdout
+
     index = None
     if polyglot:
         # Definitions are collected from the same committed blobs the call pass reads. The
         # read set matches the analysable set below (regular files of the supported
         # languages within the size limit), so a budget can never force extra blob reads:
         # only files the ordered budget will inspect are collected at all.
+        # A shard selection narrows that set further: only the selected shard's blobs are read.
         candidates = [
             path
             for path, (mode, oid, size) in sorted(entries.items())
             if mode in {"100644", "100755"}
             and PurePosixPath(path).suffix in POLYGLOT_SUFFIXES
             and size <= MAX_SOURCE_BYTES
+            and (shard_paths is None or path in shard_paths)
         ]
-        blobs = {
-            path: blob
-            for path in candidates
-            if "\ufffd" not in (blob := run_git(root, ["cat-file", "blob", entries[path][1]], check=True).stdout)
-        }
+        blobs = {path: blob for path in candidates if "\ufffd" not in (blob := _read_blob(path))}
         index = PolyglotIndex(candidates, blobs)
         for path, blob in sorted(blobs.items()):
             index.collect(path, blob)
@@ -438,7 +452,14 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False):
             area.update(status="boundary", reason="source_size_limit")
         else:
             analysable.add(path)
-            edges.extend(analyse(root, path, oid, files, packages, area, index=index))
+            if shard_paths is None or path in shard_paths:
+                # Only the built-in analyser knows the counted reader; custom analysers
+                # (discovery inventory) keep their existing signature.
+                extra = {"read": _read_blob} if analyse is _analyse else {}
+                edges.extend(analyse(root, path, oid, files, packages, area, index=index, **extra))
+            else:
+                # Selected-out shard file: inventoried from tree metadata only, never read.
+                area.update(status="deferred", reason="shard_selection", evidence=[])
 
     edges.extend(_queue_handoffs(areas, edges))
     adjacent = defaultdict(set)
@@ -459,9 +480,15 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False):
     ordered = sorted(areas.values(), key=lambda a: (-a["priority"], -a["history_touches"], a["path"]))
 
     # The budget reads the first N analysable areas in that order; the rest are deferred unread.
-    inspected, remaining = 0, []
+    # Shard-deferred areas (files of other shards, never read in this run) stay deferred and are
+    # reported in `shard_excluded`, never in `remaining`/`budget_deferred`: they were skipped by
+    # the shard selection, not by the budget.
+    inspected, remaining, shard_excluded = 0, [], []
     for area in ordered:
         if area["path"] not in analysable:
+            continue
+        if area["status"] == "deferred" and area["reason"] == "shard_selection":
+            shard_excluded.append(area["path"])
             continue
         if budget is None or inspected < budget:
             inspected += 1
@@ -478,7 +505,7 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False):
     for area in ordered:
         area["consumers"] = sorted(consumers[area["path"]])
 
-    return dict(
+    payload = dict(
         ok=True,
         schema_version="1.0",
         sha=sha,
@@ -490,6 +517,11 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False):
         areas=ordered,
         edges=sorted(edges, key=lambda e: (e["path"], e["line"], e["kind"], e["target"])),
     )
+    if shard_paths is not None:
+        # Single-shard mode only: the default and budget-only outputs are byte-identical
+        # to the pre-shard-selection behaviour.
+        payload["shard_excluded"] = shard_excluded
+    return payload
 
 
 SHARD_UNION_PATH_LIMIT = 5000
@@ -584,11 +616,91 @@ def review_shards(review_map, size):
     }
 
 
+def _shard_selection(plan, shard):
+    """Resolve a `--shard` selector against a built shard plan.
+
+    The selector is a nonnegative integer index into the plan's ordered shards
+    (`shards[index].index == shard`); the full stable `shard_id`
+    (`sha12/universe-digest12/index`) is also accepted so a worker can pin the exact
+    shard it replays. Returns (selected shard dict, selected paths list). Raises
+    LcbError for a missing index or an id that matches no shard.
+    """
+    shards = plan["shards"]
+    selector = str(shard)
+    for s in shards:
+        if s["shard_id"] == selector:
+            return s, list(s["paths"])
+    if selector.isdigit():
+        idx = int(selector)
+        for s in shards:
+            if s["index"] == idx:
+                return s, list(s["paths"])
+        raise LcbError(
+            f"No shard {idx} in this plan (shard_count={len(shards)})",
+            EXIT_CLI_ERROR,
+            code="invalid_shard",
+        )
+    raise LcbError(
+        f"Unrecognized shard selector {shard!r}: use a shard index (0..{len(shards) - 1}) "
+        "or a full shard_id from the plan",
+        EXIT_CLI_ERROR,
+        code="invalid_shard",
+    )
+
+
 def _review(args):
-    payload = snapshot_map(repo_root(args.repo), args.ref, args.budget, polyglot=args.polyglot)
-    shards = review_shards(payload, args.shard_size)
-    if shards is not None:
-        payload["shards"] = shards
+    root = repo_root(args.repo)
+    if args.shard is not None and args.shard_size is None:
+        raise LcbError(
+            "--shard requires --shard-size (select one shard of a plan)",
+            EXIT_CLI_ERROR,
+            code="invalid_shard",
+        )
+    if args.shard is None:
+        payload = snapshot_map(root, args.ref, args.budget, polyglot=args.polyglot)
+        shards = review_shards(payload, args.shard_size)
+        if shards is not None:
+            payload["shards"] = shards
+        json_emit(payload, pretty=args.pretty)
+        return 0
+    # Single-shard selection: enumerate the tree metadata once (no blob reads) to build
+    # the plan, then read only the selected shard's blobs. A read counter proves the
+    # bound: every blob fetch goes through it and only selected paths are fetched.
+    reads = []
+    inventory = snapshot_map(
+        root, args.ref, budget=0, polyglot=False, shard_paths=set(), read_counter=reads.append
+    )
+    # budget=0 marks every analysable file deferred/budget_exhausted without reading it;
+    # build the full plan from that pure inventory (path list and coverage classes only).
+    inventory_plan = review_shards(inventory, args.shard_size)
+    inventory_universe = inventory_plan["universe_digest"]
+    selected, selected_paths = _shard_selection(inventory_plan, args.shard)
+    selected_index = selected["index"]
+    # Re-check the pinned ref resolved to the same commit before touching any blob.
+    payload = snapshot_map(
+        root,
+        args.ref,
+        args.budget,
+        polyglot=args.polyglot,
+        shard_paths=selected_paths,
+        read_counter=reads.append,
+    )
+    if payload["sha"] != inventory["sha"]:
+        raise LcbError("Ref moved between inventory and selection", EXIT_INTERNAL, code="ref_moved")
+    # Re-plan against the real payload (coverage classes matter for the coverage sets).
+    plan = review_shards(payload, args.shard_size)
+    if plan["universe_digest"] != inventory_universe:
+        raise LcbError("Shard universe changed between passes", EXIT_INTERNAL, code="shard_universe_changed")
+    selected = plan["shards"][selected_index]
+    selected_set = set(selected_paths)
+    # Every blob actually read in this run went through the counter; the bound is proved,
+    # not assumed: any read outside the selected shard is an internal error.
+    for path in reads:
+        if path not in selected_set:
+            raise LcbError(f"Blob read outside selected shard: {path}", EXIT_INTERNAL, code="shard_read_overrun")
+    payload["shards"] = plan
+    payload["shards"]["selected"] = dict(selected)
+    payload["blob_reads"] = sorted(set(reads))
     json_emit(payload, pretty=args.pretty)
     return 0
 
@@ -608,6 +720,17 @@ def register_subparsers(subparsers):
     start = actions.add_parser("start", help="Map review areas and edges")
     start.add_argument("--ref", required=True, help="Git revision to resolve once")
     start.add_argument("--budget", type=int, help="Maximum source files to inspect")
+    start.add_argument(
+        "--shard",
+        metavar="SELECTOR",
+        help=(
+            "Analyze only one shard of the --shard-size plan. SELECTOR is the shard index "
+            "(0..shard_count-1) or a full shard_id (sha12/universe-digest12/index) from a "
+            "previous plan. Only that shard's file bodies are read; the rest of the inventory "
+            "is enumerated from tree metadata and marked deferred (shard_selection). "
+            "Requires --shard-size."
+        ),
+    )
     start.add_argument(
         "--shard-size",
         type=int,
