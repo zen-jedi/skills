@@ -2298,6 +2298,53 @@ def _handle_hook_opencode_stop(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _handle_hook_gemini_stop(args: argparse.Namespace) -> int:
+    """Gemini CLI AfterAgent: exit 0 + `{}` to accept the response, exit 2 + stderr reason to retry.
+
+    The deny/retry reason goes to stderr (Gemini CLI uses it as the retry prompt) with `Next:` hints;
+    a repeated stop (`stop_hook_active`) still blocks, so a turn that keeps failing ends in a visible
+    failure instead of a loop. Other harness contracts come from the other hook modes.
+    """
+    pretty = bool(getattr(args, "pretty", False))
+    payload, stdin_err = _read_hook_stdin()
+    if stdin_err is not None:
+        json_emit({"decision": "deny", "reason": _stop_error_reason(stdin_err, _NEXT_PAYLOAD)}, pretty=pretty)
+        return EXIT_OK
+    if payload.get("stop_hook_active") is True:
+        json_emit({"decision": "deny", "reason": _stop_error_reason("the working tree still breaks the scope after retry")}, pretty=pretty)
+        return EXIT_OK
+
+    cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+    try:
+        root, scope_file, _base_cwd = _resolve_hook_repo_and_scope(cwd_raw, args.repo, args.scope)
+    except LcbError as exc:
+        json_emit({"decision": "deny", "reason": _stop_error_reason(exc.message)}, pretty=pretty)
+        return EXIT_OK
+    if root is None or scope_file is None:
+        json_emit({}, pretty=pretty)
+        return EXIT_OK
+
+    try:
+        report, code = _evaluate_guard(
+            root,
+            scope_rel_or_abs=args.scope,
+            receipt_rel_or_abs=args.receipt,
+            base_ref_override=args.base_ref,
+            mode="hook-opencode-stop",
+            no_require_verify=bool(args.no_require_verify),
+        )
+    except LcbError as exc:
+        json_emit({"decision": "deny", "reason": _stop_error_reason(exc.message)}, pretty=pretty)
+        return EXIT_OK
+
+    if code == EXIT_OK:
+        json_emit({}, pretty=pretty)
+        return EXIT_OK
+
+    json_emit({"decision": "deny", "reason": _stop_reason(report["violations"])}, pretty=pretty)
+    return EXIT_OK
+
+
 _HOOK_HANDLERS = {
     "hook-pretool": _handle_hook_pretool,
     "hook-stop": _handle_hook_stop,
@@ -2308,6 +2355,7 @@ _HOOK_HANDLERS = {
     "hook-zcode-stop": _handle_hook_zcode_stop,
     "hook-opencode-pretool": _handle_hook_opencode_pretool,
     "hook-opencode-stop": _handle_hook_opencode_stop,
+    "hook-gemini-stop": _handle_hook_gemini_stop,
 }
 
 
@@ -2477,6 +2525,7 @@ def register_subparsers(subparsers: Any) -> None:
             "hook-zcode-stop",
             "hook-opencode-pretool",
             "hook-opencode-stop",
+            "hook-gemini-stop",
         ],
         default="cli",
         help="Enforcement surface mode (default: cli)",

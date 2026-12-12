@@ -46,6 +46,10 @@ def test_repo_adapters_are_thin_and_contain_zero_copied_skills() -> None:
     gem_hooks = json.loads((adapters_dir / "gemini" / "hooks" / "hooks.json").read_text(encoding="utf-8"))
     hook_cmd = gem_hooks["hooks"]["BeforeTool"][0]["hooks"][0]["command"]
     assert "scripts/lcb.py" in hook_cmd
+    gem_stop = gem_hooks["hooks"]["AfterAgent"][0]["hooks"][0]
+    assert gem_stop["type"] == "command"
+    assert "scripts/lcb.py" in gem_stop["command"]
+    assert "hook-gemini-stop" in gem_stop["command"]
 
     # ZCode thin stub declares plugin manifest and process hooks delegating to scripts/lcb.py.
     zc_manifest = json.loads(

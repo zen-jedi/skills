@@ -828,6 +828,7 @@ def test_pack_zcode_dir_zip_parity_and_target_all_preserves_gemini_hooks(
     assert "Stop" in all_zc_hooks["hooks"]
     all_gem_hooks = json.loads((all_dir / "hooks" / "hooks.json").read_text(encoding="utf-8"))
     assert "BeforeTool" in all_gem_hooks["hooks"]
+    assert "AfterAgent" in all_gem_hooks["hooks"]
 
 
 def test_pack_real_repo_zcode_passes_zcode_plugin_validator(run_lcb, tmp_path: Path) -> None:
