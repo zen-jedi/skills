@@ -2,9 +2,9 @@
 
 What this is: the CI step's own provisioning helper, run only by that one step, before the
 live scenario (`tests/oci_isolation_live_check.py`) runs. It pulls the official
-``python`` image into the temporary per-process podman store the step already selected
-via ``CONTAINERS_STORAGE_CONF`` — the same store the product's podman client will read —
-using the supported ``name@sha256:<64 hex>`` immutable-digest pull syntax. No host
+``python`` image into the engine's normal per-user rootless store under the step's
+fresh disposable ``HOME`` — the same store the product's podman client reads, because
+both run with that HOME — using the supported ``name@sha256:<64 hex>`` immutable-digest pull syntax. No host
 configuration is touched, nothing runs privileged, and the store is deleted with the
 step's tempdir on exit.
 

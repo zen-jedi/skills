@@ -100,53 +100,17 @@ def _podman_binary():
 
 def _client_env():
     """The owner/client environment the podman client itself needs to find its rootless
-    storage: HOME and XDG_RUNTIME_DIR from the invoking owner's session, and nothing else.
-    This is lcb's own client launch environment, entirely separate from the allowlisted
-    subject environment that reaches the container via `--env`."""
+    per-user storage: PATH, HOME and XDG_RUNTIME_DIR from the invoking owner's session,
+    and nothing else — no CONTAINERS_* configuration variables, so no personal or
+    arbitrary containers.conf/registries.d state is ever inherited by this client. This
+    is lcb's own client launch environment, entirely separate from the allowlisted
+    subject environment that reaches the container via `--env`. A caller that wants a
+    disposable store gives the client a fresh HOME (the engine's normal per-user
+    store/config/cache layout) instead of pointing environment variables at one."""
     keys = ("PATH", "HOME", "XDG_RUNTIME_DIR")
-    # `CONTAINERS_STORAGE_CONF` passes through unchanged only when it points at a
-    # per-job disposable store (a mktemp -d child whose storage.conf itself pins
-    # graphroot/runroot under the same directory); `CONTAINERS_REGISTRIES_CONF` only
-    # when it lives in that same disposable directory. That is how CI's fixture step
-    # shares its store with the product's client without ever exposing the owner's
-    # personal containers.conf/registries.d state or relaxing any security control.
-    # Any other value (unset, or pointing outside such a directory) is dropped as before.
-    storage = os.environ.get("CONTAINERS_STORAGE_CONF", "")
-    if storage and _disposable_store(storage):
-        keys = keys + ("CONTAINERS_STORAGE_CONF",)
-        store_dir = str(Path(storage).resolve().parent)
-        registries = os.environ.get("CONTAINERS_REGISTRIES_CONF", "")
-        if registries and str(Path(registries).resolve().parent) == store_dir:
-            keys = keys + ("CONTAINERS_REGISTRIES_CONF",)
     env = {k: os.environ[k] for k in keys if os.environ.get(k)}
     env.setdefault("PATH", "/usr/bin:/bin")
     return env
-
-
-def _disposable_store(conf_path):
-    """Whether a `CONTAINERS_STORAGE_CONF` value is a per-job disposable store: an
-    existing file whose own `graphroot`/`runroot` live under the file's parent
-    directory (the step's `mktemp -d`), so the product's client and the fixture share
-    exactly that throwaway rootless store. Anything else is refused: no personal,
-    default or host-owned store is ever inherited."""
-    try:
-        text = Path(conf_path).read_text(encoding="utf-8")
-        parent = Path(conf_path).resolve().parent
-    except (OSError, ValueError):
-        return False
-    roots = []
-    for line in text.splitlines():
-        key, _, value = line.partition("=")
-        if key.strip() in ("graphroot", "runroot"):
-            roots.append(Path(value.strip().strip('"')))
-    if len(roots) != 2:
-        return False
-    for root in roots:
-        try:
-            root.relative_to(parent)
-        except ValueError:
-            return False
-    return True
 
 
 def _run(command, timeout, env, stdin_devnull=True, capture=True):
@@ -247,7 +211,7 @@ def _mounts(source, reviewer, helper, sampler):
         binds.append((str(helper), "/probe_helper.py"))
     if sampler:
         binds.append((str(sampler), "/boundaries.py"))
-    return [arg for host, inside in binds for arg in ("--mount", f"type=bind,source={host},target={inside},readonly,ro")]
+    return [arg for host, inside in binds for arg in ("--mount", f"type=bind,source={host},target={inside},readonly")]
 
 
 def _interpreter_probe(podman, image, tool, env, mounts, cidfile):
@@ -265,7 +229,8 @@ def _interpreter_probe(podman, image, tool, env, mounts, cidfile):
 def _cleanup(podman, cidfile):
     """Remove exactly the container this seam started, by the CID its own `--cidfile`
     records. No wide `rm`, no `--all`, no globbing: a single exact ID, bounded in time,
-    and errors are ignored (the engine timeout and `--rm` are the primary guarantees)."""
+    and errors are ignored (the caller's bounded host supervision and `--rm` are the
+    primary guarantees: `podman run` has no engine run-time timeout of its own)."""
     try:
         cid = cidfile.read_text(encoding="utf-8").strip()
     except OSError:
@@ -282,12 +247,12 @@ def client_diagnostics():
     """A sanitized snapshot of the qualified client environment, for reporting only,
     before any check runs: rootless state, the published info `shape` actually seen
     (`security` for the current host.security.rootless field, `legacy` for the
-    pre-Podman-5 host.rootless one, `none` when neither), the engine version, and
-    whether a per-job fixture store is present. No paths, no credentials, no other
-    environment values: it never substitutes for the actual qualification checks."""
+    pre-Podman-5 host.rootless one, `none` when neither) and the engine version.
+    No paths, no credentials, no other environment values: it never substitutes for
+    the actual qualification checks."""
     podman = _podman_binary()
     out = {"podman_present": podman is not None, "rootless": False, "shape": "none",
-           "engine_version": None, "per_job_fixture_store": False}
+           "engine_version": None}
     if not podman:
         return out
     info = podman_info(podman)
@@ -308,7 +273,6 @@ def client_diagnostics():
         raw = version.stdout
         version_text = raw.decode("utf-8", "replace").strip() if isinstance(raw, bytes) else (raw or "").strip()
         out["engine_version"] = version_text or None
-    out["per_job_fixture_store"] = _disposable_store(os.environ.get("CONTAINERS_STORAGE_CONF", ""))
     return out
 
 
@@ -324,7 +288,7 @@ def snapshot_launch(source, argv, timeout, *, reviewer=None, helper=None, sample
     rootless capability, or a failing probe; `unsupported_isolation_request` when the
     requested interpreter contract is not one this backend implements. On success the
     caller must run `command` under its own bounded supervision; this seam guarantees
-    engine-enforced container timeout plus exact-CID cleanup of its own probe runs."""
+    bounded supervision of its own and exact-CID cleanup of this seam's probe runs."""
     from .findings import _ENV
 
     if selected_backend() == BWRAP:

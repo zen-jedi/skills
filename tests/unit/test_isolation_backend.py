@@ -105,6 +105,23 @@ def test_run_options_all_before_image():
     assert "--" not in options  # never bwrap's separator inside an OCI argv
 
 
+def test_mounts_use_the_upstream_readonly_option_once(podman_selected, monkeypatch, tmp_path):
+    """Upstream podman 5.x parses `readonly` and `ro` as one option class
+    (pkg/specgenutil/volumes.go: "cannot pass 'readonly', 'ro', or 'rw' mnt.Options
+    more than once"), so the committed `...,readonly,ro` mounts made every launch —
+    including the benign preflight probe — a hard CLI error and the public paths
+    failed closed with isolation_unavailable on the hosted runner. Exactly one
+    `readonly` (the documented form) per bind is the correct syntax; every other
+    isolation control stays untouched."""
+    (tmp_path / "reviewer.py").write_text("pass\n")
+    mounts = isolation._mounts(tmp_path, tmp_path / "reviewer.py", None, None)
+    assert mounts == ["--mount", f"type=bind,source={tmp_path},target=/snapshot,readonly",
+                      "--mount", f"type=bind,source={tmp_path}/reviewer.py,target=/reviewer.py,readonly"]
+    for flag, spec in zip(mounts[::2], mounts[1::2], strict=False):
+        assert flag == "--mount"
+        assert spec.count("readonly") + spec.count(",ro") + spec.count("ro=") == 1, spec
+
+
 def test_subject_args_follow_image_verbatim(podman_selected, monkeypatch, tmp_path):
     """The subject argv keeps its arguments; only the first token (the host interpreter name)
     is dropped — the pinned tool is the entrypoint. No remapping of every occurrence."""
@@ -288,38 +305,39 @@ def test_rootless_detection_rejects_malformed_types(tmp_path):
     assert isolation.podman_is_rootless(str(garbage)) is False
 
 
-def test_client_env_shares_per_job_disposable_store_only(tmp_path, monkeypatch):
-    """The fixture and the product's podman client must use the same per-job rootless
-    store: `CONTAINERS_STORAGE_CONF` passes through only when it is the step's own
-    disposable store (a storage.conf whose graphroot/runroot live under its parent
-    mktemp -d). A personal, default or host-owned store is never inherited."""
-    fixture_root = tmp_path / "fixture"
-    fixture_root.mkdir()
-    conf = fixture_root / "storage.conf"
-    conf.write_text('[storage]\ndriver = "overlay"\n'
-                    f'runroot = "{fixture_root}/runroot"\n'
-                    f'graphroot = "{fixture_root}/graphroot"\n')
-    monkeypatch.setenv("CONTAINERS_STORAGE_CONF", str(conf))
-    monkeypatch.setenv("CONTAINERS_REGISTRIES_CONF", str(fixture_root / "registries.conf"))
+def test_client_env_is_the_ordinary_minimal_owner_env(monkeypatch, tmp_path):
+    """The product's podman client runs with the ordinary minimal owner environment —
+    PATH, HOME, XDG_RUNTIME_DIR and nothing else — so it uses the engine's normal
+    per-user rootless store of whatever HOME the caller chose (a fresh disposable HOME
+    in CI, the owner's real HOME ordinarily). No CONTAINERS_* configuration variable
+    is ever recognized: a personal, host-owned or arbitrary containers.conf can never
+    reach this client, and no runtime code inspects mktemp conventions."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1234")
+    monkeypatch.setenv("SECRET_TOKEN", "s3cret")
+    monkeypatch.setenv("CONTAINERS_STORAGE_CONF", str(tmp_path / "store.conf"))
+    monkeypatch.setenv("CONTAINERS_REGISTRIES_CONF", str(tmp_path / "registries.conf"))
     client = isolation._client_env()
-    assert client["CONTAINERS_STORAGE_CONF"] == str(conf)
-    # The fixture's registries.conf rides along only inside the same disposable dir.
-    assert client["CONTAINERS_REGISTRIES_CONF"] == str(fixture_root / "registries.conf")
+    assert client["HOME"] == str(tmp_path / "home")
+    assert client["XDG_RUNTIME_DIR"] == "/run/user/1234"
+    assert set(client) <= {"PATH", "HOME", "XDG_RUNTIME_DIR"}
+    assert "CONTAINERS_STORAGE_CONF" not in client
+    assert "CONTAINERS_REGISTRIES_CONF" not in client
+    assert "SECRET_TOKEN" not in client
     # The subject env inside the container is unaffected: no broadening there.
     with tempfile.TemporaryDirectory() as d:
         options = isolation._run_options(PINNED, "/usr/bin/python3", findings._ENV, Path(d) / "c")
     envs = [options[i + 1] for i, a in enumerate(options) if a == "--env"]
     assert all(not e.startswith("CONTAINERS_") for e in envs)
-    # Anything outside the disposable pattern is dropped, exactly as before.
-    outside = tmp_path / "elsewhere.conf"
-    outside.write_text('[storage]\ngraphroot = "/var/lib/containers/storage"\n'
-                       'runroot = "/run/containers/storage"\n')
-    monkeypatch.setenv("CONTAINERS_STORAGE_CONF", str(outside))
-    assert "CONTAINERS_STORAGE_CONF" not in isolation._client_env()
-    monkeypatch.setenv("CONTAINERS_STORAGE_CONF", "/nonexistent/storage.conf")
-    assert "CONTAINERS_STORAGE_CONF" not in isolation._client_env()
+    # A fresh disposable HOME is how CI shares one store with the fixture: the engine
+    # then keeps its per-user store, config and cache unique to that HOME, with no
+    # containers.conf ever written or required.
+    fresh = tmp_path / "fresh-home"
+    fresh.mkdir()
+    monkeypatch.setenv("HOME", str(fresh))
     monkeypatch.delenv("CONTAINERS_STORAGE_CONF")
-    assert "CONTAINERS_STORAGE_CONF" not in isolation._client_env()
+    monkeypatch.delenv("CONTAINERS_REGISTRIES_CONF")
+    assert isolation._client_env().get("HOME") == str(fresh)
 
 
 def test_client_diagnostics_sanitized_and_before_checks(tmp_path, monkeypatch):
@@ -341,13 +359,13 @@ def test_client_diagnostics_sanitized_and_before_checks(tmp_path, monkeypatch):
     monkeypatch.setenv("SECRET_TOKEN", "s3cret")
     report = isolation.client_diagnostics()
     assert report == {"podman_present": True, "rootless": True, "shape": "security",
-                      "engine_version": "5.7.0", "per_job_fixture_store": False}
+                      "engine_version": "5.7.0"}
     dumped = json.dumps(report)
     assert "s3cret" not in dumped and str(tmp_path) not in dumped
     monkeypatch.setattr(isolation, "_podman_binary", lambda: None)
     assert isolation.client_diagnostics() == {
         "podman_present": False, "rootless": False, "shape": "none",
-        "engine_version": None, "per_job_fixture_store": False}
+        "engine_version": None}
 
 
 def test_live_qualification_lives_outside_collection(tmp_path, monkeypatch):
@@ -386,6 +404,9 @@ def test_live_qualification_lives_outside_collection(tmp_path, monkeypatch):
     assert "scripts/ci/oci_isolation_fixture.py" in step
     assert "--digestfile" not in step and "--iidfile" not in step
     assert "podman build" not in step  # no local assembler; the official image is preloaded
+    # One disposable HOME for both halves, no CONTAINERS_* variables anywhere in the step.
+    assert 'export HOME="$fixture_root/home"' in step
+    assert "CONTAINERS_STORAGE_CONF" not in step and "CONTAINERS_REGISTRIES_CONF" not in step
     assert "LCB_ISOLATION_TOOL=/usr/local/bin/python3" in step
     # The provisioning script itself: digest-only reference, --pull=never probe, no tag pull.
     script = Path(__file__).resolve().parents[2] / "scripts" / "ci" / "oci_isolation_fixture.py"

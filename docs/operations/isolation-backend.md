@@ -43,13 +43,13 @@ environment, no ambient secret and no daemon socket is passed into the container
 
 The podman **client** (not the subject) runs with a minimal owner environment — `PATH`,
 `HOME`, `XDG_RUNTIME_DIR` — so it can find the owner's rootless storage; this client
-environment is strictly separate from the allowlisted subject environment. Exactly one
-addition is recognized: `CONTAINERS_STORAGE_CONF` (with `CONTAINERS_REGISTRIES_CONF`
-from the same directory) passes through only when it names a per-job disposable store —
-a storage.conf whose own `graphroot`/`runroot` live under its parent `mktemp -d`
-directory. That is how the CI qualification step shares its throwaway rootless store
-with the product's client without exposing any personal configuration or relaxing any
-security control; every other value is dropped, exactly as before.
+environment is strictly separate from the allowlisted subject environment. No
+`CONTAINERS_*` configuration variable is ever recognized, so no personal, host-owned or
+arbitrary containers.conf/registries.d state can reach this client. A caller that wants
+a disposable store (the CI qualification step) gives the client a fresh `HOME` instead:
+the engine then keeps its normal per-user rootless store, config and cache under that
+one throwaway HOME, unique to the job, with no runtime code inspecting any mktemp or
+configuration convention.
 
 ## Pre-flight checks (fail-closed, before any subject runs)
 
@@ -92,8 +92,8 @@ can remove; no wide removal is ever performed.
   `Qualify the OCI isolation backend` CI step is split into two strictly separate halves.
   First, **fixture provisioning** — `scripts/ci/oci_isolation_fixture.py`, run only by that
   step and never by a test — preloads the *official* `python` image into the step's
-  temporary per-process podman store (`CONTAINERS_STORAGE_CONF`, inherited by the product
-  client the tests launch, so both see the same store) at a verified immutable
+  fresh disposable HOME (the engine's own per-user rootless store under that HOME,
+  shared with the product client the tests launch, so both see the same store) at a verified immutable
   `name@sha256:<64 hex>` digest: the amd64 image-index digest is resolved live from the
   public Docker Hub registry API (anonymous pull-scope token, read into memory and never
   printed; or `--pin` for a fully offline literal), then pulled with the supported

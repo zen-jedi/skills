@@ -118,11 +118,10 @@ jobs:
         #
         #   1. Fixture provisioning (scripts/ci/oci_isolation_fixture.py, this step only,
         #      never a test): preloads the official python image at a verified immutable
-        #      digest into this step's temporary per-process podman store
-        #      (CONTAINERS_STORAGE_CONF) — the same store the product's podman client
-        #      reads during the run, because the env var is inherited by the launched
-        #      client. No host configuration is touched, nothing is privileged, and the
-        #      store dies with the tempdir.
+        #      digest into this step's fresh disposable HOME — the engine's own normal
+        #      per-user rootless store under that HOME, shared with the product's podman
+        #      client because both run with the same HOME. No host configuration is
+        #      touched, nothing is privileged, and the store dies with the tempdir.
         #
         #   2. The offline subject: tests/oci_isolation_live_check.py, a file deliberately
         #      not named test_*.py so ordinary collection (local Stop hook, `pytest tests`,
@@ -138,36 +137,33 @@ jobs:
         run: |
           set -euo pipefail
           fixture_root="$(mktemp -d)"
-          # Cleanup touches only this step's own disposable directory. The graphroot is
-          # populated by the rootless container runtime through the subordinate-UID
-          # mapping, so plain `rm -rf` from the runner account hits EPERM on those
-          # subuid-owned files. We never chown or widen permissions and never touch any
-          # shared or host-owned state: podman's own rootless namespace rewrites exactly
-          # this one directory back to the invoking user (`podman unshare` with an
-          # explicit --root of nothing else), and only then is the tempdir removed.
+          # A fresh disposable HOME is this step's one and only store accommodation:
+          # both the fixture pull and the product's podman client run with HOME pointed
+          # here, so the engine uses its own normal per-user rootless layout
+          # ($HOME/.local/share/containers) with a unique cache — one throwaway store
+          # shared by both halves, and no CONTAINERS_* environment variables at all
+          # (the product's client env stays the ordinary minimal PATH/HOME/
+          # XDG_RUNTIME_DIR, so no personal or arbitrary containers.conf is ever
+          # recognized). XDG_RUNTIME_DIR is preserved: the rootless engine needs the
+          # runner's real runtime socket directory; only HOME is replaced.
+          export HOME="$fixture_root/home"
+          mkdir -p "$HOME"
+          # Cleanup touches only this step's own disposable directory. The per-user
+          # store is populated through the subordinate-UID mapping, so plain `rm -rf`
+          # from the runner account hits EPERM on those subuid-owned files. We never
+          # chown or widen permissions and never touch any shared or host-owned state:
+          # podman's own rootless namespace rewrites exactly this one directory back to
+          # the invoking user (`podman unshare`), and only then is the tempdir removed.
           # The step's real exit status is preserved through the trap either way.
           step_status=0
           cleanup() {
             local status=$?
             if [ "$status" -ne 0 ]; then step_status=$status; fi
-            CONTAINERS_STORAGE_CONF="$fixture_root/storage.conf" \
-              podman unshare -- rm -rf "$fixture_root/graphroot" || true
+            podman unshare -- rm -rf "$HOME/.local/share/containers" || true
             rm -rf "$fixture_root"
             return "$step_status"
           }
           trap cleanup EXIT
-          # A per-process temporary podman store (never the host's /etc or the runner's
-          # default rootless store) with an empty unqualified-search list: only fully
-          # qualified, digest-pinned references can resolve.
-          printf 'unqualified-search-registries = []\n' > "$fixture_root/registries.conf"
-          cat > "$fixture_root/storage.conf" <<EOF
-          [storage]
-          driver = "overlay"
-          runroot = "$fixture_root/runroot"
-          graphroot = "$fixture_root/graphroot"
-          EOF
-          export CONTAINERS_STORAGE_CONF="$fixture_root/storage.conf"
-          export CONTAINERS_REGISTRIES_CONF="$fixture_root/registries.conf"
           # Provision the fixture: the digest is the committed pin in
           # scripts/ci/oci_isolation_fixture_pin.json (same fixed linux/amd64 manifest
           # every run until a reviewed source change updates it; tag lookups live only
@@ -182,13 +178,38 @@ jobs:
           export LCB_ISOLATION_TOOL=/usr/local/bin/python3
           # Sanitized diagnostics from the actual qualified client environment, before
           # any check runs (reporting only: rootless, published info shape, engine
-          # version, per-job fixture store presence; never credentials or paths). The
-          # qualification below stays mandatory and unconditionally checks everything.
+          # version; never credentials or paths). The qualification below stays
+          # mandatory and unconditionally checks everything.
           python - <<'PY'
           import json, sys
           sys.path.insert(0, "scripts")
           from lib import isolation
           print("oci client diagnostics: " + json.dumps(isolation.client_diagnostics(), sort_keys=True))
+          PY
+          # Targeted runner diagnostic: run the production-built bounded benign
+          # interpreter preflight exactly as the product builds it (same mounts, flags
+          # and sanitized client env; no credential or environment dumping) and print
+          # its sanitized status/rc/stderr tail, so a hosted control failure shows its
+          # exact cause even once, instead of a bare typed refusal. Reporting only:
+          # it never replaces the qualification below.
+          diag_dir="$(mktemp -d)"
+          mkdir -p "$diag_dir/snap"
+          # a benign empty snapshot directory: the mount source only needs to exist
+          python - "$diag_dir" <<'PY'
+          import subprocess, sys, pathlib
+          sys.path.insert(0, "scripts")
+          from lib import isolation
+          podman = isolation._podman_binary()
+          image, tool = isolation.image_reference(), isolation.tool_path()
+          argv = [podman, *isolation._run_argv(image, tool, {}, isolation._mounts(pathlib.Path(sys.argv[1] + "/snap"), None, None, None), sys.argv[2] + "/diag.cid", ["-I", "-S", "-c", "pass"])]
+          try:
+              probe = subprocess.run(argv, capture_output=True, timeout=isolation._PROBE_TIMEOUT,
+                                      env=isolation._client_env())
+              err = probe.stderr.decode("utf-8", "replace")[-2000:]
+              print(f"preflight diagnostic: rc={probe.returncode} stderr_tail={err!r}")
+          except (OSError, subprocess.SubprocessError) as exc:
+              print(f"preflight diagnostic: launch failed: {type(exc).__name__}")
+          isolation._cleanup(podman, pathlib.Path(sys.argv[2] + "/diag.cid"))
           PY
           python -m pytest -q -p no:cacheprovider tests/oci_isolation_live_check.py
 
