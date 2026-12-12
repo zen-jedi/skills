@@ -177,11 +177,13 @@ def _exc_kind(exc):
 
 def _call_kind(call):
     # A failed report with no exception metadata is not evidence of a failed assertion: the kind is
-    # unreadable, so it fails closed as `unknown` (a test error, never the proof).
+    # unreadable, so it fails closed as `unknown` (a test error, never the proof). The same holds for
+    # metadata whose value is missing, None or not an exception at all.
     excinfo = getattr(call, "excinfo", None)
-    if excinfo is None:
+    value = getattr(excinfo, "value", None) if excinfo is not None else None
+    if not isinstance(value, BaseException):
         return "unknown"
-    return _exc_kind(excinfo.value)
+    return _exc_kind(value)
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -199,8 +201,10 @@ def pytest_exception_interact(node, call, report):
 
 
 def _kind(report):
-    kind = getattr(report, _ATTR, "")
-    return kind if kind in ("import", "syntax", "unknown") else ""
+    # Only the tags lcb's own probe writes are valid; "" is an explicitly recorded ordinary failure, and
+    # anything else (an absent attribute included) is unreadable and fails closed as `unknown`.
+    kind = getattr(report, _ATTR, None)
+    return kind if kind in ("", "import", "syntax", "unknown") else "unknown"
 
 
 def pytest_runtest_logreport(report):
@@ -445,9 +449,12 @@ def _pytest_result(result: dict[str, Any], report: Path, probe: dict[str, Any] |
         if isinstance(call, list) and call[:1] in (["passed"], ["failed"]) and file in result["executed_per_test"]:
             result["executed_per_test"][file] += 1
         for when, entry in sorted(phases.items()):
-            if not isinstance(entry, list) or len(entry) != 2 or entry[0] != "failed":
+            if not isinstance(entry, list) or entry[:1] != ["failed"]:
                 continue
-            kind = _kind(str(entry[1]), str(when))
+            # A failed phase whose serialized kind is missing or invalid is unreadable evidence: a test error,
+            # never silently discarded and never an assertion. A well-formed entry is [outcome, tag].
+            tag = str(entry[1]) if len(entry) == 2 else "unknown"
+            kind = _kind(tag, str(when))
             result["_kinds"].append(kind)
             if kind == "assertion" and file in tests:
                 result["_in_tests"] += 1
