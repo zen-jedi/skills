@@ -358,62 +358,91 @@ def ballots(packet):
 
 
 def contract_prompt(packet):
+    v5 = packet.get("ballot_version") == 5
     rows = ballots(packet)
-    # Supply the observed mismatch as well as its triggering expression.
-    lines = [
-        "Review the independent repeated checks. Return one JSON object, no tools or prose.",
-        'Shape: {"packet":"' + packet_id(packet) + '","accept":["PUBLIC"],"gaps":[]}.',
-        "PUBLIC endorses all P checks. Exclude any unsupported P via omit. "
-        "Also add each R or W ID you endorse to accept. W means the reported output is correct. "
-        "R means the demonstrated loss of a representable value is a defect. "
-        "For an unendorsed R state its reason in gaps. Use IDs exactly as printed. "
-        "Additional findings, if any, go in extra with component, line, status and behavior.",
-    ]
-    if all(k.startswith("P") for k in rows):
-        lines[-1] = (
-            "Each P is a public assertion or documented contract replayed twice. The expected and observed "
-            "results determine its status. Endorse the transcript with PUBLIC, omitting any unsupported P IDs in omit. "
-            "There are no additional boundary decisions. Answer directly."
-        )
-    transcript = packet.get("ballot_version") in (3, 4, 5)
-    if transcript and packet["relations"]:
-        if packet.get("ballot_version") == 5 and any(
-            " | caller expectation: " in r["behavior"] for r in packet["relations"]
+    if v5:
+        # One self-contained, neutral decision contract: a schema-valid empty
+        # sample answer, guidance only for the row types actually present, and
+        # equal endorsement and dispute/abstain paths. No planted votes.
+        lines = [
+            "Review the independent repeated checks below. Return one JSON object, no tools or prose.",
+            'Shape: {"packet":"' + packet_id(packet) + '","accept":[],"omit":[],"gaps":[]}.',
+        ]
+        guides = {
+            "P": "P rows are public assertions or documented contracts replayed twice at the cited source "
+            "location. Compare the printed expected and observed values. Endorse every supported P row "
+            'with accept:["PUBLIC"], or with individual literal P IDs. If you cannot support a P row, '
+            "leave it out of accept, name its ID in omit and state the reason in gaps.",
+            "R": "R rows are paired-API relations. Decide whether the demonstrated loss of a representable "
+            "value, in the documented use of the API, is a defect. Endorse an R by adding its ID to "
+            "accept; dispute or abstain by leaving it out and stating the reason in gaps.",
+            "W": "W rows are executed expressions with their observed output. Add a W ID to accept when the "
+            "reported output is correct under the printed contract; otherwise leave it out and state the "
+            "reason in gaps.",
+        }
+        for kind, present in (
+            ("P", any(k.startswith("P") for k in rows)),
+            ("R", bool(packet["relations"])),
+            ("W", any(k.startswith("W") for k in rows)),
         ):
-            lines.append(
-                "Caller trials register and look up distinct runtime objects using the API for its documented purpose. "
-                "Assess the concrete lookup outcome and its localization. An inferred use case may be supported "
-                "or disputed; record your decision for each trial."
+            if present:
+                lines.append(guides[kind])
+        lines.append(
+            "Use IDs exactly as printed. Put residual uncertainty in gaps as short strings. "
+            "Additional findings, if any, go in extra with component, line, status and behavior."
+        )
+    else:
+        # Supply the observed mismatch as well as its triggering expression.
+        lines = [
+            "Review the independent repeated checks. Return one JSON object, no tools or prose.",
+            'Shape: {"packet":"' + packet_id(packet) + '","accept":["PUBLIC"],"gaps":[]}.',
+            "PUBLIC endorses all P checks. Exclude any unsupported P via omit. "
+            "Also add each R or W ID you endorse to accept. W means the reported output is correct. "
+            "R means the demonstrated loss of a representable value is a defect. "
+            "For an unendorsed R state its reason in gaps. Use IDs exactly as printed. "
+            "Additional findings, if any, go in extra with component, line, status and behavior.",
+        ]
+        if all(k.startswith("P") for k in rows):
+            lines[-1] = (
+                "Each P is a public assertion or documented contract replayed twice. The expected and observed "
+                "results determine its status. Endorse the transcript with PUBLIC, omitting any unsupported P IDs in omit. "
+                "There are no additional boundary decisions. Answer directly."
             )
-        else:
-            lines.append(
-                "For each paired API, consider the practical effect on its documented use. "
-                "Distinguish an observed collision, an inferred requirement and an explicit guarantee in your judgment."
-            )
+    transcript = packet.get("ballot_version") in (3, 4)
+    if not v5 and transcript and packet["relations"]:
+        lines.append(
+            "For each paired API, consider the practical effect on its documented use. "
+            "Distinguish an observed collision, an inferred requirement and an explicit guarantee in your judgment."
+        )
     for k, r in rows.items():
-        name = r["component"].split("::")[-1]
         evidence = " ".join(r["behavior"].split())
         if k.startswith("P"):
             case, _, observation = evidence.partition(" | observed ")
             case, _, expected = case.partition(" | expected ")
             # Keep comparisons compact, without dumping assertion-debug traces.
-            observed = observation.split("\\n")[0][:84]
+            observed = observation.split("\n")[0][:84]
             evidence = f"{r['status']} {case[:135]} -> {observed}"
-            if transcript and r["status"] == "defect" and expected:
-                evidence += " (expected " + expected.split("\\n")[0][:84] + ")"
+            if (v5 or transcript) and expected:
+                evidence += " (expected " + expected.split("\n")[0][:84] + ")"
         elif k.startswith("W"):
             evidence = evidence.removesuffix(" (replayed and judged correct)")
-        lines.append(f"{k} {name}: {evidence}")
-    related = {r["component"] for r in packet["relations"]} if transcript else set()
+        if v5:
+            lines.append(f"{k} {r['component']} line {r['line']}: {evidence}")
+        else:
+            lines.append(f"{k} {r['component'].split('::')[-1]}: {evidence}")
+    related = {r["component"] for r in packet["relations"]} if (transcript or v5) else set()
     for t in packet["topics"]:
         if t["samples"] or t["component"] in related:
             doc = t["contract"]
-            if transcript:
+            if transcript or v5:
                 # Include example setup and formulas that define argument conventions.
                 doc = " ".join(doc.split())[:380]
             else:
                 doc = doc.split("\n\n")[0][:185]
-            lines.append(t["component"].split("::")[-1] + " contract: " + doc)
+            if v5:
+                lines.append(t["component"] + " line " + str(t["line"]) + " contract: " + doc)
+            else:
+                lines.append(t["component"].split("::")[-1] + " contract: " + doc)
     if packet.get("ballot_version") in (4, 5):
         # The plan agent has no filesystem tools on this route. Supply the cited
         # implementation alongside the executed relation and boundary evidence.
@@ -423,8 +452,12 @@ def contract_prompt(packet):
         lines.append(
             "All permitted measurements are above. Submit the completed verdict now. "
             "Accept only supported literal IDs; put residual uncertainty in gaps. "
-            "Evaluate a demonstrated functional loss in the stated use of each API, including name conversion. "
-            "Independent filesystem access is unavailable in this review."
+            + (
+                "Independent filesystem access is unavailable in this review."
+                if v5
+                else "Evaluate a demonstrated functional loss in the stated use of each API, including name conversion. "
+                "Independent filesystem access is unavailable in this review."
+            )
         )
     return "\n".join(lines)
 
