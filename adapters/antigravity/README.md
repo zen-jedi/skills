@@ -18,6 +18,10 @@ The commands do not use `$PLUGIN_ROOT`, because `agy plugin validate --strict` w
 
 Antigravity passes no verified variable that names the workspace's repository, so the hook commands use the default: the repository comes from the payload's `cwd`. A host that can supply a trusted absolute project root should add `--project-root <absolute repository root>` to the `guard` invocation in both commands of `hooks.json` (after `--mode hook-pretool` / `--mode hook-stop`). The guard then takes the repository from that directory wherever the payload's `cwd` sits — a `cwd` outside every repository no longer silently guards nothing — and a misconfigured root (not a directory, or in no repository while `cwd` is in an lcb work tree) fails with the hook's typed denial (`invalid_project_root` / `project_not_a_repo`) instead of falling back. Never point `--project-root` at a directory the agent can create or rewrite; it is trusted exactly like Claude Code's `$CLAUDE_PROJECT_DIR`.
 
+## Mandatory committed policy (`--require-policy`)
+
+By default a repository without `.lcb/scope.json` and without a committed `.lcb-policy.json` stays pass-through (the frozen default). A host that wants to enroll its workspace in mandatory committed policy adds `--require-policy` to the `guard` invocation in both commands of `hooks.json` (alongside `--project-root`, which is how the guard knows which repository to read the policy from). The flag comes only from the trusted host invocation: no hook payload or environment variable the agent controls can select or cancel it. With the flag set and no valid `.lcb-policy.json` committed at `HEAD`, every `PreToolUse` call is denied and `Stop` blocks (`missing_policy`; a malformed committed policy is `invalid_policy`) — the working-tree `.lcb-policy.json` is never read, so an uncommitted policy file does not satisfy enrollment. Install lcb normally and leave the flag off to keep the default.
+
 ## Limits
 
 - Whether Antigravity runs hook commands through a POSIX shell was last checked with `agy` 1.5.18; the resolution chain needs one.

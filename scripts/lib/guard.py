@@ -1474,6 +1474,56 @@ def _state_error_reason(exc: LcbError) -> str:
     return _with_next(exc.message, _NEXT_BROKEN_STATE)  # appended even when the message has its own hint
 
 
+def _required_policy_problem(args: argparse.Namespace, root: Path | None, mode: str) -> str | None:
+    """Typed reason when `--require-policy` finds no committed policy, else None (enrollment check).
+
+    The option comes only from the trusted host invocation's CLI, so no hook payload or environment the
+    subject controls can select or cancel it. The policy is read with the committed-policy parser
+    (`read_policy_at` at `HEAD`, never the working tree): `None` is `missing_policy`; a malformed or
+    invalid committed policy raises `invalid_policy`, which each host path reports in its native ABI
+    through `_state_error_reason` / `_hook_failure`. No fallback to an uncommitted `.lcb-policy.json`.
+    """
+    if not bool(getattr(args, "require_policy", False)):
+        return None
+    if root is None:  # nowhere trusted to read from: the root binding itself refused (typed failure)
+        return "--require-policy was set but the invocation's repository could not be resolved"
+    try:
+        policy = read_policy_at(root, "HEAD")
+    except LcbError as exc:
+        return _state_error_reason(exc)
+    if policy is None:
+        return (
+            _with_next(
+                f"This host invocation enrolled this repository in mandatory committed policy "
+                f"(--require-policy on the {mode} hook), but no `.lcb-policy.json` is committed at `HEAD`",
+                "a human commits a policy (see schemas/policy.schema.json) in a reviewed commit, or removes "
+                "--require-policy from the harness's hook invocation",
+            )
+        )
+    return None
+
+
+def _enforce_required_policy_pretool(args: argparse.Namespace, root: Path | None) -> dict[str, Any] | None:
+    """Deny payload for an enrolled repository without a valid committed policy, else None (pass through)."""
+    problem = _required_policy_problem(args, root, args.mode)
+    if problem is None:
+        return None
+    if args.mode == "hook-claude-pretool":
+        return _claude_pretool_deny(problem)
+    if args.mode == "hook-zcode-pretool":
+        return _zcode_pretool_deny(problem)
+    return _plain_deny(problem)
+
+
+def _enforce_required_policy_stop(args: argparse.Namespace, root: Path | None) -> dict[str, Any] | None:
+    """Block payload for an enrolled repository without a valid committed policy, else None (pass through)."""
+    problem = _required_policy_problem(args, root, args.mode)
+    if problem is None:
+        return None
+    verb = "continue" if args.mode == "hook-stop" else "block"
+    return {"decision": verb, "reason": name_lcb_commands(problem)}
+
+
 def _missing_path_reason(tool_name: str) -> str:
     return _with_next(
         f"Missing target path argument for write tool '{tool_name}'",
@@ -1534,6 +1584,10 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
         if exc.code in ("project_not_a_repo", "invalid_project_root"):
             raise  # `_hook_failure` gives its own one-hint reason
         json_emit(_plain_deny(_state_error_reason(exc)), pretty=bool(getattr(args, "pretty", False)))
+        return EXIT_OK
+    enrolled = _enforce_required_policy_pretool(args, root)
+    if enrolled is not None:
+        json_emit(enrolled, pretty=bool(getattr(args, "pretty", False)))
         return EXIT_OK
     if root is None:
         json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
@@ -1635,6 +1689,10 @@ def _handle_hook_stop(args: argparse.Namespace) -> int:
             {"decision": "continue", "reason": _stop_error_reason(exc.message)},
             pretty=bool(getattr(args, "pretty", False)),
         )
+        return EXIT_OK
+    enrolled = _enforce_required_policy_stop(args, root)
+    if enrolled is not None:
+        json_emit(enrolled, pretty=bool(getattr(args, "pretty", False)))
         return EXIT_OK
     if root is None or scope_file is None:
         json_emit({"decision": "allow"}, pretty=bool(getattr(args, "pretty", False)))
@@ -1787,6 +1845,10 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
         json_emit(deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
 
+    enrolled = _enforce_required_policy_pretool(args, root)
+    if enrolled is not None:
+        json_emit(enrolled, pretty=pretty)
+        return EXIT_OK
     if root is None:
         json_emit(allow(), pretty=pretty)
         return EXIT_OK
@@ -1954,6 +2016,10 @@ def _handle_hook_zcode_stop(args: argparse.Namespace) -> int:
         )
         return EXIT_OK
 
+    enrolled = _enforce_required_policy_stop(args, root)
+    if enrolled is not None:
+        json_emit(enrolled, pretty=pretty)
+        return EXIT_OK
     if root is None or scope_file is None:
         json_emit({}, pretty=pretty)
         return EXIT_OK
@@ -2037,6 +2103,10 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
         json_emit(_plain_deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
 
+    enrolled = _enforce_required_policy_pretool(args, root)
+    if enrolled is not None:
+        json_emit(enrolled, pretty=pretty)
+        return EXIT_OK
     if root is None:
         json_emit({"decision": "allow"}, pretty=pretty)
         return EXIT_OK
@@ -2193,6 +2263,10 @@ def _handle_hook_opencode_stop(args: argparse.Namespace) -> int:
         )
         return EXIT_OK
 
+    enrolled = _enforce_required_policy_stop(args, root)
+    if enrolled is not None:
+        json_emit(enrolled, pretty=pretty)
+        return EXIT_OK
     if root is None or scope_file is None:
         json_emit({"decision": "allow"}, pretty=pretty)
         return EXIT_OK
@@ -2414,6 +2488,15 @@ def register_subparsers(subparsers: Any) -> None:
         help=(
             "Hook modes only: the absolute project-root directory the host invocation trusts; its repository "
             "is guarded wherever the payload's cwd is (Claude Code modes use $CLAUDE_PROJECT_DIR instead)"
+        ),
+    )
+    guard_parser.add_argument(
+        "--require-policy",
+        action="store_true",
+        help=(
+            "Hook modes only: enroll this repository's bound project-root invocation in mandatory committed "
+            "policy; without a valid `.lcb-policy.json` at HEAD every pretool call denies and stop blocks "
+            "(no fallback to an uncommitted policy)"
         ),
     )
     guard_parser.add_argument(
