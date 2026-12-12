@@ -129,7 +129,7 @@ Without a namespace: the profile's four entries and two deny rules, the director
   - At `dispatch` it does not contact OpenCode. It records `last_wait: "wait_timeout"` on the current attempt, saves, and returns exactly what an expired dispatch returns today: exit 4, run status `running`, reason `wait_timeout`, and the attempt's session and message ids kept.
   - So an expired call sends no prompt.
   - A call always ends: every local step changes the journal or the verify receipt, and so the next step, and a run has finitely many tasks and attempts.
-- **`verify` is not cut short.** The budget does not bound the plan's verify commands. A slow `verify` that starts before the deadline runs to its end, and so does one that starts after it.
+- **`verify` is not cut short by the wait budget.** `--wait-seconds` does not bound the plan's verify commands. A slow `verify` that starts before the deadline runs to its end, and so does one that starts after it. `--verify-seconds` (TD-28, default 900) bounds each verification the coordinator runs itself, including the second host checker; a deliberate expiry is a `verification_timeout` that cannot integrate.
 - **Unchanged:**
   - exit codes, `wait_timeout` and `last_wait`;
   - the `1..86400` range of `--wait-seconds`;
@@ -138,7 +138,7 @@ Without a namespace: the profile's four entries and two deny rules, the director
   - lost-ack recovery;
   - everything P6.U3 and P6.U4 added.
 
-- **Docs.** `scripts/lib/README.md` and `adapters/claude/README.md` each contain this sentence, verbatim: "`run drive --wait-seconds` bounds only the wait for OpenCode: claiming, preparing, verifying and integrating always run, and the plan's verify commands are never cut short."
+- **Docs.** `README.md` (the drive recovery paragraph), `scripts/lib/README.md` and `adapters/claude/README.md` each contain this sentence, verbatim: "`run drive --wait-seconds` bounds only the wait for OpenCode: claiming, preparing, verifying and integrating always run. `--verify-seconds` (TD-28, default 900) bounds each verification the coordinator runs itself, including the second host checker; a deliberate expiry is a `verification_timeout` that cannot integrate."
 
 **May touch.** `scripts/lib/coordinator.py` (only `_drive`'s deadline check), `scripts/lib/README.md` and `adapters/claude/README.md` (the sentence above).
 

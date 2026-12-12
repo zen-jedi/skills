@@ -434,7 +434,9 @@ def test_the_coordinator_lock_is_unchanged(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("readme", ["scripts/lib/README.md", "adapters/claude/README.md"])
 def test_the_readme_says_what_the_wait_budget_bounds(readme: str) -> None:
-    """The README states, verbatim, that `--wait-seconds` bounds only the OpenCode wait."""
+    """The README states, verbatim, that `--wait-seconds` bounds only the OpenCode wait and what
+    `--verify-seconds` bounds (TD-28: each coordinator-run verification, the second host checker included;
+    a deliberate expiry is a `verification_timeout` that cannot integrate)."""
     flat = " ".join((h.LCB_ROOT / readme).read_text(encoding="utf-8").split())
-    sentence = "`run drive --wait-seconds` bounds only the wait for OpenCode: claiming, preparing, verifying and integrating always run, and the plan's verify commands are never cut short."
+    sentence = ("`run drive --wait-seconds` bounds only the wait for OpenCode: claiming, preparing, verifying and integrating always run. `--verify-seconds` (TD-28, default 900) bounds each verification the coordinator runs itself, including the second host checker; a deliberate expiry is a `verification_timeout` that cannot integrate.")
     assert sentence in flat, f"{readme} states, verbatim: {sentence}"
