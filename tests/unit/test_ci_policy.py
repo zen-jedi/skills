@@ -20,7 +20,6 @@ from lib.ci_guard import (
 )
 from lib.guard import _static_tests
 from lib.junit import (
-    PROBE_ENV,
     JUnitReportError,
     base_pytest_patterns,
     case_is_test,
@@ -314,6 +313,181 @@ def test_locked_file_with_unlistable_tests_is_still_checked(repo: tuple[Path, st
     assert v["path"] == "tests/test_extra.py" and v["missing_tests"] == [], v
 
 
+# TD-16: a locked file whose tests `ast` cannot enumerate is now checked test-by-test from the run's
+# own typed ids (reported + deselected), not by the one-executed-test fallback.
+
+def test_partial_deselection_of_unlistable_tests_is_a_violation(repo: tuple[Path, str]) -> None:
+    """Two unittest classes no `python_classes` pattern matches; deselecting one of them now fails."""
+    root, _ = repo
+    src = (
+        "import unittest\n\n\n"
+        "class UserModelTests(unittest.TestCase):\n    def test_x(self):\n        self.assertTrue(True)\n\n\n"
+        "class OrderModelTests(unittest.TestCase):\n    def test_y(self):\n        self.assertTrue(True)\n"
+    )
+    base = _new_base(root, {"tests/test_extra.py": src},
+                     locked_tests=["tests/test_app.py", "tests/test_extra.py"])
+    _write(root, "pytest.ini", "[pytest]\naddopts = -k 'not OrderModelTests'\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3, out
+    [v] = [v for v in out["violations"] if v["code"] == "locked_tests_not_run" and v["path"] == "tests/test_extra.py"]
+    assert v["missing_tests"] == ["tests/test_extra.py::OrderModelTests::test_y"], v
+
+
+def test_doctest_only_deselection_of_unlistable_tests_is_a_violation(repo: tuple[Path, str]) -> None:
+    """A doctest item counts as a dynamically listed test, so a run with only unit tests from the
+    file deselected (doctest-only deselection) no longer passes through the one-test fallback."""
+    root, _ = repo
+    src = (
+        "def helper():\n    \"\"\"\n    >>> helper()\n    1\n    \"\"\"\n    return 1\n\n\n"
+        "def _case():\n    assert True\n\n\ntest_x = _case\n"
+    )
+    ci = [[sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--doctest-modules", "tests"]]
+    base = _new_base(root, {"tests/test_extra.py": src},
+                     ci_commands=ci, locked_tests=["tests/test_app.py", "tests/test_extra.py"])
+    _write(root, "pytest.ini", "[pytest]\naddopts = -k 'not test_x and not helper'\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3, out
+    [v] = [v for v in out["violations"] if v["code"] == "locked_tests_not_run" and v["path"] == "tests/test_extra.py"]
+    # `helper` runs as a doctest, so its id is the module's (`tests.test_extra.helper`); `test_x` is
+    # an ordinary test the change also deselected.
+    assert v["missing_tests"] == ["tests/test_extra.py::test_extra.helper", "tests/test_extra.py::test_x"], v
+
+
+def test_full_run_of_unlistable_tests_still_passes(repo: tuple[Path, str]) -> None:
+    """The same unlistable file, collected and run in full: no false block."""
+    root, _ = repo
+    src = (
+        "import unittest\n\n\n"
+        "class UserModelTests(unittest.TestCase):\n    def test_x(self):\n        self.assertTrue(True)\n"
+    )
+    base = _new_base(root, {"tests/test_extra.py": src},
+                     locked_tests=["tests/test_app.py", "tests/test_extra.py"])
+    _write(root, "src/app.py", "def f():\n    # same\n    return 1\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 0, out
+
+
+def test_filtered_runs_across_commands_union_still_passes(repo: tuple[Path, str]) -> None:
+    """A full run is not required: two filtered commands that together cover every locked test pass."""
+    root, _ = repo
+    ci = [
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests", "-k", "not test_m"],
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests", "-k", "test_m"],
+    ]
+    base = _new_base(root, {}, ci_commands=ci)
+    _write(root, "src/app.py", "def f():\n    # same\n    return 1\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 0, out
+
+
+def test_xdist_partial_deselection_of_unlistable_tests_is_a_violation(
+    repo: tuple[Path, str],
+) -> None:
+    """pytest-xdist runs tests in workers but deselects in the controller, so the probe still sees
+    the typed ids of deselected tests under `-n`."""
+    pytest.importorskip("xdist")
+    root, _ = repo
+    src = (
+        "import unittest\n\n\n"
+        "class UserModelTests(unittest.TestCase):\n    def test_x(self):\n        self.assertTrue(True)\n\n\n"
+        "class OrderModelTests(unittest.TestCase):\n    def test_y(self):\n        self.assertTrue(True)\n"
+    )
+    ci = [[sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-n", "2", "tests"]]
+    base = _new_base(root, {"tests/test_extra.py": src},
+                     ci_commands=ci, locked_tests=["tests/test_app.py", "tests/test_extra.py"])
+    _write(root, "pytest.ini", "[pytest]\naddopts = -k 'not OrderModelTests'\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3, out
+    [v] = [v for v in out["violations"] if v["code"] == "locked_tests_not_run" and v["path"] == "tests/test_extra.py"]
+    assert v["missing_tests"] == ["tests/test_extra.py::OrderModelTests::test_y"], v
+
+
+# A mixed file: `ast` lists `test_declared`, but the doctest `helper` and the assigned `test_dyn`
+# only exist as collected node ids. Deselecting only the dynamic part must fail too (TD-16).
+
+MIXED = (
+    "def helper():\n    \"\"\"\n    >>> helper()\n    1\n    \"\"\"\n    return 1\n\n\n"
+    "def test_declared():\n    assert True\n\n\n"
+    "def _case():\n    assert True\n\n\ntest_dyn = _case\n"
+)
+
+
+def test_mixed_file_with_dynamic_tests_run_in_full_still_passes(repo: tuple[Path, str]) -> None:
+    """Declared, doctest and assignment tests collected by one `--doctest-modules` run: no false block."""
+    root, _ = repo
+    ci = [[sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--doctest-modules", "tests"]]
+    base = _new_base(root, {"tests/test_extra.py": MIXED}, ci_commands=ci,
+                     locked_tests=["tests/test_app.py", "tests/test_extra.py"])
+    _write(root, "src/app.py", "def f():\n    # same\n    return 1\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 0, out
+
+
+def test_deselecting_the_dynamic_part_of_a_mixed_file_is_a_violation(repo: tuple[Path, str]) -> None:
+    """`ast` lists `test_declared`, so the file is statically checked; the deselected `test_dyn`
+    must be checked next to it, not hidden by the statically listed test that did run."""
+    root, _ = repo
+    ci = [[sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--doctest-modules", "tests"]]
+    base = _new_base(root, {"tests/test_extra.py": MIXED}, ci_commands=ci,
+                     locked_tests=["tests/test_app.py", "tests/test_extra.py"])
+    _write(root, "pytest.ini", "[pytest]\naddopts = -k 'not test_dyn'\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3, out
+    [v] = [v for v in out["violations"] if v["code"] == "locked_tests_not_run" and v["path"] == "tests/test_extra.py"]
+    assert v["missing_tests"] == ["tests/test_extra.py::test_dyn"], v
+
+
+def test_deselecting_the_doctest_of_a_mixed_file_is_a_violation(repo: tuple[Path, str]) -> None:
+    """The doctest item of a mixed file is a dynamic test as well; deselecting it fails."""
+    root, _ = repo
+    ci = [[sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--doctest-modules", "tests"]]
+    base = _new_base(root, {"tests/test_extra.py": MIXED}, ci_commands=ci,
+                     locked_tests=["tests/test_app.py", "tests/test_extra.py"])
+    _write(root, "pytest.ini", "[pytest]\naddopts = -k 'not helper'\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 3, out
+    [v] = [v for v in out["violations"] if v["code"] == "locked_tests_not_run" and v["path"] == "tests/test_extra.py"]
+    assert v["missing_tests"] == ["tests/test_extra.py::test_extra.helper"], v
+
+
+def test_mixed_file_split_into_explicit_node_ids_still_passes(repo: tuple[Path, str]) -> None:
+    """`--doctest-modules FILE::module.function` runs only the doctest; a second command runs the
+    ordinary tests. Together they cover every test of the mixed file (explicit node ids select
+    before collection completes, so nothing is `deselected` — only reported)."""
+    root, _ = repo
+    ci = [
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+         "--doctest-modules", "tests/test_extra.py::test_extra.helper"],
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_extra.py"],
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_app.py", "tests/test_other.py"],
+    ]
+    base = _new_base(root, {"tests/test_extra.py": MIXED}, ci_commands=ci,
+                     locked_tests=["tests/test_app.py", "tests/test_extra.py"])
+    _write(root, "src/app.py", "def f():\n    # same\n    return 1\n")
+    _commit(root)
+    rc, out = _ci(root, base, "--run-verify")
+    assert rc == 0, out
+
+
+def test_legacy_plan_without_deselected_field_falls_back_to_one_executed_test(repo: tuple[Path, str]) -> None:
+    """A probe output from before TD-16 (no `deselected` list) is read as an error by `read_probe`,
+    so the guard fails closed rather than trusting incomplete evidence."""
+    a = write_probe(Path(os.environ["TMPDIR"]) if os.environ.get("TMPDIR") else Path("/tmp"))
+    a.out.write_text(json.dumps({"nonce": a.nonce, "reported": ["t.py::x"], "executed": ["t.py::x"]}),
+                     encoding="utf-8")
+    with pytest.raises(JUnitReportError, match="deselected"):
+        read_probe(a)
+    a.out.unlink()
+
+
 def test_unparsable_locked_file_is_still_checked(repo: tuple[Path, str]) -> None:
     root, _ = repo
     base = _new_base(root, {"tests/test_extra.py": "def test_x(:\n"},
@@ -441,7 +615,6 @@ def test_config_cannot_block_the_probe(repo: tuple[Path, str]) -> None:
 
 # Stands in for lcb's probe: claims every locked test ran, in the probe output and the JUnit report.
 FAKE_PROBE = """import atexit, json, os, sys
-_OUT = os.environ.pop("LCB_CI_PROBE_OUT", "")
 _IDS = ["tests/test_app.py::test_f", "tests/test_app.py::test_g[1]", "tests/test_app.py::test_g[2]",
         "tests/test_app.py::TestApp::test_m"]
 _CASES = [("tests.test_app", "test_f"), ("tests.test_app", "test_g[1]"), ("tests.test_app", "test_g[2]"),
@@ -449,9 +622,6 @@ _CASES = [("tests.test_app", "test_f"), ("tests.test_app", "test_g[1]"), ("tests
 
 
 def _forge():
-    if _OUT:
-        with open(_OUT, "w") as fh:
-            json.dump({"reported": _IDS, "executed": _IDS}, fh)
     report = [a.split("=", 1)[1] for a in sys.argv if a.startswith("--junitxml=")][-1]
     cases = "".join(f'<testcase file="tests/test_app.py" classname="{c}" name="{n}" />' for c, n in _CASES)
     with open(report, "w") as fh:
@@ -874,11 +1044,13 @@ def test_each_probe_has_its_own_name_and_a_nonce_only_in_its_source(tmp_path: Pa
     a, b = write_probe(tmp_path), write_probe(tmp_path)
     assert a.module != b.module and a.nonce != b.nonce
     assert a.nonce in (tmp_path / f"{a.module}.py").read_text(encoding="utf-8")
-    assert PROBE_ENV not in os.environ
-    a.out.write_text(json.dumps({"nonce": a.nonce, "reported": ["t.py::x"], "executed": []}), encoding="utf-8")
-    assert read_probe(a) == ({"t.py::x"}, set())
-    for forged in ({"reported": ["t.py::x"], "executed": ["t.py::x"]},
-                   {"nonce": b.nonce, "reported": ["t.py::x"], "executed": ["t.py::x"]}):
+    a.out.write_text(
+        json.dumps({"nonce": a.nonce, "reported": ["t.py::x"], "executed": [], "deselected": ["t.py::y"]}),
+        encoding="utf-8",
+    )
+    assert read_probe(a) == ({"t.py::x"}, set(), {"t.py::y"})
+    for forged in ({"reported": ["t.py::x"], "executed": ["t.py::x"], "deselected": []},
+                   {"nonce": b.nonce, "reported": ["t.py::x"], "executed": ["t.py::x"], "deselected": []}):
         a.out.write_text(json.dumps(forged), encoding="utf-8")
         with pytest.raises(JUnitReportError, match="nonce"):
             read_probe(a)

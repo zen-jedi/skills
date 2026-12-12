@@ -183,17 +183,17 @@ def case_is_test(case: tuple[str, str, str], rel: str, classes: tuple[str, ...],
 
 
 PROBE_PREFIX = "lcb_ci_probe_"
-PROBE_ENV = "LCB_CI_PROBE_OUT"
 # The nonce is part of the module source, never in the environment or argv: code that only shadows
 # the module name (a repo-root module, `pythonpath` in pytest config) cannot know it.
-_PROBE_SOURCE = '''"""lcb CI probe: the node ids pytest reported, and those whose call phase ran (not skipped)."""
+_PROBE_SOURCE = '''"""lcb CI probe: reported/executed node ids, and those deselected after collection."""
 import json
 import os
 
 _NONCE = @NONCE@
-_OUT = os.environ.pop(@ENV@, "")
+_OUT = @OUT@
 _reported = set()
 _executed = set()
+_deselected = set()
 
 
 def pytest_runtest_logreport(report):
@@ -202,10 +202,21 @@ def pytest_runtest_logreport(report):
         _executed.add(report.nodeid)
 
 
+def pytest_deselected(items):
+    # Collection is over; `-k`/`--deselect` and every `pytest_collection_modifyitems` hook that
+    # reports its leftovers through the hook land here, before the run starts, in the controller
+    # process (xdist workers only run tests, never deselect them).
+    _deselected.update(item.nodeid for item in items)
+
+
 def pytest_sessionfinish(session):
+    # One JSON line per pytest process, appended: under pytest-xdist the controller aggregates the
+    # reports but each worker deselects during its own collection, so no single process sees both.
     if _OUT:
-        with open(_OUT, "w", encoding="utf-8") as fh:
-            json.dump({"nonce": _NONCE, "reported": sorted(_reported), "executed": sorted(_executed)}, fh)
+        with open(_OUT, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"nonce": _NONCE, "reported": sorted(_reported),
+                                 "executed": sorted(_executed), "deselected": sorted(_deselected)})
+                     + chr(10))
 '''
 
 
@@ -223,33 +234,52 @@ def write_probe(directory: Path) -> Probe:
 
     Node ids come from pytest's own reports, which a test fixture cannot rewrite the way it can
     rewrite JUnit attributes. A random name per run means no module in the change can be imported
-    in its place; code inside the pytest process can still find and imitate it.
+    in its place; code inside the pytest process can still find and imitate it. The probe also
+    records what pytest deselected after collection (`pytest_deselected`): each deselected node id
+    is typed evidence, so a locked file whose tests static analysis cannot fully enumerate can
+    still be checked test-by-test instead of by the one-executed-test fallback.
     """
     module = PROBE_PREFIX + secrets.token_hex(8)
     nonce = secrets.token_hex(16)
-    source = _PROBE_SOURCE.replace("@NONCE@", repr(nonce)).replace("@ENV@", repr(PROBE_ENV))
+    source = _PROBE_SOURCE.replace("@NONCE@", repr(nonce)).replace("@OUT@", repr(str(directory / "probe.json")))
     (directory / f"{module}.py").write_text(source, encoding="utf-8")
     return Probe(module, directory / "probe.json", nonce)
 
 
-def read_probe(probe: Probe) -> tuple[set[str], set[str]]:
-    """`(reported, executed)` node ids from the probe's output; JUnitReportError when missing, malformed
-    or written without this run's nonce."""
+def read_probe(probe: Probe) -> tuple[set[str], set[str], set[str]]:
+    """`(reported, executed, deselected)` node ids from the probe's output; JUnitReportError when
+    missing, malformed or written without this run's nonce."""
     try:
-        data = json.loads(probe.out.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        lines = probe.out.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
         raise JUnitReportError(f"lcb's pytest probe left no usable output ({exc})") from exc
-    if not isinstance(data, dict):
-        raise JUnitReportError("lcb's pytest probe output is not an object")
-    if data.get("nonce") != probe.nonce:
-        raise JUnitReportError("lcb's pytest probe output lacks this run's nonce (written by other code)")
+    # One line per pytest process (plain runs write one; pytest-xdist writes one per worker plus the
+    # controller); every line must carry this run's nonce and the unions are returned.
+    records: list[dict[str, Any]] = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            data = json.loads(line)
+        except ValueError as exc:
+            raise JUnitReportError(f"lcb's pytest probe output is malformed ({exc})") from exc
+        if not isinstance(data, dict):
+            raise JUnitReportError("lcb's pytest probe output is not an object")
+        if data.get("nonce") != probe.nonce:
+            raise JUnitReportError("lcb's pytest probe output lacks this run's nonce (written by other code)")
+        records.append(data)
+    if not records:
+        raise JUnitReportError("lcb's pytest probe left no usable output (empty)")
     out: list[set[str]] = []
-    for key in ("reported", "executed"):
-        val = data.get(key)
-        if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
-            raise JUnitReportError(f"lcb's pytest probe output has no list of strings {key!r}")
-        out.append(set(val))
-    return out[0], out[1]
+    for key in ("reported", "executed", "deselected"):
+        union: set[str] = set()
+        for data in records:
+            val = data.get(key)
+            if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                raise JUnitReportError(f"lcb's pytest probe output has no list of strings {key!r}")
+            union |= set(val)
+        out.append(union)
+    return out[0], out[1], out[2]
 
 
 # `python -<flags>m <module>`: flags that take no argument may be bundled before `m`.
