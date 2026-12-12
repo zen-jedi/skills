@@ -496,8 +496,8 @@ def test_frozen_roles_refuse_explicit_podman(monkeypatch, tmp_path):
                     "commit", "-qm", "x"], check=True)
     sha = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], check=True,
                          capture_output=True, text=True).stdout.strip()
-    report, rc = project_cli.check(root, sha, {"profile": "cli-json-v1", "entrypoint": "app.py",
-                                               "claims": []},
+    report, rc = project_cli.check(root, sha, {"version": "2.0", "profile": "cli-json-v1",
+                                               "entrypoint": "app.py", "claims": []},
                                    {"authority_commit": sha})
     assert rc == 5 and report["reason"] == "isolation_unavailable"
     # An invalid operator value refuses the same way (typed diagnostic, no ValueError).

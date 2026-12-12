@@ -227,11 +227,12 @@ def test_deploy_qualify_missing_authority_and_chmod_only_are_never_qualified(tmp
     shutil.copytree(bundle, install)
     repo = new_repo(tmp_path / "ws", {"README.md": "# ws\n", "app.py": "print(1)\n"})
     def run():
-        return json.loads(subprocess.run(
+        proc = subprocess.run(
             [sys.executable, str(install / "scripts/lcb.py"), "--repo", str(repo),
              "deploy-qualify"],
             env=clean_env(tmp_path / "h1"), capture_output=True, text=True, timeout=120,
-            check=True).stdout)
+            check=True)
+        return json.loads(proc.stdout)
     missing = run()
     assert missing["observer_pins"]["state"] == "absent", missing["observer_pins"]
     assert missing["states"]["approval_authority"] == "cannot_inspect", missing["states"]
