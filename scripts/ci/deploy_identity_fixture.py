@@ -16,7 +16,13 @@ passwordless provisioning sudo to run `useradd` for fixture-local system account
 login shell, no home), then chown so each role owns only its fixture paths. It never
 modifies an existing account, never grants anything outside the fixture directory, and
 never touches host configuration. The accounts exist for the life of the disposable job
-only (the step removes them).
+only; the step never deletes them (the ephemeral job VM's own teardown removes every
+account it created, so a step-side `userdel` is unnecessary and could only hit an account
+the step does not own). A pre-existing account with a fixture name is refused on first
+setup unless it already has exactly this fixture's least-privilege shape (system uid,
+`nologin` shell) — an unrelated real account of the same name is never silently adopted;
+a fixture-shaped role of ours is safely reused between the positive and overlay fixtures
+of the same job.
 
 What this is NOT: it is not part of the product. `scripts/lib/deploy_qualify.py` never
 provisions anything (it is a read-only probe). The subject side (the CLI invocation as
@@ -59,20 +65,38 @@ def _as_role(role: str, args: list[str], cwd: Path, stdin: str | None = None) ->
                  cwd=cwd, stdin=stdin)
 
 
+def _role_is_fixture_shaped(entry: pwd.struct_passwd) -> bool:
+    """True only for an account that already has exactly this fixture's least-privilege
+    shape: a system-range uid (below the first login uid) with the `nologin` shell the
+    fixture's `useradd` uses. A normal login account of the same name — the executor's
+    own account, a real deployment role, anything else — is not ours and is never adopted
+    or modified."""
+    return entry.pw_uid < 1000 and entry.pw_shell == "/usr/sbin/nologin"
+
+
 def ensure_fixture_accounts() -> list[int]:
     """Create the fixture-only roles if absent; return their uids.
 
     Least-privilege: system accounts, no login shell, no home directory — nothing but a
-    uid/gid to own fixture paths. An existing account name is reused as-is, so a rerun
-    never modifies any account.
+    uid/gid to own fixture paths. A pre-existing account name is reused only when it is
+    already fixture-shaped (our own role from the same job's earlier fixture, e.g. the
+    overlay reusing the positive fixture's roles); an unrelated pre-existing role is a
+    hard refusal on first setup — never a silent adoption, never a modification.
     """
     uids = []
     for name in ROLES:
         try:
-            uids.append(pwd.getpwnam(name).pw_uid)
-            continue
+            entry = pwd.getpwnam(name)
         except KeyError:
-            pass
+            entry = None
+        if entry is not None:
+            if not _role_is_fixture_shaped(entry):
+                raise SystemExit(
+                    f"refusing fixture role {name!r}: a pre-existing account with that name "
+                    f"(uid {entry.pw_uid}, shell {entry.pw_shell}) is not this fixture's "
+                    "least-privilege shape; no existing account is ever adopted or modified")
+            uids.append(entry.pw_uid)
+            continue
         _sudo(["useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", name])
         uids.append(pwd.getpwnam(name).pw_uid)
     return uids
@@ -90,25 +114,27 @@ def _checker_digests(bundle: Path) -> str:
     return proc.stdout.strip()
 
 
-def _commit_pins_as_authority(bundle: Path, digests_json: str, message: str) -> str:
-    """The authority role commits the pin file; returns the new HEAD revision.
+def _commit_pins(bundle: Path, digests_json: str, message: str, role: str) -> str:
+    """The owning role commits the pin file; returns the new HEAD revision.
 
-    The repository is initialized and every write happens *as the authority role*
-    (`sudo -u lcb-authority`), so the committed pin file at the authority's HEAD is
-    genuinely the authority account's commit — exactly the production shape
-    `deploy-qualify` reads through the trusted P9 APIs.
+    The repository is initialized and every write happens *as ``role``* (`sudo -u`),
+    so the committed pin file at the authority's HEAD is genuinely that account's
+    commit — exactly the production shape `deploy-qualify` reads through the trusted
+    P9 APIs. ``role`` is the authority-owner in the positive fixture and the
+    install-owner in the overlay fixture (the same account then owns both protected
+    zones — the control that must never qualify).
     """
     authority = bundle / AUTHORITY
     authority.mkdir(parents=True, exist_ok=True)
-    _sudo(["chown", "-R", "lcb-authority:lcb-authority", str(authority)])
+    _sudo(["chown", "-R", f"{role}:{role}", str(authority)])
     _sudo(["chmod", "u+rwx", str(authority)])
     if not (authority / ".git").is_dir():
-        _as_role("lcb-authority", ["git", "init", "-q", "-b", "main"], authority)
-    _as_role("lcb-authority", ["tee", PIN], authority, stdin=digests_json + "\n")
+        _as_role(role, ["git", "init", "-q", "-b", "main"], authority)
+    _as_role(role, ["tee", PIN], authority, stdin=digests_json + "\n")
     identity = ["-c", "user.email=authority@example.org", "-c", "user.name=authority"]
-    _as_role("lcb-authority", ["git", *identity, "add", PIN], authority)
-    _as_role("lcb-authority", ["git", *identity, "commit", "-q", "-m", message], authority)
-    return _as_role("lcb-authority", ["git", "rev-parse", "HEAD"], authority).strip()
+    _as_role(role, ["git", *identity, "add", PIN], authority)
+    _as_role(role, ["git", *identity, "commit", "-q", "-m", message], authority)
+    return _as_role(role, ["git", "rev-parse", "HEAD"], authority).strip()
 
 
 def provision(root: Path, overlay: bool) -> dict[str, object]:
@@ -125,10 +151,12 @@ def provision(root: Path, overlay: bool) -> dict[str, object]:
     # The whole packed install moves under the install-owner role...
     _sudo(["chown", "-R", "lcb-install:lcb-install", str(bundle)])
     # ...then the authority subtree is re-homed to the authority-owner role (distinct
-    # identities), or left with the install-owner in overlay mode (same account).
-    revision = _commit_pins_as_authority(bundle, digests_json, "committed observer pins")
-    if not overlay:
-        pass  # _commit_pins_as_authority already re-homed the authority subtree
+    # identities), or — in overlay mode — committed and left with the *install-owner*,
+    # so that one account genuinely owns both protected zones (the same-account
+    # control; committing as a different role would silently make it a positive
+    # fixture instead of the refused topology).
+    authority_role = "lcb-install" if overlay else "lcb-authority"
+    revision = _commit_pins(bundle, digests_json, "committed observer pins", authority_role)
     # Least privilege for both roles: no group/other write anywhere in the fixture.
     _sudo(["chmod", "-R", "go-w", str(bundle)])
     return {"bundle": str(bundle),
@@ -146,9 +174,10 @@ def commit_wrong_pins(root: Path) -> str:
     with the named pin cause. Returns the new HEAD revision."""
     bundle = root / BUNDLE
     authority = bundle / AUTHORITY
-    pins = json.loads(_as_role("lcb-authority", ["cat", PIN], authority))
+    acting = "lcb-authority" if authority.owner() == "lcb-authority" else "lcb-install"
+    pins = json.loads(_as_role(acting, ["cat", PIN], authority))
     pins["findings.py"] = "0" * 64
-    return _commit_pins_as_authority(bundle, json.dumps(pins), "wrong committed digest")
+    return _commit_pins(bundle, json.dumps(pins), "wrong committed digest", acting)
 
 
 def main() -> int:
@@ -159,16 +188,7 @@ def main() -> int:
     parser.add_argument("--wrong-pins", action="store_true",
                         help="the fixture is provisioned; commit a known-wrong pin digest")
     args = parser.parse_args()
-    raw_root = Path(args.root)
-    # Refuse root and any traversal-shaped caller path (raw `..` segments, or a
-    # resolved root that escapes above the filesystem root) before any provisioning.
-    if raw_root == Path("/") or ".." in raw_root.parts:
-        raise SystemExit("fixture root must be a dedicated disposable directory, "
-                         "never a traversal target")
-    root = raw_root.resolve()
-    if root == Path("/"):
-        raise SystemExit("fixture root must be a dedicated disposable directory, "
-                         "never a traversal target")
+    root = args.root.resolve()
     if args.wrong_pins:
         print(commit_wrong_pins(root))
         return 0

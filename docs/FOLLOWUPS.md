@@ -2,8 +2,6 @@
 
 One line each: date, unit, what, why it was not done now.
 
-- 2026-12-12 F1 mount-syntax repair (actual Job oci-29d-real evidence): the committed bind mounts passed `readonly,ro` together, which upstream podman 5.x (pkg/specgenutil/volumes.go parseMountOptions, verified in the v5.7.0 source) rejects as "cannot pass 'readonly', 'ro', or 'rw' mnt.Options more than once" — every launch, including the benign preflight probe, failed as a CLI error and the public paths failed closed with isolation_unavailable on the hosted runner despite a fully qualified rootless fixture (diagnostics showed rootless:true, shape:security, engine 5.7.0). Fixed to exactly one `readonly` per bind (the documented form); regression test added pinning one ro-class option per mount spec. The CI test accommodation is simplified to the one normal mechanism: the step exports a fresh disposable HOME shared by fixture pull and product client (the engine's own per-user rootless store under that HOME, unique cache), XDG_RUNTIME_DIR preserved; no CONTAINERS_* variables remain and the product's `_client_env` is the ordinary minimal PATH/HOME/XDG_RUNTIME_DIR with no mktemp-convention recognition in runtime code (the `_disposable_store` accommodation is deleted). A targeted CI-only diagnostic now runs the production-built preflight argv (same mounts/flags, sanitized client env) and prints sanitized rc/stderr tail, so a hosted failure shows its exact cause; diagnostics for `client_diagnostics` dropped the per-job store probe. Stale engine-timeout docstrings corrected: bounded host supervision is the contract, `podman run` has none. Cgroup delegation is unchanged (cgroup v2 unified rootless mode; `--pids-limit`/`--cpu-quota` verified accepted by the shipped 5.7.0 CLI); namespaces, caps, read-only, network-off and resource limits are untouched. Local podman cannot start a user namespace (newuidmap EPERM), so the live green is owed by the next hosted 3.11 run; pre-existing local test_ci_workflow failures (pip PEP 668) are unrelated and identical on HEAD.
-- 2026-12-12 F1 ubuntu24 rootless-info shape repair (actual Job 150659024783 evidence, `/var/tmp/lcb-f9f10-bgLEeRnW/oci-769-real.log`): the committed rootless check read the pre-Podman-5 `host.rootless` key, which the ubuntu-latest native podman 5.x CLI no longer emits — its `podman info --format json` publishes `host.security.rootless` (the local `man podman-info` JSON example shows exactly that nesting) — so the 4 actual live OCI tests failed with `isolation_unavailable` despite a provisioned fixture. Fixed by truthful bounded detection supporting both published representations explicitly and refusing missing, false, inconsistent (both keys present) or malformed types (non-dict host/security, non-boolean values); focused positive and negative tests added through the feature API in `tests/unit/test_isolation_backend.py`. The product's deliberately narrow client env now shares the CI fixture's per-job rootless store: `CONTAINERS_STORAGE_CONF` passes through only when its own `graphroot`/`runroot` live under its parent disposable directory (same for `CONTAINERS_REGISTRIES_CONF` in that directory) — no personal config, no default store, no security relaxation; the subject env inside the container is unchanged. Job cleanup hit permission denied on subordinate-UID files under the graphroot; the step now removes only its own generated disposable directory through `podman unshare -- rm -rf` on that one graphroot (the rootless namespace rewrites the subuid-owned files back to the invoking user) before the tempdir delete, preserves the original exit status through the trap, and touches no shared or host-owned state. Sanitized job diagnostics (`isolation.client_diagnostics`: rootless, published info shape, engine version, per-job fixture presence; never credentials or paths) print before qualification so the actual checks remain mandatory. Local evidence in `/var/tmp/lcb-f9f10-bgLEeRnW/oci-real-shape`; local podman still cannot start a user namespace (newuidmap EPERM), so the live green is owed by the hosted run.
 - 2026-12-01 P0.U3: shell directory targets are expanded to their tracked files for protected checks, so `cp x .` is denied in a repo whose root holds `.lcb-policy.json`; telling copy-into-dir from delete-dir needs per-command target kinds (fits U8 false-block work).
 - 2026-12-01 P0.U3: without an active scope, a write after a dynamic `cd $X` is denied only when its relative target matches part of a tracked protected file; creating a new file there (`cd "$X" && touch 002.sql`) is not caught. CI (U7) is the backstop.
 - 2026-12-01 P0.U3: `adapters/zcode/hooks/hooks.json` matcher lacks `MultiEdit`, so Claude Code never sends MultiEdit to the hook that now checks it; adapters are outside U3's may-touch list.
@@ -327,3 +325,28 @@ One line each: date, unit, what, why it was not done now.
   prechecks, changes no existing OCI test, and the multi-UID measurement is deferred to
   that hosted run — never claimed on a single-account host
   (`tests/unit/test_deploy_identity_ci.py`).
+- 2026-12-12 F6 fixture-lifecycle follow-up (over the authored F6 candidate): four
+  mismatches in the disposable CI qualification, fixed without touching the product
+  contract. (1) The `--overlay` control was not actually an overlay:
+  `_commit_pins_as_authority` always re-homed and committed the authority subtree as
+  `lcb-authority`, so the "same-account" fixture had two distinct protected owners and
+  its `unisolated` assertion could never pass for the intended reason; the acting/owning
+  role is now parameterized and overlay mode commits as `lcb-install` (wrong-pins
+  likewise follows whichever role owns that fixture's authority). (2) The step's cleanup
+  `userdel`-ed every fixture name while provisioning blindly reused any pre-existing
+  account of that name — a pre-existing role is now refused on first setup unless it
+  already has exactly the fixture's least-privilege shape (system uid, `nologin`), only
+  the fixture's own roles are reused between the positive and overlay fixtures, and the
+  step deletes no accounts at all (the ephemeral job VM's teardown removes them; step
+  cleanup is limited to the two fixture trees it created). (3) Sequencing: the wrong-pin
+  commit happened *after* the subject run, so the wrong-digest control measured the
+  still-matching pins; the subject now runs in two invocations (positive + overlay, then
+  wrong-digest after `--wrong-pins`). (4) Receipt transfer: the overlay receipt was
+  written into the *main* fixture's `receipts/` while the step `cp`-ed
+  `$overlay_root/receipts/*.json` — a never-existing glob that fails under `pipefail` —
+  and the two `cp` sources collided in one command; the subject now writes each receipt
+  into its own fixture's directory and the step copies them separately. Docs corrected
+  to match the actual contract: the private-deployment prerequisite is *three* separate
+  roles (a single shared install+authority owner is exactly the `unisolated` overlay the
+  tool refuses, not a recommended setup). Product code, pins and negative inputs
+  unchanged.

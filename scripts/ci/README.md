@@ -18,7 +18,11 @@ run only by the named CI step that calls it, in the disposable runner environmen
   owner, authority owner) owning fixture paths only, distinct from the runner's executor
   account, with the authority role committing the observer pins (matching, or the
   known-wrong digest via `--wrong-pins`). `--overlay` gives the install-owner both
-  protected zones — the same-account control. Least-privilege and runner-side only: no
-  existing account is modified, nothing is granted outside the fixture directory, no
-  host configuration is touched. The subject side is
+  protected zones — the same-account control (the pins are then also committed *as* the
+  install-owner, so the sharing is genuine). Least-privilege and runner-side only: no
+  existing account is modified (an unrelated pre-existing role of a fixture name is
+  refused; only this fixture's own least-privilege-shaped roles are reused between the
+  positive and overlay fixtures), nothing is granted outside the fixture directory, no
+  host configuration is touched, and no account is ever deleted — the ephemeral job VM's
+  own teardown removes the roles it created. The subject side is
   `tests/deploy_identity_live_check.py`; provisioning and subject stay separate files.
