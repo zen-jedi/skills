@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from conftest import LCB_ENTRYPOINT, git_run, init_git_repo
+from conftest import LCB_ENTRYPOINT, init_git_repo
 from lib.git_ops import head_sha
 
 FILES = {
