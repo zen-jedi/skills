@@ -11,7 +11,7 @@ from collections import Counter
 from pathlib import Path
 
 from .findings import _copy_snapshot, _isolated, _namespace_works
-from .git_ops import EXIT_CLI_ERROR, LcbError, json_emit, repo_root
+from .git_ops import EXIT_CLI_ERROR, LcbError, is_test_path, json_emit, repo_root
 from .review import _analyse, snapshot_map
 
 LIB = Path(__file__).parent
@@ -237,6 +237,41 @@ def discover(args):
                 area["path"],
             ),
         )
+    # One index of test paths by filename: pairing a module never rescans the inventory.
+    test_names = {}
+    if getattr(args, "paired_tests", False):
+        for area in areas:
+            test_path = area["path"]
+            if is_test_path(test_path) and test_path.endswith(".py"):
+                test_names.setdefault(Path(test_path).name, []).append(test_path)
+
+    def candidates(path):
+        module = Path(path)
+        return [
+            *(test_names.get(f"test_{module.stem}.py", [])),
+            *(test_names.get(f"{module.stem}_test.py", [])),
+        ]
+
+    # Blind public-api paired-tests mode also replays the canonically paired test of an
+    # ordinary source module that has no executable doctest. Nothing else changes: the
+    # module stays an ordinary source file, other scopes keep documented-only selection,
+    # and documented modules keep their historical claim on the budget first, so the
+    # paired-test-only candidates fill remaining slots in the same stable area order.
+    paired_only = {}
+    if local and test_names:
+        for area in areas:
+            path = area["path"]
+            module = Path(path)
+            if (
+                area.get("documented_examples")
+                or not path.endswith(".py")
+                or module.stem == "__init__"
+                or area["reason"]
+                or is_test_path(path)
+            ):
+                continue
+            if candidates(path):
+                paired_only[path] = True
     for area in areas:
         path = area["path"]
         for signal in area["evidence"]:
@@ -249,9 +284,19 @@ def discover(args):
                 planned.append(path)
                 continue
             reason = "budget_exhausted"
+        elif paired_only.get(path):
+            continue  # decided after the documented modules, in the same area order
         else:
             reason = area["reason"] or "no_executable_docstring"
         gaps.append({"path": path, "reason": reason})
+    for area in areas:
+        path = area["path"]
+        if not paired_only.get(path) or path in planned:
+            continue
+        if len(planned) < args.budget:
+            planned.append(path)
+        else:
+            gaps.append({"path": path, "reason": "budget_exhausted"})
 
     leads = (
         [
@@ -275,9 +320,7 @@ def discover(args):
                 if problem:
                     gaps.append({"path": path, "reason": problem})
                 else:
-                    test = (
-                        _paired_test(path, (a["path"] for a in areas)) if getattr(args, "paired_tests", False) else None
-                    )
+                    test = _paired_test(path, candidates(path)) if test_names else None
                     _observe(
                         source, path, args.timeout, findings, gaps, local, test, getattr(args, "paired_tests", False)
                     )
