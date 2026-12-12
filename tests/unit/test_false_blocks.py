@@ -600,5 +600,10 @@ def test_hook_matchers_cover_every_edit_tool() -> None:
     gemini = (root / "adapters" / "gemini" / "hooks" / "hooks.json").read_text(encoding="utf-8")
     assert "Next:" in gemini
     opencode = (root / "adapters" / "opencode" / "index.mjs").read_text(encoding="utf-8")
-    assert '"multiedit"' in opencode and opencode.count("Next:") >= 3
+    guard_core = (root / "adapters" / "opencode" / "guard-core.mjs").read_text(encoding="utf-8")
+    # The 1.x entry and the shared guard core together keep the tool set and the
+    # actionable "Next:" reasons; the 2.x entry (server.mjs) reuses the same core.
+    server = (root / "adapters" / "opencode" / "server.mjs").read_text(encoding="utf-8")
+    assert '"multiedit"' in opencode
+    assert (opencode.count("Next:") + guard_core.count("Next:") + server.count("Next:")) >= 3
     assert 'res.decision !== "allow"' in opencode.split('"session.idle"', 1)[1]
