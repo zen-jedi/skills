@@ -39,6 +39,13 @@ class HostError(Exception):
         self.error = error
 
 
+def _depth_refusal() -> str:
+    """The portable explanation for a reply no checkpoint could save, shared by the reader's decoder and the
+    observer's encoder so a too-deep reply is refused the same typed way at either boundary."""
+    return (f"The OpenCode reply {schema_check.DEPTH_ERROR}, so the run journal cannot save it; "
+            "lcb neither saves nor verifies it.")
+
+
 class OpenCode:
     def __init__(self, server, deadline):
         self.server = server
@@ -71,6 +78,10 @@ class OpenCode:
             raise HostError(type(exc).__name__, transient=True) from exc
         except (ValueError, TypeError, KeyError) as exc:
             raise HostError("invalid_opencode_response") from exc
+        except RecursionError as exc:
+            # A reply too deep for this interpreter's own decoder is the same depth problem the observer
+            # refuses when encoding it, so it gets the same portable typed refusal, not an escaping crash.
+            raise HostError("invalid_opencode_response", error=_depth_refusal()) from exc
         finally:
             conn.close()
 
@@ -146,9 +157,7 @@ class OpenCode:
         try:
             encoded = json.dumps(data, ensure_ascii=False).encode("utf-8")
         except RecursionError as exc:
-            detail = (f"The OpenCode reply {schema_check.DEPTH_ERROR}, so the run journal cannot save it; "
-                      "lcb neither saves nor verifies it.")
-            raise HostError("invalid_opencode_response", error=detail) from exc
+            raise HostError("invalid_opencode_response", error=_depth_refusal()) from exc
         except UnicodeEncodeError as exc:
             point = ord(exc.object[exc.start])
             detail = (f"The OpenCode reply contains a lone surrogate (U+{point:04X}), so it is not UTF-8 text; "

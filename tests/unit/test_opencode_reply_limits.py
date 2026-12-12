@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+import types
 from pathlib import Path
 from typing import Any
 
@@ -132,6 +133,71 @@ def test_a_reply_whose_encoding_itself_recurses_too_deeply_is_refused_uniformly(
     with pytest.raises(opencode.HostError) as exc:
         _host(_answered_body(deep)).observe(ATTEMPT)
     assert str(exc.value) == REASON, exc.value
+    assert exc.value.error == _refusal(schema_check.DEPTH_ERROR), exc.value.error
+
+
+def test_a_reply_too_deep_for_the_http_reader_itself_is_refused_the_same_way(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`request` decodes the raw HTTP body with `json.load` before `observe` ever runs, and a reply deep enough
+    to exhaust this interpreter's own decoder there must meet the same typed portable refusal as the observer's
+    encoder depth refusal, not an escaping `RecursionError`. The failure is injected at the decoder on an
+    ordinary mock HTTP response, so no stress payload is built and every interpreter exercises the handler."""
+    host = opencode.OpenCode("http://127.0.0.1:9", time.monotonic() + 60)
+    response = types.SimpleNamespace(status=200, read=lambda: b'{"data": []}')
+
+    def load(stream: Any) -> Any:
+        raise RecursionError  # simulates the decoder recursing out on the wire body
+
+    monkeypatch.setattr(opencode.http.client, "HTTPConnection", lambda *a, **k: _FakeConnection(response))
+    monkeypatch.setattr(opencode.json, "load", load)
+    with pytest.raises(opencode.HostError) as exc:
+        host.request("GET", "/ses_1/message")
+    assert exc.value.transient is False and str(exc.value) == REASON, exc.value
+    assert exc.value.error == _refusal(schema_check.DEPTH_ERROR), exc.value.error
+
+
+class _FakeConnection:
+    """The smallest stand-in for the real connection: one response that `request` can read."""
+
+    def __init__(self, response: Any) -> None:
+        self._response = response
+
+    def request(self, method: str, path: str, body: Any = None, headers: Any = None) -> None:
+        pass
+
+    def getresponse(self) -> Any:
+        return self._response
+
+    def close(self) -> None:
+        pass
+
+
+def test_the_observer_encoder_depth_refusal_is_injected_not_left_to_the_interpreter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The observer's own `json.dumps` of the reply data can exhaust this interpreter's encoder recursion;
+    injected on the observer's own encoder only (the fake reader's `json.dumps` stays real) so the handler is
+    verified on every interpreter regardless of whether its stdlib encoder actually recurses at some depth."""
+    host = _host(_answered_body('{"input": 1}'))
+    real_request = host.request
+
+    def observing_request(method: str, path: str, body: Any = None) -> Any:
+        return real_request(method, path, body)
+
+    host.request = observing_request  # type: ignore[method-assign]
+    original = opencode.json.dumps
+
+    def dumps_once(value: Any, **kwargs: Any) -> str:
+        # Only the observer's validation encode fails; the fixture's own encoding stays real.
+        if isinstance(value, dict) and set(value) == {"text", "reply_id", "tokens"}:
+            raise RecursionError
+        return original(value, **kwargs)
+
+    monkeypatch.setattr(opencode.json, "dumps", dumps_once)
+    with pytest.raises(opencode.HostError) as exc:
+        host.observe(ATTEMPT)
+    assert str(exc.value) == REASON and exc.value.transient is False, exc.value
     assert exc.value.error == _refusal(schema_check.DEPTH_ERROR), exc.value.error
 
 
