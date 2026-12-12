@@ -27,7 +27,6 @@ from .git_ops import (
     realpath_in_repo,
     repo_root,
 )
-from .project_cli import BROWSER_FILES, BROWSER_PROFILE
 from .pack_validate import (  # noqa: F401 - re-exported for callers of lib.pack
     _BODY_MAX_BYTES,
     _DESC_HARD_LEN,
@@ -42,6 +41,7 @@ from .pack_validate import (  # noqa: F401 - re-exported for callers of lib.pack
     _unquote_yaml_scalar,
     description_issues,
 )
+from .project_cli import BROWSER_FILES, BROWSER_PROFILE
 
 LIB_README_REL = "scripts/lib/README.md"
 LIB_README_WORD_CEILING = 8700
