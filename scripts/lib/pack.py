@@ -17,7 +17,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from . import schema_check
+from . import host_hooks, schema_check
 from .git_ops import (
     EXIT_CLI_ERROR,
     EXIT_OK,
@@ -1493,10 +1493,20 @@ def _collect_pack_entries(
                 _read_repo_file_bytes(root, "adapters/codex/.codex-plugin/plugin.json"),
                 0o644,
             )
-            entries["hooks/hooks.json"] = (
-                _read_repo_file_bytes(root, "adapters/codex/hooks/hooks.json"),
-                0o644,
-            )
+            # Single source of truth: the relocatable plugin-bundled hooks document is
+            # rendered from the same trusted stdlib module (`lib.host_hooks`) that the
+            # public `lcb.py hook codex-install` adapter uses. Plugin-bundled hooks are
+            # inert on Codex CLI 0.176.0-alpha.10 (Agent Plugins ignores manifest
+            # hooks/skills); the dispatched route is an explicit `$CODEX_HOME/hooks.json`
+            # rendered by the shipped helper from a trusted install root.
+            plugin_hooks = json.dumps(
+                host_hooks.codex_plugin_hooks_template(),
+                indent=2,
+                sort_keys=True,
+                ensure_ascii=False,
+            ) + "\n"
+
+            entries["hooks/hooks.json"] = (plugin_hooks.encode("utf-8"), 0o644)
             if (codex_dir / "README.md").is_file():
                 entries["adapters/codex/README.md"] = (
                     _read_repo_file_bytes(root, "adapters/codex/README.md"),

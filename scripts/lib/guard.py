@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import host_verify
+from . import host_hooks, host_verify
 from .approval import approved_targets, request_for_id, scope_request_id, verify_approval
 from .ci_guard import (
     _PYTEST_ENV_OVERRIDES,
@@ -2479,8 +2479,102 @@ def _handle_guard(args: argparse.Namespace) -> int:
     return code
 
 
+
+def _codex_install_render(install_root: Path) -> dict[str, Any]:
+    """Render the `$CODEX_HOME/hooks.json` document for an explicit, already-trusted install root.
+
+    The guard never writes to or reads the user's live `$CODEX_HOME`; the operator chooses
+    both the root (must contain `scripts/lcb.py`) and the output file. The document shape and
+    the guard arguments come from the single trusted definition in `lib.host_hooks`, which is
+    also what the packed bundle ships; nothing is loaded from the caller's working tree.
+    """
+    lcb_entry = install_root / "scripts" / "lcb.py"
+    if not lcb_entry.is_file():
+        raise LcbError(
+            f"install root does not contain scripts/lcb.py: {install_root}",
+            EXIT_CLI_ERROR,
+            code="codex_install_root",
+            details={"install_root": str(install_root), "expected_entry": "scripts/lcb.py"},
+        )
+    # Codex CLI 0.176.0-alpha.10 only parses the wrapper shape: unknown top-level fields
+    # (a bare per-event document) are a config parse error and disable hooks entirely.
+    return host_hooks.codex_home_hooks(str(lcb_entry))
+
+
+def _handle_hook_codex_install(args: argparse.Namespace) -> int:
+    """Handle `lcb.py hook codex-install`.
+
+    Renders (and optionally writes) the `$CODEX_HOME/hooks.json` document for the explicit
+    trusted install root. Without `--output` it only prints the JSON envelope, so a dry run
+    never touches any file. With `--output` it creates a **new** file exclusively
+    (`os.open` with `O_CREAT|O_EXCL`): an existing file, including a symlink or a dangling
+    destination, is never opened, overwritten or mutated — this helper performs no in-place
+    merge into existing operator hook configurations. If hooks already exist, the operator
+    installs additively by hand (see the adapter README).
+    """
+    install_root = Path(args.install_root).expanduser().resolve()
+    new_doc = _codex_install_render(install_root)
+    output = getattr(args, "output", None)
+    written_path: str | None = None
+    if output is not None:
+        out_path = Path(output)
+        if out_path.exists() or out_path.is_symlink():
+            raise LcbError(
+                f"Refusing to overwrite existing output destination: {out_path}",
+                EXIT_POLICY_FAIL,
+                code="output_exists",
+                details={"output": str(out_path)},
+            )
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(new_doc, indent=2, sort_keys=True) + "\n"
+        try:
+            fd = os.open(
+                out_path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o644,
+            )
+        except FileExistsError as exc:
+            raise LcbError(
+                f"Refusing to overwrite existing output destination: {out_path}",
+                EXIT_POLICY_FAIL,
+                code="output_exists",
+                details={"output": str(out_path)},
+            ) from exc
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        written_path = str(out_path)
+    json_emit(
+        {
+            "ok": True,
+            "install_root": str(install_root),
+            "hooks": new_doc,
+            "output": written_path,
+        },
+        pretty=bool(getattr(args, "pretty", False)),
+    )
+    return EXIT_OK
+
+
 def register_subparsers(subparsers: Any) -> None:
     """Register `scope`, `verify`, and `guard` subcommand parsers."""
+    hook_parser = subparsers.add_parser(
+        "hook",
+        help="Host hook registration helpers",
+    )
+    hook_sub = hook_parser.add_subparsers(dest="hook_command", metavar="<subcommand>")
+
+    codex_install = hook_sub.add_parser(
+        "codex-install",
+        help="Render the Codex CLI $CODEX_HOME/hooks.json from an explicit trusted install root",
+    )
+    codex_install.add_argument("install_root", metavar="INSTALL_ROOT", help="Trusted install root containing scripts/lcb.py")
+    codex_install.add_argument(
+        "--output",
+        default=None,
+        help="New file to create exclusively (never overwrites an existing file or symlink); omit for a dry-run print",
+    )
+    codex_install.set_defaults(func=_handle_hook_codex_install)
+
     scope_parser = subparsers.add_parser(
         "scope",
         help="Manage .lcb/scope.json locking state",
