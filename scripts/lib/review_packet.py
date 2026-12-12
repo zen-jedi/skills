@@ -8,6 +8,7 @@ import os
 import re
 import tempfile
 import textwrap
+from collections import namedtuple
 from pathlib import Path, PurePosixPath
 
 from . import discovery
@@ -15,13 +16,18 @@ from .findings import decode_review_json
 from .git_ops import EXIT_CLI_ERROR, LcbError, json_emit, repo_root, run_git
 from .review import MAX_SOURCE_BYTES, _snapshot
 
-# Released ballot generations of the blind review packet. The default public
-# ballot stays at 5: v5 is the released ordinary-pytest selection policy (the
-# pre-#52 behavior), and v6 explicitly opts into the richer extended policy
-# (verified concrete call witnesses, defect-input breadth and spare-control
-# fill) without changing the schema or any existing v5 seal.
+# Every ballot version the expand path can still read. Versions 0..4 are
+# read/expand compatibility only: they are legacy packets from earlier
+# releases and are never a valid choice for new generation.
 BALLOT_VERSIONS = (0, 1, 2, 3, 4, 5, 6)
-DEFAULT_BALLOT_VERSION = 5
+# The ballot generations that may be generated today: the released default 5
+# and the explicitly opted-in extended 6 (verified concrete call witnesses,
+# defect-input breadth and spare-control fill) without changing the schema or
+# any existing v5 seal. Validation of the generator and the CLI uses this
+# generation-specific set so no legacy version can label a new packet.
+Generation = namedtuple("Generation", ("default", "extended"))
+GENERATION_VERSIONS = Generation(5, 6)
+DEFAULT_BALLOT_VERSION = GENERATION_VERSIONS.default
 
 
 def source_nodes(root, sha, path):
@@ -254,11 +260,11 @@ def _control_selection(options, replays, defects, leads, extended):
 
 
 def blind(root, report, version=DEFAULT_BALLOT_VERSION):
-    if version not in BALLOT_VERSIONS:
-        raise ValueError(f"Unsupported ballot version: {version}")
+    if version not in GENERATION_VERSIONS:
+        raise ValueError(f"Unsupported ballot generation: {version}")
     # The extended policy is the ordinary-pytest refinement of generation 6; the
     # default (5) keeps the released classic selection byte-for-byte.
-    extended = version >= 6
+    extended = version == GENERATION_VERSIONS.extended
     options, replays, seen = [], [], set()
     rows = sorted(
         (r for r in report["findings"] if r["status"] in ("defect", "guarded")),
@@ -913,8 +919,8 @@ def ballot_version(args):
     version = getattr(args, "ballot_version", None)
     if version is None:
         return DEFAULT_BALLOT_VERSION
-    if version not in BALLOT_VERSIONS:
-        raise ValueError(f"Unsupported ballot version: {version}")
+    if version not in GENERATION_VERSIONS:
+        raise ValueError(f"Unsupported ballot generation: {version}")
     return version
 
 
@@ -1022,7 +1028,7 @@ def register(actions):
         "--ballot-version",
         type=int,
         default=DEFAULT_BALLOT_VERSION,
-        choices=BALLOT_VERSIONS,
+        choices=GENERATION_VERSIONS,
         help="Ballot generation of the public review packet (default: 5, the released selection)",
     )
     cmd.set_defaults(func=packet_command, scope="public-api", cache_dir=None, paired_tests=True)

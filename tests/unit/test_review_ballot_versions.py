@@ -221,16 +221,33 @@ def test_cache_ids_separate_versions_on_identical_sha(tmp_path, monkeypatch):
     assert entries() == five_entries | six_entries
 
 
-def test_unsupported_version_is_rejected(tmp_path):
-    """An explicit unsupported generation is a CLI usage error with exit 2."""
+@pytest.mark.parametrize("version", ["4", "7", "9"])
+def test_unsupported_version_is_rejected(tmp_path, version):
+    """An explicit unsupported generation is a CLI usage error with exit 2:
+    legacy read-only versions (4) and future versions (7) can never label a
+    newly emitted packet."""
     repo = init_git_repo(tmp_path / "rejected", files={"a.py": "x = 1\n"})
     call = subprocess.run(
         [sys.executable, LCB_ENTRYPOINT, "--repo", str(repo), "review", "packet", "--ref", "HEAD",
-         "--ballot-version", "9"],
+         "--ballot-version", version],
         capture_output=True, text=True,
     )
     assert call.returncode == 2
     assert "invalid choice" in call.stderr or "invalid choice" in call.stdout
+
+
+@pytest.mark.parametrize("version", [0, 4, 7])
+def test_generator_rejects_non_generation_versions(tmp_path, monkeypatch, version):
+    """blind() itself refuses to emit a packet for a legacy read-only version
+    or a future version, even when called directly with a valid report."""
+    repo = _param_repo(tmp_path / f"gen{version}")
+    _passthrough(monkeypatch, tmp_path, repo)
+    report = discovery.discover(types.SimpleNamespace(
+        scope="public-api", budget=8, timeout=20, paired_tests=True,
+        repo=str(repo), ref="HEAD", cache_dir=None, pretty=False, ballot_version=5,
+    ))
+    with pytest.raises(ValueError, match="Unsupported ballot generation"):
+        review_packet.blind(str(repo), report, version)
 
 
 @pytest.fixture
