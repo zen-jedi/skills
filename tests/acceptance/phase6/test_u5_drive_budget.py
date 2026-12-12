@@ -23,7 +23,7 @@ import p6_helpers as h
 import pytest
 
 import lcb
-from lib import build, coordinator, opencode, run
+from lib import build, coordinator, opencode, run, verify_budget
 
 BUDGET = 30
 START = h.Clock().now
@@ -82,22 +82,25 @@ def _answer_late(monkeypatch: pytest.MonkeyPatch, clock: h.Clock) -> list[tuple[
 
 
 class _SlowVerify:
-    """`subprocess` for `coordinator` only. When the `lcb verify` process ends, the clock moves by the seconds its
-    verify command wrote to `took`: a verify command that ran that long."""
+    """`verify_budget` for `coordinator` only. When the `lcb verify` process ends, the clock moves by the seconds
+    its verify command wrote to `took`: a verify command that ran that long (TD-28 moved the launch to
+    `verify_budget.run_bounded`; the seam follows it)."""
 
     def __init__(self, clock: h.Clock, took: Path) -> None:
         self.clock = clock
         self.took = took
 
-    def run(self, *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
-        proc = subprocess.run(*args, **kwargs)  # noqa: PLW1510 (the coordinator's own arguments, passed on)
+    def run_bounded(self, argv: Any, timeout: Any, **kwargs: Any) -> tuple[int, str, str, bool]:
+        proc = subprocess.run(argv, input=kwargs.get("input_bytes"), capture_output=True, cwd=kwargs.get("cwd"),
+                              pass_fds=kwargs.get("pass_fds", ()))  # noqa: PLW1510 (the coordinator's own arguments)
         if self.took.exists():
             self.clock.now += float(self.took.read_text(encoding="utf-8"))
             self.took.unlink()
-        return proc
+        return (proc.returncode, proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace"),
+                False)
 
     def __getattr__(self, name: str) -> Any:
-        return getattr(subprocess, name)
+        return getattr(verify_budget, name)
 
 
 def _posts(host: h.FakeOpenCode) -> list[str]:
@@ -236,7 +239,7 @@ def test_a_slow_verify_runs_to_its_end_and_its_result_is_recorded(tmp_path: Path
         host.options["answer"] = answer
         repo = _start(tmp_path, host.url, verify=verify)
         seen = _answer_late(monkeypatch, clock) if starts == "after" else []
-        monkeypatch.setattr(coordinator, "subprocess", _SlowVerify(clock, took))
+        monkeypatch.setattr(coordinator.verify_budget, "run_bounded", _SlowVerify(clock, took).run_bounded)
         rc, out = h.drive(repo, "--wait-seconds", str(BUDGET), clock=clock)
     assert finished.exists(), f"the verify command ran: {out}"
     assert finished.read_text(encoding="utf-8") == str(answer == "73"), "to its end"

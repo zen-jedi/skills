@@ -5,20 +5,22 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
 import sys
 import time
 import uuid
 from pathlib import Path
 
-from . import build, driver_adapters, opencode, run
+from . import build, driver_adapters, opencode, run, verify_budget
 from .git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_STOP_FOR_HUMAN, LcbError, crash_point, git_dirs, json_emit, repo_root
 
 
-def _verify_reply(root, run_id, task, attempt, lock_fd):
+def _verify_reply(root, run_id, task, attempt, lock_fd, verify_timeout):
     """Its receipt when the reply passes, else None with the attempt updated. The normal verifier enforces the
-    pinned policy and binds stdin to its receipt; the drive integrates on this receipt, never on the file."""
-    check = subprocess.run(
+    pinned policy and binds stdin to its receipt; the drive integrates on this receipt, never on the file. The
+    verifier runs under `verify_timeout` (TD-28): this coordinator holds the lock, so the verifier gets its own
+    positive finite budget and its process group is stopped and reaped at the deadline; a timeout blocks the
+    attempt as `verification_timeout` instead of an ordinary bad reply."""
+    code, out, _err, hit = verify_budget.run_bounded(
         [
             sys.executable,
             str(Path(__file__).resolve().parents[1] / "lcb.py"),
@@ -29,12 +31,16 @@ def _verify_reply(root, run_id, task, attempt, lock_fd):
             "--",
             *task["verify"],
         ],
-        input=attempt["text"].encode("utf-8"),
-        capture_output=True,
+        verify_timeout,
         cwd=root,
+        input_bytes=attempt["text"].encode("utf-8"),
         pass_fds=(lock_fd,),  # Keep other drivers out if this coordinator dies before the receipt is written.
     )
-    if check.returncode < 0:
+    if hit:
+        attempt.update(status="blocked", reason="verification_timeout",
+                       verification=verify_budget.timeout_receipt(task["verify"], out, verify_timeout))
+        return None
+    if code is None or code < 0:
         raise LcbError(
             f"Verifier interrupted. Repeat `run drive --id {run_id}` to recover its receipt or recheck the saved "
             "reply.",
@@ -42,13 +48,13 @@ def _verify_reply(root, run_id, task, attempt, lock_fd):
             code="verifier_interrupted",
         )
     try:
-        verification = json.loads(check.stdout.decode("utf-8"))
+        verification = json.loads(out)
     except (ValueError, RecursionError):
         verification = None
     if not isinstance(verification, dict):
         attempt.update(status="blocked", reason="verification_blocked")
         return None
-    if check.returncode == 0 and verification.get("passed") is True:
+    if code == 0 and verification.get("passed") is True:
         return {key: value for key, value in verification.items() if key not in ("ok", "receipt_path")}
     if verification.get("passed") is False and verification.get("tree_mutated") is False:
         attempt.update(status="rejected", reason="reply_rejected", verification=verification)
@@ -59,29 +65,35 @@ def _verify_reply(root, run_id, task, attempt, lock_fd):
     return None
 
 
-def _verify_wave(root, run_id, task, attempt, head, lock_fd):
+def _verify_wave(root, run_id, task, attempt, head, lock_fd, verify_timeout):
     """Its receipt when a driven wave's committed tree passes `verify`, else None with the attempt updated. This
     only decides whether to try: the wave integrates on `run resume`'s own host verification. The failure identity
-    binds the reason, exit code, test count, code and the committed tree (P11.U6 stall rule)."""
-    check = subprocess.run(
+    binds the reason, exit code, test count, code and the committed tree (P11.U6 stall rule). The verifier runs
+    under `verify_timeout` (TD-28): a timeout blocks the attempt as `verification_timeout` with no failure
+    identity (the tree was never judged)."""
+    code, out, _err, hit = verify_budget.run_bounded(
         [sys.executable, str(Path(__file__).resolve().parents[1] / "lcb.py"), "--repo", str(root), "verify", "--",
          *task["verify"]],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
+        verify_timeout,
         cwd=root,
+        input_bytes=None,
         pass_fds=(lock_fd,),
     )
-    if check.returncode < 0:
+    if hit:
+        attempt.update(status="blocked", reason="verification_timeout",
+                       verification=verify_budget.timeout_receipt(task["verify"], out, verify_timeout))
+        return None
+    if code is None or code < 0:
         raise LcbError(f"Verifier interrupted. Repeat `run drive --id {run_id}` to verify the wave again.",
                        EXIT_STOP_FOR_HUMAN, code="verifier_interrupted")
     try:
-        verification = json.loads(check.stdout.decode("utf-8"))
+        verification = json.loads(out)
     except (ValueError, RecursionError):
         verification = None
     if not isinstance(verification, dict):
         attempt.update(status="blocked", reason="verification_blocked")
         return None
-    if check.returncode == 0 and verification.get("passed") is True:
+    if code == 0 and verification.get("passed") is True:
         return {key: value for key, value in verification.items() if key not in ("ok", "receipt_path")}
     tree = run.run_git(root, ["rev-parse", f"{head}^{{tree}}"], check=True).stdout.strip()
     summary = {key: verification.get(key) for key in ("exit_code", "tests_executed", "passed", "code")}
@@ -161,10 +173,11 @@ def _receive(server, root, attempt, deadline):
 
 
 def _drive(args, root, lock_fd):
+    verify_timeout = args.verify_seconds
     status_args = argparse.Namespace(repo=root, id=args.id, operation="status")
     # `driven` marks the coordinator's own claim: a driver plan refuses every other claim (`wrong_worker`).
     resume_args = argparse.Namespace(repo=root, id=args.id, operation="resume", worker=opencode.WORKER, token=None,
-                                     driven=True)
+                                     driven=True, verify_seconds=verify_timeout)
     deadline = time.monotonic() + args.wait_seconds
     while True:
         # All writes below use the ref observed BEFORE the status read for compare-and-swap.
@@ -233,7 +246,7 @@ def _drive(args, root, lock_fd):
             attempts[-1].update(status="failed", reason="empty_diff", error_hash=driver_adapters.empty_diff_hash(tree))
         elif action in ("verify", "integrate") and driven:
             run.require_readonly_untouched(root, state, observed)  # before any verification
-            receipt = _verify_wave(root, args.id, task, attempts[-1], observed, lock_fd)
+            receipt = _verify_wave(root, args.id, task, attempts[-1], observed, lock_fd, verify_timeout)
             if receipt is not None:
                 resume_args.token = state["claim"]["token"]
                 # Integration only through `run resume --token`: its own host verification and journal write.
@@ -290,7 +303,7 @@ def _drive(args, root, lock_fd):
             continue
         elif action in ("verify", "integrate"):
             # `integrate` here means only that the receipt file says pass: verify again, then integrate on that.
-            receipt = _verify_reply(root, args.id, task, attempts[-1], lock_fd)
+            receipt = _verify_reply(root, args.id, task, attempts[-1], lock_fd, verify_timeout)
             if receipt is not None:
                 resume_args.token = state["claim"]["token"]
                 if run.transition(resume_args, host_receipt=receipt)["next"]["action"] == "verify":
@@ -315,6 +328,9 @@ def drive(args):
 
     if not run.ID.fullmatch(args.id) or not 1 <= args.wait_seconds <= 86400:
         raise LcbError("Invalid run id or wait budget (1..86400 seconds).", EXIT_CLI_ERROR, code="invalid_drive")
+    if not verify_budget.valid_budget(args.verify_seconds):
+        raise LcbError("Invalid verification budget (a positive finite number of seconds).", EXIT_CLI_ERROR,
+                       code="invalid_drive")
     root = repo_root(args.repo)
     # A worktree has one verification receipt. Serialize local drivers across run
     # IDs, including verification. A killed process automatically releases the lock.

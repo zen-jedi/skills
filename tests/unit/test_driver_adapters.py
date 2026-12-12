@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import REPO_ROOT, git_run, init_git_repo
-from lib import build, coordinator, driver_adapters, run
+from lib import build, coordinator, driver_adapters, run, verify_budget
 from lib.git_ops import LcbError
 
 VERIFY = [sys.executable, "-c", "from pathlib import Path; assert Path('value').read_text() == 'one'"]
@@ -348,6 +348,106 @@ def test_a_missing_driver_binary_is_refused_before_anything_is_claimed(tmp_path)
     before = journal(repo)
     assert cli(repo, "run", "drive", "--wait-seconds", "5", rc=3)["code"] == "driver_unavailable"
     assert journal(repo) == before and cli(repo, "run", "status")["run"]["claim"] is None
+
+
+# --- TD-28: the driven verification budget ----------------------------------------------------------------------
+
+
+def test_an_invalid_verify_seconds_budget_is_refused_before_anything_runs(tmp_path):
+    repo = repo_with(tmp_path)
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(driven_plan()))
+    cli(repo, "run", "start", "--plan", path)
+    before = journal(repo)
+    for bad in ("0", "-1", "nan", "inf"):
+        assert cli(repo, "run", "drive", "--wait-seconds", "5", "--verify-seconds", bad, rc=2)["code"] == \
+            "invalid_drive"
+    # A leading minus is argparse's own refusal (`-inf` reads as an option): still exit 2, nothing claimed.
+    assert cli(repo, "run", "drive", "--wait-seconds", "5", "--verify-seconds=-inf", rc=2)["code"] == \
+        "invalid_drive"
+    assert journal(repo) == before and cli(repo, "run", "status")["run"]["claim"] is None
+
+
+def test_the_default_and_validation_of_the_budget_primitive():
+    assert verify_budget.DEFAULT_VERIFY_SECONDS == 900
+    assert verify_budget.valid_budget(verify_budget.DEFAULT_VERIFY_SECONDS) is True
+    for bad in (0, -1, float("nan"), float("inf"), -float("inf"), None, "5", True):
+        assert verify_budget.valid_budget(bad) is False
+        with pytest.raises(ValueError):
+            verify_budget.run_bounded([sys.executable, "-c", "pass"], bad)
+
+
+def test_run_bounded_keeps_a_finite_run_and_cuts_a_wedged_one_in_its_own_group(tmp_path):
+    # A slow-but-finite child runs to completion with its complete output; a wedged one is cut at the budget,
+    # with its plain descendant (which inherited the group) stopped too.
+    code, out, err, hit = verify_budget.run_bounded(
+        [sys.executable, "-c", "import sys, time; time.sleep(0.3); sys.stdout.write('done')"], 10.0)
+    assert (code, out, err, hit) == (0, "done", "", False)
+    marker = tmp_path / "child-ran"
+    grandchild = "import time; open(" + repr(str(marker)) + ", 'w').close(); time.sleep(60)"
+    wedged = (
+        "import subprocess, sys, time\n"
+        "subprocess.Popen([sys.executable, '-c', " + repr(grandchild) + "])\n"
+        "sys.stdout.write('began')\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(60)\n"
+    )
+    started = time.monotonic()
+    code, out, err, hit = verify_budget.run_bounded([sys.executable, "-c", wedged], 1.0)
+    elapsed = time.monotonic() - started
+    assert hit is True and code is None and elapsed < 20
+    assert out == "began" and marker.exists()
+    leaked = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/cmdline", "rb") as fh:
+                cmdline = fh.read()
+        except OSError:
+            continue
+        if b"time.sleep(60)" in cmdline and b"open(" in cmdline:
+            leaked.append(entry)
+    assert leaked == [], "a sleeping verifier descendant outlived the budget"
+
+
+def test_a_driven_verifier_over_budget_blocks_the_attempt_and_releases_the_lock(tmp_path, monkeypatch):
+    """The wave verifier sleeps past `--verify-seconds`: the attempt is blocked as `verification_timeout` (not
+    `verification_failed`, no error identity, nothing integrated), the drive returns in bounded time, and the
+    coordinator lock is free for a second driver."""
+    repo = repo_with(tmp_path)
+    bins = fake_worker(
+        tmp_path,
+        "from pathlib import Path\n"
+        "sys.stdin.read()\n"
+        "Path('value').write_text('one')\n"
+        "subprocess.run(['git', 'add', '-A'], check=True)\n"
+        "subprocess.run(['git', 'commit', '-qm', 'w\\n\\nLCB-Wave: ' + os.environ['LCB_WAVE_TOKEN']], check=True)\n",
+    )
+    sleeping = [sys.executable, "-c", "import time; time.sleep(120)"]
+    plan = driven_plan()
+    plan["tasks"][0]["verify"] = sleeping
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(plan))
+    cli(repo, "run", "start", "--plan", path)
+    env = {**os.environ, "PATH": f"{bins}:{os.environ['PATH']}"}
+    started = time.monotonic()
+    out = cli(repo, "run", "drive", "--wait-seconds", "30", "--verify-seconds", "2", rc=4, env=env)
+    assert time.monotonic() - started < 60, "the drive returned in bounded time"
+    assert out["reason"] == "verification_timeout", out
+    attempt = out["run"]["claim"]["attempts"][-1]
+    assert attempt["status"] == "blocked" and attempt["reason"] == "verification_timeout", attempt
+    verification = attempt["verification"]
+    assert verification["timed_out"] is True and verification["passed"] is False, verification
+    assert verification["cmd"] == sleeping and verification["exit_code"] is None, verification
+    assert "error_hash" not in attempt, "a timeout is not a failure identity"
+    assert out["run"]["completed"] == {} and out["run"]["integrated_sha"] == out["run"]["base_sha"], out
+    # The lock is free again: a second driver on the same run acquires it (past `coordinator_busy`), and the
+    # run still shows the blocked attempt and nothing integrated: the sleeping verifier proved nothing.
+    second = cli(repo, "run", "drive", "--wait-seconds", "5", "--verify-seconds", "2", rc=4, env=env)
+    assert second.get("code") != "coordinator_busy", second
+    status = cli(repo, "run", "status", rc=4)
+    assert status["run"]["completed"] == {}, "the sleeping verifier never proved anything"
 
 
 # --- stall rule -------------------------------------------------------------------------------------------------
@@ -891,7 +991,7 @@ def test_a_driven_wave_whose_head_moves_after_a_passing_verification_names_the_m
     )
     monkeypatch.setenv("PATH", f"{bins}:{os.environ['PATH']}")
 
-    def stale_receipt(root, run_id, task, attempt, head, lock_fd):
+    def stale_receipt(root, run_id, task, attempt, head, lock_fd, verify_timeout=None):
         parent = git_run(root, "rev-parse", "HEAD~1").stdout.strip()  # where HEAD was before the wave
         tree = git_run(root, "rev-parse", f"{parent}^{{tree}}").stdout.strip()
         return {"cmd": task["verify"], "passed": True, "exit_code": 0, "tests_executed": 1,
@@ -900,7 +1000,8 @@ def test_a_driven_wave_whose_head_moves_after_a_passing_verification_names_the_m
 
     monkeypatch.setattr(coordinator, "_verify_wave", stale_receipt)
     with pytest.raises(LcbError) as exc:
-        coordinator.drive(SimpleNamespace(repo=str(repo), id="default", wait_seconds=60))
+        coordinator.drive(SimpleNamespace(repo=str(repo), id="default", wait_seconds=60,
+                                          verify_seconds=verify_budget.DEFAULT_VERIFY_SECONDS))
     err = exc.value
     assert (err.code, err.exit_code) == ("host_verification_failed", 3), err
     assert "it passed" in str(err) and "did not pass" not in str(err), str(err)

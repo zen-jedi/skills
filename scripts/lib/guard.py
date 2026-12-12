@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import host_verify
+from . import host_verify, verify_budget
 from .approval import approved_targets, request_for_id, scope_request_id, verify_approval
 from .ci_guard import (
     _PYTEST_ENV_OVERRIDES,
@@ -662,13 +662,16 @@ def _handle_scope_release(args: argparse.Namespace) -> int:
 
 def run_verification(
     root: Path, cmd_list: list[str], *, reply: str | None = None, allow_tree_mutation: bool = False,
-    isolated: bool = False,
+    isolated: bool = False, verify_timeout: float | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Run `cmd_list` as `verify` does and return its receipt and whether it is an empty oracle; write nothing.
 
     `isolated` is `run resume`'s own verification (P8.U2, `host_verify`): the run is in its namespace and pytest
     writes its JUnit report into a file with no name; lcb's own `review check` is re-read and then replayed
-    privately in a namespace (`host_verify.replay_review_check`, P10.U6 — re-read, never trusted alone)."""
+    privately in a namespace (`host_verify.replay_review_check`, P10.U6 — re-read, never trusted alone).
+    `verify_timeout` (TD-28) is the explicit positive finite budget of a driven verification: the command runs
+    through `verify_budget.run_bounded`, is stopped and reaped at the deadline and reports a typed `timed_out`
+    receipt that can never pass. None (the default) keeps the manual `verify` command's unbounded run."""
     # The policy comes from git: the active scope's base_ref, else HEAD (unreadable scope -> HEAD).
     active_scope = read_active_scope(root)
     ref = policy_ref(active_scope or None)
@@ -714,25 +717,55 @@ def run_verification(
         launch: dict[str, Any] = {"env": run_env, "input": reply}
         if isolated:
             run_argv, launch, replay = host_verify.prepare_isolated(root, cmd_list, run_argv, run_env, reply, report)
-        try:
-            proc = host_verify.replay_review_check(root, replay) if replay is not None else subprocess.run(
+        if verify_timeout is not None and replay is None:
+            # TD-28: a driven verification holds the coordinator lock, so it gets its own finite budget. The
+            # replay path (lcb's own `review check`) is bound by `findings`' own timeout in its namespace.
+            launch_env = launch.get("env")
+            code, out, err, hit = verify_budget.run_bounded(
                 run_argv,
-                cwd=str(root),
-                shell=False,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-                **launch,
+                verify_timeout,
+                cwd=root,
+                input_bytes=None if reply is None else reply.encode("utf-8"),
+                pass_fds=tuple(launch.get("pass_fds", ())),
+                env=launch_env,
+                preexec_fn=launch.get("preexec_fn"),
             )
-        except FileNotFoundError as exc:
-            raise LcbError(
-                f"Verification executable not found: {cmd_list[0]}",
-                EXIT_MISSING_BINARY,
-                code="missing_binary",
-                details={"executable": cmd_list[0], "cmd": cmd_list},
-            ) from exc
+            if hit:
+                proc = verify_budget.timeout_receipt(cmd_list, out + err, verify_timeout)
+            else:
+                proc = subprocess.CompletedProcess(run_argv, code if code is not None else -1, out, err)
+        else:
+            try:
+                proc = host_verify.replay_review_check(root, replay) if replay is not None else subprocess.run(
+                    run_argv,
+                    cwd=str(root),
+                    shell=False,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                    **launch,
+                )
+            except FileNotFoundError as exc:
+                raise LcbError(
+                    f"Verification executable not found: {cmd_list[0]}",
+                    EXIT_MISSING_BINARY,
+                    code="missing_binary",
+                    details={"executable": cmd_list[0], "cmd": cmd_list},
+                ) from exc
+        if isinstance(proc, dict):
+            # TD-28: the driven verifier hit its budget; its receipt can never pass or count as an empty oracle.
+            receipt = proc
+            receipt.update(
+                receipt_id=secrets.token_hex(16),
+                tree_hash=pre_tree_hash, pre_tree_hash=pre_tree_hash, post_tree_hash=pre_tree_hash,
+                head_sha=current_head, cwd=str(root), started_at=started_at,
+                finished_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                duration_ms=round((time.monotonic() - t0) * 1000.0, 3),
+                allow_tree_mutation=allow_tree_mutation, env_removed=env_removed,
+            )
+            return receipt, False
         if report is not None:
             try:
                 tests_executed = executed_tests(report)
