@@ -1,0 +1,39 @@
+name: F12 browser qualification
+
+# Ordinary CI (runs on pull_request and pushes to main, like ci.yml): the real product
+# browser-static-v1 route against the runner's packaged official Chrome, inside the
+# observer's own bwrap namespace with the engine's sandbox enabled.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    # ubuntu-22.04: the stock image does not restrict unprivileged user namespaces
+    # (an Ubuntu 23.10+ AppArmor change), so Chrome's own process sandbox works under
+    # bwrap --unshare-all with no --no-sandbox and no host security change.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      # Provision the stock tools before any capability check (no fake PASS on unavailable).
+      - name: Install the stock runtime tools
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends bubblewrap
+
+      - name: Fail closed without user namespaces
+        run: |
+          if ! bwrap --unshare-all --ro-bind / / /bin/true; then
+            echo "::error::runner cannot create bwrap --unshare-all namespaces; qualification cannot run"
+            exit 1
+          fi
+
+      - name: Qualify browser-static-v1 on the real pinned engine
+        run: python3 scripts/ci/f12_browser_gh.py
