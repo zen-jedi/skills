@@ -1079,6 +1079,147 @@ def test_browser_driver_devtools_adapter_reads_the_dom(tmp_path: Path) -> None:
         engine.close()
 
 
+def test_browser_driver_http_reads_content_length_from_a_keepalive_server(tmp_path: Path) -> None:
+    """Regression: the DevTools endpoint answers 200 with Content-Length and keeps the socket open.
+    The read must return the complete body without waiting for EOF (which never comes)."""
+    import http.server
+    import threading
+
+    body = json.dumps([{"type": "page", "webSocketDebuggerUrl": "ws://127.0.0.1:1/devtools/page/1"}]).encode()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            # Chrome's DevTools endpoint answers and keeps the socket open even after
+            # `Connection: close`; mirror that by refusing to honor the request's close.
+            self.close_connection = False
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    try:
+        port = server.server_address[1]
+        module = _adapter(tmp_path)
+        start = time.monotonic()
+        status, got = module._http("/json/list", port, 5)
+        assert time.monotonic() - start < 4.5, "the read waited for an EOF that never comes"
+        assert status == 200
+        assert json.loads(got)[0]["type"] == "page"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_browser_driver_http_reads_chunked_from_a_keepalive_server(tmp_path: Path) -> None:
+    """Regression: the same read against a chunked-framed keep-alive answer."""
+    import http.server
+    import threading
+
+    body = json.dumps([{"type": "page", "webSocketDebuggerUrl": "ws://127.0.0.1:1/devtools/page/1"}]).encode()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        close_connection = False
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for start in range(0, len(body), 16):
+                chunk = body[start:start + 16]
+                self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    try:
+        port = server.server_address[1]
+        module = _adapter(tmp_path)
+        start = time.monotonic()
+        status, got = module._http("/json/list", port, 5)
+        assert time.monotonic() - start < 4.5, "the read waited for an EOF that never comes"
+        assert status == 200
+        assert json.loads(got)[0]["type"] == "page"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_browser_driver_http_classifies_a_malformed_keepalive_response_as_refused(tmp_path: Path) -> None:
+    """A server that answers garbage keeps its connection open too; the read must fail as an OSError
+    (the render loop's existing refusal classification), never hang and never return a partial body."""
+    import http.server
+    import threading
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.wfile.write(b"NOT-HTTP GARBAGE\r\nContent-Length: 5\r\n\r\nhello")  # malformed status line
+            # and no EOF: the socket stays open
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    try:
+        port = server.server_address[1]
+        module = _adapter(tmp_path)
+        with pytest.raises(OSError):
+            module._http("/json/list", port, 5)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_browser_driver_http_classifies_a_bad_chunked_framing_as_refused(tmp_path: Path) -> None:
+    """Chunked framing that lies about its length is an OSError, not a silently truncated body."""
+    import http.server
+    import threading
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"64\r\n")  # declares far more than it ever sends
+            self.wfile.write(b"{\"type\": \"page\"}")  # and keeps the connection open (no terminator)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    try:
+        port = server.server_address[1]
+        module = _adapter(tmp_path)
+        with pytest.raises(OSError):
+            module._http("/json/list", port, 5)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_browser_driver_devtools_adapter_sees_a_changed_dom(tmp_path: Path) -> None:
     """The same adapter against a changed fixture: title, selector values and digest all move."""
     module = _adapter(tmp_path)

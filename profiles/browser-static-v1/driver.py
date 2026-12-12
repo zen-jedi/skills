@@ -31,6 +31,7 @@ identity check fails.
 """
 import base64
 import hashlib
+import http.client
 import json
 import os
 import signal
@@ -110,20 +111,44 @@ def _frame(ws, text):
 
 
 def _http(path, port, seconds):
-    """One minimal HTTP/1.1 GET on the loopback interface (the DevTools endpoints and the page server)."""
-    with socket.create_connection(("127.0.0.1", port), timeout=seconds) as sock:
+    """One HTTP/1.1 GET on the loopback interface, framed per RFC 9112 with the standard library.
+
+    The engine's DevTools endpoint answers with Content-Length or chunked framing and then keeps
+    the connection open (it does not honor `Connection: close`), so waiting for EOF would drop an
+    already-received body and time out every poll. http.client reads exactly the message the
+    response headers declare and returns as soon as it is complete; the existing bounded time and
+    size limits still apply (the socket timeout stays `seconds`, and a body longer than READ_LIMIT
+    is refused instead of buffered). `Connection: close` is still sent so a compliant server may
+    close, but nothing depends on it.
+    """
+    sock = socket.create_connection(("127.0.0.1", port), timeout=seconds)
+    try:
         sock.settimeout(seconds)
-        request = f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode()
-        sock.sendall(request)
-        raw = bytearray()
-        while len(raw) < READ_LIMIT:
-            chunk = sock.recv(min(16384, READ_LIMIT - len(raw)))
-            if not chunk:
-                break
-            raw.extend(chunk)
-    head, _, body = bytes(raw).partition(b"\r\n\r\n")
-    status = int(head.split(b" ")[1]) if b" " in head else 0
-    return status, body
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=seconds)
+        try:
+            conn.sock = sock
+            conn.request("GET", path, headers={"Host": "127.0.0.1", "Connection": "close"})
+            try:
+                response = conn.getresponse()
+                if response.length is not None and response.length > READ_LIMIT:
+                    raise OSError("http response too long")
+                body = response.read(READ_LIMIT + 1)
+                if len(body) > READ_LIMIT or response.read(1):
+                    raise OSError("http response too long")
+            except http.client.HTTPException as exc:
+                # Malformed status line or framing: the caller treats this like any refused poll.
+                raise OSError(f"malformed http response: {exc}") from exc
+            return response.status, body
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 def _upgrade(ws, port, path, key):
