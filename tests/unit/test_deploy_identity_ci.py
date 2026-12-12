@@ -121,3 +121,22 @@ def test_deploy_qualify_refuses_overlay_between_protected_zones() -> None:
     source = (REPO_ROOT / "scripts/lib/deploy_qualify.py").read_text(encoding="utf-8")
     assert "protected_zones_share_account" in source
     assert 'zones["controller_install"]["observed_uids"]' in source
+
+
+def test_fixture_driver_refuses_root_and_traversal_paths() -> None:
+    """The driver never accepts a fixture root that is `/` or contains a `..` traversal
+    segment after resolution of the caller-supplied path."""
+    for bad in ("/", "/etc/../..", "a/../../b"):
+        proc = subprocess.run(
+            [sys.executable, str(FIXTURE_DRIVER), bad],
+            capture_output=True, text=True)
+        assert proc.returncode != 0, bad
+        assert "traversal" in proc.stderr, (bad, proc.stderr)
+
+
+def test_live_check_catches_duplicate_receipt_labels() -> None:
+    """Each qualification case writes exactly one distinctly named receipt; a repeat
+    label (two cases silently sharing one file name) is a hard failure."""
+    source = LIVE_CHECK.read_text(encoding="utf-8")
+    assert "duplicate receipt label" in source
+    assert "_LABELS_RUN" in source

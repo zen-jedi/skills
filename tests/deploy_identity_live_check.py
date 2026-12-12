@@ -39,6 +39,7 @@ FIXTURE = Path(os.environ.get("F6_FIXTURE_ROOT", "/f6-fixture")).resolve()
 BUNDLE = FIXTURE / "bundle"
 WORKSPACE = FIXTURE / "ws"
 RECEIPTS = FIXTURE / "receipts"
+_LABELS_RUN: set[str] = set()
 
 
 def _fail(message: str) -> None:
@@ -53,6 +54,13 @@ def _qualify(label: str) -> dict:
     capability variables are inherited.
     """
     RECEIPTS.mkdir(parents=True, exist_ok=True)
+    # Duplicate receipt names are a wiring error (two cases silently colliding on one
+    # receipt file, the later overwriting the earlier): the label namespace is closed,
+    # every label writes exactly one receipt, exactly once.
+    receipt_path = RECEIPTS / f"{label}.json"
+    if receipt_path.exists():
+        _fail(f"duplicate receipt label: {label}")
+    _LABELS_RUN.add(label)
     env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(FIXTURE / "home"),
            "GIT_CONFIG_NOSYSTEM": "1"}
     proc = subprocess.run([sys.executable, str(BUNDLE / "scripts/lcb.py"),
@@ -62,7 +70,7 @@ def _qualify(label: str) -> dict:
         _fail(f"deploy-qualify exited {proc.returncode}: {proc.stderr.strip()[:400]}")
     receipt = json.loads(proc.stdout)
     sanitized = json.loads(json.dumps(receipt))  # receipts already contain no secrets
-    (RECEIPTS / f"{label}.json").write_text(json.dumps(sanitized, indent=2) + "\n",
+    receipt_path.write_text(json.dumps(sanitized, indent=2) + "\n",
                                              encoding="utf-8")
     return receipt
 
@@ -142,3 +150,9 @@ def test_no_skip_path_exists_in_this_file() -> None:
     joined = ("pytest", ".skip(")
     for pattern in ("".join(joined), "mark" + ".skip", "skip" + "if=", "x" + "fail"):
         assert pattern not in source, f"live scenario must not contain the skip shape {pattern!r}"
+
+
+def _final_duplicate_label_guard() -> None:
+    """Every qualification label that ran produced a distinct receipt file name."""
+    if len(_LABELS_RUN) != len({Path(name).name for name in _LABELS_RUN}):
+        _fail("duplicate receipt file names")

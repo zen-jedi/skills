@@ -159,7 +159,16 @@ def main() -> int:
     parser.add_argument("--wrong-pins", action="store_true",
                         help="the fixture is provisioned; commit a known-wrong pin digest")
     args = parser.parse_args()
-    root = args.root.resolve()
+    raw_root = Path(args.root)
+    # Refuse root and any traversal-shaped caller path (raw `..` segments, or a
+    # resolved root that escapes above the filesystem root) before any provisioning.
+    if raw_root == Path("/") or ".." in raw_root.parts:
+        raise SystemExit("fixture root must be a dedicated disposable directory, "
+                         "never a traversal target")
+    root = raw_root.resolve()
+    if root == Path("/"):
+        raise SystemExit("fixture root must be a dedicated disposable directory, "
+                         "never a traversal target")
     if args.wrong_pins:
         print(commit_wrong_pins(root))
         return 0
