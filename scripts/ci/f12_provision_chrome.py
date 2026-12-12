@@ -15,11 +15,14 @@ The flow is small and transparent, every step with real inputs and exit checks:
 
 1. one temporary directory holds a dedicated sources.list naming only the
    official `https://dl.google.com/linux/chrome/deb/ stable main` repository,
-   `signed-by` a private keyring holding exactly Google's current primary
-   `EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796`, exported from the official
-   HTTPS `https://dl.google.com/linux/linux_signing_key.pub` material by exact
-   full-fingerprint match (no preinstalled system keyring is required or
-   trusted); this is not added to any system source list — apt is pointed at the private file with
+   `signed-by` a private keyring holding exactly one key: Google's current
+   primary `EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796`, exported from the
+   official HTTPS `https://dl.google.com/linux/linux_signing_key.pub` material
+   by exact full-fingerprint match (no preinstalled system keyring is required
+   or trusted); the keyring is the only verification authority, so apt's
+   canonical `signed-by` check accepts the pinned primary and any subkey it
+   certifies and nothing else; this is not added to any system source list —
+   apt is pointed at the private file with
    `Dir::Etc::sourcelist`, empty sourceparts (`Dir::Etc::sourceparts=-`),
    private lists and cache (`Dir::State::lists`, `Dir::Cache`) and a scratch
    status file (`Dir::State::status=/dev/null`), so no system repo
@@ -43,8 +46,8 @@ The flow is small and transparent, every step with real inputs and exit checks:
    its streamed SHA-256 must equal the package member digest with the recorded
    dpkg version equal to the package version; any difference is rejected.
 
-No apt purge, no cache clean, no chmod into trust, no self-computed hash as the
-only evidence, no reliance on global apt policy. Scope: `GITHUB_ACTIONS ==
+No chmod into trust, no self-computed hash as the only evidence, no reliance
+on global apt policy. Scope: `GITHUB_ACTIONS ==
 "true"` only (a disposable hosted job); anywhere else it refuses with
 `engine_provisioning_refused`. A prequalified guest engine never reaches this
 script at all — the qualification helper calls it only when the stock engine
@@ -140,6 +143,16 @@ def export_verified_primary_key(work: Path) -> Path:
     return keyring
 
 
+def _sources_entry(keyring: Path) -> str:
+    """The dedicated sources.list entry: only the official repository, verified
+    only by the one-primary private keyring (its path alone; no fingerprint
+    selector). Since the keyring holds exactly the verified pinned primary,
+    apt's canonical signed-by check accepts that primary and any package-signing
+    subkey it certifies — and no other key at all."""
+    return (f'deb [arch={ARCHITECTURE} signed-by="{keyring}"] '
+            f"{GOOGLE_REPO_URL} {GOOGLE_SUITE} {GOOGLE_COMPONENT}\n")
+
+
 def _private_apt(work: Path, lists: Path, *argv: str) -> subprocess.CompletedProcess:
     """apt-get with exactly the dedicated sources.list, empty sourceparts, private
     lists and cache, and a scratch status file, run with the working directory set
@@ -160,12 +173,7 @@ def download_authenticated_package(work: Path) -> tuple[Path, dict[str, str]]:
     keyring = export_verified_primary_key(work)
     lists = work / "lists"
     lists.mkdir()
-    # signed-by selects the exact pinned primary by full fingerprint (with the
-    # trailing "!" disabling subkey acceptance), so only Google's current primary
-    # can verify this isolated repository.
-    entry = (f'deb [arch={ARCHITECTURE} signed-by="{keyring} {GOOGLE_PRIMARY_FINGERPRINT}!"] '
-             f"{GOOGLE_REPO_URL} {GOOGLE_SUITE} {GOOGLE_COMPONENT}\n")
-    (work / "sources.list").write_text(entry)
+    (work / "sources.list").write_text(_sources_entry(keyring))
     if _private_apt(work, lists, "update").returncode != 0:
         raise fail("apt-get update failed against the official signed dl.google.com repository; "
                    "refusing any unauthenticated download")

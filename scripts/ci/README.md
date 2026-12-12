@@ -48,8 +48,11 @@ directory it writes a dedicated sources.list naming only the official HTTPS
 current Google primary `EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796`: the helper fetches Google's
 official HTTPS `https://dl.google.com/linux/linux_signing_key.pub` material, imports it into a
 scratch GPG home and exports only the single key whose full fingerprint equals the pinned
-primary — no unspecified preinstalled system keyring is required or trusted, and a fetch or
-fingerprint mismatch fails closed (this is not an entry added to any system source list).
+primary into the keyring that `signed-by` names — no fingerprint selector and no unspecified
+preinstalled system keyring is required or trusted, so the one-primary keyring itself is the
+whole verification authority (apt's canonical signed-by check then accepts the pinned primary
+and any package-signing subkey it certifies, nothing else), and a fetch or fingerprint mismatch
+fails closed (this is not an entry added to any system source list).
 With exactly that list, empty sourceparts (`Dir::Etc::sourceparts=-`), private lists and cache
 and a scratch status file, the unprivileged `apt-get update` and
 `apt-get download google-chrome-stable` run against the official repository alone, the download
@@ -62,11 +65,11 @@ result, and `dpkg-deb` must report the exact package name, architecture and vers
 tarfile (stream mode, bounded memory) into SHA-256 — the digest of the authenticated package's
 own engine bytes — before any installation. `sudo -n dpkg --install <absolute .deb>` installs
 exactly that named file (dpkg always reinstalls the named file even at the same version; the
-runner already has Chrome's stock dependencies, and nothing is purged or cache-cleaned). The
+runner already has Chrome's stock dependencies). The
 installed engine is then checked unprivileged — regular root-owned 0755 file with trusted
 ancestors, its streamed SHA-256 exactly equal to the package member digest, and the recorded dpkg
 version equal to the package's — and any difference is rejected: no chmod-into-trust, no relying
-on a self-computed hash alone or on global apt policy, and no bulk purge. On any other host the
+on a self-computed hash alone or on global apt policy. On any other host the
 helper refuses with a typed `engine_provisioning_refused` error: the installation never happens
 on a workstation, no direct unauthenticated installer is downloaded, and the Chrome sandbox is
 never disabled. A supplied prequalified guest never reaches provisioning at all: the

@@ -58,9 +58,10 @@ jobs:
       # Chrome with a writable mode (untrusted bytes). The helper downloads one fresh
       # authenticated google-chrome-stable .deb through a temporary private apt source list
       # naming only the official signed dl.google.com repository (empty sourceparts, private
-      # lists/cache/status, no system repo change; the signed-by keyring is the verified
-      # current Google primary exported from the official HTTPS linux_signing_key.pub), then
-      # reinstalls that exact file with
+      # lists/cache/status, no system repo change; the signed-by keyring is a private keyring
+      # holding exactly the verified current Google primary exported from the official HTTPS
+      # linux_signing_key.pub, so the pinned primary and the subkeys it certifies — nothing
+      # else — may verify the repository), then reinstalls that exact file with
       # sudo -n dpkg --install and verifies the installed engine bytes against the package's
       # own engine member digest.
       - name: Provision a fresh authenticated official Chrome package

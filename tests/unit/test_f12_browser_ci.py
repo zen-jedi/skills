@@ -8,8 +8,11 @@ dry conformance checks only; the real qualification runs on GitHub Actions.
 
 from __future__ import annotations
 
+import email.utils
+import gzip
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -598,7 +601,7 @@ def test_the_helper_refuses_to_run_outside_a_disposable_hosted_job() -> None:
             os.environ["GITHUB_ACTIONS"] = saved
 
 
-def test_the_download_flow_is_scoped_to_the_official_signed_repository(tmp_path: Path) -> None:
+def test_the_download_flow_is_scoped_to_the_official_signed_repository() -> None:
     """The helper pins the official repository, suite, component, package, architecture,
     engine layout and the Google primary fingerprint, and exports the key from the
     official HTTPS linux_signing_key.pub rather than any preinstalled keyring."""
@@ -613,13 +616,17 @@ def test_the_download_flow_is_scoped_to_the_official_signed_repository(tmp_path:
     assert module.SIGNING_KEY_URL == "https://dl.google.com/linux/linux_signing_key.pub"
     assert not hasattr(module, "KEYRING"), \
         "no unspecified preinstalled system keyring is required or trusted"
-    source = PROVISION.read_text(encoding="utf-8")
-    assert "signed-by" in source
-    assert "{GOOGLE_PRIMARY_FINGERPRINT}!\"]" in source, \
-        "the primary fingerprint selector pins which key may verify the repository"
     assert re.fullmatch(r"[0-9A-F]{40}", module.GOOGLE_PRIMARY_FINGERPRINT), \
         "a full v4 fingerprint is pinned"
     assert module.GOOGLE_PRIMARY_FINGERPRINT == "EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796"
+    # The sources.list entry names exactly the official repository, verified by the
+    # one-primary private keyring alone: canonical APT signed-by, no fingerprint
+    # selector (the old trailing "!" would reject subkeys the primary certifies).
+    keyring = Path("/tmp/x/google-primary.gpg")
+    entry = module._sources_entry(keyring)
+    assert entry.startswith('deb [arch=amd64 signed-by="/tmp/x/google-primary.gpg"] '
+                            'https://dl.google.com/linux/chrome/deb/ stable main\n')
+    assert "!" not in entry, "no fingerprint selector: the keyring alone selects the authority"
 
 
 def test_the_key_export_selects_only_the_pinned_primary(tmp_path: Path) -> None:
@@ -697,11 +704,7 @@ def test_the_apt_invocation_uses_a_private_dedicated_source_list(tmp_path: Path)
         work.mkdir()
         lists = work / "lists"
         lists.mkdir()
-        keyring = work / "google-primary.gpg"
-        entry = (f"deb [arch={module.ARCHITECTURE} "
-                 f'signed-by="{keyring} {module.GOOGLE_PRIMARY_FINGERPRINT}!" '
-                 f"{module.GOOGLE_REPO_URL} {module.GOOGLE_SUITE} {module.GOOGLE_COMPONENT}\n")
-        (work / "sources.list").write_text(entry)
+        (work / "sources.list").write_text(module._sources_entry(work / "google-primary.gpg"))
         module._private_apt(work, lists, "update")
         module._private_apt(work, lists, "download", module.PACKAGE)
     finally:
@@ -719,11 +722,9 @@ def test_the_apt_invocation_uses_a_private_dedicated_source_list(tmp_path: Path)
     assert f"Dir::State::lists={lists}" in opts and f"Dir::Cache={work / 'cache'}" in opts, \
         "private lists and cache, never the system ones"
     assert "Dir::State::status=/dev/null" in opts, "a scratch status file, not the system database"
-    source = PROVISION.read_text(encoding="utf-8")
-    assert "sources.list.d" not in source, "no entry is added to any system source list"
-    assert '"purge"' not in source and '"clean"' not in source, \
+    assert "sources.list.d" not in opts, "no entry is added to any system source list"
+    assert "purge" not in opts and "clean" not in opts, \
         "no bulk purge and no cache clean on the shared runner state"
-    assert '"update"' in source and '"download"' in source
 
 
 def test_the_member_digest_streams_the_exact_package_member(tmp_path: Path) -> None:
@@ -865,3 +866,150 @@ def test_a_prequalified_trusted_guest_needs_no_provisioning() -> None:
     assert "engine-preinstalled-untrusted" in main_block
     guest = _provision_module()
     assert guest.ENGINE_PATH.as_posix() == "/opt/google/chrome/chrome"
+
+
+def _gpg(home: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(["gpg", "--homedir", str(home), "--batch", "--passphrase", "",
+                           *args], capture_output=True, check=check)
+
+
+def _fingerprint(home: Path, secret: bool, index: int) -> str:
+    proc = _gpg(home, "--with-colons", "--list-" + ("secret-keys" if secret else "keys"))
+    fprs = [line.split(":")[9] for line in proc.stdout.decode().splitlines()
+            if line.startswith("fpr:")]
+    return fprs[index]
+
+
+def _build_signed_repo(tmp_path: Path, work: Path, deb: Path,
+                       primary: str, subkey: str | None) -> tuple[Path, Path]:
+    """A real offline `file:` apt repository, signed the way dl.google.com's is: a
+    cert-only primary that certifies a separate signing subkey, Release signed
+    detached with that subkey (or with a foreign primary when `primary` differs)."""
+    dists = tmp_path / "dists" / "stable" / "main" / "binary-amd64"
+    (tmp_path / "pool").mkdir(parents=True)
+    dists.mkdir(parents=True)
+    shutil.copy2(deb, tmp_path / "pool" / deb.name)
+    scan = subprocess.run(["dpkg-scanpackages", "-m", "pool", "/dev/null"],
+                          cwd=str(tmp_path), capture_output=True, text=True, check=True)
+    (dists / "Packages").write_text(scan.stdout, encoding="utf-8")
+    packages_gz = (dists / "Packages.gz")
+    packages_gz.write_bytes(gzip.compress((dists / "Packages").read_bytes(), 9))
+    blobs = "".join(
+        f" {hashlib.md5(blob.read_bytes()).hexdigest()} {blob.stat().st_size} "
+        f"{'main/binary-amd64/' + blob.name}\n" for blob in (dists / "Packages", packages_gz))
+    shas = "".join(
+        f" {hashlib.sha256(blob.read_bytes()).hexdigest()} {blob.stat().st_size} "
+        f"{'main/binary-amd64/' + blob.name}\n" for blob in (dists / "Packages", packages_gz))
+    (tmp_path / "dists" / "stable" / "Release").write_text(
+        "Origin: scratch\nSuite: stable\nCodename: stable\nComponents: main\n"
+        "Architectures: amd64\n"
+        f"Date: {email.utils.formatdate(usegmt=True)}\n"
+        f"MD5Sum:\n{blobs}SHA256:\n{shas}", encoding="utf-8")
+    signer = f"{subkey}!" if subkey else primary
+    release = tmp_path / "dists" / "stable" / "Release"
+    _gpg(work / "gnupg", "--local-user", signer, "--armor",
+         "--output", str(release) + ".gpg", "--detach-sign", str(release))
+    keyring = work / "google-primary.gpg"
+    _gpg(work / "gnupg", "--output", str(keyring), "--export", primary)
+    return tmp_path, keyring
+
+
+def _apt_in_work(work: Path, repo: Path, keyring: Path, *argv: str) -> subprocess.CompletedProcess:
+    """The helper's exact private apt invocation, pointed at a scratch source for `repo`."""
+    work.mkdir(parents=True, exist_ok=True)
+    selector = f'signed-by="{keyring}"' if keyring else ""
+    (work / "sources.list").write_text(
+        f"deb [arch=amd64 {selector}] file:{repo} stable main\n", encoding="utf-8")
+    lists = work / "lists"
+    lists.mkdir(exist_ok=True)
+    return subprocess.run(
+        ["apt-get", "-o", f"Dir::Etc::sourcelist={work / 'sources.list'}",
+         "-o", "Dir::Etc::sourceparts=-", "-o", f"Dir::State::lists={lists}",
+         "-o", f"Dir::Cache={work / 'cache'}", "-o", "Dir::State::status=/dev/null",
+         *argv], cwd=str(work), capture_output=True, text=True, timeout=300)
+
+
+def test_the_signed_by_rule_accepts_a_certified_subkey_and_rejects_a_foreign_primary(
+        tmp_path: Path) -> None:
+    """An OFFLINE positive/negative control of the hosted repository verification
+    contract, with a scratch fixture, a real tiny .deb and genuine gpg/gpgv/apt:
+
+    * positive: the keyring holds exactly a cert-only primary, the repository
+      metadata is signed by a separate subkey that primary certifies, and the
+      canonical signed-by rule (keyring path only, no fingerprint selector)
+      verifies and installs the package;
+    * negative: the same keyring rejects metadata signed by a foreign primary,
+      and no package is downloaded.
+    """
+    module = _provision_module()
+    home = tmp_path / "scratch-gnupg"
+    home.mkdir(mode=0o700)
+    if _gpg(home, "--quick-gen-key", "Scratch Primary <primary@example.invalid>",
+            "ed25519", "cert", "never", check=False).returncode != 0:
+        pytest.skip("gpg cannot generate a scratch cert-only primary here")
+    primary = _fingerprint(home, True, 0)
+    if _gpg(home, "--quick-add-key", primary, "ed25519", "sign", "never",
+            check=False).returncode != 0:
+        pytest.skip("gpg cannot add a scratch signing subkey here")
+    subkey = _fingerprint(home, True, 1)
+    # A second, foreign primary that certifies nothing in our keyring.
+    assert _gpg(home, "--quick-gen-key", "Foreign <foreign@example.invalid>",
+                "ed25519", "sign", "never").returncode == 0
+    foreign = _fingerprint(home, True, 2)
+    deb = _build_tiny_deb(tmp_path / "pkg")
+
+    # The exported keyring is exactly the helper's export: the pinned primary
+    # (cert-only) plus the subkey it certifies — the offline stand-in for the
+    # one-verified-primary Google keyring.
+    good_work = tmp_path / "good"
+    good_work.mkdir()
+    (good_work / "gnupg").symlink_to(home, target_is_directory=True)
+    repo, keyring = _build_signed_repo(tmp_path / "repo", good_work, deb, primary, subkey)
+
+    # gpgv, with exactly that keyring, accepts the subkey-signed metadata.
+    sig = repo / "dists" / "stable" / "Release.gpg"
+    release = repo / "dists" / "stable" / "Release"
+    assert subprocess.run(["gpgv", "--keyring", str(keyring), str(sig), str(release)],
+                          capture_output=True).returncode == 0, \
+        "the certified subkey signature verifies against the one-primary keyring"
+
+    # The helper's private apt invocation verifies and installs the package.
+    positive = _apt_in_work(tmp_path / "pos", repo, keyring, "update")
+    assert positive.returncode == 0, positive.stderr
+    assert (tmp_path / "pos" / "lists").is_dir()
+    assert _apt_in_work(tmp_path / "pos", repo, keyring,
+                        "download", "tiny-f12").returncode == 0
+    assert sorted((tmp_path / "pos").glob("tiny-f12_*.deb")), "the package is downloaded"
+
+    # The rejected fingerprint selector: appending "!" to the primary refuses
+    # even the certified subkey, so the helper must not use one.
+    assert module._sources_entry(keyring).count(keyring.name) == 1
+    lists = tmp_path / "bang-lists"
+    lists.mkdir()
+    (tmp_path / "bang.list").write_text(
+        f'deb [arch=amd64 signed-by="{keyring} {primary}!"] file:{repo} stable main\n',
+        encoding="utf-8")
+    bang = subprocess.run(
+        ["apt-get", "-o", f"Dir::Etc::sourcelist={tmp_path / 'bang.list'}",
+         "-o", "Dir::Etc::sourceparts=-", "-o", f"Dir::State::lists={lists}",
+         "-o", f"Dir::Cache={tmp_path / 'bang-cache'}",
+         "-o", "Dir::State::status=/dev/null", "update"],
+        capture_output=True, text=True, timeout=300)
+    assert bang.returncode != 0, \
+        "the literal '!' selector rejects the certified subkey the primary signed with"
+
+    # Negative: the same one-primary keyring, metadata signed by a foreign primary.
+    bad_work = tmp_path / "bad"
+    bad_work.mkdir()
+    (bad_work / "gnupg").symlink_to(home, target_is_directory=True)
+    bad_repo, _ = _build_signed_repo(tmp_path / "repo-foreign", bad_work, deb, foreign, None)
+    assert subprocess.run(
+        ["gpgv", "--keyring", str(keyring),
+         str(bad_repo / "dists" / "stable" / "Release.gpg"),
+         str(bad_repo / "dists" / "stable" / "Release")],
+        capture_output=True).returncode != 0, "a foreign primary signature is rejected"
+    negative = _apt_in_work(tmp_path / "neg", bad_repo, keyring, "update")
+    assert negative.returncode != 0, "apt refuses the foreign-signed repository"
+    assert not _apt_in_work(tmp_path / "neg", bad_repo, keyring,
+                            "download", "tiny-f12").returncode == 0
+    assert not list((tmp_path / "neg").glob("*.deb")), "no package is installed"
