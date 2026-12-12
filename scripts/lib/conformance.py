@@ -182,7 +182,8 @@ def _validate_attempt(attempt: Any, where: str) -> None:
     if not isinstance(attempt, dict):
         raise LcbError(f"{where}: each attempt must be an object", EXIT_CLI_ERROR, code="invalid_conformance_args")
     _count(attempt, "attempt", where, minimum=1)
-    seeded = _count(attempt, "seeded", where, minimum=1)
+    # seeded may be 0: a correctly recorded control-only attempt has no recall denominator
+    seeded = _count(attempt, "seeded", where, minimum=0)
     hits = _count(attempt, "hits", where)
     invalid_rows = _count(attempt, "invalid_rows", where)
     if hits + invalid_rows > seeded:
@@ -358,7 +359,6 @@ def _handle_record(args: argparse.Namespace) -> int:
     if not isinstance(raw, dict):
         raise LcbError(f"{observation_path} must hold one object", EXIT_CLI_ERROR, code="invalid_observation")
     cell = _cell(raw.get("cell", {}), str(observation_path))
-    _validate_row(raw, str(observation_path))
     sha = _bound_sha(root)
     tree = _tree_oid(root, sha)
     prereg = None
@@ -381,14 +381,25 @@ def _handle_record(args: argparse.Namespace) -> int:
                 EXIT_POLICY_FAIL,
                 code="identity_mismatch",
             )
-        if raw["state"] != binding["mode"]:
-            # data for another mode is refused on ingestion, not patched into the preregistered one
+        if raw.get("state") == "unavailable" and raw.get("attempts"):
+            # an `unavailable` row bound to a preregistered measured mode cannot carry attempts:
+            # that is data for another mode, refused outright (never silently dropped or counted)
+            raise LcbError(
+                f"cell {_cell_id(cell)} was recorded as 'unavailable' with {len(raw['attempts'])} attempts "
+                "but preregistered as a measured mode (an unmeasured bound row carries zero attempts)",
+                EXIT_POLICY_FAIL,
+                code="identity_mismatch",
+            )
+        if raw.get("state") in MEASURED_STATES and raw["state"] != binding["mode"]:
+            # data for another mode is refused on ingestion, not patched into the preregistered one;
+            # an `unavailable` row (reason, zero attempts) records as the unmeasured bound state
             raise LcbError(
                 f"cell {_cell_id(cell)} was recorded as {raw['state']!r} but preregistered as "
                 f"{binding['mode']!r} (record without --preregistration to keep an unbound observation)",
                 EXIT_POLICY_FAIL,
                 code="identity_mismatch",
             )
+    _validate_row(raw, str(observation_path))
     output = Path(args.output)
     _check_output_path(root, output)
     artifacts: dict[str, str] = {}
@@ -638,6 +649,7 @@ def _handle_adjudicate(args: argparse.Namespace) -> int:
     report_cells = []
     incomplete: list[str] = []
     gate_failed: list[str] = []
+    missing_ids: list[int] = []
     for cell_id in sorted(by_cell):
         binding = by_cell[cell_id]
         cell_rows = by_row_cell.get(cell_id, [])
@@ -651,6 +663,7 @@ def _handle_adjudicate(args: argparse.Namespace) -> int:
                 "measured": False, "failures": ["missing_run_inference"], "gate_verdict": None,
             })
             incomplete.append(cell_id)
+            missing_ids.extend(range(1, binding["expected_attempts"] + 1))
             continue
         if any(row["state"] == "unavailable" for row in cell_rows):
             failures.append("unavailable_run")
@@ -670,8 +683,22 @@ def _handle_adjudicate(args: argparse.Namespace) -> int:
                            EXIT_POLICY_FAIL, code="cross_cell_reuse", details={"cell": cell_id})
         expected = list(range(1, binding["expected_attempts"] + 1))
         attempt_gaps = sorted(set(expected) - set(numbers))
-        if numbers != expected:
+        # A cell whose every row is `unavailable` and at least one is bound to this preregistration
+        # is the recorded unmeasured bound state: a complete outcome (gate_verdict null), not
+        # incomplete evidence. Only an unbound unavailable observation stays unqualified evidence.
+        bound_unavailable = (all(row["state"] == "unavailable" for row in cell_rows)
+                             and any(row.get("qualified") for row in cell_rows))
+        if not bound_unavailable and numbers != expected:
             failures.append("insufficient_attempts")
+        if bound_unavailable and not [f for f in failures if f != "unavailable_run"]:
+            reason = next((row.get("reason") for row in cell_rows if row.get("reason")), None)
+            report_cells.append({
+                "cell": cell_id, "registration_digest": prereg["registration_digest"],
+                "attempts": 0, "expected_attempts": binding["expected_attempts"],
+                "attempt_gaps": [], "measured": False, "failures": ["unavailable_run"],
+                "gate_verdict": None, **({"reason": reason} if reason else {}),
+            })
+            continue
         if failures:
             # unmeasured or unbound evidence: partial counts only, verdict null, never a success
             report_cells.append({
@@ -683,16 +710,30 @@ def _handle_adjudicate(args: argparse.Namespace) -> int:
                 "measured": False, "failures": failures, "gate_verdict": None,
             })
             incomplete.append(cell_id)
+            missing_ids.extend(attempt_gaps)
             continue
         numerator = sum(a["hits"] for a in attempts)
         denominator = sum(a["seeded"] for a in attempts)
         if denominator == 0:
-            raise LcbError(f"cell {cell_id}: the denominator is zero", EXIT_CLI_ERROR, code="zero_denominator")
+            # every attempt of the cell seeded zero rows (control-only): typed refusal, never a
+            # fabricated denominator and never a fabricated control-only hit count
+            raise LcbError(
+                f"cell {cell_id}: every attempt seeded zero rows (control-only); there is no recall "
+                "denominator to score",
+                EXIT_CLI_ERROR,
+                code="zero_denominator",
+                details={"cell": cell_id, "attempts": len(attempts)},
+            )
         precision_num = sum(len(a["confirmed"]) for a in attempts)
         precision_den = sum(len(a["claimed"]) for a in attempts)
         controls_total = sum(a.get("controls_total") or 0 for a in attempts)
         controls_ok = sum(a.get("controls_ok") or 0 for a in attempts)
-        per_attempt = [a["hits"] / a["seeded"] for a in attempts]
+        # variation uses only defined attempts; an attempt with seeded 0 (control-only) is null,
+        # never a fabricated 0/0 measurement
+        per_attempt: list[float | None] = [
+            (a["hits"] / a["seeded"]) if a["seeded"] else None for a in attempts
+        ]
+        defined = [v for v in per_attempt if v is not None]
         scores: dict[str, float] = {"recall": _finite_score(numerator / denominator, cell_id)}
         if precision_den:
             # an unrequested precision that is undefined never silently fails a recall-only cell
@@ -701,6 +742,12 @@ def _handle_adjudicate(args: argparse.Namespace) -> int:
             scores["control_quality"] = _finite_score(controls_ok / controls_total, cell_id)
         gates = {}
         for name, spec in sorted(binding["metrics"].items()):
+            if name not in scores:
+                # a preregistered metric with no data is reported explicitly (value null, never
+                # a KeyError traceback and never a silently passed or failed gate)
+                gates[name] = {"value": None, "threshold": spec["threshold"], "met": None}
+                failures.append(f"metric_not_measured:{name}")
+                continue
             met = scores[name] >= spec["threshold"]
             gates[name] = {"value": scores[name], "threshold": spec["threshold"], "met": met}
             if not met:
@@ -715,18 +762,21 @@ def _handle_adjudicate(args: argparse.Namespace) -> int:
             "controls_total": controls_total or None, "controls_ok": controls_ok or None,
             "measured": True, "scores": scores, "gates": gates,
             "variation": {"per_attempt_recall": per_attempt,
-                          "recall_spread": (max(per_attempt) - min(per_attempt)) if per_attempt else None},
+                          "recall_spread": (max(defined) - min(defined)) if defined else None},
             "failures": failures, "gate_verdict": not cell_failed,  # measured: False, not null
         })
-    if gate_failed:
+    if incomplete:
+        # Incomplete evidence takes precedence over a measured failure: exit 3 whenever any covered
+        # cell lacks complete measured evidence, even when another cell also measured below threshold.
+        no_run = [c for c in incomplete if not by_row_cell.get(c)]
+        code = "missing_run_inference" if no_run else "insufficient_attempts"
+        exit_code = EXIT_POLICY_FAIL
+        details = {"cells": incomplete, "missing": missing_ids}
+    elif gate_failed:
         # a measured below-threshold failure: the report stays machine-readable, exit 4 follows
         code = "threshold_not_met"
         exit_code = EXIT_STOP_FOR_HUMAN
-        details = {"cells": gate_failed, "incomplete_cells": incomplete}
-    elif incomplete:
-        code = "insufficient_attempts"
-        exit_code = EXIT_POLICY_FAIL
-        details = {"cells": incomplete, "missing": True}
+        details = {"cells": gate_failed, "incomplete_cells": []}
     else:
         code = None
         exit_code = 0
