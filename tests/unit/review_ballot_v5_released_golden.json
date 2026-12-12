@@ -1,0 +1,47 @@
+{
+  "source_commit": "848089a586872265135f66397439cb1e481cc46e",
+  "repo_sha": "185bc30c776ae08700a40b46ee0014f028b7a7ab",
+  "author_date": "2005-04-07T22:13:13+00:00",
+  "packet": {
+    "mode": "blind",
+    "ballot_version": 5,
+    "sha": "185bc30c776ae08700a40b46ee0014f028b7a7ab",
+    "options": [
+      {
+        "component": "bad.py::scale",
+        "line": 5,
+        "status": "defect",
+        "behavior": "scale(10) | expected '20' | observed '15'"
+      },
+      {
+        "component": "bad.py::scale",
+        "line": 9,
+        "status": "guarded",
+        "behavior": "scale(2) | expected '4' | observed '4'"
+      }
+    ],
+    "topics": [
+      {
+        "component": "bad.py::scale",
+        "line": 1,
+        "contract": "scale.\n\n>>> scale(2)\n4",
+        "code": "7: return x * 2",
+        "samples": []
+      }
+    ],
+    "relations": [],
+    "clues": [],
+    "coverage": {
+      "observations_outside_packet": 2
+    },
+    "selected": [
+      "bad.py",
+      "h1.py",
+      "h2.py"
+    ]
+  },
+  "prompt": "Review the independent repeated checks below. Return one JSON object, no tools or prose.\nShape: {\"packet\":\"c4632dd1345792b0\",\"accept\":[],\"omit\":[],\"gaps\":[]}.\nP rows are public assertions or documented contracts replayed twice at the cited source location. Compare the printed expected and observed values. Endorse every supported P row with accept:[\"PUBLIC\"], or with individual literal P IDs. If you cannot support a P row, leave it out of accept, name its ID in omit and state the reason in gaps.\nUse IDs exactly as printed. Put residual uncertainty in gaps as short strings. Additional findings, if any, go in extra with component, line, status and behavior.\nP1 bad.py::scale line 5: defect scale(10) -> '15' (expected '20')\nP2 bad.py::scale line 9: guarded scale(2) -> '4' (expected '4')\nAll permitted measurements are above. Submit the completed verdict now. Accept only supported literal IDs; put residual uncertainty in gaps. Independent filesystem access is unavailable in this review.",
+  "packet_canonical_sha256": "c4632dd1345792b082c253c8536ef4753a84dce1f35dc1eacb3e38d646c5afd9",
+  "prompt_sha256": "dc366691519e9daf151c6470ba1e2d8784935326f13481e9ccb802bd59032731",
+  "packet_id": "c4632dd1345792b0"
+}
