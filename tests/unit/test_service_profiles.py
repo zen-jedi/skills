@@ -31,7 +31,8 @@ APPROVAL = {"tag": "owner/x", "id": "0" * 64, "signer_fingerprint": "SHA256:fixt
 def _spec(profile: str) -> dict:
     step = {"argv": ["cli", "query"], "exit": 0, "expect": "json", "value": {"total": 0}}
     return {
-        "version": "2.0", "profile": profile, "entrypoint": "app.py", "approval_tag": "owner/x", "source": "q",
+        "version": "2.1" if profile == LIB_PROFILE else "2.0", "profile": profile, "entrypoint": "app.py",
+        "approval_tag": "owner/x", "source": "q",
         "decisions": [], "assumptions": [], "waves": [{"id": "core", "paths": ["app.py"], "depends_on": []}],
         "claims": [{"id": "c", "quote": "q", "wave": "core", "positive": [step], "counterexample": [step]}],
     }
@@ -701,10 +702,15 @@ def test_library_profile_pins_its_own_observer_and_driver() -> None:
     assert not project_cli._valid_pins({**dict.fromkeys(keys, "a" * 64), "records.py": "a" * 64}, True, LIB_PROFILE)
 
 
-def test_library_profile_is_in_the_spec_schema_enum() -> None:
-    schema = json.loads((ROOT / "schemas/project_spec.schema.json").read_text(encoding="utf-8"))
-    assert schema["properties"]["profile"]["enum"] == [
+def test_library_profile_is_in_the_v21_spec_schema_enum() -> None:
+    """Version 2.1 keeps the three original profiles and adds `python-library-v1`; 2.0 stays byte-frozen."""
+    v21 = json.loads((ROOT / "schemas/project_spec-v2.1.schema.json").read_text(encoding="utf-8"))
+    assert v21["properties"]["version"] == {"const": "2.1"}
+    assert v21["properties"]["profile"]["enum"] == [
         "cli-json-v1", "http-sqlite-v1", "queue-worker-v1", LIB_PROFILE]
+    v20 = json.loads((ROOT / "schemas/project_spec.schema.json").read_text(encoding="utf-8"))
+    assert v20["properties"]["version"] == {"const": "2.0"}
+    assert v20["properties"]["profile"]["enum"] == ["cli-json-v1", "http-sqlite-v1", "queue-worker-v1"]
 
 
 def test_library_profile_vendors_its_driver_as_protected() -> None:

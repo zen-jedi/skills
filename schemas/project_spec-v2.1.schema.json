@@ -1,0 +1,195 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lcb.local/schemas/project_spec-v2.1.schema.json",
+  "title": "Approved greenfield CLI project specification",
+  "type": "object",
+  "required": [
+    "version",
+    "profile",
+    "source",
+    "entrypoint",
+    "approval_tag",
+    "assumptions",
+    "decisions",
+    "waves",
+    "claims"
+  ],
+  "properties": {
+    "version": {
+      "const": "2.1"
+    },
+    "profile": {
+      "enum": [
+        "cli-json-v1",
+        "http-sqlite-v1",
+        "queue-worker-v1",
+        "python-library-v1"
+      ]
+    },
+    "source": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "entrypoint": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,47}\\.py(?![\\s\\S])"
+    },
+    "approval_tag": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,95}(?![\\s\\S])"
+    },
+    "assumptions": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096
+      },
+      "minItems": 0
+    },
+    "decisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "question",
+          "answer"
+        ],
+        "properties": {
+          "question": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "answer": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          }
+        },
+        "additionalProperties": false
+      },
+      "minItems": 0
+    },
+    "waves": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/wave"
+      },
+      "minItems": 1
+    },
+    "claims": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/claim"
+      },
+      "minItems": 1
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "wave": {
+      "type": "object",
+      "required": [
+        "id",
+        "depends_on",
+        "paths"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,31}(?![\\s\\S])"
+        },
+        "depends_on": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,31}(?![\\s\\S])"
+          },
+          "minItems": 0
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,47}\\.py(?![\\s\\S])"
+          },
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "claim": {
+      "type": "object",
+      "required": [
+        "id",
+        "quote",
+        "wave",
+        "positive",
+        "counterexample"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,31}(?![\\s\\S])"
+        },
+        "quote": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "wave": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,31}(?![\\s\\S])"
+        },
+        "positive": {
+          "$ref": "#/$defs/case"
+        },
+        "counterexample": {
+          "$ref": "#/$defs/case"
+        }
+      },
+      "additionalProperties": false
+    },
+    "case": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/step"
+      },
+      "minItems": 1
+    },
+    "step": {
+      "type": "object",
+      "required": [
+        "argv",
+        "exit",
+        "expect",
+        "value"
+      ],
+      "properties": {
+        "argv": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "minItems": 0
+        },
+        "exit": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 125
+        },
+        "expect": {
+          "enum": [
+            "empty",
+            "json"
+          ]
+        },
+        "value": {}
+      },
+      "additionalProperties": false
+    }
+  }
+}

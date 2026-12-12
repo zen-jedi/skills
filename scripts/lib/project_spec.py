@@ -26,7 +26,11 @@ from .policy import read_policy_at
 from .sandbox import require_safe_git_config
 
 INSTALL = Path(__file__).resolve().parents[2]
+# Bounded, strict spec-version dispatch: every known version names exactly one trusted schema file, and an
+# unknown version is refused before any schema is consulted (no fallback to another version's schema).
+SPEC_VERSIONS = ("2.0", "2.1")
 SCHEMA = INSTALL / "schemas/project_spec.schema.json"
+SCHEMA_FILES = {"2.0": SCHEMA, "2.1": INSTALL / "schemas/project_spec-v2.1.schema.json"}
 AUTHORITY = INSTALL / "project-approvals"
 
 
@@ -74,11 +78,19 @@ def _schema_error(message, reason):
     )
 
 
-def _load_schema(*, expected_sha=None):
+def schema_for(version):
+    """The one trusted schema file for `version`; an unknown version never falls back to another schema."""
+    if version not in SCHEMA_FILES:
+        raise invalid(f"Unsupported project spec version: {version!r}")
+    return SCHEMA_FILES[version]
+
+
+def _load_schema(schema_path, *, expected_sha=None):
     try:
-        raw = SCHEMA.read_bytes()
+        raw = schema_path.read_bytes()
     except OSError as exc:
-        raise _schema_error("Installed project spec schema is unavailable", "missing_checker:" + SCHEMA.name) from exc
+        raise _schema_error("Installed project spec schema is unavailable",
+                            "missing_checker:" + schema_path.name) from exc
     if expected_sha is not None and hashlib.sha256(raw).hexdigest() != expected_sha:
         raise _schema_error("Installed project spec schema digest does not match pin", "observer_pin_mismatch")
     try:
@@ -89,8 +101,20 @@ def _load_schema(*, expected_sha=None):
     return schema
 
 
+def _peek_version(data):
+    version = data.get("version") if isinstance(data, dict) else None
+    return version if isinstance(version, str) else None
+
+
+def _pin_profile(data):
+    profile = data.get("profile") if isinstance(data, dict) else None
+    from . import project_cli
+
+    return profile if isinstance(profile, str) and profile in project_cli.KNOWN_PROFILES else project_cli.CLI_PROFILE
+
+
 def validate(data, *, schema=None):
-    schema = _load_schema() if schema is None else schema
+    schema = _load_schema(schema_for(_peek_version(data))) if schema is None else schema
     failure = schema_check.first_failure(data, schema)
     if failure:
         raise invalid(f"{failure[0]}: {failure[2]}")
@@ -249,29 +273,39 @@ def _authority_head():
     return admin, revision
 
 
-def _pinned_schema_sha():
+def _pinned_schema_sha(version, profile):
+    """The authority's pinned digest of `version`'s schema file, read from `profile`'s own pin file."""
+    from . import project_cli
+
     try:
         _, revision = _authority_head()
     except LcbError:
         return None
-    obj = run_git(AUTHORITY, ["cat-file", "blob", f"{revision}:observer-pins.json"], binary_output=True)
+    obj = run_git(AUTHORITY, ["cat-file", "blob", f"{revision}:{project_cli.pins_file(profile, version)}"],
+                  binary_output=True)
     if obj.returncode:
         return None
     try:
         pins = schema_check.load_json(obj.stdout)
     except (ValueError, RecursionError):
         return None
-    expected = pins.get(SCHEMA.name) if isinstance(pins, dict) else None
+    expected = pins.get(SCHEMA_FILES[version].name) if isinstance(pins, dict) else None
     return expected if isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{64}", expected) else None
 
 
 def read(path, *, approved, repo=None, verify_schema_pin=False):
     raw = read_argument_file(path, what="project spec", code="invalid_project_spec", limit=65536)
-    schema = _load_schema(expected_sha=_pinned_schema_sha() if verify_schema_pin else None)
     try:
         parsed = schema_check.load_json(raw.encode())
     except (ValueError, RecursionError) as exc:
         raise invalid("Invalid strict JSON document") from exc
+    # The version selects the one trusted schema; unknown versions and wrong pins fail without fallback.
+    schema_path = schema_for(_peek_version(parsed))
+    expected_sha = None
+    if verify_schema_pin:
+        peeked = _peek_version(parsed)
+        expected_sha = _pinned_schema_sha(peeked, _pin_profile(parsed))
+    schema = _load_schema(schema_path, expected_sha=expected_sha)
     data = validate(parsed, schema=schema)
     digest = hashlib.sha256(b"lcb-project-spec-v2\0" + raw.encode()).hexdigest()
     request = approval.request_for_id(digest)
@@ -288,7 +322,8 @@ def read(path, *, approved, repo=None, verify_schema_pin=False):
 
 def spec_check(args):
     data, request, record = read(args.spec, approved=args.require_approval, repo=args.repo)
-    json_emit({**access_report(), "profile": data["profile"], "approval_request": request, "approval": record}, pretty=args.pretty)
+    json_emit({**access_report(), "version": data["version"], "profile": data["profile"],
+               "approval_request": request, "approval": record}, pretty=args.pretty)
     return 0
 
 

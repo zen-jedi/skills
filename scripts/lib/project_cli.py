@@ -16,16 +16,26 @@ _HEX64 = re.compile(r"[0-9a-f]{64}")
 CLI_PROFILE = "cli-json-v1"
 # Service profiles run a pinned in-namespace driver (`profiles/<id>/driver.py`) that their observer launches.
 SERVICE_PROFILES = ("http-sqlite-v1", "queue-worker-v1", "python-library-v1")
+KNOWN_PROFILES = (CLI_PROFILE, *SERVICE_PROFILES)
 DRIVER = "/profile/driver.py"
+DEFAULT_SPEC_VERSION = "2.0"
 
 
-def pins_file(profile=CLI_PROFILE):
+def pins_file(profile=CLI_PROFILE, version=DEFAULT_SPEC_VERSION):
     # cli-json-v1 keeps its P9/P11.U0 file; every other profile has its own closed key set in its own file, so
     # basenames such as observer.py never collide and adding a profile never changes the cli-json-v1 set.
-    return "observer-pins.json" if profile == CLI_PROFILE else f"observer-pins.{profile}.json"
+    # Spec version 2.1 is separately namespaced per (version, profile): its pin file holds only the 2.1 schema
+    # key, so one committed authority can serve 2.0 and 2.1 specs of the same profile at the same time.
+    name = "observer-pins.json" if profile == CLI_PROFILE else f"observer-pins.{profile}.json"
+    return name if version == DEFAULT_SPEC_VERSION else f"{name.removesuffix('.json')}.v{version}.json"
 
 
-def checker_paths(seed=False, profile=CLI_PROFILE):
+def schema_path(version=DEFAULT_SPEC_VERSION):
+    """The trusted schema file a spec of `version` is validated against (see `project_spec.schema_for`)."""
+    return project_spec.SCHEMA_FILES[version]
+
+
+def checker_paths(seed=False, profile=CLI_PROFILE, version=DEFAULT_SPEC_VERSION):
     names = ["release", "project", "project_cli", "project_spec", "schema_check", "findings", "git_ops",
              "approval", "policy", "sandbox", "alignment"]
     if seed:
@@ -37,15 +47,16 @@ def checker_paths(seed=False, profile=CLI_PROFILE):
         observers = [base / "observer.py", base / "driver.py"]
     else:
         raise ValueError("unknown_profile")
-    return [Path(__file__).with_name(name + ".py") for name in names] + observers + [project_spec.SCHEMA,
-                                                                                     ALIGNMENT_SCHEMA]
+    return [Path(__file__).with_name(name + ".py") for name in names] + observers + [schema_path(version),
+                                                                                    ALIGNMENT_SCHEMA]
 
 
-def _valid_pins(pins, seed, profile=CLI_PROFILE):
-    # Closed key set bounded by {p.name for p in checker_paths(seed=True, profile)}; it grows only when a unit adds a
-    # file to checker_paths and the owner commits the new pin. Every key the operation hashes must be pinned.
-    allowed = {path.name for path in checker_paths(True, profile)}
-    required = {path.name for path in checker_paths(seed, profile)}
+def _valid_pins(pins, seed, profile=CLI_PROFILE, version=DEFAULT_SPEC_VERSION):
+    # Closed key set bounded by this (version, profile) pin file's own checker_paths; it grows only when a unit
+    # adds a file to checker_paths and the owner commits the new pin. Every key the operation hashes is pinned,
+    # and a file named for one version never satisfies another version's key set.
+    allowed = {path.name for path in checker_paths(True, profile, version)}
+    required = {path.name for path in checker_paths(seed, profile, version)}
     return (
         isinstance(pins, dict)
         and required <= set(pins) <= allowed
@@ -53,9 +64,9 @@ def _valid_pins(pins, seed, profile=CLI_PROFILE):
     )
 
 
-def checker_digests(seed=False, profile=CLI_PROFILE, contents=None):
+def checker_digests(seed=False, profile=CLI_PROFILE, contents=None, version=DEFAULT_SPEC_VERSION):
     digests, source, missing = {}, None, []
-    for path in checker_paths(seed, profile):
+    for path in checker_paths(seed, profile, version):
         try:
             content = path.read_bytes()
         except OSError:
@@ -69,26 +80,26 @@ def checker_digests(seed=False, profile=CLI_PROFILE, contents=None):
     return digests, source, missing
 
 
-def verify_pins(revision, seed=False, profile=CLI_PROFILE, contents=None):
-    obj = run_git(project_spec.AUTHORITY, ["cat-file", "blob", f"{revision}:{pins_file(profile)}"],
-                  binary_output=True)
+def verify_pins(revision, seed=False, profile=CLI_PROFILE, contents=None, version=DEFAULT_SPEC_VERSION):
+    obj = run_git(project_spec.AUTHORITY,
+                  ["cat-file", "blob", f"{revision}:{pins_file(profile, version)}"], binary_output=True)
     try:
         pins = schema_check.load_json(obj.stdout) if not obj.returncode else None
     except (ValueError, RecursionError):
         pins = None
-    valid = _valid_pins(pins, seed, profile)
-    digests, source, problems = checker_digests(seed, profile, contents)
+    valid = _valid_pins(pins, seed, profile, version)
+    digests, source, problems = checker_digests(seed, profile, contents, version)
     if not valid:
         problems.insert(0, "observer_pin_mismatch")
     else:
-        for path in checker_paths(seed, profile):
+        for path in checker_paths(seed, profile, version):
             if path.name in digests and pins.get(path.name) != digests[path.name]:
                 problems.append("observer_pin_mismatch")
     return digests, source, list(dict.fromkeys(problems))
 
 
-def sampler(revision, seed, profile=CLI_PROFILE, contents=None):
-    digests, source, problems = verify_pins(revision, seed, profile, contents)
+def sampler(revision, seed, profile=CLI_PROFILE, contents=None, version=DEFAULT_SPEC_VERSION):
+    digests, source, problems = verify_pins(revision, seed, profile, contents, version)
     if problems:
         raise ValueError(problems[0])
     implementation = {}
@@ -131,9 +142,9 @@ def observation(sample):
 
 
 def check(root, sha, spec, approval, *, seed=False, checker_hashes=None):
-    profile, contents = spec["profile"], {}
+    profile, version, contents = spec["profile"], spec["version"], {}
     try:
-        observe, digests = sampler(approval["authority_commit"], seed, profile, contents)
+        observe, digests = sampler(approval["authority_commit"], seed, profile, contents, version)
         if checker_hashes is not None:
             checker_hashes.update(digests)
     except ValueError as exc:

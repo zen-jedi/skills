@@ -22,8 +22,7 @@
       "enum": [
         "cli-json-v1",
         "http-sqlite-v1",
-        "queue-worker-v1",
-        "python-library-v1"
+        "queue-worker-v1"
       ]
     },
     "source": {

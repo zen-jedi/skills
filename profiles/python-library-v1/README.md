@@ -1,13 +1,13 @@
 # `python-library-v1` project profile
 
 An opt-in JSON-callable library profile for `project init/check/accept --spec`, alongside `cli-json-v1`,
-`http-sqlite-v1` and `queue-worker-v1`. A spec selects it with `"profile": "python-library-v1"`. The
+`http-sqlite-v1` and `queue-worker-v1`. A **version 2.1** spec selects it with `"version": "2.1"` and `"profile": "python-library-v1"` (2.0 keeps its byte-frozen schema and three profiles). The
 `python-public-api` pytest probe is a different, optional review helper and is unrelated to this profile.
 
 ## Supported surface
 
-- **Pin set (per profile).** The authority pins `observer-pins.python-library-v1.json` with the closed key set
-  `checker_paths(seed=True, profile="python-library-v1")`: the shared `scripts/lib/` checker modules, both
+- **Pin set (per profile).** The authority pins `observer-pins.python-library-v1.v2.1.json` (the 2.1-namespaced file for this
+  profile) with the closed key set `checker_paths(seed=True, profile="python-library-v1", version="2.1")`: the shared `scripts/lib/` checker modules, both
   schemas, and this profile's `observer.py` and `driver.py` (16 keys; 15 without `project_seed.py` for
   `project check`). `cli-json-v1` and the other service profiles keep their own exact pin files and key sets.
 - **Observer.** `observer.py` is the shared service observer (bounded stdout capture, `--json-status-fd`
