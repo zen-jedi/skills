@@ -281,7 +281,9 @@ def merge_events(text, *, truncated=False):
         try:
             event = json.loads(line)
         except (ValueError, UnicodeDecodeError):
-            if truncated and index == len(lines) - 1:
+            # An interrupted writer may leave one unterminated partial record at
+            # the very end; anything else is a malformed stream, not data.
+            if truncated and index == len(lines) - 1 and not text.endswith(("\n", "\r")):
                 continue
             raise ValueError("malformed observation event") from None
         if not isinstance(event, dict):
@@ -290,8 +292,13 @@ def merge_events(text, *, truncated=False):
         if isinstance(event.get("error"), str):
             error = error or {"error": event["error"], "detail": event.get("detail")}
             continue
-        examples.extend(event.get("examples") or [])
-        gaps.extend(event.get("gaps") or [])
+        # An emitter may omit an empty container, but a present field of the
+        # wrong type is a malformed record, never plausible data.
+        rows, missing = event.get("examples", []), event.get("gaps", [])
+        if not isinstance(rows, list) or not isinstance(missing, list):
+            raise ValueError("malformed observation event")
+        examples.extend(rows)
+        gaps.extend(missing)
     if error:
         return error
     if not parsed:

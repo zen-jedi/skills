@@ -411,9 +411,11 @@ def test_packet_keeps_earlier_observations_when_a_later_example_exceeds_the_time
     report = json.loads(r.stdout)
     packet = report["packet"]
     if packet["coverage"].get("isolation_unavailable"):
-        pytest.skip("requires nested user namespaces; run natively at node "
-                    "tests/acceptance/phase5/test_u3_review_packet.py::"
-                    "test_packet_keeps_earlier_observations_when_a_later_example_exceeds_the_timeout")
+        pytest.skip(
+            "requires nested user namespaces; run natively at node "
+            "tests/acceptance/phase5/test_u3_review_packet.py::"
+            "test_packet_keeps_earlier_observations_when_a_later_example_exceeds_the_timeout"
+        )
     gaps = report.get("probe_diagnostics", {})
     components = {o["component"] for o in packet["options"]}
     # The fast documented example is a fully validated, replayed row.
