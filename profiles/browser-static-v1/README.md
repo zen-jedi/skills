@@ -23,8 +23,14 @@ it. A spec selects it with `"profile": "browser-static-v1"` and an `entrypoint` 
 ## Engine contract (deployment prerequisite)
 
 - The engine comes **only** from trusted installation config `/etc/lcb/browser-engine.json`:
-  `{"path": "/abs/chrome", "sha256": "<64 hex>"}`. The executable must be a regular non-symlink file
-  whose SHA-256 matches the pin; no download, no PATH lookup, no environment override.
+  `{"path": "/abs/chrome", "sha256": "<64 hex>"}`. The whole published trust contract is enforced
+  before anything is executed, fail closed on any unsuitable fact: the config and the executable
+  must be **absolute paths**, **non-symlink regular files** (every parent directory component too),
+  **root-owned** and **not group/other-writable**, the executable must be executable and its
+  SHA-256 must match the pin, and its installation directory must be one of the supported trusted
+  official layouts (`/opt/google/chrome`). No download, no PATH lookup, no environment override;
+  a relative path, an unanchored or writable directory, or a non-root owner is refused as the typed
+  `engine_unavailable`, never a red or green verdict.
 - Before any page load the observer runs `<engine> --version` and requires a Chromium-family identity
   (`Chrome/Chromium/ChromIUM/Edge/Brave` plus a version number). The run records that identity.
 - If no qualified engine exists on the host, `project check/init/accept` fail with exit `5`
@@ -42,9 +48,14 @@ it. A spec selects it with `"profile": "browser-static-v1"` and an `entrypoint` 
 - Same Bubblewrap namespace as every service profile: `--unshare-all` (network namespace included; the
   page server and DevTools both run on loopback **inside** it), read-only `/snapshot`, fresh `/state`.
 - The pinned `driver.py`, the pinned `serve.py` and the verified engine binary are `--ro-bind`-ed into
-  the namespace. The engine gets a fresh empty `--user-data-dir` under `/state` per step — never a host
-  or user profile. No `--no-sandbox`, `--disable-security-csp`, `--ignore-certificate-errors` or any
-  other security relaxation is ever passed.
+  the namespace. A Chromium-family engine resolves its resource files (`*.pak`, `icudtl.dat`, the V8
+  snapshot) next to its own executable, so the observer additionally binds that closed, named
+  resource allowlist — each file individually trust-checked (absolute, non-symlink, root-owned,
+  root-only-writable regular file) — into the same dedicated read-only `/engine` tree. No host or
+  parent directory of the installation is ever bound, nothing inside the namespace is writable, and
+  no privilege is added. The engine gets a fresh empty `--user-data-dir` under `/state` per step —
+  never a host or user profile. No `--no-sandbox`, `--disable-security-csp`,
+  `--ignore-certificate-errors` or any other security relaxation is ever passed.
 - The engine is started with `--headless=new --disable-gpu --no-first-run --no-default-browser-check`
   and a fixed DevTools port on loopback; the driver speaks the DevTools websocket with stdlib sockets
   only. No new production dependencies; the driver and server are stdlib-only like every profile file.

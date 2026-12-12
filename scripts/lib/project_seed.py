@@ -150,6 +150,9 @@ class Wave(unittest.TestCase):
                         self.assertEqual(actual, json.dumps(step["value"], sort_keys=True, allow_nan=False))
 '''
 DRIVER_COPY = "tests/lcb_profile_driver.py"
+# browser-static-v1 also vendors the pinned page server, so the generated public test can run the
+# same loopback serve-render-read flow the observer binds into the namespace.
+BROWSER_SERVE_COPY = "tests/lcb_profile_serve.py"
 
 # browser-static-v1: the vendored driver needs a qualified engine bound at /engine/chrome, which exists only
 # inside the pinned observer's namespace. On an ordinary host the public test first asks the driver for the
@@ -211,6 +214,11 @@ def files(spec, approval):
         driver = project_spec.INSTALL / "profiles" / spec["profile"] / "driver.py"
         outputs[DRIVER_COPY] = driver.read_text(encoding="utf-8")
         protected.append(DRIVER_COPY)
+    if browser:
+        # The vendored driver serves the page through the pinned serve.py next to itself.
+        outputs[BROWSER_SERVE_COPY] = (
+            project_spec.INSTALL / "profiles" / "browser-static-v1" / "serve.py").read_text(encoding="utf-8")
+        protected.append(BROWSER_SERVE_COPY)
     for wave in spec["waves"]:
         name = wave["id"]
         path = f"tests/test_wave_{name}.py"

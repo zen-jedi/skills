@@ -285,8 +285,26 @@ def write_pin_text(cfg: str) -> None:
     run(["sudo", "tee", ENGINE_CONFIG], input=cfg, check=True)
 
 
+def engine_resource_binds(install: Path) -> list[str]:
+    """The same named, individually trust-checked read-only resource allowlist `project check` binds
+    (project_cli.check), resolved through the pinned observer bytes of the packed install."""
+    sys.path.insert(0, str(install / "scripts"))
+    try:
+        from scripts.lib import project_cli
+    finally:
+        sys.path.pop(0)
+    contents = {"observer.py": (install / "profiles/browser-static-v1" / "observer.py").read_bytes()}
+    engine = project_cli._browser_engine(contents)
+    if engine is None:
+        raise SystemExit("the pinned engine no longer verifies; public-test namespace cannot be built")
+    return [arg for resource in engine["resources"]
+            for arg in ("--ro-bind", str(resource), f"/engine/{resource.name}")]
+
+
 def run_public_test(install: Path, seeded: Path, env: dict[str, str]) -> subprocess.CompletedProcess:
-    """Run the generated public test in the observer's namespace shape (engine and server bound read-only)."""
+    """Run the generated public test in the observer's namespace shape: the hash-verified engine binary
+    plus its trust-checked named resource allowlist under /engine, and the pinned page server the
+    generated test vendors next to the driver, exactly as `project check` binds them."""
     sys.path.insert(0, str(install / "scripts"))
     try:
         from scripts.lib import findings
@@ -294,7 +312,7 @@ def run_public_test(install: Path, seeded: Path, env: dict[str, str]) -> subproc
         sys.path.pop(0)
     namespace = findings._bwrap_command(seeded)
     namespace += ["--ro-bind", str(ENGINE_MOUNT_PATH), "/engine/chrome",
-                  "--ro-bind", str(install / "profiles/browser-static-v1/serve.py"), "/serve.py", "--"]
+                  *engine_resource_binds(install), "--"]
     return run([*namespace, "/usr/bin/python3", "-B", "-m", "unittest", "discover",
                 "-s", "tests", "-p", "test_wave_first.py", "-v"], cwd=str(seeded), env=env, timeout=600)
 

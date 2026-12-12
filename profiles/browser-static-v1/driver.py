@@ -192,16 +192,28 @@ def _read_eval(ws, expression, call):
 
 
 def render(entry, selectors):
+    engine_path = _engine()
+    if engine_path is None:
+        return emit({"error": "engine_unavailable"})
     port = free_port()
     probe = free_port()
-    # The pinned page server is bound into the namespace at /serve.py by the observer.
-    server = subprocess.Popen([sys.executable, "-I", "-S", "-B", "/serve.py", entry, str(port)],
+    # The pinned page server: bound into the namespace at /serve.py by the observer, or the copy
+    # shipped next to this driver on the public-test route (the same pinned bytes, vendored by
+    # project init as lcb_profile_serve.py next to lcb_profile_driver.py).
+    here = os.path.dirname(os.path.abspath(__file__))
+    serve = next((path for path in ("/serve.py",
+                                    os.path.join(here, "serve.py"),
+                                    os.path.join(here, "lcb_profile_serve.py"))
+                  if os.path.isfile(path)), None)
+    if serve is None:
+        return emit({"loaded": False, "reason": "engine_exited"})
+    server = subprocess.Popen([sys.executable, "-I", "-S", "-B", serve, entry, str(port)],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     profile = os.path.abspath("engine-profile")
     os.makedirs(profile, exist_ok=True)
-    engine = subprocess.Popen([ENGINE, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+    engine = subprocess.Popen([engine_path, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
                                f"--remote-debugging-port={probe}", f"--user-data-dir={profile}",
-                               f"http://127.0.0.1:{port}/"],
+                               "about:blank"],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         signal.signal(signal.SIGALRM, _expire)
@@ -229,18 +241,29 @@ def render(entry, selectors):
                 _upgrade(raw, probe, _path, key)
                 raw.settimeout(RENDER_SECONDS)
                 call = 0
-                ready = _evaluate(raw, "document.readyState", call := call + 1, RENDER_SECONDS)
+                # Subscribe to load events first, then navigate the attached target explicitly. Chrome
+                # updates a page target's URL before the renderer commits the new document, so relying
+                # on the startup URL can observe the still-blank document (its readyState is already
+                # "complete"); an explicit navigation whose load event we await is race-free.
+                _frame(raw, json.dumps({"id": call, "method": "Page.enable"}))
+                _frame(raw, json.dumps({"id": call + 1, "method": "Page.navigate",
+                                        "params": {"url": f"http://127.0.0.1:{port}/"}}))
+                loaded = False
+                deadline = time.monotonic() + max(1.0, RENDER_SECONDS - 15)
+                while not loaded:
+                    reply = json.loads(_handshake(raw))
+                    if reply.get("id") == call + 1 and "error" in reply:
+                        return emit({"loaded": False, "reason": "engine_exited"})
+                    if reply.get("method") == "Page.loadEventFired":
+                        loaded = True
+                    elif reply.get("id") == call + 1 and reply.get("result") == {}:
+                        # navigate accepted; keep waiting for the load event within the deadline
+                        pass
+                    if time.monotonic() >= deadline:
+                        return emit({"loaded": False, "reason": "load_timeout"})
+                ready = _evaluate(raw, "document.readyState", call := call + 2, RENDER_SECONDS)
                 if ready != "complete":
-                    # The load event has not fired yet; wait bounded for it, as the page may defer scripts.
-                    _frame(raw, json.dumps({"id": call, "method": "Page.enable"}))
-                    deadline = time.monotonic() + max(1.0, RENDER_SECONDS - 15)
-                    while True:
-                        reply = json.loads(_handshake(raw))
-                        if reply.get("method") == "Page.loadEventFired":
-                            break
-                        if time.monotonic() >= deadline:
-                            return emit({"loaded": False, "reason": "load_timeout"})
-                call += 1
+                    return emit({"loaded": False, "reason": "load_timeout"})
                 title = _read_eval(raw, "document.title", call)
                 values = []
                 for selector in selectors:
@@ -268,9 +291,42 @@ def render(entry, selectors):
             proc.wait()
 
 
-def identity():
+def _engine():
+    """The engine executable: the observer's in-namespace mount when present, else the trusted
+    installation config's hash-verified path (the generated public-test route on a deployment that
+    pins one). The config is the same root-owned /etc/lcb/browser-engine.json the observer verifies:
+    a regular non-symlink file whose SHA-256 matches the pin; nothing is downloaded and no PATH
+    lookup is trusted, so the public route uses exactly the engine the deployment pinned."""
+    if os.path.isfile(ENGINE) and os.access(ENGINE, os.X_OK):
+        return ENGINE
+    import hashlib
+    import re
+
     try:
-        out = subprocess.run([ENGINE, "--version"], capture_output=True, timeout=IDENTITY_SECONDS,
+        with open("/etc/lcb/browser-engine.json", "rb") as stream:
+            raw = stream.read()
+        if len(raw) > 4096:
+            return None
+        data = json.loads(raw)
+        path = data["path"]
+        if not isinstance(path, str) or not path.startswith("/") or os.path.islink(path):
+            return None
+        if not re.fullmatch(r"[0-9a-f]{64}", data["sha256"]):
+            return None
+        with open(path, "rb") as stream:
+            if hashlib.sha256(stream.read()).hexdigest() != data["sha256"]:
+                return None
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+    return path if os.path.isfile(path) and os.access(path, os.X_OK) else None
+
+
+def identity():
+    engine = _engine()
+    if engine is None:
+        return emit({"error": "engine_unavailable"})
+    try:
+        out = subprocess.run([engine, "--version"], capture_output=True, timeout=IDENTITY_SECONDS,
                              stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return emit({"error": "engine_unavailable"})
