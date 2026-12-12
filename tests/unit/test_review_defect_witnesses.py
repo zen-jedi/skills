@@ -77,7 +77,7 @@ def test_distinct_failing_inputs_on_one_component_are_all_kept(tmp_path):
     packet = review_packet.blind(str(repo), _report(rows, sha))
     behaviors = [o["behavior"] for o in _defects(packet)]
     assert len(behaviors) == 3
-    assert all(f"scale({n})" in b for n, b in zip((10, 11, 12), behaviors))
+    assert all(f"scale({n})" in b for n, b in zip((10, 11, 12), behaviors, strict=True))
 
 
 def test_identical_replay_of_one_failing_input_stays_deduplicated(tmp_path):
