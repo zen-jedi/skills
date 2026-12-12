@@ -148,6 +148,9 @@ def check(root, sha, spec, approval, *, seed=False, checker_hashes=None):
             return failure("invalid_artifact", "missing_entrypoint")
         if not findings._namespace_works(source, 5):
             return failure("infrastructure_error", "isolation_unavailable")
+        from . import isolation
+
+        isolation.assert_supported_role("profile observer")
         if not os.access("/usr/bin/python3", os.X_OK):
             return failure("infrastructure_error", "runner_unavailable")
         namespace = findings._bwrap_command(source)

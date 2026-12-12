@@ -157,7 +157,15 @@ _ENV = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "LC_ALL": "C.UTF-8"}
 
 def _namespace_works(source, timeout):
     """Start a no-op in the same kind of namespace. A missing bwrap and one that cannot create the namespace
-    (for example inside an outer sandbox that forbids nesting) both mean `isolation_unavailable`."""
+    (for example inside an outer sandbox that forbids nesting) both mean `isolation_unavailable`.
+    With the operator-selected `podman` backend the pinned in-image interpreter is probed
+    harmlessly (`-I -S -c pass`) in the fully restricted container instead
+    (`scripts/lib/isolation.py`); a missing runtime, image, rootless capability or a failing
+    probe is the same refusal."""
+    from . import isolation
+
+    if isolation.selected_backend() == isolation.PODMAN:
+        return isolation.snapshot_launch(source, ["/usr/bin/python3"], timeout)[1] is None
     command = _bwrap_command(source)
     if command is None:
         return False
@@ -318,12 +326,18 @@ def _isolated(
     review_json=False,
     stream_events=False,
 ):
-    command = _bwrap_command(source, reviewer, helper, sampler)
+    from . import isolation
+
     env = dict(_ENV)
     if reviewer:
         # Set these before Python and optional numerical libraries initialize.
         env.update(PYTHONHASHSEED="0", OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
-    if command is None:
+    launch, unavailable = isolation.snapshot_launch(
+        source, argv, timeout, reviewer=reviewer, helper=helper, sampler=sampler
+    )
+    if unavailable is not None:
+        return {"error": unavailable}
+    if launch is None:
         return {"error": "isolation_unavailable"}
 
     # Limit both output streams on disk. The PID namespace disappears with bwrap on timeout.
@@ -334,16 +348,33 @@ def _isolated(
 
     try:
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            # bwrap keeps its existing `-- <argv>` separator and full argv, run with the fixed
+            # reviewer env and the RLIMIT_FSIZE cap. The OCI launch is a complete argv (the
+            # image's pinned interpreter is the entrypoint; the subject's arguments follow the
+            # image verbatim, its first token dropped, no separator, no second interpreter),
+            # run with the podman client env and exact-CID cleanup in `finally`.
+            oci = not isinstance(launch, list)
             try:
-                result = subprocess.run(
-                    [*command, "--", *argv],
-                    input=json.dumps(request).encode() if request else b"",
-                    stdout=out,
-                    stderr=err,
-                    timeout=timeout,
-                    preexec_fn=limit_output,
-                    env=env,
-                )
+                if oci:
+                    with launch:
+                        result = subprocess.run(
+                            launch.argv(launch.cidfile),
+                            input=json.dumps(request).encode() if request else b"",
+                            stdout=out,
+                            stderr=err,
+                            timeout=timeout,
+                            env=isolation._client_env(),
+                        )
+                else:
+                    result = subprocess.run(
+                        [*launch, "--", *argv],
+                        input=json.dumps(request).encode() if request else b"",
+                        stdout=out,
+                        stderr=err,
+                        timeout=timeout,
+                        preexec_fn=limit_output,
+                        env=env,
+                    )
             except subprocess.TimeoutExpired:
                 # A killed event-streaming probe has already flushed its completed
                 # observation records to disk. Merge them here, in the one place

@@ -119,6 +119,9 @@ def _host_namespace(root: Path, argv: list[str], env: dict[str, str],
                     extra: tuple[tuple[Path, Path], ...] = ()) -> list[str]:
     """The bwrap argv for `argv` (whose argv[0] is already absolute); probes the namespace with a no-op first.
     `extra` is (host path, path inside) pairs bound read-only on top: lcb's own review's (`_own_review`)."""
+    from . import isolation
+
+    isolation.assert_supported_role("host verification")
     bwrap = system_binary("bwrap")
     if bwrap is None:
         raise _isolation_unavailable("`bwrap` is not installed")
