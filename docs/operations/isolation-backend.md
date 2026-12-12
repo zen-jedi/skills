@@ -50,8 +50,11 @@ environment is strictly separate from the allowlisted subject environment.
 1. **Rootless verification:** a bounded `podman info --format json` must report
    `host.rootless` true. A rootful, unknown or unreachable engine is the typed
    `isolation_unavailable`; rootlessness is never guessed from UID.
-2. **Interpreter probe:** the actual pinned interpreter runs harmlessly —
-   `<tool> -I -S -c pass` — inside the fully restricted container. Any failure is the typed
+2. **Interpreter probe:** the actual pinned interpreter runs harmlessly — the tool is the
+   `--entrypoint` and only the operands `-I -S -c pass` follow the image — inside the fully
+   restricted container. Probe and subject launches are built by one shared argv builder
+   (`_run_argv`), so the interpreter is never also passed as an operand (the historic
+   defect: Python was asked to execute its own interpreter file). Any failure is the typed
    `isolation_unavailable`.
 3. **Contract check:** the snapshot-observer argv must be a Python-family interpreter
    (`python3`, `python3.N`, or a path ending in one). Anything else is
@@ -74,10 +77,17 @@ can remove; no wide removal is ever performed.
   invocation shapes; rootless verification logic; exact-CID cleanup; the client/subject
   environment separation; refusal of explicit OCI selection by host verification and the
   profile observers.
-- **Requires real-host evidence (Coordinator arranges separately):** any actual OCI
-  execution — the probe and subject runs need a host with working rootless Podman and the
-  operator-preloaded digest-pinned image. Until that evidence exists the OCI backend is
-  implemented and fail-closed but **not** claimed verified.
+- **Real-host evidence (CI qualification, Ubuntu 3.11 job):** the `Qualify the OCI
+  isolation backend` CI step provisions one disposable, explicitly built, immutable local
+  OCI fixture — a scratch image carrying the runner's own distribution `/usr/bin/python3`
+  runtime, copied from the host (no registry, no pull, no credentials) into temporary
+  local podman storage selected per-process — and then runs the suite's
+  distribution-level positive control live through the exact product paths
+  (`snapshot_launch` → `findings._isolated`, `--pull=never`): a real observer computation
+  in the fully restricted rootless container, asserting the observed result and the exact
+  expected exit code. Outside that step (other jobs, a bare host) the same control skips —
+  it needs working rootless Podman and a digest-pinned image, and no success is ever
+  manufactured without them.
 - **Unsupported roles:** host verification, the P10.U6 private replay, and the pinned
   profile observers (`project check`'s bwrap-argv composition) — bwrap/Linux only; they
   refuse an explicit OCI selection.

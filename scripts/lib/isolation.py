@@ -165,6 +165,14 @@ def _run_options(image, tool, env, cidfile):
     ]
 
 
+def _run_argv(image, tool, env, mounts, cidfile, operands):
+    """The one argv builder for every `podman run` this seam launches — the pre-flight
+    probe and the subject run share it. Every run option and every mount strictly
+    precedes IMAGE; only the subject's operands follow it. The interpreter is the
+    `--entrypoint`, never an operand: the pinned tool must not be executed *by itself*."""
+    return [*_run_options(image, tool, env, cidfile)[:-1], *mounts, image, *operands]
+
+
 def _mounts(source, reviewer, helper, sampler):
     binds = [(str(source), "/snapshot")]
     if reviewer:
@@ -176,13 +184,13 @@ def _mounts(source, reviewer, helper, sampler):
     return [arg for host, inside in binds for arg in ("--mount", f"type=bind,source={host},target={inside},readonly,ro")]
 
 
-def _interpreter_probe(podman, run_options, tool, mounts):
+def _interpreter_probe(podman, image, tool, env, mounts, cidfile):
     """Probe the actual pinned interpreter, harmlessly, before any subject runs:
-    `<tool> -I -S -c pass` in the fully restricted container."""
+    the entrypoint is the tool (as in every launch this seam builds) and only the
+    operands `-I -S -c pass` follow the image, in the fully restricted container."""
+    argv = _run_argv(image, tool, env, mounts, cidfile, ["-I", "-S", "-c", "pass"])
     try:
-        image = run_options[-1]
-        probe = _run([podman, *run_options[:-1], *mounts, image, tool, "-I", "-S", "-c", "pass"],
-                     _PROBE_TIMEOUT, _client_env())
+        probe = _run([podman, *argv], _PROBE_TIMEOUT, _client_env())
     except (OSError, subprocess.SubprocessError):
         return False
     return probe.returncode == 0
@@ -239,9 +247,9 @@ def snapshot_launch(source, argv, timeout, *, reviewer=None, helper=None, sample
         subject_env.update(PYTHONHASHSEED="0", OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
     with tempfile.TemporaryDirectory(prefix="lcb-oci-probe-") as probe_dir:
         cidfile = Path(probe_dir) / "probe.cid"
-        options = _run_options(image, tool, subject_env, cidfile)
         try:
-            ready = _interpreter_probe(podman, options, tool, _mounts(source, reviewer, helper, sampler))
+            ready = _interpreter_probe(
+                podman, image, tool, subject_env, _mounts(source, reviewer, helper, sampler), cidfile)
         finally:
             _cleanup(podman, cidfile)
         if not ready:
@@ -264,9 +272,8 @@ class _Launch:
         self._dir = None
 
     def argv(self, cidfile):
-        # Mounts are run options: strictly before IMAGE. Only the subject's operands follow it.
-        options = _run_options(self.image, self.tool, self.env, cidfile)
-        return [self.podman, *options[:-1], *self.mounts, options[-1], *self.args]
+        # The same unified builder as the probe: mounts before IMAGE, operands after it.
+        return [self.podman, *_run_argv(self.image, self.tool, self.env, self.mounts, cidfile, self.args)]
 
     @property
     def cidfile(self):

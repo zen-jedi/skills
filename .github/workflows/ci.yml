@@ -112,6 +112,84 @@ jobs:
             exit 1
           fi
 
+      - name: Qualify the OCI isolation backend (rootless podman, 3.11 only)
+        # The Phase 12 F1 OCI backend is fail-closed and unit-tested against a CLI contract
+        # double; this step is its real-host evidence: it provisions one disposable,
+        # explicitly built, immutable local OCI fixture (a scratch image carrying the
+        # runner's own distribution /usr/bin/python3 runtime, copied piece by piece from
+        # the host — no registry, no pull, no credentials, no Python image download), then
+        # runs the suite's distribution-level positive control live: a real observer
+        # computation inside the fully restricted rootless container through the exact
+        # product paths (snapshot_launch -> findings._isolated, `--pull=never`), asserting
+        # both the observed result and the exact expected exit code 0. A regression (for
+        # example the old probe that restated the interpreter as an operand after the
+        # image) is red here. All podman state lives in temporary local storage selected
+        # per-process via CONTAINERS_STORAGE_CONF — no global host configuration is
+        # touched, nothing runs privileged, everything is removed on exit.
+        if: matrix.python-version == '3.11'
+        run: |
+          set -euo pipefail
+          fixture_root="$(mktemp -d)"
+          cleanup() {
+            podman rmi --force lcb-oci-fixture:ci >/dev/null 2>&1 || true
+            rm -rf "$fixture_root"
+          }
+          trap cleanup EXIT
+          # Keep every podman invocation in this step (and the product paths under test,
+          # which launch the plain `podman` from PATH) inside temporary local storage:
+          # a per-process storage config, never a change to the host's /etc or the
+          # runner's default rootless store.
+          printf 'unqualified-search-registries = []\n' > "$fixture_root/registries.conf"
+          cat > "$fixture_root/storage.conf" <<EOF
+          [storage]
+          driver = "overlay"
+          runroot = "$fixture_root/runroot"
+          graphroot = "$fixture_root/graphroot"
+          EOF
+          export CONTAINERS_STORAGE_CONF="$fixture_root/storage.conf"
+          export CONTAINERS_REGISTRIES_CONF="$fixture_root/registries.conf"
+          rootfs="$fixture_root/rootfs"
+          mkdir -p "$rootfs"
+          # Enumerate the distribution runtime (the real /usr/bin/python3, never
+          # setup-python's): the interpreter binary, its stdlib, and every shared library
+          # `ldd` resolves to (loader included). Copied with absolute paths preserved so
+          # the image mirrors the real OCI filesystem layout.
+          /usr/bin/python3 - "$rootfs" <<'PY'
+          import shutil, subprocess, sys
+          from pathlib import Path
+          rootfs = Path(sys.argv[1])
+          def copy(path):
+              path = Path(path)
+              dest = rootfs / path.relative_to("/")
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              try:
+                  shutil.copy2(path, dest, follow_symlinks=True)
+              except OSError:
+                  pass
+          copy("/usr/bin/python3")
+          import sysconfig
+          for key in ("stdlib", "platstdlib", "purelib", "scripts"):
+              d = sysconfig.get_path(key)
+              if d and Path(d).is_dir():
+                  for f in Path(d).rglob("*"):
+                      if f.is_file():
+                          copy(f)
+          out = subprocess.run(["ldd", "/usr/bin/python3"], capture_output=True, text=True, check=False).stdout
+          for line in out.splitlines():
+              for part in line.split():
+                  if part.startswith("/") and Path(part).exists():
+                      copy(part)
+          PY
+          printf 'FROM scratch\nCOPY rootfs /\n' > "$fixture_root/Containerfile"
+          podman build --network=none --quiet --digestfile "$fixture_root/digest" \
+            --tag lcb-oci-fixture:ci "$fixture_root" >/dev/null
+          fixture_image="localhost/lcb-oci-fixture@$(cat "$fixture_root/digest")"
+          echo "Fixture image: $fixture_image (locally built, digest-pinned, temporary)"
+          export LCB_ISOLATION_BACKEND=podman
+          export LCB_ISOLATION_IMAGE="$fixture_image"
+          export LCB_ISOLATION_TOOL=/usr/bin/python3
+          python -m pytest -q -rs -p no:cacheprovider tests/unit/test_isolation_backend.py -k positive_control
+
       - name: Test
         # Like the local Stop hook: everything outside tests/acceptance, plus the acceptance file of
         # every unit ever ticked in docs/PROGRESS.md (unticking a unit does not drop its tests).

@@ -180,8 +180,60 @@ def test_probe_uses_pinned_interpreter_harmlessly(podman_selected, monkeypatch, 
     runs = [json.loads(line) for line in log.read_text().splitlines()]
     probe = next(r for r in runs if r[0] == "run")
     image_index = probe.index(PINNED)
-    assert probe[image_index + 1:] == ["/usr/bin/python3", "-I", "-S", "-c", "pass"]
+    # The interpreter is the --entrypoint only: after the image come just the operands.
+    assert probe[image_index + 1:] == ["-I", "-S", "-c", "pass"]
     assert probe[probe.index("--entrypoint") + 1] == "/usr/bin/python3"
+
+
+def test_probe_does_not_restate_the_interpreter_as_an_operand(podman_selected, monkeypatch, tmp_path):
+    """Counterexample for the original defect: the probe used to append the tool after the
+    image even though `--entrypoint` already set it, so the pinned Python was asked to
+    execute its own interpreter file. The unified argv builder keeps the tool strictly on
+    the `--entrypoint`, never after the image — for the probe and the subject run alike."""
+    script, log = _double(tmp_path, [])
+    monkeypatch.setattr(isolation, "_podman_binary", lambda: str(script))
+    launch, reason = isolation.snapshot_launch(tmp_path, ["/usr/bin/python3", "-I"], 5)
+    assert reason is None
+    runs = [json.loads(line) for line in log.read_text().splitlines()]
+    probes = [r for r in runs if r[0] == "run"]
+    assert len(probes) == 1  # exactly one probe run, cleaned up by exact CID
+    probe = probes[0]
+    image_index = probe.index(PINNED)
+    assert "/usr/bin/python3" not in probe[image_index:]
+    assert probe.count("/usr/bin/python3") == 1  # only the --entrypoint value
+    with launch:
+        subject = launch.argv(launch.cidfile)
+    image_index = subject.index(PINNED)
+    assert subject[image_index:] == [PINNED, "-I"]
+    assert subject.count("/usr/bin/python3") == 1
+    # Probe and subject share the one argv builder: everything between the binary name
+    # and the image is identical except the per-run --cidfile; only operands differ.
+    probe_index, subject_index = probe.index(PINNED), subject.index(PINNED)
+    assert [a for a in probe[1:probe_index] if a != probe[probe.index("--cidfile") + 1]] == [
+        a for a in subject[2:subject_index] if a != subject[subject.index("--cidfile") + 1]]
+
+
+def test_distribution_level_positive_control_rootless_podman(monkeypatch, tmp_path):
+    """Distribution-level positive control, live only when this host really has a working
+    rootless podman plus a digest-pinned image (an operator's preloaded one, or the
+    temporary local fixture CI's `Qualify the OCI isolation backend` step provisions):
+    an actual observer run through the supported public path `findings._isolated` computes
+    6 * 7 inside the fully restricted container and asserts the observed result and the
+    exact expected exit code 0. The old probe (a second interpreter operand after the
+    image) could not pass this on a real runtime: Python would try to execute its own
+    interpreter file as a script. Without podman or the image the test skips — no success
+    is manufactured. CI makes the dependency explicit and red only when it provisions the
+    runtime, so a regression there fails the job."""
+    monkeypatch.setenv(isolation.BACKEND_ENV, "podman")
+    if not isolation.image_reference():
+        pytest.skip("no LCB_ISOLATION_IMAGE digest-pinned reference on this host")
+    podman = isolation._podman_binary()
+    if not podman or not isolation.podman_is_rootless(podman):
+        pytest.skip("no working rootless podman on this host")
+    result = findings._isolated(tmp_path, ["/usr/bin/python3", "-c", "print(6 * 7)"], 120)
+    assert result.get("error") is None, result
+    assert result["exit_code"] == 0
+    assert result["output"] == 42
 
 
 def test_cleanup_targets_exact_cid_only(podman_selected, monkeypatch, tmp_path):
