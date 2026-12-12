@@ -267,7 +267,9 @@ def test_one_authority_approves_v20_and_v21_cli_specs(owner_v21: Owner, tmp_path
         ("sum", "Add signed integers.", [_step(["sum", "-3", "4"], 1)], [_step(["sum", "0", "0"], 0)]),
     ])
     owner_v21.sign(v20_spec)
-    rc, out = owner_v21.cli(new_repo(tmp_path / "repo20"), "check")
+    repo20 = new_repo(tmp_path / "repo20")
+    _subject(repo20, "import sys\nprint(int(sys.argv[2]) + int(sys.argv[3]))\n")
+    rc, out = owner_v21.cli(repo20, "check")
     assert (rc, out.get("status")) == (0, "green"), out
     owner_v21.sign(v21_spec)
     repo21 = new_repo(tmp_path / "repo21")

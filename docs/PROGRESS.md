@@ -110,18 +110,15 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P11.U5 Seven orthogonal canonical skills and an honest `run_eval.py`
 - [x] P11.U6 Multi-driver worktree coordinator, stall detector, `max_open_waves`, and per-wave `readonly_paths`
 - [x] P11.U7 Clean-room `http-sqlite-v1` and `queue-worker-v1` profiles
-<<<<<<< HEAD
 
 ## Phase 12 (docs/specs/phase-12.md)
 
 - [x] P12.U1 F5 skill-frontmatter YAML-subset conformance table
 - [x] P12.U2 F11 conformance `record` and `show`
 - [x] P12.U3 F2 shard graph and bounded total read budget
+- [x] P12.U7 F12 versioned profile specs, 2.0 frozen / 2.1 additive
 
 ## Phase 13 (docs/specs/phase-13.md)
 
 - [x] P13.U1 F11 conformance preregistration and adjudication
-=======
-- [x] P12.U7 F12 versioned profile specs, 2.0 frozen / 2.1 additive (external control: family `phase12-profiles` `tests/acceptance/phase12/test_u7_spec_versions.py`)
 
->>>>>>> 793dd89 (docs(specs): add P12.U7 F12 versioned profile spec contract (2.0 frozen, 2.1 additive) with acceptance)

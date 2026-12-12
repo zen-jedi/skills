@@ -218,7 +218,7 @@ def test_unqualified_row_cannot_qualify_and_unavailable_never_qualifies(tmp_path
     assert (rc, payload["code"]) == (3, "identity_drift"), payload
     assert "registration_digest" in payload["details"]["fields"], payload
     rc, payload, _ = _record(repo, tmp_path, "u.json", preregistration=prereg_path,
-                             observation=_observation(state="unavailable", reason="blocked gate"),
+                             observation=_observation(state="unavailable", reason="blocked gate", attempts=[]),
                              check=False)
     assert (rc, payload["code"]) == (3, "identity_mismatch"), payload
 

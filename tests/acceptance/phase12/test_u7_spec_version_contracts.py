@@ -13,10 +13,9 @@ family: packed install, ssh-signed approval tags, bwrap-gated runs). It adds the
 user-visible **schema and versioning contract only**, checked against this repository's
 own shipped schemas and the public `project spec-check` surface.
 
-Integration status: **RED**. The pinned revision (`788ef35`) ships only the 2.0 schema;
-`schemas/project_spec-v2.1.schema.json` and the 2.1 profile additions do not exist yet
-(they land in the `phase12-profiles` family). The failing assertions below encode the
-required product surface. See `docs/specs/phase-12.md` P12.U7 and the family's
+Integration status: integrated. This repository ships both schema versions and both 2.1
+profiles; the assertions below check the shipped bytes and the public `project
+spec-check` surface. See `docs/specs/phase-12.md` P12.U7 and
 `tests/acceptance/phase12/test_u7_spec_versions.py` for the end-to-end positive and
 negative acceptance of both profiles.
 """
@@ -51,28 +50,25 @@ def test_v20_schema_stays_byte_frozen() -> None:
 
 
 def test_v21_schema_extends_v20_additively() -> None:
-    """2.1 exists, pins version 2.1, and names every 2.0 profile plus the two new ones.
-
-    RED at the pinned revision: `schemas/project_spec-v2.1.schema.json` is absent.
-    """
+    """2.1 exists, pins version 2.1, and names every 2.0 profile plus the two new ones."""
     root = next(p for p in Path(__file__).resolve().parents if (p / V20).is_file())
     schema = _schema(root / V21)
     assert schema["properties"]["version"] == {"const": "2.1"}
     assert schema["properties"]["profile"]["enum"] == [
         *V20_PROFILES, *V21_PROFILES]
-    # Additive only: no 2.0-required key is dropped or made optional in 2.1.
+    # Additive only: no 2.0-required key is dropped or made optional in 2.1, and no 2.0
+    # property rule is loosened beyond the one intended widening: `entrypoint` drops the
+    # flat-`.py` pattern because browser-static-v1 names an HTML page, not a Python module.
     v20 = _schema(root / V20)
     assert set(v20["required"]) <= set(schema["required"])
+    assert schema["properties"]["entrypoint"]["type"] == v20["properties"]["entrypoint"]["type"]
     for key, rule in v20["properties"].items():
         assert key in schema["properties"], key
-        assert schema["properties"][key] == rule or key == "version" or key == "profile", key
+        assert schema["properties"][key] == rule or key in ("version", "profile", "entrypoint"), key
 
 
 def test_v21_profiles_ship_observer_and_driver() -> None:
-    """Each 2.1 profile is real: its observer.py and driver.py exist in the shipped profiles.
-
-    RED at the pinned revision: neither profile directory exists.
-    """
+    """Each 2.1 profile is real: its observer.py and driver.py exist in the shipped profiles."""
     root = next(p for p in Path(__file__).resolve().parents if (p / PROFILE_ROOT).is_dir())
     for profile in V21_PROFILES:
         base = root / PROFILE_ROOT / profile
@@ -108,7 +104,7 @@ def _write_spec(tmp_path: Path, *, version: str, profile: str) -> Path:
         "assumptions": [],
         "waves": [{"id": "core", "paths": ["app.py"], "depends_on": []}],
         "claims": [{"id": "add", "quote": "Add two integers.", "wave": "core",
-                    "positive": [], "counterexample": []}],
+                    "positive": [{"argv": ["python", "app.py"], "exit": 0, "expect": "empty", "value": None}], "counterexample": [{"argv": ["python", "app.py", "--bad"], "exit": 2, "expect": "empty", "value": None}]}],
     }
     path = tmp_path / f"spec-{version}-{profile}.json"
     path.write_text(json.dumps(spec, indent=2) + "\n", encoding="utf-8")
