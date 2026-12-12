@@ -105,6 +105,23 @@ def test_run_options_all_before_image():
     assert "--" not in options  # never bwrap's separator inside an OCI argv
 
 
+def test_mounts_use_the_upstream_readonly_option_once(podman_selected, monkeypatch, tmp_path):
+    """Upstream podman 5.x parses `readonly` and `ro` as one option class
+    (pkg/specgenutil/volumes.go: "cannot pass 'readonly', 'ro', or 'rw' mnt.Options
+    more than once"), so the committed `...,readonly,ro` mounts made every launch —
+    including the benign preflight probe — a hard CLI error and the public paths
+    failed closed with isolation_unavailable on the hosted runner. Exactly one
+    `readonly` (the documented form) per bind is the correct syntax; every other
+    isolation control stays untouched."""
+    (tmp_path / "reviewer.py").write_text("pass\n")
+    mounts = isolation._mounts(tmp_path, tmp_path / "reviewer.py", None, None)
+    assert mounts == ["--mount", f"type=bind,source={tmp_path},target=/snapshot,readonly",
+                      "--mount", f"type=bind,source={tmp_path}/reviewer.py,target=/reviewer.py,readonly"]
+    for flag, spec in zip(mounts[::2], mounts[1::2], strict=False):
+        assert flag == "--mount"
+        assert spec.count("readonly") + spec.count(",ro") + spec.count("ro=") == 1, spec
+
+
 def test_subject_args_follow_image_verbatim(podman_selected, monkeypatch, tmp_path):
     """The subject argv keeps its arguments; only the first token (the host interpreter name)
     is dropped — the pinned tool is the entrypoint. No remapping of every occurrence."""
@@ -215,6 +232,142 @@ def test_probe_does_not_restate_the_interpreter_as_an_operand(podman_selected, m
         a for a in subject[2:subject_index] if a != subject[subject.index("--cidfile") + 1]]
 
 
+def _info_double(tmp_path, payload, rc=0):
+    """A `podman` double whose bounded `info --format json` replays `payload`."""
+    script = tmp_path / "podman-info"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "print(" + json.dumps(json.dumps(payload)) + ")\n"
+        f"sys.exit({rc})\n"
+    )
+    script.chmod(0o755)
+    return script
+
+
+def test_rootless_detection_supports_published_security_shape(tmp_path, monkeypatch):
+    """Positive: ubuntu24's native podman 5.x CLI publishes rootlessness at
+    `host.security.rootless` (its man page's own `podman info --format json` example);
+    the committed code used the pre-5 `host.rootless` key, which no longer exists."""
+    script = _info_double(tmp_path, {"host": {"security": {"rootless": True}}})
+    assert isolation.podman_is_rootless(str(script)) is True
+    rootful = _info_double(tmp_path, {"host": {"security": {"rootless": False}}})
+    assert isolation.podman_is_rootless(str(rootful)) is False
+
+
+def test_rootless_detection_supports_legacy_shape(tmp_path):
+    """Positive: the older published representation `host.rootless` stays explicitly
+    supported, so a pre-5 engine is not silently refused."""
+    script = _info_double(tmp_path, {"host": {"rootless": True}})
+    assert isolation.podman_is_rootless(str(script)) is True
+
+
+def test_rootless_detection_rejects_missing_or_false(tmp_path):
+    """Negative: neither representation present, or a present-but-false value, is a
+    typed refusal on the public paths — never a guess from UID."""
+    missing = _info_double(tmp_path, {"host": {"security": {}}})
+    assert isolation.podman_is_rootless(str(missing)) is False
+    no_host = _info_double(tmp_path, {})
+    assert isolation.podman_is_rootless(str(no_host)) is False
+    false_legacy = _info_double(tmp_path, {"host": {"rootless": False}})
+    assert isolation.podman_is_rootless(str(false_legacy)) is False
+
+
+def test_rootless_detection_rejects_inconsistent_shapes(tmp_path):
+    """Negative: both representations present is malformed (no published podman emits
+    both) and must refuse rather than pick a winner."""
+    both_true = _info_double(
+        tmp_path, {"host": {"rootless": True, "security": {"rootless": True}}})
+    assert isolation.podman_is_rootless(str(both_true)) is False
+    disagree = _info_double(
+        tmp_path, {"host": {"rootless": False, "security": {"rootless": True}}})
+    assert isolation.podman_is_rootless(str(disagree)) is False
+
+
+def test_rootless_detection_rejects_malformed_types(tmp_path):
+    """Negative: a non-dict host, a non-dict security object, or a truthy non-boolean
+    rootless value ("true" as a string) must not pass `is True`."""
+    for payload in (
+        {"host": "rootless"},
+        {"host": {"security": "rootless"}},
+        {"host": {"security": {"rootless": "true"}}},
+        {"host": {"security": {"rootless": 1}}},
+        {"host": {"rootless": "true"}},
+    ):
+        script = _info_double(tmp_path, payload)
+        assert isolation.podman_is_rootless(str(script)) is False, payload
+    # Nonzero exit and unparsable output are refusals too.
+    failing = _info_double(tmp_path, {}, rc=125)
+    assert isolation.podman_is_rootless(str(failing)) is False
+    garbage = tmp_path / "podman-garbage"
+    garbage.write_text("#!/bin/sh\necho not-json\n")
+    garbage.chmod(0o755)
+    assert isolation.podman_is_rootless(str(garbage)) is False
+
+
+def test_client_env_is_the_ordinary_minimal_owner_env(monkeypatch, tmp_path):
+    """The product's podman client runs with the ordinary minimal owner environment —
+    PATH, HOME, XDG_RUNTIME_DIR and nothing else — so it uses the engine's normal
+    per-user rootless store of whatever HOME the caller chose (a fresh disposable HOME
+    in CI, the owner's real HOME ordinarily). No CONTAINERS_* configuration variable
+    is ever recognized: a personal, host-owned or arbitrary containers.conf can never
+    reach this client, and no runtime code inspects mktemp conventions."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1234")
+    monkeypatch.setenv("SECRET_TOKEN", "s3cret")
+    monkeypatch.setenv("CONTAINERS_STORAGE_CONF", str(tmp_path / "store.conf"))
+    monkeypatch.setenv("CONTAINERS_REGISTRIES_CONF", str(tmp_path / "registries.conf"))
+    client = isolation._client_env()
+    assert client["HOME"] == str(tmp_path / "home")
+    assert client["XDG_RUNTIME_DIR"] == "/run/user/1234"
+    assert set(client) <= {"PATH", "HOME", "XDG_RUNTIME_DIR"}
+    assert "CONTAINERS_STORAGE_CONF" not in client
+    assert "CONTAINERS_REGISTRIES_CONF" not in client
+    assert "SECRET_TOKEN" not in client
+    # The subject env inside the container is unaffected: no broadening there.
+    with tempfile.TemporaryDirectory() as d:
+        options = isolation._run_options(PINNED, "/usr/bin/python3", findings._ENV, Path(d) / "c")
+    envs = [options[i + 1] for i, a in enumerate(options) if a == "--env"]
+    assert all(not e.startswith("CONTAINERS_") for e in envs)
+    # A fresh disposable HOME is how CI shares one store with the fixture: the engine
+    # then keeps its per-user store, config and cache unique to that HOME, with no
+    # containers.conf ever written or required.
+    fresh = tmp_path / "fresh-home"
+    fresh.mkdir()
+    monkeypatch.setenv("HOME", str(fresh))
+    monkeypatch.delenv("CONTAINERS_STORAGE_CONF")
+    monkeypatch.delenv("CONTAINERS_REGISTRIES_CONF")
+    assert isolation._client_env().get("HOME") == str(fresh)
+
+
+def test_client_diagnostics_sanitized_and_before_checks(tmp_path, monkeypatch):
+    """The diagnostics snapshot is reporting-only and sanitized: rootless, published
+    info shape, engine version and per-job fixture presence from the actual client
+    env — never credentials or paths — and it never decides qualification."""
+    script = tmp_path / "podman-diag"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "if sys.argv[1:3] == ['info', '--format']:\n"
+        "    print(json.dumps({'host': {'security': {'rootless': True}}}))\n"
+        "elif sys.argv[1] == 'version':\n"
+        "    print('5.7.0')\n"
+        "sys.exit(0)\n"
+    )
+    script.chmod(0o755)
+    monkeypatch.setattr(isolation, "_podman_binary", lambda: str(script))
+    monkeypatch.setenv("SECRET_TOKEN", "s3cret")
+    report = isolation.client_diagnostics()
+    assert report == {"podman_present": True, "rootless": True, "shape": "security",
+                      "engine_version": "5.7.0"}
+    dumped = json.dumps(report)
+    assert "s3cret" not in dumped and str(tmp_path) not in dumped
+    monkeypatch.setattr(isolation, "_podman_binary", lambda: None)
+    assert isolation.client_diagnostics() == {
+        "podman_present": False, "rootless": False, "shape": "none",
+        "engine_version": None}
+
+
 def test_live_qualification_lives_outside_collection(tmp_path, monkeypatch):
     """The live qualification moved out of this suite into
     tests/oci_isolation_live_check.py, a file deliberately not named ``test_*.py``:
@@ -251,6 +404,9 @@ def test_live_qualification_lives_outside_collection(tmp_path, monkeypatch):
     assert "scripts/ci/oci_isolation_fixture.py" in step
     assert "--digestfile" not in step and "--iidfile" not in step
     assert "podman build" not in step  # no local assembler; the official image is preloaded
+    # One disposable HOME for both halves, no CONTAINERS_* variables anywhere in the step.
+    assert 'export HOME="$fixture_root/home"' in step
+    assert "CONTAINERS_STORAGE_CONF" not in step and "CONTAINERS_REGISTRIES_CONF" not in step
     assert "LCB_ISOLATION_TOOL=/usr/local/bin/python3" in step
     # The provisioning script itself: digest-only reference, --pull=never probe, no tag pull.
     script = Path(__file__).resolve().parents[2] / "scripts" / "ci" / "oci_isolation_fixture.py"

@@ -100,10 +100,15 @@ def _podman_binary():
 
 def _client_env():
     """The owner/client environment the podman client itself needs to find its rootless
-    storage: HOME and XDG_RUNTIME_DIR from the invoking owner's session, and nothing else.
-    This is lcb's own client launch environment, entirely separate from the allowlisted
-    subject environment that reaches the container via `--env`."""
-    env = {k: os.environ[k] for k in ("PATH", "HOME", "XDG_RUNTIME_DIR") if os.environ.get(k)}
+    per-user storage: PATH, HOME and XDG_RUNTIME_DIR from the invoking owner's session,
+    and nothing else — no CONTAINERS_* configuration variables, so no personal or
+    arbitrary containers.conf/registries.d state is ever inherited by this client. This
+    is lcb's own client launch environment, entirely separate from the allowlisted
+    subject environment that reaches the container via `--env`. A caller that wants a
+    disposable store gives the client a fresh HOME (the engine's normal per-user
+    store/config/cache layout) instead of pointing environment variables at one."""
+    keys = ("PATH", "HOME", "XDG_RUNTIME_DIR")
+    env = {k: os.environ[k] for k in keys if os.environ.get(k)}
     env.setdefault("PATH", "/usr/bin:/bin")
     return env
 
@@ -123,18 +128,43 @@ def podman_is_rootless(podman):
     """Whether the local podman client is actually rootless: a bounded `podman info`
     whose JSON reports `host.rootless` true. Rootful, unknown or unreachable is False
     (typed unavailable on the public paths); nothing is guessed from UID alone."""
+    info = podman_info(podman)
+    if info is None:
+        return False
+    host = info.get("host")
+    if not isinstance(host, dict):
+        return False
+    security = host.get("security")
+    legacy = host.get("rootless")
+    if security is not None and legacy is not None:
+        return False  # inconsistent shape: both representations present is malformed
+    if security is not None:
+        if not isinstance(security, dict):
+            return False
+        value = security.get("rootless")
+    elif legacy is not None:
+        value = legacy
+    else:
+        return False  # missing: neither representation reported rootlessness
+    return value is True  # false or a malformed non-boolean type is not rootless
+
+
+def podman_info(podman):
+    """The parsed JSON of a bounded `podman info --format json`, or None on any failure.
+    Never guesses: a nonzero exit, a timeout, or unparsable output is None."""
     try:
         info = _run([podman, "info", "--format", "json"], _INFO_TIMEOUT, _client_env())
     except (OSError, subprocess.SubprocessError):
-        return False
+        return None
     if info.returncode:
-        return False
+        return None
     try:
         import json
 
-        return json.loads(info.stdout).get("host", {}).get("rootless") is True
+        parsed = json.loads(info.stdout)
     except (ValueError, RecursionError):
-        return False
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def _run_options(image, tool, env, cidfile):
@@ -181,7 +211,7 @@ def _mounts(source, reviewer, helper, sampler):
         binds.append((str(helper), "/probe_helper.py"))
     if sampler:
         binds.append((str(sampler), "/boundaries.py"))
-    return [arg for host, inside in binds for arg in ("--mount", f"type=bind,source={host},target={inside},readonly,ro")]
+    return [arg for host, inside in binds for arg in ("--mount", f"type=bind,source={host},target={inside},readonly")]
 
 
 def _interpreter_probe(podman, image, tool, env, mounts, cidfile):
@@ -199,7 +229,8 @@ def _interpreter_probe(podman, image, tool, env, mounts, cidfile):
 def _cleanup(podman, cidfile):
     """Remove exactly the container this seam started, by the CID its own `--cidfile`
     records. No wide `rm`, no `--all`, no globbing: a single exact ID, bounded in time,
-    and errors are ignored (the engine timeout and `--rm` are the primary guarantees)."""
+    and errors are ignored (the caller's bounded host supervision and `--rm` are the
+    primary guarantees: `podman run` has no engine run-time timeout of its own)."""
     try:
         cid = cidfile.read_text(encoding="utf-8").strip()
     except OSError:
@@ -210,6 +241,39 @@ def _cleanup(podman, cidfile):
         _run([podman, "rm", "-f", "-t", "0", cid], _CLEANUP_TIMEOUT, _client_env())
     except (OSError, subprocess.SubprocessError):
         pass
+
+
+def client_diagnostics():
+    """A sanitized snapshot of the qualified client environment, for reporting only,
+    before any check runs: rootless state, the published info `shape` actually seen
+    (`security` for the current host.security.rootless field, `legacy` for the
+    pre-Podman-5 host.rootless one, `none` when neither) and the engine version.
+    No paths, no credentials, no other environment values: it never substitutes for
+    the actual qualification checks."""
+    podman = _podman_binary()
+    out = {"podman_present": podman is not None, "rootless": False, "shape": "none",
+           "engine_version": None}
+    if not podman:
+        return out
+    info = podman_info(podman)
+    if isinstance(info, dict):
+        host = info.get("host")
+        if isinstance(host, dict):
+            security = host.get("security")
+            legacy = host.get("rootless")
+            if isinstance(security, dict) and legacy is None:
+                out["shape"] = "security"
+                out["rootless"] = security.get("rootless") is True
+            elif legacy is not None and security is None:
+                out["shape"] = "legacy"
+                out["rootless"] = legacy is True
+    version = _run([podman, "version", "--format", "{{.Client.Version}}"], _INFO_TIMEOUT,
+                   _client_env())
+    if not version.returncode:
+        raw = version.stdout
+        version_text = raw.decode("utf-8", "replace").strip() if isinstance(raw, bytes) else (raw or "").strip()
+        out["engine_version"] = version_text or None
+    return out
 
 
 def snapshot_launch(source, argv, timeout, *, reviewer=None, helper=None, sampler=None):
@@ -224,7 +288,7 @@ def snapshot_launch(source, argv, timeout, *, reviewer=None, helper=None, sample
     rootless capability, or a failing probe; `unsupported_isolation_request` when the
     requested interpreter contract is not one this backend implements. On success the
     caller must run `command` under its own bounded supervision; this seam guarantees
-    engine-enforced container timeout plus exact-CID cleanup of its own probe runs."""
+    bounded supervision of its own and exact-CID cleanup of this seam's probe runs."""
     from .findings import _ENV
 
     if selected_backend() == BWRAP:

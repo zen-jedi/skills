@@ -43,13 +43,24 @@ environment, no ambient secret and no daemon socket is passed into the container
 
 The podman **client** (not the subject) runs with a minimal owner environment — `PATH`,
 `HOME`, `XDG_RUNTIME_DIR` — so it can find the owner's rootless storage; this client
-environment is strictly separate from the allowlisted subject environment.
+environment is strictly separate from the allowlisted subject environment. No
+`CONTAINERS_*` configuration variable is ever recognized, so no personal, host-owned or
+arbitrary containers.conf/registries.d state can reach this client. A caller that wants
+a disposable store (the CI qualification step) gives the client a fresh `HOME` instead:
+the engine then keeps its normal per-user rootless store, config and cache under that
+one throwaway HOME, unique to the job, with no runtime code inspecting any mktemp or
+configuration convention.
 
 ## Pre-flight checks (fail-closed, before any subject runs)
 
-1. **Rootless verification:** a bounded `podman info --format json` must report
-   `host.rootless` true. A rootful, unknown or unreachable engine is the typed
-   `isolation_unavailable`; rootlessness is never guessed from UID.
+1. **Rootless verification:** a bounded `podman info --format json` must report the
+   engine rootless. Both published representations are explicitly supported:
+   `host.security.rootless` (the current shape, documented by the ubuntu24 native
+   podman 5.x CLI's own `podman info --format json` example — `host.rootless` was
+   removed in Podman 5) and the legacy `host.rootless` (pre-5 engines). Missing (neither
+   key), false, inconsistent (both present) or malformed types (non-dict host/security,
+   non-boolean values) are refusals: a rootful, unknown or unreachable engine is the
+   typed `isolation_unavailable`; rootlessness is never guessed from UID.
 2. **Interpreter probe:** the actual pinned interpreter runs harmlessly — the tool is the
    `--entrypoint` and only the operands `-I -S -c pass` follow the image — inside the fully
    restricted container. Probe and subject launches are built by one shared argv builder
@@ -81,8 +92,8 @@ can remove; no wide removal is ever performed.
   `Qualify the OCI isolation backend` CI step is split into two strictly separate halves.
   First, **fixture provisioning** — `scripts/ci/oci_isolation_fixture.py`, run only by that
   step and never by a test — preloads the *official* `python` image into the step's
-  temporary per-process podman store (`CONTAINERS_STORAGE_CONF`, inherited by the product
-  client the tests launch, so both see the same store) at a verified immutable
+  fresh disposable HOME (the engine's own per-user rootless store under that HOME,
+  shared with the product client the tests launch, so both see the same store) at a verified immutable
   `name@sha256:<64 hex>` digest: the amd64 image-index digest is resolved live from the
   public Docker Hub registry API (anonymous pull-scope token, read into memory and never
   printed; or `--pin` for a fully offline literal), then pulled with the supported
