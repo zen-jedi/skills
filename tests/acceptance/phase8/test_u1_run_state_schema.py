@@ -447,25 +447,43 @@ def _review_drive(tmp_path: Path, tokens: str) -> tuple[Path, int, dict[str, Any
     return repo, rc, out
 
 
-def test_a_drive_stops_before_it_publishes_a_checkpoint_it_could_not_read(tmp_path: Path) -> None:
-    """OpenCode answers with `1e400` in `tokens`. `run drive` stops with `unsavable_run_state` instead of publishing
-    `Infinity`; the journal keeps the last checkpoint it published, and the next `run status` reads it."""
+def test_a_drive_blocks_an_unsavable_reply_where_it_is_read_and_stays_recoverable(tmp_path: Path) -> None:
+    """OpenCode answers with `1e400` in `tokens`. `run drive` refuses the reply where it is read (a blocked attempt
+    with `invalid_opencode_response` and an `error` naming Infinity), saves that checkpoint, publishes nothing from
+    the defective reply, and the next `run status` reads the saved journal and stays stopped."""
     from lib import schema_check
 
-    repo, rc, out = _review_drive(tmp_path, '{"input": 1e400}')
-    assert (rc, out["code"]) == (3, "unsavable_run_state"), out
-    assert out["details"] == {"reader_code": INVALID, "pointer": "", "keyword": None}, out
-    assert out["error"] == ("lcb would save a run checkpoint that it would refuse to read (invalid_run_state): "
-                            "state.json holds Infinity, which is not JSON; it saved nothing. Next: stop and report "
-                            "this as an lcb defect.")
+    host = h.FakeOpenCode()
+    _reply_tokens(host, '{"input": 1e400}')
+    with host.running():
+        repo = h.make_repo(tmp_path, with_policy=h.review_policy())
+        rc, out = h.lcb(repo, "run", "start", "--plan",
+                        str(h.review_plan(tmp_path / "review.json", host.url)))
+        assert rc == 0 and out["event"] == "started", out
+        rc, out = h.drive(repo, "--wait-seconds", "20")
+        assert host.options["prompt_posts"] == 1, "the prompt reached the host"
+    assert (rc, out.get("code")) == (4, None), out
+    assert out["ok"] is False and out["status"] == "waiting_for_input", out
+    assert out["reason"] == out["next"]["reason"] == out["run"]["stop_reason"] == "invalid_opencode_response", out
+    assert out["next"]["action"] == "stop" and out["next"]["task"] == "only", out
+    attempt = out["run"]["claim"]["attempts"][-1]
+    assert attempt["status"] == "blocked" and attempt["reason"] == "invalid_opencode_response", attempt
+    assert attempt["error"] == ("The OpenCode reply holds Infinity, which is not JSON, so the run journal cannot "
+                                "save it; lcb neither saves nor verifies it."), attempt
+    assert "tokens" not in attempt and "text" not in attempt and "reply_id" not in attempt, attempt
+    assert out["run"]["completed"] == {} and out["run"]["integrated_sha"] == out["run"]["base_sha"], out
     for sha in _checkpoints(repo):
         data = _git_bytes(repo, "show", f"{sha}:state.json")
         assert b"Infinity" not in data, sha
         jsonschema.validate(schema_check.load_json(data), _schema())
+    journal = h.rev(repo, h.JOURNAL)
+    state = json.loads(h.git(repo, "show", f"{journal}:state.json").stdout)
+    assert state == out["run"], "the journal holds exactly what the drive printed"
     rc, out = h.lcb(repo, "run", "status")
-    assert rc in (0, 4) and "code" not in out, out
-    assert out["next"]["action"] == "dispatch" and out["run"]["claim"]["attempts"][-1]["status"] == "pending", out
-    assert "tokens" not in out["run"]["claim"]["attempts"][-1], out
+    assert rc == 4 and "code" not in out, out
+    assert out["next"]["action"] == "stop" and out["reason"] == "invalid_opencode_response", out
+    assert out["run"]["claim"]["attempts"][-1]["status"] == "blocked", out
+    assert h.rev(repo, h.JOURNAL) == journal, "a stopped run is not written again"
 
 
 # In a review drive the reply's `tokens` sit 5 levels down in the claim (root, `claim`, `attempts`, the attempt,

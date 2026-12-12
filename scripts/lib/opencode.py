@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import schema_check
 from .git_ops import EXIT_POLICY_FAIL, LcbError
 
 MODEL = {"id": "glm-5.3", "providerID": "vllm"}
@@ -136,12 +137,24 @@ class OpenCode:
                 raise HostError("opencode_empty_reply")
             status = "answered"
             data = {"text": text, "reply_id": reply["id"], "tokens": reply.get("tokens")}
-        # Validate the journal fields together, including strings nested in tokens or an error.
+        # Validate the journal fields together, including strings nested in tokens or an error: the reply
+        # must be UTF-8 text and fit the portable limits of every checkpoint (`schema_check.load_json`, the
+        # reader `run._save` reads its own bytes back through), or no journal could ever hold it.
         try:
-            json.dumps(data, ensure_ascii=False).encode("utf-8")
+            encoded = json.dumps(data, ensure_ascii=False).encode("utf-8")
         except UnicodeEncodeError as exc:
             point = ord(exc.object[exc.start])
             detail = (f"The OpenCode reply contains a lone surrogate (U+{point:04X}), so it is not UTF-8 text; "
+                      "lcb neither saves nor verifies it.")
+            raise HostError("invalid_opencode_response", error=detail) from exc
+        try:
+            schema_check.load_json(encoded)
+        except RecursionError as exc:
+            detail = (f"The OpenCode reply {schema_check.DEPTH_ERROR}, so the run journal cannot save it; "
+                      "lcb neither saves nor verifies it.")
+            raise HostError("invalid_opencode_response", error=detail) from exc
+        except ValueError as exc:
+            detail = (f"The OpenCode reply {exc}, so the run journal cannot save it; "
                       "lcb neither saves nor verifies it.")
             raise HostError("invalid_opencode_response", error=detail) from exc
         return status, data

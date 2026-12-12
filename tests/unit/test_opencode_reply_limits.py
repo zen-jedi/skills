@@ -1,0 +1,139 @@
+"""TD-13 (docs/FOLLOWUPS.md, the bba4943 debt): OpenCode reply metadata the run journal could never save is
+refused where the reply is read (`opencode.observe`, P7.U4's path), as `invalid_opencode_response` with a blocked
+attempt, instead of surfacing as `unsavable_run_state` at every later save. The limits are the checkpoint's own
+(`schema_check.load_json`): finite doubles, signed 64-bit integers, at most 64 levels of arrays and objects, UTF-8
+text. Loopback networking only: phase 6's fake OpenCode server."""
+
+from __future__ import annotations
+
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "acceptance" / "phase6"))
+
+import p6_helpers as h  # noqa: E402
+
+from lib import opencode, schema_check  # noqa: E402
+
+REASON = "invalid_opencode_response"
+ATTEMPT = {"session": "ses_1", "message": "msg_1", "prompt": "Reply 73."}
+
+
+def _host(messages: str) -> opencode.OpenCode:
+    """`observe()` against a small fake API: `messages` is the JSON body of `GET .../message`, parsed exactly as
+    `request` parses an HTTP body (`json.loads`), so a number such as `1e400` is the float the reply carries."""
+    found = opencode.OpenCode("http://127.0.0.1:9", time.monotonic() + 60)
+
+    def request(method: str, path: str, body: Any = None) -> Any:
+        if "type=user" in path:
+            users = json.dumps({"data": [{"id": ATTEMPT["message"], "text": ATTEMPT["prompt"]}]})
+            return json.loads(users)["data"]
+        return json.loads(messages)["data"]
+
+    found.request = request  # type: ignore[method-assign]
+    return found
+
+
+def _answered_body(tokens: str) -> str:
+    """A finished turn whose assistant reply carries `tokens` exactly as the provider sent it (raw JSON text)."""
+    return json.dumps({"data": [
+        {"type": "idle", "outcome": "succeeded"},
+        {"type": "assistant", "id": "msg_2", "model": dict(opencode.MODEL), "finish": "stop",
+         "content": [{"type": "text", "text": "73"}], "tokens": "TOKENS"},
+    ]}).replace('"TOKENS"', tokens)
+
+
+def _refusal(problem: str) -> str:
+    return (f"The OpenCode reply {problem}, so the run journal cannot save it; lcb neither saves nor verifies it.")
+
+
+def _reply_tokens(host: h.FakeOpenCode, tokens: str) -> None:
+    """Make the fake server's assistant message carry `"tokens": <tokens>`, the JSON text as given."""
+    def reply(self: Any, payload: Any) -> None:
+        for item in payload["data"] if isinstance(payload.get("data"), list) else []:
+            if item.get("type") == "assistant":
+                item["tokens"] = "TOKENS"
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(payload).replace('"TOKENS"', tokens).encode())
+
+    host.server.RequestHandlerClass.reply = reply  # type: ignore[attr-defined]
+
+
+# The reply against the run journal's own contract.
+
+
+def test_an_ordinary_reply_fits_the_run_contract_and_is_returned_unchanged() -> None:
+    """Valid provider metadata (in-range numbers, bounded nesting, UTF-8 text) is preserved exactly, and the
+    observation survives the reader every checkpoint goes through."""
+    tokens = {"input": 1, "output": 2, "low": -(2**63), "high": 2**63 - 1, "note": "café ☕",
+              "meta": ["a", {"b": 1.5}]}
+    status, data = _host(_answered_body(json.dumps(tokens))).observe(ATTEMPT)
+    assert (status, data["text"], data["reply_id"]) == ("answered", "73", "msg_2")
+    assert data["tokens"] == tokens, "the metadata is saved as the provider sent it"
+    assert schema_check.load_json(json.dumps(data, ensure_ascii=False).encode("utf-8")) == data
+
+
+@pytest.mark.parametrize(("tokens", "problem"), [
+    ('{"input": 1e400}', "holds Infinity, which is not JSON"),
+    ('{"input": NaN}', "holds NaN, which is not JSON"),
+    ('{"input": 9223372036854775808}', "holds an integer outside the signed 64-bit range"),
+    ('{"meta": ' + "[" * 63 + '"leaf"' + "]" * 63 + "}", "nests arrays and objects more than 64 deep"),
+], ids=["beyond-a-double", "not-a-number", "beyond-int64", "too-deep"])
+def test_a_reply_the_journal_could_never_save_is_refused_where_it_is_read(tokens: str, problem: str) -> None:
+    host = _host(_answered_body(tokens))
+    with pytest.raises(opencode.HostError) as exc:
+        host.observe(ATTEMPT)
+    assert exc.value.transient is False and str(exc.value) == REASON, exc.value
+    assert exc.value.error == _refusal(problem), exc.value.error
+
+
+def test_a_failed_turn_with_unsavable_error_metadata_is_refused_too() -> None:
+    body = json.dumps({"data": [{"type": "idle", "outcome": "failed", "error": "ERROR"}]})
+    host = _host(body.replace('"ERROR"', '{"detail": 1e400}'))
+    with pytest.raises(opencode.HostError) as exc:
+        host.observe(ATTEMPT)
+    assert str(exc.value) == REASON and exc.value.error == _refusal("holds Infinity, which is not JSON")
+
+
+# The drive (the debt: an unsavable reply stopped every `run drive` at its save, publishing nothing).
+
+
+def test_a_drive_blocks_the_attempt_on_an_unsavable_reply_and_does_not_re_ask(tmp_path: Path) -> None:
+    host = h.FakeOpenCode()
+    _reply_tokens(host, '{"input": 1e400}')
+    with host.running():
+        marker = tmp_path / "verifier-ran"
+        verify = [h.PY, "-c", f"import pathlib, sys; pathlib.Path({str(marker)!r}).touch(); "
+                              "assert sys.stdin.read() == '73'"]
+        repo = h.make_repo(tmp_path, with_policy=h.review_policy())
+        rc, out = h.lcb(repo, "run", "start", "--plan",
+                        str(h.review_plan(tmp_path / "review.json", host.url, verify=verify)))
+        assert rc == 0 and out["event"] == "started", out
+        rc, out = h.drive(repo, "--wait-seconds", "20")
+        assert rc == 4, out
+        assert out["ok"] is False and out["status"] == "waiting_for_input" and out["reason"] == REASON, out
+        assert out["next"] == {"action": "stop", "reason": REASON, "task": "only"}, out
+        attempt = out["run"]["claim"]["attempts"][-1]
+        assert attempt["status"] == "blocked" and attempt["reason"] == REASON, attempt
+        assert attempt["error"] == _refusal("holds Infinity, which is not JSON"), attempt
+        assert "text" not in attempt and "reply_id" not in attempt and "tokens" not in attempt, \
+            "nothing from the defective reply is saved"
+        assert out["run"]["stop_reason"] == REASON
+        assert not marker.exists(), "the verifier did not run"
+        assert out["run"]["completed"] == {} and out["run"]["integrated_sha"] == out["run"]["base_sha"], \
+            "nothing is integrated"
+        journal = h.rev(repo, h.JOURNAL)
+        state = json.loads(h.git(repo, "show", f"{journal}:state.json").stdout)
+        assert state == out["run"], "the journal holds exactly what the drive printed"
+
+        rc, again = h.drive(repo, "--wait-seconds", "5")
+        assert rc == 4 and again["reason"] == REASON and again["next"]["action"] == "stop", again
+        assert h.rev(repo, h.JOURNAL) == journal, "a stopped run is not written again"
+        assert host.options["prompt_posts"] == 1, "no second prompt"
+    assert not marker.exists()
