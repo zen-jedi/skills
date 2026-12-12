@@ -13,3 +13,12 @@ run only by the named CI step that calls it, in the disposable runner environmen
   `--update-pin`, which is never run by CI). The committed pin does not make the pull
   offline — it still needs the public registry; it fixes *which* bits are pulled. See
   the module docstring.
+- `deploy_identity_fixture.py` — provisions the disposable three-identity fixture for
+  CI's `Qualify F6 deployment identity` step: two throwaway system accounts (install
+  owner, authority owner) owning fixture paths only, distinct from the runner's executor
+  account, with the authority role committing the observer pins (matching, or the
+  known-wrong digest via `--wrong-pins`). `--overlay` gives the install-owner both
+  protected zones — the same-account control. Least-privilege and runner-side only: no
+  existing account is modified, nothing is granted outside the fixture directory, no
+  host configuration is touched. The subject side is
+  `tests/deploy_identity_live_check.py`; provisioning and subject stay separate files.

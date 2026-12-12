@@ -39,9 +39,13 @@ installed checkout digests) or ``matching``.
 
 The overall verdict comes from ``qualified | unisolated | incomplete``. ``qualified``
 requires both protected zones ``verified`` (distinct observed ownership, not just
-non-writability), the workspace ``usable``, and the committed pins ``matching``; anything
-not measurable — a missing or unreadable authority, mismatched pins, chmod-only
-protection, an unobservable zone — is ``incomplete``. A self-declared UID in any file is
+non-writability), the workspace ``usable``, the committed pins ``matching``, **and** the
+two protected zones owned by identities distinct from *each other* (three independent
+roles: operator/install-owner, authority-owner, executor; an overlay where one account
+owns both protected zones is measurably shared, reported
+``protected_zones_share_account: true``, and stays ``unisolated``); anything not
+measurable — a missing or unreadable authority, mismatched pins, chmod-only protection,
+an unobservable zone — is ``incomplete``. A self-declared UID in any file is
 never evidence: identity is only the kernel-observed ``st_uid``/``st_gid`` of the zone's
 installed roots. Inspection is bounded to the declared per-zone root set (no recursive
 walk of the subject checkout or the authority git directory); the exact inspected set is
@@ -263,9 +267,17 @@ def qualify(repo: str = ".") -> dict[str, Any]:
     pins = _observer_pins_report()
     states = {zone: zones[zone]["state"] for zone in ("controller_install", "approval_authority",
                                                       "workspace")}
+    # Three independent roles (spec P12.U8): the protected zones must be distinct from the
+    # executor *and from each other*. An overlay — one account owning both the controller
+    # install and the approval authority — is a measurable same-account sharing between
+    # protected roles, never `qualified`, even with matching pins and `verified` zones.
+    protected_zones_share = bool(
+        set(zones["controller_install"]["observed_uids"])
+        & set(zones["approval_authority"]["observed_uids"]))
     not_measurable = (any(state in ("cannot_inspect", "chmod_only") for state in states.values())
                       or pins["state"] != "matching")
-    unisolated = any(state in ("same_account", "shared_account") for state in states.values())
+    unisolated = (any(state in ("same_account", "shared_account") for state in states.values())
+                  or protected_zones_share)
     if not_measurable:
         verdict = "incomplete"
     elif unisolated:
@@ -275,6 +287,7 @@ def qualify(repo: str = ".") -> dict[str, Any]:
     return {"command": "deploy-qualify",
             "zones": zones,
             "states": states,
+            "protected_zones_share_account": protected_zones_share,
             "observer_pins": pins,
             "observer_pins_present": pins["state"] in ("matching", "mismatch"),
             "observer_pins_match_checkout": pins["state"] == "matching",
