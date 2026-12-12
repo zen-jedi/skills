@@ -147,6 +147,39 @@ exact-partition checker, an external read counter over git's own object-body ope
 recorded traces, all outside this repository's source of truth; `REPRODUCE.md` next to
 that report documents the host-independent steps (a pinned clone, the frozen oracle repo
 and the counter script) to repeat the measurement with git and Python only.
+### P12.U7 — F12 versioned profile specs: 2.0 frozen, 2.1 additive
+
+**Contract.** The project-spec schema is versioned. `2.0`
+(`schemas/project_spec.schema.json`) stays byte-frozen: its `version` const and its
+profile enum (`cli-json-v1`, `http-sqlite-v1`, `queue-worker-v1`) never change, and an
+existing 2.0 owner's approvals and pin files keep working unchanged. `2.1`
+(`schemas/project_spec-v2.1.schema.json`) is additive: it pins `version` to `2.1`,
+names every 2.0 profile plus `python-library-v1` (callable rules: `call <name>` with
+JSON args and expected return) and `browser-static-v1` (static DOM observation rules),
+drops no 2.0-required key, and changes no other 2.0 property rule. Each 2.1 profile is
+real on disk (shipped `observer.py` and `driver.py`). A 2.0 spec naming a 2.1-only
+profile and any unknown version are exit `2` `invalid_project_spec` — fail closed, no
+silent 2.0 fallback; a 2.1 pin file that pins the 2.0 schema bytes under the 2.1 name is
+an infrastructure error, never a fallback read. Positive and negative acceptance for
+both profiles runs through the existing owner workflow file
+`tests/acceptance/phase12/test_u7_spec_versions.py`
+(packed install, ssh-signed approval tag, bwrap-gated runs, 2.0-regression control) —
+this unit does not duplicate it.
+
+**Integration status.** Integrated in this repository: both schema versions ship and both
+2.1 profiles are real on disk. The end-to-end owner workflow (positive 2.1 library green
+through `check`/`init`/`accept`, wrong-schema-pin refusal, 2.0-owner regression, one
+authority serving both versions) is covered by
+`tests/acceptance/phase12/test_u7_spec_versions.py`; this unit adds the versioning
+contract only.
+
+**May touch.** This unit adds the acceptance file and this spec section only.
+
+**Acceptance.** `tests/acceptance/phase12/test_u7_spec_version_contracts.py`
+(behavioral: public `project spec-check` as a subprocess on benign synthetic spec files
+plus direct checks of the shipped schemas and profile directories; bwrap not required;
+no new dependencies).
+
 
 ## Explicitly not delivered by the first release
 
