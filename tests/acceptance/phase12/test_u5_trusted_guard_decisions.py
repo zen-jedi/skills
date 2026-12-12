@@ -1,5 +1,5 @@
-"""Targeted U5/U6 acceptance: trusted operator project root, mandatory committed policy,
-bounded ordinary guard decisions, and honest host-specific evidence.
+"""Targeted U5 acceptance: trusted operator project root, mandatory committed policy,
+bounded ordinary guard decisions.
 
 Operator workflow (U5, F7): the trusted host invocation's hook CLI binds the project
 root it was invoked with (`--project-root`, defaulting to the payload `cwd`); a subject
@@ -16,96 +16,28 @@ read-only git/list/verify readers inside the project root stay allowed, write ta
 outside the root or recursive copies above it are refused, and unsupported constructs are
 refused rather than partially evaluated — preserving every legacy green decision.
 
-Operator workflow (U6, F3): host-specific evidence (per-host adapter callbacks like the
-OpenCode 2.5.1 `execute.before` tool hook) is reported only for hosts whose supported
-callbacks were actually exercised, with per-host limits stated honestly; no untested
-host outcome (Gemini, Codex, ZCode) is hard-coded as an answer.
-
-The `--require-policy`/`--project-root` flags, the `shell_guard` bounds and the
-host-evidence surface are delivered on this branch (they did not exist at the frozen
-contract base `788ef35`). The shipped host evidence is `docs/F3-INTEGRATION.md`
-(OpenCode 2.5.1: live-verified `execute.before` tool hook, allowed in-scope edit and
-blocked out-of-scope edit; stop via `experimental.idle`; `session.idle` and `shell.env`
-recorded as 2.5.1 limits). ZCode 0.18.4 is schema-conformant only (no live hook run:
-headless model selection blocked, Desktop needs a display) and Gemini/Codex live
-workers are incomplete: their callback surfaces are explicitly **not** claimed and stay
-unmeasured rather than hard-coded.
+The `--require-policy`/`--project-root` flags and the `shell_guard` bounds are delivered
+on this branch (they did not exist at the frozen contract base `788ef35`). This file was
+split from the former combined `test_u5_u6_host_guard_contracts.py` so the CI `Test`
+step and the Stop hook resolve it for the ticked P12.U5 (both gates glob
+`tests/acceptance/phase12/test_u5_*.py`; a combined name cannot match the ticked unit);
+every test function moved intact with all its assertions, and the shared guard-hook
+fixtures moved verbatim into `u56_host_guard_helpers.py`.
 """
 
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from p12_helpers import new_repo, write  # noqa: E402
-
-FILES = {
-    "README.md": "# r\n",
-    "src/app.py": "x = 1\n",
-    "migrations/001.sql": "create table t (id int);\n",
-    "tests/test_app.py": "def test_x():\n    assert True\n",
-}
-POLICY = {
-    "schema_version": "1.0",
-    "verify_commands": [],
-    "ci_commands": [],
-    "protected_paths": ["migrations/**"],
-    "locked_tests": ["tests/test_app.py"],
-    "approvers": [],
-}
-
-
-def _hook_payload(repo: Path, tool: str, args: dict) -> str:
-    return json.dumps({"cwd": str(repo), "toolCall": {"name": tool, "args": args}})
-
-
-def _write_scope(repo: Path, allowed: list[str], locked: list[str], cap: int = 10) -> None:
-    import sys as _sys
-
-    scope = {
-        "schema_version": "1.0",
-        "base_ref": "HEAD",
-        "lane": "wave",
-        "allowed_paths": allowed,
-        "locked_test_paths": locked,
-        "max_nontest_files": cap,
-        "verification_cmd": _sys.executable + " -c pass",
-    }
-    (repo / ".lcb").mkdir(exist_ok=True)
-    (repo / ".lcb" / "scope.json").write_text(json.dumps(scope), encoding="utf-8")
-
-
-def _guard_hook(repo: Path, *args: object, payload: str | None = None, rc: int | None = None,
-                home: Path | None = None):
-    """Run the guard hook mode with a payload on stdin (the real hook contract)."""
-    import subprocess
-
-    from p12_helpers import LCB, PY, clean_env
-
-    proc_payload = payload if payload is not None else _hook_payload(
-        repo, "write_file", {"Path": "src/app.py"})
-    home = home or repo.parent / ".p12-hook-home"
-    env = clean_env(home)
-    env.pop("CLAUDE_PROJECT_DIR", None)
-    proc = subprocess.run(
-        [PY, str(LCB), "--repo", str(repo), "guard", "--mode", "hook-pretool", *map(str, args)],
-        input=proc_payload, env=env, cwd=str(repo), capture_output=True, text=True, timeout=240,
-        check=False,
-    )
-    payload_json = {}
-    for line in reversed(proc.stdout.strip().splitlines()):
-        try:
-            payload_json = json.loads(line)
-            break
-        except ValueError:
-            continue
-    if rc is not None and proc.returncode != rc:
-        raise AssertionError(
-            f"guard hook exited {proc.returncode}, expected {rc}: {payload_json} {proc.stderr!r}"
-        )
-    return proc.returncode, payload_json
+from p12_helpers import git, new_repo, write  # noqa: E402  (same package dir)
+from u56_host_guard_helpers import (  # noqa: E402  (shared real fixtures, same package dir)
+    FILES,
+    POLICY,
+    _guard_hook,
+    _hook_payload,
+    _write_scope,
+)
 
 
 def test_legacy_guard_decisions_stay_bounded_and_exact(tmp_path: Path) -> None:
@@ -139,7 +71,6 @@ def test_require_policy_enrolls_only_through_the_trusted_invocation(tmp_path: Pa
     write(repo, ".lcb-policy.json", json.dumps(POLICY))
     rc, out = _guard_hook(repo, "--require-policy", rc=0, home=tmp_path / "h2")
     assert rc == 0 and out.get("decision") == "deny", out
-    from p12_helpers import git
     git(repo, "add", ".lcb-policy.json")
     git(repo, "commit", "-qm", "policy")
     rc, out = _guard_hook(repo, "--require-policy", rc=0, home=tmp_path / "h2")
@@ -168,21 +99,3 @@ def test_project_root_comes_only_from_the_trusted_invocation(tmp_path: Path) -> 
     rc, out = _guard_hook(repo, "--project-root", str(repo), payload=payload,
                           rc=0, home=tmp_path / "h3")
     assert rc == 0 and out.get("decision") == "allow", out
-
-
-def test_host_specific_evidence_names_only_supported_callbacks(tmp_path: Path) -> None:
-    """U6 (F3): host-specific evidence is per host and honest — only hosts whose
-    supported callback was actually exercised carry a measured row; others stay
-    unmeasured with their per-host limit stated, never a hard-coded outcome.
-
-    The live probes measured exactly one host (OpenCode 2.5.1, `execute.before`) with a
-    positive and a negative case; the assertion below requires the shipped evidence
-    source to list that host's supported callback and to carry no claim for any
-    untested host.
-    """
-    root = next(p for p in Path(__file__).resolve().parents if (p / "scripts/lcb.py").is_file())
-    docs = list((root / "docs").rglob("*host*"))
-    text = "\n".join(p.read_text(encoding="utf-8") for p in docs if p.is_file())
-    assert "OpenCode" in text, "host-specific evidence must name the measured host"
-    for untested in ("Gemini", "ZCode"):
-        assert f"{untested}: verified" not in text and f"{untested} verified" not in text, untested

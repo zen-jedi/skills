@@ -172,10 +172,12 @@ neither flag nor the bounds surface existed; both are now part of this branch.
 
 **May touch.** This unit adds the acceptance file and this spec section only.
 
-**Acceptance.** `tests/acceptance/phase12/test_u5_u6_host_guard_contracts.py`
+**Acceptance.** `tests/acceptance/phase12/test_u5_trusted_guard_decisions.py`
 (behavioral: the public `guard --mode hook-*` CLI as a subprocess on benign synthetic
 repos with real hook payloads on stdin; benign ordinary file fixtures only; no policy
-evasion attempted; no new dependencies).
+evasion attempted; no new dependencies). The shared guard-hook fixtures live in
+`tests/acceptance/phase12/u56_host_guard_helpers.py` (real hook-contract subprocess
+fixtures, split out when the file was split per unit).
 
 ### P12.U6 — F3 host-specific evidence on actually supported callbacks
 
@@ -212,9 +214,12 @@ packaging status of `pack --target gemini`/`--target codex`, which still record
 
 **May touch.** This unit adds the acceptance file and this spec section only.
 
-**Acceptance.** `tests/acceptance/phase12/test_u5_u6_host_guard_contracts.py`
-(the host-evidence control asserts the shipped evidence names the measured host and
-carries no verified claim for untested hosts).
+**Acceptance.** `tests/acceptance/phase12/test_u6_host_evidence_callbacks.py`
+(the host-evidence control asserts the shipped evidence names the measured hosts —
+OpenCode 2.5.1, Gemini CLI 0.47.0 and Codex CLI 0.176.0-alpha.10 — with their measured
+callbacks, keeps the measured Gemini/Codex routes labeled single local qualification
+runs with packaging `unverified`, and carries no verified claim for untested hosts
+such as ZCode).
 
 ## Explicitly not delivered by the first release
 
