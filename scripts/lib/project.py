@@ -498,6 +498,22 @@ def _handle(args):
 
 def register_subparsers(subparsers):
     parser = subparsers.add_parser("project", help="Bootstrap and check a records CLI project")
+    # `deploy-qualify` is registered here so `scripts/lcb.py` keeps its canonical module loop
+    # (AST subcommand discovery reads that literal); the parser declaration lives in
+    # deploy_qualify.py's own register_subparsers, which takes the root subparsers action
+    # and names the subcommand literally.
+    from . import deploy_qualify
+
+    deploy_parser = subparsers.add_parser(
+        "deploy-qualify",
+        help="Read-only three-zone deployment qualification (F6); never provisions anything",
+        description="Report observable identities, permissions and the committed authority "
+                    "pins for the controller install, approval authority and workspace, with "
+                    "an honest verdict (qualified | unisolated | incomplete). Read-only; no "
+                    "account, ownership, mode or service changes; no secrets are read or "
+                    "emitted.",
+    )
+    deploy_qualify.register_subparsers(deploy_parser)
     actions = parser.add_subparsers(dest="operation", required=True)
     from . import alignment, project_spec
 
