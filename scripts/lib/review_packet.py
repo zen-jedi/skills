@@ -173,6 +173,26 @@ def _grouped_components(rows):
     return list(grouped.values())
 
 
+def _defect_selection(defects, cap=16):
+    """One defect per distinct component in current order, then fair spare capacity
+    for additional confirmed distinct failing inputs, bounded by the existing cap.
+
+    The first failing input of every distinct component is selected before any
+    component contributes a second input, so a packet that previously carried one
+    defect per component keeps its rows and their order unchanged; genuinely
+    independently replayed distinct inputs then fill unused defect capacity.
+    """
+    grouped = _grouped_components(defects)
+    chosen = [items.pop(0) for items in grouped]
+    queue = [items for items in grouped if items]
+    while len(chosen) < cap and queue:
+        items = queue.pop(0)
+        chosen.append(items.pop(0))
+        if items:
+            queue.append(items)
+    return chosen[:cap]
+
+
 def blind(root, report):
 
     options, replays, seen = [], [], set()
@@ -187,7 +207,15 @@ def blind(root, report):
         module = ".".join(PurePosixPath(path).with_suffix("").parts)
         qualname = name.removeprefix(module + ".")
         component = path + "::" + qualname
-        key = component, r["status"], r["expected"] if r["status"] == "guarded" else ""
+        # A defect component can have several genuinely independently replayed distinct
+        # failing inputs. Guarded rows stay deduplicated by their expected literal; defect
+        # rows are keyed by the concrete failing input, so an identical replay of the
+        # same input is still a duplicate but a distinct input is real evidence.
+        key = component, r["status"], r["expected"] if r["status"] == "guarded" else (
+            r["expression"],
+            r["expected"],
+            r["observed"],
+        )
         if key in seen or name == module or not qualname:
             continue
         if r["status"] == "defect" and _same_literal(r["expected"], r["observed"]):
@@ -210,7 +238,7 @@ def blind(root, report):
         options.append(option)
         if r["status"] == "guarded":
             replays.append(option)
-    defects = [o for o in options if o["status"] == "defect"]
+    defects = _defect_selection([o for o in options if o["status"] == "defect"])
     affected = {o["component"] for o in defects}
     leads = [c for c in _clues(root, report) if c["component"] not in affected]
     related = affected | {c["component"] for c in leads[:4]}
@@ -271,7 +299,7 @@ def blind(root, report):
     topics = []
     sources = {}
     affected_names = {c.rsplit("::", 1)[-1] for c in affected}
-    targets = [o["component"] for o in defects[:16] + relations] + [c["component"] for c in leads[:4]]
+    targets = [o["component"] for o in defects + relations] + [c["component"] for c in leads[:4]]
     for component in dict.fromkeys(targets):
         path, name = component.split("::", 1)
         if path not in sources:
