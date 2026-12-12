@@ -52,6 +52,28 @@ on global apt policy. Scope: `GITHUB_ACTIONS ==
 `engine_provisioning_refused`. A prequalified guest engine never reaches this
 script at all — the qualification helper calls it only when the stock engine
 fails the unprivileged trust precheck.
+
+The fresh-distribution-root route of `.github/workflows/f12-browser.yml`
+(`scripts/ci/f12_hosted_root.sh`) reuses this helper inside the disposable
+Debian bookworm guest, in two unprivileged modes that never install anything
+as the helper user (the exact package install is apt/dpkg work of the root
+stage inside the fresh root):
+
+* `--download-only`: the same one-primary private source flow downloads the
+  authenticated `.deb` into the current working directory and records the
+  package evidence (name, version, architecture, engine member SHA-256) in
+  `package-evidence.json` next to it — never a system install;
+* `--verify-only`: reads that evidence and verifies the INSTALLED engine of
+  the fresh root against it: the published trust shape (root-owned regular
+  0755 file, every ancestor root-owned and not group/other-writable — with
+  the genuine stat item, path and mode reported on any rejection), the dpkg
+  database version equal to the package version, and the full installed-file
+  SHA-256 equal to the authenticated package member digest. This keeps the
+  post-install full hash match on the distribution-root route.
+
+Both guest modes additionally require `F12_DISPOSABLE_GUEST=1`, the marker the
+root stage sets for the unprivileged guest user of the fresh root it just
+built (the marker is never a credential and grants nothing by itself).
 """
 from __future__ import annotations
 
@@ -79,6 +101,16 @@ SIGNING_KEY_URL = "https://dl.google.com/linux/linux_signing_key.pub"
 GOOGLE_PRIMARY_FINGERPRINT = "EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796"
 ENGINE_PATH = Path("/opt/google/chrome/chrome")
 ENGINE_MEMBER = "./opt/google/chrome/chrome"
+
+
+def _disposable() -> bool:
+    """True only inside the disposable hosted job or its fresh distribution root.
+
+    `GITHUB_ACTIONS` marks the hosted job; `F12_DISPOSABLE_GUEST` is set by the
+    root bootstrap stage for the unprivileged fixture user of the fresh Debian
+    root it just built (never for a workstation, never inherited from a caller).
+    """
+    return os.environ.get("GITHUB_ACTIONS") == "true" or os.environ.get("F12_DISPOSABLE_GUEST") == "1"
 
 
 def note(step: str, **facts: object) -> None:
@@ -206,15 +238,23 @@ def _check_fields(fields: dict[str, str]) -> dict[str, str]:
 
 
 def _member_digest(deb: Path, member: str) -> str:
-    """SHA-256 of one exact tar member of the .deb, streamed with bounded memory."""
+    """SHA-256 of one exact tar member of the .deb, streamed with bounded memory.
+
+    The tar stream is ALWAYS consumed to its end and the dpkg-deb exit status is
+    checked: closing the pipe early would kill dpkg-deb with SIGPIPE (noise that
+    can mask a genuinely corrupt tail), so the member digest is only trusted
+    from a stream dpkg-deb delivered completely and exited zero on.
+    """
     stream = subprocess.Popen(["dpkg-deb", "--fsys-tarfile", str(deb)], stdout=subprocess.PIPE)
     digest = hashlib.sha256()
+    found = False
+    corrupt = False
     try:
         with tarfile.open(fileobj=stream.stdout, mode="r|") as archive:
             for tarinfo in archive:
-                if tarinfo.name == member:
+                if tarinfo.name == member and not found:
                     if not tarinfo.isfile():
-                        break
+                        continue
                     reader = archive.extractfile(tarinfo)
                     assert reader is not None
                     while True:
@@ -222,11 +262,21 @@ def _member_digest(deb: Path, member: str) -> str:
                         if not chunk:
                             break
                         digest.update(chunk)
-                    return digest.hexdigest()
+                    found = True
+                # keep draining: an early close would SIGPIPE dpkg-deb and could
+                # hide a corrupt tail behind broken-pipe noise
+    except tarfile.TarError:
+        corrupt = True
     finally:
         stream.stdout.close()
-        stream.wait()
-    raise fail(f"the package member {member} was not found in {deb.name}")
+        returncode = stream.wait()
+    if corrupt:
+        raise fail(f"the package {deb.name} has a corrupt filesystem tar stream")
+    if returncode != 0:
+        raise fail(f"dpkg-deb --fsys-tarfile of {deb.name} failed with exit {returncode}")
+    if not found:
+        raise fail(f"the package member {member} was not found in {deb.name}")
+    return digest.hexdigest()
 
 
 def _trusted(st: os.stat_result, kind: int) -> bool:
@@ -244,6 +294,41 @@ def _trusted_parents(path: Path) -> bool:
             return False
         walk = walk.parent
     return True
+
+
+def _trust_chain(path: Path) -> list[dict[str, object]]:
+    """The genuine stat evidence for the engine and every ancestor: path, uid and mode.
+
+    Reported on a trust rejection (and in the install note) instead of a generic
+    error: the real lstat items of the actual chain, never a guess.
+    """
+    chain = []
+    walk = path
+    while walk != walk.parent:
+        try:
+            st = os.lstat(walk)
+        except OSError:
+            chain.append({"path": str(walk), "missing": True})
+            break
+        chain.append({"path": str(walk), "uid": st.st_uid, "mode": format(st.st_mode & 0o7777, "04o")})
+        walk = walk.parent
+    return chain
+
+
+def _first_untrusted(path: Path) -> dict[str, object] | None:
+    """The first stat item of the chain that fails the trust shape, with path+mode+uid."""
+    walk = path
+    while walk != walk.parent:
+        try:
+            st = os.lstat(walk)
+        except OSError:
+            return {"path": str(walk), "missing": True}
+        kind = stat.S_IFREG if walk == path else stat.S_IFDIR
+        if not _trusted(st, kind) or (walk == path and (st.st_mode & 0o777) != 0o755):
+            return {"path": str(walk), "uid": st.st_uid, "mode": format(st.st_mode & 0o7777, "04o"),
+                    "kind": "file" if walk == path else "directory"}
+        walk = walk.parent
+    return None
 
 
 def _installed_digest() -> str:
@@ -268,9 +353,10 @@ def install_and_verify(deb: Path, fields: dict[str, str]) -> str:
     except OSError:
         raise fail("the installed engine binary is missing from the published layout") from None
     if not _trusted(st, stat.S_IFREG) or (st.st_mode & 0o777) != 0o755:
-        raise fail("the installed engine is not a root-owned non-writable regular 0755 file")
+        raise fail(f"the installed engine is not a root-owned non-writable regular 0755 file: "
+                   f"{_first_untrusted(ENGINE_PATH)}")
     if not _trusted_parents(ENGINE_PATH):
-        raise fail("the engine does not sit in trusted root-owned parents")
+        raise fail(f"the engine does not sit in trusted root-owned parents: {_first_untrusted(ENGINE_PATH.parent)}")
     version = run(["dpkg-query", "-W", "-f=${Version}", PACKAGE]).stdout.strip()
     if version != fields["Version"]:
         raise fail(f"the dpkg database reports {PACKAGE} version {version}, not the installed "
@@ -293,11 +379,72 @@ def provision() -> dict[str, str]:
             "installed_version": fields["Version"], "architecture": fields["Architecture"]}
 
 
-def main() -> int:
+EVIDENCE_FILE = "package-evidence.json"
+
+
+def download_only() -> dict[str, str]:
+    """The fresh-root fetch mode: download the authenticated package into the current
+    working directory and record its evidence; no system state is touched."""
+    if not _disposable():
+        raise SystemExit("engine_provisioning_refused: the download mode serves only the disposable "
+                         "hosted job or its fresh distribution root")
+    work = Path.cwd()
+    deb, fields = download_authenticated_package(work)
+    member = _member_digest(deb, ENGINE_MEMBER)
+    evidence = {"deb": deb.name, "package": fields["Package"], "version": fields["Version"],
+                "architecture": fields["Architecture"], "engine_member_sha256": member}
+    (work / EVIDENCE_FILE).write_text(json.dumps(evidence))
+    note("package-downloaded", **evidence)
+    return evidence
+
+
+def verify_only() -> dict[str, str]:
+    """The fresh-root post-install verification: the installed engine of the fresh root
+    must match the downloaded package evidence byte for byte, with the published trust
+    shape (and the genuine stat item, path and mode reported on any rejection)."""
+    if not _disposable():
+        raise SystemExit("engine_provisioning_refused: the verify mode serves only the disposable "
+                         "hosted job or its fresh distribution root")
+    work = Path.cwd()
+    try:
+        evidence = json.loads((work / EVIDENCE_FILE).read_text())
+    except (OSError, ValueError) as exc:
+        raise fail(f"the package evidence {work / EVIDENCE_FILE} is missing or unreadable ({exc})") from None
+    try:
+        st = os.lstat(ENGINE_PATH)
+    except OSError:
+        raise fail("the installed engine binary is missing from the published layout") from None
+    if not _trusted(st, stat.S_IFREG) or (st.st_mode & 0o777) != 0o755:
+        raise fail(f"the installed engine is not a root-owned non-writable regular 0755 file: "
+                   f"{_first_untrusted(ENGINE_PATH)}")
+    if not _trusted_parents(ENGINE_PATH):
+        raise fail(f"the engine does not sit in trusted root-owned parents: "
+                   f"{_first_untrusted(ENGINE_PATH.parent)} (chain: {_trust_chain(ENGINE_PATH)})")
+    version = run(["dpkg-query", "-W", "-f=${Version}", PACKAGE]).stdout.strip()
+    if version != evidence.get("version"):
+        raise fail(f"the dpkg database reports {PACKAGE} version {version}, not the installed "
+                   f"package's {evidence.get('version')}")
+    if _installed_digest() != evidence.get("engine_member_sha256"):
+        raise fail("the installed engine bytes differ from the authenticated package member")
+    note("engine-verified", path=str(ENGINE_PATH), sha256=evidence["engine_member_sha256"],
+         installed_version=version, architecture=evidence["architecture"], deb=evidence["deb"])
+    return {"engine_sha256": evidence["engine_member_sha256"], "installed_version": version,
+            "architecture": evidence["architecture"]}
+
+
+def main(argv: list[str]) -> int:
+    if argv == ["--download-only"]:
+        download_only()
+        return 0
+    if argv == ["--verify-only"]:
+        verify_only()
+        return 0
+    if argv:
+        raise SystemExit(f"engine_provisioning_failed: unknown arguments {argv}")
     metadata = provision()
     note("engine-provisioned", **metadata)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

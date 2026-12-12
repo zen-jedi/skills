@@ -33,7 +33,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-class Server(socketserver.TCPServer):
+class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    """Threaded (http.server docs: normal browsers hold connections open before requesting)."""
+
     allow_reuse_address = True
     daemon_threads = True
 

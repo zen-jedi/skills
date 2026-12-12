@@ -178,11 +178,28 @@ def provision_engine() -> tuple[Path, dict[str, str]]:
 
 
 def write_pin(path: Path, digest: str) -> None:
-    """Job-local, disposable pin (root-owned outside the user tree, as the contract requires)."""
+    """Job-local, disposable pin (root-owned outside the user tree, as the contract requires).
+
+    When the pin directory and file are already preconfigured exactly as the contract requires
+    (the hosted bookworm guest root setup precreates both), only the file's CONTENT is replaced
+    through the one narrow `sudo -n tee <file>` control and the result is still verified by the
+    shared product trust checks on every read — no mkdir, chown or chmod runs. Otherwise the
+    ORIGINAL fresh private /etc/lcb write from 8ec0488 is retained verbatim: mkdir -p, tee,
+    chown root:root, chmod 0644 with the same sudo call.
+    """
     cfg = json.dumps({"path": str(path), "sha256": digest})
     if os.geteuid() == 0:
         Path("/etc/lcb").mkdir(parents=True, exist_ok=True)
         Path(ENGINE_CONFIG).write_text(cfg)
+        return
+    if _preconfigured_pin():
+        # Content-only maintenance of a genuinely preconfigured trusted pin file: still verified
+        # by the product's own trust checks on every read.
+        try:
+            run(["sudo", "-n", "tee", ENGINE_CONFIG], input=cfg, check=True)
+        except subprocess.CalledProcessError:
+            raise SystemExit(f"cannot write the job-local engine pin {ENGINE_CONFIG}; "
+                             "qualification fails closed without it") from None
         return
     try:
         run(["sudo", "mkdir", "-p", "/etc/lcb"], check=True)
@@ -251,23 +268,46 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _preconfigured_pin() -> bool:
+    """True only when the fixed pin dir and file already exist exactly as the contract requires:
+    /etc/lcb a root-owned non-symlink non-group/other-writable directory and the pin file a
+    root-owned regular 0644 non-symlink. When they are preconfigured (the hosted bookworm guest
+    root setup precreates both), the qualification only ever replaces the file's CONTENT through
+    the one narrow `sudo tee <file>` control — no mkdir, chown or chmod is ever run."""
+    try:
+        dirst = os.lstat(Path(ENGINE_CONFIG).parent)
+        filest = os.lstat(ENGINE_CONFIG)
+    except OSError:
+        return False
+    return (_trusted_component(dirst, stat.S_IFDIR) and _trusted_component(filest, stat.S_IFREG)
+            and (filest.st_mode & 0o777) == 0o644)
+
+
 def main() -> int:
     env = sanitize()
     work = Path(tempfile.mkdtemp(prefix="f12-qual-"))
     chrome = engine()
     engine_metadata: dict[str, str] = {}
     if not _engine_trusted(chrome):
-        # The measured GHA stock image defect: the preinstalled Chrome binary is writable, which
-        # the shared product trust checks correctly reject (`engine_writable`). An untrusted
-        # candidate is never executed, not even for `--version`: on this disposable hosted job
-        # only, a freshly authenticated official package replaces it; on any other host this is
-        # a fail-closed typed error (no workstation change, no chmod-into-trust of host bytes).
+        # The measured GHA stock image defect: the preinstalled Chrome binary sits under an
+        # ancestor the shared product trust checks correctly reject. An untrusted candidate is
+        # never executed, not even for `--version`: on this disposable hosted job only, the
+        # existing CI-only helper replaces it; on any other host this is a fail-closed typed
+        # error (no workstation change, no chmod-into-trust of host bytes).
         note("engine-preinstalled-untrusted", path=str(chrome))
         chrome, engine_metadata = provision_engine()
     if not _engine_trusted(chrome):
         note("engine-still-untrusted", path=str(chrome))
         return 1
     digest = _sha(chrome)
+    # write_pin itself keeps the ORIGINAL fresh private /etc/lcb route (mkdir -p, tee,
+    # chown, chmod) whenever the pin dir/file is not already preconfigured, and only replaces
+    # the CONTENT of a genuinely preconfigured trusted pin file through the narrow
+    # `sudo -n tee <file>` control — the trusted contract is enforced by the product checks.
+    if _preconfigured_pin():
+        note("pin-preconfigured")
+    else:
+        note("pin-fresh-private-lcb")
     write_pin(chrome, digest)
     # Only now that the engine is trusted (root-owned, non-writable, verified parents) may it be
     # executed to record its actual version; the pinned contract verifies the digest again.
@@ -447,7 +487,7 @@ def write_pin_text(cfg: str) -> None:
     if os.geteuid() == 0:
         Path(ENGINE_CONFIG).write_text(cfg)
         return
-    run(["sudo", "tee", ENGINE_CONFIG], input=cfg, check=True)
+    run(["sudo", "-n", "tee", ENGINE_CONFIG], input=cfg, check=True)
 
 
 def engine_stage(install: Path) -> dict[str, object]:
@@ -495,6 +535,29 @@ def _subject_python() -> str:
 NETNS_SCRIPT = "ip link set lo up; exec \"$@\""
 
 
+def _already_isolated_netns() -> bool:
+    """True only when the explicit hosted-bootstrap marker is set AND the actual process state
+    confirms it: a nonzero euid, `socket.if_nameindex()` listing exactly `lo`, and the loopback
+    interface UP. The guest runs in a private network namespace with no /sys mount, so the
+    /sys/class/net probe of a normal host is unusable there; the marker names the deployment,
+    and the runtime probes verify it (fail-closed: any mismatch keeps the stock fallback)."""
+    if os.environ.get("LCB_F12_LOOPBACK_GUEST") != "1":
+        return False
+    try:
+        if os.geteuid() == 0:
+            return False
+        import socket
+        names = [name for _index, name in socket.if_nameindex()]
+        if sorted(names) != ["lo"]:
+            return False
+        proc = run(["/bin/sh", "-c", "ip -o link show up dev lo"], timeout=30)
+        if proc.returncode != 0 or not (proc.stdout or "").strip():
+            return False
+    except Exception:
+        return False
+    return True
+
+
 def run_public_test(seeded: Path) -> tuple[subprocess.CompletedProcess, dict]:
     """Run the genuinely generated, unmodified public unittest on the normal public host path.
 
@@ -512,6 +575,15 @@ def run_public_test(seeded: Path) -> tuple[subprocess.CompletedProcess, dict]:
     (C.UTF-8) — nothing else is carried, and no code on this route reads any other variable.
     unittest's own structured TextTestRunner supplies the counts, so a skip, a failure or an
     error can never masquerade as a pass.
+
+    When the WHOLE qualification already runs inside the network-only namespace the hosted
+    bootstrap created before dropping to the unprivileged user (verified by the explicit
+    `LCB_F12_LOOPBACK_GUEST=1` marker plus runtime probes: nonzero euid, `if_nameindex()`
+    listing exactly `lo`, loopback UP), the unprivileged payload runs DIRECTLY in that
+    namespace: no second `sudo`/`setpriv` escalation is attempted (the unprivileged user
+    cannot clear groups or unshare again, and the deployment has no wildcard sudoers).
+    Anything else keeps the original stock caller path: the outer `sudo unshare --net`
+    plus `setpriv` and the same payload.
     """
     if not (isinstance(ORIG_UID, int) and isinstance(ORIG_GID, int) and ORIG_UID > 0 and ORIG_GID > 0):
         raise SystemExit("public-test runner unavailable: the qualification must run as a nonroot user")
@@ -530,15 +602,29 @@ def run_public_test(seeded: Path) -> tuple[subprocess.CompletedProcess, dict]:
         " 'ok': int(result.wasSuccessful())}))\n"
         "sys.exit(0 if result.wasSuccessful() and result.testsRun > 0 else 1)\n"
     )
-    subject = ["/usr/bin/setpriv", f"--reuid={ORIG_UID}", f"--regid={ORIG_GID}", "--clear-groups",
-               "/usr/bin/env", "-i",
+    payload = ["/usr/bin/env", "-i",
                f"HOME={home}", "PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8",
                _subject_python(), "-B", "-c", program]
     # The outer command is a real argv list too: the constant NETNS_SCRIPT is the only shell text,
-    # and everything after `sh` is positional. The parent itself runs with a closed empty env.
+    # and everything after `sh` is positional. When the whole qualification already runs inside
+    # an isolated network namespace whose only interface is the up loopback (the hosted bookworm
+    # guest), `sudo unshare --net` is unavailable (no wildcard sudoers) and the same subject
+    # argv runs directly under the already-isolated namespace with no added privilege.
+    subject = ["/usr/bin/setpriv", f"--reuid={ORIG_UID}", f"--regid={ORIG_GID}", "--clear-groups",
+               *payload]
     unshare = ["/usr/bin/unshare", "--net", "/bin/sh", "-ec", NETNS_SCRIPT, "sh", *subject]
-    argv = (["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8", "HOME=/tmp", *unshare]
-            if os.geteuid() == 0 else ["sudo", *unshare])
+    if _already_isolated_netns():
+        # The hosted bookworm guest runs the WHOLE qualification inside a network namespace whose
+        # only interface is the already-up loopback (created by the root setup, which then dropped
+        # to this unprivileged user) and already as the unprivileged user: a second
+        # `sudo unshare --net` or `setpriv` is both unavailable (the deployment has no wildcard
+        # sudoers; the unprivileged user cannot clear groups) and unnecessary, so the SAME
+        # unprivileged payload runs directly — no privilege is added, needed or attempted.
+        argv = payload
+    elif os.geteuid() == 0:
+        argv = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8", "HOME=/tmp", *unshare]
+    else:
+        argv = ["sudo", *unshare]
     proc = run(argv, cwd=str(seeded), env={}, timeout=1200)
     return proc, _counts(proc)
 

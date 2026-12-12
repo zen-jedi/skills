@@ -78,25 +78,41 @@ def free_port():
         return sock.getsockname()[1]
 
 
-def _handshake(ws):
-    """Read one DevTools websocket frame and return its text payload (masked client frames are never sent).."""
-    header = ws.recv(2)
-    if len(header) < 2:
-        raise OSError("short frame")
+class _Reader:
+    """A tiny exact-read buffer over the websocket socket.
+
+    recv(n) may legally return fewer bytes than asked (TCP has no message boundaries, and the
+    engine's replies routinely arrive coalesced or split), so every protocol read goes through
+    here: it loops until exactly n bytes are buffered, keeps any spill for the next read, and
+    changes no limit, timeout or refusal behavior.
+    """
+
+    def __init__(self, ws, spill=b""):
+        self.ws = ws
+        self.buf = bytearray(spill)
+
+    def read_exact(self, count):
+        while len(self.buf) < count:
+            chunk = self.ws.recv(count - len(self.buf))
+            if not chunk:
+                raise OSError("truncated frame")
+            self.buf.extend(chunk)
+        out = bytes(self.buf[:count])
+        del self.buf[:count]
+        return out
+
+
+def _handshake(reader):
+    """Read one DevTools websocket frame and return its text payload (masked client frames are never sent)."""
+    header = reader.read_exact(2)
     length = header[1] & 0x7F
     if length == 126:
-        length = int.from_bytes(ws.recv(2), "big")
+        length = int.from_bytes(reader.read_exact(2), "big")
     elif length == 127:
-        length = int.from_bytes(ws.recv(8), "big")
+        length = int.from_bytes(reader.read_exact(8), "big")
     if length > READ_LIMIT:
         raise OSError("oversized frame")
-    payload = bytearray()
-    while len(payload) < length:
-        chunk = ws.recv(length - len(payload))
-        if not chunk:
-            raise OSError("truncated frame")
-        payload.extend(chunk)
-    return bytes(payload).decode("utf-8", "replace")
+    return reader.read_exact(length).decode("utf-8", "replace")
 
 
 def _frame(ws, text):
@@ -170,12 +186,12 @@ def _upgrade(ws, port, path, key):
     return bytes(raw).partition(b"\r\n\r\n")[2]
 
 
-def _evaluate(ws, message, call, seconds):
+def _evaluate(reader, message, call, seconds):
     """Send Runtime.evaluate and return the result value (jsonable) or raise."""
-    _frame(ws, json.dumps({"id": call, "method": "Runtime.evaluate",
-                           "params": {"expression": message, "returnByValue": True, "awaitPromise": True}}))
+    _frame(reader.ws, json.dumps({"id": call, "method": "Runtime.evaluate",
+                                  "params": {"expression": message, "returnByValue": True, "awaitPromise": True}}))
     while True:
-        reply = json.loads(_handshake(ws))
+        reply = json.loads(_handshake(reader))
         if reply.get("id") != call:
             continue
         if "error" in reply:
@@ -186,8 +202,8 @@ def _evaluate(ws, message, call, seconds):
         return result.get("value")
 
 
-def _read_eval(ws, expression, call):
-    value = _evaluate(ws, expression, call, RENDER_SECONDS)
+def _read_eval(reader, expression, call):
+    value = _evaluate(reader, expression, call, RENDER_SECONDS)
     text = line(value)
     if len(text.encode()) > VALUE_LIMIT:
         return {"oversized_sha256": hashlib.sha256(text.encode()).hexdigest()}
@@ -243,7 +259,8 @@ def render(entry, selectors):
             with socket.create_connection(("127.0.0.1", probe), timeout=RENDER_SECONDS) as raw:
                 key = base64.b64encode(os.urandom(16)).decode()
                 _path = "/" + targets.split("/", 3)[3]
-                _upgrade(raw, probe, _path, key)
+                spill = _upgrade(raw, probe, _path, key)
+                reader = _Reader(raw, spill)
                 raw.settimeout(RENDER_SECONDS)
                 call = 0
                 # Subscribe to load events first, then navigate the attached target explicitly. Chrome
@@ -256,7 +273,7 @@ def render(entry, selectors):
                 loaded = False
                 deadline = time.monotonic() + max(1.0, RENDER_SECONDS - 15)
                 while not loaded:
-                    reply = json.loads(_handshake(raw))
+                    reply = json.loads(_handshake(reader))
                     if reply.get("id") == call + 1 and "error" in reply:
                         return emit({"loaded": False, "reason": "engine_exited"})
                     if reply.get("method") == "Page.loadEventFired":
@@ -266,20 +283,20 @@ def render(entry, selectors):
                         pass
                     if time.monotonic() >= deadline:
                         return emit({"loaded": False, "reason": "load_timeout"})
-                ready = _evaluate(raw, "document.readyState", call := call + 2, RENDER_SECONDS)
+                ready = _evaluate(reader, "document.readyState", call := call + 2, RENDER_SECONDS)
                 if ready != "complete":
                     return emit({"loaded": False, "reason": "load_timeout"})
-                title = _read_eval(raw, "document.title", call)
+                title = _read_eval(reader, "document.title", call)
                 values = []
                 for selector in selectors:
                     call += 1
                     values.append(_read_eval(
-                        raw,
+                        reader,
                         "(function(){var e=document.querySelector(" + json.dumps(selector) + ");"
                         "return e===null?null:String(e.textContent).trim();})()",
                         call))
                 call += 1
-                markup = _evaluate(raw, "document.documentElement.outerHTML", call, RENDER_SECONDS)
+                markup = _evaluate(reader, "document.documentElement.outerHTML", call, RENDER_SECONDS)
                 digest = hashlib.sha256(str(markup).encode("utf-8", "surrogatepass")).hexdigest()
                 record = {"digest": digest, "title": title, "values": values}
                 if len(line(record)) > OBSERVER_LIMIT:
