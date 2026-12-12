@@ -24,6 +24,22 @@ jobs:
           persist-credentials: false
           fetch-depth: 1
 
+      # The suite's oldest supported Python is 3.11 (tomllib); ubuntu-22.04's stock
+      # python3 is 3.10, so the repo-supported interpreter is selected explicitly and
+      # only the genuine pinned test dependency the node needs is installed job-locally.
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Report the job-local interpreter
+        run: python --version && python -c 'import sys; assert sys.version_info >= (3, 11), "repo needs Python 3.11+"'
+
+      # Only the genuine pinned test dependency of requirements-dev.txt that the exact node
+      # needs (pytest>=8; the module and conftest import nothing else non-stdlib) — nothing
+      # else is installed and nothing is written outside the job.
+      - name: Install the node's pinned test dependency
+        run: python -m pip install 'pytest>=8'
+
       # Provision the stock tools before any capability check (no fake PASS on unavailable).
       - name: Install the stock runtime tools
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends bubblewrap
@@ -36,4 +52,31 @@ jobs:
           fi
 
       - name: Qualify browser-static-v1 on the real pinned engine
-        run: python3 scripts/ci/f12_browser_gh.py
+        run: python scripts/ci/f12_browser_gh.py
+        env:
+          F12_RECEIPTS: ${{ runner.temp }}/f12-receipts
+
+      # The same test the local suite ships: with the operator engine pin now present,
+      # the exact pytest node must pass (not skip) on the real engine with the stock sandbox.
+      - name: Run the exact pinned-engine pytest node
+        run: |
+          mkdir -p "$F12_RECEIPTS"
+          python -m pytest -v -p no:cacheprovider \
+            --junitxml="$F12_RECEIPTS/junit.xml" \
+            "tests/unit/test_service_profiles.py::test_browser_driver_render_runs_where_a_qualified_engine_is_pinned" \
+            2>&1 | tee "$F12_RECEIPTS/pytest-node.log"
+        env:
+          F12_RECEIPTS: ${{ runner.temp }}/f12-receipts
+
+      # Zero skips and zero failures for the exact node, parsed from the real JUnit report.
+      - name: Parse the exact node from the JUnit report
+        run: python scripts/ci/f12_browser_node.py "$F12_RECEIPTS/junit.xml"
+        env:
+          F12_RECEIPTS: ${{ runner.temp }}/f12-receipts
+
+      - name: Retain the qualification receipts
+        uses: actions/upload-artifact@v4
+        with:
+          name: f12-browser-qualification-receipts
+          path: ${{ runner.temp }}/f12-receipts/
+          if-no-files-found: error
