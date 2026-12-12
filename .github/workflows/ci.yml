@@ -267,7 +267,8 @@ jobs:
           # Provision the three-identity fixture (roles own fixture paths only) with
           # genuinely committed observer pins, then the same-account overlay control.
           cd "$GITHUB_WORKSPACE"
-          python scripts/ci/deploy_identity_fixture.py "$fixture_root"
+          python scripts/ci/deploy_identity_fixture.py "$fixture_root" \
+            || { python scripts/ci/deploy_identity_fixture.py "$fixture_root" --diagnose; exit 1; }
           overlay_root="$(mktemp -d)"
           python scripts/lcb.py pack --target bare --output "$overlay_root/bundle" --format dir >/dev/null
           mkdir -p "$overlay_root/ws" && cd "$overlay_root/ws" && git init -q -b main . \
@@ -276,7 +277,8 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           # The same-account overlay: the install-owner owns both protected zones of the
           # second fixture (same two roles, reused — never new account names).
-          python scripts/ci/deploy_identity_fixture.py "$overlay_root" --overlay
+          python scripts/ci/deploy_identity_fixture.py "$overlay_root" --overlay \
+            || { python scripts/ci/deploy_identity_fixture.py "$overlay_root" --diagnose; exit 1; }
           # The offline subject: the public CLI as the unprivileged executor,
           # credential-free (env -i: no runner tokens, no capability variables). Each
           # receipt is written into its own fixture's receipts/ directory by the subject.
@@ -288,7 +290,8 @@ jobs:
             "tests/deploy_identity_live_check.py::test_no_skip_path_exists_in_this_file"
           # Known-wrong committed digest (ordinary negative control) in the main fixture,
           # then its subject control — after the positive receipt is captured.
-          python scripts/ci/deploy_identity_fixture.py "$fixture_root" --wrong-pins
+          python scripts/ci/deploy_identity_fixture.py "$fixture_root" --wrong-pins \
+            || { python scripts/ci/deploy_identity_fixture.py "$fixture_root" --diagnose; exit 1; }
           env -i PATH="$PATH" HOME="$fixture_root/home" GIT_CONFIG_NOSYSTEM=1 \
             F6_FIXTURE_ROOT="$fixture_root" \
             python -m pytest -q -rs -p no:cacheprovider \

@@ -44,6 +44,56 @@ def test_fixture_driver_creates_no_login_system_accounts_only() -> None:
     assert not any(a == "userdel" or a.startswith("userdel ") for a in argv_strings)
 
 
+def test_fixture_driver_makes_mktemp_root_traversable_without_write() -> None:
+    """The 0700 `mktemp -d` root is opened fixture-only for role traversal: the owner
+    alone keeps write; group/other gain read+execute on the throwaway root only."""
+    source = FIXTURE_DRIVER.read_text(encoding="utf-8")
+    assert "_open_fixture_root" in source
+    assert "os.chmod(root, 0o755)" in source
+    assert "_open_fixture_root(root)" in source
+    # Nothing else in the driver opens host paths or global permissions.
+    assert "chmod -R 777" not in source
+    assert "os.umask" not in source
+
+
+def test_fixture_driver_audits_modes_and_nonprivileged_sequencing() -> None:
+    """Provisioning ends with explicit stat-based checks: no group/other write bit
+    anywhere in the fixture, other-traversable directories and other-readable packed
+    public files on the traversal chains, plus a *nonprivileged* (no sudo) sequencing
+    check that the executor can still read the packed execution files but cannot write
+    into either protected zone after the ownership transfer."""
+    source = FIXTURE_DRIVER.read_text(encoding="utf-8")
+    assert "_verify_fixture_modes" in source
+    assert "_sequencing_check" in source
+    assert "mode & 0o022" in source          # no group/other write anywhere in fixture
+    assert "mode & 0o001" in source          # traversal chain executable by other
+    assert "mode & 0o004" in source          # packed public file readable by other
+    # go+rX (read/traverse) is granted, but go-w is stripped after it, and the audit
+    # verifies by stat rather than trusting the chmod calls.
+    assert '"go+rX"' in source and '"go-w"' in source
+    # The sequencing check runs unprivileged from the provisioning process itself.
+    assert "PermissionError" in source
+    assert "sequencing violation" in source
+
+
+def test_fixture_driver_has_safe_hosted_diagnostics() -> None:
+    """A `--diagnose` mode prints only actual uids, fixture-relative paths, octal modes
+    and read/traverse probe results run *as the fixture roles* (read-only commands) —
+    no file contents, no credentials — so a hosted red shows the exact missing ability."""
+    source = FIXTURE_DRIVER.read_text(encoding="utf-8")
+    assert '"--diagnose"' in source
+    assert "def diagnose(root: Path)" in source
+    assert "f6-diag" in source
+    # Diagnostics never read or print credentials or the process environment: no such
+    # API call exists anywhere in the driver (checked on the AST, so docstring prose
+    # about never printing the environment cannot match itself).
+    import ast as _ast
+    tree = _ast.parse(source)
+    calls = {_ast.unparse(n) for n in _ast.walk(tree) if isinstance(n, _ast.Call)}
+    assert not any("environ" in c or "getenv" in c for c in calls), calls
+    assert "secrets." not in source
+
+
 def test_fixture_driver_refuses_unrelated_preexisting_roles() -> None:
     """A pre-existing account with a fixture name is never silently adopted on first
     setup: only an account with exactly the fixture's least-privilege shape (system

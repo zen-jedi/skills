@@ -102,6 +102,101 @@ def ensure_fixture_accounts() -> list[int]:
     return uids
 
 
+def _open_fixture_root(root: Path) -> None:
+    """Make the disposable fixture root traversable by the fixture roles.
+
+    ``mktemp -d`` creates the root 0700 and owned by the executor, so neither fixture
+    role could ever reach its own subtree (the hosted failure: git as ``lcb-authority``
+    could not even enter the work tree). The fix is fixture-only and least-privilege:
+    the *owner alone* keeps write on the root; group/other gain only read+execute
+    traversal (never write) on this one throwaway directory that holds no credentials.
+    """
+    os.chmod(root, 0o755)
+
+
+def _verify_fixture_modes(root: Path) -> None:
+    """Explicit mode audit of the whole fixture, run provisioning-side after every write.
+
+    Two invariants, checked by stat (not by trusting the chmod calls above):
+      * no path anywhere in the fixture has a group or other *write* bit; and
+      * every directory on the traversal chain from the fixture root down to the packed
+        installation and the authority is executable by "other" (both fixture roles are
+        non-owners on that chain in the positive fixture), and the packed installation's
+        public files are readable by other, so the unprivileged executor and both roles
+        can genuinely read what the qualification reads.
+    Any violation is a hard provisioning failure — the fixture is never handed to the
+    subject in a shape the audit did not confirm.
+    """
+    problems: list[str] = []
+    for path in sorted(root.rglob("*")):
+        mode = path.stat().st_mode & 0o777
+        if mode & 0o022:
+            problems.append(f"{path.relative_to(root)}: group/other write bit ({oct(mode)})")
+    for target in (BUNDLE, f"{BUNDLE}/{AUTHORITY}"):
+        chain = [root, *(root / part for part in Path(target).parts)]
+        for directory in chain[:-1]:
+            mode = directory.stat().st_mode & 0o777
+            if not mode & 0o001:
+                problems.append(f"{directory.relative_to(root)}: not other-traversable ({oct(mode)})")
+        leaf = chain[-1]
+        if leaf.is_dir() and not leaf.stat().st_mode & 0o005:
+            problems.append(f"{leaf.relative_to(root)}: not other-readable/traversable")
+    packed_entry = root / BUNDLE / "scripts" / "lcb.py"
+    if packed_entry.is_file() and not packed_entry.stat().st_mode & 0o004:
+        problems.append("bundle/scripts/lcb.py: packed public file not other-readable")
+    if problems:
+        raise SystemExit("fixture mode audit failed:\n  " + "\n  ".join(problems))
+
+
+def _sequencing_check(root: Path) -> None:
+    """Minimal nonprivileged sequencing check, run as the *current executor* (no sudo).
+
+    After the packed installation has moved under its owning role, the executor — the
+    account that will run ``deploy-qualify`` — must still be able to *read* the public
+    packed execution files, but must not be able to *write* anywhere in either protected
+    zone. Both facts are probed directly from this unprivileged process.
+    """
+    bundle = root / BUNDLE
+    packed = bundle / "scripts" / "lcb.py"
+    packed.read_bytes()[:64]  # public packed execution file: readable after transfer
+    for zone in (bundle / "scripts", bundle / AUTHORITY):
+        probe = zone / ".f6-executor-write-probe"
+        try:
+            with probe.open("w") as handle:
+                handle.write("")
+        except PermissionError:
+            continue
+        probe.unlink(missing_ok=True)
+        raise SystemExit(f"sequencing violation: the executor can still write {zone}")
+
+
+def diagnose(root: Path) -> None:
+    """Safe hosted diagnostics: actual uids and fixture-relative traversal/permissions.
+
+    Prints only numeric/lookup uid names, relative paths and octal modes — never file
+    contents, environment or credentials — plus read/traverse probes run *as each
+    fixture role* (read-only commands only), so the hosted log shows the exact ability
+    the qualification depends on instead of a bare "Permission denied".
+    """
+    print(f"[f6-diag] fixture root {root}")
+    print(f"[f6-diag] executor uid={os.geteuid()} name={pwd.getpwuid(os.geteuid()).pw_name}")
+    for rel in (".", BUNDLE, f"{BUNDLE}/scripts", f"{BUNDLE}/{AUTHORITY}", "ws", "receipts"):
+        path = root / rel
+        if not path.exists():
+            continue
+        stat = path.stat()
+        print(f"[f6-diag] {rel}: uid={stat.st_uid} mode={oct(stat.st_mode & 0o777)}")
+    for role in ROLES:
+        entry = pwd.getpwnam(role)
+        print(f"[f6-diag] role {role} uid={entry.pw_uid}")
+        for rel, flag in ((BUNDLE, "-x"), (f"{BUNDLE}/scripts/lcb.py", "-r"),
+                          (f"{BUNDLE}/{AUTHORITY}", "-x"), (f"{BUNDLE}/{AUTHORITY}/{PIN}", "-r")):
+            quoted = "'" + str(root / rel) + "'"
+            result = _as_role(role, ["sh", "-c", f"test {flag} {quoted} && echo ok || echo DENIED"],
+                              cwd=root)
+            print(f"[f6-diag]   {role} {flag} {rel}: {result.strip()}")
+
+
 def _checker_digests(bundle: Path) -> str:
     """The SHA-256 pin set of the actual packed checkout (the genuine trusted-verifier set)."""
     proc = subprocess.run(
@@ -154,6 +249,7 @@ def provision(root: Path, overlay: bool) -> dict[str, object]:
     same-account control that must never qualify.
     """
     ensure_fixture_accounts()
+    _open_fixture_root(root)
     bundle = root / BUNDLE
     digests_json = _checker_digests(bundle)
     # The whole packed install moves under the install-owner role...
@@ -166,8 +262,12 @@ def provision(root: Path, overlay: bool) -> dict[str, object]:
     # creates or writes inside either protected zone at any point after the transfer.
     authority_role = "lcb-install" if overlay else "lcb-authority"
     revision = _commit_pins(bundle, digests_json, "committed observer pins", authority_role)
-    # Least privilege for both roles: no group/other write anywhere in the fixture.
+    # Least privilege for both roles: the packed installation and authority stay readable
+    # and traversable (go+rX) but never group/other-writable, anywhere in the fixture.
+    _sudo(["chmod", "-R", "go+rX", str(bundle)])
     _sudo(["chmod", "-R", "go-w", str(bundle)])
+    _verify_fixture_modes(root)
+    _sequencing_check(root)
     return {"bundle": str(bundle),
             "workspace": str(root / "ws"),
             "install_uid": pwd.getpwnam("lcb-install").pw_uid,
@@ -196,8 +296,13 @@ def main() -> int:
                         help="the install-owner role owns both protected zones (same-account control)")
     parser.add_argument("--wrong-pins", action="store_true",
                         help="the fixture is provisioned; commit a known-wrong pin digest")
+    parser.add_argument("--diagnose", action="store_true",
+                        help="print safe fixture diagnostics (uids, modes, role read/traverse probes)")
     args = parser.parse_args()
     root = args.root.resolve()
+    if args.diagnose:
+        diagnose(root)
+        return 0
     if args.wrong_pins:
         print(commit_wrong_pins(root))
         return 0
