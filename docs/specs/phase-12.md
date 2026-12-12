@@ -108,7 +108,7 @@ and `SUPPORT.md` rows for the new subcommand, new unit tests, this spec.
 (behavioral, CLI as subprocess, benign synthetic corpus files; the F11 checks
 run on the integration worker once the production CLI lands).
 
-### P12.U5 — F7 trusted operator project root, F8 mandatory committed policy, F4 bounded ordinary guard decisions (merge candidate, contingent on final verification)
+### P12.U5 — F7 trusted operator project root, F8 mandatory committed policy, F4 bounded ordinary guard decisions
 
 **Contract.** F7: the project root a hook invocation guards is the trusted host
 invocation's own (`--project-root`, defaulting to the payload `cwd`); a subject payload
@@ -137,7 +137,7 @@ neither flag nor the bounds surface existed; both are now part of this branch.
 repos with real hook payloads on stdin; benign ordinary file fixtures only; no policy
 evasion attempted; no new dependencies).
 
-### P12.U6 — F3 host-specific evidence on actually supported callbacks (merge candidate, contingent on final verification)
+### P12.U6 — F3 host-specific evidence on actually supported callbacks
 
 **Contract.** Host-specific evidence is reported per host and only for callbacks that
 host actually supports and that were exercised in a measured run: each measured host
@@ -158,9 +158,17 @@ in-scope edit and one blocked out-of-scope edit, the deny coming from the plugin
 2.5.1 and `shell.env` injection does not exist on 2.5.1 — both recorded as limits, not
 smoothed over. ZCode 0.18.4 (Desktop 4.2.0) is schema-conformant for packaging but
 carries no live hook run (headless mode is blocked by model selection; Desktop needs a
-display), and Gemini/Codex live workers remain incomplete: no Gemini, Codex or ZCode
-outcome is claimed or hard-coded anywhere; their rows stay honest `unavailable`-class
-rows with the per-host limit stated.
+display), and that remains the packaging claim for ZCode. Separately, after this spec section was
+drafted, two further measured host runs were recorded and are reflected in the shipped
+docs: Gemini CLI 0.47.0 (live-verified `BeforeTool` allow/deny and `AfterAgent` stop
+deny/retry with repeated stop on a packed, linked extension in a fresh private HOME)
+and Codex CLI 0.176.0-alpha.10 (live-verified `PreToolUse` allow/deny and `Stop`
+deny/accept through the explicit `$CODEX_HOME/hooks.json` operator route; the
+plugin-bundled hooks are inert on that build). Each is a single local qualification run
+recorded with its per-host limits in `SUPPORT.md`; neither changes the opt-in/unverified
+packaging status of `pack --target gemini`/`--target codex`, which still record
+`verification_status: "unverified"`. Rows for unmeasured hosts/callbacks stay honest
+`unavailable`-class rows with the per-host limit stated.
 
 **May touch.** This unit adds the acceptance file and this spec section only.
 
