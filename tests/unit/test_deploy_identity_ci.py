@@ -66,8 +66,10 @@ def test_fixture_driver_audits_modes_and_nonprivileged_sequencing() -> None:
     assert "_verify_fixture_modes" in source
     assert "_sequencing_check" in source
     assert "mode & 0o022" in source          # no group/other write anywhere in fixture
-    assert "mode & 0o001" in source          # traversal chain executable by other
-    assert "mode & 0o004" in source          # packed public file readable by other
+    assert "mode & 0o005 != 0o005" in source  # every chain dir: other r AND x, cumulative
+    assert "_ancestor_chain" in source        # ancestors are traversed cumulatively
+    assert "PUBLIC_PACKED_ENTRY" in source    # public packed target entry only
+    assert "& 0o004" in source               # packed public entry readable by other
     # go+rX (read/traverse) is granted, but go-w is stripped after it, and the audit
     # verifies by stat rather than trusting the chmod calls.
     assert '"go+rX"' in source and '"go-w"' in source
@@ -267,9 +269,19 @@ def test_fixture_driver_provisioning_order_keeps_zones_non_executor_writable() -
                 and isinstance(e.value, str)]
         assert "-o" in argv and "-g" in argv and "-d" in argv, argv
 
-    # The workflow's cleanup cannot fail on the unbound overlay_root variable when a
-    # step dies before the second mktemp (the exact hosted failure shape).
-    run = yaml.safe_load(WORKFLOW.read_text(encoding="utf-"))
+    # The intended teardown: fixture-only and ephemeral. The step never deletes the
+    # role-owned fixture trees itself (an unprivileged `rm -rf` on them can only fail —
+    # the exact hosted failure of the 750 run — and the answer is never privileged
+    # deletion, a chmod or a userdel); the ephemeral hosted job VM's own teardown
+    # removes them along with the job-local role accounts. The job is hosted-only.
+    run = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     steps = run["jobs"]["check"]["steps"]
     f6 = next(s for s in steps if s.get("name", "").startswith("Qualify F6"))
-    assert 'overlay_root=""' in f6["run"]
+    step = f6["run"]
+    assert "rm -rf" not in step
+    assert "trap " not in step
+    assert "sudo rm" not in step and "sudo chmod" not in step and "userdel" not in step
+    assert "ephemeral job VM" in step
+    wf_jobs = run["jobs"]
+    assert all(job.get("runs-on") == "ubuntu-latest" for job in wf_jobs.values()), \
+        "the F6 job must stay hosted-only (no self-hosted, nothing lingers anywhere)"

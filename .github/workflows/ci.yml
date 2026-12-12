@@ -248,15 +248,14 @@ jobs:
           set -euo pipefail
           fixture_root="$(mktemp -d)"
           overlay_root=""
-          cleanup() {
-            # No account deletion: the roles are disposable job-local system accounts and
-            # the ephemeral job VM's own teardown removes every account it created; a
-            # step-side `userdel` could only hit a name this step does not own (and the
-            # provisioning script already refuses to adopt any unrelated pre-existing
-            # role). Cleanup here is limited to the fixture trees this step created.
-            rm -rf "$fixture_root" "$overlay_root"
-          }
-          trap cleanup EXIT
+          # No step cleanup of the fixture trees: their protected zones are owned by
+          # the fixture roles, so unprivileged deletion can only fail with Permission
+          # denied (the exact hosted failure of the 750 run), and the fix must never
+          # be privileged deletion, a chmod, or any lingering on a shared host.
+          # Instead, exactly like the job-local role accounts, both fixture roots live
+          # only for the life of this ephemeral job VM under /tmp and are removed by
+          # the VM's own teardown with the rest of the job (this job runs only on
+          # GitHub-hosted, never self-hosted, runners — runs-on: ubuntu-latest only).
           mkdir -p "$fixture_root/home"
           # Genuine packed installation from this checkout (the public pack path).
           python scripts/lcb.py pack --target bare --output "$fixture_root/bundle" --format dir

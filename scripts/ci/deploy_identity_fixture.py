@@ -114,36 +114,64 @@ def _open_fixture_root(root: Path) -> None:
     os.chmod(root, 0o755)
 
 
+# The public packed-target entry the unprivileged subject executes (public packed
+# target i/o only: the packed CLI, nothing host-specific, no per-host uid numbers).
+PUBLIC_PACKED_ENTRY = f"{BUNDLE}/scripts/lcb.py"
+
+
+def _ancestor_chain(root: Path, target: str) -> list[Path]:
+    """Every directory from the fixture root down to ``root/target``, inclusive.
+
+    Cumulative by construction: for ``bundle/project-approvals`` this is
+    ``[root, root/bundle, root/bundle/project-approvals]`` — each element is the
+    parent of the next, so a missing permission on *any* ancestor is reported, not
+    just on the leaf.
+    """
+    parts = Path(target).parts
+    return [root, *(root.joinpath(*parts[:i]) for i in range(1, len(parts) + 1))]
+
+
 def _verify_fixture_modes(root: Path) -> None:
     """Explicit mode audit of the whole fixture, run provisioning-side after every write.
 
     Two invariants, checked by stat (not by trusting the chmod calls above):
       * no path anywhere in the fixture has a group or other *write* bit; and
-      * every directory on the traversal chain from the fixture root down to the packed
-        installation and the authority is executable by "other" (both fixture roles are
-        non-owners on that chain in the positive fixture), and the packed installation's
-        public files are readable by other, so the unprivileged executor and both roles
-        can genuinely read what the qualification reads.
+      * every directory on the cumulative ancestor chain from the fixture root down to
+        the packed installation and the authority carries the full requisite bits for
+        the non-owning roles — other read *and* execute on each chain directory — and
+        the packed installation's public entry file is other-readable, so the
+        unprivileged executor and both roles can genuinely read what the qualification
+        reads. (Both fixture roles are non-owners on those chains in the positive
+        fixture; the "other" bits are what they run under — no uid numbers involved.)
     Any violation is a hard provisioning failure — the fixture is never handed to the
     subject in a shape the audit did not confirm.
     """
     problems: list[str] = []
     for path in sorted(root.rglob("*")):
-        mode = path.stat().st_mode & 0o777
+        try:
+            mode = path.stat().st_mode & 0o777
+        except PermissionError:
+            # A non-traversable ancestor means the executor cannot even stat the path —
+            # exactly the class of shape the audit exists to catch, not a crash.
+            problems.append(f"{path.relative_to(root)}: not stat-able by the executor")
+            continue
         if mode & 0o022:
             problems.append(f"{path.relative_to(root)}: group/other write bit ({oct(mode)})")
-    for target in (BUNDLE, f"{BUNDLE}/{AUTHORITY}"):
-        chain = [root, *(root / part for part in Path(target).parts)]
-        for directory in chain[:-1]:
-            mode = directory.stat().st_mode & 0o777
-            if not mode & 0o001:
-                problems.append(f"{directory.relative_to(root)}: not other-traversable ({oct(mode)})")
-        leaf = chain[-1]
-        if leaf.is_dir() and not leaf.stat().st_mode & 0o005:
-            problems.append(f"{leaf.relative_to(root)}: not other-readable/traversable")
-    packed_entry = root / BUNDLE / "scripts" / "lcb.py"
+    # The audited chains: the two protected zones plus the public packed entry's own
+    # ancestors (traversal through its directory is required to read the entry at all).
+    for target in (BUNDLE, f"{BUNDLE}/{AUTHORITY}", PUBLIC_PACKED_ENTRY):
+        for directory in _ancestor_chain(root, target):
+            try:
+                mode = directory.stat().st_mode & 0o777
+            except PermissionError:
+                # Same class as below: an unstattable ancestor is itself the violation.
+                problems.append(f"{directory.relative_to(root)}: not stat-able by the executor")
+                continue
+            if directory.is_dir() and mode & 0o005 != 0o005:
+                problems.append(f"{directory.relative_to(root)}: missing other r/x bits ({oct(mode)})")
+    packed_entry = root / PUBLIC_PACKED_ENTRY
     if packed_entry.is_file() and not packed_entry.stat().st_mode & 0o004:
-        problems.append("bundle/scripts/lcb.py: packed public file not other-readable")
+        problems.append(f"{PUBLIC_PACKED_ENTRY}: packed public entry not other-readable")
     if problems:
         raise SystemExit("fixture mode audit failed:\n  " + "\n  ".join(problems))
 
