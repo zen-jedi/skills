@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from p12_helpers import ROOT, clean_env, git, lcb, new_repo, write  # noqa: E402
+from p12_helpers import ROOT, clean_env, git, new_repo, write  # noqa: E402
 
 PINNED = "localhost/lcb-observer@sha256:" + "a" * 64
 
@@ -226,7 +226,8 @@ def test_deploy_qualify_reports_real_identity_and_committed_pins(tmp_path: Path)
     path distinctness, self-declared UIDs or writability alone."""
     owner = _Owner(tmp_path)
     repo = new_repo(tmp_path / "ws", {"README.md": "# ws\n", "app.py": "print(1)\n"})
-    run = lambda: owner.cli(repo, "deploy-qualify")
+    def run():
+        return owner.cli(repo, "deploy-qualify")
     # Baseline: committed pins match, same account everywhere → honest `unisolated`.
     first = run()
     assert first["observer_pins"]["state"] == "matching", first["observer_pins"]
@@ -277,11 +278,13 @@ def test_deploy_qualify_missing_authority_and_chmod_only_are_never_qualified(tmp
     install = tmp_path / "install"
     shutil.copytree(bundle, install)
     repo = new_repo(tmp_path / "ws", {"README.md": "# ws\n", "app.py": "print(1)\n"})
-    run = lambda: json.loads(subprocess.run(
-        [sys.executable, str(install / "scripts/lcb.py"), "--repo", str(repo),
-         "deploy-qualify"],
-        env=clean_env(tmp_path / "h1"), capture_output=True, text=True, timeout=120,
-        check=True).stdout)
+    def run():
+        proc = subprocess.run(
+            [sys.executable, str(install / "scripts/lcb.py"), "--repo", str(repo),
+             "deploy-qualify"],
+            env=clean_env(tmp_path / "h1"), capture_output=True, text=True, timeout=120,
+            check=True)
+        return json.loads(proc.stdout)
     missing = run()
     assert missing["observer_pins"]["state"] == "absent", missing["observer_pins"]
     assert missing["states"]["approval_authority"] == "cannot_inspect", missing["states"]
