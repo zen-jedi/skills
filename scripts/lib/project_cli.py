@@ -15,17 +15,34 @@ LAUNCH = "import runpy,sys; sys.argv.pop(0); sys.path.insert(0, '/snapshot'); ru
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 CLI_PROFILE = "cli-json-v1"
 # Service profiles run a pinned in-namespace driver (`profiles/<id>/driver.py`) that their observer launches.
-SERVICE_PROFILES = ("http-sqlite-v1", "queue-worker-v1")
+SERVICE_PROFILES = ("http-sqlite-v1", "queue-worker-v1", "python-library-v1", "browser-static-v1")
+KNOWN_PROFILES = (CLI_PROFILE, *SERVICE_PROFILES)
 DRIVER = "/profile/driver.py"
+# The ONE shared engine contract rides NEXT TO the pinned driver inside the namespace: the driver
+# resolves it by looking beside its own `__file__`, so the in-namespace bind destination must be
+# the driver's own directory — never a separate tree the driver would never find.
+CONTRACT_MOUNT = "/profile/engine_contract.py"
+DEFAULT_SPEC_VERSION = "2.0"
+# browser-static-v1 additionally pins a loopback page server and runs a trusted pinned engine.
+BROWSER_PROFILE = "browser-static-v1"
+BROWSER_FILES = ("observer.py", "driver.py", "serve.py", "engine_contract.py")
 
 
-def pins_file(profile=CLI_PROFILE):
+def pins_file(profile=CLI_PROFILE, version=DEFAULT_SPEC_VERSION):
     # cli-json-v1 keeps its P9/P11.U0 file; every other profile has its own closed key set in its own file, so
     # basenames such as observer.py never collide and adding a profile never changes the cli-json-v1 set.
-    return "observer-pins.json" if profile == CLI_PROFILE else f"observer-pins.{profile}.json"
+    # Spec version 2.1 is separately namespaced per (version, profile): its pin file holds only the 2.1 schema
+    # key, so one committed authority can serve 2.0 and 2.1 specs of the same profile at the same time.
+    name = "observer-pins.json" if profile == CLI_PROFILE else f"observer-pins.{profile}.json"
+    return name if version == DEFAULT_SPEC_VERSION else f"{name.removesuffix('.json')}.v{version}.json"
 
 
-def checker_paths(seed=False, profile=CLI_PROFILE):
+def schema_path(version=DEFAULT_SPEC_VERSION):
+    """The trusted schema file a spec of `version` is validated against (see `project_spec.schema_for`)."""
+    return project_spec.SCHEMA_FILES[version]
+
+
+def checker_paths(seed=False, profile=CLI_PROFILE, version=DEFAULT_SPEC_VERSION):
     names = ["release", "project", "project_cli", "project_spec", "schema_check", "findings", "git_ops",
              "approval", "policy", "sandbox", "alignment"]
     if seed:
@@ -34,18 +51,20 @@ def checker_paths(seed=False, profile=CLI_PROFILE):
         observers = [OBSERVER]
     elif profile in SERVICE_PROFILES:
         base = project_spec.INSTALL / "profiles" / profile
-        observers = [base / "observer.py", base / "driver.py"]
+        profile_files = BROWSER_FILES if profile == BROWSER_PROFILE else ("observer.py", "driver.py")
+        observers = [base / name for name in profile_files]
     else:
         raise ValueError("unknown_profile")
-    return [Path(__file__).with_name(name + ".py") for name in names] + observers + [project_spec.SCHEMA,
-                                                                                     ALIGNMENT_SCHEMA]
+    return [Path(__file__).with_name(name + ".py") for name in names] + observers + [schema_path(version),
+                                                                                    ALIGNMENT_SCHEMA]
 
 
-def _valid_pins(pins, seed, profile=CLI_PROFILE):
-    # Closed key set bounded by {p.name for p in checker_paths(seed=True, profile)}; it grows only when a unit adds a
-    # file to checker_paths and the owner commits the new pin. Every key the operation hashes must be pinned.
-    allowed = {path.name for path in checker_paths(True, profile)}
-    required = {path.name for path in checker_paths(seed, profile)}
+def _valid_pins(pins, seed, profile=CLI_PROFILE, version=DEFAULT_SPEC_VERSION):
+    # Closed key set bounded by this (version, profile) pin file's own checker_paths; it grows only when a unit
+    # adds a file to checker_paths and the owner commits the new pin. Every key the operation hashes is pinned,
+    # and a file named for one version never satisfies another version's key set.
+    allowed = {path.name for path in checker_paths(True, profile, version)}
+    required = {path.name for path in checker_paths(seed, profile, version)}
     return (
         isinstance(pins, dict)
         and required <= set(pins) <= allowed
@@ -53,9 +72,9 @@ def _valid_pins(pins, seed, profile=CLI_PROFILE):
     )
 
 
-def checker_digests(seed=False, profile=CLI_PROFILE, contents=None):
+def checker_digests(seed=False, profile=CLI_PROFILE, contents=None, version=DEFAULT_SPEC_VERSION):
     digests, source, missing = {}, None, []
-    for path in checker_paths(seed, profile):
+    for path in checker_paths(seed, profile, version):
         try:
             content = path.read_bytes()
         except OSError:
@@ -69,32 +88,35 @@ def checker_digests(seed=False, profile=CLI_PROFILE, contents=None):
     return digests, source, missing
 
 
-def verify_pins(revision, seed=False, profile=CLI_PROFILE, contents=None):
-    obj = run_git(project_spec.AUTHORITY, ["cat-file", "blob", f"{revision}:{pins_file(profile)}"],
-                  binary_output=True)
+def verify_pins(revision, seed=False, profile=CLI_PROFILE, contents=None, version=DEFAULT_SPEC_VERSION):
+    obj = run_git(project_spec.AUTHORITY,
+                  ["cat-file", "blob", f"{revision}:{pins_file(profile, version)}"], binary_output=True)
     try:
         pins = schema_check.load_json(obj.stdout) if not obj.returncode else None
     except (ValueError, RecursionError):
         pins = None
-    valid = _valid_pins(pins, seed, profile)
-    digests, source, problems = checker_digests(seed, profile, contents)
+    valid = _valid_pins(pins, seed, profile, version)
+    digests, source, problems = checker_digests(seed, profile, contents, version)
     if not valid:
         problems.insert(0, "observer_pin_mismatch")
     else:
-        for path in checker_paths(seed, profile):
+        for path in checker_paths(seed, profile, version):
             if path.name in digests and pins.get(path.name) != digests[path.name]:
                 problems.append("observer_pin_mismatch")
     return digests, source, list(dict.fromkeys(problems))
 
 
-def sampler(revision, seed, profile=CLI_PROFILE, contents=None):
-    digests, source, problems = verify_pins(revision, seed, profile, contents)
+def sampler(revision, seed, profile=CLI_PROFILE, contents=None, version=DEFAULT_SPEC_VERSION):
+    digests, source, problems = verify_pins(revision, seed, profile, contents, version)
     if problems:
         raise ValueError(problems[0])
     implementation = {}
     try:
         name = str(OBSERVER) if profile == CLI_PROFILE else f"profiles/{profile}/observer.py"
         exec(compile(source, name, "exec"), implementation)
+        if profile == BROWSER_PROFILE:
+            # The engine contract (engine_spec/verify_engine) ships with the pinned observer bytes.
+            implementation["engine_spec"] = getattr(implementation.get("__module__", None), "engine_spec", None)
         return implementation["observe"], digests
     except (Exception, SystemExit) as exc:  # Loading a provisioned observer is a plugin boundary.
         raise ValueError("observer_unavailable") from exc
@@ -102,6 +124,51 @@ def sampler(revision, seed, profile=CLI_PROFILE, contents=None):
 
 def failure(status, reason):
     return {"status": status, "reason": reason, "checks": []}, 5 if status == "infrastructure_error" else 3
+
+
+def _browser_engine(contents):
+    """Resolve and identity-verify the trusted pinned engine via the pinned observer bytes, or None.
+
+    The observer source (already pinned by `verify_pins`) is executed in a scratch namespace to expose
+    `engine_spec`/`engine_resources`/`verify_engine`. The engine must come from the trusted installation
+    config (`/etc/lcb/browser-engine.json`) with the full published trust contract enforced before any
+    execution (absolute non-symlink root-owned root-only-writable regular files and path components,
+    a supported official layout, digest match), its bounded read-only resource allowlist must verify,
+    and it must report a Chromium-family version. Any failure is the typed unavailable.
+    """
+    implementation = {"CONTRACT_SOURCE": contents.get("engine_contract.py")}
+    try:
+        # No __file__ and no cwd are involved: the observer loads the ONE contract from the same
+        # authenticated pinned bytes (CONTRACT_SOURCE), never a lookup relative to the working
+        # directory — the contract verifies the engine with the same trust boundary as the profile.
+        exec(compile(contents["observer.py"], "profiles/browser-static-v1/observer.py", "exec"), implementation)
+        spec, reason = implementation["engine_spec"]()
+    except (Exception, SystemExit, KeyError, ValueError):
+        return None
+    if not spec:
+        return None
+    resources, reason = implementation["engine_resources"](spec)
+    if resources is None:
+        return None
+    identity = implementation["verify_engine"](spec)
+    return {**spec, "resources": resources, "identity": identity} if identity else None
+
+
+def _resource_relative(resource, root):
+    """The resource's layout under /engine relative to the engine's own installation directory,
+    preserving its subdirectory structure (e.g. locales/en-US.pak), never a parent directory."""
+    return Path(resource).relative_to(root).as_posix()
+
+
+ENGINE_MOUNT = "/engine/chrome"
+# A Chromium-family engine resolves its read-only resource files (*.pak, icudtl.dat, V8 snapshots)
+# relative to its own executable directory. Instead of binding the installation directory (or any
+# wider host directory), the observer binds only the hash-verified executable plus the named,
+# individually trust-checked resource files from the supported root-owned official layout into a
+# dedicated read-only /engine tree. No parent directory of the installation is ever bound, nothing
+# is writable inside the namespace, and no privilege is added.
+ENGINE_TREE_MOUNT = "/engine"
+SERVE_MOUNT = "/serve.py"
 
 
 def run_sample(observe, namespace, state, arguments):
@@ -131,9 +198,9 @@ def observation(sample):
 
 
 def check(root, sha, spec, approval, *, seed=False, checker_hashes=None):
-    profile, contents = spec["profile"], {}
+    profile, version, contents = spec["profile"], spec["version"], {}
     try:
-        observe, digests = sampler(approval["authority_commit"], seed, profile, contents)
+        observe, digests = sampler(approval["authority_commit"], seed, profile, contents, version)
         if checker_hashes is not None:
             checker_hashes.update(digests)
     except ValueError as exc:
@@ -156,9 +223,38 @@ def check(root, sha, spec, approval, *, seed=False, checker_hashes=None):
             # Bind the driver bytes that were just pinned, never a later read of the installed file.
             (Path(aux) / "driver.py").write_bytes(contents["driver.py"])
             namespace = [*namespace, "--ro-bind", str(Path(aux) / "driver.py"), DRIVER]
-        build = ("from pathlib import Path\n"
-                 "for path in Path('/snapshot').rglob('*.py'):\n"
-                 " if path.is_file() and not path.is_symlink(): compile(path.read_bytes(), str(path), 'exec')")
+        if profile == BROWSER_PROFILE:
+            # A real headless engine is a deployment prerequisite, not a property of the subject: without a
+            # qualified pinned engine the check is typed unavailable infrastructure, never red or green.
+            engine = _browser_engine(contents)
+            if engine is None:
+                return failure("infrastructure_error", "engine_unavailable")
+            (Path(aux) / "serve.py").write_bytes(contents["serve.py"])
+            # The pinned engine contract is ro-bound NEXT TO the pinned driver (the driver loads it
+            # from its own directory) and the driver resolves the trusted in-namespace engine mount
+            # through the SAME shared implementation.
+            (Path(aux) / "engine_contract.py").write_bytes(contents["engine_contract.py"])
+            # The engine's own process sandbox stays on; the dedicated read-only /engine tree holds
+            # only the hash-verified binary and its trust-checked resource allowlist, and the page
+            # server is bound next to it. Nothing writable, no host parent directory, no privilege.
+            root = Path(engine["path"]).parent
+            binds = [arg for resource in engine["resources"]
+                     for arg in ("--ro-bind", str(resource),
+                                 f"{ENGINE_TREE_MOUNT}/{_resource_relative(resource, root)}")]
+            namespace = [*namespace, "--ro-bind", str(engine["path"]), ENGINE_MOUNT,
+                         *binds, "--ro-bind", str(Path(aux) / "serve.py"), SERVE_MOUNT,
+                         "--ro-bind", str(Path(aux) / "engine_contract.py"), CONTRACT_MOUNT]
+        if profile == BROWSER_PROFILE:
+            build = ("from pathlib import Path\n"
+                     "for path in Path('/snapshot').rglob('*.html'):\n"
+                     " if path.is_file() and not path.is_symlink():\n"
+                     "  data = path.read_bytes()\n"
+                     "  assert len(data) <= (1 << 20)\n"
+                     "  data.decode('utf-8')")
+        else:
+            build = ("from pathlib import Path\n"
+                     "for path in Path('/snapshot').rglob('*.py'):\n"
+                     " if path.is_file() and not path.is_symlink(): compile(path.read_bytes(), str(path), 'exec')")
         with tempfile.TemporaryDirectory() as state:
             built = run_sample(observe, namespace, state, ["-c", build])
         if "error" in built:

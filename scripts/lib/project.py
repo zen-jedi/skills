@@ -471,7 +471,8 @@ def _handle(args):
             spec, _, approval = project_spec.read(args.spec, approved=True, repo=args.repo, verify_schema_pin=True)
             # The generator is a checker too: verify every pin, its own included, before importing it or creating
             # the target.
-            _, _, problems = project_cli.verify_pins(approval["authority_commit"], seed=True, profile=spec["profile"])
+            _, _, problems = project_cli.verify_pins(approval["authority_commit"], seed=True, profile=spec["profile"],
+                                     version=spec["version"])
             if problems:
                 report, rc = project_cli.failure("infrastructure_error", problems[0])
                 raise LcbError("Unable to observe the baseline", rc, code=report["status"], details=report)

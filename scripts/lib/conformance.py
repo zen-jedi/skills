@@ -50,7 +50,12 @@ HOSTS = frozenset({"agy", "claude", "codex", "cursor", "aider", "freehand", "gem
 # silently scored as unmeasured after a run.
 SUPPORTED_METRICS = frozenset({"recall", "precision", "control_quality"})
 BACKENDS = frozenset({"bwrap", "none"})
-PROFILES = frozenset({"cli-json-v1", "http-sqlite-v1", "python-public-api", "queue-worker-v1", "records-cli-v1"})
+# The shipped `profiles/` inventory at this revision: the legacy service profiles plus the
+# versioned F12 `python-library-v1` / `browser-static-v1` profiles (spec version 2.1). A
+# profile here is an evidence name for a cell only; version-bound observer pins stay
+# `project_cli`'s separate explicit contract.
+PROFILES = frozenset({"browser-static-v1", "cli-json-v1", "http-sqlite-v1", "python-library-v1",
+                      "python-public-api", "queue-worker-v1", "records-cli-v1"})
 _SOURCE_SUBDIRS = ("scripts", "skills", "adapters", "schemas", "profiles")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")

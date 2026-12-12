@@ -208,7 +208,7 @@ def test_qualified_record_refuses_sha_and_corpus_drift(tmp_path: Path) -> None:
 
 def test_unqualified_row_cannot_qualify_and_unavailable_never_qualifies(tmp_path: Path) -> None:
     """An unbound observation records fine but adjudication refuses it; an `unavailable`
-    observation is refused as a qualified row outright."""
+    observation records as the bound unmeasured row and never qualifies as a measured cell."""
     repo = _repo(tmp_path / "repo")
     _, prereg_path = _preregister(repo, tmp_path)
     rc, _, row_path = _record(repo, tmp_path, "unbound.json")  # no --preregistration
@@ -217,10 +217,20 @@ def test_unqualified_row_cannot_qualify_and_unavailable_never_qualifies(tmp_path
                              "--records", str(row_path))
     assert (rc, payload["code"]) == (3, "identity_drift"), payload
     assert "registration_digest" in payload["details"]["fields"], payload
-    rc, payload, _ = _record(repo, tmp_path, "u.json", preregistration=prereg_path,
-                             observation=_observation(state="unavailable", reason="blocked gate"),
-                             check=False)
-    assert (rc, payload["code"]) == (3, "identity_mismatch"), payload
+    rc, payload, row_path = _record(repo, tmp_path, "u.json", preregistration=prereg_path,
+                                    observation=_observation(state="unavailable", reason="blocked gate", attempts=[]),
+                                    check=False)
+    # The prereg/bound F11 contract: an unavailable row carries a reason and zero
+    # attempts, records OK as the unmeasured bound state ...
+    row = json.loads(row_path.read_text())
+    assert (payload.get("ok"), row["state"], row["reason"], row["attempts"]) == (
+        True, "unavailable", "blocked gate", []), payload
+    # ... but it never qualifies as a measured green cell: adjudication reports the
+    # unmeasured bound outcome with a null gate verdict, never a measured pass.
+    rc, payload = _adjudicate(repo, "--preregistration", str(prereg_path),
+                              "--records", str(row_path))
+    assert rc == 0 and payload["ok"] is True, payload
+    assert payload["cells"][0]["gate_verdict"] is None, payload
 
 
 # --- adjudicate -----------------------------------------------------------------------------------------------------

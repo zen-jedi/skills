@@ -41,6 +41,7 @@ from .pack_validate import (  # noqa: F401 - re-exported for callers of lib.pack
     _unquote_yaml_scalar,
     description_issues,
 )
+from .project_cli import BROWSER_FILES, BROWSER_PROFILE
 
 LIB_README_REL = "scripts/lib/README.md"
 LIB_README_WORD_CEILING = 8700
@@ -1129,7 +1130,7 @@ def _validate_doc_drift(
                 for line in support_text.splitlines():
                     if "`schemas/`" in line and "Covers" in line:
                         covers_part = line.split("Covers", 1)[1].split("|", 1)[0]
-                        listed_stems = re.findall(r"`([a-z0-9_]+)`", covers_part)
+                        listed_stems = re.findall(r"`([a-z0-9_.-]+)`", covers_part)
                         if listed_stems and (
                             len(listed_stems) != len(set(listed_stems))
                             or set(listed_stems) != set(actual_schema_stems)
@@ -1352,10 +1353,17 @@ def _collect_pack_entries(
     if (root / observer).is_file():
         _add(observer, 0o644)
 
-    for service in ("profiles/http-sqlite-v1", "profiles/queue-worker-v1"):
+    for service in ("profiles/http-sqlite-v1", "profiles/queue-worker-v1", "profiles/python-library-v1"):
         for name in ("observer.py", "driver.py"):
             if (root / service / name).is_file():
                 _add(f"{service}/{name}", 0o644)
+
+    # browser-static-v1: BROWSER_FILES is the same canonical asset list the profile's pins and the
+    # qualification helper hash, so every runtime file (including engine_contract.py) is packed.
+    browser_dir = root / "profiles" / BROWSER_PROFILE
+    for name in BROWSER_FILES:
+        if (browser_dir / name).is_file():
+            _add(f"profiles/{BROWSER_PROFILE}/{name}", 0o644)
 
     profile = "profiles/records-cli-v1"
     if (root / profile).is_dir():
