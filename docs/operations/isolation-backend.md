@@ -77,17 +77,31 @@ can remove; no wide removal is ever performed.
   invocation shapes; rootless verification logic; exact-CID cleanup; the client/subject
   environment separation; refusal of explicit OCI selection by host verification and the
   profile observers.
-- **Real-host evidence (CI qualification, Ubuntu 3.11 job):** the `Qualify the OCI
-  isolation backend` CI step provisions one disposable, explicitly built, immutable local
-  OCI fixture — a scratch image carrying the runner's own distribution `/usr/bin/python3`
-  runtime, copied from the host (no registry, no pull, no credentials) into temporary
-  local podman storage selected per-process — and then runs the suite's
-  distribution-level positive control live through the exact product paths
-  (`snapshot_launch` → `findings._isolated`, `--pull=never`): a real observer computation
-  in the fully restricted rootless container, asserting the observed result and the exact
-  expected exit code. Outside that step (other jobs, a bare host) the same control skips —
-  it needs working rootless Podman and a digest-pinned image, and no success is ever
-  manufactured without them.
+- **Real-host evidence (CI qualification, Ubuntu 3.11 job):** the
+  `Qualify the OCI isolation backend` CI step is split into two strictly separate halves.
+  First, **fixture provisioning** — `scripts/ci/oci_isolation_fixture.py`, run only by that
+  step and never by a test — preloads the *official* `python` image into the step's
+  temporary per-process podman store (`CONTAINERS_STORAGE_CONF`, inherited by the product
+  client the tests launch, so both see the same store) at a verified immutable
+  `name@sha256:<64 hex>` digest: the amd64 image-index digest is resolved live from the
+  public Docker Hub registry API (anonymous pull-scope token, read into memory and never
+  printed; or `--pin` for a fully offline literal), then pulled with the supported
+  digest-reference syntax, and the script verifies the pinned ref resolves locally and the
+  image's fixed interpreter (`/usr/local/bin/python3`) actually runs. No host
+  configuration is changed, nothing is privileged, the store is deleted with the step's
+  tempdir, and the product itself still never pulls or resolves anything. Second, the
+  **offline subject** — `tests/oci_isolation_live_check.py`, deliberately not named
+  `test_*.py` so ordinary collection (the local Stop hook, `pytest tests`, the CI `Test`
+  step) never collects it — is invoked by exact path only by that step: a real observer
+  computation through the exact product paths (`snapshot_launch` →
+  `findings._isolated`, `--pull=never`), a wrong-result negative control (the container's
+  43 is reported verbatim, proving the positive control measures the container) and a
+  failing-subject negative control (its exit code 3 is surfaced). The file contains no
+  skip path, so the step cannot go green without a genuinely successful constrained
+  Podman calculation on the qualified runner. Outside that step nothing local can run it
+  green: a bare host without rootless Podman (or without user namespaces at all) fails
+  the same checks with the exact missing prerequisite — an honest red, never a
+  manufactured or skipped green.
 - **Unsupported roles:** host verification, the P10.U6 private replay, and the pinned
   profile observers (`project check`'s bwrap-argv composition) — bwrap/Linux only; they
   refuse an explicit OCI selection.

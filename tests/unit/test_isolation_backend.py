@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import tempfile
 import textwrap
 from pathlib import Path
@@ -213,27 +214,48 @@ def test_probe_does_not_restate_the_interpreter_as_an_operand(podman_selected, m
         a for a in subject[2:subject_index] if a != subject[subject.index("--cidfile") + 1]]
 
 
-def test_distribution_level_positive_control_rootless_podman(monkeypatch, tmp_path):
-    """Distribution-level positive control, live only when this host really has a working
-    rootless podman plus a digest-pinned image (an operator's preloaded one, or the
-    temporary local fixture CI's `Qualify the OCI isolation backend` step provisions):
-    an actual observer run through the supported public path `findings._isolated` computes
-    6 * 7 inside the fully restricted container and asserts the observed result and the
-    exact expected exit code 0. The old probe (a second interpreter operand after the
-    image) could not pass this on a real runtime: Python would try to execute its own
-    interpreter file as a script. Without podman or the image the test skips — no success
-    is manufactured. CI makes the dependency explicit and red only when it provisions the
-    runtime, so a regression there fails the job."""
-    monkeypatch.setenv(isolation.BACKEND_ENV, "podman")
-    if not isolation.image_reference():
-        pytest.skip("no LCB_ISOLATION_IMAGE digest-pinned reference on this host")
-    podman = isolation._podman_binary()
-    if not podman or not isolation.podman_is_rootless(podman):
-        pytest.skip("no working rootless podman on this host")
-    result = findings._isolated(tmp_path, ["/usr/bin/python3", "-c", "print(6 * 7)"], 120)
-    assert result.get("error") is None, result
-    assert result["exit_code"] == 0
-    assert result["output"] == 42
+def test_live_qualification_lives_outside_collection(tmp_path, monkeypatch):
+    """The live qualification moved out of this suite into
+    tests/oci_isolation_live_check.py, a file deliberately not named ``test_*.py``:
+    ordinary collection (this suite, the local Stop hook, the CI ``Test`` step) never
+    collects it, so a live run can never silently skip-to-green here, and the only caller
+    is the CI step that first provisions its fixture. This pins the mechanism: the file
+    exists, is not collected by ``pytest tests``, contains no skip path, and its checks
+    are exactly the named positive and negative controls. The deterministic contract
+    tests around this one stay the seam's unit-level evidence."""
+    live = Path(__file__).resolve().parents[1] / "oci_isolation_live_check.py"
+    assert live.is_file(), "the live scenario file must exist (named by the CI step)"
+    name = live.name
+    assert not (name.startswith("test_") or name.endswith("_test.py"))
+    # Ordinary collection of tests/ must not pick it up (directory recursion drops
+    # non-test files) while the exact path stays runnable when named explicitly.
+    proc = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q",
+                           "tests/oci_isolation_live_check.py"],
+                          capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    out = proc.stdout + proc.stderr
+    assert "no tests collected" not in out and "tests collected" in out, out
+    source = live.read_text(encoding="utf-8")
+    for needed in ("test_positive_control_observer_computation",
+                   "test_negative_control_wrong_result_reported_verbatim",
+                   "test_negative_control_failing_subject_exit_code_surfaced",
+                   "test_qualified_podman_client_is_rootless"):
+        assert f"def {needed}(" in source, needed
+    assert "pytest" + "." + "skip" not in source and "skip" + "if" not in source
+    # And the CI step that owns it: exact path, the fixture script, the pinned tool.
+    workflow = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
+    text = workflow.read_text(encoding="utf-8")
+    step = text[text.index("Qualify the OCI isolation backend"):text.index("      - name: Test")]
+    assert "tests/oci_isolation_live_check.py" in step
+    assert "scripts/ci/oci_isolation_fixture.py" in step
+    assert "--digestfile" not in step and "--iidfile" not in step
+    assert "podman build" not in step  # no local assembler; the official image is preloaded
+    assert "LCB_ISOLATION_TOOL=/usr/local/bin/python3" in step
+    # The provisioning script itself: digest-only reference, --pull=never probe, no tag pull.
+    script = Path(__file__).resolve().parents[2] / "scripts" / "ci" / "oci_isolation_fixture.py"
+    src = script.read_text(encoding="utf-8")
+    assert '"pull", reference' in src  # digest reference, never a tag pull
+    assert "sha256:[0-9a-f]{64}" in src, "digest-only pin enforcement"
 
 
 def test_cleanup_targets_exact_cid_only(podman_selected, monkeypatch, tmp_path):

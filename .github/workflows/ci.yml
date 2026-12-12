@@ -114,31 +114,37 @@ jobs:
 
       - name: Qualify the OCI isolation backend (rootless podman, 3.11 only)
         # The Phase 12 F1 OCI backend is fail-closed and unit-tested against a CLI contract
-        # double; this step is its real-host evidence: it provisions one disposable,
-        # explicitly built, immutable local OCI fixture (a scratch image carrying the
-        # runner's own distribution /usr/bin/python3 runtime, copied piece by piece from
-        # the host — no registry, no pull, no credentials, no Python image download), then
-        # runs the suite's distribution-level positive control live: a real observer
-        # computation inside the fully restricted rootless container through the exact
-        # product paths (snapshot_launch -> findings._isolated, `--pull=never`), asserting
-        # both the observed result and the exact expected exit code 0. A regression (for
-        # example the old probe that restated the interpreter as an operand after the
-        # image) is red here. All podman state lives in temporary local storage selected
-        # per-process via CONTAINERS_STORAGE_CONF — no global host configuration is
-        # touched, nothing runs privileged, everything is removed on exit.
+        # double; this step is its real-host evidence. Two strictly separate halves:
+        #
+        #   1. Fixture provisioning (scripts/ci/oci_isolation_fixture.py, this step only,
+        #      never a test): preloads the official python image at a verified immutable
+        #      digest into this step's temporary per-process podman store
+        #      (CONTAINERS_STORAGE_CONF) — the same store the product's podman client
+        #      reads during the run, because the env var is inherited by the launched
+        #      client. No host configuration is touched, nothing is privileged, and the
+        #      store dies with the tempdir.
+        #
+        #   2. The offline subject: tests/oci_isolation_live_check.py, a file deliberately
+        #      not named test_*.py so ordinary collection (local Stop hook, `pytest tests`,
+        #      the Test step) never collects it — it runs only here, by exact path. It has
+        #      no skip path: with the fixture provisioned, every check must actually pass,
+        #      including the wrong-result negative controls; a regression in the argv
+        #      shape or the product path is red here, never a green skip.
+        #
+        # The product itself stays local-digest-only: `podman run --pull=never` with a
+        # digest-pinned reference; no pull, no provisioning, no network ever happens
+        # inside scripts/lib/isolation.py.
         if: matrix.python-version == '3.11'
         run: |
           set -euo pipefail
           fixture_root="$(mktemp -d)"
           cleanup() {
-            podman rmi --force lcb-oci-fixture:ci >/dev/null 2>&1 || true
             rm -rf "$fixture_root"
           }
           trap cleanup EXIT
-          # Keep every podman invocation in this step (and the product paths under test,
-          # which launch the plain `podman` from PATH) inside temporary local storage:
-          # a per-process storage config, never a change to the host's /etc or the
-          # runner's default rootless store.
+          # A per-process temporary podman store (never the host's /etc or the runner's
+          # default rootless store) with an empty unqualified-search list: only fully
+          # qualified, digest-pinned references can resolve.
           printf 'unqualified-search-registries = []\n' > "$fixture_root/registries.conf"
           cat > "$fixture_root/storage.conf" <<EOF
           [storage]
@@ -148,47 +154,17 @@ jobs:
           EOF
           export CONTAINERS_STORAGE_CONF="$fixture_root/storage.conf"
           export CONTAINERS_REGISTRIES_CONF="$fixture_root/registries.conf"
-          rootfs="$fixture_root/rootfs"
-          mkdir -p "$rootfs"
-          # Enumerate the distribution runtime (the real /usr/bin/python3, never
-          # setup-python's): the interpreter binary, its stdlib, and every shared library
-          # `ldd` resolves to (loader included). Copied with absolute paths preserved so
-          # the image mirrors the real OCI filesystem layout.
-          /usr/bin/python3 - "$rootfs" <<'PY'
-          import shutil, subprocess, sys
-          from pathlib import Path
-          rootfs = Path(sys.argv[1])
-          def copy(path):
-              path = Path(path)
-              dest = rootfs / path.relative_to("/")
-              dest.parent.mkdir(parents=True, exist_ok=True)
-              try:
-                  shutil.copy2(path, dest, follow_symlinks=True)
-              except OSError:
-                  pass
-          copy("/usr/bin/python3")
-          import sysconfig
-          for key in ("stdlib", "platstdlib", "purelib", "scripts"):
-              d = sysconfig.get_path(key)
-              if d and Path(d).is_dir():
-                  for f in Path(d).rglob("*"):
-                      if f.is_file():
-                          copy(f)
-          out = subprocess.run(["ldd", "/usr/bin/python3"], capture_output=True, text=True, check=False).stdout
-          for line in out.splitlines():
-              for part in line.split():
-                  if part.startswith("/") and Path(part).exists():
-                      copy(part)
-          PY
-          printf 'FROM scratch\nCOPY rootfs /\n' > "$fixture_root/Containerfile"
-          podman build --network=none --quiet --digestfile "$fixture_root/digest" \
-            --tag lcb-oci-fixture:ci "$fixture_root" >/dev/null
-          fixture_image="localhost/lcb-oci-fixture@$(cat "$fixture_root/digest")"
-          echo "Fixture image: $fixture_image (locally built, digest-pinned, temporary)"
+          # Provision the fixture (public registry, anonymous pull-scope token only, never
+          # printed; or pass --pin sha256:... to stay fully offline). Prints the pinned
+          # name@digest reference on stdout after verifying it resolves locally and its
+          # interpreter works.
+          fixture_image="$(python scripts/ci/oci_isolation_fixture.py)"
+          echo "Fixture image: $fixture_image (official python, digest-pinned, local)"
+          # The offline subject: the exact product paths with the qualified fixture.
           export LCB_ISOLATION_BACKEND=podman
           export LCB_ISOLATION_IMAGE="$fixture_image"
-          export LCB_ISOLATION_TOOL=/usr/bin/python3
-          python -m pytest -q -rs -p no:cacheprovider tests/unit/test_isolation_backend.py -k positive_control
+          export LCB_ISOLATION_TOOL=/usr/local/bin/python3
+          python -m pytest -q -p no:cacheprovider tests/oci_isolation_live_check.py
 
       - name: Test
         # Like the local Stop hook: everything outside tests/acceptance, plus the acceptance file of
