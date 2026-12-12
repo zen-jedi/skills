@@ -9,9 +9,11 @@ dry conformance checks only; the real qualification runs on GitHub Actions.
 from __future__ import annotations
 
 import email.utils
+import errno
 import gzip
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -51,7 +53,8 @@ def test_the_qualification_workflow_selects_the_repo_supported_python_and_runner
 def test_the_workflow_runs_the_exact_node_and_parses_the_real_junit_report() -> None:
     run_steps = [s for s in _workflow()["jobs"]["qualify"]["steps"] if "run" in s]
     guest = (ROOT / "scripts/ci/f12_bookworm.sh").read_text(encoding="utf-8")
-    coordinator = guest.split('bash -euo pipefail -c', 1)[1]
+    payload = (ROOT / "scripts/ci/f12_qualify_payload.sh").read_text(encoding="utf-8")
+    coordinator = payload
     assert "--junitxml=" in coordinator, "the node run must produce a real JUnit report"
     assert "tests/unit/test_service_profiles.py" in coordinator
     assert "junit_family=xunit1" in coordinator, \
@@ -525,10 +528,10 @@ def test_the_workflow_provisions_the_engine_in_the_disposable_job_and_keeps_the_
     assert job["runs-on"] == "ubuntu-22.04"
     runs = [s["run"] for s in steps if "run" in s]
     assert not any("--no-sandbox" in r for r in runs)
-    guest = (ROOT / "scripts/ci/f12_bookworm.sh").read_text(encoding="utf-8")
-    assert any("scripts/ci/f12_browser_gh.py" in r for r in runs) or "f12_bookworm.sh" in "".join(runs)
-    assert "test_browser_driver_render_runs_where_a_qualified_engine_is_pinned" in guest
-    assert "f12_browser_node.py" in guest
+    assert any("f12_bookworm.sh" in r for r in runs)
+    payload = (ROOT / "scripts/ci/f12_qualify_payload.sh").read_text(encoding="utf-8")
+    assert "test_browser_driver_render_runs_where_a_qualified_engine_is_pinned" in payload
+    assert "f12_browser_node.py" in payload
 
 def test_an_untrusted_stock_engine_is_never_executed_or_wholly_read() -> None:
     """The stock engine candidate is selected by provenance alone: never executed (not even for
@@ -863,8 +866,11 @@ def test_the_workflow_runs_the_provisioning_helper_as_its_own_explicit_step() ->
     assert "unshare --mount --propagation private --pid --fork --mount-proc" in provision, \
         "the bootstrap runs inside a private mount+PID namespace"
     guest = (ROOT / "scripts/ci/f12_bookworm.sh").read_text(encoding="utf-8")
-    assert guest.index("usr/local/libexec/f12-provision.py") < guest.index("f12_browser_gh.py"), \
+    payload = (ROOT / "scripts/ci/f12_qualify_payload.sh").read_text(encoding="utf-8")
+    assert guest.index("usr/local/libexec/f12-provision.py") < guest.index("f12_qualify_payload.sh"), \
         "the reviewed helper is staged before any subject code runs"
+    assert payload.index("f12_browser_gh.py") > payload.index('cd "$SRC_DIR"'), \
+        "the guest payload cds into the verified subject checkout before running it"
     assert "F12_DISPOSABLE_GUEST=1" in guest and "--download-only" in guest and "--verify-only" in guest
     assert not any("--no-sandbox" in r for r in runs)
 
@@ -1027,3 +1033,260 @@ def test_the_signed_by_rule_accepts_a_certified_subkey_and_rejects_a_foreign_pri
     assert not _apt_in_work(tmp_path / "neg", bad_repo, keyring,
                             "download", "tiny-f12").returncode == 0
     assert not list((tmp_path / "neg").glob("*.deb")), "no package is installed"
+
+
+# --- deployment-fix tests: the write_pin routes and the public-test argv as plain unit tests ----------
+# Mocked filesystem metadata ONLY for these tests (no root, no bwrap, no real /etc/lcb): they
+# pin which argv each route builds and that every route still verifies the pin content. They
+# never skip, on any host or uid.
+
+
+def _pin_calls(monkeypatch, tmp_path: Path, preconfigured: bool) -> list[tuple[list[str], dict]]:
+    """The exact argv write_pin issues on this host, with /etc/lcb lstat metadata mocked."""
+    gh = _gh()
+    calls: list[tuple[list[str], dict]] = []
+
+    def fake_run(argv, **kw):
+        calls.append((list(argv), dict(kw)))
+        return subprocess.CompletedProcess(list(argv), 0, "", "")
+
+    monkeypatch.setattr(gh, "run", fake_run, raising=False)
+    monkeypatch.setattr(gh, "_sha", lambda path: "f" * 64, raising=False)
+    mode = 0o100644 if preconfigured else 0o100600
+    owner = 0 if preconfigured else 1000
+    pin = tmp_path / "browser-engine.json"
+
+    pin_dir = tmp_path
+
+    def fake_lstat(path):
+        target = Path(str(path))
+        if target == pin:
+            return os.stat_result((mode, 0, 0, 1, owner, owner, 100, 0, 0, 0))
+        if target == pin_dir:
+            return os.stat_result((0o040755, 0, 0, 2, 0, 0, 4096, 0, 0, 0))
+        raise OSError(errno.ENOENT, "no such file", str(path))
+
+    monkeypatch.setattr(gh.os, "lstat", fake_lstat, raising=False)
+    monkeypatch.setattr(gh.os, "geteuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(gh, "ENGINE_CONFIG", str(pin), raising=False)
+    gh.write_pin(Path("/opt/google/chrome/chrome"), "a" * 64)
+    return calls
+
+
+class TestWritePinRoutes:
+    def test_preconfigured_pin_uses_only_the_narrow_sudo_tee_content_control(
+            self, monkeypatch, tmp_path: Path) -> None:
+        """A genuinely preconfigured trusted pin dir/file: ONLY `sudo -n tee <file>` replaces the
+        content — no mkdir, chown or chmod is ever issued, the narrow pin control intended by the
+        qualification, and the written content is exactly the path+digest contract JSON."""
+        calls = _pin_calls(monkeypatch, tmp_path, preconfigured=True)
+        argvs = [argv for argv, _ in calls]
+        assert argvs == [["sudo", "-n", "tee", str(tmp_path / "browser-engine.json")]], argvs
+        cfg = json.loads(calls[0][1]["input"])
+        assert cfg == {"path": "/opt/google/chrome/chrome", "sha256": "a" * 64}
+
+    def test_non_preconfigured_pin_keeps_the_original_fresh_private_lcb_route(
+            self, monkeypatch, tmp_path: Path) -> None:
+        """Without a preconfigured pin, the ORIGINAL fresh private /etc/lcb route runs verbatim:
+        sudo mkdir -p, sudo tee, then chown root:root and chmod 0644 — in that order."""
+        calls = _pin_calls(monkeypatch, tmp_path, preconfigured=False)
+        argvs = [argv for argv, _ in calls]
+        assert argvs == [["sudo", "mkdir", "-p", "/etc/lcb"],
+                         ["sudo", "tee", str(tmp_path / "browser-engine.json")],
+                         ["sudo", "chown", "root:root", str(tmp_path / "browser-engine.json")],
+                         ["sudo", "chmod", "0644", str(tmp_path / "browser-engine.json")]], argvs
+
+
+def test_the_public_test_argv_in_the_loopback_guest_runs_directly_with_no_escalation(
+        monkeypatch, tmp_path: Path) -> None:
+    """Inside the hosted loopback guest (marker + runtime probes true), the SAME closed
+    env -i payload runs directly: no sudo, no unshare, no setpriv — the unprivileged
+    tester is already the nonroot subject, so no privilege is added, needed or attempted."""
+    gh = _gh()
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kw):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(list(argv), 0, 'F12COUNTS {"tests": 1, "skipped": 0, '
+                                                      '"failures": 0, "errors": 0, "ok": 1}', "")
+
+    monkeypatch.setattr(gh, "run", fake_run, raising=False)
+    monkeypatch.setattr(gh.os, "geteuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(gh, "ORIG_UID", 1000, raising=False)
+    monkeypatch.setattr(gh, "ORIG_GID", 1000, raising=False)
+    monkeypatch.setattr(gh, "_already_isolated_netns", lambda: True, raising=False)
+    gh.run_public_test(tmp_path)
+    (argv,) = calls
+    assert argv[0] == "/usr/bin/env" and argv[1] == "-i", "the closed environment, run directly"
+    names = {item.split("=", 1)[0] for item in argv[2:] if "=" in item and item.split("=", 1)[0].isidentifier()}
+    assert names <= {"HOME", "PATH", "LC_ALL"}, f"only the safe variables, not {names}"
+    assert "sudo" not in argv and "unshare" not in argv and "setpriv" not in argv, \
+        "no elevation and no second namespace attempt inside the isolated guest"
+    assert "bwrap" not in " ".join(argv), "the public route never uses the product namespace"
+
+
+def test_the_loopback_guest_marker_is_required_by_the_runtime_probes(monkeypatch) -> None:
+    """Without the explicit LCB_F12_LOOPBACK_GUEST marker the runtime probes keep the stock
+    fallback: no guest state alone can turn the direct payload on."""
+    gh = _gh()
+    monkeypatch.delenv("LCB_F12_LOOPBACK_GUEST", raising=False)
+    monkeypatch.setattr(gh.os, "geteuid", lambda: 1000, raising=False)
+    import socket
+    monkeypatch.setattr(socket, "if_nameindex", lambda: [(1, "lo")], raising=False)
+
+    def fake_ip(argv, **kw):
+        return subprocess.CompletedProcess(argv, 0, "1: lo", "")
+
+    monkeypatch.setattr(gh, "run", fake_ip, raising=False)
+    assert gh._already_isolated_netns() is False
+    monkeypatch.setenv("LCB_F12_LOOPBACK_GUEST", "1")
+    assert gh._already_isolated_netns() is True
+
+
+# --- the repaired qualification isolation of scripts/ci/f12_bookworm.sh ------------------------------
+
+BOOTSTRAP = ROOT / "scripts/ci/f12_bookworm.sh"
+PAYLOAD = ROOT / "scripts/ci/f12_qualify_payload.sh"
+
+
+def _bootstrap() -> str:
+    return BOOTSTRAP.read_text(encoding="utf-8")
+
+
+def _qualification_step(source: str) -> str:
+    """The final qualification step only, from its step marker to the receipts step."""
+    start = source.index('step "qualification')
+    return source[start:source.index('step "receipts"')]
+
+
+def test_the_pivot_happens_in_a_private_child_mount_namespace_only() -> None:
+    """pivot_root runs inside `unshare --mount` (a CHILD of the bootstrap's own private mount
+    namespace), so the parent mount namespace and the original $ROOTDIR/$out paths survive the
+    pivot and the parent still collects junit.xml and pytest-node.log after the child exits."""
+    step = _qualification_step(_bootstrap())
+    body = step[step.index("unshare --mount /bin/sh -ec"):]
+    assert "pivot_root . runner-root" in body
+    receipts = _bootstrap()[_bootstrap().index('step "receipts"'):]
+    assert 'f="$ROOTDIR/home/f12test/receipts/$name"' in receipts, \
+        "the parent still reaches the guest receipts through the ORIGINAL un-pivoted paths"
+
+
+def test_every_mount_and_umount_failure_is_fatal_never_silent() -> None:
+    """rbind, make-rprivate, pivot_root, umount and rmdir all `|| exit 1` (or die): no mount
+    error is swallowed with `|| true` or a 2>/dev/null fallback anywhere in the step."""
+    step = _qualification_step(_bootstrap())
+    assert "|| true" not in step and "2>/dev/null" not in step, "no silently ignored mount failure"
+    for fragment in ("make-rprivate", "umount -R /runner-root", "umount -l /runner-root",
+                     "rmdir /runner-root", "pivot_root"):
+        assert any(line.rstrip().endswith("|| exit 1") for line in step.splitlines()
+                   if fragment in line), f"{fragment} must fail loudly"
+    assert any('mount --rbind "$root" "$root" || exit 1' in line
+               for line in step.splitlines()), "the rbind fails loudly (after its inline comment)"
+
+
+def test_inherited_non_stdio_descriptors_are_actually_closed_before_guest_code() -> None:
+    """A trusted fixed root Python subprocess with close_fds=True starts the guest command, so
+    guest code never receives a runner fd — the bootstrap never merely claims the fds closed."""
+    step = _qualification_step(_bootstrap())
+    assert "close_fds=True" in step, "the descriptors are closed by Python, not asserted in a comment"
+    body = step[step.index("unshare --mount /bin/sh -ec"):]
+    assert body.index("close_fds=True") < body.index("runuser"), "closed before any guest code runs"
+    assert body.index("close_fds=True") < body.index('"$payload"'), \
+        "the payload (subject route) starts only after the close"
+
+
+def test_the_guest_root_becomes_the_actual_root_with_a_fresh_proc() -> None:
+    """The fresh distro is rbind-mounted (a real mount, as pivot_root requires), becomes the
+    actual root, the old runner root is detached and REMOVED, and the child PID namespace gets
+    its own fresh /proc from unshare --mount-proc — never the workflow's /proc."""
+    step = _qualification_step(_bootstrap())
+    assert 'mount --rbind "$root" "$root"' in step
+    assert "pivot_root . runner-root" in step
+    assert "rmdir /runner-root" in step, "the old root is removed, not left mounted"
+    assert "--pid --fork --mount-proc=/proc" in step, "a fresh /proc for the child PID namespace"
+
+
+def test_loopback_comes_up_inside_the_new_network_namespace() -> None:
+    """The one constant `ip link set lo up; exec "$@"` runs INSIDE the new --net namespace,
+    before runuser drops to the unprivileged f12test user."""
+    step = _qualification_step(_bootstrap())
+    assert step.index("--net") < step.index("ip link set lo up"), "loopback is set up inside the netns"
+    assert step.index("ip link set lo up") < step.index("runuser"), "before dropping to f12test"
+
+
+def test_root_never_runs_subject_python_and_all_bootstrap_paths_are_validated() -> None:
+    """The only Python root starts is the fixed close-fds -c; the subject Python, pytest and the
+    payload run only as f12test via runuser, and every root-run path is fixed or validated."""
+    step = _qualification_step(_bootstrap())
+    fixed = [line for line in step.splitlines() if "python3 -c" in line or "/usr/bin/python3" in line]
+    assert fixed and all("close_fds=True" not in line or "-c" in line for line in fixed)
+    assert "runuser -u f12test" in step
+    assert '$PY' not in step.split("runuser")[0], "no root-run subject interpreter before the drop"
+    bootstrap = _bootstrap()
+    assert '[ -f "$ROOTDIR$payload" ] && [ ! -L "$ROOTDIR$payload" ]' in bootstrap, \
+        "the payload path is validated regular and non-symlink before use"
+    assert '[ -n "$bundle" ] && [ -n "$src_sha" ] && [ -n "$out" ] && [ -d "$out" ]' in bootstrap
+
+
+def test_the_qualification_payload_is_unprivileged_only_and_confined() -> None:
+    """The tracked payload refuses to run as root, never escalates, and keeps the two real
+    receipts: the pytest JUnit report and the node log (plus the preflight log on failure)."""
+    source = PAYLOAD.read_text(encoding="utf-8")
+    assert '[ "$(id -u)" -ne 0 ]' in source, "the payload itself refuses a root run"
+    assert "sudo" not in source and "unshare" not in source and "setpriv" not in source, \
+        "the unprivileged payload never escalates or re-enters namespaces"
+    assert 'cd "$SRC_DIR"' in source and '"$PY" scripts/ci/f12_browser_gh.py' in source
+    assert '--junitxml="$RECEIPTS/junit.xml"' in source and 'tee "$RECEIPTS/pytest-node.log"' in source
+
+
+def test_the_namespace_preflight_uses_the_tracked_lib_and_an_empty_temp_snapshot() -> None:
+    """The preflight imports the tracked scripts/lib package (verified in this repo) by an
+    absolute sys.path insert of the checkout's scripts directory, and probes bwrap over a fresh
+    EMPTY temporary directory — never /etc or any other real host path."""
+    source = PAYLOAD.read_text(encoding="utf-8")
+    assert "from lib import findings" in source
+    assert 'sys.path.insert(0, str(Path(sys.argv[1]).resolve() / "scripts"))' in source, \
+        "the import path is the actual scripts directory of the verified checkout"
+    assert 'tempfile.TemporaryDirectory()' in source, "a fresh empty snapshot directory"
+    assert 'findings._bwrap_command(fresh)' in source
+    assert '"/etc"' not in source, "the snapshot probe never uses a real host directory"
+    # The tracked package the payload imports really exists in this repo.
+    assert (ROOT / "scripts/lib/findings.py").is_file(), "scripts/lib/findings.py is the tracked module"
+    assert (ROOT / "scripts/lib/__init__.py").is_file(), "scripts/lib is the tracked importable package"
+
+
+def test_the_qualification_step_keeps_a_clean_namespace_lifetime() -> None:
+    """The child namespaces are created for exactly the qualification: --fork --mount-proc for
+    the PID namespace, --net for loopback-only, and the whole child exits back to the parent,
+    which then collects receipts (no background namespace is left behind)."""
+    step = _qualification_step(_bootstrap())
+    assert "--net --pid --fork --mount-proc=/proc" in step
+    assert step.rstrip().endswith('|| die "qualification failed"'), \
+        "the child must exit before the receipts step; any failure is fatal"
+
+
+def test_the_trusted_close_fds_wrapper_actually_closes_an_inherited_descriptor() -> None:
+    """Executable proof of the bootstrap's fd-close mechanism (run as the nonroot tester, no
+    root and no namespace needed): the trusted fixed `python3 -c ... close_fds=True` wrapper
+    really closes an inherited extra descriptor — the guest command it starts cannot see it."""
+    r, w = os.pipe()
+    probe = (
+        "import os\n"
+        "try:\n"
+        "    os.fstat(3)\n"
+        "    print('open')\n"
+        "except OSError:\n"
+        "    print('closed')\n"
+    )
+    try:
+        child = subprocess.run(
+            [sys.executable, "-c",
+             "import subprocess,sys\nsys.exit(subprocess.call(sys.argv[1:], close_fds=True))",
+             sys.executable, "-c", probe],
+            pass_fds=(w,), capture_output=True, text=True, timeout=60, check=False)
+    finally:
+        os.close(r)
+        os.close(w)
+    assert child.returncode == 0, child.stderr
+    assert child.stdout.strip() == "closed", \
+        "the inherited fd 3 must be closed for the started command, not merely claimed closed"

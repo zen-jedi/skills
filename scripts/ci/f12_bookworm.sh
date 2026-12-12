@@ -115,22 +115,46 @@ guest git -C /home/f12test/src rev-parse HEAD | grep -qx "$src_sha" || die "SHA 
 guest git -C /home/f12test/src rev-parse --is-shallow-repository | grep -qx false || die "shallow clone"
 step "guest source verified $src_sha"
 
-step "qualification (loopback-only netns, unprivileged)"
-unshare --net chroot "$ROOTDIR" /bin/sh -ec 'ip link set lo up; exec "$@"' sh \
-  /usr/sbin/runuser -u f12test -- /usr/bin/env -i \
-  HOME=/home/f12test LANG=C.UTF-8 PATH=/usr/sbin:/usr/bin:/sbin:/bin \
-  SRC_DIR=/home/f12test/src RECEIPTS=/home/f12test/receipts PY=/opt/f12-venv/bin/python \
-  /bin/bash -euo pipefail -c '
-    echo "guest identity $(id -u):$(id -g)"
-    cd "$SRC_DIR"
-    python3 scripts/ci/f12_browser_gh.py
-    mkdir -p "$RECEIPTS"
-    "$PY" -m pytest -v -p no:cacheprovider -o junit_family=xunit1 --junit-prefix= \
-      --rootdir="$SRC_DIR" --junitxml="$RECEIPTS/junit.xml" \
-      "tests/unit/test_service_profiles.py::test_browser_driver_render_runs_where_a_qualified_engine_is_pinned" \
-      2>&1 | tee "$RECEIPTS/pytest-node.log"
-    "$PY" scripts/ci/f12_browser_node.py "$RECEIPTS/junit.xml"
-  ' || die "qualification failed"
+step "qualification (private child namespaces, pivot_root into the fresh guest, unprivileged)"
+# bwrap --unshare-all creates a NEW USER namespace, which Linux refuses for a chrooted process
+# (the rc5 isolation_unavailable on the real guest, 1d8903a). The deployment fix: run the final
+# qualification in a standard private CHILD mount/net/pid namespace, pivot_root into the fresh
+# distro so it is the ACTUAL root (own proc/dev submounts), detach and remove the old runner
+# root, and close the inherited non-stdio descriptors before any guest code runs — then bring
+# the fresh loopback up and drop to the unprivileged f12test user with a clean env. The pivot
+# happens inside the child only: this parent keeps its own mount namespace and the original
+# $ROOTDIR/$out paths, so it collects the receipts after the child exits. No setuid or
+# capability elevation is used for the subject and no shared directory permission is changed.
+payload=/home/f12test/src/scripts/ci/f12_qualify_payload.sh
+[ -f "$ROOTDIR$payload" ] && [ ! -L "$ROOTDIR$payload" ] \
+  || die "qualification payload missing or not a regular file in the verified checkout"
+[ -n "$bundle" ] && [ -n "$src_sha" ] && [ -n "$out" ] && [ -d "$out" ] || die "bad bootstrap arguments"
+unshare --mount /bin/sh -ec '
+  root="$1"; payload="$2"
+  mount --make-rprivate / || exit 1
+  mount --rbind "$root" "$root" || exit 1   # the guest root becomes a mount, as pivot_root requires
+  mkdir -p "$root/runner-root" || exit 1
+  cd "$root" || exit 1
+  pivot_root . runner-root || exit 1
+  cd / || exit 1
+  # Detach the whole old runner root (its workflow /proc submount included) and remove it:
+  # recursive first, lazy only as the explicit fallback, and any remaining failure is fatal.
+  umount -R /runner-root || umount -l /runner-root || exit 1
+  rmdir /runner-root || exit 1
+  # Close every inherited descriptor except stdio in one trusted fixed Python subprocess
+  # (close_fds=True) that starts the fixed shell script below: guest code never receives a
+  # runner fd, and root never runs subject Python or the checkout — only this constant -c.
+  /usr/bin/python3 -c "
+import subprocess, sys
+sys.exit(subprocess.call(sys.argv[1:], close_fds=True))
+" /usr/bin/unshare --net --pid --fork --mount-proc=/proc \
+    /bin/sh -ec "ip link set lo up; exec \"\$@\"" sh \
+    /usr/sbin/runuser -u f12test -- /usr/bin/env -i \
+      HOME=/home/f12test LANG=C.UTF-8 PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+      LCB_F12_LOOPBACK_GUEST=1 SRC_DIR=/home/f12test/src \
+      RECEIPTS=/home/f12test/receipts PY=/opt/f12-venv/bin/python \
+      /bin/bash -euo pipefail "$payload"
+' sh "$ROOTDIR" "$payload" || die "qualification failed"
 
 step "receipts"
 for name in junit.xml pytest-node.log; do
@@ -138,4 +162,7 @@ for name in junit.xml pytest-node.log; do
   [ -f "$f" ] && [ ! -L "$f" ] || die "missing or non-regular receipt $name"
   cp -f -- "$f" "$out/$name"
 done
+# The optional namespace-preflight receipt (present exactly when the product probe failed).
+pf="$ROOTDIR/home/f12test/receipts/preflight.log"
+[ -f "$pf" ] && [ ! -L "$pf" ] && cp -f -- "$pf" "$out/preflight.log" || true
 step "done"
