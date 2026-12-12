@@ -9,18 +9,24 @@ taken place; the single measured installation is the developer's same-account ch
 
 ## What it does
 
-`python3 scripts/lcb.py deploy-qualify [--repo PATH] [--pretty]` is an
-**operator-invoked, read-only** probe. It:
+`python3 scripts/lcb.py [--repo PATH] deploy-qualify [--repo PATH] [--pretty]` (both the
+global `--repo` before the subcommand and the standard subcommand form after it are
+honored identically) is an **operator-invoked, read-only** probe. It:
 
-- stats (never writes) the installed roots of three zones — **controller install**
-  (`scripts/`, `profiles/`, `schemas/`), **approval authority**
-  (`project-approvals/` with its `observer-pins.json`, `.lcb-policy.json` and `.git`),
-  and **workspace** (the target repository);
-- computes SHA-256 digests of the installed trusted-verifier pin set
-  (`project_cli.checker_paths()` — exactly the P9/P10 pinned checker files);
+- stats (never writes) a bounded, declared set of installed roots of three zones —
+  **controller install** (`scripts/`, `profiles/`, `schemas/`), **approval authority**
+  (`project-approvals/` with its `observer-pins.json`, `.lcb-policy.json` and `.git`), and
+  **workspace** (the target repository root only — never a recursive walk, so no
+  unbounded duplication, symlink recursion or name collisions; the exact inspected set is
+  reported per zone and symlinked duplicates are recorded under `deduplicated`);
+- reads the **committed** authority pin file (`observer-pins.json` at the authority's
+  HEAD) through the existing trusted P9 APIs (`project_spec._authority_head`, read-only
+  `git cat-file` via `run_git`) and compares it against the SHA-256 digests of the actual
+  installed checkout (`project_cli.checker_digests()` — exactly the P9/P10 pinned
+  checker files). Installation bytes are never mistaken for the committed pins;
 - reports kernel-observed `st_mode`/`st_uid`/`st_gid` and effective-account writability
   (`os.access(..., W_OK, effective_ids=True)`, the same semantics as Phase 9's
-  `access_report`);
+  `access_report`), bounded to the declared roots only;
 - emits **no secrets** (no key material, no approver rows, no policy contents).
 
 It changes nothing: no accounts, ownership, modes, services, or infrastructure are
@@ -28,16 +34,35 @@ created or modified.
 
 ## The three-zone scope and its exact state sets
 
-Each zone gets exactly one state from `verified | same_account | cannot_inspect`:
+Zones are **role-specific**. The controller install and the approval authority are the
+zones an executor must not be able to write; each gets exactly one state from
+`verified | same_account | chmod_only | cannot_inspect`:
 
 | State | Meaning | Evidence |
 |---|---|---|
-| `verified` | Zone root exists and is **not** writable by the effective account | kernel `stat` + `os.access` |
-| `same_account` | Zone root exists and **is** writable by the effective account (Phase 9's `authority_writable`/`installation_writable`, now per zone) | kernel `stat` + `os.access` |
+| `verified` | Zone root exists, is not writable by the effective account, **and** every observed root is owned by a kernel-observed `st_uid` distinct from this process's euid | kernel `stat` + `os.access` |
+| `same_account` | Zone root exists and is writable by the effective account (Phase 9's `authority_writable`/`installation_writable`, now per zone) | kernel `stat` + `os.access` |
+| `chmod_only` | Zone root exists and is not writable by us, but its observed ownership is not distinct from ours — a `chmod` away | kernel `stat` + `os.access` |
 | `cannot_inspect` | Zone root is missing or its metadata is unreadable | absence of stat observation |
 
+The **workspace** is the executor's own working area and *may* legitimately be writable by
+the executor; only sharing an account with a protected zone is a problem. Its state comes
+from `usable | shared_account | cannot_inspect`.
+
+The committed authority pins are labeled exactly from
+`absent | unreadable | mismatch | matching`:
+
+- `absent` — no authority git directory, an unborn HEAD, or no committed pin file at HEAD;
+- `unreadable` — authority git storage exists but the trusted APIs refuse to read it
+  (linked storage, unsupported ref storage, unsafe config, invalid pin JSON);
+- `mismatch` — the committed pins do not match the actual installed checkout digests;
+- `matching` — they do.
+
 The overall verdict comes from `qualified | unisolated | incomplete`. A `qualified`
-verdict requires every zone `verified` **and** all trusted-checker digests present.
+verdict requires both protected zones `verified` (distinct observed ownership, not just
+non-writability), the workspace `usable`, and the committed pins `matching`. Anything not
+independently measurable — a missing or unreadable authority, mismatched pins, a
+chmod-only shield, an unobservable zone — is `incomplete`.
 
 ### What is deliberately NOT evidence
 
@@ -46,25 +71,28 @@ verdict requires every zone `verified` **and** all trusted-checker digests prese
 - **Path distinctness is never isolation.** Two zones living under different path
   strings prove nothing; the receipt records
   `path_distinctness_used_as_isolation_evidence: false` for every zone.
-- **Another account's contents cannot be inspected from here.** When a zone's observed
-  `st_uid` differs from the running process's euid, the receipt records
-  `distinct_uid_observed: true` together with
-  `other_account_contents_uninspectable: true` — an honest unknown about what that
-  account is and where its CI jobs and storage live, never a pass.
-- **Absence is an observation, not a failure to hide.** Optional roots inside a zone
-  (a not-yet-committed `.lcb-policy.json`, an authority without a git directory) are
-  listed under `missing_optional`; only a missing zone root makes the zone
-  `cannot_inspect`.
+- **Writability alone is never isolation.** A zone we cannot write but that is still
+  owned by our own uid is `chmod_only` — one `chmod` (or a sudo) away from writable — and
+  can never produce a `qualified` verdict.
+- **Installation bytes are never the committed pins.** The pin evidence is the committed
+  authority file at HEAD, read through the trusted APIs and compared against the actual
+  checkout digests; clean installation bytes cannot upgrade a missing or mismatched pin
+  file, and an edited working-tree pin file cannot change the committed state.
+- **Absence is an observation, not a failure to hide.** Optional roots inside a zone (a
+  not-yet-committed `.lcb-policy.json`, an authority without a git directory) are listed
+  under `missing_optional`; only a missing zone root makes the zone `cannot_inspect`.
 
 ## Measured result on the current installation (no fake green)
 
-Run at `5a6c288` on the developer's single-account host:
+Run at `31e5fe2` (the F6 candidate commit; the pre-feature tree did not have this
+subcommand) on the developer's single-account host:
 
 ```
 $ python3 scripts/lcb.py deploy-qualify
 {"states": {"controller_install": "same_account",
             "approval_authority": "cannot_inspect",
-            "workspace": "same_account"},
+            "workspace": "shared_account"},
+ "observer_pins": {"state": "absent", ...},
  "verdict": "incomplete", ...}
 ```
 
@@ -72,10 +100,9 @@ $ python3 scripts/lcb.py deploy-qualify
   writable by the same account that runs agents.
 - `approval_authority: cannot_inspect` — no `project-approvals/` directory is
   provisioned in this checkout, so nothing about the approval authority can be
-  observed.
-- `workspace: same_account` — the target repository is same-account writable.
-- All 14 trusted-checker digests computed with no problems, but
-  `observer_pins_present: false` (no authority git dir).
+  observed; the committed pins are `absent`.
+- `workspace: shared_account` — the workspace belongs to the same account as the
+  controller install, so the deployment is not isolated.
 
 **This deployment is not isolated and is not claimed to be.** The verdict is
 `incomplete`, not `qualified`.
@@ -96,18 +123,20 @@ them and never reports them as delivered:
 3. **Dedicated approval keys** (already enforced by `project_spec.dedicated_keys`):
    the approver key must not be in the agent's inherited SSH agent or the workspace's
    `user.signingkey`.
-4. **Re-run this qualification as the agent account** after provisioning; a `qualified`
+4. **Commit the correct observer pins from the authority account** so that the committed
+   pin file at the authority's HEAD matches the installed checkout the agent runs.
+5. **Re-run this qualification as the agent account** after provisioning; a `qualified`
    verdict from the agent's own account is the acceptance signal. Record the receipt
    (it is deterministic given the same files and ownership).
 
 ## Evidence needed from CI / the integrating checkout
 
 - Full test suite and `ruff`/`validate --strict` green on the integrating checkout
-  (this unit ran only its own file, lint, and CLI smoke in the author sandbox).
+  (this unit ran its own file, lint, and CLI smoke in the author sandbox).
 - A `deploy-qualify` receipt from the integrating environment showing the three zone
-  states and verdict, attached to the deployment record.
+  states, the committed-pin state and verdict, attached to the deployment record.
 - If a real multi-account deployment is ever provisioned, a receipt from the agent
-  account showing `distinct_uid_observed: true` for the authority zone, plus
+  account showing `distinct_uid_observed: true` for both protected zones, plus
   operator-side evidence (outside the repository) of the separate CI jobs and storage.
 
 ## Recipe: independent CI jobs/accounts with separate storage
@@ -118,9 +147,13 @@ sudo useradd -m lcb-owner
 sudo install -o lcb-owner -g lcb-owner -m 0755 -d /opt/lcb-install
 sudo -u lcb-owner git clone <lcb-remote> /opt/lcb-install
 sudo -u lcb-owner git init /opt/lcb-install/project-approvals   # authority storage
+sudo -u lcb-owner git -C /opt/lcb-install/project-approvals commit -m "pins" observer-pins.json
 # agent account verifies read-only isolation from its own account:
 /opt/lcb-install/scripts/lcb.py --repo "$WORKSPACE" deploy-qualify
 ```
 
-A `qualified` verdict requires `os.access` to report no write path into the installation
-or authority from the agent account — the kernel, not a declaration, is the oracle.
+A `qualified` verdict requires the kernel — not a declaration — to report both that no
+declared root of the installation or authority is writable from the agent account *and*
+that those roots are observed to be owned by a uid distinct from the agent's, plus a
+committed pin file that matches the checkout. A `chmod`-only shield reads `chmod_only`
+and stays `incomplete`.
