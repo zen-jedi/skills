@@ -940,7 +940,6 @@ def test_every_prefix_of_help_is_a_help_request_in_lcb_parsers() -> None:
         # Known over-counts, accepted for an offline eval counter: docs/FOLLOWUPS.md, "2026-12-10 P11.U5 review
         # round 2". bash runs no lcb in any of these; the counter counts one. A fix makes these fail on purpose.
         "echo $'\\'; python3 scripts/lcb.py triage #'",  # ANSI-C quoting: `\'` does not end a `$'...'` string
-        "echo `# ; python3 scripts/lcb.py triage --targets a`",  # `#` right after a backtick comments to the end
         "(L=scripts/lcb.py); python3 $L triage",  # assigned in a subshell
         "L=scripts/lcb.py | true; python3 $L triage",  # assigned in a pipeline stage
         "false && L=scripts/lcb.py; python3 $L triage",  # assigned in a skipped branch
@@ -1108,6 +1107,54 @@ def test_lcb_subcommands_count_coproc_invocations(cmd: str, expected: list[str])
 )
 def test_lcb_subcommands_count_double_quoted_substitutions(cmd: str, expected: list[str]) -> None:
     assert run_eval.lcb_subcommands(cmd) == expected
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected"),
+    [
+        # docs/FOLLOWUPS.md, "2026-12-11 reporting debt" (unquoted backticks): an lcb run inside an unquoted
+        # backtick substitution is counted on the same terms as the unquoted `$(...)` form always was — the
+        # tokenizer splits the line at the opening and closing backtick, so the substitution's command becomes
+        # a segment of its own. bash runs each case (checked with `bash -x`); no shell runs in the test.
+        ("echo `python3 scripts/lcb.py validate`", ["validate"]),
+        ('echo "out: `python3 scripts/lcb.py --repo . triage --targets a`"', ["triage"]),  # quoted form kept
+        ("echo a`python3 scripts/lcb.py triage`b", ["triage"]),  # word-split around the substitution
+        ("X=`python3 scripts/lcb.py validate`; true", ["validate"]),  # an assignment prefix runs it
+        ("echo `python3 scripts/lcb.py triage` `python3 scripts/lcb.py guard`", ["triage", "guard"]),
+        ("echo `if true; then python3 scripts/lcb.py validate; fi`", ["validate"]),
+        # The outer command's own arguments are still argument text, never a command of their own.
+        # After the closing backtick the text is the outer command's own arguments again, but a
+        # separator-terminated word can still start a command of its own, as for `$(...)`.
+        ("echo `date` python3 scripts/lcb.py triage", ["triage"]),
+        ("echo x `cat skills/x/SKILL.md` y", []),  # `echo` reads nothing
+        # Nested unquoted backticks: bash closes each at the first closing backtick (`echo `nested` out` runs
+        # `echo echo nested` and then a command named `out`); the counter keeps the same frame stack, so the
+        # harmless line counts nothing and raises nothing.
+        ("echo `echo `nested` out`", []),
+        # Escaped or quoted backticks stay literal text, and text glued to a substitution stays one word.
+        ("echo \\`python3 scripts/lcb.py validate\\`", []),
+        ("echo '`python3 scripts/lcb.py validate`'", []),
+        ("echo `date`python3 scripts/lcb.py triage", ["triage"]),  # `$(...)` parity: `date` output then a command
+    ],
+)
+def test_lcb_subcommands_count_unquoted_backtick_substitutions(cmd: str, expected: list[str]) -> None:
+    assert run_eval.lcb_subcommands(cmd) == expected
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected"),
+    [
+        # Same parsing for `skill_file_reads`: an unquoted backtick read becomes a segment, like the
+        # double-quoted form the 2026-12-11 reporting-debt fix already counted.
+        ("echo `cat skills/x/SKILL.md`", ["skills/x/SKILL.md"]),
+        ("echo `cat skills/x/SKILL.md` `head skills/lcb-triage-gate/SKILL.md`",
+         ["skills/x/SKILL.md", "skills/lcb-triage-gate/SKILL.md"]),
+        ("if [ -n \"`cat skills/x/SKILL.md`\" ]; then :; fi", ["skills/x/SKILL.md"]),
+        ("echo `cat` skills/x/SKILL.md", []),  # the outer `echo` reads nothing, `cat` gets no path
+    ],
+)
+def test_skill_file_reads_count_unquoted_backtick_substitutions(cmd: str, expected: list[str]) -> None:
+    assert run_eval.skill_file_reads(cmd) == expected
 
 
 def test_lcb_subcommands_and_skill_reads_scan_deeply_nested_substitutions_iteratively() -> None:
