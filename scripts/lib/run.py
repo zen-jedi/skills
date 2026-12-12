@@ -550,9 +550,10 @@ def _resume_budget(args: argparse.Namespace | None, plan: dict) -> float | None:
     A supplied override (the coordinator always passes `verify_seconds`) wins unchanged. A driven plan
     (`driver` or `opencode` in the persisted plan) with no override gets the documented default
     `DEFAULT_VERIFY_SECONDS`, so ordinary recovery after a coordinator interruption starts trusted
-    verification under the same positive wall budget run drive uses. A manual plan keeps the unbounded run,
-    and a namespace with no `verify_seconds` attribute (a plain `run status`/internal caller) never gains
-    one. The plan is read from the journal, not from a change-controlled field the agent can rewrite."""
+    verification under the same positive wall budget run drive uses — the stock `run resume` namespace
+    carries no `verify_seconds` attribute at all, and still gets it. A manual plan keeps the unbounded
+    run, as does a caller with no namespace (status-only and internal callers). The plan is read from the
+    journal, not from a change-controlled field the agent can rewrite."""
     supplied = getattr(args, "verify_seconds", None) if args is not None else None
     if supplied is not None:
         return supplied
@@ -571,12 +572,12 @@ def _verify_on_host(root: Path, state: dict, step: dict, ref: str, retry: str | 
     at it raises a typed `verification_timeout` with an attempt diagnostic, never a passing receipt, and the
     stale `.lcb/verify_receipt.json` is never trusted.
 
-    A driven plan's recovery uses the same budget whenever this caller supplies no override: a manual plan
-    (`_resume_budget` returns None) keeps the unbounded run, as does any call whose namespace carries no
-    `verify_seconds` attribute at all. The budget is chosen at integration time from the persisted plan, so
-    an ordinary `run resume` over a driven run recovers under the documented default even without a token
-    and without a CLI flag; it is never stored in the checkpoint, so a supplied `--verify-seconds` (the
-    coordinator always passes one) still wins and nothing change-controlled gains authority."""
+    A driven plan's recovery uses the same budget whenever this caller supplies no override — including the
+    stock `run resume` namespace, which carries no `verify_seconds` attribute at all; it is chosen at
+    integration time from the persisted plan, never stored in the checkpoint. A manual plan and a
+    namespace-less call (`_resume_budget` returns None) keep the unbounded run; a supplied
+    `--verify-seconds` (the coordinator always passes one) still wins and nothing change-controlled gains
+    authority."""
     denied = ref_write_denied(root, ref)
     if denied:
         raise JournalDenied(denied, retry, host_shell=hosted)

@@ -116,7 +116,11 @@ def test_an_interrupted_driven_run_resumes_under_the_default_budget_for_real(tmp
                 "if os.environ.get('PYTEST_ADDOPTS') == '':\n"
                 "    time.sleep(120)\n"
                 "from pathlib import Path; assert Path('value').read_text() == 'one'\n"]
-    repo = h.make_repo(tmp_path / "real", with_policy=h.review_policy())
+    # No committed policy: the wave check runs the verifier with lcb's own environment (PYTEST_ADDOPTS
+    # unset under pytest, as in the frozen unit pin), so it passes quickly and only the second, trusted
+    # child — inside lcb's isolated namespace, where the allowlisted environment sets PYTEST_ADDOPTS
+    # empty — sleeps and cuts the drive, leaving the wave open at `integrate` for the resume below.
+    repo = h.make_repo(tmp_path / "real")
     plan = {"goal": "g", "mode": "build",
             "driver": {"kind": "claude-cli", "command": ["claude"], "max_attempts": 2},
             "tasks": [{"id": "w1", "prompt": "p", "verify": sleeping}]}
@@ -129,7 +133,11 @@ def test_an_interrupted_driven_run_resumes_under_the_default_budget_for_real(tmp
     worker = bins / "claude"
     worker.write_text(f"#!{h.PY}\n{WORKER_BODY}", encoding="utf-8")
     worker.chmod(0o755)
-    out = _drive(repo, bins, "--verify-seconds", "3")
+    # 30 s headroom for the first, ordinary wave check (its own `lcb.py verify` CLI cost alone
+    # can exceed 3 s under load — see PR46 evidence); the second, trusted child's genuine
+    # 120 s sleep then cuts the drive at the budget it supplied: the typed
+    # `verification_timeout` envelope, never a passing receipt.
+    out = _drive(repo, bins, "--verify-seconds", "30")
     assert out["_rc"] == 4 and out.get("code") == "verification_timeout", out
     token = run.transition(SimpleNamespace(repo=repo, id="default",
                                            operation="status"))["run"]["claim"]["token"]
@@ -240,8 +248,9 @@ def test_a_manual_plan_keeps_the_unbounded_in_process_verification(tmp_path: Pat
 
 def test_the_budget_is_chosen_from_the_persisted_plan() -> None:
     """`_resume_budget` reads the plan the journal already stores (the same fact that picks the driven
-    protocol), so no checkpoint field gains authority; a manual plan and an attribute-less namespace both
-    keep the unbounded run, and a supplied budget always wins."""
+    protocol), so no checkpoint field gains authority; a driven plan without the attribute still gets the
+    default, a manual plan and a namespace-less call keep the unbounded run, and a supplied budget always
+    wins."""
     driven = {"driver": {"kind": "claude-cli", "command": ["claude"], "max_attempts": 2}, "mode": "build"}
     opencode = {"opencode": {"server": "http://127.0.0.1:9"}, "mode": "review"}
     manual = {"mode": "review"}
