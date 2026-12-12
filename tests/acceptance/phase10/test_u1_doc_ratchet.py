@@ -463,9 +463,13 @@ def test_lib_readme_preserves_frozen_reference_and_sentence_pins(tmp_path: Path)
     rc, out = _run_lcb(ROOT, "ground", "--no-tsc", "--citations", *refs, home=tmp_path / "home")
     assert rc == 0 and out["ok"] is True and out["errors"] == [], out
     flat = " ".join(text.split())
+    # TD-28 replaced the pre-freeze "never cut short" wording: the coordinator's own verifications are
+    # bounded by `--verify-seconds` instead (the sentence P6.U5 pins verbatim).
     assert (
         "`run drive --wait-seconds` bounds only the wait for OpenCode: claiming, preparing, verifying and "
-        "integrating always run, and the plan's verify commands are never cut short."
+        "integrating always run. `--verify-seconds` (TD-28, default 900) bounds each verification the "
+        "coordinator runs itself, including the second host checker; a deliberate expiry is a "
+        "`verification_timeout` that cannot integrate."
     ) in flat
     assert "Stop replies for `test_audit_failed`" in text
     # Decision 12b: stated limitations remain intact after the 5-8% trim.
