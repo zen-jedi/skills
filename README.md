@@ -190,6 +190,38 @@ On Linux the adapter runs under the system Python in a fresh Bubblewrap namespac
 
 `guarded` means the replay matched the expected observation for that case. A reproduced counterexample or witnessed forbidden dependency yields `defect`. Missing support, an unexpected observation, a stale SHA or an unavailable reviewer leaves the review partial. Findings sharing a contract and cause retain each case and its evidence under one finding. `review check` exits 0 for a completed review, including one that found a defect, and 3 for a partial review. The saved `review replay` command exits 3 for the reproduced defect, 0 for the expected observation and 4 for an inconclusive run. Its `contract.json` argument is relative to the evidence directory.
 
+### Record per-cell conformance evidence
+
+Phase 12/13 deliver a `conformance` subcommand family for capability-scoped distribution evidence (`docs/specs/phase-12.md`, `docs/specs/phase-13.md`). One cell is one `(host, backend, profile)` combination and carries exactly one state from `live | hermetic | unavailable` — no synonyms. `live` is a real end-to-end run observed at a pinned revision; `hermetic` is a deterministic replay of pinned fixtures; `unavailable` is unmeasured and requires a non-empty reason, carries zero attempts and no counts.
+
+```bash
+# 1. Preregister before any run: bind cells, held-out corpus digests, attempts, thresholds
+python3 scripts/lcb.py --repo . conformance preregister \
+    --cells cells.json --output evidence/preregistration.json
+
+# 2. Record one factual row per cell; --preregistration makes it a qualified row
+python3 scripts/lcb.py --repo . conformance record \
+    --observation observation.json \
+    --output evidence/claude-bwrap-cli-json-v1.json \
+    --preregistration evidence/preregistration.json
+
+# 3. Inspect recorded rows (read-only; unbound observations stay readable but cannot qualify)
+python3 scripts/lcb.py --repo . conformance show --input evidence/claude-bwrap-cli-json-v1.json
+
+# 4. Adjudicate against the published preregistration
+python3 scripts/lcb.py --repo . conformance adjudicate \
+    --preregistration evidence/preregistration.json \
+    --records evidence/claude-bwrap-cli-json-v1.json \
+    --output evidence/adjudication.json
+```
+
+Bounded language, by design:
+
+- **Evidence levels are exact.** `live` means a real run at a pinned commit; `hermetic` means a deterministic fixture replay at a pinned commit; `unavailable` means the run could not be made. Nothing else is claimed and a state is never inferred from another cell.
+- **Freehand is an evidence producer only.** Recording a cell for a host — `freehand` included — is an evidence statement about one run, never a claim of interactive policy support for that host; that claim belongs to `pack`'s separate verification surface and the `SUPPORT.md` host matrix, which stay unchanged.
+- **Chronology and independence are operator prerequisites, not CLI guarantees.** The registration digest is a pure function of the bound content (cell order, corpus order and date independent); turning "preregistered" into a dated fact still requires the operator to publish `registration_digest` out-of-band before any run. Distinct attempt numbers and distinct output digests are consistent with, not proof of, independent executions.
+- **No cell is qualified by this mechanism.** Recording a row is possible for any shipped cell; qualifying every shipped host-matrix cell is not claimed, and `pack --target` verification flags are unchanged.
+
 ### Exit Codes
 
 | Code | Meaning |
