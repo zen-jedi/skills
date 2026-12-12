@@ -29,10 +29,16 @@ def test_repo_adapters_are_thin_and_contain_zero_copied_skills() -> None:
     assert oc_cfg["skills"]["paths"] == ["../../skills"]
     assert oc_cfg["plugin"] == ["./index.mjs"]
     oc_index = (adapters_dir / "opencode" / "index.mjs").read_text(encoding="utf-8")
-    assert '"skills"' in oc_index and '"scripts", "lcb.py"' in oc_index
     assert '"tool.execute.before"' in oc_index and '"shell.env"' in oc_index
+    oc_guard_core = (adapters_dir / "opencode" / "guard-core.mjs").read_text(encoding="utf-8")
+    assert '"scripts", "lcb.py"' in oc_guard_core
     oc_pkg = json.loads((adapters_dir / "opencode" / "package.json").read_text(encoding="utf-8"))
     assert oc_pkg["main"] == "index.mjs"
+    # 2.x load path: package `exports` must expose the setup-plugin server entry that
+    # OpenCode 2.5.1 resolves for plugin directories.
+    assert oc_pkg["exports"]["./server"] == "./server.mjs"
+    oc_server = (adapters_dir / "opencode" / "server.mjs").read_text(encoding="utf-8")
+    assert "id:" in oc_server and "async setup(input)" in oc_server
 
     # Gemini thin stub delegates to scripts/lcb.py and declares extension metadata.
     gem_ext = json.loads((adapters_dir / "gemini" / "gemini-extension.json").read_text(encoding="utf-8"))
@@ -185,7 +191,7 @@ def test_pack_stages_all_adapters_preserving_canonical_skill_hashes(
     assert oc_res.returncode == EXIT_OK, oc_res.stdout
     oc_root_cfg = json.loads((oc_out / "opencode.json").read_text(encoding="utf-8"))
     assert oc_root_cfg["skills"]["paths"] == ["./skills"]
-    assert oc_root_cfg["plugin"] == ["./adapters/opencode/index.mjs"]
+    assert oc_root_cfg["plugin"] == ["./adapters/opencode"]
     assert (oc_out / "adapters" / "opencode" / "index.mjs").is_file()
     assert list((oc_out / "adapters").rglob("SKILL.md")) == []
 
@@ -239,7 +245,7 @@ def test_pack_stages_all_adapters_preserving_canonical_skill_hashes(
     assert "BeforeTool" in all_gem_hooks["hooks"]
     assert (all_out / "opencode.json").is_file()
     all_oc_cfg = json.loads((all_out / "opencode.json").read_text(encoding="utf-8"))
-    assert all_oc_cfg["plugin"] == ["./adapters/opencode/index.mjs"]
+    assert all_oc_cfg["plugin"] == ["./adapters/opencode"]
     assert all_oc_cfg["skills"]["paths"] == ["./skills"]
     assert (all_out / ".zcode-plugin" / "plugin.json").is_file()
     all_zc_manifest = json.loads(
