@@ -138,8 +138,22 @@ jobs:
         run: |
           set -euo pipefail
           fixture_root="$(mktemp -d)"
+          # Cleanup touches only this step's own disposable directory. The graphroot is
+          # populated by the rootless container runtime through the subordinate-UID
+          # mapping, so plain `rm -rf` from the runner account hits EPERM on those
+          # subuid-owned files. We never chown or widen permissions and never touch any
+          # shared or host-owned state: podman's own rootless namespace rewrites exactly
+          # this one directory back to the invoking user (`podman unshare` with an
+          # explicit --root of nothing else), and only then is the tempdir removed.
+          # The step's real exit status is preserved through the trap either way.
+          step_status=0
           cleanup() {
+            local status=$?
+            if [ "$status" -ne 0 ]; then step_status=$status; fi
+            CONTAINERS_STORAGE_CONF="$fixture_root/storage.conf" \
+              podman unshare -- rm -rf "$fixture_root/graphroot" || true
             rm -rf "$fixture_root"
+            return "$step_status"
           }
           trap cleanup EXIT
           # A per-process temporary podman store (never the host's /etc or the runner's
@@ -166,6 +180,16 @@ jobs:
           export LCB_ISOLATION_BACKEND=podman
           export LCB_ISOLATION_IMAGE="$fixture_image"
           export LCB_ISOLATION_TOOL=/usr/local/bin/python3
+          # Sanitized diagnostics from the actual qualified client environment, before
+          # any check runs (reporting only: rootless, published info shape, engine
+          # version, per-job fixture store presence; never credentials or paths). The
+          # qualification below stays mandatory and unconditionally checks everything.
+          python - <<'PY'
+          import json, sys
+          sys.path.insert(0, "scripts")
+          from lib import isolation
+          print("oci client diagnostics: " + json.dumps(isolation.client_diagnostics(), sort_keys=True))
+          PY
           python -m pytest -q -p no:cacheprovider tests/oci_isolation_live_check.py
 
       - name: Test

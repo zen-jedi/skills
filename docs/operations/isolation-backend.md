@@ -43,13 +43,24 @@ environment, no ambient secret and no daemon socket is passed into the container
 
 The podman **client** (not the subject) runs with a minimal owner environment — `PATH`,
 `HOME`, `XDG_RUNTIME_DIR` — so it can find the owner's rootless storage; this client
-environment is strictly separate from the allowlisted subject environment.
+environment is strictly separate from the allowlisted subject environment. Exactly one
+addition is recognized: `CONTAINERS_STORAGE_CONF` (with `CONTAINERS_REGISTRIES_CONF`
+from the same directory) passes through only when it names a per-job disposable store —
+a storage.conf whose own `graphroot`/`runroot` live under its parent `mktemp -d`
+directory. That is how the CI qualification step shares its throwaway rootless store
+with the product's client without exposing any personal configuration or relaxing any
+security control; every other value is dropped, exactly as before.
 
 ## Pre-flight checks (fail-closed, before any subject runs)
 
-1. **Rootless verification:** a bounded `podman info --format json` must report
-   `host.rootless` true. A rootful, unknown or unreachable engine is the typed
-   `isolation_unavailable`; rootlessness is never guessed from UID.
+1. **Rootless verification:** a bounded `podman info --format json` must report the
+   engine rootless. Both published representations are explicitly supported:
+   `host.security.rootless` (the current shape, documented by the ubuntu24 native
+   podman 5.x CLI's own `podman info --format json` example — `host.rootless` was
+   removed in Podman 5) and the legacy `host.rootless` (pre-5 engines). Missing (neither
+   key), false, inconsistent (both present) or malformed types (non-dict host/security,
+   non-boolean values) are refusals: a rootful, unknown or unreachable engine is the
+   typed `isolation_unavailable`; rootlessness is never guessed from UID.
 2. **Interpreter probe:** the actual pinned interpreter runs harmlessly — the tool is the
    `--entrypoint` and only the operands `-I -S -c pass` follow the image — inside the fully
    restricted container. Probe and subject launches are built by one shared argv builder

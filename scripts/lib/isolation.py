@@ -103,9 +103,50 @@ def _client_env():
     storage: HOME and XDG_RUNTIME_DIR from the invoking owner's session, and nothing else.
     This is lcb's own client launch environment, entirely separate from the allowlisted
     subject environment that reaches the container via `--env`."""
-    env = {k: os.environ[k] for k in ("PATH", "HOME", "XDG_RUNTIME_DIR") if os.environ.get(k)}
+    keys = ("PATH", "HOME", "XDG_RUNTIME_DIR")
+    # `CONTAINERS_STORAGE_CONF` passes through unchanged only when it points at a
+    # per-job disposable store (a mktemp -d child whose storage.conf itself pins
+    # graphroot/runroot under the same directory); `CONTAINERS_REGISTRIES_CONF` only
+    # when it lives in that same disposable directory. That is how CI's fixture step
+    # shares its store with the product's client without ever exposing the owner's
+    # personal containers.conf/registries.d state or relaxing any security control.
+    # Any other value (unset, or pointing outside such a directory) is dropped as before.
+    storage = os.environ.get("CONTAINERS_STORAGE_CONF", "")
+    if storage and _disposable_store(storage):
+        keys = keys + ("CONTAINERS_STORAGE_CONF",)
+        store_dir = str(Path(storage).resolve().parent)
+        registries = os.environ.get("CONTAINERS_REGISTRIES_CONF", "")
+        if registries and str(Path(registries).resolve().parent) == store_dir:
+            keys = keys + ("CONTAINERS_REGISTRIES_CONF",)
+    env = {k: os.environ[k] for k in keys if os.environ.get(k)}
     env.setdefault("PATH", "/usr/bin:/bin")
     return env
+
+
+def _disposable_store(conf_path):
+    """Whether a `CONTAINERS_STORAGE_CONF` value is a per-job disposable store: an
+    existing file whose own `graphroot`/`runroot` live under the file's parent
+    directory (the step's `mktemp -d`), so the product's client and the fixture share
+    exactly that throwaway rootless store. Anything else is refused: no personal,
+    default or host-owned store is ever inherited."""
+    try:
+        text = Path(conf_path).read_text(encoding="utf-8")
+        parent = Path(conf_path).resolve().parent
+    except (OSError, ValueError):
+        return False
+    roots = []
+    for line in text.splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() in ("graphroot", "runroot"):
+            roots.append(Path(value.strip().strip('"')))
+    if len(roots) != 2:
+        return False
+    for root in roots:
+        try:
+            root.relative_to(parent)
+        except ValueError:
+            return False
+    return True
 
 
 def _run(command, timeout, env, stdin_devnull=True, capture=True):
@@ -123,18 +164,43 @@ def podman_is_rootless(podman):
     """Whether the local podman client is actually rootless: a bounded `podman info`
     whose JSON reports `host.rootless` true. Rootful, unknown or unreachable is False
     (typed unavailable on the public paths); nothing is guessed from UID alone."""
+    info = podman_info(podman)
+    if info is None:
+        return False
+    host = info.get("host")
+    if not isinstance(host, dict):
+        return False
+    security = host.get("security")
+    legacy = host.get("rootless")
+    if security is not None and legacy is not None:
+        return False  # inconsistent shape: both representations present is malformed
+    if security is not None:
+        if not isinstance(security, dict):
+            return False
+        value = security.get("rootless")
+    elif legacy is not None:
+        value = legacy
+    else:
+        return False  # missing: neither representation reported rootlessness
+    return value is True  # false or a malformed non-boolean type is not rootless
+
+
+def podman_info(podman):
+    """The parsed JSON of a bounded `podman info --format json`, or None on any failure.
+    Never guesses: a nonzero exit, a timeout, or unparsable output is None."""
     try:
         info = _run([podman, "info", "--format", "json"], _INFO_TIMEOUT, _client_env())
     except (OSError, subprocess.SubprocessError):
-        return False
+        return None
     if info.returncode:
-        return False
+        return None
     try:
         import json
 
-        return json.loads(info.stdout).get("host", {}).get("rootless") is True
+        parsed = json.loads(info.stdout)
     except (ValueError, RecursionError):
-        return False
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def _run_options(image, tool, env, cidfile):
@@ -210,6 +276,40 @@ def _cleanup(podman, cidfile):
         _run([podman, "rm", "-f", "-t", "0", cid], _CLEANUP_TIMEOUT, _client_env())
     except (OSError, subprocess.SubprocessError):
         pass
+
+
+def client_diagnostics():
+    """A sanitized snapshot of the qualified client environment, for reporting only,
+    before any check runs: rootless state, the published info `shape` actually seen
+    (`security` for the current host.security.rootless field, `legacy` for the
+    pre-Podman-5 host.rootless one, `none` when neither), the engine version, and
+    whether a per-job fixture store is present. No paths, no credentials, no other
+    environment values: it never substitutes for the actual qualification checks."""
+    podman = _podman_binary()
+    out = {"podman_present": podman is not None, "rootless": False, "shape": "none",
+           "engine_version": None, "per_job_fixture_store": False}
+    if not podman:
+        return out
+    info = podman_info(podman)
+    if isinstance(info, dict):
+        host = info.get("host")
+        if isinstance(host, dict):
+            security = host.get("security")
+            legacy = host.get("rootless")
+            if isinstance(security, dict) and legacy is None:
+                out["shape"] = "security"
+                out["rootless"] = security.get("rootless") is True
+            elif legacy is not None and security is None:
+                out["shape"] = "legacy"
+                out["rootless"] = legacy is True
+    version = _run([podman, "version", "--format", "{{.Client.Version}}"], _INFO_TIMEOUT,
+                   _client_env())
+    if not version.returncode:
+        raw = version.stdout
+        version_text = raw.decode("utf-8", "replace").strip() if isinstance(raw, bytes) else (raw or "").strip()
+        out["engine_version"] = version_text or None
+    out["per_job_fixture_store"] = _disposable_store(os.environ.get("CONTAINERS_STORAGE_CONF", ""))
+    return out
 
 
 def snapshot_launch(source, argv, timeout, *, reviewer=None, helper=None, sampler=None):
