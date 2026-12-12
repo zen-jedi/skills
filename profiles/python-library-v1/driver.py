@@ -8,8 +8,9 @@ Usage (cwd is the step's state directory):
                                                      exports a callable attribute of that name
 
 The subject module is imported only here, in the isolated subject subprocess (`python3 -I -S -B`), never in the
-control interpreter. `ENTRY` is a flat module under `/snapshot`; the driver adds the snapshot to `sys.path` and
-imports the module by name. `DOTTED_PATH` names the callable as `module.attr.subattr` (module part = ENTRY stem)
+control interpreter. `ENTRY` is a flat module under `/snapshot`; the driver imports it by stem with the entry's
+own directory (the declared snapshot root) at the head of `sys.path`, so the lookup is independent of the
+process working directory (the observer chdirs to the step state directory). `DOTTED_PATH` names the callable as `module.attr.subattr` (module part = ENTRY stem)
 or `attr.subattr`. `ARGS_JSON` is one strict JSON document `{"args": [...], "kwargs": {...}}` — either member may
 be omitted — of plain JSON values (str/int/float/bool/null/list/dict).
 
@@ -81,14 +82,30 @@ def serialize(value):
     return value
 
 
+def _subject_root(entry):
+    """The directory holding the pinned snapshot entrypoint, exactly as the namespace binds it.
+
+    The path comes from the trusted observer (never the subject): `/snapshot/<flat name>`, an absolute path
+    inside the namespace. The observer chdirs the process to the step's state directory, so the entry's own
+    directory — and only it — must be put on `sys.path` for the import to succeed; resolving the module from
+    the interpreter's working directory (the original bug) or from any ambient root must stay impossible.
+    """
+    return os.path.dirname(os.path.abspath(entry))
+
+
 def _import(entry, path):
+    root = _subject_root(entry)
     entry = os.path.basename(entry)  # the observer binds ENTRY under /snapshot; keep its flat name
     if not entry.endswith(".py") or entry == ".py":
         sys.stderr.write("entrypoint must be a flat .py file\n")
         return None, 2
     stem = entry[:-3]
-    if "" not in sys.path:
-        sys.path.insert(0, "")
+    # Nothing ambient resolves the subject: drop the working directory (""), the -I script directory (the
+    # driver's own, when the driver itself is a path argument) and any duplicate of the entry directory.
+    script_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
+    sys.path[:] = [item for item in sys.path
+                   if item not in ("", root) and os.path.abspath(item or ".") not in ("", root, script_dir)]
+    sys.path.insert(0, root)
     try:
         module = importlib.import_module(stem)
     except BaseException:  # A broken subject module is a red value, never a driver crash.

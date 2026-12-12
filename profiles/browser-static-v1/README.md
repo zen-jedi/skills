@@ -67,7 +67,9 @@ is pinned (native CI), the same test executes the real render.
 
 ## Schema compatibility
 
-`schemas/project_spec.schema.json` appends `browser-static-v1` to the `profile` enum and makes the
-`entrypoint` pattern conditional: `browser-static-v1` takes `^[a-z][a-z0-9_]{0,47}\.html$`, every other
-profile keeps its exact `\.py` pattern. Existing signed specs stay valid with unchanged meaning; the
-schema digest re-pin flow is the standard fail-closed one (SUPPORT.md note 14).
+`schemas/project_spec-v2.1.schema.json` is the only schema that admits `browser-static-v1`: it appends the
+profile to the `profile` enum and makes the `entrypoint` pattern conditional — `browser-static-v1` takes
+`^[a-z][a-z0-9_]{0,47}\.html$`, every other profile keeps its exact `\.py` pattern. The byte-frozen 2.0
+schema (`schemas/project_spec.schema.json`) keeps its original three-profile enum and never admits this
+profile; existing signed 2.1 specs stay valid with unchanged meaning, and the schema digest re-pin flow is
+the standard fail-closed one (SUPPORT.md note 14).

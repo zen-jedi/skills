@@ -14,8 +14,9 @@ An opt-in JSON-callable library profile for `project init/check/accept --spec`, 
   exit check), identical to `http-sqlite-v1`/`queue-worker-v1`.
 - **Driver steps.** Each claim step's `argv` is handed to the pinned in-namespace driver:
   `python3 -I -S -B /profile/driver.py /snapshot/<entry> <argv>`
-  - `call DOTTED_PATH ARGS_JSON` — import the entrypoint module (by its flat stem, from the driver's working
-    directory) and call the named public callable. `DOTTED_PATH` is `name` or `module.name...`. `ARGS_JSON` is
+  - `call DOTTED_PATH ARGS_JSON` — import the entrypoint module (by its flat stem, with the entry's own
+    directory — the declared snapshot root — at the head of `sys.path`, never the driver's working directory,
+    which the observer sets to the step's state directory) and call the named public callable. `DOTTED_PATH` is `name` or `module.name...`. `ARGS_JSON` is
     one strict JSON document `{"args": [...], "kwargs": {...}}` (either member optional) of plain JSON values.
   - `lookup DOTTED_PATH` — print `{"callable": true|false}` without calling.
 - **Observation values.**

@@ -1195,3 +1195,117 @@ def test_browser_observer_limits_and_deadline() -> None:
     driver_constants = {name: value for name, (_, value) in _constants(BROWSER_DRIVER).items()}
     assert driver_constants["OBSERVER_LIMIT"] == OBSERVER_LIMIT
     assert driver_constants["VALUE_LIMIT"] * 2 <= OBSERVER_LIMIT
+
+
+# --- python-library-v1 module lookup (P12 fix: the entry directory, not the working directory) -----------------
+# The observer (`observer.py:observe`) chdirs the subject process to the step's state directory, never to
+# /snapshot; the original driver resolved the entry module from the working directory (sys.path[0] = ""), so
+# every real `project check`/`project init` step exited 3 and a correct library was red. The regressions here
+# pin the lookup against the declared snapshot entry for an arbitrary caller working directory.
+
+
+def _lib_observer():
+    loaded = importlib.util.spec_from_file_location("python_library_observer", LIB_DRIVER.with_name("observer.py"))
+    observer = importlib.util.module_from_spec(loaded)
+    loaded.loader.exec_module(observer)
+    return observer
+
+
+@pytest.fixture(name="unrelated_cwd", scope="function")
+def _unrelated_cwd(tmp_path: Path) -> Path:
+    """A working directory that is neither the driver's directory nor the entry's directory."""
+    cwd = tmp_path / "callers" / "step-state"
+    cwd.mkdir(parents=True)
+    return cwd
+
+
+def test_library_driver_imports_the_entry_from_an_arbitrary_working_directory(tmp_path: Path, unrelated_cwd: Path) -> None:
+    """The regression: the same driver argv that the observer launches, with cwd = the step state directory."""
+    entry = tmp_path / "subject" / "calc.py"
+    entry.parent.mkdir()
+    entry.write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    out = _drive(LIB_DRIVER, entry, "call", "add", '{"args": [2, 3]}', cwd=unrelated_cwd)
+    assert out.returncode == 0, out.stderr
+    assert json.loads(out.stdout) == {"return": 5}
+
+
+def test_library_driver_imports_the_entry_through_the_observer_from_the_state_directory(
+        tmp_path: Path, unrelated_cwd: Path) -> None:
+    """End to end through the profile observer's own `capture`, exactly as `project_cli.run_sample` calls it."""
+    entry = tmp_path / "subject" / "calc.py"
+    entry.parent.mkdir()
+    entry.write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    argv = [sys.executable, "-I", "-S", "-B", str(LIB_DRIVER), str(entry), "call", "add", '{"args": [2, 3]}']
+    with subprocess.Popen(argv, cwd=unrelated_cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as proc:
+        try:
+            sample = _lib_observer().capture(proc)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    assert "error" not in sample, sample
+    assert proc.returncode == 0
+    assert json.loads(sample["raw"]) == {"return": 5}
+
+
+def test_library_driver_keeps_sibling_imports_from_the_entry_directory(tmp_path: Path, unrelated_cwd: Path) -> None:
+    entry = tmp_path / "subject" / "calc.py"
+    entry.parent.mkdir()
+    (entry.parent / "helper.py").write_text("class H:\n"
+                                            "    @staticmethod\n"
+                                            "    def add(a, b):\n        return a + b\n", encoding="utf-8")
+    entry.write_text("from helper import H\n\n\ndef add(a, b):\n    return H.add(a, b)\n", encoding="utf-8")
+    out = _drive(LIB_DRIVER, entry, "call", "add", '{"args": [2, 3]}', cwd=unrelated_cwd)
+    assert out.returncode == 0, out.stderr
+    assert json.loads(out.stdout) == {"return": 5}
+
+
+def test_library_driver_keeps_package_relative_imports_from_the_entry_directory(tmp_path: Path, unrelated_cwd: Path) -> None:
+    subject = tmp_path / "subject"
+    (subject / "pkg").mkdir(parents=True)
+    (subject / "pkg" / "__init__.py").write_text("from .inner import V\n", encoding="utf-8")
+    (subject / "pkg" / "inner.py").write_text("class V:\n"
+                                              "    @staticmethod\n"
+                                              "    def double(x):\n        return 2 * x\n", encoding="utf-8")
+    entry = subject / "calc.py"
+    entry.write_text("import pkg\n\n\ndef d(x):\n    return pkg.V.double(x)\n", encoding="utf-8")
+    out = _drive(LIB_DRIVER, entry, "call", "d", '{"args": [5]}', cwd=unrelated_cwd)
+    assert out.returncode == 0, out.stderr
+    assert json.loads(out.stdout) == {"return": 10}
+    out = _drive(LIB_DRIVER, entry, "lookup", "pkg.V.double", cwd=unrelated_cwd)
+    assert out.returncode == 0 and json.loads(out.stdout) == {"callable": True}
+
+
+def test_library_driver_never_resolves_the_subject_from_an_ambient_root(tmp_path: Path, unrelated_cwd: Path) -> None:
+    """No working-directory or driver-directory fallback: an entry import that needs either stays exit 3."""
+    entry = tmp_path / "subject" / "calc.py"
+    entry.parent.mkdir()
+    entry.write_text("import ambient\n\n\ndef f():\n    return ambient.X\n", encoding="utf-8")
+    (unrelated_cwd / "ambient.py").write_text("X = 1\n", encoding="utf-8")  # importable only from the caller cwd
+    out = _drive(LIB_DRIVER, entry, "call", "f", "{}", cwd=unrelated_cwd)
+    assert out.returncode == 3 and out.stdout == b""
+    # A same-stem module in the caller cwd must not shadow the pinned entry, either.
+    (unrelated_cwd / "calc.py").write_text("import ambient\n", encoding="utf-8")
+    entry.write_text("def f():\n    return 42\n", encoding="utf-8")
+    out = _drive(LIB_DRIVER, entry, "call", "f", "{}", cwd=unrelated_cwd)
+    assert out.returncode == 0 and json.loads(out.stdout) == {"return": 42}
+
+
+def test_library_public_unittest_runs_from_an_arbitrary_caller_directory(tmp_path: Path, unrelated_cwd: Path) -> None:
+    """`project init` vendors this driver as tests/lcb_profile_driver.py and runs it with cwd = a temp state
+    directory (`project_seed.SERVICE_PUBLIC`); the generated suite must pass for a correct subject there."""
+    step = {"argv": ["call", "cli", "{}"], "exit": 0, "expect": "json", "value": {"return": {"total": 0}}}
+    spec = _spec(LIB_PROFILE) | {"entrypoint": "calc.py", "claims": [
+        {"id": "c", "quote": "q", "wave": "core", "positive": [step], "counterexample": [step]}]}
+    outputs = project_seed.files(spec, APPROVAL)
+    root = tmp_path / "app"
+    for rel, text in outputs.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    (root / "calc.py").write_text("def cli(*args):\n    return {'total': 0}\n", encoding="utf-8")
+    proc = subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests",
+                                       "-p", "test_wave_core.py"],
+                          cwd=root, capture_output=True, timeout=300, check=False,
+                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    assert proc.returncode == 0, proc.stderr.decode()[-2000:]
