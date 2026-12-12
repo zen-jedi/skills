@@ -40,8 +40,10 @@ def clean_env(home: Path, **extra: str) -> dict[str, str]:
 
 
 def git(repo: Path, *args: str, check: bool = True) -> str:
+    """Run git in ``repo`` (a fixture identity, never the host's or the ambient config)."""
     proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
+        ["git", "-C", str(repo), "-c", "user.email=p12@example.invalid",
+         "-c", "user.name=P12 Test", *args],
         env=clean_env(repo.parent / ".p12-home"),
         capture_output=True,
         text=True,

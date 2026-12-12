@@ -121,4 +121,5 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 ## Phase 13 (docs/specs/phase-13.md)
 
 - [x] P13.U1 F11 conformance preregistration and adjudication
-
+- [x] P12.U4 F1 explicit rootless-OCI isolation backend (`scripts/lib/isolation.py`; live control `tests/oci_isolation_live_check.py`)
+- [x] P12.U8 F6 deployment qualification on real observable identity and committed pins (`scripts/lib/deploy_qualify.py`; measured boundary in `docs/specs/phase-12.md`)
