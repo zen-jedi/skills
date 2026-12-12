@@ -13,6 +13,20 @@
           }
         ]
       }
+    ],
+    "AfterAgent": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "name": "lcb-guard-stop",
+            "type": "command",
+            "command": "sh -c 'if [ -e .lcb/scope.json ] || [ -L .lcb/scope.json ]; then LCB_REQUIRE_SCOPE=\"\" python3 \"${extensionPath}/scripts/lcb.py\" guard --mode hook-gemini-stop --no-require-verify; else printf \"{}\\\\n\"; fi'",
+            "timeout": 10000,
+            "description": "After each turn, run the guard on the working tree; its JSON deny (with a Next: hint) forces Gemini CLI to retry."
+          }
+        ]
+      }
     ]
   }
 }

@@ -116,6 +116,8 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P12.U1 F5 skill-frontmatter YAML-subset conformance table
 - [x] P12.U2 F11 conformance `record` and `show`
 - [x] P12.U3 F2 shard graph and bounded total read budget
+- [x] P12.U5 F7/F8/F4 trusted operator project root, mandatory committed policy, bounded ordinary guard decisions (external control: phase12-host-guard family unit tests)
+- [x] P12.U6 F3 host-specific evidence on actually supported callbacks (external control: `docs/F3-INTEGRATION.md` live evidence)
 - [x] P12.U7 F12 versioned profile specs, 2.0 frozen / 2.1 additive
 
 ## Phase 13 (docs/specs/phase-13.md)

@@ -59,7 +59,7 @@ OWN_GIT_DIR_COMMANDS = (*SAFE_CONFIG_COMMANDS, "sandbox-profile")
 # Characters an lcb path may contain: anything else would need shell quoting (and then never match the
 # excluded prefix) or is a wildcard in the `excludedCommands` pattern itself.
 _SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9_./@+,:=%-]+$")
-_SUBCOMMANDS = "triage|scope|verify|guard|goldfish|ground|worktree|pack|validate|sandbox-profile|run|project|review"
+_SUBCOMMANDS = "triage|scope|verify|guard|hook|goldfish|ground|worktree|pack|validate|sandbox-profile|run|project|review"
 # A backticked lcb command: `lcb.py [--repo X] ...`, `<python> <path>/lcb.py [--repo X] ...`, or a bare
 # `<subcommand> ...`.
 _LCB_CMD_RE = re.compile(
@@ -334,17 +334,25 @@ def inside_an_lcb_worktree(path: Path) -> bool:
     return any(p.exists() for p in (top / ".lcb-policy.json", top / ".lcb", top / ".git" / "lcb"))
 
 
-def project_not_a_repo(project_dir: str, cwd: Path) -> LcbError:
+def project_not_a_repo(project_dir: str, cwd: Path, host: str = "Claude Code") -> LcbError:
     if os.path.lexists(Path(project_dir) / ".git"):
-        reason = f"Git cannot open .git in Claude Code's project directory ({project_dir})"
+        reason = f"Git cannot open .git in {host}'s project directory ({project_dir})"
         hint = "the repository's git dir is unreadable; a human inspects and repairs .git"
     else:
         reason = (
-            f"Claude Code's project directory ({project_dir}) is not in a git repository, but the working directory "
+            f"{host}'s project directory ({project_dir}) is not in a git repository, but the working directory "
             f"({cwd}) is; lcb guards only the project's repository and never runs git elsewhere"
         )
-        hint = "stop and ask a human to start Claude Code at the root of the repository you are working in"
+        hint = f"stop and ask a human to start {host} at the root of the repository you are working in"
     return LcbError(f"{reason}. Next: {hint}.", EXIT_POLICY_FAIL, code="project_not_a_repo",
+                    details={"reason": reason, "next": hint})
+
+
+def invalid_project_root(project_root: str, problem: str, host: str = "the harness") -> LcbError:
+    """A `--project-root` the trusted host invocation gave that cannot name a repository to guard."""
+    reason = f"The project root passed by {host} with --project-root ({project_root}) {problem}"
+    hint = "fix the harness's project-root setting to the absolute path of the repository's root directory and retry"
+    return LcbError(f"{reason}. Next: {hint}.", EXIT_POLICY_FAIL, code="invalid_project_root",
                     details={"reason": reason, "next": hint})
 
 
@@ -360,8 +368,8 @@ def lcb_root_above(project_dir: str) -> Path | None:
     return None
 
 
-def require_project_at_lcb_root(project_dir: str | None) -> None:
-    """Claude Code's project directory below an lcb-managed root fails closed (`project_below_lcb_root`).
+def require_project_at_lcb_root(project_dir: str | None, host: str = "Claude Code") -> None:
+    """The host's project directory below an lcb-managed root fails closed (`project_below_lcb_root`).
 
     Started in a subdirectory, the sandboxed agent can `git init` (or plant a `.git`) there, and the hooks
     would then run git in a repository the agent made. Only the file system is consulted, never git.
@@ -372,10 +380,10 @@ def require_project_at_lcb_root(project_dir: str | None) -> None:
     if root is None:
         return
     reason = (
-        f"Claude Code was started in {project_dir}, below the lcb-managed repository {root}; lcb guards a "
+        f"{host} was started in {project_dir}, below the lcb-managed repository {root}; lcb guards a "
         "session only when it starts at the repository root, so every edit is denied"
     )
-    hint = f"stop and ask a human to restart Claude Code in {root}"
+    hint = f"stop and ask a human to restart {host} in {root}"
     raise LcbError(f"{reason}. Next: {hint}.", EXIT_POLICY_FAIL, code="project_below_lcb_root",
                    details={"reason": reason, "next": hint, "root": str(root)})
 

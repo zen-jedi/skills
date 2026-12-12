@@ -29,10 +29,16 @@ def test_repo_adapters_are_thin_and_contain_zero_copied_skills() -> None:
     assert oc_cfg["skills"]["paths"] == ["../../skills"]
     assert oc_cfg["plugin"] == ["./index.mjs"]
     oc_index = (adapters_dir / "opencode" / "index.mjs").read_text(encoding="utf-8")
-    assert '"skills"' in oc_index and '"scripts", "lcb.py"' in oc_index
     assert '"tool.execute.before"' in oc_index and '"shell.env"' in oc_index
+    oc_guard_core = (adapters_dir / "opencode" / "guard-core.mjs").read_text(encoding="utf-8")
+    assert '"scripts", "lcb.py"' in oc_guard_core
     oc_pkg = json.loads((adapters_dir / "opencode" / "package.json").read_text(encoding="utf-8"))
     assert oc_pkg["main"] == "index.mjs"
+    # 2.x load path: package `exports` must expose the setup-plugin server entry that
+    # OpenCode 2.5.1 resolves for plugin directories.
+    assert oc_pkg["exports"]["./server"] == "./server.mjs"
+    oc_server = (adapters_dir / "opencode" / "server.mjs").read_text(encoding="utf-8")
+    assert "id:" in oc_server and "async setup(input)" in oc_server
 
     # Gemini thin stub delegates to scripts/lcb.py and declares extension metadata.
     gem_ext = json.loads((adapters_dir / "gemini" / "gemini-extension.json").read_text(encoding="utf-8"))
@@ -40,6 +46,10 @@ def test_repo_adapters_are_thin_and_contain_zero_copied_skills() -> None:
     gem_hooks = json.loads((adapters_dir / "gemini" / "hooks" / "hooks.json").read_text(encoding="utf-8"))
     hook_cmd = gem_hooks["hooks"]["BeforeTool"][0]["hooks"][0]["command"]
     assert "scripts/lcb.py" in hook_cmd
+    gem_stop = gem_hooks["hooks"]["AfterAgent"][0]["hooks"][0]
+    assert gem_stop["type"] == "command"
+    assert "scripts/lcb.py" in gem_stop["command"]
+    assert "hook-gemini-stop" in gem_stop["command"]
 
     # ZCode thin stub declares plugin manifest and process hooks delegating to scripts/lcb.py.
     zc_manifest = json.loads(
@@ -185,7 +195,7 @@ def test_pack_stages_all_adapters_preserving_canonical_skill_hashes(
     assert oc_res.returncode == EXIT_OK, oc_res.stdout
     oc_root_cfg = json.loads((oc_out / "opencode.json").read_text(encoding="utf-8"))
     assert oc_root_cfg["skills"]["paths"] == ["./skills"]
-    assert oc_root_cfg["plugin"] == ["./adapters/opencode/index.mjs"]
+    assert oc_root_cfg["plugin"] == ["./adapters/opencode"]
     assert (oc_out / "adapters" / "opencode" / "index.mjs").is_file()
     assert list((oc_out / "adapters").rglob("SKILL.md")) == []
 
@@ -239,7 +249,7 @@ def test_pack_stages_all_adapters_preserving_canonical_skill_hashes(
     assert "BeforeTool" in all_gem_hooks["hooks"]
     assert (all_out / "opencode.json").is_file()
     all_oc_cfg = json.loads((all_out / "opencode.json").read_text(encoding="utf-8"))
-    assert all_oc_cfg["plugin"] == ["./adapters/opencode/index.mjs"]
+    assert all_oc_cfg["plugin"] == ["./adapters/opencode"]
     assert all_oc_cfg["skills"]["paths"] == ["./skills"]
     assert (all_out / ".zcode-plugin" / "plugin.json").is_file()
     all_zc_manifest = json.loads(
@@ -313,8 +323,11 @@ import {{ writeFileSync }} from "node:fs";
 import {{ join }} from "node:path";
 
 const mod = await import({json.dumps(plugin_uri)});
-assert.deepEqual(Object.keys(mod), ["default"]);
+// `isGuarded` is the documented 1.x compatibility re-export of the shared guard-core
+// helper (same function object), so the module surface is exactly those two exports.
+assert.deepEqual(Object.keys(mod), ["default", "isGuarded"]);
 assert.equal(typeof mod.default, "function");
+assert.equal(typeof mod.isGuarded, "function");
 
 const repoRoot = {json.dumps(str(repo))};
 const subDir = join(repoRoot, "src");
@@ -474,3 +487,161 @@ await assert.rejects(
     )
     res = subprocess.run([node_bin, str(node_script)], capture_output=True, text=True, check=False)
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+
+def test_opencode_251_plugin_runtime_unit_and_real_lcb_e2e(tmp_path: Path) -> None:
+    """F3: the OpenCode 2.5.1 setup plugin (`server.mjs`) enforces the same guard
+    decisions through the verified 2.5.1 ABI (`tool.hook("execute.before")` blocking,
+    `session.hook("experimental.idle")` stop, `session.prompt` continuation)."""
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary not available on host")
+
+    repo = init_git_repo(
+        tmp_path / "oc251-repo",
+        files={
+            "src/app.py": "def val():\n    return 1\n",
+            "README.md": "# App\n",
+        },
+    )
+    base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    (repo / ".lcb").mkdir(parents=True, exist_ok=True)
+    scope = {
+        "schema_version": "1.0",
+        "lane": "wave",
+        "allowed_paths": ["src/**"],
+        "locked_test_paths": [],
+        "locked_tests_base_ref": base_sha,
+        "max_nontest_files": 2,
+        "base_ref": base_sha,
+        "verification_cmd": f"{sys.executable} -c pass",
+    }
+    (repo / ".lcb" / "scope.json").write_text(json.dumps(scope, indent=2), encoding="utf-8")
+
+    plugin_uri = (REPO_ROOT / "adapters" / "opencode" / "server.mjs").as_uri()
+    node_script = tmp_path / "verify_oc251.mjs"
+    node_script.write_text(
+        f"""
+import assert from "node:assert/strict";
+
+const mod = await import({json.dumps(plugin_uri)});
+assert.deepEqual(Object.keys(mod), ["default"]);
+assert.equal(mod.default.id, "lcb");
+assert.equal(typeof mod.default.setup, "function");
+
+// The 2.x server entry shares the guard core with the 1.x entry, whose documented
+// compatibility re-export of isGuarded must stay the same single implementation.
+const core = await import({json.dumps((REPO_ROOT / "adapters" / "opencode" / "guard-core.mjs").as_uri())});
+assert.equal(core.isGuarded.length >= 1, true);
+
+const repoRoot = {json.dumps(str(repo))};
+
+// Fake the verified 2.5.1 setup-input ABI (extracted from the installed
+// @opencode/cli 2.5.1 binary; see adapters/opencode/README.md).
+const hooks = {{
+  tool: {{ }},
+  session: {{ }},
+}};
+const prompts = [];
+let idleCb = null;
+hooks.tool.hook = (name, cb) => {{
+  assert.equal(name, "execute.before");
+  hooks.tool._before = cb;
+}};
+hooks.session.hook = (name, cb) => {{
+  assert.equal(name, "experimental.idle");
+  idleCb = cb;
+}};
+hooks.session.prompt = async (req) => {{ prompts.push(req); }};
+const input = {{
+  options: {{}},
+  location: {{
+    directory: repoRoot,
+    project: {{ canonical: repoRoot }},
+  }},
+  tool: hooks.tool,
+  session: hooks.session,
+}};
+await mod.default.setup(input);
+
+// Benign: allowed in-scope edit passes (guard returns allow).
+await hooks.tool._before({{ tool: "edit", input: {{ filePath: "src/app.py", oldString: "1", newString: "2" }} }});
+
+// Policy-blocked: out-of-scope edit is denied by the real scripts/lcb.py guard.
+await assert.rejects(
+  () => hooks.tool._before({{ tool: "write", input: {{ filePath: "README.md", content: "x" }} }}),
+  /allowed_paths/
+);
+
+// Stop route: blocked with a stale/missing verify receipt, then continuation-suppressed.
+await idleCb({{ sessionID: "s1", background: [] }});
+assert.equal(prompts.length, 1);
+assert.match(prompts[0].text, /stale_or_missing_verify_receipt|out_of_scope/);
+assert.equal(prompts[0].sessionID, "s1");
+// second idle with continuationActive=true lets the stop through (no new prompt)
+await idleCb({{ sessionID: "s1", background: [] }});
+assert.equal(prompts.length, 1);
+""",
+        encoding="utf-8",
+    )
+    res = subprocess.run([node_bin, str(node_script)], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"stdout:\\n{res.stdout}\\nstderr:\\n{res.stderr}"
+
+
+def test_opencode_251_package_exports_server_entry_and_pack_stages_it(tmp_path: Path) -> None:
+    """F3: the adapter package exposes the 2.x `exports["./server"]` entry and the
+    packed `--target opencode` bundle loads as a plugin *directory*."""
+    pkg = json.loads((REPO_ROOT / "adapters" / "opencode" / "package.json").read_text(encoding="utf-8"))
+    assert pkg["exports"]["./server"] == "./server.mjs"
+    assert pkg["type"] == "module"
+
+    out = tmp_path / "oc-pack"
+    res = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "lcb.py"), "pack",
+         "--target", "opencode", "--format", "dir", "--output", str(out), "--allow-unverified"],
+        capture_output=True, text=True, check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert (out / "adapters" / "opencode" / "server.mjs").is_file()
+    assert (out / "adapters" / "opencode" / "guard-core.mjs").is_file()
+    cfg = json.loads((out / "opencode.json").read_text(encoding="utf-8"))
+    # 2.x resolves plugin directories via package `exports`; 1.x file paths fail there.
+    assert cfg["plugin"] == ["./adapters/opencode"]
+    # the staged package.json keeps the exports map so the directory entry resolves.
+    staged_pkg = json.loads((out / "adapters" / "opencode" / "package.json").read_text(encoding="utf-8"))
+    assert staged_pkg["exports"]["./server"] == "./server.mjs"
+
+
+def test_zcode_hooks_conform_to_0184_schema_and_pack_validates(tmp_path: Path) -> None:
+    """F3: `adapters/zcode/hooks/hooks.json` matches the ZCode 0.18.4 hook Zod schema
+    (discriminated `type: process|command`, optional matcher, positive timeoutMs), and
+    the packed bundle carries both `ZCODE_PLUGIN_ROOT` and legacy `CLAUDE_PLUGIN_ROOT`
+    arg forms that the 0.18.4 CLI expands identically."""
+    hooks = json.loads((REPO_ROOT / "adapters" / "zcode" / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+    assert set(hooks["hooks"].keys()) == {"PreToolUse", "Stop"}
+    for event, groups in hooks["hooks"].items():
+        assert event in {"PreToolUse", "Stop", "PostToolUse", "PostToolUseFailure",
+                         "PermissionRequest", "SessionStart", "UserPromptSubmit"}
+        for group in groups:
+            matcher = group.get("matcher")
+            assert matcher is None or isinstance(matcher, str)
+            assert isinstance(group["hooks"], list) and len(group["hooks"]) >= 1
+            for hook in group["hooks"]:
+                assert hook["type"] in ("process", "command")
+                assert isinstance(hook["command"], str) and hook["command"]
+                if "timeoutMs" in hook:
+                    assert isinstance(hook["timeoutMs"], int) and hook["timeoutMs"] > 0
+                args = hook.get("args")
+                assert args is None or (isinstance(args, list) and all(isinstance(a, str) for a in args))
+    pre = hooks["hooks"]["PreToolUse"][0]
+    assert any("${CLAUDE_PLUGIN_ROOT}" in a for a in pre["hooks"][0]["args"])
+
+    out = tmp_path / "zc-pack"
+    res = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "lcb.py"), "pack",
+         "--target", "zcode", "--format", "dir", "--output", str(out), "--allow-unverified"],
+        capture_output=True, text=True, check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    packed = json.loads((out / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+    assert packed == hooks, "pack must not alter the zcode hook entries"

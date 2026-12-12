@@ -1,8 +1,12 @@
 {
   "name": "lcb-opencode",
   "version": "0.1.0",
-  "description": "Native OpenCode plugin adapter wiring config, shell.env, tool.execute.before, and session.idle hooks to canonical skills/ and scripts/lcb.py.",
+  "description": "Native OpenCode plugin adapter: 2.x setup plugin (server.mjs) plus the 1.x hook-object load path (index.mjs), both enforcing scripts/lcb.py guard.",
   "type": "module",
+  "exports": {
+    ".": "./index.mjs",
+    "./server": "./server.mjs"
+  },
   "main": "index.mjs",
   "license": "Apache-2.0"
 }

@@ -2,8 +2,9 @@
 
 Status: **unverified**. `pack --target gemini` needs `--allow-unverified` and records `verification_status: "unverified"`.
 
-- There is no Stop-hook equivalent: `hooks/hooks.json` registers only `BeforeTool`, and Gemini CLI's end-of-turn event `AfterAgent` is not wired.
+- `hooks/hooks.json` registers `BeforeTool` (matcher `write_file|replace|run_shell_command`) and the end-of-turn `AfterAgent` (Gemini CLI 0.47.0 hook events; both wrappers start Python only when an entry exists at `.lcb/scope.json`).
 - The `BeforeTool` hook runs `guard --mode pre-commit` and skips Python when `.lcb/scope.json` is absent. On a clean working tree the first write to a protected or out-of-scope path is therefore allowed; only the next tool call blocks. Repos with only `.lcb-policy.json`, or with `.lcb/scope.json` deleted, never reach the guard.
+- `AfterAgent` runs `guard --mode hook-gemini-stop --no-require-verify` once per turn: a clean tree prints `{}` (response accepted); a violation prints `{"decision":"deny","reason":...}` with the retry reason (Gemini CLI rejects the response and retries the turn with it). Both wrappers never touch installed files or user home configuration.
 
 This adapter packages `gemini-extension.json` and `hooks/hooks.json` for Gemini CLI without duplicating `skills/` or CLI logic.
 
