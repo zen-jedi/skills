@@ -82,7 +82,7 @@ from .sandbox import (
     set_hint_root,
 )
 from .scope_rules import commands_match as _commands_match  # noqa: F401  (goldfish imports it from here)
-from .scope_rules import executed_test_files, oracle_problem, verify_report_args
+from .scope_rules import executed_test_files, oracle_problem, resolve_audit_base, verify_report_args
 from .scope_rules import validate_scope as _validate_scope
 from .shell_guard import (
     _NEXT_LCB_STATE,
@@ -389,8 +389,11 @@ def _untracked_egg_info(root: Path, untracked: set[str]) -> set[str]:
 def _collect_diff_changes(root: Path, ref_spec: str | None) -> set[str]:
     if not ref_spec:
         return set()
-    if ".." in ref_spec and "..." not in ref_spec:
-        left, right = ref_spec.split("..", 1)
+    if ".." in ref_spec:
+        # A range as given: `A..B` or `A...B`; both sides must name commits (the guard resolves the
+        # audit base itself, so an ambiguous range never silently reads as no change there).
+        sep = "..." if "..." in ref_spec else ".."
+        left, _, right = ref_spec.partition(sep)
         if not left or not right:
             return set()
         if _resolve_commit_sha(root, left) is None or _resolve_commit_sha(root, right) is None:
@@ -924,9 +927,12 @@ def _evaluate_guard(
     scope = active
     effective_base_ref = base_ref_override if base_ref_override is not None else str(scope["base_ref"])
     locked_base_ref = scope.get("locked_tests_base_ref") or effective_base_ref
+    # An immutable basis for the audit (ranges keep their antecedent; a legacy unborn `HEAD` scope pins
+    # its initial-work baseline), so a resolvable history never silently loses its test audit.
+    diff_spec, audit_base = resolve_audit_base(root, effective_base_ref, explicit=base_ref_override is not None)
 
     working_changed = _collect_working_changes(root)
-    committed_changed = _collect_diff_changes(root, effective_base_ref)
+    committed_changed = _collect_diff_changes(root, diff_spec)
     changed_files = sorted(working_changed | committed_changed)
 
     locked_committed_changed = _collect_diff_changes(root, str(locked_base_ref) if locked_base_ref else None)
@@ -1002,9 +1008,8 @@ def _evaluate_guard(
             )
 
     # CI runs the same audit against its own base in `_evaluate_ci_policy`, where an approval can waive it.
-    audit_base = _resolve_commit_sha(root, str(effective_base_ref)) if effective_base_ref and mode != "ci" else None
     audit = None
-    if audit_base is not None:
+    if audit_base is not None and mode != "ci":
         # Each mode vouches for what it hands on: a commit takes the index, a push takes HEAD, the rest the tree.
         snapshot = {"pre-commit": "index", "pre-push": "head"}.get(mode, "working_tree")
         audit = audit_change(
@@ -1557,7 +1562,10 @@ def _hook_existing_nontest(root: Path, scope: dict[str, Any] | None, base_ref_ov
     if scope is None:
         return set()
     effective_base = base_ref_override if base_ref_override is not None else str(scope["base_ref"])
-    changed = _collect_working_changes(root) | _collect_diff_changes(root, effective_base)
+    changed = (
+        _collect_working_changes(root)
+        | _collect_diff_changes(root, resolve_audit_base(root, effective_base, explicit=base_ref_override is not None)[0])
+    )
     return {p for p in changed if not is_test_path(p)}
 
 

@@ -6,6 +6,8 @@
 - `oracle_problem`: why a passing receipt does not count under the scope; without a `verification_cmd` the
   receipt must show executed tests and every locked test file among them.
 - `guarded_active_scope`: the active scope a writing `triage` must not lift, loosen or widen.
+- `resolve_audit_base`: the immutable commit (or unborn answer) a guard run diffs and audits against,
+  shared by every mode that reads the scope's `base_ref` (ranges keep their antecedent explicit).
 """
 
 from __future__ import annotations
@@ -301,3 +303,101 @@ def guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[st
         code="scope_locked",
         details={"lane": lane, "scope_path": SCOPE_REL},
     )
+
+
+def _resolve_commit(root: Path, ref: str) -> str | None:
+    res = run_git(root, ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"])
+    sha = res.stdout.strip() if res.returncode == 0 else ""
+    return sha or None
+
+
+def resolve_audit_base(root: Path, ref: str | None, *, explicit: bool = False) -> tuple[str, str | None]:
+    """Return `(diff_spec, audit_sha)` for the base a guard run compares against.
+
+    `diff_spec` is the git range the committed diff and the path checks use; `audit_sha` is the immutable
+    commit the weakened-test audit compares to, or `None` when there is no committed history to compare
+    (an unborn repository). A plain ref resolves to its commit and diffs `sha..HEAD`. An explicit
+    `--base-ref HEAD` (`explicit`) is that: the commit HEAD names now, however far the history has grown.
+    A scope-stored literal `HEAD` is different: `triage` writes `HEAD` only before the first commit
+    (`_resolve_base_ref`), so once history exists that legacy scope pins its baseline to the unique root
+    commit (the initial work stays legitimate; later commits and edits are audited against it) and never
+    follows a moving HEAD; a history with several roots has no such baseline and is refused. `A..B` keeps
+    its explicit antecedent `A` (the audit base and the left side of the diff); `A...B` uses the merge base
+    of `A` and `B` when `git merge-base --all` names exactly one, and is refused when it names none or
+    several (no silent pick among bases). The right endpoint of a range is immutable history: the changed
+    paths come from it, while each mode still vouches for its own snapshot copy (the index, pushed HEAD or
+    working tree), which `test_audit.snapshot` names even when `B` is not `HEAD`. Ambiguous or unresolvable
+    input raises `invalid_base_ref` instead of silently skipping the audit.
+    """
+    if not ref:
+        return "", None
+    if ".." in ref:
+        if "..." in ref:
+            left, _, right = ref.partition("...")
+            kind = "..."
+        else:
+            left, _, right = ref.partition("..")
+            kind = ".."
+        if not left.strip() or not right.strip():
+            raise LcbError(
+                f"Invalid base_ref '{ref}': a range needs a ref on both sides of '{kind}'",
+                EXIT_CLI_ERROR,
+                code="invalid_base_ref",
+                details={"base_ref": ref},
+            )
+        left_sha, right_sha = _resolve_commit(root, left), _resolve_commit(root, right)
+        if left_sha is None or right_sha is None:
+            raise LcbError(
+                f"Invalid base_ref '{ref}': cannot resolve {left!r} or {right!r} to a commit",
+                EXIT_CLI_ERROR,
+                code="invalid_base_ref",
+                details={"base_ref": ref},
+            )
+        if kind == "..":
+            return ref, left_sha
+        merge = run_git(root, ["merge-base", "--all", left_sha, right_sha])
+        bases = [line.strip() for line in merge.stdout.splitlines() if line.strip()]
+        if merge.returncode != 0 or not bases:
+            raise LcbError(
+                f"Invalid base_ref '{ref}': {left!r} and {right!r} have no merge base, so there is no "
+                "commit to audit against",
+                EXIT_CLI_ERROR,
+                code="invalid_base_ref",
+                details={"base_ref": ref},
+            )
+        if len(bases) > 1:
+            raise LcbError(
+                f"Invalid base_ref '{ref}': {left!r} and {right!r} have {len(bases)} merge bases, so the "
+                "three-dot baseline is ambiguous. Next: pass a two-dot range `A..B` or a single ref.",
+                EXIT_CLI_ERROR,
+                code="invalid_base_ref",
+                details={"base_ref": ref, "merge_bases": bases},
+            )
+        return ref, bases[0]
+    if ref.strip() == "HEAD" and head_sha(root) is None:
+        return "", None  # an unborn repository: initial work, no committed baseline
+    sha = _resolve_commit(root, ref)
+    if sha is None:
+        raise LcbError(
+            f"Cannot resolve base_ref '{ref}' in repository",
+            EXIT_CLI_ERROR,
+            code="invalid_base_ref",
+            details={"base_ref": ref},
+        )
+    if ref.strip() == "HEAD" and not explicit:
+        roots = run_git(root, ["rev-list", "--max-parents=0", "HEAD"])
+        found = [line for line in roots.stdout.splitlines() if line.strip()] if roots.returncode == 0 else []
+        if len(found) == 1:
+            # A scope created before the first commit: the baseline is that commit, not the moving HEAD.
+            return f"{found[0]}..HEAD", found[0]
+        if len(found) > 1:
+            raise LcbError(
+                "Invalid base_ref 'HEAD': the scope predates the first commit and this history has "
+                f"{len(found)} root commits, so the initial-work baseline is ambiguous. Next: release the "
+                "scope and run `triage` again now that HEAD resolves, or edit the scope's base_ref to the "
+                "commit to compare against.",
+                EXIT_CLI_ERROR,
+                code="invalid_base_ref",
+                details={"base_ref": ref, "roots": found},
+            )
+    return f"{sha}..HEAD", sha
