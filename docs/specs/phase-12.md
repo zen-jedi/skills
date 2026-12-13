@@ -2,13 +2,24 @@
 
 Status: **frozen** for the initial scope below. Source: `docs/drafts/phase-12-13.md`
 (Round 1 draft, not frozen) and the F5 delivery at `8fc5362`
-(`docs/frontmatter-yaml-subset.md`). The draft's remaining Phase 12 units
-(`P12.U2`–`P12.U13`: host-matrix states, per-profile versioning, the
-`python-library-v1` and browser-app profiles, the sandbox backend broker,
-guarded-shell hardening, host project binding, enrolled policy, the fixed
-effective verification command, typed evidence, polyglot scope and sharding)
-stay **explicitly pending** in the draft; this phase freezes only what its name
-says. There is no Phase 14 and no roadmap adoption here.
+(`docs/frontmatter-yaml-subset.md`). The first release froze
+exactly the two units its Exit section names (P12.U1 F5, P12.U2 F11); that
+history is preserved unchanged below. The **effective cumulative** status is
+different: this same spec file has since frozen and delivered six further
+units — P12.U3 (F2 shard graph), P12.U4 (F1 OCI backend), P12.U5 (F7/F8/F4
+guard decisions), P12.U6 (F3 host evidence), P12.U7 (F12 profile versioning)
+and P12.U8 (F6 `deploy-qualify`) — each with its own contract, implementation
+and acceptance above. The single authoritative mapping from accepted F1–F12 to
+unit, implementation, acceptance and current evidence boundary is the
+crosswalk table at the end of this file; the draft's own unit numbering is
+planning provenance only. What remains genuinely pending is listed under
+"Pending" at the end. There is no Phase 14 and no roadmap adoption here.
+Measured evidence is scoped exactly as far as it exists: for example, the F3
+hosts measured to date are OpenCode, Gemini CLI and Codex CLI, while ZCode has
+recorded only a `SessionStart`-class receipt on the current machine and its
+`PreToolUse`/`Stop` enforcement stays unmeasured (no selectable live headless
+model); F12's browser profile has one live CI cell and a sometimes-absent local
+prerequisite.
 
 ## Exit
 
@@ -25,8 +36,12 @@ Phase 12's first release delivers exactly two things:
    commands**: one factual, immutable, per-cell row and a read-only view, with
    the single agreed state enum.
 
-Everything else the draft names stays pending and is not claimed as delivered
-(see "Explicitly not delivered" below).
+That sentence was the first release's scope; everything else the draft named
+stayed pending at that point in history. Since then the six further units above
+were delivered, and the current cumulative status of every vector is the
+crosswalk at the end of this file, with the remaining genuinely pending items
+under "Pending" (the limits below still state what the *first release* alone
+delivered).
 
 ## Shared contracts
 
@@ -288,11 +303,12 @@ fixtures, split out when the file was split per unit).
 **Contract.** Host-specific evidence is reported per host and only for callbacks that
 host actually supports and that were exercised in a measured run: each measured host
 names its host version, the exact callback route used, and the observed positive and
-negative behavior; every unmeasured host (Gemini, Codex, ZCode, …) stays an honest
-`unavailable`-class row with its per-host limit stated — never a hard-coded untested
-outcome presented as verified. Per-host limits that the measurement itself exposed (for
-example a stop-hook continuation not observable in CLI run mode) are recorded as
-limitations, not smoothed over.
+negative behavior; every host that stays unmeasured carries an honest `unavailable`-class
+row with its per-host limit stated — never a hard-coded untested outcome presented as
+verified; no host-wide or machine-wide guarantee is claimed from any number of measured
+hosts. Per-host limits that the measurement itself exposed (for example a stop-hook
+continuation not observable in CLI run mode) are recorded as limitations, not smoothed
+over.
 
 **Integration status.** The shipped evidence is `docs/F3-INTEGRATION.md` in this
 repository, backed by two recorded live probes (the same-machine host-ABI
@@ -302,9 +318,11 @@ in-scope edit and one blocked out-of-scope edit, the deny coming from the plugin
 `execute.before` hook and not the model; the 2.5.1 stop route uses
 `session.hook("experimental.idle")`. The legacy `session.idle` event is not emitted by
 2.5.1 and `shell.env` injection does not exist on 2.5.1 — both recorded as limits, not
-smoothed over. ZCode 0.18.4 (Desktop 4.2.0) is schema-conformant for packaging but
-carries no live hook run (headless mode is blocked by model selection; Desktop needs a
-display), and that remains the packaging claim for ZCode. Separately, after this spec section was
+smoothed over. ZCode 0.18.4 (Desktop 4.2.0) is schema-conformant for packaging; on the
+current actual machine the recorded ZCode evidence is a `SessionStart`-class
+receipt only, and `PreToolUse`/`Stop` enforcement stays unmeasured (no
+selectable live headless model; Desktop needs a display), so the packaging
+claim for ZCode stays unverified. Separately, after this spec section was
 drafted, two further measured host runs were recorded and are reflected in the shipped
 docs: Gemini CLI 0.47.0 (live-verified `BeforeTool` allow/deny and `AfterAgent` stop
 deny/retry with repeated stop on a packed, linked extension in a fresh private HOME)
@@ -355,11 +373,54 @@ such as ZCode).
 These limits are also why `unavailable` exists: an unmeasured cell stays
 visible with its reason instead of being silently upgraded.
 
+## F1–F12 crosswalk (authoritative)
+
+One row per accepted vector: the unit that owns the frozen contract, the
+implementation and acceptance that back it, and the current evidence boundary.
+"Spec" means this file unless another file is named. The draft's unit numbers
+(`docs/drafts/phase-12-13.md`) are original-draft ordering, not this file's
+numbering.
+
+| Vector | Frozen contract (unit) | Implementation | Acceptance / evidence boundary |
+|---|---|---|---|
+| F1 explicit rootless-OCI isolation backend | P12.U4 (spec) | `scripts/lib/isolation.py` (`LCB_ISOLATION_BACKEND`/`LCB_ISOLATION_IMAGE`, `--pull=never`), `docs/operations/isolation-backend.md` | `tests/unit/test_isolation_backend.py` (deterministic, contract double), `tests/oci_isolation_live_check.py` (live, CI-only), `tests/acceptance/phase12/test_u4_oci_isolation_backend.py`. bwrap stays the default; no host-matrix cell moves. |
+| F2 shard graph, bounded reads, opt-in polyglot | P12.U3 (spec) | `scripts/lib/review.py` (`snapshot_map`, `--shard`/`--shard-size`, typed `invalid_shard`/`invalid_shard_size`), `scripts/lib/polyglot_graph.py` (Go/Rust/Java/SQL edges, opt-in `--polyglot`) | `tests/unit/test_review_shards.py`, `tests/unit/test_review_polyglot.py`, `tests/acceptance/phase12/test_u3_shard_graph_budget.py` (GIT_TRACE external observer). Selected-shard read bound also measured on a frozen 500/5001-file oracle repository outside this repository (P12.U3 Evidence). Default unsharded review is unchanged. |
+| F3 host-specific evidence | P12.U6 (spec) | `docs/F3-INTEGRATION.md`, `SUPPORT.md` rows, adapters | `tests/acceptance/phase12/test_u6_host_evidence_callbacks.py`. Measured: OpenCode 2.5.1, Gemini CLI 0.47.0, Codex CLI 0.176.0-alpha.10 (single local qualification runs each). Still unavailable-class: ZCode (0.18.4, Desktop 4.2.0 — on the current actual machine only a `SessionStart`-class receipt; `PreToolUse`/`Stop` enforcement unmeasured, no selectable live headless model) and every other unmeasured host/callback, each with its per-host limit stated; packaging stays `verification_status: "unverified"`. |
+| F4 bounded ordinary guard decisions | P12.U5 (spec, F4 part) | `scripts/lib/shell_guard.py` bounds, `scripts/lib/guard.py` | `tests/unit/test_shell_guard_bounds.py`, `tests/acceptance/phase12/test_u5_trusted_guard_decisions.py`. Delivered: refusing unsupported constructs instead of partial evaluation, and protected-policy option interpretation at the grammar layer: the pretool guard now classifies the protected hook-policy options by token name, independent of attached values, through the value-carrying global options and the `git config` key position, with the two token kinds matched as Git matches them: option names by a conservative prefix rule at the option position (any spelling that could resolve to the protected option is refused), configuration keys by the exact case-insensitive key portion before `=` (prefixes and differently dashed keys are distinct keys, and values are never parsed as keys), while option tokens stay distinct from operands and benign configuration, double-dash termination (option recognition only, per the documented `git config -h` grammar: verb-by-position, one-operand valued options, read verbs exempt) and read-only lookups keep working, and the historical refusal messages stay unchanged (regressions in `tests/unit/test_shell_guard_bounds.py`, token-classification only). The three 2026-12-09 audit properties map by owner: repository tree/receipt hash handling of a once-committed `.lcb/` belongs to P11.U1 (fixed by `8476f1d`, `tests/unit/test_git_ops.py::test_compute_tree_hash_with_gitignored_lcb`), the fixed effective verification command belongs to F9 (P0.U9 / phase-11 section 3; `scope_widening_blocked` blocks any change including null→set — an arbitrary owner-approved verification command was already a D1 limit, which F9's fixed-command contract addresses but does not make unrestricted command choice safe), and protected Git option interpretation belongs here (F4). Closed with the 2026-12-13 change: destination-directory resolution for the copy-family verbs goes through one centralized resolver (option position only, detached and attached values, `--` ends option recognition) whose basename children become write targets checked by the ordinary write path; git path-restoration verbs contribute only their explicit path operands by the documented grammar; and destructive traversal under an active lock fails closed when a selected start point conservatively covers a locked test path, with non-literal start points refused. The closed spellings are those recorded in `docs/FOLLOWUPS.md` and are not reprinted here. Regressions are offline token-classification tests in `tests/unit/test_shell_guard_bounds.py` (inert operands, no executed commands). No blanket hardening claim is made. By owner decision, subject-controlled interpreter and filesystem activity and other unrestricted same-account operations are a documented boundary beyond this bounded argv policy, enforced by OS isolation and immutable-tree-based verification where available; stating that limit does not make it a bypass instruction. |
+| F5 frontmatter YAML-subset table | P12.U1 (spec) | `docs/frontmatter-yaml-subset.md`, `scripts/lib/pack_validate.py` | `tests/acceptance/phase12/test_u1_frontmatter_boundaries.py`; PyYAML 6.0.3 is a test-time oracle only. Closed at `8fc5362`; no open follow-up is recorded for it in `docs/FOLLOWUPS.md`. |
+| F6 deployment qualification | P12.U8 (spec) | `scripts/lib/deploy_qualify.py`, `docs/deploy-qualification.md` | `tests/unit/test_deploy_qualify.py` (deterministic), `tests/acceptance/phase12/test_u8_deploy_qualification.py`, and live three-zone CI: the checked-out workflow `.github/workflows/ci.yml` runs `tests/deploy_identity_live_check.py` on a disposable three-identity fixture (qualified three-UID receipt, same-account overlay `unisolated`, wrong committed digest `incomplete`) — real GitHub run [49025206869](https://github.com/zen-jedi/skills/actions/runs/49025206869) green on `35ee284` (three roles observed in that run's fixture and receipts; the older head's independently inspected report is `/inputs/REPORT.md`). The local single-account workstation measures honestly (`unisolated`/`incomplete`) because its one account cannot express the distinct-UID topology — that is the local limit, not the capability's. Persistent multi-account deployment provisioning stays the operator's prerequisite, never repository-delivered. |
+| F7 trusted operator project root | P12.U5 (spec, F7 part) | `scripts/lib/guard.py` (`--project-root`, authoritative project directory) | Same acceptance as the P12.U5 row (`tests/acceptance/phase12/test_u5_trusted_guard_decisions.py`). |
+| F8 mandatory committed policy (enrollment) | P12.U5 (spec, F8 part) | `scripts/lib/guard.py` (`--require-policy`), `scripts/lib/policy.py` | `tests/unit/test_require_policy_enrollment.py` plus the P12.U5 acceptance file. Without the flag the legacy default is byte-identical (D1 honored). |
+| F9 fixed effective verification command | `docs/specs/phase-0.md` P0.U9 and `docs/specs/phase-11.md` section 3 (not a Phase 12 unit) | `scripts/lib/triage.py::_loosened_fields` — any change, including null to set, is `scope_widening_blocked`; recovery is `scope release` plus a new triage | Pinned by `tests/unit/test_scope_fields.py`. |
+| F10 typed evidence | `docs/specs/phase-11.md` P11.U3 (not a Phase 12 unit) | `scripts/lib/prove_test.py` — a failed base call with no readable exception metadata fails closed (`base_test_error`) | Same P11.U3 acceptance; accepted residues are named in `docs/FOLLOWUPS.md`. |
+| F11 conformance `record`/`show`/`preregister`/`adjudicate` | P12.U2 (spec) plus all of `docs/specs/phase-13.md` | `scripts/lib/conformance.py` (registered through the existing loop in `scripts/lib/review.py`), `schemas/conformance_record.schema.json`, `schemas/adjudication.schema.json` | `tests/acceptance/phase12/test_u2_conformance_record_show.py`, `tests/acceptance/phase13/test_u1_preregister_and_adjudicate.py`. The mechanism is delivered; qualifying every shipped conformance cell is not claimed (see "Explicitly not delivered"). |
+| F12 versioned profile specs (2.0 frozen, 2.1 additive) | P12.U7 (spec) | `schemas/project_spec.schema.json`, `schemas/project_spec-v2.1.schema.json`, `profiles/python-library-v1/`, `profiles/browser-static-v1/` (real `observer.py`/`driver.py` on disk) | `tests/acceptance/phase12/test_u7_spec_version_contracts.py` and the owner workflow `tests/acceptance/phase12/test_u7_spec_versions.py` (packed install, signed approval, bwrap-gated). The stock-browser node of `browser-static-v1` additionally passed live in CI with positive and negative packed controls at real GitHub run [49024935404](https://github.com/zen-jedi/skills/actions/runs/49024935404) on `0a92659`; locally the prerequisite (a real browser engine) is sometimes absent, where the profile refuses honestly (`engine_unavailable`) rather than skipping. |
+
 ## Pending
 
-All other Phase 12 vectors (`P12.U2`–`P12.U13` of the draft: host matrix,
-profile versioning, new profiles, backend broker, shell hardening, host
-project binding, enrolled policy, fixed verification command, typed evidence,
-polyglot sharding) and the related tech-debt rows stay pending in
-`docs/drafts/phase-12-13.md` until separately frozen. Preregistration and
-adjudication are frozen in `docs/specs/phase-13.md`.
+Only the following stay pending; nothing else is silently redefined:
+
+- **Host-matrix conformance cells.** No cell moves out of its current state;
+  `scripts/lib/pack.py` `_UNVERIFIED_TARGETS` and `SUPPORT.md` stay the
+  default. Recording and qualifying cells is possible via F11; the
+  measurements themselves are not delivered.
+- **F4 named-bypass closure** (draft `P12.U7`): closed. The hook-policy option spellings,
+  the destination-directory spellings, and the protected-path-restoration and destructive-
+  traversal-under-lock spellings each have their closed item in `scripts/lib/shell_guard.py`
+  (see the crosswalk row); `docs/FOLLOWUPS.md` carries the closure lines.
+- **F6 persistent multi-account deployment**: the three-identity
+  `qualified` topology is live-measured on the disposable CI fixture
+  (run 49025206869); provisioning it on a persistent host stays an operator
+  prerequisite (the single-account local workstation cannot express it).
+- **F3 remaining unmeasured hosts/callbacks**: stay honest unavailable-class
+  rows with per-host limits (ZCode `PreToolUse`/`Stop` enforcement on the
+  current machine among them).
+- **F12 browser profile in non-CI environments**: the live browser evidence
+  is the CI cell above; where the local engine prerequisite is absent the
+  profile refuses honestly, and no local green is claimed for it.
+- **R1–R4 roadmap thresholds** (draft `P13.U3`): proposal only in
+  `docs/autonomy-roadmap.ru.md`; each becomes a preregistered scoped gate or
+  is not adopted. No global criterion is claimed.
+- **Related tech-debt rows** stay tracked in `docs/FOLLOWUPS.md`.
+
+Preregistration and adjudication are frozen in `docs/specs/phase-13.md`.
