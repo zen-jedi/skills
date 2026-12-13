@@ -17,6 +17,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from .ci_guard import _module_disables_collection  # the CI rule for a base copy that disables collection
 from .git_ops import EXIT_CLI_ERROR, EXIT_POLICY_FAIL, LcbError, head_sha, is_test_path, run_git
 from .junit import (
     PYTEST_COLLECT_DEFAULTS,
@@ -160,8 +161,11 @@ def locked_files(root: Path, scope: dict[str, Any]) -> list[str]:
     union only adds, so a module the root config at `locked_tests_base_ref` collects stays required whatever
     config is committed later and wherever a re-triage moves `base_ref`; that no longer holds once `scope
     lock-tests` moves `locked_tests_base_ref` past the config change, and a subdirectory config is not read
-    (docs/FOLLOWUPS.md). `__init__.py`, `conftest.py`, helpers and data under a `tests/**` lock are not
-    required. A non-`.py` file is required by name only (`is_locked_non_python_test`); its directories neither
+    (docs/FOLLOWUPS.md). A `.py` module whose copy at `locked_tests_base_ref` (else `base_ref`; never the
+    working tree) sets module-level `__test__ = False` is not required either — pytest collects nothing from
+    it, exactly the case CI skips via `ci_guard._module_disables_collection`; a base copy that cannot be read
+    or parsed keeps the file required (fail closed). `__init__.py`, `conftest.py`, helpers and data under a
+    `tests/**` lock are not required. A non-`.py` file is required by name only (`is_locked_non_python_test`); its directories neither
     add nor remove. No pytest run executes it, so it still refuses (only `verification_cmd` covers it). Raises
     `PytestConfigError` when either base's configuration cannot be read, or when a configured
     `locked_tests_base_ref` no longer resolves to a commit (the caller refuses: fail-closed, never a silent
@@ -177,8 +181,11 @@ def locked_files(root: Path, scope: dict[str, Any]) -> list[str]:
     base = scope.get("base_ref")
     unborn = base == "HEAD" or head_sha(root) is None
     python_files = PYTEST_COLLECT_DEFAULTS["python_files"]
+    base_sha = ""
+    pinned_sha = ""
     if not unborn:
-        python_files += base_pytest_patterns(root, str(base))["python_files"]
+        base_sha = str(base)
+        python_files += base_pytest_patterns(root, base_sha)["python_files"]
     pinned = scope.get("locked_tests_base_ref")
     if pinned and pinned != base:
         resolved = run_git(root, ["rev-parse", "--verify", "--quiet", f"{pinned}^{{commit}}"])
@@ -191,13 +198,32 @@ def locked_files(root: Path, scope: dict[str, Any]) -> list[str]:
             raise PytestConfigError(
                 f"locked_tests_base_ref {pinned!r} does not resolve to a commit in this repository"
             )
+    # The bases a locked module's own copy is read from: the pinned base first (it decides the lock's
+    # coverage), else the scope's base_ref; never the working tree, which the change under review edits.
+    blob_bases = [sha for sha in (pinned_sha, base_sha) if sha]
 
     def is_test(rel: str) -> bool:
         if not rel.endswith(".py"):
             return is_locked_non_python_test(rel, named)
         if rel in named and PurePosixPath(rel).name not in ("conftest.py", "__init__.py"):
-            return True
-        return pytest_file_matches(root.resolve() / rel, python_files)
+            return not _base_disables_collection(rel)
+        return not _base_disables_collection(rel) and pytest_file_matches(
+            root.resolve() / rel, python_files
+        )
+
+    def _base_disables_collection(rel: str) -> bool:
+        """True when the module's base copy sets module-level `__test__ = False` (CI's own rule).
+
+        pytest then collects nothing from it, so it can never appear in `executed_test_files`; requiring it
+        would block every change until a human edits the scope. Only the base blob is read: a blob that
+        cannot be read or parsed keeps the file required (fail closed), and a helper-only module without
+        `__test__ = False` stays required, exactly as CI keeps it.
+        """
+        for sha in blob_bases:
+            blob = run_git(root, ["cat-file", "blob", f"{sha}:{rel}"])
+            if blob.returncode == 0:
+                return _module_disables_collection(blob.stdout)
+        return False
 
     listed = run_git(root, ["-c", "core.quotePath=false", "ls-files", "-z"], check=True).stdout.split("\0")
     return sorted(
