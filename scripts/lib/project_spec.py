@@ -21,6 +21,7 @@ from .git_ops import (
     require_files_ref_storage,
     run_git,
     system_binary,
+    without_crash_hook,
 )
 from .policy import read_policy_at
 from .sandbox import require_safe_git_config
@@ -184,7 +185,7 @@ def dedicated_keys(policy, repo):
         binary = system_binary("ssh-add")
         try:
             result = subprocess.run([binary, "-L"], text=True, capture_output=True, timeout=5,
-                                    env=dict(os.environ, LC_ALL="C")) if binary else None
+                                    env=without_crash_hook(dict(os.environ, LC_ALL="C"))) if binary else None
         except (OSError, subprocess.SubprocessError) as exc:
             raise approval_error("Cannot inspect the inherited SSH agent") from exc
         if result is None or (result.returncode and "no identities" not in result.stdout + result.stderr):
@@ -221,7 +222,7 @@ def dedicated_keys(policy, repo):
                     raise approval_error("Cannot inspect the configured signing key")
                 try:
                     result = subprocess.run([binary, "-lf", str(path), "-E", "sha256"], capture_output=True,
-                                            text=True, timeout=5)
+                                            text=True, timeout=5, env=without_crash_hook(dict(os.environ)))
                 except (OSError, subprocess.SubprocessError) as exc:
                     raise approval_error("Cannot inspect the configured signing key") from exc
                 if result.returncode != 0:

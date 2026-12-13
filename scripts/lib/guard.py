@@ -688,6 +688,7 @@ def run_verification(
     policy = read_policy_at(root, ref)
     require_verify_command(cmd_list, policy, ref)
     run_env = without_crash_hook(without_graft_env(os.environ.copy()))
+    run_env.pop("GIT_NO_REPLACE_OBJECTS", None)  # lcb sets it for its own git calls; the command's env stays the caller's
     if reply is not None:
         run_env.pop("OPENCODE_SERVER_PASSWORD", None)
     env_removed: list[str] = []

@@ -20,8 +20,11 @@ from .git_ops import (
     GIT_SAFETY_ARGS,
     LcbError,
     bin_search_path,
+    check_commondir,
+    git_dirs,
     run_git,
     system_binary,
+    without_crash_hook,
 )
 from .triage import _normalize_rel
 
@@ -209,7 +212,13 @@ def _verify_signature(root: Path, sha: str, approvers: list[str], tag: str, expe
     lines = [line.strip() for line in approvers if line.strip() and "\n" not in line and "\r" not in line]
     if not lines:
         raise _invalid(tag, "the policy lists no approvers", expected_id)
-    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_DROP and not k.startswith("GIT_CONFIG_")}
+    env = without_crash_hook(
+        {k: v for k, v in os.environ.items() if k not in _GIT_ENV_DROP and not k.startswith("GIT_CONFIG_")}
+    )
+    dirs = git_dirs(root)  # the same repository lcb's own git calls use; git's own discovery never runs
+    if dirs is not None:
+        check_commondir(dirs[1], dirs[2])
+        env.update(GIT_WORK_TREE=str(dirs[0]), GIT_DIR=str(dirs[1]), GIT_COMMON_DIR=str(dirs[2]))
     env["GIT_NO_LAZY_FETCH"] = "1"
     env.update(GIT_GRAFT_ENV)
     with tempfile.TemporaryDirectory(prefix="lcb-approvers-") as tmp:
