@@ -685,9 +685,11 @@ def test_antigravity_relative_lcb_root_denies_without_running_it(tmp_path: Path)
     assert "LCB_ROOT is set but is not an absolute path" in out["reason"], out
 
 
-def test_antigravity_metacharacters_in_lcb_root_are_not_evaluated(tmp_path: Path) -> None:
-    """Shell metacharacters in `LCB_ROOT` are parameter-expanded inside double quotes only, never evaluated:
-    the hook denies (no such absolute path) and nothing the value names runs."""
+def test_antigravity_non_absolute_lcb_root_with_metacharacters_denies_without_running_it(
+    tmp_path: Path,
+) -> None:
+    """A NON-absolute `LCB_ROOT` holding shell metacharacters is rejected by the `case ... in /*)` guard
+    before any path is tried: the hook denies and the substitution is never evaluated."""
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     probe = tmp_path / "ran"
@@ -698,6 +700,31 @@ def test_antigravity_metacharacters_in_lcb_root_are_not_evaluated(tmp_path: Path
     assert rc == 0 and out["decision"] == "deny", out
     assert not probe.exists(), "the metacharacter value was evaluated"
     assert "LCB_ROOT is set but is not an absolute path" in out["reason"], out
+
+
+def test_antigravity_absolute_lcb_root_with_metacharacters_runs_the_literal_path(tmp_path: Path) -> None:
+    """An ABSOLUTE `LCB_ROOT` whose value contains shell metacharacters is used as a literal path: the hook's
+    `[ -f "$LCB_ROOT/scripts/lcb.py" ]` check and the `python3 "$LCB_ROOT/scripts/lcb.py"` call see the
+    literal directory (created here under that exact name), the `$(...)` substitution is never evaluated
+    (`$(touch pwned)` would create a file in the workspace), and the stub records the literal path it ran
+    with. The payload has no `/`, so the metacharacter text is a single directory component."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    marker = tmp_path / "stub_argv0"
+    literal = tmp_path / "$(touch pwned)"
+    stub = literal / "scripts" / "lcb.py"
+    (literal / "scripts").mkdir(parents=True)
+    stub_lines = [
+        "import json, sys",
+        f"with open({str(marker)!r}, 'w', encoding='utf-8') as f:",
+        "    f.write(sys.argv[0])",
+        "print(json.dumps({'decision': 'allow'}))",
+    ]
+    stub.write_text("\n".join(stub_lines) + "\n", encoding="utf-8")
+    rc, out = _run_ag_hook(_ag_hook_command("PreToolUse"), workspace, tmp_path / "home", LCB_ROOT=str(literal))
+    assert rc == 0 and out["decision"] == "allow", out
+    assert not (workspace / "pwned").exists(), "the metacharacter value was evaluated"
+    assert marker.read_text(encoding="utf-8") == str(stub), marker.read_text(encoding="utf-8")
 
 
 def test_antigravity_empty_stdout_from_lcb_gives_deny_and_continue_naming_lcb_root(tmp_path: Path) -> None:
