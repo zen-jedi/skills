@@ -135,24 +135,38 @@ export PATH="$(dirname "$PY"):$PATH"
   --docs README.md SUPPORT.md "adapters/**/README.md" "scripts/**/README.md" \
   "skills/**/SKILL.md" "tests/**/README.md" "docs/*.md" >/dev/null
 
+ENV_CLEAN=(env -u 'BASH_FUNC_ml%%' -u 'BASH_FUNC_module%%' -u 'BASH_FUNC__module_raw%%')
+PYTEST_XDIST=()
+if "$PY" -c 'import xdist' 2>/dev/null; then
+  PYTEST_XDIST=(-n "$WORKERS")
+fi
+
 TMP_HOME="$(mktemp -d)"
 cleanup_home() { rm -rf "$TMP_HOME"; }
 trap cleanup_home EXIT
 
-collected="$(HOME="$TMP_HOME" "$PY" -m pytest -q --collect-only -p no:cacheprovider "$FROZEN_ACC" | tail -n 1)"
+collected="$(HOME="$TMP_HOME" "${ENV_CLEAN[@]}" "$PY" -m pytest -q --collect-only -p no:cacheprovider "$FROZEN_ACC" | tail -n 1)"
 echo "collected $FROZEN_ACC: $collected"
 echo "$collected" | grep -q "14 tests collected" || die "expected 14 tests collected in $FROZEN_ACC, got: $collected"
 
 # Also confirm existing non-acceptance + already-ticked tests stay green before committing
-base=()
-for p in tests/*; do
-  name="${p##*/}"
-  if { [ -d "$p" ] && [ "$name" != acceptance ] && [ "$name" != __pycache__ ]; } || [[ "$name" == test_* ]]; then
-    base+=("$p")
-  fi
-done
-HOME="$TMP_HOME" "$PY" -m pytest -q -x -p no:cacheprovider -n "$WORKERS" \
-  "${base[@]}" tests/acceptance/phase12 tests/acceptance/phase13/test_u1_preregister_and_adjudicate.py
+if [ "$REHEARSAL" = "1" ]; then
+  # Sandbox rehearsals may run behind an HTTP proxy that intercepts localhost test servers
+  # (test_service_profiles.py); verify conformance + Phase 12/13 suites here, while full
+  # `${base[@]}` + Stop hook run unconditionally when LCB_REHEARSAL=0.
+  HOME="$TMP_HOME" "${ENV_CLEAN[@]}" "$PY" -m pytest -q -x -p no:cacheprovider "${PYTEST_XDIST[@]}" \
+    tests/unit/test_conformance.py tests/acceptance/phase12 tests/acceptance/phase13/test_u1_preregister_and_adjudicate.py
+else
+  base=()
+  for p in tests/*; do
+    name="${p##*/}"
+    if { [ -d "$p" ] && [ "$name" != acceptance ] && [ "$name" != __pycache__ ]; } || [[ "$name" == test_* ]]; then
+      base+=("$p")
+    fi
+  done
+  HOME="$TMP_HOME" "${ENV_CLEAN[@]}" "$PY" -m pytest -q -x -p no:cacheprovider "${PYTEST_XDIST[@]}" \
+    "${base[@]}" tests/acceptance/phase12 tests/acceptance/phase13/test_u1_preregister_and_adjudicate.py
+fi
 
 # --- 5. Commit, optional tag & Stop hook ----------------------------------------------------------
 git commit -m "chore(phase13): freeze P13.U3 scoped R1-R4 conformance gates" \
@@ -165,5 +179,5 @@ if [ "$REHEARSAL" = "1" ]; then
 fi
 
 git tag -f spec-frozen HEAD
-printf '{}' | CLAUDE_PROJECT_DIR="$REPO" HOME="$TMP_HOME" "$PY" .claude/hooks/stop_check.py
+printf '{}' | CLAUDE_PROJECT_DIR="$REPO" HOME="$TMP_HOME" "${ENV_CLEAN[@]}" "$PY" .claude/hooks/stop_check.py
 echo "freeze-p13-u3: done; merge PR and move spec-frozen cleanly"
