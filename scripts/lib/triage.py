@@ -1514,8 +1514,14 @@ RELEASABLE_LANES = frozenset({"direct", "plan", "wave"})
 _GLOB_CHARS = "*?["
 
 
-def _lane_guidance(lane: str, *, verification_cmd: str | None, root: Path | None = None) -> tuple[bool, list[str]]:
-    """Return `(plan_required, next_steps)` defining the operational contract for `lane`."""
+def _lane_guidance(
+    lane: str, *, verification_cmd: str | None, root: Path | None = None, stopped_off_head: bool = False
+) -> tuple[bool, list[str]]:
+    """Return `(plan_required, next_steps)` defining the operational contract for `lane`.
+
+    `stopped_off_head` marks a `stop_for_human` scope whose base_ref is a commit other than HEAD: no triage
+    approval can lift it (the request id binds that base_ref), so the last step says so (U6).
+    """
     from .sandbox import name_lcb_commands, set_hint_root  # local import: sandbox imports this module
 
     if root is not None:
@@ -1544,9 +1550,18 @@ def _lane_guidance(lane: str, *, verification_cmd: str | None, root: Path | None
         steps = [
             "Do not edit any files (.lcb/scope.json allowed_paths is empty).",
             "Report the triggered stop criteria and approval_request.message for human signing (`lcb-approve <id>`).",
-            "Re-run `lcb.py triage --approval <tag>` to lift the stop or `lcb.py scope release --approval <tag>` "
-            "on a clean tree.",
         ]
+        if stopped_off_head:
+            steps.append(
+                "This stop is based on a commit other than HEAD, so `lcb.py triage --approval <tag>` cannot lift "
+                "it; the human releases it with `lcb.py scope release --approval <tag>` on a clean tree and signs "
+                "a fresh request at HEAD."
+            )
+        else:
+            steps.append(
+                "Re-run `lcb.py triage --approval <tag>` to lift the stop or `lcb.py scope release --approval "
+                "<tag>` on a clean tree."
+            )
         return False, [name_lcb_commands(step) for step in steps]
     steps = [
         "Edit directly within .lcb/scope.json (allowed_paths).",
@@ -1940,17 +1955,19 @@ def _require_current_request(
     """
     from .approval import scope_request_id  # local import: approval imports this module
 
+    current = head_sha(root)
+    stopped_base = stopped_scope.get("base_ref") if stopped_scope is not None else None
+    stopped_off_head = isinstance(stopped_base, str) and stopped_base not in ("", "HEAD", current)
     why = None
-    if scope_base_ref != head_sha(root):
-        stopped_base = stopped_scope.get("base_ref") if stopped_scope is not None else None
-        if isinstance(stopped_base, str) and stopped_base not in ("", "HEAD", head_sha(root)):
-            # A stop based on a commit other than HEAD: no triage approval can lift it (U6), so say how the
-            # human frees it instead of the "omit --base-ref" hint, which would then fail the check below.
-            why = ("the stopped scope is based on a commit other than the current HEAD, so no triage approval "
-                   "can lift it; the human releases it with `scope release --approval <tag>` and signs a fresh "
-                   "request at HEAD")
-        else:
-            why = "an approval applies only to a triage based on the current HEAD (omit --base-ref)"
+    if stopped_off_head:
+        # The stopped scope is based on a commit other than HEAD: the request id binds that base_ref, so no
+        # triage approval can lift it whatever --base-ref this call passes (repeating the base fails the HEAD
+        # check; omitting it fails the request check below). Only `scope release --approval` frees it (U6).
+        why = ("the stopped scope is based on a commit other than the current HEAD, so no triage approval "
+               "can lift it; the human releases it with `scope release --approval <tag>` and signs a fresh "
+               "request at HEAD")
+    elif scope_base_ref != current:
+        why = "an approval applies only to a triage based on the current HEAD (omit --base-ref)"
     elif stopped_scope is not None and scope_request_id(stopped_scope) != request_id:
         why = ("it is not for the stopped scope's request; run `triage --targets <targets>` with the targets the "
                "stop recorded, under the same stop criteria")
@@ -2129,7 +2146,13 @@ def _handle_triage(args: argparse.Namespace) -> int:
         lane = "plan"
     else:
         lane = "direct"
-    plan_required, next_steps = _lane_guidance(lane, verification_cmd=verification_cmd, root=root)
+    # A stop based on a commit other than HEAD (an explicit `--base-ref X`, or "HEAD" only while HEAD is
+    # unborn): no triage approval can lift it, so its last step says so.
+    plan_required, next_steps = _lane_guidance(
+        lane, verification_cmd=verification_cmd, root=root,
+        stopped_off_head=lane == "stop_for_human" and scope_base_ref not in ("HEAD",)
+        and scope_base_ref != current_head,
+    )
     if door_kind == "one_way":
         next_steps.append(
             "One-way door (public seam or migration): change it in three releasable steps, Expand (add the new "

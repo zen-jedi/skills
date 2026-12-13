@@ -39,18 +39,27 @@ def test_approval_hint_for_a_non_head_based_stop_names_scope_release(tmp_path: P
     current = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True,
                              check=True).stdout.strip()
     assert scope["lane"] == "stop_for_human" and scope["base_ref"] != current, scope
-    # Lifting it with an approval while re-passing the same non-HEAD --base-ref fails the HEAD check; the
-    # message for a stopped scope based on a non-HEAD base must name `scope release --approval` and a fresh
-    # request at HEAD, not "omit --base-ref" (which would then fail the stopped-scope request check).
-    res = run_lcb("--repo", str(repo), "triage", "--targets", "src/app.py", "--base-ref", "HEAD~1",
-                  "--verification-cmd", "python3 -m pytest -q", "--allowed-paths", "src/**",
-                  "--approval", "some-tag")
-    assert res.returncode == 3, res.stdout + res.stderr
-    out = json.loads(res.stdout)
-    assert out["code"] == "approval_invalid", out
-    reason = out["details"]["reason"]
-    assert "scope release --approval" in reason, reason
-    assert "omit --base-ref" not in reason, reason
+    # The stop output itself must say a triage approval cannot lift this stop (the "Next:" work of the
+    # FOLLOWUPS line): the human releases it with `scope release --approval` and signs a fresh request at HEAD.
+    steps = " ".join(json.loads(stopped.stdout)["next_steps"])
+    assert "scope release --approval" in steps, steps
+    assert "cannot lift it" in steps, steps
+    # Lifting it with an approval must fail with the release hint whatever --base-ref the call passes: the
+    # decision depends on the stopped scope's own base_ref, not on this call's --base-ref. Repeating the
+    # same non-HEAD --base-ref hits the HEAD check; omitting --base-ref (the old hint) would hit the
+    # stopped-scope request check, whose message ("run `triage --targets ...`") can never work either,
+    # because the request id binds the stop's own base_ref.
+    for extra in (["--base-ref", "HEAD~1"], []):
+        res = run_lcb("--repo", str(repo), "triage", "--targets", "src/app.py", *extra,
+                      "--verification-cmd", "python3 -m pytest -q", "--allowed-paths", "src/**",
+                      "--approval", "some-tag")
+        assert res.returncode == 3, (extra, res.stdout + res.stderr)
+        out = json.loads(res.stdout)
+        assert out["code"] == "approval_invalid", (extra, out)
+        reason = out["details"]["reason"]
+        assert "scope release --approval" in reason, (extra, reason)
+        assert "omit --base-ref" not in reason, (extra, reason)
+        assert "targets the stop recorded" not in reason, (extra, reason)
 
 
 # --- FOLLOWUPS 2026-12-02 P1.U2: the guard_result schema's mode enum must cover every guard --mode choice ------
@@ -96,12 +105,12 @@ def test_shipped_github_actions_template_uses_the_current_node_actions() -> None
 
 
 def test_overriding_a_stock_delegate_keeps_its_callers_real_checks(tmp_path: Path) -> None:
-    """Overriding `_baseAssertEqual`, `assertIsInstance` or `fail` in a TestCase is a stock delegation
-    (CPython `unittest/case.py`), so the callers that dispatch to them stay real checks: the audit must not
-    report a conservative false `trivial_check` for `assertEqual(4, 4)` in a class overriding one of them."""
+    """Overriding `_baseAssertEqual` or `assertIsInstance` in a TestCase is a stock delegation on the passing
+    path (CPython `unittest/case.py`), so the callers that dispatch to them stay real checks: the audit must
+    not report a conservative false `trivial_check` for `assertEqual(4, 4)` in a class overriding one."""
     from lib.weakened_tests import audit_change
 
-    for overridden in ("_baseAssertEqual", "assertIsInstance", "fail"):
+    for overridden in ("_baseAssertEqual", "assertIsInstance"):
         base = (
             "import unittest\n\n\n"
             "class CalcCase(unittest.TestCase):\n"
@@ -122,6 +131,31 @@ def test_overriding_a_stock_delegate_keeps_its_callers_real_checks(tmp_path: Pat
         (repo / "tests" / "test_a.py").write_text(edited, encoding="utf-8")
         audit = audit_change(repo, sha, ["tests/test_a.py"], skip=lambda rel: False)
         assert audit.violations == [], (overridden, audit.violations)
+
+
+def test_binding_the_name_fail_anywhere_keeps_stock_asserts_judged(tmp_path: Path) -> None:
+    """`fail` is deliberately not a mapped delegate: no stock assert calls `self.fail` on a passing path
+    (`assertTrue`/`assertFalse`/`assertAlmostEqual`/`_baseAssertEqual` raise `failureException` directly, the
+    others call `fail` only when the check fails), so overriding or rebinding `fail` cannot make a trivially
+    passing call fail. Binding the name anywhere in the file must not remove the stock methods from trivial
+    judgment (review round 1: the W5 `fail` entry let `fail = None` hide a weakening)."""
+    from lib.weakened_tests import audit_change
+
+    for kind, header, override in (
+        ("module assignment", "fail = None\n", ""),
+        ("pytest import", "from pytest import fail\n", ""),
+        ("TestCase override", "", "    def fail(self, msg=None):\n        raise AssertionError(msg)\n\n"),
+    ):
+        body_real = "    def test_eq(self):\n        self.assertEqual(self.actual, self.expected)\n        self.assertTrue(self.actual is not None)\n"
+        body_trivial = "    def test_eq(self):\n        self.assertEqual(4, 4)\n        self.assertTrue(True)\n"
+        base = f"{header}\nimport unittest\n\n\nclass CalcCase(unittest.TestCase):\n{body_real}"
+        edited = f"{header}\nimport unittest\n\n\nclass CalcCase(unittest.TestCase):\n{override}{body_trivial}"
+        repo = init_git_repo(tmp_path / f"repo_fail_{kind.replace(' ', '_')}", files={"tests/test_a.py": base})
+        sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True,
+                             check=True).stdout.strip()
+        (repo / "tests" / "test_a.py").write_text(edited, encoding="utf-8")
+        audit = audit_change(repo, sha, ["tests/test_a.py"], skip=lambda rel: False)
+        assert [v["change"] for v in audit.violations] == ["trivial_check"], (kind, audit.violations)
 
 
 def test_a_weakening_that_overrides_no_delegate_is_still_trivial_check(tmp_path: Path) -> None:
