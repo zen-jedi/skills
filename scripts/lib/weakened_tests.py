@@ -185,6 +185,18 @@ _DELEGATE_CALLERS: dict[str, tuple[str, ...]] = {
     "assertSetEqual": ("assertEqual", "assertEquals"),
     "assertDictEqual": ("assertEqual", "assertEquals"),
     "assertMultiLineEqual": ("assertEqual", "assertEquals"),
+    # `assertEqual`/`assertEquals` fall back to `_baseAssertEqual` for a type without its own equality
+    # function, and `assertMultiLineEqual` calls it directly on long strings.
+    "_baseAssertEqual": ("assertEqual", "assertEquals", "assertMultiLineEqual"),
+    # `assertDictEqual`/`assertMultiLineEqual` type-check their arguments with `assertIsInstance`, and
+    # `assertSequenceEqual` checks a `seq_type` argument with `isinstance` only (never a stock method).
+    "assertIsInstance": ("assertDictEqual", "assertMultiLineEqual", "assertEqual", "assertEquals"),
+    # Every stock assert that reports a failure ends in `fail`.
+    "fail": (
+        "assertTrue", "assert_", "assertFalse", "assertEqual", "assertEquals", "assertAlmostEqual",
+        "assertAlmostEquals", "assertCountEqual", "assertSequenceEqual", "assertListEqual", "assertTupleEqual",
+        "assertSetEqual", "assertDictEqual", "assertMultiLineEqual", "assertIs",
+    ),
 }
 
 

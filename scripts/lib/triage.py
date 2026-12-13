@@ -1942,7 +1942,15 @@ def _require_current_request(
 
     why = None
     if scope_base_ref != head_sha(root):
-        why = "an approval applies only to a triage based on the current HEAD (omit --base-ref)"
+        stopped_base = stopped_scope.get("base_ref") if stopped_scope is not None else None
+        if isinstance(stopped_base, str) and stopped_base not in ("", "HEAD", head_sha(root)):
+            # A stop based on a commit other than HEAD: no triage approval can lift it (U6), so say how the
+            # human frees it instead of the "omit --base-ref" hint, which would then fail the check below.
+            why = ("the stopped scope is based on a commit other than the current HEAD, so no triage approval "
+                   "can lift it; the human releases it with `scope release --approval <tag>` and signs a fresh "
+                   "request at HEAD")
+        else:
+            why = "an approval applies only to a triage based on the current HEAD (omit --base-ref)"
     elif stopped_scope is not None and scope_request_id(stopped_scope) != request_id:
         why = ("it is not for the stopped scope's request; run `triage --targets <targets>` with the targets the "
                "stop recorded, under the same stop criteria")

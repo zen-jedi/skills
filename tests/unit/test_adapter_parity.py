@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -645,3 +646,96 @@ def test_zcode_hooks_conform_to_0184_schema_and_pack_validates(tmp_path: Path) -
     assert res.returncode == 0, res.stderr
     packed = json.loads((out / "hooks" / "hooks.json").read_text(encoding="utf-8"))
     assert packed == hooks, "pack must not alter the zcode hook entries"
+
+
+# --- Antigravity hook-chain edges (docs/FOLLOWUPS.md, 2026-12-10 P11.U4) ---------------------------------------
+# The packed `hooks.json` command is run the way the Antigravity host runs it: `sh -c`, cwd = the workspace,
+# the tool-call payload on stdin, an isolated HOME and no ambient LCB_*/CLAUDE_* variables.
+
+
+def _ag_hook_command(event: str) -> str:
+    hooks = json.loads((REPO_ROOT / "adapters" / "antigravity" / "hooks.json").read_text(encoding="utf-8"))
+    data = hooks["lcb-guard"][event]
+    groups = data[0]["hooks"] if "hooks" in data[0] else data
+    commands = [h["command"] for h in groups if h.get("type") == "command"]
+    assert len(commands) == 1, commands
+    return commands[0]
+
+
+def _run_ag_hook(command: str, cwd: Path, home: Path, **extra: str) -> tuple[int, dict[str, object]]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("LCB_", "CLAUDE_", "ANTIGRAVITY_", "GIT_"))}
+    env.update(HOME=str(home), GIT_CONFIG_NOSYSTEM="1", PYTHONDONTWRITEBYTECODE="1")
+    env.update(extra)
+    proc = subprocess.run(["sh", "-c", command], cwd=cwd, env=env, capture_output=True, text=True,
+                          input="{}", timeout=120, check=False)
+    assert proc.stdout.strip(), f"hook printed nothing (rc={proc.returncode}, stderr={proc.stderr!r})"
+    return proc.returncode, json.loads(proc.stdout)
+
+
+def test_antigravity_relative_lcb_root_denies_without_running_it(tmp_path: Path) -> None:
+    """A relative `LCB_ROOT` (`../bundle`) is not an absolute path, so the hook denies without trying it."""
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    (bundle / "scripts").mkdir()
+    (bundle / "scripts" / "lcb.py").write_text("print('must not run')\n", encoding="utf-8")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    rc, out = _run_ag_hook(_ag_hook_command("PreToolUse"), workspace, tmp_path / "home", LCB_ROOT="../bundle")
+    assert rc == 0 and out["decision"] == "deny", out
+    assert "LCB_ROOT is set but is not an absolute path" in out["reason"], out
+
+
+def test_antigravity_metacharacters_in_lcb_root_are_not_evaluated(tmp_path: Path) -> None:
+    """Shell metacharacters in `LCB_ROOT` are parameter-expanded inside double quotes only, never evaluated:
+    the hook denies (no such absolute path) and nothing the value names runs."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    probe = tmp_path / "ran"
+    rc, out = _run_ag_hook(
+        _ag_hook_command("PreToolUse"), workspace, tmp_path / "home",
+        LCB_ROOT=f"$(touch {probe})",
+    )
+    assert rc == 0 and out["decision"] == "deny", out
+    assert not probe.exists(), "the metacharacter value was evaluated"
+    assert "LCB_ROOT is set but is not an absolute path" in out["reason"], out
+
+
+def test_antigravity_empty_stdout_from_lcb_gives_deny_and_continue_naming_lcb_root(tmp_path: Path) -> None:
+    """An `lcb.py` under `LCB_ROOT` that exits with empty stdout makes the pretool hook deny and the stop
+    hook continue, both naming `LCB_ROOT` in the reason."""
+    bundle = tmp_path / "bundle"
+    (bundle / "scripts").mkdir(parents=True)
+    (bundle / "scripts" / "lcb.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    for event, decision in (("PreToolUse", "deny"), ("Stop", "continue")):
+        rc, out = _run_ag_hook(_ag_hook_command(event), workspace, tmp_path / "home", LCB_ROOT=str(bundle))
+        assert rc == 0 and out["decision"] == decision, (event, out)
+        assert "LCB guard under LCB_ROOT printed no decision" in out["reason"], (event, out)
+
+
+def test_antigravity_missing_python3_on_path_fails_closed_naming_lcb_root(tmp_path: Path) -> None:
+    """With `python3` missing from `PATH`, the hook cannot run the guard and fails closed naming `LCB_ROOT`."""
+    bundle = tmp_path / "bundle"
+    (bundle / "scripts").mkdir(parents=True)
+    (bundle / "scripts" / "lcb.py").write_text("print('must not run')\n", encoding="utf-8")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    bin_empty = tmp_path / "empty-bin"
+    bin_empty.mkdir()
+    for event, decision in (("PreToolUse", "deny"), ("Stop", "continue")):
+        proc = _run_ag_hook_missing_python(_ag_hook_command(event), workspace, tmp_path / "home", str(bundle),
+                                           bin_empty)
+        assert proc.returncode == 0, (event, proc.stderr)
+        out = json.loads(proc.stdout)
+        assert out["decision"] == decision, (event, out)
+        assert "LCB guard under LCB_ROOT printed no decision" in out["reason"], (event, out)
+
+
+def _run_ag_hook_missing_python(command: str, cwd: Path, home: Path, lcb_root: str,
+                                 bin_dir: Path) -> subprocess.CompletedProcess[str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("LCB_", "CLAUDE_", "ANTIGRAVITY_", "GIT_"))}
+    env.update(HOME=str(home), GIT_CONFIG_NOSYSTEM="1", PYTHONDONTWRITEBYTECODE="1", LCB_ROOT=lcb_root,
+               PATH=str(bin_dir))  # only the empty directory: `sh` is exec'd by absolute path below
+    return subprocess.run(["/bin/sh", "-c", command], cwd=cwd, env=env, capture_output=True, text=True,
+                          input="{}", timeout=120, check=False)
