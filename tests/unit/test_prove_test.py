@@ -14,8 +14,10 @@ import json
 import os
 import py_compile
 import shutil
+import signal
 import subprocess
 import sys
+import time
 import types
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,7 +26,7 @@ from typing import Any
 import pytest
 
 from conftest import LCB_ENTRYPOINT, git_run, init_git_repo
-from lib.git_ops import LcbError
+from lib.git_ops import EXIT_MISSING_BINARY, LcbError
 
 PY = sys.executable
 BUGGY = "def add(a, b):\n    return a - b\n"
@@ -950,48 +952,126 @@ def test_a_run_process_group_is_killed_when_the_runner_returns(tmp_path: Path) -
     assert "time.sleep(300)" not in listed, "prove-test left a run's child process alive"
 
 
-def test_the_temporary_tree_is_really_gone_before_the_receipt_is_written(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The final cleanup is checked: when the temporary tree cannot be removed (here `_remove_tree` is made
-    to leave it behind, standing in for an unremovable artifact only root can create, e.g. a mount over a run
-    subdirectory), `prove-test` refuses with `prove_snapshot_failed`, names the surviving tree and writes no
-    receipt — a tree lcb could not remove must never back a PROVEN verdict."""
-    repo = _repo(tmp_path)
-    _write(repo, "calc.py", FIXED)
-    _write(repo, TEST, REGRESSION)
-
-    def keep_the_tree(path: Path) -> None:  # a removal that silently "succeeds" while leaving the tree
-        return None
-
-    tmpdir = tmp_path / "tmpdir"
-    tmpdir.mkdir(exist_ok=True)
-    # The CLI runs in-process here (a subprocess would not see the monkeypatch): `handle` is the whole
-    # command, so the LcbError it raises can be checked directly.
+def _final_check_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple:
+    """A repo whose proof would be PROVEN, plus patches that keep only lcb's top-level `lcb-prove-*` tree
+    alive: every per-run directory is really removed (so `_run`'s own check passes), only the final
+    `_remove_tree(tmp)` fails. Returns `(repo, args, made)`."""
     import argparse
 
     import lib.prove_test as pt
 
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, REGRESSION)
     parser = argparse.ArgumentParser(prog="lcb.py")
     pt.add_arguments(parser)
     args = parser.parse_args(["--test", TEST, "--", *PYTEST, TEST])
     args.repo = str(repo)
+    tmpdir = tmp_path / "tmpdir"
+    tmpdir.mkdir(exist_ok=True)
     real_mkdtemp = pt.tempfile.mkdtemp
+    made: list[Path] = []  # the top-level `lcb-prove-*` tree, the only removal that fails
 
-    def mkdtemp_here(prefix, **kw):  # lcb's temp tree lands inside tmpdir, where we can see it
-        return real_mkdtemp(prefix=prefix, dir=str(tmpdir))
+    def mkdtemp_here(prefix=None, suffix=None, dir=None, **kw):  # lcb's temp tree lands inside tmpdir
+        if dir is None and prefix == "lcb-prove-":
+            made.append(Path(real_mkdtemp(prefix=prefix, dir=str(tmpdir))).resolve())
+            return str(made[-1])
+        return real_mkdtemp(prefix=prefix, suffix=suffix, dir=dir, **kw)
 
-    monkeypatch.setattr(pt, "_remove_tree", keep_the_tree)
+    real_remove = pt._remove_tree
+
+    def remove_but_keep_the_top(path: Path) -> None:  # only the final top-level removal fails
+        if Path(path).resolve() in made:
+            return None
+        real_remove(path)
+
     monkeypatch.setattr(pt.tempfile, "mkdtemp", mkdtemp_here)
+    monkeypatch.setattr(pt, "_remove_tree", remove_but_keep_the_top)
+    return repo, args, made
+
+
+def test_the_final_temp_cleanup_is_checked_before_the_receipt_is_written(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The final cleanup is checked on its own: every run directory is really removed (so `_run`'s own check
+    passes), and only the top-level `lcb-prove-*` tree cannot be removed — then `prove-test` refuses with
+    `prove_snapshot_failed`, names the surviving tree and writes no receipt, so a tree lcb could not remove
+    never backs a PROVEN verdict."""
+    repo, args, made = _final_check_fixture(tmp_path, monkeypatch)
+    import lib.prove_test as pt
+
     with pytest.raises(LcbError) as caught:
         pt.handle(args)
     error = caught.value
-    assert (error.exit_code, error.code) == (5, "prove_snapshot_failed"), error.to_dict()
+    assert (error.exit_code, error.code) == (EXIT_MISSING_BINARY, "prove_snapshot_failed"), error.to_dict()
     assert "could not remove" in error.message
     assert not (repo / ".lcb" / "prove_receipt.json").is_file()
     # The surviving tree is exactly lcb's own `lcb-prove-*` directory, left for the human to inspect.
-    left = [p for p in tmpdir.iterdir()]
-    assert left and all(p.name.startswith("lcb-prove-") for p in left), left
-    shutil.rmtree(tmpdir, ignore_errors=True)
+    assert [p.name for p in made[0].parent.iterdir()] == [made[0].name]
+    shutil.rmtree(made[0].parent, ignore_errors=True)
+
+
+def test_an_error_in_flight_is_not_replaced_by_the_cleanup_failure(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When the body already failed (here `_run` raising `missing_binary`) and the temp tree also cannot be
+    removed, the original error keeps the lead: the cleanup failure never masks it (and no receipt is written
+    either way)."""
+    repo, args, made = _final_check_fixture(tmp_path, monkeypatch)
+    import lib.prove_test as pt
+
+    def broken_run(*a: Any, **k: Any) -> dict[str, Any]:
+        raise LcbError("Test command not found: nope", EXIT_MISSING_BINARY, code="missing_binary",
+                       details={"executable": "nope"})
+
+    monkeypatch.setattr(pt, "_run", broken_run)
+    with pytest.raises(LcbError) as caught:
+        pt.handle(args)
+    assert (caught.value.code, caught.value.exit_code) == ("missing_binary", EXIT_MISSING_BINARY)
+    assert not (repo / ".lcb" / "prove_receipt.json").is_file()
+    shutil.rmtree(made[0].parent, ignore_errors=True)
+
+
+def test_a_supervisor_sigterm_kills_the_running_runner_group(tmp_path: Path) -> None:
+    """A supervisor kills lcb's own process group with SIGTERM while a runner is running: since the runner
+    leads its own session (debt-w6), lcb must forward the signal to the runner's group, so the sleeper a
+    test left behind is gone too and lcb ends with the conventional SIGTERM status instead of leaving it
+    running."""
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, "import subprocess\nimport sys\nimport time\n\nfrom calc import add\n\n"
+                       "def test_add():\n"
+                       "    assert add(1, 2) == 3\n"
+                       "    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
+                       "    time.sleep(300)\n")
+    tmpdir = tmp_path / "tmpdir"
+    tmpdir.mkdir(exist_ok=True)
+    args = ["--repo", str(repo), "prove-test", "--test", TEST, "--", *PYTEST, TEST]
+    lcb = subprocess.Popen([PY, str(LCB_ENTRYPOINT), *args], cwd=repo, env=_env(tmp_path, TMPDIR=str(tmpdir)),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                           errors="replace")
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:  # wait until the sleeper exists, so the signal lands mid-run
+        listed = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
+        if "time.sleep(300)" in listed and lcb.poll() is None:
+            break
+        assert lcb.poll() is None, f"lcb exited before the sleeper started: {lcb.communicate()}"
+        time.sleep(0.2)
+    lcb.terminate()  # SIGTERM to lcb itself; the runner is in another session, so lcb must forward it
+    try:
+        lcb.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        lcb.kill()
+        lcb.wait()
+        raise AssertionError("lcb did not end after SIGTERM") from None
+    # The sleeper and the runner are gone; lcb died from the signal (negative returncode), not a receipt.
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        listed = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
+        if "time.sleep(300)" not in listed:
+            break
+        time.sleep(0.2)
+    assert "time.sleep(300)" not in listed, "the sleeper survived lcb's SIGTERM"
+    assert lcb.returncode == -signal.SIGTERM, lcb.returncode
+    assert not (repo / ".lcb" / "prove_receipt.json").is_file()
 
 
 def test_the_runner_runs_in_its_own_process_group(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1017,9 +1097,8 @@ def test_the_runner_runs_in_its_own_process_group(monkeypatch: pytest.MonkeyPatc
         proc = real_popen([sys.executable, str(stub)], stdout=subprocess.PIPE, text=True, **{
             k: v for k, v in kwargs.items() if k not in ("stdout", "stderr", "text")})
         pgid = int(proc.stdout.read().strip())  # the stub prints the pgid of the session it leads
-        proc.wait()
         groups.append(pgid)
-        return proc
+        return proc  # unreaped: `_run_in` must do the waiting (and the group kill) itself
 
     tmp = tmp_path / "run-tmp"
     tmp.mkdir()
