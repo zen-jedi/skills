@@ -578,8 +578,28 @@ def _refuse_lcb_path(root: Path, lcb_dir: Path) -> LcbError:
     )
 
 
-def _refuse_lcb_mode(root: Path, lcb_dir: Path, mode: int | None) -> LcbError:
+def _remove_lcb_dir_made(lcb_dir: Path, made: os.stat_result) -> bool:
+    """Remove the empty `.lcb` lcb just made, but only if it is still the same directory (same device and
+    inode) and still empty: anything swapped in its place is someone else's and is never touched."""
+    try:
+        now = os.lstat(lcb_dir)
+    except OSError:
+        return False
+    if (now.st_dev, now.st_ino) != (made.st_dev, made.st_ino):
+        return False
+    try:
+        os.rmdir(lcb_dir)
+    except OSError:
+        return False  # not empty any more, or removed meanwhile: leave whatever is there
+    return True
+
+
+def _refuse_lcb_mode(root: Path, lcb_dir: Path, mode: int | None, made: os.stat_result | None = None) -> LcbError:
     shown = "unknown" if mode is None else f"{mode:04o}"
+    if made is not None and _remove_lcb_dir_made(lcb_dir, made):
+        # The directory lcb created is gone, so the next run starts from a clean slate instead of
+        # accepting a non-0755 `.lcb` it finds already there.
+        pass
     return _refuse(
         f"lcb created {lcb_dir} but could not give it mode 0755 (it is {shown}), so a sandboxed `verify` might "
         "not be able to use it. Next: a human checks the file system (ACLs, mount options), sets the directory "
@@ -637,7 +657,7 @@ def _ensure_lcb_dir(root: Path) -> None:
                     continue
                 if (now.st_dev, now.st_ino) != (made.st_dev, made.st_ino):
                     continue  # replaced: check again
-                raise _refuse_lcb_mode(root, lcb_dir, stat.S_IMODE(now.st_mode)) from None
+                raise _refuse_lcb_mode(root, lcb_dir, stat.S_IMODE(now.st_mode), made) from None
             try:
                 opened = os.fstat(fd)
                 if (opened.st_dev, opened.st_ino) != (made.st_dev, made.st_ino):
@@ -649,14 +669,22 @@ def _ensure_lcb_dir(root: Path) -> None:
                         pass
                     opened = os.fstat(fd)
                 if stat.S_IMODE(opened.st_mode) != 0o755:
-                    raise _refuse_lcb_mode(root, lcb_dir, stat.S_IMODE(opened.st_mode))
+                    raise _refuse_lcb_mode(root, lcb_dir, stat.S_IMODE(opened.st_mode), made)
             finally:
                 os.close(fd)
             return
         if stat.S_ISDIR(st.st_mode):
             return
         raise _refuse_lcb_path(root, lcb_dir)
-    raise _refuse_lcb_path(root, lcb_dir)
+    # The path vanished between the mkdir and the re-check (both loop passes): name the race, not a
+    # permanent "not a directory" that a human would chase on the file system.
+    raise _refuse(
+        f"{lcb_dir} was removed or replaced during creation, so lcb cannot give it mode 0755. Next: run "
+        "`sandbox-profile --harness claude` again; if it keeps happening, a human checks what is removing it.",
+        "invalid_path",
+        path=".lcb",
+        repo_root=str(root),
+    )
 
 
 def _refuse_ref_dir(root: Path, path: Path, why: str) -> LcbError:
