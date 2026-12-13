@@ -101,7 +101,12 @@
                 "threshold": {
                   "type": "number",
                   "minimum": 0,
-                  "maximum": 1
+                  "description": "Finite metric threshold; rate metrics are additionally held to <= 1 in conformance.py."
+                },
+                "direction": {
+                  "type": "string",
+                  "enum": ["min", "max"],
+                  "description": "Optional gate direction; min passes on >= threshold, max on <= threshold."
                 }
               },
               "additionalProperties": false

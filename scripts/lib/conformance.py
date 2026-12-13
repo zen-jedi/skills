@@ -48,7 +48,32 @@ HOSTS = frozenset({"agy", "claude", "codex", "cursor", "aider", "freehand", "gem
                    "omp", "opencode", "pi", "zcode"})
 # Metrics the adjudicator can actually compute. Anything else is refused at preregistration, not
 # silently scored as unmeasured after a run.
-SUPPORTED_METRICS = frozenset({"recall", "precision", "control_quality"})
+# R1-R4 gate metrics: three review metrics plus the directional R2-R4 build metrics
+# (pass rate, first-attempt rate, integrity counts, timeout rate, latency percentiles, token cost).
+SUPPORTED_METRICS = frozenset({
+    "recall", "precision", "control_quality",
+    "pass_rate", "first_attempt_rate", "false_accepts", "duplicate_integrations", "timeout_rate",
+    "p50_wall_seconds", "p95_wall_seconds", "tokens_per_pass",
+})
+# Gate direction defaults (R1-R4): "min" passes on value >= threshold, "max" on value <= threshold.
+DEFAULT_DIRECTIONS = {
+    "recall": "min", "precision": "min", "control_quality": "min",
+    "pass_rate": "min", "first_attempt_rate": "min",
+    "false_accepts": "max", "duplicate_integrations": "max", "timeout_rate": "max",
+    "p50_wall_seconds": "max", "p95_wall_seconds": "max", "tokens_per_pass": "max",
+}
+# Rate metrics are proportions: their thresholds stay within [0, 1] (count/latency/token metrics
+# allow any finite threshold >= 0).
+RATE_METRICS = frozenset({"recall", "precision", "control_quality", "pass_rate", "first_attempt_rate",
+                          "timeout_rate"})
+# Optional R2-R4 attempt fields validated and copied verbatim into recorded rows.
+ATTEMPT_METRIC_FIELDS = ("passed", "timed_out", "false_accepts", "duplicate_integrations", "wall_seconds",
+                         "tokens", "task_id")
+# Small-sample 95% Wilson score interval (normal quantile for a two-sided 95% confidence level).
+WILSON_Z = 1.959963984540054
+# Metrics computed from the optional per-attempt R2-R4 fields.
+R2R4_METRICS = ("pass_rate", "first_attempt_rate", "false_accepts", "duplicate_integrations",
+                "timeout_rate", "p50_wall_seconds", "p95_wall_seconds", "tokens_per_pass")
 BACKENDS = frozenset({"bwrap", "none"})
 # The shipped `profiles/` inventory at this revision: the legacy service profiles plus the
 # versioned F12 `python-library-v1` / `browser-static-v1` profiles (spec version 2.1). A
@@ -212,6 +237,32 @@ def _validate_attempt(attempt: Any, where: str) -> None:
     if over:
         raise LcbError(f"{where}: confirmed ids not among the claimed ids: {over}",
                        EXIT_CLI_ERROR, code="overclaimed_hits")
+    # Optional additive R2-R4 attempt fields: strictly typed, never silently coerced. A partial
+    # field is allowed here (adjudication fails that metric closed instead of shrinking the
+    # denominator), but a mistyped or contradictory field never enters a recorded row.
+    if "passed" in attempt and not isinstance(attempt["passed"], bool):
+        raise LcbError(f"{where}: passed must be a boolean, not {type(attempt['passed']).__name__}",
+                       EXIT_CLI_ERROR, code="invalid_counts")
+    if "timed_out" in attempt and not isinstance(attempt["timed_out"], bool):
+        raise LcbError(f"{where}: timed_out must be a boolean, not {type(attempt['timed_out']).__name__}",
+                       EXIT_CLI_ERROR, code="invalid_counts")
+    if attempt.get("passed") is True and attempt.get("timed_out") is True:
+        # one attempt cannot both pass and time out: a contradictory row is refused, never averaged
+        raise LcbError(f"{where}: an attempt cannot be both passed and timed_out",
+                       EXIT_CLI_ERROR, code="invalid_counts")
+    if "false_accepts" in attempt:
+        _count(attempt, "false_accepts", where)
+    if "duplicate_integrations" in attempt:
+        _count(attempt, "duplicate_integrations", where)
+    if "tokens" in attempt:
+        _count(attempt, "tokens", where)
+    if "wall_seconds" in attempt:
+        wall = attempt["wall_seconds"]
+        if isinstance(wall, bool) or not isinstance(wall, (int, float)) or not math.isfinite(wall) or wall < 0:
+            raise LcbError(f"{where}: wall_seconds must be a finite number >= 0", EXIT_CLI_ERROR,
+                           code="invalid_counts")
+    if "task_id" in attempt and not (isinstance(attempt["task_id"], str) and attempt["task_id"].strip()):
+        raise LcbError(f"{where}: task_id must be a non-empty string", EXIT_CLI_ERROR, code="invalid_counts")
 
 
 def _validate_row(row: Any, path: str) -> None:
@@ -301,6 +352,45 @@ def _finite_score(value: float, where: str) -> float:
     return value
 
 
+def _validate_metrics(metrics: Any, where: str) -> None:
+    """Validate one cell's prespecified metric map on both write and read.
+
+    Both the writer (`preregister`) and the readers (`record --preregistration`, `adjudicate`)
+    enforce the identical rules: a nonempty metric object, only supported metric names, finite
+    numeric thresholds >= 0 (rate metrics stay within [0, 1]) and optional ``min``/``max``
+    directions. The preregistration digest only proves the bytes unchanged, so the readers re-run
+    the same checks a hand-edited file would otherwise skip.
+    """
+    if not isinstance(metrics, dict) or not metrics:
+        raise LcbError(f"{where} needs prespecified metrics with thresholds",
+                       EXIT_CLI_ERROR, code="invalid_preregistration")
+    for name, spec in metrics.items():
+        if name not in SUPPORTED_METRICS:
+            raise LcbError(f"{where}: metric {name!r} is not supported; choose from "
+                           f"{sorted(SUPPORTED_METRICS)}",
+                           EXIT_CLI_ERROR, code="unsupported_metric")
+        if not isinstance(spec, dict):
+            raise LcbError(f"{where}: metric {name} needs a finite numeric threshold",
+                           EXIT_CLI_ERROR, code="invalid_preregistration")
+        threshold = spec.get("threshold")
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold):
+            raise LcbError(f"{where}: metric {name} needs a finite numeric threshold",
+                           EXIT_CLI_ERROR, code="invalid_preregistration")
+        if threshold < 0:
+            raise LcbError(f"{where}: metric {name} threshold must be >= 0",
+                           EXIT_CLI_ERROR, code="invalid_preregistration")
+        if name in RATE_METRICS and threshold > 1:
+            # rate metrics are proportions; count/latency/token metrics allow any finite >= 0
+            raise LcbError(f"{where}: rate metric {name} threshold must stay within [0, 1]",
+                           EXIT_CLI_ERROR, code="invalid_preregistration")
+        if "direction" in spec:
+            direction = spec["direction"]
+            if not isinstance(direction, str) or direction not in ("min", "max"):
+                raise LcbError(f"{where}: metric {name} direction must be 'min' or 'max', "
+                               f"not {direction!r}",
+                               EXIT_CLI_ERROR, code="invalid_preregistration")
+
+
 # --- preregistration loading (shared by record --preregistration and adjudicate) -------------------------------------
 
 
@@ -326,6 +416,9 @@ def _load_preregistration(path: Path, root: Path) -> tuple[dict[str, Any], dict[
                            EXIT_CLI_ERROR, code="invalid_preregistration")
         # the preregistered commit must resolve to the tree object it names
         binding["tree"] = _tree_oid(root, binding["sha"])
+        # the same metric/threshold/direction rules the writer enforces hold again here: the
+        # digest only proves the bytes unchanged, not that they were ever valid
+        _validate_metrics(binding["metrics"], f"{path}: cell {cell_id}")
         by_cell[cell_id] = binding
     return prereg, by_cell
 
@@ -429,6 +522,9 @@ def _handle_record(args: argparse.Namespace) -> int:
         entry = {k: attempt[k] for k in ("attempt", "seeded", "hits", "invalid_rows", "claimed", "confirmed")}
         for key in ("controls_total", "controls_ok"):
             if attempt.get(key) is not None:
+                entry[key] = attempt[key]
+        for key in ATTEMPT_METRIC_FIELDS:
+            if key in attempt:
                 entry[key] = attempt[key]
         if "note" in attempt:
             entry["note"] = attempt["note"]
@@ -542,19 +638,8 @@ def _handle_preregister(args: argparse.Namespace) -> int:
                                EXIT_CLI_ERROR, code="invalid_preregistration")
             source = _repo_file(root, item["path"], "invalid_preregistration", "corpus file")
             corpus.append({"path": item["path"], "sha256": _sha256_file(source)})
-        metrics = cell_entry.get("metrics")
-        if not isinstance(metrics, dict) or not metrics:
-            raise LcbError(f"{cells_path}: cell needs prespecified metrics with thresholds",
-                           EXIT_CLI_ERROR, code="invalid_preregistration")
-        for name, spec in metrics.items():
-            if name not in SUPPORTED_METRICS:
-                raise LcbError(f"{cells_path}: metric {name!r} is not supported; choose from "
-                               f"{sorted(SUPPORTED_METRICS)}",
-                               EXIT_CLI_ERROR, code="unsupported_metric")
-            threshold = spec.get("threshold") if isinstance(spec, dict) else None
-            if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold):
-                raise LcbError(f"{cells_path}: metric {name} needs a finite numeric threshold",
-                               EXIT_CLI_ERROR, code="invalid_preregistration")
+        _validate_metrics(cell_entry.get("metrics"),
+                          f"{cells_path}: cell {_cell_id(_cell(cell_entry.get('cell', {}), 'preregistration'))}")
         cell_entry = dict(cell_entry)
         cell_entry["sha"] = sha
         bindings.append(_binding(cell_entry, [(item["path"], item["sha256"]) for item in corpus]))
@@ -609,6 +694,56 @@ def _identity_drift(cell_rows: list[dict[str, Any]], binding: dict[str, Any],
         if row.get("corpus_digests") != {p: d for p, d in binding["corpus"]}:
             drift.append("corpus")
     return drift
+
+
+def _effective_direction(name: str, spec: dict[str, Any]) -> str:
+    """The gate direction in force: the explicit preregistered one, else the metric's default."""
+    direction = spec.get("direction") if isinstance(spec, dict) else None
+    return direction if direction in ("min", "max") else DEFAULT_DIRECTIONS.get(name, "min")
+
+
+def _defined(attempts: list[dict[str, Any]], key: str) -> bool:
+    """A per-attempt field is only defined when every attempt of the cell supplies it.
+
+    Partial data never shrinks a denominator: an omitted field anywhere makes the whole metric
+    ``metric_not_measured`` instead of silently scoring the attempts that happen to have it.
+    """
+    return all(key in a for a in attempts)
+
+
+def _firsts(attempts: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """The first attempts whose outcome counts for `first_attempt_rate`, or None when ungroupable.
+
+    With any `task_id` present every attempt must carry one (else the metric is not measured);
+    the earliest `attempt` number per `task_id` is that task's first attempt. Without any
+    `task_id` the single globally earliest attempt is the first attempt.
+    """
+    if any("task_id" in a for a in attempts) and not all("task_id" in a for a in attempts):
+        return None
+    if all("task_id" in a for a in attempts):
+        by_task: dict[str, dict[str, Any]] = {}
+        for a in attempts:
+            current = by_task.get(a["task_id"])
+            if current is None or a["attempt"] < current["attempt"]:
+                by_task[a["task_id"]] = a
+        return sorted(by_task.values(), key=lambda a: a["attempt"])
+    return [min(attempts, key=lambda a: a["attempt"])]
+
+
+def _nearest_rank(sorted_vals: list[float], q: float) -> float:
+    """Exact nearest-rank percentile: the ceil(q * n)-th smallest value (1-indexed)."""
+    return sorted_vals[math.ceil(q * len(sorted_vals)) - 1]
+
+
+def _wilson(k: int, n: int) -> dict[str, float | int]:
+    """Small-sample 95% Wilson score interval for k successes in n trials, clamped to [0, 1]."""
+    z = WILSON_Z
+    p = k / n
+    z2 = z * z
+    denom = 1 + z2 / n
+    center = (p + z2 / (2 * n)) / denom
+    half = (z * math.sqrt((p * (1 - p) + z2 / (4 * n)) / n)) / denom
+    return {"low": max(0.0, round(center - half, 6)), "high": min(1.0, round(center + half, 6)), "n": n}
 
 
 def _handle_adjudicate(args: argparse.Namespace) -> int:
@@ -722,9 +857,11 @@ def _handle_adjudicate(args: argparse.Namespace) -> int:
             continue
         numerator = sum(a["hits"] for a in attempts)
         denominator = sum(a["seeded"] for a in attempts)
-        if denominator == 0:
-            # every attempt of the cell seeded zero rows (control-only): typed refusal, never a
-            # fabricated denominator and never a fabricated control-only hit count
+        wants_recall = "recall" in binding["metrics"]
+        if denominator == 0 and (wants_recall or not any(m in binding["metrics"] for m in R2R4_METRICS)):
+            # every attempt seeded zero rows and recall is the metric to score (or no R2-R4 metric
+            # is preregistered at all): typed refusal, never a fabricated denominator and never a
+            # fabricated control-only hit count
             raise LcbError(
                 f"cell {cell_id}: every attempt seeded zero rows (control-only); there is no recall "
                 "denominator to score",
@@ -742,24 +879,89 @@ def _handle_adjudicate(args: argparse.Namespace) -> int:
             (a["hits"] / a["seeded"]) if a["seeded"] else None for a in attempts
         ]
         defined = [v for v in per_attempt if v is not None]
-        scores: dict[str, float] = {"recall": _finite_score(numerator / denominator, cell_id)}
+        scores: dict[str, float] = {}
+        if denominator:
+            scores["recall"] = _finite_score(numerator / denominator, cell_id)
         if precision_den:
             # an unrequested precision that is undefined never silently fails a recall-only cell
             scores["precision"] = _finite_score(precision_num / precision_den, cell_id)
         if controls_total:
             scores["control_quality"] = _finite_score(controls_ok / controls_total, cell_id)
+        # --- R2-R4 build metrics: every one fails closed on partially missing attempt fields ---
+        if "pass_rate" in binding["metrics"]:
+            if _defined(attempts, "passed"):
+                scores["pass_rate"] = _finite_score(
+                    sum(1 for a in attempts if a["passed"]) / len(attempts), cell_id)
+            # unmeasured metrics are recorded once by the unified gate loop below
+        if "first_attempt_rate" in binding["metrics"]:
+            firsts = _firsts(attempts)
+            if firsts is not None and all("passed" in a for a in firsts):
+                scores["first_attempt_rate"] = _finite_score(
+                    sum(1 for a in firsts if a["passed"]) / len(firsts), cell_id)
+            # unmeasured metrics are recorded once by the unified gate loop below
+        if "false_accepts" in binding["metrics"]:
+            if _defined(attempts, "false_accepts"):
+                scores["false_accepts"] = sum(a["false_accepts"] for a in attempts)
+            # unmeasured metrics are recorded once by the unified gate loop below
+        if "duplicate_integrations" in binding["metrics"]:
+            if _defined(attempts, "duplicate_integrations"):
+                scores["duplicate_integrations"] = sum(a["duplicate_integrations"] for a in attempts)
+            # unmeasured metrics are recorded once by the unified gate loop below
+        if "timeout_rate" in binding["metrics"]:
+            if _defined(attempts, "timed_out"):
+                scores["timeout_rate"] = _finite_score(
+                    sum(1 for a in attempts if a["timed_out"]) / len(attempts), cell_id)
+            # unmeasured metrics are recorded once by the unified gate loop below
+        for name, quantile in (("p50_wall_seconds", 0.50), ("p95_wall_seconds", 0.95)):
+            if name not in binding["metrics"]:
+                continue
+            if _defined(attempts, "wall_seconds"):
+                vals = sorted(a["wall_seconds"] for a in attempts)
+                scores[name] = _finite_score(_nearest_rank(vals, quantile), cell_id)
+            # unmeasured metrics are recorded once by the unified gate loop below
+        if "tokens_per_pass" in binding["metrics"]:
+            passed_count = sum(1 for a in attempts if a.get("passed") is True)
+            if _defined(attempts, "tokens") and _defined(attempts, "passed") and passed_count >= 1:
+                # failed and timed-out attempts stay in the token numerator: the cost of a passing
+                # run includes its retries
+                scores["tokens_per_pass"] = _finite_score(
+                    sum(a["tokens"] for a in attempts) / passed_count, cell_id)
+            # zero passes never divide and never report a fabricated 0; an unmeasured
+            # metric is recorded once by the unified gate loop below
         gates = {}
         for name, spec in sorted(binding["metrics"].items()):
+            direction = _effective_direction(name, spec)
             if name not in scores:
                 # a preregistered metric with no data is reported explicitly (value null, never
                 # a KeyError traceback and never a silently passed or failed gate)
                 gates[name] = {"value": None, "threshold": spec["threshold"], "met": None}
+                if direction != "min" or "direction" in spec:
+                    # same shape rule as the measured branch: omitted-min keeps exactly three
+                    # keys, an explicit direction or a non-min default states it
+                    gates[name]["direction"] = direction
                 failures.append(f"metric_not_measured:{name}")
                 continue
-            met = scores[name] >= spec["threshold"]
-            gates[name] = {"value": scores[name], "threshold": spec["threshold"], "met": met}
+            # "min" passes on >= threshold, "max" on <= threshold
+            met = (scores[name] >= spec["threshold"]) if direction == "min" \
+                else (scores[name] <= spec["threshold"])
+            gate = {"value": scores[name], "threshold": spec["threshold"], "met": met}
+            if direction != "min" or "direction" in spec:
+                # legacy omitted-min gates keep the exact three-key shape; a max or explicitly
+                # preregistered direction states it
+                gate["direction"] = direction
+            gates[name] = gate
             if not met:
                 failures.append(f"threshold_not_met:{name}")
+        # --- small-sample 95% Wilson score intervals for defined rate metrics ---
+        uncertainty: dict[str, dict[str, float | int]] = {}
+        if "recall" in scores:
+            uncertainty["recall"] = _wilson(numerator, denominator)
+        if "precision" in scores:
+            uncertainty["precision"] = _wilson(precision_num, precision_den)
+        if "pass_rate" in scores:
+            uncertainty["pass_rate"] = _wilson(sum(1 for a in attempts if a["passed"]), len(attempts))
+        if "timeout_rate" in scores:
+            uncertainty["timeout_rate"] = _wilson(sum(1 for a in attempts if a["timed_out"]), len(attempts))
         cell_failed = bool(failures)
         if cell_failed:
             gate_failed.append(cell_id)
@@ -771,6 +973,7 @@ def _handle_adjudicate(args: argparse.Namespace) -> int:
             "measured": True, "scores": scores, "gates": gates,
             "variation": {"per_attempt_recall": per_attempt,
                           "recall_spread": (max(defined) - min(defined)) if defined else None},
+            **({"uncertainty": uncertainty} if uncertainty else {}),
             "failures": failures, "gate_verdict": not cell_failed,  # measured: False, not null
         })
     if incomplete:
