@@ -6,6 +6,7 @@ import argparse
 import ast
 import glob
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -26,6 +27,7 @@ from .git_ops import (
     repo_root,
     run_git,
     untracked_placeholder_test,
+    without_crash_hook,
 )
 
 PY_EXTENSIONS = frozenset({".py", ".pyi"})
@@ -2762,6 +2764,7 @@ def _run_tsc_projects(root: Path, tsc_bin: str, projects: list[Path]) -> tuple[b
         proc = subprocess.run(
             [tsc_bin, "--noEmit", "--pretty", "false", "-p", str(proj)],
             cwd=str(root),
+            env=without_crash_hook(dict(os.environ)),
             capture_output=True,
             text=True,
             encoding="utf-8",
