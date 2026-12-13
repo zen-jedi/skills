@@ -69,6 +69,53 @@ and exit `4` `threshold_not_met`, all per cell.
 **Acceptance.** The same file as P13.U1 (the two commands are tested as one
 workflow: preregister → record → adjudicate).
 
+### P13.U3 — scoped R1–R4 conformance gates
+
+**Contract.** Extends `conformance preregister`, `conformance record` and
+`conformance adjudicate` additively (`schema_version` stays `"1.0"`) so F11
+adjudicates directional R1–R4 scoped gates cleanly with zero observer-pin churn
+and zero changes to legacy `registration_digest` values or `gates` payloads:
+
+- **Directional metrics.** `metrics.<name>` accepts optional `direction`
+  (`"min" | "max"`; default `"min"` for `recall`, `precision`,
+  `control_quality`, `pass_rate`, `first_attempt_rate`, and `"max"` for
+  `false_accepts`, `duplicate_integrations`, `timeout_rate`,
+  `p50_wall_seconds`, `p95_wall_seconds`, `tokens_per_pass`). Omit
+  `"direction"` from the canonical digest when omitted by caller; include it
+  when explicitly given. Rate thresholds stay in `[0, 1]`; count/latency/token
+  thresholds allow any finite number `>= 0`. `"min"` passes on `>= threshold`,
+  `"max"` passes on `<= threshold`. Legacy omitted-min gates keep exact
+  `{"value", "threshold", "met"}` shape; max or explicit-direction gates include
+  `"direction"`.
+- **Additive R2–R4 attempt fields (`record`).** Optional `passed` (bool),
+  `timed_out` (bool; `passed and timed_out` is refused exit `2` `invalid_counts`),
+  `false_accepts` (int `>= 0`), `duplicate_integrations` (int `>= 0`),
+  `wall_seconds` (finite number `>= 0`), `tokens` (int `>= 0`), `task_id`
+  (non-empty str).
+- **R2–R4 scoring & uncertainty (`adjudicate`).** `SUPPORTED_METRICS` includes
+  `pass_rate`, `first_attempt_rate` (earliest `attempt` per `task_id` or
+  globally), `false_accepts`, `duplicate_integrations`, `timeout_rate`,
+  `p50_wall_seconds`, `p95_wall_seconds` (exact nearest-rank percentile), and
+  `tokens_per_pass` (total tokens across all attempts divided by passing count;
+  zero passes fails closed with `metric_not_measured:tokens_per_pass`). Any
+  omitted attempt field on a preregistered R2–R4 metric reports
+  `metric_not_measured:<name>` without shrinking the denominator. Build-only
+  cells (`seeded == 0` without `recall` preregistered) adjudicate without
+  `zero_denominator` (while `recall` on `seeded == 0` keeps `zero_denominator`).
+  Measured cells include `uncertainty` with exact 95% Wilson intervals
+  (`{"low", "high", "n"}`) for defined rate metrics (`recall`, `precision`,
+  `pass_rate`, `timeout_rate`). See `docs/drafts/phase13/unit-u3.md` for full
+  boundary details.
+
+**May touch.** `scripts/lib/conformance.py`, `schemas/adjudication.schema.json`,
+`schemas/conformance_record.schema.json`, `tests/unit/test_conformance.py`,
+`README.md`, `docs/PROGRESS.md`. Never touch `scripts/lcb.py`,
+`scripts/lib/project_cli.py`, any `checker_paths` file, `scripts/lib/README.md`,
+or `SUPPORT.md`.
+
+**Acceptance.** `tests/acceptance/phase13/test_u3_scoped_gates.py` (14
+behavioral CLI subprocess cases; no network, no model calls).
+
 ## Explicitly not delivered by the first release
 
 The same limits as Phase 12 apply, sharpened for this phase:
