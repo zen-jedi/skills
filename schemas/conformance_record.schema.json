@@ -205,6 +205,34 @@
           "controls_ok": {
             "type": "integer",
             "minimum": 0
+          },
+          "passed": {
+            "type": "boolean",
+            "description": "R2 attempt outcome; the pass_rate and tokens_per_pass denominators."
+          },
+          "timed_out": {
+            "type": "boolean",
+            "description": "R3 attempt timeout flag; never true together with passed."
+          },
+          "false_accepts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "duplicate_integrations": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "wall_seconds": {
+            "type": "number",
+            "minimum": 0
+          },
+          "tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "task_id": {
+            "type": "string",
+            "minLength": 1
           }
         },
         "additionalProperties": false

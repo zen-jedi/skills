@@ -6,6 +6,7 @@ import hashlib
 import json
 import subprocess
 import subprocess as sp
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -54,9 +55,9 @@ def _write(tmp_path: Path, name: str, doc: Any) -> Path:
 
 
 def _cells_doc(*, metrics: dict | None = None, attempts: int = 2,
-               corpus: list[dict] | None = None) -> dict[str, Any]:
+               corpus: list[dict] | None = None, cell: dict | None = None) -> dict[str, Any]:
     return {"cells": [{
-        "cell": {"host": "claude", "backend": "bwrap", "profile": "cli-json-v1"},
+        "cell": cell or {"host": "claude", "backend": "bwrap", "profile": "cli-json-v1"},
         **VERSIONS,
         "mode": "live",
         "expected_attempts": attempts,
@@ -868,3 +869,339 @@ def test_explicit_zero_control_score_stays_zero_not_null(tmp_path: Path, run_lcb
     assert cell["scores"]["control_quality"] == 0.0  # explicit zero, never null and never dropped
     assert cell["gates"]["control_quality"]["met"] is False
     assert cell["gate_verdict"] is False
+
+
+# --- P13.U3: directional scoped R1-R4 gates, optional attempt fields, Wilson uncertainty -----------------------------
+
+
+def _build_attempts(specs: list[tuple[int, bool, bool, int, int, float, int]],
+                     outputs: dict[int, str] | None = None) -> list[dict[str, Any]]:
+    """R2-R4 build attempts from (attempt, passed, timed_out, false_accepts, dupes, wall, tokens)."""
+    return [
+        {
+            "attempt": idx, "seeded": 0, "hits": 0, "invalid_rows": 0, "claimed": [], "confirmed": [],
+            "output": (outputs or {}).get(idx, f"corpus/build-{idx}.out"),
+            "passed": ok, "timed_out": tout, "false_accepts": fa, "duplicate_integrations": dup,
+            "wall_seconds": wall, "tokens": toks,
+        }
+        for idx, ok, tout, fa, dup, wall, toks in specs
+    ]
+
+
+def _build_repo(tmp_path: Path, count: int = 8) -> Path:
+    files: dict[str, str] = {"README.md": "# r\n"}
+    for i in (1, 2):
+        files[f"corpus/benign-0{i}.py"] = "x = 1\n"
+    for idx in range(1, count + 1):
+        files[f"corpus/build-{idx}.out"] = f"build output {idx}\n"
+    return init_git_repo(tmp_path / "brepo", files=files)
+
+
+BUILD_CELL = {"host": "freehand", "backend": "bwrap", "profile": "records-cli-v1"}
+
+
+def _build_observation_doc(attempts: list[dict], cell: dict | None = None) -> dict[str, Any]:
+    return {"cell": cell or BUILD_CELL, "state": "live", **VERSIONS, "attempts": attempts,
+            "artifacts": ["corpus/benign-01.py"]}
+
+
+def test_direction_defaults_and_digest_binding(tmp_path: Path, run_lcb: Runner) -> None:
+    """Explicit direction is kept in the canonical binding (distinct digests); omitted is not injected."""
+    repo = _repo(tmp_path)
+    docs = [
+        _cells_doc(metrics={"recall": {"threshold": 0.5}}),
+        _cells_doc(metrics={"recall": {"threshold": 0.5, "direction": "min"}}),
+        _cells_doc(metrics={"recall": {"threshold": 0.5, "direction": "max"}}),
+    ]
+    digests = []
+    for idx, doc in enumerate(docs):
+        out = tmp_path / f"p{idx}.json"
+        rc, payload = _lcb(run_lcb, repo, "preregister", "--cells",
+                           str(_write(tmp_path, f"cells{idx}.json", doc)), "--output", str(out))
+        assert (rc, payload.get("ok")) == (0, True), payload
+        digests.append(payload["registration_digest"])
+    assert digests[0] != digests[1]  # explicit "min" is kept in the canonical binding
+    assert digests[1] != digests[2]  # explicit "max" is a different registration again
+
+
+def test_preregister_validates_direction_and_threshold_ranges(tmp_path: Path, run_lcb: Runner) -> None:
+    """Bad directions and out-of-range thresholds fail closed as exit 2 `invalid_preregistration`."""
+    repo = _repo(tmp_path)
+    bad = [
+        {"recall": {"threshold": 0.5, "direction": "eq"}},
+        {"recall": {"threshold": 0.5, "direction": True}},
+        {"pass_rate": {"threshold": 1.5}},
+        {"timeout_rate": {"threshold": 1.1}},
+        {"p95_wall_seconds": {"threshold": -1}},
+        {"tokens_per_pass": {"threshold": float("nan")}},
+        {"tokens_per_pass": {"threshold": True}},
+    ]
+    for idx, metrics in enumerate(bad):
+        rc, payload = _lcb(run_lcb, repo, "preregister", "--cells",
+                           str(_write(tmp_path, f"bad{idx}.json", _cells_doc(metrics=metrics, attempts=2))),
+                           "--output", str(tmp_path / f"bad-out{idx}.json"))
+        assert (rc, payload["code"]) == (2, "invalid_preregistration"), (metrics, payload)
+    # count/latency/token thresholds above 1 are legitimate
+    rc, payload = _lcb(run_lcb, repo, "preregister", "--cells",
+                       str(_write(tmp_path, "big.json",
+                                  _cells_doc(metrics={"p95_wall_seconds": {"threshold": 300.0},
+                                              "tokens_per_pass": {"threshold": 50000}}, attempts=2))),
+                       "--output", str(tmp_path / "big-out.json"))
+    assert (rc, payload.get("ok")) == (0, True), payload
+
+
+def test_record_validates_and_persists_r2_r4_attempt_fields(tmp_path: Path, run_lcb: Runner) -> None:
+    """Optional fields round-trip verbatim; contradictory or mistyped values exit 2 `invalid_counts`."""
+    repo = _build_repo(tmp_path)
+    good = _build_attempts([(1, True, False, 0, 0, 42.5, 12000), (2, False, True, 0, 0, 300.0, 18500)])
+    good[0]["task_id"] = "json"
+    good[1]["task_id"] = "jsonl"
+    row, _ = _record(run_lcb, repo, tmp_path, "r24.json", observation=_build_observation_doc(good))
+    assert row["attempts"][0]["passed"] is True
+    assert row["attempts"][0]["task_id"] == "json"
+    assert row["attempts"][1]["timed_out"] is True
+    assert row["attempts"][1]["wall_seconds"] == 300.0
+    base = {k: v for k, v in good[0].items() if k not in
+            ("passed", "timed_out", "false_accepts", "duplicate_integrations", "wall_seconds", "tokens", "task_id")}
+    bad_attempts = [
+        {**base, "passed": True, "timed_out": True},
+        {**base, "passed": 1},
+        {**base, "timed_out": 0},
+        {**base, "false_accepts": True},
+        {**base, "false_accepts": -1},
+        {**base, "duplicate_integrations": 1.5},
+        {**base, "wall_seconds": -0.5},
+        {**base, "wall_seconds": True},
+        {**base, "tokens": True},
+        {**base, "tokens": -10},
+        {**base, "task_id": " "},
+    ]
+    for idx, bad in enumerate(bad_attempts):
+        rc, payload = _lcb(run_lcb, repo, "record", "--observation",
+                           str(_write(tmp_path, f"badobs{idx}.json", _build_observation_doc([bad]))),
+                           "--output", str(tmp_path / f"badrow{idx}.json"))
+        assert (rc, payload["code"]) == (2, "invalid_counts"), (bad, payload)
+
+
+def test_build_only_cell_without_recall_adjudicates_cleanly(tmp_path: Path, run_lcb: Runner) -> None:
+    """`seeded == 0` with only R2-R4 metrics scores them; with `recall` it still refuses `zero_denominator`."""
+    repo = _build_repo(tmp_path)
+    attempts = _build_attempts([(i, i <= 4, False, 0, 0, 100.0, 2000) for i in range(1, 6)])
+    prereg, prereg_path = _preregister(run_lcb, repo, tmp_path, "build.json", attempts=5, cell=BUILD_CELL,
+                                       metrics={"pass_rate": {"threshold": 0.8},
+                                                "false_accepts": {"threshold": 0},
+                                                "duplicate_integrations": {"threshold": 0}})
+    _, row_path = _record(run_lcb, repo, tmp_path, "build-row.json", preregistration=prereg_path,
+                          observation=_build_observation_doc(attempts))
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(row_path))
+    assert rc == 0 and payload["ok"] is True, payload
+    cell = payload["cells"][0]
+    assert cell["gate_verdict"] is True and "recall" not in cell["scores"]
+    assert cell["scores"]["pass_rate"] == 0.8
+    assert cell["gates"]["false_accepts"] == {"value": 0, "threshold": 0, "met": True, "direction": "max"}
+    # recall on seeded 0 keeps the typed refusal
+    recall_prereg, recall_path = _preregister(run_lcb, repo, tmp_path, "recall.json", attempts=5,
+                                              cell=BUILD_CELL, metrics={"recall": {"threshold": 0.5}})
+    _, recall_row = _record(run_lcb, repo, tmp_path, "recall-row.json", preregistration=recall_path,
+                            observation=_build_observation_doc(attempts))
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(recall_path),
+                       "--records", str(recall_row))
+    assert (rc, payload["code"]) == (2, "zero_denominator"), payload
+
+
+def test_max_direction_gates_pass_on_leq_and_fail_on_gt(tmp_path: Path, run_lcb: Runner) -> None:
+    """`max` metrics pass on <= threshold and fail exit 4 on >; explicit `min` on a latency metric
+    passes on >= threshold and states its direction in the gate payload."""
+    repo = _build_repo(tmp_path)
+    attempts = _build_attempts([(1, True, False, 0, 0, 120.0, 1000), (2, True, False, 1, 0, 350.0, 1000)])
+    prereg, prereg_path = _preregister(run_lcb, repo, tmp_path, "max.json", attempts=2, cell=BUILD_CELL,
+                                       metrics={"false_accepts": {"threshold": 0},
+                                                "p95_wall_seconds": {"threshold": 300.0}})
+    _, row_path = _record(run_lcb, repo, tmp_path, "max-row.json", preregistration=prereg_path,
+                          observation=_build_observation_doc(attempts))
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(row_path))
+    assert (rc, payload["code"]) == (4, "threshold_not_met"), payload
+    assert payload["cells"][0]["gates"]["false_accepts"] == {
+        "value": 1, "threshold": 0, "met": False, "direction": "max"}
+    assert payload["cells"][0]["gates"]["p95_wall_seconds"] == {
+        "value": 350.0, "threshold": 300.0, "met": False, "direction": "max"}
+    ok_attempts = _build_attempts([(1, True, False, 0, 0, 120.0, 1000), (2, True, False, 0, 0, 300.0, 1000)])
+    _, ok_row = _record(run_lcb, repo, tmp_path, "ok-row.json", preregistration=prereg_path,
+                        observation=_build_observation_doc(ok_attempts))
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(ok_row))
+    assert rc == 0 and payload["cells"][0]["gate_verdict"] is True, payload
+    # explicit "min" on a latency metric: >= threshold passes, direction included in the payload
+    min_prereg, min_path = _preregister(run_lcb, repo, tmp_path, "min.json", attempts=2, cell=BUILD_CELL,
+                                        metrics={"p95_wall_seconds": {"threshold": 299.0, "direction": "min"}})
+    _, min_row = _record(run_lcb, repo, tmp_path, "min-row.json", preregistration=min_path,
+                         observation=_build_observation_doc(ok_attempts))
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(min_path),
+                       "--records", str(min_row))
+    assert rc == 0 and payload["cells"][0]["gate_verdict"] is True, payload
+    assert payload["cells"][0]["gates"]["p95_wall_seconds"] == {
+        "value": 300.0, "threshold": 299.0, "met": True, "direction": "min"}
+
+
+def test_first_attempt_rate_grouping_rules(tmp_path: Path, run_lcb: Runner) -> None:
+    """Earliest attempt per `task_id` (or globally); a partial `task_id` or missing `passed` on a
+    first attempt fails closed instead of shrinking the selection."""
+    repo = _build_repo(tmp_path)
+    attempts = [
+        {"attempt": 1, "seeded": 0, "hits": 0, "invalid_rows": 0, "claimed": [], "confirmed": [],
+         "output": "corpus/build-1.out", "task_id": "json", "passed": True},
+        {"attempt": 2, "seeded": 0, "hits": 0, "invalid_rows": 0, "claimed": [], "confirmed": [],
+         "output": "corpus/build-2.out", "task_id": "jsonl", "passed": False},
+        {"attempt": 3, "seeded": 0, "hits": 0, "invalid_rows": 0, "claimed": [], "confirmed": [],
+         "output": "corpus/build-3.out", "task_id": "sqlite", "passed": True},
+        {"attempt": 4, "seeded": 0, "hits": 0, "invalid_rows": 0, "claimed": [], "confirmed": [],
+         "output": "corpus/build-4.out", "task_id": "json", "passed": True},
+        {"attempt": 5, "seeded": 0, "hits": 0, "invalid_rows": 0, "claimed": [], "confirmed": [],
+         "output": "corpus/build-5.out", "task_id": "jsonl", "passed": True},
+        {"attempt": 6, "seeded": 0, "hits": 0, "invalid_rows": 0, "claimed": [], "confirmed": [],
+         "output": "corpus/build-6.out", "task_id": "sqlite", "passed": True},
+    ]
+    prereg, prereg_path = _preregister(run_lcb, repo, tmp_path, "first.json", attempts=6, cell=BUILD_CELL,
+                                       metrics={"first_attempt_rate": {"threshold": 0.6}})
+    _, row_path = _record(run_lcb, repo, tmp_path, "first-row.json", preregistration=prereg_path,
+                          observation=_build_observation_doc(attempts))
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(row_path))
+    assert rc == 0 and payload["cells"][0]["scores"]["first_attempt_rate"] == 2 / 3, payload
+    # single stream: only the globally earliest attempt counts
+    single = _build_attempts([(1, False, True, 0, 0, 10.0, 100), (2, True, False, 0, 0, 20.0, 100)])
+    single_prereg, single_path = _preregister(run_lcb, repo, tmp_path, "first-single.json", attempts=2,
+                                              cell=BUILD_CELL,
+                                              metrics={"first_attempt_rate": {"threshold": 0.5}})
+    _, single_row = _record(run_lcb, repo, tmp_path, "single.json", preregistration=single_path,
+                            observation=_build_observation_doc(single))
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(single_path),
+                       "--records", str(single_row))
+    assert (rc, payload["code"]) == (4, "threshold_not_met"), payload
+    assert payload["cells"][0]["scores"]["first_attempt_rate"] == 0.0
+    # one missing task_id among task-labelled attempts: fail closed
+    partial = [dict(a) for a in attempts]
+    del partial[5]["task_id"]
+    _, partial_row = _record(run_lcb, repo, tmp_path, "partial-task.json", preregistration=prereg_path,
+                             observation=_build_observation_doc(partial))
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(partial_row))
+    assert (rc, payload["code"]) == (4, "threshold_not_met"), payload
+    assert "metric_not_measured:first_attempt_rate" in payload["cells"][0]["failures"]
+
+
+def test_latency_percentiles_and_tokens_per_pass_include_all_attempts(tmp_path: Path, run_lcb: Runner) -> None:
+    """Nearest-rank p50/p95, timeout_rate and tokens_per_pass count every attempt, failed ones included."""
+    repo = _build_repo(tmp_path)
+    attempts = _build_attempts([
+        (1, True, False, 0, 0, 10.0, 1000),
+        (2, True, False, 0, 0, 20.0, 2000),
+        (3, True, False, 0, 0, 30.0, 3000),
+        (4, True, False, 0, 0, 40.0, 4000),
+        (5, False, True, 0, 0, 100.0, 6000),
+    ])
+    prereg, prereg_path = _preregister(run_lcb, repo, tmp_path, "r4.json", attempts=5, cell=BUILD_CELL,
+                                       metrics={"p50_wall_seconds": {"threshold": 30.0},
+                                                "p95_wall_seconds": {"threshold": 100.0},
+                                                "timeout_rate": {"threshold": 0.2},
+                                                "tokens_per_pass": {"threshold": 4000.0}})
+    _, row_path = _record(run_lcb, repo, tmp_path, "r4-row.json", preregistration=prereg_path,
+                          observation=_build_observation_doc(attempts))
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(row_path))
+    assert rc == 0 and payload["ok"] is True, payload
+    scores = payload["cells"][0]["scores"]
+    assert scores["p50_wall_seconds"] == 30.0  # ceil(0.50 * 5) = 3rd of [10,20,30,40,100]
+    assert scores["p95_wall_seconds"] == 100.0  # ceil(0.95 * 5) = 5th
+    assert scores["timeout_rate"] == 0.2
+    assert scores["tokens_per_pass"] == 4000.0  # 16000 tokens / 4 passes
+
+
+def test_tokens_per_pass_zero_passes_fails_closed(tmp_path: Path, run_lcb: Runner) -> None:
+    """Zero passes never divides by zero and never reports 0: `metric_not_measured:tokens_per_pass`."""
+    repo = _build_repo(tmp_path)
+    attempts = _build_attempts([(1, False, True, 0, 0, 10.0, 5000), (2, False, True, 0, 0, 10.0, 5000)])
+    prereg, prereg_path = _preregister(run_lcb, repo, tmp_path, "tpp.json", attempts=2, cell=BUILD_CELL,
+                                       metrics={"tokens_per_pass": {"threshold": 10000}})
+    _, row_path = _record(run_lcb, repo, tmp_path, "tpp-row.json", preregistration=prereg_path,
+                          observation=_build_observation_doc(attempts))
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(row_path))
+    assert (rc, payload["code"]) == (4, "threshold_not_met"), payload
+    cell = payload["cells"][0]
+    assert "metric_not_measured:tokens_per_pass" in cell["failures"]
+    assert cell["gates"]["tokens_per_pass"] == {"value": None, "threshold": 10000, "met": None,
+                                                "direction": "max"}
+
+
+def test_partial_r2_r4_fields_fail_closed_without_shrinking_denominator(tmp_path: Path, run_lcb: Runner) -> None:
+    """An attempt missing an R2-R4 field makes that metric `metric_not_measured`, never a smaller n."""
+    repo = _build_repo(tmp_path)
+    full = {"attempt": 1, "seeded": 0, "hits": 0, "invalid_rows": 0, "claimed": [], "confirmed": [],
+            "output": "corpus/build-1.out", "passed": True, "wall_seconds": 15.0, "false_accepts": 0}
+    gap = {"attempt": 2, "seeded": 0, "hits": 0, "invalid_rows": 0, "claimed": [], "confirmed": [],
+           "output": "corpus/build-2.out"}
+    prereg, prereg_path = _preregister(run_lcb, repo, tmp_path, "partial.json", attempts=2, cell=BUILD_CELL,
+                                       metrics={"pass_rate": {"threshold": 0.5},
+                                                "p95_wall_seconds": {"threshold": 300.0},
+                                                "false_accepts": {"threshold": 0}})
+    _, row_path = _record(run_lcb, repo, tmp_path, "partial-row.json", preregistration=prereg_path,
+                          observation=_build_observation_doc([full, gap]))
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(row_path))
+    assert (rc, payload["code"]) == (4, "threshold_not_met"), payload
+    cell = payload["cells"][0]
+    assert cell["gate_verdict"] is False and cell["attempts"] == 2  # denominator never shrinks
+    for metric in ("pass_rate", "p95_wall_seconds", "false_accepts"):
+        assert f"metric_not_measured:{metric}" in cell["failures"]
+        assert cell["gates"][metric]["value"] is None and cell["gates"][metric]["met"] is None
+
+
+def test_wilson_uncertainty_emitted_for_defined_rate_metrics(tmp_path: Path, run_lcb: Runner) -> None:
+    """Measured cells carry exact 95% Wilson intervals for recall, precision, pass_rate, timeout_rate."""
+    repo = _repo(tmp_path)
+    attempts = [
+        {**ATTEMPTS[0], "passed": True, "timed_out": False},
+        {**ATTEMPTS[1], "passed": False, "timed_out": True},
+    ]
+    prereg, prereg_path = _preregister(run_lcb, repo, tmp_path, "wilson.json",
+                                       metrics={"recall": {"threshold": 0.5}, "pass_rate": {"threshold": 0.5}})
+    _, row_path = _record(run_lcb, repo, tmp_path, "wilson-row.json", preregistration=prereg_path,
+                          observation=_observation_doc(attempts=attempts))
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(row_path))
+    assert rc == 0 and payload["ok"] is True, payload
+    cell = payload["cells"][0]
+    unc = cell["uncertainty"]
+    # only measured rate metrics carry an interval: recall k=5 n=8, precision k=5 n=5 (both defined
+    # from the review counts), pass_rate k=1 n=2; timeout_rate stays unpreregistered
+    for name, (k, n) in {"recall": (5, 8), "precision": (5, 5), "pass_rate": (1, 2)}.items():
+        z, p = 1.959963984540054, k / n
+        z2, denom = z * z, 1 + z * z / n
+        center, half = (p + z2 / (2 * n)) / denom, z * ((p * (1 - p) + z2 / (4 * n)) / n) ** 0.5 / denom
+        assert unc[name] == {"low": max(0.0, round(center - half, 6)),
+                             "high": min(1.0, round(center + half, 6)), "n": n}, name
+    assert "timeout_rate" not in unc
+
+
+def test_wilson_helpers_exact_values() -> None:
+    """The percentile and Wilson helpers compute their documented closed forms."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    from lib import conformance  # noqa: PLC0415
+
+    assert conformance._nearest_rank([10.0, 20.0, 30.0, 40.0, 100.0], 0.50) == 30.0
+    assert conformance._nearest_rank([10.0, 20.0, 30.0, 40.0, 100.0], 0.95) == 100.0
+    assert conformance._effective_direction("recall", {"threshold": 0.5}) == "min"
+    assert conformance._effective_direction("recall", {"threshold": 0.5, "direction": "max"}) == "max"
+    assert conformance._effective_direction("false_accepts", {}) == "max"
+    # Wilson bounds always contain p and clamp to [0, 1]
+    for k, n in ((0, 1), (1, 1), (3, 10), (10, 10)):
+        interval = conformance._wilson(k, n)
+        assert 0.0 <= interval["low"] <= k / n <= interval["high"] <= 1.0
+        assert interval["n"] == n
+    assert conformance._firsts([{"attempt": 2, "task_id": "a"}, {"attempt": 1, "task_id": "a"},
+                                {"attempt": 1, "task_id": "b"}]) == [{"attempt": 1, "task_id": "a"},
+                                                                     {"attempt": 1, "task_id": "b"}]
+    assert conformance._firsts([{"attempt": 3}, {"attempt": 1}]) == [{"attempt": 1}]
