@@ -352,6 +352,45 @@ def _finite_score(value: float, where: str) -> float:
     return value
 
 
+def _validate_metrics(metrics: Any, where: str) -> None:
+    """Validate one cell's prespecified metric map on both write and read.
+
+    Both the writer (`preregister`) and the readers (`record --preregistration`, `adjudicate`)
+    enforce the identical rules: a nonempty metric object, only supported metric names, finite
+    numeric thresholds >= 0 (rate metrics stay within [0, 1]) and optional ``min``/``max``
+    directions. The preregistration digest only proves the bytes unchanged, so the readers re-run
+    the same checks a hand-edited file would otherwise skip.
+    """
+    if not isinstance(metrics, dict) or not metrics:
+        raise LcbError(f"{where} needs prespecified metrics with thresholds",
+                       EXIT_CLI_ERROR, code="invalid_preregistration")
+    for name, spec in metrics.items():
+        if name not in SUPPORTED_METRICS:
+            raise LcbError(f"{where}: metric {name!r} is not supported; choose from "
+                           f"{sorted(SUPPORTED_METRICS)}",
+                           EXIT_CLI_ERROR, code="unsupported_metric")
+        if not isinstance(spec, dict):
+            raise LcbError(f"{where}: metric {name} needs a finite numeric threshold",
+                           EXIT_CLI_ERROR, code="invalid_preregistration")
+        threshold = spec.get("threshold")
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold):
+            raise LcbError(f"{where}: metric {name} needs a finite numeric threshold",
+                           EXIT_CLI_ERROR, code="invalid_preregistration")
+        if threshold < 0:
+            raise LcbError(f"{where}: metric {name} threshold must be >= 0",
+                           EXIT_CLI_ERROR, code="invalid_preregistration")
+        if name in RATE_METRICS and threshold > 1:
+            # rate metrics are proportions; count/latency/token metrics allow any finite >= 0
+            raise LcbError(f"{where}: rate metric {name} threshold must stay within [0, 1]",
+                           EXIT_CLI_ERROR, code="invalid_preregistration")
+        if "direction" in spec:
+            direction = spec["direction"]
+            if not isinstance(direction, str) or direction not in ("min", "max"):
+                raise LcbError(f"{where}: metric {name} direction must be 'min' or 'max', "
+                               f"not {direction!r}",
+                               EXIT_CLI_ERROR, code="invalid_preregistration")
+
+
 # --- preregistration loading (shared by record --preregistration and adjudicate) -------------------------------------
 
 
@@ -377,6 +416,9 @@ def _load_preregistration(path: Path, root: Path) -> tuple[dict[str, Any], dict[
                            EXIT_CLI_ERROR, code="invalid_preregistration")
         # the preregistered commit must resolve to the tree object it names
         binding["tree"] = _tree_oid(root, binding["sha"])
+        # the same metric/threshold/direction rules the writer enforces hold again here: the
+        # digest only proves the bytes unchanged, not that they were ever valid
+        _validate_metrics(binding["metrics"], f"{path}: cell {cell_id}")
         by_cell[cell_id] = binding
     return prereg, by_cell
 
@@ -596,32 +638,8 @@ def _handle_preregister(args: argparse.Namespace) -> int:
                                EXIT_CLI_ERROR, code="invalid_preregistration")
             source = _repo_file(root, item["path"], "invalid_preregistration", "corpus file")
             corpus.append({"path": item["path"], "sha256": _sha256_file(source)})
-        metrics = cell_entry.get("metrics")
-        if not isinstance(metrics, dict) or not metrics:
-            raise LcbError(f"{cells_path}: cell needs prespecified metrics with thresholds",
-                           EXIT_CLI_ERROR, code="invalid_preregistration")
-        for name, spec in metrics.items():
-            if name not in SUPPORTED_METRICS:
-                raise LcbError(f"{cells_path}: metric {name!r} is not supported; choose from "
-                               f"{sorted(SUPPORTED_METRICS)}",
-                               EXIT_CLI_ERROR, code="unsupported_metric")
-            threshold = spec.get("threshold") if isinstance(spec, dict) else None
-            if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold):
-                raise LcbError(f"{cells_path}: metric {name} needs a finite numeric threshold",
-                               EXIT_CLI_ERROR, code="invalid_preregistration")
-            if threshold < 0:
-                raise LcbError(f"{cells_path}: metric {name} threshold must be >= 0",
-                               EXIT_CLI_ERROR, code="invalid_preregistration")
-            if name in RATE_METRICS and threshold > 1:
-                # rate metrics are proportions; count/latency/token metrics allow any finite >= 0
-                raise LcbError(f"{cells_path}: rate metric {name} threshold must stay within [0, 1]",
-                               EXIT_CLI_ERROR, code="invalid_preregistration")
-            if isinstance(spec, dict) and "direction" in spec:
-                direction = spec["direction"]
-                if not isinstance(direction, str) or direction not in ("min", "max"):
-                    raise LcbError(f"{cells_path}: metric {name} direction must be 'min' or 'max', "
-                                   f"not {direction!r}",
-                                   EXIT_CLI_ERROR, code="invalid_preregistration")
+        _validate_metrics(cell_entry.get("metrics"),
+                          f"{cells_path}: cell {_cell_id(_cell(cell_entry.get('cell', {}), 'preregistration'))}")
         cell_entry = dict(cell_entry)
         cell_entry["sha"] = sha
         bindings.append(_binding(cell_entry, [(item["path"], item["sha256"]) for item in corpus]))
@@ -681,7 +699,7 @@ def _identity_drift(cell_rows: list[dict[str, Any]], binding: dict[str, Any],
 def _effective_direction(name: str, spec: dict[str, Any]) -> str:
     """The gate direction in force: the explicit preregistered one, else the metric's default."""
     direction = spec.get("direction") if isinstance(spec, dict) else None
-    return direction if direction in ("min", "max") else DEFAULT_DIRECTIONS[name]
+    return direction if direction in ("min", "max") else DEFAULT_DIRECTIONS.get(name, "min")
 
 
 def _defined(attempts: list[dict[str, Any]], key: str) -> bool:
@@ -874,39 +892,33 @@ def _handle_adjudicate(args: argparse.Namespace) -> int:
             if _defined(attempts, "passed"):
                 scores["pass_rate"] = _finite_score(
                     sum(1 for a in attempts if a["passed"]) / len(attempts), cell_id)
-            else:
-                failures.append("metric_not_measured:pass_rate")
+            # unmeasured metrics are recorded once by the unified gate loop below
         if "first_attempt_rate" in binding["metrics"]:
             firsts = _firsts(attempts)
             if firsts is not None and all("passed" in a for a in firsts):
                 scores["first_attempt_rate"] = _finite_score(
                     sum(1 for a in firsts if a["passed"]) / len(firsts), cell_id)
-            else:
-                failures.append("metric_not_measured:first_attempt_rate")
+            # unmeasured metrics are recorded once by the unified gate loop below
         if "false_accepts" in binding["metrics"]:
             if _defined(attempts, "false_accepts"):
                 scores["false_accepts"] = sum(a["false_accepts"] for a in attempts)
-            else:
-                failures.append("metric_not_measured:false_accepts")
+            # unmeasured metrics are recorded once by the unified gate loop below
         if "duplicate_integrations" in binding["metrics"]:
             if _defined(attempts, "duplicate_integrations"):
                 scores["duplicate_integrations"] = sum(a["duplicate_integrations"] for a in attempts)
-            else:
-                failures.append("metric_not_measured:duplicate_integrations")
+            # unmeasured metrics are recorded once by the unified gate loop below
         if "timeout_rate" in binding["metrics"]:
             if _defined(attempts, "timed_out"):
                 scores["timeout_rate"] = _finite_score(
                     sum(1 for a in attempts if a["timed_out"]) / len(attempts), cell_id)
-            else:
-                failures.append("metric_not_measured:timeout_rate")
+            # unmeasured metrics are recorded once by the unified gate loop below
         for name, quantile in (("p50_wall_seconds", 0.50), ("p95_wall_seconds", 0.95)):
             if name not in binding["metrics"]:
                 continue
             if _defined(attempts, "wall_seconds"):
                 vals = sorted(a["wall_seconds"] for a in attempts)
                 scores[name] = _finite_score(_nearest_rank(vals, quantile), cell_id)
-            else:
-                failures.append(f"metric_not_measured:{name}")
+            # unmeasured metrics are recorded once by the unified gate loop below
         if "tokens_per_pass" in binding["metrics"]:
             passed_count = sum(1 for a in attempts if a.get("passed") is True)
             if _defined(attempts, "tokens") and _defined(attempts, "passed") and passed_count >= 1:
@@ -914,9 +926,8 @@ def _handle_adjudicate(args: argparse.Namespace) -> int:
                 # run includes its retries
                 scores["tokens_per_pass"] = _finite_score(
                     sum(a["tokens"] for a in attempts) / passed_count, cell_id)
-            else:
-                # zero passes never divide and never report a fabricated 0
-                failures.append("metric_not_measured:tokens_per_pass")
+            # zero passes never divide and never report a fabricated 0; an unmeasured
+            # metric is recorded once by the unified gate loop below
         gates = {}
         for name, spec in sorted(binding["metrics"].items()):
             direction = _effective_direction(name, spec)
@@ -924,7 +935,9 @@ def _handle_adjudicate(args: argparse.Namespace) -> int:
                 # a preregistered metric with no data is reported explicitly (value null, never
                 # a KeyError traceback and never a silently passed or failed gate)
                 gates[name] = {"value": None, "threshold": spec["threshold"], "met": None}
-                if direction != "min":
+                if direction != "min" or "direction" in spec:
+                    # same shape rule as the measured branch: omitted-min keeps exactly three
+                    # keys, an explicit direction or a non-min default states it
                     gates[name]["direction"] = direction
                 failures.append(f"metric_not_measured:{name}")
                 continue

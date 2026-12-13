@@ -1205,3 +1205,81 @@ def test_wilson_helpers_exact_values() -> None:
                                 {"attempt": 1, "task_id": "b"}]) == [{"attempt": 1, "task_id": "a"},
                                                                      {"attempt": 1, "task_id": "b"}]
     assert conformance._firsts([{"attempt": 3}, {"attempt": 1}]) == [{"attempt": 1}]
+
+
+# --- review findings on 83d0f9a: shared read-side validation and unmeasured gate shape -------------------------------
+
+
+def _retarget_metrics(prereg: dict[str, Any], metrics: dict[str, Any]) -> dict[str, Any]:
+    """Hand-author a digest-consistent preregistration with different metrics.
+
+    The registration digest is recomputed over the same canonical binding, so the mutated file
+    passes the digest check and must be refused by the shared metric validation instead.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    from lib import conformance  # noqa: PLC0415
+
+    doc = json.loads(json.dumps(prereg))
+    doc["cells"][0]["metrics"] = metrics
+    bindings = sorted(
+        ({**c, "corpus": [(i["path"], i["sha256"]) for i in c["corpus"]]} for c in doc["cells"]),
+        key=lambda c: conformance._cell_id(c["cell"]),
+    )
+    doc["registration_digest"] = conformance._digest(
+        {"schema": "lcb-preregistration-v1", "cells": bindings})
+    return doc
+
+
+def test_hand_authored_rate_threshold_above_one_refused_on_read(tmp_path: Path, run_lcb: Runner) -> None:
+    """A digest-consistent preregistration with a rate threshold > 1 is refused exit 2 by both
+    `record --preregistration` and `adjudicate`, not just by the writer."""
+    repo = _repo(tmp_path)
+    _, prereg_path = _preregister(run_lcb, repo, tmp_path, "rate.json",
+                                  metrics={"pass_rate": {"threshold": 0.5}})
+    bad = _retarget_metrics(json.loads(prereg_path.read_text(encoding="utf-8")),
+                            {"pass_rate": {"threshold": 1.5}})
+    bad_path = _write(tmp_path, "rate-bad.json", bad)
+    obs = _write(tmp_path, "obs-rate.json", _observation_doc())
+    rc, payload = _lcb(run_lcb, repo, "record", "--observation", str(obs),
+                       "--output", str(tmp_path / "rate-row.json"), "--preregistration", str(bad_path))
+    assert (rc, payload["code"]) == (2, "invalid_preregistration"), payload
+    _, row_path = _record(run_lcb, repo, tmp_path, "rate-row.json", preregistration=prereg_path)
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(bad_path),
+                       "--records", str(row_path))
+    assert (rc, payload["code"]) == (2, "invalid_preregistration"), payload
+
+
+def test_hand_authored_unsupported_metric_refused_by_adjudicate(tmp_path: Path, run_lcb: Runner) -> None:
+    """A digest-consistent preregistration naming an unsupported metric is refused exit 2 with
+    `unsupported_metric` by adjudicate; never a KeyError traceback."""
+    repo = _repo(tmp_path)
+    prereg, prereg_path = _preregister(run_lcb, repo, tmp_path, "unk.json",
+                                       metrics={"recall": {"threshold": 0.5}})
+    bad = _retarget_metrics(prereg, {"unknown_metric": {"threshold": 0.5}})
+    bad_path = _write(tmp_path, "unk-bad.json", bad)
+    _, row_path = _record(run_lcb, repo, tmp_path, "unk-row.json", preregistration=prereg_path)
+    res = run_lcb("--repo", str(repo), "conformance", "adjudicate", "--preregistration", str(bad_path),
+                  "--records", str(row_path))
+    assert res.returncode == 2, (res.stdout, res.stderr)
+    assert "Traceback" not in res.stderr, res.stderr
+    payload = json.loads(res.stdout.strip().splitlines()[-1])
+    assert payload["code"] == "unsupported_metric", payload
+
+
+def test_unmeasured_explicit_direction_gate_kept_and_failure_recorded_once(
+    tmp_path: Path, run_lcb: Runner,
+) -> None:
+    """An unmeasured gate with an explicit `direction: min` keeps that direction in its gate shape
+    (mirroring the measured branch) and lists its `metric_not_measured` failure exactly once."""
+    repo = _repo(tmp_path)
+    _, prereg_path = _preregister(run_lcb, repo, tmp_path, "min.json",
+                                  metrics={"pass_rate": {"threshold": 0.8, "direction": "min"}})
+    # ATTEMPTS carry no `passed` field: pass_rate is unmeasured for the cell
+    _, row_path = _record(run_lcb, repo, tmp_path, "min-row.json", preregistration=prereg_path)
+    rc, payload = _lcb(run_lcb, repo, "adjudicate", "--preregistration", str(prereg_path),
+                       "--records", str(row_path))
+    assert (rc, payload["code"]) == (4, "threshold_not_met"), payload
+    cell = payload["cells"][0]
+    assert cell["gates"]["pass_rate"] == {"value": None, "threshold": 0.8, "met": None,
+                                          "direction": "min"}
+    assert cell["failures"].count("metric_not_measured:pass_rate") == 1
