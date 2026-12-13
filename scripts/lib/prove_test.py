@@ -40,10 +40,12 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 from typing import Any
 
 from .git_ops import (
@@ -353,7 +355,10 @@ def _base_tree(root: Path, base_sha: str, cand: dict[str, str], keep: list[str],
 
 
 def _remove_tree(path: Path) -> None:
-    """Remove `path`, first making every directory a run left unreadable or unwritable usable again."""
+    """Remove `path`, first making every directory a run left unreadable or unwritable usable again.
+
+    Removal is attempted as hard as it can be (a second pass once every directory is usable again); what is
+    left behind is the caller's to refuse on (`_run` checks `lexists`), never a silent success."""
     if not os.path.lexists(path):
         return
     try:
@@ -369,7 +374,10 @@ def _remove_tree(path: Path) -> None:
                     os.chmod(sub, 0o700)
             except OSError:
                 pass
-    shutil.rmtree(path, ignore_errors=True)
+    try:
+        shutil.rmtree(path)
+    except OSError:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def _materialise(root: Path, tree: str, tmp: Path) -> tuple[Path, Path]:
@@ -791,8 +799,21 @@ def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path
         # last _OUTPUT_TAIL characters of stdout-then-stderr: each stream's tail is a true suffix, so their
         # concatenation cut to _OUTPUT_TAIL is the same tail a full capture would have produced.
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-            proc = subprocess.run(_pycache_argv(argv, str(rundir / "pycache")), cwd=str(cwd), env=env,
-                                  stdout=out, stderr=err, check=False)
+            # The runner leads its own session, so its whole process group (a worker or a child a test left
+            # behind) can be killed once it has returned; a worker that calls setsid itself escapes this
+            # (FOLLOWUPS, the accepted line-268 limit). The leader is reaped by `wait()` only after the group
+            # kill: while unreaped its pid (the group's pgid) cannot be recycled, so `killpg` never hits a
+            # stranger (the same rule as verify_budget's bounded runs).
+            leader = subprocess.Popen(_pycache_argv(argv, str(rundir / "pycache")), cwd=str(cwd), env=env,
+                                      stdout=out, stderr=err, start_new_session=True)
+            try:
+                returncode = leader.wait()
+            finally:
+                try:
+                    os.killpg(leader.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            proc = SimpleNamespace(returncode=returncode)
             if pytest:
                 out.seek(0)
                 err.seek(0)
@@ -1019,6 +1040,9 @@ def handle(args: argparse.Namespace) -> int:
             receipt.update(candidate=cand, base=base, reason=cand_reason or base_reason)
     finally:
         _remove_tree(tmp)
+        if os.path.lexists(tmp):  # no receipt may claim a proof while lcb's own temp tree survives
+            raise LcbError(f"prove-test could not remove its temporary directory {tmp}", EXIT_MISSING_BINARY,
+                           code="prove_snapshot_failed", details={"path": str(tmp)})
     if receipt["reason"] is None:
         receipt["verdict"] = "PROVEN"
     receipt["finished_at"] = _now()

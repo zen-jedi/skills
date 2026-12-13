@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import py_compile
+import shutil
 import subprocess
 import sys
 import types
@@ -23,6 +24,7 @@ from typing import Any
 import pytest
 
 from conftest import LCB_ENTRYPOINT, git_run, init_git_repo
+from lib.git_ops import LcbError
 
 PY = sys.executable
 BUGGY = "def add(a, b):\n    return a - b\n"
@@ -908,3 +910,127 @@ def test_receiver_failed_phase_with_missing_kind_is_a_test_error(monkeypatch: py
     prove_test._pytest_result(result, Path("unused-report.xml"), probe, [TEST])
     assert result["_kinds"] == ["assertion"]
     assert result["failed_tests"] == [node] and result["_in_tests"] == 1
+
+
+# --- debt-w6: the run's process group is killed and the temp tree must really be gone ---------------------
+
+# FOLLOWUPS line 257 (P11.U3 review, round 2): a runner's child that outlives the runner survived into the
+# base run and past the end of `prove-test`, and a cleanup that could not remove the temporary tree still
+# wrote a receipt. Both are pinned here: the first end to end through the CLI, the group kill and the
+# cleanup check at their unit seams (Linux only: process groups).
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def test_a_run_process_group_is_killed_when_the_runner_returns(tmp_path: Path) -> None:
+    """A test spawns a plain background child (same process group as the runner, no `setsid`): when the
+    candidate run returns, its whole group is killed, so nothing survives into the base run or past
+    `prove-test`, and the proof still holds."""
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, "import subprocess\nimport sys\n\nfrom calc import add\n\n"
+                       "def test_add():\n"
+                       "    assert add(1, 2) == 3\n"
+                       "    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n")
+    code, out = _prove(repo, tmp_path, [TEST], [*PYTEST, TEST])
+    receipt = _receipt(repo, out)
+    assert (code, receipt["verdict"], receipt["reason"]) == (0, "PROVEN", None), receipt["base"]
+    assert receipt["candidate"]["classification"] == "passed"
+    assert receipt["base"]["classification"] == "assertion_failure"
+    # No `import time; time.sleep(300)` process is left behind anywhere on the machine.
+    listed = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True, check=True).stdout
+    assert "time.sleep(300)" not in listed, "prove-test left a run's child process alive"
+
+
+def test_the_temporary_tree_is_really_gone_before_the_receipt_is_written(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The final cleanup is checked: when the temporary tree cannot be removed (here `_remove_tree` is made
+    to leave it behind, standing in for an unremovable artifact only root can create, e.g. a mount over a run
+    subdirectory), `prove-test` refuses with `prove_snapshot_failed`, names the surviving tree and writes no
+    receipt — a tree lcb could not remove must never back a PROVEN verdict."""
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, REGRESSION)
+
+    def keep_the_tree(path: Path) -> None:  # a removal that silently "succeeds" while leaving the tree
+        return None
+
+    tmpdir = tmp_path / "tmpdir"
+    tmpdir.mkdir(exist_ok=True)
+    # The CLI runs in-process here (a subprocess would not see the monkeypatch): `handle` is the whole
+    # command, so the LcbError it raises can be checked directly.
+    import argparse
+
+    import lib.prove_test as pt
+
+    parser = argparse.ArgumentParser(prog="lcb.py")
+    pt.add_arguments(parser)
+    args = parser.parse_args(["--test", TEST, "--", *PYTEST, TEST])
+    args.repo = str(repo)
+    real_mkdtemp = pt.tempfile.mkdtemp
+
+    def mkdtemp_here(prefix, **kw):  # lcb's temp tree lands inside tmpdir, where we can see it
+        return real_mkdtemp(prefix=prefix, dir=str(tmpdir))
+
+    monkeypatch.setattr(pt, "_remove_tree", keep_the_tree)
+    monkeypatch.setattr(pt.tempfile, "mkdtemp", mkdtemp_here)
+    with pytest.raises(LcbError) as caught:
+        pt.handle(args)
+    error = caught.value
+    assert (error.exit_code, error.code) == (5, "prove_snapshot_failed"), error.to_dict()
+    assert "could not remove" in error.message
+    assert not (repo / ".lcb" / "prove_receipt.json").is_file()
+    # The surviving tree is exactly lcb's own `lcb-prove-*` directory, left for the human to inspect.
+    left = [p for p in tmpdir.iterdir()]
+    assert left and all(p.name.startswith("lcb-prove-") for p in left), left
+    shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_the_runner_runs_in_its_own_process_group(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """`_run_in` starts the runner with `start_new_session=True` and kills its whole group (SIGKILL, a gone
+    group is fine) once the leader has returned, so a child the runner left behind cannot outlive the run."""
+    from lib import prove_test
+
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, REGRESSION)
+    real_popen = prove_test.subprocess.Popen
+    groups: list[int] = []
+
+    def fake_popen(argv, **kwargs):  # the runner is replaced by a stub that reports its own pgid
+        if kwargs.get("start_new_session") is not True:  # git and other calls pass through untouched
+            return real_popen(argv, **kwargs)
+        script = ("import os\nimport subprocess\nimport sys\n"
+                  "print(os.getpgrp())\n"
+                  "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'],\n"
+                  "                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n")
+        stub = tmp_path / "stub.py"
+        stub.write_text(script, encoding="utf-8")
+        proc = real_popen([sys.executable, str(stub)], stdout=subprocess.PIPE, text=True, **{
+            k: v for k, v in kwargs.items() if k not in ("stdout", "stderr", "text")})
+        pgid = int(proc.stdout.read().strip())  # the stub prints the pgid of the session it leads
+        proc.wait()
+        groups.append(pgid)
+        return proc
+
+    tmp = tmp_path / "run-tmp"
+    tmp.mkdir()
+    with monkeypatch.context() as snap:  # the tree hash is computed with the real subprocess
+        snap.setattr(prove_test.subprocess, "Popen", real_popen)
+        tree = prove_test.compute_tree_hash(repo, exclude_lcb=True)
+    monkeypatch.setattr(prove_test.subprocess, "Popen", fake_popen)
+    cand = prove_test._run([PY, "-m", "pytest", "-q", TEST], repo, tree, [TEST], tmp, set())
+    monkeypatch.setattr(prove_test.subprocess, "Popen", real_popen)
+    assert cand["exit_code"] == 0, cand
+    assert groups, "the runner never ran"
+    for pgid in groups:  # the group (and the child it left behind) is gone after the run
+        assert not _group_alive(pgid)
+    shutil.rmtree(tmp, ignore_errors=True)
