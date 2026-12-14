@@ -118,6 +118,7 @@ from .sandbox import (
 )
 from .scope_rules import (
     _dropped_pytest_patterns,
+    executed_node_ids,
     executed_test_files,
     oracle_problem,
     resolve_audit_base,
@@ -733,7 +734,7 @@ def run_verification(
 
     # pytest: count executed tests from a JUnit report lcb owns, never from stdout (test code controls it).
     is_pytest = is_pytest_command(cmd_list)
-    tests_executed, report_error, executed_files = None, None, None
+    tests_executed, report_error, executed_files, executed_ids = None, None, None, None
     # Every runner gets a fresh bytecode directory outside the tree; only pytest also gets a report directory.
     caches = nullcontext(host_verify.NS_PYCACHE) if isolated else _fresh_pycache(root, run_env)
     reports = (host_verify.unlinked_report() if isolated else fresh_report_path(root)) if is_pytest else nullcontext()
@@ -767,8 +768,8 @@ def run_verification(
             ) from exc
         if report is not None:
             try:
-                tests_executed = executed_tests(report)
-                executed_files = executed_test_files(root, executed_cases(report))
+                tests_executed, cases = executed_tests(report), executed_cases(report)
+                executed_files, executed_ids = executed_test_files(root, cases), executed_node_ids(root, cases)
             except JUnitReportError as exc:
                 report_error = str(exc)
     # unittest: its own summary lines, a best-effort check that only fails runs closed; the run controls its
@@ -821,6 +822,7 @@ def run_verification(
         "duration_ms": duration_ms,
         "tests_executed": tests_executed,
         "executed_test_files": executed_files,
+        "executed_tests": executed_ids,
         "test_report_error": report_error,
         "env_removed": env_removed,
         "output_tail": output_tail,
