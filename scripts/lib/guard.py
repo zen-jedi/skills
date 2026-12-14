@@ -36,6 +36,7 @@ from .git_ops import (
     EXIT_POLICY_FAIL,
     EXIT_STOP_FOR_HUMAN,
     LcbError,
+    allow_git_index_file,
     compute_tree_hash,
     crash_point,
     git_state_dir,
@@ -118,6 +119,8 @@ from .sandbox import (
 )
 from .scope_rules import (
     _dropped_pytest_patterns,
+    allowed_by_scope,
+    executed_node_ids,
     executed_test_files,
     link_closure_violations,
     locked_or_reached,
@@ -735,7 +738,7 @@ def run_verification(
 
     # pytest: count executed tests from a JUnit report lcb owns, never from stdout (test code controls it).
     is_pytest = is_pytest_command(cmd_list)
-    tests_executed, report_error, executed_files = None, None, None
+    tests_executed, report_error, executed_files, executed_ids = None, None, None, None
     # Every runner gets a fresh bytecode directory outside the tree; only pytest also gets a report directory.
     caches = nullcontext(host_verify.NS_PYCACHE) if isolated else _fresh_pycache(root, run_env)
     reports = (host_verify.unlinked_report() if isolated else fresh_report_path(root)) if is_pytest else nullcontext()
@@ -769,8 +772,8 @@ def run_verification(
             ) from exc
         if report is not None:
             try:
-                tests_executed = executed_tests(report)
-                executed_files = executed_test_files(root, executed_cases(report))
+                tests_executed, cases = executed_tests(report), executed_cases(report)
+                executed_files, executed_ids = executed_test_files(root, cases), executed_node_ids(root, cases)
             except JUnitReportError as exc:
                 report_error = str(exc)
     # unittest: its own summary lines, a best-effort check that only fails runs closed; the run controls its
@@ -823,6 +826,7 @@ def run_verification(
         "duration_ms": duration_ms,
         "tests_executed": tests_executed,
         "executed_test_files": executed_files,
+        "executed_tests": executed_ids,
         "test_report_error": report_error,
         "env_removed": env_removed,
         "output_tail": output_tail,
@@ -973,7 +977,6 @@ def _evaluate_guard(
     locked_scope_changed = sorted(working_changed | locked_committed_changed)
 
     violations: list[dict[str, Any]] = []
-    allowed_paths: list[str] = [str(p) for p in scope["allowed_paths"]]
     locked_test_paths: list[str] = [str(p) for p in scope["locked_test_paths"]]
     has_pinned_locked_base = bool(scope.get("locked_tests_base_ref"))
 
@@ -1005,9 +1008,7 @@ def _evaluate_guard(
             violations.append({"code": exc.code, "message": exc.message, "path": rel})
             continue
 
-        in_allowed = any(_matches_glob(rel, pat) for pat in allowed_paths) and any(
-            _matches_glob(resolved_rel, pat) for pat in allowed_paths
-        )
+        in_allowed = allowed_by_scope(rel, scope) and allowed_by_scope(resolved_rel, scope)
         # Baseline characterization tests pinned via `scope lock-tests` are permitted in base_ref..HEAD
         # as long as they were not modified after `locked_tests_base_ref`.
         is_unmodified_locked_baseline = (
@@ -1354,8 +1355,7 @@ def _check_proposed_write(
             "the final report.",
         )
 
-    allowed_paths = [str(p) for p in scope["allowed_paths"]]
-    if not any(_matches_glob(rel, pat) for pat in allowed_paths):
+    if not allowed_by_scope(rel, scope):
         return _with_next(
             f"Blocked write outside allowed_paths: '{rel}'",
             "if the file belongs to this task, commit or revert your edits, run `lcb.py scope release`, and "
@@ -2160,6 +2160,8 @@ def _hook_failure(mode: str, exc: Exception) -> dict[str, Any]:
 def _handle_guard(args: argparse.Namespace) -> int:
     # Every git call the guard makes inherits this: a replace ref must not change what a commit contains.
     os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
+    # `pre-commit` audits the index git hands its hooks (`GIT_INDEX_FILE`); every other mode drops it.
+    allow_git_index_file(args.mode == "pre-commit")
     hook = _HOOK_HANDLERS.get(args.mode)
     if hook is not None:
         try:

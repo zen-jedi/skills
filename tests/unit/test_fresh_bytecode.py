@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import py_compile
 import subprocess
 import sys
@@ -15,7 +16,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from conftest import git_run, init_git_repo
+from lib import ci_guard, git_ops
 from lib.policy import POLICY_PATH
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
@@ -106,9 +110,9 @@ def test_verify_overrides_an_inherited_pycache_prefix(tmp_path: Path, run_lcb: R
     assert receipt["passed"] is False and receipt["exit_code"] != 0, receipt
 
 
-def _verify(run_lcb: Runner, repo: Path, *cmd: str) -> tuple[int, dict[str, Any]]:
+def _verify(run_lcb: Runner, repo: Path, *cmd: str, env: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
     res = run_lcb("--repo", str(repo), "verify", "--", *cmd, "-q", "-p", "no:cacheprovider", "tests",
-                  env=_bytecode_env())
+                  env=_bytecode_env(**(env or {})))
     return res.returncode, json.loads(res.stdout)
 
 
@@ -162,3 +166,139 @@ def test_bytecode_inside_a_virtualenv_is_not_refused(tmp_path: Path, run_lcb: Ru
     (repo / ".venv" / "lib" / "vendored.pyc").write_bytes(b"\0")
     rc, out = _verify(run_lcb, repo, *PYTEST)
     assert rc == 0, out
+
+
+# --- P13.U10: a `pyvenv.cfg` alone hides nothing; only a git-ignored virtualenv keeps its exemption -------------
+
+
+@pytest.fixture
+def clean_git_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """No caller's global or system git config (an excludes file listing `.venv/` would change every result)."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
+def _plant_venv(repo: Path, name: str = ".venv") -> Path:
+    venv = repo / name
+    (venv / "lib").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (venv / "lib" / "vendored.pyc").write_bytes(b"\0")
+    return venv
+
+
+def test_a_venv_ignored_only_by_an_untracked_gitignore_is_refused(
+    tmp_path: Path, run_lcb: Runner, clean_git_config: None
+) -> None:
+    repo = _repo(tmp_path)
+    git_run(repo, "rm", "-q", "--cached", ".gitignore")  # the ignore rule now lives only in the work tree
+    (repo / ".gitignore").write_text("__pycache__/\n.venv/\n", encoding="utf-8")
+    _plant_venv(repo)
+    rc, out = _verify(run_lcb, repo, *PYTEST)
+    assert rc == 3, out
+    assert out["code"] == "sourceless_bytecode" and out["details"]["paths"] == [".venv/lib/vendored.pyc"], out
+
+
+def test_a_global_excludes_file_named_gitignore_makes_a_venv_skippable(
+    tmp_path: Path, run_lcb: Runner, clean_git_config: None
+) -> None:
+    """A `core.excludesFile` outside the work tree counts whatever its basename: `~/.gitignore` is common."""
+    repo = _repo(tmp_path)
+    home = tmp_path / "home"
+    (home / ".gitignore").parent.mkdir(parents=True, exist_ok=True)
+    (home / ".gitignore").write_text(".venv/\n", encoding="utf-8")
+    (home / "gitconfig").write_text(f"[core]\n\texcludesFile = {home / '.gitignore'}\n", encoding="utf-8")
+    _plant_venv(repo)
+    rc, out = _verify(run_lcb, repo, *PYTEST, env={"GIT_CONFIG_GLOBAL": str(home / "gitconfig")})
+    assert rc == 0, out
+
+
+def test_an_untracked_in_tree_excludes_file_does_not_make_a_venv_skippable(
+    tmp_path: Path, run_lcb: Runner, clean_git_config: None
+) -> None:
+    """An in-tree `core.excludesFile` is a work-tree source: it counts only when git tracks exactly that path."""
+    repo = _repo(tmp_path)
+    (repo / "ignores").write_text(".venv/\n", encoding="utf-8")  # untracked
+    git_run(repo, "config", "core.excludesFile", "ignores")
+    _plant_venv(repo)
+    rc, out = _verify(run_lcb, repo, *PYTEST)
+    assert rc == 3, out
+    assert out["code"] == "sourceless_bytecode" and out["details"]["paths"] == [".venv/lib/vendored.pyc"], out
+
+
+def test_a_tracked_path_under_an_ignored_venv_makes_it_walked(
+    tmp_path: Path, run_lcb: Runner, clean_git_config: None
+) -> None:
+    repo = _repo(tmp_path)
+    (repo / ".gitignore").write_text("__pycache__/\n.venv/\n", encoding="utf-8")
+    git_run(repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "-am", "ignore venv")
+    (repo / ".venv").mkdir()
+    (repo / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (repo / ".venv" / "keep.txt").write_text("tracked\n", encoding="utf-8")
+    git_run(repo, "add", "-f", ".venv/keep.txt")
+    (repo / ".venv" / "lib").mkdir()
+    (repo / ".venv" / "lib" / "vendored.pyc").write_bytes(b"\0")
+    rc, out = _verify(run_lcb, repo, *PYTEST)
+    assert rc == 3, out
+    assert out["code"] == "sourceless_bytecode" and out["details"]["paths"] == [".venv/lib/vendored.pyc"], out
+
+
+def test_a_non_ignored_venv_with_only_cache_bytecode_is_not_refused(
+    tmp_path: Path, run_lcb: Runner, clean_git_config: None
+) -> None:
+    """A Python 3.13+ virtualenv (its own `.gitignore` = `*`) is walked, but its `__pycache__` bytecode is not
+    sourceless, so nothing is refused."""
+    repo = _repo(tmp_path)
+    venv = repo / ".venv"
+    (venv / "lib" / "python3.13" / "site-packages" / "pkg" / "__pycache__").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (venv / ".gitignore").write_text("*\n", encoding="utf-8")
+    (venv / "lib" / "python3.13" / "site-packages" / "pkg" / "__pycache__" / "pkg.cpython-313.pyc").write_bytes(b"\0")
+    rc, out = _verify(run_lcb, repo, *PYTEST)
+    assert rc == 0, out
+
+
+def test_a_vendored_pyc_in_a_venv_ignored_only_by_its_own_gitignore_is_refused(
+    tmp_path: Path, run_lcb: Runner, clean_git_config: None
+) -> None:
+    """The Python 3.13+ case that changes for real projects: the venv's own untracked `.gitignore` = `*` does
+    not make it skippable, so a vendored `.pyc` outside `__pycache__` is refused."""
+    repo = _repo(tmp_path)
+    venv = _plant_venv(repo)
+    (venv / ".gitignore").write_text("*\n", encoding="utf-8")
+    rc, out = _verify(run_lcb, repo, *PYTEST)
+    assert rc == 3, out
+    assert out["code"] == "sourceless_bytecode" and out["details"]["paths"] == [".venv/lib/vendored.pyc"], out
+
+
+def test_a_staged_entry_below_the_gitignore_path_does_not_make_it_tracked(
+    tmp_path: Path, clean_git_config: None
+) -> None:
+    """The tracked-source check compares `ls-files` output with `<source>\0` exactly: the pathspec also lists
+    staged entries below the path (`.gitignore/x` beside an untracked `.gitignore` file), which must not make
+    the untracked work-tree file count."""
+    repo = _repo(tmp_path)
+    git_run(repo, "rm", "-q", "--cached", ".gitignore")
+    (repo / ".gitignore").unlink()
+    (repo / ".gitignore").mkdir()
+    (repo / ".gitignore" / "x").write_text("y\n", encoding="utf-8")
+    git_run(repo, "add", "-f", ".gitignore/x")  # staged, never committed
+    (repo / ".gitignore" / "x").unlink()
+    (repo / ".gitignore").rmdir()
+    (repo / ".gitignore").write_text(".venv/\n", encoding="utf-8")  # untracked work-tree source
+    _plant_venv(repo)
+    assert git_run(repo, "ls-files", "-z", "--", ":(top,literal).gitignore").stdout == ".gitignore/x\0"
+    assert git_ops._venv_skippable(repo, ".venv") is False
+    git_run(repo, "add", ".gitignore")  # now git tracks exactly that path
+    assert git_ops._venv_skippable(repo, ".venv") is True
+
+
+def test_a_pyc_in_a_non_ignored_venv_reached_through_a_symlink_is_found_in_the_real_directory(
+    tmp_path: Path, clean_git_config: None
+) -> None:
+    """P13.U10: a `pyvenv.cfg` alone hides nothing. The real directory is walked (nothing ignores it); the
+    link to it is not walked, as the acceptance control for a venv behind a symlink pins (a venv reached
+    through a link keeps its exemption however it is ignored), and the link itself is storable."""
+    repo = _repo(tmp_path)
+    _plant_venv(repo, "realvenv")
+    (repo / "link").symlink_to("realvenv", target_is_directory=True)
+    assert ci_guard._sourceless_bytecode(repo) == ["realvenv/lib/vendored.pyc"]
