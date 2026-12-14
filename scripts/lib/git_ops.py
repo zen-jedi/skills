@@ -783,29 +783,41 @@ def _display_path(name: str) -> str:
 
 def _venv_skippable(root: Path, rel: str) -> bool:
     """Whether the walked directory `rel` (repo-relative, `/`-separated) is a virtualenv both tree walks skip:
-    it holds a `pyvenv.cfg`, `git check-ignore` reports the directory itself ignored through a pattern not
-    coming from an untracked file in the work tree, and git tracks no path under it. Every other directory is
-    walked (P13.U10): a planted `pyvenv.cfg` alone hides nothing. The name goes to git as `:(top)<rel>`, as
+    it holds a `pyvenv.cfg`, `git check-ignore` reports the directory itself ignored through a pattern whose
+    source is not an untracked file in the work tree, and git tracks no path under it. Every other directory
+    is walked (P13.U10): a planted `pyvenv.cfg` alone hides nothing. The name goes to git as `:(top)<rel>`, as
     `_ignored` sends names; a name that is not UTF-8 is never sent, so such a directory is never skippable.
-    Any git failure or short output skips nothing (fail closed)."""
+    Any git failure or short output skips nothing (fail closed). A source is judged by location, never by its
+    basename: `<git-dir>/info/exclude` and a `core.excludesFile` outside the work tree always count (the spec
+    trusts them), while any other source inside the work tree (a `.gitignore`, or an in-tree excludes file)
+    counts only when git tracks exactly that path. Relative sources are relative to the work-tree top level;
+    the comparison stays lexical, so a symlinked source inside the tree never looks outside it."""
     if not _utf8_clean(rel):
         return False
     res = run_git(root, ["check-ignore", "-v", "-n", "-z", "--stdin"], stdin=f":(top){rel}\0")
     fields = res.stdout.split("\0")
     if res.returncode not in (0, 1) or len(fields) < 4 or not fields[0]:
         return False  # not ignored, or git failed / answered short: never skipped
-    source, _, pattern = fields[0], fields[1], fields[2]
+    source, pattern = fields[0], fields[2]
     if pattern.startswith("!"):
         return False  # a `!` pattern re-includes the directory
-    if source == ":":
-        return False  # a command-line exclude, not one of the counted sources
-    if source.endswith("/.gitignore") or source == ".gitignore":
-        # A `.gitignore` in the work tree counts only when git tracks it (it is in the index).
-        tracked = run_git(root, ["ls-files", "-z", "--", f":(top,literal){source}"])
-        if tracked.returncode != 0 or not tracked.stdout.strip("\0"):
+    dirs = git_dirs(root)
+    if dirs is None:
+        return False
+    work, git_dir, common_dir = dirs
+    src = Path(os.path.normpath(Path(source) if Path(source).is_absolute() else work / source))
+    if not src.is_relative_to(git_dir) and not src.is_relative_to(common_dir) and src.is_relative_to(work):
+        # A work-tree source counts only when git tracks exactly that path: the pathspec also lists
+        # staged entries below it (`.gitignore/x` beside an untracked `.gitignore` file), so the
+        # output is compared with `<source>\0`, not just checked for being non-empty.
+        rel_source = src.relative_to(work).as_posix()
+        if not _utf8_clean(rel_source):
+            return False
+        tracked = run_git(root, ["ls-files", "-z", "--", f":(top,literal){rel_source}"])
+        if tracked.returncode != 0 or tracked.stdout != f"{rel_source}\0":
             return False
     listed = run_git(root, ["ls-files", "-z", "--", f":(top,literal){rel}"])
-    return listed.returncode == 0 and not listed.stdout.strip("\0")
+    return listed.returncode == 0 and listed.stdout == ""
 
 
 def unstorable_in_tree(root: Path) -> list[str]:
