@@ -151,13 +151,12 @@ GIT_ENV_UNSET = ("GIT_SHALLOW_FILE",)
 # The only `GIT_*` variables of lcb's own environment that reach a git process lcb starts: config file
 # locations with git's `~/.gitconfig` authority, a limit on discovery, git's trace, and identity (none
 # changes an object lcb reads); everything else is dropped, so whoever controls lcb's environment cannot
-# redirect git at another object store, index or config. `GIT_INDEX_FILE` passes only in `pre-commit`
-# (`allow_git_index_file`), which audits the index git hands its hooks; every other mode drops it.
+# redirect git at another object store, index or config; `GIT_INDEX_FILE` passes only in `pre-commit` mode.
 GIT_ENV_ALLOW = frozenset(
     ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CEILING_DIRECTORIES", "GIT_TRACE",
      "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
      "GIT_COMMITTER_DATE"))
-_ALLOW_INDEX_FILE = [False]  # set by `guard --mode pre-commit` via `allow_git_index_file`
+_ALLOW_INDEX_FILE = [False]  # `guard --mode pre-commit` sets it; `forget_git_dirs` resets it
 
 
 def allow_git_index_file(allowed: bool) -> None:
@@ -466,6 +465,7 @@ def forget_git_dirs() -> None:
     """Start a new lcb invocation (in-process callers run several)."""
     _CHECKED_GIT_DIRS.clear()
     _ALLOW_SHALLOW[0] = False
+    _ALLOW_INDEX_FILE[0] = False
 
 
 def run_git(

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -16,8 +17,7 @@ import pytest
 
 from conftest import init_git_repo
 from lib import approval, git_ops
-from lib.approval import _GIT_ENV_DROP
-from lib.git_ops import GIT_ENV_ALLOW, LcbError, allow_git_index_file, run_git
+from lib.git_ops import GIT_ENV_ALLOW, LcbError, allow_git_index_file, forget_git_dirs, run_git
 
 _HOSTILE = {
     "GIT_INDEX_FILE": "/nonexistent/lcb-hostile-index",
@@ -131,6 +131,42 @@ def test_git_index_file_passes_only_when_pre_commit_allows_it(
     assert "GIT_INDEX_FILE" not in seen[-1]
 
 
+def test_forget_git_dirs_clears_the_pre_commit_index_exception() -> None:
+    # `scripts/lcb.py` calls `forget_git_dirs` at the start and in the `finally` of every `main()`;
+    # the `pre-commit` exception must not survive into the next in-process invocation.
+    allow_git_index_file(True)
+    forget_git_dirs()
+    seen: list[dict[str, str]] = []
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        _spy(monkeypatch, seen)
+        monkeypatch.setattr(os, "environ", {**os.environ, "GIT_INDEX_FILE": "/tmp/lcb-hook-index"})
+        run_git(_repo(Path(tempfile.mkdtemp(dir="/var/tmp"))), ["rev-parse", "HEAD"])
+        assert "GIT_INDEX_FILE" not in seen[-1]
+    finally:
+        monkeypatch.undo()
+
+
+def test_a_pre_commit_invocation_does_not_leak_the_index_file_into_the_next_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An in-process `lcb.main` of `guard --mode pre-commit` with a hostile `GIT_INDEX_FILE`, then an
+    in-process `lcb.main` of another command: the second one's git children must not see the variable."""
+    import lcb
+
+    repo = _repo(tmp_path)
+    monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "hostile-index"))
+    seen: list[dict[str, str]] = []
+    _spy(monkeypatch, seen)
+    rc = lcb.main(["--repo", str(repo), "guard", "--mode", "pre-commit"])
+    assert rc in (0, 3), rc
+    assert any(env.get("GIT_INDEX_FILE") == str(tmp_path / "hostile-index") for env in seen)
+    seen.clear()
+    rc = lcb.main(["--repo", str(repo), "scope", "show"])
+    assert rc in (0, 2, 3), rc
+    assert all("GIT_INDEX_FILE" not in env for env in seen), [e.get("GIT_INDEX_FILE") for e in seen]
+
+
 def test_approval_env_is_stricter_than_run_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _repo(tmp_path)
     monkeypatch.setattr(os, "environ", {**os.environ, **_HOSTILE, **_ALLOWED, "PATH": os.environ["PATH"]})
@@ -155,12 +191,3 @@ def test_approval_env_is_stricter_than_run_git(tmp_path: Path, monkeypatch: pyte
             assert key not in env, key  # no `GIT_CONFIG_*`, no `GIT_INDEX_FILE`, no identity
     assert env["GIT_NO_LAZY_FETCH"] == "1" and env["GIT_NO_REPLACE_OBJECTS"] == "1"
     assert env["GIT_GRAFT_FILE"] == os.devnull
-
-
-def test_approval_git_env_drop_covers_the_git_namespace() -> None:
-    # The denylist documents the redirection variables the review found; the environment itself is built
-    # from `_base_git_env` plus `_GIT_ENV_KEEP`.
-    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE"):
-        assert key in _GIT_ENV_DROP, key
-    assert not any(key.startswith("GIT_CONFIG_") and key != "GIT_CONFIG" for key in _GIT_ENV_DROP)

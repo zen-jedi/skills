@@ -34,8 +34,6 @@ _OTHER_SIG_BEGINS = ("-----BEGIN PGP SIGNATURE-----", "-----BEGIN PGP MESSAGE---
 # Stricter than `run_git`: of the caller's `GIT_*` only `_GIT_ENV_KEEP` survives — no `GIT_CONFIG_*` at all
 # (not even `GIT_CONFIG_GLOBAL`), no `GIT_INDEX_FILE`, no identity.
 _GIT_ENV_KEEP = ("GIT_TRACE", "GIT_CEILING_DIRECTORIES")
-_GIT_ENV_DROP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE")
 
 
 def approval_id(base_ref: str, targets: Iterable[str], stop_criteria: Iterable[str], *, tampered: bool = False) -> str:
