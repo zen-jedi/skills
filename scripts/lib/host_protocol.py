@@ -238,25 +238,67 @@ def _extract_apply_patch_targets(tool_input: dict[str, Any]) -> list[str]:
 
 
 def _apply_patch_delete_targets(tool_input: dict[str, Any]) -> set[str]:
-    """Paths a ZCode ApplyPatch payload removes (`*** Delete File: <path>`), with no Update/Add header.
+    """Paths a ZCode ApplyPatch payload removes (`*** Delete File: <path>`), with no other mention.
 
     Removing a name never changes the inode a hard link shares, so the caller marks these targets as
-    non-content writes; a path that also carries an Update/Add header stays a content write (refuse).
+    non-content writes. A path counts as a removal only when it appears as nothing but a Delete target:
+    any update source — an `*** Update File`/`*** Add File` header, a unified-diff `--- a/<path>` /
+    `+++ b/<path>` header (after stripping the `a/`/`b/` prefixes), or a `path`/`file_path`/`Path`/
+    `TargetFile`/`target_file` entry in the input or its `operation`/`operations` — makes it a content
+    write again, because the payload rewrites that file's content in place.
     """
     deleted: set[str] = set()
     touched: set[str] = set()
+
+    def _clean(raw: Any, *, strip_ab: bool = False) -> str:
+        if not isinstance(raw, str):
+            return ""
+        val = raw.strip()
+        if not val:
+            return ""
+        if strip_ab:
+            val = val.split("\t", 1)[0].strip().strip("\"'")
+            if val.startswith(("a/", "b/")):
+                val = val[2:]
+        else:
+            val = val.strip("\"'")
+        return "" if val == "/dev/null" else val
+
     for key in _APPLY_PATCH_TEXT_KEYS:
         text = tool_input.get(key)
         if not isinstance(text, str) or not text:
             continue
         for line in text.splitlines():
             m = _APPLY_PATCH_HEADER_RE.match(line)
-            if m is None:
+            if m is not None:
+                val = _clean(m.group(1))
+                if val:
+                    (deleted if line.lstrip("*").strip().startswith("Delete") else touched).add(val)
                 continue
-            val = m.group(1).strip().strip("\"'")
-            if not val or val == "/dev/null":
-                continue
-            (deleted if line.lstrip("*").strip().startswith("Delete") else touched).add(val)
+            um = _UNIFIED_DIFF_HEADER_RE.match(line)
+            if um is not None:
+                val = _clean(um.group(1), strip_ab=True)
+                if val:
+                    touched.add(val)
+
+    for key in ("file_path", "path", "Path", "TargetFile", "target_file"):
+        val = _clean(tool_input.get(key))
+        if val:
+            touched.add(val)
+    op = tool_input.get("operation")
+    if isinstance(op, dict):
+        for key in ("path", "file_path", "Path", "TargetFile", "target_file"):
+            val = _clean(op.get(key))
+            if val:
+                touched.add(val)
+    ops = tool_input.get("operations")
+    if isinstance(ops, list):
+        for item in ops:
+            if isinstance(item, dict):
+                for key in ("path", "file_path", "Path", "TargetFile", "target_file"):
+                    val = _clean(item.get(key))
+                    if val:
+                        touched.add(val)
     return deleted - touched
 
 

@@ -1323,7 +1323,7 @@ def _check_run_command(
             if cwd_uncertain and write_targets:
                 if protected_files is None:
                     protected_files = protected_tracked_files(root, policy)
-                for target in write_targets:
+                for target, _content_write in write_targets:
                     if not Path(target.strip("\"'")).is_absolute() and relative_target_may_hit(target, protected_files):
                         return _with_next(
                             f"Blocked write to '{target}' after dynamic cd/pushd/popd: it may resolve to a "

@@ -386,3 +386,78 @@ def test_lock_tests_allows_a_widened_python_classes_prefix(tmp_path: Path, run_l
     head = git_head(repo)
     res = run_lcb("--repo", str(repo), "scope", "lock-tests", "--ref", head)
     assert res.returncode == 0, res.stdout + res.stderr
+
+
+# --- review round 2, point 1: write targets are pairs in the policy-only dynamic-cd branch too ---------------
+
+
+def test_policy_only_dynamic_cd_touch_is_allowed_again(tmp_path: Path, run_lcb) -> None:
+    """On 61a94e2 the policy-only dynamic-cd branch iterated the (path, content_write) pairs as strings,
+    crashed with AttributeError and denied everything; `cd $HOME && touch x` must be allowed again."""
+    repo = init_git_repo(
+        tmp_path / "repo",
+        files={**FILES, ".lcb-policy.json": json.dumps({"protected_paths": ["migrations/**"], **_policy_only()})},
+    )
+    decision, reason = _hook_bash(repo, "cd $HOME && touch x", run_lcb)
+    assert decision == "allow", reason
+
+
+def test_policy_only_dynamic_cd_protected_write_is_denied_for_the_main_reason(tmp_path: Path, run_lcb) -> None:
+    """A protected write after a dynamic cd in policy-only mode is denied by the protected-path check
+    (the same reason as on main), never by an internal crash."""
+    repo = init_git_repo(
+        tmp_path / "repo",
+        files={**FILES, ".lcb-policy.json": json.dumps(_policy_only())},
+    )
+    decision, reason = _hook_bash(repo, 'cd "$(git rev-parse --show-toplevel)/migrations" && rm 001.sql', run_lcb)
+    assert decision == "deny", reason
+    assert "may resolve to a protected path" in reason and "Next:" in reason, reason
+    assert "AttributeError" not in reason and "guard failed" not in reason, reason
+
+
+def _policy_only(**overrides: Any) -> dict[str, Any]:
+    """A minimal committed policy for the policy-only (no scope) mode."""
+    data: dict[str, Any] = {
+        "schema_version": "1.0",
+        "verify_commands": [["python3", "-m", "pytest"]],
+        "ci_commands": [["python3", "-m", "pytest", "-q", "tests"]],
+        "protected_paths": ["migrations/**"],
+        "locked_tests": [],
+        "approvers": [],
+    }
+    data.update(overrides)
+    return data
+
+
+# --- review round 2, point 2: a Delete target mentioned anywhere else is a content write ---------------------
+
+
+def test_patch_delete_plus_unified_diff_of_the_same_path_is_a_content_write(tmp_path: Path, run_lcb) -> None:
+    """A payload that deletes src/x.sql and also carries a unified-diff update of it rewrites content in
+    place, so the hard-link refusal must not be skipped (on 61a94e2 it was)."""
+    from lib.host_protocol import _apply_patch_delete_targets
+
+    patch = "*** Begin Patch\n*** Delete File: src/x.sql\n+++ b/src/x.sql\n@@\n-a\n+b\n*** End Patch\n"
+    assert _apply_patch_delete_targets({"patch": patch}) == set()
+    patch = "*** Begin Patch\n*** Delete File: src/x.sql\n--- a/src/x.sql\n+++ b/src/x.sql\n@@\n-a\n+b\n*** End Patch\n"
+    assert _apply_patch_delete_targets({"patch": patch}) == set()
+    # A structured update entry of the same path counts too.
+    patch = "*** Begin Patch\n*** Delete File: src/x.sql\n*** End Patch\n"
+    assert _apply_patch_delete_targets({"patch": patch, "path": "src/x.sql"}) == set()
+    assert _apply_patch_delete_targets({"patch": patch, "operations": [{"path": "src/x.sql"}]}) == set()
+    assert _apply_patch_delete_targets({"patch": patch, "operation": {"path": "src/x.sql"}}) == set()
+    # A pure delete of another path beside an update is still a removal.
+    mixed = "*** Begin Patch\n*** Delete File: src/a\n*** Update File: src/b\n*** End Patch\n"
+    assert _apply_patch_delete_targets({"patch": mixed}) == {"src/a"}
+
+
+def test_patch_delete_plus_diff_of_the_same_hardlinked_path_is_refused(tmp_path: Path, run_lcb) -> None:
+    """End to end: the mixed delete+update payload on a hard-linked file is denied by the hard-link check."""
+    repo = _scoped_hardlink_repo(tmp_path, run_lcb)
+    patch = "*** Begin Patch\n*** Delete File: src/x.sql\n+++ b/src/x.sql\n@@\n-a\n+b\n*** End Patch\n"
+    payload = json.dumps({"cwd": str(repo), "tool_name": "apply_patch", "tool_input": {"patch": patch}})
+    res = run_lcb("--repo", str(repo), "guard", "--mode", "hook-zcode-pretool", stdin=payload)
+    out = json.loads(res.stdout)
+    decision = str(out.get("hookSpecificOutput", {}).get("permissionDecision"))
+    reason = str(out.get("hookSpecificOutput", {}).get("permissionDecisionReason", ""))
+    assert decision == "deny" and "hard link" in reason, out
