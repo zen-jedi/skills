@@ -126,3 +126,13 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P12.U4 F1 explicit rootless-OCI isolation backend (`scripts/lib/isolation.py`; live control `tests/oci_isolation_live_check.py`)
 - [x] P12.U8 F6 deployment qualification on real observable identity and committed pins (`scripts/lib/deploy_qualify.py`; measured boundary in `docs/specs/phase-12.md`)
 - [x] P13.U3 F11 directional scoped R1-R4 conformance gates and small-sample uncertainty
+
+## Phase 13 debt (docs/specs/phase-13-debt.md)
+
+- [ ] P13.U4 One supported way to install the change's own package in CI (FOLLOWUPS 24)
+- [ ] P13.U5 `sandbox-profile` refuses an interpreter the agent can edit (FOLLOWUPS 68)
+- [ ] P13.U6 lcb's git processes start from an allowlisted `GIT_*` environment (FOLLOWUPS 120)
+- [ ] P13.U7 A locked test that is a symlink also locks the file it points to (FOLLOWUPS 28)
+- [ ] P13.U8 Local `guard` checks locked-test coverage per test, not per file (FOLLOWUPS 245)
+- [ ] P13.U9 A file path triage writes into `allowed_paths` admits that file only (FOLLOWUPS 252)
+- [ ] P13.U10 A planted `pyvenv.cfg` no longer hides a path from `verify`'s tree walks (FOLLOWUPS 123)

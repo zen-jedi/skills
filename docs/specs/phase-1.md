@@ -87,7 +87,7 @@ An annotated tag in the checkout whose first message line is `lcb-approve <id>` 
 
 **Contract.**
 - New subcommand `sandbox-profile --harness claude`, output per *Shared contracts*. Exit 3 with `missing_policy` when there is no policy at `HEAD`.
-- Exit 3 with `lcb_inside_repo` when the running `lcb.py` is inside the target repository. An excluded command pointing at a script the agent can edit would let the agent run arbitrary code outside the sandbox.
+- Exit 3 with `lcb_inside_repo` when the running `lcb.py` is inside the target repository. An excluded command pointing at a script the agent can edit would let the agent run arbitrary code outside the sandbox. Exit 3 with `interpreter_inside_repo` when the `python3` the excluded commands start can load code from inside the target repository: its path or realpath, `sys.prefix`/`sys.exec_prefix`, a site-packages or user-site dir, a `.pth` path line, or a `PYTHONPATH`/`PYTHONHOME` entry (a relative or empty `PYTHONPATH` entry counts as inside) (P13.U5).
 - `triage` and every `scope` subcommand refuse any `--scope`/state path outside `.lcb/`, since they will run unsandboxed.
 - Every `Next:` hint that tells the agent to run an `lcb` command (hook denials, Stop blocks, CLI errors) names it as `python3 <absolute path of the running lcb.py> --repo <absolute repository root> <subcommand>`, the same prefix as `excludedCommands`. Otherwise the agent guesses among installed copies (seen in the live U2 check), and under the sandbox a wrong copy runs sandboxed and cannot write state.
 - Hooks and the two excluded commands run outside the sandbox, so git configuration the agent can write must never make them run a program. Before its first other git call, every agent-harness hook mode (`hook-*`), `triage` and every `scope` subcommand reads the repository's local and worktree git config, following `include`/`includeIf`, and checks every key against an allowlist of keys that cannot run a program. The allowlist holds at least: `core.repositoryformatversion`, `core.filemode`, `core.bare`, `core.logallrefupdates`, `core.ignorecase`, `core.precomposeunicode`, `core.symlinks`, `core.autocrlf`, `core.eol`, `user.*`, `commit.gpgsign`, `tag.gpgsign`, `gpg.format`, `init.defaultbranch`, `pull.rebase`, `extensions.*`, `remote.*.url`, `remote.*.pushurl`, `remote.*.fetch`, `branch.*.remote`, `branch.*.merge`, `branch.*.rebase`, and `core.hooksPath` (allowed because the forced `-c core.hooksPath=/dev/null` below neutralises it, and the git-hooks adapter sets it). The `guard` modes `cli`, `pre-commit`, `pre-push` and `ci` are not affected. Any other key is refused, failing closed:
@@ -173,7 +173,7 @@ An annotated tag in the checkout whose first message line is `lcb-approve <id>` 
 ## Deliberately not in phase 1
 
 - **In-process tampering** (B1.1, B5.1, B5.2): code running inside pytest can fake its own results. Closing this needs the base commit's tests run against the change in a separate sandboxed process. Phase 2 or later.
-- **CI install-step code** (B1.2): needs an install that runs no third-party code, or a separate job. Later.
+- **CI install-step code** (B1.2): needs an install that runs no third-party code, or a separate job. Later. The change's own package is installed only by the base policy's isolated self-install entry, which fetches nothing (P13.U4); its build still runs the change's code.
 - **Shell-parsing gaps** (B6.x not listed above): under the sandbox they no longer decide safety in Claude Code. For other harnesses they stay as recorded.
 - **Fail-closed pytest-model gaps** (B4.4–B4.12) and B8.4, B8.5: false blocks, fixed when they hurt.
 - **HEAD-moving commands without a scope** (B2.3, B2.4): CI is authoritative.
@@ -189,6 +189,6 @@ An annotated tag in the checkout whose first message line is `lcb-approve <id>` 
 
 - The sandbox covers Claude Code only. Antigravity, Gemini and OpenCode still rely on hook parsing plus CI.
 - `verify` runs sandboxed, so the receipt stays writable by the agent. A forged receipt is bound to a tree hash, and CI re-runs the oracle.
-- The two excluded `lcb` commands run with the user's full rights. They are trusted code at a path the agent cannot write. If `lcb` is installed somewhere the agent can write, the profile is refused.
+- The two excluded `lcb` commands run with the user's full rights. They are trusted code at a path the agent cannot write. If `lcb`, or the `python3` that runs it, can load code from inside the repository, the profile is refused (`lcb_inside_repo`, `interpreter_inside_repo`); a `python3` the agent can write outside the repository is not detected.
 - A Claude Code session started outside any repository, or a hook run without `$CLAUDE_PROJECT_DIR`, guards nothing beyond what CI checks. Start Claude Code at the repository root.
 - Non-Claude hook modes still allow when the payload's `cwd` exists but lies outside every repository; only Claude Code has a sandbox and a pinned project directory.
