@@ -26,6 +26,7 @@ from .git_ops import (
     LcbError,
     _display_path,
     _ignored,
+    _venv_skippable,
     head_sha,
     run_git,
     unstorable_error,
@@ -152,7 +153,7 @@ def _sourceless_bytecode(root: Path) -> list[str]:
     for dirpath, dirnames, filenames in os.walk(root, followlinks=True, onerror=unreadable_dir):
         keep: list[str] = []
         for d in dirnames:
-            if d == ".git" or os.path.isfile(Path(dirpath, d, "pyvenv.cfg")):  # os.path swallows OSError (EACCES on 3.11/3.12 pathlib)
+            if d == ".git":
                 continue
             link = Path(dirpath, d)
             try:
@@ -161,14 +162,26 @@ def _sourceless_bytecode(root: Path) -> list[str]:
                 keep.append(d)  # unreadable link: let os.walk report it through onerror-less skipping
                 continue
             if target != resolved_root and resolved_root not in target.parents:
-                # The link leaves the repository: report it instead of walking the foreign tree.
-                found.append(link.relative_to(root).as_posix())
+                # The link leaves the repository: report it instead of walking the foreign tree, unless
+                # it is a virtualenv (a `pyvenv.cfg` at its top), which no walk descends into (P13.U10).
+                if not os.path.isfile(Path(dirpath, d, "pyvenv.cfg")):
+                    found.append(link.relative_to(root).as_posix())
                 continue
             if link.is_symlink():
                 key = str(target)
                 if key in visited:
                     continue  # a loop or a second link to the same directory: already walked
                 visited.add(key)
+                # A virtualenv reached through a link is never walked (P13.U10): the walk does not
+                # descend into a link, so the venv behind it keeps its exemption however it is named.
+                if os.path.isfile(Path(dirpath, d, "pyvenv.cfg")):  # os.path swallows OSError (EACCES)
+                    continue
+                keep.append(d)
+                continue
+            if os.path.isfile(Path(dirpath, d, "pyvenv.cfg")) and _venv_skippable(
+                root, Path(dirpath, d).relative_to(root).as_posix()
+            ):
+                continue  # a skippable virtualenv: not walked
             keep.append(d)
         dirnames[:] = keep
         if Path(dirpath).name != "__pycache__":

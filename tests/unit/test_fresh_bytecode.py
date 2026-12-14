@@ -162,3 +162,46 @@ def test_bytecode_inside_a_virtualenv_is_not_refused(tmp_path: Path, run_lcb: Ru
     (repo / ".venv" / "lib" / "vendored.pyc").write_bytes(b"\0")
     rc, out = _verify(run_lcb, repo, *PYTEST)
     assert rc == 0, out
+
+
+# --- P13.U10: a `pyvenv.cfg` alone hides nothing; only a git-ignored virtualenv keeps its exemption -------------
+
+
+def test_a_venv_ignored_only_by_an_untracked_gitignore_is_refused(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    git_run(repo, "rm", "-q", "--cached", ".gitignore")  # the ignore rule now lives only in the work tree
+    (repo / ".gitignore").write_text("__pycache__/\n.venv/\n", encoding="utf-8")
+    (repo / ".venv" / "lib").mkdir(parents=True)
+    (repo / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (repo / ".venv" / "lib" / "vendored.pyc").write_bytes(b"\0")
+    rc, out = _verify(run_lcb, repo, *PYTEST)
+    assert rc == 3, out
+    assert out["code"] == "sourceless_bytecode" and out["details"]["paths"] == [".venv/lib/vendored.pyc"], out
+
+
+def test_a_tracked_path_under_an_ignored_venv_makes_it_walked(tmp_path: Path, run_lcb: Runner) -> None:
+    repo = _repo(tmp_path)
+    (repo / ".gitignore").write_text("__pycache__/\n.venv/\n", encoding="utf-8")
+    git_run(repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "-am", "ignore venv")
+    (repo / ".venv").mkdir()
+    (repo / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (repo / ".venv" / "keep.txt").write_text("tracked\n", encoding="utf-8")
+    git_run(repo, "add", "-f", ".venv/keep.txt")
+    (repo / ".venv" / "lib").mkdir()
+    (repo / ".venv" / "lib" / "vendored.pyc").write_bytes(b"\0")
+    rc, out = _verify(run_lcb, repo, *PYTEST)
+    assert rc == 3, out
+    assert out["code"] == "sourceless_bytecode" and out["details"]["paths"] == [".venv/lib/vendored.pyc"], out
+
+
+def test_a_non_ignored_venv_with_only_cache_bytecode_is_not_refused(tmp_path: Path, run_lcb: Runner) -> None:
+    """A Python 3.13+ virtualenv (its own `.gitignore` = `*`) is walked, but its `__pycache__` bytecode is not
+    sourceless, so nothing is refused."""
+    repo = _repo(tmp_path)
+    venv = repo / ".venv"
+    (venv / "lib" / "python3.13" / "site-packages" / "pkg" / "__pycache__").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (venv / ".gitignore").write_text("*\n", encoding="utf-8")
+    (venv / "lib" / "python3.13" / "site-packages" / "pkg" / "__pycache__" / "pkg.cpython-313.pyc").write_bytes(b"\0")
+    rc, out = _verify(run_lcb, repo, *PYTEST)
+    assert rc == 0, out

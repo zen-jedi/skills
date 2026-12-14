@@ -781,6 +781,33 @@ def _display_path(name: str) -> str:
     return name.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
 
 
+def _venv_skippable(root: Path, rel: str) -> bool:
+    """Whether the walked directory `rel` (repo-relative, `/`-separated) is a virtualenv both tree walks skip:
+    it holds a `pyvenv.cfg`, `git check-ignore` reports the directory itself ignored through a pattern not
+    coming from an untracked file in the work tree, and git tracks no path under it. Every other directory is
+    walked (P13.U10): a planted `pyvenv.cfg` alone hides nothing. The name goes to git as `:(top)<rel>`, as
+    `_ignored` sends names; a name that is not UTF-8 is never sent, so such a directory is never skippable.
+    Any git failure or short output skips nothing (fail closed)."""
+    if not _utf8_clean(rel):
+        return False
+    res = run_git(root, ["check-ignore", "-v", "-n", "-z", "--stdin"], stdin=f":(top){rel}\0")
+    fields = res.stdout.split("\0")
+    if res.returncode not in (0, 1) or len(fields) < 4 or not fields[0]:
+        return False  # not ignored, or git failed / answered short: never skipped
+    source, _, pattern = fields[0], fields[1], fields[2]
+    if pattern.startswith("!"):
+        return False  # a `!` pattern re-includes the directory
+    if source == ":":
+        return False  # a command-line exclude, not one of the counted sources
+    if source.endswith("/.gitignore") or source == ".gitignore":
+        # A `.gitignore` in the work tree counts only when git tracks it (it is in the index).
+        tracked = run_git(root, ["ls-files", "-z", "--", f":(top,literal){source}"])
+        if tracked.returncode != 0 or not tracked.stdout.strip("\0"):
+            return False
+    listed = run_git(root, ["ls-files", "-z", "--", f":(top,literal){rel}"])
+    return listed.returncode == 0 and not listed.stdout.strip("\0")
+
+
 def unstorable_in_tree(root: Path) -> list[str]:
     """Every unstorable path in the work tree that git does not ignore, sorted, including FIFOs and sockets git
     never lists. `.git`, `.lcb/` and virtualenvs (`pyvenv.cfg`) are skipped, as `_sourceless_bytecode` does.
@@ -802,7 +829,8 @@ def unstorable_in_tree(root: Path) -> list[str]:
         dirnames[:] = [
             d for d in dirnames
             if d != ".git" and not (d == ".lcb" and Path(dirpath) == Path(root))
-            and not os.path.isfile(Path(dirpath, d, "pyvenv.cfg"))  # os.path swallows OSError (EACCES on 3.11/3.12 pathlib)
+            and not (os.path.isfile(Path(dirpath, d, "pyvenv.cfg"))  # os.path swallows OSError (EACCES on 3.11/3.12 pathlib)
+                     and _venv_skippable(root, Path(dirpath, d).relative_to(root).as_posix()))
         ]
         for name in filenames:
             rel = Path(dirpath, name).relative_to(root).as_posix()

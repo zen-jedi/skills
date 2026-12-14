@@ -133,7 +133,7 @@ def test_a_fffd_name_is_never_a_placeholder(tmp_path: Path, monkeypatch: pytest.
 
 def test_the_tree_walk_finds_what_git_never_lists(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    (repo / ".gitignore").write_text("build/\n*.log\n!keep.log\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("build/\n*.log\n!keep.log\n.venv/\n", encoding="utf-8")
     os.mkfifo(repo / "src" / "pipe")  # git never lists a FIFO created in place
     (repo / "build").mkdir()
     os.mkfifo(repo / "build" / "pipe")  # ignored
@@ -146,6 +146,11 @@ def test_the_tree_walk_finds_what_git_never_lists(tmp_path: Path) -> None:
     (repo / "-dash").mkdir()
     os.mkfifo(repo / "-dash" / "p")  # a leading dash is a path, not an option
     assert git_ops.unstorable_in_tree(repo) == ["-dash/p", "keep.log", "src/pipe"]
+    # A virtualenv no tracked ignore rule covers is walked, `pyvenv.cfg` or not (P13.U10).
+    (repo / "env").mkdir()
+    os.mkfifo(repo / "env" / "pipe")
+    (repo / "env" / "pyvenv.cfg").write_text("home = /usr\n", encoding="utf-8")
+    assert git_ops.unstorable_in_tree(repo) == ["-dash/p", "env/pipe", "keep.log", "src/pipe"]
 
 
 def test_the_tree_walk_leaves_a_placeholder_out(placeholder: tuple[Path, Path]) -> None:

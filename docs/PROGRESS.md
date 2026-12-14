@@ -135,4 +135,4 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [ ] P13.U7 A locked test that is a symlink also locks the file it points to (FOLLOWUPS 28)
 - [ ] P13.U8 Local `guard` checks locked-test coverage per test, not per file (FOLLOWUPS 245)
 - [ ] P13.U9 A file path triage writes into `allowed_paths` admits that file only (FOLLOWUPS 252)
-- [ ] P13.U10 A planted `pyvenv.cfg` no longer hides a path from `verify`'s tree walks (FOLLOWUPS 123)
+- [x] P13.U10 A planted `pyvenv.cfg` no longer hides a path from `verify`'s tree walks (FOLLOWUPS 123)

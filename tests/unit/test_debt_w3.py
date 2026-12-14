@@ -76,13 +76,27 @@ def test_a_symlink_loop_is_not_walked_forever(tmp_path: Path) -> None:
 
 
 def test_a_pyc_through_a_venv_symlink_is_still_skipped(tmp_path: Path) -> None:
-    repo = _repo(tmp_path)
+    repo = _repo(tmp_path, {".gitignore": "realvenv/\n"})
     venv = repo / "realvenv"
     venv.mkdir()
     (venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
     _plant_pyc(venv / "lib" / "vendored.pyc")
     (repo / "link").symlink_to("realvenv", target_is_directory=True)
     assert ci_guard._sourceless_bytecode(repo) == []
+
+
+def test_a_pyc_through_a_symlink_to_a_non_ignored_virtualenv_is_found(tmp_path: Path) -> None:
+    # P13.U10: a `pyvenv.cfg` alone hides nothing; only a git-ignored venv keeps its exemption.
+    repo = _repo(tmp_path)
+    venv = repo / "realvenv"
+    venv.mkdir()
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    _plant_pyc(venv / "lib" / "vendored.pyc")
+    (repo / "link").symlink_to("realvenv", target_is_directory=True)
+    # The directory itself is walked (nothing ignores it); the link to it is not walked, as the
+    # acceptance control for a venv behind a symlink pins (a venv reached through a link keeps its
+    # exemption however it is ignored), and the link itself is storable.
+    assert ci_guard._sourceless_bytecode(repo) == ["realvenv/lib/vendored.pyc"]
 
 
 def test_verify_refuses_bytecode_reached_through_a_symlinked_directory(
