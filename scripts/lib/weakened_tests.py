@@ -185,6 +185,18 @@ _DELEGATE_CALLERS: dict[str, tuple[str, ...]] = {
     "assertSetEqual": ("assertEqual", "assertEquals"),
     "assertDictEqual": ("assertEqual", "assertEquals"),
     "assertMultiLineEqual": ("assertEqual", "assertEquals"),
+    # `assertEqual`/`assertEquals` fall back to `_baseAssertEqual` for a type without its own equality
+    # function (a passing call dispatches to it). `assertMultiLineEqual` is deliberately absent: CPython
+    # calls `_baseAssertEqual` there only when `first != second`, never on a passing call.
+    "_baseAssertEqual": ("assertEqual", "assertEquals"),
+    # `assertDictEqual`/`assertMultiLineEqual` type-check their arguments with `assertIsInstance` on every
+    # call, and `assertEqual`/`assertEquals` dispatch to those for dicts/strings; `assertSequenceEqual`
+    # checks a `seq_type` argument with the builtin `isinstance` only (never a stock method).
+    "assertIsInstance": ("assertDictEqual", "assertMultiLineEqual", "assertEqual", "assertEquals"),
+    # `fail` is deliberately not a delegate here: no stock assert calls `self.fail` on a passing path
+    # (`assertTrue`/`assertFalse`/`assertAlmostEqual`/`_baseAssertEqual` raise `failureException` directly,
+    # the others call `fail` only when the check fails), so overriding or rebinding `fail` cannot make a
+    # trivially passing call fail, and mapping it would let a mere `fail = None` hide a weakening.
 }
 
 

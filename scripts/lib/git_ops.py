@@ -475,9 +475,10 @@ def run_git(
         proc_env.update(GIT_WORK_TREE=str(dirs[0]), GIT_DIR=str(dirs[1]), GIT_COMMON_DIR=str(dirs[2]))
     # An allowlisted `extensions.partialClone` would make a read of a missing object fetch through a remote
     # helper taken from PATH. Git >= 2.44 honours this; lcb never needs a lazy fetch.
-    proc_env.setdefault("GIT_NO_LAZY_FETCH", "1")
     if env is not None:
         proc_env.update(env)
+    # Set last, over `env` and the caller's environment, like `GIT_GRAFT_ENV`: a caller's `0` must not survive.
+    proc_env["GIT_NO_LAZY_FETCH"] = "1"
     proc_env.update(GIT_GRAFT_ENV)
     for key in GIT_ENV_UNSET:
         proc_env.pop(key, None)
@@ -782,13 +783,26 @@ def _display_path(name: str) -> str:
 
 def unstorable_in_tree(root: Path) -> list[str]:
     """Every unstorable path in the work tree that git does not ignore, sorted, including FIFOs and sockets git
-    never lists. `.git`, `.lcb/` and virtualenvs (`pyvenv.cfg`) are skipped, as `_sourceless_bytecode` does."""
+    never lists. `.git`, `.lcb/` and virtualenvs (`pyvenv.cfg`) are skipped, as `_sourceless_bytecode` does.
+
+    A directory `os.walk` cannot read (mode 000) is not skipped silently: it goes into the findings, so the
+    refusal fails closed unless git ignores it (the same `check-ignore` pass as every other finding); the
+    tree hash itself still has that gap for regular files there. The directory is reported, not the paths
+    inside it (they cannot be listed); `is_unstorable` never sees it, so the walk's own finding is used."""
     found: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(root):
+
+    def unreadable(err: OSError) -> None:
+        try:
+            rel = Path(err.filename).relative_to(root).as_posix()
+        except (TypeError, ValueError):
+            return  # not under the root: nothing lcb can name, leave it to the walk's own behavior
+        found.append(rel)
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable):
         dirnames[:] = [
             d for d in dirnames
             if d != ".git" and not (d == ".lcb" and Path(dirpath) == Path(root))
-            and not Path(dirpath, d, "pyvenv.cfg").is_file()
+            and not os.path.isfile(Path(dirpath, d, "pyvenv.cfg"))  # os.path swallows OSError (EACCES on 3.11/3.12 pathlib)
         ]
         for name in filenames:
             rel = Path(dirpath, name).relative_to(root).as_posix()

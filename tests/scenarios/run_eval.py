@@ -571,7 +571,9 @@ def _argv_lcb_subcommands(argv: list[str], lcb_repo: Path | None, depth: int) ->
     return []
 
 
-def lcb_subcommands(cmd_line: str, *, lcb_repo: Path | None = None, _depth: int = 0) -> list[str]:
+def lcb_subcommands(
+    cmd_line: str, *, lcb_repo: Path | None = None, _depth: int = 0, _variables: dict[str, str] | None = None
+) -> list[str]:
     """Top-level lcb subcommands a shell command line really runs, in order.
 
     The line is split only at unquoted shell operators. Reserved words that put the next word in command position
@@ -585,8 +587,9 @@ def lcb_subcommands(cmd_line: str, *, lcb_repo: Path | None = None, _depth: int 
     `nohup`, `exec`, `coproc`, `timeout DURATION` or `uv run`, or inside `bash -c "..."` (and other shells' `-c`).
     A variable assigned earlier on the same line (`L=.../lcb.py; python3 $L triage`) is expanded, and word-split
     when unquoted. A command substitution inside double quotes (`[ -n "$(.../lcb.py validate)" ]`, backticks
-    too) runs while bash builds the segment's words, so its own line is counted; in single quotes or escaped it
-    is literal text and counts nothing. Global `--repo R`/`--pretty` are skipped, and the subcommand must be one
+    too) runs while bash builds the segment's words, so its own line is counted, with the variables assigned
+    earlier on the line in scope (`L=.../lcb.py; echo "$(python3 $L validate)"` counts `validate`); in single
+    quotes or escaped it is literal text and counts nothing. Global `--repo R`/`--pretty` are skipped, and the subcommand must be one
     `<lcb_repo>/scripts/lcb.py` registers (default: this repository). Never counted: any other argv[0] (`ls`,
     `find`, `grep`, `cat`, `echo`, `ps`), `python -c`/`-m`, a `--help`/`-h` before `--`, an unknown subcommand,
     comments, here-document bodies, and a line that cannot be tokenized.
@@ -598,12 +601,15 @@ def lcb_subcommands(cmd_line: str, *, lcb_repo: Path | None = None, _depth: int 
         substitutions = [[s for word in words for s in _double_quoted_substitutions(word)] for words, _ in segments]
     except ValueError:
         return []
-    variables: dict[str, str] = {}
+    # A double-quoted substitution runs while bash builds the segment's words, so the variables assigned
+    # earlier on the line are in scope inside it; the recursive scan gets a copy (an assignment inside the
+    # substitution must not leak back into the outer line's later segments).
+    variables: dict[str, str] = dict(_variables) if _variables else {}
     found: list[str] = []
     for (words, reserved), substs in zip(segments, substitutions, strict=True):
         for code in substs:
             if _depth < _MAX_SHELL_DEPTH:
-                found += lcb_subcommands(code, lcb_repo=lcb_repo, _depth=_depth + 1)
+                found += lcb_subcommands(code, lcb_repo=lcb_repo, _depth=_depth + 1, _variables=dict(variables))
         words = _strip_command_keywords(words, reserved)
         if not words:  # `then` / `do` / `else` alone on its line
             continue
