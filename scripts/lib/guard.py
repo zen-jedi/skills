@@ -964,7 +964,7 @@ def _evaluate_guard(
 
     scope = active
     effective_base_ref = base_ref_override if base_ref_override is not None else str(scope["base_ref"])
-    locked_base_ref = scope.get("locked_tests_base_ref") or str(scope["base_ref"])  # never the override
+    locked_base_ref = scope.get("locked_tests_base_ref") or effective_base_ref
     # An immutable basis for the audit (ranges keep their antecedent; a legacy unborn `HEAD` scope pins
     # its initial-work baseline), so a resolvable history never silently loses its test audit.
     diff_spec, audit_base = resolve_audit_base(root, effective_base_ref, explicit=base_ref_override is not None)

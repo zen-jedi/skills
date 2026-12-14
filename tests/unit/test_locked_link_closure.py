@@ -390,15 +390,17 @@ def test_a_true_cycle_is_a_loop(tmp_path: Path) -> None:
 
 
 def test_local_guard_uses_the_scope_base_not_the_override(tmp_path: Path) -> None:
-    """A `--base-ref` override must not move the locked base the closure is read from.
+    """A `--base-ref` override must not move the base the closure is read from.
 
     The scope has no `locked_tests_base_ref`, so the closure's base is the scope's own `base_ref`;
-    a `--base-ref` override naming a later commit must not shrink the closure to empty.
+    a `--base-ref` override naming a later commit must not shrink the closure to empty. The edit is
+    uncommitted, so `locked_scope_changed` comes from the working tree alone — the override cannot
+    move it — and only the closure base decides whether the `via` violation is reported.
     """
     repo, base = _link_repo(tmp_path, "../suite/cases.py", {"suite/cases.py": TWO_TESTS})
     _scope(repo, base, pinned=False)
-    _write(repo, "suite/cases.py", TRIVIAL)
-    head = _commit(repo, "cut the target")
+    head = _commit(repo, "prepare")  # history to override to; the target is still intact at `base`
+    _write(repo, "suite/cases.py", TRIVIAL)  # an uncommitted edit of the symlink's target
     rc, out = _run(repo, "guard", "--base-ref", head, "--no-require-verify")
     assert rc == 3, out
     hits = [v for v in out["violations"] if v.get("via") == LINK]
@@ -541,3 +543,18 @@ def test_a_truncated_cat_file_body_raises_git_error(tmp_path: Path, monkeypatch:
     with pytest.raises(LcbError) as exc:
         locked_link_closure(repo, sha, [LINK])
     assert exc.value.code == "git_error", exc.value
+
+
+# --- review round 4 --------------------------------------------------------------------------------------
+
+
+def test_no_locked_tests_and_an_unresolvable_scope_base_do_not_exit_2(tmp_path: Path) -> None:
+    """No `locked_tests_base_ref`, a scope `base_ref` that no longer resolves, no locked tests:
+    `guard --base-ref HEAD` keeps origin/main's behaviour (the override carries the audit, not exit 2).
+    """
+    repo, base = _link_repo(tmp_path, "../suite/target.py", {"suite/target.py": TWO_TESTS})
+    _write(repo, "src/app.py", "def f():\n    return 2\n")
+    _commit(repo, "change")
+    _scope(repo, "gone-branch", pinned=False, locked=[])
+    rc, out = _run(repo, "guard", "--base-ref", "HEAD", "--no-require-verify")
+    assert rc != 2, out  # origin/main: the override resolves, so no invalid_base_ref
