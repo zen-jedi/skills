@@ -311,18 +311,12 @@ def test_no_cat_file_without_a_locked_symlink(tmp_path: Path, monkeypatch: pytes
     # The repo has one symlink (tests/test_locked.py) but nothing locks it.
     called: list[list[str]] = []
     real_run_git = scope_rules.run_git
-    real_popen = scope_rules.subprocess.Popen
 
-    def git_spy(root, args, *rest, **kw):
+    def spy(root, args, *rest, **kw):
         called.append(list(args))
         return real_run_git(root, args, *rest, **kw)
 
-    def popen_spy(cmd, *rest, **kw):  # noqa: ANN001, ANN202  (matches Popen's loose signature)
-        called.append(list(cmd))
-        return real_popen(cmd, *rest, **kw)
-
-    monkeypatch.setattr(scope_rules, "run_git", git_spy)
-    monkeypatch.setattr(scope_rules.subprocess, "Popen", popen_spy)
+    monkeypatch.setattr(scope_rules, "run_git", spy)
     closure, unresolved = locked_link_closure(repo, sha, ["tests/unlocked.py"])
     assert (closure, unresolved) == ({}, {})
     assert not any("cat-file" in args for args in called), called
@@ -335,17 +329,17 @@ def test_link_texts_are_read_in_one_batched_call(tmp_path: Path, monkeypatch: py
     repo, _ = _link_repo(tmp_path, "hop.py", {"suite/target.py": TWO_TESTS})
     os.symlink("../suite/target.py", repo / "tests" / "hop.py")
     sha = _commit(repo, "chain")
-    started: list[list[str]] = []
-    real_popen = scope_rules.subprocess.Popen
+    calls: list[list[str]] = []
+    real_run_git = scope_rules.run_git
 
-    def spy(cmd, *rest, **kw):  # noqa: ANN001, ANN202  (matches Popen's loose signature)
-        started.append(list(cmd))
-        return real_popen(cmd, *rest, **kw)
+    def spy(root, args, *rest, **kw):
+        calls.append(list(args))
+        return real_run_git(root, args, *rest, **kw)
 
-    monkeypatch.setattr(scope_rules.subprocess, "Popen", spy)
+    monkeypatch.setattr(scope_rules, "run_git", spy)
     closure, unresolved = locked_link_closure(repo, sha, [LINK])
     assert unresolved == {} and closure.get("suite/target.py") == LINK, closure
-    assert sum(1 for cmd in started if "cat-file" in cmd) == 1, started
+    assert sum(1 for args in calls if "cat-file" in args) == 1, calls
 
 
 def test_absolute_link_text_at_an_intermediate_hop_is_outside_repo(tmp_path: Path) -> None:
@@ -409,3 +403,84 @@ def test_local_guard_uses_the_scope_base_not_the_override(tmp_path: Path) -> Non
     assert rc == 3, out
     hits = [v for v in out["violations"] if v.get("via") == LINK]
     assert hits and hits[0]["path"] == "suite/cases.py", out
+
+
+# --- review round 2 --------------------------------------------------------------------------------------
+
+
+def test_a_locked_link_whose_path_contains_a_newline(tmp_path: Path) -> None:
+    """Requests go by blob SHA, so a `\n` in a link's path cannot desynchronise the batch replies."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    for key, val in (("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")):
+        _git(repo, "config", key, val)
+    _write(repo, "suite/target.py", TWO_TESTS)
+    (repo / "tests").mkdir()
+    os.symlink("../suite/target.py", repo / "tests" / "odd\nname.py")
+    os.symlink("missing.py", repo / "tests" / "decoy.py")  # a second link that must not steal a reply
+    sha = _commit(repo, "weird names")
+    closure, unresolved = locked_link_closure(repo, sha, ["tests/odd\nname.py"])
+    assert unresolved == {}, unresolved
+    assert closure.get("suite/target.py") == "tests/odd\nname.py", closure
+
+
+def test_a_malformed_cat_file_reply_raises_git_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A short or malformed `cat-file --batch` reply fails closed as `git_error`, not `dangling`."""
+    import lib.scope_rules as scope_rules
+    from lib.git_ops import LcbError
+
+    repo, sha = _link_repo(tmp_path, "../suite/target.py", {"suite/target.py": TWO_TESTS})
+    real_run_git = scope_rules.run_git
+
+    for bad in (b"not-a-header\n", b"1234 blob\nshort"):  # malformed header; truncated body
+
+        def spy(root, args, *rest, reply=bad, **kw):
+            if "cat-file" in args:
+
+                class Fake:  # a minimal CompletedProcess stand-in
+                    returncode = 0
+                    stdout = reply
+                    stderr = b""
+
+                return Fake()
+            return real_run_git(root, args, *rest, **kw)
+
+        monkeypatch.setattr(scope_rules, "run_git", spy)
+        with pytest.raises(LcbError) as exc:
+            locked_link_closure(repo, sha, [LINK])
+        assert exc.value.code == "git_error", exc.value
+    monkeypatch.setattr(scope_rules, "run_git", real_run_git)
+
+
+def test_a_range_base_ref_still_reports_via(tmp_path: Path) -> None:
+    """A scope whose base_ref is a range keeps its antecedent as the closure's base."""
+    repo, base = _link_repo(tmp_path, "../suite/cases.py", {"suite/cases.py": TWO_TESTS})
+    _write(repo, "suite/cases.py", TRIVIAL)
+    head = _commit(repo, "cut the target")
+    _scope(repo, f"{base}..{head}", pinned=False)
+    rc, out = _run(repo, "guard", "--no-require-verify")
+    assert rc == 3, out
+    hits = [v for v in out["violations"] if v.get("via") == LINK]
+    assert hits and hits[0]["path"] == "suite/cases.py", out
+
+
+def test_locked_patterns_without_a_locked_symlink_make_no_cat_file_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Locked patterns that match no symlink: the batch is skipped entirely (no `cat-file`)."""
+    import lib.scope_rules as scope_rules
+
+    repo, sha = _link_repo(tmp_path, "../suite/target.py", {"suite/target.py": TWO_TESTS})
+    called: list[list[str]] = []
+    real_run_git = scope_rules.run_git
+
+    def spy(root, args, *rest, **kw):
+        called.append(list(args))
+        return real_run_git(root, args, *rest, **kw)
+
+    monkeypatch.setattr(scope_rules, "run_git", spy)
+    # The pattern is locked but names a regular file, not the repo's one symlink.
+    closure, unresolved = locked_link_closure(repo, sha, ["suite/target.py"])
+    assert (closure, unresolved) == ({}, {})
+    assert not any("cat-file" in args for args in called), called

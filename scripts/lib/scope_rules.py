@@ -12,27 +12,13 @@
 
 from __future__ import annotations
 
-import os
 import shlex
-import subprocess
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .ci_guard import _module_disables_collection  # the CI rule for a base copy that disables collection
-from .git_ops import (
-    EXIT_CLI_ERROR,
-    EXIT_MISSING_BINARY,
-    EXIT_POLICY_FAIL,
-    GIT_SAFETY_ARGS,
-    LcbError,
-    check_commondir,
-    git_dirs,
-    head_sha,
-    is_test_path,
-    run_git,
-    system_binary,
-)
+from .git_ops import EXIT_CLI_ERROR, EXIT_POLICY_FAIL, LcbError, head_sha, is_test_path, run_git
 from .junit import (
     PYTEST_COLLECT_DEFAULTS,
     PytestConfigError,
@@ -589,58 +575,48 @@ def _tree_entries(root: Path, sha: str) -> dict[str, tuple[str, str]]:
     return entries
 
 
-class _LinkTexts:
-    """The link texts a closure resolution needs, read lazily from ONE streaming `cat-file --batch`.
+def _link_texts(root: Path, blobs: list[str]) -> dict[str, str]:
+    """`blob sha -> link text` for every requested symlink blob, from ONE `git cat-file --batch` call.
 
-    The process starts on the first request and answers every later one, so a whole closure costs one
-    `cat-file` however long the chains are. A repository with no locked symlink never starts it
-    (byte-identical), and an object git cannot read (a blobless partial clone, an undecodable name)
-    surfaces only when a locked chain really reaches that link, as a dangling link.
+    Requests go by the blob SHA `ls-tree -r -z` already gave (never `<commit>:<path>`: a path with a
+    newline would split a request, and a non-UTF-8 path decoded with U+FFFD names the wrong object),
+    so the replies come back in request order. Fail closed on anything but a well-formed reply: a
+    non-zero exit, a truncated reply, or a header that is not `<40|64 hex> blob <int>` raises
+    `git_error`; only a well-formed `<sha> missing` means the text is unknown (a dangling link).
     """
-
-    def __init__(self, root: Path, sha: str) -> None:
-        self._root, self._sha, self._texts, self._proc = root, sha, {}, None
-
-    def _start(self) -> None:
-        git = system_binary("git")
-        if git is None:
-            raise LcbError("git executable not found", EXIT_MISSING_BINARY, code="missing_binary")
-        dirs = git_dirs(self._root)
-        proc_env = os.environ.copy()
-        for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"):
-            proc_env.pop(key, None)
-        if dirs is not None:
-            check_commondir(dirs[1], dirs[2])
-            proc_env.update(GIT_WORK_TREE=str(dirs[0]), GIT_DIR=str(dirs[1]), GIT_COMMON_DIR=str(dirs[2]))
-        proc_env["GIT_NO_LAZY_FETCH"] = "1"  # like run_git: a missing object is never fetched
-        self._proc = subprocess.Popen(
-            [git, *GIT_SAFETY_ARGS, "-C", str(self._root), "cat-file", "--batch"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=proc_env,
-        )
-
-    def __call__(self, path: str) -> str:
-        if path not in self._texts:
-            if self._proc is None:
-                self._start()
-            proc = self._proc
-            assert proc is not None and proc.stdin is not None and proc.stdout is not None
-            proc.stdin.write(f"{self._sha}:{path}\n".encode())
-            proc.stdin.flush()
-            header = proc.stdout.readline()
-            fields = header.decode("utf-8", "replace").split(" ", 2)
-            if len(fields) == 3 and fields[1] == "blob":  # `<sha> <type> <size>`; else `<request> missing`
+    request = "".join(f"{blob}\n" for blob in blobs)
+    res = run_git(root, ["cat-file", "--batch"], stdin=request, binary_output=True)
+    if res.returncode != 0:
+        raise _batch_error("git cat-file --batch failed", res.stderr)
+    texts: dict[str, str] = {}
+    out = res.stdout
+    for blob in blobs:
+        header, _, out = out.partition(b"\n")
+        fields = header.split(b" ")
+        if len(fields) == 3 and fields[1] == b"blob" and fields[0].isascii() and fields[0].isalnum():
+            try:
                 size = int(fields[2])
-                self._texts[path] = proc.stdout.read(size + 1)[:size].decode("utf-8", "replace")  # +1: the newline
-            else:
-                self._texts[path] = ""  # unreadable: the link cannot be resolved (dangling)
-        return self._texts[path]
+            except ValueError:
+                raise _batch_error(f"cat-file --batch gave a bad size for {blob}", header) from None
+            if len(out) < size + 1:
+                raise _batch_error(f"cat-file --batch reply for {blob} is truncated", header)
+            texts[blob] = out[:size].decode("utf-8", "replace")
+            out = out[size + 1:]
+        elif len(fields) == 2 and fields[1] == b"missing" and fields[0].isascii() and fields[0].isalnum():
+            continue  # the object is not in the object database: the link dangles
+        else:
+            raise _batch_error(f"cat-file --batch gave a malformed header for {blob}", header)
+    return texts
 
-    def close(self) -> None:
-        if self._proc is not None:
-            if self._proc.stdin is not None:
-                self._proc.stdin.close()
-            self._proc.wait()
-            self._proc = None
+
+def _batch_error(message: str, detail: bytes) -> LcbError:
+    """The `git_error` for a bad `cat-file --batch` reply (fail closed)."""
+    return LcbError(
+        f"{message}: {detail.decode('utf-8', 'replace').strip()[:200]}",
+        EXIT_CLI_ERROR,
+        code="git_error",
+        details={"args": ["cat-file", "--batch"]},
+    )
 
 
 def locked_link_closure(
@@ -667,18 +643,15 @@ def locked_link_closure(
         if exc.code == "git_error" and _resolve_commit(root, sha) is None:
             return {}, {}  # an unborn base: no tree, so nothing to resolve
         raise
-    link_text = _LinkTexts(root, sha)
-    try:
-        closure: dict[str, str] = {}
-        unresolved: dict[str, str] = {}
-        for path, (mode, _blob) in sorted(entries.items()):
-            if mode != "120000" or not any(_matches_glob(path, pat) for pat in patterns):
-                continue
-            reason = _resolve_chain(entries, link_text, path, closure)
-            if reason is not None:
-                unresolved[path] = reason
-    finally:
-        link_text.close()
+    symlinks = {path: blob for path, (mode, blob) in entries.items() if mode == "120000"}
+    locked = [path for path in symlinks if any(_matches_glob(path, pat) for pat in patterns)]
+    texts = _link_texts(root, sorted(set(symlinks.values()))) if locked else {}
+    closure: dict[str, str] = {}
+    unresolved: dict[str, str] = {}
+    for path in locked:
+        reason = _resolve_chain(entries, texts, path, closure)
+        if reason is not None:
+            unresolved[path] = reason
     return closure, unresolved
 
 
@@ -732,14 +705,18 @@ def link_closure_violations(
     """Locked-link violations for `_evaluate_guard`: closure paths, then unresolved links.
 
     The closure is computed at the scope's own locked base — `locked_tests_base_ref`, else `base_ref`
-    (a range keeps its antecedent, like `resolve_audit_base`), never a `--base-ref` override — and read
-    from that commit's tree only, so the change under review cannot shrink it; an unborn base has no
-    tree and an empty closure. A path that directly matches `locked_test_paths` (already reported by
-    the caller as `locked_test_modified` without `via`) is not reported again.
+    resolved through `resolve_audit_base` (a range keeps its antecedent; a legacy literal `HEAD` scope
+    pins its initial-work baseline), never a `--base-ref` override — and read from that commit's tree
+    only, so the change under review cannot shrink it; an unborn base has no tree and an empty closure.
+    A path that directly matches `locked_test_paths` (already reported by the caller as
+    `locked_test_modified` without `via`) is not reported again.
     """
     patterns = [str(p) for p in scope["locked_test_paths"]]
     base = scope.get("locked_tests_base_ref") or scope.get("base_ref")
-    closure, unresolved = locked_link_closure(root, _resolve_commit(root, str(base)) if base else None, patterns)
+    # `resolve_audit_base` resolves the base the way the guard diffs against it: a range `A..B` /
+    # `A...B` keeps its antecedent, a legacy literal `HEAD` scope pins its initial-work baseline.
+    _, audit_sha = resolve_audit_base(root, str(base) if base else None)
+    closure, unresolved = locked_link_closure(root, audit_sha, patterns)
     violations = []
     for rel in locked_scope_changed:
         if _matches_glob_any(rel, patterns):
@@ -774,7 +751,7 @@ def _in_closure(rel: str, closure: dict[str, str]) -> str | None:
 
 
 def _resolve_chain(
-    entries: dict[str, tuple[str, str]], link_text: _LinkTexts, link: str, closure: dict[str, str]
+    entries: dict[str, tuple[str, str]], texts: dict[str, str], link: str, closure: dict[str, str]
 ) -> str | None:
     """Walk one locked link's chain, mapping every path met to `link` in `closure`; the unresolved reason.
 
@@ -802,7 +779,7 @@ def _resolve_chain(
         rest = text.split("/") + rest
         return None
 
-    start_err = expand(link_text(link))
+    start_err = expand(texts.get(entries[link][1], ""))
     if start_err is not None:
         return start_err
     while rest:
@@ -827,7 +804,7 @@ def _resolve_chain(
                 return "loop"  # the same link with the same remaining path: a true cycle
             seen.add(state)
             acc = candidate.rsplit("/", 1)[0].split("/") if "/" in candidate else []
-            err = expand(link_text(candidate))
+            err = expand(texts.get(entries[candidate][1], ""))
             if err is not None:
                 return err
         elif mode == "160000":
