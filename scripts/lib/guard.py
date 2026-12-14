@@ -117,10 +117,15 @@ from .sandbox import (
     set_hint_root,
 )
 from .scope_rules import (
+    UNRESOLVED_LINK_MODES,
     _dropped_pytest_patterns,
+    _in_closure,
+    closure_violation,
     executed_test_files,
+    locked_link_closure,
     oracle_problem,
     resolve_audit_base,
+    unresolved_link_violations,
     verify_report_args,
 )
 from .scope_rules import commands_match as _commands_match  # noqa: F401  (goldfish imports it from here)
@@ -501,7 +506,10 @@ def _locked_files_changed_between(root: Path, scope: dict[str, Any], new_sha: st
     if res.returncode != 0:
         return None
     changed = {_normalize_rel(raw) for raw in res.stdout.split("\0") if raw}
-    return sorted(rel for rel in changed if any(_matches_glob(rel, pat) for pat in patterns))
+    closure, _ = locked_link_closure(root, old_sha, patterns)  # a locked symlink also locks its target
+    return sorted(
+        rel for rel in changed if _in_closure(rel, closure) or any(_matches_glob(rel, pat) for pat in patterns)
+    )
 
 
 def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
@@ -1024,6 +1032,10 @@ def _evaluate_guard(
                 }
             )
 
+    # The closure comes from the locked base's tree, so the change under review cannot shrink it.
+    link_closure, unresolved_links = locked_link_closure(
+        root, _resolve_commit_sha(root, str(locked_base_ref)) if locked_base_ref else None, locked_test_paths
+    )
     for rel in locked_scope_changed:
         try:
             resolved = realpath_in_repo(root, rel)
@@ -1038,6 +1050,10 @@ def _evaluate_guard(
                     "path": rel,
                 }
             )
+        elif (via := _in_closure(rel, link_closure)) is not None:
+            violations.append(closure_violation(rel, via))
+    if unresolved_links and mode in UNRESOLVED_LINK_MODES:
+        violations.extend(unresolved_link_violations(unresolved_links))
 
     # CI runs the same audit against its own base in `_evaluate_ci_policy`, where an approval can waive it.
     audit = None

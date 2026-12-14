@@ -222,8 +222,22 @@ def _ci_uncommitted_paths(root: Path) -> set[str]:
     return changed
 
 
-def _ci_policy_violations(changed: list[str], policy: dict[str, Any], ref_label: str) -> list[dict[str, Any]]:
+def _ci_policy_violations(
+    changed: list[str],
+    policy: dict[str, Any],
+    ref_label: str,
+    base_sha: str | None,
+    root: Path,
+) -> list[dict[str, Any]]:
+    """Policy violations for `changed`; `base_sha`/`root` resolve the base policy's locked link closure."""
+    from .scope_rules import (  # local: scope_rules imports this module
+        _in_closure,
+        locked_link_closure,
+        unresolved_link_violations,
+    )
+
     violations: list[dict[str, Any]] = []
+    closure, unresolved = locked_link_closure(root, base_sha, [str(p) for p in policy["locked_tests"]])
     for rel in changed:
         if rel == POLICY_PATH:
             violations.append(
@@ -254,6 +268,22 @@ def _ci_policy_violations(changed: list[str], policy: dict[str, Any], ref_label:
                     "path": rel,
                 }
             )
+        elif locked is None:
+            via = _in_closure(rel, closure)
+            if via is not None:
+                pattern = next(pat for pat in policy["locked_tests"] if _matches_glob(via, pat))
+                violations.append(
+                    {
+                        "code": "locked_test_modified",
+                        "message": f"Locked test '{rel}' changed since {ref_label}: it is the target of the "
+                        f"locked symlink '{via}' (policy locked_tests: '{pattern}'). "
+                        "Next: restore it from the base commit (git checkout <base> -- <path>) and fix the "
+                        "code instead.",
+                        "path": rel,
+                        "via": via,
+                    }
+                )
+    violations.extend(unresolved_link_violations(unresolved))
     return violations
 
 
@@ -961,7 +991,7 @@ def _evaluate_ci_policy(root: Path, base_ref_override: str | None, run_verify: b
             out["ci_commands"] = {"skipped": "no_policy"}
         return out
     out["policy_ref"] = base_sha
-    path_violations = _ci_policy_violations(changed, policy, base_ref_override or "HEAD~1") + weakened
+    path_violations = _ci_policy_violations(changed, policy, base_ref_override or "HEAD~1", base_sha, root) + weakened
     # Tags are read here, before the first ci_commands entry runs the change's code.
     violations.extend(apply_ci_approval(root, base_sha, policy, path_violations, out, _ci_uncommitted_paths))
     if run_verify:

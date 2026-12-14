@@ -549,3 +549,193 @@ def _literals_in_order(middles: list[str], oth: list[str], prefix_len: int, suff
         if not placed:
             return False
     return True
+
+
+# A chain of symlinks longer than Linux's MAXSYMLINKS is not resolved by the OS either.
+_MAX_LINK_CHAIN = 40
+
+
+def _tree_entries(root: Path, sha: str) -> dict[str, tuple[str, str]]:
+    """`path -> (mode, link text)` for every entry of `sha`'s tree; only symlinks carry text."""
+    res = run_git(root, ["-c", "core.quotePath=false", "ls-tree", "-r", "-z", sha])
+    if res.returncode != 0:
+        raise LcbError(
+            f"git ls-tree failed: {res.stderr.strip()}",
+            EXIT_CLI_ERROR,
+            code="git_error",
+            details={"args": ["ls-tree", "-r", sha]},
+        )
+    entries: dict[str, tuple[str, str]] = {}
+    for raw in res.stdout.split("\0"):
+        if not raw:
+            continue
+        meta, _, path = raw.partition("\t")
+        mode, _type, _sha = meta.split(" ", 2)
+        entries[path] = (mode, "") if mode != "120000" else (mode, _link_text(root, sha, path))
+    return entries
+
+
+def _link_text(root: Path, sha: str, path: str) -> str:
+    """The blob `path` points to at `sha` (a symlink's link text)."""
+    res = run_git(root, ["cat-file", "blob", f"{sha}:{path}"])
+    if res.returncode != 0:
+        raise LcbError(
+            f"git cat-file failed for {path}: {res.stderr.strip()}",
+            EXIT_CLI_ERROR,
+            code="git_error",
+            details={"args": ["cat-file", "blob", f"{sha}:{path}"]},
+        )
+    return res.stdout
+
+
+def locked_link_closure(
+    root: Path, sha: str | None, patterns: list[str]
+) -> tuple[dict[str, str], dict[str, str]]:
+    """The link closure of `patterns` at commit `sha`: `(closure, unresolved)`.
+
+    `closure` maps every in-repository path reached through a locked symlink (each intermediate link
+    entry and the final target; a directory target covers every path below it) to the locked link that
+    reaches it. `unresolved` maps a locked link whose chain cannot be resolved to why: `dangling`,
+    `outside_repo`, `loop`, `too_many_links` or `submodule`. Links are resolved the way the OS would
+    resolve them in a checkout of `sha`: relative to the link's directory, `..` and `.` handled
+    lexically, every symlink met on the way followed through `sha`'s tree, at most 40 links per chain.
+    Only `sha`'s tree is read, never the working tree, so the change under review cannot shrink the
+    closure. An unborn `sha` (no tree) has an empty closure.
+    """
+    from .triage import _matches_glob  # local import: triage imports this module
+
+    if not patterns or sha is None:
+        return {}, {}
+    try:
+        entries = _tree_entries(root, sha)
+    except LcbError as exc:
+        if exc.code == "git_error" and _resolve_commit(root, sha) is None:
+            return {}, {}  # an unborn base: no tree, so nothing to resolve
+        raise
+    closure: dict[str, str] = {}
+    unresolved: dict[str, str] = {}
+    for path, (mode, text) in sorted(entries.items()):
+        if mode != "120000" or not any(_matches_glob(path, pat) for pat in patterns):
+            continue
+        reason = _resolve_chain(entries, path, text, closure)
+        if reason is not None:
+            unresolved[path] = reason
+    return closure, unresolved
+
+
+# `locked_test_link_unresolved` is reported by CI and, locally, only by `cli` and the stop-hook modes;
+# the pretool hooks deny direct writes only (P13.U7 owner decision 2), so they never report it.
+UNRESOLVED_LINK_MODES = (
+    "cli",
+    "ci",
+    "hook-stop",
+    "hook-claude-stop",
+    "hook-codex-stop",
+    "hook-zcode-stop",
+    "hook-opencode-stop",
+    "hook-gemini-stop",
+)
+
+
+def closure_violation(rel: str, via: str) -> dict[str, Any]:
+    """The local `locked_test_modified` violation for a path reached through the locked symlink `via`."""
+    return {
+        "code": "locked_test_modified",
+        "message": f"Locked characterization/repro test modified through the locked symlink '{via}': '{rel}'",
+        "path": rel,
+        "via": via,
+    }
+
+
+def unresolved_link_violations(unresolved: dict[str, str]) -> list[dict[str, Any]]:
+    """One `locked_test_link_unresolved` violation per locked link whose chain could not be resolved."""
+    return [
+        {
+            "code": "locked_test_link_unresolved",
+            "message": f"Locked symlink '{link}' cannot be resolved in the base's tree ({reason}); "
+            "its target cannot be locked",
+            "path": link,
+            "details": {"reason": reason},
+        }
+        for link, reason in sorted(unresolved.items())
+    ]
+
+
+def _in_closure(rel: str, closure: dict[str, str]) -> str | None:
+    """The locked link that reaches `rel` through `closure`, if any: the path itself or a parent directory."""
+    if "" in closure:
+        return closure[""]  # a link whose target is the repository root reaches everything
+    if rel in closure:
+        return closure[rel]
+    prefix = rel
+    while "/" in prefix:
+        prefix = prefix.rsplit("/", 1)[0]
+        via = closure.get(prefix)
+        if via is not None:
+            return via
+    return None
+
+
+def _resolve_chain(entries: dict[str, tuple[str, str]], link: str, text: str, closure: dict[str, str]) -> str | None:
+    """Walk one locked link's chain, mapping every path met to `link` in `closure`; the unresolved reason.
+
+    Components are resolved the way the OS would in a checkout: `..` and `.` lexically, a symlink met
+    on the way (final component or directory component) expanded relative to its own directory, a
+    directory target recognized by the entries below it (`git ls-tree -r` lists no trees).
+    """
+    if not text or text.startswith("/"):
+        return "dangling" if not text else "outside_repo"  # an empty link dangles; an absolute one leaves the repo
+    followed, seen = 0, {link}
+    acc = link.rsplit("/", 1)[0].split("/") if "/" in link else []
+    rest = text.split("/")
+
+    def end_at_directory() -> str | None:
+        target = "/".join(acc)
+        if target:
+            closure[target] = link
+        else:
+            closure[""] = link  # the repository root: every path is below it
+        return None
+
+    while rest:
+        part = rest.pop(0)
+        if part in ("", "."):
+            if not rest:
+                return end_at_directory()
+            continue
+        if part == "..":
+            if not acc:
+                return "outside_repo"
+            acc.pop()
+            if not rest:
+                return end_at_directory()
+            continue
+        candidate = "/".join([*acc, part])
+        entry = entries.get(candidate)
+        if entry is not None and entry[0] == "120000":
+            closure[candidate] = link
+            followed += 1
+            if followed > _MAX_LINK_CHAIN:
+                return "too_many_links"
+            if candidate in seen:
+                return "loop"
+            seen.add(candidate)
+            acc = candidate.rsplit("/", 1)[0].split("/") if "/" in candidate else []
+            if not entry[1]:
+                return "dangling"
+            rest = entry[1].split("/") + rest
+        elif entry is not None and entry[0] == "160000":
+            closure[candidate] = link
+            return "submodule"
+        elif entry is not None:
+            closure[candidate] = link
+            if rest:
+                return "dangling"  # a file where a directory component is needed (ENOTDIR)
+            return None
+        elif any(p.startswith(candidate + "/") for p in entries):
+            if not rest:
+                closure[candidate] = link  # the final target is this directory: everything below it is locked
+            acc.append(part)
+        else:
+            return "dangling"
+    return None
