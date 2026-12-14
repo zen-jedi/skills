@@ -781,6 +781,44 @@ def _xargs_command(args: list[str]) -> str:
     return "echo"
 
 
+def _xargs_deep_command(args: list[str]) -> tuple[str | None, str | None]:
+    """(command name, inline script) `xargs`/`parallel` runs when that command is itself a wrapper
+    (`env`, `sudo`, `<shell> -c`, `busybox <applet>`), by unwrapping it with `_unwrap_command`.
+
+    (None, None) when it runs no wrapper, in which case the plain `_xargs_command` result already
+    covers it, or when the wrapper ends in a script file whose contents are not visible.
+    """
+    idx = 0
+    skip = False
+    for i, arg in enumerate(args):
+        if skip:
+            skip = False
+            continue
+        if arg in _XARGS_VALUE_OPTS:
+            skip = True
+            continue
+        if arg.startswith("-"):
+            continue
+        idx = i
+        break
+    else:
+        return None, None
+    argv = args[idx:]
+    if Path(argv[0]).name not in _PREFIX_CMDS and Path(argv[0]).name not in _SHELLS:
+        return None, None
+    for _ in range(4):
+        inner_argv, inner_script = _unwrap_command(argv)
+        if inner_script is not None:
+            return None, inner_script
+        if not inner_argv:
+            return None, None
+        name = Path(inner_argv[0]).name
+        if name not in _PREFIX_CMDS and name not in _SHELLS:
+            return name, None
+        argv = inner_argv
+    return None, None
+
+
 def _is_lcb_cli(tokens: list[str]) -> bool:
     """argv runs lcb itself (`lcb.py ...` or `<python> [flags] .../lcb.py ...`)."""
     name = Path(tokens[0]).name
@@ -872,6 +910,83 @@ def _archive_destination(cmd: str, rest: list[str]) -> str | None:
     return None
 
 
+def _archive_absolute_member_denial(cmd: str, rest: list[str]) -> str | None:
+    """Deny an archive extraction whose member names the extraction directory does not bound.
+
+    tar/bsdtar/gtar `-P` (a short option cluster with `P`) or `--absolute-names` keep absolute member
+    names, `--transform`/`--xform` (and bsdtar `-s`) rewrite them, and `cpio -i` without
+    `--no-absolute-filenames` strips nothing: each can write `<repo>/.lcb/scope.json` and
+    `<repo>/.git/lcb/scope.json` from an extraction directory outside the repository, a forged
+    matching pair. Only extraction is denied; creating an archive with these options writes nothing
+    the extraction directory bounds. Scope-only, like the rest of the archive state lane.
+    """
+    if cmd in ("tar", "bsdtar", "gtar"):
+        first = rest[0] if rest else ""
+        extracting = any(a in ("--extract", "--get") or (a.startswith("-") and not a.startswith("--") and "x" in a)
+                         for a in rest) or (bool(first) and not first.startswith("-") and "x" in first)  # fmt: skip
+        if not extracting:
+            return None
+        for arg in rest:
+            if arg == "--absolute-names" or arg.startswith("--transform") or arg.startswith("--xform"):
+                return _with_next(
+                    f"Blocked `{cmd}` extraction with absolute or rewritten member names while an LCB scope "
+                    "is active: members can resolve outside the extraction directory, so the guard cannot "
+                    "see whether they write .lcb/ or <git-dir>/lcb/",
+                    _NEXT_STATE_SHELL,
+                )
+            if arg.startswith("-") and not arg.startswith("--") and "P" in arg[1:]:
+                return _with_next(
+                    f"Blocked `{cmd} -P` extraction while an LCB scope is active: absolute member names can "
+                    "resolve outside the extraction directory, so the guard cannot see whether they write "
+                    ".lcb/ or <git-dir>/lcb/",
+                    _NEXT_STATE_SHELL,
+                )
+            if cmd == "bsdtar" and arg.startswith("-s") and not arg.startswith("--"):
+                return _with_next(
+                    "Blocked `bsdtar -s` extraction while an LCB scope is active: rewritten member names can "
+                    "resolve outside the extraction directory, so the guard cannot see whether they write "
+                    ".lcb/ or <git-dir>/lcb/",
+                    _NEXT_STATE_SHELL,
+                )
+        return None
+    if cmd == "cpio":
+        extracting = any(a in ("-i", "--extract") or (a.startswith("-") and not a.startswith("--") and "i" in a)
+                         for a in rest)  # fmt: skip
+        if extracting and not any(a == "--no-absolute-filenames" for a in rest):
+            return _with_next(
+                "Blocked `cpio -i` without --no-absolute-filenames while an LCB scope is active: absolute "
+                "member names can resolve outside the extraction directory, so the guard cannot see whether "
+                "they write .lcb/ or <git-dir>/lcb/",
+                _NEXT_STATE_SHELL,
+            )
+    return None
+
+
+def _git_config_include_denial(verb: str | None, operands: list[str]) -> str | None:
+    """Under a scope, `git config` can move the guard's view of the repository without naming
+    `core.bare`/`core.worktree` on the command line: an included file (`include.path`,
+    `includeIf.<condition>.path`) can set them, and the `edit` verb hands every key to an editor.
+    Read verbs (`get`, `list`, ...) stay allowed, and keys are compared exactly, so a key prefix or a
+    differently dashed spelling stays benign."""
+    if verb in _GIT_CONFIG_READ_VERBS:
+        return None
+    if verb in ("edit", "--edit"):
+        return _with_next(
+            "Blocked git config --edit while an LCB scope is active: the editor can set any key, "
+            "core.bare/core.worktree included",
+            "ask a human.",
+        )
+    if operands:
+        key = operands[0].split("=", 1)[0].strip().lower()
+        if key == "include.path" or key.startswith("includeif."):
+            return _with_next(
+                "Blocked git config include.path/includeIf while an LCB scope is active: an included file can "
+                "set core.bare/core.worktree and change where the guard finds the repository",
+                "ask a human.",
+            )
+    return None
+
+
 def _git_state_denial(sub: str | None, sub_args: list[str]) -> str | None:
     """git subcommands that remove untracked or ignored files, or move or replace the git dir."""
     shorts = "".join(a[1:] for a in sub_args if a.startswith("-") and not a.startswith("--"))
@@ -906,6 +1021,9 @@ def _git_state_denial(sub: str | None, sub_args: list[str]) -> str | None:
                 "guard finds the repository",
                 "ask a human.",
             )
+        include_denial = _git_config_include_denial(_verb, _operands)
+        if include_denial is not None:
+            return include_denial
     return None
 
 
@@ -940,6 +1058,9 @@ def _lcb_state_segment_denial(
         if denial is not None:
             return denial
     elif cmd in _ARCHIVE_EXTRACTORS:
+        absolute_denial = _archive_absolute_member_denial(cmd, rest)
+        if absolute_denial is not None:
+            return absolute_denial
         dest = _archive_destination(cmd, rest)
         if dest is not None:
             operands = [dest]
@@ -962,6 +1083,22 @@ def _lcb_state_segment_denial(
                         )
                 except (OSError, RuntimeError):
                     pass
+    if cmd in ("xargs", "parallel"):
+        # A wrapper under xargs hides the command that runs on the stdin paths (`xargs env rm -rf`,
+        # `xargs sh -c '...'`): look through it and refuse what the guard cannot see.
+        deep_name, deep_script = _xargs_deep_command(rest)
+        if deep_script is not None:
+            return _with_next(
+                f"Blocked `{cmd}` running a shell script on paths from stdin while an LCB scope is active: "
+                "the guard cannot see whether they include .lcb/ or <git-dir>/lcb/",
+                "run the command on literal paths, whose targets the guard can check.",
+            )
+        if deep_name in _REMOVAL_CMDS or deep_name in ("find", "ln", "cp", "rsync", "tar"):
+            return _with_next(
+                f"Blocked `{cmd} {deep_name}` while an LCB scope is active: the paths it changes come from "
+                "stdin, so the guard cannot see whether they include .lcb/ or <git-dir>/lcb/",
+                "run the command on literal paths, whose targets the guard can check.",
+            )
     for operand in operands:
         if any(ch in operand for ch in _DYNAMIC_PATH_CHARS):
             return _with_next(
@@ -1058,6 +1195,78 @@ def _locked_traversal_denial(
     return None
 
 
+def _files_under(directory: Path, limit: int = _MAX_GLOB_EXPANSION) -> list[str] | None:
+    """Every regular file under `directory` (tracked or not), as absolute paths the caller passes to
+    the write check; None past `limit` files, so the caller refuses instead of checking a partial
+    view. Symlinked directories are not followed: `find` without `-L` deletes the link, not the tree
+    it points at (and `-L` is denied earlier by the state lane)."""
+    out: list[str] = []
+    for cur, _dirs, files in os.walk(directory):
+        for name in files:
+            out.append(str(Path(cur) / name))
+            if len(out) > limit:
+                return None
+    return out
+
+
+def _find_start_point_write_denial(
+    root: Path,
+    seg_cwd: Path,
+    scope: dict[str, Any],
+    policy: dict[str, Any] | None,
+    rest: list[str],
+    prospective_nontest: set[str],
+    check_write: WriteCheck,
+) -> str | None:
+    """Destructive `find` start points go through the caller's write check, like `rm` operands.
+
+    Scope-only: `allowed_paths` and the scope's protected-path rules exist only under a scope, and in
+    policy-only mode `find . -name '*.pyc' -delete` must stay allowed. The LCB-state and
+    locked-traversal denials have already run, so this adds only the write-scope view of the start
+    points. A start point the guard cannot evaluate exactly (a dynamic value, an oversized expansion)
+    is refused under the active scope; a glob start point is checked through its expansions, exactly
+    as the write-target loop checks a glob target. A directory start point stands for the files under
+    it (the traversal deletes them, whatever the predicate selects), so each file under it goes
+    through `check_write` — the same view `rm -rf <dir>`'s operands get through the protected-path
+    directory expansion — never the directory name alone, which `allowed_paths` patterns like `src/**`
+    do not match.
+    """
+    for operand in _find_start_points(rest):
+        if any(ch in operand for ch in _DYNAMIC_PATH_CHARS):
+            return _with_next(
+                f"Blocked destructive `find` traversal on '{operand}': the path depends on a variable or "
+                "expansion, so the guard cannot see which files it deletes",
+                "run it on literal paths below the repository root.",
+            )
+        expanded = _glob_expand_words(operand, seg_cwd)
+        if expanded is None:
+            return _with_next(
+                f"Blocked oversized `find` operand '{operand}': the guard cannot see all its targets",
+                "run it on fewer, literal paths below the repository root.",
+            )
+        for word in expanded:
+            if any(ch in word for ch in "*?["):
+                continue  # a pattern that matched nothing deletes nothing, as for a glob write target
+            rel, err = _resolve_hook_target_rel(root, seg_cwd, word)
+            if err is not None or rel is None:
+                continue  # outside the root: the LCB/git-dir state checks own that boundary
+            words_to_check = [word]
+            if (root / rel).is_dir():
+                words_to_check = _files_under(root / rel)
+                if words_to_check is None:
+                    return _with_next(
+                        f"Blocked oversized `find` operand '{operand}': the guard cannot see all its targets",
+                        "run it on fewer, literal paths below the repository root.",
+                    )
+            for target in words_to_check:
+                denial = check_write(
+                    root, seg_cwd, scope, target, prospective_nontest, allow_outside_tmp=True, policy=policy
+                )
+                if denial is not None:
+                    return denial
+    return None
+
+
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "busybox"})
 # Prefix commands that run the rest of argv as a command, with the options that take a value.
 _PREFIX_CMDS: dict[str, frozenset[str]] = {
@@ -1078,9 +1287,61 @@ _PREFIX_CMDS: dict[str, frozenset[str]] = {
 }
 
 
+_WRAPPER_CHDIR_OPTS: dict[str, tuple[str, ...]] = {"env": ("-C", "--chdir"), "sudo": ("-D",)}
+
+
+def _wrapper_chdir(tokens: list[str]) -> str | None:
+    """Directory a wrapper prefix changes for the command it runs: `env -C <dir>`, `env --chdir <dir>`
+    or `--chdir=<dir>`, `sudo -D <dir>`. None when the wrapper keeps the current directory."""
+    if not tokens:
+        return None
+    name = Path(tokens[0]).name
+    opts = _WRAPPER_CHDIR_OPTS.get(name)
+    if opts is None:
+        return None
+    rest = tokens[1:]
+    for idx, arg in enumerate(rest):
+        if arg == "--":
+            return None
+        if arg in opts:
+            return rest[idx + 1] if idx + 1 < len(rest) else ""
+        if arg.startswith("--chdir="):
+            return arg.split("=", 1)[1]
+        if arg.startswith("-"):
+            continue
+        if name == "env" and "=" in arg and arg.split("=", 1)[0].isidentifier():
+            continue  # a variable assignment before the command
+        return None  # the inner command: the wrapper's options are done
+    return None
+
+
+def _wrapper_chdir_cwds(base_cwd: Path, chdir: str) -> list[Path] | None:
+    """Candidate working directories a wrapper's `-C`/`-D` value stands for: the literal directory,
+    or every glob expansion of a pattern. None when the value cannot be evaluated exactly (a dynamic
+    value, an oversized expansion), so the caller refuses instead of checking a partial view."""
+    if not chdir or any(ch in chdir for ch in _DYNAMIC_PATH_CHARS):
+        return None
+    words = [chdir]
+    if any(ch in chdir for ch in "*?["):
+        expanded = _glob_expand_words(chdir, base_cwd)
+        if expanded is None:
+            return None
+        words = expanded
+    out: list[Path] = []
+    for word in words:
+        cand = Path(word) if Path(word).is_absolute() else base_cwd / word
+        try:
+            out.append(cand.resolve(strict=False))
+        except (OSError, RuntimeError):
+            out.append(cand)
+    return out
+
+
 def _unwrap_command(tokens: list[str]) -> tuple[list[str] | None, str | None]:
-    """(inner argv, inner script) of a wrapper: `env/nice/timeout/sudo/... cmd`, `bash -c '<script>'`,
-    `env -S '<cmd>'`, `eval <words>`. (None, None) when `tokens` is not a wrapper."""
+    """(inner argv, inner script) of a wrapper: `env/nice/timeout/sudo/... cmd`, `bash -c '<script>'`
+    (shell options with a value, `-o pipefail`/`-O extglob`/`+o posix`, are skipped), `busybox <applet>`
+    and `busybox <shell> ...`, `env -S '<cmd>'`, `eval <words>`. (None, None) when `tokens` is not a
+    wrapper (a shell running a script file included)."""
     if not tokens:
         return None, None
     name = Path(tokens[0]).name
@@ -1088,9 +1349,22 @@ def _unwrap_command(tokens: list[str]) -> tuple[list[str] | None, str | None]:
     if name == "eval":
         return None, " ".join(rest)
     if name in _SHELLS:
-        if name == "busybox" and rest and rest[0] in _SHELLS:
-            rest = rest[1:]
+        if name == "busybox":
+            if not rest:
+                return None, None
+            if rest[0] in _SHELLS:
+                rest = rest[1:]
+            else:
+                return (rest, None)  # `busybox <applet> ...`: the applet's own argv
+        skip_value = False
         for idx, arg in enumerate(rest):
+            if skip_value:
+                skip_value = False
+                continue
+            if arg in ("-o", "+o", "-O", "+O"):
+                if idx + 1 < len(rest) and not rest[idx + 1].startswith("-"):
+                    skip_value = True  # the option's value is not a script file
+                continue
             if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]:
                 return None, rest[idx + 1] if idx + 1 < len(rest) else ""
             if not arg.startswith("-") and not arg.startswith("+"):
@@ -1208,6 +1482,27 @@ def _check_run_command(
             )
             if inner_denial is not None:
                 return inner_denial
+            # A wrapper that changes directory (`env -C`/`--chdir`, `sudo -D`) also has its inner
+            # command checked from that directory, in addition to the outer-cwd check above, so a
+            # relative operand of the inner command cannot hide behind the changed directory.
+            chdir = _wrapper_chdir(tokens)
+            if chdir is not None:
+                chdir_cwds = _wrapper_chdir_cwds(cur_cwd, chdir)
+                if chdir_cwds is None:
+                    if scope is not None or policy is not None:
+                        return _with_next(
+                            f"Blocked `{cmd} -C '{chdir}'`: the directory depends on a variable or expansion, "
+                            "so the guard cannot see what the inner command changes",
+                            "use a literal directory below the repository root.",
+                        )
+                else:
+                    for inner_cwd in chdir_cwds:
+                        chdir_denial = _check_run_command(
+                            root, inner_cwd, scope, inner_line, existing_nontest, policy,
+                            check_write=check_write, _depth=_depth + 1,
+                        )
+                        if chdir_denial is not None:
+                            return chdir_denial
 
         # Update tracked working directory for cd / pushd / popd before enforcing writes.
         if cmd == "cd":
@@ -1295,6 +1590,12 @@ def _check_run_command(
             traversal_denial = _locked_traversal_denial(root, scope, seg_cwd, tokens)
             if traversal_denial is not None:
                 return traversal_denial
+            if cmd == "find" and _find_is_destructive(rest):
+                find_write_denial = _find_start_point_write_denial(
+                    root, seg_cwd, scope, policy, rest, prospective_nontest, check_write
+                )
+                if find_write_denial is not None:
+                    return find_write_denial
 
         if scope is None and policy is not None:
             # Policy-only mode: no scope lock, but protected paths must stay untouched.
