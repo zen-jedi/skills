@@ -17,6 +17,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from .ci_guard import _module_disables_collection  # the CI rule for a base copy that disables collection
 from .git_ops import EXIT_CLI_ERROR, EXIT_POLICY_FAIL, LcbError, head_sha, is_test_path, run_git
 from .junit import (
     PYTEST_COLLECT_DEFAULTS,
@@ -160,8 +161,11 @@ def locked_files(root: Path, scope: dict[str, Any]) -> list[str]:
     union only adds, so a module the root config at `locked_tests_base_ref` collects stays required whatever
     config is committed later and wherever a re-triage moves `base_ref`; that no longer holds once `scope
     lock-tests` moves `locked_tests_base_ref` past the config change, and a subdirectory config is not read
-    (docs/FOLLOWUPS.md). `__init__.py`, `conftest.py`, helpers and data under a `tests/**` lock are not
-    required. A non-`.py` file is required by name only (`is_locked_non_python_test`); its directories neither
+    (docs/FOLLOWUPS.md). A `.py` module whose copy at `locked_tests_base_ref` (else `base_ref`; never the
+    working tree) sets module-level `__test__ = False` is not required either — pytest collects nothing from
+    it, exactly the case CI skips via `ci_guard._module_disables_collection`; a base copy that cannot be read
+    or parsed keeps the file required (fail closed). `__init__.py`, `conftest.py`, helpers and data under a
+    `tests/**` lock are not required. A non-`.py` file is required by name only (`is_locked_non_python_test`); its directories neither
     add nor remove. No pytest run executes it, so it still refuses (only `verification_cmd` covers it). Raises
     `PytestConfigError` when either base's configuration cannot be read, or when a configured
     `locked_tests_base_ref` no longer resolves to a commit (the caller refuses: fail-closed, never a silent
@@ -177,8 +181,11 @@ def locked_files(root: Path, scope: dict[str, Any]) -> list[str]:
     base = scope.get("base_ref")
     unborn = base == "HEAD" or head_sha(root) is None
     python_files = PYTEST_COLLECT_DEFAULTS["python_files"]
+    base_sha = ""
+    pinned_sha = ""
     if not unborn:
-        python_files += base_pytest_patterns(root, str(base))["python_files"]
+        base_sha = str(base)
+        python_files += base_pytest_patterns(root, base_sha)["python_files"]
     pinned = scope.get("locked_tests_base_ref")
     if pinned and pinned != base:
         resolved = run_git(root, ["rev-parse", "--verify", "--quiet", f"{pinned}^{{commit}}"])
@@ -191,13 +198,32 @@ def locked_files(root: Path, scope: dict[str, Any]) -> list[str]:
             raise PytestConfigError(
                 f"locked_tests_base_ref {pinned!r} does not resolve to a commit in this repository"
             )
+    # The bases a locked module's own copy is read from: the pinned base first (it decides the lock's
+    # coverage), else the scope's base_ref; never the working tree, which the change under review edits.
+    blob_bases = [sha for sha in (pinned_sha, base_sha) if sha]
 
     def is_test(rel: str) -> bool:
         if not rel.endswith(".py"):
             return is_locked_non_python_test(rel, named)
         if rel in named and PurePosixPath(rel).name not in ("conftest.py", "__init__.py"):
-            return True
-        return pytest_file_matches(root.resolve() / rel, python_files)
+            return not _base_disables_collection(rel)
+        return not _base_disables_collection(rel) and pytest_file_matches(
+            root.resolve() / rel, python_files
+        )
+
+    def _base_disables_collection(rel: str) -> bool:
+        """True when the module's base copy sets module-level `__test__ = False` (CI's own rule).
+
+        pytest then collects nothing from it, so it can never appear in `executed_test_files`; requiring it
+        would block every change until a human edits the scope. Only the base blob is read: a blob that
+        cannot be read or parsed keeps the file required (fail closed), and a helper-only module without
+        `__test__ = False` stays required, exactly as CI keeps it.
+        """
+        for sha in blob_bases:
+            blob = run_git(root, ["cat-file", "blob", f"{sha}:{rel}"])
+            if blob.returncode == 0:
+                return _module_disables_collection(blob.stdout)
+        return False
 
     listed = run_git(root, ["-c", "core.quotePath=false", "ls-files", "-z"], check=True).stdout.split("\0")
     return sorted(
@@ -403,3 +429,123 @@ def resolve_audit_base(root: Path, ref: str | None, *, explicit: bool = False) -
                 details={"base_ref": ref, "roots": found},
             )
     return f"{sha}..HEAD", sha
+
+
+def _pytest_config_widening_between(
+    root: Path, old_sha: str, new_sha: str, locked_paths: list[str]
+) -> list[str]:
+    """Root pytest configuration a `scope lock-tests` move would narrow, as `key: pattern` strings.
+
+    A locked test file the configuration at `old_sha` collected and the one at `new_sha` does not would
+    stop being required and collected, so the move must be refused. `python_files` is checked exactly,
+    against the locked `.py` files themselves (`junit.pytest_file_matches`); `python_classes` and
+    `python_functions` are compared per pattern, an old pattern counting as dropped unless a new one
+    provably selects every name it did (`_name_pattern_covers`). An unreadable configuration at either
+    side raises, so the caller fails closed rather than reading the drop as "no change".
+    """
+    old_patterns = base_pytest_patterns(root, old_sha)
+    new_patterns = base_pytest_patterns(root, new_sha)
+    dropped: list[str] = []
+    for key, old_values in old_patterns.items():
+        new_values = new_patterns[key]
+        for value in old_values:
+            if value in new_values:
+                continue
+            if key == "python_files":
+                if any(
+                    pytest_file_matches(root.resolve() / rel, (value,))
+                    and not pytest_file_matches(root.resolve() / rel, new_values)
+                    for rel in locked_paths
+                    if rel.endswith(".py")
+                ):
+                    dropped.append(f"{key}: {value}")
+            elif not any(_name_pattern_covers(new_opt, value) for new_opt in new_values):
+                dropped.append(f"{key}: {value}")
+    return dropped
+
+def _dropped_pytest_patterns(
+    root: Path, old_sha: str | None, new_sha: str, scope: dict[str, Any]
+) -> list[str]:
+    """Root pytest patterns a `scope lock-tests` move to `new_sha` would stop collecting (debt-w4).
+
+    Empty when there is no earlier locked base to compare with, when the move does not change the
+    commit, or when the scope locks no test paths; otherwise the patterns the configuration at
+    `old_sha` used to collect locked test files and the one at `new_sha` no longer does.
+    """
+    if not old_sha or old_sha == new_sha or not scope["locked_test_paths"]:
+        return []
+    return _pytest_config_widening_between(root, old_sha, new_sha, _locked_paths_at(root, old_sha, scope))
+
+
+def _locked_paths_at(root: Path, sha: str, scope: dict[str, Any]) -> list[str]:
+    """Tracked files at `sha` matching the scope's `locked_test_paths` patterns, normalized."""
+    from .triage import _matches_glob, _normalize_rel  # local import: triage imports this module
+
+    res = run_git(root, ["-c", "core.quotePath=false", "ls-tree", "-r", "-z", "--name-only", sha])
+    if res.returncode != 0:
+        raise PytestConfigError(f"git ls-tree failed: {res.stderr.strip()}")
+    patterns = [str(p) for p in scope["locked_test_paths"]]
+    return [
+        _normalize_rel(raw)
+        for raw in res.stdout.split("\0")
+        if raw and any(_matches_glob(_normalize_rel(raw), pat) for pat in patterns)
+    ]
+
+def _name_pattern_covers(pattern: str, other: str) -> bool:
+    """True when every name `other` selects, `pattern` selects too (`python_classes`/`python_functions`).
+
+    `junit.pytest_name_matches` reads an option as a name prefix, or as a glob when it holds a wildcard,
+    so a plain option's names are exactly the glob `option + "*"`; normalizing both sides that way turns
+    the question into one glob covering another (`_glob_covers`).
+    """
+
+    def as_glob(option: str) -> str:
+        return option if any(ch in option for ch in "*?[") else f"{option}*"
+
+    return _glob_covers(as_glob(pattern), as_glob(other))
+
+def _glob_covers(pattern: str, other: str) -> bool:
+    """True when every name `other` matches, `pattern` matches too (a pure widening check).
+
+    Sound and complete for star-only globs: every name `other` matches starts with its first literal and
+    ends with its last, so `pattern` can cover it only when its own first literal is a prefix of that and
+    its last a suffix of it; its middle literals must then appear in order inside `other`'s single
+    literals (never spanning one of `other`'s stars, which can grow to separate them), after `pattern`'s
+    prefix and before its suffix. A literal covers only the same literal; `?`/`[...]` in either pattern is
+    not provable, so it counts as not covered (the caller refuses: fail closed).
+    """
+    if pattern == other:
+        return True
+    if any(ch in pattern or ch in other for ch in "?["):
+        return False
+    pat = pattern.split("*")
+    oth = other.split("*")
+    if len(pat) == 1:  # a literal covers only the same literal
+        return pat == oth
+    if not oth[0].startswith(pat[0]) or not oth[-1].endswith(pat[-1]):
+        return False
+    if len(oth) == 1 and len(pat[0]) + len(pat[-1]) > len(oth[0]):
+        return False  # `other` is one literal too short to hold both anchors
+    return _literals_in_order(pat[1:-1], oth, len(pat[0]), len(pat[-1]))
+
+def _literals_in_order(middles: list[str], oth: list[str], prefix_len: int, suffix_len: int) -> bool:
+    """Can `pattern`'s middle literals be found in order inside `other`'s literals, left to right?
+
+    Greedy earliest placement: each literal is placed at its first occurrence at or after the previous
+    one, from the segment the previous one landed in onward, after `prefix_len` characters of the first
+    literal and ending before the last `suffix_len` characters of the last one.
+    """
+    seg = 0
+    pos = 0
+    for middle in middles:
+        placed = False
+        for j in range(seg, len(oth)):
+            start = max(pos if j == seg else 0, prefix_len if j == 0 else 0)
+            limit = len(oth[j]) - (suffix_len if j == len(oth) - 1 else 0)
+            idx = oth[j].find(middle, start)
+            if idx != -1 and idx + len(middle) <= limit:
+                seg, pos, placed = j, idx + len(middle), True
+                break
+        if not placed:
+            return False
+    return True
