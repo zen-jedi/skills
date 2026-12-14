@@ -965,12 +965,50 @@ def _sleeper_groups(marker: str) -> list[int]:
 def _kill_sleepers(marker: str) -> None:
     """Kill the process group of every marked sleeper (a failed test must not leave a 300 s sleeper —
     or the runner leading its group — behind). Only groups found through this test's own marker are
-    signalled, so no foreign process group is ever touched."""
-    for pgid in _sleeper_groups(marker):
+    signalled, so no foreign process group is ever touched. A marked process whose pgid is the test's
+    own group (or an unusable id ≤ 1) is killed by pid alone: a group kill there would take the whole
+    test session down with it."""
+    mine = os.getpgrp()
+    for pid, pgid, _args in _marked_processes(marker):
+        if pgid == mine or pgid <= 1:  # never the test's own group, never init's
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            continue
         try:
             os.killpg(pgid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
+
+
+def test_kill_sleepers_never_kills_the_tests_own_process_group(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """`_kill_sleepers` must never `killpg` the test's own process group (or an unusable id ≤ 1): a
+    marked process in such a group is killed by its pid alone, so one stray sleeper can never take the
+    whole test session down with it."""
+    mine = os.getpgrp()
+    own_group_pid, foreign_pid = 111111, 222222
+    monkeypatch.setattr("test_prove_test._marked_processes",
+                        lambda marker: [(own_group_pid, mine, f"sleeper {marker}"),
+                                        (foreign_pid, mine + 1, f"sleeper {marker}")])
+    killpg_calls: list[int] = []
+    kill_calls: list[int] = []
+
+    def fake_killpg(pgid: int, sig: int) -> None:
+        killpg_calls.append(pgid)
+
+    def fake_kill(pid: int, sig: int) -> None:
+        kill_calls.append(pid)
+
+    monkeypatch.setattr("test_prove_test.os.killpg", fake_killpg)
+    monkeypatch.setattr("test_prove_test.os.kill", fake_kill)
+    _kill_sleepers("whatever-marker")
+    # The test's own group was never signalled as a group; its marked pid was killed alone instead.
+    assert mine not in killpg_calls, killpg_calls
+    assert kill_calls == [own_group_pid], kill_calls
+    # The genuinely foreign group still gets the group kill.
+    assert killpg_calls == [mine + 1], killpg_calls
 
 
 def test_a_run_process_group_is_killed_when_the_runner_returns(tmp_path: Path) -> None:
