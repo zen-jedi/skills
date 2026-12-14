@@ -34,6 +34,15 @@
         "minLength": 1
       }
     },
+    "literal_paths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minLength": 1,
+      "description": "allowed_paths entries triage wrote from file paths (P13.U9): each matches only its own path."
+    },
     "locked_tests_base_ref": {
       "type": [
         "string",

@@ -828,3 +828,194 @@ def test_triage_fallback_without_git_grep_counts_same_package_importers(
         fan_fallback
     )
     assert target_entry["internal_importer_count"] == 6 and target_entry["is_entrypoint"] is True, target_entry
+
+
+# --- P13.U9: a file path triage writes into allowed_paths admits that file only -------------------
+
+
+def test_triage_records_literal_paths_for_glob_character_file_targets(tmp_path: Path, run_lcb) -> None:
+    repo = init_git_repo(
+        tmp_path / "literal-paths",
+        files={
+            "app/users/[id]/page.tsx": "export default function Page() { return 1 }\n",
+            "app/users/i/page.tsx": "export default function I() { return 1 }\n",
+            "src/what?.ts": "export const q = 1\n",
+            "src/whatX.ts": "export const x = 1\n",
+            "src/a.py": "x = 1\n",
+        },
+    )
+    res = run_lcb(
+        "--repo", str(repo), "triage", "--targets", "app/users/[id]/page.tsx", "src/what?.ts", "src/a.py",
+        "--verification-cmd", "true", "--dry-run",
+    )
+    assert res.returncode == EXIT_OK, res.stdout + res.stderr
+    out = json.loads(res.stdout)
+    _validate_triage_and_scope(out)
+    scope = out["scope"]
+    assert scope["literal_paths"] == ["app/users/[id]/page.tsx", "src/what?.ts"], scope
+    assert {"app/users/[id]/page.tsx", "src/what?.ts", "src/a.py"} <= set(scope["allowed_paths"]), scope
+
+
+def test_triage_writes_no_literal_paths_key_for_plain_targets(tmp_path: Path, run_lcb) -> None:
+    repo = init_git_repo(tmp_path / "plain-target", files={"src/a.py": "x = 1\n"})
+    res = run_lcb("--repo", str(repo), "triage", "--targets", "src/a.py", "--verification-cmd", "true")
+    assert res.returncode == EXIT_OK, res.stdout + res.stderr
+    scope = json.loads((repo / ".lcb" / "scope.json").read_text(encoding="utf-8"))
+    _schema_validator("scope.schema.json").validate(scope)
+    assert "literal_paths" not in scope, scope
+
+
+def test_triage_allowed_paths_values_are_never_literal(tmp_path: Path, run_lcb) -> None:
+    repo = init_git_repo(
+        tmp_path / "explicit-glob",
+        files={"app/users/[id]/page.tsx": "1\n", "app/users/i/page.tsx": "1\n", "src/a.py": "1\n"},
+    )
+    res = run_lcb(
+        "--repo", str(repo), "triage", "--targets", "src/a.py", "--allowed-paths", "app/users/[id]/page.tsx",
+        "--verification-cmd", "true", "--dry-run",
+    )
+    assert res.returncode == EXIT_OK, res.stdout + res.stderr
+    scope = json.loads(res.stdout)["scope"]
+    assert "app/users/[id]/page.tsx" in scope["allowed_paths"], scope
+    assert "literal_paths" not in scope, scope  # a human-written glob keeps P11.U2's reading
+
+
+def test_retriage_turning_a_literal_entry_back_into_a_glob_is_widening(tmp_path: Path, run_lcb) -> None:
+    repo = init_git_repo(
+        tmp_path / "retriage-glob",
+        files={"app/users/[id]/page.tsx": "1\n", "app/users/i/page.tsx": "1\n"},
+    )
+    first = run_lcb("--repo", str(repo), "triage", "--targets", "app/users/[id]/page.tsx", "--verification-cmd", "true")
+    assert first.returncode == EXIT_OK, first.stdout + first.stderr
+    before = (repo / ".lcb" / "scope.json").read_bytes()
+    second = run_lcb(
+        "--repo", str(repo), "triage", "--targets", "app/users/[id]/page.tsx",
+        "--allowed-paths", "app/users/[id]/page.tsx", "--verification-cmd", "true",
+    )
+    assert second.returncode == EXIT_POLICY_FAIL, second.stdout + second.stderr
+    out = json.loads(second.stdout)
+    assert out["code"] == "scope_widening_blocked", out
+    assert "app/users/[id]/page.tsx" in out["details"]["widening"], out
+    assert (repo / ".lcb" / "scope.json").read_bytes() == before
+
+
+def test_identical_retriage_of_a_literal_target_and_narrowing_to_literal_pass(tmp_path: Path, run_lcb) -> None:
+    repo = init_git_repo(
+        tmp_path / "retriage-same",
+        files={"app/users/[id]/page.tsx": "1\n", "app/users/i/page.tsx": "1\n", "src/a.py": "1\n"},
+    )
+    first = run_lcb("--repo", str(repo), "triage", "--targets", "app/users/[id]/page.tsx", "--verification-cmd", "true")
+    assert first.returncode == EXIT_OK, first.stdout + first.stderr
+    again = run_lcb("--repo", str(repo), "triage", "--targets", "app/users/[id]/page.tsx", "--verification-cmd", "true")
+    assert again.returncode == EXIT_OK, again.stdout + again.stderr  # same literal entry: not widening
+    # Turning a glob entry into a literal one is narrowing: over a scope holding the entry as a
+    # human-written glob (`--allowed-paths`, not in `literal_paths`), re-triaging the same file as a
+    # target lists it in `literal_paths` and is accepted.
+    released = run_lcb("--repo", str(repo), "scope", "release")
+    assert released.returncode == EXIT_OK, released.stdout + released.stderr
+    glob_scope = run_lcb("--repo", str(repo), "triage", "--targets", "src/a.py",
+                         "--allowed-paths", "app/users/[id]/page.tsx", "--verification-cmd", "true")
+    assert glob_scope.returncode == EXIT_OK, glob_scope.stdout + glob_scope.stderr
+    assert "literal_paths" not in json.loads(glob_scope.stdout)["scope"]  # `--allowed-paths` is never literal
+    narrowed = run_lcb("--repo", str(repo), "triage", "--targets", "app/users/[id]/page.tsx",
+                       "--verification-cmd", "true")
+    assert narrowed.returncode == EXIT_OK, narrowed.stdout + narrowed.stderr
+    assert json.loads(narrowed.stdout)["scope"]["literal_paths"] == ["app/users/[id]/page.tsx"]
+
+
+def test_guard_and_pretool_hook_refuse_a_literal_entry_s_class_sibling(tmp_path: Path, run_lcb) -> None:
+    repo = init_git_repo(
+        tmp_path / "sibling-refusal",
+        files={
+            ".gitignore": ".lcb/\n",
+            "app/users/[id]/page.tsx": "1\n",
+            "app/users/i/page.tsx": "1\n",
+            "src/what?.ts": "1\n",
+            "src/whatX.ts": "1\n",
+        },
+    )
+    res = run_lcb("--repo", str(repo), "triage", "--targets", "app/users/[id]/page.tsx", "src/what?.ts",
+                  "--verification-cmd", "true")
+    assert res.returncode == EXIT_OK, res.stdout + res.stderr
+    scope = json.loads((repo / ".lcb" / "scope.json").read_text(encoding="utf-8"))
+    assert scope["literal_paths"] == ["app/users/[id]/page.tsx", "src/what?.ts"], scope
+    for rel in ("app/users/i/page.tsx", "src/whatX.ts"):
+        (repo / rel).write_text("changed\n", encoding="utf-8")
+        guard = run_lcb("--repo", str(repo), "guard", "--mode", "cli", "--no-require-verify")
+        out = json.loads(guard.stdout)
+        assert ("out_of_scope", rel) in [(v["code"], v.get("path")) for v in out.get("violations", [])], (rel, out)
+        payload = json.dumps({"cwd": str(repo), "tool_name": "Write", "tool_input": {"file_path": rel, "content": "x"}})
+        hook = run_lcb("--repo", str(repo), "guard", "--mode", "hook-zcode-pretool", stdin=payload)
+        decision = json.loads(hook.stdout)["hookSpecificOutput"]["permissionDecision"]
+        assert decision == "deny", (rel, hook.stdout)
+        (repo / rel).write_text("1\n", encoding="utf-8")  # restore for the next sibling
+    for rel in ("app/users/[id]/page.tsx", "src/what?.ts"):  # the targets themselves stay admitted
+        payload = json.dumps({"cwd": str(repo), "tool_name": "Write", "tool_input": {"file_path": rel, "content": "x"}})
+        hook = run_lcb("--repo", str(repo), "guard", "--mode", "hook-zcode-pretool", stdin=payload)
+        decision = json.loads(hook.stdout)["hookSpecificOutput"]["permissionDecision"]
+        assert decision == "allow", (rel, hook.stdout)
+
+
+# --- P13.U9 review: glob targets and directory targets are never literal ---------------------------
+
+
+@pytest.mark.parametrize(
+    ("target", "expected_allowed"),
+    [
+        ("src", ["src/**"]),  # a directory target
+        (".", ["**"]),  # the repository root as a directory target
+        ("src/*.py", ["src/*.py"]),  # a star glob target
+        ("app/users/[id]/*.tsx", ["app/users/[id]/*.tsx"]),  # a bracket glob target (not a file name)
+    ],
+    ids=["directory", "root_directory", "star_glob", "bracket_glob"],
+)
+def test_directory_and_glob_targets_write_no_literal_paths(
+    tmp_path: Path, run_lcb, target: str, expected_allowed: list[str]
+) -> None:
+    repo = init_git_repo(
+        tmp_path / "glob-target",
+        files={
+            ".gitignore": ".lcb/\n",
+            "src/a.py": "x = 1\n",
+            "src/b.py": "y = 1\n",
+            "app/users/i/page.tsx": "1\n",
+            "app/users/d/page.tsx": "1\n",
+        },
+    )
+    res = run_lcb("--repo", str(repo), "triage", "--targets", target, "--verification-cmd", "true")
+    assert res.returncode == EXIT_OK, res.stdout + res.stderr
+    scope = json.loads((repo / ".lcb" / "scope.json").read_text(encoding="utf-8"))
+    _schema_validator("scope.schema.json").validate(scope)
+    assert scope["allowed_paths"] == expected_allowed, scope  # byte-identical scope shape to origin/main
+    assert "literal_paths" not in scope, scope
+    # The target's files stay admitted: guard reports no out_of_scope and the pretool hook allows them.
+    covered = ["app/users/i/page.tsx"] if target == "app/users/[id]/*.tsx" else ["src/a.py", "src/b.py"]
+    (repo / covered[0]).write_text("changed = 1\n", encoding="utf-8")
+    guard = run_lcb("--repo", str(repo), "guard", "--mode", "cli", "--no-require-verify")
+    out = json.loads(guard.stdout)
+    assert ("out_of_scope", covered[0]) not in [(v["code"], v.get("path")) for v in out.get("violations", [])], out
+    admitted = covered
+    for rel in admitted:
+        payload = json.dumps({"cwd": str(repo), "tool_name": "Write", "tool_input": {"file_path": rel, "content": "x"}})
+        hook = run_lcb("--repo", str(repo), "guard", "--mode", "hook-zcode-pretool", stdin=payload)
+        decision = json.loads(hook.stdout)["hookSpecificOutput"]["permissionDecision"]
+        assert decision == "allow", (rel, hook.stdout)
+
+
+def test_directory_target_with_coupled_files_keeps_coverage(tmp_path: Path, run_lcb) -> None:
+    """A directory target plus temporally coupled files: `_covered` and `_widening_patterns`'s
+    `subtree_closed` still read the directory glob as a glob, not as a literal entry."""
+    repo = init_git_repo(
+        tmp_path / "dir-coupled",
+        files={".gitignore": ".lcb/\n", "src/a.py": "x = 1\n", "src/b.py": "y = 1\n"},
+    )
+    res = run_lcb("--repo", str(repo), "triage", "--targets", "src", "--verification-cmd", "true")
+    assert res.returncode == EXIT_OK, res.stdout + res.stderr
+    scope = json.loads((repo / ".lcb" / "scope.json").read_text(encoding="utf-8"))
+    assert scope["allowed_paths"] == ["src/**"] and "literal_paths" not in scope, scope
+    # A coupled file under the directory glob is covered (no duplicate allowed_paths entry), and a
+    # re-triage over the same directory target is not widening.
+    again = run_lcb("--repo", str(repo), "triage", "--targets", "src", "--verification-cmd", "true")
+    assert again.returncode == EXIT_OK, again.stdout + again.stderr
+    new_scope = json.loads((repo / ".lcb" / "scope.json").read_text(encoding="utf-8"))
+    assert new_scope["allowed_paths"] == ["src/**"] and "literal_paths" not in new_scope, new_scope

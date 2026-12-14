@@ -383,14 +383,18 @@ def _resolve_targets(
     root: Path,
     raw_targets: list[str],
     repo_files: list[str],
-) -> tuple[list[str], list[str], list[str], set[str]]:
-    """Resolve CLI targets into (expanded_files, default_allowed_globs, warnings, planned_targets)."""
+) -> tuple[list[str], list[str], list[str], set[str], set[str]]:
+    """Resolve CLI targets into (expanded_files, default_allowed_globs, warnings, planned_targets,
+    literal_file_paths)."""
     expanded: list[str] = []
     seen_files: set[str] = set()
     allowed_globs: list[str] = []
     seen_globs: set[str] = set()
     warnings: list[str] = []
     planned_targets: set[str] = set()
+    # File paths this function adds to `allowed_globs` (P13.U9): each also becomes a `literal_paths`
+    # entry when its text holds a glob character, so the scope admits that file only.
+    literal_files: set[str] = set()
 
     def _add_file(rel: str) -> None:
         if rel not in seen_files:
@@ -454,6 +458,8 @@ def _resolve_targets(
         elif resolved.is_file() or rel in repo_file_set:
             _add_file(rel)
             _add_glob(rel)
+            if any(ch in rel for ch in _GLOB_CHARS):
+                literal_files.add(rel)
         elif (
             rel not in ("", ".")
             and not raw.replace("\\", "/").endswith("/")
@@ -471,7 +477,7 @@ def _resolve_targets(
                 details={"target": raw},
             )
 
-    return expanded, allowed_globs, warnings, planned_targets
+    return expanded, allowed_globs, warnings, planned_targets, literal_files
 
 
 def _resolve_base_ref(root: Path, base_ref: str) -> tuple[str, str | None]:
@@ -1872,7 +1878,14 @@ def _guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[s
     return guarded_active_scope(root, approval_given=approval_given)
 
 
-def _widening_patterns(root: Path, current: list[str], new: list[str], targets: list[str]) -> list[str]:
+def _widening_patterns(
+    root: Path,
+    current: list[str],
+    new: list[str],
+    targets: list[str],
+    current_literal: list[str] | None = None,
+    new_literal: list[str] | None = None,
+) -> list[str]:
     """Patterns in `new` not covered by `current`.
 
     A new pattern is covered when it equals a current pattern, or when it has no glob characters,
@@ -1883,18 +1896,32 @@ def _widening_patterns(root: Path, current: list[str], new: list[str], targets: 
     current pattern must match that whole subtree too: it must itself be a literal or end in `**`
     (the only patterns whose match is closed under appending `/...`). Otherwise `src/*` would admit
     a planned target `src/newdir` and with it `src/newdir/**`.
+
+    P13.U9: a new entry equal to a current entry is covered only when the two scopes read it the
+    same way — an entry the active scope lists in `literal_paths` is covered only if the new scope
+    lists it too, so re-requesting a literal entry as a glob (for example through
+    `--allowed-paths`) is widening. An entry the new scope lists in `literal_paths` is a glob-free
+    file name for the coverage rule above.
     """
+    from .scope_rules import allowed_by_scope  # local import: scope_rules reads triage's helpers
+
     cur = {_normalize_rel(p) for p in current}
+    cur_literal = {_normalize_rel(p) for p in (current_literal or [])}
+    new_literal_set = {_normalize_rel(p) for p in (new_literal or [])}
     subtree_closed = [c for c in cur if c.endswith("**") or not any(ch in c for ch in _GLOB_CHARS)]
     target_set = {_normalize_rel(t) for t in targets}
     widening: list[str] = []
     for raw in new:
         pat = _normalize_rel(raw)
         if pat in cur:
+            if pat not in cur_literal or pat in new_literal_set:
+                continue
+            widening.append(pat)
             continue
-        literal = not any(ch in pat for ch in _GLOB_CHARS)
+        literal = pat in new_literal_set or not any(ch in pat for ch in _GLOB_CHARS)
         names_file = literal and (pat in target_set or (root / pat).is_file())
-        if names_file and any(_matches_glob(pat, c) for c in subtree_closed):
+        covered = allowed_by_scope(pat, {"allowed_paths": subtree_closed, "literal_paths": sorted(cur_literal)})
+        if names_file and covered:
             continue
         widening.append(pat)
     return widening
@@ -2008,12 +2035,13 @@ def _handle_triage(args: argparse.Namespace) -> int:
     repo_files, untracked_files = _list_repo_and_untracked_files(
         root, resolved_base, current_head=current_head
     )
-    target_files, auto_allowed_globs, warnings, planned_targets = _resolve_targets(
+    target_files, auto_allowed_globs, warnings, planned_targets, literal_file_paths = _resolve_targets(
         root, list(args.targets), repo_files
     )
 
     from .approval import approval_request, verify_approval  # local import: approval imports this module
     from .policy import read_policy_at as _read_policy_at  # local import: policy imports this module
+    from .scope_rules import allowed_by_scope  # local import: scope_rules reads triage's helpers
 
     # Equal to HEAD's policy unless --dry-run skipped the match check; either one turns legacy mode off.
     policy = _read_policy_at(root, scope_base_ref) or _read_policy_at(root, "HEAD")
@@ -2159,7 +2187,10 @@ def _handle_triage(args: argparse.Namespace) -> int:
             "shape beside the old), Migrate (move every caller and the data), then Contract (remove the old shape)."
         )
 
-    # Build allowed_paths for scope.json.
+    # Build allowed_paths for scope.json. `literal_paths` (P13.U9) marks the file paths triage itself
+    # added: an entry there matches only its own path, never its glob class. A human-written
+    # `--allowed-paths` value never lands there (P11.U2's reading stands).
+    literal_paths: list[str] = []
     if lane == "stop_for_human":
         allowed_paths: list[str] = []
     elif args.allowed_paths is not None:
@@ -2183,15 +2214,26 @@ def _handle_triage(args: argparse.Namespace) -> int:
                 allowed_paths.append(norm_pat)
     else:
         allowed_paths = list(auto_allowed_globs)
+        literal_paths = set(literal_file_paths)
+
+        def _covered(path: str) -> bool:
+            # The same matcher guard uses, so a `literal_paths` entry covers only its own path.
+            return allowed_by_scope(path, {"allowed_paths": allowed_paths, "literal_paths": sorted(literal_paths)})
+
         for item in temporal_coupling:
             p = item["path"]
-            if p not in allowed_paths and not any(_matches_glob(p, g) for g in allowed_paths):
+            if not _covered(p):
                 allowed_paths.append(p)
+                if any(ch in p for ch in _GLOB_CHARS):
+                    literal_paths.add(p)
         for mt in matched_tests:
             if any(_matches_glob(mt, lt) for lt in locked_tests):
                 continue
-            if mt not in allowed_paths and not any(_matches_glob(mt, g) for g in allowed_paths):
+            if not _covered(mt):
                 allowed_paths.append(mt)
+                if any(ch in mt for ch in _GLOB_CHARS):
+                    literal_paths.add(mt)
+        literal_paths = sorted(p for p in literal_paths if p in allowed_paths)
 
     locked_tests_base_ref = resolved_base if (locked_tests and resolved_base) else None
     if active_scope is not None and active_scope.get("locked_test_paths"):
@@ -2211,6 +2253,8 @@ def _handle_triage(args: argparse.Namespace) -> int:
         "wave_id": 1 if lane == "wave" else None,
         "targets": target_files,
     }
+    if literal_paths:
+        scope_payload["literal_paths"] = literal_paths
     if approval is not None:
         scope_payload["approval"] = {**approval, "targets": target_files}
 
@@ -2228,7 +2272,12 @@ def _handle_triage(args: argparse.Namespace) -> int:
             )
         # A stopped scope allows nothing; the approval of its request (checked above) defines the new paths.
         widening = [] if replacing_stop else _widening_patterns(
-            root, active_scope["allowed_paths"], allowed_paths, target_files
+            root,
+            active_scope["allowed_paths"],
+            allowed_paths,
+            target_files,
+            current_literal=active_scope.get("literal_paths"),
+            new_literal=literal_paths,
         )
         if widening:
             raise LcbError(
