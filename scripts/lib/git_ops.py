@@ -148,6 +148,28 @@ GIT_GRAFT_ENV = {"GIT_GRAFT_FILE": os.devnull}
 # `<git-dir>/shallow`, so a caller's value would cut history short without the file `check_shallow` looks for.
 GIT_ENV_UNSET = ("GIT_SHALLOW_FILE",)
 
+# The only `GIT_*` variables of lcb's own environment that reach a git process lcb starts: config file
+# locations with git's `~/.gitconfig` authority, a limit on discovery, git's trace, and identity (none
+# changes an object lcb reads); everything else is dropped, so whoever controls lcb's environment cannot
+# redirect git at another object store, index or config; `GIT_INDEX_FILE` passes only in `pre-commit` mode.
+GIT_ENV_ALLOW = frozenset(
+    ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CEILING_DIRECTORIES", "GIT_TRACE",
+     "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+     "GIT_COMMITTER_DATE"))
+_ALLOW_INDEX_FILE = [False]  # `guard --mode pre-commit` sets it; `forget_git_dirs` resets it
+
+
+def allow_git_index_file(allowed: bool) -> None:
+    """Let `run_git` pass the caller's `GIT_INDEX_FILE` (`guard --mode pre-commit` only)."""
+    _ALLOW_INDEX_FILE[0] = allowed
+
+
+def _base_git_env() -> dict[str, str]:
+    """`os.environ` without the caller's `GIT_*` except `GIT_ENV_ALLOW` (and `GIT_INDEX_FILE` when allowed)."""
+    keep = GIT_ENV_ALLOW | ({"GIT_INDEX_FILE"} if _ALLOW_INDEX_FILE[0] else frozenset())
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in keep}
+
+
 # lcb runs `git` and `ssh-keygen` from fixed system directories, never from the caller's PATH: a fake
 # binary earlier on PATH could answer anything (a "not a repository", a good signature). Windows keeps
 # the PATH lookup.
@@ -443,6 +465,7 @@ def forget_git_dirs() -> None:
     """Start a new lcb invocation (in-process callers run several)."""
     _CHECKED_GIT_DIRS.clear()
     _ALLOW_SHALLOW[0] = False
+    _ALLOW_INDEX_FILE[0] = False
 
 
 def run_git(
@@ -460,12 +483,13 @@ def run_git(
     it never follows a `.git` file the agent can rewrite (`foreign_git_dir` when they cannot be found that way).
     Git still reads refs through `<git dir>/commondir`, so `check_commondir` runs before every call
     (`unexpected_commondir`, and `unexpected_shallow` outside `guard --mode ci`). An ambient value (e.g. from a
-    parent git hook) is never used. `GIT_GRAFT_ENV` is set last, over `env` and the caller's environment, and
-    `GIT_ENV_UNSET` (`GIT_SHALLOW_FILE`) is removed from both.
+    parent git hook) is never used, and no ambient `GIT_*` outside `GIT_ENV_ALLOW` reaches the child
+    (`_base_git_env`; `GIT_INDEX_FILE` only in `pre-commit`). `GIT_GRAFT_ENV` is set last, over `env` and the
+    caller's environment, and `GIT_ENV_UNSET` (`GIT_SHALLOW_FILE`) is removed from both.
 
     With `binary_output`, `stdin` is written as UTF-8 and stdout and stderr stay bytes.
     """
-    proc_env = os.environ.copy()
+    proc_env = _base_git_env()
     for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"):
         if env is None or key not in env:
             proc_env.pop(key, None)
@@ -479,6 +503,7 @@ def run_git(
         proc_env.update(env)
     # Set last, over `env` and the caller's environment, like `GIT_GRAFT_ENV`: a caller's `0` must not survive.
     proc_env["GIT_NO_LAZY_FETCH"] = "1"
+    proc_env["GIT_NO_REPLACE_OBJECTS"] = "1"
     proc_env.update(GIT_GRAFT_ENV)
     for key in GIT_ENV_UNSET:
         proc_env.pop(key, None)

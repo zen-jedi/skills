@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import subprocess
 import tempfile
@@ -15,10 +14,10 @@ from typing import Any
 from .git_ops import (
     EXIT_CLI_ERROR,
     EXIT_POLICY_FAIL,
-    GIT_ENV_UNSET,
     GIT_GRAFT_ENV,
     GIT_SAFETY_ARGS,
     LcbError,
+    _base_git_env,
     bin_search_path,
     check_commondir,
     git_dirs,
@@ -32,7 +31,9 @@ APPROVAL_PREFIX = "lcb-approve"
 _SSH_SIG_BEGIN = "-----BEGIN SSH SIGNATURE-----"
 _OTHER_SIG_BEGINS = ("-----BEGIN PGP SIGNATURE-----", "-----BEGIN PGP MESSAGE-----", "-----BEGIN SIGNED MESSAGE-----")
 # Ambient git config or repo redirection from the environment must not change how a signature is checked.
-_GIT_ENV_DROP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG", *GIT_ENV_UNSET)
+# Stricter than `run_git`: of the caller's `GIT_*` only `_GIT_ENV_KEEP` survives — no `GIT_CONFIG_*` at all
+# (not even `GIT_CONFIG_GLOBAL`), no `GIT_INDEX_FILE`, no identity.
+_GIT_ENV_KEEP = ("GIT_TRACE", "GIT_CEILING_DIRECTORIES")
 
 
 def approval_id(base_ref: str, targets: Iterable[str], stop_criteria: Iterable[str], *, tampered: bool = False) -> str:
@@ -212,14 +213,16 @@ def _verify_signature(root: Path, sha: str, approvers: list[str], tag: str, expe
     lines = [line.strip() for line in approvers if line.strip() and "\n" not in line and "\r" not in line]
     if not lines:
         raise _invalid(tag, "the policy lists no approvers", expected_id)
+    # The same allowlisted base as `run_git`, then stricter: only `_GIT_ENV_KEEP` of the caller's `GIT_*`.
     env = without_crash_hook(
-        {k: v for k, v in os.environ.items() if k not in _GIT_ENV_DROP and not k.startswith("GIT_CONFIG_")}
+        {k: v for k, v in _base_git_env().items() if not k.startswith("GIT_") or k in _GIT_ENV_KEEP}
     )
     dirs = git_dirs(root)  # the same repository lcb's own git calls use; git's own discovery never runs
     if dirs is not None:
         check_commondir(dirs[1], dirs[2])
         env.update(GIT_WORK_TREE=str(dirs[0]), GIT_DIR=str(dirs[1]), GIT_COMMON_DIR=str(dirs[2]))
     env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     env.update(GIT_GRAFT_ENV)
     with tempfile.TemporaryDirectory(prefix="lcb-approvers-") as tmp:
         signers = Path(tmp) / "allowed_signers"
