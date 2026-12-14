@@ -12,13 +12,27 @@
 
 from __future__ import annotations
 
+import os
 import shlex
+import subprocess
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .ci_guard import _module_disables_collection  # the CI rule for a base copy that disables collection
-from .git_ops import EXIT_CLI_ERROR, EXIT_POLICY_FAIL, LcbError, head_sha, is_test_path, run_git
+from .git_ops import (
+    EXIT_CLI_ERROR,
+    EXIT_MISSING_BINARY,
+    EXIT_POLICY_FAIL,
+    GIT_SAFETY_ARGS,
+    LcbError,
+    check_commondir,
+    git_dirs,
+    head_sha,
+    is_test_path,
+    run_git,
+    system_binary,
+)
 from .junit import (
     PYTEST_COLLECT_DEFAULTS,
     PytestConfigError,
@@ -551,12 +565,12 @@ def _literals_in_order(middles: list[str], oth: list[str], prefix_len: int, suff
     return True
 
 
-# A chain of symlinks longer than Linux's MAXSYMLINKS is not resolved by the OS either.
+# Linux's MAXSYMLINKS: the OS resolves a chain of 40 links and fails with ELOOP on the 41st.
 _MAX_LINK_CHAIN = 40
 
 
 def _tree_entries(root: Path, sha: str) -> dict[str, tuple[str, str]]:
-    """`path -> (mode, link text)` for every entry of `sha`'s tree; only symlinks carry text."""
+    """`path -> (mode, blob sha)` for every entry of `sha`'s tree; no link text is read here (lazy, batched)."""
     res = run_git(root, ["-c", "core.quotePath=false", "ls-tree", "-r", "-z", sha])
     if res.returncode != 0:
         raise LcbError(
@@ -570,22 +584,63 @@ def _tree_entries(root: Path, sha: str) -> dict[str, tuple[str, str]]:
         if not raw:
             continue
         meta, _, path = raw.partition("\t")
-        mode, _type, _sha = meta.split(" ", 2)
-        entries[path] = (mode, "") if mode != "120000" else (mode, _link_text(root, sha, path))
+        mode, _type, blob = meta.split(" ", 2)
+        entries[path] = (mode, blob)
     return entries
 
 
-def _link_text(root: Path, sha: str, path: str) -> str:
-    """The blob `path` points to at `sha` (a symlink's link text)."""
-    res = run_git(root, ["cat-file", "blob", f"{sha}:{path}"])
-    if res.returncode != 0:
-        raise LcbError(
-            f"git cat-file failed for {path}: {res.stderr.strip()}",
-            EXIT_CLI_ERROR,
-            code="git_error",
-            details={"args": ["cat-file", "blob", f"{sha}:{path}"]},
+class _LinkTexts:
+    """The link texts a closure resolution needs, read lazily from ONE streaming `cat-file --batch`.
+
+    The process starts on the first request and answers every later one, so a whole closure costs one
+    `cat-file` however long the chains are. A repository with no locked symlink never starts it
+    (byte-identical), and an object git cannot read (a blobless partial clone, an undecodable name)
+    surfaces only when a locked chain really reaches that link, as a dangling link.
+    """
+
+    def __init__(self, root: Path, sha: str) -> None:
+        self._root, self._sha, self._texts, self._proc = root, sha, {}, None
+
+    def _start(self) -> None:
+        git = system_binary("git")
+        if git is None:
+            raise LcbError("git executable not found", EXIT_MISSING_BINARY, code="missing_binary")
+        dirs = git_dirs(self._root)
+        proc_env = os.environ.copy()
+        for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"):
+            proc_env.pop(key, None)
+        if dirs is not None:
+            check_commondir(dirs[1], dirs[2])
+            proc_env.update(GIT_WORK_TREE=str(dirs[0]), GIT_DIR=str(dirs[1]), GIT_COMMON_DIR=str(dirs[2]))
+        proc_env["GIT_NO_LAZY_FETCH"] = "1"  # like run_git: a missing object is never fetched
+        self._proc = subprocess.Popen(
+            [git, *GIT_SAFETY_ARGS, "-C", str(self._root), "cat-file", "--batch"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=proc_env,
         )
-    return res.stdout
+
+    def __call__(self, path: str) -> str:
+        if path not in self._texts:
+            if self._proc is None:
+                self._start()
+            proc = self._proc
+            assert proc is not None and proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(f"{self._sha}:{path}\n".encode())
+            proc.stdin.flush()
+            header = proc.stdout.readline()
+            fields = header.decode("utf-8", "replace").split(" ", 2)
+            if len(fields) == 3 and fields[1] == "blob":  # `<sha> <type> <size>`; else `<request> missing`
+                size = int(fields[2])
+                self._texts[path] = proc.stdout.read(size + 1)[:size].decode("utf-8", "replace")  # +1: the newline
+            else:
+                self._texts[path] = ""  # unreadable: the link cannot be resolved (dangling)
+        return self._texts[path]
+
+    def close(self) -> None:
+        if self._proc is not None:
+            if self._proc.stdin is not None:
+                self._proc.stdin.close()
+            self._proc.wait()
+            self._proc = None
 
 
 def locked_link_closure(
@@ -598,9 +653,9 @@ def locked_link_closure(
     reaches it. `unresolved` maps a locked link whose chain cannot be resolved to why: `dangling`,
     `outside_repo`, `loop`, `too_many_links` or `submodule`. Links are resolved the way the OS would
     resolve them in a checkout of `sha`: relative to the link's directory, `..` and `.` handled
-    lexically, every symlink met on the way followed through `sha`'s tree, at most 40 links per chain.
-    Only `sha`'s tree is read, never the working tree, so the change under review cannot shrink the
-    closure. An unborn `sha` (no tree) has an empty closure.
+    lexically, every symlink met on the way followed through `sha`'s tree, at most 40 links per chain
+    (ELOOP beyond, like Linux). Only `sha`'s tree is read, never the working tree, so the change under
+    review cannot shrink the closure. An unborn `sha` (no tree) has an empty closure.
     """
     from .triage import _matches_glob  # local import: triage imports this module
 
@@ -612,14 +667,18 @@ def locked_link_closure(
         if exc.code == "git_error" and _resolve_commit(root, sha) is None:
             return {}, {}  # an unborn base: no tree, so nothing to resolve
         raise
-    closure: dict[str, str] = {}
-    unresolved: dict[str, str] = {}
-    for path, (mode, text) in sorted(entries.items()):
-        if mode != "120000" or not any(_matches_glob(path, pat) for pat in patterns):
-            continue
-        reason = _resolve_chain(entries, path, text, closure)
-        if reason is not None:
-            unresolved[path] = reason
+    link_text = _LinkTexts(root, sha)
+    try:
+        closure: dict[str, str] = {}
+        unresolved: dict[str, str] = {}
+        for path, (mode, _blob) in sorted(entries.items()):
+            if mode != "120000" or not any(_matches_glob(path, pat) for pat in patterns):
+                continue
+            reason = _resolve_chain(entries, link_text, path, closure)
+            if reason is not None:
+                unresolved[path] = reason
+    finally:
+        link_text.close()
     return closure, unresolved
 
 
@@ -661,6 +720,44 @@ def unresolved_link_violations(unresolved: dict[str, str]) -> list[dict[str, Any
     ]
 
 
+def _matches_glob_any(rel: str, patterns: list[str]) -> bool:
+    from .triage import _matches_glob  # local import: triage imports this module
+
+    return any(_matches_glob(rel, pat) for pat in patterns)
+
+
+def link_closure_violations(
+    root: Path, scope: dict[str, Any], locked_scope_changed: list[str], mode: str
+) -> list[dict[str, Any]]:
+    """Locked-link violations for `_evaluate_guard`: closure paths, then unresolved links.
+
+    The closure is computed at the scope's own locked base — `locked_tests_base_ref`, else `base_ref`
+    (a range keeps its antecedent, like `resolve_audit_base`), never a `--base-ref` override — and read
+    from that commit's tree only, so the change under review cannot shrink it; an unborn base has no
+    tree and an empty closure. A path that directly matches `locked_test_paths` (already reported by
+    the caller as `locked_test_modified` without `via`) is not reported again.
+    """
+    patterns = [str(p) for p in scope["locked_test_paths"]]
+    base = scope.get("locked_tests_base_ref") or scope.get("base_ref")
+    closure, unresolved = locked_link_closure(root, _resolve_commit(root, str(base)) if base else None, patterns)
+    violations = []
+    for rel in locked_scope_changed:
+        if _matches_glob_any(rel, patterns):
+            continue
+        via = _in_closure(rel, closure)
+        if via is not None:
+            violations.append(closure_violation(rel, via))
+    if unresolved and mode in UNRESOLVED_LINK_MODES:
+        violations.extend(unresolved_link_violations(unresolved))
+    return violations
+
+
+def locked_or_reached(root: Path, old_sha: str, patterns: list[str], changed: set[str]) -> list[str]:
+    """Sorted paths in `changed` that are locked directly or reached through a locked link at `old_sha`."""
+    closure, _ = locked_link_closure(root, old_sha, patterns)
+    return sorted(rel for rel in changed if _in_closure(rel, closure) or _matches_glob_any(rel, patterns))
+
+
 def _in_closure(rel: str, closure: dict[str, str]) -> str | None:
     """The locked link that reaches `rel` through `closure`, if any: the path itself or a parent directory."""
     if "" in closure:
@@ -676,58 +773,67 @@ def _in_closure(rel: str, closure: dict[str, str]) -> str | None:
     return None
 
 
-def _resolve_chain(entries: dict[str, tuple[str, str]], link: str, text: str, closure: dict[str, str]) -> str | None:
+def _resolve_chain(
+    entries: dict[str, tuple[str, str]], link_text: _LinkTexts, link: str, closure: dict[str, str]
+) -> str | None:
     """Walk one locked link's chain, mapping every path met to `link` in `closure`; the unresolved reason.
 
     Components are resolved the way the OS would in a checkout: `..` and `.` lexically, a symlink met
     on the way (final component or directory component) expanded relative to its own directory, a
-    directory target recognized by the entries below it (`git ls-tree -r` lists no trees).
+    directory target recognized by the entries below it (`git ls-tree -r` lists no trees). Absolute
+    link text at any hop leaves the repository; 40 links resolve and the 41st is `too_many_links`
+    (Linux MAXSYMLINKS); a chain that revisits the same (link, remaining path) state is a true `loop`.
     """
-    if not text or text.startswith("/"):
-        return "dangling" if not text else "outside_repo"  # an empty link dangles; an absolute one leaves the repo
-    followed, seen = 0, {link}
+    followed = 0
     acc = link.rsplit("/", 1)[0].split("/") if "/" in link else []
-    rest = text.split("/")
+    rest: list[str] = []
+    seen: set[tuple[str, tuple[str, ...]]] = set()
 
-    def end_at_directory() -> str | None:
-        target = "/".join(acc)
-        if target:
-            closure[target] = link
-        else:
-            closure[""] = link  # the repository root: every path is below it
+    def expand(text: str) -> str | None:
+        """Splice a link's text into the walk; None when it cannot be resolved here."""
+        nonlocal followed, rest
+        if not text:
+            return "dangling"
+        if text.startswith("/"):
+            return "outside_repo"  # absolute text at any hop leaves the repository
+        followed += 1
+        if followed > _MAX_LINK_CHAIN:
+            return "too_many_links"
+        rest = text.split("/") + rest
         return None
 
+    start_err = expand(link_text(link))
+    if start_err is not None:
+        return start_err
     while rest:
         part = rest.pop(0)
         if part in ("", "."):
             if not rest:
-                return end_at_directory()
+                return _end_at_directory(acc, closure, link)
             continue
         if part == "..":
             if not acc:
                 return "outside_repo"
             acc.pop()
             if not rest:
-                return end_at_directory()
+                return _end_at_directory(acc, closure, link)
             continue
         candidate = "/".join([*acc, part])
-        entry = entries.get(candidate)
-        if entry is not None and entry[0] == "120000":
+        mode, _blob = entries.get(candidate, ("", ""))
+        if mode == "120000":
             closure[candidate] = link
-            followed += 1
-            if followed > _MAX_LINK_CHAIN:
-                return "too_many_links"
-            if candidate in seen:
-                return "loop"
-            seen.add(candidate)
+            state = (candidate, tuple(rest))
+            if state in seen:
+                return "loop"  # the same link with the same remaining path: a true cycle
+            seen.add(state)
             acc = candidate.rsplit("/", 1)[0].split("/") if "/" in candidate else []
-            if not entry[1]:
-                return "dangling"
-            rest = entry[1].split("/") + rest
-        elif entry is not None and entry[0] == "160000":
+            err = expand(link_text(candidate))
+            if err is not None:
+                return err
+        elif mode == "160000":
             closure[candidate] = link
             return "submodule"
-        elif entry is not None:
+        elif mode:
             closure[candidate] = link
             if rest:
                 return "dangling"  # a file where a directory component is needed (ENOTDIR)
@@ -738,4 +844,11 @@ def _resolve_chain(entries: dict[str, tuple[str, str]], link: str, text: str, cl
             acc.append(part)
         else:
             return "dangling"
+    return None
+
+
+def _end_at_directory(acc: list[str], closure: dict[str, str], link: str) -> str | None:
+    """A chain that ends at a directory (or the repository root) locks it and everything below it."""
+    target = "/".join(acc)
+    closure[target or ""] = link  # "" is the repository root: every path is below it
     return None

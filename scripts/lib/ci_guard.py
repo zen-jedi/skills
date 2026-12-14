@@ -268,7 +268,7 @@ def _ci_policy_violations(
                     "path": rel,
                 }
             )
-        elif locked is None:
+        if locked is None:  # a path matching locked_tests directly keeps today's violation, never reported twice
             via = _in_closure(rel, closure)
             if via is not None:
                 pattern = next(pat for pat in policy["locked_tests"] if _matches_glob(via, pat))

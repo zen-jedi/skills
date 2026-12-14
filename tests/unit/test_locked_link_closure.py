@@ -22,6 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 LCB = REPO_ROOT / "scripts" / "lcb.py"
 LINK = "tests/test_locked.py"
 TWO_TESTS = "def test_a():\n    assert True\n\n\ndef test_b():\n    assert True\n"
+TRIVIAL = "def test_trivial():\n    assert True\n"
 
 REASONS = {
     "dangling": ("../suite/missing.py", {"suite/present.py": TWO_TESTS}),
@@ -113,12 +114,12 @@ def _submodule_repo(tmp_path: Path) -> tuple[Path, str]:
     return repo, _git(repo, "rev-parse", "HEAD")
 
 
-def _scope(repo: Path, base: str) -> None:
+def _scope(repo: Path, base: str, *, pinned: bool = True) -> None:
     scope = {
         "schema_version": "1.0",
         "allowed_paths": ["src/**", "suite/**", "tests/**"],
         "locked_test_paths": [LINK],
-        "locked_tests_base_ref": base,
+        "locked_tests_base_ref": base if pinned else None,
         "max_nontest_files": 10,
         "lane": "wave",
         "base_ref": base,
@@ -147,7 +148,7 @@ def _reason_repo(tmp_path: Path, reason: str) -> tuple[Path, str]:
     if reason == "loop":
         return _loop_repo(tmp_path)
     if reason == "too_many_links":
-        return _chain_repo(tmp_path, 45)
+        return _chain_repo(tmp_path, 40)
     if reason == "submodule":
         return _submodule_repo(tmp_path)
     text, files = REASONS[reason]
@@ -247,3 +248,164 @@ def test_pretool_never_reports_locked_test_link_unresolved(tmp_path: Path) -> No
         assert rc == 0, out
         assert "locked_test_link_unresolved" not in json.dumps(out), out
         assert out["decision"] in ("allow", "continue", "deny"), out
+
+
+# --- review round 1 --------------------------------------------------------------------------------------
+
+
+def _ci_repo_with_policy(tmp_path: Path, locked: list[str], protected: list[str]) -> tuple[Path, str]:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    for key, val in (("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")):
+        _git(repo, "config", key, val)
+    _write(repo, "src/app.py", "def f():\n    return 1\n")
+    _write(repo, "suite/cases.py", TWO_TESTS)
+    policy = {
+        "schema_version": "1.0",
+        "verify_commands": [[sys.executable, "-m", "pytest"]],
+        "ci_commands": [[sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"]],
+        "protected_paths": protected,
+        "locked_tests": locked,
+        "approvers": [],
+    }
+    _write(repo, ".lcb-policy.json", json.dumps(policy, indent=2) + "\n")
+    (repo / "tests").mkdir(exist_ok=True)
+    os.symlink("../suite/cases.py", repo / LINK)
+    return repo.resolve(), _commit(repo, "base")
+
+
+def test_ci_reports_both_when_a_closure_path_is_also_protected(tmp_path: Path) -> None:
+    """A protected closure path gets protected_path_modified AND locked_test_modified via the link."""
+    repo, base = _ci_repo_with_policy(tmp_path, [LINK], ["suite/**"])
+    _write(repo, "suite/cases.py", TRIVIAL)
+    _commit(repo, "change")
+    rc, out = _run(repo, "guard", "--mode", "ci", "--base-ref", base)
+    assert rc == 3, out
+    codes = [(v["code"], v.get("path")) for v in out["violations"]]
+    assert ("protected_path_modified", "suite/cases.py") in codes, out
+    hit = next(v for v in out["violations"] if v.get("via") == LINK)
+    assert hit["code"] == "locked_test_modified" and hit["path"] == "suite/cases.py", out
+
+
+def test_ci_approval_does_not_waive_a_closure_violation(tmp_path: Path) -> None:
+    """`locked_test_modified` via a link is not approvable, so a signed approval cannot clear it."""
+    from lib.approval import CI_APPROVABLE_CODES
+
+    repo, base = _ci_repo_with_policy(tmp_path, [LINK], ["suite/**"])
+    _write(repo, "suite/cases.py", TRIVIAL)
+    _commit(repo, "change")
+    rc, out = _run(repo, "guard", "--mode", "ci", "--base-ref", base)
+    assert rc == 3, out
+    hit = next(v for v in out["violations"] if v.get("via") == LINK)
+    assert hit["code"] == "locked_test_modified"
+    assert "locked_test_modified" not in CI_APPROVABLE_CODES  # an approval can never waive it
+    assert "approval" not in hit, hit  # the via violation itself is not tagged as approved
+
+
+def test_no_cat_file_without_a_locked_symlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unlocked symlinks only: no `cat-file` runs at all, and the closure is empty (byte-identical)."""
+    import lib.scope_rules as scope_rules
+
+    repo, sha = _link_repo(tmp_path, "../suite/target.py", {"suite/target.py": TWO_TESTS})
+    # The repo has one symlink (tests/test_locked.py) but nothing locks it.
+    called: list[list[str]] = []
+    real_run_git = scope_rules.run_git
+    real_popen = scope_rules.subprocess.Popen
+
+    def git_spy(root, args, *rest, **kw):
+        called.append(list(args))
+        return real_run_git(root, args, *rest, **kw)
+
+    def popen_spy(cmd, *rest, **kw):  # noqa: ANN001, ANN202  (matches Popen's loose signature)
+        called.append(list(cmd))
+        return real_popen(cmd, *rest, **kw)
+
+    monkeypatch.setattr(scope_rules, "run_git", git_spy)
+    monkeypatch.setattr(scope_rules.subprocess, "Popen", popen_spy)
+    closure, unresolved = locked_link_closure(repo, sha, ["tests/unlocked.py"])
+    assert (closure, unresolved) == ({}, {})
+    assert not any("cat-file" in args for args in called), called
+
+
+def test_link_texts_are_read_in_one_batched_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A locked chain reads its link texts through ONE `cat-file --batch`, not one call per link."""
+    import lib.scope_rules as scope_rules
+
+    repo, _ = _link_repo(tmp_path, "hop.py", {"suite/target.py": TWO_TESTS})
+    os.symlink("../suite/target.py", repo / "tests" / "hop.py")
+    sha = _commit(repo, "chain")
+    started: list[list[str]] = []
+    real_popen = scope_rules.subprocess.Popen
+
+    def spy(cmd, *rest, **kw):  # noqa: ANN001, ANN202  (matches Popen's loose signature)
+        started.append(list(cmd))
+        return real_popen(cmd, *rest, **kw)
+
+    monkeypatch.setattr(scope_rules.subprocess, "Popen", spy)
+    closure, unresolved = locked_link_closure(repo, sha, [LINK])
+    assert unresolved == {} and closure.get("suite/target.py") == LINK, closure
+    assert sum(1 for cmd in started if "cat-file" in cmd) == 1, started
+
+
+def test_absolute_link_text_at_an_intermediate_hop_is_outside_repo(tmp_path: Path) -> None:
+    """`tests/test_locked.py -> hop.py`, `hop.py -> /abs.py`: any absolute hop leaves the repository."""
+    repo, _ = _link_repo(tmp_path, "hop.py", {"suite/target.py": TWO_TESTS})
+    os.symlink("/abs.py", repo / "tests" / "hop.py")
+    sha = _commit(repo, "abs hop")
+    closure, unresolved = locked_link_closure(repo, sha, [LINK])
+    assert unresolved == {LINK: "outside_repo"}, unresolved
+
+
+@pytest.mark.parametrize(("hops", "ok"), [(39, True), (40, False)], ids=["40_links", "41_links"])
+def test_the_40_link_cap_matches_linux(tmp_path: Path, hops: int, ok: bool) -> None:
+    """Linux (MAXSYMLINKS = 40) resolves a chain of 40 links and fails with ELOOP on the 41st."""
+    repo, sha = _chain_repo(tmp_path, hops)
+    closure, unresolved = locked_link_closure(repo, sha, [LINK])
+    if ok:
+        assert unresolved == {}, unresolved
+        assert closure.get("suite/target.py") == LINK, closure
+    else:
+        assert unresolved == {LINK: "too_many_links"}, unresolved
+
+
+def test_a_repeated_link_is_not_a_loop(tmp_path: Path) -> None:
+    """The same link met twice with different remaining paths resolves, as the OS does (no ELOOP).
+
+    `tests/test_locked.py -> d/x.py`, `tests/d -> ../suite`, `suite/x.py -> ../tests/d/t.py`: the walk
+    crosses `tests/d` (to reach `suite/x.py`), then `tests/d` AGAIN (from `x.py`'s text) with a
+    different remaining path — the OS resolves it, so it is not a loop.
+    """
+    repo, _ = _link_repo(tmp_path, "d/x.py", {"suite/t.py": TWO_TESTS})
+    os.symlink("../suite", repo / "tests" / "d")
+    os.symlink("../tests/d/t.py", repo / "suite" / "x.py")
+    sha = _commit(repo, "repeated directory link")
+    closure, unresolved = locked_link_closure(repo, sha, [LINK])
+    assert unresolved == {}, unresolved
+    assert closure.get("suite/t.py") == LINK, closure
+
+
+def test_a_true_cycle_is_a_loop(tmp_path: Path) -> None:
+    """Two links pointing at each other with the same remaining path: a true cycle."""
+    repo, _ = _link_repo(tmp_path, "a.py", {})
+    os.symlink("b.py", repo / "tests" / "a.py")
+    os.symlink("a.py", repo / "tests" / "b.py")
+    sha = _commit(repo, "cycle")
+    closure, unresolved = locked_link_closure(repo, sha, [LINK])
+    assert unresolved == {LINK: "loop"}, unresolved
+
+
+def test_local_guard_uses_the_scope_base_not_the_override(tmp_path: Path) -> None:
+    """A `--base-ref` override must not move the locked base the closure is read from.
+
+    The scope has no `locked_tests_base_ref`, so the closure's base is the scope's own `base_ref`;
+    a `--base-ref` override naming a later commit must not shrink the closure to empty.
+    """
+    repo, base = _link_repo(tmp_path, "../suite/cases.py", {"suite/cases.py": TWO_TESTS})
+    _scope(repo, base, pinned=False)
+    _write(repo, "suite/cases.py", TRIVIAL)
+    head = _commit(repo, "cut the target")
+    rc, out = _run(repo, "guard", "--base-ref", head, "--no-require-verify")
+    assert rc == 3, out
+    hits = [v for v in out["violations"] if v.get("via") == LINK]
+    assert hits and hits[0]["path"] == "suite/cases.py", out
