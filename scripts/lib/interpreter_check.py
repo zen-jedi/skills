@@ -1,0 +1,140 @@
+"""The `sandbox-profile` interpreter check: the excluded commands must not load repo code the agent can edit.
+
+`excludedCommands` starts `python3` from `PATH` outside the sandbox, so everything that interpreter loads at
+start-up before lcb's own code is unsandboxed code the agent may be able to edit: the interpreter itself
+(`PATH` puts an in-repo virtualenv first, or a `python3` outside resolves into the repository), the standard
+library and site-packages under `sys.prefix`/`sys.exec_prefix` (`PYTHONHOME`), `PYTHONPATH` entries (which
+come before the standard library), the user site (`PYTHONUSERBASE`) and `.pth` path lines in any site dir.
+`check` returns the first such finding, in that order; `None` when nothing it loads is inside the repository.
+"""
+
+from __future__ import annotations
+
+import ast
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+# `-S` loads no site-packages, `.pth` or `sitecustomize`; `sys.path[0]` names no repository directory, and
+# nothing is created (a temporary directory would be unusable under a `0777` umask). `site` still reports the
+# paths a start with site processing would add.
+_PROBE_CODE = (
+    "import sys, site; print(repr([sys.prefix, sys.exec_prefix, site.getsitepackages(),"
+    " site.getusersitepackages()]))"
+)
+_PROBE_TIMEOUT = 10.0
+
+
+class InterpreterInsideRepo(Exception):
+    """The interpreter the excluded commands would start can load code from inside the repository."""
+
+    def __init__(self, source: str, path: str, python3: str | None, repo_root: str) -> None:
+        self.source, self.path, self.python3, self.repo_root = source, path, python3, repo_root
+        super().__init__(f"{source}: {path} (python3={python3}, repo_root={repo_root})")
+
+
+def _inside(repo_root: Path, path: str | Path) -> bool:
+    """`path` is the repository root or below it, compared after `realpath` on both sides."""
+    try:
+        resolved = Path(os.path.realpath(path))
+    except OSError:  # pragma: no cover - realpath resolves unreadable parents on Linux anyway
+        return False
+    return resolved == repo_root or repo_root in resolved.parents
+
+
+def _inside_unresolved(repo_root: Path, path: str | Path) -> bool:
+    """`path` is the root or below it, compared without following symlinks (the `realpath` check does that)."""
+    resolved = Path(os.path.abspath(path))
+    return resolved == repo_root or repo_root in resolved.parents
+
+
+def _pth_targets(site_dir: Path) -> list[Path]:
+    """Each path a `.pth` file in `site_dir` adds, in `site.addpackage` order."""
+    targets: list[Path] = []
+    if not site_dir.is_dir():
+        return targets
+    for pth in sorted(site_dir.glob("*.pth")):
+        try:
+            lines = pth.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:  # pragma: no cover - an unreadable .pth is skipped by site as well
+            continue
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or stripped.startswith(("import ", "import\t")):
+                continue
+            targets.append(Path(os.path.join(site_dir, stripped)))
+    return targets
+
+
+def _check_probe(root: Path, python3: str) -> InterpreterInsideRepo | None:
+    """Probe the interpreter once and check its prefixes, site dirs and `.pth` lines."""
+    try:
+        proc = subprocess.run(
+            [python3, "-S", "-c", _PROBE_CODE],
+            capture_output=True, text=True, timeout=_PROBE_TIMEOUT, cwd="/",
+        )
+    except (OSError, subprocess.SubprocessError):
+        return InterpreterInsideRepo("probe_failed", python3, python3, str(root))
+    if proc.returncode != 0:
+        return InterpreterInsideRepo("probe_failed", python3, python3, str(root))
+    try:
+        prefix, exec_prefix, site_dirs, user_site = ast.literal_eval(proc.stdout.strip())
+    except (ValueError, SyntaxError, TypeError):
+        return InterpreterInsideRepo("probe_failed", python3, python3, str(root))
+    for name, value in (("prefix", prefix), ("exec_prefix", exec_prefix)):
+        if _inside(root, value):
+            return InterpreterInsideRepo(name, value, python3, str(root))
+    for value in site_dirs:
+        if _inside(root, value):
+            return InterpreterInsideRepo("site_packages", value, python3, str(root))
+    if _inside(root, user_site):
+        return InterpreterInsideRepo("user_site", user_site, python3, str(root))
+    for site_dir in [*site_dirs, user_site]:
+        for target in _pth_targets(Path(site_dir)):
+            if _inside(root, target):
+                return InterpreterInsideRepo("pth", str(target), python3, str(root))
+    return None
+
+
+def check(root: Path) -> InterpreterInsideRepo | None:
+    """The first way the `python3` the excluded commands would start can load code from inside `root`."""
+    repo_root = Path(os.path.realpath(root))
+    home = os.environ.get("PYTHONHOME", "")
+    if home and _inside(repo_root, home):
+        return InterpreterInsideRepo("pythonhome", home, None, str(root))
+    python_path = os.environ.get("PYTHONPATH", "")
+    if python_path:
+        for entry in python_path.split(os.pathsep):
+            if not entry or not os.path.isabs(entry) or _inside(repo_root, entry):
+                return InterpreterInsideRepo("pythonpath", entry or os.pathsep, None, str(root))
+    python3 = shutil.which("python3")
+    if python3 is None:
+        return None
+    if _inside_unresolved(repo_root, python3):
+        return InterpreterInsideRepo("path", python3, python3, str(root))
+    if _inside(repo_root, os.path.realpath(python3)):
+        return InterpreterInsideRepo("realpath", os.path.realpath(python3), python3, str(root))
+    return _check_probe(repo_root, python3)
+
+
+def refusal(finding: InterpreterInsideRepo) -> dict[str, Any]:
+    """The refusal message and `details` for a finding, as `sandbox-profile` emits them."""
+    message = (
+        f"The interpreter the excluded commands would start can load code from inside the repository "
+        f"{finding.repo_root} ({finding.source}: {finding.path}). Commands excluded from the sandbox would "
+        "run with code the agent can edit. Next: start Claude Code (and run `sandbox-profile`) with a PATH "
+        "whose python3 is outside the repository (for example /usr/bin first, or deactivate the in-repo "
+        "virtualenv), and with no PYTHONPATH, PYTHONHOME, PYTHONUSERBASE or .pth entry inside it; then run "
+        "`sandbox-profile --harness claude` again."
+    )
+    return {
+        "message": message,
+        "details": {
+            "source": finding.source,
+            "path": finding.path,
+            "python3": finding.python3,
+            "repo_root": finding.repo_root,
+        },
+    }

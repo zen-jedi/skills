@@ -34,6 +34,14 @@ The hooks parse shell commands, and a command can always spell a path in a way t
    ```
 
    It exits 3 with `missing_policy` when no `.lcb-policy.json` is committed at `HEAD`, `lcb_inside_repo` when that `lcb.py` is inside the repository, `foreign_git_dir` when lcb cannot find the repository's git dir without reading its `.git` file (accepted: a real `.git` directory, or a linked worktree made by `lcb worktree create`, which records it; a worktree made with plain `git worktree add` is refused; every lcb command applies the same rule), and `unsafe_lcb_path` when its path has spaces, quotes, wildcards or other characters that need shell quoting.
+
+   The excluded commands start `python3` from `PATH`, so the profile also refuses (`interpreter_inside_repo`)
+when that interpreter, its `sys.prefix`/`sys.exec_prefix`, a site-packages or user-site dir, a `.pth` path line or a
+`PYTHONPATH`/`PYTHONHOME` entry is inside the repository: an in-repo virtualenv (`.venv/bin` first on `PATH`) is the
+usual cause, and a relative or empty `PYTHONPATH` entry counts as inside. Start Claude Code from a shell whose `PATH`
+resolves `python3` outside the repository (deactivate the in-repo virtualenv, or put `/usr/bin` first) and with no
+`PYTHONPATH`, `PYTHONHOME`, `PYTHONUSERBASE` or `.pth` entry inside it, then run `sandbox-profile` again from that
+same shell (the check uses its own environment as the stand-in for the session's).
 3. Read `warnings` (next to `settings`, never merged): each glob entry gets one, saying which tracked files it expanded to, or that no tracked file matches yet. Merge `settings` into `.claude/settings.json`: replace the `sandbox` block, and append the `permissions.deny` entries to any existing `deny` list (keep your own rules). For example, with `jq`:
 
    ```sh
