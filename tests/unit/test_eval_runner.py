@@ -1177,3 +1177,28 @@ def test_double_quoted_substitution_span_helpers_agree() -> None:
     text = 'a$(echo b)`cat c`d$(if true; then echo e; fi)f'
     assert run_eval._double_quoted_substitutions([(text, "d")]) == ["echo b", "cat c", "if true; then echo e; fi"]
     assert run_eval._blank_substitutions(text) == "axxdxf"
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected"),
+    [
+        # docs/FOLLOWUPS.md, "2026-12-11 reporting debt" (double-quoted variable context): a variable assigned
+        # earlier on the line is expanded inside a double-quoted command substitution, because the substitution
+        # runs while bash builds the segment's words. bash runs each case (checked with `bash -x`).
+        ("L=scripts/lcb.py; echo \"$(python3 $L validate)\"", ["validate"]),
+        ("L=scripts/lcb.py; echo \"$(python3 ${L} triage)\"", ["triage"]),
+        ("L=scripts/lcb.py; echo \"`python3 $L validate`\"", ["validate"]),  # backtick form, same scope
+        ("L=scripts; echo \"$(python3 $L/lcb.py guard)\"", ["guard"]),
+        # The variable context is a copy: an assignment inside the substitution does not leak out, and a
+        # variable assigned after the substitution is not in scope inside it.
+        ("echo \"$(L=scripts/lcb.py; python3 $L validate)\"; python3 $L guard", ["validate"]),
+        ("echo \"$(python3 $L validate)\"; L=scripts/lcb.py; python3 $L guard", ["guard"]),
+        # A single-quoted or escaped substitution stays literal text even with a variable in scope.
+        ("L=scripts/lcb.py; echo '$(python3 $L validate)'", []),
+        ("L=scripts/lcb.py; echo \"\\$(python3 $L validate)\"", []),
+    ],
+)
+def test_lcb_subcommands_expand_outer_variables_inside_double_quoted_substitutions(
+    cmd: str, expected: list[str]
+) -> None:
+    assert run_eval.lcb_subcommands(cmd) == expected
