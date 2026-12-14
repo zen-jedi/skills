@@ -85,6 +85,11 @@
       "items": {"type": "string"},
       "description": "pytest: sorted repo-relative .py files of the executed (not skipped) cases in lcb's JUnit report; null for other runners and an unreadable report."
     },
+    "executed_tests": {
+      "type": ["array", "null"],
+      "items": {"type": "string"},
+      "description": "pytest: sorted node ids (file::classes::name) of the executed (not skipped) cases executed_test_files accepts; null for other runners and an unreadable report."
+    },
     "test_report_error": {
       "type": ["string", "null"],
       "description": "Why the pytest JUnit report could not be used (missing, malformed); null when it was read or the runner is not pytest. A non-null value means passed is false."

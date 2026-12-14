@@ -44,7 +44,12 @@ def _scope(**fields: Any) -> dict[str, Any]:
 
 
 def _receipt(**fields: Any) -> dict[str, Any]:
-    receipt = {"cmd": PYTEST, "tests_executed": 1, "executed_test_files": ["tests/test_app.py"]}
+    receipt = {
+        "cmd": PYTEST,
+        "tests_executed": 1,
+        "executed_test_files": ["tests/test_app.py"],
+        "executed_tests": ["tests/test_app.py::test_f"],
+    }
     receipt.update(fields)
     return receipt
 

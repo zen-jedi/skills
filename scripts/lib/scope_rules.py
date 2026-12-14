@@ -4,7 +4,8 @@
 - `commands_match`: one matcher for a receipt's command and `scope.verification_cmd`, shared by `guard` and
   `worktree land-check` (a `bash -c` / `sh -c` wrapper of the exact command matches).
 - `oracle_problem`: why a passing receipt does not count under the scope; without a `verification_cmd` the
-  receipt must show executed tests and every locked test file among them.
+  receipt must show executed tests, every locked test file among them and every locked test CI's static
+  inventory lists (`executed_node_ids`, P13.U8).
 - `guarded_active_scope`: the active scope a writing `triage` must not lift, loosen or widen.
 - `resolve_audit_base`: the immutable commit (or unborn answer) a guard run diffs and audits against,
   shared by every mode that reads the scope's `base_ref` (ranges keep their antecedent explicit).
@@ -17,12 +18,17 @@ from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .ci_guard import _module_disables_collection  # the CI rule for a base copy that disables collection
+from .ci_guard import (  # CI's own rules, imported, not edited (P13.U8: the static inventory)
+    _module_disables_collection,  # the CI rule for a base copy that disables collection
+    _static_tests,
+)
 from .git_ops import EXIT_CLI_ERROR, EXIT_POLICY_FAIL, LcbError, head_sha, is_test_path, run_git
 from .junit import (
     PYTEST_COLLECT_DEFAULTS,
     PytestConfigError,
     base_pytest_patterns,
+    node_id_for,
+    node_id_is,
     pytest_file_matches,
     report_args,
 )
@@ -141,6 +147,28 @@ def executed_test_files(root: Path, cases: set[tuple[str, str, str]]) -> list[st
     return sorted(files)
 
 
+def executed_node_ids(root: Path, cases: set[tuple[str, str, str]]) -> list[str]:
+    """Sorted pytest node ids of the executed JUnit cases `executed_test_files` accepts.
+
+    The same corroboration and the same acceptance rule as `executed_test_files`: only a case whose `file`
+    attribute is an existing repository `.py` file and whose `classname` is that file's module or a class in
+    it counts, so a classname the run controls cannot add a node id for a file it did not run. Node id
+    `<file>::<classes>::<name>`: `<classes>` is the classname without the `<module>.` prefix, `.` replaced
+    by `::` (empty, and its `::` omitted, for a module-level test); `<name>` keeps its parameters.
+    """
+    ids: set[str] = set()
+    for file, classname, name in cases:
+        parts = file.split("/")
+        if not file.endswith(".py") or file.startswith("/") or "" in parts or ".." in parts:
+            continue
+        module = file[: -len(".py")].replace("/", ".")
+        if not (classname == module or classname.startswith(module + ".")) or not (root / file).is_file():
+            continue
+        classes = "" if classname == module else classname[len(module) + 1:]
+        ids.add("::".join(part for part in (file, *classes.split("."), name) if part))
+    return sorted(ids)
+
+
 def is_locked_non_python_test(rel: str, named: set[str]) -> bool:
     """Whether the locked non-`.py` file `rel` is a required test: its name reads as one in any language
     (`is_test_path(name)`, the rule before P11.U1's hotfix, or `_TEST_NAME_PATTERNS`: `spec/models/user_spec.rb`,
@@ -252,28 +280,81 @@ def oracle_problem(root: Path, receipt: dict[str, Any], scope: dict[str, Any]) -
     try:
         required = locked_files(root, scope)
     except PytestConfigError as exc:
-        return (
-            f"Cannot read the pytest configuration at the scope's base_ref or locked_tests_base_ref ({exc}), so "
-            "lcb cannot tell which locked files are test files (python_files). Next: a human fixes it in a "
-            "reviewed commit, or releases the scope on a clean tree (`scope release`) and triages again with "
-            "--verification-cmd."
-        )
+        return _pytest_config_problem(exc)
     missing = [rel for rel in required if not isinstance(ran, list) or rel not in ran]
-    if not missing:
-        return None
-    problem = (
-        f"Verification receipt did not execute the locked test file(s) {missing} (executed: {ran!r}); a "
-        "passing run beside the locked tests proves nothing about them. Next: "
+    if missing:
+        problem = (
+            f"Verification receipt did not execute the locked test file(s) {missing} (executed: {ran!r}); a "
+            "passing run beside the locked tests proves nothing about them. Next: "
+        )
+        other = [rel for rel in missing if not rel.endswith(".py")]
+        if not other:
+            return problem + (
+                "run `verify` with a command that runs every locked test, without -k/--deselect/--ignore."
+            )
+        return problem + (
+            f"{other} never appear in a receipt's executed_test_files (only pytest's .py files do), so release "
+            "the scope (commit or stash the change including untracked files (`git stash -u`) first, then "
+            "`scope release`) and triage again with `--verification-cmd '<the command that runs every locked "
+            "test>'` (same targets and options), then run `verify` with that command."
+        )
+    try:
+        unlisted = _unlisted_locked_tests(root, scope, required, receipt.get("executed_tests"))
+    except PytestConfigError as exc:  # the per-test inventory reads B's configuration too: fail closed
+        return _pytest_config_problem(exc)
+    if unlisted:
+        shown, rest = unlisted[:5], len(unlisted) - 5
+        more = f" and {rest} more" if rest > 0 else ""
+        return (
+            f"Verification receipt did not execute the locked test(s) {', '.join(shown)}{more}; a passing run "
+            "beside them proves nothing about them. Next: run `verify` with a command that runs every locked "
+            "test, without -k/--deselect/--ignore."
+        )
+    return None
+
+
+def _pytest_config_problem(exc: PytestConfigError) -> str:
+    """The fail-closed refusal for a base pytest configuration lcb cannot read (P11.U1, unchanged text)."""
+    return (
+        f"Cannot read the pytest configuration at the scope's base_ref or locked_tests_base_ref ({exc}), so "
+        "lcb cannot tell which locked files are test files (python_files). Next: a human fixes it in a "
+        "reviewed commit, or releases the scope on a clean tree (`scope release`) and triages again with "
+        "--verification-cmd."
     )
-    other = [rel for rel in missing if not rel.endswith(".py")]
-    if not other:
-        return problem + "run `verify` with a command that runs every locked test, without -k/--deselect/--ignore."
-    return problem + (
-        f"{other} never appear in a receipt's executed_test_files (only pytest's .py files do), so release "
-        "the scope (commit or stash the change including untracked files (`git stash -u`) first, then "
-        "`scope release`) and triage again with `--verification-cmd '<the command that runs every locked "
-        "test>'` (same targets and options), then run `verify` with that command."
-    )
+
+
+def _unlisted_locked_tests(
+    root: Path, scope: dict[str, Any], required: list[str], executed: Any
+) -> list[str]:
+    """Locked tests CI's static inventory lists that the receipt's `executed_tests` does not cover, sorted.
+
+    A receipt without the key (written before P13.U8) counts as having executed none. Every listed
+    `(classes, func)` of a locked `.py` file that is a regular blob at the locked base (`B`: the scope's
+    `locked_tests_base_ref`, else `base_ref`) needs an executed id matching `junit.node_id_for` (any
+    parametrized instance counts, as in CI's static check). A base copy `_module_disables_collection`
+    exempts lists nothing, so it keeps the per-file rule only; a blob that cannot be read lists nothing
+    either (the per-file rule already required the file).
+    """
+    if not required:
+        return []
+    executed_ids = executed if isinstance(executed, list) and all(isinstance(i, str) for i in executed) else []
+    base = scope.get("locked_tests_base_ref") or scope.get("base_ref")
+    base_sha = _resolve_commit(root, str(base)) if base is not None else None
+    if base_sha is None:
+        return []
+    patterns = base_pytest_patterns(root, base_sha)
+    missing: set[str] = set()
+    for rel in required:
+        if not rel.endswith(".py"):
+            continue
+        blob = run_git(root, ["cat-file", "blob", f"{base_sha}:{rel}"])
+        if blob.returncode != 0 or _module_disables_collection(blob.stdout):
+            continue
+        for classes, func in _static_tests(blob.stdout, patterns["python_classes"], patterns["python_functions"]):
+            node_id = node_id_for(rel, classes, func)
+            if not any(node_id_is(i, node_id) for i in executed_ids):
+                missing.add(node_id)
+    return sorted(missing)
 
 
 def guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[str, Any] | None:

@@ -15,6 +15,7 @@ from lib.git_ops import EXIT_CLI_ERROR, LcbError, is_test_path
 from lib.junit import PytestConfigError
 from lib.scope_rules import (
     commands_match,
+    executed_node_ids,
     executed_test_files,
     is_locked_non_python_test,
     locked_files,
@@ -44,7 +45,12 @@ def _scope(**fields: Any) -> dict[str, Any]:
 
 
 def _receipt(**fields: Any) -> dict[str, Any]:
-    receipt = {"cmd": ["pytest", "-q"], "tests_executed": 2, "executed_test_files": ["tests/test_app.py"]}
+    receipt = {
+        "cmd": ["pytest", "-q"],
+        "tests_executed": 2,
+        "executed_test_files": ["tests/test_app.py"],
+        "executed_tests": ["tests/test_app.py::test_x"],
+    }
     receipt.update(fields)
     return receipt
 
@@ -156,6 +162,100 @@ def test_executed_test_files_never_maps_a_classname_to_another_file(tmp_path: Pa
     assert executed_test_files(repo, {case}) == []
 
 
+def test_executed_node_ids_builds_the_pytest_node_id_from_file_classname_and_name(tmp_path: Path) -> None:
+    """P13.U8: `<file>::<classes>::<name>`, classes from the classname without its module prefix, parameters
+    kept; only the cases `executed_test_files` accepts count (same file attribute, same classname rule)."""
+    files = {
+        **FILES,
+        "tests/test_app.d/test_y.py": "def test_y():\n    pass\n",
+        "tests/test_classes.py": "class TestA:\n    class TestB:\n        def test_m(self):\n            pass\n",
+    }
+    repo = init_git_repo(tmp_path / "repo", files=files)
+    cases = {
+        ("tests/test_app.py", "tests.test_app", "test_x"),
+        ("tests/test_app.py", "tests.test_app", "test_g[1]"),  # parameters are kept
+        ("tests/test_classes.py", "tests.test_classes.TestA.TestB", "test_m"),
+        ("tests/test_app.d/test_y.py", "tests.test_app.d.test_y", "test_y"),
+        ("tests/test_missing.py", "tests.test_missing", "test_z"),  # not an existing file
+        ("tests/test_app.py", "tests.test_other", "test_w"),  # classname of another module
+        ("", "", "test_v"),  # no file attribute
+    }
+    assert executed_node_ids(repo, cases) == [
+        "tests/test_app.d/test_y.py::test_y",
+        "tests/test_app.py::test_g[1]",
+        "tests/test_app.py::test_x",
+        "tests/test_classes.py::TestA::TestB::test_m",
+    ]
+    assert executed_node_ids(repo, set()) == []
+
+
+def test_oracle_problem_needs_every_locked_test_the_static_inventory_lists(tmp_path: Path) -> None:
+    """P13.U8: under `tests/**` with both files executed, a receipt missing one listed node id is refused with
+    that id named; any parametrized instance satisfies its function; a receipt without the key executes none."""
+    files = {
+        **FILES,
+        "tests/test_g.py": (
+            "import pytest\n\n\n@pytest.mark.parametrize('n', [1, 2])\ndef test_g(n):\n    assert n\n"
+        ),
+    }
+    repo = init_git_repo(tmp_path / "repo", files=files)
+    scope = _scope(base_ref=git_head(repo), locked_test_paths=["tests/**"])
+    both = ["tests/test_app.py", "tests/test_g.py", "tests/test_other.py"]
+    full = [
+        "tests/test_app.py::test_x",
+        "tests/test_g.py::test_g[1]",
+        "tests/test_g.py::test_g[2]",
+        "tests/test_other.py::test_y",
+    ]
+    assert oracle_problem(repo, _receipt(executed_test_files=both, executed_tests=full), scope) is None
+    # one parametrized instance is enough for its function; the other tests stay covered
+    assert oracle_problem(repo, _receipt(executed_test_files=both, executed_tests=full[:1] + full[2:]), scope) is None
+    problem = oracle_problem(repo, _receipt(executed_test_files=both, executed_tests=full[:2]), scope)
+    assert problem is not None and "tests/test_other.py::test_y" in problem, problem
+    assert "without -k/--deselect/--ignore" in problem, problem
+    # a receipt written before P13.U8 (no executed_tests key) counts as having executed none
+    problem = oracle_problem(repo, _receipt(executed_test_files=both, executed_tests=None), scope)
+    assert problem is not None and "tests/test_app.py::test_x" in problem, problem
+
+
+def test_oracle_problem_names_the_first_five_missing_node_ids_then_counts_the_rest(tmp_path: Path) -> None:
+    files = {**FILES, **{f"tests/test_{i:02d}.py": f"def test_{i:02d}():\n    pass\n" for i in range(7)}}
+    repo = init_git_repo(tmp_path / "repo", files=files)
+    scope = _scope(base_ref=git_head(repo), locked_test_paths=["tests/**"])
+    ran = sorted(f"tests/test_{i:02d}.py" for i in range(7)) + ["tests/test_app.py", "tests/test_other.py"]
+    problem = oracle_problem(repo, _receipt(executed_test_files=ran, executed_tests=[]), scope)
+    assert problem is not None and "and 4 more" in problem, problem
+    assert problem.count("::") == 5, problem  # only the first five node ids are listed
+
+
+def test_oracle_problem_lists_the_locked_tests_from_the_locked_base_copy(tmp_path: Path) -> None:
+    """The inventory reads the blob at `locked_tests_base_ref` (else `base_ref`), never the working tree: a
+    test added to the working tree after the base is not required, one removed there still is."""
+    repo = init_git_repo(tmp_path / "repo", files=FILES)
+    base = git_head(repo)
+    (repo / "tests" / "test_app.py").write_text(
+        "def test_x():\n    pass\n\n\ndef test_added():\n    pass\n", encoding="utf-8"
+    )
+    scope = _scope(base_ref=base, locked_test_paths=["tests/test_app.py"])
+    assert oracle_problem(repo, _receipt(executed_tests=["tests/test_app.py::test_x"]), scope) is None
+    assert oracle_problem(repo, _receipt(executed_tests=["tests/test_app.py::test_added"]), scope) is not None
+
+
+def test_oracle_problem_keeps_a_disabled_or_unreadable_base_module_on_the_per_file_rule(tmp_path: Path) -> None:
+    """A base copy `_module_disables_collection` exempts lists nothing (the file is not required at all), and
+    a locked file that is no blob at the base keeps the per-file rule only."""
+    disabled = "__test__ = False\n\n\ndef test_d():\n    pass\n"
+    repo = init_git_repo(tmp_path / "repo", files={**FILES, "tests/test_disabled.py": disabled})
+    scope = _scope(base_ref=git_head(repo), locked_test_paths=["tests/**"])
+    both = ["tests/test_app.py", "tests/test_disabled.py", "tests/test_other.py"]
+    ids = ["tests/test_app.py::test_x", "tests/test_other.py::test_y"]
+    assert oracle_problem(repo, _receipt(executed_test_files=both, executed_tests=ids), scope) is None
+    # a file added after the base (not a blob there) keeps the per-file rule, not a per-test one
+    (repo / "tests" / "test_new.py").write_text("def test_n():\n    pass\n", encoding="utf-8")
+    ran = [*both, "tests/test_new.py"]
+    assert oracle_problem(repo, _receipt(executed_test_files=ran, executed_tests=ids), scope) is None
+
+
 def test_oracle_problem_with_verification_cmd_only_matches_the_command(tmp_path: Path) -> None:
     repo = init_git_repo(tmp_path / "repo", files=FILES)
     scope = _scope(verification_cmd="pytest -q", locked_test_paths=["tests/test_other.py"])
@@ -179,7 +279,8 @@ def test_oracle_problem_needs_every_tracked_locked_file_executed(tmp_path: Path)
     assert problem is not None and "tests/test_other.py" in problem and "tests/test_untracked.py" not in problem
     assert oracle_problem(repo, _receipt(executed_test_files=None), scope) is not None
     both = ["tests/test_app.py", "tests/test_other.py"]
-    assert oracle_problem(repo, _receipt(executed_test_files=both), scope) is None
+    ids = ["tests/test_app.py::test_x", "tests/test_other.py::test_y"]
+    assert oracle_problem(repo, _receipt(executed_test_files=both, executed_tests=ids), scope) is None
     (repo / "tests" / "test_other.py").unlink()  # a locked file deleted from the working tree is not required
     assert oracle_problem(repo, _receipt(), scope) is None
 
@@ -412,7 +513,8 @@ def test_oracle_problem_never_requires_package_files_conftest_helpers_or_data(tm
     locks = ["tests/**", "tests", "tests/conftest.py", "tests/__init__.py", "tests/data/fixture.json"]
     scope = _scope(base_ref=git_head(repo), locked_test_paths=locks)
     both = ["tests/test_one.py", "tests/test_two.py"]
-    assert oracle_problem(repo, _receipt(executed_test_files=both), scope) is None
+    ids = ["tests/test_one.py::test_one", "tests/test_two.py::test_two"]
+    assert oracle_problem(repo, _receipt(executed_test_files=both, executed_tests=ids), scope) is None
     problem = oracle_problem(repo, _receipt(executed_test_files=["tests/test_one.py"]), scope)
     assert problem is not None and "['tests/test_two.py']" in problem, problem
 
