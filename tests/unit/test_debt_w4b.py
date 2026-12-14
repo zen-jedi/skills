@@ -461,3 +461,33 @@ def test_patch_delete_plus_diff_of_the_same_hardlinked_path_is_refused(tmp_path:
     decision = str(out.get("hookSpecificOutput", {}).get("permissionDecision"))
     reason = str(out.get("hookSpecificOutput", {}).get("permissionDecisionReason", ""))
     assert decision == "deny" and "hard link" in reason, out
+
+
+# --- review round 3: an unmatched glob write target is still checked as a literal path -----------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["touch 'migrations/new*.sql'", "echo x > 'migrations/00?_x.sql'"],
+)
+def test_unmatched_glob_write_target_is_checked_as_a_literal_under_a_policy(tmp_path, run_lcb, command):
+    """A glob that matches nothing must fall through to check_write as a literal path (as on main);
+    on c4f4715 the misplaced `continue` skipped the check entirely."""
+    repo = init_git_repo(tmp_path / "repo", files={**FILES, ".lcb-policy.json": json.dumps(_policy_only())})
+    decision, reason = _hook_bash(repo, command, run_lcb)
+    assert decision == "deny", (command, reason)
+    assert "protected" in reason.lower() and "Next:" in reason, (command, reason)
+
+
+def test_unmatched_glob_write_target_is_checked_as_a_literal_under_a_scope(tmp_path, run_lcb):
+    """Under a scope, a glob target outside allowed_paths that matches nothing is still denied."""
+    repo = _scoped_hardlink_repo(tmp_path, run_lcb)
+    decision, reason = _hook_bash(repo, "echo x > 'other/x*'", run_lcb)
+    assert decision == "deny" and "outside allowed_paths" in reason and "Next:" in reason, reason
+
+
+def test_unmatched_glob_lcb_state_target_is_checked_under_a_policy(tmp_path, run_lcb):
+    """A glob naming .lcb/ state that matches nothing is still denied in policy-only mode."""
+    repo = init_git_repo(tmp_path / "repo", files={**FILES, ".lcb-policy.json": json.dumps(_policy_only())})
+    decision, reason = _hook_bash(repo, "touch '.lcb/new?'", run_lcb)
+    assert decision == "deny" and "Next:" in reason, reason

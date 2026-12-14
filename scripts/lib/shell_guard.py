@@ -1370,7 +1370,7 @@ def _check_run_command(
                             rel, _err = _resolve_hook_target_rel(root, seg_cwd, match_path)
                             if rel is not None and not is_test_path(rel):
                                 prospective_nontest.add(rel)
-                    continue
+                        continue
 
                 denial = check_write(
                     root,
