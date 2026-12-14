@@ -45,7 +45,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
@@ -766,36 +766,64 @@ def _unittest_stream_stats(stream: Any) -> _UnittestStreamStats:
 
 
 @contextlib.contextmanager
-def _runner_signals(pgid: list[int]) -> Iterator[None]:
+def _runner_signals(pgid: list[int], pending: list[int],
+                    reaped: list[bool]) -> Iterator[Callable[[], None]]:
     """While a runner is running, forward SIGTERM/SIGHUP to its process group.
 
     The runner leads its own session (debt-w6), so a supervisor that signals lcb's process group (GNU
     timeout, driver_adapters' worker kills, a closing terminal's SIGHUP) no longer reaches it: these
     handlers kill the runner's group and then re-raise the signal under its previous disposition, so lcb
     still ends with the conventional status instead of leaving the runner behind. SIGINT already raises
-    KeyboardInterrupt, whose unwind runs the group kill in `_run_in`'s finally. Main thread only (signal
-    handlers cannot be installed elsewhere); a SIGKILL of lcb itself still leaves the group running
-    (FOLLOWUPS)."""
+    KeyboardInterrupt, whose unwind runs the group kill in `_run_in`'s finally. Three windows:
+    before the pgid is known (after the fork, before the append) the signal is only recorded in `pending`
+    and delivered right after the append by the yielded `drain`; while the runner runs it is delivered at
+    once; once the leader is being reaped (`reaped`, the pgid cleared because it can be recycled) it is
+    re-raised without killing anything, as on main. Main thread only (signal handlers cannot be installed
+    elsewhere); a SIGKILL of lcb itself still leaves the group running (FOLLOWUPS)."""
+    def reraise(signum: int) -> None:
+        signal.signal(signum, previous.get(signum, signal.SIG_DFL))
+        os.kill(os.getpid(), signum)  # re-raise under the previous disposition (default: conventional status)
+
+    def deliver(signum: int) -> None:
+        _kill_runner_group(pgid[0])
+        reraise(signum)
+
     def forward(signum: int, _frame: Any) -> None:
         if pgid:
-            try:
-                os.killpg(pgid[0], signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-        signal.signal(signum, previous[signum])
-        os.kill(os.getpid(), signum)  # re-raise under the previous disposition (default: conventional status)
+            deliver(signum)
+        elif reaped:
+            reraise(signum)  # the group is gone and the pgid can be recycled: kill nothing, just re-raise
+        else:
+            pending.append(signum)  # too early: the runner exists but its group is not known yet; drain
+            # delivers it right after the append, so it is never lost and never kills a stranger
+
+    def drain() -> None:
+        while pending:
+            deliver(pending.pop(0))
 
     previous: dict[int, Any] = {}
     try:
         for sig in (signal.SIGTERM, signal.SIGHUP):
             try:
-                previous[sig] = signal.signal(sig, forward)
+                handler = signal.signal(sig, forward)
             except (ValueError, OSError):
-                pass  # not the main thread (or unsupported here): leave the disposition alone
-        yield
+                continue  # not the main thread (or unsupported here): leave the disposition alone
+            if handler == signal.SIG_IGN:  # an ignored signal (e.g. under nohup) must stay ignored: the
+                signal.signal(sig, handler)  # runner inherits "ignore" from lcb, as it would on main
+                continue
+            previous[sig] = handler
+        yield drain
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+
+
+def _kill_runner_group(pgid: int) -> None:
+    """Kill the runner's process group; a group that is already gone is fine."""
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path,
@@ -841,20 +869,22 @@ def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path
             # forwarded to its group (`_runner_signals`); the leader is reaped by `wait()` only after the
             # group kill (see the waitid note below).
             runner_pgid: list[int] = []  # the running runner's group, once its leader exists
-            with _runner_signals(runner_pgid):
+            pending: list[int] = []  # SIGTERM/SIGHUP that arrived before the pgid was known
+            reaped: list[bool] = []  # the leader is being reaped: its pgid may be recycled
+            with _runner_signals(runner_pgid, pending, reaped) as drain:
                 leader = subprocess.Popen(_pycache_argv(argv, str(rundir / "pycache")), cwd=str(cwd), env=env,
                                           stdout=out, stderr=err, start_new_session=True)
                 runner_pgid.append(leader.pid)
+                drain()  # a signal from the fork window is delivered now that the group is known
                 try:
                     # Reap the leader only after the group kill: `waitid(WNOWAIT)` reports its exit without
                     # reaping it, so while it is waited on its pid (the group's pgid) cannot be recycled and
                     # `killpg` never hits a stranger (the same rule as verify_budget's bounded runs).
                     os.waitid(os.P_PID, leader.pid, os.WEXITED | os.WNOWAIT)
                 finally:
-                    try:
-                        os.killpg(leader.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                    _kill_runner_group(leader.pid)
+                    runner_pgid.clear()  # the pgid is being reaped and can be recycled: no late forward may
+                    reaped.append(True)  # target it (a signal now just re-raises, as on main)
                     returncode = leader.wait()
                 proc = SimpleNamespace(returncode=returncode)
             if pytest:

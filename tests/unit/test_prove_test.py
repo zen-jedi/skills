@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 import types
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -932,24 +933,50 @@ def _group_alive(pgid: int) -> bool:
     return True
 
 
+def _sleeper_marker(tmp_path: Path) -> str:
+    """A unique marker for this test's sleepers, so a `ps` scan never matches a sibling test's sleepers
+    (they run concurrently under -n 4) and a failure cannot leave one behind unnoticed."""
+    return f"lcb-sleeper-{uuid.uuid4().hex}"
+
+
+def _sleepers(marker: str) -> list[str]:
+    listed = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
+    return [line for line in listed.splitlines() if marker in line]
+
+
+def _kill_sleepers(marker: str) -> None:
+    """Kill every process carrying the marker (a failed test must not leave a 300 s sleeper behind)."""
+    for line in _sleepers(marker):
+        pid = line.strip().split()[0]
+        if pid.isdigit():
+            try:
+                os.kill(int(pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+
 def test_a_run_process_group_is_killed_when_the_runner_returns(tmp_path: Path) -> None:
     """A test spawns a plain background child (same process group as the runner, no `setsid`): when the
     candidate run returns, its whole group is killed, so nothing survives into the base run or past
     `prove-test`, and the proof still holds."""
-    repo = _repo(tmp_path)
-    _write(repo, "calc.py", FIXED)
-    _write(repo, TEST, "import subprocess\nimport sys\n\nfrom calc import add\n\n"
-                       "def test_add():\n"
-                       "    assert add(1, 2) == 3\n"
-                       "    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n")
-    code, out = _prove(repo, tmp_path, [TEST], [*PYTEST, TEST])
-    receipt = _receipt(repo, out)
-    assert (code, receipt["verdict"], receipt["reason"]) == (0, "PROVEN", None), receipt["base"]
-    assert receipt["candidate"]["classification"] == "passed"
-    assert receipt["base"]["classification"] == "assertion_failure"
-    # No `import time; time.sleep(300)` process is left behind anywhere on the machine.
-    listed = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True, check=True).stdout
-    assert "time.sleep(300)" not in listed, "prove-test left a run's child process alive"
+    marker = _sleeper_marker(tmp_path)
+    try:
+        repo = _repo(tmp_path)
+        _write(repo, "calc.py", FIXED)
+        _write(repo, TEST, "import subprocess\nimport sys\n\nfrom calc import add\n\n"
+                           "def test_add():\n"
+                           "    assert add(1, 2) == 3\n"
+                           f"    subprocess.Popen([sys.executable, '-c', \"import time; time.sleep(300); "
+                           f"print('{marker}')\"] )\n")
+        code, out = _prove(repo, tmp_path, [TEST], [*PYTEST, TEST])
+        receipt = _receipt(repo, out)
+        assert (code, receipt["verdict"], receipt["reason"]) == (0, "PROVEN", None), receipt["base"]
+        assert receipt["candidate"]["classification"] == "passed"
+        assert receipt["base"]["classification"] == "assertion_failure"
+        # No sleeper of this test's is left behind (the marker is unique, so sibling tests never match).
+        assert not _sleepers(marker), "prove-test left a run's child process alive"
+    finally:
+        _kill_sleepers(marker)
 
 
 def _final_check_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple:
@@ -1035,43 +1062,245 @@ def test_a_supervisor_sigterm_kills_the_running_runner_group(tmp_path: Path) -> 
     leads its own session (debt-w6), lcb must forward the signal to the runner's group, so the sleeper a
     test left behind is gone too and lcb ends with the conventional SIGTERM status instead of leaving it
     running."""
+    marker = _sleeper_marker(tmp_path)
+    try:
+        repo = _repo(tmp_path)
+        _write(repo, "calc.py", FIXED)
+        _write(repo, TEST, "import subprocess\nimport sys\nimport time\n\nfrom calc import add\n\n"
+                           "def test_add():\n"
+                           "    assert add(1, 2) == 3\n"
+                           f"    subprocess.Popen([sys.executable, '-c', \"import time; time.sleep(300); "
+                           f"print('{marker}')\"] )\n"
+                           "    time.sleep(300)\n")
+        tmpdir = tmp_path / "tmpdir"
+        tmpdir.mkdir(exist_ok=True)
+        args = ["--repo", str(repo), "prove-test", "--test", TEST, "--", *PYTEST, TEST]
+        lcb = subprocess.Popen([PY, str(LCB_ENTRYPOINT), *args], cwd=repo,
+                               env=_env(tmp_path, TMPDIR=str(tmpdir)),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                               errors="replace")
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:  # wait until the sleeper exists, so the signal lands mid-run
+            if _sleepers(marker) and lcb.poll() is None:
+                break
+            assert lcb.poll() is None, f"lcb exited before the sleeper started: {lcb.communicate()}"
+            time.sleep(0.2)
+        lcb.terminate()  # SIGTERM to lcb itself; the runner is in another session, so lcb must forward it
+        try:
+            lcb.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            lcb.kill()
+            lcb.wait()
+            raise AssertionError("lcb did not end after SIGTERM") from None
+        # The sleeper and the runner are gone; lcb died from the signal (negative returncode), not a receipt.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if not _sleepers(marker):
+                break
+            time.sleep(0.2)
+        assert not _sleepers(marker), "the sleeper survived lcb's SIGTERM"
+        assert lcb.returncode == -signal.SIGTERM, lcb.returncode
+        assert not (repo / ".lcb" / "prove_receipt.json").is_file()
+    finally:
+        _kill_sleepers(marker)
+
+
+def test_the_leader_is_reaped_only_after_the_group_kill(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The kill order is pinned: `waitid(WNOWAIT)` reports the leader's exit without reaping it, then the
+    group is killed, and only then is the leader reaped by `wait()`. Reaping first would let the empty
+    group's pgid be recycled, so the kill could hit a stranger's process group."""
+    from lib import prove_test
+
     repo = _repo(tmp_path)
     _write(repo, "calc.py", FIXED)
-    _write(repo, TEST, "import subprocess\nimport sys\nimport time\n\nfrom calc import add\n\n"
-                       "def test_add():\n"
-                       "    assert add(1, 2) == 3\n"
-                       "    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
-                       "    time.sleep(300)\n")
-    tmpdir = tmp_path / "tmpdir"
-    tmpdir.mkdir(exist_ok=True)
-    args = ["--repo", str(repo), "prove-test", "--test", TEST, "--", *PYTEST, TEST]
-    lcb = subprocess.Popen([PY, str(LCB_ENTRYPOINT), *args], cwd=repo, env=_env(tmp_path, TMPDIR=str(tmpdir)),
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
-                           errors="replace")
-    deadline = time.monotonic() + 120
-    while time.monotonic() < deadline:  # wait until the sleeper exists, so the signal lands mid-run
-        listed = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
-        if "time.sleep(300)" in listed and lcb.poll() is None:
-            break
-        assert lcb.poll() is None, f"lcb exited before the sleeper started: {lcb.communicate()}"
-        time.sleep(0.2)
-    lcb.terminate()  # SIGTERM to lcb itself; the runner is in another session, so lcb must forward it
+    _write(repo, TEST, REGRESSION)
+    calls: list[str] = []
+    real_waitid, real_killpg = os.waitid, os.killpg
+    real_popen = prove_test.subprocess.Popen
+
+    class Leader(real_popen.__class__):  # noqa: UP038 - the same class Popen builds
+        pass
+
+    def fake_waitid(*a: Any, **k: Any) -> None:
+        calls.append("waitid")
+        return real_waitid(*a, **k)
+
+    def fake_killpg(pgid: int, sig: int) -> None:
+        calls.append(f"killpg:{sig}")
+        return real_killpg(pgid, sig)
+
+    def popen_marking_runner(argv, **kwargs):
+        proc = real_popen(argv, **kwargs)
+        if kwargs.get("start_new_session") is True:  # the runner leader, not a git call
+            original_wait = proc.wait
+
+            def wait(*a: Any, **k: Any) -> int:
+                calls.append("runner-wait")
+                return original_wait(*a, **k)
+
+            proc.wait = wait
+        return proc
+
+    monkeypatch.setattr(prove_test.os, "waitid", fake_waitid)
+    monkeypatch.setattr(prove_test.os, "killpg", fake_killpg)
+    monkeypatch.setattr(prove_test.subprocess, "Popen", popen_marking_runner)
+    tmp = tmp_path / "run-tmp"
+    tmp.mkdir()
+    tree = prove_test.compute_tree_hash(repo, exclude_lcb=True)
+    cand = prove_test._run([PY, "-m", "pytest", "-q", TEST], repo, tree, [TEST], tmp, set())
+    assert cand["exit_code"] == 0, cand
+    kills = [i for i, c in enumerate(calls) if c == "killpg:9"]
+    assert kills, f"no group kill recorded: {calls}"
+    first_kill = kills[0]
+    assert calls.index("waitid") < first_kill, f"waitid must precede the kill: {calls}"
+    assert "runner-wait" not in calls[:first_kill], f"the leader was reaped before the group kill: {calls}"
+    assert "runner-wait" in calls[first_kill:], f"the leader was never reaped: {calls}"
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_an_ignored_signal_is_not_forwarded_to_the_runner(monkeypatch: pytest.MonkeyPatch,
+                                                           tmp_path: Path) -> None:
+    """A signal lcb itself ignores (e.g. SIGHUP under `nohup`) must stay ignored: the handler is not
+    installed, so the runner inherits "ignore" from lcb exactly as it would on main, and a SIGHUP neither
+    kills the runner nor ends lcb."""
+    from lib import prove_test
+
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, REGRESSION)
+    real_popen = prove_test.subprocess.Popen
+    seen: dict[str, Any] = {}
+
+    def fake_popen(argv, **kwargs):
+        if kwargs.get("start_new_session") is not True:
+            return real_popen(argv, **kwargs)
+        seen["hup_at_fork"] = signal.getsignal(signal.SIGHUP)
+        return real_popen(argv, **kwargs)
+
+    previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)  # as under nohup
     try:
-        lcb.wait(timeout=60)
-    except subprocess.TimeoutExpired:
-        lcb.kill()
-        lcb.wait()
-        raise AssertionError("lcb did not end after SIGTERM") from None
-    # The sleeper and the runner are gone; lcb died from the signal (negative returncode), not a receipt.
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        listed = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
-        if "time.sleep(300)" not in listed:
-            break
-        time.sleep(0.2)
-    assert "time.sleep(300)" not in listed, "the sleeper survived lcb's SIGTERM"
-    assert lcb.returncode == -signal.SIGTERM, lcb.returncode
-    assert not (repo / ".lcb" / "prove_receipt.json").is_file()
+        monkeypatch.setattr(prove_test.subprocess, "Popen", fake_popen)
+        tmp = tmp_path / "run-tmp"
+        tmp.mkdir()
+        tree = prove_test.compute_tree_hash(repo, exclude_lcb=True)
+        cand = prove_test._run([PY, "-m", "pytest", "-q", TEST], repo, tree, [TEST], tmp, set())
+        assert cand["exit_code"] == 0, cand
+        assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN, "the ignored SIGHUP was replaced"
+        assert seen["hup_at_fork"] is signal.SIG_IGN, "the runner did not inherit the ignored SIGHUP"
+    finally:
+        signal.signal(signal.SIGHUP, previous)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_a_late_signal_after_the_run_cannot_target_the_reaped_group(monkeypatch: pytest.MonkeyPatch,
+                                                                    tmp_path: Path) -> None:
+    """After the group kill the leader is reaped, so its pid (the pgid) can be recycled: a SIGTERM that
+    arrives in that window must not `killpg` the stale id. The signal is delivered exactly there — inside
+    the leader's `wait()` — and the runner's group must be killed exactly once (by the finally), never
+    again by the late forwarder."""
+    from lib import prove_test
+
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, REGRESSION)
+    real_popen = prove_test.subprocess.Popen
+    real_killpg = prove_test._kill_runner_group
+    killed: list[int] = []
+
+    def killpg_recording(pgid: int) -> None:
+        killed.append(pgid)
+        real_killpg(pgid)
+
+    def popen_late_signal(argv, **kwargs):
+        proc = real_popen(argv, **kwargs)
+        if kwargs.get("start_new_session") is not True:
+            return proc
+        original_wait = proc.wait
+
+        def wait_with_late_signal(*a: Any, **k: Any) -> int:  # the signal lands inside the reap window
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler), "no SIGTERM handler is installed while the runner runs"
+            handler(signal.SIGTERM, None)  # after the group kill, before the reap completes
+            return original_wait(*a, **k)
+
+        proc.wait = wait_with_late_signal
+        return proc
+
+    def on_term(signum: int, _frame: Any) -> None:  # the previous disposition: observable, survivable
+        raise _SentinelError(f"re-raised {signum}")
+
+    monkeypatch.setattr(prove_test, "_kill_runner_group", killpg_recording)
+    monkeypatch.setattr(prove_test.subprocess, "Popen", popen_late_signal)
+    previous = signal.signal(signal.SIGTERM, on_term)
+    tmp = tmp_path / "run-tmp"
+    tmp.mkdir()
+    tree = prove_test.compute_tree_hash(repo, exclude_lcb=True)
+    raised: list[BaseException] = []
+    try:
+        try:
+            prove_test._run([PY, "-m", "pytest", "-q", TEST], repo, tree, [TEST], tmp, set())
+        except _SentinelError as exc:  # the re-raise propagates through `_run`'s own cleanup
+            raised.append(exc)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        shutil.rmtree(tmp, ignore_errors=True)
+    assert raised, "the late signal was never re-raised under the previous disposition"
+    # The runner's group was killed exactly once (by the finally's group kill): the late signal,
+    # arriving after that kill, never targeted the about-to-be-reaped pgid again.
+    assert len(killed) == 1, f"the late signal targeted the reaped group: {killed}"
+    assert killed[0] > 1, killed
+
+
+class _SentinelError(Exception):
+    """Raised by the test's SIGTERM handler, so the re-raise is observable without dying."""
+
+
+def test_a_signal_in_the_fork_window_is_delivered_once_the_group_is_known(monkeypatch: pytest.MonkeyPatch,
+                                                                           tmp_path: Path) -> None:
+    """A SIGTERM that arrives after the fork but before the runner's pgid is recorded must not be lost:
+    it is only recorded, and delivered right after the append — the new group is killed and the signal is
+    re-raised under its previous disposition, exactly as a signal after the append would be."""
+    from lib import prove_test
+
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, REGRESSION)
+    real_popen = prove_test.subprocess.Popen
+    real_killpg = prove_test._kill_runner_group
+    killed: list[int] = []
+
+    def killpg_recording(pgid: int) -> None:
+        killed.append(pgid)
+        real_killpg(pgid)
+
+    def popen_with_early_signal(argv, **kwargs):
+        if kwargs.get("start_new_session") is not True:
+            return real_popen(argv, **kwargs)
+        proc = real_popen(argv, **kwargs)
+        # The signal lands in the window: the leader exists, but the pgid is not recorded yet. The
+        # handler only records it (lcb keeps running); the drain after the append delivers it.
+        handler = signal.getsignal(signal.SIGTERM)
+        assert callable(handler), "no SIGTERM handler is installed while the runner runs"
+        handler(signal.SIGTERM, None)
+        return proc
+
+    def on_term(signum: int, _frame: Any) -> None:  # the previous disposition: observable, survivable
+        raise _SentinelError(f"re-raised {signum}")
+
+    monkeypatch.setattr(prove_test, "_kill_runner_group", killpg_recording)
+    monkeypatch.setattr(prove_test.subprocess, "Popen", popen_with_early_signal)
+    previous = signal.signal(signal.SIGTERM, on_term)
+    tmp = tmp_path / "run-tmp"
+    tmp.mkdir()
+    tree = prove_test.compute_tree_hash(repo, exclude_lcb=True)
+    try:
+        with pytest.raises(_SentinelError) as caught:
+            prove_test._run([PY, "-m", "pytest", "-q", TEST], repo, tree, [TEST], tmp, set())
+        assert "re-raised" in str(caught.value)
+        assert killed, "the runner's group was never killed for the pending signal"
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_the_runner_runs_in_its_own_process_group(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
