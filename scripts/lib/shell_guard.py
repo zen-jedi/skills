@@ -22,8 +22,9 @@ from .git_ops import LcbError, git_state_dir, is_test_path, realpath_in_repo, ru
 from .policy import inline_write_regex, protected_tracked_files, relative_target_may_hit
 from .triage import _glob_to_regex, _matches_glob, _normalize_rel, tamper_next_step
 
-# `check_write(root, cwd, scope, raw_target, existing_nontest, *, allow_outside_tmp, policy)`: a deny
-# reason for writing `raw_target`, or None.
+# `check_write(root, cwd, scope, raw_target, existing_nontest, *, allow_outside_tmp, policy,
+# content_write)`: a deny reason for writing `raw_target`, or None. `content_write` is True only for
+# operations that rewrite an existing file's content in place (the hard-link refusal needs it).
 WriteCheck = Callable[..., "str | None"]
 
 _SHELL_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\||\n)\s*")
@@ -294,13 +295,20 @@ def _parse_git_invocation(
     return c_dirs, global_opts, None, []
 
 
-def _extract_shell_write_targets(segment: str) -> tuple[list[str], bool]:
-    """Return (candidate_write_paths, has_mutating_command) for a single shell pipeline segment."""
-    targets: list[str] = []
+def _extract_shell_write_targets(segment: str) -> tuple[list[tuple[str, bool]], bool]:
+    """Return (candidate_write_paths, has_mutating_command) for a single shell pipeline segment.
+
+    Each write target is a `(path, content_write)` pair: `content_write` is True only when the operation
+    rewrites an existing file's content in place (a redirect, `tee`, `sed -i`, `cp`/`install`/`rsync`/`dd`
+    destination, `truncate`, `shred`, a `find -fprint` file). Removing or renaming a name (`rm`, `unlink`,
+    `rmdir`, `mv`, `git rm`/`git mv`, `ln`, `git checkout`/`restore`/`switch` path operands) never changes
+    the inode a hard link shares, so those are tagged False and the caller's hard-link refusal skips them.
+    """
+    targets: list[tuple[str, bool]] = []
     mutating = False
 
     for match in _REDIRECT_RE.finditer(segment):
-        targets.append(match.group(1))
+        targets.append((match.group(1), True))
         mutating = True
 
     cleaned_seg = _REDIRECT_RE.sub(" ", segment).strip()
@@ -323,7 +331,7 @@ def _extract_shell_write_targets(segment: str) -> tuple[list[str], bool]:
 
     if cmd == "tee":
         mutating = True
-        targets.extend(arg for arg in rest if not arg.startswith("-"))
+        targets.extend((arg, True) for arg in rest if not arg.startswith("-"))
     elif cmd == "sed":
         has_inplace = any(
             arg == "--in-place" or arg.startswith("--in-place=") or (arg.startswith("-") and not arg.startswith("--") and "i" in arg[1:])
@@ -347,10 +355,13 @@ def _extract_shell_write_targets(segment: str) -> tuple[list[str], bool]:
                 non_flags.append(arg)
             # Without -e/-f, the first positional argument is the sed script expression.
             file_args = non_flags if has_expr_flag else non_flags[1:]
-            targets.extend(file_args)
+            targets.extend((arg, True) for arg in file_args)
     elif cmd in ("rm", "touch", "truncate", "unlink", "rmdir", "shred"):
         mutating = True
-        targets.extend(arg for arg in rest if not arg.startswith("-"))
+        # `truncate` and `shred` rewrite the file's content in place; `rm`/`unlink`/`rmdir` only remove a
+        # name and `touch` only updates timestamps, so none of them changes a hard link's shared inode.
+        content = cmd in ("truncate", "shred")
+        targets.extend((arg, content) for arg in rest if not arg.startswith("-"))
     elif cmd == "ln":
         mutating = True
         pos: list[str] = []
@@ -371,26 +382,26 @@ def _extract_shell_write_targets(segment: str) -> tuple[list[str], bool]:
                 pos.append(arg)
         symbolic = any(a in ("-s", "--symbolic") or (a.startswith("-") and not a.startswith("--") and "s" in a[1:]) for a in rest)
         if target_dir is not None:
-            targets.append(target_dir)
+            targets.append((target_dir, False))
         elif len(pos) >= 2:
-            targets.append(pos[-1])
+            targets.append((pos[-1], False))
         elif pos:
-            targets.append(Path(pos[0]).name)  # `ln -s x/y` creates ./y
+            targets.append((Path(pos[0]).name, False))  # `ln -s x/y` creates ./y
         if not symbolic:
             # A hard link makes the source writable through the new name.
-            targets.extend(pos if target_dir is not None else pos[:-1])
+            targets.extend((arg, False) for arg in (pos if target_dir is not None else pos[:-1]))
     elif cmd == "rsync":
         mutating = True
         pos = [arg for arg in rest if not arg.startswith("-")]
         if pos:
-            targets.append(pos[-1])
+            targets.append((pos[-1], True))
     elif cmd == "find":
         if _find_is_destructive(rest):
             mutating = True
         for idx, arg in enumerate(rest):
             if arg in _FIND_WRITE_ACTIONS and idx + 1 < len(rest):
                 mutating = True
-                targets.append(rest[idx + 1])
+                targets.append((rest[idx + 1], True))
             if (
                 arg in _FIND_EXEC_ACTIONS
                 and idx + 1 < len(rest)
@@ -408,23 +419,23 @@ def _extract_shell_write_targets(segment: str) -> tuple[list[str], bool]:
         mutating = True
         dest_dir, pos = _copy_destination_dir(rest)
         if dest_dir is not None:
-            targets.extend(f"{dest_dir.rstrip('/')}/{Path(arg).name}" for arg in pos if arg)
+            targets.extend((f"{dest_dir.rstrip('/')}/{Path(arg).name}", False) for arg in pos if arg)
         else:
-            targets.extend(pos)
+            targets.extend((arg, False) for arg in pos)
     elif cmd in ("cp", "install"):
         mutating = True
         dest_dir, pos = _copy_destination_dir(rest)
         if dest_dir is not None:
             # With a destination-directory option, each operand's basename child of that
             # directory becomes a write target, derived without re-running the shell.
-            targets.extend(f"{dest_dir.rstrip('/')}/{Path(arg).name}" for arg in pos if arg)
+            targets.extend((f"{dest_dir.rstrip('/')}/{Path(arg).name}", True) for arg in pos if arg)
         elif pos:
-            targets.append(pos[-1])
+            targets.append((pos[-1], True))
     elif cmd == "dd":
         mutating = True
         for arg in rest:
             if arg.startswith("of="):
-                targets.append(arg[3:])
+                targets.append((arg[3:], True))
     elif cmd == "patch":
         if "--dry-run" not in rest:
             mutating = True
@@ -432,13 +443,15 @@ def _extract_shell_write_targets(segment: str) -> tuple[list[str], bool]:
         _c_dirs, _global_opts, sub, sub_rest = _parse_git_invocation(tokens)
         if sub in ("mv", "rm"):
             mutating = True
-            targets.extend(arg for arg in sub_rest if not arg.startswith("-") and arg != "--")
+            targets.extend(
+                (arg, False) for arg in sub_rest if not arg.startswith("-") and arg != "--"
+            )
         elif sub in _GIT_PATHRESTORE_SUBS:
             # Path restoration: only the explicit path operands after `--` name files; before it,
             # operands name refs or trees, whose files are unknown at argv level, and the dedicated
             # locked-file check below compares the explicit path operands against the lock.
             mutating = True
-            targets.extend(_git_path_restore_operands(sub, sub_rest))
+            targets.extend((arg, False) for arg in _git_path_restore_operands(sub, sub_rest))
         elif sub in ("commit", "push", "reset", "clean", "apply", "am"):
             mutating = True
 
@@ -732,7 +745,7 @@ def _git_path_restore_operands(sub: str, sub_args: list[str]) -> list[str]:
 
 
 
-def _find_exec_write_targets(args: list[str], exec_idx: int) -> list[str]:
+def _find_exec_write_targets(args: list[str], exec_idx: int) -> list[tuple[str, bool]]:
     """Write targets an `find -exec` payload's verbs name, expressed as selected paths.
 
     The selected paths are the traversal's start points (a selected directory conservatively
@@ -740,7 +753,9 @@ def _find_exec_write_targets(args: list[str], exec_idx: int) -> list[str]:
     plain token list up to the terminating `;` or `+`; option-driven destination directories (`cp`/`mv`/`install`
     `-t`/`--target-directory`, detached or attached) resolve through the same centralized helper,
     and a plain destination operand resolves to the selected path's basename child. `{}` stands
-    for a selected path and is kept as the generic selected-path token.
+    for a selected path and is kept as the generic selected-path token. Each target is a
+    `(path, content_write)` pair: only `cp`/`install`/`rsync`/`tar`/`cpio` destinations rewrite
+    content in place (`mv`/`ln` only move or add a name).
     """
     end = len(args)
     for j in range(exec_idx + 1, len(args)):
@@ -752,17 +767,18 @@ def _find_exec_write_targets(args: list[str], exec_idx: int) -> list[str]:
         return []
     name = Path(payload[0]).name
     body = payload[1:]
-    out: list[str] = []
+    out: list[tuple[str, bool]] = []
     if name in ("cp", "mv", "install", "ln"):
+        content = name in ("cp", "install")
         dest_dir, pos = _copy_destination_dir(body)
         if dest_dir is not None:
             # Copies of the selected paths land in the destination directory.
-            out.append(dest_dir)
+            out.append((dest_dir, content))
         elif pos:
-            out.append(pos[-1])
+            out.append((pos[-1], content))
     elif name in ("rsync", "tar", "cpio"):
         if body:
-            out.append(body[-1])
+            out.append((body[-1], True))
     return out
 
 
@@ -2108,7 +2124,7 @@ def _check_run_command(
             if cwd_uncertain and write_targets:
                 if protected_files is None:
                     protected_files = protected_tracked_files(root, policy)
-                for target in write_targets:
+                for target, _content_write in write_targets:
                     if not Path(target.strip("\"'")).is_absolute() and relative_target_may_hit(target, protected_files):
                         return _with_next(
                             f"Blocked write to '{target}' after dynamic cd/pushd/popd: it may resolve to a "
@@ -2127,47 +2143,50 @@ def _check_run_command(
             if scope.get("lane") == "stop_for_human" and is_mutating:
                 return _stop_lane_denial(scope, "mutating shell commands")
 
-        for target in (word for raw in write_targets for word in _brace_expand(raw)):
-            has_glob = any(ch in target for ch in ("*", "?", "["))
-            if has_glob:
-                pat_path = Path(target) if Path(target).is_absolute() else (seg_cwd / target)
-                matches = sorted(glob.glob(str(pat_path), recursive=True))
-                if len(matches) > _MAX_GLOB_EXPANSION:
-                    return _with_next(
-                        f"Blocked oversized write pattern '{target}': the guard cannot see all its targets",
-                        "run it on fewer, literal paths below the repository root.",
-                    )
-                if matches:
-                    for match_path in matches:
-                        denial = check_write(
-                            root,
-                            seg_cwd,
-                            scope,
-                            match_path,
-                            prospective_nontest,
-                            allow_outside_tmp=True,
-                            policy=policy,
+        for raw_target, content_write in write_targets:
+            for target in _brace_expand(raw_target):
+                has_glob = any(ch in target for ch in ("*", "?", "["))
+                if has_glob:
+                    pat_path = Path(target) if Path(target).is_absolute() else (seg_cwd / target)
+                    matches = sorted(glob.glob(str(pat_path), recursive=True))
+                    if len(matches) > _MAX_GLOB_EXPANSION:
+                        return _with_next(
+                            f"Blocked oversized write pattern '{target}': the guard cannot see all its targets",
+                            "run it on fewer, literal paths below the repository root.",
                         )
-                        if denial is not None:
-                            return denial
-                        rel, _err = _resolve_hook_target_rel(root, seg_cwd, match_path)
-                        if rel is not None and not is_test_path(rel):
-                            prospective_nontest.add(rel)
-                    continue
+                    if matches:
+                        for match_path in matches:
+                            denial = check_write(
+                                root,
+                                seg_cwd,
+                                scope,
+                                match_path,
+                                prospective_nontest,
+                                allow_outside_tmp=True,
+                                policy=policy,
+                                content_write=content_write,
+                            )
+                            if denial is not None:
+                                return denial
+                            rel, _err = _resolve_hook_target_rel(root, seg_cwd, match_path)
+                            if rel is not None and not is_test_path(rel):
+                                prospective_nontest.add(rel)
+                        continue
 
-            denial = check_write(
-                root,
-                seg_cwd,
-                scope,
-                target,
-                prospective_nontest,
-                allow_outside_tmp=True,
-                policy=policy,
-            )
-            if denial is not None:
-                return denial
-            rel, _err = _resolve_hook_target_rel(root, seg_cwd, target)
-            if rel is not None and not is_test_path(rel):
-                prospective_nontest.add(rel)
+                denial = check_write(
+                    root,
+                    seg_cwd,
+                    scope,
+                    target,
+                    prospective_nontest,
+                    allow_outside_tmp=True,
+                    policy=policy,
+                    content_write=content_write,
+                )
+                if denial is not None:
+                    return denial
+                rel, _err = _resolve_hook_target_rel(root, seg_cwd, target)
+                if rel is not None and not is_test_path(rel):
+                    prospective_nontest.add(rel)
 
     return None

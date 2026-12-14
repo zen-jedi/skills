@@ -54,6 +54,7 @@ from .git_ops import (
     without_graft_env,
     write_state_file,
 )
+from .hard_link_guard import _check_patch_targets, _hard_link_denial
 from .host_protocol import (  # noqa: F401 - re-exported: hook modes, tests and lcb.py's crash hook use these
     _APPLY_PATCH_HEADER_RE,
     _APPLY_PATCH_TEXT_KEYS,
@@ -62,6 +63,7 @@ from .host_protocol import (  # noqa: F401 - re-exported: hook modes, tests and 
     _NEXT_PAYLOAD,
     _PATH_ARG_KEYS,
     _UNIFIED_DIFF_HEADER_RE,
+    _apply_patch_delete_targets,
     _claude_pretool_deny,
     _claude_project_dir,
     _codex_pretool_deny,
@@ -114,8 +116,14 @@ from .sandbox import (
     require_safe_git_config,
     set_hint_root,
 )
+from .scope_rules import (
+    _dropped_pytest_patterns,
+    executed_test_files,
+    oracle_problem,
+    resolve_audit_base,
+    verify_report_args,
+)
 from .scope_rules import commands_match as _commands_match  # noqa: F401  (goldfish imports it from here)
-from .scope_rules import executed_test_files, oracle_problem, resolve_audit_base, verify_report_args
 from .scope_rules import validate_scope as _validate_scope
 from .shell_guard import (
     _NEXT_LCB_STATE,
@@ -517,19 +525,29 @@ def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
 
     if is_active_scope or read_policy_at(root, policy_ref(scope)) is not None:  # D1: any active scope
         moved = _locked_files_changed_between(root, scope, sha)
-        if moved is None or moved:
-            reason = (
-                f"locked files changed since the locked base: {moved}"
-                if moved
-                else "the current locked base cannot be resolved"
-            )
+        old_base = scope.get("locked_tests_base_ref") or scope.get("base_ref")
+        old_sha = _resolve_commit_sha(root, str(old_base)) if old_base else None
+        config_dropped = _dropped_pytest_patterns(root, old_sha, sha, scope)
+        if moved is None or moved or config_dropped:
+            if moved is None or moved:
+                reason = (
+                    f"locked files changed since the locked base: {moved}"
+                    if moved
+                    else "the current locked base cannot be resolved"
+                )
+            else:
+                reason = (
+                    "the root pytest configuration lost the pattern(s) "
+                    f"{config_dropped} that collected locked test files at the locked base"
+                )
             raise LcbError(
                 f"Cannot move locked_tests_base_ref to {sha}: {reason}. A new base must keep every locked "
-                "file byte-identical; revert the locked files, or release the scope with `scope release` "
+                "file byte-identical and the root pytest configuration at least as collecting; revert the "
+                "locked files or the configuration change, or release the scope with `scope release` "
                 "and run `triage` again.",
                 EXIT_POLICY_FAIL,
                 code="scope_widening_blocked",
-                details={"ref": sha, "changed_locked_files": moved or []},
+                details={"ref": sha, "changed_locked_files": moved or [], "dropped_pytest_patterns": config_dropped},
             )
 
     locked = list(scope["locked_test_paths"])
@@ -1239,11 +1257,15 @@ def _check_proposed_write(
     allow_outside_tmp: bool = False,
     allow_external_memory: bool = False,
     policy: dict[str, Any] | None = None,
+    content_write: bool = True,
 ) -> str | None:
     """Validate a prospective write/delete path against the committed policy and active scope.
 
     With `scope=None` only the policy applies (protected paths and the policy file); everything
-    else keeps the no-scope behavior. Returns a denial reason or None.
+    else keeps the no-scope behavior. `content_write` is True only for operations that rewrite an
+    existing file's content in place; removals and renames pass False so the hard-link refusal
+    below skips them (removing or renaming a name never changes the inode a hard link shares).
+    Returns a denial reason or None.
     """
     cleaned = raw_target.strip().strip("\"'")
     if (scope is not None or policy is not None) and _hits_lcb_state(root, base_cwd, raw_target, ancestors=False):
@@ -1296,6 +1318,14 @@ def _check_proposed_write(
             f"leave it unchanged and {_record_hint(scope)}; only a human-approved scope may change it "
             "(`lcb.py triage --dry-run` shows the approval_request a human signs).",
         )
+    quirks_owns_refusal = scope is not None and _normalize_rel(rel) == QUIRKS_REL
+    if (scope is not None or policy is not None) and content_write and not quirks_owns_refusal:
+        # Another hard link to this inode can be a protected file outside the write's own path, and a
+        # content write rewrites the inode they share. Under an active scope QUIRKS.md keeps its own
+        # single-link refusal further below; with a policy and no scope nothing else would refuse it.
+        denial = _hard_link_denial(root, rel)
+        if denial is not None:
+            return denial
     if scope is None:
         return None
 
@@ -1696,25 +1726,13 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
             targets = _extract_multiedit_targets(tool_input)
         else:
             targets = _extract_apply_patch_targets(tool_input)
-        if not targets:
-            denial = _unknown_patch_targets_reason("patch", tool_name)
-        else:
-            prospective_nontest = set(existing_nontest)
-            for target in targets:
-                denial = _check_proposed_write(
-                    root,
-                    base_cwd,
-                    scope,
-                    target,
-                    prospective_nontest,
-                    allow_external_memory=True,
-                    policy=policy,
-                )
-                if denial is not None:
-                    break
-                rel, _err = _resolve_hook_target_rel(root, base_cwd, target)
-                if rel is not None and not is_test_path(rel):
-                    prospective_nontest.add(rel)
+        denial = (
+            _unknown_patch_targets_reason("patch", tool_name)
+            if not targets
+            else _check_patch_targets(
+                _check_proposed_write, root, base_cwd, scope, policy, tool_input, targets, existing_nontest
+            )
+        )
     elif tool_name in _ZCODE_SHELL_TOOLS:
         cmd_line = _shell_command_from_input(tool_input, argv_lists=True)  # Codex CLI sends an argv array
         denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest, policy, check_write=_check_proposed_write)
@@ -1944,25 +1962,13 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
                     prospective_nontest.add(rel)
     elif tool_name in _PATCH_TOOLS:
         targets = _extract_apply_patch_targets(tool_input)
-        if not targets:
-            denial = _unknown_patch_targets_reason("patch", tool_name)
-        else:
-            prospective_nontest = set(existing_nontest)
-            for target in targets:
-                denial = _check_proposed_write(
-                    root,
-                    base_cwd,
-                    scope,
-                    target,
-                    prospective_nontest,
-                    allow_external_memory=True,
-                    policy=policy,
-                )
-                if denial is not None:
-                    break
-                rel, _err = _resolve_hook_target_rel(root, base_cwd, target)
-                if rel is not None and not is_test_path(rel):
-                    prospective_nontest.add(rel)
+        denial = (
+            _unknown_patch_targets_reason("patch", tool_name)
+            if not targets
+            else _check_patch_targets(
+                _check_proposed_write, root, base_cwd, scope, policy, tool_input, targets, existing_nontest
+            )
+        )
     elif tool_name in _ZCODE_SHELL_TOOLS:
         cmd_line = _shell_command_from_input(tool_input)
         bash_cwd = base_cwd
