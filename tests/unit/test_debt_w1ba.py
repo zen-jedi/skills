@@ -539,6 +539,15 @@ def test_find_start_point_outside_root_is_denied(repo: Path) -> None:
     # look at `find` operands. The `rm -rf` control shows main denies the same path for `rm`.
     assert _run(repo, "find ../repo/migrations -delete", SCOPE) is not None
     assert _run(repo, "rm -rf ../repo/migrations", SCOPE) is not None
+    # A truly-outside start point (`../outside`): the `..` disables the write check's /tmp
+    # allowance and realpath_in_repo refuses the escape, so the verdict holds wherever tmp_path
+    # lives. This is the only test of the outside-root branch of the start-point check; the
+    # `rm -rf` control pins main's own denial of the same path.
+    outside = repo.parent / "outside"
+    outside.mkdir(exist_ok=True)
+    (outside / "f.txt").write_text("x\n", encoding="utf-8")
+    assert _run(repo, "find ../outside -delete", SCOPE) is not None
+    assert _run(repo, "rm -rf ../outside", SCOPE) is not None
 
 
 # L44: an empty start directory is itself checked, not only its contents.
