@@ -117,9 +117,8 @@ After the freeze, the implementer rebases `claude/p13-u4` onto main. Unparking t
 2. Shrink it to the floor design (see the evidence above), which also fixes the `-mpip` defect.
 3. Keep the preflight call in `ci_guard.py`.
 4. Point `tests/unit/test_ci_installer_entries.py` at `ci_install`.
-5. Retarget the README citation `[scripts/lib/ci_guard.py:_installer_problem]` to
-   `[scripts/lib/ci_install.py:installer_problem]`, word-neutral. Frozen `phase7/test_u6_lib_readme.py` resolves
-   every citation.
+5. Retarget the branch's README citation of `_installer_problem` from `ci_guard.py` to `installer_problem` in
+   `ci_install.py`, word-neutral. Frozen `phase7/test_u6_lib_readme.py` resolves every citation.
 
 Then the usual loop runs: acceptance, Stop hook, review, PR, CI, merge.
 
