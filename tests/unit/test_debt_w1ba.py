@@ -198,8 +198,9 @@ def test_shell_with_option_value_unwraps_to_the_script(repo: Path) -> None:
 
 def test_shell_option_value_without_script_still_not_a_wrapper(repo: Path) -> None:
     # A script file (origin/main behavior) stays a script file: no inner command is synthesized.
-    assert shell_guard._unwrap_command(["bash", "-o", "pipefail", "x.sh"]) == (None, None)
     assert shell_guard._unwrap_command(["bash", "x.sh"]) == (None, None)
+    # `bash -c -o pipefail 'script'`: the script is the first non-option word after the options.
+    assert shell_guard._unwrap_command(["bash", "-c", "-o", "pipefail", "rm -rf x"]) == (None, "rm -rf x")
 
 
 def test_busybox_applet_unwraps_to_the_applet_argv(repo: Path) -> None:
@@ -301,7 +302,8 @@ def test_env_chdir_inner_write_against_outer_cwd_still_denied(repo: Path) -> Non
 
 
 def test_env_chdir_policy_only_stays_allowed(repo: Path) -> None:
-    # The chdir recursion is scope-only: without a scope the inner command keeps its own checks.
+    # The chdir recursion also runs under a policy alone; here the inner command's own checks
+    # (a state-free directory, a read) keep the allow.
     assert _run(repo, "env -C .git rm -rf l*", None, POLICY) is None
 
 
@@ -345,3 +347,150 @@ def test_git_config_include_policy_only_stays_allowed(repo: Path) -> None:
     # The state lane is scope-only; policy-only mode keeps its own checks.
     assert _run(repo, "git config include.path /tmp/x", None, POLICY) is None
     assert _run(repo, "git config --edit", None, POLICY) is None
+
+
+# --- review round 1 additions (deny-only) ----------------------------------------
+
+# 4. busybox -c keeps main's shell path (the script is checked, not treated as an applet argv).
+def test_busybox_dash_c_script_is_checked(state_repo: Path) -> None:
+    assert _run(state_repo, "busybox -c 'rm -rf .l?b .g?t/l?b'", WIDE_SCOPE) is not None
+    assert _run(state_repo, "busybox -xc 'rm -rf .l?b .g?t/l?b'", WIDE_SCOPE) is not None
+
+
+# L51: shell option spellings.
+def test_shell_option_cluster_with_value_is_denied(state_repo: Path) -> None:
+    # `-euo pipefail` carries `o`: the script position cannot be located exactly.
+    assert _run(state_repo, "bash -euo pipefail -c 'rm -rf .l?b .g?t/l?b'", WIDE_SCOPE) is not None
+
+
+def test_shell_dash_c_before_options_script_is_checked(state_repo: Path) -> None:
+    # `bash -c -o pipefail 'script'`: the script is the first non-option word after the options.
+    assert _run(state_repo, "bash -c -o pipefail 'rm -rf .l?b .g?t/l?b'", WIDE_SCOPE) is not None
+
+
+def test_busybox_repeated_and_ash_hush_shells_unwrap(state_repo: Path) -> None:
+    assert shell_guard._unwrap_command(["busybox", "busybox", "rm", "-rf", "x"]) == (["rm", "-rf", "x"], None)
+    assert shell_guard._unwrap_command(["busybox", "ash", "-c", "rm -rf x"]) == (None, "rm -rf x")
+    assert shell_guard._unwrap_command(["busybox", "hush", "-c", "rm -rf x"]) == (None, "rm -rf x")
+    assert _run(state_repo, "busybox ash -c 'rm -rf .l?b .g?t/l?b'", WIDE_SCOPE) is not None
+    assert _run(state_repo, "busybox hush -c 'rm -rf .l?b .g?t/l?b'", WIDE_SCOPE) is not None
+    assert _run(state_repo, "busybox busybox rm -rf .l?b .g?t/l?b", WIDE_SCOPE) is not None
+
+
+def test_shell_option_cluster_without_scope_stays_allowed(repo: Path) -> None:
+    # No scope and no policy: the unevaluable cluster keeps the no-scope allow.
+    assert _run(repo, "bash -euo pipefail -c 'rm -rf x'", None) is None
+
+
+# L51: xargs/parallel unknown options.
+def test_xargs_parallel_unknown_option_is_denied(state_repo: Path) -> None:
+    assert _run(state_repo, "parallel -j 4 env rm -rf .l?b .g?t/l?b", WIDE_SCOPE) is not None
+    assert _run(state_repo, "xargs --max-procs 4 env rm -rf < list.txt", WIDE_SCOPE) is not None
+
+
+def test_xargs_known_options_stay_allowed(repo: Path) -> None:
+    # The value options the deep check knows keep origin/main's allow for a benign command.
+    assert _run(repo, "xargs -n 2 -P 4 echo < list.txt", SCOPE) is None
+
+
+# L52: env/sudo chdir spellings.
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "env -C .g?t rm -rf [sl][rc][cb]",
+        "env -C.g?t rm -rf [sl][rc][cb]",
+        "env -iC .g?t rm -rf [sl][rc][cb]",
+        "env --chdir=.g?t rm -rf [sl][rc][cb]",
+        "env --chd=.g?t rm -rf [sl][rc][cb]",
+        "env --chdir .g?t rm -rf [sl][rc][cb]",
+        "sudo -D .g?t rm -rf [sl][rc][cb]",
+        "sudo --chdir .g?t rm -rf [sl][rc][cb]",
+        "sudo --chdir=.g?t rm -rf [sl][rc][cb]",
+        "env -u FOO -C .g?t rm -rf [sl][rc][cb]",
+        "sudo -u root -D .g?t rm -rf [sl][rc][cb]",
+        "env -S 'rm -rf .g?t/l?b'",
+    ],
+)
+def test_wrapper_chdir_spellings_are_denied(state_repo: Path, cmd: str) -> None:
+    assert _run(state_repo, cmd, WIDE_SCOPE) is not None, cmd
+
+
+def test_wrapper_value_options_without_chdir_stay_allowed(repo: Path) -> None:
+    assert _run(repo, "env -u FOO rm src/app.py", SCOPE) is None
+    assert _run(repo, "sudo -u root cat src/app.py", SCOPE) is None
+
+
+# L50: tar/cpio spellings and TAR_OPTIONS.
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "tar xPf a.tar -C /tmp",
+        "tar -xPf a.tar -C /tmp",
+        "tar xf a.tar --abs -C /tmp",
+        "tar xf a.tar --absolute-n -C /tmp",
+        "tar xf a.tar --tr=s/X/Y/ -C /tmp",
+        "tar xf a.tar --xform s/X/Y/ -C /tmp",
+        "tar -xs /x/y -C /tmp",
+        "bsdtar -xf a.tar -s /x/y -C /tmp",
+        "tar --extract --absolute-names -f a.tar -C /tmp",
+        "TAR_OPTIONS=--absolute-names tar -xf a.tar -C /tmp",
+        "TAR_OPTIONS=-P tar -xf a.tar -C /tmp",
+        "TAR_OPTIONS=--transform,s/X/Y/ tar -xf a.tar -C /tmp",
+    ],
+)
+def test_archive_member_spellings_are_denied(repo: Path, cmd: str) -> None:
+    assert _run(repo, cmd, SCOPE) is not None, cmd
+
+
+def test_tar_options_benign_stays_allowed(repo: Path) -> None:
+    assert _run(repo, "TAR_OPTIONS=--verbose tar -xf a.tar -C /tmp", SCOPE) is None
+
+
+# L53: git config -e and rename/copy-section.
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "git config -e",
+        "git config --edit",
+        "git config rename-section include core",
+        "git config rename-section core include",
+        "git config rename-section includeif.gitdir:/x.path core",
+        "git config copy-section include core",
+    ],
+)
+def test_git_config_edit_and_section_rename_are_denied(repo: Path, cmd: str) -> None:
+    assert _run(repo, cmd, SCOPE) is not None, cmd
+
+
+# L44: empty subdirectories and symlinks under a start point.
+def test_find_start_point_empty_subdir_outside_scope_is_denied(repo: Path) -> None:
+    (repo / "migrations" / "empty").mkdir()
+    assert _run(repo, "find migrations -delete", SCOPE) is not None
+
+
+def test_find_start_point_symlink_outside_scope_is_denied(repo: Path) -> None:
+    (repo / "migrations" / "link").symlink_to("../src/app.py")
+    assert _run(repo, "find migrations -delete", SCOPE) is not None
+
+
+# L44: nontest accounting parity — a covered find is not denied by max_nontest_files.
+def test_find_start_point_nontest_count_matches_literal_targets(repo: Path) -> None:
+    # src holds 3 non-test files; the cap is 10, so the traversal over them stays allowed exactly
+    # like the equivalent literal rm of each file.
+    for i in range(3):
+        (repo / "src" / f"m{i}.py").write_text("x = 1\n", encoding="utf-8")
+    assert _run(repo, "find src -name '*.pyc' -delete", SCOPE) is None
+
+
+def test_find_start_point_over_nontest_cap_is_denied(repo: Path) -> None:
+    # 12 non-test files under src exceed the cap of 10: the same denial the literal targets get.
+    for i in range(12):
+        (repo / "src" / f"m{i}.py").write_text("x = 1\n", encoding="utf-8")
+    assert _run(repo, "find src -delete", SCOPE) is not None
+
+
+# Work budget: a traversal over more entries than the new checks may visit is refused.
+def test_find_start_point_over_work_budget_is_denied(repo: Path) -> None:
+    for i in range(5000):
+        (repo / "src" / f"m{i}.py").write_text("x = 1\n", encoding="utf-8")
+    assert _run(repo, "find src -delete", SCOPE) is not None

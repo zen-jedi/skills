@@ -781,6 +781,27 @@ def _xargs_command(args: list[str]) -> str:
     return "echo"
 
 
+def _xargs_command_word_index(args: list[str]) -> int:
+    """Index of the first token of the command `xargs`/`parallel` runs (len(args) when there is
+    none): the first non-option token after the value options the deep check knows."""
+    idx = 0
+    skip = False
+    for i, arg in enumerate(args):
+        if skip:
+            skip = False
+            continue
+        if arg in _XARGS_VALUE_OPTS:
+            skip = True
+            continue
+        if arg.startswith("-"):
+            continue
+        idx = i
+        break
+    else:
+        idx = len(args)
+    return idx
+
+
 def _xargs_deep_command(args: list[str]) -> tuple[str | None, str | None]:
     """(command name, inline script) `xargs`/`parallel` runs when that command is itself a wrapper
     (`env`, `sudo`, `<shell> -c`, `busybox <applet>`), by unwrapping it with `_unwrap_command`.
@@ -910,6 +931,34 @@ def _archive_destination(cmd: str, rest: list[str]) -> str | None:
     return None
 
 
+def _tar_member_denial(cmd: str, what: str) -> str | None:
+    return _with_next(
+        f"Blocked `{cmd}` extraction with {what} while an LCB scope is active: members can resolve "
+        "outside the extraction directory, so the guard cannot see whether they write .lcb/ or "
+        "<git-dir>/lcb/",
+        _NEXT_STATE_SHELL,
+    )
+
+
+def _tar_options_env_denial(cmd: str, env_prefix_tokens: list[str]) -> str | None:
+    """`TAR_OPTIONS` in the command's environment prefix carries options the argv does not show
+    (`-P`, `--absolute-names`, `--transform`, `--xform`, `-s`). Under a policy or an active scope the
+    extraction is refused when the variable is set and cannot be read exactly, or when it carries one
+    of those options."""
+    for tok in env_prefix_tokens:
+        if not tok.startswith("TAR_OPTIONS="):
+            continue
+        val = tok.split("=", 1)[1]
+        if any(
+            flag in val
+            for flag in ("-P", "--absolute-names", "--absolute-n", "--transform", "--tr", "--xform", "-s")
+        ):
+            return _tar_member_denial(cmd, "options from TAR_OPTIONS in the environment")
+        if any(ch in val for ch in "$`~"):
+            return _tar_member_denial(cmd, "unreadable TAR_OPTIONS in the environment")
+    return None
+
+
 def _archive_absolute_member_denial(cmd: str, rest: list[str]) -> str | None:
     """Deny an archive extraction whose member names the extraction directory does not bound.
 
@@ -922,32 +971,37 @@ def _archive_absolute_member_denial(cmd: str, rest: list[str]) -> str | None:
     """
     if cmd in ("tar", "bsdtar", "gtar"):
         first = rest[0] if rest else ""
-        extracting = any(a in ("--extract", "--get") or (a.startswith("-") and not a.startswith("--") and "x" in a)
-                         for a in rest) or (bool(first) and not first.startswith("-") and "x" in first)  # fmt: skip
+        def _is_extract_flag(a: str) -> bool:
+            if a in ("--extract", "--get"):
+                return True
+            if a.startswith("--"):
+                head = a.split("=", 1)[0]
+                return head != "--" and ("--extract".startswith(head) or "--get".startswith(head))
+            return a.startswith("-") and "x" in a[1:]
+
+        extracting = any(_is_extract_flag(a) for a in rest) or (
+            bool(first) and not first.startswith("-") and "x" in first
+        )  # fmt: skip
         if not extracting:
             return None
         for arg in rest:
-            if arg == "--absolute-names" or arg.startswith("--transform") or arg.startswith("--xform"):
-                return _with_next(
-                    f"Blocked `{cmd}` extraction with absolute or rewritten member names while an LCB scope "
-                    "is active: members can resolve outside the extraction directory, so the guard cannot "
-                    "see whether they write .lcb/ or <git-dir>/lcb/",
-                    _NEXT_STATE_SHELL,
-                )
-            if arg.startswith("-") and not arg.startswith("--") and "P" in arg[1:]:
-                return _with_next(
-                    f"Blocked `{cmd} -P` extraction while an LCB scope is active: absolute member names can "
-                    "resolve outside the extraction directory, so the guard cannot see whether they write "
-                    ".lcb/ or <git-dir>/lcb/",
-                    _NEXT_STATE_SHELL,
-                )
-            if cmd == "bsdtar" and arg.startswith("-s") and not arg.startswith("--"):
-                return _with_next(
-                    "Blocked `bsdtar -s` extraction while an LCB scope is active: rewritten member names can "
-                    "resolve outside the extraction directory, so the guard cannot see whether they write "
-                    ".lcb/ or <git-dir>/lcb/",
-                    _NEXT_STATE_SHELL,
-                )
+            if arg.startswith("--"):
+                head = arg.split("=", 1)[0]
+                if head != "--" and any(
+                    long_opt.startswith(head) for long_opt in ("--absolute-names", "--transform", "--xform")
+                ):  # fmt: skip
+                    return _tar_member_denial(cmd, "absolute or rewritten member names")
+            elif arg.startswith("-"):
+                body = arg[1:]
+                if "P" in body:
+                    return _tar_member_denial(cmd, "absolute member names (-P)")
+                if "s" in body:
+                    # bsdtar's `-s` rewrites member names; plain GNU tar has no `-s`, so denying it
+                    # there too only refuses a spelling GNU tar rejects anyway.
+                    return _tar_member_denial(cmd, "rewritten member names (-s)")
+            elif arg == first and "P" in arg:
+                # old-style bundled letters (`tar xPf a.tar`): the first word carries the mode.
+                return _tar_member_denial(cmd, "absolute member names (P)")
         return None
     if cmd == "cpio":
         extracting = any(a in ("-i", "--extract") or (a.startswith("-") and not a.startswith("--") and "i" in a)
@@ -970,12 +1024,29 @@ def _git_config_include_denial(verb: str | None, operands: list[str]) -> str | N
     differently dashed spelling stays benign."""
     if verb in _GIT_CONFIG_READ_VERBS:
         return None
-    if verb in ("edit", "--edit"):
+    if verb in ("edit", "--edit", "-e") or (verb is None and not operands):
+        # `git config -e`: the parser leaves the unknown short option out, so a verbless config with
+        # no operands is the edit form (every other verbless spelling has a key operand).
         return _with_next(
-            "Blocked git config --edit while an LCB scope is active: the editor can set any key, "
+            "Blocked git config --edit/-e while an LCB scope is active: the editor can set any key, "
             "core.bare/core.worktree included",
             "ask a human.",
         )
+    section_verbs = ("rename-section", "--rename-section", "copy-section", "--copy-section")
+    if verb in section_verbs or (verb is None and operands and operands[0] in section_verbs):
+        # either operand can be the include/includeIf section that carries the path key
+        for operand in operands[:3]:
+            key = operand.split("=", 1)[0].strip().lower()
+            if key in section_verbs:
+                continue
+            if key == "include" or key == "include.path" or key.startswith("includeif."):
+                return _with_next(
+                    "Blocked git config rename/copy of the include/includeIf section while an LCB scope is "
+                    "active: the moved section can set core.bare/core.worktree and change where the guard "
+                    "finds the repository",
+                    "ask a human.",
+                )
+        return None
     if operands:
         key = operands[0].split("=", 1)[0].strip().lower()
         if key == "include.path" or key.startswith("includeif."):
@@ -1028,7 +1099,12 @@ def _git_state_denial(sub: str | None, sub_args: list[str]) -> str | None:
 
 
 def _lcb_state_segment_denial(
-    root: Path, seg_cwd: Path, tokens: list[str], sub: str | None, sub_args: list[str]
+    root: Path,
+    seg_cwd: Path,
+    tokens: list[str],
+    sub: str | None,
+    sub_args: list[str],
+    env_prefix_tokens: list[str] | None = None,
 ) -> str | None:
     """Deny one shell segment that would remove, move or replace LCB state (only called under a scope)."""
     if not tokens:
@@ -1059,6 +1135,8 @@ def _lcb_state_segment_denial(
             return denial
     elif cmd in _ARCHIVE_EXTRACTORS:
         absolute_denial = _archive_absolute_member_denial(cmd, rest)
+        if absolute_denial is None:
+            absolute_denial = _tar_options_env_denial(cmd, env_prefix_tokens)
         if absolute_denial is not None:
             return absolute_denial
         dest = _archive_destination(cmd, rest)
@@ -1084,6 +1162,17 @@ def _lcb_state_segment_denial(
                 except (OSError, RuntimeError):
                     pass
     if cmd in ("xargs", "parallel"):
+        # An option the deep check does not know could hide the command that runs on the stdin
+        # paths (GNU long abbreviations, `-j`, `--max-procs`): refuse it under the active scope.
+        if any(
+            a.startswith("-") and a not in _XARGS_VALUE_OPTS and a != "--"
+            for a in rest[: _xargs_command_word_index(rest)]
+        ):
+            return _with_next(
+                f"Blocked `{cmd}` with an option the guard does not know while an LCB scope is active: it "
+                "cannot see the command that runs on the paths from stdin",
+                "run the command on literal paths, whose targets the guard can check.",
+            )
         # A wrapper under xargs hides the command that runs on the stdin paths (`xargs env rm -rf`,
         # `xargs sh -c '...'`): look through it and refuse what the guard cannot see.
         deep_name, deep_script = _xargs_deep_command(rest)
@@ -1196,17 +1285,23 @@ def _locked_traversal_denial(
 
 
 def _files_under(directory: Path, limit: int = _MAX_GLOB_EXPANSION) -> list[str] | None:
-    """Every regular file under `directory` (tracked or not), as absolute paths the caller passes to
-    the write check; None past `limit` files, so the caller refuses instead of checking a partial
-    view. Symlinked directories are not followed: `find` without `-L` deletes the link, not the tree
-    it points at (and `-L` is denied earlier by the state lane)."""
+    """Every file, symlink and directory under `directory` (tracked or not) — an empty
+    subdirectory or a symlink is deleted by the traversal just like a file — as absolute paths the
+    caller passes to the write check; None past `limit` entries, so the caller refuses instead of
+    checking a partial view. Symlinked directories are not followed: `find` without `-L` deletes the
+    link, not the tree it points at (and `-L` is denied earlier by the state lane)."""
     out: list[str] = []
-    for cur, _dirs, files in os.walk(directory):
+    for cur, dirs, files in os.walk(directory):
         for name in files:
             out.append(str(Path(cur) / name))
-            if len(out) > limit:
-                return None
+        for name in dirs:
+            out.append(str(Path(cur) / name))
+        if len(out) > limit:
+            return None
     return out
+
+
+_MAX_NEW_CHECK_WORK = 4096
 
 
 def _find_start_point_write_denial(
@@ -1217,6 +1312,7 @@ def _find_start_point_write_denial(
     rest: list[str],
     prospective_nontest: set[str],
     check_write: WriteCheck,
+    work_budget: list[int] | None = None,
 ) -> str | None:
     """Destructive `find` start points go through the caller's write check, like `rm` operands.
 
@@ -1231,6 +1327,8 @@ def _find_start_point_write_denial(
     directory expansion — never the directory name alone, which `allowed_paths` patterns like `src/**`
     do not match.
     """
+    if work_budget is None:
+        work_budget = [_MAX_NEW_CHECK_WORK]
     for operand in _find_start_points(rest):
         if any(ch in operand for ch in _DYNAMIC_PATH_CHARS):
             return _with_next(
@@ -1264,6 +1362,19 @@ def _find_start_point_write_denial(
                 )
                 if denial is not None:
                     return denial
+                # count a non-test target exactly as the literal-target loop counts one, so a
+                # covered `find src -name '*.pyc' -delete` is not denied by max_nontest_files when
+                # the equivalent literal targets are not; only test files are exempt, as on main.
+                rel_t, _err_t = _resolve_hook_target_rel(root, seg_cwd, target)
+                if rel_t is not None and not is_test_path(rel_t):
+                    prospective_nontest.add(rel_t)
+                work_budget[0] -= 1
+                if work_budget[0] < 0:
+                    return _with_next(
+                        "Blocked destructive `find` traversal over too many files: the guard cannot check "
+                        "them all",
+                        "run it on fewer, literal paths below the repository root.",
+                    )
     return None
 
 
@@ -1287,32 +1398,91 @@ _PREFIX_CMDS: dict[str, frozenset[str]] = {
 }
 
 
-_WRAPPER_CHDIR_OPTS: dict[str, tuple[str, ...]] = {"env": ("-C", "--chdir"), "sudo": ("-D",)}
+_SPLIT_STRING_CHDIR = "<lcb-env-split-string>"
+
+_WRAPPER_CHDIR_OPTS: dict[str, tuple[str, ...]] = {"env": ("-C", "--chdir"), "sudo": ("-D", "--chdir")}
+
+# Options of the chdir wrappers that take a value and never change the directory themselves.
+_WRAPPER_VALUE_OPTS: dict[str, frozenset[str]] = {
+    "env": frozenset({"-u", "-S", "--unset", "--split-string"}),
+    "sudo": frozenset(
+        {"-u", "-g", "-h", "-p", "-C", "-D", "-r", "-t", "-T", "-R", "--user", "--group", "--host", "--prompt",
+         "--close-from", "--chdir", "--role", "--type", "--other-user", "--timeout"}
+    ),
+}
 
 
 def _wrapper_chdir(tokens: list[str]) -> str | None:
-    """Directory a wrapper prefix changes for the command it runs: `env -C <dir>`, `env --chdir <dir>`
-    or `--chdir=<dir>`, `sudo -D <dir>`. None when the wrapper keeps the current directory."""
+    """Directory a wrapper prefix changes for the command it runs: `env -C <dir>` (also attached
+    `-C<dir>` and inside a cluster `-iC <dir>`), `env --chdir <dir>`/`--chdir=<dir>` (and unambiguous
+    GNU abbreviations like `--chd=`), `sudo -D <dir>`/`--chdir <dir>`/`--chdir=<dir>`. The sentinel
+    `_SPLIT_STRING_CHDIR` for `env -S "cmd"`: the string is split into words that can carry their own
+    `-C`, so the caller re-parses it. None when the wrapper keeps the current directory."""
     if not tokens:
         return None
     name = Path(tokens[0]).name
     opts = _WRAPPER_CHDIR_OPTS.get(name)
     if opts is None:
         return None
+    value_opts = _WRAPPER_VALUE_OPTS.get(name, frozenset())
     rest = tokens[1:]
+    skip_next = False
     for idx, arg in enumerate(rest):
+        if skip_next:
+            skip_next = False
+            continue
         if arg == "--":
             return None
         if arg in opts:
             return rest[idx + 1] if idx + 1 < len(rest) else ""
-        if arg.startswith("--chdir="):
-            return arg.split("=", 1)[1]
-        if arg.startswith("-"):
+        if arg.startswith("--"):
+            head = arg.split("=", 1)[0]
+            if "--chdir".startswith(head) and head != "--":
+                if "=" in arg:
+                    return arg.split("=", 1)[1]
+                return rest[idx + 1] if idx + 1 < len(rest) else ""
+            if name == "env" and ("--split-string".startswith(head) or head == "--split-string"):
+                return _SPLIT_STRING_CHDIR
+            continue
+        if arg.startswith("-") and len(arg) > 1:
+            body = arg[1:]
+            if body[0] == "S" and name == "env":
+                # `-S<words>` (attached) or `-S <words>`: the split string re-parsed by the caller
+                return _SPLIT_STRING_CHDIR if len(body) == 1 else _SPLIT_STRING_CHDIR
+            if arg in value_opts:
+                skip_next = True
+                continue
+            if any(arg.startswith(o) for o in value_opts):
+                continue  # an attached value (`-uROOT`): not a chdir, keep scanning
+            chdir_letters = "C" if name == "env" else "D"
+            pos = next((i for i, ch in enumerate(body) if ch in chdir_letters), None)
+            if pos is not None:
+                # `-C<dir>` attached, or a cluster like `-iC <dir>`: the rest of the cluster is the
+                # directory when non-empty, else the next word.
+                if body[pos + 1 :]:
+                    return body[pos + 1 :]
+                return rest[idx + 1] if idx + 1 < len(rest) else ""
             continue
         if name == "env" and "=" in arg and arg.split("=", 1)[0].isidentifier():
             continue  # a variable assignment before the command
         return None  # the inner command: the wrapper's options are done
     return None
+
+
+def _env_split_string(tokens: list[str]) -> str:
+    """The string `env -S <words>` carries ("" when there is none): shlex-splits like env does for
+    the single-quoted form the hook sees, joined back as one command line."""
+    rest = tokens[1:]
+    for idx, arg in enumerate(rest):
+        if arg in ("-S", "--split-string") and idx + 1 < len(rest):
+            return rest[idx + 1]
+        if arg.startswith("-S") and len(arg) > 2 and not arg.startswith("--"):
+            return arg[2:]
+        if arg.startswith("--split-string="):
+            return arg.split("=", 1)[1]
+        if not arg.startswith("-"):
+            break
+    return ""
 
 
 def _wrapper_chdir_cwds(base_cwd: Path, chdir: str) -> list[Path] | None:
@@ -1337,6 +1507,27 @@ def _wrapper_chdir_cwds(base_cwd: Path, chdir: str) -> list[Path] | None:
     return out
 
 
+_SHELL_OPTION_UNEVALUABLE = ["<lcb-shell-option-unevaluable>"]
+
+
+def _shell_option_unevaluable() -> tuple[list[str] | None, str | None]:
+    """The argv sentinel for a shell word list whose script the guard cannot locate exactly (an
+    option cluster carrying `o`/`O`). The caller's `_shell_option_unevaluable_denial` turns it into
+    a denial under a policy or an active scope; without either, the line keeps the no-scope allow."""
+    return _SHELL_OPTION_UNEVALUABLE, None
+
+
+def _shell_option_unevaluable_denial(cmd: str) -> str | None:
+    """Deny a shell invocation whose option cluster carries an option that takes a value (`-euo
+    pipefail`): the script's position cannot be located exactly, so under a policy or an active
+    scope the line is refused rather than guessed at."""
+    return _with_next(
+        f"Blocked `{cmd}` with a shell option cluster the guard cannot read exactly (an option that "
+        "takes a value): it cannot see the script the shell runs",
+        "spell the options separately (`-o pipefail`), or run the script from a file the guard can read.",
+    )
+
+
 def _unwrap_command(tokens: list[str]) -> tuple[list[str] | None, str | None]:
     """(inner argv, inner script) of a wrapper: `env/nice/timeout/sudo/... cmd`, `bash -c '<script>'`
     (shell options with a value, `-o pipefail`/`-O extglob`/`+o posix`, are skipped), `busybox <applet>`
@@ -1349,14 +1540,20 @@ def _unwrap_command(tokens: list[str]) -> tuple[list[str] | None, str | None]:
     if name == "eval":
         return None, " ".join(rest)
     if name in _SHELLS:
-        if name == "busybox":
-            if not rest:
-                return None, None
-            if rest[0] in _SHELLS:
+        if name == "busybox" and rest and not rest[0].startswith("-"):
+            # `busybox <applet> ...` (a repeated `busybox busybox` is peeled first): the applet's
+            # own argv. A leading option (`busybox -c '...'`, `-xc ...`) keeps the shell loop below,
+            # exactly as before this wave: busybox has no option-with-value spellings before the
+            # applet, so the loop's `-c` case reads the script.
+            while len(rest) > 1 and rest[0] == "busybox" and not rest[1].startswith("-"):
+                rest = rest[1:]
+            if rest[0] in _SHELLS or rest[0] in ("ash", "hush"):
                 rest = rest[1:]
             else:
-                return (rest, None)  # `busybox <applet> ...`: the applet's own argv
+                return (rest, None)
         skip_value = False
+        seen_c = False
+        script: str | None = None
         for idx, arg in enumerate(rest):
             if skip_value:
                 skip_value = False
@@ -1365,11 +1562,33 @@ def _unwrap_command(tokens: list[str]) -> tuple[list[str] | None, str | None]:
                 if idx + 1 < len(rest) and not rest[idx + 1].startswith("-"):
                     skip_value = True  # the option's value is not a script file
                 continue
-            if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]:
-                return None, rest[idx + 1] if idx + 1 < len(rest) else ""
+            if arg.startswith("-") and not arg.startswith("--"):
+                body = arg[1:]
+                if "c" in body:
+                    # keep scanning: a later option can still carry `o`/`O` (unevaluable) or another
+                    # `c`. The script is the first non-option word after the options and their
+                    # values (verified: `bash -c -o pipefail 'echo $0 $1' sh AA` runs the script
+                    # with sh/AA as name/arg), so an option right after `-c` is not captured here
+                    # but resolved at the first later non-option word.
+                    if not seen_c and (idx + 1 >= len(rest) or not rest[idx + 1].startswith("-")):
+                        script = rest[idx + 1] if idx + 1 < len(rest) else ""
+                    seen_c = True
+                elif "o" in body or "O" in body:
+                    # a cluster carrying an option that takes a value (`bash -euo pipefail -c ...`):
+                    # the next word is that value, and the script cannot be located exactly.
+                    return _shell_option_unevaluable()
+                continue
+            if arg.startswith("--"):
+                continue
             if not arg.startswith("-") and not arg.startswith("+"):
+                if seen_c and script is not None:
+                    return None, script
+                if seen_c:
+                    # `-c` before the options (`bash -c -o pipefail '...'`): bash's script is the
+                    # first non-option word after the options and their values.
+                    return None, arg
                 break  # a script file: its contents are not visible
-        return None, None
+        return None, script
     value_opts = _PREFIX_CMDS.get(name)
     if value_opts is None:
         return None, None
@@ -1382,6 +1601,20 @@ def _unwrap_command(tokens: list[str]) -> tuple[list[str] | None, str | None]:
             return None, " ".join([arg.split("=", 1)[1], *rest[idx + 1 :]])
         if arg in value_opts:
             idx += 2
+            continue
+        if name == "env" and arg.startswith("-") and not arg.startswith("--") and "C" in arg[1:]:
+            # a short cluster carrying `C` (env's chdir): the value is attached when `C` is not
+            # the last letter (`-Cdir`, `-iCdir`) and the next word otherwise (`-iC dir`); the
+            # command starts after it (the chdir recursion checks the inner line from that dir)
+            attached = arg[-1] != "C"
+            idx += 1 if attached else 2
+            continue
+        if name in ("env", "sudo") and arg.startswith("--") and (
+            "--chdir".startswith(arg.split("=", 1)[0]) or arg.split("=", 1)[0] == "--chdir"
+        ) and arg.split("=", 1)[0] != "--":
+            # the long chdir option: attached `--chdir=dir` or detached `--chdir dir` (env and sudo);
+            # the command starts after the directory (checked from it by the chdir recursion)
+            idx += 1 if "=" in arg else 2
             continue
         if arg.startswith("-") or (name == "env" and "=" in arg and arg.split("=", 1)[0].isidentifier()):
             idx += 1
@@ -1453,6 +1686,7 @@ def _check_run_command(
             "Blocked oversized command: the guard cannot see all its targets",
             "run it on fewer, literal paths below the repository root.",
         )
+    _work_budget = [_MAX_NEW_CHECK_WORK]
     for seg in segments:
         try:
             raw_tokens = shlex.split(seg)
@@ -1473,7 +1707,10 @@ def _check_run_command(
 
         # A wrapper runs another command: check that command (or script) as its own command line.
         inner_argv, inner_script = _unwrap_command(tokens)
-        if inner_script is not None or inner_argv is not None:
+        if inner_argv == _SHELL_OPTION_UNEVALUABLE:
+            if scope is not None or policy is not None:
+                return _shell_option_unevaluable_denial(cmd)
+        elif inner_script is not None or inner_argv is not None:
             inner_line = inner_script if inner_script is not None else shlex.join(inner_argv or [])
             if _depth >= 4:
                 return _with_next("Blocked deeply nested wrapper commands", "run the inner command directly.")
@@ -1486,7 +1723,17 @@ def _check_run_command(
             # command checked from that directory, in addition to the outer-cwd check above, so a
             # relative operand of the inner command cannot hide behind the changed directory.
             chdir = _wrapper_chdir(tokens)
-            if chdir is not None:
+            if chdir == _SPLIT_STRING_CHDIR:
+                # `env -S "cmd"`: the split string is a command line of its own (it can carry `-C`),
+                # so it is checked as one, in addition to the whole-line view above.
+                if scope is not None or policy is not None:
+                    split_denial = _check_run_command(
+                        root, cur_cwd, scope, _env_split_string(tokens), existing_nontest, policy,
+                        check_write=check_write, _depth=_depth + 1,
+                    )
+                    if split_denial is not None:
+                        return split_denial
+            elif chdir is not None:
                 chdir_cwds = _wrapper_chdir_cwds(cur_cwd, chdir)
                 if chdir_cwds is None:
                     if scope is not None or policy is not None:
@@ -1497,6 +1744,13 @@ def _check_run_command(
                         )
                 else:
                     for inner_cwd in chdir_cwds:
+                        _work_budget[0] -= 1
+                        if _work_budget[0] < 0:
+                            return _with_next(
+                                "Blocked wrapper chdir fan-out over too many directories: the guard cannot "
+                                "check them all",
+                                "use a literal directory below the repository root.",
+                            )
                         chdir_denial = _check_run_command(
                             root, inner_cwd, scope, inner_line, existing_nontest, policy,
                             check_write=check_write, _depth=_depth + 1,
@@ -1584,7 +1838,9 @@ def _check_run_command(
                     return _with_next("Blocked git am while LCB scope lock is active", _NEXT_EDIT_TOOLS)
         if scope is not None:
             git_sub, git_args = (_parse_git_invocation(tokens)[2:] if cmd == "git" else (None, []))
-            state_denial = _lcb_state_segment_denial(root, seg_cwd, tokens, git_sub, git_args)
+            state_denial = _lcb_state_segment_denial(
+                root, seg_cwd, tokens, git_sub, git_args, raw_tokens[: len(raw_tokens) - len(tokens)]
+            )
             if state_denial is not None:
                 return state_denial
             traversal_denial = _locked_traversal_denial(root, scope, seg_cwd, tokens)
@@ -1592,7 +1848,7 @@ def _check_run_command(
                 return traversal_denial
             if cmd == "find" and _find_is_destructive(rest):
                 find_write_denial = _find_start_point_write_denial(
-                    root, seg_cwd, scope, policy, rest, prospective_nontest, check_write
+                    root, seg_cwd, scope, policy, rest, prospective_nontest, check_write, _work_budget
                 )
                 if find_write_denial is not None:
                     return find_write_denial
