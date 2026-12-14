@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import contextlib
 import dataclasses
 import io
 import json
@@ -40,10 +41,14 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 from typing import Any
 
 from .git_ops import (
@@ -353,7 +358,10 @@ def _base_tree(root: Path, base_sha: str, cand: dict[str, str], keep: list[str],
 
 
 def _remove_tree(path: Path) -> None:
-    """Remove `path`, first making every directory a run left unreadable or unwritable usable again."""
+    """Remove `path`, first making every directory a run left unreadable or unwritable usable again.
+
+    Removal is attempted as hard as it can be (a second pass once every directory is usable again); what is
+    left behind is the caller's to refuse on (`_run` checks `lexists`), never a silent success."""
     if not os.path.lexists(path):
         return
     try:
@@ -369,7 +377,10 @@ def _remove_tree(path: Path) -> None:
                     os.chmod(sub, 0o700)
             except OSError:
                 pass
-    shutil.rmtree(path, ignore_errors=True)
+    try:
+        shutil.rmtree(path)
+    except OSError:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def _materialise(root: Path, tree: str, tmp: Path) -> tuple[Path, Path]:
@@ -754,6 +765,72 @@ def _unittest_stream_stats(stream: Any) -> _UnittestStreamStats:
     return stats
 
 
+@contextlib.contextmanager
+def _runner_signals(pgid: list[int], pending: list[int],
+                    reaped: list[bool]) -> Iterator[Callable[[], None]]:
+    """While a runner is running, forward SIGTERM/SIGHUP to its process group.
+
+    The runner leads its own session (debt-w6), so a supervisor that signals lcb's process group (GNU
+    timeout, driver_adapters' worker kills, a closing terminal's SIGHUP) no longer reaches it: these
+    handlers kill the runner's group and then re-raise the signal under its previous disposition, so lcb
+    still ends with the conventional status instead of leaving the runner behind. SIGINT already raises
+    KeyboardInterrupt, whose unwind runs the group kill in `_run_in`'s finally. Three windows:
+    before the pgid is known (after the fork, before the append) the signal is only recorded in `pending`
+    and delivered right after the append by the yielded `drain`; while the runner runs it is delivered at
+    once; once the leader is being reaped (`reaped`, the pgid cleared because it can be recycled) it is
+    re-raised without killing anything, as on main. Main thread only (signal handlers cannot be installed
+    elsewhere); a SIGKILL of lcb itself still leaves the group running (FOLLOWUPS)."""
+    def reraise(signum: int) -> None:
+        signal.signal(signum, previous.get(signum, signal.SIG_DFL))
+        os.kill(os.getpid(), signum)  # re-raise under the previous disposition (default: conventional status)
+
+    def deliver(signum: int) -> None:
+        _kill_runner_group(pgid[0])
+        reraise(signum)
+
+    def forward(signum: int, _frame: Any) -> None:
+        if pgid:
+            deliver(signum)
+        elif reaped:
+            reraise(signum)  # the group is gone and the pgid can be recycled: kill nothing, just re-raise
+        else:
+            pending.append(signum)  # too early: the runner exists but its group is not known yet; drain
+            # delivers it right after the append, so it is never lost and never kills a stranger
+
+    def drain() -> None:
+        while pending:
+            deliver(pending.pop(0))
+
+    previous: dict[int, Any] = {}
+    try:
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            try:
+                handler = signal.getsignal(sig)  # read the disposition BEFORE installing forward, so a
+            except (ValueError, OSError):  # signal in the gap cannot be recorded as pending and later
+                continue  # re-raised with SIG_DFL under an ignored disposition (nohup)
+            if handler == signal.SIG_IGN:  # an ignored signal (e.g. under nohup) must stay ignored: the
+                continue  # runner inherits "ignore" from lcb, as it would on main
+            try:
+                signal.signal(sig, forward)
+            except (ValueError, OSError):
+                continue  # not the main thread (or unsupported here): leave the disposition alone
+            previous[sig] = handler  # recorded before forward is installed: reraise never sees SIG_DFL
+        yield drain
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        while pending:  # a signal recorded before the append, with no drain ever running (e.g. Popen
+            os.kill(os.getpid(), pending.pop(0))  # raised): re-deliver it now, under the restored handler
+
+
+def _kill_runner_group(pgid: int) -> None:
+    """Kill the runner's process group; a group that is already gone is fine."""
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path,
             shadowed: set[str]) -> dict[str, Any]:
     from .ci_guard import _pycache_argv
@@ -791,8 +868,33 @@ def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path
         # last _OUTPUT_TAIL characters of stdout-then-stderr: each stream's tail is a true suffix, so their
         # concatenation cut to _OUTPUT_TAIL is the same tail a full capture would have produced.
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-            proc = subprocess.run(_pycache_argv(argv, str(rundir / "pycache")), cwd=str(cwd), env=env,
-                                  stdout=out, stderr=err, check=False)
+            # The runner leads its own session, so its whole process group (a worker or a child a test left
+            # behind) can be killed once it has returned; a worker that calls setsid itself escapes this
+            # (FOLLOWUPS, the accepted line-268 limit). While it runs, a supervisor's SIGTERM/SIGHUP is
+            # forwarded to its group (`_runner_signals`); the leader is reaped by `wait()` only after the
+            # group kill (see the waitid note below).
+            runner_pgid: list[int] = []  # the running runner's group, once its leader exists
+            pending: list[int] = []  # SIGTERM/SIGHUP that arrived before the pgid was known
+            reaped: list[bool] = []  # the leader is being reaped: its pgid may be recycled
+            with _runner_signals(runner_pgid, pending, reaped) as drain:
+                leader = subprocess.Popen(_pycache_argv(argv, str(rundir / "pycache")), cwd=str(cwd), env=env,
+                                          stdout=out, stderr=err, start_new_session=True)
+                runner_pgid.append(leader.pid)
+                drain()  # a signal from the fork window is delivered now that the group is known
+                try:
+                    # Reap the leader only after the group kill: `waitid(WNOWAIT)` reports its exit without
+                    # reaping it, so while it is waited on its pid (the group's pgid) cannot be recycled and
+                    # `killpg` never hits a stranger (the same rule as verify_budget's bounded runs).
+                    os.waitid(os.P_PID, leader.pid, os.WEXITED | os.WNOWAIT)
+                finally:
+                    try:
+                        os.killpg(leader.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    reaped.append(True)  # first: a signal between the two lines must find the reaped
+                    runner_pgid.clear()  # window, not the pending one (it would never be drained); until
+                    returncode = leader.wait()  # wait() runs the pid is not reaped, so a killpg was safe
+                proc = SimpleNamespace(returncode=returncode)
             if pytest:
                 out.seek(0)
                 err.seek(0)
@@ -1019,6 +1121,10 @@ def handle(args: argparse.Namespace) -> int:
             receipt.update(candidate=cand, base=base, reason=cand_reason or base_reason)
     finally:
         _remove_tree(tmp)
+        if os.path.lexists(tmp) and not sys.exc_info()[0]:  # no receipt may claim a proof while lcb's own
+            # temp tree survives; but an error already in flight keeps the lead (it is never masked)
+            raise LcbError(f"prove-test could not remove its temporary directory {tmp}", EXIT_MISSING_BINARY,
+                           code="prove_snapshot_failed", details={"path": str(tmp)})
     if receipt["reason"] is None:
         receipt["verdict"] = "PROVEN"
     receipt["finished_at"] = _now()
