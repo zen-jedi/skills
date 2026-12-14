@@ -939,29 +939,36 @@ def _sleeper_marker(tmp_path: Path) -> str:
     return f"lcb-sleeper-{uuid.uuid4().hex}"
 
 
-def _sleepers(marker: str) -> list[str]:
-    """The `args` of every process carrying the marker (matched in args, never in the pid column)."""
-    listed = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True).stdout
-    return [line.split(None, 1)[1] for line in listed.splitlines()
-            if len(line.split(None, 1)) == 2 and marker in line.split(None, 1)[1]]
-
-
-def _sleeper_pids(marker: str) -> list[int]:
-    """The pids of every process carrying the marker (read from the pid column, not guessed from args)."""
-    listed = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True).stdout
-    pids: list[int] = []
+def _marked_processes(marker: str) -> list[tuple[int, int, str]]:
+    """Every process carrying the marker, as (pid, pgid, args): matched in args, never in the pid or
+    pgid column, so a sibling test's sleepers (unique markers) never match."""
+    listed = subprocess.run(["ps", "-eo", "pid=,pgid=,args="], capture_output=True, text=True).stdout
+    found: list[tuple[int, int, str]] = []
     for line in listed.splitlines():
-        parts = line.split(None, 1)
-        if len(parts) == 2 and marker in parts[1] and parts[0].isdigit():
-            pids.append(int(parts[0]))
-    return pids
+        parts = line.split(None, 2)
+        if len(parts) == 3 and marker in parts[2] and parts[0].isdigit() and parts[1].isdigit():
+            found.append((int(parts[0]), int(parts[1]), parts[2]))
+    return found
+
+
+def _sleepers(marker: str) -> list[str]:
+    """The `args` of every process carrying the marker."""
+    return [args for _pid, _pgid, args in _marked_processes(marker)]
+
+
+def _sleeper_groups(marker: str) -> list[int]:
+    """The process groups of every process carrying the marker: the sleeper runs in the runner's group,
+    so its pgid is the runner's too."""
+    return sorted({pgid for _pid, pgid, _args in _marked_processes(marker)})
 
 
 def _kill_sleepers(marker: str) -> None:
-    """Kill every process carrying the marker (a failed test must not leave a 300 s sleeper behind)."""
-    for pid in _sleeper_pids(marker):
+    """Kill the process group of every marked sleeper (a failed test must not leave a 300 s sleeper —
+    or the runner leading its group — behind). Only groups found through this test's own marker are
+    signalled, so no foreign process group is ever touched."""
+    for pgid in _sleeper_groups(marker):
         try:
-            os.kill(pid, signal.SIGKILL)
+            os.killpg(pgid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
 
@@ -1082,7 +1089,8 @@ def test_a_supervisor_sigterm_kills_the_running_runner_group(tmp_path: Path) -> 
                            "    assert add(1, 2) == 3\n"
                            f"    subprocess.Popen([sys.executable, '-c', \"import time; time.sleep(300); "
                            f"print('{marker}')\"] )\n"
-                           f"    time.sleep(300)  # {marker}\n")
+                           f"    time.sleep(300)  # {marker} (keeps the runner in the run; the\n"
+                           "                          # spawned sleeper above carries the marker into ps)\n")
         tmpdir = tmp_path / "tmpdir"
         tmpdir.mkdir(exist_ok=True)
         args = ["--repo", str(repo), "prove-test", "--test", TEST, "--", *PYTEST, TEST]
@@ -1378,12 +1386,10 @@ def test_a_signal_between_the_clear_and_the_reaped_flag_is_not_lost(
     pgid = Pgids([424242])
     pending: list[int] = []
     reaped: list[bool] = []
-    real_killpg = os.killpg
     killed: list[int] = []
 
-    def killpg_recording(pgid_: int, sig: int) -> None:
+    def killpg_recording(pgid_: int, sig: int) -> None:  # record only: 424242 is not ours to signal
         killed.append(pgid_)
-        real_killpg(pgid_, sig)
 
     monkeypatch.setattr(prove_test.os, "killpg", killpg_recording)
     try:
