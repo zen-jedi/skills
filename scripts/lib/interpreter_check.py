@@ -51,9 +51,9 @@ def _inside_unresolved(repo_root: Path, path: str | Path) -> bool:
 
 def _pth_targets(site_dir: Path) -> list[Path]:
     """Each path a `.pth` file in `site_dir` adds, read as `site.addpackage` reads it."""
-    targets: list[Path] = []
     if not site_dir.is_dir():
-        return targets
+        return []
+    targets: list[Path] = []
     for pth in sorted(site_dir.glob("*.pth")):
         try:
             content = pth.read_bytes().decode("utf-8-sig", errors="replace")  # a BOM is dropped, as site does
@@ -72,12 +72,13 @@ def _check_probe(root: Path, python3: str) -> InterpreterInsideRepo | None:
         proc = subprocess.run([python3, "-S", "-c", _PROBE_CODE], capture_output=True, text=True,
                               timeout=_PROBE_TIMEOUT, cwd="/")
     except (OSError, subprocess.SubprocessError):
-        return InterpreterInsideRepo("probe_failed", python3, python3, str(root))
-    if proc.returncode != 0:
+        proc = None  # unreadable output fails closed below, like a non-zero exit
+    if proc is None or proc.returncode != 0:
         return InterpreterInsideRepo("probe_failed", python3, python3, str(root))
     try:
         prefix, exec_prefix, site_dirs, user_site = ast.literal_eval(proc.stdout.strip())
-        if not all(isinstance(v, str) for v in (prefix, exec_prefix, user_site, *site_dirs)):
+        if not isinstance(site_dirs, list) or not all(isinstance(v, str) for v in
+                                                      (prefix, exec_prefix, user_site, *site_dirs)):
             raise ValueError("unexpected probe literal")
     except (ValueError, SyntaxError, TypeError):
         return InterpreterInsideRepo("probe_failed", python3, python3, str(root))

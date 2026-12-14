@@ -287,10 +287,12 @@ def test_only_the_exec_prefix_inside_the_repo_refuses_as_prefix(tmp_path: Path) 
     assert out["details"]["python3"] == str(stub), out
 
 
-def test_a_probe_literal_with_wrong_types_fails_closed(tmp_path: Path) -> None:
-    """Anything but (str, str, list of str, str) is `probe_failed`, never an uncaught exception."""
+@pytest.mark.parametrize("literal", ["[1, None, 3, 4]", "['/p', '/p', '/x/site-packages', '/u']"])
+def test_a_probe_literal_with_wrong_types_fails_closed(tmp_path: Path, literal: str) -> None:
+    """Anything but (str, str, list of str, str) is `probe_failed`, never an uncaught exception; a `str`
+    (or a dict) in the site-packages slot is not a list of site dirs, so it is refused too."""
     repo = _repo(tmp_path)
-    _fake_interpreter(tmp_path / "outside-bin", "[1, None, 3, 4]")
+    _fake_interpreter(tmp_path / "outside-bin", literal)
     out = _refusal(
         repo, tmp_path / "clean-home", "probe_failed", PATH=_path_with(tmp_path / "outside-bin")
     )
