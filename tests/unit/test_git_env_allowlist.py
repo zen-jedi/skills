@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import os
 import subprocess
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -131,20 +130,18 @@ def test_git_index_file_passes_only_when_pre_commit_allows_it(
     assert "GIT_INDEX_FILE" not in seen[-1]
 
 
-def test_forget_git_dirs_clears_the_pre_commit_index_exception() -> None:
+def test_forget_git_dirs_clears_the_pre_commit_index_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # `scripts/lcb.py` calls `forget_git_dirs` at the start and in the `finally` of every `main()`;
     # the `pre-commit` exception must not survive into the next in-process invocation.
     allow_git_index_file(True)
     forget_git_dirs()
     seen: list[dict[str, str]] = []
-    monkeypatch = pytest.MonkeyPatch()
-    try:
-        _spy(monkeypatch, seen)
-        monkeypatch.setattr(os, "environ", {**os.environ, "GIT_INDEX_FILE": "/tmp/lcb-hook-index"})
-        run_git(_repo(Path(tempfile.mkdtemp(dir="/var/tmp"))), ["rev-parse", "HEAD"])
-        assert "GIT_INDEX_FILE" not in seen[-1]
-    finally:
-        monkeypatch.undo()
+    _spy(monkeypatch, seen)
+    monkeypatch.setattr(os, "environ", {**os.environ, "GIT_INDEX_FILE": "/tmp/lcb-hook-index"})
+    run_git(_repo(tmp_path), ["rev-parse", "HEAD"])
+    assert seen and "GIT_INDEX_FILE" not in seen[-1]
 
 
 def test_a_pre_commit_invocation_does_not_leak_the_index_file_into_the_next_one(
@@ -164,6 +161,7 @@ def test_a_pre_commit_invocation_does_not_leak_the_index_file_into_the_next_one(
     seen.clear()
     rc = lcb.main(["--repo", str(repo), "scope", "show"])
     assert rc in (0, 2, 3), rc
+    assert seen, "the second invocation must have started at least one git process"
     assert all("GIT_INDEX_FILE" not in env for env in seen), [e.get("GIT_INDEX_FILE") for e in seen]
 
 
