@@ -68,6 +68,11 @@ def validate_scope(scope: dict[str, Any]) -> dict[str, Any]:
         )
     if not isinstance(scope["allowed_paths"], list) or not isinstance(scope["locked_test_paths"], list):
         raise _invalid("allowed_paths and locked_test_paths must be lists")
+    literal_paths = scope.get("literal_paths")
+    if literal_paths is not None and (
+        not isinstance(literal_paths, list) or not all(isinstance(p, str) for p in literal_paths)
+    ):
+        raise _invalid("literal_paths must be a list of strings", field="literal_paths")
     for field in ("allowed_paths", "locked_test_paths"):
         for pattern in scope[field]:
             problem = _glob_syntax_problem(str(pattern))
@@ -86,6 +91,28 @@ def validate_scope(scope: dict[str, Any]) -> dict[str, Any]:
         lane = scope["lane"]
         raise _invalid(f"lane must be one of {list(SCOPE_LANES)}, not {lane!r}", field="lane", value=lane)
     return scope
+
+
+def allowed_by_scope(relpath: str, scope: dict[str, Any]) -> bool:
+    """True when an `allowed_paths` entry of `scope` admits `relpath` (P13.U9).
+
+    An entry also listed in `literal_paths` (a file path triage itself wrote into the scope) matches
+    only its own normalized text and paths below it, like any glob-free pattern, without consulting
+    `_glob_to_regex` or the legacy class translation. Every other entry matches through
+    `_matches_glob`, unchanged (P11.U2's literal-or-class reading for human-written globs).
+    """
+    from .triage import _matches_glob, _normalize_rel  # local import: triage imports this module
+
+    norm = _normalize_rel(relpath)
+    literal = scope.get("literal_paths") or []
+    for pat in scope["allowed_paths"]:
+        pat = str(pat)
+        if pat in literal:
+            if norm == pat or norm.startswith(f"{pat}/"):
+                return True
+        elif _matches_glob(relpath, pat):
+            return True
+    return False
 
 
 def _unwrap_shell_c(argv: list[str]) -> str | None:

@@ -118,6 +118,7 @@ from .sandbox import (
 )
 from .scope_rules import (
     _dropped_pytest_patterns,
+    allowed_by_scope,
     executed_test_files,
     oracle_problem,
     resolve_audit_base,
@@ -971,7 +972,6 @@ def _evaluate_guard(
     locked_scope_changed = sorted(working_changed | locked_committed_changed)
 
     violations: list[dict[str, Any]] = []
-    allowed_paths: list[str] = [str(p) for p in scope["allowed_paths"]]
     locked_test_paths: list[str] = [str(p) for p in scope["locked_test_paths"]]
     has_pinned_locked_base = bool(scope.get("locked_tests_base_ref"))
 
@@ -1003,9 +1003,7 @@ def _evaluate_guard(
             violations.append({"code": exc.code, "message": exc.message, "path": rel})
             continue
 
-        in_allowed = any(_matches_glob(rel, pat) for pat in allowed_paths) and any(
-            _matches_glob(resolved_rel, pat) for pat in allowed_paths
-        )
+        in_allowed = allowed_by_scope(rel, scope) and allowed_by_scope(resolved_rel, scope)
         # Baseline characterization tests pinned via `scope lock-tests` are permitted in base_ref..HEAD
         # as long as they were not modified after `locked_tests_base_ref`.
         is_unmodified_locked_baseline = (
@@ -1351,8 +1349,7 @@ def _check_proposed_write(
             "the final report.",
         )
 
-    allowed_paths = [str(p) for p in scope["allowed_paths"]]
-    if not any(_matches_glob(rel, pat) for pat in allowed_paths):
+    if not allowed_by_scope(rel, scope):
         return _with_next(
             f"Blocked write outside allowed_paths: '{rel}'",
             "if the file belongs to this task, commit or revert your edits, run `lcb.py scope release`, and "

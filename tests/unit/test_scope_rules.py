@@ -14,6 +14,7 @@ from conftest import git_run, init_git_repo
 from lib.git_ops import EXIT_CLI_ERROR, LcbError, is_test_path
 from lib.junit import PytestConfigError
 from lib.scope_rules import (
+    allowed_by_scope,
     commands_match,
     executed_test_files,
     is_locked_non_python_test,
@@ -901,3 +902,40 @@ def test_audit_base_refuses_unrelated_and_malformed_ranges(tmp_path: Path) -> No
         with pytest.raises(LcbError) as caught:
             resolve_audit_base(repo, bad)
         assert caught.value.code == "invalid_base_ref"
+
+
+# --- P13.U9: `literal_paths` and the one scope matcher -------------------------------------------
+
+
+def test_validate_scope_refuses_a_malformed_literal_paths() -> None:
+    for bad in ("app/[id].ts", 7, {"a": 1}, [1, 2], ["a", None]):
+        with pytest.raises(LcbError) as caught:
+            validate_scope(_scope(allowed_paths=["app/[id].ts"], literal_paths=bad))
+        assert (caught.value.exit_code, caught.value.code) == (EXIT_CLI_ERROR, "invalid_scope"), bad
+        assert caught.value.details == {"field": "literal_paths"}, bad
+
+
+def test_validate_scope_accepts_a_list_of_strings_and_an_absent_literal_paths() -> None:
+    assert validate_scope(_scope(allowed_paths=["app/[id].ts"], literal_paths=["app/[id].ts"]))["lane"] == "direct"
+    assert "literal_paths" not in validate_scope(_scope())
+
+
+def test_allowed_by_scope_admits_a_literal_entry_only_for_itself_and_what_lies_below() -> None:
+    scope = _scope(allowed_paths=["app/users/[id]/page.tsx", "src/**"], literal_paths=["app/users/[id]/page.tsx"])
+    assert allowed_by_scope("app/users/[id]/page.tsx", scope) is True  # the target itself
+    assert allowed_by_scope("app/users/[id]/page.tsx/nested.ts", scope) is True  # below it
+    for sibling in ("app/users/i/page.tsx", "app/users/d/page.tsx", "app/users/[ix]/page.tsx"):
+        assert allowed_by_scope(sibling, scope) is False, sibling  # the class the glob used to admit
+    assert allowed_by_scope("src/a.py", scope) is True  # an ordinary entry keeps _matches_glob
+
+
+def test_allowed_by_scope_keeps_p11_u2_reading_without_literal_paths() -> None:
+    scope = _scope(allowed_paths=["app/users/[id]/page.tsx"])  # a scope written before P13.U9
+    assert allowed_by_scope("app/users/i/page.tsx", scope) is True
+    assert allowed_by_scope("app/users/[id]/page.tsx", scope) is True
+
+
+def test_allowed_by_scope_ignores_a_literal_entry_missing_from_allowed_paths() -> None:
+    scope = _scope(allowed_paths=["src/**"], literal_paths=["app/users/[id]/page.tsx"])
+    assert allowed_by_scope("app/users/i/page.tsx", scope) is False
+    assert allowed_by_scope("app/users/[id]/page.tsx", scope) is False
