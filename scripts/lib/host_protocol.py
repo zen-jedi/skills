@@ -237,6 +237,29 @@ def _extract_apply_patch_targets(tool_input: dict[str, Any]) -> list[str]:
     return targets
 
 
+def _apply_patch_delete_targets(tool_input: dict[str, Any]) -> set[str]:
+    """Paths a ZCode ApplyPatch payload removes (`*** Delete File: <path>`), with no Update/Add header.
+
+    Removing a name never changes the inode a hard link shares, so the caller marks these targets as
+    non-content writes; a path that also carries an Update/Add header stays a content write (refuse).
+    """
+    deleted: set[str] = set()
+    touched: set[str] = set()
+    for key in _APPLY_PATCH_TEXT_KEYS:
+        text = tool_input.get(key)
+        if not isinstance(text, str) or not text:
+            continue
+        for line in text.splitlines():
+            m = _APPLY_PATCH_HEADER_RE.match(line)
+            if m is None:
+                continue
+            val = m.group(1).strip().strip("\"'")
+            if not val or val == "/dev/null":
+                continue
+            (deleted if line.lstrip("*").strip().startswith("Delete") else touched).add(val)
+    return deleted - touched
+
+
 def _extract_multiedit_targets(tool_input: dict[str, Any]) -> list[str]:
     """Extract unique target file paths in order from OpenCode multiedit input."""
     targets: list[str] = []

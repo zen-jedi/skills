@@ -62,6 +62,7 @@ from .host_protocol import (  # noqa: F401 - re-exported: hook modes, tests and 
     _NEXT_PAYLOAD,
     _PATH_ARG_KEYS,
     _UNIFIED_DIFF_HEADER_RE,
+    _apply_patch_delete_targets,
     _claude_pretool_deny,
     _claude_project_dir,
     _codex_pretool_deny,
@@ -1378,11 +1379,15 @@ def _check_proposed_write(
     allow_outside_tmp: bool = False,
     allow_external_memory: bool = False,
     policy: dict[str, Any] | None = None,
+    content_write: bool = True,
 ) -> str | None:
     """Validate a prospective write/delete path against the committed policy and active scope.
 
     With `scope=None` only the policy applies (protected paths and the policy file); everything
-    else keeps the no-scope behavior. Returns a denial reason or None.
+    else keeps the no-scope behavior. `content_write` is True only for operations that rewrite an
+    existing file's content in place; removals and renames pass False so the hard-link refusal
+    below skips them (removing or renaming a name never changes the inode a hard link shares).
+    Returns a denial reason or None.
     """
     cleaned = raw_target.strip().strip("\"'")
     if (scope is not None or policy is not None) and _hits_lcb_state(root, base_cwd, raw_target, ancestors=False):
@@ -1435,9 +1440,11 @@ def _check_proposed_write(
             f"leave it unchanged and {_record_hint(scope)}; only a human-approved scope may change it "
             "(`lcb.py triage --dry-run` shows the approval_request a human signs).",
         )
-    if (scope is not None or policy is not None) and _normalize_rel(rel) != QUIRKS_REL:
+    quirks_owns_refusal = scope is not None and _normalize_rel(rel) == QUIRKS_REL
+    if (scope is not None or policy is not None) and content_write and not quirks_owns_refusal:
         # Another hard link to this inode can be a protected file outside the write's own path, and a
-        # Write or Edit rewrites the inode they share. QUIRKS.md keeps its own refusal further below.
+        # content write rewrites the inode they share. Under an active scope QUIRKS.md keeps its own
+        # single-link refusal further below; with a policy and no scope nothing else would refuse it.
         if _has_extra_hard_link(root, rel):
             return _with_next(
                 f"Blocked write to '{rel}': it is a regular file with more than one hard link, so the write "
@@ -1849,6 +1856,7 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
             denial = _unknown_patch_targets_reason("patch", tool_name)
         else:
             prospective_nontest = set(existing_nontest)
+            deletions = _apply_patch_delete_targets(tool_input)
             for target in targets:
                 denial = _check_proposed_write(
                     root,
@@ -1858,6 +1866,7 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
                     prospective_nontest,
                     allow_external_memory=True,
                     policy=policy,
+                    content_write=target not in deletions,
                 )
                 if denial is not None:
                     break
@@ -2097,6 +2106,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
             denial = _unknown_patch_targets_reason("patch", tool_name)
         else:
             prospective_nontest = set(existing_nontest)
+            deletions = _apply_patch_delete_targets(tool_input)
             for target in targets:
                 denial = _check_proposed_write(
                     root,
@@ -2106,6 +2116,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
                     prospective_nontest,
                     allow_external_memory=True,
                     policy=policy,
+                    content_write=target not in deletions,
                 )
                 if denial is not None:
                     break

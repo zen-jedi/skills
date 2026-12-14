@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from conftest import git_run, init_git_repo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -213,5 +215,174 @@ def test_lock_tests_still_moves_the_base_with_no_root_pytest_config(tmp_path: Pa
     git_run(repo, "add", "README.md")
     git_run(repo, "commit", "-q", "-m", "edit readme")
     head = git_run(repo, "rev-parse", "HEAD").stdout.strip()
+    res = run_lcb("--repo", str(repo), "scope", "lock-tests", "--ref", head)
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+# --- review round 1, point 1: a hard-linked QUIRKS.md under a policy with no scope ---------------------------
+
+
+def test_hardlinked_quirks_is_refused_under_a_policy_without_a_scope(tmp_path: Path) -> None:
+    """The QUIRKS-specific single-link refusal only runs with a scope, so the general hard-link check
+    must cover QUIRKS.md when only a policy applies (on ae8065e this write was allowed)."""
+    repo = init_git_repo(tmp_path / "repo", files=FILES)
+    policy = {"protected_paths": ["migrations/**"]}
+    os.link(repo / "migrations" / "001.sql", repo / "QUIRKS.md")
+    denial = _write_decision(repo, "QUIRKS.md", None, policy)
+    assert denial is not None and "hard link" in denial and "Next:" in denial, denial
+
+
+def test_a_regular_quirks_still_passes_under_a_policy_without_a_scope(tmp_path: Path) -> None:
+    repo = init_git_repo(tmp_path / "repo", files=FILES)
+    (repo / "QUIRKS.md").write_text("note\n", encoding="utf-8")
+    assert _write_decision(repo, "QUIRKS.md", None, {"protected_paths": ["migrations/**"]}) is None
+
+
+# --- review round 1, point 2: removals and renames of a hard-linked file keep main's behavior ---------------
+
+
+def _hook_bash(repo: Path, command: str, run_lcb) -> str:
+    """The permissionDecision of a Bash PreToolUse hook for `command`."""
+    payload = json.dumps({"cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": command}})
+    res = run_lcb("--repo", str(repo), "guard", "--mode", "hook-zcode-pretool", stdin=payload)
+    out = json.loads(res.stdout)
+    return str(out.get("hookSpecificOutput", {}).get("permissionDecision")), str(
+        out.get("hookSpecificOutput", {}).get("permissionDecisionReason", "")
+    )
+
+
+def _scoped_hardlink_repo(tmp_path: Path, run_lcb) -> Path:
+    """A repo under an active direct-lane scope whose src/x.sql is a hard link of migrations/001.sql."""
+    repo = init_git_repo(tmp_path / "repo", files=FILES)
+    res = run_lcb(
+        "--repo", str(repo), "triage", "--targets", "src/app.py", "--allowed-paths", "src/**", "tests/**",
+        "--locked-tests", "tests/test_app.py", "--verification-cmd", " ".join(PYTEST),
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    scope = json.loads((repo / ".lcb" / "scope.json").read_text(encoding="utf-8"))
+    assert scope["lane"] in ("direct", "plan", "wave"), scope
+    os.link(repo / "migrations" / "001.sql", repo / "src" / "x.sql")
+    return repo
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["rm src/x.sql", "mv src/x.sql src/y.sql", "git rm src/x.sql", "git checkout -- src/x.sql", "git restore src/x.sql"],
+)
+def test_removals_and_renames_of_a_hardlinked_file_are_allowed(tmp_path: Path, run_lcb, command: str) -> None:
+    """Removing or renaming a name never changes the inode a hard link shares, so these keep main's
+    behavior (on ae8065e they were denied by the shared nlink check)."""
+    repo = _scoped_hardlink_repo(tmp_path, run_lcb)
+    decision, reason = _hook_bash(repo, command, run_lcb)
+    assert decision == "allow", (command, reason)
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["echo x > src/x.sql", "cp src/app.py src/x.sql", "shred src/x.sql"],
+)
+def test_content_writes_to_a_hardlinked_file_stay_refused(tmp_path: Path, run_lcb, command: str) -> None:
+    """Operations that rewrite the file's content in place still refuse a hard-linked target."""
+    repo = _scoped_hardlink_repo(tmp_path, run_lcb)
+    decision, reason = _hook_bash(repo, command, run_lcb)
+    assert decision == "deny" and "hard link" in reason and "Next:" in reason, (command, reason)
+
+
+def test_patch_delete_of_a_hardlinked_file_is_allowed(tmp_path: Path, run_lcb) -> None:
+    """A patch `*** Delete File:` removes a name; only `*** Update File:` rewrites content in place."""
+    repo = _scoped_hardlink_repo(tmp_path, run_lcb)
+    patch = "*** Begin Patch\n*** Delete File: src/x.sql\n*** End Patch\n"
+    payload = json.dumps(
+        {"cwd": str(repo), "tool_name": "apply_patch", "tool_input": {"patch": patch}}
+    )
+    res = run_lcb("--repo", str(repo), "guard", "--mode", "hook-zcode-pretool", stdin=payload)
+    out = json.loads(res.stdout)
+    decision = str(out.get("hookSpecificOutput", {}).get("permissionDecision"))
+    assert decision == "allow", out
+    patch = "*** Begin Patch\n*** Update File: src/x.sql\n@@\n-a\n+b\n*** End Patch\n"
+    payload = json.dumps(
+        {"cwd": str(repo), "tool_name": "apply_patch", "tool_input": {"patch": patch}}
+    )
+    res = run_lcb("--repo", str(repo), "guard", "--mode", "hook-zcode-pretool", stdin=payload)
+    out = json.loads(res.stdout)
+    decision = str(out.get("hookSpecificOutput", {}).get("permissionDecision"))
+    reason = str(out.get("hookSpecificOutput", {}).get("permissionDecisionReason", ""))
+    assert decision == "deny" and "hard link" in reason, out
+
+
+# --- review round 1, point 3: the name-pattern cover logic ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "refused"),
+    [
+        ("Test", "Test", False),  # unchanged setting
+        ("Test", "T", False),  # strictly wider prefix: every Test* name starts with T
+        ("test_", "test", False),  # wider: every test_* name starts with test
+        ("Test", "T?st", True),  # `?` is not provable: fail closed
+        ("Test", "T[ef]st", True),  # a class is not provable either
+        ("Test", "test", True),  # case-sensitive: a dropped prefix is refused
+        ("test", "test_", True),  # narrower: test_ does not select every test name
+    ],
+)
+def test_python_classes_functions_config_moves(old: str, new: str, refused: bool) -> None:
+    """`_name_pattern_covers(new, old)`: does the new setting select every name the old one did?"""
+    from lib.guard import _name_pattern_covers
+
+    assert _name_pattern_covers(new, old) is (not refused), (old, new)
+
+
+def test_glob_covers_hand_traced_cases() -> None:
+    from lib.guard import _glob_covers
+
+    # `a*bc` vs `a*b*c`: a*b*c matches "aXbYc" which a*bc does not (it needs a literal "bc"), so a*bc
+    # does NOT cover a*b*c.
+    assert _glob_covers("a*bc", "a*b*c") is False
+    # `a*b*c` vs `a*bc`: every a*bc name ("a...bc") is matched by a*b*c (its middle `b` literal can sit
+    # right before the final `c`), so a*b*c DOES cover a*bc.
+    assert _glob_covers("a*b*c", "a*bc") is True
+    # `*ab*` vs `a*b`: an a*b name need not contain "ab" ("aXb"), so *ab* does NOT cover a*b.
+    assert _glob_covers("*ab*", "a*b") is False
+    # `a*b` vs `*ab*`: an *ab* name need not start with "a" ("Xab"), so a*b does NOT cover *ab*.
+    assert _glob_covers("a*b", "*ab*") is False
+    # `a*a` vs `a`: a plain "a" does not end with a second "a", so a*a does NOT cover a.
+    assert _glob_covers("a*a", "a") is False
+    # `*a*` vs `b*a`: every b*a name contains an "a" (its last literal), so *a* DOES cover b*a.
+    assert _glob_covers("*a*", "b*a") is True
+
+
+def test_lock_tests_refuses_a_dropped_python_functions_prefix(tmp_path: Path, run_lcb) -> None:
+    """End to end: a `python_functions` narrowing is refused with the existing scope_widening_blocked."""
+    files = {
+        **FILES,
+        "pytest.ini": "[pytest]\npython_functions = check_\n",
+        "tests/check_a.py": "def check_a():\n    assert True\n",
+    }
+    repo = init_git_repo(tmp_path / "repo", files=files)
+    _triage(run_lcb, repo)
+    before = (repo / ".lcb" / "scope.json").read_bytes()
+    (repo / "pytest.ini").write_text("[pytest]\npython_functions = verify_\n", encoding="utf-8")
+    git_run(repo, "add", "pytest.ini")
+    git_run(repo, "commit", "-q", "-m", "narrow python_functions")
+    head = git_head(repo)
+    res = run_lcb("--repo", str(repo), "scope", "lock-tests", "--ref", head)
+    out = json.loads(res.stdout)
+    assert (res.returncode, out.get("code")) == (3, "scope_widening_blocked"), out
+    assert "python_functions" in out["error"], out
+    assert (repo / ".lcb" / "scope.json").read_bytes() == before
+
+
+def test_lock_tests_allows_a_widened_python_classes_prefix(tmp_path: Path, run_lcb) -> None:
+    files = {
+        **FILES,
+        "pytest.ini": "[pytest]\npython_classes = Test\n",
+        "tests/test_app.py": FILES["tests/test_app.py"],
+    }
+    repo = init_git_repo(tmp_path / "repo", files=files)
+    _triage(run_lcb, repo)
+    (repo / "pytest.ini").write_text("[pytest]\npython_classes = T\n", encoding="utf-8")
+    git_run(repo, "add", "pytest.ini")
+    git_run(repo, "commit", "-q", "-m", "widen python_classes")
+    head = git_head(repo)
     res = run_lcb("--repo", str(repo), "scope", "lock-tests", "--ref", head)
     assert res.returncode == 0, res.stdout + res.stderr
