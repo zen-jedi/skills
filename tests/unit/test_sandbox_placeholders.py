@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import init_git_repo
+from conftest import git_run, init_git_repo
 from lib import git_ops, guard, triage
 from lib.git_ops import LcbError
 
@@ -131,9 +131,16 @@ def test_a_fffd_name_is_never_a_placeholder(tmp_path: Path, monkeypatch: pytest.
     assert not git_ops.is_unstorable(repo, "src/\ufffd.py")  # handed to git, as in phase 1
 
 
-def test_the_tree_walk_finds_what_git_never_lists(tmp_path: Path) -> None:
+def test_the_tree_walk_finds_what_git_never_lists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # No caller's global or system git config: an excludes file listing `env/` would change the result.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     repo = _repo(tmp_path)
-    (repo / ".gitignore").write_text("build/\n*.log\n!keep.log\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("build/\n*.log\n!keep.log\n.venv/\n", encoding="utf-8")
+    git_run(repo, "add", ".gitignore")  # tracked, so `.venv/` is skipped as a virtualenv, not just dropped
+    git_run(repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "-m", "ignore rules")
     os.mkfifo(repo / "src" / "pipe")  # git never lists a FIFO created in place
     (repo / "build").mkdir()
     os.mkfifo(repo / "build" / "pipe")  # ignored
@@ -146,6 +153,11 @@ def test_the_tree_walk_finds_what_git_never_lists(tmp_path: Path) -> None:
     (repo / "-dash").mkdir()
     os.mkfifo(repo / "-dash" / "p")  # a leading dash is a path, not an option
     assert git_ops.unstorable_in_tree(repo) == ["-dash/p", "keep.log", "src/pipe"]
+    # A virtualenv no tracked ignore rule covers is walked, `pyvenv.cfg` or not (P13.U10).
+    (repo / "env").mkdir()
+    os.mkfifo(repo / "env" / "pipe")
+    (repo / "env" / "pyvenv.cfg").write_text("home = /usr\n", encoding="utf-8")
+    assert git_ops.unstorable_in_tree(repo) == ["-dash/p", "env/pipe", "keep.log", "src/pipe"]
 
 
 def test_the_tree_walk_leaves_a_placeholder_out(placeholder: tuple[Path, Path]) -> None:

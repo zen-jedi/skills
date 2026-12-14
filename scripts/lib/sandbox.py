@@ -17,6 +17,7 @@ import stat
 from pathlib import Path
 from typing import Any
 
+from . import interpreter_check
 from .git_ops import (
     EXIT_CLI_ERROR,
     EXIT_OK,
@@ -837,6 +838,10 @@ def build_profile_and_warnings(root: Path) -> tuple[dict[str, Any], list[dict[st
             f"{POLICY_PATH} in a reviewed commit, then run `sandbox-profile --harness claude` again.",
             "missing_policy",
         )
+    finding = interpreter_check.check(root)
+    if finding is not None:
+        refusal = interpreter_check.refusal(finding)
+        raise _refuse(refusal["message"], "interpreter_inside_repo", **refusal["details"])
     state_dir = git_state_dir(root)
     git_dir = state_dir.parent
     _ensure_lcb_dir(root)
