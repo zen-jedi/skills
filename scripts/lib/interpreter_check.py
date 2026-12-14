@@ -17,12 +17,11 @@ from pathlib import Path
 from typing import Any
 
 # `-S` loads no site-packages, `.pth` or `sitecustomize`; `sys.path[0]` names no repository directory, and
-# nothing is created (a temporary directory would be unusable under a `0777` umask). `site` still reports the
-# paths a start with site processing would add.
-_PROBE_CODE = (
-    "import sys, site; print(repr([sys.prefix, sys.exec_prefix, site.getsitepackages(),"
-    " site.getusersitepackages()]))"
-)
+# nothing is created (a temporary directory would be unusable under a `0777` umask). `site.venv(None)` applies
+# the found interpreter's `pyvenv.cfg` (Python 3.11's `-S` skips that, leaving the base prefix); `site` then
+# reports the paths a start with site processing would add.
+_PROBE_CODE = ("import sys, site; site.venv(None); print(repr([sys.prefix, sys.exec_prefix,"
+               " site.getsitepackages(), site.getusersitepackages()]))")
 _PROBE_TIMEOUT = 10.0
 
 
