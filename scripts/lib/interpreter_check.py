@@ -1,11 +1,10 @@
 """The `sandbox-profile` interpreter check: the excluded commands must not load repo code the agent can edit.
 
 `excludedCommands` starts `python3` from `PATH` outside the sandbox, so everything that interpreter loads at
-start-up before lcb's own code is unsandboxed code the agent may be able to edit: the interpreter itself
-(`PATH` puts an in-repo virtualenv first, or a `python3` outside resolves into the repository), the standard
-library and site-packages under `sys.prefix`/`sys.exec_prefix` (`PYTHONHOME`), `PYTHONPATH` entries (which
-come before the standard library), the user site (`PYTHONUSERBASE`) and `.pth` path lines in any site dir.
-`check` returns the first such finding, in that order; `None` when nothing it loads is inside the repository.
+start-up before lcb's own code is unsandboxed code the agent may be able to edit: the interpreter itself, the
+standard library and site-packages under `sys.prefix`/`sys.exec_prefix` (`PYTHONHOME`), `PYTHONPATH` entries,
+the user site (`PYTHONUSERBASE`) and `.pth` path lines in any site dir. `check` returns the first such
+finding, in that order; `None` when nothing it loads is inside the repository.
 """
 
 from __future__ import annotations
@@ -45,47 +44,46 @@ def _inside(repo_root: Path, path: str | Path) -> bool:
 
 
 def _inside_unresolved(repo_root: Path, path: str | Path) -> bool:
-    """`path` is the root or below it, compared without following symlinks (the `realpath` check does that)."""
+    """`path` is the root or below it, unresolved (the `realpath` check follows symlinks)."""
     resolved = Path(os.path.abspath(path))
     return resolved == repo_root or repo_root in resolved.parents
 
 
 def _pth_targets(site_dir: Path) -> list[Path]:
-    """Each path a `.pth` file in `site_dir` adds, in `site.addpackage` order."""
+    """Each path a `.pth` file in `site_dir` adds, read as `site.addpackage` reads it."""
     targets: list[Path] = []
     if not site_dir.is_dir():
         return targets
     for pth in sorted(site_dir.glob("*.pth")):
         try:
-            lines = pth.read_text(encoding="utf-8", errors="replace").splitlines()
+            content = pth.read_bytes().decode("utf-8-sig", errors="replace")  # a BOM is dropped, as site does
         except OSError:  # pragma: no cover - an unreadable .pth is skipped by site as well
             continue
-        for line in lines:
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#") or stripped.startswith(("import ", "import\t")):
+        for line in content.splitlines():
+            if line.startswith(("#", "import ", "import\t")) or line.strip() == "":
                 continue
-            targets.append(Path(os.path.join(site_dir, stripped)))
+            targets.append(Path(os.path.join(site_dir, line.rstrip())))
     return targets
 
 
 def _check_probe(root: Path, python3: str) -> InterpreterInsideRepo | None:
     """Probe the interpreter once and check its prefixes, site dirs and `.pth` lines."""
     try:
-        proc = subprocess.run(
-            [python3, "-S", "-c", _PROBE_CODE],
-            capture_output=True, text=True, timeout=_PROBE_TIMEOUT, cwd="/",
-        )
+        proc = subprocess.run([python3, "-S", "-c", _PROBE_CODE], capture_output=True, text=True,
+                              timeout=_PROBE_TIMEOUT, cwd="/")
     except (OSError, subprocess.SubprocessError):
         return InterpreterInsideRepo("probe_failed", python3, python3, str(root))
     if proc.returncode != 0:
         return InterpreterInsideRepo("probe_failed", python3, python3, str(root))
     try:
         prefix, exec_prefix, site_dirs, user_site = ast.literal_eval(proc.stdout.strip())
+        if not all(isinstance(v, str) for v in (prefix, exec_prefix, user_site, *site_dirs)):
+            raise ValueError("unexpected probe literal")
     except (ValueError, SyntaxError, TypeError):
         return InterpreterInsideRepo("probe_failed", python3, python3, str(root))
-    for name, value in (("prefix", prefix), ("exec_prefix", exec_prefix)):
+    for value in (prefix, exec_prefix):
         if _inside(root, value):
-            return InterpreterInsideRepo(name, value, python3, str(root))
+            return InterpreterInsideRepo("prefix", value, python3, str(root))
     for value in site_dirs:
         if _inside(root, value):
             return InterpreterInsideRepo("site_packages", value, python3, str(root))
@@ -108,10 +106,11 @@ def check(root: Path) -> InterpreterInsideRepo | None:
     if python_path:
         for entry in python_path.split(os.pathsep):
             if not entry or not os.path.isabs(entry) or _inside(repo_root, entry):
-                return InterpreterInsideRepo("pythonpath", entry or os.pathsep, None, str(root))
-    python3 = shutil.which("python3")
-    if python3 is None:
+                return InterpreterInsideRepo("pythonpath", entry, None, str(root))
+    found = shutil.which("python3")
+    if found is None:
         return None
+    python3 = os.path.abspath(found)  # resolved against lcb's cwd, so the probe cannot pick another binary
     if _inside_unresolved(repo_root, python3):
         return InterpreterInsideRepo("path", python3, python3, str(root))
     if _inside(repo_root, os.path.realpath(python3)):

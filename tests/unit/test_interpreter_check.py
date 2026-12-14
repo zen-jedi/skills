@@ -100,8 +100,8 @@ def test_pythonhome_outside_the_repo_passes(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("value,expected", [
     ("src", "src"),
-    (f"{os.pathsep}outside", os.pathsep),
-    (f"/outside{os.pathsep}{os.pathsep}other", os.pathsep),
+    (f"{os.pathsep}outside", ""),
+    (f"/outside{os.pathsep}{os.pathsep}other", ""),
 ])
 def test_a_relative_or_empty_pythonpath_entry_refuses(
     tmp_path: Path, value: str, expected: str
@@ -175,8 +175,17 @@ def test_a_pth_comment_import_and_blank_line_are_not_paths(tmp_path: Path) -> No
     assert targets == [site / "relative", tmp_path / "elsewhere"], targets
 
 
-def test_a_failing_probe_fails_closed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def _clean_interpreter_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, path: str) -> Path:
+    """An environment with no ambient `PYTHON*` variables and only `path` to search for `python3`."""
     repo = _repo(tmp_path)
+    for key in ("PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONSTARTUP"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("PATH", path)
+    return repo
+
+
+def test_a_failing_probe_fails_closed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    repo = _clean_interpreter_env(monkeypatch, tmp_path, _path_with(tmp_path))
 
     def _boom(*args: Any, **kwargs: Any) -> None:
         raise subprocess.TimeoutExpired(cmd="python3", timeout=10)
@@ -235,10 +244,9 @@ def test_the_refusal_leaves_no_lcb_state_behind(tmp_path: Path) -> None:
 def test_check_returns_none_for_a_benign_environment(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    repo = _repo(tmp_path)
     outside = tmp_path / "outside-lib"
     outside.mkdir()
-    monkeypatch.setenv("PATH", _path_with(tmp_path))
+    repo = _clean_interpreter_env(monkeypatch, tmp_path, _path_with(tmp_path))
     monkeypatch.setenv("PYTHONPATH", str(outside))
     assert interpreter_check.check(repo) is None
 
@@ -255,6 +263,70 @@ def test_the_refusal_message_names_what_was_found(tmp_path: Path) -> None:
     assert payload["message"].endswith(
         "then run `sandbox-profile --harness claude` again."
     ), payload["message"]
+
+
+def _fake_interpreter(bin_dir: Path, literal: str) -> Path:
+    """A `python3` stand-in outside the repository that prints the given probe literal."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    stub = bin_dir / "python3"
+    stub.write_text(
+        "#!/bin/sh\ncat <<'EOF'\n" + literal + "\nEOF\n", encoding="utf-8"
+    )
+    stub.chmod(0o755)
+    return stub
+
+
+def test_only_the_exec_prefix_inside_the_repo_refuses_as_prefix(tmp_path: Path) -> None:
+    """The spec: "`sys.prefix` or `sys.exec_prefix` inside: `prefix`" - one source for both."""
+    repo = _repo(tmp_path)
+    stub = _fake_interpreter(tmp_path / "outside-bin", f"['/usr', {str(repo / 'exec')!r}, [], '/root/.local']")
+    out = _refusal(
+        repo, tmp_path / "clean-home", "prefix", PATH=_path_with(tmp_path / "outside-bin")
+    )
+    assert out["details"]["path"] == str(repo / "exec"), out
+    assert out["details"]["python3"] == str(stub), out
+
+
+def test_a_probe_literal_with_wrong_types_fails_closed(tmp_path: Path) -> None:
+    """Anything but (str, str, list of str, str) is `probe_failed`, never an uncaught exception."""
+    repo = _repo(tmp_path)
+    _fake_interpreter(tmp_path / "outside-bin", "[1, None, 3, 4]")
+    out = _refusal(
+        repo, tmp_path / "clean-home", "probe_failed", PATH=_path_with(tmp_path / "outside-bin")
+    )
+    assert out["details"]["python3"] == str(tmp_path / "outside-bin" / "python3"), out
+
+
+def test_a_bom_pth_line_into_the_repo_refuses(tmp_path: Path) -> None:
+    """`site.addpackage` decodes `.pth` files as `utf-8-sig`, so a BOM does not hide the path."""
+    site = tmp_path / "site-packages"
+    site.mkdir()
+    (site / "demo.pth").write_bytes(b"\xef\xbb\xbf" + str(tmp_path / "repo" / "src").encode() + b"\n")
+    targets = interpreter_check._pth_targets(site)
+    assert targets == [tmp_path / "repo" / "src"], targets
+
+
+def test_a_leading_space_pth_line_joins_the_site_dir(tmp_path: Path) -> None:
+    """A leading space makes the line relative to the site dir (as `os.path.join` does), not absolute."""
+    site = tmp_path / "site-packages"
+    site.mkdir()
+    (site / "demo.pth").write_text(f" {tmp_path / 'repo' / 'src'}\n", encoding="utf-8")
+    targets = interpreter_check._pth_targets(site)
+    assert targets == [site / f" {tmp_path / 'repo' / 'src'}"], targets
+
+
+def test_a_relative_path_entry_resolves_against_lcb_cwd(tmp_path: Path) -> None:
+    """A relative `PATH` entry is resolved against lcb's own working directory, and the probe runs that
+    absolute binary, so the child's `PATH` search cannot pick a different one."""
+    repo = _repo(tmp_path)
+    marker = tmp_path / "started"
+    stub_dir = tmp_path / "outside-bin"
+    _stub(stub_dir / "python3", marker)
+    # `outside-bin` named relative to the repository (lcb's cwd in these tests)
+    rel = os.path.relpath(stub_dir, repo)
+    rc, out = _profile(repo, home=tmp_path / "clean-home", PATH=_path_with(Path(rel)))
+    assert rc == 0, out
+    assert marker.exists(), "the stand-in was probed"
 
 
 def test_inside_compares_after_realpath(tmp_path: Path) -> None:
