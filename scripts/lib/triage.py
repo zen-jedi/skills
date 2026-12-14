@@ -405,8 +405,6 @@ def _resolve_targets(
         if pat not in seen_globs:
             seen_globs.add(pat)
             allowed_globs.append(pat)
-            if any(ch in pat for ch in _GLOB_CHARS):
-                literal_files.add(pat)
 
     repo_file_set = set(repo_files)
     for raw in raw_targets:
@@ -460,6 +458,8 @@ def _resolve_targets(
         elif resolved.is_file() or rel in repo_file_set:
             _add_file(rel)
             _add_glob(rel)
+            if any(ch in rel for ch in _GLOB_CHARS):
+                literal_files.add(rel)
         elif (
             rel not in ("", ".")
             and not raw.replace("\\", "/").endswith("/")
