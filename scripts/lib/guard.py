@@ -36,6 +36,7 @@ from .git_ops import (
     EXIT_POLICY_FAIL,
     EXIT_STOP_FOR_HUMAN,
     LcbError,
+    allow_git_index_file,
     compute_tree_hash,
     crash_point,
     git_state_dir,
@@ -2157,6 +2158,8 @@ def _hook_failure(mode: str, exc: Exception) -> dict[str, Any]:
 def _handle_guard(args: argparse.Namespace) -> int:
     # Every git call the guard makes inherits this: a replace ref must not change what a commit contains.
     os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
+    # `pre-commit` audits the index git hands its hooks (`GIT_INDEX_FILE`); every other mode drops it.
+    allow_git_index_file(args.mode == "pre-commit")
     hook = _HOOK_HANDLERS.get(args.mode)
     if hook is not None:
         try:
