@@ -21,7 +21,17 @@ from pathlib import Path
 from typing import Any
 
 from .approval import apply_ci_approval
-from .git_ops import EXIT_CLI_ERROR, LcbError, _display_path, head_sha, run_git, without_crash_hook, without_graft_env
+from .git_ops import (
+    EXIT_CLI_ERROR,
+    LcbError,
+    _display_path,
+    _ignored,
+    head_sha,
+    run_git,
+    unstorable_error,
+    without_crash_hook,
+    without_graft_env,
+)
 from .junit import (
     PYTEST_COLLECT_DEFAULTS,
     JUnitReportError,
@@ -118,12 +128,53 @@ def _pycache_argv(argv: list[str], prefix: str) -> list[str]:
 
 def _sourceless_bytecode(root: Path) -> list[str]:
     """`.pyc` files outside `__pycache__`: Python imports them without any source (`pkg/__init__.pyc`
-    shadows `pkg.py`), whatever the cache prefix. `.git` and virtualenvs (`pyvenv.cfg`) are skipped."""
+    shadows `pkg.py`), whatever the cache prefix. `.git` and virtualenvs (`pyvenv.cfg`) are skipped.
+
+    Directory symlinks are followed (`followlinks=True`) so bytecode reached through a link inside the
+    tree is found; a visited-realpath set stops loops and double visits. A symlink that resolves outside
+    the repository root is never walked (it could be an unbounded foreign tree): the link itself is
+    reported instead, as the diff would show it. `root` is compared as a resolved path, so a repository
+    reached through a symlink still works."""
+    resolved_root = root.resolve()
     found: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d != ".git" and not (Path(dirpath, d, "pyvenv.cfg")).is_file()]
+    unreadable: list[str] = []
+    visited: set[str] = set()
+
+    def unreadable_dir(err: OSError) -> None:
+        """A directory the walk cannot read (mode 000) fails closed: git cannot list what is inside it, so a
+        planted FIFO there would run past every check. Git-ignored directories keep their exemption."""
+        try:
+            rel = Path(err.filename).relative_to(root).as_posix()
+        except (TypeError, ValueError):
+            return  # not under the root: nothing lcb can name
+        unreadable.append(rel)
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=True, onerror=unreadable_dir):
+        keep: list[str] = []
+        for d in dirnames:
+            if d == ".git" or os.path.isfile(Path(dirpath, d, "pyvenv.cfg")):  # os.path swallows OSError (EACCES on 3.11/3.12 pathlib)
+                continue
+            link = Path(dirpath, d)
+            try:
+                target = link.resolve()
+            except OSError:
+                keep.append(d)  # unreadable link: let os.walk report it through onerror-less skipping
+                continue
+            if target != resolved_root and resolved_root not in target.parents:
+                # The link leaves the repository: report it instead of walking the foreign tree.
+                found.append(link.relative_to(root).as_posix())
+                continue
+            if link.is_symlink():
+                key = str(target)
+                if key in visited:
+                    continue  # a loop or a second link to the same directory: already walked
+                visited.add(key)
+            keep.append(d)
+        dirnames[:] = keep
         if Path(dirpath).name != "__pycache__":
             found += [Path(dirpath, f).relative_to(root).as_posix() for f in filenames if f.lower().endswith(".pyc")]
+    if unreadable and (left := [rel for rel in unreadable if rel not in _ignored(root, unreadable)]):
+        raise unstorable_error(left)
     return sorted(_display_path(path) for path in found)
 
 
