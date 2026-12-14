@@ -933,6 +933,19 @@ def _group_alive(pgid: int) -> bool:
     return True
 
 
+def _wait_group_dead(pgid: int, timeout: float = 10.0) -> bool:
+    """Wait until the group is gone, then report it. Right after a group SIGKILL the killed orphan can
+    still exist as an unreaped zombie in that group (its new parent reaps it a moment later), and
+    `killpg(pgid, 0)` succeeds on a zombie — so a single check can flake under load. Polls with short
+    sleeps for up to `timeout` seconds."""
+    deadline = time.monotonic() + timeout
+    while _group_alive(pgid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
 def _sleeper_marker(tmp_path: Path) -> str:
     """A unique marker for this test's sleepers, so a `ps` scan never matches a sibling test's sleepers
     (they run concurrently under -n 4) and a failure cannot leave one behind unnoticed."""
@@ -1524,5 +1537,5 @@ def test_the_runner_runs_in_its_own_process_group(monkeypatch: pytest.MonkeyPatc
     assert cand["exit_code"] == 0, cand
     assert groups, "the runner never ran"
     for pgid in groups:  # the group (and the child it left behind) is gone after the run
-        assert not _group_alive(pgid)
+        assert _wait_group_dead(pgid), f"group {pgid} survived the run's group kill"
     shutil.rmtree(tmp, ignore_errors=True)
