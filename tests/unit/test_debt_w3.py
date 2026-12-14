@@ -76,7 +76,7 @@ def test_a_symlink_loop_is_not_walked_forever(tmp_path: Path) -> None:
 
 
 def test_a_pyc_through_a_venv_symlink_is_still_skipped(tmp_path: Path) -> None:
-    repo = _repo(tmp_path)
+    repo = _repo(tmp_path, {".gitignore": "realvenv/\n"})
     venv = repo / "realvenv"
     venv.mkdir()
     (venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
