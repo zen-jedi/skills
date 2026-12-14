@@ -802,7 +802,7 @@ def unstorable_in_tree(root: Path) -> list[str]:
         dirnames[:] = [
             d for d in dirnames
             if d != ".git" and not (d == ".lcb" and Path(dirpath) == Path(root))
-            and not Path(dirpath, d, "pyvenv.cfg").is_file()
+            and not os.path.isfile(Path(dirpath, d, "pyvenv.cfg"))  # os.path swallows OSError (EACCES on 3.11/3.12 pathlib)
         ]
         for name in filenames:
             rel = Path(dirpath, name).relative_to(root).as_posix()

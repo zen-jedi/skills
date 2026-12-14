@@ -152,7 +152,7 @@ def _sourceless_bytecode(root: Path) -> list[str]:
     for dirpath, dirnames, filenames in os.walk(root, followlinks=True, onerror=unreadable_dir):
         keep: list[str] = []
         for d in dirnames:
-            if d == ".git" or Path(dirpath, d, "pyvenv.cfg").is_file():
+            if d == ".git" or os.path.isfile(Path(dirpath, d, "pyvenv.cfg")):  # os.path swallows OSError (EACCES on 3.11/3.12 pathlib)
                 continue
             link = Path(dirpath, d)
             try:

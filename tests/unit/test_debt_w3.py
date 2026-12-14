@@ -186,30 +186,34 @@ def test_the_lcb_dir_lcb_made_and_could_not_chmod_is_removed(tmp_path: Path, mon
 def test_the_lcb_dir_lcb_made_is_removed_only_when_still_empty_and_its_own(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A directory swapped in after the mkdir (not lcb's inode) is never removed."""
+    """The removal checks the inode, not just emptiness: a directory swapped in after `made` is recorded
+    (here inside the failing chmod, after the refusal is already decided) is never removed, even though
+    the replacement is empty and non-0755."""
     repo = _repo(tmp_path)
     real_mkdir = os.mkdir
-    real_open = os.open
     swapped: list[bool] = []
 
-    def mkdir_then_swap(path: Any, mode: int = 0o777) -> None:  # type: ignore[no-untyped-def]
-        real_mkdir(path, mode)
-        if Path(path) == repo / ".lcb" and not swapped:
+    def mkdir_0700(path: Any, mode: int = 0o777) -> None:  # type: ignore[no-untyped-def]
+        real_mkdir(path, 0o700)  # lcb's own directory, but not 0755: the refusal will fire
+
+    def fchmod_then_swap(fd: int, mode: int) -> None:  # type: ignore[no-untyped-def]
+        # Runs after `made` was taken and after the refusal was decided (mode still not 0755): swap in an
+        # empty replacement now, so `_remove_lcb_dir_made` must catch the different dev/ino or it would
+        # delete a directory lcb did not make.
+        if not swapped:
             swapped.append(True)
-            os.rename(path, repo / "lcb-ours")
-            real_mkdir(path, 0o700)
-            (Path(path) / "theirs").write_text("t\n", encoding="utf-8")
+            os.rename(repo / ".lcb", repo / "lcb-ours")
+            real_mkdir(repo / ".lcb", 0o700)  # empty replacement: someone else's
 
-    def open_only_ours(path: Any, flags: int, *args: Any) -> int:  # type: ignore[no-untyped-def]
-        return real_open(path, flags, *args)
-
-    monkeypatch.setattr(sandbox.os, "mkdir", mkdir_then_swap)
-    monkeypatch.setattr(sandbox.os, "fchmod", lambda fd, mode: None)
+    monkeypatch.setattr(sandbox.os, "mkdir", mkdir_0700)
+    monkeypatch.setattr(sandbox.os, "fchmod", fchmod_then_swap)
     with pytest.raises(LcbError) as exc:
         sandbox.build_profile(repo)
     assert exc.value.code == "invalid_path", exc.value
-    assert swapped and os.path.isdir(repo / ".lcb") and not (repo / ".lcb").is_symlink()
-    assert (repo / ".lcb" / "theirs").read_text(encoding="utf-8") == "t\n", "someone else's directory stays"
+    assert swapped, "the swap must happen after `made` is recorded and the refusal decided"
+    assert os.path.isdir(repo / ".lcb") and not (repo / ".lcb").is_symlink()
+    assert os.listdir(repo / ".lcb") == [], "someone else's (empty) replacement directory stays"
+    assert os.path.isdir(repo / "lcb-ours"), "lcb's own directory was renamed away, not deleted"
 
 
 def test_a_lcb_dir_that_vanishes_before_the_chmod_names_the_race(
