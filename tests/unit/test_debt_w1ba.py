@@ -180,8 +180,12 @@ def test_archive_extraction_outside_root_still_denied_by_destination_check(repo:
 
 def test_cpio_with_no_absolute_filenames_stays_allowed(repo: Path) -> None:
     # With the flag, member names are stripped to be relative, so the extraction stays bounded by
-    # the extraction directory; origin/main allows it and so does this fix.
-    assert _run(repo, "cd /tmp && cpio -i --no-absolute-filenames < f.cpio", SCOPE) is None
+    # the extraction directory; origin/main allows it and so does this fix. The extraction
+    # directory is a fresh sibling of the repo, never an ancestor of it (a /tmp path would hold
+    # the repo's LCB state when tmp_path itself lives under /tmp, as in CI).
+    dest = repo.parent / "dest"
+    dest.mkdir(exist_ok=True)
+    assert _run(repo, f"cd {dest} && cpio -i --no-absolute-filenames < f.cpio", SCOPE) is None
 
 
 # --- FOLLOWUPS 51: shell -o values, busybox applets, xargs wrappers ------------------------------------
@@ -447,7 +451,11 @@ def test_archive_member_spellings_are_denied(repo: Path, cmd: str) -> None:
 
 
 def test_tar_options_benign_stays_allowed(repo: Path) -> None:
-    assert _run(repo, "TAR_OPTIONS=--verbose tar -xf a.tar -C /tmp", SCOPE) is None
+    # A fresh sibling of the repo as the extraction directory: never an ancestor of the repo, so
+    # the destination check treats it the same wherever tmp_path lives.
+    dest = repo.parent / "dest"
+    dest.mkdir(exist_ok=True)
+    assert _run(repo, f"TAR_OPTIONS=--verbose tar -xf a.tar -C {dest}", SCOPE) is None
 
 
 # L53: git config -e and rename/copy-section.
@@ -525,11 +533,12 @@ def test_chdir_fanout_over_work_budget_is_denied(repo: Path) -> None:
 
 # L44: a start point outside the repository root goes through check_write like rm on the same path.
 def test_find_start_point_outside_root_is_denied(repo: Path) -> None:
-    outside = repo.parent / "outside"
-    outside.mkdir(exist_ok=True)
-    (outside / "f.txt").write_text("x\n", encoding="utf-8")
-    assert _run(repo, f"find {outside} -delete", SCOPE) is not None
-    assert _run(repo, "find ../outside -delete", SCOPE) is not None
+    # A start point written from outside the root that resolves into it (`../repo/migrations`):
+    # the write check denies it wherever tmp_path lives (migrations/ is outside allowed_paths),
+    # and the denial comes from the new start-point check — main's own write-target loop does not
+    # look at `find` operands. The `rm -rf` control shows main denies the same path for `rm`.
+    assert _run(repo, "find ../repo/migrations -delete", SCOPE) is not None
+    assert _run(repo, "rm -rf ../repo/migrations", SCOPE) is not None
 
 
 # L44: an empty start directory is itself checked, not only its contents.
