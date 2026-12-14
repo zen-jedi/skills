@@ -41,7 +41,7 @@ A dry-run merge of `804eb38` with `main` conflicts only in `scripts/lib/git_ops.
     - `check_commondir`, which also runs `check_shallow`;
     - `GIT_GRAFT_ENV` set last, over `env` and the caller's environment;
     - `GIT_ENV_UNSET` (`GIT_SHALLOW_FILE`) removed;
-    - `GIT_NO_LAZY_FETCH`.
+    - `GIT_NO_LAZY_FETCH=1`, forced over the caller's value; and, before all of these, the caller's `GIT_*` variables are dropped except `git_ops.GIT_ENV_ALLOW` (P13.U6; `GIT_INDEX_FILE` passes only in `guard --mode pre-commit`).
   - Git's automatic merge of the `subprocess.run` call leaves two `input=` keywords, which is a `SyntaxError`. Keep exactly one.
 - **`scripts/lib/sandbox.py`.** Codex's B to D commits do not touch it. Phase 3 changes nothing in it (see U2, "Sandbox"). Phase 2's version stays exactly as it is: glob expansion and `warnings` (P2.U1), the creation of `.lcb/` (P2.U4), and the placeholder rules it relies on (P2.U3). Codex's `c8d12ab` re-implements P2.U1 differently. Phase 4 must take phase 2's version there.
 - **`adapters/claude/README.md`.** Codex's B to D commits do not touch it. Phase 2's text stays as it is. U2 adds one sentence (see U2).
@@ -49,7 +49,7 @@ A dry-run merge of `804eb38` with `main` conflicts only in `scripts/lib/git_ops.
 ### What lcb reads from git
 
 The new commands inherit every rule phases 0 to 2 set for lcb's own git calls, and the acceptance tests check this:
-- `scripts/lcb.py` sets `GIT_NO_REPLACE_OBJECTS=1` for every command, so a replace ref changes neither a run's checkpoint nor a reviewed snapshot.
+- `scripts/lcb.py` sets `GIT_NO_REPLACE_OBJECTS=1` for every command, and `run_git` and `approval.py` set it on every git process they start, so a replace ref changes neither a run's checkpoint nor a reviewed snapshot, whoever calls `run_git`.
 - `GIT_GRAFT_FILE=/dev/null` applies, so a planted `info/grafts` cannot make a foreign commit look like a wave's direct child.
 - `run`, `review` and `goldfish pack --ref` refuse a `shallow` file with exit 3 `unexpected_shallow`, as every mode except `guard --mode ci` does (P2.U2). Review is not exempt, although a repository to review often arrives as a shallow clone. `review start`, `review check`, `review replay` and `goldfish pack --ref` all refuse it, and nothing is written. The clone must be unshallowed first (`git fetch --unshallow`). A map built on a truncated history would report wrong `history_touches`.
 - The `unexpected_commondir` and `foreign_git_dir` refusals apply as well.

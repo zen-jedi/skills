@@ -28,7 +28,7 @@ These apply to every unit. A unit implements the part it names.
 - `verify_commands`: argv **prefixes**. `verify -- <argv>` and `triage --verification-cmd` accept a command only if its argv starts with one of them.
 - `ci_commands`: full argv lists that `guard --mode ci --run-verify` executes.
 - `protected_paths`: globs that no agent write may touch unless a valid approval covers that path.
-- `locked_tests`: globs whose content must not change relative to the base commit in CI.
+- `locked_tests`: globs whose content must not change relative to the base commit in CI. A locked symlink's content includes the in-repository files and directories it resolves to at the base.
 - `approvers`: lines in git `allowed_signers` format.
 
 **Where the policy is read from.** Always from git, never from the working tree: the active scope's `base_ref` when `.lcb/scope.json` exists, `HEAD` otherwise, and the `--base-ref` commit in CI mode. A repo with no policy at that ref runs in legacy mode (current behavior), except where a unit says otherwise.
@@ -90,7 +90,7 @@ Without a policy, hook behavior is unchanged.
 
 **Contract.** Applies when a policy exists and a scope is active in a lane other than `stop_for_human`.
 - A writing `triage` carries over every field not given on the command line (`locked_test_paths`, `max_nontest_files`, `verification_cmd`).
-- The effective `verification_cmd` is fixed at scope creation. A writing re-triage of the active scope exits 3 with `scope_widening_blocked`, leaving `.lcb/scope.json` byte-identical, if it would drop any locked test path, raise `max_nontest_files`, or change the effective `verification_cmd` in any direction, including from null to a command; adding locked paths or lowering the cap is allowed. Policy validation of the command (`verify_commands`) still applies to whatever triage sets. A null `verification_cmd` is the built-in oracle: it requires executed tests covering the tracked locked test files, subject to the normal runner rules (`tests_executed` for runners lcb recognizes). To change the command, the operator releases the scope normally (`scope release`, clean tree, `--approval <tag>` where the lane requires it) and runs a new triage that sets the new runner.
+- The effective `verification_cmd` is fixed at scope creation. A writing re-triage of the active scope exits 3 with `scope_widening_blocked`, leaving `.lcb/scope.json` byte-identical, if it would drop any locked test path, raise `max_nontest_files`, or change the effective `verification_cmd` in any direction, including from null to a command; adding locked paths or lowering the cap is allowed. Policy validation of the command (`verify_commands`) still applies to whatever triage sets. A null `verification_cmd` is the built-in oracle: it requires executed tests covering every statically listed test of the tracked locked test files, subject to the normal runner rules (`tests_executed` for runners lcb recognizes). To change the command, the operator releases the scope normally (`scope release`, clean tree, `--approval <tag>` where the lane requires it) and runs a new triage that sets the new runner.
 - `scope lock-tests` may add paths. It may move `locked_tests_base_ref` to a new ref only if every currently locked file is byte-identical between the old base and the new ref; otherwise it exits 3 with `scope_widening_blocked` and leaves the scope unchanged.
 
 **May touch.** `scripts/lib/triage.py`, `scripts/lib/guard.py`, `schemas/scope.schema.json`, `scripts/lib/README.md`, `docs/FOLLOWUPS.md` (remove the two lines this unit resolves), `tests/unit/`.
@@ -134,13 +134,13 @@ Without a policy, hook behavior is unchanged.
 ### P0.U7 CI mode enforces the policy
 
 **Contract.** `guard --mode ci --base-ref <sha> [--run-verify]` reads the policy from `<sha>` and reports violations for the diff `<sha>..HEAD`:
-- `locked_test_modified` for changed files matching base `locked_tests`;
+- `locked_test_modified` for changed files matching base `locked_tests`, or reached at the base through a symlink that matches them (`via` names the link);
 - `protected_path_modified` for changed files matching base `protected_paths`;
 - `policy_modified` when `.lcb-policy.json` changed;
 - `verify_failed` when `--run-verify` is given and any `ci_commands` entry exits non-zero or is an empty oracle per U5.
 - `locked_tests_not_run` when `--run-verify` is given and some file matching base `locked_tests` has no executed (non-skipped) test case in the pytest runs of `ci_commands`, for example because a `conftest.py` hook or `-k` deselected it. Collect results with pytest's `--junitxml` and parse them with the stdlib. If `locked_tests` is non-empty and no `ci_commands` entry runs pytest, report it as well.
 
-Any violation exits 3. The shipped workflow `adapters/github-actions/lcb-guard.yml` passes `--run-verify` and no longer passes `--no-require-verify`.
+Any violation exits 3. With `--run-verify`, a `ci_commands` entry that installs packages (pip `install`/`download`/`wheel`, `uv pip install|sync`, `uv sync`, `uv add`) must be the self-install `<python> -I -m pip install --no-deps --no-index --no-build-isolation [-e] <dir in the checkout>`; otherwise no entry runs and each offending entry is reported as `ci_install_not_isolated` (P13.U4). The shipped workflow `adapters/github-actions/lcb-guard.yml` passes `--run-verify` and no longer passes `--no-require-verify`.
 
 **May touch.** `scripts/lib/guard.py`, `scripts/lib/policy.py`, `scripts/lib/junit.py`, `adapters/github-actions/lcb-guard.yml`, `schemas/guard_result.schema.json`, `scripts/lib/README.md`, `SUPPORT.md`, `tests/unit/`.
 
