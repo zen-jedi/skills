@@ -940,19 +940,30 @@ def _sleeper_marker(tmp_path: Path) -> str:
 
 
 def _sleepers(marker: str) -> list[str]:
-    listed = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
-    return [line for line in listed.splitlines() if marker in line]
+    """The `args` of every process carrying the marker (matched in args, never in the pid column)."""
+    listed = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True).stdout
+    return [line.split(None, 1)[1] for line in listed.splitlines()
+            if len(line.split(None, 1)) == 2 and marker in line.split(None, 1)[1]]
+
+
+def _sleeper_pids(marker: str) -> list[int]:
+    """The pids of every process carrying the marker (read from the pid column, not guessed from args)."""
+    listed = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True).stdout
+    pids: list[int] = []
+    for line in listed.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and marker in parts[1] and parts[0].isdigit():
+            pids.append(int(parts[0]))
+    return pids
 
 
 def _kill_sleepers(marker: str) -> None:
     """Kill every process carrying the marker (a failed test must not leave a 300 s sleeper behind)."""
-    for line in _sleepers(marker):
-        pid = line.strip().split()[0]
-        if pid.isdigit():
-            try:
-                os.kill(int(pid), signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+    for pid in _sleeper_pids(marker):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 def test_a_run_process_group_is_killed_when_the_runner_returns(tmp_path: Path) -> None:
@@ -1071,7 +1082,7 @@ def test_a_supervisor_sigterm_kills_the_running_runner_group(tmp_path: Path) -> 
                            "    assert add(1, 2) == 3\n"
                            f"    subprocess.Popen([sys.executable, '-c', \"import time; time.sleep(300); "
                            f"print('{marker}')\"] )\n"
-                           "    time.sleep(300)\n")
+                           f"    time.sleep(300)  # {marker}\n")
         tmpdir = tmp_path / "tmpdir"
         tmpdir.mkdir(exist_ok=True)
         args = ["--repo", str(repo), "prove-test", "--test", TEST, "--", *PYTEST, TEST]
@@ -1204,12 +1215,12 @@ def test_a_late_signal_after_the_run_cannot_target_the_reaped_group(monkeypatch:
     _write(repo, "calc.py", FIXED)
     _write(repo, TEST, REGRESSION)
     real_popen = prove_test.subprocess.Popen
-    real_killpg = prove_test._kill_runner_group
+    real_killpg = os.killpg
     killed: list[int] = []
 
-    def killpg_recording(pgid: int) -> None:
+    def killpg_recording(pgid: int, sig: int) -> None:
         killed.append(pgid)
-        real_killpg(pgid)
+        real_killpg(pgid, sig)
 
     def popen_late_signal(argv, **kwargs):
         proc = real_popen(argv, **kwargs)
@@ -1229,7 +1240,7 @@ def test_a_late_signal_after_the_run_cannot_target_the_reaped_group(monkeypatch:
     def on_term(signum: int, _frame: Any) -> None:  # the previous disposition: observable, survivable
         raise _SentinelError(f"re-raised {signum}")
 
-    monkeypatch.setattr(prove_test, "_kill_runner_group", killpg_recording)
+    monkeypatch.setattr(prove_test.os, "killpg", killpg_recording)
     monkeypatch.setattr(prove_test.subprocess, "Popen", popen_late_signal)
     previous = signal.signal(signal.SIGTERM, on_term)
     tmp = tmp_path / "run-tmp"
@@ -1298,6 +1309,135 @@ def test_a_signal_in_the_fork_window_is_delivered_once_the_group_is_known(monkey
             prove_test._run([PY, "-m", "pytest", "-q", TEST], repo, tree, [TEST], tmp, set())
         assert "re-raised" in str(caught.value)
         assert killed, "the runner's group was never killed for the pending signal"
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_a_signal_in_the_install_gap_is_not_re_raised_with_the_default(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The old disposition is read BEFORE `forward` is installed: a signal in the gap between the read and
+    the install (here SIGHUP under nohup, still SIG_IGN) is delivered by the kernel to the disposition
+    that is current at that moment — SIG_IGN, so it is dropped. It must never be recorded as pending and
+    later re-raised with SIG_DFL, which would kill an lcb that had the signal ignored (the b20f795 bug:
+    forward was installed first, so the gap signal hit it)."""
+    from lib import prove_test
+
+    real_getsignal, real_signal = signal.getsignal, signal.signal
+    installs: list[int] = []
+
+    def getsignal_firing_in_the_gap(sig):  # a real SIGHUP arrives while the disposition is being read:
+        if sig == signal.SIGHUP:  # the kernel delivers it to the CURRENT disposition (SIG_IGN: dropped)
+            real_kill(os.getpid(), signal.SIGHUP)
+        return real_getsignal(sig)
+
+    def signal_recording(sig, handler):
+        installs.append(sig)
+        return real_signal(sig, handler)
+
+    monkeypatch.setattr(prove_test.signal, "getsignal", getsignal_firing_in_the_gap)
+    monkeypatch.setattr(prove_test.signal, "signal", signal_recording)
+    previous_hup = real_signal(signal.SIGHUP, signal.SIG_IGN)  # as under nohup
+    pgid: list[int] = []
+    pending: list[int] = []
+    reaped: list[bool] = []
+    real_kill = os.kill
+    try:
+        with prove_test._runner_signals(pgid, pending, reaped):
+            # SIGHUP was never installed (it is ignored): only SIGTERM was.
+            assert installs == [signal.SIGTERM], installs
+            assert pending == [], f"the ignored SIGHUP was recorded as pending: {pending}"
+        # After the context, SIGHUP is still ignored (never re-delivered, never replaced).
+        assert real_getsignal(signal.SIGHUP) is signal.SIG_IGN
+    finally:
+        real_signal(signal.SIGHUP, previous_hup)
+
+
+def test_a_signal_between_the_clear_and_the_reaped_flag_is_not_lost(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """`reaped` is marked BEFORE `runner_pgid` is cleared: a signal between the two lines must find the
+    reaped window (re-raise, kill nothing), not the pending window (recorded, only re-delivered at
+    context exit — and on b20f795 lost entirely). The signal is injected exactly between the two
+    lines by running the same sequence `_run_in`'s finally runs, with the handler fired from inside
+    the pgid list's clear (a subclass whose clear empties first, then fires: pgid gone, so only the
+    reaped flag decides). With the order reversed the same injection strands the signal in pending."""
+    from lib import prove_test
+
+    class Pgids(list):  # the pgid list _run_in uses, with a clear that fires the in-gap signal
+
+        def clear(self) -> None:
+            list.clear(self)
+            handler = signal.getsignal(signal.SIGTERM)
+            if callable(handler):  # after the emptying: pgid is gone, so the reaped flag decides
+                handler(signal.SIGTERM, None)
+
+    def on_term(signum: int, _frame: Any) -> None:  # the previous disposition: observable, survivable
+        raise _SentinelError(f"re-raised {signum}")
+
+    previous = signal.signal(signal.SIGTERM, on_term)
+    pgid = Pgids([424242])
+    pending: list[int] = []
+    reaped: list[bool] = []
+    real_killpg = os.killpg
+    killed: list[int] = []
+
+    def killpg_recording(pgid_: int, sig: int) -> None:
+        killed.append(pgid_)
+        real_killpg(pgid_, sig)
+
+    monkeypatch.setattr(prove_test.os, "killpg", killpg_recording)
+    try:
+        with pytest.raises(_SentinelError):
+            with prove_test._runner_signals(pgid, pending, reaped):
+                # The same sequence _run_in's finally runs, in the same order.
+                try:
+                    os.killpg(pgid[0], signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                reaped.append(True)
+                pgid.clear()  # the in-gap signal fires here
+        # The in-gap signal was re-raised (not recorded as pending, never lost) and killed nothing:
+        # the pgid was already cleared, so the forwarder found the reaped window and only re-raised.
+        assert pending == [], f"the in-gap signal was stranded in pending: {pending}"
+        assert killed == [424242], killed  # exactly the finally's own group kill
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def test_a_pending_signal_survives_a_popen_failure(monkeypatch: pytest.MonkeyPatch,
+                                                    tmp_path: Path) -> None:
+    """A signal recorded before the append is not lost when `Popen` then raises: the context manager's
+    finally re-delivers it after the handlers are restored, so lcb ends by the signal under its own
+    previous disposition instead of silently swallowing it."""
+    from lib import prove_test
+
+    repo = _repo(tmp_path)
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, REGRESSION)
+    real_popen = prove_test.subprocess.Popen
+
+    def popen_signal_then_raise(argv, **kwargs):
+        if kwargs.get("start_new_session") is not True:
+            return real_popen(argv, **kwargs)
+        handler = signal.getsignal(signal.SIGTERM)
+        assert callable(handler), "no SIGTERM handler is installed while the runner runs"
+        handler(signal.SIGTERM, None)  # recorded as pending: the pgid is not known yet
+        raise FileNotFoundError("no such runner")
+
+    def on_term(signum: int, _frame: Any) -> None:  # the previous disposition: observable, survivable
+        raise _SentinelError(f"re-delivered {signum}")
+
+    monkeypatch.setattr(prove_test.subprocess, "Popen", popen_signal_then_raise)
+    previous = signal.signal(signal.SIGTERM, on_term)
+    tmp = tmp_path / "run-tmp"
+    tmp.mkdir()
+    tree = prove_test.compute_tree_hash(repo, exclude_lcb=True)
+    try:
+        # The re-delivered signal wins over Popen's FileNotFoundError (it is the truer cause): the
+        # sentinel handler — the previous disposition — observes it after the handlers were restored.
+        with pytest.raises(_SentinelError) as caught:
+            prove_test._run([PY, "-m", "pytest", "-q", TEST], repo, tree, [TEST], tmp, set())
+        assert "re-delivered" in str(caught.value)
     finally:
         signal.signal(signal.SIGTERM, previous)
         shutil.rmtree(tmp, ignore_errors=True)

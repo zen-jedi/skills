@@ -805,17 +805,22 @@ def _runner_signals(pgid: list[int], pending: list[int],
     try:
         for sig in (signal.SIGTERM, signal.SIGHUP):
             try:
-                handler = signal.signal(sig, forward)
+                handler = signal.getsignal(sig)  # read the disposition BEFORE installing forward, so a
+            except (ValueError, OSError):  # signal in the gap cannot be recorded as pending and later
+                continue  # re-raised with SIG_DFL under an ignored disposition (nohup)
+            if handler == signal.SIG_IGN:  # an ignored signal (e.g. under nohup) must stay ignored: the
+                continue  # runner inherits "ignore" from lcb, as it would on main
+            try:
+                signal.signal(sig, forward)
             except (ValueError, OSError):
                 continue  # not the main thread (or unsupported here): leave the disposition alone
-            if handler == signal.SIG_IGN:  # an ignored signal (e.g. under nohup) must stay ignored: the
-                signal.signal(sig, handler)  # runner inherits "ignore" from lcb, as it would on main
-                continue
-            previous[sig] = handler
+            previous[sig] = handler  # recorded before forward is installed: reraise never sees SIG_DFL
         yield drain
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+        while pending:  # a signal recorded before the append, with no drain ever running (e.g. Popen
+            os.kill(os.getpid(), pending.pop(0))  # raised): re-deliver it now, under the restored handler
 
 
 def _kill_runner_group(pgid: int) -> None:
@@ -882,10 +887,13 @@ def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path
                     # `killpg` never hits a stranger (the same rule as verify_budget's bounded runs).
                     os.waitid(os.P_PID, leader.pid, os.WEXITED | os.WNOWAIT)
                 finally:
-                    _kill_runner_group(leader.pid)
-                    runner_pgid.clear()  # the pgid is being reaped and can be recycled: no late forward may
-                    reaped.append(True)  # target it (a signal now just re-raises, as on main)
-                    returncode = leader.wait()
+                    try:
+                        os.killpg(leader.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    reaped.append(True)  # first: a signal between the two lines must find the reaped
+                    runner_pgid.clear()  # window, not the pending one (it would never be drained); until
+                    returncode = leader.wait()  # wait() runs the pid is not reaped, so a killpg was safe
                 proc = SimpleNamespace(returncode=returncode)
             if pytest:
                 out.seek(0)
