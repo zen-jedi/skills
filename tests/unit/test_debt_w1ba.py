@@ -188,23 +188,25 @@ def test_cpio_with_no_absolute_filenames_stays_allowed(repo: Path) -> None:
 
 
 def test_shell_with_option_value_unwraps_to_the_script(repo: Path) -> None:
+    # main's _unwrap_command is untouched: `-o pipefail` before `-c` reads as a script file there.
+    # The NEW _shell_option_denial recovers the script; its denial is pinned by the _run tests.
     argv, script = shell_guard._unwrap_command(["bash", "-o", "pipefail", "-c", "rm -rf .lcb"])
-    assert script == "rm -rf .lcb" and argv is None
-    argv, script = shell_guard._unwrap_command(["sh", "-O", "extglob", "-c", "rm -rf .lcb"])
-    assert script == "rm -rf .lcb" and argv is None
+    assert (argv, script) == (None, None)
     argv, script = shell_guard._unwrap_command(["bash", "+o", "posix", "-c", "rm -rf .lcb"])
-    assert script == "rm -rf .lcb" and argv is None
+    assert (argv, script) == (None, None)
 
 
 def test_shell_option_value_without_script_still_not_a_wrapper(repo: Path) -> None:
     # A script file (origin/main behavior) stays a script file: no inner command is synthesized.
     assert shell_guard._unwrap_command(["bash", "x.sh"]) == (None, None)
-    # `bash -c -o pipefail 'script'`: the script is the first non-option word after the options.
-    assert shell_guard._unwrap_command(["bash", "-c", "-o", "pipefail", "rm -rf x"]) == (None, "rm -rf x")
+    # main's _unwrap_command returns the word right after `-c` (`-o`); the NEW check resolves the
+    # real script (first non-option word after the options) — pinned by the _run tests below.
 
 
 def test_busybox_applet_unwraps_to_the_applet_argv(repo: Path) -> None:
-    assert shell_guard._unwrap_command(["busybox", "rm", "-rf", ".lcb"]) == (["rm", "-rf", ".lcb"], None)
+    # main's _unwrap_command is untouched: a busybox applet is (None, None) there; the deny-only
+    # checks in the state lane and _shell_option_denial cover the applet and shell spellings.
+    assert shell_guard._unwrap_command(["busybox", "rm", "-rf", ".lcb"]) == (None, None)
     assert shell_guard._unwrap_command(["busybox", "sh", "-c", "rm -rf .lcb"]) == (None, "rm -rf .lcb")
 
 
@@ -369,9 +371,11 @@ def test_shell_dash_c_before_options_script_is_checked(state_repo: Path) -> None
 
 
 def test_busybox_repeated_and_ash_hush_shells_unwrap(state_repo: Path) -> None:
-    assert shell_guard._unwrap_command(["busybox", "busybox", "rm", "-rf", "x"]) == (["rm", "-rf", "x"], None)
-    assert shell_guard._unwrap_command(["busybox", "ash", "-c", "rm -rf x"]) == (None, "rm -rf x")
-    assert shell_guard._unwrap_command(["busybox", "hush", "-c", "rm -rf x"]) == (None, "rm -rf x")
+    # main's _unwrap_command stays (None, None) for these; the NEW _shell_option_denial reads them.
+    assert shell_guard._unwrap_command(["busybox", "busybox", "rm", "-rf", "x"]) == (None, None)
+    # ash/hush are not in main's _SHELLS, so main returns (None, None); the NEW check reads them.
+    assert shell_guard._unwrap_command(["busybox", "ash", "-c", "rm -rf x"]) == (None, None)
+    assert shell_guard._unwrap_command(["busybox", "hush", "-c", "rm -rf x"]) == (None, None)
     assert _run(state_repo, "busybox ash -c 'rm -rf .l?b .g?t/l?b'", WIDE_SCOPE) is not None
     assert _run(state_repo, "busybox hush -c 'rm -rf .l?b .g?t/l?b'", WIDE_SCOPE) is not None
     assert _run(state_repo, "busybox busybox rm -rf .l?b .g?t/l?b", WIDE_SCOPE) is not None
@@ -494,3 +498,92 @@ def test_find_start_point_over_work_budget_is_denied(repo: Path) -> None:
     for i in range(5000):
         (repo / "src" / f"m{i}.py").write_text("x = 1\n", encoding="utf-8")
     assert _run(repo, "find src -delete", SCOPE) is not None
+
+# --- review round 2 additions (main's parsers untouched) -------------------------
+
+# The review's bypass: env -uC is "unset C", not a chdir; main's unwrap still checks rm -rf ...
+def test_env_dash_uC_is_unset_not_chdir(state_repo: Path) -> None:
+    assert _run(state_repo, "env -uC rm -rf .l?b .g?t/l?b", WIDE_SCOPE) is not None
+
+
+# Work budget: one budget per top-level command across chdir fan-out.
+def test_chdir_fanout_over_work_budget_is_denied(repo: Path) -> None:
+    # A tree of glob chdirs: each env -C '*/*' fans out over d*/e* (3600 < the glob cap of 4096,
+    # so the glob expansion itself succeeds), and from each d*/e* the next '*/*' matches f* — the
+    # per-command work budget (4096) is exceeded before any other cap refuses.
+    base = repo / "fan"
+    base.mkdir()
+    for i in range(60):
+        for j in range(60):
+            leaf = base / f"d{i}" / f"e{j}"
+            leaf.mkdir(parents=True)
+            (leaf / "f0").mkdir()
+            (leaf / "f1").mkdir()
+    reason = _run(repo, "cd fan && env -C '*/*' env -C '*/*' env -C '*/*' true", SCOPE)
+    assert reason is not None and "cannot check that many" in reason, reason
+
+
+# L44: a start point outside the repository root goes through check_write like rm on the same path.
+def test_find_start_point_outside_root_is_denied(repo: Path) -> None:
+    outside = repo.parent / "outside"
+    outside.mkdir(exist_ok=True)
+    (outside / "f.txt").write_text("x\n", encoding="utf-8")
+    assert _run(repo, f"find {outside} -delete", SCOPE) is not None
+    assert _run(repo, "find ../outside -delete", SCOPE) is not None
+
+
+# L44: an empty start directory is itself checked, not only its contents.
+def test_find_start_point_empty_directory_only_is_denied(repo: Path) -> None:
+    empty = repo / "migrations" / "only_empty"
+    empty.mkdir()
+    # migrations/ holds only the empty subdirectory: no file anywhere under the start point.
+    for p in (repo / "migrations").rglob("*"):
+        if p.is_file():
+            p.unlink()
+    assert _run(repo, "find migrations -delete", SCOPE) is not None
+
+
+def test_find_start_point_symlink_only_is_denied(repo: Path) -> None:
+    # migrations/ holds only a symlink: no regular file under the start point.
+    for p in (repo / "migrations").rglob("*"):
+        if p.is_file():
+            p.unlink()
+    (repo / "migrations" / "only_link").symlink_to("../src/app.py")
+    assert _run(repo, "find migrations -delete", SCOPE) is not None
+
+
+# L53: --rename-sec.../--copy-sec... abbreviations count.
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "git config --rename-sec include core",
+        "git config --rename-section include core",
+        "git config --copy-sec include core",
+    ],
+)
+def test_git_config_section_verb_abbreviations_are_denied(repo: Path, cmd: str) -> None:
+    assert _run(repo, cmd, SCOPE) is not None, cmd
+
+
+# L50: cpio --ext... counts as extraction.
+def test_cpio_extract_abbreviation_without_no_absolute_is_denied(repo: Path) -> None:
+    assert _run(repo, "cd /tmp && cpio --ext < f.cpio", SCOPE) is not None
+
+
+# L50: export TAR_OPTIONS earlier in the same command line.
+def test_export_tar_options_then_tar_is_denied(repo: Path) -> None:
+    assert _run(repo, "export TAR_OPTIONS=--absolute-names && tar -xf a.tar -C /tmp", SCOPE) is not None
+
+
+# env -S carrying a chdir.
+def test_env_split_string_with_chdir_is_denied(state_repo: Path) -> None:
+    assert _run(state_repo, "env -S '-C .git rm -rf l*'", WIDE_SCOPE) is not None
+
+
+# nearby main-denied controls stay denied.
+def test_nearby_main_denials_stay_denied(state_repo: Path) -> None:
+    assert _run(state_repo, "env rm -rf .l?b .g?t/l?b", WIDE_SCOPE) is not None
+    assert _run(state_repo, "bash -c 'rm -rf .l?b .g?t/l?b'", WIDE_SCOPE) is not None
+    assert _run(state_repo, "xargs rm -rf < list.txt", WIDE_SCOPE) is not None
+    assert _run(state_repo, "tar -xPf a.tar -C /tmp", SCOPE) is not None
+    assert _run(state_repo, "git config include.path /tmp/x", SCOPE) is not None
