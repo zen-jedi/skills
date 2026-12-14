@@ -114,11 +114,11 @@ def _submodule_repo(tmp_path: Path) -> tuple[Path, str]:
     return repo, _git(repo, "rev-parse", "HEAD")
 
 
-def _scope(repo: Path, base: str, *, pinned: bool = True) -> None:
+def _scope(repo: Path, base: str, *, pinned: bool = True, locked: list[str] | None = None) -> None:
     scope = {
         "schema_version": "1.0",
         "allowed_paths": ["src/**", "suite/**", "tests/**"],
-        "locked_test_paths": [LINK],
+        "locked_test_paths": [LINK] if locked is None else locked,
         "locked_tests_base_ref": base if pinned else None,
         "max_nontest_files": 10,
         "lane": "wave",
@@ -484,3 +484,60 @@ def test_locked_patterns_without_a_locked_symlink_make_no_cat_file_call(
     closure, unresolved = locked_link_closure(repo, sha, ["suite/target.py"])
     assert (closure, unresolved) == ({}, {})
     assert not any("cat-file" in args for args in called), called
+
+
+# --- review round 3 --------------------------------------------------------------------------------------
+
+
+def _no_lock_repo(tmp_path: Path, base_ref: str) -> Path:
+    """A scope with NO locked tests and the given base_ref; the guard runs with a --base-ref override."""
+    repo, _ = _link_repo(tmp_path, "../suite/target.py", {"suite/target.py": TWO_TESTS})
+    _write(repo, "src/app.py", "def f():\n    return 2\n")
+    _commit(repo, "change")
+    _scope(repo, base_ref, pinned=False, locked=[])
+    return repo
+
+
+def test_no_locked_tests_and_a_multi_root_head_base_do_not_exit_2(tmp_path: Path) -> None:
+    """A literal `HEAD` scope base in a multi-root history: no locked tests, so no base resolution."""
+    repo = _no_lock_repo(tmp_path, "HEAD")
+    # A second root commit: an orphan branch, then merged in with unrelated histories.
+    _git(repo, "checkout", "-q", "--orphan", "orphan")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "orphan root")
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "merge", "-q", "--allow-unrelated-histories", "--no-ff", "-m", "two roots", "orphan")
+    rc, out = _run(repo, "guard", "--base-ref", "HEAD", "--no-require-verify")
+    assert rc != 2, out  # origin/main: no invalid_base_ref, whatever else it reports
+
+
+def test_no_locked_tests_and_an_unresolvable_range_side_do_not_exit_2(tmp_path: Path) -> None:
+    """A scope base_ref range with an unresolvable side: no locked tests, so no base resolution."""
+    repo = _no_lock_repo(tmp_path, "no-such-ref..HEAD")
+    rc, out = _run(repo, "guard", "--base-ref", "HEAD", "--no-require-verify")
+    assert rc != 2, out
+
+
+def test_a_truncated_cat_file_body_raises_git_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `<sha> blob 99` header whose body is short fails closed as `git_error`, not `dangling`."""
+    import lib.scope_rules as scope_rules
+    from lib.git_ops import LcbError
+
+    repo, sha = _link_repo(tmp_path, "../suite/target.py", {"suite/target.py": TWO_TESTS})
+    real_run_git = scope_rules.run_git
+    reply = b"0123456789abcdef0123456789abcdef01234567 blob 99\nshort"
+
+    def spy(root, args, *rest, **kw):
+        if "cat-file" in args:
+
+            class Fake:  # a minimal CompletedProcess stand-in
+                returncode = 0
+                stdout = reply
+                stderr = b""
+
+            return Fake()
+        return real_run_git(root, args, *rest, **kw)
+
+    monkeypatch.setattr(scope_rules, "run_git", spy)
+    with pytest.raises(LcbError) as exc:
+        locked_link_closure(repo, sha, [LINK])
+    assert exc.value.code == "git_error", exc.value

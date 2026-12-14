@@ -709,9 +709,13 @@ def link_closure_violations(
     pins its initial-work baseline), never a `--base-ref` override — and read from that commit's tree
     only, so the change under review cannot shrink it; an unborn base has no tree and an empty closure.
     A path that directly matches `locked_test_paths` (already reported by the caller as
-    `locked_test_modified` without `via`) is not reported again.
+    `locked_test_modified` without `via`) is not reported again. Nothing locked means nothing to
+    resolve: `[]` before the base is even looked at, so a repository with no locked tests keeps its
+    exact old behaviour whatever its base (a multi-root history, an unresolvable range side).
     """
     patterns = [str(p) for p in scope["locked_test_paths"]]
+    if not patterns:
+        return []  # the same check locked_link_closure makes: no locked pattern, no closure
     base = scope.get("locked_tests_base_ref") or scope.get("base_ref")
     # `resolve_audit_base` resolves the base the way the guard diffs against it: a range `A..B` /
     # `A...B` keeps its antecedent, a legacy literal `HEAD` scope pins its initial-work baseline.
