@@ -54,6 +54,7 @@ from .git_ops import (
     without_graft_env,
     write_state_file,
 )
+from .hard_link_guard import _check_patch_targets, _hard_link_denial
 from .host_protocol import (  # noqa: F401 - re-exported: hook modes, tests and lcb.py's crash hook use these
     _APPLY_PATCH_HEADER_RE,
     _APPLY_PATCH_TEXT_KEYS,
@@ -91,14 +92,11 @@ from .host_protocol import (  # noqa: F401 - re-exported: hook modes, tests and 
 )
 from .junit import (
     JUnitReportError,
-    PytestConfigError,
-    base_pytest_patterns,
     executed_cases,
     executed_tests,
     fresh_report_path,
     is_pytest_command,
     is_unittest_command,
-    pytest_file_matches,
     unittest_tests_ran,
     with_pytest_flags,
 )
@@ -118,8 +116,14 @@ from .sandbox import (
     require_safe_git_config,
     set_hint_root,
 )
+from .scope_rules import (
+    _dropped_pytest_patterns,
+    executed_test_files,
+    oracle_problem,
+    resolve_audit_base,
+    verify_report_args,
+)
 from .scope_rules import commands_match as _commands_match  # noqa: F401  (goldfish imports it from here)
-from .scope_rules import executed_test_files, oracle_problem, resolve_audit_base, verify_report_args
 from .scope_rules import validate_scope as _validate_scope
 from .shell_guard import (
     _NEXT_LCB_STATE,
@@ -205,20 +209,6 @@ def _is_quirks_log(root: Path, rel: str) -> bool:
     except OSError:
         return False
     return stat.S_ISREG(st.st_mode) and st.st_nlink == 1
-
-
-def _has_extra_hard_link(root: Path, rel: str) -> bool:
-    """True when `rel` exists in the working tree as a regular file with more than one link.
-
-    Another hard link to the same inode can be a protected file outside the write's own path, and a Write
-    or Edit rewrites the inode they share, so such a target is refused (replace it with a fresh file). A
-    missing path, a directory or any other kind is left to the caller's own checks.
-    """
-    try:
-        st = (root / rel).lstat()
-    except OSError:
-        return False
-    return stat.S_ISREG(st.st_mode) and st.st_nlink > 1
 
 
 def _read_json_file(path: Path, *, missing_code: str, invalid_code: str, label: str) -> dict[str, Any]:
@@ -514,114 +504,6 @@ def _locked_files_changed_between(root: Path, scope: dict[str, Any], new_sha: st
     return sorted(rel for rel in changed if any(_matches_glob(rel, pat) for pat in patterns))
 
 
-def _pytest_config_widening_between(
-    root: Path, old_sha: str, new_sha: str, locked_paths: list[str]
-) -> list[str]:
-    """Root pytest configuration a `scope lock-tests` move would narrow, as `key: pattern` strings.
-
-    A locked test file the configuration at `old_sha` collected and the one at `new_sha` does not would
-    stop being required and collected, so the move must be refused. `python_files` is checked exactly,
-    against the locked `.py` files themselves (`junit.pytest_file_matches`); `python_classes` and
-    `python_functions` are compared per pattern, an old pattern counting as dropped unless a new one
-    provably selects every name it did (`_name_pattern_covers`). An unreadable configuration at either
-    side raises, so the caller fails closed rather than reading the drop as "no change".
-    """
-    old_patterns = base_pytest_patterns(root, old_sha)
-    new_patterns = base_pytest_patterns(root, new_sha)
-    dropped: list[str] = []
-    for key, old_values in old_patterns.items():
-        new_values = new_patterns[key]
-        for value in old_values:
-            if value in new_values:
-                continue
-            if key == "python_files":
-                if any(
-                    pytest_file_matches(root.resolve() / rel, (value,))
-                    and not pytest_file_matches(root.resolve() / rel, new_values)
-                    for rel in locked_paths
-                    if rel.endswith(".py")
-                ):
-                    dropped.append(f"{key}: {value}")
-            elif not any(_name_pattern_covers(new_opt, value) for new_opt in new_values):
-                dropped.append(f"{key}: {value}")
-    return dropped
-
-
-def _locked_paths_at(root: Path, sha: str, scope: dict[str, Any]) -> list[str]:
-    """Tracked files at `sha` matching the scope's `locked_test_paths` patterns, normalized."""
-    res = run_git(root, ["-c", "core.quotePath=false", "ls-tree", "-r", "-z", "--name-only", sha])
-    if res.returncode != 0:
-        raise PytestConfigError(f"git ls-tree failed: {res.stderr.strip()}")
-    patterns = [str(p) for p in scope["locked_test_paths"]]
-    return [
-        _normalize_rel(raw)
-        for raw in res.stdout.split("\0")
-        if raw and any(_matches_glob(_normalize_rel(raw), pat) for pat in patterns)
-    ]
-
-
-def _name_pattern_covers(pattern: str, other: str) -> bool:
-    """True when every name `other` selects, `pattern` selects too (`python_classes`/`python_functions`).
-
-    `junit.pytest_name_matches` reads an option as a name prefix, or as a glob when it holds a wildcard,
-    so a plain option's names are exactly the glob `option + "*"`; normalizing both sides that way turns
-    the question into one glob covering another (`_glob_covers`).
-    """
-
-    def as_glob(option: str) -> str:
-        return option if any(ch in option for ch in "*?[") else f"{option}*"
-
-    return _glob_covers(as_glob(pattern), as_glob(other))
-
-
-def _glob_covers(pattern: str, other: str) -> bool:
-    """True when every name `other` matches, `pattern` matches too (a pure widening check).
-
-    Sound and complete for star-only globs: every name `other` matches starts with its first literal and
-    ends with its last, so `pattern` can cover it only when its own first literal is a prefix of that and
-    its last a suffix of it; its middle literals must then appear in order inside `other`'s single
-    literals (never spanning one of `other`'s stars, which can grow to separate them), after `pattern`'s
-    prefix and before its suffix. A literal covers only the same literal; `?`/`[...]` in either pattern is
-    not provable, so it counts as not covered (the caller refuses: fail closed).
-    """
-    if pattern == other:
-        return True
-    if any(ch in pattern or ch in other for ch in "?["):
-        return False
-    pat = pattern.split("*")
-    oth = other.split("*")
-    if len(pat) == 1:  # a literal covers only the same literal
-        return pat == oth
-    if not oth[0].startswith(pat[0]) or not oth[-1].endswith(pat[-1]):
-        return False
-    if len(oth) == 1 and len(pat[0]) + len(pat[-1]) > len(oth[0]):
-        return False  # `other` is one literal too short to hold both anchors
-    return _literals_in_order(pat[1:-1], oth, len(pat[0]), len(pat[-1]))
-
-
-def _literals_in_order(middles: list[str], oth: list[str], prefix_len: int, suffix_len: int) -> bool:
-    """Can `pattern`'s middle literals be found in order inside `other`'s literals, left to right?
-
-    Greedy earliest placement: each literal is placed at its first occurrence at or after the previous
-    one, from the segment the previous one landed in onward, after `prefix_len` characters of the first
-    literal and ending before the last `suffix_len` characters of the last one.
-    """
-    seg = 0
-    pos = 0
-    for middle in middles:
-        placed = False
-        for j in range(seg, len(oth)):
-            start = max(pos if j == seg else 0, prefix_len if j == 0 else 0)
-            limit = len(oth[j]) - (suffix_len if j == len(oth) - 1 else 0)
-            idx = oth[j].find(middle, start)
-            if idx != -1 and idx + len(middle) <= limit:
-                seg, pos, placed = j, idx + len(middle), True
-                break
-        if not placed:
-            return False
-    return True
-
-
 def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
     root = repo_root(args.repo)
     _state_rel(root, args.scope)  # `scope` runs outside the sandbox: it touches state only under .lcb/
@@ -645,11 +527,7 @@ def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
         moved = _locked_files_changed_between(root, scope, sha)
         old_base = scope.get("locked_tests_base_ref") or scope.get("base_ref")
         old_sha = _resolve_commit_sha(root, str(old_base)) if old_base else None
-        config_dropped = (
-            _pytest_config_widening_between(root, old_sha, sha, _locked_paths_at(root, old_sha, scope))
-            if old_sha and old_sha != sha and scope["locked_test_paths"]
-            else []
-        )
+        config_dropped = _dropped_pytest_patterns(root, old_sha, sha, scope)
         if moved is None or moved or config_dropped:
             if moved is None or moved:
                 reason = (
@@ -1445,13 +1323,9 @@ def _check_proposed_write(
         # Another hard link to this inode can be a protected file outside the write's own path, and a
         # content write rewrites the inode they share. Under an active scope QUIRKS.md keeps its own
         # single-link refusal further below; with a policy and no scope nothing else would refuse it.
-        if _has_extra_hard_link(root, rel):
-            return _with_next(
-                f"Blocked write to '{rel}': it is a regular file with more than one hard link, so the write "
-                "could change another file",
-                f"replace {rel} with a fresh file (remove it, then write it again), or record the need in "
-                f"{QUIRKS_REL} for a human.",
-            )
+        denial = _hard_link_denial(root, rel)
+        if denial is not None:
+            return denial
     if scope is None:
         return None
 
@@ -1852,27 +1726,13 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
             targets = _extract_multiedit_targets(tool_input)
         else:
             targets = _extract_apply_patch_targets(tool_input)
-        if not targets:
-            denial = _unknown_patch_targets_reason("patch", tool_name)
-        else:
-            prospective_nontest = set(existing_nontest)
-            deletions = _apply_patch_delete_targets(tool_input)
-            for target in targets:
-                denial = _check_proposed_write(
-                    root,
-                    base_cwd,
-                    scope,
-                    target,
-                    prospective_nontest,
-                    allow_external_memory=True,
-                    policy=policy,
-                    content_write=target not in deletions,
-                )
-                if denial is not None:
-                    break
-                rel, _err = _resolve_hook_target_rel(root, base_cwd, target)
-                if rel is not None and not is_test_path(rel):
-                    prospective_nontest.add(rel)
+        denial = (
+            _unknown_patch_targets_reason("patch", tool_name)
+            if not targets
+            else _check_patch_targets(
+                _check_proposed_write, root, base_cwd, scope, policy, tool_input, targets, existing_nontest
+            )
+        )
     elif tool_name in _ZCODE_SHELL_TOOLS:
         cmd_line = _shell_command_from_input(tool_input, argv_lists=True)  # Codex CLI sends an argv array
         denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest, policy, check_write=_check_proposed_write)
@@ -2102,27 +1962,13 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
                     prospective_nontest.add(rel)
     elif tool_name in _PATCH_TOOLS:
         targets = _extract_apply_patch_targets(tool_input)
-        if not targets:
-            denial = _unknown_patch_targets_reason("patch", tool_name)
-        else:
-            prospective_nontest = set(existing_nontest)
-            deletions = _apply_patch_delete_targets(tool_input)
-            for target in targets:
-                denial = _check_proposed_write(
-                    root,
-                    base_cwd,
-                    scope,
-                    target,
-                    prospective_nontest,
-                    allow_external_memory=True,
-                    policy=policy,
-                    content_write=target not in deletions,
-                )
-                if denial is not None:
-                    break
-                rel, _err = _resolve_hook_target_rel(root, base_cwd, target)
-                if rel is not None and not is_test_path(rel):
-                    prospective_nontest.add(rel)
+        denial = (
+            _unknown_patch_targets_reason("patch", tool_name)
+            if not targets
+            else _check_patch_targets(
+                _check_proposed_write, root, base_cwd, scope, policy, tool_input, targets, existing_nontest
+            )
+        )
     elif tool_name in _ZCODE_SHELL_TOOLS:
         cmd_line = _shell_command_from_input(tool_input)
         bash_cwd = base_cwd

@@ -429,3 +429,123 @@ def resolve_audit_base(root: Path, ref: str | None, *, explicit: bool = False) -
                 details={"base_ref": ref, "roots": found},
             )
     return f"{sha}..HEAD", sha
+
+
+def _pytest_config_widening_between(
+    root: Path, old_sha: str, new_sha: str, locked_paths: list[str]
+) -> list[str]:
+    """Root pytest configuration a `scope lock-tests` move would narrow, as `key: pattern` strings.
+
+    A locked test file the configuration at `old_sha` collected and the one at `new_sha` does not would
+    stop being required and collected, so the move must be refused. `python_files` is checked exactly,
+    against the locked `.py` files themselves (`junit.pytest_file_matches`); `python_classes` and
+    `python_functions` are compared per pattern, an old pattern counting as dropped unless a new one
+    provably selects every name it did (`_name_pattern_covers`). An unreadable configuration at either
+    side raises, so the caller fails closed rather than reading the drop as "no change".
+    """
+    old_patterns = base_pytest_patterns(root, old_sha)
+    new_patterns = base_pytest_patterns(root, new_sha)
+    dropped: list[str] = []
+    for key, old_values in old_patterns.items():
+        new_values = new_patterns[key]
+        for value in old_values:
+            if value in new_values:
+                continue
+            if key == "python_files":
+                if any(
+                    pytest_file_matches(root.resolve() / rel, (value,))
+                    and not pytest_file_matches(root.resolve() / rel, new_values)
+                    for rel in locked_paths
+                    if rel.endswith(".py")
+                ):
+                    dropped.append(f"{key}: {value}")
+            elif not any(_name_pattern_covers(new_opt, value) for new_opt in new_values):
+                dropped.append(f"{key}: {value}")
+    return dropped
+
+def _dropped_pytest_patterns(
+    root: Path, old_sha: str | None, new_sha: str, scope: dict[str, Any]
+) -> list[str]:
+    """Root pytest patterns a `scope lock-tests` move to `new_sha` would stop collecting (debt-w4).
+
+    Empty when there is no earlier locked base to compare with, when the move does not change the
+    commit, or when the scope locks no test paths; otherwise the patterns the configuration at
+    `old_sha` used to collect locked test files and the one at `new_sha` no longer does.
+    """
+    if not old_sha or old_sha == new_sha or not scope["locked_test_paths"]:
+        return []
+    return _pytest_config_widening_between(root, old_sha, new_sha, _locked_paths_at(root, old_sha, scope))
+
+
+def _locked_paths_at(root: Path, sha: str, scope: dict[str, Any]) -> list[str]:
+    """Tracked files at `sha` matching the scope's `locked_test_paths` patterns, normalized."""
+    from .triage import _matches_glob, _normalize_rel  # local import: triage imports this module
+
+    res = run_git(root, ["-c", "core.quotePath=false", "ls-tree", "-r", "-z", "--name-only", sha])
+    if res.returncode != 0:
+        raise PytestConfigError(f"git ls-tree failed: {res.stderr.strip()}")
+    patterns = [str(p) for p in scope["locked_test_paths"]]
+    return [
+        _normalize_rel(raw)
+        for raw in res.stdout.split("\0")
+        if raw and any(_matches_glob(_normalize_rel(raw), pat) for pat in patterns)
+    ]
+
+def _name_pattern_covers(pattern: str, other: str) -> bool:
+    """True when every name `other` selects, `pattern` selects too (`python_classes`/`python_functions`).
+
+    `junit.pytest_name_matches` reads an option as a name prefix, or as a glob when it holds a wildcard,
+    so a plain option's names are exactly the glob `option + "*"`; normalizing both sides that way turns
+    the question into one glob covering another (`_glob_covers`).
+    """
+
+    def as_glob(option: str) -> str:
+        return option if any(ch in option for ch in "*?[") else f"{option}*"
+
+    return _glob_covers(as_glob(pattern), as_glob(other))
+
+def _glob_covers(pattern: str, other: str) -> bool:
+    """True when every name `other` matches, `pattern` matches too (a pure widening check).
+
+    Sound and complete for star-only globs: every name `other` matches starts with its first literal and
+    ends with its last, so `pattern` can cover it only when its own first literal is a prefix of that and
+    its last a suffix of it; its middle literals must then appear in order inside `other`'s single
+    literals (never spanning one of `other`'s stars, which can grow to separate them), after `pattern`'s
+    prefix and before its suffix. A literal covers only the same literal; `?`/`[...]` in either pattern is
+    not provable, so it counts as not covered (the caller refuses: fail closed).
+    """
+    if pattern == other:
+        return True
+    if any(ch in pattern or ch in other for ch in "?["):
+        return False
+    pat = pattern.split("*")
+    oth = other.split("*")
+    if len(pat) == 1:  # a literal covers only the same literal
+        return pat == oth
+    if not oth[0].startswith(pat[0]) or not oth[-1].endswith(pat[-1]):
+        return False
+    if len(oth) == 1 and len(pat[0]) + len(pat[-1]) > len(oth[0]):
+        return False  # `other` is one literal too short to hold both anchors
+    return _literals_in_order(pat[1:-1], oth, len(pat[0]), len(pat[-1]))
+
+def _literals_in_order(middles: list[str], oth: list[str], prefix_len: int, suffix_len: int) -> bool:
+    """Can `pattern`'s middle literals be found in order inside `other`'s literals, left to right?
+
+    Greedy earliest placement: each literal is placed at its first occurrence at or after the previous
+    one, from the segment the previous one landed in onward, after `prefix_len` characters of the first
+    literal and ending before the last `suffix_len` characters of the last one.
+    """
+    seg = 0
+    pos = 0
+    for middle in middles:
+        placed = False
+        for j in range(seg, len(oth)):
+            start = max(pos if j == seg else 0, prefix_len if j == 0 else 0)
+            limit = len(oth[j]) - (suffix_len if j == len(oth) - 1 else 0)
+            idx = oth[j].find(middle, start)
+            if idx != -1 and idx + len(middle) <= limit:
+                seg, pos, placed = j, idx + len(middle), True
+                break
+        if not placed:
+            return False
+    return True

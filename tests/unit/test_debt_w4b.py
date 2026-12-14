@@ -327,13 +327,13 @@ def test_patch_delete_of_a_hardlinked_file_is_allowed(tmp_path: Path, run_lcb) -
 )
 def test_python_classes_functions_config_moves(old: str, new: str, refused: bool) -> None:
     """`_name_pattern_covers(new, old)`: does the new setting select every name the old one did?"""
-    from lib.guard import _name_pattern_covers
+    from lib.scope_rules import _name_pattern_covers
 
     assert _name_pattern_covers(new, old) is (not refused), (old, new)
 
 
 def test_glob_covers_hand_traced_cases() -> None:
-    from lib.guard import _glob_covers
+    from lib.scope_rules import _glob_covers
 
     # `a*bc` vs `a*b*c`: a*b*c matches "aXbYc" which a*bc does not (it needs a literal "bc"), so a*bc
     # does NOT cover a*b*c.
