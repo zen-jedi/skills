@@ -29,6 +29,7 @@ from .git_ops import (
     _venv_skippable,
     head_sha,
     run_git,
+    sourceless_violations,
     unstorable_error,
     without_crash_hook,
     without_graft_env,
@@ -187,7 +188,7 @@ def _sourceless_bytecode(root: Path) -> list[str]:
         if Path(dirpath).name != "__pycache__":
             found += [Path(dirpath, f).relative_to(root).as_posix() for f in filenames if f.lower().endswith(".pyc")]
     if unreadable and (left := [rel for rel in unreadable if rel not in _ignored(root, unreadable)]):
-        raise unstorable_error(left)
+        raise unstorable_error(left, root)
     return sorted(_display_path(path) for path in found)
 
 
@@ -853,9 +854,7 @@ def _run_ci_commands(
     probe_errors: list[str] = []
     inventory_errors: dict[str, list[dict[str, str]]] = {}
     ran_pytest = False
-    for rel in _sourceless_bytecode(root):
-        violations.append({"code": "sourceless_bytecode", "path": rel, "message": f"'{rel}' is bytecode outside "
-                           "__pycache__; Python runs it instead of any source. Next: delete it with `git rm`."})
+    violations.extend(sourceless_violations(root, _sourceless_bytecode(root)))
     for argv in policy["ci_commands"]:
         is_pytest = is_pytest_command(argv)
         is_unittest = is_unittest_command(argv)

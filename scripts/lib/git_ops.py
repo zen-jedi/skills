@@ -756,18 +756,113 @@ def is_unstorable(root: Path, rel: str) -> bool:
     return not git_can_store(root, rel) and not is_sandbox_placeholder(root, rel)
 
 
-def unstorable_error(paths: Sequence[str]) -> LcbError:
-    """Exit 3 `unstorable_path`: git cannot store these paths, so no tree hash binds what the tests read."""
+def is_unreadable_dir(root: Path, rel: str) -> bool:
+    """Whether `root/rel` is a directory the tree walk cannot read (mode 000 as an ordinary user): git cannot
+    list what is inside it, so the tree hash cannot bind it either. Root reads anything, so it is never one."""
+    try:
+        return stat.S_ISDIR(os.lstat(os.path.join(root, rel)).st_mode) and not os.access(
+            os.path.join(root, rel), os.R_OK
+        )
+    except OSError:
+        return False
+
+
+def is_out_of_tree_link(root: Path, rel: str) -> bool:
+    """Whether `root/rel` is a directory symlink that resolves outside the repository: the sourceless-bytecode
+    walk reports the link instead of walking the foreign tree, so its report must not advise deleting a `.pyc`."""
+    path = os.path.join(root, rel)
+    try:
+        if not stat.S_ISLNK(os.lstat(path).st_mode) or not stat.S_ISDIR(os.stat(path).st_mode):
+            return False
+        resolved_root = Path(root).resolve()
+        target = Path(path).resolve()
+    except OSError:
+        return False
+    return target != resolved_root and resolved_root not in target.parents
+
+
+def _sourceless_messages(root: Path, paths: Sequence[str]) -> list[str]:
+    """One report line per sourceless-bytecode finding, each saying what the path is: a `.pyc` outside
+    `__pycache__` (delete it), or a directory symlink that resolves outside the repository (lcb does not walk
+    foreign trees, so bytecode behind it cannot be checked; remove the link or point it inside)."""
+    lines = []
+    for rel in paths:
+        if is_out_of_tree_link(root, rel):
+            lines.append(f"'{rel}' is a directory symlink that resolves outside the repository; lcb does not "
+                         "walk foreign trees, so bytecode behind it cannot be checked")
+        else:
+            lines.append(f"'{rel}' is bytecode outside __pycache__; Python runs it instead of any source")
+    return lines
+
+
+def sourceless_error(root: Path, paths: Sequence[str]) -> LcbError:
+    """Exit 3 `sourceless_bytecode`: what would run instead of the code in the tree, one honest line per path
+    (a `.pyc` outside `__pycache__`, or a directory symlink that resolves outside the repository); the `Next:`
+    hint names the two groups separately when both are present, so a link is never told to be deleted as a
+    `.pyc`. `details` stays `{"paths": [...]}` (pinned by tests/acceptance/phase7)."""
+    paths = sorted(paths)
+    lines = _sourceless_messages(root, paths)
+    summary = ", ".join(lines[:5]) + (f" and {len(lines) - 5} more" if len(lines) > 5 else "")
+    links = [rel for rel in paths if is_out_of_tree_link(root, rel)]
+    pyc = [rel for rel in paths if rel not in links]
+    if pyc and not links:
+        hint = "delete these .pyc files (`git rm` if tracked), then run `verify` again"
+    elif links and not pyc:
+        hint = "remove the link or point it inside the repository, then run `verify` again"
+    else:
+        hint = (f"delete these .pyc files (`git rm` if tracked): {', '.join(pyc[:5])}; remove the link or "
+                f"point it inside the repository: {', '.join(links[:5])}; then run `verify` again")
+    return LcbError(f"Bytecode without its source would run instead of the code in the tree: {summary}. "
+                    f"Next: {hint}.", EXIT_POLICY_FAIL, code="sourceless_bytecode", details={"paths": paths})
+
+
+def sourceless_violations(root: Path, paths: Sequence[str]) -> list[dict[str, str]]:
+    """CI's one `sourceless_bytecode` violation per path, each saying what the path is and what to do next:
+    a `.pyc` outside `__pycache__` (delete it with `git rm`), or a directory symlink that resolves outside
+    the repository (lcb does not walk foreign trees; remove the link or point it inside)."""
+    violations = []
+    for rel, line in zip(paths, _sourceless_messages(root, paths), strict=True):
+        if is_out_of_tree_link(root, rel):
+            hint = "remove the link or point it inside the repository"
+        else:
+            hint = "delete it with `git rm`"
+        violations.append({"code": "sourceless_bytecode", "path": rel, "message": f"{line}. Next: {hint}."})
+    return violations
+
+
+def unstorable_error(paths: Sequence[str], root: Path | None = None) -> LcbError:
+    """Exit 3 `unstorable_path`: git cannot store these paths, so no tree hash binds what the tests read.
+
+    A directory the walk cannot read (mode 000) gets its own truth — git cannot list what is inside it —
+    and its own next step (make it readable or remove it); every other path (a FIFO, a socket) keeps the
+    special-file text. `root` is None for callers whose paths git listed (it never lists what it cannot
+    read), so no path there is an unreadable directory."""
     paths = sorted({_display_path(rel) for rel in paths})  # a non-UTF-8 name must not break the JSON output
     shown = ", ".join(paths[:5]) + (f" and {len(paths) - 5} more" if len(paths) > 5 else "")
-    hint = (
+    dirs = [rel for rel in paths if root is not None and is_unreadable_dir(root, rel)]
+    files = [rel for rel in paths if rel not in dirs]
+    file_hint = (
         "remove these files (they are not regular files, symlinks or directories: git cannot store them, and "
         "the tests must not read them), then run the lcb command again"
     )
-    reason = f"unstorable_path: git cannot store {shown}, so the tree hash cannot bind it"
+    if files and dirs:
+        reason = f"unstorable_path: git cannot store {shown}, so the tree hash cannot bind it"
+        hint = (f"remove these files: {', '.join(files[:5])}; make these directories readable or remove "
+                f"them: {', '.join(dirs[:5])}; then run the lcb command again")
+    elif dirs:
+        reason = f"unstorable_path: git cannot list what is inside {shown}, so the tree hash cannot bind it"
+        hint = "make these directories readable or remove them, then run the lcb command again"
+    else:
+        reason = f"unstorable_path: git cannot store {shown}, so the tree hash cannot bind it"
+        hint = file_hint
     violations = [
-        {"code": "unstorable_path", "path": rel, "message": f"'{rel}' is not a regular file, a symlink or a "
-         "directory; git cannot store it", "next": hint}
+        {"code": "unstorable_path", "path": rel,
+         "message": f"'{rel}' is a directory lcb cannot read, so git cannot list what is inside it",
+         "next": "make it readable or remove it, then run the lcb command again"}
+        if rel in dirs else
+        {"code": "unstorable_path", "path": rel,
+         "message": f"'{rel}' is not a regular file, a symlink or a directory; git cannot store it",
+         "next": file_hint}
         for rel in paths
     ]
     return LcbError(f"{reason}. Next: {hint}.", EXIT_POLICY_FAIL, code="unstorable_path",
