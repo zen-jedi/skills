@@ -1024,6 +1024,38 @@ def test_kill_sleepers_never_kills_the_tests_own_process_group(
     assert killpg_calls == [mine + 1], killpg_calls
 
 
+def test_kill_sleepers_kills_low_pgid_processes_by_pid_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FOLLOWUPS 323: a marked process whose pgid is unusable (0 or 1 — init's group, or a `ps` parse
+    that produced no usable id) must never be `killpg`'d: killing group 1 would take the whole
+    machine's session down. Such a process is killed by its pid alone, exactly like one in the
+    test's own group."""
+    low_pgid_one, low_pgid_zero, foreign_pid = 111111, 222222, 333333
+    foreign_pgid = max(os.getpgrp(), 1) + 1  # never the test's own group, never 0 or 1
+    monkeypatch.setattr(
+        "test_prove_test._marked_processes",
+        lambda marker: [(low_pgid_one, 1, f"sleeper {marker}"),
+                        (low_pgid_zero, 0, f"sleeper {marker}"),
+                        (foreign_pid, foreign_pgid, f"sleeper {marker}")],
+    )
+    killpg_calls: list[int] = []
+    kill_calls: list[int] = []
+
+    def fake_killpg(pgid: int, sig: int) -> None:
+        killpg_calls.append(pgid)
+
+    def fake_kill(pid: int, sig: int) -> None:
+        kill_calls.append(pid)
+
+    monkeypatch.setattr("test_prove_test.os.killpg", fake_killpg)
+    monkeypatch.setattr("test_prove_test.os.kill", fake_kill)
+    _kill_sleepers("whatever-marker")
+    # pgid 0 and 1 are never signalled as a group; their marked pids are killed alone instead.
+    assert 0 not in killpg_calls and 1 not in killpg_calls, killpg_calls
+    assert low_pgid_one in kill_calls and low_pgid_zero in kill_calls, kill_calls
+    # The genuinely foreign group still gets the group kill.
+    assert killpg_calls == [foreign_pgid], killpg_calls
+
+
 def test_a_run_process_group_is_killed_when_the_runner_returns(tmp_path: Path) -> None:
     """A test spawns a plain background child (same process group as the runner, no `setsid`): when the
     candidate run returns, its whole group is killed, so nothing survives into the base run or past

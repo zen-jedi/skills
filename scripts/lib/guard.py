@@ -65,7 +65,6 @@ from .host_protocol import (  # noqa: F401 - re-exported: hook modes, tests and 
     _NEXT_PAYLOAD,
     _PATH_ARG_KEYS,
     _UNIFIED_DIFF_HEADER_RE,
-    _apply_patch_delete_targets,
     _claude_pretool_deny,
     _claude_project_dir,
     _codex_pretool_deny,
