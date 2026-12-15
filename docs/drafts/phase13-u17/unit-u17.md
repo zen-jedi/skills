@@ -138,7 +138,7 @@ the path family and both files are refused).
 
 ## May touch
 
-`scripts/lib/interpreter_check.py` (the `env=` argument and the import; `<= 145` lines), `scripts/lib/git_ops.py` (only the comment
+`scripts/lib/interpreter_check.py` (the `env=` argument and the import; `<= 145` lines, `<= 150` if P13.U13 landed first), `scripts/lib/git_ops.py` (only the comment
 above `CRASH_HOOK_ENV`; no code change), `tests/unit/test_interpreter_check.py` (new cases beside the existing probe tests),
 `docs/FOLLOWUPS.md` (resolve lines ~332 and ~338), `docs/PROGRESS.md`. Not touched: `scripts/lib/sandbox.py`, `scripts/lib/ci_guard.py`,
 `scripts/lib/git_ops.py`'s code, `docs/specs/phase-13-debt.md` and `docs/specs/phase-7.md` (amended only by the freeze script).

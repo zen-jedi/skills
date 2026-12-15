@@ -70,7 +70,7 @@ cases. Amends `docs/specs/phase-13-debt.md` P13.U5 (the item-4 probe-environment
 module line cap) and `docs/specs/phase-7.md` P7.U4 (the sourceless-bytecode sentence).
 
 **May touch.** `scripts/lib/interpreter_check.py` (the `env=` argument and the import; `<= 145`
-lines), `scripts/lib/git_ops.py` (only the comment above `CRASH_HOOK_ENV`), new cases in
+lines, `<= 150` if P13.U13 landed first), `scripts/lib/git_ops.py` (only the comment above `CRASH_HOOK_ENV`), new cases in
 `tests/unit/test_interpreter_check.py`, `docs/FOLLOWUPS.md` (resolve lines ~332 and ~338),
 `docs/PROGRESS.md`. Not touched: `scripts/lib/sandbox.py`, `scripts/lib/ci_guard.py`,
 `git_ops.py`'s code, the schemas.

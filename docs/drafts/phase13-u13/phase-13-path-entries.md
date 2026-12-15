@@ -53,7 +53,7 @@ profile and every other source are byte-identical to today's: in particular a
 `python3` found inside the repository through an all-absolute `PATH` still
 refuses with `path`/`realpath` (P13.U5), and a relative `PYTHONPATH` entry still
 refuses with `pythonpath`. `scripts/lib/interpreter_check.py` stays `<= 145`
-lines.
+lines (`<= 150` if P13.U17 landed first).
 
 **Compatibility.** Byte-identical: every successful `sandbox-profile` output,
 every existing refusal and its order, every hint prefix (`lcb_prefix`),
@@ -72,7 +72,7 @@ is no longer reachable through `check`, so no further case is needed);
 every other case in that file is unchanged, and the file gains new cases.
 
 **May touch.** `scripts/lib/interpreter_check.py` (the one step; `<= 145`
-lines), `tests/unit/test_interpreter_check.py` (new cases, plus the one
+lines, `<= 150` if P13.U17 landed first), `tests/unit/test_interpreter_check.py` (new cases, plus the one
 existing test named under Compatibility, whose pinned behaviour this contract
 changes), `docs/FOLLOWUPS.md` (resolve line 324), `docs/PROGRESS.md`. Not
 touched:

@@ -77,7 +77,7 @@ The normative text is the staged spec section (`phase-13-path-entries.md`, P13.U
    meaning: a `python3` inside the repository found through an all-absolute `PATH` still refuses with `path`
    (unresolved) or `realpath`; a relative `PYTHONPATH` entry still refuses with `pythonpath`; `PATH` unset or empty
    keeps today's behaviour (no refusal from this step; `shutil.which` then uses `os.defpath`).
-5. **Line budget.** `scripts/lib/interpreter_check.py` stays `<= 145` lines (139 today; the step is about six).
+5. **Line budget.** `scripts/lib/interpreter_check.py` stays `<= 145` lines (139 today; the step is about six), `<= 150` if P13.U17 landed first.
 
 ## Compatibility
 
@@ -125,7 +125,7 @@ The normative text is the staged spec section (`phase-13-path-entries.md`, P13.U
 
 ## May touch
 
-`scripts/lib/interpreter_check.py` (the one step; `<= 145` lines), `tests/unit/test_interpreter_check.py` (new cases,
+`scripts/lib/interpreter_check.py` (the one step; `<= 145` lines, `<= 150` if P13.U17 landed first), `tests/unit/test_interpreter_check.py` (new cases,
 plus the one existing test at line 320 named under Compatibility), `docs/FOLLOWUPS.md` (resolve line 324), `docs/PROGRESS.md`. Not touched: `scripts/lib/sandbox.py`,
 `lcb_prefix`, `EXCLUDED_SUBCOMMANDS`, any hook mode, `docs/specs/phase-13-debt.md` (amended only by the freeze
 script).
