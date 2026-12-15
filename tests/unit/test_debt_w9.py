@@ -36,6 +36,9 @@ LINK_TEXT = "is a directory symlink that resolves outside the repository"
 PYC_PREFIX = "'pkg/__init__.pyc' is bytecode outside __pycache__"
 FIFO_TEXT = "'src/pipe' is not a regular file, a symlink or a directory"
 DIR_TEXT = "'hidden' is a directory lcb cannot read"
+TARGET_LINK_TEXT = "is a symlink whose target directory lcb cannot read"
+UNINSPECTABLE_TEXT = "is a path lcb cannot inspect (permission denied on its parent)"
+READABLE_HINT = "make it readable or remove it, then run the lcb command again"
 
 
 def _repo(tmp_path: Path, files: dict[str, str] | None = None) -> Path:
@@ -77,6 +80,11 @@ def _ci(run_lcb: Runner, repo: Path) -> list[dict]:
     return json.loads(res.stdout)["violations"]
 
 
+def _lcb_verify_cmd(repo: Path) -> str:
+    """What `name_lcb_commands` turns the backticked `verify` into: `python3 <lcb.py> --repo <root> verify`."""
+    return f"python3 {Path(__file__).resolve().parents[2] / 'scripts' / 'lcb.py'} --repo {repo} verify"
+
+
 # --- (a) an out-of-tree directory symlink gets the link message and no `.pyc` advice -------------------
 
 
@@ -105,15 +113,18 @@ def test_ci_reports_an_out_of_tree_link_as_a_link(tmp_path: Path, run_lcb: Runne
 
 
 def test_a_real_pyc_keeps_today_text_in_verify_and_ci(tmp_path: Path, run_lcb: Runner) -> None:
+    """A `.pyc`-only refusal is byte-identical to origin/main's (a compatibility pin: the same test passes
+    there; `name_lcb_commands` rewrites the backticked `verify` into the full lcb command)."""
     repo = _repo(tmp_path)
     _plant_pyc(repo / "pkg" / "__init__.pyc")
     out = _verify(run_lcb, repo)
     assert out["code"] == "sourceless_bytecode" and out["details"]["paths"] == ["pkg/__init__.pyc"], out
-    assert PYC_PREFIX in out["error"], out
-    # `name_lcb_commands` rewrites the backticked `verify` into the full lcb command; the advice itself
-    # is what must stay: delete these .pyc files, as before debt-w9.
-    assert "delete these .pyc files (`git rm` if tracked)" in out["error"], out
-    assert "remove the link" not in out["error"], out
+    expected = (
+        "Bytecode without its source would run instead of the code in the tree: pkg/__init__.pyc. "
+        "Next: delete these .pyc files (`git rm` if tracked), then run "
+        f"`{_lcb_verify_cmd(repo)}` again."
+    )
+    assert out["error"] == expected, out
     found = [v for v in _ci(run_lcb, repo) if v["code"] == "sourceless_bytecode"]
     assert [v["path"] for v in found] == ["pkg/__init__.pyc"], found
     assert found[0]["message"] == (f"{PYC_PREFIX}; Python runs it instead of any source. "
@@ -238,3 +249,90 @@ def test_unstorable_error_keeps_the_fifo_text_for_paths_git_lists(tmp_path: Path
         assert "make it readable or remove it" in by_path["hidden"]["next"], by_path
     finally:
         os.chmod(hidden, 0o755)
+
+
+# --- review round 1: raw names are classified, then rendered -------------------------------------------
+
+
+def test_an_out_of_tree_link_with_a_non_utf8_name_gets_the_link_text(tmp_path: Path) -> None:
+    """Classification runs on the raw relative path: a display name (`\xff`) would fail `lstat` and fall
+    back to the `.pyc` text."""
+    repo = _repo(tmp_path)
+    outside = tmp_path / "outside"
+    _plant_pyc(outside / "pkg" / "__init__.pyc")
+    raw = "ba\udcff"  # the bytes b"ba\xff": not UTF-8, surrogate-escaped as git and os.walk hand it over
+    try:
+        os.symlink(os.fsencode(outside), os.fsencode(repo) + b"/" + os.fsencode(raw),
+                   target_is_directory=True)
+    except OSError:
+        pytest.skip("cannot create a symlink whose name is not UTF-8 here")
+    err = git_ops.sourceless_error(repo, [raw])
+    assert err.code == "sourceless_bytecode" and err.details["paths"] == ["ba\\xff"], err.details
+    assert LINK_TEXT in str(err), str(err)
+    assert "bytecode outside __pycache__" not in str(err), str(err)
+    assert "remove the link or point it inside the repository" in str(err), str(err)
+    violations = git_ops.sourceless_violations(repo, [raw])
+    assert [v["path"] for v in violations] == ["ba\\xff"], violations
+    assert LINK_TEXT in violations[0]["message"] and "remove the link" in violations[0]["message"], violations
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root reads a mode-000 directory")
+def test_an_unreadable_directory_with_a_non_utf8_name_gets_the_directory_text(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    raw = "hi\udcff"  # the bytes b"hi\xff"
+    hidden = repo / raw
+    try:
+        hidden.mkdir()
+    except OSError:
+        pytest.skip("cannot create a directory whose name is not UTF-8 here")
+    os.chmod(hidden, 0)
+    try:
+        err = git_ops.unstorable_error([raw], repo)
+        violation = err.details["violations"][0]
+        assert violation["path"] == "hi\\xff", violation
+        assert "is a directory lcb cannot read" in violation["message"], violation
+        assert READABLE_HINT == violation["next"], violation
+        assert "not a regular file" not in violation["message"], violation
+    finally:
+        os.chmod(hidden, 0o755)
+
+
+# --- review round 1: a link to an unreadable target, and an uninspectable path -------------------------
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root reads a mode-000 directory")
+def test_a_link_to_an_unreadable_directory_gets_the_target_link_text(tmp_path: Path) -> None:
+    """The sourceless walk (followlinks) reports the link itself when it cannot descend it, so the refusal
+    must say what it is instead of the FIFO text."""
+    repo = _repo(tmp_path)
+    hidden = repo / "hidden"
+    hidden.mkdir()
+    os.chmod(hidden, 0)
+    (repo / "link").symlink_to(hidden, target_is_directory=True)
+    try:
+        err = git_ops.unstorable_error(["hidden", "link"], repo)  # what the walk's raise builds
+        by_path = {v["path"]: v for v in err.details["violations"]}
+        assert "is a directory lcb cannot read" in by_path["hidden"]["message"], by_path
+        assert TARGET_LINK_TEXT in by_path["link"]["message"], by_path
+        assert READABLE_HINT == by_path["link"]["next"], by_path
+        assert "not a regular file" not in by_path["link"]["message"], by_path
+    finally:
+        os.chmod(hidden, 0o755)
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root reads anything it can list")
+def test_a_child_of_a_readable_but_not_searchable_parent_gets_its_own_text(tmp_path: Path) -> None:
+    """A path whose parent is readable but not searchable (mode r--) fails `lstat` with EACCES: the walk
+    reports it, and the refusal must say lcb cannot inspect it instead of the FIFO text."""
+    repo = _repo(tmp_path)
+    parent = repo / "parent"
+    (parent / "sub").mkdir(parents=True)
+    os.chmod(parent, 0o400)
+    try:
+        err = git_ops.unstorable_error(["parent/sub"], repo)  # what the walk's raise builds
+        violation = err.details["violations"][0]
+        assert UNINSPECTABLE_TEXT in violation["message"], violation
+        assert READABLE_HINT == violation["next"], violation
+        assert "not a regular file" not in violation["message"], violation
+    finally:
+        os.chmod(parent, 0o755)
