@@ -48,6 +48,7 @@ from .git_ops import (
     realpath_in_repo,
     repo_root,
     run_git,
+    sourceless_error,
     unstorable_error,
     unstorable_in_tree,
     untracked_placeholder_test,
@@ -720,16 +721,10 @@ def run_verification(
 
     sourceless = _sourceless_bytecode(root)
     if sourceless:
-        raise LcbError(
-            f"Bytecode without its source would run instead of the code in the tree: {', '.join(sourceless[:5])}. "
-            "Next: delete these .pyc files (`git rm` if tracked), then run `verify` again.",
-            EXIT_POLICY_FAIL,
-            code="sourceless_bytecode",
-            details={"paths": sourceless},
-        )
+        raise sourceless_error(root, sourceless)
     unstorable = unstorable_in_tree(root)  # FIFOs and sockets git never lists, too; the hash refuses the rest
     if unstorable:
-        raise unstorable_error(unstorable)
+        raise unstorable_error(unstorable, root)
     pre_tree_hash = compute_tree_hash(root, exclude_lcb=True)
     current_head = head_sha(root)
     started_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
