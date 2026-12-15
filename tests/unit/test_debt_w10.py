@@ -98,8 +98,6 @@ def _failure_answer(mode: str, repo: Path, sub: Path) -> dict[str, Any]:
         ("hook-zcode-stop", {"stopHookActive": True}, {}),
         ("hook-codex-stop", {"stop_hook_active": True}, {}),
         ("hook-codex-stop", {"stopHookActive": True}, {}),
-        ("hook-claude-stop", {"stop_hook_active": True}, {}),
-        ("hook-claude-stop", {"stopHookActive": True}, {}),
         ("hook-opencode-stop", {"continuationActive": True}, {"decision": "allow"}),
         ("hook-opencode-stop", {"stop_hook_active": True}, {"decision": "allow"}),
         ("hook-opencode-stop", {"stopHookActive": True}, {"decision": "allow"}),
@@ -109,7 +107,7 @@ def test_a_repeated_stop_is_released_on_the_hook_failure_path(
     tmp_path: Path, run_lcb, mode: str, flags: dict[str, Any], expected: dict[str, Any]
 ) -> None:
     """A pre-handler refusal answers exactly what the mode's own stop handler answers a repeated stop
-    (`{"decision": "allow"}` for hook-stop/hook-opencode-stop, `{}` for the ZCode/Codex/Claude modes);
+    (`{"decision": "allow"}` for hook-stop/hook-opencode-stop, `{}` for the ZCode/Codex modes);
     on 40331b0 it answered `continue`/`block` whatever the flags said."""
     repo, sub = _below_lcb_root(tmp_path)
     out = _stop_hook(run_lcb, repo, sub, mode, json.dumps({"cwd": str(sub), **flags}), claude=mode.startswith("hook-claude-"))
@@ -132,14 +130,18 @@ def test_without_a_repeat_flag_the_refusal_keeps_today_answer(tmp_path: Path, ru
         ("hook-gemini-stop", {"stop_hook_active": True}),
         ("hook-gemini-stop", {"stopHookActive": True}),
         ("hook-gemini-stop", {"continuationActive": True}),
+        ("hook-claude-stop", {"stop_hook_active": True}),
+        ("hook-claude-stop", {"stopHookActive": True}),
     ],
 )
 def test_flags_the_mode_does_not_honour_keep_the_failure_answer(
     tmp_path: Path, run_lcb, mode: str, flags: dict[str, Any]
 ) -> None:
     """Each mode honours exactly its own handler's flag set: `hook-stop` reads only `continuationActive`,
-    the ZCode modes only `stop_hook_active`/`stopHookActive`, and `hook-gemini-stop` blocks a repeated
-    stop by design, so its failure path never releases."""
+    the ZCode modes only `stop_hook_active`/`stopHookActive`, and `hook-claude-stop`/`hook-gemini-stop`
+    keep blocking a repeated stop (Claude's handler releases one only for a missing repository, an
+    unchanged tree or a human-only violation; `tests/unit/test_sandbox.py` pins the same), so their
+    failure path never releases."""
     repo, sub = _below_lcb_root(tmp_path)
     out = _stop_hook(run_lcb, repo, sub, mode, json.dumps({"cwd": str(sub), **flags}), claude=mode.startswith("hook-claude-"))
     assert out == _failure_answer(mode, repo, sub), out

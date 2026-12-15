@@ -864,8 +864,7 @@ def test_claude_session_below_an_lcb_root_fails_closed(tmp_path: Path, run_lcb: 
     assert f"restart Claude Code in {repo.resolve()}" in spec["permissionDecisionReason"], out
     stop = _project_hook(run_lcb, sub, sub, "hook-claude-stop", {})
     assert stop.get("decision") == "block" and str(repo.resolve()) in stop["reason"], stop
-    # A repeated stop is released on the failure path too, exactly as the handler releases it (debt-w10).
-    assert _project_hook(run_lcb, sub, sub, "hook-claude-stop", {"stop_hook_active": True}) == {}
+    assert _project_hook(run_lcb, sub, sub, "hook-claude-stop", {"stop_hook_active": True}) == stop
     # Other harnesses' modes ignore $CLAUDE_PROJECT_DIR.
     assert _project_hook(run_lcb, sub, sub, "hook-zcode-pretool", write)["hookSpecificOutput"]["permissionDecision"] \
         == "allow"

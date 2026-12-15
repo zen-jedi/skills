@@ -416,16 +416,17 @@ def _hook_failure_release(mode: str, raw: str) -> dict[str, Any] | None:
     `require_safe_git_config`) must not trap a session whose harness already retried the stop, so the
     failure path releases it exactly the way the matching handler would. Each mode honours exactly the
     flags its own handler reads today, and answers exactly what that handler answers for a repeated
-    stop: `{"decision": "allow"}` for `hook-stop` and `hook-opencode-stop`, `{}` for the ZCode/Codex/
-    Claude modes (their handler answers an empty object, which those harnesses read as "proceed").
-    `hook-gemini-stop` never releases (its handler blocks a repeated stop by design), and a payload
-    that does not parse as a JSON object keeps the failure answer. Pretool modes are not stop modes.
+    stop: `{"decision": "allow"}` for `hook-stop` and `hook-opencode-stop`, `{}` for the ZCode/Codex
+    modes (their handler answers an empty object, which those harnesses read as "proceed").
+    `hook-claude-stop` and `hook-gemini-stop` never release: their handlers keep blocking a repeated
+    stop (Claude releases only for a missing repository, an unchanged tree or a human-only violation,
+    none of which a pre-handler refusal is). A payload that does not parse as a JSON object keeps the
+    failure answer. Pretool modes are not stop modes.
     """
     flags = {
         "hook-stop": ("continuationActive",),
         "hook-zcode-stop": ("stop_hook_active", "stopHookActive"),
         "hook-codex-stop": ("stop_hook_active", "stopHookActive"),
-        "hook-claude-stop": ("stop_hook_active", "stopHookActive"),
         "hook-opencode-stop": ("continuationActive", "stop_hook_active", "stopHookActive"),
     }.get(mode)
     if flags is None:
@@ -436,4 +437,4 @@ def _hook_failure_release(mode: str, raw: str) -> dict[str, Any] | None:
         return None
     if not isinstance(payload, dict) or not any(payload.get(flag) is True for flag in flags):
         return None
-    return {} if mode != "hook-stop" and mode != "hook-opencode-stop" else {"decision": "allow"}
+    return {"decision": "allow"} if mode in ("hook-stop", "hook-opencode-stop") else {}
