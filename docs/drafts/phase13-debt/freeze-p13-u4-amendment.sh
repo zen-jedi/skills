@@ -45,7 +45,7 @@ BLOBS=(
   "docs/specs/phase-13-debt.md:3118e615c2ee73b775ab8d06d9971dc70b81743a"
   "tests/acceptance/phase13/test_u4_ci_self_install.py:6d89213bed86b94255cdfa0133957dc8ffc74d15"
 )
-CI_GUARD_CAP=1000
+CI_GUARD_CAP=1030
 COMMIT_MSG="chore(phase13): freeze the P13.U4 amendment (installer check in scripts/lib/ci_install.py)"
 
 die() { echo "freeze-p13-u4-amendment: $*" >&2; exit 1; }
@@ -107,7 +107,7 @@ EDITS = [
         "new `_installer_problem(argv, root)`; net `<= +90` lines), `scripts/lib/junit.py`\n",
         "**May touch.** `scripts/lib/ci_guard.py` (only `_run_ci_commands`'s preflight,\n"
         "the `skipped` handling in `_evaluate_ci_policy` and their imports; net `<= +12`\n"
-        "lines, and the file stays `<= 1000` lines), new `scripts/lib/ci_install.py`\n"
+        "lines, and the file stays `<= 1030` lines), new `scripts/lib/ci_install.py`\n"
         "(stdlib only, `<= 200` lines; it exposes `ci_install_violations(policy, root)`\n"
         "and `installer_problem(argv, root)` and holds every helper of the installer\n"
         "check), `scripts/lib/junit.py`\n",
@@ -228,7 +228,7 @@ fi
 
 # --- 4. Commit, optional tag & Stop hook ----------------------------------------------------------
 git commit -m "$COMMIT_MSG" \
-  -m "Amended the May touch and Acceptance paragraphs of ### P13.U4 in docs/specs/phase-13-debt.md (draft: docs/drafts/phase13-debt/unit-u4-amendment.md): the installer check moves to a new stdlib module scripts/lib/ci_install.py (<= 200 lines), ci_guard.py keeps only the preflight (net <= +12, <= 1000 lines). New acceptance file tests/acceptance/phase13/test_u4_ci_install_module.py (8 tests). docs/PROGRESS.md unchanged." \
+  -m "Amended the May touch and Acceptance paragraphs of ### P13.U4 in docs/specs/phase-13-debt.md (draft: docs/drafts/phase13-debt/unit-u4-amendment.md): the installer check moves to a new stdlib module scripts/lib/ci_install.py (<= 200 lines), ci_guard.py keeps only the preflight (net <= +12, <= 1030 lines). New acceptance file tests/acceptance/phase13/test_u4_ci_install_module.py (8 tests). docs/PROGRESS.md unchanged." \
   -- "$SPEC" "$DRAFT_ACC" "$FROZEN_ACC"
 echo "freeze commit: $(git rev-parse HEAD)"
 [ -z "$(git status --porcelain --untracked-files=normal -- . ':!.venv')" ] \

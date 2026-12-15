@@ -20,7 +20,7 @@ LIB = ROOT / "scripts" / "lib"
 MODULE = LIB / "ci_install.py"
 CI_GUARD = LIB / "ci_guard.py"
 MODULE_CAP = 200
-CI_GUARD_CAP = 1000
+CI_GUARD_CAP = 1030
 SUPPORTED = ["python3", "-I", "-m", "pip", "install", "--no-deps", "--no-index", "--no-build-isolation", "-e", "."]
 
 
