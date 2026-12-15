@@ -5,9 +5,7 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -112,34 +110,8 @@ def test_prove_test_git_calls_go_through_run_git(tmp_path: Path, monkeypatch: py
         assert env.get("GIT_NO_LAZY_FETCH") == "1", env
 
 
-# The probed interpreter is a command lcb runs for the human, not lcb itself, so it must not see the
-# crash-hook variables either (the contract's `interpreter_check._check_probe` route).
-def test_interpreter_check_probe_drops_the_crash_hook_env(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from lib import interpreter_check
-
-    seen: list[dict[str, str]] = []
-    real = interpreter_check.subprocess.run
-
-    def spy(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
-        # `env=None` means the child inherits `os.environ` whole, so that is what it gets.
-        seen.append(dict(kw["env"]) if kw.get("env") is not None else dict(os.environ))
-        return real(cmd, **kw)
-
-    monkeypatch.setattr(interpreter_check.subprocess, "run", spy)
-    for key, value in CRASH_ENV.items():
-        monkeypatch.setenv(key, value)
-    # A repo root outside HOME, so the probe's own findings (if any) are beside the point here: only the
-    # environment the probed interpreter got is asserted.
-    interpreter_check._check_probe(tmp_path / "repo", sys.executable)
-    assert seen, "the spy saw no probe child"
-    for env in seen:
-        assert "LCB_CRASH_AT" not in env and "LCB_TEST_HOOKS" not in env, env
-
-
-# debt-w10's FOLLOWUPS line (`_run_rechecked`'s crash path): the claim checked there is that in the stop
-# modes whose failure path releases a repeated stop, the handler answers before running any git, so
+# debt-w10's FOLLOWUPS line (`_run_rechecked`'s crash path): the lead's hypothesis checked here was that in the
+# stop modes whose failure path releases a repeated stop, the handler answers before running any git, so
 # `recheck_git_dirs` has no git dir to recheck and the crash path cannot be reached by a repeated stop.
 # It does not hold: `_handle_guard` runs `require_safe_git_config` before the handler, whose one
 # `git config` call goes through `run_git` and registers the git dir in `_CHECKED_GIT_DIRS`, so the

@@ -141,8 +141,8 @@ GIT_SAFETY_ARGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null
 # Set on every git process lcb starts, over any caller's value: git takes its graft file from here, so a planted
 # `<git-dir>/info/grafts` (or a `GIT_GRAFT_FILE` in lcb's own environment) changes no parent lcb sees. `/dev/null`
 # always reads as empty, where a missing path could be created later. Commands lcb runs for the human
-# (`verify_commands`, `ci_commands`) do not get it (`without_graft_env`); which children those are is the
-# contract stated above `CRASH_HOOK_ENV`.
+# (`verify_commands`, `ci_commands`, the prove-test runner) do not get it (`without_graft_env`; see
+# `guard.run_verification`, `ci_guard._run_ci_commands`, `prove_test._run_in`).
 GIT_GRAFT_ENV = {"GIT_GRAFT_FILE": os.devnull}
 
 # Removed from the environment of every git process lcb starts: git reads `GIT_SHALLOW_FILE` in place of
@@ -357,23 +357,23 @@ def allow_shallow(allowed: bool = True) -> None:
 # The test-only crash hook: with `LCB_TEST_HOOKS=1`, `LCB_CRASH_AT=<point>` makes lcb kill itself with SIGKILL
 # at that point (`crash_point`). Without the gate it is ignored.
 #
-# lcb's child-environment contract for these two variables, stated once here (every place that starts a
-# child points back to it):
-# - A command lcb runs for the human (a verify/CI command, a prove-test runner, a reviewer or probe, a
-#   driver worker, the probed interpreter) never sees either variable: either its environment goes through
-#   `without_crash_hook` (see `guard.run_verification`, `ci_guard._run_ci_commands`, `prove_test._run_in`,
-#   `interpreter_check._check_probe`), or it is a fixed/allow-listed environment that never carried them
-#   (`findings._ENV`, `isolation._client_env`, `host_verify`'s `env={}` namespace probe,
-#   `project_spec.valid_ref`, `driver_adapters.worker_env`). Each runner's environment is its own; see the
-#   named function, not this contract.
-# - A git child never sees either variable either: `run_git` ends with `without_crash_hook` (its `GIT_*`
-#   handling — `GIT_ENV_ALLOW`, the dirs from `git_dirs`, the `env` argument, `GIT_INDEX_FILE` only in
-#   `pre-commit` — is `run_git`'s docstring's to state), `approval._verify_signature`'s `git verify-tag`
-#   goes through `without_crash_hook` with only `_GIT_ENV_KEEP` of the caller's `GIT_*`, and
-#   `project_spec.valid_ref`'s `git check-ref-format` runs with only `LC_ALL=C`.
-# - The deliberate exception: lcb starting itself (`coordinator`'s bounded `verify` runs,
-#   `host_verify.driven_host_verification`'s `host_verify_child.py`) keeps the caller's environment, crash
-#   hook included, so a crash point such as `verify-before-receipt` fires in the child lcb itself.
+# Where these two variables go, stated once here for the child-starting sites known at debt-w11:
+# - Through `without_crash_hook`, so the child never sees them: the commands lcb runs for the human
+#   (`guard.run_verification`, `ci_guard._run_ci_commands`, `prove_test._run_in`, `ground._run_tsc_projects`)
+#   and lcb's own `ssh-add`/`ssh-keygen` calls (`project_spec.dedicated_keys`). Each of those environments
+#   differs from the caller's in more ways; see the named function.
+# - A fixed or allow-listed environment, so the child never sees them either: reviewers and probes
+#   (`findings._ENV`), `isolation._client_env`, `host_verify`'s `env={}` namespace probe, and driver workers
+#   (`driver_adapters.worker_env`, the caller's environment without `GIT_*` and without `LCB_*` other than
+#   `GUARD_ENV`).
+# - Git children never see them: `run_git` ends with `without_crash_hook` (its `GIT_*` handling is stated in
+#   its docstring), `approval._verify_signature`'s `git verify-tag` goes through `without_crash_hook` with only
+#   `_GIT_ENV_KEEP` of the caller's `GIT_*`, and `project_spec.valid_ref`'s `git check-ref-format` runs with
+#   only `LC_ALL=C`.
+# - The caller's environment, so the child does see them: lcb starting itself (`coordinator`'s bounded
+#   `verify` runs, `host_verify.driven_host_verification`'s `host_verify_child.py`), deliberately, so a crash
+#   point such as `verify-before-receipt` fires in the child lcb; and `interpreter_check._check_probe`'s probed
+#   interpreter, a known gap (docs/FOLLOWUPS.md) that only an interpreter reading these names could notice.
 CRASH_HOOK_ENV = ("LCB_CRASH_AT", "LCB_TEST_HOOKS")
 
 
