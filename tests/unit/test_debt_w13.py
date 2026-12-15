@@ -306,7 +306,12 @@ def test_the_runner_inherits_lcbs_ignored_sigterm(tmp_path: Path) -> None:
                            cwd=repo, env=_env(tmp_path, TMPDIR=str(tmpdir)),
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                            errors="replace")
-    out, err = lcb.communicate(timeout=240)
+    try:
+        out, err = lcb.communicate(timeout=240)
+    finally:
+        if lcb.poll() is None:  # a hang must not leave lcb (and its runner group) behind
+            lcb.kill()
+            lcb.wait()
     assert lcb.returncode == 0, (out, err)
     assert disposition.read_text(encoding="utf-8") == repr(signal.SIG_IGN), disposition.read_text()
     receipt = _receipt(repo, json.loads(out))
