@@ -37,7 +37,6 @@ from __future__ import annotations
 import argparse
 import codecs
 import contextlib
-import ctypes
 import dataclasses
 import io
 import json
@@ -327,7 +326,7 @@ import sys
 
 PR_SET_PDEATHSIG = 1
 parent = int(sys.argv[1])
-runner = sys.argv[2:]
+runner = sys.argv[3:]  # argv[1]: lcb's pid, argv[2]: the supervisor error file, argv[3:]: the runner
 
 
 def _kill_group(*_args):  # a signal handler is handed (signum, frame); it may also be called directly
@@ -338,6 +337,10 @@ def _kill_group(*_args):  # a signal handler is handed (signum, frame); it may a
     os._exit(0)
 
 
+# debt-w13 review: the runner must inherit lcb's SIGTERM disposition, as it would if lcb started it
+# directly (debt-w6's contract): a caught handler would be reset to SIG_DFL across the exec anyway, so
+# only an inherited SIG_IGN has to be carried over -- by re-arming it in the child before the exec.
+ign = signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
 signal.signal(signal.SIGTERM, _kill_group)
 try:
     ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
@@ -346,14 +349,24 @@ except (AttributeError, OSError):
 if os.getppid() != parent:  # lcb died before the death signal was armed: the fork/prctl race guard
     _kill_group()
 try:
-    proc = subprocess.Popen(runner)
+    proc = subprocess.Popen(runner, preexec_fn=(lambda: signal.signal(signal.SIGTERM, signal.SIG_IGN))
+                            if ign else None)  # single-threaded supervisor: preexec_fn is safe here
 except OSError as exc:
-    sys.stderr.write(f"lcb prove-test supervisor could not start the runner: {exc}\\n")
+    # debt-w13 review: lcb's own Popen would have raised this OSError; hand its errno back so lcb can
+    # raise it again in its own process (the file is read after the leader is reaped, then removed).
+    try:
+        with open(sys.argv[2], "w") as fh:  # sys.argv[2]: the supervisor error file lcb reads back
+            fh.write(str(exc.errno if exc.errno is not None else 0))
+    except OSError:
+        pass
     os._exit(127)
 code = proc.wait()
 if code < 0:  # the runner died from a signal: die from it too, so lcb observes the same status
-    signal.signal(-code, signal.SIG_DFL)
-    os.kill(os.getpid(), -code)
+    sig = -code
+    if sig != signal.SIGKILL:  # SIGKILL/SIGSTOP cannot be caught, so re-arming them would raise EINVAL
+        signal.signal(sig, signal.SIG_DFL)
+    os.kill(os.getpid(), sig)
+    os._exit(128 + sig)  # unreachable for SIGKILL; the fallback if the signal is somehow blocked
 os._exit(code)
 '''
 
@@ -364,6 +377,10 @@ def _pdeathsig() -> bool:
     starts the runner directly, so lcb does not fail there; the supervisor above degrades the same way
     should `prctl` disappear between this check and its own call."""
     if sys.platform != "linux":
+        return False
+    try:
+        import ctypes  # late: prove_test is imported by worktree.py and lcb.py, so a CPython without
+    except ImportError:  # _ctypes must not break the whole CLI over an optional supervisor
         return False
     try:
         ctypes.CDLL(None, use_errno=True).prctl  # noqa: B018 - the attribute lookup is the check
@@ -939,7 +956,8 @@ def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path
         # inherits the environment untouched. The runner argv, already carrying lcb's pytest flags and
         # `-X pycache_prefix`, rides behind the supervisor's own arguments unchanged.
         (rundir / "supervisor.py").write_text(_SUPERVISOR_SOURCE, encoding="utf-8")
-        argv = [sys.executable, "-I", str(rundir / "supervisor.py"), str(os.getpid()), *argv]
+        argv = [sys.executable, "-I", str(rundir / "supervisor.py"), str(os.getpid()),
+                str(rundir / "supervisor.err"), *argv]
     try:
         # Bounded capture (both lanes): the runner writes to private temporary files, so neither stream is ever
         # held whole. The pytest lane keeps only each stream's last _OUTPUT_TAIL characters, read in fixed-size
@@ -976,6 +994,17 @@ def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path
                     reaped.append(True)  # first: a signal between the two lines must find the reaped
                     runner_pgid.clear()  # window, not the pending one (it would never be drained); until
                     returncode = leader.wait()  # wait() runs the pid is not reaped, so a killpg was safe
+                if _PDEATHSIG and (rundir / "supervisor.err").is_file():
+                    # debt-w13 review: the runner could not be started (the supervisor's Popen failed where
+                    # lcb's own would have): re-raise the same OSError here, so the handling -- missing_binary
+                    # for ENOENT, an ordinary OSError otherwise -- is exactly the one of the direct start.
+                    try:
+                        errno = int((rundir / "supervisor.err").read_text(encoding="utf-8") or "0")
+                    except ValueError:
+                        errno = 0
+                    (rundir / "supervisor.err").unlink(missing_ok=True)
+                    raise OSError(errno, os.strerror(errno) if errno else "the runner could not be started",
+                                  cmd[0])
                 proc = SimpleNamespace(returncode=returncode)
             if pytest:
                 out.seek(0)
