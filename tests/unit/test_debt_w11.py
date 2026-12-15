@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +112,32 @@ def test_prove_test_git_calls_go_through_run_git(tmp_path: Path, monkeypatch: py
         assert env.get("GIT_NO_LAZY_FETCH") == "1", env
 
 
+# The probed interpreter is a command lcb runs for the human, not lcb itself, so it must not see the
+# crash-hook variables either (the contract's `interpreter_check._check_probe` route).
+def test_interpreter_check_probe_drops_the_crash_hook_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lib import interpreter_check
+
+    seen: list[dict[str, str]] = []
+    real = interpreter_check.subprocess.run
+
+    def spy(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        # `env=None` means the child inherits `os.environ` whole, so that is what it gets.
+        seen.append(dict(kw["env"]) if kw.get("env") is not None else dict(os.environ))
+        return real(cmd, **kw)
+
+    monkeypatch.setattr(interpreter_check.subprocess, "run", spy)
+    for key, value in CRASH_ENV.items():
+        monkeypatch.setenv(key, value)
+    # A repo root outside HOME, so the probe's own findings (if any) are beside the point here: only the
+    # environment the probed interpreter got is asserted.
+    interpreter_check._check_probe(tmp_path / "repo", sys.executable)
+    assert seen, "the spy saw no probe child"
+    for env in seen:
+        assert "LCB_CRASH_AT" not in env and "LCB_TEST_HOOKS" not in env, env
+
+
 # debt-w10's FOLLOWUPS line (`_run_rechecked`'s crash path): the claim checked there is that in the stop
 # modes whose failure path releases a repeated stop, the handler answers before running any git, so
 # `recheck_git_dirs` has no git dir to recheck and the crash path cannot be reached by a repeated stop.
@@ -122,6 +150,14 @@ RELEASE_MODES = [
     ("hook-codex-stop", {"stopHookActive": True}, "block"),
     ("hook-opencode-stop", {"stop_hook_active": True}, "block"),
 ]
+# What each mode's own handler answers a repeated stop (the release answer `_run_rechecked`'s crash path
+# does not give).
+RELEASE_ANSWER = {
+    "hook-stop": {"decision": "allow"},
+    "hook-zcode-stop": {},
+    "hook-codex-stop": {},
+    "hook-opencode-stop": {"decision": "allow"},
+}
 
 
 @pytest.mark.parametrize("mode,flag,decision", RELEASE_MODES)
@@ -130,14 +166,17 @@ def test_a_repeated_stop_reaches_the_rechecked_crash_path(
     flag: dict[str, Any], decision: str
 ) -> None:
     """A `commondir` planted while the handler answers makes the recheck refuse, and the repeated stop
-    gets `_hook_failure`'s failure answer, not the handler's release answer (the debt-w10 gap, pinned)."""
+    gets `_hook_failure`'s failure answer, not the handler's release answer (the debt-w10 gap, pinned).
+    The first answer the handler emitted is captured, so a handler that raised could not pass this test."""
     repo = _repo(tmp_path)
     payload = {"cwd": str(repo), **flag}
     planted = repo / ".git" / "commondir"
     real = guard.json_emit
+    held: list[Any] = []
 
     def emit(answer: Any, *args: Any, **kwargs: Any) -> None:
         planted.write_text("/elsewhere.git\n", encoding="utf-8")
+        held.append(answer)
         real(answer, *args, **kwargs)
 
     monkeypatch.setattr(guard, "json_emit", emit)
@@ -145,6 +184,7 @@ def test_a_repeated_stop_reaches_the_rechecked_crash_path(
     git_ops.forget_git_dirs()
     rc = lcb.main(["--repo", str(repo), "guard", "--mode", mode])
     out = capsys.readouterr().out.splitlines()
+    assert held and held[0] == RELEASE_ANSWER[mode], held  # the handler did answer, with its release answer
     assert rc == 0 and len(out) == 1, out  # the handler's held answer is dropped, only the refusal prints
     answer = json.loads(out[0])
     assert answer["decision"] == decision, out  # the failure answer, not the handler's release answer

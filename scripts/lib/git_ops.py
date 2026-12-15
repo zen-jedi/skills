@@ -141,7 +141,8 @@ GIT_SAFETY_ARGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null
 # Set on every git process lcb starts, over any caller's value: git takes its graft file from here, so a planted
 # `<git-dir>/info/grafts` (or a `GIT_GRAFT_FILE` in lcb's own environment) changes no parent lcb sees. `/dev/null`
 # always reads as empty, where a missing path could be created later. Commands lcb runs for the human
-# (`verify_commands`, `ci_commands`) do not get it (`without_graft_env`).
+# (`verify_commands`, `ci_commands`) do not get it (`without_graft_env`); which children those are is the
+# contract stated above `CRASH_HOOK_ENV`.
 GIT_GRAFT_ENV = {"GIT_GRAFT_FILE": os.devnull}
 
 # Removed from the environment of every git process lcb starts: git reads `GIT_SHALLOW_FILE` in place of
@@ -356,15 +357,23 @@ def allow_shallow(allowed: bool = True) -> None:
 # The test-only crash hook: with `LCB_TEST_HOOKS=1`, `LCB_CRASH_AT=<point>` makes lcb kill itself with SIGKILL
 # at that point (`crash_point`). Without the gate it is ignored.
 #
-# lcb's child-environment contract, stated once here (every place that starts a child points back to it):
-# - Every child lcb starts gets its environment through `without_crash_hook`, so neither variable ever
-#   reaches a command under test.
-# - A git child (`run_git`, and `approval._verify_signature`'s `git verify-tag`) additionally gets only
-#   `GIT_ENV_ALLOW` of the caller's `GIT_*` (`_base_git_env`), with `GIT_NO_LAZY_FETCH`,
-#   `GIT_NO_REPLACE_OBJECTS` and `GIT_GRAFT_ENV` set over everything and `GIT_ENV_UNSET` removed.
-# - The runner or verifier lcb starts on the human's behalf (`verify_commands`, `ci_commands`, the
-#   prove-test runner) additionally gets `without_graft_env`, so its own git keeps the caller's graft
-#   settings; apart from that it sees the caller's environment.
+# lcb's child-environment contract for these two variables, stated once here (every place that starts a
+# child points back to it):
+# - A command lcb runs for the human (a verify/CI command, a prove-test runner, a reviewer or probe, a
+#   driver worker, the probed interpreter) never sees either variable: either its environment goes through
+#   `without_crash_hook` (see `guard.run_verification`, `ci_guard._run_ci_commands`, `prove_test._run_in`,
+#   `interpreter_check._check_probe`), or it is a fixed/allow-listed environment that never carried them
+#   (`findings._ENV`, `isolation._client_env`, `host_verify`'s `env={}` namespace probe,
+#   `project_spec.valid_ref`, `driver_adapters.worker_env`). Each runner's environment is its own; see the
+#   named function, not this contract.
+# - A git child never sees either variable either: `run_git` ends with `without_crash_hook` (its `GIT_*`
+#   handling — `GIT_ENV_ALLOW`, the dirs from `git_dirs`, the `env` argument, `GIT_INDEX_FILE` only in
+#   `pre-commit` — is `run_git`'s docstring's to state), `approval._verify_signature`'s `git verify-tag`
+#   goes through `without_crash_hook` with only `_GIT_ENV_KEEP` of the caller's `GIT_*`, and
+#   `project_spec.valid_ref`'s `git check-ref-format` runs with only `LC_ALL=C`.
+# - The deliberate exception: lcb starting itself (`coordinator`'s bounded `verify` runs,
+#   `host_verify.driven_host_verification`'s `host_verify_child.py`) keeps the caller's environment, crash
+#   hook included, so a crash point such as `verify-before-receipt` fires in the child lcb itself.
 CRASH_HOOK_ENV = ("LCB_CRASH_AT", "LCB_TEST_HOOKS")
 
 
@@ -494,9 +503,9 @@ def run_git(
     (`unexpected_commondir`, and `unexpected_shallow` outside `guard --mode ci`). An ambient value (e.g. from a
     parent git hook) is never used, and no ambient `GIT_*` outside `GIT_ENV_ALLOW` reaches the child
     (`_base_git_env`; `GIT_INDEX_FILE` only in `pre-commit`). `GIT_GRAFT_ENV` is set last, over `env` and the
-    caller's environment, and `GIT_ENV_UNSET` (`GIT_SHALLOW_FILE`) is removed from both. The child
-    environment follows the contract stated above `CRASH_HOOK_ENV`: `without_crash_hook` drops the
-    crash-hook variables, from the caller's environment and from `env` alike.
+    caller's environment, and `GIT_ENV_UNSET` (`GIT_SHALLOW_FILE`) is removed from both. The crash-hook
+    rule is the one stated above `CRASH_HOOK_ENV`: `without_crash_hook` drops `LCB_CRASH_AT` and
+    `LCB_TEST_HOOKS`, from the caller's environment and from `env` alike.
 
     With `binary_output`, `stdin` is written as UTF-8 and stdout and stderr stay bytes.
     """
