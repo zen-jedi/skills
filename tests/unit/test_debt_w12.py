@@ -21,15 +21,6 @@ from pathlib import Path
 from conftest import LCB_ENTRYPOINT, init_git_repo
 from lib.git_ops import head_sha
 
-POLICY = {
-    "schema_version": "1.0",
-    "verify_commands": [[sys.executable, "-m", "pytest"]],
-    "ci_commands": [[sys.executable, "-m", "pytest"]],
-    "protected_paths": ["migrations/**"],
-    "locked_tests": [],
-    "approvers": [],
-}
-
 BRACKET_DIR = "app/users/[id]"
 BRACKET_PAGE = f"{BRACKET_DIR}/page.tsx"
 

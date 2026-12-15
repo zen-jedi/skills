@@ -115,15 +115,15 @@ def test_prove_test_git_calls_go_through_run_git(tmp_path: Path, monkeypatch: py
 # `recheck_git_dirs` has no git dir to recheck and the crash path cannot be reached by a repeated stop.
 # It does not hold: `_handle_guard` runs `require_safe_git_config` before the handler, whose one
 # `git config` call goes through `run_git` and registers the git dir in `_CHECKED_GIT_DIRS`, so the
-# recheck after the handler has a dir to recheck. These tests pin that finding (no code changed for it).
+# recheck after the handler has a dir to recheck. These tests pin that finding (debt-w12 then wired the
+# payload through, so the crash path releases too).
 RELEASE_MODES = [
-    ("hook-stop", {"continuationActive": True}, "continue"),
-    ("hook-zcode-stop", {"stop_hook_active": True}, "block"),
-    ("hook-codex-stop", {"stopHookActive": True}, "block"),
-    ("hook-opencode-stop", {"stop_hook_active": True}, "block"),
+    ("hook-stop", {"continuationActive": True}),
+    ("hook-zcode-stop", {"stop_hook_active": True}),
+    ("hook-codex-stop", {"stopHookActive": True}),
+    ("hook-opencode-stop", {"stop_hook_active": True}),
 ]
-# What each mode's own handler answers a repeated stop (the release answer `_run_rechecked`'s crash path
-# does not give).
+# What each mode's own handler answers a repeated stop.
 RELEASE_ANSWER = {
     "hook-stop": {"decision": "allow"},
     "hook-zcode-stop": {},
@@ -132,7 +132,7 @@ RELEASE_ANSWER = {
 }
 
 
-@pytest.mark.parametrize("mode,flag", [(m, f) for m, f, _d in RELEASE_MODES])
+@pytest.mark.parametrize("mode,flag", RELEASE_MODES)
 def test_a_repeated_stop_reaches_the_rechecked_crash_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str,
     flag: dict[str, Any]
@@ -180,14 +180,14 @@ def test_a_repeated_stop_reaches_the_rechecked_crash_path(
     assert json.loads(out[0]) == RELEASE_ANSWER[mode], out  # debt-w12: released on this path too
 
 
-@pytest.mark.parametrize("mode,flag,decision", RELEASE_MODES)
+@pytest.mark.parametrize("mode,flag", RELEASE_MODES)
 def test_a_repeated_stop_runs_one_git_call_before_its_handler_answers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str,
-    flag: dict[str, Any], decision: str
+    flag: dict[str, Any]
 ) -> None:
     """The pre-handler config check is a git call: with every git call failing, the repeated stop is
     answered by `_hook_failure`, which since debt-w10 gives the handler's own release answer on this
-    (`_handle_guard`) path; only `_run_rechecked`'s path above still gives the failure answer."""
+    (`_handle_guard`) path, as `_run_rechecked`'s path above does since debt-w12."""
     repo = _repo(tmp_path)
     payload = {"cwd": str(repo), **flag}
     calls: list[Any] = []
