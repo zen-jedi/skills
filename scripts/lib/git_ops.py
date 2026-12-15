@@ -360,8 +360,8 @@ def allow_shallow(allowed: bool = True) -> None:
 # Where these two variables go, stated once here for the child-starting sites known at debt-w11:
 # - Through `without_crash_hook`, so the child never sees them: the commands lcb runs for the human
 #   (`guard.run_verification`, `ci_guard._run_ci_commands`, `prove_test._run_in`, `ground._run_tsc_projects`)
-#   and lcb's own `ssh-add`/`ssh-keygen` calls (`project_spec.dedicated_keys`). Each of those environments
-#   differs from the caller's in more ways; see the named function.
+#   and lcb's own `ssh-add`/`ssh-keygen` calls (`project_spec.dedicated_keys`). The three runners' environments
+#   differ from the caller's in more ways; see the named function.
 # - A fixed or allow-listed environment, so the child never sees them either: reviewers and probes
 #   (`findings._ENV`), `isolation._client_env`, `host_verify`'s `env={}` namespace probe, and driver workers
 #   (`driver_adapters.worker_env`, the caller's environment without `GIT_*` and without `LCB_*` other than
