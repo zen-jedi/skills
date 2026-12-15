@@ -354,8 +354,17 @@ def allow_shallow(allowed: bool = True) -> None:
 
 
 # The test-only crash hook: with `LCB_TEST_HOOKS=1`, `LCB_CRASH_AT=<point>` makes lcb kill itself with SIGKILL
-# at that point (`crash_point`). Without the gate it is ignored. Commands lcb runs never see either variable
-# (`without_crash_hook`).
+# at that point (`crash_point`). Without the gate it is ignored.
+#
+# lcb's child-environment contract, stated once here (every place that starts a child points back to it):
+# - Every child lcb starts gets its environment through `without_crash_hook`, so neither variable ever
+#   reaches a command under test.
+# - A git child (`run_git`, and `approval._verify_signature`'s `git verify-tag`) additionally gets only
+#   `GIT_ENV_ALLOW` of the caller's `GIT_*` (`_base_git_env`), with `GIT_NO_LAZY_FETCH`,
+#   `GIT_NO_REPLACE_OBJECTS` and `GIT_GRAFT_ENV` set over everything and `GIT_ENV_UNSET` removed.
+# - The runner or verifier lcb starts on the human's behalf (`verify_commands`, `ci_commands`, the
+#   prove-test runner) additionally gets `without_graft_env`, so its own git keeps the caller's graft
+#   settings; apart from that it sees the caller's environment.
 CRASH_HOOK_ENV = ("LCB_CRASH_AT", "LCB_TEST_HOOKS")
 
 
@@ -485,7 +494,9 @@ def run_git(
     (`unexpected_commondir`, and `unexpected_shallow` outside `guard --mode ci`). An ambient value (e.g. from a
     parent git hook) is never used, and no ambient `GIT_*` outside `GIT_ENV_ALLOW` reaches the child
     (`_base_git_env`; `GIT_INDEX_FILE` only in `pre-commit`). `GIT_GRAFT_ENV` is set last, over `env` and the
-    caller's environment, and `GIT_ENV_UNSET` (`GIT_SHALLOW_FILE`) is removed from both.
+    caller's environment, and `GIT_ENV_UNSET` (`GIT_SHALLOW_FILE`) is removed from both. The child
+    environment follows the contract stated above `CRASH_HOOK_ENV`: `without_crash_hook` drops the
+    crash-hook variables, from the caller's environment and from `env` alike.
 
     With `binary_output`, `stdin` is written as UTF-8 and stdout and stderr stay bytes.
     """
@@ -507,6 +518,7 @@ def run_git(
     proc_env.update(GIT_GRAFT_ENV)
     for key in GIT_ENV_UNSET:
         proc_env.pop(key, None)
+    without_crash_hook(proc_env)  # the contract above `CRASH_HOOK_ENV`: no crash-hook variable reaches git
 
     git = system_binary("git")
     if git is None:
