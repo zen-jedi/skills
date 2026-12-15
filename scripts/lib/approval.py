@@ -214,6 +214,8 @@ def _verify_signature(root: Path, sha: str, approvers: list[str], tag: str, expe
     if not lines:
         raise _invalid(tag, "the policy lists no approvers", expected_id)
     # The same allowlisted base as `run_git`, then stricter: only `_GIT_ENV_KEEP` of the caller's `GIT_*`.
+    # The crash-hook rule is the one stated above `git_ops.CRASH_HOOK_ENV` (a git child never sees
+    # `LCB_CRASH_AT`/`LCB_TEST_HOOKS`; here through `without_crash_hook`).
     env = without_crash_hook(
         {k: v for k, v in _base_git_env().items() if not k.startswith("GIT_") or k in _GIT_ENV_KEEP}
     )

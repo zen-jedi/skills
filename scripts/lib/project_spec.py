@@ -70,6 +70,8 @@ def valid_ref(name):
     git = system_binary("git")
     if git is None:
         raise LcbError("Git is required to validate a ref name", EXIT_MISSING_BINARY, code="missing_binary")
+    # A fixed environment (no caller's variable at all), so the crash-hook rule stated above
+    # `git_ops.CRASH_HOOK_ENV` holds trivially: no crash-hook variable can reach this git child.
     return subprocess.run([git, "check-ref-format", name], cwd="/", env={"LC_ALL": "C"},
                           capture_output=True).returncode == 0
 
