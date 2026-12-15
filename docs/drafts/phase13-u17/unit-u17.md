@@ -22,8 +22,10 @@ Repository line references are to `f305711` (origin/main; `interpreter_check.py`
 (`freeze-p13-u4-amendment.sh` pins the whole-file blob of `docs/specs/phase-13-debt.md`, so any later edit of that file must come after
 it). Independent of the P13.U13 freeze (that draft also amends P13.U5's section — the item-3 head and the module line cap — so if both
 freeze, the later freeze's old text must match the file as the earlier freeze left it; the two drafts amend different sentences of the
-same section, and each freeze script checks its own old text occurs exactly once, so the order is the owner's; if U13 froze first, this
-unit's item-4 sentence sits unchanged and its cap edit reads `<= 145 lines after P13.U13`). Independent of P13.U16, P13.U18 and the
+same section, and each freeze script checks its own old text occurs exactly once, so the order is the owner's. Review round 1 fixed the
+composition in both orders: this unit's cap anchor copies U13's exact post-freeze spelling (newline included), U13's freeze script
+gained the mirror either-spelling edit, and the amended sentence carries both raises — `<= 145` after P13.U13, `<= 150` after P13.U13
+and P13.U17 — so neither order aborts and the combined cap covers 139+6+3=148). Independent of P13.U16, P13.U18 and the
 P13.U12 shell-words freeze (no shared file).
 
 ## Amendment 1 — the probe runs with the caller's environment minus `CRASH_HOOK_ENV`
@@ -64,14 +66,18 @@ environment, the stand-in's record holds both names; every other variable, `PYTH
    working directory `/`."
 4. **The line cap raised just enough.** Measured on a throwaway copy (nothing committed): the change is
    `from .git_ops import without_crash_hook` (one import line plus one blank) and the `env=` argument split over two lines — 139 →
-   **142** lines. The frozen cap `<= 140` (`docs/specs/phase-13-debt.md:159`) becomes **`<= 145`**, the same 5-line headroom P13.U13's
-   draft chose for its one step (3 measured + headroom), stated in the amended May touch sentence:
+   **142** lines. The frozen cap `<= 140` (`docs/specs/phase-13-debt.md:159`) becomes **`<= 145` for this unit alone** (the same
+   5-line headroom P13.U13's draft chose for its one step: 3 measured + headroom). If P13.U13 also lands, its ~6 lines and this
+   unit's 3 give 139+6+3 = 148, which exceeds 145, so the amended May touch sentence carries **both** spellings:
    "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 140` lines)"
    becomes
-   "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 145` lines after P13.U13
-   and P13.U17)"
-   (if P13.U13 froze first, its edit already reads `<= 145 lines after P13.U13` and this unit's replacement text is applied to that
-   sentence instead — the freeze script tries both old texts and aborts if neither occurs exactly once).
+   "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 145` lines after P13.U13,
+   `<= 150` after P13.U13 and P13.U17)"
+   The freeze script's cap edit accepts the pre-U13 spelling (`<= 140` lines) or the post-U13 one — U13's freeze writes
+   "`<= 145` lines after\nP13.U13)" with a newline (its `freeze-p13-path-entries.sh:122-123`), and this unit's second anchor copies
+   that exact spelling, newline included; the mirror edit added to U13's freeze script (review round 1) lets that freeze accept
+   this unit's already-amended text, so the two freezes compose in either order. The acceptance file's cap test pins **150**, the
+   combined spelling, so it holds whichever order the owner freezes in.
 5. **The `CRASH_HOOK_ENV` comment updated.** `scripts/lib/git_ops.py:374-376`, the last bullet of the route list, moves the probe from
    "the caller's environment, so the child does see them" to the `without_crash_hook` route:
    "- The caller's environment, so the child does see them: lcb starting itself (`coordinator`'s bounded
@@ -117,7 +123,7 @@ The sentence is reworded to describe the observable output only, with no change 
 
 "- **A path that is not UTF-8 is shown, not printed raw.** `ci_guard._sourceless_bytecode` returns each path as `git_ops._display_path` shows it. So"
 becomes
-"- **A path that is not UTF-8 is shown, not printed raw.** `ci_guard._sourceless_bytecode` returns each repo-relative path as it is, and both reports (`sourceless_error` for `verify`, `sourceless_violations` for CI) render each path through `git_ops._display_path`. So"
+"- **A path that is not UTF-8 is shown, not printed raw.** `ci_guard._sourceless_bytecode` returns each repo-relative path as it is, and both reports (`sourceless_error` for `verify`, `sourceless_violations` for CI) render each path through `git_ops._display_path` (P13.U17, wording only; the outputs are unchanged). So"
 
 The rest of the bullet (the `verify`/CI outputs, the UTF-8 name rule) is unchanged, and it stays true byte for byte.
 
@@ -145,9 +151,9 @@ a synthetic repo whose found `python3` is a stand-in that records its start-up e
 | Test | Kind | Checks |
 |---|---|---|
 | `test_the_probe_child_sees_neither_crash_hook_variable` | RED | caller sets both variables; the stand-in's record holds neither |
-| `test_every_other_variable_still_reaches_the_probe` | control | `PYTHONPATH` and an unrelated variable reach the stand-in unchanged; the two crash-hook names do not |
+| `test_every_other_variable_still_reaches_the_probe` | control | `PYTHONPATH` and an unrelated variable reach the stand-in unchanged, with the two crash-hook variables set in the caller (the crash-hook half is test 1's; this control passes before the unit too — review round 1) |
 | `test_the_profile_is_printed_as_today` | control | exit 0, `ok: true`, `excludedCommands` non-empty, with both variables set |
-| `test_interpreter_check_stays_within_its_line_cap` | control | the module stays `<= 145` lines (139 today) |
+| `test_interpreter_check_stays_within_its_line_cap` | control | the module stays `<= 150` lines (139 today; 150 is the combined spelling, so the test holds whether or not P13.U13 also lands) |
 
 The wording amendment adds no acceptance test: the three frozen phase-7 tests named above are the evidence (they pass before and after,
 byte for byte).
@@ -158,12 +164,12 @@ The draft file copied temporarily to `tests/acceptance/phase13/` in this working
 `TMPDIR=/var/tmp/lcb-glm-tmp/d3 HOME=/var/tmp/lcb-glm-tmp/d3 .venv/bin/python3 -m pytest -q -p no:cacheprovider
 --basetemp=/var/tmp/lcb-glm-tmp/d3/bt17b tests/acceptance/phase13/test_u17_probe_crash_hook_env.py` (CPython 3.14):
 
-- **`2 failed, 2 passed in 3.34s`.** The 2 failures are the planted items: `test_the_probe_child_sees_neither_crash_hook_variable`
-  fails with `AssertionError: the probe child inherited LCB_CRASH_AT`, and `test_every_other_variable_still_reaches_the_probe` fails
-  the same way (its crash-hook assertion runs last) — today the probe child inherits both variables. The 2 passes are the controls
-  (the profile printed as today, the 145-line cap, which holds at 139).
+- **`1 failed, 3 passed`.** The 1 failure is the planted item: `test_the_probe_child_sees_neither_crash_hook_variable` fails with
+  `AssertionError: the probe child inherited LCB_CRASH_AT` — today the probe child inherits both variables. The 3 passes are the
+  controls: `test_every_other_variable_still_reaches_the_probe` (a control since review round 1 — its crash-hook assertion moved to
+  test 1, so it passes before the unit exactly as after), the profile printed as today, and the 150-line cap, which holds at 139.
 - With the measured change applied to a throwaway copy of `interpreter_check.py` (the import plus the `env=` argument, 139 → 142
-  lines, nothing else): **`4 passed in 3.02s`** — the acceptance file is consistent with the contract.
+  lines, nothing else): **`4 passed`** — the acceptance file is consistent with the contract.
 - Python 3.11 was not run for this draft (the change is stdlib `subprocess`/`os.environ`; the owner's freeze gate runs the suite on
   both).
 
@@ -187,3 +193,10 @@ The draft file copied temporarily to `tests/acceptance/phase13/` in this working
    named with its display text; both files are refused either way, and only `details.paths` loses one entry in `verify`). The
    alternative — deduplicating raw names and rendering after — changes the frozen `details.paths` content for that collision and needs
    its own acceptance test; say the word and it becomes a third amendment in a later unit.
+4. **The P13.U4 amendment's whole-file blob pin.** `freeze-p13-u4-amendment.sh:45` and `:89-91` pin the whole-file blob of
+   `docs/specs/phase-13-debt.md` (it checks the file's exact content before its own edits), so this unit's freeze — which edits the
+   same file — must run after it, and so must every later amendment of that file. *Recommended: freeze this unit after the U4
+   amendment* (the preflight gate below already enforces it: it refuses to run unless `docs/specs/phase-13-debt.md` mentions
+   `ci_install.py`, which only the U4 amendment's edit adds). The alternative — relaxing U4's blob pin to exact-anchor checks like
+   this unit's and U13's — uncouples the later amendments from that freeze's order but rewrites a frozen script's checking rule,
+   which is the owner's call, not the drafter's.

@@ -43,7 +43,7 @@ DRAFT_UNIT="$DRAFT_DIR/unit-u18.md"
 DRAFT_ACC="$DRAFT_DIR/acceptance/test_u18_wrapper_argv.py"
 SPEC="docs/specs/phase-13-wrapper-argv.md"
 FROZEN_ACC="tests/acceptance/phase13/test_u18_wrapper_argv.py"
-EXPECTED_COUNT=18
+EXPECTED_COUNT=23
 RED_EXPECTED=6  # the planted items; every one fails before P13.U18
 COMMIT_MSG="chore(phase13): freeze P13.U18 wrapper-argv unit (FOLLOWUPS 312, 313, 52)"
 
@@ -144,32 +144,39 @@ import xml.etree.ElementTree as ET
 CONTROLS = (
     "test_a_state_deleting_script_under_an_o_cluster",
     "test_a_protected_write_under_an_o_cluster",
+    "test_an_o_cluster_with_c_inside",
+    "test_other_shells_keep_today_s_cluster_refusal",
     "test_tar_options_with_an_absolute_names_tar",
     "test_cpio_without_no_absolute_filenames",
+    "test_an_or_or_reversed_find",
+    "test_a_find_pattern_the_reader_cannot_narrow",
+    "test_a_find_with_exec",
     "test_a_bare_find_over_a_big_directory",
     "test_a_find_over_a_protected_directory",
     "test_the_spelled_out_wrapper_forms",
     "test_an_in_scope_wrapper_chdir",
+    "test_env_s_quoting_is_kept_through_the_re_parse",
     "test_main_s_own_denials",
     "test_guard_py_stays_within_its_line_cap",
     "test_shell_guard_py_stays_within_its_line_budget",
 )
 # Each RED failure must show today's exact observable answer (the U13/U16 gate's strictness),
-# matched per test: the whitespace-normalized message starts with today's decision. A fixture
-# failure (a non-JSON stdout, a missing repo) never matches, so it cannot count as "red as intended".
+# matched per test as a substring of the whitespace-normalized message: today's refusal text for
+# the lifted false blocks, today's allow for the gap items. A fixture failure (a non-JSON stdout, a
+# missing repo) never matches, so it cannot count as "red as intended".
 TODAY = {
     "test_a_benign_script_under_an_o_cluster_is_allowed":
-        "AssertionError: Blocked `bash` with a shell option cluster",
-    "test_an_o_cluster_mid_word_value_is_read_as_bash_reads_it":
-        "AssertionError: Blocked `bash` with a shell option cluster",
+        "Blocked `bash` with a shell option cluster",
     "test_tar_options_with_cpio_no_absolute_filenames_is_allowed":
-        "AssertionError: Blocked `cpio` extraction with options from TAR_OPTIONS",
+        "Blocked `cpio` extraction with options from TAR_OPTIONS",
     "test_a_narrow_find_predicate_over_a_big_directory_is_allowed":
-        "AssertionError: Blocked write to 'big/",
+        "Blocked write to 'big/",
     "test_a_value_option_inside_a_cluster_or_abbreviated_is_read":
-        "AssertionError: ('env -iu X -C src rm ../README.md', '') assert 'allow' == 'deny'",
+        "('env -iu X -C src rm ../README.md', '') assert 'allow' == 'deny'",
     "test_sudo_a_and_c_values_are_skipped":
-        "AssertionError: ('sudo -a /tmp/x -D src rm ../README.md', '') assert 'allow' == 'deny'",
+        "('sudo -a /tmp/x -D src rm ../README.md', '') assert 'allow' == 'deny'",
+    "test_the_attached_env_s_form_is_read":
+        "AssertionError: assert 'allow' == 'deny' - deny + allow",
 }
 bad, red = [], 0
 for case in ET.parse(sys.argv[1]).getroot().iter("testcase"):
@@ -182,7 +189,7 @@ for case in ET.parse(sys.argv[1]).getroot().iter("testcase"):
     red += 1
     message = " ".join((failure.get("message") or "").split())
     expected = TODAY.get(name)
-    if name.startswith(CONTROLS) or expected is None or not message.startswith(expected):
+    if name.startswith(CONTROLS) or expected is None or expected not in message:
         bad.append(f"unexpected failure: {name}: {message[:200]}")
 if red != int(sys.argv[2]):
     bad.append(f"{red} failures, expected {sys.argv[2]}")
@@ -228,7 +235,7 @@ fi
 
 # --- 5. Commit, optional tag & Stop hook ----------------------------------------------------------
 git commit -m "$COMMIT_MSG" \
-  -m "New docs/specs/phase-13-wrapper-argv.md (P13.U18, draft in docs/drafts/phase13-u18/unit-u18.md): the deny-only checks read wrapper and shell argv exactly (o/O clusters, TAR_OPTIONS scoped to tar/bsdtar/gtar, find predicate-aware nontest charging, wrapper clusters/abbreviations/sudo -a -c/env -S quoting), no new allow of anything main denies for a real write; acceptance file moved to tests/acceptance/phase13/; one unticked line in docs/PROGRESS.md. Not closed (each needs a P13.U12-pinned definition or main's own flow): env -C inner-command-from-outer-cwd, the whole-line state check hiding scripts, xargs -0/-r/-n1/-I{}, git config abbreviations." \
+  -m "New docs/specs/phase-13-wrapper-argv.md (P13.U18, draft in docs/drafts/phase13-u18/unit-u18.md): the deny-only checks read wrapper and shell argv exactly (o/O clusters, TAR_OPTIONS scoped to tar/bsdtar/gtar, find predicate-aware nontest charging, wrapper clusters/abbreviations/sudo -a -c/env -S quoting), no new allow of anything main denies for a real write; acceptance file moved to tests/acceptance/phase13/; one unticked line in docs/PROGRESS.md. Paired true blocks pin the shapes a wrong cluster reading would mis-parse (-eou/-oo with a protected write), the -co/-oc shapes, the non-bash shells, and the four full-charge find shapes (-o, reversed -delete, bracket pattern, -exec). Not closed (each needs a P13.U12-pinned definition or main's own flow): env -C inner-command-from-outer-cwd, the whole-line state check hiding scripts, xargs -0/-r/-n1/-I{}, git config abbreviations." \
   -- "$SPEC" "$DRAFT_SPEC" docs/PROGRESS.md "$DRAFT_ACC" "$FROZEN_ACC"
 echo "freeze commit: $(git rev-parse HEAD)"
 [ -z "$(git status --porcelain --untracked-files=normal -- . ':!.venv')" ] \

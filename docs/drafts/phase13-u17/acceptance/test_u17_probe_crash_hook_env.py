@@ -15,7 +15,7 @@ that records the environment it was started with, then runs the real interpreter
 literal. The caller sets `LCB_CRASH_AT` and `LCB_TEST_HOOKS` (and `PYTHONPATH`) for the lcb process
 only. Planted (red before P13.U17): the stand-in's recorded environment still holds both variables.
 Controls (green before and after): `PYTHONPATH` and an unrelated variable still reach the stand-in;
-the profile is printed as today; the module stays within its raised line cap.
+the profile is printed as today; the module stays within its raised line cap (150, the combined spelling).
 """
 
 from __future__ import annotations
@@ -124,10 +124,11 @@ def test_the_probe_child_sees_neither_crash_hook_variable(tmp_path: Path) -> Non
 
 
 def test_every_other_variable_still_reaches_the_probe(tmp_path: Path) -> None:
-    """The probe still runs with the caller's environment minus exactly the two crash-hook names:
-    `PYTHONPATH` (whose entries the check itself has already judged safe) and an unrelated variable
-    reach the child unchanged, so no site-packages or `.pth` behaviour the check reasoned about can
-    differ between the check's view and the child's."""
+    """The probe still runs with the caller's environment in every other respect: `PYTHONPATH`
+    (whose entries the check itself has already judged safe) and an unrelated variable reach the
+    child unchanged, with the two crash-hook variables set in the caller, so no site-packages or
+    `.pth` behaviour the check reasoned about can differ between the check's view and the child's.
+    The crash-hook half is test 1's (this control must pass before the unit too)."""
     repo = _repo(tmp_path)
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -139,14 +140,13 @@ def test_every_other_variable_still_reaches_the_probe(tmp_path: Path) -> None:
     seen = _recorded(record)
     assert seen.get("PYTHONPATH") == str(outside), seen
     assert seen.get("P13_U17_MARKER") == "still-there", seen
-    assert "LCB_CRASH_AT" not in seen and "LCB_TEST_HOOKS" not in seen, seen
 
 
 def test_the_profile_is_printed_as_today(tmp_path: Path) -> None:
     """The refusal shape and the accepted profile are unchanged: with the two variables set in the
-    caller, the run still prints today's accepted profile (exit 0, `ok: true`), and a probe that
-    fails still refuses with `probe_failed` exactly as before — the environment change only removes
-    two names the interpreter never reads."""
+    caller, the run still prints today's accepted profile (exit 0, `ok: true`, `excludedCommands`
+    non-empty) — the environment change only removes two names the interpreter never reads, so no
+    refusal source can fire differently."""
     repo = _repo(tmp_path)
     record = tmp_path / "probe-env"
     _stand_in(tmp_path / "safe-bin", record)
@@ -157,9 +157,11 @@ def test_the_profile_is_printed_as_today(tmp_path: Path) -> None:
 
 
 def test_interpreter_check_stays_within_its_line_cap() -> None:
-    """The frozen cap, raised by this unit's amendment from 140 to 145 lines (the `without_crash_hook`
-    call and its import are about three lines): the implementing session may not grow the module past
-    it. Green before the unit (the module is 139 lines) and after."""
+    """The frozen cap, raised by this unit's amendment: 145 lines for P13.U17 alone (the
+    `without_crash_hook` call and its import are about three lines on the 139-line module), 150 for
+    the combined spelling when P13.U13 (about six lines) lands too — the amendment's replacement
+    text carries both, and this test pins the combined 150 so it holds in either freeze order. Green
+    before the unit (the module is 139 lines) and after."""
     module = Path(__file__).resolve().parents[3] / "scripts" / "lib" / "interpreter_check.py"
     lines = module.read_text(encoding="utf-8").splitlines()
-    assert len(lines) <= 145, f"scripts/lib/interpreter_check.py is {len(lines)} lines, over the 145-line cap"
+    assert len(lines) <= 150, f"scripts/lib/interpreter_check.py is {len(lines)} lines, over the 150-line cap"

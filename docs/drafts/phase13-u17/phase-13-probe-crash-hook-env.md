@@ -11,9 +11,10 @@ and the Stop hook is clean; then one commit `feat(p13.u17): ...` that ticks its 
 frozen section in `docs/specs/phase-7.md` (the sourceless-bytecode sentence), so it depends on the
 P13.U5 freeze and on the P13.U4 amendment freeze (that freeze pins the whole-file blob of
 `docs/specs/phase-13-debt.md`, so this unit's amendment of the same file must come after it). It is
-independent of P13.U16, P13.U18 and the P13.U12 shell-words freeze; if the P13.U13 freeze runs
-first, this unit's cap edit applies to the sentence as U13 left it (the freeze script accepts both
-old texts).
+independent of P13.U16, P13.U18 and the P13.U12 shell-words freeze; it composes with the P13.U13
+freeze in either order (each amends a different sentence of P13.U5's section; the cap edit accepts
+the pre- or post-U13 spelling, and U13's freeze script carries the mirror edit for this unit's
+already-amended text).
 
 The section below is normative. The full draft (problem with measurements, RED evidence, known
 limits, the open questions and the owner's answers) is `docs/drafts/phase13-u17/unit-u17.md`. The
@@ -45,9 +46,11 @@ with `_display_path`, so every observable output that sentence leads to is uncha
   are read under exactly the environment the check reasoned about. The comment above
   `git_ops.CRASH_HOOK_ENV` moves the probe from the "caller's environment" route to the
   `without_crash_hook` route (a comment-only change in `git_ops.py`; no code there changes).
-- **The line cap.** `scripts/lib/interpreter_check.py` stays **`<= 145`** lines (139 on `f305711`;
-  the measured change is 3 lines: the package-relative import of `without_crash_hook` and the
-  `env=` argument).
+- **The line cap.** `scripts/lib/interpreter_check.py` stays **`<= 145`** lines for this unit alone
+  (139 on `f305711`; the measured change is 3 lines: the package-relative import of
+  `without_crash_hook` and the `env=` argument), **`<= 150`** if P13.U13 lands too (its ~6 lines and
+  this unit's 3 give 148; the amended May touch sentence carries both spellings, and the acceptance
+  file's cap test pins the combined 150 so it holds in either freeze order).
 - **The sourceless-bytecode sentence** of `docs/specs/phase-7.md` P7.U4 is reworded to describe the
   observable output only, with no change to it: `ci_guard._sourceless_bytecode` returns each
   repo-relative path as it is, and both reports (`sourceless_error` for `verify`,
@@ -73,7 +76,8 @@ lines), `scripts/lib/git_ops.py` (only the comment above `CRASH_HOOK_ENV`), new 
 `git_ops.py`'s code, the schemas.
 
 **Acceptance.** `tests/acceptance/phase13/test_u17_probe_crash_hook_env.py` (4 tests: the probe
-child sees neither crash-hook variable; every other variable, `PYTHONPATH` included, still reaches
-it; the profile is printed as today; the line cap).
+child sees neither crash-hook variable — the one RED item; every other variable, `PYTHONPATH`
+included, still reaches it (a control: its crash-hook half is the RED test's); the profile is
+printed as today; the line cap, pinned at the combined 150).
 
 Full detail: `docs/drafts/phase13-u17/unit-u17.md`.

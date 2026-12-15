@@ -17,8 +17,8 @@
 #      (docs/specs/phase-13-probe-crash-hook-env.md)` with one unticked line to `docs/PROGRESS.md`;
 #   5. runs pre-commit gates (`ruff check scripts tests`, `lcb validate --strict`,
 #      `lcb ground --check-links`, `pytest --collect-only` on the moved file with its exact count, the
-#      moved file itself (it must still fail: P13.U17 is not implemented yet, and every failure must
-#      be a planted item whose assertion message names today's inherited variable — never a control
+#      moved file itself (it must still fail: P13.U17 is not implemented yet, and the one failure must
+#      be the planted item whose assertion message names today's inherited variable — never a control
 #      and never a fixture error), and the base test set plus every ticked acceptance file, as the
 #      Stop hook selects them);
 #   6. commits, then moves `spec-frozen` to the new commit and runs `.claude/hooks/stop_check.py`
@@ -50,7 +50,7 @@ DRAFT_ACC="$DRAFT_DIR/acceptance/test_u17_probe_crash_hook_env.py"
 SPEC="docs/specs/phase-13-probe-crash-hook-env.md"
 FROZEN_ACC="tests/acceptance/phase13/test_u17_probe_crash_hook_env.py"
 EXPECTED_COUNT=4
-RED_EXPECTED=2  # the planted items; every one fails before P13.U17
+RED_EXPECTED=1  # the one planted item; it fails before P13.U17
 COMMIT_MSG="chore(phase13): freeze P13.U17 probe-crash-hook-env amendment unit (FOLLOWUPS 332, 338)"
 
 die() { echo "freeze-p13-u17-amendment: $*" >&2; exit 1; }
@@ -100,7 +100,7 @@ grep -q '^### P7\.U4\|^### P7' docs/specs/phase-7.md || die "docs/specs/phase-7.
 # (which edits the same file) must run after it.
 grep -q 'ci_install\.py' docs/specs/phase-13-debt.md \
   || die "docs/specs/phase-13-debt.md does not mention ci_install.py: freeze after freeze-p13-u4-amendment.sh"
-[ "$(wc -l < scripts/lib/interpreter_check.py)" -le 145 ] || die "scripts/lib/interpreter_check.py is over 145 lines"
+[ "$(wc -l < scripts/lib/interpreter_check.py)" -le 150 ] || die "scripts/lib/interpreter_check.py is over 150 lines (the combined cap; 145 for P13.U17 alone)"
 
 # --- 1. New spec file -----------------------------------------------------------------------------
 git mv "$DRAFT_SPEC" "$SPEC"
@@ -122,15 +122,31 @@ EDITS = [
      "   working directory `/`. The code imports only `sys`"),
 ]
 # The interpreter_check line cap: the pre-U13 spelling, or the post-U13 one if that freeze ran first.
+# The interpreter_check line cap. The old text is the pre-U13 spelling, or the post-U13 one if
+# that freeze ran first — the second alternative copies freeze-p13-path-entries.sh's exact spelling,
+# newline included, so U13-then-U17 finds it; the mirror edit in that script lets U17-then-U13 find
+# its own. The replacement text carries both units' raises (U13 ~+6, U17 +3 measured; 139+6+3=148),
+# so the combined cap is 150, with headroom for a one-line fix.
+# The interpreter_check line cap. The old text is the pre-U13 spelling, the post-U13 spelling of
+# U13's original script (`<= 145 lines after\nP13.U13)`, newline included), or the combined spelling
+# U13's review-round-1 mirror edit writes (`<= 145` after U13, `<= 150` after both) — the last
+# already carries this unit's raise, so its replacement is the identity (the apply() check "the new
+# text occurs exactly once after the edit" passes because the text is unchanged).
 CAP_EDITS = [
     ("docs/specs/phase-13-debt.md", "P13.U17",
      "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 140` lines)",
-     "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 145` lines after P13.U13\n"
-     "and P13.U17)"),
+     "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 145` lines after P13.U13,\n"
+     "`<= 150` after P13.U13 and P13.U17)"),
     ("docs/specs/phase-13-debt.md", "P13.U17",
-     "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 145` lines after P13.U13)",
-     "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 145` lines after P13.U13\n"
-     "and P13.U17)"),
+     "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 145` lines after\n"
+     "P13.U13)",
+     "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 145` lines after P13.U13,\n"
+     "`<= 150` after P13.U13 and P13.U17)"),
+    ("docs/specs/phase-13-debt.md", "P13.U17",
+     "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 145` lines after P13.U13,\n"
+     "`<= 150` after P13.U13 and P13.U17)",
+     "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 145` lines after P13.U13,\n"
+     "`<= 150` after P13.U13 and P13.U17)"),
 ]
 # P13.U17: phase-7 P7.U4, the sourceless-bytecode sentence (wording only)
 PHASE7_EDITS = [
@@ -205,22 +221,20 @@ tail -n 1 "$RED_LOG"
 import sys
 import xml.etree.ElementTree as ET
 
-# The controls, excluded by name: a failure in any of them is never "red as intended".
+# The controls, excluded by name: a failure in any of them is never "red as intended". The
+# every-other-variable test is a control since review round 1: its crash-hook half moved to test 1,
+# so it passes before the unit exactly as after.
 CONTROLS = (
+    "test_every_other_variable_still_reaches_the_probe",
     "test_the_profile_is_printed_as_today",
     "test_interpreter_check_stays_within_its_line_cap",
 )
-# Each RED failure must show today's exact observable answer: the probe child inherited a crash-hook
-# variable (the first test's message says so; the second's assertion is about exactly that name). A
-# fixture failure (a non-JSON stdout, a missing stand-in) never matches, so it cannot count as "red
-# as intended".
+# The one RED failure must show today's exact observable answer, matched on the variable name alone
+# so it does not depend on the caller's environment (the assertion message is the test's own
+# sentence naming the inherited variable). A fixture failure (a non-JSON stdout, a missing
+# stand-in) never matches, so it cannot count as "red as intended".
 TODAY = {
-    "test_the_probe_child_sees_neither_crash_hook_variable":
-        "AssertionError: the probe child inherited LCB_CRASH_AT",
-    # this test's crash-hook assertion runs after the PYTHONPATH/marker assertions, so its message
-    # leads with the recorded environment; the inherited name is what the assertion is about
-    "test_every_other_variable_still_reaches_the_probe":
-        "AssertionError: {'AI_AGENT'",
+    "test_the_probe_child_sees_neither_crash_hook_variable": "LCB_CRASH_AT",
 }
 bad, red = [], 0
 for case in ET.parse(sys.argv[1]).getroot().iter("testcase"):
@@ -239,7 +253,7 @@ if red != int(sys.argv[2]):
     bad.append(f"{red} failures, expected {sys.argv[2]}")
 if bad:
     raise SystemExit("not red as intended:\n" + "\n".join(bad))
-print(f"red as intended: {red} failures, each a probe child that inherited LCB_CRASH_AT")
+print(f"red as intended: {red} failure, a probe child that inherited LCB_CRASH_AT")
 PY
 
 # The Stop hook's selection: everything outside tests/acceptance, plus the acceptance file of every
@@ -279,7 +293,7 @@ fi
 
 # --- 6. Commit, optional tag & Stop hook ----------------------------------------------------------
 git commit -m "$COMMIT_MSG" \
-  -m "New docs/specs/phase-13-probe-crash-hook-env.md (P13.U17, draft in docs/drafts/phase13-u17/unit-u17.md); amended P13.U5's item-4 probe-environment sentence and the interpreter_check line cap in docs/specs/phase-13-debt.md (the probe runs with the caller's environment minus git_ops.CRASH_HOOK_ENV, through without_crash_hook; the cap rises from 140 to 145 for the measured 3-line change) and P7.U4's sourceless-bytecode sentence in docs/specs/phase-7.md (wording only: the function returns raw names and both reports render them with _display_path); acceptance file moved to tests/acceptance/phase13/; one unticked line in docs/PROGRESS.md." \
+  -m "New docs/specs/phase-13-probe-crash-hook-env.md (P13.U17, draft in docs/drafts/phase13-u17/unit-u17.md); amended P13.U5's item-4 probe-environment sentence and the interpreter_check line cap in docs/specs/phase-13-debt.md (the probe runs with the caller's environment minus git_ops.CRASH_HOOK_ENV, through without_crash_hook; the cap rises from 140 to 145 for P13.U17 alone, 150 for the combined spelling when P13.U13 lands too) and P7.U4's sourceless-bytecode sentence in docs/specs/phase-7.md (wording only: the function returns raw names and both reports render them with _display_path); acceptance file moved to tests/acceptance/phase13/; one unticked line in docs/PROGRESS.md." \
   -- "$SPEC" "$DRAFT_SPEC" docs/specs/phase-13-debt.md docs/specs/phase-7.md docs/PROGRESS.md "$DRAFT_ACC" "$FROZEN_ACC"
 echo "freeze commit: $(git rev-parse HEAD)"
 [ -z "$(git status --porcelain --untracked-files=normal -- . ':!.venv')" ] \

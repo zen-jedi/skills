@@ -9,7 +9,8 @@
 #      interpreter sentence) — each old text must occur exactly once in the file at 0c8b1f3, and the
 #      edits are old-text-occurs-exactly-once replacements (no whole-file blob pin), so this freeze
 #      and the P13.U14 freeze (which amends P13.U10's section of the same file) can run in either
-#      order;
+#      order; the interpreter_check cap edit accepts the pre- or post-P13.U17 spelling (review
+#      round 1), so the P13.U17 amendment freeze composes with this one in either order too;
 #   3. moves the acceptance file `docs/drafts/phase13-u13/acceptance/test_u13_path_entries.py` to
 #      `tests/acceptance/phase13/`;
 #   4. appends the section `## Phase 13 PATH entries (docs/specs/phase-13-path-entries.md)` with one
@@ -97,7 +98,7 @@ grep -q '^### P13\.U5 — ' docs/specs/phase-13-debt.md || die "docs/specs/phase
 # (which edits the same file) must run after it.
 grep -q 'ci_install\.py' docs/specs/phase-13-debt.md \
   || die "docs/specs/phase-13-debt.md does not mention ci_install.py: freeze after freeze-p13-u4-amendment.sh"
-[ "$(wc -l < scripts/lib/interpreter_check.py)" -le 145 ] || die "scripts/lib/interpreter_check.py is over 145 lines"
+[ "$(wc -l < scripts/lib/interpreter_check.py)" -le 150 ] || die "scripts/lib/interpreter_check.py is over 150 lines (the combined cap; 145 for P13.U13 alone)"
 
 # --- 1. New spec file -----------------------------------------------------------------------------
 git mv "$DRAFT_SPEC" "$SPEC"
@@ -116,11 +117,14 @@ EDITS = [
      '   commands against its own working directory, which lcb cannot know — the same\n'
      '   rule as a relative `PYTHONPATH` entry). Then `python3` resolved with\n'
      '   `shutil.which("python3")`. Not found: no further'),
-    # P13.U13: phase-13-debt P13.U5, May touch, the module line cap
+    # P13.U13: phase-13-debt P13.U5, May touch, the module line cap. The old text is the pre-U17
+    # spelling, or the post-U17 one if that freeze ran first (review round 1: the two freezes must
+    # compose in either order). The replacement carries both units' raises (U13 ~+6, U17 +3
+    # measured; 139+6+3=148), so the combined cap is 150.
     ("docs/specs/phase-13-debt.md", "P13.U13",
      "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 140` lines)",
-     "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 145` lines after\n"
-     "P13.U13)"),
+     "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 145` lines after P13.U13,\n"
+     "`<= 150` after P13.U13 and P13.U17)"),
     # P13.U13: phase-1 P1.U3 Contract, the interpreter_inside_repo sentence
     ("docs/specs/phase-1.md", "P13.U13",
      "(a relative or empty `PYTHONPATH` entry counts as inside) (P13.U5).",
@@ -128,8 +132,20 @@ EDITS = [
      "   does a relative or empty `PATH` entry, wherever it sits (P13.U13)."),
 ]
 
+# The two cap alternatives are one edit: exactly one of them occurs (pre- or post-U17); the plain
+# loop below would abort on the one that does not.
+CAP_ALTS = {
+    # the pre-U17 spelling, or the combined spelling U17's freeze writes (review round 1: it
+    # carries both raises, so the replacement below is the identity for it)
+    "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 140` lines)",
+    "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 145` lines after P13.U13,\n"
+    "`<= 150` after P13.U13 and P13.U17)",
+}
+CAP_NEW = "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 145` lines after P13.U13,\n`<= 150` after P13.U13 and P13.U17)"
 texts: dict[str, str] = {}
 for rel, unit, old, new in EDITS:
+    if old in CAP_ALTS:
+        continue  # handled below, after the plain edits, as one either-spelling edit
     text = texts.get(rel)
     if text is None:
         text = Path(rel).read_text(encoding="utf-8")
@@ -140,9 +156,18 @@ for rel, unit, old, new in EDITS:
     if text.count(new) != 1:
         raise SystemExit(f"{rel} ({unit}): the new text does not occur exactly once after the edit")
     texts[rel] = text
+rel = "docs/specs/phase-13-debt.md"
+text = texts[rel]
+hits = [old for old in CAP_ALTS if text.count(old) == 1]
+if len(hits) != 1:
+    raise SystemExit(f"{rel} (P13.U13): expected exactly one of the cap spellings, found {len(hits)}")
+text = text.replace(hits[0], CAP_NEW, 1)
+if text.count(CAP_NEW) != 1:
+    raise SystemExit(f"{rel} (P13.U13): the new cap text does not occur exactly once after the edit")
+texts[rel] = text
 for rel, text in texts.items():
     Path(rel).write_text(text, encoding="utf-8")
-print(f"amended {len(EDITS)} sentences in {len(texts)} spec files")
+print(f"amended {len(EDITS) - 1} sentences plus the either-spelling cap edit in {len(texts)} spec files")
 PY
 
 # --- 3. Move the acceptance file ------------------------------------------------------------------
