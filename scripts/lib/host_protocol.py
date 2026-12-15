@@ -245,7 +245,10 @@ def _apply_patch_delete_targets(tool_input: dict[str, Any]) -> set[str]:
     any update source — an `*** Update File`/`*** Add File` header, a unified-diff `--- a/<path>` /
     `+++ b/<path>` header (after stripping the `a/`/`b/` prefixes), or a `path`/`file_path`/`Path`/
     `TargetFile`/`target_file` entry in the input or its `operation`/`operations` — makes it a content
-    write again, because the payload rewrites that file's content in place.
+    write again, because the payload rewrites that file's content in place. A multiedit payload's edited
+    paths count too (`filePath`/`notebook_path` and every `edits[]` entry's path keys, the same keys
+    `_extract_multiedit_targets` reads), so a multiedit payload that also deletes an edited path is a
+    content write, not a removal.
     """
     deleted: set[str] = set()
     touched: set[str] = set()
@@ -281,24 +284,20 @@ def _apply_patch_delete_targets(tool_input: dict[str, Any]) -> set[str]:
                 if val:
                     touched.add(val)
 
-    for key in ("file_path", "path", "Path", "TargetFile", "target_file"):
-        val = _clean(tool_input.get(key))
-        if val:
-            touched.add(val)
-    op = tool_input.get("operation")
-    if isinstance(op, dict):
-        for key in ("path", "file_path", "Path", "TargetFile", "target_file"):
-            val = _clean(op.get(key))
+    # Every group that can name an updated path: the input itself, a structured `operation`, and the
+    # `edits[]`/`operations[]` entries (multiedit payloads name their path inside each edit).
+    groups: list[Any] = [tool_input, tool_input.get("operation")]
+    for list_key in ("edits", "operations"):
+        items = tool_input.get(list_key)
+        if isinstance(items, list):
+            groups.extend(item for item in items if isinstance(item, dict))
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        for key in _PATH_ARG_KEYS:
+            val = _clean(group.get(key))
             if val:
                 touched.add(val)
-    ops = tool_input.get("operations")
-    if isinstance(ops, list):
-        for item in ops:
-            if isinstance(item, dict):
-                for key in ("path", "file_path", "Path", "TargetFile", "target_file"):
-                    val = _clean(item.get(key))
-                    if val:
-                        touched.add(val)
     return deleted - touched
 
 
@@ -408,3 +407,33 @@ def _stop_reason(violations: list[dict[str, Any]]) -> str:
 
 def _stop_error_reason(message: str, hint: str = _NEXT_BROKEN_STATE) -> str:
     return name_lcb_commands(_with_next(f"LCB guard check failed: {message}", hint))
+
+
+def _hook_failure_release(mode: str, raw: str) -> dict[str, Any] | None:
+    """The answer `mode`'s own stop handler gives a repeated stop, or None to keep the failure answer.
+
+    A refusal raised before a stop handler runs (`_handle_guard`'s `require_project_at_lcb_root` /
+    `require_safe_git_config`) must not trap a session whose harness already retried the stop, so the
+    failure path releases it exactly the way the matching handler would. Each mode honours exactly the
+    flags its own handler reads today, and answers exactly what that handler answers for a repeated
+    stop: `{"decision": "allow"}` for `hook-stop` and `hook-opencode-stop`, `{}` for the ZCode/Codex/
+    Claude modes (their handler answers an empty object, which those harnesses read as "proceed").
+    `hook-gemini-stop` never releases (its handler blocks a repeated stop by design), and a payload
+    that does not parse as a JSON object keeps the failure answer. Pretool modes are not stop modes.
+    """
+    flags = {
+        "hook-stop": ("continuationActive",),
+        "hook-zcode-stop": ("stop_hook_active", "stopHookActive"),
+        "hook-codex-stop": ("stop_hook_active", "stopHookActive"),
+        "hook-claude-stop": ("stop_hook_active", "stopHookActive"),
+        "hook-opencode-stop": ("continuationActive", "stop_hook_active", "stopHookActive"),
+    }.get(mode)
+    if flags is None:
+        return None
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or not any(payload.get(flag) is True for flag in flags):
+        return None
+    return {} if mode != "hook-stop" and mode != "hook-opencode-stop" else {"decision": "allow"}

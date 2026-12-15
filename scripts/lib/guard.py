@@ -70,6 +70,7 @@ from .host_protocol import (  # noqa: F401 - re-exported: hook modes, tests and 
     _deny_reason,
     _extract_apply_patch_targets,
     _extract_multiedit_targets,
+    _hook_failure_release,
     _hook_host,
     _missing_path_reason,
     _missing_tool_name_reason,
@@ -2135,8 +2136,9 @@ def _hook_config_dir(raw: str, fallback_repo: str, mode: str, project_dir: str |
     return str(base.parent if base.is_file() else base)
 
 
-def _hook_failure(mode: str, exc: Exception) -> dict[str, Any]:
-    """Fail-closed hook output for an unexpected error: harnesses treat a crashed hook as "allow"."""
+def _hook_failure(mode: str, exc: Exception, raw: str = "") -> dict[str, Any]:
+    """Fail-closed hook output for an unexpected error: harnesses treat a crashed hook as "allow" (a stop
+    mode whose payload says the harness retried the stop is released as its own handler releases it)."""
     message = exc.message if isinstance(exc, LcbError) else f"{type(exc).__name__}: {exc}"
     if isinstance(exc, LcbError) and "reason" in exc.details and "next" in exc.details:  # a refusal for a human
         reason = _with_next(str(exc.details["reason"]), str(exc.details["next"]))
@@ -2153,6 +2155,8 @@ def _hook_failure(mode: str, exc: Exception) -> dict[str, Any]:
         return _zcode_pretool_deny(reason)
     if mode.endswith("-pretool"):
         return _plain_deny(reason)
+    if (release := _hook_failure_release(mode, raw)) is not None:
+        return release
     return {"decision": "continue" if mode == "hook-stop" else "block", "reason": name_lcb_commands(reason)}
 
 
@@ -2171,7 +2175,7 @@ def _handle_guard(args: argparse.Namespace) -> int:
             require_safe_git_config(_hook_config_dir(raw, args.repo, args.mode, bound_root))  # before any git call
             return hook(args)
         except Exception as exc:  # noqa: BLE001 - any crash must still deny, with a Next: hint
-            json_emit(_hook_failure(args.mode, exc), pretty=bool(getattr(args, "pretty", False)))
+            json_emit(_hook_failure(args.mode, exc, raw), pretty=bool(getattr(args, "pretty", False)))
             return EXIT_OK
 
     run_verify = bool(getattr(args, "run_verify", False))
