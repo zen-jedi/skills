@@ -122,6 +122,8 @@ from .scope_rules import (
     allowed_by_scope,
     executed_node_ids,
     executed_test_files,
+    link_closure_violations,
+    locked_or_reached,
     oracle_problem,
     resolve_audit_base,
     verify_report_args,
@@ -504,7 +506,7 @@ def _locked_files_changed_between(root: Path, scope: dict[str, Any], new_sha: st
     if res.returncode != 0:
         return None
     changed = {_normalize_rel(raw) for raw in res.stdout.split("\0") if raw}
-    return sorted(rel for rel in changed if any(_matches_glob(rel, pat) for pat in patterns))
+    return locked_or_reached(root, old_sha, patterns, changed)  # a locked symlink also locks its target
 
 
 def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
@@ -1039,6 +1041,7 @@ def _evaluate_guard(
                     "path": rel,
                 }
             )
+    violations.extend(link_closure_violations(root, scope, locked_scope_changed, mode, audit_base))
 
     # CI runs the same audit against its own base in `_evaluate_ci_policy`, where an approval can waive it.
     audit = None
