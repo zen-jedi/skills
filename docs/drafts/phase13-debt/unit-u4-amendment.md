@@ -67,8 +67,9 @@ Move the installer check into a new stdlib module `scripts/lib/ci_install.py`, r
 - The check is a parser. It has its own grammar (CPython's interpreter options, pip's general options, uv's prefix)
   and no dependence on the rest of `ci_guard.py` beyond the preflight call. In its own module it can be read,
   reviewed and tested apart, as `interpreter_check.py` is for P13.U5.
-- `ci_guard.py` (985 lines on main) then grows only by the call site: net `<= +12` (measured +11, floor +8), with a
-  hard cap of 1000 lines like `guard.py`'s.
+- `ci_guard.py` (1015 lines on main since P13.U7, 985 before it) then grows only by the call site: net `<= +12`
+  (measured +11, floor +8), with a hard cap of 1030 lines like `guard.py`'s. The cap was 1000 until the 2026-12-15
+  rehearsal on main e3f1928 stopped on P13.U7's +30; the owner raised it to 1030 (1015 + 12, rounded up).
 - The module cap of 200 lines is the reviewer's floor (about 130 plus the header) with about 40% headroom. The block
   as it is (269 lines) does not fit. Unparking U4 therefore includes the floor design, which also closes the open
   `-mpip` defect.
@@ -78,7 +79,7 @@ Move the installer check into a new stdlib module `scripts/lib/ci_install.py`, r
 ## Amended contract text (replaces the "May touch" and "Acceptance" paragraphs of `### P13.U4`)
 
 **May touch.** `scripts/lib/ci_guard.py` (only `_run_ci_commands`'s preflight, the `skipped` handling in
-`_evaluate_ci_policy` and their imports; net `<= +12` lines, and the file stays `<= 1000` lines), new
+`_evaluate_ci_policy` and their imports; net `<= +12` lines, and the file stays `<= 1030` lines), new
 `scripts/lib/ci_install.py` (stdlib only, `<= 200` lines; it exposes `ci_install_violations(policy, root)`
 and `installer_problem(argv, root)`, and holds every helper of the installer check), `scripts/lib/junit.py` (only to
 export the existing `_python_m_pytest_args`/`uv_run_command` helpers, no behaviour change),
@@ -102,11 +103,11 @@ The rest of `### P13.U4` (Contract, Compatibility) is unchanged.
 - It defines `ci_install_violations` and `installer_problem`.
 - `installer_problem` refuses a sample installer entry (`pip install requests`) and accepts the supported shape. This
   is a smoke check that the entry point is the real one.
-- `scripts/lib/ci_guard.py` stays within 1000 lines, and imports from `ci_install` (no second copy of the walker:
+- `scripts/lib/ci_guard.py` stays within 1030 lines, and imports from `ci_install` (no second copy of the walker:
   `ci_guard.py` defines no function whose name starts with `_python_module`, `_installer` or `_pip_shape`).
 
 Before the unit is implemented, the file is red on main for exactly the module checks (7 failed, 1 passed): the
-`ci_guard.py` cap already holds (985 lines). The freeze script checks this. On the measured move it gives 7 passed
+`ci_guard.py` cap already holds (1015 lines). The freeze script checks this. On the measured move it gives 7 passed
 and 1 failed (the 200-line module cap).
 
 ## Unparking the branch
@@ -127,8 +128,8 @@ Then the usual loop runs: acceptance, Stop hook, review, PR, CI, merge.
 1. The module cap: 200 lines (recommended; the floor design), or 280 (fits the current code moved as is, with the
    `-mpip` defect fixed on top, and no refactor)?
 2. The module name `ci_install.py`, or keep the `ci_` prefix out (`install_check.py`)?
-3. The `ci_guard.py` cap: 1000 total (main 985, the move needs +11). Should it also cover later units, or stay
-   U4-specific (the `guard.py` cap of 2433 is shared by every unit)?
+3. The `ci_guard.py` cap: 1030 total (main 1015 since P13.U7, the move needs +11). Should it also cover later units,
+   or stay U4-specific (the `guard.py` cap of 2433 is shared by every unit)?
 4. The review rounds found installer forms outside the contract's wording: `python -m pip.__pip-runner__ install x`,
    `python -m runpy pip install x`, `pip lock` (pip 25.1+), and `uv run <an option junit's uv table lacks> pip install
    x`. Keep them out of U4 and record them in FOLLOWUPS when U4 lands, or widen the contract now?
