@@ -104,7 +104,9 @@ def test_tsc_does_not_get_the_crash_hook_env(run_lcb: Runner, tmp_path: Path) ->
     mock_tsc = bin_dir / "tsc"
     mock_tsc.write_text(
         "#!/usr/bin/env sh\n"
-        f"env | grep -c '^LCB_' > \"{tsc_log}\"\n"
+        # Only the crash-hook variables are meant (FOLLOWUPS 322): a developer's exported
+        # LCB_STOP_PYTEST_WORKERS (read by the Stop hook) must not fail this test.
+        f"env | grep -cE '^(LCB_CRASH_AT|LCB_TEST_HOOKS)=' > \"{tsc_log}\"\n"
         "exit 0\n",
         encoding="utf-8",
     )
