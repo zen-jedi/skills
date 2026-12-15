@@ -197,7 +197,8 @@ def test_a_repeated_stop_runs_one_git_call_before_its_handler_answers(
     flag: dict[str, Any], decision: str
 ) -> None:
     """The pre-handler config check is a git call: with every git call failing, the repeated stop is
-    answered by `_hook_failure` (the failure answer), never by the handler's release answer."""
+    answered by `_hook_failure`, which since debt-w10 gives the handler's own release answer on this
+    (`_handle_guard`) path; only `_run_rechecked`'s path above still gives the failure answer."""
     repo = _repo(tmp_path)
     payload = {"cwd": str(repo), **flag}
     calls: list[Any] = []
@@ -216,6 +217,4 @@ def test_a_repeated_stop_runs_one_git_call_before_its_handler_answers(
     out = capsys.readouterr().out.splitlines()
     assert calls, "no git call ran before the handler answered"
     assert rc == 0 and len(out) == 1, out
-    answer = json.loads(out[0])
-    assert answer["decision"] == decision, out
-    assert "every git call fails" in answer["reason"], out
+    assert json.loads(out[0]) == RELEASE_ANSWER[mode], out  # debt-w10: released on `_handle_guard`'s path
