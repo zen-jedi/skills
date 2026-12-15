@@ -114,7 +114,11 @@ def _run_rechecked(args: argparse.Namespace, pretty: bool) -> int:
         recheck_git_dirs()
     except LcbError as exc:
         if args.command == "guard" and str(getattr(args, "mode", "")).startswith("hook-"):
-            json_emit(guard._hook_failure(args.mode, exc), pretty=pretty)  # deny / block, as for any hook error
+            # `_handle_guard` put the payload back on sys.stdin as an io.StringIO(raw); a repeated
+            # stop is released exactly as the mode's own handler releases it (an empty or unparsable
+            # payload keeps the failure answer), pretool modes always keep the failure answer.
+            raw = sys.stdin.getvalue() if isinstance(sys.stdin, io.StringIO) else ""
+            json_emit(guard._hook_failure(args.mode, exc, raw), pretty=pretty)  # deny / block, as for any hook error
             return 0
         raise
     sys.stdout.write(held.getvalue())
