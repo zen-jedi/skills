@@ -114,7 +114,9 @@ The normative text is the staged spec section (`phase-13-path-entries.md`, P13.U
   2. `docs/specs/phase-13-debt.md` P13.U5, May touch:
      "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 140` lines)"
      becomes
-     "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 145` lines after P13.U13)"
+     "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 145` lines after P13.U13,
+     `<= 150` after P13.U13 and P13.U17)" (the combined spelling the freeze writes, `CAP_NEW`; it also accepts
+     P13.U17's already-amended text as the identity edit)
   3. `docs/specs/phase-1.md` P1.U3 Contract, the `interpreter_inside_repo` sentence:
      "(a relative or empty `PYTHONPATH` entry counts as inside) (P13.U5)."
      becomes

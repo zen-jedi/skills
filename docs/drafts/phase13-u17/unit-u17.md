@@ -73,10 +73,10 @@ environment, the stand-in's record holds both names; every other variable, `PYTH
    becomes
    "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 145` lines after P13.U13,
    `<= 150` after P13.U13 and P13.U17)"
-   The freeze script's cap edit accepts the pre-U13 spelling (`<= 140` lines) or the post-U13 one — U13's freeze writes
-   "`<= 145` lines after\nP13.U13)" with a newline (its `freeze-p13-path-entries.sh:122-123`), and this unit's second anchor copies
-   that exact spelling, newline included; the mirror edit added to U13's freeze script (review round 1) lets that freeze accept
-   this unit's already-amended text, so the two freezes compose in either order. The acceptance file's cap test pins **150**, the
+   The freeze script's cap edit accepts three spellings: the frozen `<= 140` lines; the original U13 script's
+   "`<= 145` lines after\nP13.U13)" (newline included); and the combined text above, which U13's current freeze script
+   writes (`CAP_NEW`) and which this edit then leaves unchanged. U13's script accepts this unit's combined text the same
+   way, so the two freezes compose in either order. The acceptance file's cap test pins **150**, the
    combined spelling, so it holds whichever order the owner freezes in.
 5. **The `CRASH_HOOK_ENV` comment updated.** `scripts/lib/git_ops.py:374-376`, the last bullet of the route list, moves the probe from
    "the caller's environment, so the child does see them" to the `without_crash_hook` route:
