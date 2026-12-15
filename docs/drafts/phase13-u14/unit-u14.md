@@ -21,7 +21,7 @@ order.
 
 ## Problem (measured on `0c8b1f3`)
 
-`ci_guard._sourceless_bytecode` (`scripts/lib/ci_guard.py:119-202`) is the sourceless-bytecode walk `verify` and CI
+`ci_guard._sourceless_bytecode` (`scripts/lib/ci_guard.py:130-191`) is the sourceless-bytecode walk `verify` and CI
 run. Two histories meet in it:
 
 - **P13.U10** (frozen) made a directory holding a `pyvenv.cfg` skippable only through
@@ -99,8 +99,16 @@ The normative text is the staged spec section (`phase-13-venv-link-skip.md`, P13
   `test_a_virtualenv_reached_through_a_symlink_is_not_walked` links to a virtualenv *outside* the tree and stays
   green through the out-of-tree virtualenv exemption the contract keeps: such a link is neither walked nor
   reported, and the special-file walk never follows links).
-- **Unit tests:** `tests/unit/test_fresh_bytecode.py` gains new cases only; no existing unit test pins the
-  link-to-ignored-venv behaviour (the debt-w3 tests pin link-following and leaving-link reporting, both kept).
+- **Unit tests whose pinned behaviour changes (two):** `tests/unit/test_debt_w3.py:78`
+  (`test_a_pyc_through_a_venv_symlink_is_still_skipped`) links `link -> realvenv` with `realvenv/` ignored and
+  asserts `[]`; the link itself is not ignored, so under the contract it is walked and the test asserts
+  `["link/lib/vendored.pyc"]`. `tests/unit/test_fresh_bytecode.py:295`
+  (`test_a_pyc_in_a_non_ignored_venv_reached_through_a_symlink_is_found_in_the_real_directory`) asserts only
+  `["realvenv/lib/vendored.pyc"]` and says the link is not walked; under the contract the link is walked too, and
+  the test asserts `["link/lib/vendored.pyc", "realvenv/lib/vendored.pyc"]` (a visited set must not drop the
+  link path: `tests/unit/test_debt_w3.py:59` pins both paths for an ordinary linked directory), with its
+  docstring corrected. The other debt-w3 tests (link-following, leaving-link reporting) are kept unchanged, and
+  `tests/unit/test_fresh_bytecode.py` gains new cases.
 - **Real projects:** an in-tree symlink whose target is an ignored virtualenv holding a vendored `.pyc` outside
   `__pycache__` is now refused. The remedy is the existing one (delete the `.pyc` or stop ignoring the directory);
   `npm link`-style layouts with no `.pyc` behind the link are unaffected.
@@ -110,7 +118,8 @@ The normative text is the staged spec section (`phase-13-venv-link-skip.md`, P13
 `scripts/lib/ci_guard.py` (only `_sourceless_bytecode` and its import line; net `<= 0` lines in that file, or the
 moved code lives in another module), `scripts/lib/git_ops.py` (a shared skip helper, if the code moves; not
 `unstorable_in_tree`), `scripts/lib/README.md` (the sourceless-bytecode sentence, word-neutral within its frozen
-pin), `tests/unit/test_fresh_bytecode.py` (new cases only), `docs/FOLLOWUPS.md` (resolve line 325),
+pin), `tests/unit/test_fresh_bytecode.py` (new cases, plus the case at line 295), `tests/unit/test_debt_w3.py`
+(only the case at line 78), `docs/FOLLOWUPS.md` (resolve line 325),
 `docs/PROGRESS.md`. Not touched: `guard.py`, `git_ops.unstorable_in_tree`, `compute_tree_hash`, the schemas,
 `.gitignore` handling anywhere else, `docs/specs/phase-13-debt.md` (amended only by the freeze script).
 

@@ -106,7 +106,7 @@ git mv "$DRAFT_SPEC" "$SPEC"
 "$PY" - <<'PY'
 from pathlib import Path
 
-# (file, unit, old, new): `old` must occur exactly once in the file at 0c8b1f3.
+# (file, unit, old, new): `old` must occur exactly once in the file (at 0c8b1f3 and after the U4 amendment).
 EDITS = [
     # P13.U13: phase-13-debt P13.U5, the head of contract item 3
     ("docs/specs/phase-13-debt.md", "P13.U13",
@@ -189,7 +189,8 @@ tail -n 1 "$RED_LOG"
 import sys
 import xml.etree.ElementTree as ET
 
-CONTROLS = ("test_an_all_absolute_path", "test_a_dotted_entry", "test_a_relative_pythonpath")
+CONTROLS = ("test_an_all_absolute_path", "test_an_absolute_in_repo_directory_first", "test_an_unset_path",
+            "test_a_relative_pythonpath")
 bad, red = [], 0
 for case in ET.parse(sys.argv[1]).getroot().iter("testcase"):
     name = case.get("name", "")

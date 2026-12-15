@@ -93,8 +93,9 @@ The normative text is the staged spec section (`phase-13-path-entries.md`, P13.U
   probed). Under this contract that run refuses with `path_relative` before `shutil.which` runs, under either owner
   option (the relative entry is first, i.e. before the resolving one). After the unit it must assert the refusal:
   exit `3`, `code: interpreter_inside_repo`, `details.source == "path_relative"`, `details.path == rel`,
-  `details.python3 is None`, and that the stand-in was never started; the probe-side fact it meant to pin (lcb
-  resolves a relative entry against its own cwd) moves to a `check`-level case whose `PATH` is all-absolute. The
+  `details.python3 is None`, and that the stand-in was never started. The probe-side fact it meant to pin (lcb
+  resolves a relative entry against its own cwd) is no longer reachable through `check` (any relative entry now
+  refuses before `shutil.which`), so the "never started" assertion replaces it and no further case is needed. The
   implementing session lists it in the commit body; CLAUDE.md's rule ("existing tests in `tests/unit/` may change
   only where the unit's contract changes the behavior they pin") applies: this contract changes exactly that pinned
   behaviour.
@@ -124,8 +125,8 @@ The normative text is the staged spec section (`phase-13-path-entries.md`, P13.U
 
 ## May touch
 
-`scripts/lib/interpreter_check.py` (the one step; `<= 145` lines), `tests/unit/test_interpreter_check.py` (new cases
-only), `docs/FOLLOWUPS.md` (resolve line 324), `docs/PROGRESS.md`. Not touched: `scripts/lib/sandbox.py`,
+`scripts/lib/interpreter_check.py` (the one step; `<= 145` lines), `tests/unit/test_interpreter_check.py` (new cases,
+plus the one existing test at line 320 named under Compatibility), `docs/FOLLOWUPS.md` (resolve line 324), `docs/PROGRESS.md`. Not touched: `scripts/lib/sandbox.py`,
 `lcb_prefix`, `EXCLUDED_SUBCOMMANDS`, any hook mode, `docs/specs/phase-13-debt.md` (amended only by the freeze
 script).
 
@@ -145,7 +146,7 @@ shell scripts that record each start, so a test can tell whether lcb started one
 | `test_refuses_a_relative_entry_that_names_a_directory_outside_the_repo` | RED | `PATH=../outside-bin:<safe>:/usr/bin`: `source: path_relative`, `details.path == "../outside-bin"` |
 | `test_an_all_absolute_path_prints_todays_profile` | control | plain run vs stand-in run: same `settings`, `excludedCommands` exact, stand-in probed |
 | `test_an_absolute_in_repo_directory_first_still_refuses_as_path` | control | all-absolute `PATH`, `<repo>` first with a real `<repo>/python3`: `source: path` (P13.U5 unchanged), never started |
-| `test_an_unset_or_empty_path_is_not_refused` | control | `PATH` unset: exit `0`, profile printed (owner decision 3) |
+| `test_an_unset_path_is_not_refused` | control | `PATH` unset: exit `0`, profile printed (owner decision 3) |
 | `test_a_relative_pythonpath_entry_still_refuses_as_pythonpath` | control | all-absolute `PATH` + `PYTHONPATH=src`: `source: pythonpath`, `details.path == "src"` |
 
 ## Evidence (RED on `0c8b1f3`)
@@ -173,8 +174,8 @@ no:cacheprovider tests/acceptance/phase13/test_u13_path_entries.py` (CPython 3.1
   which is absolute; the session's own `PATH` is the stand-in problem P13.U5 already records.
 - **The unit test `tests/unit/test_interpreter_check.py:320`** (`test_a_relative_path_entry_resolves_against_lcb_cwd`)
   changes as described under Compatibility: its `PATH` starts with the relative entry, so the run now refuses. The
-  probe-side fact it meant to pin (lcb resolves a relative entry against its own cwd) needs a `check`-level case with
-  an all-absolute `PATH` to stay observable.
+  probe-side fact it meant to pin (lcb resolves a relative entry against its own cwd) is no longer observable through
+  `check`; the rewritten test's "stand-in never started" assertion takes its place.
 
 ## Owner decisions
 

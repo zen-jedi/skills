@@ -66,9 +66,10 @@ sentence). One existing unit test changes:
 `tests/unit/test_interpreter_check.py:320`
 `test_a_relative_path_entry_resolves_against_lcb_cwd` (its `PATH` starts with
 the relative entry, so its accepted profile becomes a `path_relative`
-refusal; after the unit it asserts that refusal, and the probe-side fact it
-meant to pin moves to a `check`-level case with an all-absolute `PATH`);
-every other case in that file gains new cases only.
+refusal; after the unit it asserts that refusal and that the stand-in was
+never started, which replaces the probe-side fact it meant to pin: that fact
+is no longer reachable through `check`, so no further case is needed);
+every other case in that file is unchanged, and the file gains new cases.
 
 **May touch.** `scripts/lib/interpreter_check.py` (the one step; `<= 145`
 lines), `tests/unit/test_interpreter_check.py` (new cases, plus the one

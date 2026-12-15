@@ -188,8 +188,8 @@ def test_an_absolute_in_repo_directory_first_still_refuses_as_path(tmp_path: Pat
     assert not marker.exists(), "lcb started an interpreter that lies inside the repository"
 
 
-def test_an_unset_or_empty_path_is_not_refused(tmp_path: Path) -> None:
-    """Owner decision 3: `PATH` unset or empty is no refusal from the new step — `shutil.which` then
+def test_an_unset_path_is_not_refused(tmp_path: Path) -> None:
+    """Owner decision 3: an unset `PATH` is no refusal from the new step — `shutil.which` then
     searches `os.defpath` (`/usr/bin:/bin`), which is absolute, and the profile is printed as today."""
     repo = _repo(tmp_path)
     env = clean_env(repo.parent / ".d13-home")

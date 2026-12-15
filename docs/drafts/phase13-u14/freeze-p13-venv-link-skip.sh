@@ -105,7 +105,7 @@ git mv "$DRAFT_SPEC" "$SPEC"
 "$PY" - <<'PY'
 from pathlib import Path
 
-# (file, unit, old, new): `old` must occur exactly once in the file at 0c8b1f3.
+# (file, unit, old, new): `old` must occur exactly once in the file (at 0c8b1f3 and after the U4 amendment).
 EDITS = [
     # P13.U14: phase-13-debt P13.U10, the "never asks git" sentence
     ("docs/specs/phase-13-debt.md", "P13.U14",

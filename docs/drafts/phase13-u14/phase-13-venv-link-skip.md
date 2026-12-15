@@ -70,15 +70,28 @@ repository, every special-file walk decision. No frozen test is expected to
 change; the only behaviour that changes is the link-to-ignored-venv case of
 FOLLOWUPS line 325, which today hides the `.pyc`. Amends `docs/specs/phase-13-debt.md`
 P13.U10 (the "never asks git about ignored files" and "Symlinks are never
-descended into" sentences). No existing unit test changes;
-`tests/unit/test_fresh_bytecode.py` gains new cases only.
+descended into" sentences). Two existing unit tests pin the old skip and
+change: `tests/unit/test_debt_w3.py:78`
+(`test_a_pyc_through_a_venv_symlink_is_still_skipped`: the link to the
+ignored `realvenv/` is itself not ignored, so it is walked; after the unit it
+asserts `["link/lib/vendored.pyc"]`, not `[]`) and
+`tests/unit/test_fresh_bytecode.py:295`
+(`test_a_pyc_in_a_non_ignored_venv_reached_through_a_symlink_is_found_in_the_real_directory`:
+the link is walked too; after the unit it asserts
+`["link/lib/vendored.pyc", "realvenv/lib/vendored.pyc"]`, both paths, as
+`tests/unit/test_debt_w3.py:59` already pins for an ordinary linked
+directory, and its docstring drops "the link to it is not walked"). Every
+other unit test is unchanged; `tests/unit/test_fresh_bytecode.py` also gains
+new cases.
 
 **May touch.** `scripts/lib/ci_guard.py` (only `_sourceless_bytecode` and its
 import line; net `<= 0` lines in that file, or the moved code lives in
 `scripts/lib/git_ops.py` or a new module), `scripts/lib/git_ops.py` (a shared
 skip helper, if the code moves), `scripts/lib/README.md` (the
 sourceless-bytecode sentence, word-neutral within its frozen pin),
-`tests/unit/test_fresh_bytecode.py` (new cases only), `docs/FOLLOWUPS.md`
+`tests/unit/test_fresh_bytecode.py` (new cases, plus the one case at line
+295 named above), `tests/unit/test_debt_w3.py` (only the case at line 78
+named above), `docs/FOLLOWUPS.md`
 (resolve line 325), `docs/PROGRESS.md`. Not touched: `guard.py`,
 `git_ops.unstorable_in_tree`, `compute_tree_hash`, the schemas, `.gitignore`
 handling anywhere else.
