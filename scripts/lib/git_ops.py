@@ -756,20 +756,171 @@ def is_unstorable(root: Path, rel: str) -> bool:
     return not git_can_store(root, rel) and not is_sandbox_placeholder(root, rel)
 
 
-def unstorable_error(paths: Sequence[str]) -> LcbError:
-    """Exit 3 `unstorable_path`: git cannot store these paths, so no tree hash binds what the tests read."""
-    paths = sorted({_display_path(rel) for rel in paths})  # a non-UTF-8 name must not break the JSON output
+def is_unreadable_dir(root: Path, rel: str) -> bool:
+    """Whether `root/rel` is a directory the tree walk cannot read (mode 000 as an ordinary user): git cannot
+    list what is inside it, so the tree hash cannot bind it either. Root reads anything, so it is never one.
+    `rel` is the raw relative path (a non-UTF-8 name reaches git as a surrogate-escaped str, which `lstat`
+    takes as is); a display name (`\xff`) would fail `lstat` and fall back to the wrong text."""
+    try:
+        return stat.S_ISDIR(os.lstat(os.path.join(root, rel)).st_mode) and not os.access(
+            os.path.join(root, rel), os.R_OK
+        )
+    except OSError:
+        return False
+
+
+def is_unreadable_target_link(root: Path, rel: str) -> bool:
+    """Whether `root/rel` is a symlink whose target directory lcb cannot read (`os.access` follows the link):
+    the walk reports the link when it cannot descend it, so the report must say what it is, not the FIFO text."""
+    try:
+        if not stat.S_ISLNK(os.lstat(os.path.join(root, rel)).st_mode):
+            return False
+        return not os.access(os.path.join(root, rel), os.R_OK)
+    except OSError:
+        return False
+
+
+def is_uninspectable_path(root: Path, rel: str) -> bool:
+    """Whether `root/rel` cannot even be `lstat`ed (EACCES on a parent that is readable but not searchable):
+    nothing about the path itself can be said, only that lcb cannot inspect it."""
+    try:
+        os.lstat(os.path.join(root, rel))
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def is_out_of_tree_link(root: Path, rel: str) -> bool:
+    """Whether `root/rel` is a directory symlink that resolves outside the repository: the sourceless-bytecode
+    walk reports the link instead of walking the foreign tree, so its report must not advise deleting a `.pyc`.
+    `rel` is the raw relative path (see `is_unreadable_dir`)."""
+    path = os.path.join(root, rel)
+    try:
+        if not stat.S_ISLNK(os.lstat(path).st_mode) or not stat.S_ISDIR(os.stat(path).st_mode):
+            return False
+        resolved_root = Path(root).resolve()
+        target = Path(path).resolve()
+    except OSError:
+        return False
+    return target != resolved_root and resolved_root not in target.parents
+
+
+def _sourceless_messages(root: Path, paths: Sequence[str]) -> list[str]:
+    """One report line per sourceless-bytecode finding, each saying what the path is: a `.pyc` outside
+    `__pycache__` (delete it), or a directory symlink that resolves outside the repository (lcb does not walk
+    foreign trees, so bytecode behind it cannot be checked; remove the link or point it inside). Names are
+    classified raw and rendered with `_display_path`, so a non-UTF-8 link name gets the link text too."""
+    lines = []
+    for rel in paths:
+        if is_out_of_tree_link(root, rel):
+            lines.append(f"'{_display_path(rel)}' is a directory symlink that resolves outside the repository; "
+                         "lcb does not walk foreign trees, so bytecode behind it cannot be checked")
+        else:
+            lines.append(f"'{_display_path(rel)}' is bytecode outside __pycache__; Python runs it instead of "
+                         "any source")
+    return lines
+
+
+def sourceless_error(root: Path, paths: Sequence[str]) -> LcbError:
+    """Exit 3 `sourceless_bytecode`: what would run instead of the code in the tree. A refusal holding only
+    real `.pyc` files is byte-identical to origin/main's (bare paths, the same `Next:` hint); the descriptive
+    per-path line and the two-group hint appear only when a directory symlink that resolves outside the
+    repository is present, so a link is never told to be deleted as a `.pyc`. `details` stays
+    `{"paths": [...]}` (pinned by tests/acceptance/phase7)."""
+    raw = sorted(set(paths))
+    paths = sorted({_display_path(rel) for rel in raw})  # a non-UTF-8 name must not break the JSON output
+    links = [rel for rel in raw if is_out_of_tree_link(root, rel)]
+    pyc = [rel for rel in raw if rel not in links]
+    if not links:
+        summary = ", ".join(paths[:5])  # origin/main's text exactly, whatever the count
+        hint = "delete these .pyc files (`git rm` if tracked), then run `verify` again"
+    elif not pyc:
+        summary = ", ".join(_sourceless_messages(root, links)[:5])
+        hint = "remove the link or point it inside the repository, then run `verify` again"
+    else:
+        lines = _sourceless_messages(root, raw)
+        summary = ", ".join(lines[:5]) + (f" and {len(lines) - 5} more" if len(lines) > 5 else "")
+        hint = (f"delete these .pyc files (`git rm` if tracked): "
+                f"{', '.join(_display_path(p) for p in pyc[:5])}; remove the link or point it inside the "
+                f"repository: {', '.join(_display_path(p) for p in links[:5])}; then run `verify` again")
+    return LcbError(f"Bytecode without its source would run instead of the code in the tree: {summary}. "
+                    f"Next: {hint}.", EXIT_POLICY_FAIL, code="sourceless_bytecode", details={"paths": paths})
+
+
+def sourceless_violations(root: Path, paths: Sequence[str]) -> list[dict[str, str]]:
+    """CI's one `sourceless_bytecode` violation per path, each saying what the path is and what to do next:
+    a `.pyc` outside `__pycache__` (delete it with `git rm`), or a directory symlink that resolves outside
+    the repository (lcb does not walk foreign trees; remove the link or point it inside)."""
+    violations = []
+    raw = sorted(set(paths), key=_display_path)  # origin/main's order: sorted by the name it shows
+    for rel, line in zip(raw, _sourceless_messages(root, raw), strict=True):
+        if is_out_of_tree_link(root, rel):
+            hint = "remove the link or point it inside the repository"
+        else:
+            hint = "delete it with `git rm`"
+        violations.append({"code": "sourceless_bytecode", "path": _display_path(rel),
+                           "message": f"{line}. Next: {hint}."})
+    return violations
+
+
+def _readable_hint() -> str:
+    return "make it readable or remove it, then run the lcb command again"
+
+
+def unstorable_error(paths: Sequence[str], root: Path | None = None) -> LcbError:
+    """Exit 3 `unstorable_path`: git cannot store these paths, so no tree hash binds what the tests read.
+
+    Classification runs on the raw relative path (a non-UTF-8 name reaches git as a surrogate-escaped str,
+    which `lstat` takes as is; a display name would fail `lstat` and fall back to the wrong text) and is
+    rendered with `_display_path`, so a non-UTF-8 name never breaks the JSON output. A directory the walk
+    cannot read (mode 000) — and a symlink whose target directory lcb cannot read, and a path lcb cannot
+    even `lstat` (EACCES on a readable-but-not-searchable parent) — gets its own truth and its own next
+    step (make it readable or remove it); every other path (a FIFO, a socket) keeps the special-file text.
+    `root` is None for callers whose paths git listed (it never lists what it cannot read), so no path
+    there is an unreadable directory."""
+    raw = sorted(set(paths))
+    paths = sorted({_display_path(rel) for rel in raw})  # a non-UTF-8 name must not break the JSON output
     shown = ", ".join(paths[:5]) + (f" and {len(paths) - 5} more" if len(paths) > 5 else "")
-    hint = (
+    dirs = {rel for rel in raw if root is not None and is_unreadable_dir(root, rel)}
+    target_links = {rel for rel in raw if root is not None and is_unreadable_target_link(root, rel)}
+    uninspectable = {rel for rel in raw if root is not None and is_uninspectable_path(root, rel)}
+    unreadable = dirs | target_links | uninspectable
+    files = [rel for rel in raw if rel not in unreadable]
+    file_hint = (
         "remove these files (they are not regular files, symlinks or directories: git cannot store them, and "
         "the tests must not read them), then run the lcb command again"
     )
-    reason = f"unstorable_path: git cannot store {shown}, so the tree hash cannot bind it"
-    violations = [
-        {"code": "unstorable_path", "path": rel, "message": f"'{rel}' is not a regular file, a symlink or a "
-         "directory; git cannot store it", "next": hint}
-        for rel in paths
-    ]
+    if files and unreadable:
+        reason = f"unstorable_path: git cannot store {shown}, so the tree hash cannot bind it"
+        hint = (f"remove these files: {', '.join(_display_path(p) for p in files[:5])}; make these readable "
+                f"or remove them: {', '.join(_display_path(p) for p in sorted(unreadable)[:5])}; "
+                "then run the lcb command again")
+    elif unreadable:
+        reason = f"unstorable_path: git cannot list what is inside {shown}, so the tree hash cannot bind it"
+        hint = "make these readable or remove them, then run the lcb command again"
+    else:
+        reason = f"unstorable_path: git cannot store {shown}, so the tree hash cannot bind it"
+        hint = file_hint
+    violations = []
+    shown_names: set[str] = set()
+    for rel in sorted(raw, key=_display_path):  # origin/main's order and one entry per shown name
+        if _display_path(rel) in shown_names:
+            continue
+        shown_names.add(_display_path(rel))
+        if rel in dirs:
+            message = f"'{_display_path(rel)}' is a directory lcb cannot read, so git cannot list what is inside it"
+        elif rel in target_links:
+            message = f"'{_display_path(rel)}' is a symlink whose target directory lcb cannot read"
+        elif rel in uninspectable:
+            message = f"'{_display_path(rel)}' is a path lcb cannot inspect (permission denied on its parent)"
+        else:
+            message = f"'{_display_path(rel)}' is not a regular file, a symlink or a directory; git cannot store it"
+        violations.append({
+            "code": "unstorable_path", "path": _display_path(rel), "message": message,
+            "next": _readable_hint() if rel in unreadable else file_hint,
+        })
     return LcbError(f"{reason}. Next: {hint}.", EXIT_POLICY_FAIL, code="unstorable_path",
                     details={"paths": paths, "next": hint, "violations": violations})
 
