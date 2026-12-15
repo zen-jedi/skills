@@ -1041,7 +1041,7 @@ def _evaluate_guard(
                     "path": rel,
                 }
             )
-    violations.extend(link_closure_violations(root, scope, locked_scope_changed, mode))
+    violations.extend(link_closure_violations(root, scope, locked_scope_changed, mode, audit_base))
 
     # CI runs the same audit against its own base in `_evaluate_ci_policy`, where an approval can waive it.
     audit = None

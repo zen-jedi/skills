@@ -808,7 +808,7 @@ def _matches_glob_any(rel: str, patterns: list[str]) -> bool:
 
 
 def link_closure_violations(
-    root: Path, scope: dict[str, Any], locked_scope_changed: list[str], mode: str
+    root: Path, scope: dict[str, Any], locked_scope_changed: list[str], mode: str, fallback_sha: str | None
 ) -> list[dict[str, Any]]:
     """Locked-link violations for `_evaluate_guard`: closure paths, then unresolved links.
 
@@ -820,6 +820,12 @@ def link_closure_violations(
     `locked_test_modified` without `via`) is not reported again. Nothing locked means nothing to
     resolve: `[]` before the base is even looked at, so a repository with no locked tests keeps its
     exact old behaviour whatever its base (a multi-root history, an unresolvable range side).
+
+    A scope base that no longer resolves (a deleted branch, a lost SHA, an unresolvable range side)
+    falls back to `fallback_sha`, the audit base the caller already holds: the guard's own read of the
+    base on that path is refused earlier, so this only restores origin/main's result instead of a new
+    exit 2. Hook runs pass no override, so there the effective base is the scope base and the guard
+    already refuses it before this is reached, exactly as on origin/main.
     """
     patterns = [str(p) for p in scope["locked_test_paths"]]
     if not patterns:
@@ -827,7 +833,12 @@ def link_closure_violations(
     base = scope.get("locked_tests_base_ref") or scope.get("base_ref")
     # `resolve_audit_base` resolves the base the way the guard diffs against it: a range `A..B` /
     # `A...B` keeps its antecedent, a legacy literal `HEAD` scope pins its initial-work baseline.
-    _, audit_sha = resolve_audit_base(root, str(base) if base else None)
+    try:
+        _, audit_sha = resolve_audit_base(root, str(base) if base else None)
+    except LcbError as exc:
+        if exc.code != "invalid_base_ref":
+            raise
+        audit_sha = fallback_sha  # the scope base is gone; the caller's audit base is the best basis left
     closure, unresolved = locked_link_closure(root, audit_sha, patterns)
     violations = []
     for rel in locked_scope_changed:

@@ -397,14 +397,20 @@ def test_local_guard_uses_the_scope_base_not_the_override(tmp_path: Path) -> Non
     uncommitted, so `locked_scope_changed` comes from the working tree alone — the override cannot
     move it — and only the closure base decides whether the `via` violation is reported.
     """
-    repo, base = _link_repo(tmp_path, "../suite/cases.py", {"suite/cases.py": TWO_TESTS})
+    repo, base = _link_repo(tmp_path, "../src/a.py", {"src/a.py": TWO_TESTS, "src/b.py": TWO_TESTS})
     _scope(repo, base, pinned=False)
-    head = _commit(repo, "prepare")  # history to override to; the target is still intact at `base`
-    _write(repo, "suite/cases.py", TRIVIAL)  # an uncommitted edit of the symlink's target
+    # Commit C retargets the locked link to src/b.py; the closure must still be read at the scope
+    # base, where the link points to src/a.py, so an edit of src/a.py is reached through it.
+    os.remove(repo / LINK)
+    os.symlink("../src/b.py", repo / LINK)
+    head = _commit(repo, "retarget the link in C")
+    os.remove(repo / LINK)
+    os.symlink("../src/a.py", repo / LINK)  # restore the working tree to the scope base's link
+    _write(repo, "src/a.py", TRIVIAL)  # an uncommitted edit of the target the scope base reaches
     rc, out = _run(repo, "guard", "--base-ref", head, "--no-require-verify")
     assert rc == 3, out
     hits = [v for v in out["violations"] if v.get("via") == LINK]
-    assert hits and hits[0]["path"] == "suite/cases.py", out
+    assert hits and hits[0]["path"] == "src/a.py", out
 
 
 # --- review round 2 --------------------------------------------------------------------------------------
@@ -558,3 +564,39 @@ def test_no_locked_tests_and_an_unresolvable_scope_base_do_not_exit_2(tmp_path: 
     _scope(repo, "gone-branch", pinned=False, locked=[])
     rc, out = _run(repo, "guard", "--base-ref", "HEAD", "--no-require-verify")
     assert rc != 2, out  # origin/main: the override resolves, so no invalid_base_ref
+
+
+# --- review round 6 --------------------------------------------------------------------------------------
+
+
+def _locked_no_symlink_repo(tmp_path: Path, base_ref: str) -> Path:
+    """A scope locking a regular test file (no symlink anywhere) with the given, unresolvable `base_ref`."""
+    repo, _ = _link_repo(tmp_path, "../suite/target.py", {"suite/target.py": TWO_TESTS})
+    os.remove(repo / LINK)
+    _write(repo, LINK, TWO_TESTS)  # a regular committed test file, no symlink in the repository
+    _commit(repo, "regular locked test")
+    _scope(repo, base_ref, pinned=False, locked=[LINK])
+    return repo
+
+
+@pytest.mark.parametrize("base_ref", ["deleted-branch", "HEAD..no-such-ref"])
+def test_an_unresolvable_scope_base_with_locked_tests_falls_back(tmp_path: Path, base_ref: str) -> None:
+    """A scope base that no longer resolves falls back to the audit base, not exit 2 (origin/main)."""
+    repo = _locked_no_symlink_repo(tmp_path, base_ref)
+    rc, out = _run(repo, "guard", "--base-ref", "HEAD", "--no-require-verify")
+    assert rc != 2, out  # origin/main: no invalid_base_ref from the closure's base read
+    assert not [v for v in out.get("violations", []) if v.get("code") == "invalid_base_ref"], out
+
+
+@pytest.mark.parametrize("base_ref", ["deleted-branch", "HEAD..no-such-ref"])
+def test_an_unresolvable_scope_base_still_reports_a_locked_edit(
+    tmp_path: Path, base_ref: str
+) -> None:
+    """With the fallback base, an uncommitted edit of the locked file is still `locked_test_modified`."""
+    repo = _locked_no_symlink_repo(tmp_path, base_ref)
+    _write(repo, LINK, TRIVIAL)  # an uncommitted edit of the locked test itself
+    rc, out = _run(repo, "guard", "--base-ref", "HEAD", "--no-require-verify")
+    assert rc == 3, out
+    codes = {v.get("code") for v in out["violations"]}
+    assert "locked_test_modified" in codes, out
+    assert not [v for v in out["violations"] if v.get("via")], out  # no symlink, so no via anywhere
