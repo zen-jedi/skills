@@ -234,6 +234,19 @@ def test_shell_option_value_wrapper_script_is_checked(repo: Path) -> None:
     assert reason is not None and "Next:" in reason, reason
 
 
+# FOLLOWUPS 321 (round-3 note, part a): the refusals of `sh -O extglob -c '<destructive cmd>'` and
+# `bash +o posix -c '<same>'` end to end through the whole hook path — the round-1 `_unwrap_command`
+# tests above pin only main's `(None, None)`, which alone would leave the inner command unchecked.
+def test_sh_dash_O_extglob_script_write_is_denied(repo: Path) -> None:
+    reason = _run(repo, "sh -O extglob -c 'rm -rf migrations'", SCOPE)
+    assert reason is not None and "Next:" in reason, reason
+
+
+def test_bash_plus_o_posix_script_write_is_denied(repo: Path) -> None:
+    reason = _run(repo, "bash +o posix -c 'rm -rf migrations'", SCOPE)
+    assert reason is not None and "Next:" in reason, reason
+
+
 def test_shell_option_with_dash_value_still_unwraps_script(state_repo: Path) -> None:
     # An option whose value starts with '-' (sh's `+o -c` spelling is unusual but harmless) must not
     # swallow a following `-c`: the script is still unwrapped and checked.
@@ -474,15 +487,26 @@ def test_git_config_edit_and_section_rename_are_denied(repo: Path, cmd: str) -> 
     assert _run(repo, cmd, SCOPE) is not None, cmd
 
 
-# L44: empty subdirectories and symlinks under a start point.
+# L44: empty subdirectories and symlinks as find start points (FOLLOWUPS 321, part b: with
+# `migrations/001.sql` still under the start point these tests could not fail — the sql file's
+# denial answered for whatever the empty directory or the symlink was meant to pin — so each now
+# makes its named thing the start point itself, the only operand the check can refuse).
 def test_find_start_point_empty_subdir_outside_scope_is_denied(repo: Path) -> None:
+    # The empty subdirectory IS the start point: nothing else is under it, so only the
+    # empty-directory branch of the start-point check (the directory word itself is checked when
+    # the traversal finds no entries under it) can produce the denial.
     (repo / "migrations" / "empty").mkdir()
-    assert _run(repo, "find migrations -delete", SCOPE) is not None
+    assert _run(repo, "find migrations/empty -delete", SCOPE) is not None
 
 
 def test_find_start_point_symlink_outside_scope_is_denied(repo: Path) -> None:
-    (repo / "migrations" / "link").symlink_to("../src/app.py")
-    assert _run(repo, "find migrations -delete", SCOPE) is not None
+    # The start point holds only a symlink to a file the scope allows (src/app.py): the write
+    # check resolves through the link and allows it, so only the link's own relative path —
+    # outside allowed_paths — can produce the denial.
+    notes = repo / "notes"
+    notes.mkdir()
+    (notes / "link").symlink_to("../src/app.py")
+    assert _run(repo, "find notes -delete", SCOPE) is not None
 
 
 # L44: nontest accounting parity — a covered find is not denied by max_nontest_files.
@@ -506,6 +530,25 @@ def test_find_start_point_over_work_budget_is_denied(repo: Path) -> None:
     for i in range(5000):
         (repo / "src" / f"m{i}.py").write_text("x = 1\n", encoding="utf-8")
     assert _run(repo, "find src -delete", SCOPE) is not None
+
+
+# FOLLOWUPS 321 (round-3 note, part c): `_recurse_script` charges the work budget even with no
+# scope and no policy. The charge is NOT a no-op there: the recursion it pays for is the only
+# thing that applies main's own oversized-glob refusal to a script hidden behind an option
+# spelling main's `_unwrap_command` cannot read — so the charge stays, and this test pins why.
+def test_hidden_oversized_glob_script_is_denied_without_scope_or_policy(repo: Path) -> None:
+    # An oversized glob (> _MAX_GLOB_EXPANSION matches) inside a script behind `sh -O extglob -c`:
+    # with neither a scope nor a policy nothing else is enforced, yet the line is refused, and
+    # only through the budget-charging recursion (main's unwrap reads these tokens as a script
+    # file, so its own loop never sees the pattern).
+    big = repo / "big"
+    big.mkdir()
+    for i in range(5000):
+        (big / f"f{i}").write_text("x = 1\n", encoding="utf-8")
+    reason = _run(repo, "sh -O extglob -c 'rm -f big/*'", None)
+    assert reason is not None and "cannot see all its targets" in reason, reason
+    # The same pattern spelled where main's own loop sees it is refused the same way (control).
+    assert _run(repo, "rm -f big/*", None) is not None
 
 # --- review round 2 additions (main's parsers untouched) -------------------------
 
