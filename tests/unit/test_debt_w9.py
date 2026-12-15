@@ -276,6 +276,41 @@ def test_an_out_of_tree_link_with_a_non_utf8_name_gets_the_link_text(tmp_path: P
     assert LINK_TEXT in violations[0]["message"] and "remove the link" in violations[0]["message"], violations
 
 
+def test_many_real_pycs_keep_today_text_in_verify_and_ci(tmp_path: Path, run_lcb: Runner) -> None:
+    """Seven `.pyc` files: verify names the first five and adds nothing (origin/main's text exactly; a
+    compatibility pin that passes there), and CI keeps one violation per file in display order."""
+    repo = _repo(tmp_path)
+    names = [f"pkg{i}/__init__.pyc" for i in range(7)]
+    for name in names:
+        _plant_pyc(repo / name)
+    out = _verify(run_lcb, repo)
+    assert out["code"] == "sourceless_bytecode" and out["details"]["paths"] == names, out
+    assert out["error"] == (
+        f"Bytecode without its source would run instead of the code in the tree: {', '.join(names[:5])}. "
+        f"Next: delete these .pyc files (`git rm` if tracked), then run `{_lcb_verify_cmd(repo)}` again."
+    ), out
+    found = [v for v in _ci(run_lcb, repo) if v["code"] == "sourceless_bytecode"]
+    assert [v["path"] for v in found] == names, found
+
+
+def test_a_non_utf8_out_of_tree_link_gets_the_link_text_in_verify_and_ci(tmp_path: Path, run_lcb: Runner) -> None:
+    """The real walks hand raw names to the reports: a non-UTF-8 link name must not fall back to the `.pyc`
+    text (and its deletion advice) in verify or in CI."""
+    repo = _repo(tmp_path)
+    outside = tmp_path / "outside"
+    _plant_pyc(outside / "pkg" / "__init__.pyc")
+    try:
+        os.symlink(os.fsencode(outside), os.fsencode(repo) + b"/ba\xff", target_is_directory=True)
+    except OSError:
+        pytest.skip("cannot create a symlink whose name is not UTF-8 here")
+    out = _verify(run_lcb, repo)
+    assert out["code"] == "sourceless_bytecode" and out["details"]["paths"] == ["ba\\xff"], out
+    assert f"'ba\\xff' {LINK_TEXT}" in out["error"] and ".pyc" not in out["error"], out
+    found = [v for v in _ci(run_lcb, repo) if v["code"] == "sourceless_bytecode"]
+    assert [v["path"] for v in found] == ["ba\\xff"], found
+    assert LINK_TEXT in found[0]["message"] and ".pyc" not in found[0]["message"], found
+
+
 @pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root reads a mode-000 directory")
 def test_an_unreadable_directory_with_a_non_utf8_name_gets_the_directory_text(tmp_path: Path) -> None:
     repo = _repo(tmp_path)

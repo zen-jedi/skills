@@ -834,7 +834,7 @@ def sourceless_error(root: Path, paths: Sequence[str]) -> LcbError:
     links = [rel for rel in raw if is_out_of_tree_link(root, rel)]
     pyc = [rel for rel in raw if rel not in links]
     if not links:
-        summary = ", ".join(paths[:5]) + (f" and {len(paths) - 5} more" if len(paths) > 5 else "")
+        summary = ", ".join(paths[:5])  # origin/main's text exactly, whatever the count
         hint = "delete these .pyc files (`git rm` if tracked), then run `verify` again"
     elif not pyc:
         summary = ", ".join(_sourceless_messages(root, links)[:5])
@@ -854,7 +854,7 @@ def sourceless_violations(root: Path, paths: Sequence[str]) -> list[dict[str, st
     a `.pyc` outside `__pycache__` (delete it with `git rm`), or a directory symlink that resolves outside
     the repository (lcb does not walk foreign trees; remove the link or point it inside)."""
     violations = []
-    raw = sorted(set(paths))
+    raw = sorted(set(paths), key=_display_path)  # origin/main's order: sorted by the name it shows
     for rel, line in zip(raw, _sourceless_messages(root, raw), strict=True):
         if is_out_of_tree_link(root, rel):
             hint = "remove the link or point it inside the repository"
@@ -904,7 +904,11 @@ def unstorable_error(paths: Sequence[str], root: Path | None = None) -> LcbError
         reason = f"unstorable_path: git cannot store {shown}, so the tree hash cannot bind it"
         hint = file_hint
     violations = []
-    for rel in raw:
+    shown_names: set[str] = set()
+    for rel in sorted(raw, key=_display_path):  # origin/main's order and one entry per shown name
+        if _display_path(rel) in shown_names:
+            continue
+        shown_names.add(_display_path(rel))
         if rel in dirs:
             message = f"'{_display_path(rel)}' is a directory lcb cannot read, so git cannot list what is inside it"
         elif rel in target_links:

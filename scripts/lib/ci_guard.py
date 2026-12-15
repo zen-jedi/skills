@@ -24,7 +24,6 @@ from .approval import apply_ci_approval
 from .git_ops import (
     EXIT_CLI_ERROR,
     LcbError,
-    _display_path,
     _ignored,
     _venv_skippable,
     head_sha,
@@ -189,7 +188,7 @@ def _sourceless_bytecode(root: Path) -> list[str]:
             found += [Path(dirpath, f).relative_to(root).as_posix() for f in filenames if f.lower().endswith(".pyc")]
     if unreadable and (left := [rel for rel in unreadable if rel not in _ignored(root, unreadable)]):
         raise unstorable_error(left, root)
-    return sorted(_display_path(path) for path in found)
+    return sorted(found)  # raw names: the reports classify them raw and render them with `_display_path`
 
 
 # Locked tests named in one violation message before it says "and N more".
