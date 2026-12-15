@@ -499,6 +499,16 @@ def test_find_start_point_empty_subdir_outside_scope_is_denied(repo: Path) -> No
     assert _run(repo, "find migrations/empty -delete", SCOPE) is not None
 
 
+def test_find_start_point_empty_subdir_beside_an_allowed_file_is_denied(repo: Path) -> None:
+    # The start point holds an allowed file (docs/guide.md under `docs/*.md`) and an empty
+    # subdirectory outside the scope: the start point itself is not empty, so only `_files_under`
+    # listing the subdirectory (its `dirs` loop) can produce the denial.
+    (repo / "docs" / "empty").mkdir()
+    scope = {**SCOPE, "allowed_paths": ["docs/*.md", *SCOPE["allowed_paths"]]}
+    assert _run(repo, "find docs -delete", scope) is not None
+    assert _run(repo, "find docs/guide.md -delete", scope) is None  # the allowed file alone passes
+
+
 def test_find_start_point_symlink_outside_scope_is_denied(repo: Path) -> None:
     # The start point holds only a symlink to a file the scope allows (src/app.py): the write
     # check resolves through the link and allows it, so only the link's own relative path —
