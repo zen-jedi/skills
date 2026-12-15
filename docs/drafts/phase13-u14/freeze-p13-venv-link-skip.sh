@@ -91,6 +91,10 @@ compgen -G "tests/acceptance/phase13/test_u14_*.py" >/dev/null && die "tests/acc
 ! grep -q '^## Phase 13 venv link skip' docs/PROGRESS.md || die "docs/PROGRESS.md already has the Phase 13 venv link skip section"
 [ "$(grep -c '^### P13\.U14 — ' "$DRAFT_SPEC")" = 1 ] || die "$DRAFT_SPEC lacks exactly one ### P13.U14 section"
 grep -q '^### P13\.U10 — ' docs/specs/phase-13-debt.md || die "docs/specs/phase-13-debt.md has no P13.U10 section (freeze after the P13 debt freeze)"
+# freeze-p13-u4-amendment.sh pins the whole-file blob of docs/specs/phase-13-debt.md, so this freeze
+# (which edits the same file) must run after it.
+grep -q 'ci_install\.py' docs/specs/phase-13-debt.md \
+  || die "docs/specs/phase-13-debt.md does not mention ci_install.py: freeze after freeze-p13-u4-amendment.sh"
 # The pending P13.U4 amendment caps ci_guard.py at <= 1030 lines; this unit must not grow it.
 [ "$(wc -l < scripts/lib/ci_guard.py)" -le 1030 ] || die "scripts/lib/ci_guard.py is over the 1030-line cap of the pending P13.U4 amendment"
 
@@ -115,8 +119,10 @@ EDITS = [
      "(fail closed). The sourceless-bytecode walk follows in-tree directory\n"
      "symlinks (debt-w3) and takes its venv-skip decision on the repository path\n"
      "where it meets the directory, so a non-ignored link to an ignored virtualenv\n"
-     "is walked and its `.pyc` reported (P13.U14); the special-file walk never\n"
-     "descends into a symlink. No new reason code. When"),
+     "is walked and its `.pyc` reported (P13.U14); a link that resolves outside\n"
+     "the repository is never walked, and it is not reported either when its target\n"
+     "holds a `pyvenv.cfg`; the special-file walk never descends into a symlink.\n"
+     "No new reason code. When"),
 ]
 
 text = Path("docs/specs/phase-13-debt.md").read_text(encoding="utf-8")

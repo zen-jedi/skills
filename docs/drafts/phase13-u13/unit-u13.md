@@ -12,8 +12,11 @@ resolves `python3` against the agent's cwd, so a planted `./python3` would run u
 entries needs a spec change (same reasoning as relative `PYTHONPATH` entries)."
 
 **Dependencies.** After the P13.U5 freeze (the unit amends P13.U5's frozen section in `docs/specs/phase-13-debt.md`
-and its sentence in `docs/specs/phase-1.md`). Independent of every other Phase 13 unit; the freeze script amends a
-different section of `docs/specs/phase-13-debt.md` than the P13.U14 freeze, so the two freezes can run in either order.
+and its sentence in `docs/specs/phase-1.md`) and after the P13.U4 amendment freeze
+(`docs/drafts/phase13-debt/freeze-p13-u4-amendment.sh` pins the whole-file blob of `docs/specs/phase-13-debt.md`, so
+any later edit of that file — this unit's amendment included — must come after it). Independent of P13.U14 and of the
+P13.U12 shell-words freeze; the U13 and U14 freeze scripts amend different sections of `docs/specs/phase-13-debt.md`
+by old-text-occurs-exactly-once replacements, so they can run in either order.
 
 ## Problem (measured on `0c8b1f3`)
 
@@ -44,12 +47,12 @@ varied; the `python3` stand-in is a shell script that records each start):
 | `<safe-bin>:tools/bin:/usr/bin` (relative after the resolving entry) | exit `0`, profile printed |
 | `../outside-bin:<safe-bin>:/usr/bin` (relative, points outside the repo) | exit `0`, profile printed |
 | `<safe-bin>:/usr/bin:/bin` (all absolute) | exit `0`, profile printed (correct) |
-| `.:<safe-bin>:/usr/bin` with a real `./python3` | exit `3`, `source: path` (P13.U5, correct) |
+| `<repo>:<safe-bin>:/usr/bin` with a real `<repo>/python3` (all-absolute, in-repo first) | exit `3`, `source: path` (P13.U5, correct) |
 
 The unit test `tests/unit/test_interpreter_check.py:320`
-`test_a_relative_path_entry_resolves_against_lcb_cwd` pins the *probe* side of a relative entry (lcb resolves it
-against its own cwd and runs that absolute binary) and stays green: it asserts an accepted profile, and the contract
-refuses the entry before `shutil.which` runs.
+`test_a_relative_path_entry_resolves_against_lcb_cwd` pins an accepted profile for a `PATH` whose first entry is
+relative (`_path_with(Path(rel))` puts it first, and it is the entry that resolves `python3`): under this contract
+that run refuses with `path_relative`, so the test's pinned behaviour changes (see Compatibility).
 
 ## Contract
 
@@ -83,10 +86,18 @@ The normative text is the staged spec section (`phase-13-path-entries.md`, P13.U
   still win over the new step), every hint prefix (`lcb_prefix`), `excludedCommands`.
 - **Frozen corpora that stay green with no assertion change:** every frozen acceptance file that runs
   `sandbox-profile` (phases 1, 2, 4, 6, 7, 8, 10, 11, 13) runs it with an all-absolute `PATH` (the test process's own
-  or a stand-in directory), so none is affected. `tests/unit/test_interpreter_check.py` stays green: its relative-entry
-  test (`:320`) asserts an accepted profile with a relative entry *plus* a safe absolute one earlier — see Known
-  limits; if the owner prefers refusing only entries up to the resolving one, that test keeps its letter and the
-  draft's RED item `test_refuses_a_relative_entry_after_the_one_that_resolves_python3` is dropped instead.
+  or a stand-in directory), so none is affected.
+- **Unit test whose pinned behaviour changes:** `tests/unit/test_interpreter_check.py:320`
+  `test_a_relative_path_entry_resolves_against_lcb_cwd` builds `PATH` with `_path_with(Path(rel))`, so its first
+  entry is relative and is the entry that resolves `python3`; it asserts an accepted profile (`rc == 0`, the stand-in
+  probed). Under this contract that run refuses with `path_relative` before `shutil.which` runs, under either owner
+  option (the relative entry is first, i.e. before the resolving one). After the unit it must assert the refusal:
+  exit `3`, `code: interpreter_inside_repo`, `details.source == "path_relative"`, `details.path == rel`,
+  `details.python3 is None`, and that the stand-in was never started; the probe-side fact it meant to pin (lcb
+  resolves a relative entry against its own cwd) moves to a `check`-level case whose `PATH` is all-absolute. The
+  implementing session lists it in the commit body; CLAUDE.md's rule ("existing tests in `tests/unit/` may change
+  only where the unit's contract changes the behavior they pin") applies: this contract changes exactly that pinned
+  behaviour.
 - **Intended narrowing:** a `PATH` with any relative or empty entry now refuses `sandbox-profile`. That is the
   refused environment, as with `PYTHONPATH=.`: developers who run the frozen suite with `PATH=.:$PATH` will see the
   `sandbox-profile` tests refuse.
@@ -94,7 +105,11 @@ The normative text is the staged spec section (`phase-13-path-entries.md`, P13.U
   1. `docs/specs/phase-13-debt.md` P13.U5, the head of contract item 3:
      "3. `python3` resolved with `shutil.which("python3")`. Not found: no further"
      becomes
-     "3. `PATH` set and non-empty, and any of its `os.pathsep`-separated entries empty or relative: source `path_relative` (P13.U13; the session resolves commands against its own working directory, which lcb cannot know — the same rule as a relative `PYTHONPATH` entry). Then `python3` resolved with `shutil.which("python3")`. Not found: no further"
+     "3. `PATH` set and non-empty, and any of its `os.pathsep`-separated entries
+     empty or relative: source `path_relative` (P13.U13; the session resolves
+     commands against its own working directory, which lcb cannot know — the same
+     rule as a relative `PYTHONPATH` entry). Then `python3` resolved with
+     `shutil.which("python3")`. Not found: no further"
   2. `docs/specs/phase-13-debt.md` P13.U5, May touch:
      "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 140` lines)"
      becomes
@@ -102,7 +117,8 @@ The normative text is the staged spec section (`phase-13-path-entries.md`, P13.U
   3. `docs/specs/phase-1.md` P1.U3 Contract, the `interpreter_inside_repo` sentence:
      "(a relative or empty `PYTHONPATH` entry counts as inside) (P13.U5)."
      becomes
-     "(a relative or empty `PYTHONPATH` entry counts as inside) (P13.U5), and so does a relative or empty `PATH` entry, wherever it sits (P13.U13)."
+     "(a relative or empty `PYTHONPATH` entry counts as inside) (P13.U5), and so
+     does a relative or empty `PATH` entry, wherever it sits (P13.U13)."
   No other frozen sentence changes: P13.U5's order (the new step sits between items 2 and 3, before any interpreter
   is started), its refusal shape and its `Next:` hint stay as frozen; phase-2's live-check item stays true.
 
@@ -115,20 +131,21 @@ script).
 
 ## Acceptance
 
-`tests/acceptance/phase13/test_u13_path_entries.py`, 8 items, all through `sandbox-profile --harness claude` as a
-subprocess on one module-scoped fixture repository (a committed policy; built with `p13_helpers`, so no caller
+`tests/acceptance/phase13/test_u13_path_entries.py`, 9 items, all through `sandbox-profile --harness claude` as a
+subprocess on per-test synthetic repositories (a committed policy; built with `p13_helpers`, so no caller
 `LCB_*`/`GIT_*`/`CLAUDE_*` variable reaches lcb), varying only the lcb process's `PATH`. The `python3` stand-ins are
 shell scripts that record each start, so a test can tell whether lcb started one.
 
 | Test | Kind | Checks |
 |---|---|---|
-| `test_refuses_a_leading_relative_entry_with_no_python3_there_yet` | RED | `PATH=.:<safe>:/usr/bin:/bin`, no `./python3`: exit `3`, `source: path_relative`, `details.path == "."`, no `.lcb/`, stand-in never started |
+| `test_refuses_a_leading_relative_entry_with_no_python3_there_yet` | RED | `PATH=.:<safe>:/usr/bin:/bin`, no `./python3`: exit `3`, `source: path_relative`, `details.path == "."`, `details.python3 is None`, no `.lcb/`, stand-in never started |
 | `test_refuses_a_trailing_empty_entry` | RED | `PATH=<safe>:/usr/bin:/bin:`: `source: path_relative`, `details.path == ""` |
 | `test_refuses_an_inner_empty_entry` | RED | `PATH=::<safe>:/usr/bin`: `source: path_relative`, `details.path == ""` |
 | `test_refuses_a_relative_entry_after_the_one_that_resolves_python3` | RED | `PATH=<safe>:tools/bin:/usr/bin`: `source: path_relative`, `details.path == "tools/bin"`, stand-in never started |
 | `test_refuses_a_relative_entry_that_names_a_directory_outside_the_repo` | RED | `PATH=../outside-bin:<safe>:/usr/bin`: `source: path_relative`, `details.path == "../outside-bin"` |
 | `test_an_all_absolute_path_prints_todays_profile` | control | plain run vs stand-in run: same `settings`, `excludedCommands` exact, stand-in probed |
-| `test_a_dotted_entry_with_a_python3_inside_the_repo_still_refuses_as_path` | control | `.` first with a real `./python3`: `source: path` (P13.U5 unchanged), never started |
+| `test_an_absolute_in_repo_directory_first_still_refuses_as_path` | control | all-absolute `PATH`, `<repo>` first with a real `<repo>/python3`: `source: path` (P13.U5 unchanged), never started |
+| `test_an_unset_or_empty_path_is_not_refused` | control | `PATH` unset: exit `0`, profile printed (owner decision 3) |
 | `test_a_relative_pythonpath_entry_still_refuses_as_pythonpath` | control | all-absolute `PATH` + `PYTHONPATH=src`: `source: pythonpath`, `details.path == "src"` |
 
 ## Evidence (RED on `0c8b1f3`)
@@ -137,9 +154,10 @@ The draft file copied temporarily to `tests/acceptance/phase13/` in this working
 committed), `TMPDIR=/var/tmp/lcb-glm-tmp/d13a HOME=/var/tmp/lcb-glm-tmp/d13a .venv/bin/python3 -m pytest -q -p
 no:cacheprovider tests/acceptance/phase13/test_u13_path_entries.py` (CPython 3.14):
 
-- **`5 failed, 3 passed in 40.05s`.** The 5 failures are exactly the planted items above; every one fails on its
+- **`5 failed, 4 passed in 36.77s`.** The 5 failures are exactly the planted items above; every one fails on its
   first assertion with `AssertionError: {'ok': True, 'settings': {...}, 'warnings': []}` / `assert 0 == 3` — today's
-  `sandbox-profile` prints the profile. The 3 passes are the controls.
+  `sandbox-profile` prints the profile. The 4 passes are the controls (all-absolute `PATH`, absolute in-repo
+  directory first, `PATH` unset, relative `PYTHONPATH`).
 - The same run under `--junitxml` confirms no error and no other failure kind: 5 failures, each
   `AssertionError: {'ok': True, ...}`.
 - Python 3.11 was not run for this draft (the check is version-independent stdlib; the owner's freeze gate runs the
@@ -154,22 +172,20 @@ no:cacheprovider tests/acceptance/phase13/test_u13_path_entries.py` (CPython 3.1
 - **`PATH` unset or empty** is not refused by this step: `shutil.which` then searches `os.defpath` (`/usr/bin:/bin`),
   which is absolute; the session's own `PATH` is the stand-in problem P13.U5 already records.
 - **The unit test `tests/unit/test_interpreter_check.py:320`** (`test_a_relative_path_entry_resolves_against_lcb_cwd`)
-  pins an accepted profile for a `PATH` whose later entry is relative and whose earlier entry resolves `python3`. It
-  is a unit test, not a frozen acceptance file, so the implementing session amends it under the contract (the commit
-  body lists it): the probe-side assertion (lcb resolves a relative entry against its own cwd) moves to a
-  `check`-level case with no relative entry on `PATH`, or the test asserts the new refusal instead. CLAUDE.md's rule
-  ("existing tests in `tests/unit/` may change only where the unit's contract changes the behavior they pin") applies:
-  this contract changes exactly that pinned behaviour.
+  changes as described under Compatibility: its `PATH` starts with the relative entry, so the run now refuses. The
+  probe-side fact it meant to pin (lcb resolves a relative entry against its own cwd) needs a `check`-level case with
+  an all-absolute `PATH` to stay observable.
 
 ## Owner decisions
 
 1. **Which entries the rule covers.** *Recommended: every entry, wherever it sits* (before or after the one that
    resolves `python3`), because the session resolves every command against its cwd, not only `python3`, and lcb
-   cannot know the session's cwd. The alternative — only the entries up to the one that resolves `python3` — keeps
-   `tests/unit/test_interpreter_check.py:320` green as written but leaves `PATH=/usr/bin:tools/bin` passing, so a
-   planted `./python2` or any other unsandboxed resolution stays possible. The draft's acceptance file implements the
-   recommendation; the RED item `test_refuses_a_relative_entry_after_the_one_that_resolves_python3` is the one to
-   drop if the owner chooses the alternative.
+   cannot know the session's cwd. The alternative — only the entries up to the one that resolves `python3` — leaves
+   `PATH=/usr/bin:tools/bin` passing, so a planted `./python2` or any other unsandboxed resolution stays possible;
+   it does not keep `tests/unit/test_interpreter_check.py:320` green either (that test's relative entry is first,
+   i.e. before the resolving one). The draft's acceptance file implements the recommendation; the RED item
+   `test_refuses_a_relative_entry_after_the_one_that_resolves_python3` is the one to drop if the owner chooses the
+   alternative.
 2. **The `source` name.** *Recommended: `path_relative`* (parallel to `pythonpath`'s rule and name; `path` stays the
    in-repo-interpreter source). Alternatives: `relative_path`, `path_entry`.
 3. **`PATH` unset or empty.** *Recommended: no refusal from this step* (unchanged behaviour; `os.defpath` is

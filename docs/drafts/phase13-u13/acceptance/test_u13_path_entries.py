@@ -13,7 +13,9 @@ with a committed policy, varying only the lcb process's `PATH` (the profile's st
 environment). The `python3` stand-ins are tiny shell scripts that record each start, so a test can tell whether
 lcb started one. Planted (red before P13.U13): `PATH=.:/usr/bin` with no `./python3` yet, `PATH=/usr/bin:`,
 `PATH=::/usr/bin` and a relative entry after the one that resolves `python3`. Controls (green before and
-after): an all-absolute `PATH` prints today's profile byte for byte, and the P13.U5 refusals keep their sources.
+after): an all-absolute `PATH` prints today's profile byte for byte, an all-absolute `PATH` whose first
+entry is the repository itself keeps P13.U5's `path` source, `PATH` unset is not refused, and a relative
+`PYTHONPATH` entry keeps its own source.
 """
 
 from __future__ import annotations
@@ -106,6 +108,7 @@ def test_refuses_a_leading_relative_entry_with_no_python3_there_yet(tmp_path: Pa
     safe = _safe_bin(tmp_path, marker)
     rc, out = _profile(repo, f".{os.pathsep}{safe}{os.pathsep}/usr/bin{os.pathsep}/bin")
     _assert_refused(repo, rc, out, "path_relative", ".")
+    assert out["details"].get("python3") is None, out
     assert not marker.exists(), "lcb started the interpreter although PATH holds a relative entry"
 
 
@@ -172,16 +175,32 @@ def test_an_all_absolute_path_prints_todays_profile(tmp_path: Path) -> None:
     assert marker.exists(), "the safe stand-in was probed (the probe starts the found interpreter)"
 
 
-def test_a_dotted_entry_with_a_python3_inside_the_repo_still_refuses_as_path(tmp_path: Path) -> None:
-    """P13.U5's own refusal keeps its source: `.` first and a real `./python3` there is `path`, not
-    `path_relative` (the interpreter itself is the more specific finding)."""
+def test_an_absolute_in_repo_directory_first_still_refuses_as_path(tmp_path: Path) -> None:
+    """P13.U5's own refusal keeps its source and its order relative to the new step: an all-absolute
+    `PATH` whose first entry is the repository itself (a real `<repo>/python3` there) refuses as
+    `path`, not `path_relative` — the interpreter itself is the more specific finding."""
     repo = _repo(tmp_path)
     marker = tmp_path / "started"
     _stub(repo / "python3", marker)
     safe = _safe_bin(tmp_path, tmp_path / "started-safe")
-    rc, out = _profile(repo, f".{os.pathsep}{safe}{os.pathsep}/usr/bin")
+    rc, out = _profile(repo, f"{repo}{os.pathsep}{safe}{os.pathsep}/usr/bin")
     _assert_refused(repo, rc, out, "path", str(repo / "python3"))
     assert not marker.exists(), "lcb started an interpreter that lies inside the repository"
+
+
+def test_an_unset_or_empty_path_is_not_refused(tmp_path: Path) -> None:
+    """Owner decision 3: `PATH` unset or empty is no refusal from the new step — `shutil.which` then
+    searches `os.defpath` (`/usr/bin:/bin`), which is absolute, and the profile is printed as today."""
+    repo = _repo(tmp_path)
+    env = clean_env(repo.parent / ".d13-home")
+    for key in _PY_VARS:
+        env.pop(key, None)
+    env.pop("PATH", None)
+    proc = subprocess.run([PY, str(LCB), "--repo", str(repo), "sandbox-profile", "--harness", "claude"],
+                          cwd=repo, env=env, capture_output=True, text=True, timeout=120, check=False)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out.get("ok") is True, out
 
 
 def test_a_relative_pythonpath_entry_still_refuses_as_pythonpath(tmp_path: Path) -> None:

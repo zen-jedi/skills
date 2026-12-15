@@ -8,10 +8,12 @@ unit per session; the unit is done when its acceptance file passes and the Stop
 hook is clean; then one commit `feat(p13.u14): ...` that ticks its line in
 `docs/PROGRESS.md` under `## Phase 13 venv link skip (docs/specs/phase-13-venv-link-skip.md)`.
 It depends on the P13.U10 freeze (it amends that unit's frozen section in
-`docs/specs/phase-13-debt.md`) and is independent of every other Phase 13 unit;
-its freeze may run before or after the P13.U13 freeze (each amends a different
-section of `docs/specs/phase-13-debt.md` by an old-text-occurs-exactly-once
-replacement).
+`docs/specs/phase-13-debt.md`) and on the P13.U4 amendment freeze (that freeze
+pins the whole-file blob of `docs/specs/phase-13-debt.md`, so this unit's
+amendment of the same file must come after it); it is independent of P13.U13
+and of the P13.U12 shell-words freeze, and its freeze may run before or after
+the P13.U13 freeze (each amends a different section of
+`docs/specs/phase-13-debt.md` by an old-text-occurs-exactly-once replacement).
 
 The section below is normative. The full draft (problem with measurements, RED
 evidence, known limits, the open questions and the owner's answers) is
@@ -50,10 +52,12 @@ frozen P13.U10 text is amended to match the code it already runs:
   repository root (the link itself is reported, as debt-w3 introduced), still
   keeps the visited-realpath set against loops and double visits, and still
   calls `git_ops._ignored(root, unreadable)` for unreadable directories (the
-  fail-closed unreadable-directory rule debt-w3 added). The special-file walk
-  `git_ops.unstorable_in_tree` still never follows links. No new reason code, no
-  schema change; when nothing is refused, `verify`'s receipt and JSON and CI's
-  result are byte-identical to today's.
+  fail-closed unreadable-directory rule debt-w3 added). The out-of-tree
+  virtualenv exemption stays: a link resolving outside the repository whose
+  target holds a `pyvenv.cfg` is neither walked nor reported, whatever the
+  target holds. The special-file walk `git_ops.unstorable_in_tree` still never
+  follows links. No new reason code, no schema change; when nothing is refused,
+  `verify`'s receipt and JSON and CI's result are byte-identical to today's.
 - **Line budget.** `scripts/lib/ci_guard.py` is under the pending P13.U4
   amendment's cap (`<= 1030` lines, now 1015): this unit's changes in
   `ci_guard.py` must keep the file net `<= 0` lines, or the code moves to

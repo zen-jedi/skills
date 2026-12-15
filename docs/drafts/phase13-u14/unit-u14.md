@@ -12,9 +12,12 @@ whose target holds a `pyvenv.cfg`; a link `src/pkg -> ../.venv/hidden` (ignored 
 `__init__.pyc`) is therefore not reported, and the spec's 'never asks git about ignored files' clashes with debt-w3's
 `_ignored(root, unreadable)` call; both need a spec decision."
 
-**Dependencies.** After the P13.U10 freeze (the unit amends P13.U10's frozen section in `docs/specs/phase-13-debt.md`).
-Independent of every other Phase 13 unit; the freeze script amends a different section of `docs/specs/phase-13-debt.md`
-than the P13.U13 freeze, so the two freezes can run in either order.
+**Dependencies.** After the P13.U10 freeze (the unit amends P13.U10's frozen section in `docs/specs/phase-13-debt.md`)
+and after the P13.U4 amendment freeze (`docs/drafts/phase13-debt/freeze-p13-u4-amendment.sh` pins the whole-file blob
+of `docs/specs/phase-13-debt.md`, so any later edit of that file — this unit's amendment included — must come after
+it). Independent of P13.U13 and of the P13.U12 shell-words freeze; the U13 and U14 freeze scripts amend different
+sections of `docs/specs/phase-13-debt.md` by old-text-occurs-exactly-once replacements, so they can run in either
+order.
 
 ## Problem (measured on `0c8b1f3`)
 
@@ -29,15 +32,19 @@ run. Two histories meet in it:
   visited-realpath set, links that leave the repository reported instead of walked) so bytecode planted behind a link
   is found, and call `git_ops._ignored(root, unreadable)` for unreadable directories (fail closed).
 
-The code that reconciles them today (`ci_guard.py:170-190`) tests `pyvenv.cfg` on the *link's* path
-(`Path(dirpath, d, "pyvenv.cfg")`), which is the repository path — but the walk then descends into the resolved
-target, and the P13.U10 sentences are now false in two ways:
+The code that reconciles them today (`ci_guard.py:170-190`) never runs `_venv_skippable` for a symlink:
+the link branch (`ci_guard.py:175-178`) skips **any** in-tree link whose target holds a `pyvenv.cfg`, ignored or
+not, and the leaving-link branch (`ci_guard.py:165-169`) likewise exempts an out-of-tree target that holds one.
+So the walk descends into no virtualenv behind a link, however the target is ignored, and the P13.U10 sentences
+are false in two ways:
 
 1. **The link case.** `src/pkg -> ../.venv/hidden` with `.venv/` in a tracked `.gitignore`, a planted
-   `pyvenv.cfg` and `__init__.pyc` in `.venv/hidden/`: the walk meets `src/pkg` (a symlink, not ignored), resolves
-   it, and walks `.venv/hidden` — where the `pyvenv.cfg` skip fires, because the walk's `dirpath` is now inside the
-   ignored virtualenv. The `.pyc` is not reported; `verify` runs its command. Measured: exit `0`, receipt written.
-   (The frozen sentence "Symlinks are never descended into" is what stopped P13.U10 from even describing this case.)
+   `pyvenv.cfg` and `__init__.pyc` in `.venv/hidden/`: the walk meets `src/pkg` (a symlink), and the link branch
+   skips it outright because the target holds a `pyvenv.cfg` — `_venv_skippable` is never asked, so it does not
+   matter that `src/pkg` itself is not ignored. The `.pyc` is not reported; `verify` runs its command. Measured:
+   exit `0`, receipt written. (The frozen sentence "Symlinks are never descended into" is what stopped P13.U10 from
+   even describing this case; debt-w3 then made the walk follow links but kept the blanket venv-behind-a-link
+   exemption.)
 2. **The git sentence.** debt-w3's `_ignored(root, unreadable)` call means the walk *does* ask git about ignored
    files (unreadable directories), so the frozen "apart from the skip decision, never asks git about ignored files"
    clashes with the code that already runs.
@@ -58,8 +65,11 @@ The normative text is the staged spec section (`phase-13-venv-link-skip.md`, P13
    the walk meets by its own repository path keeps its exemption, FIFO and vendored `.pyc` included.
 2. **debt-w3's protection stays.** The walk still follows in-tree directory symlinks, still never walks a link that
    resolves outside the repository root (the link itself is reported), still keeps the visited-realpath set, and
-   still calls `git_ops._ignored(root, unreadable)` for unreadable directories. The special-file walk
-   (`git_ops.unstorable_in_tree`) still never follows links and is not touched.
+   still calls `git_ops._ignored(root, unreadable)` for unreadable directories. The out-of-tree virtualenv
+   exemption stays too (`ci_guard.py:165-169`): a link resolving **outside** the repository whose target holds a
+   `pyvenv.cfg` is neither walked nor reported, whatever the target holds — the frozen
+   `tests/acceptance/phase13/test_u10_venv_skip.py::test_a_virtualenv_reached_through_a_symlink_is_not_walked`
+   pins it. The special-file walk (`git_ops.unstorable_in_tree`) still never follows links and is not touched.
 3. **P13.U10's intent stays.** An ignored, untracked virtualenv (`.venv/` in a tracked `.gitignore`, or
    `<git-dir>/info/exclude`) met by its own repository path is skipped exactly as today; a non-ignored virtualenv
    holding a `.pyc` is reported (P13.U10's own rule).
@@ -70,8 +80,9 @@ The normative text is the staged spec section (`phase-13-venv-link-skip.md`, P13
    - "(fail closed). Symlinks are never descended into. No new reason code. When" becomes
      "(fail closed). The sourceless-bytecode walk follows in-tree directory symlinks (debt-w3) and takes its
      venv-skip decision on the repository path where it meets the directory, so a non-ignored link to an ignored
-     virtualenv is walked and its `.pyc` reported (P13.U14); the special-file walk never descends into a symlink.
-     No new reason code. When"
+     virtualenv is walked and its `.pyc` reported (P13.U14); a link that resolves outside the repository is never
+     walked, and it is not reported either when its target holds a `pyvenv.cfg`; the special-file walk never
+     descends into a symlink. No new reason code. When"
 5. **Line budget.** `scripts/lib/ci_guard.py` is 1015 lines against the pending P13.U4 amendment's cap of `<= 1030`:
    this unit's changes in `ci_guard.py` must keep the file **net `<= 0`** lines, or the code moves to another module
    (`scripts/lib/git_ops.py`, next to `_venv_skippable`, or a new one). Stated in the frozen May touch so the
@@ -82,11 +93,12 @@ The normative text is the staged spec section (`phase-13-venv-link-skip.md`, P13
 - **By construction:** every walk that refuses nothing is byte-identical (receipts, JSON, CI results); every ignored
   virtualenv met by its own repository path is still skipped; every link that leaves the repository is still
   reported; every special-file walk decision is unchanged (that walk never follows links).
-- **The only behaviour that changes** is the link-to-ignored-venv case of FOLLOWUPS line 325: today it hides the
-  `.pyc` (measured, exit `0`), after P13.U14 it is refused. That is the intended narrowing; no frozen acceptance
+- **The only behaviour that changes** is the in-tree link-to-ignored-venv case of FOLLOWUPS line 325: today it hides
+  the `.pyc` (measured, exit `0`), after P13.U14 it is refused. That is the intended narrowing; no frozen acceptance
   assertion changes (`tests/acceptance/phase13/test_u10_venv_skip.py` has no symlink-to-ignored-venv case; its
-  `test_a_virtualenv_reached_through_a_symlink_is_not_walked` links to a virtualenv *outside* the tree, which stays
-  green because the special-file walk never follows links and the bytecode walk reports no `.pyc` there).
+  `test_a_virtualenv_reached_through_a_symlink_is_not_walked` links to a virtualenv *outside* the tree and stays
+  green through the out-of-tree virtualenv exemption the contract keeps: such a link is neither walked nor
+  reported, and the special-file walk never follows links).
 - **Unit tests:** `tests/unit/test_fresh_bytecode.py` gains new cases only; no existing unit test pins the
   link-to-ignored-venv behaviour (the debt-w3 tests pin link-following and leaving-link reporting, both kept).
 - **Real projects:** an in-tree symlink whose target is an ignored virtualenv holding a vendored `.pyc` outside
@@ -112,7 +124,7 @@ pin), `tests/unit/test_fresh_bytecode.py` (new cases only), `docs/FOLLOWUPS.md` 
 | `test_a_link_to_an_ignored_virtualenv_is_walked` | RED | `src/pkg -> .venv/hidden` (`.venv/` ignored, planted `pyvenv.cfg` + `__init__.pyc`): exit `3` `sourceless_bytecode`, `["src/pkg/__init__.pyc"]`, marker conftest did not run, no receipt |
 | `test_ci_walks_a_link_to_an_ignored_virtualenv` | RED | the same link in CI: exit `3`, exactly one `sourceless_bytecode` violation at `src/pkg/__init__.pyc` |
 | `test_a_link_to_an_ignored_virtualenv_named_by_info_exclude_is_walked` | RED | target ignored by `<git-dir>/info/exclude` instead of `.gitignore`: same refusal |
-| `test_a_link_to_an_ignored_virtualenv_is_not_reported_as_a_leaving_link` | RED | a relative link (as planted): the `.pyc` is the finding, not the link itself |
+| `test_a_link_to_an_ignored_virtualenv_is_not_reported_as_a_leaving_link` | RED | a relative link `src/pkg -> ../.venv/hidden`, as FOLLOWUPS 325 describes: the `.pyc` is the finding, not the link itself |
 | `test_an_ignored_virtualenv_met_by_its_own_path_is_still_skipped` | control | ignored `.venv/` with a FIFO and a vendored `.pyc`, no link: exit `0`, receipt written |
 | `test_a_link_to_an_outside_virtualenv_is_not_walked_by_the_special_file_walk` | control | in-tree link to a virtualenv outside the tree holding a FIFO and a `.pyc`: exit `0` (the special-file walk never follows links) |
 | `test_a_link_that_leaves_the_repository_is_reported_by_the_bytecode_walk` | control | `src/pkg -> <outside-tree>` with a `.pyc` there: `sourceless_bytecode`, `["src/pkg"]` (debt-w3 kept) |
@@ -124,10 +136,11 @@ The draft file copied temporarily to `tests/acceptance/phase13/` in this working
 committed), `TMPDIR=/var/tmp/lcb-glm-tmp/d13a HOME=/var/tmp/lcb-glm-tmp/d13a .venv/bin/python3 -m pytest -q -p
 no:cacheprovider tests/acceptance/phase13/test_u14_venv_link_skip.py` (CPython 3.14):
 
-- **`4 failed, 4 passed in 46.50s`.** The 4 failures are exactly the planted link-to-ignored-venv items above; every
+- **`4 failed, 4 passed in 64.06s`.** The 4 failures are exactly the planted link-to-ignored-venv items above; every
   one fails on its first assertion with `AssertionError: {'ok': True, 'receipt_path': ...}` / `assert 0 == 3` (the
-  CI one with `'ok': True, 'violations': []`) — today's walk skips the resolved target. The 4 passes are the
-  controls.
+  CI one with `'ok': True, 'violations': []`) — today's walk skips the link because its target holds a `pyvenv.cfg`
+  (the relative-link case included: `src/pkg -> ../.venv/hidden` resolves inside the repository, so it is a real
+  link, not a dangling one). The 4 passes are the controls.
 - The same run under `--junitxml` confirms no error and no other failure kind.
 - Python 3.11 was not run for this draft (the walk is stdlib `os.walk` plus git; the owner's freeze gate runs the
   suite on both).

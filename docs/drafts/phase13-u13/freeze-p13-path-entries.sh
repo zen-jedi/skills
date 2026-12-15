@@ -47,7 +47,7 @@ DRAFT_UNIT="$DRAFT_DIR/unit-u13.md"
 DRAFT_ACC="$DRAFT_DIR/acceptance/test_u13_path_entries.py"
 SPEC="docs/specs/phase-13-path-entries.md"
 FROZEN_ACC="tests/acceptance/phase13/test_u13_path_entries.py"
-EXPECTED_COUNT=8
+EXPECTED_COUNT=9
 RED_EXPECTED=5  # the planted items; every one fails before P13.U13
 COMMIT_MSG="chore(phase13): freeze P13.U13 PATH-entries unit (FOLLOWUPS 324)"
 
@@ -93,6 +93,10 @@ compgen -G "tests/acceptance/phase13/test_u13_*.py" >/dev/null && die "tests/acc
 ! grep -q '^## Phase 13 PATH entries' docs/PROGRESS.md || die "docs/PROGRESS.md already has the Phase 13 PATH entries section"
 [ "$(grep -c '^### P13\.U13 — ' "$DRAFT_SPEC")" = 1 ] || die "$DRAFT_SPEC lacks exactly one ### P13.U13 section"
 grep -q '^### P13\.U5 — ' docs/specs/phase-13-debt.md || die "docs/specs/phase-13-debt.md has no P13.U5 section (freeze after the P13 debt freeze)"
+# freeze-p13-u4-amendment.sh pins the whole-file blob of docs/specs/phase-13-debt.md, so this freeze
+# (which edits the same file) must run after it.
+grep -q 'ci_install\.py' docs/specs/phase-13-debt.md \
+  || die "docs/specs/phase-13-debt.md does not mention ci_install.py: freeze after freeze-p13-u4-amendment.sh"
 [ "$(wc -l < scripts/lib/interpreter_check.py)" -le 145 ] || die "scripts/lib/interpreter_check.py is over 145 lines"
 
 # --- 1. New spec file -----------------------------------------------------------------------------
@@ -108,10 +112,10 @@ EDITS = [
     ("docs/specs/phase-13-debt.md", "P13.U13",
      '3. `python3` resolved with `shutil.which("python3")`. Not found: no further',
      '3. `PATH` set and non-empty, and any of its `os.pathsep`-separated entries\n'
-     'empty or relative: source `path_relative` (P13.U13; the session resolves\n'
-     'commands against its own working directory, which lcb cannot know — the same\n'
-     'rule as a relative `PYTHONPATH` entry). Then `python3` resolved with\n'
-     '`shutil.which("python3")`. Not found: no further'),
+     '   empty or relative: source `path_relative` (P13.U13; the session resolves\n'
+     '   commands against its own working directory, which lcb cannot know — the same\n'
+     '   rule as a relative `PYTHONPATH` entry). Then `python3` resolved with\n'
+     '   `shutil.which("python3")`. Not found: no further'),
     # P13.U13: phase-13-debt P13.U5, May touch, the module line cap
     ("docs/specs/phase-13-debt.md", "P13.U13",
      "new `scripts/lib/interpreter_check.py` (stdlib only; `<= 140` lines)",
@@ -121,7 +125,7 @@ EDITS = [
     ("docs/specs/phase-1.md", "P13.U13",
      "(a relative or empty `PYTHONPATH` entry counts as inside) (P13.U5).",
      "(a relative or empty `PYTHONPATH` entry counts as inside) (P13.U5), and so\n"
-     "does a relative or empty `PATH` entry, wherever it sits (P13.U13)."),
+     "   does a relative or empty `PATH` entry, wherever it sits (P13.U13)."),
 ]
 
 texts: dict[str, str] = {}

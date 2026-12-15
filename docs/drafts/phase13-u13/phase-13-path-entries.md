@@ -8,10 +8,12 @@ unit per session; the unit is done when its acceptance file passes and the Stop
 hook is clean; then one commit `feat(p13.u13): ...` that ticks its line in
 `docs/PROGRESS.md` under `## Phase 13 PATH entries (docs/specs/phase-13-path-entries.md)`.
 It depends on the P13.U5 freeze (it amends that unit's frozen section in
-`docs/specs/phase-13-debt.md`) and is independent of every other Phase 13 unit;
-its freeze may run before or after the P13.U14 freeze (each amends a different
-section of `docs/specs/phase-13-debt.md` by an old-text-occurs-exactly-once
-replacement).
+`docs/specs/phase-13-debt.md`) and on the P13.U4 amendment freeze (that freeze
+pins the whole-file blob of `docs/specs/phase-13-debt.md`, so this unit's
+amendment of the same file must come after it); it is independent of P13.U14
+and of the P13.U12 shell-words freeze, and its freeze may run before or after
+the P13.U14 freeze (each amends a different section of
+`docs/specs/phase-13-debt.md` by an old-text-occurs-exactly-once replacement).
 
 The section below is normative. The full draft (problem with measurements, RED
 evidence, known limits, the open questions and the owner's answers) is
@@ -60,14 +62,21 @@ a relative or empty `PATH` entry (for example `PATH=.:$PATH`) makes the
 `sandbox-profile` tests refuse, which is the refused environment. Amends
 `docs/specs/phase-13-debt.md` P13.U5 (the item-3 head and the module line cap)
 and `docs/specs/phase-1.md` P1.U3 Contract (the `interpreter_inside_repo`
-sentence). No existing unit test changes; `tests/unit/test_interpreter_check.py`
-gains new cases only.
+sentence). One existing unit test changes:
+`tests/unit/test_interpreter_check.py:320`
+`test_a_relative_path_entry_resolves_against_lcb_cwd` (its `PATH` starts with
+the relative entry, so its accepted profile becomes a `path_relative`
+refusal; after the unit it asserts that refusal, and the probe-side fact it
+meant to pin moves to a `check`-level case with an all-absolute `PATH`);
+every other case in that file gains new cases only.
 
 **May touch.** `scripts/lib/interpreter_check.py` (the one step; `<= 145`
-lines), `tests/unit/test_interpreter_check.py` (new cases only),
-`docs/FOLLOWUPS.md` (resolve line 324), `docs/PROGRESS.md`. Not touched:
+lines), `tests/unit/test_interpreter_check.py` (new cases, plus the one
+existing test named under Compatibility, whose pinned behaviour this contract
+changes), `docs/FOLLOWUPS.md` (resolve line 324), `docs/PROGRESS.md`. Not
+touched:
 `scripts/lib/sandbox.py`, `lcb_prefix`, `EXCLUDED_SUBCOMMANDS`, any hook mode.
 
-**Acceptance.** `tests/acceptance/phase13/test_u13_path_entries.py` (8 tests).
+**Acceptance.** `tests/acceptance/phase13/test_u13_path_entries.py` (9 tests).
 
 Full detail: `docs/drafts/phase13-u13/unit-u13.md`.

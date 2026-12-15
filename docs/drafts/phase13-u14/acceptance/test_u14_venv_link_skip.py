@@ -15,11 +15,12 @@ an ignored virtualenv met by its own repository path is still skipped. The speci
 
 Behavioral: the public `verify` and `guard --mode ci --run-verify` commands as subprocesses on synthetic
 repos. Planted (red before P13.U14): a non-ignored in-tree link to an ignored virtualenv holding a planted
-`pyvenv.cfg` and `__init__.pyc` (verify and CI), the same for a FIFO (the special-file walk must not follow
-the link and must stay green, pinning that only the bytecode walk follows links), and an ignored virtualenv
-met through a *non-ignored* link. Controls (green before and after): an ignored virtualenv met by its own
-repository path is skipped, a link that leaves the repository is reported (debt-w3), and a non-ignored
-virtualenv holding a `.pyc` is reported (P13.U10).
+`pyvenv.cfg` and `__init__.pyc` — through `verify` and through CI, for a target ignored by `.gitignore` and
+for one ignored by `<git-dir>/info/exclude`, and through a relative link as planted (which must be walked,
+not reported as a link that leaves the repository). Controls (green before and after): an ignored virtualenv
+met by its own repository path is skipped, a link to a virtualenv outside the tree is neither walked nor
+reported (the out-of-tree virtualenv exemption), a link that leaves the repository is reported (debt-w3),
+and a non-ignored virtualenv holding a `.pyc` is reported (P13.U10).
 """
 
 from __future__ import annotations
@@ -135,7 +136,7 @@ def test_a_link_to_an_ignored_virtualenv_is_not_reported_as_a_leaving_link(tmp_p
     marker = _marker(repo)
     _plant_venv(repo / ".venv" / "hidden")
     (repo / ".venv" / "hidden" / "__init__.pyc").write_bytes(b"\0")
-    (repo / "src" / "pkg").symlink_to(".venv/hidden", target_is_directory=True)  # a relative link, as planted
+    (repo / "src" / "pkg").symlink_to("../.venv/hidden", target_is_directory=True)  # as FOLLOWUPS 325 describes
     rc, out = _verify(repo)
     _refused(repo, marker, rc, out, "sourceless_bytecode", ["src/pkg/__init__.pyc"])
 
@@ -176,12 +177,13 @@ def test_a_link_that_leaves_the_repository_is_reported_by_the_bytecode_walk(tmp_
     """debt-w3's protection stays: a directory link resolving outside the repository root is reported
     instead of walked, so a foreign tree cannot hide bytecode behind a link."""
     repo = _repo(tmp_path)
+    marker = _marker(repo)
     outside = tmp_path / "outside-tree"
     outside.mkdir()
     (outside / "mod.pyc").write_bytes(b"\0")
     (repo / "src" / "pkg").symlink_to(outside, target_is_directory=True)
     rc, out = _verify(repo)
-    _refused(repo, _marker(repo), rc, out, "sourceless_bytecode", ["src/pkg"])
+    _refused(repo, marker, rc, out, "sourceless_bytecode", ["src/pkg"])
 
 
 def test_a_non_ignored_virtualenv_holding_bytecode_is_reported(tmp_path: Path) -> None:
