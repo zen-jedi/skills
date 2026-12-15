@@ -1,0 +1,205 @@
+"""P13.U16 (FOLLOWUPS line 330): the pretool hooks deny writes to locked-link closure paths.
+
+P13.U7 made the stop hook, `pre-commit`, `pre-push` and CI report a changed path in the locked link
+closure as `locked_test_modified` with `via`, but left the pretool hooks out (owner decision 2 chose
+"not in this unit", deferring the denial): `_check_proposed_write` checks the direct
+`locked_test_paths` match, `allowed_paths` and the nontest cap, never the closure, so an agent can
+rewrite or delete the target of a locked symlink through any write tool and the denial arrives only
+at the stop hook, after the edit is on disk. P13.U16 closes that: every pretool mode and the shell
+guard's write checks deny a write, rename or removal whose target is in the closure read from the
+locked base per call, exactly as they deny a direct locked path today.
+
+Behavioral: the public `lcb.py triage`, `guard`, `guard --mode cli` and `guard --mode hook-*-pretool`
+CLI as subprocesses on synthetic repos built with `p13_helpers`, whose locked `tests/test_locked.py`
+is a committed symlink to `../suite/cases.py` (the P13.U7 fixture shape).
+
+Planted negative controls (RED on `8f3a687`): a Write, an Edit, a `rm` and a `mv` into the closure
+path `suite/cases.py`, and the same write through the `hook-pretool` and `hook-claude-pretool` modes,
+are denied. Positive regression controls (pass before and after): the locked link itself keeps
+today's direct-match denial; an unlocked sibling stays writable; a repo whose locked path is a
+regular file keeps byte-identical decisions; a scope with no locked patterns skips the closure; the
+stop hook still reports the closure edit with `via`.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+from p13_helpers import LCB, clean_env, git, lcb, new_repo, write
+
+PY = sys.executable
+VERIFY = "true"
+LINK = "tests/test_locked.py"
+TARGET = "suite/cases.py"
+TWO_TESTS = (
+    "from src.app import f\n\n\n"
+    "def test_f():\n    assert f() == 1\n\n\n"
+    "def test_g():\n    assert f() + 1 == 2\n"
+)
+FILES = {
+    ".gitignore": ".lcb/\n__pycache__/\n",
+    "src/__init__.py": "",
+    "src/app.py": "def f():\n    return 1\n",
+    TARGET: TWO_TESTS,
+    "suite/helpers.py": "VALUE = 1\n",
+}
+
+
+def _repo(tmp_path: Path, *, link: bool = True) -> Path:
+    """The P13.U7 fixture shape: `tests/test_locked.py -> ../suite/cases.py`, all committed."""
+    repo = new_repo(tmp_path / "repo", FILES)
+    (repo / "tests").mkdir(exist_ok=True)
+    if link:
+        (repo / LINK).symlink_to("../suite/cases.py")
+    else:
+        write(repo, LINK, TWO_TESTS)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "lock a symlinked test")
+    return repo
+
+
+def _triage(repo: Path, *locked: str) -> None:
+    args = ("--locked-tests", *locked) if locked else ()
+    lcb(repo, "triage", "--targets", "src/app.py", "--allowed-paths", "src/**", "suite/**", "tests/**",
+        "--verification-cmd", VERIFY, *args, rc=0)
+
+
+def _pretool(repo: Path, mode: str, tool: str, tool_input: dict) -> tuple[str, str]:
+    """(permission decision, reason) from one pretool hook call.
+
+    The payload shape is each host's own (as `tests/unit/test_false_blocks.py` builds them): the
+    legacy `hook-pretool` reads `toolCall`; the Claude, zcode and OpenCode modes read
+    `tool_name`/`tool_input`. Claude Code prints `{}` for an allow (no objection), never a granted
+    "allow"; a deny carries `permissionDecision: "deny"` and its reason.
+    """
+    if mode == "hook-pretool":
+        payload = {"cwd": str(repo), "toolCall": {"name": tool, "args": tool_input}}
+    else:
+        payload = {"cwd": str(repo), "tool_name": tool, "tool_input": tool_input}
+    proc = subprocess.run(
+        [PY, str(LCB), "--repo", str(repo), "guard", "--mode", mode],
+        cwd=repo, env=clean_env(repo.parent / ".p13-home"), input=json.dumps(payload),
+        capture_output=True, text=True, timeout=240, check=False,
+    )
+    out = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    hook = out.get("hookSpecificOutput", {})
+    decision = hook.get("permissionDecision") or out.get("decision", "missing")
+    reason = str(hook.get("permissionDecisionReason") or out.get("reason", ""))
+    if mode == "hook-claude-pretool" and out == {}:
+        return "allow", ""
+    return decision, reason
+
+
+def _write_call(repo: Path, rel: str) -> dict:
+    return {"file_path": rel, "content": "x"}
+
+
+def _bash_call(repo: Path, command: str) -> dict:
+    return {"command": command}
+
+
+# --- RED: the pretool hooks deny closure writes ---------------------------------------------------------
+
+
+def test_pretool_denies_a_write_to_a_closure_path(tmp_path: Path) -> None:
+    """The attack of FOLLOWUPS line 330: `suite/cases.py` is in `allowed_paths` (so the scope check
+    passes) and supplies the locked link's tests, so only the closure can deny — and today nothing
+    does until the stop hook."""
+    repo = _repo(tmp_path)
+    _triage(repo, LINK)
+    decision, reason = _pretool(repo, "hook-zcode-pretool", "Write", _write_call(repo, TARGET))
+    assert decision == "deny", reason
+    assert "locked test path" in reason and TARGET in reason, reason
+    assert LINK in reason, reason  # the denial names the link that reaches the path
+
+
+def test_pretool_denies_an_edit_and_a_removal_of_a_closure_path(tmp_path: Path) -> None:
+    """An in-place edit and a shell removal of the closure path are denied too: every write path
+    routes through the same check."""
+    repo = _repo(tmp_path)
+    _triage(repo, LINK)
+    decision, reason = _pretool(repo, "hook-zcode-pretool", "Edit",
+                                {"file_path": TARGET, "content": "x"})
+    assert decision == "deny", reason
+    assert TARGET in reason and LINK in reason, reason
+    decision, reason = _pretool(repo, "hook-zcode-pretool", "Bash", _bash_call(repo, f"rm {TARGET}"))
+    assert decision == "deny", reason
+    assert TARGET in reason and LINK in reason, reason
+
+
+def test_pretool_denies_a_rename_into_a_closure_path(tmp_path: Path) -> None:
+    """A rename whose destination is a closure path overwrites the locked tests: the destination
+    check denies it (today allowed)."""
+    repo = _repo(tmp_path)
+    _triage(repo, LINK)
+    decision, reason = _pretool(repo, "hook-zcode-pretool", "Bash",
+                                _bash_call(repo, f"mv src/app.py {TARGET}"))
+    assert decision == "deny", reason
+    assert TARGET in reason, reason
+
+
+def test_every_pretool_mode_denies_a_closure_write(tmp_path: Path) -> None:
+    """The denial is not zcode-specific: the plain `hook-pretool` and `hook-claude-pretool` modes
+    route writes through the same check."""
+    repo = _repo(tmp_path)
+    _triage(repo, LINK)
+    tool = "write_to_file"  # the legacy mode's own write tool name
+    for mode, tool in (("hook-pretool", "write_to_file"), ("hook-claude-pretool", "Write")):
+        decision, reason = _pretool(repo, mode, tool, _write_call(repo, TARGET))
+        assert decision == "deny", (mode, reason)
+        assert TARGET in reason and LINK in reason, (mode, reason)
+
+
+# --- Controls (pass today, must keep passing) -----------------------------------------------------------
+
+
+def test_a_write_to_a_regular_locked_file_keeps_today_s_denial(tmp_path: Path) -> None:
+    """The direct `locked_test_paths` match keeps today's denial and reason: a scope whose locked
+    path is a regular file denies a write to it with the direct-match reason (no link named), so the
+    closure check cannot have swallowed it."""
+    repo = _repo(tmp_path, link=False)
+    _triage(repo, LINK)
+    decision, reason = _pretool(repo, "hook-zcode-pretool", "Write", _write_call(repo, LINK))
+    assert decision == "deny", reason
+    assert "locked test path" in reason and LINK in reason, reason
+    assert "reached through" not in reason, reason  # the direct match, not the closure
+
+
+def test_an_unlocked_sibling_stays_writable(tmp_path: Path) -> None:
+    """No over-locking: a file beside the closure path, in `allowed_paths`, stays writable."""
+    repo = _repo(tmp_path)
+    _triage(repo, LINK)
+    decision, reason = _pretool(repo, "hook-zcode-pretool", "Write", _write_call(repo, "suite/helpers.py"))
+    assert decision == "allow", reason
+
+
+def test_a_repo_with_no_locked_symlinks_keeps_byte_identical_decisions(tmp_path: Path) -> None:
+    """The closure is empty when the locked path is a regular file: the same write is allowed
+    exactly as today (P13.U7's compatibility clause, now for the pretool path)."""
+    repo = _repo(tmp_path, link=False)
+    _triage(repo, LINK)
+    decision, reason = _pretool(repo, "hook-zcode-pretool", "Write", _write_call(repo, TARGET))
+    assert decision == "allow", reason
+
+
+def test_a_scope_with_no_locked_patterns_skips_the_closure(tmp_path: Path) -> None:
+    """A scope with no locked test patterns computes no closure: the write is allowed as today."""
+    repo = _repo(tmp_path)
+    _triage(repo)
+    decision, reason = _pretool(repo, "hook-zcode-pretool", "Write", _write_call(repo, TARGET))
+    assert decision == "allow", reason
+
+
+def test_the_stop_hook_still_reports_the_closure_edit(tmp_path: Path) -> None:
+    """P13.U7 unchanged: after a working-tree edit to the closure path, the local guard reports
+    `locked_test_modified` with `via` naming the link."""
+    repo = _repo(tmp_path)
+    _triage(repo, LINK)
+    write(repo, TARGET, "def test_trivial():\n    assert True\n")
+    rc, out = lcb(repo, "guard", "--mode", "cli", "--no-require-verify")
+    hits = [v for v in out.get("violations", [])
+            if v.get("code") == "locked_test_modified" and v.get("path") == TARGET]
+    assert hits and hits[0].get("via") == LINK, out
