@@ -16,8 +16,8 @@
 #   5. runs pre-commit gates (`ruff check scripts tests`, `lcb validate --strict`,
 #      `lcb ground --check-links`, `pytest --collect-only` on the moved file with its exact count, the
 #      moved file itself (it must still fail: P13.U15 is not implemented yet, and every failure must
-#      be an allowed run or a stored non-literal scope where the test wants a denial or a literal
-#      entry), and the base test set plus every ticked acceptance file, as the Stop hook selects them);
+#      be a planted item whose assertion message starts with today's exact answer — an allowed
+#      traversal or today's stored non-literal scope — never a control and never a fixture error), and the base test set plus every ticked acceptance file, as the Stop hook selects them);
 #   6. commits, then moves `spec-frozen` to the new commit and runs `.claude/hooks/stop_check.py`
 #      (skipped when `LCB_REHEARSAL=1`).
 #
@@ -46,8 +46,8 @@ DRAFT_UNIT="$DRAFT_DIR/unit-u15.md"
 DRAFT_ACC="$DRAFT_DIR/acceptance/test_u15_literal_paths_everywhere.py"
 SPEC="docs/specs/phase-13-literal-paths-everywhere.md"
 FROZEN_ACC="tests/acceptance/phase13/test_u15_literal_paths_everywhere.py"
-EXPECTED_COUNT=9
-RED_EXPECTED=4  # the planted items; every one fails before P13.U15
+EXPECTED_COUNT=10
+RED_EXPECTED=3  # the planted items; every one fails before P13.U15
 COMMIT_MSG="chore(phase13): freeze P13.U15 literal-paths-everywhere unit (FOLLOWUPS 327, 328)"
 
 die() { echo "freeze-p13-literal-paths-everywhere: $*" >&2; exit 1; }
@@ -106,12 +106,21 @@ from pathlib import Path
 
 # (file, unit, old, new): `old` must occur exactly once in the file (at 8f3a687 and after the U4 amendment).
 EDITS = [
-    # P13.U15: phase-13-debt P13.U9, the matcher's call-site sentence
+    # P13.U15: phase-13-debt P13.U9, the matcher's call-site sentence (the helper now replaces
+    # every allowed_paths check, not just the two in guard.py)
     ("docs/specs/phase-13-debt.md", "P13.U15",
-     "`_check_proposed_write`). An entry listed in `literal_paths` matches `rel`",
-     "`_check_proposed_write`, and the `allowed_paths` arm of\n"
-     "  `shell_guard._symlink_own_path_denial` (P13.U15; the `locked_test_paths`\n"
-     "  arm keeps `_matches_glob`)). An entry listed in `literal_paths` matches `rel`"),
+     "One helper,\n"
+     "  `scope_rules.allowed_by_scope(rel, scope)`, replaces the two\n"
+     "  `any(_matches_glob(rel, pat) for pat in allowed_paths)` checks in `guard.py`\n"
+     "  (`rel` and its resolution in `_evaluate_guard`; the write target in\n"
+     "  `_check_proposed_write`).",
+     "One helper,\n"
+     "  `scope_rules.allowed_by_scope(rel, scope)`, replaces every\n"
+     "  `any(_matches_glob(rel, pat) for pat in allowed_paths)` check that matches a\n"
+     "  scope's `allowed_paths` (P13.U15): the two in `guard.py` (`rel` and its\n"
+     "  resolution in `_evaluate_guard`; the write target in `_check_proposed_write`)\n"
+     "  and the `allowed_paths` arm of `shell_guard._symlink_own_path_denial` (the\n"
+     "  `locked_test_paths` arm keeps `_matches_glob`)."),
     # P13.U15: phase-13-debt P13.U9, the "Never literal" sentence
     ("docs/specs/phase-13-debt.md", "P13.U15",
      "reading even when they name an existing file),\n  glob targets, directory targets (`<dir>/**`).",
@@ -179,7 +188,31 @@ tail -n 1 "$RED_LOG"
 import sys
 import xml.etree.ElementTree as ET
 
-RED = ("test_find_delete_refuses_a_symlink", "test_a_planned_bracket_target")
+# The controls, excluded by name: a failure in any of them is never "red as intended".
+CONTROLS = (
+    "test_find_delete_over_the_literal_target",
+    "test_find_delete_of_a_symlink_at_an_admitted_path",
+    "test_find_delete_of_an_unrelated_symlink",
+    "test_a_planned_bracket_target_without_a_class_match",
+    "test_a_plain_planned_target",
+    "test_a_planned_target_s_safety_refusals",
+    "test_an_untracked_bracket_file",
+)
+# Each RED failure must show today's exact observable answer (the U13 gate's strictness), matched
+# per test: the whitespace-normalized message starts with today's decision or today's stored shape.
+# A fixture failure ("lcb ... exited N, expected M") or an error never matches, so it cannot count
+# as "red as intended".
+TODAY = {
+    # the find-delete over the class-sibling symlink is allowed today
+    "test_find_delete_refuses_a_symlink_at_a_literal_entry_s_class_sibling":
+        "AssertionError: assert 'allow' == 'deny'",
+    # today's stored scope has no literal_paths key
+    "test_a_planned_bracket_target_is_stored_literal":
+        "AssertionError: {'schema_version': '1.0', 'allowed_paths'",
+    # today's guard admits the sibling write (ok: True, no violations)
+    "test_a_planned_bracket_target_no_longer_admits_its_class_sibling":
+        "AssertionError: {'schema_version': '1.0', 'ok': True",
+}
 bad, red = [], 0
 for case in ET.parse(sys.argv[1]).getroot().iter("testcase"):
     name = case.get("name", "")
@@ -189,14 +222,15 @@ for case in ET.parse(sys.argv[1]).getroot().iter("testcase"):
     if failure is None:
         continue
     red += 1
-    message = failure.get("message") or ""
-    if not name.startswith(RED) or "AssertionError" not in message:
+    message = " ".join((failure.get("message") or "").split())
+    expected = TODAY.get(name)
+    if name.startswith(CONTROLS) or expected is None or not message.startswith(expected):
         bad.append(f"unexpected failure: {name}: {message[:200]}")
 if red != int(sys.argv[2]):
     bad.append(f"{red} failures, expected {sys.argv[2]}")
 if bad:
     raise SystemExit("not red as intended:\n" + "\n".join(bad))
-print(f"red as intended: {red} failures, each an allowed run or a non-literal scope where the contract refuses")
+print(f"red as intended: {red} failures, each an allowed traversal or a non-literal scope where the contract refuses")
 PY
 
 # The Stop hook's selection: everything outside tests/acceptance, plus the acceptance file of every

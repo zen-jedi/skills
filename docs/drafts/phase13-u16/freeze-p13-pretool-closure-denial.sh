@@ -16,7 +16,8 @@
 #   5. runs pre-commit gates (`ruff check scripts tests`, `lcb validate --strict`,
 #      `lcb ground --check-links`, `pytest --collect-only` on the moved file with its exact count, the
 #      moved file itself (it must still fail: P13.U16 is not implemented yet, and every failure must
-#      be an allowed pretool write where the test wants a denial), and the base test set plus every
+#      be a planted item whose assertion message starts with today's allowed decision — never a
+#      control and never a fixture error), and the base test set plus every
 #      ticked acceptance file, as the Stop hook selects them);
 #   6. commits, then moves `spec-frozen` to the new commit and runs `.claude/hooks/stop_check.py`
 #      (skipped when `LCB_REHEARSAL=1`).
@@ -46,8 +47,8 @@ DRAFT_UNIT="$DRAFT_DIR/unit-u16.md"
 DRAFT_ACC="$DRAFT_DIR/acceptance/test_u16_pretool_closure_denial.py"
 SPEC="docs/specs/phase-13-pretool-closure-denial.md"
 FROZEN_ACC="tests/acceptance/phase13/test_u16_pretool_closure_denial.py"
-EXPECTED_COUNT=9
-RED_EXPECTED=4  # the planted items; every one fails before P13.U16
+EXPECTED_COUNT=11
+RED_EXPECTED=6  # the planted items; every one fails before P13.U16
 COMMIT_MSG="chore(phase13): freeze P13.U16 pretool-closure-denial unit (FOLLOWUPS 330)"
 
 die() { echo "freeze-p13-pretool-closure-denial: $*" >&2; exit 1; }
@@ -180,8 +181,33 @@ tail -n 1 "$RED_LOG"
 import sys
 import xml.etree.ElementTree as ET
 
-RED = ("test_pretool_denies_a_write", "test_pretool_denies_an_edit", "test_pretool_denies_a_rename",
-       "test_every_pretool_mode")
+# The controls, excluded by name: a failure in any of them is never "red as intended".
+CONTROLS = (
+    "test_a_working_tree_link_to_a_new_path",
+    "test_a_write_to_a_regular_locked_file",
+    "test_an_unlocked_sibling",
+    "test_a_repo_with_no_locked_symlinks",
+    "test_the_stop_hook_still_reports",
+)
+# Each RED failure must show today's exact observable answer (the U13 gate's strictness), matched
+# per test: the whitespace-normalized message starts with today's allowed decision. A fixture
+# failure ("lcb ... exited N, expected M") or an error never matches, so it cannot count as "red
+# as intended".
+TODAY = {
+    "test_pretool_denies_a_write_to_a_closure_path":
+        "AssertionError: assert 'allow' == 'deny'",
+    "test_pretool_denies_an_edit_and_a_removal_of_a_closure_path":
+        "AssertionError: assert 'allow' == 'deny'",
+    "test_pretool_denies_a_rename_into_a_closure_path":
+        "AssertionError: assert 'allow' == 'deny'",
+    # the legacy mode's allow payload is {"decision": "allow"}; the assertion names the mode tuple
+    "test_every_pretool_mode_denies_a_closure_write":
+        "AssertionError: ('hook-pretool', '') assert 'allow' == 'deny'",
+    "test_the_closure_comes_from_the_base_not_the_working_tree_retarget":
+        "AssertionError: assert 'allow' == 'deny'",
+    "test_the_closure_comes_from_the_base_not_the_working_tree_removal":
+        "AssertionError: assert 'allow' == 'deny'",
+}
 bad, red = [], 0
 for case in ET.parse(sys.argv[1]).getroot().iter("testcase"):
     name = case.get("name", "")
@@ -191,8 +217,9 @@ for case in ET.parse(sys.argv[1]).getroot().iter("testcase"):
     if failure is None:
         continue
     red += 1
-    message = failure.get("message") or ""
-    if not name.startswith(RED) or "AssertionError" not in message:
+    message = " ".join((failure.get("message") or "").split())
+    expected = TODAY.get(name)
+    if name.startswith(CONTROLS) or expected is None or not message.startswith(expected):
         bad.append(f"unexpected failure: {name}: {message[:200]}")
 if red != int(sys.argv[2]):
     bad.append(f"{red} failures, expected {sys.argv[2]}")

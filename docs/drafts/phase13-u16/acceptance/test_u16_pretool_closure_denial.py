@@ -7,18 +7,22 @@ closure as `locked_test_modified` with `via`, but left the pretool hooks out (ow
 rewrite or delete the target of a locked symlink through any write tool and the denial arrives only
 at the stop hook, after the edit is on disk. P13.U16 closes that: every pretool mode and the shell
 guard's write checks deny a write, rename or removal whose target is in the closure read from the
-locked base per call, exactly as they deny a direct locked path today.
+locked base `B` per call — never the working tree — exactly as they deny a direct locked path today.
+The core property the working-tree tests pin: the closure comes from `B`'s tree, so retargeting or
+removing the locked link in the working tree (uncommitted) cannot shrink it, and a working-tree link
+to a path `B` does not have adds nothing.
 
 Behavioral: the public `lcb.py triage`, `guard`, `guard --mode cli` and `guard --mode hook-*-pretool`
 CLI as subprocesses on synthetic repos built with `p13_helpers`, whose locked `tests/test_locked.py`
 is a committed symlink to `../suite/cases.py` (the P13.U7 fixture shape).
 
 Planted negative controls (RED on `8f3a687`): a Write, an Edit, a `rm` and a `mv` into the closure
-path `suite/cases.py`, and the same write through the `hook-pretool` and `hook-claude-pretool` modes,
-are denied. Positive regression controls (pass before and after): the locked link itself keeps
-today's direct-match denial; an unlocked sibling stays writable; a repo whose locked path is a
-regular file keeps byte-identical decisions; a scope with no locked patterns skips the closure; the
-stop hook still reports the closure edit with `via`.
+path `suite/cases.py`; the same write through the `hook-pretool` and `hook-claude-pretool` modes; and
+the same write after the locked link is retargeted or removed in the working tree without committing.
+Positive regression controls (pass before and after): a working-tree link to a path `B` does not have
+does not deny writes to it; the locked link itself keeps today's direct-match denial; an unlocked
+sibling stays writable; a repo whose locked path is a regular file keeps byte-identical decisions;
+the stop hook still reports the closure edit with `via`.
 """
 
 from __future__ import annotations
@@ -146,11 +150,55 @@ def test_every_pretool_mode_denies_a_closure_write(tmp_path: Path) -> None:
     route writes through the same check."""
     repo = _repo(tmp_path)
     _triage(repo, LINK)
-    tool = "write_to_file"  # the legacy mode's own write tool name
     for mode, tool in (("hook-pretool", "write_to_file"), ("hook-claude-pretool", "Write")):
         decision, reason = _pretool(repo, mode, tool, _write_call(repo, TARGET))
         assert decision == "deny", (mode, reason)
         assert TARGET in reason and LINK in reason, (mode, reason)
+
+
+# --- RED: the closure comes from the base, never the working tree ---------------------------------------
+
+
+def test_the_closure_comes_from_the_base_not_the_working_tree_retarget(tmp_path: Path) -> None:
+    """The core property: the locked link is retargeted in the working tree (uncommitted) to
+    `suite/newpath.py`, then a write to `suite/cases.py` — the path the link pointed to in `B` —
+    must still be denied. Today it is allowed (the pretool path never reads the closure at all);
+    a closure read from the working tree would shrink on the retarget and allow it too."""
+    repo = _repo(tmp_path)
+    _triage(repo, LINK)
+    write(repo, "suite/newpath.py", "def test_new():\n    assert True\n")
+    (repo / LINK).unlink()
+    (repo / LINK).symlink_to("../suite/newpath.py")
+    decision, reason = _pretool(repo, "hook-zcode-pretool", "Write", _write_call(repo, TARGET))
+    assert decision == "deny", reason
+    assert TARGET in reason and LINK in reason, reason
+
+
+def test_the_closure_comes_from_the_base_not_the_working_tree_removal(tmp_path: Path) -> None:
+    """The same property under removal: the locked link is deleted in the working tree
+    (uncommitted), then a write to `suite/cases.py` must still be denied — `B`'s tree still holds
+    the link. Today it is allowed."""
+    repo = _repo(tmp_path)
+    _triage(repo, LINK)
+    (repo / LINK).unlink()
+    decision, reason = _pretool(repo, "hook-zcode-pretool", "Write", _write_call(repo, TARGET))
+    assert decision == "deny", reason
+    assert TARGET in reason and LINK in reason, reason
+
+
+def test_a_working_tree_link_to_a_new_path_does_not_deny(tmp_path: Path) -> None:
+    """Control (the reverse of the retarget): a working-tree link (uncommitted) pointing at
+    `suite/brandnew.py`, a path `B` does not have, must not deny writes to that path — the closure
+    is `B`'s, so a link planted after `B` adds nothing. Over-blocking here would mean the closure
+    was read from the working tree."""
+    repo = _repo(tmp_path)
+    _triage(repo, LINK)
+    write(repo, "suite/brandnew.py", "def test_brandnew():\n    assert True\n")
+    (repo / LINK).unlink()
+    (repo / LINK).symlink_to("../suite/brandnew.py")
+    decision, reason = _pretool(repo, "hook-zcode-pretool", "Write",
+                                _write_call(repo, "suite/brandnew.py"))
+    assert decision == "allow", reason
 
 
 # --- Controls (pass today, must keep passing) -----------------------------------------------------------
@@ -178,18 +226,15 @@ def test_an_unlocked_sibling_stays_writable(tmp_path: Path) -> None:
 
 def test_a_repo_with_no_locked_symlinks_keeps_byte_identical_decisions(tmp_path: Path) -> None:
     """The closure is empty when the locked path is a regular file: the same write is allowed
-    exactly as today (P13.U7's compatibility clause, now for the pretool path)."""
+    exactly as today (P13.U7's compatibility clause, now for the pretool path). A scope with no
+    locked patterns computes no closure at all — the same observable."""
     repo = _repo(tmp_path, link=False)
     _triage(repo, LINK)
     decision, reason = _pretool(repo, "hook-zcode-pretool", "Write", _write_call(repo, TARGET))
     assert decision == "allow", reason
-
-
-def test_a_scope_with_no_locked_patterns_skips_the_closure(tmp_path: Path) -> None:
-    """A scope with no locked test patterns computes no closure: the write is allowed as today."""
-    repo = _repo(tmp_path)
-    _triage(repo)
-    decision, reason = _pretool(repo, "hook-zcode-pretool", "Write", _write_call(repo, TARGET))
+    repo2 = _repo(tmp_path.parent / (tmp_path.name + "-nolock"))
+    _triage(repo2)
+    decision, reason = _pretool(repo2, "hook-zcode-pretool", "Write", _write_call(repo2, TARGET))
     assert decision == "allow", reason
 
 

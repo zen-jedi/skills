@@ -1,12 +1,13 @@
 """P13.U15 (FOLLOWUPS lines 327 and 328): every place a scope path is matched honours `literal_paths`.
 
 Two gaps stayed open after P13.U9. (1) `shell_guard._symlink_own_path_denial` matches a `find -delete`
-traversal's symlink own path against `allowed_paths` with raw `_matches_glob`, so unlinks a committed
+traversal's symlink own path against `allowed_paths` with raw `_matches_glob`, so it unlinks a committed
 symlink whose path is a class sibling of a `literal_paths` entry (e.g. `app/users/d/page.tsx` beside the
 literal `app/users/[id]/page.tsx`) even though the scope admits only the literal path. (2)
 `triage._resolve_targets` marks a target literal only when it is an existing tracked file, so a planned
-bracket target (the file does not exist yet) is stored as a non-literal glob that admits a tracked class
-sibling, and refuses `missing_target` outright when no sibling matches.
+bracket target (the file does not exist yet, so it is not in `repo_files`) is stored as a non-literal glob
+that admits a tracked class sibling. A planned bracket target with no tracked class match keeps today's
+frozen `missing_target` refusal (exit 2) byte-identical — the phase-11 acceptance pins it.
 
 Behavioral: the public `lcb.py triage`, `guard` and `guard --mode hook-zcode-pretool` CLI as subprocesses
 on synthetic repos built with `p13_helpers`. Where a test needs a `literal_paths` scope without triage's
@@ -14,11 +15,11 @@ own writing rules, it writes `.lcb/scope.json` directly (the same hand-built-sco
 unit tests), because `--allowed-paths` values are never literal (P11.U2).
 
 Planted negative controls (RED on `8f3a687`): the find-delete over the class-sibling symlink is denied;
-a planned bracket target lands in `literal_paths`; its tracked class sibling is out of scope; a planned
-bracket target without a class sibling is accepted (today `missing_target`). Positive regression controls
-(pass before and after): the literal target's own directory traversal stays allowed; an unrelated symlink
-keeps today's denial; a plain planned target writes no `literal_paths` key; the planned-target safety
-refusals are unchanged; an untracked bracket file in an ignored directory keeps `missing_target`.
+a planned bracket target lands in `literal_paths`; its tracked class sibling is out of scope. Positive
+regression controls (pass before and after): the literal target's own directory traversal stays allowed;
+an unrelated symlink keeps today's denial; a symlink at an admitted path stays unlink-able; a planned
+bracket target without a class match keeps `missing_target`; a plain planned target writes no
+`literal_paths` key; the planned-target safety refusals are unchanged.
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ PY = sys.executable
 VERIFY = "true"
 BRACKET_PAGE = "app/users/[id]/page.tsx"
 PLANNED_BRACKET = "app/users/newdir/[id]/page.tsx"
-SIBLING_PAGE = "app/users/i/page.tsx"
+SIBLING_PAGE = "app/users/newdir/i/page.tsx"
 
 
 def _repo(tmp_path: Path, files: dict[str, str]) -> Path:
@@ -66,17 +67,6 @@ def _write_scope(repo: Path, allowed: list[str], literal: list[str] | None = Non
     (repo / ".lcb" / "scope.json").write_text(json.dumps(scope, indent=2) + "\n", encoding="utf-8")
 
 
-def _pretool(repo: Path, payload: dict) -> str:
-    """Run `guard --mode hook-zcode-pretool` and return the permission decision."""
-    proc = subprocess.run(
-        [PY, str(LCB), "--repo", str(repo), "guard", "--mode", "hook-zcode-pretool"],
-        cwd=repo, env=clean_env(repo.parent / ".p13-home"), input=json.dumps(payload),
-        capture_output=True, text=True, timeout=240, check=False,
-    )
-    out = json.loads(proc.stdout) if proc.stdout.strip() else {}
-    return out.get("hookSpecificOutput", {}).get("permissionDecision", "missing")
-
-
 def _pretool_bash(repo: Path, command: str) -> tuple[str, str]:
     """(permission decision, reason) for a Bash tool call running `command`."""
     proc = subprocess.run(
@@ -91,8 +81,15 @@ def _pretool_bash(repo: Path, command: str) -> tuple[str, str]:
 
 
 def _pretool_write(repo: Path, rel: str) -> str:
-    return _pretool(repo, {"cwd": str(repo), "tool_name": "Write",
-                           "tool_input": {"file_path": rel, "content": "x"}})
+    proc = subprocess.run(
+        [PY, str(LCB), "--repo", str(repo), "guard", "--mode", "hook-zcode-pretool"],
+        cwd=repo, env=clean_env(repo.parent / ".p13-home"),
+        input=json.dumps({"cwd": str(repo), "tool_name": "Write",
+                          "tool_input": {"file_path": rel, "content": "x"}}),
+        capture_output=True, text=True, timeout=240, check=False,
+    )
+    out = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    return out.get("hookSpecificOutput", {}).get("permissionDecision", "missing")
 
 
 # --- RED: the find-delete over a class-sibling symlink is denied ----------------------------------------
@@ -131,6 +128,24 @@ def test_find_delete_over_the_literal_target_itself_stays_allowed(tmp_path: Path
     assert decision == "allow", reason
 
 
+def test_find_delete_of_a_symlink_at_an_admitted_path_stays_allowed(tmp_path: Path) -> None:
+    """Control: a symlink whose own path the scope admits (here: the literal entry's own path, so
+    `allowed_by_scope` admits it exactly as `_matches_glob` would) stays unlink-able — the conversion
+    cannot be a blanket denial of every symlink unlink."""
+    repo = _repo(tmp_path, {
+        ".gitignore": ".lcb/\n",
+        "src/app.py": "x = 1\n",
+    })
+    (repo / "app" / "users").mkdir(parents=True)
+    (repo / "app" / "users" / "[id]").mkdir()
+    (repo / "app" / "users" / "[id]" / "page.tsx").symlink_to("../../../../src/app.py")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "a symlink at the admitted literal path")
+    _write_scope(repo, allowed=[BRACKET_PAGE], literal=[BRACKET_PAGE])
+    decision, reason = _pretool_bash(repo, f"find '{'app/users/[id]'}' -delete")
+    assert decision == "allow", reason
+
+
 def test_find_delete_of_an_unrelated_symlink_keeps_today_s_decision(tmp_path: Path) -> None:
     """Control: with no `literal_paths` in the scope the matcher is exactly today's `_matches_glob`,
     so a symlink whose own path is outside `allowed_paths` is denied as today (the P13.U9 reading)."""
@@ -153,14 +168,19 @@ def test_find_delete_of_an_unrelated_symlink_keeps_today_s_decision(tmp_path: Pa
 
 
 def _planned_repo(tmp_path: Path, *, sibling: bool) -> Path:
+    """A repo whose `app/users/newdir/[id]/` parent directory really exists (the planned-target
+    branch requires `resolved.parent.is_dir()`), holding a tracked class sibling or none."""
     files = {
         ".gitignore": ".lcb/\n",
         "src/a.py": "x = 1\n",
     }
     if sibling:
-        files["app/users/newdir/i/page.tsx"] = "1\n"
+        files[SIBLING_PAGE] = "1\n"
     repo = _repo(tmp_path, files)
-    (repo / "app" / "users" / "newdir").mkdir(parents=True, exist_ok=True)
+    # The planned target's parent directory must exist on disk: `app/users/newdir/[id]/page.tsx`
+    # names a file under the bracket-named directory, and the planned-target branch checks
+    # `resolved.parent.is_dir()` before admitting it.
+    (repo / "app" / "users" / "newdir" / "[id]").mkdir(parents=True, exist_ok=True)
     return repo
 
 
@@ -172,7 +192,6 @@ def test_a_planned_bracket_target_is_stored_literal(tmp_path: Path) -> None:
     scope = _scope(repo)
     assert PLANNED_BRACKET in scope["allowed_paths"], scope
     assert scope.get("literal_paths") == [PLANNED_BRACKET], scope
-    assert scope.get("planned_targets", scope.get("targets")) is not None  # shape unchanged
 
 
 def test_a_planned_bracket_target_no_longer_admits_its_class_sibling(tmp_path: Path) -> None:
@@ -181,24 +200,24 @@ def test_a_planned_bracket_target_no_longer_admits_its_class_sibling(tmp_path: P
     bracket path. After P13.U15 the sibling is `out_of_scope` and the pretool hook denies it."""
     repo = _planned_repo(tmp_path, sibling=True)
     lcb(repo, "triage", "--targets", PLANNED_BRACKET, "--verification-cmd", VERIFY, rc=0)
-    write(repo, "app/users/newdir/i/page.tsx", "changed\n")
+    write(repo, SIBLING_PAGE, "changed\n")
     rc, guard = lcb(repo, "guard", "--mode", "cli", "--no-require-verify")
     assert rc == 3, guard
-    assert ("out_of_scope", "app/users/newdir/i/page.tsx") in [
+    assert ("out_of_scope", SIBLING_PAGE) in [
         (v["code"], v.get("path")) for v in guard.get("violations", [])
     ], guard
-    assert _pretool_write(repo, "app/users/newdir/i/page.tsx") == "deny"
+    assert _pretool_write(repo, SIBLING_PAGE) == "deny"
 
 
-def test_a_planned_bracket_target_without_a_class_sibling_is_accepted(tmp_path: Path) -> None:
-    """Today the glob branch matches nothing and refuses `missing_target` (exit 2), although the plain
-    planned target in the same shape is accepted; after P13.U15 the bracket spelling is a planned
-    target too."""
+def test_a_planned_bracket_target_without_a_class_match_keeps_missing_target(tmp_path: Path) -> None:
+    """Control (frozen): a bracket target whose class matches no tracked file keeps today's refusal
+    byte-identical — exit 2, `missing_target`, the same message. Phase-11's acceptance pins this
+    (`test_planted_missing_bracket_target_stays_missing_target`), so P13.U15 may not widen it."""
     repo = _planned_repo(tmp_path, sibling=False)
     rc, out = lcb(repo, "triage", "--targets", PLANNED_BRACKET, "--verification-cmd", VERIFY)
-    assert rc == 0, out
-    assert out["planned_targets"] == [PLANNED_BRACKET], out
-    assert out["scope"]["literal_paths"] == [PLANNED_BRACKET], out["scope"]
+    assert rc == 2, out
+    assert out.get("code") == "missing_target", out
+    assert out.get("error") == f"Target glob matched no repository files: {PLANNED_BRACKET}", out
 
 
 # --- Controls: everything else keeps today's decisions --------------------------------------------------
@@ -208,7 +227,9 @@ def test_a_plain_planned_target_writes_no_literal_paths_key(tmp_path: Path) -> N
     """Control: a planned target without glob characters is byte-identical to today (P13.U9's rule:
     no metacharacter, no `literal_paths` key at all)."""
     repo = _planned_repo(tmp_path, sibling=False)
-    lcb(repo, "triage", "--targets", "app/users/newdir/store.ts", "--verification-cmd", VERIFY, rc=0)
+    rc, out = lcb(repo, "triage", "--targets", "app/users/newdir/store.ts",
+                  "--verification-cmd", VERIFY, rc=0)
+    assert out["planned_targets"] == ["app/users/newdir/store.ts"], out
     scope = _scope(repo)
     assert "literal_paths" not in scope, scope
     assert "app/users/newdir/store.ts" in scope["allowed_paths"], scope

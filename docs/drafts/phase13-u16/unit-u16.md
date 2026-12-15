@@ -1,11 +1,13 @@
 # P13.U16 — The pretool hooks deny writes to locked-link closure paths
 
-Status: draft for the owner's review and freeze (2026-12-15). Spec section staged as
+Status: draft for the owner's review and freeze (2026-12-15, review round 1 applied). Spec section staged as
 `docs/drafts/phase13-u16/phase-13-pretool-closure-denial.md` (becomes `docs/specs/phase-13-pretool-closure-denial.md`); acceptance
 file staged as `docs/drafts/phase13-u16/acceptance/test_u16_pretool_closure_denial.py` (becomes
 `tests/acceptance/phase13/test_u16_pretool_closure_denial.py`); freeze script
 `docs/drafts/phase13-u16/freeze-p13-pretool-closure-denial.sh`.
-Repository line references are to `8f3a687` (origin/main).
+Repository line references are to `8f3a687` (origin/main; `guard.py` is 2415 lines there and 2419 on the current main `2484c23` — the
+budget below is stated against `2484c23`, where the headroom is 14 lines; the other `scripts/lib/` files this unit names are byte-identical
+between the two, so their line numbers carry over).
 
 **Closes.** `docs/FOLLOWUPS.md` line 330 (2026-12-14 P13.U7): "the pretool hooks do not deny writes to paths reached through a locked symlink
 (the link closure); the stop hook, `pre-commit`, `pre-push` and CI report them as `locked_test_modified` with `via`. Left out of P13.U7 by owner
@@ -15,10 +17,12 @@ decision 2; denying closure writes in `hook-*-pretool` needs the closure read fr
 and owner decision 2 in `docs/drafts/phase13-debt/unit-u7.md`, which chose "(b) not in this unit" and so *deferred* the pretool denial to a later
 unit rather than rejecting it) and after the P13.U4 amendment freeze (`docs/drafts/phase13-debt/freeze-p13-u4-amendment.sh` pins the whole-file
 blob of `docs/specs/phase-13-debt.md`, so any later edit of that file — this unit's amendment included — must come after it). Independent of
-P13.U15 (disjoint files: this unit touches `scripts/lib/guard.py`, P13.U15 touches `scripts/lib/shell_guard.py` and `scripts/lib/triage.py`); the
-U15 and U16 freeze scripts amend different sections of `docs/specs/phase-13-debt.md` (P13.U9's and P13.U7's) by old-text-occurs-exactly-once
-replacements, so they can run in either order. Also independent of the P13.U12 shell-words freeze (that draft does not touch
-`_check_proposed_write` or the pretool handlers' write paths).
+P13.U15 (the two units touch different functions: this unit changes `guard._check_proposed_write` and the pretool handlers' closure plumbing,
+P13.U15 changes `shell_guard._symlink_own_path_denial` and `triage._resolve_targets` — both units list `scripts/lib/shell_guard.py`, but in
+different functions: this unit may only add one keyword to `_check_run_command`'s call shape, P13.U15 converts `_symlink_own_path_denial`'s
+`allowed_paths` arm, so either implementation order works); the U15 and U16 freeze scripts amend different sections of
+`docs/specs/phase-13-debt.md` (P13.U9's and P13.U7's) by old-text-occurs-exactly-once replacements, so they can run in either order. Also
+independent of the P13.U12 shell-words freeze (that draft does not touch `_check_proposed_write` or the pretool handlers' write paths).
 
 ## Problem (measured on `8f3a687`)
 
@@ -38,11 +42,17 @@ tests/test_locked.py`, then `guard --mode hook-zcode-pretool` as a subprocess):
 | `Bash rm suite/cases.py` | **allow** |
 | `Bash mv src/app.py suite/cases.py` (a rename into a closure path) | **allow** |
 | `Write tests/test_locked.py` (the link's own path) | **allow** — `_resolve_hook_target_rel` resolves through the link to `suite/cases.py`, so the direct `locked_test_paths` match never sees the link's own text (the stop hook still reports the link path after the fact: `_collect_working_changes` lists it unresolved) |
+| the locked link **retargeted in the working tree** (uncommitted `tests/test_locked.py -> ../suite/newpath.py`), then `Write suite/cases.py` (the path the link pointed to in `B`) | **allow** — the closure must come from `B`'s tree, not the working tree, or this retarget would shrink it |
+| the locked link **removed in the working tree** (uncommitted `rm tests/test_locked.py`), then `Write suite/cases.py` | **allow** — same: a working-tree removal must not shrink the closure |
+| a working-tree link to a path `B` does not have (`tests/test_locked.py -> ../suite/brandnew.py`, uncommitted), then `Write suite/brandnew.py` | **allow** — and it must stay allowed: the closure is `B`'s, so a link planted after `B` adds nothing |
 | `guard --mode cli` after editing `suite/cases.py` | `locked_test_modified`, `path: suite/cases.py`, `via: tests/test_locked.py` (the stop-hook side already works) |
 
 Every pretool mode has the same gap because they all route writes through `_check_proposed_write` (the write tools of `_handle_hook_pretool`
-guard.py:1577, `_handle_hook_zcode_pretool` guard.py:1712, `_handle_hook_opencode_pretool` guard.py:1930/1946; the patch and multiedit target
-checks; and every write target `_check_run_command` hands it from a shell tool — `rm`, `mv` and redirects included).
+guard.py:1515, `_handle_hook_zcode_pretool` guard.py:1658, `_handle_hook_opencode_pretool` guard.py:1877; the patch and multiedit target
+checks; and every write target `_check_run_command` hands it from a shell tool — `rm`, `mv` and redirects included). The mode list is exactly the
+`--mode` choices `guard.py:2099-2113`/`:2367-2383` define: `hook-pretool`, `hook-claude-pretool`, `hook-zcode-pretool`, `hook-opencode-pretool`,
+`hook-codex-pretool` (all `_handle_hook_zcode_pretool` or `_handle_hook_pretool`/`_handle_hook_opencode_pretool`) — there is **no**
+`hook-gemini-pretool` (Gemini has only a stop mode, `hook-gemini-stop`).
 
 ## Contract
 
@@ -51,32 +61,42 @@ The normative text is the staged spec section (`phase-13-pretool-closure-denial.
 1. **The denial.** A write, rename or removal whose target is in the link closure of the active scope is denied by every pretool mode and by the
    shell guard's write checks, exactly as a direct `locked_test_paths` match is denied today. The closure is `scope_rules.locked_link_closure`
    (P13.U7, unchanged) computed from the locked base `B` — the scope's `locked_tests_base_ref`, else its `base_ref`, resolved exactly as
-   `link_closure_violations` resolves it (guard.py:833-841: `resolve_audit_base`, a range keeps its antecedent, an unresolvable scope base falls
-   back to the caller's audit base, an unborn base has no tree and an empty closure) — and read from `B`'s tree only, never the working tree, so
-   the change under review cannot shrink it.
+   `link_closure_violations` resolves it (scope_rules.py:833-841: `resolve_audit_base`, a range keeps its antecedent, an unresolvable scope base
+   falls back to the caller's audit base, an unborn base has no tree and an empty closure) — and read from `B`'s tree only, never the working
+   tree, so the change under review cannot shrink it: a working-tree retarget or removal of the locked link leaves the closure as `B` recorded
+   it, and a working-tree link to a path `B` does not have adds nothing (both planted in the acceptance file).
 2. **Where it sits.** The check runs in `_check_proposed_write`, after the direct `locked_test_paths` match (guard.py:1333-1339) and before the
    `allowed_paths` check (guard.py:1352): a path that matches `locked_test_paths` directly keeps today's denial and reason byte for byte; a path
    reached only through the link gets the closure denial. Because every pretool write path routes through `_check_proposed_write`, one insertion
    covers the write tools, the patch and multiedit targets, and the shell targets (`rm`, `mv`, redirects) alike.
-3. **The reason.** *Recommended (owner decision 2):* the existing "Blocked modification to locked test path: '<rel>'" text and `Next:` hint,
-   extended to name the link: "Blocked modification to locked test path: '<rel>' (reached through the locked symlink '<link>')" — so the denial
-   reads exactly like the direct one plus the `via` information, and no new reason code or schema change is needed. The alternative — the stop
-   hook's message shape ("Locked characterization/repro test modified through the locked symlink '<link>': '<rel>'") — is listed in owner decision 2.
+3. **The reason.** The existing "Blocked modification to locked test path: '<rel>'" text and `Next:` hint, extended to name the link: "Blocked
+   modification to locked test path: '<rel>' (reached through the locked symlink '<link>')" — so the denial reads exactly like the direct one plus
+   the `via` information, and no new reason code or schema change is needed. The acceptance file asserts `"locked test path" in reason` and that
+   the reason names both the path and the link. The alternative — the stop hook's message shape ("Locked characterization/repro test modified
+   through the locked symlink '<link>': '<rel>'") — is listed in owner decision 2, not in the contract.
 4. **The cost bound.** At most one closure computation per hook call. The pretool handler computes the closure once (from `B`, with
    `scope.locked_test_paths`) and passes it down with the scope (one keyword on `_check_proposed_write`, threaded through `_check_run_command`
    exactly as `check_write` is today), or caches it for the call; a scope with no locked patterns skips the computation entirely (the same early
-   return `link_closure_violations` makes at scope_rules.py:833-835). No cache is written to disk (owner decision 3): the closure is computed per
+   return `link_closure_violations` makes at scope_rules.py:830-832). No cache is written to disk (owner decision 3): the closure is computed per
    invocation from `B`'s tree — one `git ls-tree -r -z B` plus one batched `git cat-file` per hook call, the same reads the stop hook already
    makes when it evaluates the same scope.
-5. **Unresolved locked links stay out.** A locked link whose chain cannot be resolved (dangling, outside the repository, a loop, more than 40
-   links, a submodule) contributes no closure paths and is never reported by the pretool path (P13.U7 owner decision 1, unchanged:
-   `UNRESOLVED_LINK_MODES` at scope_rules.py:768 lists no pretool mode). The stop hook and CI keep reporting `locked_test_link_unresolved` there.
+5. **Unresolved locked links stay out — the pretool path uses fully resolved chains only.** A locked link whose chain cannot be resolved
+   contributes no closure paths to the pretool denial: the pretool path uses only chains `_resolve_chain` walked to the end. This is a deliberate
+   reading of `locked_link_closure`'s partial results, because `_resolve_chain` (scope_rules.py:876) writes intermediate `closure[candidate] =
+   link` entries **before** returning an unresolved reason (`loop` and `submodule` at :924/:934, `too_many_links` at :937, and the ENOTDIR-style
+   `dangling` at :939 — a file met where a directory component was needed, with the file itself already in the closure). The stop hook and CI
+   consume those partial closures as `locked_link_closure` returns them (P13.U7's frozen behaviour, unchanged); the pretool path does not: a
+   write to a path that only a *failed* chain reached stays allowed, and the unresolved link keeps its `locked_test_link_unresolved` report
+   (P13.U7 owner decision 1, unchanged: `UNRESOLVED_LINK_MODES` at scope_rules.py:768 lists no pretool mode). The closure function itself is
+   unchanged — the pretool path filters to fully resolved chains (the `unresolved` map `locked_link_closure` returns names them), so no other
+   consumer sees a difference. The alternative — denying the partial-chain entries too, "denied, as the closure says" — is listed in owner
+   decision 5.
 6. **Byte-identical for repositories with no locked symlinks.** A scope with no `locked_test_paths`, or whose locked base holds no symlink
    matching them, computes an empty closure: every allow and every deny, with its exact reason text, is byte-identical. A scope whose locked
    patterns match only regular files keeps today's decisions too.
-7. **Line budget.** `scripts/lib/guard.py` is 2415 lines against the frozen cap of 2433 (pinned by
+7. **Line budget.** `scripts/lib/guard.py` is 2419 lines on the current main `2484c23` against the frozen cap of 2433 (pinned by
    `tests/acceptance/phase11/test_u2_globs_tests_fanin_ground.py:433` and `tests/acceptance/phase11/test_u4_host_conformance_and_pack.py:328`):
-   18 lines of headroom. The check itself is about six; the plumbing (computing the closure once per call and threading it) may not fit. If it
+   14 lines of headroom. The check itself is about six; the plumbing (computing the closure once per call and threading it) may not fit. If it
    does not, the plumbing moves to another module — `scripts/lib/scope_rules.py`, next to `locked_link_closure` (a `pretool_closure(root, scope,
    fallback_sha)` helper), or a new one — and `guard.py` only calls it. Stated in May touch so the implementing session cannot grow the file
    past the cap.
@@ -85,19 +105,20 @@ The normative text is the staged spec section (`phase-13-pretool-closure-denial.
 
 - **By construction:** every pretool decision for a repository with no locked symlink; every pretool decision for a scope with no locked
   patterns; the stop hook, `pre-commit`, `pre-push` and CI results (their closure reporting is already frozen and `_evaluate_guard` is not
-  touched); `locked_test_link_unresolved` reporting (never in the pretool path, before and after); the direct `locked_test_paths` denial and its
-  reason text; the `allowed_paths` and nontest-cap denials and their order.
-- **The only behaviour that changes** is the pretool decision for a write/rename/removal whose target is a closure path: today allowed (measured
-  above), after P13.U16 denied. That is the intended narrowing; the stop hook already reports the same edit after the fact, so no frozen
-  end-to-end result changes — only the timing of the denial.
+  touched; `locked_link_closure` itself is unchanged, so their partial-chain consumption is unchanged); `locked_test_link_unresolved` reporting
+  (never in the pretool path, before and after); the direct `locked_test_paths` denial and its reason text; the `allowed_paths` and nontest-cap
+  denials and their order.
+- **The only behaviour that changes** is the pretool decision for a write/rename/removal whose target is a closure path of a **fully resolved**
+  chain: today allowed (measured above), after P13.U16 denied. That is the intended narrowing; the stop hook already reports the same edit after
+  the fact, so no frozen end-to-end result changes — only the timing of the denial.
 - **Frozen acceptance files:** `tests/acceptance/phase13/test_u7_locked_symlink_target.py` drives CI (`guard --mode ci`) and the local `guard`,
   never a pretool mode, so no assertion changes. No other frozen acceptance file writes to a closure path through a pretool mode.
 - **Unit tests whose pinned behaviour changes:** none flips. `tests/unit/test_locked_link_closure.py:236`
   (`test_pretool_never_reports_locked_test_link_unresolved`) builds a *dangling* locked link and pretool-writes `src/app.py` (allowed, in scope)
-  and `suite/missing.py` (allowed: the dangling link contributes no closure paths), so both decisions are unchanged under the unresolved-links
-  rule; the test's assertion (`"locked_test_link_unresolved" not in ...`, decision in `allow|continue|deny`) still holds. The implementing session
-  adds the resolved-link denial case beside it. CLAUDE.md's rule ("existing tests may change only where the unit's contract changes the behavior
-  they pin") is met: no existing test pins an allowed pretool write to a *resolved* closure path.
+  and `suite/missing.py` (allowed: the dangling link contributes no closure paths under item 5's fully-resolved rule), so both decisions are
+  unchanged; the test's assertion (`"locked_test_link_unresolved" not in ...`, decision in `allow|continue|deny`) still holds. The implementing
+  session adds the resolved-link denial case beside it. CLAUDE.md's rule ("existing tests may change only where the unit's contract changes the
+  behavior they pin") is met: no existing test pins an allowed pretool write to a *resolved* closure path.
 - **Frozen spec sentences amended** (the freeze script applies them, each old text exactly once at `8f3a687`):
   1. `docs/specs/phase-13-debt.md` P13.U7, the "Not in this unit" item:
      "- **Not in this unit.** The pretool hooks do not deny writes to closure paths
@@ -110,24 +131,26 @@ The normative text is the staged spec section (`phase-13-pretool-closure-denial.
      this, it did not reject it; P13.U16 closes it: the pretool hooks and the
      shell guard's write checks deny a write, rename or removal whose target
      is in the closure read from the locked base per call, at most one closure
-     computation per hook call, with the unresolved links still out of the
-     pretool path.)"
+     computation per hook call, with the pretool path using fully resolved
+     chains only.)"
   No other frozen sentence changes: P13.U7's closure definition, its CI and local-guard reporting, its `scope lock-tests` rule and its
   compatibility clause stay as frozen; P13.U9's section is untouched (P13.U15 amends it, independently).
 
 ## May touch
 
-`scripts/lib/guard.py` (`_check_proposed_write` and the pretool handlers' closure plumbing; the file stays `<= 2433` lines, or the plumbing lives
-in another module and `guard.py` only calls it), `scripts/lib/scope_rules.py` (a `pretool_closure`-style helper next to `locked_link_closure`, if
-the plumbing moves; `locked_link_closure` and `link_closure_violations` themselves unchanged), `scripts/lib/shell_guard.py` (only receiving the
-precomputed closure, if at all: `_check_run_command` and the `WriteCheck` protocol may grow one keyword), `tests/unit/test_locked_link_closure.py`
+`scripts/lib/guard.py` (`_check_proposed_write` and the pretool handlers' closure plumbing; the file stays `<= 2433` lines against main
+`2484c23` where it is 2419, or the plumbing lives in another module and `guard.py` only calls it), `scripts/lib/scope_rules.py` (a
+`pretool_closure`-style helper next to `locked_link_closure`, if the plumbing moves, and the fully-resolved filter if it lives there;
+`locked_link_closure` and `link_closure_violations` themselves unchanged), `scripts/lib/shell_guard.py` (only receiving the
+precomputed closure, if at all: `_check_run_command` and the `WriteCheck` protocol may grow one keyword — P13.U15 changes
+`_symlink_own_path_denial` in the same file, a different function, so either implementation order works), `tests/unit/test_locked_link_closure.py`
 (new cases beside the pretool test at ~236), `docs/FOLLOWUPS.md` (resolve line 330), `docs/PROGRESS.md`. Not touched:
 `scope_rules.locked_link_closure`, `link_closure_violations`, `_evaluate_guard`, `scripts/lib/ci_guard.py`, the schemas,
 `docs/specs/phase-13-debt.md` (amended only by the freeze script).
 
 ## Acceptance
 
-`tests/acceptance/phase13/test_u16_pretool_closure_denial.py`, 9 items, all through the public `lcb.py` CLI as subprocesses on synthetic repos
+`tests/acceptance/phase13/test_u16_pretool_closure_denial.py`, 11 items, all through the public `lcb.py` CLI as subprocesses on synthetic repos
 built with `p13_helpers`, whose locked `tests/test_locked.py` is a committed symlink to `../suite/cases.py` (the P13.U7 fixture shape):
 
 | Test | Kind | Checks |
@@ -136,11 +159,16 @@ built with `p13_helpers`, whose locked `tests/test_locked.py` is a committed sym
 | `test_pretool_denies_an_edit_and_a_removal_of_a_closure_path` | RED | `Edit` and `Bash rm suite/cases.py`: both deny with the closure reason |
 | `test_pretool_denies_a_rename_into_a_closure_path` | RED | `Bash mv src/app.py suite/cases.py`: deny (the rename's destination is a closure path) |
 | `test_every_pretool_mode_denies_a_closure_write` | RED | the same write through `hook-pretool` and `hook-claude-pretool`: deny (the zcode mode is covered above) |
+| `test_the_closure_comes_from_the_base_not_the_working_tree_retarget` | RED | the locked link retargeted in the working tree (uncommitted) to `suite/newpath.py`, then `Write suite/cases.py` (the `B`-target): deny (today allow — a working-tree retarget must not shrink the closure) |
+| `test_the_closure_comes_from_the_base_not_the_working_tree_removal` | RED | the locked link removed in the working tree (uncommitted), then `Write suite/cases.py`: deny (today allow) |
+| `test_a_working_tree_link_to_a_new_path_does_not_deny` | control | a working-tree link (uncommitted) to `suite/brandnew.py`, a path `B` does not have, then `Write suite/brandnew.py`: allow (the closure is `B`'s; a link planted after `B` adds nothing) |
 | `test_a_write_to_a_regular_locked_file_keeps_today_s_denial` | control | a scope whose locked path is a regular file: `Write tests/test_locked.py` denies with today's direct-match reason (no link named) |
 | `test_an_unlocked_sibling_stays_writable` | control | `Write suite/helpers.py`: allow (no over-locking) |
 | `test_a_repo_with_no_locked_symlinks_keeps_byte_identical_decisions` | control | the same repo shape with the link a regular file and `--locked-tests tests/test_locked.py`: `Write suite/cases.py` allowed exactly as today (the closure is empty) |
-| `test_a_scope_with_no_locked_patterns_skips_the_closure` | control | triage without `--locked-tests`: `Write suite/cases.py` allowed (in `allowed_paths`), no closure computation |
 | `test_the_stop_hook_still_reports_the_closure_edit` | control | after a working-tree edit to `suite/cases.py`, `guard --mode cli` reports `locked_test_modified` with `via` (P13.U7 unchanged) |
+
+(The `no-locked-patterns` scope case of the first draft folded into the byte-identical control above — an empty closure and no computation are
+the same observable — keeping the file at 11 focused items.)
 
 ## Evidence (RED on `8f3a687`)
 
@@ -148,11 +176,12 @@ The draft file copied temporarily to `tests/acceptance/phase13/` in this working
 `TMPDIR=/var/tmp/lcb-glm-tmp/d2 HOME=/var/tmp/lcb-glm-tmp/d2 .venv/bin/python3 -m pytest -q -p no:cacheprovider
 tests/acceptance/phase13/test_u16_pretool_closure_denial.py` (CPython 3.14):
 
-- **`4 failed, 5 passed in 5.88s`.** The 4 failures are exactly the planted items above; every one fails on its first assertion with
-  `AssertionError: assert 'allow' == 'deny'` — today's pretool hooks allow the closure write (the plain `hook-pretool` mode's failure reads
-  `AssertionError: ('hook-pretool', '') assert 'allow' == 'deny'`: its allow payload is `{"decision": "allow"}`). The 5 passes are the
-  controls (the regular locked file's direct denial, the unlocked sibling, the no-symlink repo, the no-locked-patterns scope, the stop-hook
-  `via` report).
+- **`6 failed, 5 passed in 62.98s`.** The 6 failures are exactly the planted items above; every one fails on its first assertion with
+  `AssertionError: assert 'allow' == 'deny'` (or the tuple form `('hook-pretool', '') assert 'allow' == 'deny'` for the legacy mode, whose allow
+  payload is `{"decision": "allow"}`) — today's pretool hooks allow the closure write, including the two working-tree-manipulation cases: the
+  retargeted link and the removed link both leave `Write suite/cases.py` allowed today, which is exactly the hole the `B`-tree rule closes. The
+  5 passes are the controls (the working-tree link to a new path, the regular locked file's direct denial, the unlocked sibling, the
+  no-symlink repo, the stop-hook `via` report).
 - The same run under `--junitxml` confirms no error and no other failure kind.
 - Python 3.11 was not run for this draft (the changes are stdlib git reads; the owner's freeze gate runs the suite on both).
 
@@ -160,8 +189,9 @@ tests/acceptance/phase13/test_u16_pretool_closure_denial.py` (CPython 3.14):
 
 - **The denial is still per-tool-call.** A write the guard cannot see (a tool whose target extraction misses it, a script the shell guard cannot
   parse) still reaches the stop hook, which reports it after the fact — P13.U7's reporting stays the backstop.
-- **An unresolved locked link contributes no closure paths** (P13.U7 owner decision 1): a dangling or looping locked link's target is not denied
-  by the pretool path; the stop hook and CI report `locked_test_link_unresolved` there.
+- **An unresolved locked link contributes no closure paths to the pretool denial** (item 5): a dangling or looping locked link's target is not
+  denied by the pretool path, even where `locked_link_closure`'s partial chain names intermediate paths; the stop hook and CI report
+  `locked_test_link_unresolved` there and keep consuming the partial closure as P13.U7 froze.
 - **A write to the locked link's own path still resolves through the link** (`_resolve_hook_target_rel` → `realpath_in_repo`), so the direct
   `locked_test_paths` match never sees the link's own text in the pretool path; after P13.U16 such a write is denied by the closure check (the
   link's target is a closure path), but a *removal* of the link (`rm tests/test_locked.py`) names a path whose resolution is the target — the
@@ -181,13 +211,20 @@ tests/acceptance/phase13/test_u16_pretool_closure_denial.py` (CPython 3.14):
    five handlers and misses the shell path.
 2. **The reason text.** *Recommended: the existing direct-match text extended with the link*: "Blocked modification to locked test path: '<rel>'
    (reached through the locked symlink '<link>')" with the existing `Next:` hint — parallel to how the stop hook's violation adds `via` to the
-   same code, and no new reason code or schema change. Alternatives: the stop hook's message shape verbatim, or a new reason code
-   (`locked_test_closure_write`), which would need a schema change and a new denial family for one text difference.
+   same code, and no new reason code or schema change. Alternatives: the stop hook's message shape verbatim ("Locked characterization/repro test
+   modified through the locked symlink '<link>': '<rel>'"), or a new reason code (`locked_test_closure_write`), which would need a schema change
+   and a new denial family for one text difference.
 3. **The cache.** *Recommended: no disk cache — compute per invocation from `B`'s tree*, bounded at one `git ls-tree` plus one batched
    `git cat-file` per hook call (the same reads the stop hook already makes). The alternative — a cache keyed by `B`'s sha under the gitignored
    state dir (`.lcb/`) — saves the two git reads per call but adds a writable cache inside the repository the agent could plant or race, and a
    stale entry after a base move would have to be invalidated by exactly the sha key that makes it redundant.
 4. **The `guard.py` budget.** *Recommended: keep the file `<= 2433` lines, moving the plumbing to `scope_rules.py` (or a new module) if it does
-   not fit in the 18 lines of headroom* — the cap is pinned by two frozen acceptance assertions and the P13.U4 amendment discussion already
-   treats it as shared. The alternative — raising the cap — is a spec change touching two frozen acceptance files and is not worth it for one
-   helper.
+   not fit in the 14 lines of headroom against main `2484c23` (2419 lines)* — the cap is pinned by two frozen acceptance assertions and the
+   P13.U4 amendment discussion already treats it as shared. The alternative — raising the cap — is a spec change touching two frozen acceptance
+   files and is not worth it for one helper.
+5. **Partial chains from unresolved links.** *Recommended: the pretool path uses only fully resolved chains* (item 5): a write to a path only a
+   failed chain (loop, submodule, `too_many_links`, ENOTDIR `dangling`) reached stays allowed, and the unresolved link keeps its
+   `locked_test_link_unresolved` report — the conservative reading, and it keeps `locked_link_closure` untouched for the stop hook and CI. The
+   alternative — denying the partial-chain entries too, "denied, as the closure says" — would need either a change to `locked_link_closure`
+   (splitting the partial entries out of `closure` for every consumer) or a pretool-only filter that denies them, and it narrows writes on the
+   strength of a chain the resolver could not finish; the owner may prefer it for strictness.
