@@ -1411,6 +1411,20 @@ def _symlink_own_path_denial(
     return None
 
 
+def _is_literal_existing_path(root: Path, seg_cwd: Path, word: str) -> bool:
+    """True when `word`, metacharacters and all, names an existing path: a shell that found no glob
+    match passes the word to `find` verbatim, and `find` treats it as a literal path (Next.js
+    bracket directories like `app/users/[id]`), so the start point must be checked as that path.
+    A word naming nothing is left to the caller's skip: nothing exists to delete."""
+    candidate = Path(word.strip().strip("\"'"))
+    if not candidate.is_absolute():
+        candidate = seg_cwd / candidate
+    try:
+        return candidate.exists() or candidate.is_symlink()
+    except OSError:
+        return False
+
+
 def _find_start_point_write_denial(
     root: Path,
     seg_cwd: Path,
@@ -1450,8 +1464,12 @@ def _find_start_point_write_denial(
                 "run it on fewer, literal paths below the repository root.",
             )
         for word in expanded:
-            if any(ch in word for ch in "*?["):
-                continue  # a pattern that matched nothing deletes nothing, as for a glob write target
+            if any(ch in word for ch in "*?[") and not _is_literal_existing_path(root, seg_cwd, word):
+                # a pattern that matched nothing deletes nothing, as for a glob write target; a word
+                # that still holds a metacharacter but names an existing path is the literal path a
+                # shell passes when the glob matches nothing (bash hands `find` the word verbatim),
+                # so it is checked as that path, exactly like a start point without metacharacters
+                continue
             rel, err = _resolve_hook_target_rel(root, seg_cwd, word)
             if err is not None or rel is None:
                 # outside the root (or a special device): the start point itself goes through the
