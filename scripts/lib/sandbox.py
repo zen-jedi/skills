@@ -632,7 +632,9 @@ def _ensure_lcb_dir(root: Path) -> None:
     and if something appears between the check and the mkdir it is checked again the same way. The new
     directory is created under umask 022 and set to 0755 through an `O_NOFOLLOW` descriptor, only when that
     descriptor is the directory the mkdir made (same device and inode, owned by us); a directory that cannot
-    be made 0755 is refused.
+    be made 0755 is refused. On a file system whose new directories are not owned by the effective uid
+    (root-squash NFS, vfat), where the chmod is skipped, the directory lcb just made is mode-checked the
+    same way (same dev/ino, anything else is never touched): 0755 passes, any other mode is refused.
     """
     lcb_dir = root / ".lcb"
     for _ in range(2):
@@ -647,8 +649,21 @@ def _ensure_lcb_dir(root: Path) -> None:
                 made = os.lstat(lcb_dir)
             except FileNotFoundError:
                 continue  # removed right after the mkdir: check again
-            if not stat.S_ISDIR(made.st_mode) or made.st_uid != os.geteuid():
+            if not stat.S_ISDIR(made.st_mode):
                 continue  # replaced right after the mkdir: the lstat check decides, nothing is chmod-ed
+            if made.st_uid != os.geteuid():
+                # A file system whose new directories are not owned by the effective uid (root-squash
+                # NFS, vfat) skips the chmod below, so the directory lcb just made must not be accepted
+                # unchecked: when it is still the same one (same dev/ino), its mode decides.
+                try:
+                    now = os.lstat(lcb_dir)
+                except FileNotFoundError:
+                    continue
+                if (now.st_dev, now.st_ino) != (made.st_dev, made.st_ino):
+                    continue  # replaced: never chmod or refuse someone else's directory
+                if stat.S_IMODE(now.st_mode) != 0o755:
+                    raise _refuse_lcb_mode(root, lcb_dir, stat.S_IMODE(now.st_mode), made) from None
+                return  # lcb's own directory, already 0755: nothing to chmod
             try:
                 fd = os.open(lcb_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             except OSError:

@@ -1017,14 +1017,13 @@ def _venv_skippable(root: Path, rel: str) -> bool:
     return listed.returncode == 0 and listed.stdout == ""
 
 
-def unstorable_in_tree(root: Path) -> list[str]:
-    """Every unstorable path in the work tree that git does not ignore, sorted, including FIFOs and sockets git
-    never lists. `.git`, `.lcb/` and virtualenvs (`pyvenv.cfg`) are skipped, as `_sourceless_bytecode` does.
-
-    A directory `os.walk` cannot read (mode 000) is not skipped silently: it goes into the findings, so the
-    refusal fails closed unless git ignores it (the same `check-ignore` pass as every other finding); the
-    tree hash itself still has that gap for regular files there. The directory is reported, not the paths
-    inside it (they cannot be listed); `is_unstorable` never sees it, so the walk's own finding is used."""
+def _walk_work_tree(root: Path, *, unstorable_files: bool) -> list[str]:
+    """The one work-tree walk behind `unstorable_in_tree` and the tree hash's unreadable-directory refusal:
+    `os.walk` skipping `.git`, the root `.lcb/` and virtualenvs (`pyvenv.cfg`), as `_sourceless_bytecode`
+    does. Returns every finding before the ignore pass: with `unstorable_files` also each unstorable file
+    (FIFOs and sockets git never lists), and always a directory the walk cannot read (mode 000) — it is
+    reported, not the paths inside it (they cannot be listed); `is_unstorable` never sees it, so the walk's
+    own finding is used. Callers drop what `git check-ignore` reports as ignored (`_ignored`)."""
     found: list[str] = []
 
     def unreadable(err: OSError) -> None:
@@ -1041,14 +1040,41 @@ def unstorable_in_tree(root: Path) -> list[str]:
             and not (os.path.isfile(Path(dirpath, d, "pyvenv.cfg"))  # os.path swallows OSError (EACCES on 3.11/3.12 pathlib)
                      and _venv_skippable(root, Path(dirpath, d).relative_to(root).as_posix()))
         ]
-        for name in filenames:
-            rel = Path(dirpath, name).relative_to(root).as_posix()
-            if is_unstorable(root, rel):
-                found.append(rel)
+        if unstorable_files:
+            for name in filenames:
+                rel = Path(dirpath, name).relative_to(root).as_posix()
+                if is_unstorable(root, rel):
+                    found.append(rel)
+    return found
+
+
+def _not_ignored(root: Path, found: list[str]) -> list[str]:
+    """The findings git does not ignore, sorted; an empty list needs no git call at all."""
     if not found:
         return []
     ignored = _ignored(root, found)
     return sorted(rel for rel in found if rel not in ignored)
+
+
+def unstorable_in_tree(root: Path) -> list[str]:
+    """Every unstorable path in the work tree that git does not ignore, sorted, including FIFOs and sockets git
+    never lists (`.git`, `.lcb/` and virtualenvs are skipped, as `_sourceless_bytecode` does).
+
+    A directory `os.walk` cannot read (mode 000) is not skipped silently: it goes into the findings, so the
+    refusal fails closed unless git ignores it (the same `check-ignore` pass as every other finding); the
+    tree hash closes the same gap (`_unreadable_dirs`)."""
+    return _not_ignored(root, _walk_work_tree(root, unstorable_files=True))
+
+
+def _unreadable_dirs(root: Path) -> list[str]:
+    """Every directory in the work tree that lcb cannot read and git does not ignore, sorted (debt-w17).
+
+    Git only warns when it cannot open a directory, so `compute_tree_hash`'s untracked list never names
+    anything inside one and the hash would bind an empty tree there. This closes that gap through the same
+    walk as `unstorable_in_tree` (without its per-file check, so the hash pays no `lstat` per file): the
+    directory itself is refused (its contents cannot be listed), unless git ignores it.
+    """
+    return _not_ignored(root, _walk_work_tree(root, unstorable_files=False))
 
 
 def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
@@ -1060,7 +1086,9 @@ def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
     files (excluding ``.lcb`` when ``exclude_lcb=True``, and untracked files inside tool cache
     directories, see ``is_tool_cache_file``), and runs ``git write-tree``. An untracked sandbox placeholder
     is left out; any other untracked path git lists but cannot store refuses the hash (exit 3
-    ``unstorable_path``, ``unstorable_error``).
+    ``unstorable_path``, ``unstorable_error``). A work-tree directory lcb cannot read (mode 000) is
+    refused the same way (``_unreadable_dirs``): git only warns about it, so without this the hash would
+    bind an empty tree for what is inside it.
     """
     root = repo_root(repo)
     real_index = resolve_git_index(root)
@@ -1089,6 +1117,11 @@ def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
         unstorable = [rel for rel in untracked if is_unstorable(root, rel)]
         if unstorable:
             raise unstorable_error(unstorable)
+        # Git only warns when it cannot open a directory, so `ls-files` never lists what is inside one:
+        # refuse the directory itself, or the hash would bind an empty tree there.
+        unreadable = _unreadable_dirs(root)
+        if unreadable:
+            raise unstorable_error(unreadable, root)
         is_placeholder = untracked_placeholder_test(root)
         placeholders = [rel for rel in untracked if is_placeholder(rel)]
         if placeholders:  # never handed to `git add`, which fails on them ("can only add regular files")
