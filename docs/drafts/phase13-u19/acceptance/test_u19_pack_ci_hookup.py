@@ -160,12 +160,12 @@ def test_a_repository_without_the_directories_stages_nothing(tmp_path: Path) -> 
     assert not any("git-hooks" in p.as_posix() for p in out.rglob("*"))
 
 
-def test_this_repository_s_own_strict_validate_stays_green() -> None:
+def test_this_repository_s_own_strict_validate_stays_green(tmp_path: Path) -> None:
     """The exact-list rule keeps the check off the bullet's other backticked names (`python3`,
     `3.11+`, `git`, `sh`, `schemas/`, `skills/lcb-*/SKILL.md`): the real repository's own strict
     validate — the same command the freeze gate and CI run — stays green with no
     `tier0_hookup_missing` error."""
-    rc, out = lcb(ROOT, "validate", "--strict", "--require-skills", "--builtin-collisions")
+    rc, out = lcb(ROOT, "validate", "--strict", "--require-skills", "--builtin-collisions", home=tmp_path / "home")
     assert rc == 0, out
     assert not any(e["code"] == "tier0_hookup_missing" for e in out["errors"]), out
 

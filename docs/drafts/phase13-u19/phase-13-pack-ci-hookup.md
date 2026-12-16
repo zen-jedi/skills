@@ -20,8 +20,8 @@ and this file differ, this file decides, and the implementing session never edit
 отказа», item 1): the packed `bare.zip` carries the sensors but not the authors' workflow —
 the reviewer, the progress registry, the per-unit specifications and the CI workflow are not
 in the archive. This unit closes the CI-workflow half of that row for every host target; the
-reviewer and the progress registry stay out (owner decision 2). No `docs/FOLLOWUPS.md` line
-is recorded by the drafts' own `docs/FOLLOWUPS.md` line (2026-12-16); the freeze appends nothing there.
+reviewer and the progress registry stay out (owner decision 2). The drafts' own 2026-12-16
+`docs/FOLLOWUPS.md` line records the gap; the freeze appends nothing there.
 
 **Contract.**
 

@@ -13,8 +13,8 @@ Repository line references are to `f305711` (origin/main, the merge of PR #79).
 Этот reviewer, реестр прогресса, проектные спецификации и workflow CI в архив не входят." — the CI-workflow half.
 A team that installs LCB into its own repository gets the sensors but not the CI hookup the authors used; this unit
 puts the POSIX git hooks and the GitHub Actions workflow into every bundle. The reviewer, the progress registry and
-the per-unit specifications stay out (owner decision 2). No `docs/FOLLOWUPS.md` line exists for this gap yet; the
-freeze script appends one.
+the per-unit specifications stay out (owner decision 2). The drafts' own 2026-12-16 `docs/FOLLOWUPS.md` line records the
+gap; the freeze appends nothing there.
 
 **Dependencies.** None for the staging (the unit touches `_collect_pack_entries`, which no frozen unit owns
 exclusively; P11.U4 froze the `probed`/`unverified` split, not the entry set). The unit does **not** depend on the
@@ -117,8 +117,7 @@ The normative text is the staged spec section (`phase-13-pack-ci-hookup.md`, P13
 `scripts/lib/pack.py` (`_collect_pack_entries` staging and the strict `validate` check; the file stays `< 1957`
 lines), `scripts/lib/pack_validate.py` (the strict check, if it moves there), `tests/unit/test_adapter_parity.py`
 and `tests/unit/test_validate_pack.py` (new assertions and the four-path addition to any file-set pin),
-`SUPPORT.md` (the `bare.zip` file-count note only), `README.md` (no change expected), `docs/FOLLOWUPS.md` (the
-freeze appends the unit's line), `docs/PROGRESS.md`. Not touched: `adapters/git-hooks/*` and
+`SUPPORT.md` (the `bare.zip` file-count note only), `README.md` (no change expected), `docs/PROGRESS.md`. Not touched: `adapters/git-hooks/*` and
 `adapters/github-actions/lcb-guard.yml` (shipped byte-identical — their content is parked P13.U4 territory, owner
 decision 3), `adapters/README.md`, `schemas/pack_manifest.schema.json`, `scripts/lcb.py`, `.claude/`, `CLAUDE.md`,
 `docs/specs/*` (the freeze script only adds the new file).
