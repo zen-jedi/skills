@@ -292,3 +292,35 @@ def test_large_script_is_checked_quickly(tmp_path: Path) -> None:
     elapsed = time.monotonic() - start
     assert decision == "allow", reason
     assert elapsed < 3.0, f"took {elapsed:.2f}s"
+
+
+# A descriptor duplication/close or a /dev/null redirect writes no file, so it does not make a
+# read-only script "writing" (main allows these); a write hidden next to one still counts.
+FD_DUP_ALLOW = [
+    "bash -c 'grep foo \"$1\" 2>&1' x migrations/001.sql",
+    "bash -c 'cat \"$1\" >&2' x migrations/001.sql",
+    "bash -c 'grep x \"$1\" 2>/dev/null' x migrations/001.sql",
+    "bash -c 'cat \"$1\" 2>&-' x migrations/001.sql",
+    "bash -c 'grep -q x \"$1\" >/dev/null 2>&1' x migrations/001.sql",
+    "bash -c 'cat \"$1\" &>/dev/null' x migrations/001.sql",
+]
+FD_DUP_DENY = [
+    "bash -c 'cat x 2>&1 >\"$1\"' x migrations/001.sql",
+    "bash -c 'cat \"$1\" >&2; echo x>\"$1\"' x migrations/001.sql",
+    "bash -c 'echo x >/dev/null>\"$1\"' x migrations/001.sql",
+    "bash -c 'cat src/a.py >&\"$1\"' x migrations/001.sql",
+]
+
+
+def test_descriptor_duplication_is_not_a_write(tmp_path: Path) -> None:
+    for i, command in enumerate(FD_DUP_ALLOW):
+        for scoped in (False, True):
+            decision, reason = _bash(_repo(tmp_path / f"fd{i}-{int(scoped)}"), command, scoped=scoped)
+            assert decision == "allow", (command, scoped, reason)
+
+
+def test_write_next_to_descriptor_duplication_is_denied(tmp_path: Path) -> None:
+    for i, command in enumerate(FD_DUP_DENY):
+        for scoped in (False, True):
+            decision, reason = _bash(_repo(tmp_path / f"fdw{i}-{int(scoped)}"), command, scoped=scoped)
+            assert decision == "deny", (command, scoped, reason)

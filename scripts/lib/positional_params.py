@@ -19,6 +19,7 @@ byte-for-byte; the check is deny-only, so no main denial is ever removed.
 
 from __future__ import annotations
 
+import re
 import shlex
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -41,6 +42,15 @@ _XARGS_GNU_VALUE_OPTS = frozenset({
 # Redirect spellings (main's `_REDIRECT_RE` covers `>`/`>>`/`>|`/`&>`/`N>`; the bare forms are
 # re-checked here so a script whose only redirect is inside a word (`echo x>"$1"`) still counts).
 _REDIRECT_CHARS = (">",)
+
+# Redirects that write no file: a descriptor duplicated or closed (`2>&1`, `>&2`, `1>&2-`, `2>&-`,
+# `<&3`) and a redirect to /dev/null (`>/dev/null`, `2>>/dev/null`, `&>/dev/null`, `>|/dev/null`).
+# The target must end the word, so `>&2x`, `>&"$1"` and `>/dev/null"$1"` stay writing. Removing
+# one of these can only remove its own `>`, never another redirect, so the check stays fail-closed.
+_HARMLESS_REDIRECT_RE = re.compile(
+    r"(?:\d+|&)?(?:>>?|>\|)\s*/dev/null(?=$|[\s;&|)])"
+    r"|\d*[<>]&(?:\d+-?|-)(?=$|[\s;&|)])"
+)
 
 
 def quote_aware_segments(line: str) -> list[str]:
@@ -94,11 +104,12 @@ def _dynamic(word: str) -> bool:
 
 
 def _script_is_writing(script: str) -> bool:
-    """(b): a writing script is NOT main's read-only script, or one with a redirect anywhere.
+    """(b): a writing script is NOT main's read-only script, or one with a redirect anywhere
+    other than a descriptor duplication/close or /dev/null (`_HARMLESS_REDIRECT_RE`).
     An unknown command counts as writing, exactly as in main's read-only classification."""
     from .shell_guard import _command_is_read_only  # local: shell_guard imports this module
 
-    if any(ch in script for ch in _REDIRECT_CHARS):
+    if any(ch in _HARMLESS_REDIRECT_RE.sub(" ", script) for ch in _REDIRECT_CHARS):
         return True
     return not _command_is_read_only(script)
 
