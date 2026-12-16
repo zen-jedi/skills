@@ -115,15 +115,15 @@ def test_prove_test_git_calls_go_through_run_git(tmp_path: Path, monkeypatch: py
 # `recheck_git_dirs` has no git dir to recheck and the crash path cannot be reached by a repeated stop.
 # It does not hold: `_handle_guard` runs `require_safe_git_config` before the handler, whose one
 # `git config` call goes through `run_git` and registers the git dir in `_CHECKED_GIT_DIRS`, so the
-# recheck after the handler has a dir to recheck. These tests pin that finding (no code changed for it).
+# recheck after the handler has a dir to recheck. These tests pin that finding (debt-w12 then wired the
+# payload through, so the crash path releases too).
 RELEASE_MODES = [
-    ("hook-stop", {"continuationActive": True}, "continue"),
-    ("hook-zcode-stop", {"stop_hook_active": True}, "block"),
-    ("hook-codex-stop", {"stopHookActive": True}, "block"),
-    ("hook-opencode-stop", {"stop_hook_active": True}, "block"),
+    ("hook-stop", {"continuationActive": True}),
+    ("hook-zcode-stop", {"stop_hook_active": True}),
+    ("hook-codex-stop", {"stopHookActive": True}),
+    ("hook-opencode-stop", {"stop_hook_active": True}),
 ]
-# What each mode's own handler answers a repeated stop (the release answer `_run_rechecked`'s crash path
-# does not give).
+# What each mode's own handler answers a repeated stop.
 RELEASE_ANSWER = {
     "hook-stop": {"decision": "allow"},
     "hook-zcode-stop": {},
@@ -132,14 +132,17 @@ RELEASE_ANSWER = {
 }
 
 
-@pytest.mark.parametrize("mode,flag,decision", RELEASE_MODES)
+@pytest.mark.parametrize("mode,flag", RELEASE_MODES)
 def test_a_repeated_stop_reaches_the_rechecked_crash_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str,
-    flag: dict[str, Any], decision: str
+    flag: dict[str, Any]
 ) -> None:
-    """A `commondir` planted while the handler answers makes the recheck refuse, and the repeated stop
-    gets `_hook_failure`'s failure answer, not the handler's release answer (the debt-w10 gap, pinned).
-    The first answer the handler emitted is captured, so a handler that raised could not pass this test."""
+    """A `commondir` planted while the handler answers makes the recheck refuse, and since debt-w12 the
+    repeated stop gets the handler's release answer on this path too: `_run_rechecked` passes the raw
+    payload to `_hook_failure`, so `_hook_failure_release` releases it exactly as the mode's own
+    handler does (the debt-w10/debt-w11 gap, closed; the contract change is named in debt-w12's
+    commit). The first answer the handler emitted is captured, so a handler that raised could not
+    pass this test."""
     repo = _repo(tmp_path)
     payload = {"cwd": str(repo), **flag}
     planted = repo / ".git" / "commondir"
@@ -153,24 +156,38 @@ def test_a_repeated_stop_reaches_the_rechecked_crash_path(
 
     monkeypatch.setattr(guard, "json_emit", emit)
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    # The recheck is observed, so the test cannot pass vacuously: the ZCode/Codex release answer is
+    # `{}`, the same object the handler itself printed, so only the recorded recheck failure proves
+    # the printed answer is the crash path's, not the handler's held one.
+    recheck_events: list[str] = []
+    real_recheck = lcb.recheck_git_dirs
+
+    def recheck() -> None:
+        recheck_events.append("called")
+        try:
+            real_recheck()
+        except BaseException as exc:  # noqa: BLE001 - recorded, then re-raised unchanged
+            recheck_events.append(type(exc).__name__)
+            raise
+
+    monkeypatch.setattr(lcb, "recheck_git_dirs", recheck)
     git_ops.forget_git_dirs()
     rc = lcb.main(["--repo", str(repo), "guard", "--mode", mode])
     out = capsys.readouterr().out.splitlines()
     assert held and held[0] == RELEASE_ANSWER[mode], held  # the handler did answer, with its release answer
+    assert recheck_events == ["called", "LcbError"], recheck_events  # the planted commdir made it fail
     assert rc == 0 and len(out) == 1, out  # the handler's held answer is dropped, only the refusal prints
-    answer = json.loads(out[0])
-    assert answer["decision"] == decision, out  # the failure answer, not the handler's release answer
-    assert "unexpected_commondir" in answer["reason"], out
+    assert json.loads(out[0]) == RELEASE_ANSWER[mode], out  # debt-w12: released on this path too
 
 
-@pytest.mark.parametrize("mode,flag,decision", RELEASE_MODES)
+@pytest.mark.parametrize("mode,flag", RELEASE_MODES)
 def test_a_repeated_stop_runs_one_git_call_before_its_handler_answers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str,
-    flag: dict[str, Any], decision: str
+    flag: dict[str, Any]
 ) -> None:
     """The pre-handler config check is a git call: with every git call failing, the repeated stop is
     answered by `_hook_failure`, which since debt-w10 gives the handler's own release answer on this
-    (`_handle_guard`) path; only `_run_rechecked`'s path above still gives the failure answer."""
+    (`_handle_guard`) path, as `_run_rechecked`'s path above does since debt-w12."""
     repo = _repo(tmp_path)
     payload = {"cwd": str(repo), **flag}
     calls: list[Any] = []
@@ -190,3 +207,60 @@ def test_a_repeated_stop_runs_one_git_call_before_its_handler_answers(
     assert calls, "no git call ran before the handler answered"
     assert rc == 0 and len(out) == 1, out
     assert json.loads(out[0]) == RELEASE_ANSWER[mode], out  # debt-w10: released on `_handle_guard`'s path
+
+
+# debt-w12: the release on `_run_rechecked`'s crash path is the stop modes' own. `hook-claude-stop`
+# never releases (its handler keeps blocking a repeated stop), so a repeated stop there still gets
+# the failure answer on this path; a pretool mode is not a stop mode and always keeps the denial.
+def test_a_repeated_claude_stop_keeps_the_failure_answer_on_the_rechecked_crash_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _repo(tmp_path)
+    payload = {"cwd": str(repo), "stop_hook_active": True}
+    planted = repo / ".git" / "commondir"
+    real = guard.json_emit
+    held: list[Any] = []
+
+    def emit(answer: Any, *args: Any, **kwargs: Any) -> None:
+        planted.write_text("/elsewhere.git\n", encoding="utf-8")
+        held.append(answer)
+        real(answer, *args, **kwargs)
+
+    monkeypatch.setattr(guard, "json_emit", emit)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    git_ops.forget_git_dirs()
+    rc = lcb.main(["--repo", str(repo), "guard", "--mode", "hook-claude-stop"])
+    out = capsys.readouterr().out.splitlines()
+    assert held, "the handler did not answer before the recheck"
+    assert rc == 0 and len(out) == 1, out
+    answer = json.loads(out[0])
+    assert answer.get("decision") == "block", out  # the failure answer: hook-claude-stop never releases
+    assert "unexpected_commondir" in answer.get("reason", ""), out
+
+
+def test_a_pretool_mode_keeps_the_denial_on_the_rechecked_crash_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _repo(tmp_path)
+    payload = {"cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": "ls"}}
+    planted = repo / ".git" / "commondir"
+    real = guard.json_emit
+    held: list[Any] = []
+
+    def emit(answer: Any, *args: Any, **kwargs: Any) -> None:
+        planted.write_text("/elsewhere.git\n", encoding="utf-8")
+        held.append(answer)
+        real(answer, *args, **kwargs)
+
+    monkeypatch.setattr(guard, "json_emit", emit)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    git_ops.forget_git_dirs()
+    rc = lcb.main(["--repo", str(repo), "guard", "--mode", "hook-zcode-pretool"])
+    out = capsys.readouterr().out.splitlines()
+    assert held, "the handler did not answer before the recheck"
+    assert rc == 0 and len(out) == 1, out
+    answer = json.loads(out[0])
+    assert answer.get("hookSpecificOutput", {}).get("permissionDecision") == "deny", out
+    assert "unexpected_commondir" in answer.get("hookSpecificOutput", {}).get(
+        "permissionDecisionReason", ""
+    ), out
