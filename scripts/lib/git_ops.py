@@ -890,7 +890,7 @@ def _readable_hint() -> str:
     return "make it readable or remove it, then run the lcb command again"
 
 
-def unstorable_error(paths: Sequence[str], root: Path | None = None) -> LcbError:
+def unstorable_error(paths: Sequence[str], root: Path | None = None, *, unreadable_dirs: bool = False) -> LcbError:
     """Exit 3 `unstorable_path`: git cannot store these paths, so no tree hash binds what the tests read.
 
     Classification runs on the raw relative path (a non-UTF-8 name reaches git as a surrogate-escaped str,
@@ -900,13 +900,15 @@ def unstorable_error(paths: Sequence[str], root: Path | None = None) -> LcbError
     even `lstat` (EACCES on a readable-but-not-searchable parent) — gets its own truth and its own next
     step (make it readable or remove it); every other path (a FIFO, a socket) keeps the special-file text.
     `root` is None for callers whose paths git listed (it never lists what it cannot read), so no path
-    there is an unreadable directory."""
+    there is an unreadable directory. With `unreadable_dirs` every path is one git itself reported it could not
+    open, so each gets the unreadable-directory text without a second look at the disk (by then it may be
+    readable again, or carry a name `run_git` decoded with replacement characters)."""
     raw = sorted(set(paths))
     paths = sorted({_display_path(rel) for rel in raw})  # a non-UTF-8 name must not break the JSON output
     shown = ", ".join(paths[:5]) + (f" and {len(paths) - 5} more" if len(paths) > 5 else "")
-    dirs = {rel for rel in raw if root is not None and is_unreadable_dir(root, rel)}
-    target_links = {rel for rel in raw if root is not None and is_unreadable_target_link(root, rel)}
-    uninspectable = {rel for rel in raw if root is not None and is_uninspectable_path(root, rel)}
+    dirs = set(raw) if unreadable_dirs else {rel for rel in raw if root is not None and is_unreadable_dir(root, rel)}
+    target_links = {rel for rel in raw if root is not None and rel not in dirs and is_unreadable_target_link(root, rel)}
+    uninspectable = {rel for rel in raw if root is not None and rel not in dirs and is_uninspectable_path(root, rel)}
     unreadable = dirs | target_links | uninspectable
     files = [rel for rel in raw if rel not in unreadable]
     file_hint = (
@@ -1017,14 +1019,13 @@ def _venv_skippable(root: Path, rel: str) -> bool:
     return listed.returncode == 0 and listed.stdout == ""
 
 
-def unstorable_in_tree(root: Path) -> list[str]:
-    """Every unstorable path in the work tree that git does not ignore, sorted, including FIFOs and sockets git
-    never lists. `.git`, `.lcb/` and virtualenvs (`pyvenv.cfg`) are skipped, as `_sourceless_bytecode` does.
-
-    A directory `os.walk` cannot read (mode 000) is not skipped silently: it goes into the findings, so the
-    refusal fails closed unless git ignores it (the same `check-ignore` pass as every other finding); the
-    tree hash itself still has that gap for regular files there. The directory is reported, not the paths
-    inside it (they cannot be listed); `is_unstorable` never sees it, so the walk's own finding is used."""
+def _walk_work_tree(root: Path, *, unstorable_files: bool) -> list[str]:
+    """The one work-tree walk behind `unstorable_in_tree`: `os.walk` skipping `.git`, the root `.lcb/` and
+    virtualenvs (`pyvenv.cfg`), as `_sourceless_bytecode` does. Returns every finding before the ignore
+    pass: with `unstorable_files` also each unstorable file (FIFOs and sockets git never lists), and always
+    a directory the walk cannot read (mode 000) — it is reported, not the paths inside it (they cannot be
+    listed); `is_unstorable` never sees it, so the walk's own finding is used. Callers drop what
+    `git check-ignore` reports as ignored (`_ignored`)."""
     found: list[str] = []
 
     def unreadable(err: OSError) -> None:
@@ -1041,14 +1042,70 @@ def unstorable_in_tree(root: Path) -> list[str]:
             and not (os.path.isfile(Path(dirpath, d, "pyvenv.cfg"))  # os.path swallows OSError (EACCES on 3.11/3.12 pathlib)
                      and _venv_skippable(root, Path(dirpath, d).relative_to(root).as_posix()))
         ]
-        for name in filenames:
-            rel = Path(dirpath, name).relative_to(root).as_posix()
-            if is_unstorable(root, rel):
-                found.append(rel)
+        if unstorable_files:
+            for name in filenames:
+                rel = Path(dirpath, name).relative_to(root).as_posix()
+                if is_unstorable(root, rel):
+                    found.append(rel)
+    return found
+
+
+def _not_ignored(root: Path, found: list[str]) -> list[str]:
+    """The findings git does not ignore, sorted; an empty list needs no git call at all."""
     if not found:
         return []
     ignored = _ignored(root, found)
     return sorted(rel for rel in found if rel not in ignored)
+
+
+def unstorable_in_tree(root: Path) -> list[str]:
+    """Every unstorable path in the work tree that git does not ignore, sorted, including FIFOs and sockets git
+    never lists (`.git`, `.lcb/` and virtualenvs are skipped, as `_sourceless_bytecode` does).
+
+    A directory `os.walk` cannot read (mode 000) is not skipped silently: it goes into the findings, so the
+    refusal fails closed unless git ignores it (the same `check-ignore` pass as every other finding); the
+    tree hash closes the same gap from git's own warning (`_unreadable_warnings`)."""
+    return _not_ignored(root, _walk_work_tree(root, unstorable_files=True))
+
+
+def _unreadable_warnings(stderr: str) -> list[str]:
+    """The directory paths git itself could not open, parsed from the WHOLE `ls-files --others` stderr text.
+
+    Git words it `warning: could not open directory '<path>/': <errno>` and prints the path raw (a `'` in a
+    name is not escaped, a non-UTF-8 one stays raw bytes, and a newline in a name breaks the warning line
+    in two), so the text is searched — never split into lines, which a `\n`, U+2028 or U+0085 in a name
+    would cut — for each `could not open directory '` and cut at the next `/': ` (a `/` cannot be part of a
+    directory name). Only paths git tried to list reach here: it never opens an ignored directory and never
+    descends into a submodule, so this is git's own view of the work tree, not a walk of it.
+    """
+    warned = []
+    needle = "could not open directory '"
+    pos = 0
+    while True:
+        start = stderr.find(needle, pos)
+        if start < 0:
+            return warned
+        cut = stderr.find("/': ", start + len(needle))
+        if cut < 0:  # a truncated or reworded message: nothing from here on is parseable
+            return warned
+        warned.append(stderr[start + len(needle):cut])
+        pos = cut + len("/': ")
+
+
+def _unreadable_generic_error(stderr: str) -> LcbError:
+    """The fail-closed refusal for a trigger that parsed to nothing: git said it could not open a directory,
+    so the hash cannot bind what is inside it, but no path could be read from its message."""
+    shown = stderr.strip()
+    if len(shown) > 400:
+        shown = shown[:400] + "..."
+    return LcbError(
+        "unstorable_path: git reported a directory it could not open, so the tree hash cannot bind what is "
+        f"inside it. Next: make it readable or remove it, then run the lcb command again. git said: {shown}",
+        EXIT_POLICY_FAIL,
+        code="unstorable_path",
+        details={"paths": [], "next": "make it readable or remove it, then run the lcb command again",
+                 "git_stderr": shown},
+    )
 
 
 def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
@@ -1060,7 +1117,11 @@ def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
     files (excluding ``.lcb`` when ``exclude_lcb=True``, and untracked files inside tool cache
     directories, see ``is_tool_cache_file``), and runs ``git write-tree``. An untracked sandbox placeholder
     is left out; any other untracked path git lists but cannot store refuses the hash (exit 3
-    ``unstorable_path``, ``unstorable_error``).
+    ``unstorable_path``, ``unstorable_error``). A work-tree directory lcb cannot read (mode 000) is
+    refused the same way: git only warns about it, so without this the hash would bind an empty tree for
+    what is inside it. Git's own warning is both the trigger and the source of the refused paths
+    (``_unreadable_warnings``), so no walk of the work tree runs at all; the only exemption is the root
+    ``.lcb`` (the hash excludes it), and a trigger that parses to nothing refuses generically (fail closed).
     """
     root = repo_root(repo)
     real_index = resolve_git_index(root)
@@ -1076,19 +1137,35 @@ def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
         # ignored later counts as ignored, so it gets no exclude (`rm --cached` below drops what `add` staged).
         if exclude_lcb and run_git(root, ["check-ignore", "--no-index", "-q", ".lcb"]).returncode != 0:
             add_args.append(":!.lcb")
-        # Untracked files are listed against the real index, before `add` stages them.
-        untracked = [
-            rel
-            for rel in run_git(
-                root, ["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "-z"], check=True
-            ).stdout.split("\0")
-            if rel
-        ]
+        # Untracked files are listed against the real index, before `add` stages them. `LC_ALL=C` and an
+        # empty `LANGUAGE` pin git's wording, so the unreadable-directory trigger below reads the same
+        # line whatever the caller's locale is.
+        listed = run_git(
+            root,
+            ["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "-z"],
+            env={"LC_ALL": "C", "LANGUAGE": ""},
+            check=True,
+        )
+        untracked = [rel for rel in listed.stdout.split("\0") if rel]
+        # Git only warns when it cannot open a directory it does not ignore (it never opens an ignored one
+        # and never descends into a submodule), so its warning is the only trigger: without one, nothing
+        # else runs and the hash behaves exactly as before this check existed.
+        warned = _unreadable_warnings(listed.stderr) if "could not open directory" in listed.stderr else []
         caches = [rel for rel in untracked if is_tool_cache_file(rel)]
         # Only a sandbox placeholder is left out; anything else git cannot store refuses the hash.
         unstorable = [rel for rel in untracked if is_unstorable(root, rel)]
         if unstorable:
             raise unstorable_error(unstorable)
+        # Git could not open a directory it does not ignore: refuse it, or the hash would bind an empty
+        # tree for what is inside it. The warned paths are refused as they are (no walk, no ignore pass,
+        # no gitlink or `.git` filtering: git's own report is the source of truth); only the root `.lcb`
+        # is exempt, because the hash excludes it (string equality, so `x/.lcb` is not exempt).
+        if "could not open directory" in listed.stderr:
+            unreadable = sorted({rel for rel in warned if rel != ".lcb"})
+            if unreadable:
+                raise unstorable_error(unreadable, root, unreadable_dirs=True)
+            if warned != [".lcb"] or listed.stderr.count("could not open directory") != len(warned):
+                raise _unreadable_generic_error(listed.stderr) from None
         is_placeholder = untracked_placeholder_test(root)
         placeholders = [rel for rel in untracked if is_placeholder(rel)]
         if placeholders:  # never handed to `git add`, which fails on them ("can only add regular files")
