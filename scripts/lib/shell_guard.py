@@ -21,8 +21,6 @@ from typing import Any
 from .git_ops import LcbError, git_state_dir, is_test_path, realpath_in_repo, run_git
 from .policy import inline_write_regex, protected_tracked_files, relative_target_may_hit
 from .positional_params import (
-    _DIR_CHANGE_CMDS,
-    _DIR_CHANGE_PREFIXES,
     background_segments,
     is_dir_change_at,
     positional_find_exec_denial,
@@ -2604,47 +2602,87 @@ def _check_run_command(
         seg_cwd = base_cwd
         cwd_uncertain = False
         all_segments = list(segments)
+        # debt-w18's walk visits main's segments and the quote-aware extras WITHOUT the `&`
+        # split, and moves `seg_cwd` exactly as before; debt-w20 never changes that walk.
+        w18_walked = list(segments)
+        for extra in quote_aware_segments(cmd_line, amp=False):
+            if extra not in all_segments:
+                all_segments.append(extra)
+                w18_walked.append(extra)
+        # debt-w20 adds segments split at a single `&`, and a sticky set of ALTERNATIVE cwds: the
+        # targets of directory changes that may or may not take effect in this shell (a `cd`
+        # that a single `&` backgrounds, one found only by the `&` split or inside a fragment
+        # main's quote-blind split cut open, a `builtin`/`command` prefixed one). Once there is
+        # one, every later segment is ALSO checked at each alternative and at the base cwd with
+        # the uncertain-cwd rule: a superset of debt-w18's checks (deny-only).
         w20_background = background_segments(cmd_line)
         for extra in quote_aware_segments(cmd_line):
             if extra not in all_segments:
                 all_segments.append(extra)
+        w20_alt_cwds: list[Path] = []
+        w20_uncertain = False
         for seg in all_segments:
+            odd_quotes = bool(seg.count("'") % 2 or seg.count('"') % 2)
             try:
                 seg_tokens = shlex.split(seg)
             except ValueError:
-                # Unbalanced or ambiguous quoting: main's quote-blind split cut a quoted
-                # script in half (or the segment holds a free apostrophe); the quote-aware
-                # union re-reads the line correctly, so this fragment is skipped rather
-                # than mis-read.
+                # Ambiguous quoting: main's own checks already ran on the fallback tokens; this
+                # additional pass needs correct tokens only, and the quote-aware union re-reads
+                # the line, so the fragment is skipped here.
                 continue
             seg_tokens = _strip_env_prefix(seg_tokens)
             seg_cmd = Path(seg_tokens[0]).name if seg_tokens else ""
             seg_rest = seg_tokens[1:] if seg_tokens else []
-            for check_cwd in ([seg_cwd, base_cwd] if cwd_uncertain else [seg_cwd]):
+            check_cwds = [seg_cwd, base_cwd] if cwd_uncertain else [seg_cwd]
+            if w20_uncertain:
+                for alt in [*w20_alt_cwds, base_cwd]:
+                    if alt not in check_cwds:
+                        check_cwds.append(alt)
+            for check_cwd in check_cwds:
+                uncertain_here = cwd_uncertain or w20_uncertain
                 new_denial = positional_script_denial(
                     root, check_cwd, scope, policy, seg_tokens, existing_nontest, check_write,
-                    _work_budget, w18_protected, cwd_uncertain,
+                    _work_budget, w18_protected, uncertain_here,
                 )
                 if new_denial is not None:
                     return new_denial
                 new_denial = positional_xargs_denial(
                     root, check_cwd, scope, policy, seg_tokens, existing_nontest, check_write,
-                    _work_budget, w18_protected, cwd_uncertain,
+                    _work_budget, w18_protected, uncertain_here,
                 )
                 if new_denial is not None:
                     return new_denial
                 new_denial = positional_find_exec_denial(
                     root, check_cwd, scope, policy, seg_tokens, existing_nontest, check_write,
-                    _work_budget, w18_protected, cwd_uncertain,
+                    _work_budget, w18_protected, uncertain_here,
                 )
                 if new_denial is not None:
                     return new_denial
-            # Re-walk the tracked cwd exactly as the pinned body above does. `builtin cd` /
-            # `command cd` (and pushd/popd forms) count as a directory change too, but the
-            # prefixed form makes the cwd UNCERTAIN rather than resolved (deny-only): the
-            # guard does not model `builtin`/`command` option reading. A segment that a single
-            # `&` ends runs in a background subshell: its own `cd` does not move the parent's
-            # cwd, so after it the cwd is UNCERTAIN (see the end of this walk).
+            # debt-w20: a directory change that may or may not run in this shell adds its target
+            # (from the current cwd and every alternative) to the alternatives.
+            dir_idx = next(
+                (k for k in range(len(seg_tokens)) if is_dir_change_at(seg_tokens, k)), None,
+            )
+            w18_walks_seg = seg in w18_walked and not odd_quotes
+            if dir_idx is not None and (
+                not w18_walks_seg or dir_idx > 0 or seg in w20_background
+            ):
+                w20_uncertain = True
+                dests = [
+                    arg for arg in seg_tokens[dir_idx + 1:] if arg != "--" and not arg.startswith("-")
+                ]
+                if seg_tokens[dir_idx] == "cd" and dests and not any(
+                    ch in dests[0] for ch in ("$", "`", "~")
+                ):
+                    for start in [seg_cwd, *w20_alt_cwds]:
+                        cand = Path(dests[0]) if Path(dests[0]).is_absolute() else (start / dests[0])
+                        cand = cand.resolve(strict=False)
+                        if cand not in w20_alt_cwds and len(w20_alt_cwds) < 16:
+                            w20_alt_cwds.append(cand)
+            if not w18_walks_seg:
+                continue
+            # debt-w18's walk, unchanged: re-walk the tracked cwd exactly as the pinned body above
+            # does. A literal `cd` it resolves also moves every debt-w20 alternative.
             if seg_cmd == "cd":
                 pos = [arg for arg in seg_rest if arg != "--" and not arg.startswith("-")]
                 if len(pos) == 1:
@@ -2655,24 +2693,13 @@ def _check_run_command(
                         cand = Path(dest) if Path(dest).is_absolute() else (seg_cwd / dest)
                         seg_cwd = cand.resolve(strict=False)
                         cwd_uncertain = False
+                        w20_alt_cwds = [
+                            (Path(dest) if Path(dest).is_absolute() else (alt / dest)).resolve(strict=False)
+                            for alt in w20_alt_cwds
+                        ]
                 else:
                     cwd_uncertain = True
-            elif seg_cmd in _DIR_CHANGE_CMDS:
-                cwd_uncertain = True
-            prefixed_cd = seg_cmd in _DIR_CHANGE_PREFIXES and any(
-                is_dir_change_at(seg_tokens, k) for k in range(1, len(seg_tokens))
-            )
-            if prefixed_cd:
-                cwd_uncertain = True
-            # A directory change that may not run in this shell leaves the cwd UNCERTAIN (a
-            # literal `cd` is still resolved above, so both cwds stay checked; deny-only): one
-            # that a single `&` backgrounds, one found only by the quote-aware split (inside a
-            # subshell, `$(…)` or a quoted script), or a fragment with an odd raw quote count
-            # (main's quote-blind split cut a quoted script open: `bash -c "true; cd it\'s"`).
-            if (seg_cmd in _DIR_CHANGE_CMDS or prefixed_cd) and (
-                seg in w20_background or seg not in segments
-                or seg.count("'") % 2 or seg.count('"') % 2
-            ):
+            elif seg_cmd in ("pushd", "popd"):
                 cwd_uncertain = True
 
     return None

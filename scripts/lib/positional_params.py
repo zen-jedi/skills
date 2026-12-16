@@ -71,13 +71,13 @@ def _amp_is_separator(line: str, i: int) -> bool:
     return True
 
 
-def quote_aware_segments(line: str) -> list[str]:
+def quote_aware_segments(line: str, *, amp: bool = True) -> list[str]:
     """Split a command line at shell separators (`;`, `&&`, `||`, `|`, `|&`, newline, and a
     single unquoted `&`) OUTSIDE quotes, unlike main's quote-blind regex split, which cuts a
     `-c` script at a `;` inside quotes. A backslash outside quotes escapes the next character
     (`find -exec ... backslash-semicolon`). Used only as the UNION with main's own segments:
-    extra segments only add checks."""
-    return [seg for seg, _background in _scan_segments(line)]
+    extra segments only add checks. `amp=False` keeps debt-w18's split (no single `&`)."""
+    return [seg for seg, _background in _scan_segments(line, amp=amp)]
 
 
 def background_segments(line: str) -> set[str]:
@@ -86,7 +86,7 @@ def background_segments(line: str) -> set[str]:
     return {seg for seg, background in _scan_segments(line) if background}
 
 
-def _scan_segments(line: str) -> list[tuple[str, bool]]:
+def _scan_segments(line: str, *, amp: bool = True) -> list[tuple[str, bool]]:
     """`quote_aware_segments` with, for each segment, whether a single `&` ended it."""
     segments: list[tuple[str, bool]] = []
     cur: list[str] = []
@@ -112,7 +112,7 @@ def _scan_segments(line: str) -> list[tuple[str, bool]]:
                 cur = []
                 i += 2 if two in ("&&", "||", "|&") else 1
                 continue
-            if ch == "&" and _amp_is_separator(line, i):
+            if amp and ch == "&" and _amp_is_separator(line, i):
                 segments.append(("".join(cur), True))
                 cur = []
                 i += 1

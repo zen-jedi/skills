@@ -65,13 +65,21 @@ RED = [
     "builtin command cd migrations && bash -c 'rm \"$1\"' x 001.sql",
     "bash -c \"true; cd it\\'s; true\"; bash -c 'rm \"$1\"' x migrations/001.sql",
     "bash -c 'echo >/dev/null; for f do rm \"$f\"; done' x migrations/001.sql",
+    # Review round 2: the earlier cwd survives a `cd` that may not run in this shell (N1; main
+    # denies it, round 1 allowed it); a foreground `cd` after `&`; new files after a prefixed
+    # or backgrounded `cd`.
+    "cd migrations; bash -c \"true; cd ../it\\'s; true\"; bash -c 'touch \"$1\"' x 002.sql",
+    "true & cd migrations; bash -c 'rm \"$1\"' x 001.sql",
+    "command cd migrations && bash -c 'touch \"$1\"' x 002.sql",
+    "cd migrations & bash -c 'touch \"$1\"' x 002.sql",
 ]
-# Already denied on main in BOTH modes (kept as regression guards): the `cd it\'s` fragment row.
+# Already denied on main in BOTH modes (kept as regression guards): the two `cd it\'s` rows.
 # Already denied on main under a scope (main's own dynamic-operand or allowed_paths check), so
 # their scope rows guard against regression only: `bash -c 'builtin cd migrations && rm "$1"'
 # x 001.sql`, the `command cd`/`builtin pushd`/`command -p cd` script rows, `bash -c 'true & cd
 # migrations; rm "$1"' x 001.sql`, `bash -c 'rm "$2"' x '>'/'<' migrations/001.sql`, and the
-# outer `builtin cd`/`builtin command cd` rows.
+# outer `builtin cd`/`builtin command cd` rows, the outer `true & cd migrations;` row and the
+# `command cd migrations && … touch` row.
 
 # Controls: main's measured answers stay unchanged (measured on origin/main @ 1ab53c2, both
 # modes). `bash -c 'sleep 1 & echo "$1"'` and `bash -c 'cat "$1" |& head'` were already
@@ -96,6 +104,11 @@ CONTROLS_ALLOW_BOTH = [
     "echo \"a & b\" && bash -c 'cat \"$1\"' x migrations/001.sql",
     "python3 -m pytest -q & wait",
     "make -j4 build 2>&1 & ls src",
+    # The sticky alternative cwds must not block ordinary directory use.
+    "(cd docs && ls) ; touch src/a.py",
+    "cd src && touch a.py",
+    "cd src && bash -c 'touch \"$1\"' x new.py",
+    "cd src & bash -c 'touch \"$1\"' x src/new.py",
 ]
 CONTROLS_DENY_BOTH = [
     "bash -c 'sleep 1 & echo \"$1\"' x migrations/001.sql",
@@ -103,6 +116,7 @@ CONTROLS_DENY_BOTH = [
 ]
 # Policy-only allow, scope deny — main's own dynamic-operand denial, kept (deny-only).
 CONTROLS_POLICY_ALLOW_SCOPE_DENY = [
+    "cd src & echo; touch src/new.py",  # main's own answer (its plain path does not split `&`)
     "bash -c 'builtin cd src && ls \"$1\"' x a.py",
     "bash -c 'rm -f \"$1\"' _ src/a.pyc > /dev/null",
     "bash -c 'rm -f \"$1\"' _ src/a.pyc 2> /dev/null",
@@ -265,3 +279,18 @@ def test_amp_after_a_redirect_fd_is_a_separator() -> None:
     assert background_segments("true 2>&1& rm x") == {"true 2>&1"}
     assert background_segments("true >&2& rm x") == {"true >&2"}
     assert background_segments("true 2>&1 >&- &>>log") == set()
+
+
+def test_dir_change_position() -> None:
+    """`cd` counts only as a command: at command position or after `builtin`/`command` prefixes
+    and their options; never as an argument (`ls -l cd`, `echo command cd`)."""
+    from lib.positional_params import is_dir_change_at
+
+    yes = [(["cd", "x"], 0), (["command", "-p", "cd", "x"], 2), (["builtin", "command", "cd"], 2),
+           (["true", "&", "builtin", "cd"], 3), (["a", "&&", "pushd", "x"], 2)]
+    no = [(["ls", "-l", "cd"], 2), (["echo", "cd"], 1), (["echo", "command", "cd"], 2),
+          (["x", "command", "cd"], 2), (["-p", "cd"], 1)]
+    for toks, i in yes:
+        assert is_dir_change_at(toks, i), toks
+    for toks, i in no:
+        assert not is_dir_change_at(toks, i), toks
