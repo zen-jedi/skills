@@ -13,6 +13,10 @@ keeps the argv words after it (`env -Srm FILE` runs `rm FILE`); a chdir before `
 split command; env's bare `-` ends the options; long options resolve by exact spelling or unique
 prefix (`env --un X` is `--unset X`), and an unknown or ambiguous one is refused.
 
+Review round 2: main's own option reading (81abba6) still runs first, verbatim, as an extra denial,
+so every input main refuses stays refused even where the getopt reading would allow it (main took a
+`C`/`D` anywhere in a cluster as a chdir: `sudo -nuD migrations rm 001.sql`).
+
 Every test in the bypass sections fails on origin/main (measured per input through the hook); the
 controls and the regression pin keep main's answer. All
 cases run through the pretool hook, as the existing shell-guard tests do, so the scope lock, the
@@ -191,6 +195,14 @@ def test_env_chdir_before_split_string_applies_to_it(tmp_path: Path) -> None:
         assert decision == "deny", (cmd, reason)
 
 
+def test_env_quoted_trailing_words_after_split_string_are_checked(tmp_path: Path) -> None:
+    """`env -C src -Srm "'" ../migrations/001.sql "'"` (policy only): env changes to `src` and runs
+    `rm "'" ../migrations/001.sql "'"`, deleting the protected file; allowed on main."""
+    repo = _repo(tmp_path)
+    decision, reason = _bash(repo, """env -C src -Srm "'" ../migrations/001.sql "'""" + '"', scoped=False)
+    assert decision == "deny", reason
+
+
 def test_env_bare_dash_ends_the_options(tmp_path: Path) -> None:
     """`env -C migrations - rm 001.sql` (policy only): the bare `-` implies `-i` and ends the
     options, so the chdir applies to `rm 001.sql`; allowed on main."""
@@ -218,6 +230,24 @@ def test_sudo_disagreeing_directories_stay_denied(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     decision, reason = _bash(repo, "sudo -D migrations -R / rm 001.sql", scoped=False)
     assert decision == "deny", reason
+
+
+def test_main_reading_denials_stay_denied(tmp_path: Path) -> None:
+    """Regression pins (policy only): main's reading refuses each of these (a `C`/`D` anywhere in
+    a cluster is a chdir, `-a`/`--argv0`/`--u` are skipped without a value, an unbalanced split
+    value); the getopt reading alone would allow them, so main's reading runs first as a denial."""
+    repo = _repo(tmp_path)
+    for cmd in (
+        "env -a -C migrations rm 001.sql",
+        "sudo -nuD migrations rm 001.sql",
+        "env --argv0 -C migrations rm 001.sql",
+        "env --u -C migrations rm 001.sql",
+        "sudo -kRD migrations rm 001.sql",
+        "env -S-C src echo hi",
+        """env "-S'echo" "hi'""" + '"',
+    ):
+        decision, reason = _bash(repo, cmd, scoped=False)
+        assert decision == "deny", (cmd, reason)
 
 
 def test_sudo_cluster_hidden_chdir_stays_denied(tmp_path: Path) -> None:

@@ -1811,6 +1811,11 @@ def _wrapper_chdir_denial(
     name = Path(tokens[0]).name
     if name not in ("env", "sudo"):
         return None
+    main_denial = _main_wrapper_chdir_denial(
+        root, cur_cwd, scope, policy, tokens, existing_nontest, check_write, _depth, work_budget,
+    )
+    if main_denial is not None:
+        return main_denial
     read = _read_wrapper_options(tokens)
     if read is not None and read[0] is None and read[1] is None:
         return None
@@ -1905,6 +1910,214 @@ def _wrapper_inner_line(tokens: list[str]) -> str | None:
     if split_words is not None:
         return None  # the split string is handled by the -S branch
     return shlex.join(tokens[1:][inner_idx:]) or None
+
+
+# debt-w14: main's own env/sudo option reading (81abba6), kept verbatim apart from the renamed
+# names and run as an extra denial before the getopt reading below, so the wave stays strictly
+# deny-only: every input main's reading refuses is still refused, whatever the new reading says
+# (main took a `C`/`D` anywhere in a cluster as a chdir and skipped some options without their value).
+_MAIN_WRAPPER_VALUE_OPTS: dict[str, frozenset[str]] = {
+    "env": frozenset({"-u", "--unset", "-S", "--split-string"}),
+    "sudo": frozenset(
+        {"-u", "-g", "-h", "-p", "-C", "-r", "-t", "-T", "-R", "-U", "--user", "--group", "--host",
+         "--prompt", "--close-from", "--role", "--type", "--other-user", "--timeout"}
+    ),
+}
+
+
+def _main_wrapper_chdir_value(tokens: list[str]) -> tuple[str | bool | None, list[str] | None]:
+    """(chdir value, split-string words) of an `env`/`sudo` prefix, or (None, None).
+
+    The chdir value is the directory the wrapper changes to before running its command: `env -C DIR`
+    (also attached `-CDIR` and inside a cluster `-iC DIR`, where a `C` that ends the cluster takes
+    the next word and an earlier `C` carries the rest of the cluster), `env --chdir DIR`/`--chdir=DIR`
+    and unambiguous abbreviations, `sudo -D DIR`/`-DDIR`/`--chdir DIR`/`--chdir=DIR`. The boolean
+    True means `env -S WORDS`: the split string is returned as the second element. Options that take
+    a value but never change the directory (`env -u NAME`, `sudo -u USER`, ...) are skipped with
+    their value, attached or detached. None when the wrapper keeps the current directory."""
+    if not tokens:
+        return None, None
+    name = Path(tokens[0]).name
+    if name not in ("env", "sudo"):
+        return None, None
+    value_opts = _MAIN_WRAPPER_VALUE_OPTS.get(name, frozenset())
+    chdir_letter = "C" if name == "env" else "D"
+    rest = tokens[1:]
+    skip_next = False
+    for idx, arg in enumerate(rest):
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--":
+            return None, None
+        if arg.startswith("--"):
+            head = arg.split("=", 1)[0]
+            if head != "--" and "--chdir".startswith(head):
+                if "=" in arg:
+                    return arg.split("=", 1)[1], None
+                return (rest[idx + 1] if idx + 1 < len(rest) else ""), None
+            if name == "env" and head != "--" and "--split-string".startswith(head):
+                if "=" in arg:
+                    return True, [arg.split("=", 1)[1]]
+                return True, (rest[idx + 1 :] or None)
+            if arg in value_opts:
+                skip_next = "=" not in arg
+            continue
+        if arg.startswith("-") and len(arg) > 1:
+            body = arg[1:]
+            if name == "env" and body[0] == "S":
+                # `-S<words>` (attached) or `-S <words>`: the split string, re-parsed by the caller
+                return True, ([body[1:]] if len(body) > 1 else rest[idx + 1 :] or None)
+            if arg in value_opts:
+                skip_next = True
+                continue
+            if any(arg.startswith(o) for o in value_opts):
+                continue  # an attached value (`-uROOT`): not a chdir, keep scanning
+            pos = next((i for i, ch in enumerate(body) if ch == chdir_letter), None)
+            if pos is not None:
+                if body[pos + 1 :]:
+                    return body[pos + 1 :], None
+                return (rest[idx + 1] if idx + 1 < len(rest) else ""), None
+            continue
+        if name == "env" and "=" in arg and arg.split("=", 1)[0].isidentifier():
+            continue  # a variable assignment before the command
+        return None, None  # the inner command: the wrapper's options are done
+    return None, None
+
+
+def _main_wrapper_chdir_denial(
+    root: Path,
+    cur_cwd: Path,
+    scope: dict[str, Any] | None,
+    policy: dict[str, Any] | None,
+    tokens: list[str],
+    existing_nontest: set[str],
+    check_write: WriteCheck,
+    _depth: int,
+    work_budget: list[int],
+) -> str | None:
+    """Deny-only addition for wrappers that change directory (`env -C`/`--chdir`, `sudo -D`/
+    `--chdir`) or re-split a string (`env -S`): the inner command is checked AGAIN from the changed
+    directory (or the split string as its own command line), in addition to main's check from the
+    outer cwd. A chdir value that cannot be evaluated exactly (dynamic, or an oversized glob) is
+    refused under a policy or an active scope; without either, main's result stands."""
+    if not tokens:
+        return None
+    name = Path(tokens[0]).name
+    if name not in ("env", "sudo"):
+        return None
+    chdir, split_words = _main_wrapper_chdir_value(tokens)
+    if chdir is None and split_words is None:
+        return None
+    if scope is None and policy is None:
+        return None
+    if chdir is True:
+        # `env -S WORDS`: split with env's rules and re-parse as env's own arguments, so a `-C`
+        # inside the string is honored. Unreadable strings are refused.
+        words = split_words or []
+        joined = " ".join(words)
+        if any(tok in joined for tok in ("$", "${", "\\")) or not words:
+            return _with_next(
+                "Blocked `env -S` with a string the guard cannot read exactly: it cannot see what the "
+                "command changes",
+                "spell the command directly, without env -S.",
+            )
+        try:
+            split_argv = shlex.split(joined)
+        except ValueError:
+            return _with_next(
+                "Blocked `env -S` with a string the guard cannot split exactly: it cannot see what the "
+                "command changes",
+                "spell the command directly, without env -S.",
+            )
+        charge = _budget_charge(work_budget, "env -S re-parsing")
+        if charge is not None:
+            return charge
+        inner_line = " ".join(split_argv)
+        inner_denial = _check_run_command(
+            root, cur_cwd, scope, inner_line, existing_nontest, policy, check_write=check_write,
+            _depth=_depth + 1, _work_budget=work_budget,
+        )
+        if inner_denial is not None:
+            return inner_denial
+        # the split words can themselves carry a chdir (`env -S '-C .git rm ...'`)
+        return _main_wrapper_chdir_denial(
+            root, cur_cwd, scope, policy, ["env", *split_argv], existing_nontest, check_write,
+            _depth + 1, work_budget,
+        )
+    assert isinstance(chdir, str)
+    chdir_cwds = _wrapper_chdir_cwds(cur_cwd, chdir)
+    if chdir_cwds is None:
+        return _with_next(
+            f"Blocked `{name}` chdir to '{chdir}': the directory depends on a variable or expansion, so "
+            "the guard cannot see what the inner command changes",
+            "use a literal directory below the repository root.",
+        )
+    # the inner command: everything after the wrapper's options (main's unwrap already checked it
+    # from the outer cwd; here it is checked from each candidate directory)
+    inner_line = _main_wrapper_inner_line(tokens)
+    if inner_line is None:
+        return None
+    for inner_cwd in chdir_cwds:
+        charge = _budget_charge(work_budget, "wrapper chdir fan-out")
+        if charge is not None:
+            return charge
+        chdir_denial = _check_run_command(
+            root, inner_cwd, scope, inner_line, existing_nontest, policy, check_write=check_write,
+            _depth=_depth + 1, _work_budget=work_budget,
+        )
+        if chdir_denial is not None:
+            return chdir_denial
+    return None
+
+
+def _main_wrapper_inner_line(tokens: list[str]) -> str | None:
+    """The command an `env`/`sudo` prefix runs, as a line (None when there is none): the words after
+    the wrapper's options and their values, using the same option knowledge as `_main_wrapper_chdir_value`
+    but never guessing at unknown options — an unknown option word ends the scan conservatively at
+    the next word (main's unwrap already checked that reading; this line is only re-checked from the
+    changed directory, so a shorter line is a miss, never a bypass of the chdir view)."""
+    name = Path(tokens[0]).name
+    value_opts = _MAIN_WRAPPER_VALUE_OPTS.get(name, frozenset())
+    chdir_letter = "C" if name == "env" else "D"
+    rest = tokens[1:]
+    skip_next = False
+    for idx, arg in enumerate(rest):
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--":
+            return shlex.join(rest[idx + 1 :]) or None
+        if arg.startswith("--"):
+            head = arg.split("=", 1)[0]
+            if head != "--" and "--chdir".startswith(head):
+                skip_next = "=" not in arg
+                continue
+            if name == "env" and head != "--" and "--split-string".startswith(head):
+                if "=" in arg:
+                    continue
+                return None  # the split string is handled by the -S branch
+            if arg in value_opts:
+                skip_next = "=" not in arg
+            continue
+        if arg.startswith("-") and len(arg) > 1:
+            body = arg[1:]
+            if name == "env" and body[0] == "S":
+                return None  # the split string is handled by the -S branch
+            if arg in value_opts:
+                skip_next = True
+                continue
+            if any(arg.startswith(o) for o in value_opts):
+                continue
+            if chdir_letter in body:
+                if body[-1] == chdir_letter:
+                    skip_next = True
+                continue
+            continue
+        if name == "env" and "=" in arg and arg.split("=", 1)[0].isidentifier():
+            continue
+        return shlex.join(rest[idx:]) or None
+    return None
 
 
 def _wrapper_chdir_cwds(base_cwd: Path, chdir: str) -> list[Path] | None:
