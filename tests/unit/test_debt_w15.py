@@ -146,6 +146,40 @@ def test_harmless_script_word_plus_option_form_is_denied(tmp_path: Path) -> None
     assert "Next:" in reason, reason
 
 
+def test_harmless_single_dash_rcfile_form_is_denied(tmp_path: Path) -> None:
+    """Paired harmless form of `-rcfile x -c`: allowed on main, denied by the fix (a false block)."""
+    decision, reason = _bash(_repo(tmp_path), "bash -rcfile x -c 'echo hi'")
+    assert decision == "deny", reason
+
+
+def test_harmless_init_file_form_is_denied(tmp_path: Path) -> None:
+    """Paired harmless form of `--init-file x -c`: allowed on main, denied by the fix (a false block)."""
+    decision, reason = _bash(_repo(tmp_path), "bash --init-file x -c 'echo hi'")
+    assert decision == "deny", reason
+
+
+def test_plus_c_runs_the_command_string(tmp_path: Path) -> None:
+    """bash sets its pending-command flag for `+c` exactly as for `-c`, so `bash +c 'rm ...'` runs
+    the `rm`; the `+` word is refused."""
+    decision, reason = _bash(_repo(tmp_path), f"bash +c '{RM}'")
+    assert decision == "deny", reason
+
+
+def test_double_dash_after_c_hides_script(tmp_path: Path) -> None:
+    """After `-c`, `--` ends bash's options and the next word is the command string."""
+    decision, reason = _bash(_repo(tmp_path), f"bash -c -- '{RM}'")
+    assert decision == "deny", reason
+
+
+def test_zsh_emulate_value_hides_script(tmp_path: Path) -> None:
+    """zsh's `--emulate MODE` takes the next word as its value, so the `-c` script still runs
+    (reviewed against zsh's `parseopts`; zsh is not installed on the lead's host). Every zsh
+    `--word` is refused; the harmless form is a false block."""
+    for sub, command in (("attack", f"zsh --emulate sh -c '{RM}'"), ("harmless", "zsh --emulate sh -c 'echo hi'")):
+        decision, reason = _bash(_repo(tmp_path / sub), command)
+        assert decision == "deny", (command, reason)
+
+
 # --- controls: forms the guard already reads exactly keep main's answer ---------------------------------
 
 

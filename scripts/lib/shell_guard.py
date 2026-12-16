@@ -1769,6 +1769,10 @@ def _shell_leading_option_denial(
         if arg.startswith("--") and len(arg) > 2:
             if arg[2:] in _BASH_LONG_VALUE_OPTIONS:
                 return _deny_leading_shell_option(name)
+            if name == "zsh":
+                # zsh's own long options differ from bash's and one takes a value (`--emulate sh`),
+                # so a zsh `--word` is never read as a skip: fail closed
+                return _deny_leading_shell_option(name)
             continue  # a no-value long option (or a word bash rejects): main skips it as bash does
         if arg.startswith("-") and len(arg) > 1:
             body = arg[1:]
