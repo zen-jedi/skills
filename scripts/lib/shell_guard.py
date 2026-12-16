@@ -1728,6 +1728,11 @@ def _shell_option_denial(
         rest = rest[1:]
     elif name not in _SHELL_NAMES:
         return None
+    # debt-w15: a leading long or `+` option word (or a script word starting with `-`/`+`) hides
+    # the script bash runs from main's `_unwrap_command`; refuse it before reading the options.
+    leading = _shell_leading_option_denial(scope, policy, tokens)
+    if leading is not None:
+        return leading
     skip_next = False
     seen_c = False
     script: str | None = None
@@ -1768,6 +1773,105 @@ def _shell_option_denial(
     if script is not None:
         return _recurse_script(root, cur_cwd, scope, policy, script, existing_nontest, check_write, _depth, work_budget)
     return None
+
+
+_BASH_LONG_OPTIONS = frozenset({
+    "debug", "debugger", "dump-po-strings", "dump-strings", "help", "init-file", "login",
+    "noediting", "noprofile", "norc", "posix", "pretty-print", "protected", "rcfile",
+    "restricted", "verbose", "version", "wordexp",
+})
+# bash long options that take the NEXT word as their value (bash 5.3 `parse_long_options`).
+_BASH_LONG_VALUE_OPTIONS = frozenset({"rcfile", "init-file"})
+
+
+def _shell_leading_option_denial(
+    scope: dict[str, Any] | None,
+    policy: dict[str, Any] | None,
+    tokens: list[str],
+) -> str | None:
+    """Deny-only addition (debt-w15) for a shell whose leading words hide the `-c` script from
+    main's `_unwrap_command`. Bash first runs `parse_long_options` over the leading words: it
+    accepts `--name` and single-dash long names (`-login`, `-posix`, `-norc`, `-rcfile`, ...), and
+    `rcfile`/`init-file` take the NEXT word as their value. A `+` option word is an option to bash
+    too, and after `-c` a word starting with `-` or `+` is still parsed as an option, so the script
+    bash runs is the next NON-option word, not the word main reads.
+
+    Where main's reading consumes a word exactly as bash does, nothing is denied: a `--word` or
+    single-dash long name without a `c` and without a value is skipped by both, so a plain
+    `bash --norc -c '...'` keeps main's answer. Refused under a policy or an active scope (without
+    either, main's result stands), with a `Next:` hint, when a leading word is:
+    - a long option that takes a value (`--rcfile x`, `--init-file x`, `-rcfile x`, `-init-file x`):
+      bash consumes the value word, main reads it as the script or as the end of the options;
+    - a single-dash long name holding a `c` (`-norc`, `-restricted`, `-protected`, `-rcfile`):
+      main's `-c` scan matches the `c` inside the name and takes the NEXT word as the script;
+    - a `+` option word (`+e`, `+x...`, but not `+o`/`+O`, which `_shell_option_denial` already
+      reads): bash parses it as an option, main's reader stops there;
+    - or the word main takes as the script after `-c` starts with `-` or `+` (`bash -c +e '...'`,
+      `bash -c -e '...'`, `bash -c -- '...'`): bash keeps reading options, so the script bash runs
+      is a later word.
+    Only the shell set `_shell_option_denial` already covers (`sh/bash/zsh/dash/ksh/mksh/ash/hush`,
+    after any number of `busybox` levels); `--` ends bash's option reading exactly as main's."""
+    if scope is None and policy is None:
+        return None
+    if not tokens:
+        return None
+    name = Path(tokens[0]).name
+    rest = tokens[1:]
+    if name == "busybox":
+        while rest and rest[0] == "busybox":
+            rest = rest[1:]
+        if not rest or rest[0].startswith("-"):
+            return None  # main's shell path already ran on exactly these words
+        if rest[0] not in _SHELL_NAMES:
+            return None  # an applet: main's whole-line checks cover it
+        rest = rest[1:]
+    elif name not in _SHELL_NAMES:
+        return None
+    skip_next = False
+    for idx, arg in enumerate(rest):
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--":
+            return None  # bash stops reading options: the next word is a script file, as main reads
+        if arg in ("-o", "+o", "-O", "+O"):
+            if idx + 1 < len(rest) and not rest[idx + 1].startswith("-"):
+                skip_next = True  # the option's value: not a leading word of the command
+            continue
+        if arg.startswith("+") and len(arg) > 1:
+            return _deny_leading_shell_option(name)
+        if arg.startswith("--") and len(arg) > 2:
+            if arg[2:] in _BASH_LONG_VALUE_OPTIONS:
+                return _deny_leading_shell_option(name)
+            if name == "zsh":
+                # zsh's own long options differ from bash's and one takes a value (`--emulate sh`),
+                # so a zsh `--word` is never read as a skip: fail closed
+                return _deny_leading_shell_option(name)
+            continue  # a no-value long option (or a word bash rejects): main skips it as bash does
+        if arg.startswith("-") and len(arg) > 1:
+            body = arg[1:]
+            if body in _BASH_LONG_OPTIONS:
+                if body in _BASH_LONG_VALUE_OPTIONS or "c" in body:
+                    return _deny_leading_shell_option(name)
+                continue  # a no-value long name: main skips it as bash does
+            if "c" in body:
+                # The word main takes as the script: after `-c`, bash still parses `-`/`+` words as
+                # options, so the script bash runs is a later word.
+                nxt = rest[idx + 1] if idx + 1 < len(rest) else ""
+                if nxt.startswith("-") or nxt.startswith("+"):
+                    return _deny_leading_shell_option(name)
+            continue  # a short option cluster main reads exactly
+        return None  # the first non-option word: a script file, exactly as main reads it
+    return None
+
+
+def _deny_leading_shell_option(name: str) -> str:
+    return _with_next(
+        f"Blocked `{name}` with a leading long or `+` option the guard cannot read exactly: it "
+        "cannot see the script the shell runs",
+        "spell the options main reads (`bash -c '...'`, `bash -e -c '...'`), or run the script "
+        "from a file the guard can read.",
+    )
 
 
 def _recurse_script(
