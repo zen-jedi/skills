@@ -27,6 +27,9 @@ the probe (`-I`/`-E`/`-S` ignore `PYTHONPATH` or skip `site`) falls back to its 
 exception lines, as before the probe.
 Code under test runs in-process with the runner and can still imitate either; the proof is not tamper-proof
 against it.
+On Linux the run is led by a tiny supervisor (`_SUPERVISOR_SOURCE`) that arms PR_SET_PDEATHSIG against lcb
+and kills its own process group -- the runner and everything it started -- when lcb dies outright
+(debt-w13); without `prctl` the runner is started directly, as before.
 """
 
 from __future__ import annotations
@@ -303,6 +306,90 @@ if _OUT:
     unittest.TestResult.addError = _add_error
     atexit.register(_write)
 '''
+
+# debt-w13: the runner's group leader. lcb starts this supervisor instead of the runner itself, and the
+# supervisor starts the real runner as its own child in the same process group (the group lcb kills on
+# timeout, error and return). The supervisor is the session leader (lcb's `start_new_session=True`), so its
+# pid is the group's pgid and everything the runner starts joins it. It arms PR_SET_PDEATHSIG(SIGTERM)
+# against lcb, so a SIGKILL of lcb -- where no lcb code can run, so debt-w6's signal forwarding and group
+# kill cannot fire -- still reaches the supervisor, whose handler kills the whole group: the runner, its
+# workers and any child a test left behind. PDEATHSIG fires when the *creating thread* exits, not the
+# process; prove-test starts the runner from lcb's main thread only (the one thread that lives as long as
+# the process), so lcb's normal path never triggers it early. Where `prctl` is missing (non-Linux) lcb
+# starts the runner directly, keeping today's behaviour there.
+_SUPERVISOR_SOURCE = '''"""debt-w13: the runner group leader -- dies with lcb, taking the whole group with it."""
+import ctypes
+import os
+import signal
+import subprocess
+import sys
+
+PR_SET_PDEATHSIG = 1
+parent = int(sys.argv[1])
+runner = sys.argv[3:]  # argv[1]: lcb's pid, argv[2]: the supervisor error file, argv[3:]: the runner
+
+
+def _kill_group(*_args):  # a signal handler is handed (signum, frame); it may also be called directly
+    try:
+        os.killpg(0, signal.SIGKILL)  # this leader's own group: the runner and everything it started
+    except OSError:
+        pass
+    os._exit(0)
+
+
+# debt-w13 review: the runner must inherit lcb's SIGTERM disposition, as it would if lcb started it
+# directly (debt-w6's contract): a caught handler would be reset to SIG_DFL across the exec anyway, so
+# only an inherited SIG_IGN has to be carried over -- by re-arming it in the child before the exec.
+ign = signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
+signal.signal(signal.SIGTERM, _kill_group)
+try:
+    ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+except (AttributeError, OSError):
+    pass  # no prctl here: today's behaviour, the runner runs on without a death signal
+if os.getppid() != parent:  # lcb died before the death signal was armed: the fork/prctl race guard
+    _kill_group()
+try:
+    proc = subprocess.Popen(runner, preexec_fn=(lambda: signal.signal(signal.SIGTERM, signal.SIG_IGN))
+                            if ign else None)  # single-threaded supervisor: preexec_fn is safe here
+except OSError as exc:
+    # debt-w13 review: lcb's own Popen would have raised this OSError; hand its errno back so lcb can
+    # raise it again in its own process (the file is read after the leader is reaped, then removed).
+    try:
+        with open(sys.argv[2], "w") as fh:  # sys.argv[2]: the supervisor error file lcb reads back
+            fh.write(str(exc.errno if exc.errno is not None else 0))
+    except OSError:
+        pass
+    os._exit(127)
+code = proc.wait()
+if code < 0:  # the runner died from a signal: die from it too, so lcb observes the same status
+    sig = -code
+    if sig != signal.SIGKILL:  # SIGKILL/SIGSTOP cannot be caught, so re-arming them would raise EINVAL
+        signal.signal(sig, signal.SIG_DFL)
+    os.kill(os.getpid(), sig)
+    os._exit(128 + sig)  # unreachable for SIGKILL; the fallback if the signal is somehow blocked
+os._exit(code)
+'''
+
+
+def _pdeathsig() -> bool:
+    """True where the supervisor's `PR_SET_PDEATHSIG` can be armed: Linux with a `prctl` in the C library.
+    Everywhere else (no `prctl` -- macOS, Windows, a bare libc) prove-test keeps today's behaviour and
+    starts the runner directly, so lcb does not fail there; the supervisor above degrades the same way
+    should `prctl` disappear between this check and its own call."""
+    if sys.platform != "linux":
+        return False
+    try:
+        import ctypes  # late: prove_test is imported by worktree.py and lcb.py, so a CPython without
+    except ImportError:  # _ctypes must not break the whole CLI over an optional supervisor
+        return False
+    try:
+        ctypes.CDLL(None, use_errno=True).prctl  # noqa: B018 - the attribute lookup is the check
+    except (AttributeError, OSError):
+        return False
+    return True
+
+
+_PDEATHSIG = _pdeathsig()
 
 
 def _snapshot_error(what: str, stderr: str) -> LcbError:
@@ -779,7 +866,8 @@ def _runner_signals(pgid: list[int], pending: list[int],
     and delivered right after the append by the yielded `drain`; while the runner runs it is delivered at
     once; once the leader is being reaped (`reaped`, the pgid cleared because it can be recycled) it is
     re-raised without killing anything, as on main. Main thread only (signal handlers cannot be installed
-    elsewhere); a SIGKILL of lcb itself still leaves the group running (FOLLOWUPS)."""
+    elsewhere); a SIGKILL of lcb itself is closed on Linux by the debt-w13 supervisor's PR_SET_PDEATHSIG
+    and stays open elsewhere (FOLLOWUPS)."""
     def reraise(signum: int) -> None:
         signal.signal(signum, previous.get(signum, signal.SIG_DFL))
         os.kill(os.getpid(), signum)  # re-raise under the previous disposition (default: conventional status)
@@ -860,6 +948,16 @@ def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path
         # After the command's own options and `addopts`, so neither can rename a case or drop the probe.
         argv = with_pytest_flags(cmd, [f"--junitxml={report}", "-o", "junit_family=xunit1", "--junit-prefix=",
                                        f"--rootdir={cwd}", "-p", "no:cacheprovider", "-p", module])
+    argv = _pycache_argv(argv, str(rundir / "pycache"))
+    if _PDEATHSIG:
+        # debt-w13: the supervisor leads the run's session and group and dies with lcb (see its source
+        # above). It is started with `-I` so the probe directory on PYTHONPATH (whose sitecustomize is the
+        # unittest lane's probe) never initialises *the supervisor*, only the runner it starts, which
+        # inherits the environment untouched. The runner argv, already carrying lcb's pytest flags and
+        # `-X pycache_prefix`, rides behind the supervisor's own arguments unchanged.
+        (rundir / "supervisor.py").write_text(_SUPERVISOR_SOURCE, encoding="utf-8")
+        argv = [sys.executable, "-I", str(rundir / "supervisor.py"), str(os.getpid()),
+                str(rundir / "supervisor.err"), *argv]
     try:
         # Bounded capture (both lanes): the runner writes to private temporary files, so neither stream is ever
         # held whole. The pytest lane keeps only each stream's last _OUTPUT_TAIL characters, read in fixed-size
@@ -868,16 +966,18 @@ def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path
         # last _OUTPUT_TAIL characters of stdout-then-stderr: each stream's tail is a true suffix, so their
         # concatenation cut to _OUTPUT_TAIL is the same tail a full capture would have produced.
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-            # The runner leads its own session, so its whole process group (a worker or a child a test left
-            # behind) can be killed once it has returned; a worker that calls setsid itself escapes this
-            # (FOLLOWUPS, the accepted line-268 limit). While it runs, a supervisor's SIGTERM/SIGHUP is
-            # forwarded to its group (`_runner_signals`); the leader is reaped by `wait()` only after the
-            # group kill (see the waitid note below).
+            # The run leads its own session (debt-w6; on Linux through the debt-w13 supervisor, elsewhere the
+            # runner itself), so its whole process group (a worker or a child a test left behind) can be
+            # killed once it has returned; a worker that calls setsid itself escapes this (FOLLOWUPS, the
+            # accepted line-268 limit). While it runs, a supervisor's SIGTERM/SIGHUP is forwarded to its
+            # group (`_runner_signals`), and on Linux a SIGKILL of lcb itself is closed by the supervisor's
+            # PR_SET_PDEATHSIG; the leader is reaped by `wait()` only after the group kill (see the waitid
+            # note below).
             runner_pgid: list[int] = []  # the running runner's group, once its leader exists
             pending: list[int] = []  # SIGTERM/SIGHUP that arrived before the pgid was known
             reaped: list[bool] = []  # the leader is being reaped: its pgid may be recycled
             with _runner_signals(runner_pgid, pending, reaped) as drain:
-                leader = subprocess.Popen(_pycache_argv(argv, str(rundir / "pycache")), cwd=str(cwd), env=env,
+                leader = subprocess.Popen(argv, cwd=str(cwd), env=env,
                                           stdout=out, stderr=err, start_new_session=True)
                 runner_pgid.append(leader.pid)
                 drain()  # a signal from the fork window is delivered now that the group is known
@@ -894,6 +994,17 @@ def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path
                     reaped.append(True)  # first: a signal between the two lines must find the reaped
                     runner_pgid.clear()  # window, not the pending one (it would never be drained); until
                     returncode = leader.wait()  # wait() runs the pid is not reaped, so a killpg was safe
+                if _PDEATHSIG and (rundir / "supervisor.err").is_file():
+                    # debt-w13 review: the runner could not be started (the supervisor's Popen failed where
+                    # lcb's own would have): re-raise the same OSError here, so the handling -- missing_binary
+                    # for ENOENT, an ordinary OSError otherwise -- is exactly the one of the direct start.
+                    try:
+                        errno = int((rundir / "supervisor.err").read_text(encoding="utf-8") or "0")
+                    except ValueError:
+                        errno = 0
+                    (rundir / "supervisor.err").unlink(missing_ok=True)
+                    raise OSError(errno, os.strerror(errno) if errno else "the runner could not be started",
+                                  cmd[0])
                 proc = SimpleNamespace(returncode=returncode)
             if pytest:
                 out.seek(0)

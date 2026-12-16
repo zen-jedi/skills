@@ -954,8 +954,10 @@ def _sleeper_marker(tmp_path: Path) -> str:
 
 def _marked_processes(marker: str) -> list[tuple[int, int, str]]:
     """Every process carrying the marker, as (pid, pgid, args): matched in args, never in the pid or
-    pgid column, so a sibling test's sleepers (unique markers) never match."""
-    listed = subprocess.run(["ps", "-eo", "pid=,pgid=,args="], capture_output=True, text=True).stdout
+    pgid column, so a sibling test's sleepers (unique markers) never match. `ps` is asked twice for wide
+    output (`-eww`): without a terminal it truncates `args=` to 80 columns, which would cut the marker
+    out of the sleeper's `-c` command line and make a live sleeper invisible."""
+    listed = subprocess.run(["ps", "-eww", "-o", "pid=,pgid=,args="], capture_output=True, text=True).stdout
     found: list[tuple[int, int, str]] = []
     for line in listed.splitlines():
         parts = line.split(None, 2)
