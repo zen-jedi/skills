@@ -80,8 +80,10 @@ The normative text is the staged spec section (`phase-13-pretool-closure-denial.
    return `link_closure_violations` makes at scope_rules.py:830-832). No cache is written to disk (owner decision 3): the closure is computed per
    invocation from `B`'s tree — one `git ls-tree -r -z B` plus one batched `git cat-file` per hook call, the same reads the stop hook already
    makes when it evaluates the same scope.
-5. **Unresolved locked links stay out — the pretool path uses fully resolved chains only.** A locked link whose chain cannot be resolved
-   contributes no closure paths to the pretool denial: the pretool path uses only chains `_resolve_chain` walked to the end. This is a deliberate
+5. **Unresolved locked links stay out — the pretool path uses fully resolved chains only, decided per chain.** A locked link whose chain cannot be resolved
+   contributes no closure paths to the pretool denial: the pretool path uses only chains `_resolve_chain` walked to the end. The rule is per chain, not per
+   link and not per path: a path reached both by a resolved link and by an unresolved one is denied through the resolved chain, while a path only an
+   unresolved chain reaches stays allowed (review round 2's per-chain reading, planted in the acceptance file). This is a deliberate
    reading of `locked_link_closure`'s partial results, because `_resolve_chain` (scope_rules.py:876) writes intermediate `closure[candidate] =
    link` entries **before** returning an unresolved reason (`loop` and `submodule` at :924/:934, `too_many_links` at :937, and the ENOTDIR-style
    `dangling` at :939 — a file met where a directory component was needed, with the file itself already in the closure). The stop hook and CI
@@ -150,8 +152,9 @@ precomputed closure, if at all: `_check_run_command` and the `WriteCheck` protoc
 
 ## Acceptance
 
-`tests/acceptance/phase13/test_u16_pretool_closure_denial.py`, 11 items, all through the public `lcb.py` CLI as subprocesses on synthetic repos
-built with `p13_helpers`, whose locked `tests/test_locked.py` is a committed symlink to `../suite/cases.py` (the P13.U7 fixture shape):
+`tests/acceptance/phase13/test_u16_pretool_closure_denial.py`, 15 items (11 after review round 1, 4 added by review round 2), all through the public `lcb.py`
+CLI as subprocesses on synthetic repos built with `p13_helpers`, whose locked `tests/test_locked.py` is a committed symlink to `../suite/cases.py` (the P13.U7
+fixture shape):
 
 | Test | Kind | Checks |
 |---|---|---|
@@ -166,9 +169,13 @@ built with `p13_helpers`, whose locked `tests/test_locked.py` is a committed sym
 | `test_an_unlocked_sibling_stays_writable` | control | `Write suite/helpers.py`: allow (no over-locking) |
 | `test_a_repo_with_no_locked_symlinks_keeps_byte_identical_decisions` | control | the same repo shape with the link a regular file and `--locked-tests tests/test_locked.py`: `Write suite/cases.py` allowed exactly as today (the closure is empty) |
 | `test_the_stop_hook_still_reports_the_closure_edit` | control | after a working-tree edit to `suite/cases.py`, `guard --mode cli` reports `locked_test_modified` with `via` (P13.U7 unchanged) |
+| `test_the_closure_is_read_from_the_locked_base_not_head` | RED | review round 2, B vs HEAD: after triage the locked link is retargeted and the retarget is committed (HEAD's link points at `suite/newpath.py`), with re-triage keeping the pinned locked base; `Write suite/cases.py` — the path only `B`'s link reaches — denies (today allow: a closure read from HEAD would follow the committed retarget) |
+| `test_the_opencode_pretool_payload_denies_a_closure_write` | RED | review round 2, OpenCode: the same write and a `bash rm` through `hook-opencode-pretool`'s own payload shape (`tool`/`args` with `filePath`, as `tests/unit/test_verify_guard.py::test_hook_opencode_pretool_and_stop` builds it): deny (today allow) |
+| `test_a_directly_locked_closure_path_keeps_the_direct_match_reason` | control | review round 2, the check order: a scope locking both the link and its target (`--locked-tests tests/test_locked.py suite/cases.py`) denies `Write suite/cases.py` with today's direct-match reason, no link named — a closure check running before the direct match would name the link and flip this reason (the regular-locked-file control cannot catch that: its scope holds no symlink, so no closure is computed at all) |
+| `test_a_path_reached_by_a_resolved_and_an_unresolved_link_is_denied` | RED | review round 2, the per-chain partial rule: a scope holding the resolved link and an unresolved `tests/test_dangling.py -> ../suite/cases.py/inner.py` (ENOTDIR `dangling`) both over `suite/cases.py` denies the write (the resolved chain decides), while `suite/plain.py`, reached only by the unresolved `tests/test_dangling2.py`, stays allowed; the cli check pins the stop-hook side (`via` for both paths, both links `locked_test_link_unresolved`) |
 
 (The `no-locked-patterns` scope case of the first draft folded into the byte-identical control above — an empty closure and no computation are
-the same observable — keeping the file at 11 focused items.)
+the same observable — keeping the file at 11 focused items after round 1; review round 2's four controls bring it to 15.)
 
 ## Evidence (RED on `8f3a687`)
 
@@ -182,6 +189,15 @@ tests/acceptance/phase13/test_u16_pretool_closure_denial.py` (CPython 3.14):
   retargeted link and the removed link both leave `Write suite/cases.py` allowed today, which is exactly the hole the `B`-tree rule closes. The
   5 passes are the controls (the working-tree link to a new path, the regular locked file's direct denial, the unlocked sibling, the
   no-symlink repo, the stop-hook `via` report).
+- **Review round 2 (same method, the four new controls added): `9 failed, 6 passed`.** The 3 new failures
+  (`test_the_closure_is_read_from_the_locked_base_not_head`,
+  `test_the_opencode_pretool_payload_denies_a_closure_write`,
+  `test_a_path_reached_by_a_resolved_and_an_unresolved_link_is_denied`) each fail on their first
+  assertion with the same `AssertionError: assert 'allow' == 'deny'`: today nothing reads the closure, so the committed-retarget case, the
+  OpenCode payload and the shared resolved/unresolved path are all allowed. The new pass is the order control
+  (`test_a_directly_locked_closure_path_keeps_the_direct_match_reason`: the scope locks the target directly too, and today's direct-match
+  denial fires with no link named — discriminating for the contract's direct-match-before-closure ordering, where the regular-locked-file
+  control is not: its scope holds no symlink, so no closure is ever computed).
 - The same run under `--junitxml` confirms no error and no other failure kind.
 - Python 3.11 was not run for this draft (the changes are stdlib git reads; the owner's freeze gate runs the suite on both).
 

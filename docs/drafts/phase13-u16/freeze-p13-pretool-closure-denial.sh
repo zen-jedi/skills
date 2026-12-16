@@ -47,8 +47,8 @@ DRAFT_UNIT="$DRAFT_DIR/unit-u16.md"
 DRAFT_ACC="$DRAFT_DIR/acceptance/test_u16_pretool_closure_denial.py"
 SPEC="docs/specs/phase-13-pretool-closure-denial.md"
 FROZEN_ACC="tests/acceptance/phase13/test_u16_pretool_closure_denial.py"
-EXPECTED_COUNT=11
-RED_EXPECTED=6  # the planted items; every one fails before P13.U16
+EXPECTED_COUNT=15
+RED_EXPECTED=9  # the planted items; every one fails before P13.U16
 COMMIT_MSG="chore(phase13): freeze P13.U16 pretool-closure-denial unit (FOLLOWUPS 330)"
 
 die() { echo "freeze-p13-pretool-closure-denial: $*" >&2; exit 1; }
@@ -188,6 +188,7 @@ CONTROLS = (
     "test_an_unlocked_sibling",
     "test_a_repo_with_no_locked_symlinks",
     "test_the_stop_hook_still_reports",
+    "test_a_directly_locked_closure_path",
 )
 # Each RED failure must show today's exact observable answer (the U13 gate's strictness), matched
 # per test: the whitespace-normalized message starts with today's allowed decision. A fixture
@@ -206,6 +207,13 @@ TODAY = {
     "test_the_closure_comes_from_the_base_not_the_working_tree_retarget":
         "AssertionError: assert 'allow' == 'deny'",
     "test_the_closure_comes_from_the_base_not_the_working_tree_removal":
+        "AssertionError: assert 'allow' == 'deny'",
+    # review round 2: B vs HEAD, the OpenCode payload, the per-chain partial rule
+    "test_the_closure_is_read_from_the_locked_base_not_head":
+        "AssertionError: assert 'allow' == 'deny'",
+    "test_the_opencode_pretool_payload_denies_a_closure_write":
+        "AssertionError: assert 'allow' == 'deny'",
+    "test_a_path_reached_by_a_resolved_and_an_unresolved_link_is_denied":
         "AssertionError: assert 'allow' == 'deny'",
 }
 bad, red = [], 0

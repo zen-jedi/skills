@@ -19,10 +19,15 @@ is a committed symlink to `../suite/cases.py` (the P13.U7 fixture shape).
 Planted negative controls (RED on `8f3a687`): a Write, an Edit, a `rm` and a `mv` into the closure
 path `suite/cases.py`; the same write through the `hook-pretool` and `hook-claude-pretool` modes; and
 the same write after the locked link is retargeted or removed in the working tree without committing.
-Positive regression controls (pass before and after): a working-tree link to a path `B` does not have
-does not deny writes to it; the locked link itself keeps today's direct-match denial; an unlocked
-sibling stays writable; a repo whose locked path is a regular file keeps byte-identical decisions;
-the stop hook still reports the closure edit with `via`.
+Review round 2 adds: the closure read from the locked base `B` while HEAD's link target differs (a
+committed retarget after triage, with re-triage keeping the pinned locked base); the same denial
+through the `hook-opencode-pretool` payload shape (`tool`/`args` with `filePath`); and the per-chain
+partial rule (a path reached by a resolved and an unresolved link is denied, one reached only by an
+unresolved link is not). Positive regression controls (pass before and after): a working-tree link to
+a path `B` does not have does not deny writes to it; the locked link itself keeps today's
+direct-match denial; a closure path locked directly as well keeps the direct-match reason, not a
+closure reason (the check order); an unlocked sibling stays writable; a repo whose locked path is a
+regular file keeps byte-identical decisions; the stop hook still reports the closure edit with `via`.
 """
 
 from __future__ import annotations
@@ -248,3 +253,96 @@ def test_the_stop_hook_still_reports_the_closure_edit(tmp_path: Path) -> None:
     hits = [v for v in out.get("violations", [])
             if v.get("code") == "locked_test_modified" and v.get("path") == TARGET]
     assert hits and hits[0].get("via") == LINK, out
+
+
+# --- Review round 2: B vs HEAD, the OpenCode payload, the check order, the per-chain partial rule ---
+
+
+def test_the_closure_is_read_from_the_locked_base_not_head(tmp_path: Path) -> None:
+    """Review round 2, B vs HEAD: after triage the locked link is retargeted and the retarget is
+    committed, so HEAD's link points at `suite/newpath.py` while the locked base `B` still holds
+    `tests/test_locked.py -> ../suite/cases.py` (re-triage keeps the pinned locked base, the same
+    pin `scope lock-tests` keeps). A write to `suite/cases.py` — the path only `B`'s link reaches —
+    must still be denied: a closure read from HEAD would follow the committed retarget and allow
+    it. Today the pretool path allows both this and the HEAD-target write (nothing reads the
+    closure at all)."""
+    repo = _repo(tmp_path)
+    _triage(repo, LINK)
+    write(repo, "suite/newpath.py", "def test_new():\n    assert True\n")
+    (repo / LINK).unlink()
+    (repo / LINK).symlink_to("../suite/newpath.py")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "retarget the locked link")
+    _triage(repo, LINK)  # keeps the pinned locked base: B predates the committed retarget
+    decision, reason = _pretool(repo, "hook-zcode-pretool", "Write", _write_call(repo, TARGET))
+    assert decision == "deny", reason
+    assert TARGET in reason and LINK in reason, reason
+
+
+def test_the_opencode_pretool_payload_denies_a_closure_write(tmp_path: Path) -> None:
+    """Review round 2, OpenCode: the same closure denial through `hook-opencode-pretool`, whose
+    payload shape is its own (`{"tool": ..., "args": ...}`, the write key `filePath` — as
+    `tests/unit/test_verify_guard.py::test_hook_opencode_pretool_and_stop` builds it), so the
+    fourth pretool host is exercised, not just named in the mode list. Today it allows both the
+    write and the shell removal."""
+    repo = _repo(tmp_path)
+    _triage(repo, LINK)
+    decision, reason = _pretool(repo, "hook-opencode-pretool", "write", {"filePath": TARGET})
+    assert decision == "deny", reason
+    assert TARGET in reason and LINK in reason, reason
+    decision, reason = _pretool(repo, "hook-opencode-pretool", "bash", _bash_call(repo, f"rm {TARGET}"))
+    assert decision == "deny", reason
+    assert TARGET in reason and LINK in reason, reason
+
+
+def test_a_directly_locked_closure_path_keeps_the_direct_match_reason(tmp_path: Path) -> None:
+    """Review round 2, the check order: this scope locks both the link and its target
+    (`--locked-tests tests/test_locked.py suite/cases.py`), so `suite/cases.py` is a closure path
+    AND matches `locked_test_paths` directly — and the direct match must win: the denial reason is
+    today's direct-match text, with no link named, exactly as the contract's ordering clause
+    (direct match before the closure check) requires. A closure check that ran first would name the
+    link and flip this reason, so the control is discriminating where the regular-locked-file
+    control (a scope with no symlink at all) is not."""
+    repo = _repo(tmp_path)
+    _triage(repo, LINK, TARGET)
+    decision, reason = _pretool(repo, "hook-zcode-pretool", "Write", _write_call(repo, TARGET))
+    assert decision == "deny", reason
+    assert "locked test path" in reason and TARGET in reason, reason
+    assert LINK not in reason and "reached through" not in reason, reason  # the direct match won
+
+
+def test_a_path_reached_by_a_resolved_and_an_unresolved_link_is_denied(tmp_path: Path) -> None:
+    """Review round 2, the per-chain partial rule: the pretool denial is decided per chain, not per
+    link and not per path. This scope holds two locked links to `suite/cases.py` — the resolved
+    `tests/test_locked.py -> ../suite/cases.py` and the unresolved
+    `tests/test_dangling.py -> ../suite/cases.py/inner.py` (a file met where a directory component
+    was needed, so its chain is `dangling` and only its partial closure names the path) — so the
+    write is denied through the resolved chain even though another chain over the same path failed.
+    Its sibling `suite/plain.py`, reached only by the unresolved
+    `tests/test_dangling2.py -> ../suite/plain.py/inner.py`, stays allowed (the fully-resolved
+    rule); the stop-hook side still reports both paths (`via` the resolved link, the partial
+    closure's entry) and both unresolved links, pinned by the cli check."""
+    repo = _repo(tmp_path)
+    (repo / "tests/test_dangling.py").symlink_to(f"../{TARGET}/inner.py")
+    (repo / "tests/test_dangling2.py").symlink_to("../suite/plain.py/inner.py")
+    write(repo, "suite/plain.py", "VALUE = 2\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "add unresolved locked links over the same file")
+    _triage(repo, LINK, "tests/test_dangling.py", "tests/test_dangling2.py")
+    decision, reason = _pretool(repo, "hook-zcode-pretool", "Write", _write_call(repo, TARGET))
+    assert decision == "deny", reason  # the resolved chain reaches it, so the write is denied
+    assert TARGET in reason and LINK in reason, reason
+    decision, reason = _pretool(repo, "hook-zcode-pretool", "Write", _write_call(repo, "suite/plain.py"))
+    assert decision == "allow", reason  # only the unresolved chain reaches it: per chain, not per path
+    write(repo, TARGET, "def test_trivial():\n    assert True\n")
+    write(repo, "suite/plain.py", "VALUE = 3\n")
+    rc, out = lcb(repo, "guard", "--mode", "cli", "--no-require-verify")
+    hits = [v for v in out.get("violations", [])
+            if v.get("code") == "locked_test_modified" and v.get("path") == TARGET]
+    assert hits and hits[0].get("via") == LINK, out  # P13.U7: the partial entry still reports
+    plain = [v for v in out.get("violations", [])
+             if v.get("code") == "locked_test_modified" and v.get("path") == "suite/plain.py"]
+    assert plain and plain[0].get("via") == "tests/test_dangling2.py", out
+    unresolved = {v.get("path") for v in out.get("violations", [])
+                  if v.get("code") == "locked_test_link_unresolved"}
+    assert unresolved == {"tests/test_dangling.py", "tests/test_dangling2.py"}, out
