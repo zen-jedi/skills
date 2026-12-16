@@ -1,0 +1,441 @@
+"""debt-w18 (review round 2): a shell `-c` script's trailing words are checked as write targets.
+
+A shell invoked as `<shell> -c '<script>' name arg1 ...` runs the script with `$0` = `name` and
+`$1..$N` = the words after it, so `bash -c 'rm "$1"' x migrations/001.sql` deletes the migration
+while every guard check saw only `rm "$1"` — a dynamic operand policy-only mode ignored. The
+arguments are checked, never rewritten into the script (rewriting opens quotes of its own):
+whenever a recognised `-c` invocation has at least one trailing word and its script is a writing
+script (NOT main's `_command_is_read_only`, or the script contains a redirect anywhere), each
+trailing word goes through main's own write check with the segment's own cwd — glob- and
+brace-expanded with main's `_glob_expand_words` (None or oversized denies), and under an unknown
+cwd or a script that changes directory, relative words go through main's `relative_target_may_hit`
+exactly as main does for literal operands. Words the guard cannot evaluate (xargs- or
+find-supplied arguments, or a word holding `$`, a backtick or `~`) deny. Option reading reuses
+main's own readers: `_unwrap_command`/`_PREFIX_CMDS` for wrappers (busybox stripped at every
+level as main does), `_xargs_deep_command`'s option walk for xargs/parallel, and main's
+`_FIND_EXEC_ACTIONS` for find. A read-only script with no trailing words keeps today's answer
+byte-for-byte; the check is deny-only, so no main denial is ever removed.
+"""
+
+from __future__ import annotations
+
+import re
+import shlex
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:  # shell_guard imports this module; its types are needed only for annotations
+    from .shell_guard import WriteCheck
+
+# A word the guard cannot evaluate statically: shell syntax that expands at run time, or
+# whitespace/quote characters (the shell may split the word, or it may interact with the
+# script's own quoting, as `rm \"$1\"` with a spaced argument shows).
+_DYNAMIC_WORD_RE = r"[$`~\t\n'\" ]"
+
+# GNU xargs/parallel long options that take a value and main's `_XARGS_VALUE_OPTS` lacks; used
+# only as an ADDITIONAL reading of where the command word starts (extra readings only add checks).
+_XARGS_GNU_VALUE_OPTS = frozenset({
+    "--max-procs", "--max-args", "--max-chars", "--arg-file", "--delimiter", "--replace",
+    "--max-load", "--jobs",
+})
+
+# Redirect spellings (main's `_REDIRECT_RE` covers `>`/`>>`/`>|`/`&>`/`N>`; the bare forms are
+# re-checked here so a script whose only redirect is inside a word (`echo x>"$1"`) still counts).
+_REDIRECT_CHARS = (">",)
+
+# Redirects that write no file: a descriptor duplicated or closed (`2>&1`, `>&2`, `1>&2-`, `2>&-`,
+# `<&3`) and a redirect to /dev/null (`>/dev/null`, `2>>/dev/null`, `&>/dev/null`, `>|/dev/null`).
+# The target must end the word, so `>&2x`, `>&"$1"` and `>/dev/null"$1"` stay writing. Removing
+# one of these can only remove its own `>`, never another redirect, so the check stays fail-closed.
+_HARMLESS_REDIRECT_RE = re.compile(
+    r"(?:\d+|&)?(?:>>?|>\|)\s*/dev/null(?=$|[\s;&|)])"
+    r"|\d*[<>]&(?:\d+-?|-)(?=$|[\s;&|)])"
+)
+
+
+def quote_aware_segments(line: str) -> list[str]:
+    """Split a command line at shell separators (`;`, `&&`, `||`, `|`, newline) OUTSIDE quotes,
+    unlike main's quote-blind regex split, which cuts a `-c` script at a `;` inside quotes. A
+    backslash outside quotes escapes the next character (`find -exec ... backslash-semicolon`).
+    Used only as the UNION with main's own segments: extra segments only add checks."""
+    segments: list[str] = []
+    cur: list[str] = []
+    in_single = in_double = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and not in_single:
+            cur.append(ch)
+            if i + 1 < n:
+                cur.append(line[i + 1])
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif not in_single and not in_double:
+            two = line[i : i + 2]
+            if ch in (";", "|", "\n") or two in ("&&", "||"):
+                segments.append("".join(cur))
+                cur = []
+                i += 2 if two in ("&&", "||") else 1
+                continue
+        cur.append(ch)
+        i += 1
+    segments.append("".join(cur))
+    return [s.strip() for s in segments if s.strip()]
+
+
+def _tokens(text: str) -> list[str]:
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+
+# The characters themselves (the regex spelling is for the pattern; iteration needs the set).
+_DYNAMIC_CHARS = "$`~\t\n'\" "
+
+
+def _dynamic(word: str) -> bool:
+    return any(ch in word for ch in _DYNAMIC_CHARS)
+
+
+def _script_is_writing(script: str) -> bool:
+    """(b): a writing script is NOT main's read-only script, or one with a redirect anywhere
+    other than a descriptor duplication/close or /dev/null (`_HARMLESS_REDIRECT_RE`).
+    An unknown command counts as writing, exactly as in main's read-only classification."""
+    from .shell_guard import _command_is_read_only  # local: shell_guard imports this module
+
+    if any(ch in _HARMLESS_REDIRECT_RE.sub(" ", script) for ch in _REDIRECT_CHARS):
+        return True
+    return not _command_is_read_only(script)
+
+
+def _words_are_write_targets(script: str) -> bool:
+    """True when the script's trailing words are write targets: a write goes through a positional
+    (an extracted write target is dynamic), or the write cannot be located (no target extracted
+    from a writing script — `true; sed -i d "$1"`, `nice truncate -s0 "$1"`, `f() { rm "$1"; }`,
+    `for f do rm "$f"`, a redirect glued to the word). A script whose every extracted target is
+    literal (`echo "$1" > src/out`) writes only where it says, so its words stay arguments."""
+    from .shell_guard import _extract_shell_write_targets
+
+    targets, _mutating = _extract_shell_write_targets(script)
+    if not targets:
+        return True  # the write cannot be located: the words may be it
+    return any(any(ch in t for ch in "$`~") for t, _content in targets)
+
+
+def _trailing_words(tokens: list[str]) -> tuple[str | None, list[str] | None]:
+    """(script, trailing words) of the `-c` invocation `tokens` runs, using main's own wrapper
+    reader `_unwrap_command` at every level (busybox stripped as main does). (None, None) when
+    `tokens` runs no shell with a `-c` script. The trailing words start at `$0` (the first word
+    after the script)."""
+    from .shell_guard import _SHELL_NAMES, _unwrap_command
+
+    argv = tokens
+    for _ in range(4):  # main's nesting cap
+        if not argv:
+            return None, None
+        name = Path(argv[0]).name
+        if name == "busybox":
+            rest = argv[1:]
+            while rest and Path(rest[0]).name == "busybox":
+                rest = rest[1:]
+            if not rest or rest[0].startswith("-") or rest[0] not in _SHELL_NAMES:
+                return None, None  # an applet or a leading option: main's own paths cover it
+            argv = ["sh", *rest[1:]]
+            continue
+        if name in _SHELL_NAMES:
+            # Read the options exactly as main's `_shell_option_denial` walk does: `-o`/`+o`/
+            # `-O`/`+O` take the next word as their value, a short cluster carrying `c` makes
+            # the next word the script, and `--` options are skipped.
+            rest = argv[1:]
+            skip_next = False
+            for idx, arg in enumerate(rest):
+                if skip_next:
+                    skip_next = False
+                    continue
+                if arg in ("-o", "+o", "-O", "+O"):
+                    if idx + 1 < len(rest) and not rest[idx + 1].startswith("-"):
+                        skip_next = True
+                    continue
+                if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+                    if "c" in arg[1:]:
+                        script = rest[idx + 1] if idx + 1 < len(rest) else ""
+                        return script, rest[idx + 2 :]
+                    continue
+                if arg.startswith("--"):
+                    continue
+                if not arg.startswith("+"):
+                    break  # a script file: its contents are not visible
+            return None, None
+        inner_argv, inner_script = _unwrap_command(argv)
+        if inner_script is not None:
+            # A wrapper's split string (`env -S`) or `eval` words: read them as a command line.
+            return _trailing_words(_tokens(inner_script))
+        if inner_argv is None:
+            return None, None
+        argv = inner_argv
+    return None, None
+
+
+def _check_word(
+    root: Path,
+    seg_cwd: Path,
+    scope: dict[str, Any] | None,
+    policy: dict[str, Any] | None,
+    word: str,
+    existing_nontest: set[str],
+    check_write: WriteCheck,
+    work_budget: list[int],
+    protected_files: list[str] | None,
+    cwd_uncertain: bool,
+) -> str | None:
+    """Check one trailing word exactly as main checks a literal write operand: dynamic words
+    deny, glob/brace words go through main's expansion (None or oversized denies, each expansion
+    checked), and under an unknown cwd a relative word goes through `relative_target_may_hit`."""
+    from .policy import relative_target_may_hit
+    from .shell_guard import _budget_charge, _glob_expand_words
+
+    if _dynamic(word):
+        return _pos_reason(
+            f"Blocked '{word}', a positional argument of a `-c` script: it cannot be evaluated "
+            "statically, and the script writes through a positional parameter"
+        )
+    charge = _budget_charge(work_budget, "positional arguments of a -c script")
+    if charge is not None:
+        return charge
+    expanded = _glob_expand_words(word, seg_cwd)
+    if expanded is None:
+        return _pos_reason(
+            f"Blocked '{word}', a positional argument of a `-c` script: the guard cannot see all "
+            "the paths it expands to"
+        )
+    for target in expanded:
+        if cwd_uncertain and not Path(target.strip("\"'")).is_absolute():
+            if protected_files and relative_target_may_hit(target, protected_files):
+                return _pos_reason(
+                    f"Blocked write to '{target}', a positional argument of a `-c` script, after "
+                    "dynamic cd/pushd/popd: it may resolve to a protected path (LCB policy "
+                    "protected_paths)"
+                )
+        denial = check_write(
+            root, seg_cwd, scope, target, existing_nontest, allow_outside_tmp=True, policy=policy,
+            content_write=True,
+        )
+        if denial is not None:
+            return f"Blocked '{target}', a positional argument of a `-c` script: {denial}"
+    return None
+
+
+def _pos_reason(reason: str) -> str:
+    from .shell_guard import _with_next  # local: shell_guard imports this module
+
+    return _with_next(
+        reason,
+        "substitute the argument literally in the script, or run it on a literal path below the "
+        "repository root.",
+    )
+
+
+def _strip_redirect_words(words: list[str]) -> list[str]:
+    """(g): redirect words after the arguments (`> /dev/null`, `2> /dev/null`, `2>&1`, `< in`)
+    are shell redirections, not positional arguments — drop them and their targets."""
+    out: list[str] = []
+    skip_next = False
+    for word in words:
+        if skip_next:
+            skip_next = False
+            continue
+        bare = word in (">", ">>", "<", "2>", "2>>", "&>", "&>>", "1>", "1>>", ">&")
+        if bare:
+            skip_next = True  # the next word is the redirect target
+            continue
+        if word in ("2>&1", "1>&2", ">&1", ">&2"):
+            continue  # a duplication: no target word follows
+        if word.startswith((">", "<")) or word.startswith(("2>", "1>", "&>")):
+            continue  # an attached redirect target (`>/dev/null`, `2>/dev/null`)
+        out.append(word)
+    return out
+
+
+def positional_script_denial(
+    root: Path,
+    seg_cwd: Path,
+    scope: dict[str, Any] | None,
+    policy: dict[str, Any] | None,
+    tokens: list[str],
+    existing_nontest: set[str],
+    check_write: WriteCheck,
+    work_budget: list[int],
+    protected_files: list[str] | None,
+    cwd_uncertain: bool,
+) -> str | None:
+    """Deny-only addition (debt-w18): check a `-c` script's trailing words as write targets.
+
+    Runs wherever main recognises a shell `-c` invocation, with that segment's own cwd and main's
+    shared work budget. A script with no trailing words, or a read-only script with no redirect,
+    keeps today's answer."""
+    if scope is None and policy is None:
+        return None
+    script, words = _trailing_words(tokens)
+    if script is None or words is None or not words:
+        return None
+    if not _script_is_writing(script):
+        return None
+    if not _words_are_write_targets(script):
+        return None
+    words = _strip_redirect_words(words)
+    if not words:
+        return None
+    # (g): under a scope, `$0` (the first trailing word) is the process name unless the script
+    # references it or uses `$@`/`$*`; policy-only checks it like the others (the write check is
+    # the policy's own, which does not know process names).
+    skip_zero = False
+    if scope is not None and words:
+        rest = words[1:]
+        uses_zero = "$0" in script or "${0}" in script
+        uses_all = "$@" in script or "$*" in script or "${@}" in script or "${*}" in script
+        if not uses_zero and not uses_all:
+            skip_zero = True
+        words = rest if skip_zero else words
+    if not words:
+        return None
+    # (d): an unknown cwd, or a script that changes directory, makes relative words uncertain.
+    uncertain = cwd_uncertain or _script_changes_dir(script)
+    prot = protected_files
+    if uncertain and prot is None and policy is not None:
+        from .policy import protected_tracked_files
+
+        prot = protected_tracked_files(root, policy)
+    seen: set[str] = set()
+    for word in words:
+        if word in seen:
+            continue  # an identical word from the same cwd has the same answer
+        seen.add(word)
+        denial = _check_word(
+            root, seg_cwd, scope, policy, word, existing_nontest, check_write, work_budget, prot,
+            uncertain,
+        )
+        if denial is not None:
+            return denial
+    return None
+
+
+def _script_changes_dir(script: str) -> bool:
+    """The script itself runs `cd`/`pushd`/`popd`, so its arguments resolve from an unknown
+    directory (`cd . && dd of="$1"` keeps the cwd, but the guard cannot prove which `cd` runs)."""
+    try:
+        toks = shlex.split(script)
+    except ValueError:
+        toks = script.split()
+    for i, tok in enumerate(toks):
+        if tok in ("cd", "pushd", "popd") and (i == 0 or toks[i - 1] in (";", "&&", "||", "|", "do", "then", "else", "{", "}", "(")):
+            return True
+    return False
+
+
+def positional_xargs_denial(
+    root: Path,
+    seg_cwd: Path,
+    scope: dict[str, Any] | None,
+    policy: dict[str, Any] | None,
+    tokens: list[str],
+    existing_nontest: set[str],
+    check_write: WriteCheck,
+    work_budget: list[int],
+    protected_files: list[str] | None,
+    cwd_uncertain: bool,
+) -> str | None:
+    """Deny-only addition (debt-w18) for `xargs`/`parallel` running a shell `-c` script: the
+    script's positional arguments come from stdin (or the `:::` list), so a writing script is
+    denied — the arguments cannot be evaluated. Uses main's own xargs option walk to find the
+    command word, so `--max-procs 2`, `--replace`, `-t` and `:::` are read as main reads them."""
+    if scope is None and policy is None:
+        return None
+    if not tokens or Path(tokens[0]).name not in ("xargs", "parallel"):
+        return None
+    from .shell_guard import _xargs_command_word_index
+
+    rest = tokens[1:]
+    readings = [_xargs_command_word_index(rest)]
+    # GNU long value options main's walk does not know (`--max-procs 2`, `--replace {}`): an
+    # additional reading that skips their values too — extra readings only add checks.
+    gnu_idx: int | None = None
+    skip = False
+    for i, arg in enumerate(rest):
+        if skip:
+            skip = False
+            continue
+        if arg.split("=", 1)[0] in _XARGS_GNU_VALUE_OPTS:
+            if "=" not in arg:
+                skip = True
+            continue
+        if arg.startswith("-"):
+            continue
+        gnu_idx = i
+        break
+    if gnu_idx is not None and gnu_idx not in readings:
+        readings.append(gnu_idx)
+    for idx in readings:
+        if idx >= len(rest):
+            continue
+        argv = rest[idx:]
+        # parallel's `:::` list ends the command words; the words before it run per item.
+        if ":::" in argv:
+            argv = argv[: argv.index(":::")]
+        script, _words = _trailing_words(argv)
+        if script is None or not _script_is_writing(script):
+            continue
+        return _pos_reason(
+            f"Blocked the arguments of a `-c` script ('{script[:60]}') run under "
+            f"'{Path(tokens[0]).name}': they come from stdin or the tool's item list and cannot "
+            "be evaluated, and the script writes through a positional parameter"
+        )
+    return None
+
+
+def positional_find_exec_denial(
+    root: Path,
+    seg_cwd: Path,
+    scope: dict[str, Any] | None,
+    policy: dict[str, Any] | None,
+    tokens: list[str],
+    existing_nontest: set[str],
+    check_write: WriteCheck,
+    work_budget: list[int],
+    protected_files: list[str] | None,
+    cwd_uncertain: bool,
+) -> str | None:
+    """Deny-only addition (debt-w18) for `find -exec/-execdir/-ok/-okdir <shell> -c '<script>'`:
+    the script's positional arguments are the found paths, so a writing script is denied — the
+    arguments cannot be evaluated. Uses main's `_FIND_EXEC_ACTIONS` spellings and its payload
+    boundary (`;`/`+`)."""
+    if scope is None and policy is None:
+        return None
+    if not tokens or Path(tokens[0]).name != "find":
+        return None
+    from .shell_guard import _FIND_EXEC_ACTIONS
+
+    rest = tokens[1:]
+    for idx, arg in enumerate(rest):
+        if arg not in _FIND_EXEC_ACTIONS:
+            continue
+        end = len(rest)
+        for j in range(idx + 1, len(rest)):
+            if rest[j] in (";", "+", "\\"):
+                end = j
+                break
+        payload = rest[idx + 1 : end]
+        script, _words = _trailing_words(payload)
+        if script is None or not _script_is_writing(script):
+            continue
+        return _pos_reason(
+            f"Blocked the arguments of a `-c` script ('{script[:60]}') run by find: they are the "
+            "found paths and cannot be evaluated, and the script writes through a positional "
+            "parameter"
+        )
+    return None
