@@ -78,16 +78,26 @@ locked base per call.
   one batched `git cat-file` per hook call, the same reads the stop hook
   already makes.
 - **Unresolved locked links stay out — the pretool path uses fully resolved
-  chains only.** A locked link whose chain cannot be resolved (dangling,
-  outside the repository, a loop, more than 40 links, a submodule)
-  contributes no closure paths to the pretool denial, even where
+  chains only, decided per chain.** A locked link whose chain cannot be
+  resolved (dangling, outside the repository, a loop, more than 40 links, a
+  submodule) contributes no closure paths to the pretool denial, even where
   `locked_link_closure`'s partial chain names intermediate paths (its
   resolver writes entries before returning `loop`, `submodule`,
   `too_many_links` or an ENOTDIR `dangling`): the pretool path filters to
   fully resolved chains, and `locked_link_closure` itself is unchanged, so
   the stop hook and CI keep consuming the partial closure exactly as P13.U7
-  froze. The unresolved link keeps its `locked_test_link_unresolved` report
-  (P13.U7 owner decision 1, unchanged: no pretool mode lists it). The
+  froze. The rule is per chain, not per link and not per path: a path
+  reached both by a resolved link and by an unresolved one (a resolved
+  `tests/test_locked.py -> ../suite/cases.py` beside a dangling
+  `tests/test_zdangling.py -> ../suite/cases.py/inner.py`, which sorts after
+  the resolved link, as `ls-tree` path order walks them) is denied through
+  the resolved chain, while a path only an unresolved chain reaches stays
+  allowed — one failed chain never cancels another chain's resolved reach,
+  and one resolved chain never extends the denial to a path only a failed
+  chain names. The denial reason names a link whose chain fully resolved
+  (never a link whose chain failed, even where `locked_link_closure`'s
+  partial entry for it is the one the closure map keeps). The unresolved link keeps its `locked_test_link_unresolved`
+  report (P13.U7 owner decision 1, unchanged: no pretool mode lists it). The
   alternative — denying the partial-chain entries too — is owner decision 5
   in the draft.
 - **Byte-identical for repositories with no locked symlinks.** A scope with
@@ -140,10 +150,16 @@ changes `_symlink_own_path_denial` in the same file, a different function,
 so either implementation order works), `tests/unit/test_locked_link_closure.py`
 (new cases beside the pretool test at ~236), `docs/FOLLOWUPS.md` (resolve line
 330), `docs/PROGRESS.md`. Not touched:
-`scope_rules.locked_link_closure`, `link_closure_violations`,
+`scope_rules.locked_link_closure`, `_resolve_chain`, `link_closure_violations`,
 `_evaluate_guard`, `scripts/lib/ci_guard.py`, the schemas,
 `docs/specs/phase-13-debt.md` (amended only by the freeze script).
 
-**Acceptance.** `tests/acceptance/phase13/test_u16_pretool_closure_denial.py` (11 tests).
+**Acceptance.** `tests/acceptance/phase13/test_u16_pretool_closure_denial.py` (16 tests: 11
+after review round 1, plus review round 2's four — the closure read from the locked base `B`
+while HEAD's link target differs (a committed retarget after triage), the same denial through
+`hook-opencode-pretool`'s own payload shape (`tool`/`args` with `filePath`), a control that a
+directly locked closure path keeps the direct-match reason (the closure check runs after the
+direct match), and the per-chain partial rule above — with the per-chain fixture's stop-hook half
+split into its own control, so its assertions run).
 
 Full detail: `docs/drafts/phase13-u16/unit-u16.md`.
