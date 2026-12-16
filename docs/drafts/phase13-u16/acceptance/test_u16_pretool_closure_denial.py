@@ -21,9 +21,9 @@ path `suite/cases.py`; the same write through the `hook-pretool` and `hook-claud
 the same write after the locked link is retargeted or removed in the working tree without committing.
 Review round 2 adds: the closure read from the locked base `B` while HEAD's link target differs (a
 committed retarget after triage, with re-triage keeping the pinned locked base); the same denial
-through the `hook-opencode-pretool` payload shape (`tool`/`args` with `filePath`); and the per-chain
+through `hook-opencode-pretool`'s own payload shape (`tool`/`args` with `filePath`); and the per-chain
 partial rule (a path reached by a resolved and an unresolved link is denied, one reached only by an
-unresolved link is not). Positive regression controls (pass before and after): a working-tree link to
+unresolved link is not; the stop-hook side of that fixture is its own control). Positive regression controls (pass before and after): a working-tree link to
 a path `B` does not have does not deny writes to it; the locked link itself keeps today's
 direct-match denial; a closure path locked directly as well keeps the direct-match reason, not a
 closure reason (the check order); an unlocked sibling stays writable; a repo whose locked path is a
@@ -79,13 +79,16 @@ def _triage(repo: Path, *locked: str) -> None:
 def _pretool(repo: Path, mode: str, tool: str, tool_input: dict) -> tuple[str, str]:
     """(permission decision, reason) from one pretool hook call.
 
-    The payload shape is each host's own (as `tests/unit/test_false_blocks.py` builds them): the
-    legacy `hook-pretool` reads `toolCall`; the Claude, zcode and OpenCode modes read
-    `tool_name`/`tool_input`. Claude Code prints `{}` for an allow (no objection), never a granted
-    "allow"; a deny carries `permissionDecision: "deny"` and its reason.
+    The payload shape is each host's own (as `tests/unit/test_false_blocks.py` and
+    `tests/unit/test_verify_guard.py` build them): the legacy `hook-pretool` reads `toolCall`; the
+    Claude and zcode modes read `tool_name`/`tool_input`; OpenCode reads `tool`/`args`. Claude Code
+    prints `{}` for an allow (no objection), never a granted "allow"; a deny carries
+    `permissionDecision: "deny"` and its reason.
     """
     if mode == "hook-pretool":
         payload = {"cwd": str(repo), "toolCall": {"name": tool, "args": tool_input}}
+    elif mode == "hook-opencode-pretool":
+        payload = {"cwd": str(repo), "tool": tool, "args": tool_input}
     else:
         payload = {"cwd": str(repo), "tool_name": tool, "tool_input": tool_input}
     proc = subprocess.run(
@@ -261,11 +264,13 @@ def test_the_stop_hook_still_reports_the_closure_edit(tmp_path: Path) -> None:
 def test_the_closure_is_read_from_the_locked_base_not_head(tmp_path: Path) -> None:
     """Review round 2, B vs HEAD: after triage the locked link is retargeted and the retarget is
     committed, so HEAD's link points at `suite/newpath.py` while the locked base `B` still holds
-    `tests/test_locked.py -> ../suite/cases.py` (re-triage keeps the pinned locked base, the same
-    pin `scope lock-tests` keeps). A write to `suite/cases.py` — the path only `B`'s link reaches —
-    must still be denied: a closure read from HEAD would follow the committed retarget and allow
-    it. Today the pretool path allows both this and the HEAD-target write (nothing reads the
-    closure at all)."""
+    `tests/test_locked.py -> ../suite/cases.py` (re-triage keeps the pinned locked base —
+    `triage.py` ~2239-2241: an active scope with locked tests keeps its `locked_tests_base_ref`;
+    `scope lock-tests` instead moves the pin). A write to `suite/cases.py` — the path only `B`'s
+    link reaches — must still be denied: a closure read from HEAD would follow the committed
+    retarget and allow it. A write to `suite/newpath.py` — the path only HEAD's link reaches —
+    must stay allowed: a closure read from `B` and HEAD together would deny it. Today the pretool
+    path allows both (nothing reads the closure at all)."""
     repo = _repo(tmp_path)
     _triage(repo, LINK)
     write(repo, "suite/newpath.py", "def test_new():\n    assert True\n")
@@ -277,6 +282,11 @@ def test_the_closure_is_read_from_the_locked_base_not_head(tmp_path: Path) -> No
     decision, reason = _pretool(repo, "hook-zcode-pretool", "Write", _write_call(repo, TARGET))
     assert decision == "deny", reason
     assert TARGET in reason and LINK in reason, reason
+    # and the reverse: HEAD's new target is not in B's closure, so it stays writable — a closure
+    # read from B and HEAD together would deny this too
+    decision, reason = _pretool(repo, "hook-zcode-pretool", "Write",
+                                _write_call(repo, "suite/newpath.py"))
+    assert decision == "allow", reason
 
 
 def test_the_opencode_pretool_payload_denies_a_closure_write(tmp_path: Path) -> None:
@@ -315,34 +325,54 @@ def test_a_path_reached_by_a_resolved_and_an_unresolved_link_is_denied(tmp_path:
     """Review round 2, the per-chain partial rule: the pretool denial is decided per chain, not per
     link and not per path. This scope holds two locked links to `suite/cases.py` — the resolved
     `tests/test_locked.py -> ../suite/cases.py` and the unresolved
-    `tests/test_dangling.py -> ../suite/cases.py/inner.py` (a file met where a directory component
+    `tests/test_zdangling.py -> ../suite/cases.py/inner.py` (a file met where a directory component
     was needed, so its chain is `dangling` and only its partial closure names the path) — so the
     write is denied through the resolved chain even though another chain over the same path failed.
-    Its sibling `suite/plain.py`, reached only by the unresolved
-    `tests/test_dangling2.py -> ../suite/plain.py/inner.py`, stays allowed (the fully-resolved
-    rule); the stop-hook side still reports both paths (`via` the resolved link, the partial
-    closure's entry) and both unresolved links, pinned by the cli check."""
+    The unresolved link sorts AFTER the resolved one (`_resolve_chain` walks locked links in
+    ls-tree path order and a per-path filter that keeps whichever link wrote last would leave the
+    dangling link's entry in the closure, so a reason naming it would still deny — hence the
+    `LINK in reason` assertion, which only the resolved chain satisfies). Its sibling
+    `suite/plain.py`, reached only by the unresolved
+    `tests/test_zdangling2.py -> ../suite/plain.py/inner.py`, stays allowed (the fully-resolved
+    rule). The stop-hook side of this fixture is pinned by its own control below."""
     repo = _repo(tmp_path)
-    (repo / "tests/test_dangling.py").symlink_to(f"../{TARGET}/inner.py")
-    (repo / "tests/test_dangling2.py").symlink_to("../suite/plain.py/inner.py")
+    (repo / "tests/test_zdangling.py").symlink_to(f"../{TARGET}/inner.py")
+    (repo / "tests/test_zdangling2.py").symlink_to("../suite/plain.py/inner.py")
     write(repo, "suite/plain.py", "VALUE = 2\n")
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "add unresolved locked links over the same file")
-    _triage(repo, LINK, "tests/test_dangling.py", "tests/test_dangling2.py")
+    _triage(repo, LINK, "tests/test_zdangling.py", "tests/test_zdangling2.py")
     decision, reason = _pretool(repo, "hook-zcode-pretool", "Write", _write_call(repo, TARGET))
     assert decision == "deny", reason  # the resolved chain reaches it, so the write is denied
-    assert TARGET in reason and LINK in reason, reason
+    assert TARGET in reason and LINK in reason, reason  # the reason names the resolved link
     decision, reason = _pretool(repo, "hook-zcode-pretool", "Write", _write_call(repo, "suite/plain.py"))
     assert decision == "allow", reason  # only the unresolved chain reaches it: per chain, not per path
+
+
+def test_the_stop_hook_still_reports_the_partial_and_resolved_chains(tmp_path: Path) -> None:
+    """Control (P13.U7 unchanged, passes today): the stop-hook side of the per-chain fixture —
+    after working-tree edits to both paths, the local guard reports `suite/cases.py` as
+    `locked_test_modified` (with `via` the dangling link: `locked_link_closure` walks locked links
+    in ls-tree path order and `_resolve_chain` overwrites `closure[candidate] = link`, so the
+    partial entry of the later-sorting `tests/test_zdangling.py` is the one the map keeps — the
+    observable P13.U7 froze) and `suite/plain.py` with `via` the dangling link that reached it, and
+    lists both dangling links as `locked_test_link_unresolved`."""
+    repo = _repo(tmp_path)
+    (repo / "tests/test_zdangling.py").symlink_to(f"../{TARGET}/inner.py")
+    (repo / "tests/test_zdangling2.py").symlink_to("../suite/plain.py/inner.py")
+    write(repo, "suite/plain.py", "VALUE = 2\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "add unresolved locked links over the same file")
+    _triage(repo, LINK, "tests/test_zdangling.py", "tests/test_zdangling2.py")
     write(repo, TARGET, "def test_trivial():\n    assert True\n")
     write(repo, "suite/plain.py", "VALUE = 3\n")
     rc, out = lcb(repo, "guard", "--mode", "cli", "--no-require-verify")
     hits = [v for v in out.get("violations", [])
             if v.get("code") == "locked_test_modified" and v.get("path") == TARGET]
-    assert hits and hits[0].get("via") == LINK, out  # P13.U7: the partial entry still reports
+    assert hits and hits[0].get("via") == "tests/test_zdangling.py", out  # the entry the map kept
     plain = [v for v in out.get("violations", [])
              if v.get("code") == "locked_test_modified" and v.get("path") == "suite/plain.py"]
-    assert plain and plain[0].get("via") == "tests/test_dangling2.py", out
+    assert plain and plain[0].get("via") == "tests/test_zdangling2.py", out
     unresolved = {v.get("path") for v in out.get("violations", [])
                   if v.get("code") == "locked_test_link_unresolved"}
-    assert unresolved == {"tests/test_dangling.py", "tests/test_dangling2.py"}, out
+    assert unresolved == {"tests/test_zdangling.py", "tests/test_zdangling2.py"}, out

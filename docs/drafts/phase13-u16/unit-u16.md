@@ -83,7 +83,9 @@ The normative text is the staged spec section (`phase-13-pretool-closure-denial.
 5. **Unresolved locked links stay out — the pretool path uses fully resolved chains only, decided per chain.** A locked link whose chain cannot be resolved
    contributes no closure paths to the pretool denial: the pretool path uses only chains `_resolve_chain` walked to the end. The rule is per chain, not per
    link and not per path: a path reached both by a resolved link and by an unresolved one is denied through the resolved chain, while a path only an
-   unresolved chain reaches stays allowed (review round 2's per-chain reading, planted in the acceptance file). This is a deliberate
+   unresolved chain reaches stays allowed (review round 2's per-chain reading, planted in the acceptance file), and the denial reason names a link whose
+   chain fully resolved — never a link whose chain failed, even where `locked_link_closure`'s partial entry for it is the one the closure map keeps
+   (`_resolve_chain` overwrites `closure[candidate] = link` and locked links are walked in `ls-tree` path order). This is a deliberate
    reading of `locked_link_closure`'s partial results, because `_resolve_chain` (scope_rules.py:876) writes intermediate `closure[candidate] =
    link` entries **before** returning an unresolved reason (`loop` and `submodule` at :924/:934, `too_many_links` at :937, and the ENOTDIR-style
    `dangling` at :939 — a file met where a directory component was needed, with the file itself already in the closure). The stop hook and CI
@@ -152,7 +154,7 @@ precomputed closure, if at all: `_check_run_command` and the `WriteCheck` protoc
 
 ## Acceptance
 
-`tests/acceptance/phase13/test_u16_pretool_closure_denial.py`, 15 items (11 after review round 1, 4 added by review round 2), all through the public `lcb.py`
+`tests/acceptance/phase13/test_u16_pretool_closure_denial.py`, 16 items (11 after review round 1, 4 added by review round 2, the stop-hook half of the per-chain fixture split into its own control by review round 1 of the controls), all through the public `lcb.py`
 CLI as subprocesses on synthetic repos built with `p13_helpers`, whose locked `tests/test_locked.py` is a committed symlink to `../suite/cases.py` (the P13.U7
 fixture shape):
 
@@ -169,13 +171,14 @@ fixture shape):
 | `test_an_unlocked_sibling_stays_writable` | control | `Write suite/helpers.py`: allow (no over-locking) |
 | `test_a_repo_with_no_locked_symlinks_keeps_byte_identical_decisions` | control | the same repo shape with the link a regular file and `--locked-tests tests/test_locked.py`: `Write suite/cases.py` allowed exactly as today (the closure is empty) |
 | `test_the_stop_hook_still_reports_the_closure_edit` | control | after a working-tree edit to `suite/cases.py`, `guard --mode cli` reports `locked_test_modified` with `via` (P13.U7 unchanged) |
-| `test_the_closure_is_read_from_the_locked_base_not_head` | RED | review round 2, B vs HEAD: after triage the locked link is retargeted and the retarget is committed (HEAD's link points at `suite/newpath.py`), with re-triage keeping the pinned locked base; `Write suite/cases.py` — the path only `B`'s link reaches — denies (today allow: a closure read from HEAD would follow the committed retarget) |
-| `test_the_opencode_pretool_payload_denies_a_closure_write` | RED | review round 2, OpenCode: the same write and a `bash rm` through `hook-opencode-pretool`'s own payload shape (`tool`/`args` with `filePath`, as `tests/unit/test_verify_guard.py::test_hook_opencode_pretool_and_stop` builds it): deny (today allow) |
+| `test_the_closure_is_read_from_the_locked_base_not_head` | RED | review round 2, B vs HEAD: after triage the locked link is retargeted and the retarget is committed (HEAD's link points at `suite/newpath.py`), with re-triage keeping the pinned locked base (`triage.py` ~2239-2241; `scope lock-tests` instead moves the pin); `Write suite/cases.py` — the path only `B`'s link reaches — denies, and `Write suite/newpath.py` — the path only HEAD's link reaches — stays allowed (today both allow: nothing reads the closure; a closure read from HEAD would follow the retarget, one read from `B` and HEAD together would over-deny) |
+| `test_the_opencode_pretool_payload_denies_a_closure_write` | RED | review round 2, OpenCode: the same write and a `bash rm` through `hook-opencode-pretool`'s own payload shape — `{"cwd": ..., "tool": ..., "args": {"filePath": ...}}`, as `tests/unit/test_verify_guard.py::test_hook_opencode_pretool_and_stop` builds it (the helper sends each host its own shape; the handler also accepts `tool_name`/`tool_input`, so sending OpenCode's shape is what makes the test mean anything): deny (today allow) |
 | `test_a_directly_locked_closure_path_keeps_the_direct_match_reason` | control | review round 2, the check order: a scope locking both the link and its target (`--locked-tests tests/test_locked.py suite/cases.py`) denies `Write suite/cases.py` with today's direct-match reason, no link named — a closure check running before the direct match would name the link and flip this reason (the regular-locked-file control cannot catch that: its scope holds no symlink, so no closure is computed at all) |
-| `test_a_path_reached_by_a_resolved_and_an_unresolved_link_is_denied` | RED | review round 2, the per-chain partial rule: a scope holding the resolved link and an unresolved `tests/test_dangling.py -> ../suite/cases.py/inner.py` (ENOTDIR `dangling`) both over `suite/cases.py` denies the write (the resolved chain decides), while `suite/plain.py`, reached only by the unresolved `tests/test_dangling2.py`, stays allowed; the cli check pins the stop-hook side (`via` for both paths, both links `locked_test_link_unresolved`) |
+| `test_a_path_reached_by_a_resolved_and_an_unresolved_link_is_denied` | RED | review round 2, the per-chain partial rule: a scope holding the resolved link and an unresolved `tests/test_zdangling.py -> ../suite/cases.py/inner.py` (ENOTDIR `dangling`) both over `suite/cases.py` denies the write with a reason naming the resolved link (`LINK in reason`; the unresolved link sorts after the resolved one, so a per-path filter keeping whichever link wrote last could not satisfy it), while `suite/plain.py`, reached only by the unresolved `tests/test_zdangling2.py`, stays allowed |
+| `test_the_stop_hook_still_reports_the_partial_and_resolved_chains` | control | review round 1 of the controls, the stop-hook half of the per-chain fixture as its own test (its assertions never ran inside the RED item): after edits to both paths, `guard --mode cli` reports `suite/cases.py` as `locked_test_modified` with `via` the dangling link (`locked_link_closure` walks locked links in ls-tree path order and `_resolve_chain` overwrites `closure[candidate] = link`, so the later-sorting partial entry is the one the map keeps — the observable P13.U7 froze), `suite/plain.py` with `via` its dangling link, and both dangling links `locked_test_link_unresolved`; passes today |
 
 (The `no-locked-patterns` scope case of the first draft folded into the byte-identical control above — an empty closure and no computation are
-the same observable — keeping the file at 11 focused items after round 1; review round 2's four controls bring it to 15.)
+the same observable — keeping the file at 11 focused items after round 1; review round 2's four controls bring it to 15, and splitting the per-chain fixture's stop-hook half into its own control brings it to 16.)
 
 ## Evidence (RED on `8f3a687`)
 
@@ -198,6 +201,18 @@ tests/acceptance/phase13/test_u16_pretool_closure_denial.py` (CPython 3.14):
   (`test_a_directly_locked_closure_path_keeps_the_direct_match_reason`: the scope locks the target directly too, and today's direct-match
   denial fires with no link named — discriminating for the contract's direct-match-before-closure ordering, where the regular-locked-file
   control is not: its scope holds no symlink, so no closure is ever computed).
+- **Review round 1 of the controls (run on commit `37be61b` + the working files, same method, 16 items):
+  `9 failed, 7 passed`.** The 9 failures are the same RED items (the B-vs-HEAD, OpenCode and
+  per-chain tests still fail on their first assertion with `AssertionError: assert 'allow' == 'deny'`;
+  the B-vs-HEAD and OpenCode tests now also carry their later halves, which never ran before the
+  first assertion failed). The 7 passes are the six controls plus the new
+  `test_the_stop_hook_still_reports_the_partial_and_resolved_chains` (the per-chain fixture's
+  stop-hook half, split into its own control so its assertions actually run): measured on today's
+  tree, the local guard reports `suite/cases.py` with `via` the **dangling** link
+  `tests/test_zdangling.py` — `locked_link_closure` walks locked links in ls-tree path order and
+  `_resolve_chain` overwrites `closure[candidate] = link`, so the later-sorting partial entry is
+  the one the closure map keeps — so the control pins that observable (P13.U7's frozen behaviour),
+  not `via` the resolved link.
 - The same run under `--junitxml` confirms no error and no other failure kind.
 - Python 3.11 was not run for this draft (the changes are stdlib git reads; the owner's freeze gate runs the suite on both).
 

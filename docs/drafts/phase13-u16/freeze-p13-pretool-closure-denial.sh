@@ -47,7 +47,7 @@ DRAFT_UNIT="$DRAFT_DIR/unit-u16.md"
 DRAFT_ACC="$DRAFT_DIR/acceptance/test_u16_pretool_closure_denial.py"
 SPEC="docs/specs/phase-13-pretool-closure-denial.md"
 FROZEN_ACC="tests/acceptance/phase13/test_u16_pretool_closure_denial.py"
-EXPECTED_COUNT=15
+EXPECTED_COUNT=16
 RED_EXPECTED=9  # the planted items; every one fails before P13.U16
 COMMIT_MSG="chore(phase13): freeze P13.U16 pretool-closure-denial unit (FOLLOWUPS 330)"
 
@@ -189,6 +189,7 @@ CONTROLS = (
     "test_a_repo_with_no_locked_symlinks",
     "test_the_stop_hook_still_reports",
     "test_a_directly_locked_closure_path",
+    "test_the_stop_hook_still_reports_the_partial",
 )
 # Each RED failure must show today's exact observable answer (the U13 gate's strictness), matched
 # per test: the whitespace-normalized message starts with today's allowed decision. A fixture
@@ -294,5 +295,6 @@ Next, by the owner:
   3. after the merge, on an up-to-date main: keep the old tag as spec-frozen-before-p13-pretool-closure-denial,
      point spec-frozen at the merge commit and push both tags to origin (spec-frozen with -f);
   4. P13.U16 is the first unchecked line of its own docs/PROGRESS.md section; it may be implemented
-     before or after P13.U15 (the two units touch disjoint files).
+     before or after P13.U15 (both units list `scripts/lib/shell_guard.py`, but in different
+     functions, so either order works).
 EOF
