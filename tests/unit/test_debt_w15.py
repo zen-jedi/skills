@@ -51,9 +51,10 @@ def _repo(tmp_path: Path) -> Path:
 
 
 def _git(repo: Path, *args: str) -> None:
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
     subprocess.run(
         ["git", "-c", "user.email=p@example.com", "-c", "user.name=p", *args],
-        cwd=repo, check=True, capture_output=True, text=True,
+        cwd=repo, check=True, capture_output=True, text=True, env=env,
     )
 
 
@@ -165,8 +166,9 @@ def test_plus_c_runs_the_command_string(tmp_path: Path) -> None:
     assert decision == "deny", reason
 
 
-def test_double_dash_after_c_hides_script(tmp_path: Path) -> None:
-    """After `-c`, `--` ends bash's options and the next word is the command string."""
+def test_double_dash_after_c_stays_denied(tmp_path: Path) -> None:
+    """Control: after `-c`, `--` ends bash's options and the next word is the command string; main's
+    `_shell_option_denial` already reads it (it skips `--` after `-c`), so this stays denied."""
     decision, reason = _bash(_repo(tmp_path), f"bash -c -- '{RM}'")
     assert decision == "deny", reason
 
