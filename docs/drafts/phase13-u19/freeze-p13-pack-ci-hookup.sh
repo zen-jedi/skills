@@ -101,7 +101,7 @@ git mv "$DRAFT_SPEC" "$SPEC"
 # --- 3. Move the acceptance file ------------------------------------------------------------------
 git mv "$DRAFT_ACC" "$FROZEN_ACC"
 
-# --- 4. Append the Phase 13 pack CI hookup section to docs/PROGRESS.md and the FOLLOWUPS line ------
+# --- 4. Append the Phase 13 pack CI hookup section to docs/PROGRESS.md (no FOLLOWUPS append) -------
 cat >> docs/PROGRESS.md <<'EOF'
 
 ## Phase 13 pack CI hookup (docs/specs/phase-13-pack-ci-hookup.md)
