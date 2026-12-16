@@ -150,7 +150,7 @@ changes `_symlink_own_path_denial` in the same file, a different function,
 so either implementation order works), `tests/unit/test_locked_link_closure.py`
 (new cases beside the pretool test at ~236), `docs/FOLLOWUPS.md` (resolve line
 330), `docs/PROGRESS.md`. Not touched:
-`scope_rules.locked_link_closure`, `link_closure_violations`,
+`scope_rules.locked_link_closure`, `_resolve_chain`, `link_closure_violations`,
 `_evaluate_guard`, `scripts/lib/ci_guard.py`, the schemas,
 `docs/specs/phase-13-debt.md` (amended only by the freeze script).
 

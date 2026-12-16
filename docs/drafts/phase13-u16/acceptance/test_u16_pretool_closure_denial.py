@@ -355,7 +355,7 @@ def test_the_stop_hook_still_reports_the_partial_and_resolved_chains(tmp_path: P
     `locked_test_modified` (with `via` the dangling link: `locked_link_closure` walks locked links
     in ls-tree path order and `_resolve_chain` overwrites `closure[candidate] = link`, so the
     partial entry of the later-sorting `tests/test_zdangling.py` is the one the map keeps — the
-    observable P13.U7 froze) and `suite/plain.py` with `via` the dangling link that reached it, and
+    behaviour of today's P13.U7 code, which this control freezes) and `suite/plain.py` with `via` the dangling link that reached it, and
     lists both dangling links as `locked_test_link_unresolved`."""
     repo = _repo(tmp_path)
     (repo / "tests/test_zdangling.py").symlink_to(f"../{TARGET}/inner.py")
