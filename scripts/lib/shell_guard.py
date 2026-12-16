@@ -21,6 +21,8 @@ from typing import Any
 from .git_ops import LcbError, git_state_dir, is_test_path, realpath_in_repo, run_git
 from .policy import inline_write_regex, protected_tracked_files, relative_target_may_hit
 from .positional_params import (
+    _DIR_CHANGE_CMDS,
+    _DIR_CHANGE_PREFIXES,
     positional_find_exec_denial,
     positional_script_denial,
     positional_xargs_denial,
@@ -2604,17 +2606,13 @@ def _check_run_command(
             if extra not in all_segments:
                 all_segments.append(extra)
         for seg in all_segments:
-            if seg.count("'") % 2 or seg.count('"') % 2:
-                # An unbalanced quote: main's quote-blind split cut a quoted script in half (or
-                # the segment holds a free apostrophe); the quote-aware union re-reads the line
-                # correctly, so this fragment is skipped rather than mis-read.
-                continue
             try:
                 seg_tokens = shlex.split(seg)
             except ValueError:
-                # Ambiguous quoting: main's own checks already ran on the fallback tokens; this
-                # additional pass needs correct tokens only, and the quote-aware union re-reads
-                # the line, so the fragment is skipped here.
+                # Unbalanced or ambiguous quoting: main's quote-blind split cut a quoted
+                # script in half (or the segment holds a free apostrophe); the quote-aware
+                # union re-reads the line correctly, so this fragment is skipped rather
+                # than mis-read.
                 continue
             seg_tokens = _strip_env_prefix(seg_tokens)
             seg_cmd = Path(seg_tokens[0]).name if seg_tokens else ""
@@ -2638,8 +2636,17 @@ def _check_run_command(
                 )
                 if new_denial is not None:
                     return new_denial
-            # Re-walk the tracked cwd exactly as the pinned body above does.
-            if seg_cmd == "cd":
+            # Re-walk the tracked cwd exactly as the pinned body above does. `builtin cd` /
+            # `command cd` (and pushd/popd forms) count as a directory change too, but the
+            # prefixed form makes the cwd UNCERTAIN rather than resolved (deny-only): the
+            # guard does not model `builtin`/`command` option reading. A segment that ends with
+            # a single `&` runs in a background subshell: its own `cd` cannot affect the parent
+            # cwd, but the segment AFTER it starts from an uncertain cwd (the guard cannot
+            # prove the subshell finished — or that the `&` was a separator at all).
+            seg_is_background = seg.rstrip().endswith("&") and not seg.rstrip().endswith("&&")
+            if seg_is_background:
+                cwd_uncertain = True
+            elif seg_cmd == "cd":
                 pos = [arg for arg in seg_rest if arg != "--" and not arg.startswith("-")]
                 if len(pos) == 1:
                     dest = pos[0]
@@ -2651,7 +2658,9 @@ def _check_run_command(
                         cwd_uncertain = False
                 else:
                     cwd_uncertain = True
-            elif seg_cmd in ("pushd", "popd"):
+            elif seg_cmd in _DIR_CHANGE_CMDS:
+                cwd_uncertain = True
+            if seg_cmd in _DIR_CHANGE_PREFIXES and seg_rest and Path(seg_rest[0]).name in _DIR_CHANGE_CMDS:
                 cwd_uncertain = True
 
     return None
