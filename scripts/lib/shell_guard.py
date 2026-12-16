@@ -1534,143 +1534,147 @@ _PREFIX_CMDS: dict[str, frozenset[str]] = {
 }
 
 
-_WRAPPER_VALUE_OPTS: dict[str, frozenset[str]] = {
-    "env": frozenset({"-u", "--unset", "-S", "--split-string", "-C", "--chdir", "-a", "--argv0"}),
-    "sudo": frozenset(
-        {"-u", "-g", "-h", "-p", "-C", "-r", "-t", "-T", "-R", "-U", "-D", "--user", "--group", "--host",
-         "--prompt", "--close-from", "--role", "--type", "--other-user", "--timeout", "--chdir"}
-    ),
+# Long options per tool, each mapped to whether it takes a value, for reading a long option the way
+# GNU getopt_long does: an exact spelling wins, otherwise a unique prefix resolves (`env --ch=DIR`
+# is `--chdir=DIR`, `env --un X` is `--unset X`); a value comes attached (`=VALUE`) or as the next
+# word. Options whose value is optional (`--preserve-env[=list]`, `--ignore-signal[=SIG]`) take one
+# only when attached, so they are listed as flags. `env` per `env --help` on this host (uutils
+# coreutils, which also has `-f/--file <PATH>`) and GNU coreutils; `sudo` per sudo(1) and
+# `sudo --help` (sudo-rs). A spelling that matches no option, or more than one, cannot be read
+# exactly: the caller refuses instead of guessing.
+_WRAPPER_LONG_OPTS: dict[str, dict[str, bool]] = {
+    "env": {
+        "--ignore-environment": False, "--chdir": True, "--null": False, "--file": True, "--unset": True,
+        "--debug": False, "--split-string": True, "--argv0": True, "--ignore-signal": False,
+        "--default-signal": False, "--block-signal": False, "--list-signal-handling": False,
+        "--help": False, "--version": False,
+    },
+    "sudo": {
+        "--askpass": False, "--background": False, "--bell": False, "--chdir": True, "--chroot": True,
+        "--close-from": True, "--command-timeout": True, "--edit": False, "--group": True, "--help": False,
+        "--host": True, "--login": False, "--list": False, "--no-update": False, "--non-interactive": False,
+        "--other-user": True, "--preserve-env": False, "--preserve-groups": False, "--prompt": True,
+        "--remove-timestamp": False, "--reset-timestamp": False, "--role": True, "--set-home": False,
+        "--shell": False, "--stdin": False, "--timeout": True, "--type": True, "--user": True,
+        "--validate": False, "--version": False,
+    },
 }
 # Short option letters that take a value, per tool, for reading a short-option cluster the way GNU
 # getopt does: the flag letters come first, and the first value-taking letter takes the rest of the
-# word or, when the word ends there, the next word. `env` per `env --help` (coreutils: -u/--unset,
-# -C/--chdir, -S/--split-string, -a/--argv0, plus -f/--file on newer coreutils); `sudo` per the
+# word or, when the word ends there, the next word. `env` per `env --help` (-u/--unset, -C/--chdir,
+# -S/--split-string, -a/--argv0, and -f/--file, which this host's uutils coreutils lists as
+# `-f, --file <PATH>`; GNU coreutils has no -f, and keeping it only refuses more); `sudo` per the
 # sudo(1) manual and `sudo --help` (-D/--chdir, -g/--group, -h/--host, -p/--prompt, -C/--close-from,
 # -r/--role, -t/--type, -T/--command-timeout, -U/--other-user, -u/--user, -R/--chroot).
 _WRAPPER_SHORT_VALUE: dict[str, frozenset[str]] = {
     "env": frozenset("uCSaf"),
     "sudo": frozenset("DugChprtTUR"),
 }
-# Short option letters that are plain flags, per tool (sudo(1): -A -B -b -E -e -H -i -K -k -l -n
-# -P -S -s -V -v; env: -i, -0, -v). Any other letter makes a cluster unreadable, and the caller
-# refuses instead of guessing.
+# Short option letters that are plain flags, per tool (sudo(1): -A -B -b -E -e -H -i -K -k -l -N -n
+# -P -S -s -V -v; env: -i, -v, -0, and -h/-V for help and version). Any other letter makes a cluster
+# unreadable, and the caller refuses instead of guessing.
 _WRAPPER_SHORT_FLAGS: dict[str, str] = {
-    "env": "iv0",
-    "sudo": "ABbEeHiKklnPsSvV",
+    "env": "iv0hV",
+    "sudo": "ABbEeHiKklNnPsSvV",
 }
 
 
-def _read_wrapper_options(tokens: list[str]) -> tuple[str | None, str | None, str | None, int] | None:
-    """Read an `env`/`sudo` option word sequence the way the tool itself reads it (GNU getopt):
-    the flag letters of a short cluster come first, and the first value-taking letter takes the
-    rest of the word or, when the word ends there, the next word.
+def _resolve_wrapper_long(name: str, head: str) -> str | None:
+    """The long option `head` names for this tool, as getopt_long resolves it: the exact spelling,
+    else the one option it is a prefix of. None when it names no option or more than one."""
+    table = _WRAPPER_LONG_OPTS.get(name, {})
+    if head in table:
+        return head
+    matches = [opt for opt in table if opt.startswith(head)]
+    return matches[0] if len(matches) == 1 else None
 
-    Returns (chdir value, split-string words, argv0 value, index of the first inner-command word),
-    or None when a cluster cannot be read exactly (an unknown letter, or a value letter at the end
-    of argv): the caller then refuses instead of guessing. The chdir value is None when the wrapper
-    keeps the current directory; the split-string words are None unless `env -S` was seen. Long
-    options keep `_wrapper_chdir_value`'s reading: `--chdir`/`--chdir=DIR` and unambiguous
-    abbreviations (only where that spelling is exact or an abbreviation of a known long option),
-    `env --split-string[=WORDS]`, and the other value-taking long options with their value.
+
+def _read_wrapper_options(tokens: list[str]) -> tuple[str | None, list[str] | None, str | None, int] | None:
+    """Read an `env`/`sudo` option word sequence the way the tool itself reads it (GNU getopt).
+
+    Short clusters: the flag letters come first, and the first value-taking letter takes the rest of
+    the word or, when the word ends there, the next word. Long options resolve by exact spelling or
+    unique prefix (`_resolve_wrapper_long`) and take their value attached or in the next word. `--`
+    ends the options; so does `env`'s bare `-` (which also implies `-i`).
+
+    Returns (chdir value, split-string words, argv0 value, index of the first inner-command word in
+    `tokens[1:]`), or None when the words cannot be read exactly: an unknown short letter, an unknown
+    or ambiguous long option, a value option at the end of argv, or two directory options that
+    disagree (`sudo -D migrations -R /`). The caller then refuses instead of guessing.
+
+    The chdir value is None when the wrapper keeps the current directory. `sudo -R/--chroot DIR`
+    keeps the caller's directory inside the new root, so it records `.`, never DIR. The split-string
+    words are None unless `env -S` was seen; then they are the split value followed by every argv word
+    after it, because env splits the value and appends the rest of argv (`env -Srm FILE` runs
+    `rm FILE`), and the inner-command index is the end of argv.
     """
     name = Path(tokens[0]).name
     short_value = _WRAPPER_SHORT_VALUE.get(name, frozenset())
-    long_value = _WRAPPER_VALUE_OPTS.get(name, frozenset())
-    chdir_letters = "C" if name == "env" else "DR"  # sudo: -D/--chdir and -R/--chroot
+    short_flags = _WRAPPER_SHORT_FLAGS.get(name, "")
+    long_opts = _WRAPPER_LONG_OPTS.get(name, {})
     chdir: str | None = None
-    split_words: list[str] | None = None
     argv0: str | None = None
     rest = tokens[1:]
     idx = 0
     while idx < len(rest):
         arg = rest[idx]
-        if arg == "--":
-            return chdir, split_words, argv0, idx + 1
+        if arg == "--" or (arg == "-" and name == "env"):
+            return chdir, None, argv0, idx + 1
+        option: str | None = None
+        value: str | None = None
+        step = 1
         if arg.startswith("--"):
-            head = arg.split("=", 1)[0]
-            if head != "--" and "--chdir".startswith(head):
-                if "=" in arg:
-                    chdir = arg.split("=", 1)[1]
-                elif idx + 1 < len(rest):
-                    chdir = rest[idx + 1]
-                    idx += 1
-                else:
-                    return None
-            elif name == "env" and head != "--" and "--split-string".startswith(head):
-                if "=" in arg:
-                    split_words = [arg.split("=", 1)[1]]
-                elif idx + 1 < len(rest):
-                    split_words = rest[idx + 1 :]
-                    idx = len(rest)
-                else:
-                    return None
-            elif arg in long_value:
-                if "=" not in arg:
-                    if idx + 1 >= len(rest):
-                        return None
-                    idx += 1
-            idx += 1
-            continue
-        if arg.startswith("-") and len(arg) > 1:
+            head, eq, attached = arg.partition("=")
+            option = _resolve_wrapper_long(name, head)
+            if option is None:
+                return None  # an unknown or ambiguous long option
+            if not long_opts[option]:
+                idx += 1
+                continue
+            if eq:
+                value = attached
+            elif idx + 1 < len(rest):
+                value, step = rest[idx + 1], 2
+            else:
+                return None  # a value option at the end of argv
+        elif arg.startswith("-") and len(arg) > 1:
             body = arg[1:]
             pos = 0
-            while pos < len(body):
-                letter = body[pos]
-                if letter not in short_value:
-                    if letter not in _WRAPPER_SHORT_FLAGS.get(name, ""):
-                        return None  # an unknown letter: the cluster cannot be read exactly
-                    pos += 1
-                    continue
-                if name == "env" and letter == "S":
-                    # `-S<words>` (attached) or `-S <words>`: the split string, exactly as on main
-                    if body[pos + 1 :]:
-                        return chdir, [body[pos + 1 :]], argv0, idx + 1
-                    if idx + 1 >= len(rest):
-                        return None
-                    return chdir, rest[idx + 1 :], argv0, len(rest)
-                value = body[pos + 1 :] or (rest[idx + 1] if idx + 1 < len(rest) else None)
-                if value is None:
-                    return None  # a value letter at the end of argv
-                if letter in chdir_letters:
-                    chdir = value
-                elif name == "env" and letter == "a":
-                    argv0 = value
-                idx += 1 if body[pos + 1 :] else 2
-                break
-            else:
+            while pos < len(body) and body[pos] not in short_value:
+                if body[pos] not in short_flags:
+                    return None  # an unknown letter: the cluster cannot be read exactly
+                pos += 1
+            if pos == len(body):
                 idx += 1  # only flag letters: the word is consumed
-            continue
-        if name == "env" and "=" in arg and arg.split("=", 1)[0].isidentifier():
+                continue
+            option = "-" + body[pos]
+            if body[pos + 1 :]:
+                value = body[pos + 1 :]
+            elif idx + 1 < len(rest):
+                value, step = rest[idx + 1], 2
+            else:
+                return None  # a value letter at the end of argv
+        elif name == "env" and "=" in arg and arg.split("=", 1)[0].isidentifier():
             idx += 1
             continue  # a variable assignment before the command
-        return chdir, split_words, argv0, idx
-    return chdir, split_words, argv0, idx
-
-
-def _wrapper_chdir_value(tokens: list[str]) -> tuple[str | bool | None, list[str] | None]:
-    """(chdir value, split-string words) of an `env`/`sudo` prefix, or (None, None).
-
-    The chdir value is the directory the wrapper changes to before running its command: `env -C DIR`
-    (also attached `-CDIR` and inside a cluster `-iC DIR`, where a `C` that ends the cluster takes
-    the next word and an earlier `C` carries the rest of the cluster), `env --chdir DIR`/`--chdir=DIR`
-    and unambiguous abbreviations, `sudo -D DIR`/`-DDIR`/`--chdir DIR`/`--chdir=DIR`. The boolean
-    True means `env -S WORDS`: the split string is returned as the second element. Options that take
-    a value but never change the directory (`env -u NAME`, `sudo -u USER`, ...) are skipped with
-    their value, attached or detached, also inside a short cluster (`env -iu X ...`). None when the
-    wrapper keeps the current directory; False when the option words cannot be read exactly (the
-    caller refuses instead of guessing)."""
-    if not tokens:
-        return None, None
-    name = Path(tokens[0]).name
-    if name not in ("env", "sudo"):
-        return None, None
-    read = _read_wrapper_options(tokens)
-    if read is None:
-        return False, None  # unreadable: the caller refuses instead of guessing
-    chdir, split_words, _argv0, _inner_idx = read
-    if split_words is not None:
-        return True, split_words
-    return chdir, None
+        else:
+            return chdir, None, argv0, idx
+        assert value is not None
+        if name == "env" and option in ("-S", "--split-string"):
+            return chdir, [value, *rest[idx + step :]], argv0, len(rest)
+        new_dir: str | None = None
+        if option in ("--chdir", "-C" if name == "env" else "-D"):
+            new_dir = value
+        elif name == "sudo" and option in ("-R", "--chroot"):
+            new_dir = "."
+        if new_dir is not None:
+            if chdir is not None and chdir != new_dir:
+                return None  # two directory options that disagree: which one wins is not read
+            chdir = new_dir
+        elif name == "env" and option in ("-a", "--argv0"):
+            argv0 = value
+        idx += step
+    return chdir, None, argv0, idx
 
 
 _SHELL_NAMES = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "hush"})
@@ -1807,25 +1811,27 @@ def _wrapper_chdir_denial(
     name = Path(tokens[0]).name
     if name not in ("env", "sudo"):
         return None
-    chdir, split_words = _wrapper_chdir_value(tokens)
-    if chdir is None and split_words is None:
+    read = _read_wrapper_options(tokens)
+    if read is not None and read[0] is None and read[1] is None:
         return None
     if scope is None and policy is None:
         return None
-    if chdir is False:
-        # debt-w14: a short cluster the guard cannot read exactly (an unknown letter, or a value
-        # letter at the end of argv) — deny-only, fail closed, instead of guessing at the chdir or
-        # split string it hides.
+    if read is None:
+        # debt-w14: option words the guard cannot read exactly (an unknown letter or long option,
+        # an ambiguous abbreviation, a value option at the end of argv, two directory options that
+        # disagree) — deny-only, fail closed, instead of guessing at the chdir or split string.
         return _with_next(
-            f"Blocked `{name}` with a short option cluster the guard cannot read exactly (a value "
-            "option at the end of the command, or an unknown letter): it cannot see the directory or "
-            "split string it hides",
-            "spell the options separately (`-i -S 'words'`), so the guard can read each value.",
+            f"Blocked `{name}` with option words the guard cannot read exactly (a value option at the "
+            "end of the command, an unknown letter or long option, an ambiguous abbreviation, or two "
+            "directory options): it cannot see the directory or split string they hide",
+            "spell each option in full and separately (`-i -S 'words'`, `--chdir DIR`), with at most "
+            "one directory option, so the guard can read each value.",
         )
-    if chdir is True:
+    chdir, split_words, _argv0, _inner_idx = read
+    if split_words is not None:
         # `env -S WORDS`: split with env's rules and re-parse as env's own arguments, so a `-C`
         # inside the string is honored. Unreadable strings are refused.
-        words = split_words or []
+        words = split_words
         joined = " ".join(words)
         if any(tok in joined for tok in ("$", "${", "\\")) or not words:
             return _with_next(
@@ -1851,12 +1857,13 @@ def _wrapper_chdir_denial(
         )
         if inner_denial is not None:
             return inner_denial
-        # the split words can themselves carry a chdir (`env -S '-C .git rm ...'`)
+        # the split words can themselves carry a chdir (`env -S '-C .git rm ...'`), and a chdir
+        # given before `-S` applies to the split command (`env -C migrations -S'rm 001.sql'`)
         return _wrapper_chdir_denial(
-            root, cur_cwd, scope, policy, ["env", *split_argv], existing_nontest, check_write,
-            _depth + 1, work_budget,
+            root, cur_cwd, scope, policy, ["env", *(["-C", chdir] if chdir is not None else []), *split_argv],
+            existing_nontest, check_write, _depth + 1, work_budget,
         )
-    assert isinstance(chdir, str)
+    assert chdir is not None
     chdir_cwds = _wrapper_chdir_cwds(cur_cwd, chdir)
     if chdir_cwds is None:
         return _with_next(
