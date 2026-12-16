@@ -54,7 +54,24 @@ RED = [
     "cd src & bash -c 'rm \"$1\"' x migrations/001.sql",
     "cd migrations & bash -c 'rm \"$1\"' x 001.sql",
     "bash -c \"echo it's & rm \\\"\\$1\\\"\" x migrations/001.sql",
+    # Review round 1: an `&` glued to a redirect's fd is still a separator; a bare `'>'` at `$0`
+    # must not shift `$1` into `$0` under a scope; prefix chains before `cd`; a `cd` in a
+    # fragment main's quote-blind split cut open (denied on main, allowed by round 0); the
+    # debt-w18 residual closed by reading a script segment by segment.
+    "bash -c 'true 2>&1& rm \"$1\"' x migrations/001.sql",
+    "bash -c 'true >&2& rm \"$1\"' x migrations/001.sql",
+    "bash -c 'true & rm \"$1\"' '>' migrations/001.sql",
+    "bash -c 'command -p cd migrations && rm \"$1\"' x 001.sql",
+    "builtin command cd migrations && bash -c 'rm \"$1\"' x 001.sql",
+    "bash -c \"true; cd it\\'s; true\"; bash -c 'rm \"$1\"' x migrations/001.sql",
+    "bash -c 'echo >/dev/null; for f do rm \"$f\"; done' x migrations/001.sql",
 ]
+# Already denied on main in BOTH modes (kept as regression guards): the `cd it\'s` fragment row.
+# Already denied on main under a scope (main's own dynamic-operand or allowed_paths check), so
+# their scope rows guard against regression only: `bash -c 'builtin cd migrations && rm "$1"'
+# x 001.sql`, the `command cd`/`builtin pushd`/`command -p cd` script rows, `bash -c 'true & cd
+# migrations; rm "$1"' x 001.sql`, `bash -c 'rm "$2"' x '>'/'<' migrations/001.sql`, and the
+# outer `builtin cd`/`builtin command cd` rows.
 
 # Controls: main's measured answers stay unchanged (measured on origin/main @ 1ab53c2, both
 # modes). `bash -c 'sleep 1 & echo "$1"'` and `bash -c 'cat "$1" |& head'` were already
@@ -78,6 +95,7 @@ CONTROLS_ALLOW_BOTH = [
     "bash -c 'grep -c x \"$1\" 2>&- ' x migrations/001.sql",
     "echo \"a & b\" && bash -c 'cat \"$1\"' x migrations/001.sql",
     "python3 -m pytest -q & wait",
+    "make -j4 build 2>&1 & ls src",
 ]
 CONTROLS_DENY_BOTH = [
     "bash -c 'sleep 1 & echo \"$1\"' x migrations/001.sql",
@@ -175,6 +193,7 @@ def test_red_forms_are_denied_policy_only(tmp_path: Path) -> None:
     for i, command in enumerate(RED):
         decision, reason = _bash(_repo(tmp_path / f"red{i}"), command, scoped=False)
         assert decision == "deny", (command, reason)
+        assert "LCB guard failed" not in reason, (command, reason)
         assert "positional" in reason or "protected" in reason or "migrations" in reason or ".lcb" in reason, (
             command, reason,
         )
@@ -185,6 +204,7 @@ def test_red_forms_are_denied_under_scope(tmp_path: Path) -> None:
     for i, command in enumerate(RED):
         decision, reason = _bash(_repo(tmp_path / f"reds{i}"), command, scoped=True)
         assert decision == "deny", (command, reason)
+        assert "LCB guard failed" not in reason, (command, reason)
         assert (
             "positional" in reason
             or "protected" in reason
@@ -236,3 +256,12 @@ def test_background_segments_mark_only_a_single_ampersand() -> None:
     assert quote_aware_segments(line) == [
         "cd src", "ls >&2", "cat a 2>&1", "head", "echo 'x & y' &>/dev/null",
     ]
+
+
+def test_amp_after_a_redirect_fd_is_a_separator() -> None:
+    """Only the character right before `&` makes it part of a redirect; digits do not."""
+    from lib.positional_params import background_segments
+
+    assert background_segments("true 2>&1& rm x") == {"true 2>&1"}
+    assert background_segments("true >&2& rm x") == {"true >&2"}
+    assert background_segments("true 2>&1 >&- &>>log") == set()

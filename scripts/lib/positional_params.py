@@ -65,14 +65,9 @@ def _amp_is_separator(line: str, i: int) -> bool:
     if prev == "|" or nxt == "|":
         return False  # `|&`
     if prev in ("<", ">") or nxt == ">":
-        return False  # `>&`, `<&`, `&>`, `&>>`
-    # `N>&M` / `N>&-` / `>&N`: the `&` is glued to a preceding fd digit that itself follows a
-    # redirect operator (`2>&1`, `2>&-`, or a bare `>&1` where the digits start the token).
-    j = i - 1
-    while j >= 0 and line[j].isdigit():
-        j -= 1
-    if j < i - 1 and (j < 0 or line[j] in "<>&"):
-        return False
+        return False  # `>&`, `<&`, `&>`, `&>>`, and so `N>&M`, `N>&-`, `>&N`
+    # An `&` after digits is a separator in bash, even right after a redirect (`2>&1&`,
+    # `>&2&`, `>2&`): only the character before it decides, as above.
     return True
 
 
@@ -366,12 +361,10 @@ def positional_script_denial(
         return None
     if not _words_are_write_targets(script):
         return None
-    words = _strip_redirect_words(words)
-    if not words:
-        return None
     # (g): under a scope, `$0` (the first trailing word) is the process name unless the script
     # references it or uses `$@`/`$*`; policy-only checks it like the others (the write check is
-    # the policy's own, which does not know process names).
+    # the policy's own, which does not know process names). `$0` is decided on the RAW words,
+    # before redirect words are stripped: a bare `'>'` at `$0` must not shift `$1` into `$0`.
     skip_zero = False
     if scope is not None and words:
         rest = words[1:]
@@ -380,6 +373,7 @@ def positional_script_denial(
         if not uses_zero and not uses_all:
             skip_zero = True
         words = rest if skip_zero else words
+    words = _strip_redirect_words(words)
     if not words:
         return None
     # (d): an unknown cwd, or a script that changes directory, makes relative words uncertain.
@@ -410,25 +404,30 @@ _DIR_CHANGE_PREFIXES = ("builtin", "command")
 _SEGMENT_STARTERS = (";", "&&", "||", "|", "&", "do", "then", "else", "{", "}", "(")
 
 
+def is_dir_change_at(toks: list[str], i: int) -> bool:
+    """`toks[i]` is `cd`/`pushd`/`popd` run as a command: at command position, or after any chain
+    of `builtin`/`command` prefixes and their options (`command -p cd`, `builtin command cd`)
+    that itself starts at command position."""
+    if toks[i] not in _DIR_CHANGE_CMDS:
+        return False
+    j = i - 1
+    while j >= 0 and (toks[j] in _DIR_CHANGE_PREFIXES or (toks[j].startswith("-") and j > 0)):
+        j -= 1
+    if j < i - 1 and toks[j + 1] not in _DIR_CHANGE_PREFIXES:
+        return False  # an option word with no prefix before it (`ls -l cd`)
+    return j < 0 or toks[j] in _SEGMENT_STARTERS
+
+
 def _script_changes_dir(script: str) -> bool:
-    """The script itself runs `cd`/`pushd`/`popd` (bare, or after `builtin`/`command` at command
-    position), so its arguments resolve from an unknown directory (`cd . && dd of="$1"` keeps the
-    cwd, but the guard cannot prove which `cd` runs). A `cd` in a segment that ends with a single
-    `&` runs in a background subshell, so it also makes the cwd uncertain (conservative)."""
+    """The script itself runs `cd`/`pushd`/`popd` (bare, or after `builtin`/`command` prefixes at
+    command position), so its arguments resolve from an unknown directory (`cd . && dd of="$1"`
+    keeps the cwd, but the guard cannot prove which `cd` runs)."""
     for seg in quote_aware_segments(script):
         try:
             toks = shlex.split(seg)
         except ValueError:
             toks = seg.split()
-        for i, tok in enumerate(toks):
-            if tok not in _DIR_CHANGE_CMDS:
-                continue
-            prev = toks[i - 1] if i > 0 else ""
-            at_start = i == 0 or prev in _SEGMENT_STARTERS
-            if not at_start and prev not in _DIR_CHANGE_PREFIXES:
-                continue
-            if prev in _DIR_CHANGE_PREFIXES and i > 1 and toks[i - 2] not in _SEGMENT_STARTERS:
-                continue  # `builtin`/`command` must itself be at command position
+        if any(is_dir_change_at(toks, i) for i in range(len(toks))):
             return True
     return False
 

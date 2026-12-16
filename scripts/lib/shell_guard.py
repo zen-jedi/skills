@@ -24,6 +24,7 @@ from .positional_params import (
     _DIR_CHANGE_CMDS,
     _DIR_CHANGE_PREFIXES,
     background_segments,
+    is_dir_change_at,
     positional_find_exec_denial,
     positional_script_denial,
     positional_xargs_denial,
@@ -2643,7 +2644,7 @@ def _check_run_command(
             # prefixed form makes the cwd UNCERTAIN rather than resolved (deny-only): the
             # guard does not model `builtin`/`command` option reading. A segment that a single
             # `&` ends runs in a background subshell: its own `cd` does not move the parent's
-            # cwd, so after it the cwd is UNCERTAIN (checks run at both cwds, deny-only).
+            # cwd, so after it the cwd is UNCERTAIN (see the end of this walk).
             if seg_cmd == "cd":
                 pos = [arg for arg in seg_rest if arg != "--" and not arg.startswith("-")]
                 if len(pos) == 1:
@@ -2658,10 +2659,20 @@ def _check_run_command(
                     cwd_uncertain = True
             elif seg_cmd in _DIR_CHANGE_CMDS:
                 cwd_uncertain = True
-            if seg_cmd in _DIR_CHANGE_PREFIXES and seg_rest and Path(seg_rest[0]).name in _DIR_CHANGE_CMDS:
+            prefixed_cd = seg_cmd in _DIR_CHANGE_PREFIXES and any(
+                is_dir_change_at(seg_tokens, k) for k in range(1, len(seg_tokens))
+            )
+            if prefixed_cd:
                 cwd_uncertain = True
-            if seg in w20_background:
-                # The walk above still resolves a literal `cd` (both cwds stay checked).
+            # A directory change that may not run in this shell leaves the cwd UNCERTAIN (a
+            # literal `cd` is still resolved above, so both cwds stay checked; deny-only): one
+            # that a single `&` backgrounds, one found only by the quote-aware split (inside a
+            # subshell, `$(…)` or a quoted script), or a fragment with an odd raw quote count
+            # (main's quote-blind split cut a quoted script open: `bash -c "true; cd it\'s"`).
+            if (seg_cmd in _DIR_CHANGE_CMDS or prefixed_cd) and (
+                seg in w20_background or seg not in segments
+                or seg.count("'") % 2 or seg.count('"') % 2
+            ):
                 cwd_uncertain = True
 
     return None
