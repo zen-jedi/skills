@@ -2586,35 +2586,56 @@ def _check_run_command(
                 if rel is not None and not is_test_path(rel):
                     prospective_nontest.add(rel)
 
-    # --- debt-w18 additions (review round 1): a `-c` script's trailing words are checked as
-    # write targets, after the segment loop so the pinned body above is untouched. The line is
-    # split at separators OUTSIDE quotes (main's regex split is quote-blind and cuts a `-c`
-    # script at a `;` inside quotes), each segment's tokens are re-derived exactly as the loop
-    # derives them, and the tracked working directory is re-walked with the same cd/pushd/popd
-    # reading, so every segment is checked with its OWN cwd (`bash -c 'rm "$1"' x
-    # migrations/001.sql ; cd src` must not resolve the word under src/).
+    # --- debt-w18 additions (review round 2): a `-c` script's trailing words are checked as
+    # write targets, after the segment loop so the pinned body above is untouched. The UNION of
+    # main's own `_SHELL_SPLIT_RE` segments and a quote-aware split runs (extra segments only add
+    # checks; main's regex split is quote-blind and cuts a `-c` script at a `;` inside quotes, so
+    # the quote-aware pass recovers those). Each segment's tokens are re-derived exactly as the
+    # loop derives them, and the tracked working directory is re-walked with the same
+    # cd/pushd/popd reading, so every segment is checked with its OWN cwd (`bash -c 'rm "$1"' x
+    # migrations/001.sql ; cd src` must not resolve the word under src/). The work budget is the
+    # shared one, and the protected tracked files are computed once per call.
     if scope is not None or policy is not None:
+        w18_protected: list[str] | None = None
         seg_cwd = base_cwd
         cwd_uncertain = False
-        for seg in quote_aware_segments(cmd_line):
+        all_segments = list(segments)
+        for extra in quote_aware_segments(cmd_line):
+            if extra not in all_segments:
+                all_segments.append(extra)
+        for seg in all_segments:
+            if seg.count("'") % 2 or seg.count('"') % 2:
+                # An unbalanced quote: main's quote-blind split cut a quoted script in half (or
+                # the segment holds a free apostrophe); the quote-aware union re-reads the line
+                # correctly, so this fragment is skipped rather than mis-read.
+                continue
             try:
                 seg_tokens = shlex.split(seg)
             except ValueError:
-                seg_tokens = seg.split()
+                # Ambiguous quoting: main's own checks already ran on the fallback tokens; this
+                # additional pass needs correct tokens only, and the quote-aware union re-reads
+                # the line, so the fragment is skipped here.
+                continue
             seg_tokens = _strip_env_prefix(seg_tokens)
             seg_cmd = Path(seg_tokens[0]).name if seg_tokens else ""
             seg_rest = seg_tokens[1:] if seg_tokens else []
-            check_cwds = [seg_cwd, base_cwd] if cwd_uncertain else [seg_cwd]
-            for check_cwd in check_cwds:
+            for check_cwd in ([seg_cwd, base_cwd] if cwd_uncertain else [seg_cwd]):
                 new_denial = positional_script_denial(
                     root, check_cwd, scope, policy, seg_tokens, existing_nontest, check_write,
+                    _work_budget, w18_protected, cwd_uncertain,
                 )
                 if new_denial is not None:
                     return new_denial
-                new_denial = positional_xargs_denial(root, check_cwd, scope, policy, seg_tokens)
+                new_denial = positional_xargs_denial(
+                    root, check_cwd, scope, policy, seg_tokens, existing_nontest, check_write,
+                    _work_budget, w18_protected, cwd_uncertain,
+                )
                 if new_denial is not None:
                     return new_denial
-                new_denial = positional_find_exec_denial(root, check_cwd, scope, policy, seg_tokens)
+                new_denial = positional_find_exec_denial(
+                    root, check_cwd, scope, policy, seg_tokens, existing_nontest, check_write,
+                    _work_budget, w18_protected, cwd_uncertain,
+                )
                 if new_denial is not None:
                     return new_denial
             # Re-walk the tracked cwd exactly as the pinned body above does.

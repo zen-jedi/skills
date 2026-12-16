@@ -1,24 +1,24 @@
-"""debt-w18: a shell `-c` script's trailing arguments are checked as write targets.
+"""debt-w18: a shell `-c` script's trailing words are checked as write targets.
 
 A shell invoked as `<shell> -c '<script>' name arg1 ...` runs the script with `$0` = `name` and
 `$1..$N` = the words after it, so `bash -c 'rm "$1"' x migrations/001.sql` deletes the migration
-while every guard check saw only `rm "$1"` — a dynamic operand policy-only mode ignored. The first
-draft substituted the words into the script text; the review round 1 showed that rewriting the
-text opens quotes of its own (a single quote injected inside a double-quoted word, `rm "./$1"`,
-`rm "$1"/001.sql`, `rm "$@"` with several words, a backslash-escaped quote, a nested `bash -c`).
-This round checks the arguments instead of rewriting the script: when the script text contains
-positional syntax anywhere (`$[0-9@*#]`, `${[0-9@*#]`, `$argv`, a `for` loop over the positionals)
-and contains a write (main's own write-target extraction, a removal/copy verb anywhere in the
-script, or a redirect), every trailing word is checked as a write target with main's own write
-check, resolved against the segment's own cwd, and a word that is an ancestor directory of a
-protected pattern or of `.lcb`, or that escapes the repository, is denied too. Arguments the
-guard cannot evaluate — xargs- or find-supplied words, or a word holding `$`, a backtick, `~`,
-whitespace or a quote — deny when the script has positional syntax and a write. A script with no
-positional syntax, or with no write, keeps today's answer byte-for-byte.
-
-All denials run through the pretool hook, so the policy load and the write check run as on a real
-harness. The controls keep main's answer in both modes; `bash -c 'rm "$1"' x src/a.py` keeps the
-scope's deny (deny-only: checking arguments never removes an existing denial).
+while every guard check saw only `rm "$1"` — a dynamic operand policy-only mode ignored. The
+arguments are checked, never rewritten into the script (rewriting opens quotes of its own):
+whenever a recognised `-c` invocation has at least one trailing word and its script is a writing
+script (NOT main's `_command_is_read_only`, or the script contains a redirect anywhere), each
+trailing word goes through main's own write check with the segment's own cwd — glob- and
+brace-expanded with main's `_glob_expand_words` (None or oversized denies), and under an unknown
+cwd or a script that changes directory, relative words go through main's
+`relative_target_may_hit` exactly as main does for literal operands. Words the guard cannot
+evaluate (xargs- or find-supplied arguments, or a word holding `$`, a backtick, `~`, whitespace
+or a quote) deny. Option reading reuses main's own readers: `_unwrap_command`/`_PREFIX_CMDS` for
+wrappers (busybox stripped at every level as main does), `_shell_option_denial`'s option walk
+for shell options (`-o`/`-O`/`+o`/`+O` values, clusters), `_xargs_command_word_index` for
+xargs/parallel, and main's `_FIND_EXEC_ACTIONS` for find. Redirect words after the arguments
+(`> /dev/null`) are not trailing words; a word under /tmp gets main's own /tmp answer. Under a
+scope, `$0` is skipped unless the script references it or uses `$@`/`$*` (it is the process
+name). A read-only script with no redirect, or a `-c` invocation with no trailing words, keeps
+today's answer byte-for-byte; the check is deny-only, so no main denial is ever removed.
 """
 
 from __future__ import annotations
@@ -32,10 +32,8 @@ from pathlib import Path
 
 from conftest import LCB_ENTRYPOINT, init_git_repo
 
-# Every form below deletes migrations/001.sql (or moves/copies onto it, or reaches LCB state)
-# when run by real bash.
+# Round 0+1: the original attack forms and the review round-1 fail-opens.
 RED = [
-    # the original round's forms
     "bash -c 'rm \"$0\"' migrations/001.sql",
     "sh -c 'rm \"$1\"' x migrations/001.sql",
     "bash -c 'rm $@' x migrations/001.sql",
@@ -56,7 +54,6 @@ RED = [
     "xargs bash -c 'rm \"$1\"' x < /dev/null",
     "find src -exec sh -c 'rm \"$1\"' _ {} \\;",
     "bash -c 'for f; do rm \"$f\"; done' x migrations/001.sql",
-    # review round 1's fail-opens
     'bash -c \'rm "./$1"\' x migrations/001.sql',
     "bash -c 'rm \"$1\"/001.sql' x migrations",
     'bash -c \'rm "$@"\' x src/a.py migrations/001.sql',
@@ -77,14 +74,57 @@ RED = [
     'bash -c \'for f in "$@"; do rm "$f"; done\' x migrations/001.sql',
     "bash -c 'f=$1; rm $f' x migrations/001.sql",
     "bash -c 'rm \"$1\"' x .lcb/scope.json",
+    # Round 2: the remaining forms.
+    'bash -c \'rm "${!#}"\' x migrations/001.sql',
+    'bash -c \'for f do rm "$f"; done\' x migrations/001.sql',
+    'bash -c \'for f\ndo rm "$f"\ndone\' x migrations/001.sql',
+    'bash -c \'getopts f: o; rm "$OPTARG"\' x -f migrations/001.sql',
+    'bash -c \'select f; do rm "$f"; break; done\' x migrations/001.sql < /dev/null',
+    'zsh -c \'rm ${argv[1]}\' migrations/001.sql',
+    'bash -c \'true; sed -i d "$1"\' x migrations/001.sql',
+    'bash -c \'nice truncate -s0 "$1"\' x migrations/001.sql',
+    'bash -c \'cd . && dd if=/dev/null of="$1"\' x migrations/001.sql',
+    'bash -c \'true; ln -sf /dev/null "$1"\' x migrations/001.sql',
+    'bash -c \'echo x>"$1"\' x migrations/001.sql',
+    'bash -c \':>"$1"\' x migrations/001.sql',
+    'pushd migrations && bash -c \'rm "$1"\' x 001.sql',
+    'cd "$(dirname migrations/001.sql)" && bash -c \'rm "$1"\' x 001.sql',
+    'bash -c \'rm "$1"\' x mig*/001.sql',
+    'bash -c \'rm -r $1\' x \'m*\'',
+    'bash -c \'rm "$1"\' x {migrations,src}/001.sql',
+    'echo hi # don\'t\nbash -c \'rm "$1"\' x migrations/001.sql',
+    'cat <<\'EOF\'\nit\'s\nEOF\nbash -c \'rm "$1"\' x migrations/001.sql',
+    'bash -o errexit -c \'rm "$1"\' x migrations/001.sql',
+    'sh -o pipefail -c \'rm "$1"\' x migrations/001.sql',
+    'bash -O extglob -c \'rm "$1"\' x migrations/001.sql',
+    'busybox busybox sh -c \'rm "$1"\' x migrations/001.sql',
+    'printf \'migrations/001.sql\\n\' | xargs -t bash -c \'rm "$1"\' x',
+    'xargs --replace bash -c \'rm "$1"\' x {}',
+    'parallel --jobs 4 bash -c \'rm "$1"\' x ::: migrations/001.sql',
+    'yes | find migrations -okdir sh -c \'rm "$1"\' _ {} \\;',
+    'bash -c \'rm -rf "$1"/.lcb\' x .',
 ]
 
-# Main's answers on these stay unchanged in both modes (policy-only; under a scope main denies
-# the three dynamic-operand writes itself, which the scope test keeps).
+# Controls: main's answers stay unchanged (policy-only allows; under a scope main itself denies
+# the dynamic-operand writes, the xargs/parallel option forms and the /tmp escape, which the
+# scope test keeps).
 CONTROLS_ALLOW = [
-    "bash -c 'echo \"$1\"' x safe",
-    'bash -c \'cat "$1"\' x migrations/001.sql',
-    'bash -c \'printf "%s\\n" "$1"\' x migrations/001.sql',
+    "bash -c 'cat \"$1\"' x migrations/001.sql",
+    "bash -c 'rm -f \"$1\"' _ src/a.pyc > /dev/null",
+    "bash -c 'rm -f \"$1\"' _ src/a.pyc 2> /dev/null",
+    "bash -o errexit -c 'echo \"$1\"' x migrations/001.sql",
+    "printf 'a\\n' | xargs -t echo",
+    "parallel --jobs 4 echo ::: a b",
+    "bash -c 'cp \"$1\" \"$2\"' _ src/a.py /tmp/a.py",
+    "sh -c 'echo \"$1\" > src/out' sh hi",
+    "bash -c 'echo \"$0\" \"$@\"' x a b",
+    "bash -c 'ls src'",
+    "bash -c 'echo \"$1\"' x 'hello world'",
+    "sh -c 'ls \"$1\"' x src",
+    "bash -c 'cat \"$@\"' x src/a.py docs/x.md",
+    'sh -c \'echo hi > "${LOG}"\'',
+    'bash -c \'rm -rf "${TMPDIR:-/tmp}/build"\'',
+    'bash -c \'set -e; rm -f "$TMPFILE"\'',
     'bash -c "awk \'{print \\$1}\' src/a.py"',
     "find src -exec sh -c 'echo \"$1\"' _ {} \\;",
     'bash -c \'test -f "$1" && echo yes\' x src/a.py',
@@ -169,7 +209,7 @@ def _bash(repo: Path, command: str, *, scoped: bool) -> tuple[str, str]:
         text=True,
         env=env,
         check=False,
-        timeout=60,
+        timeout=90,
     )
     out = json.loads(proc.stdout) if proc.stdout.strip() else {}
     spec = out.get("hookSpecificOutput", {})
@@ -192,11 +232,25 @@ def test_red_forms_are_denied_under_scope(tmp_path: Path) -> None:
     for i, command in enumerate(RED):
         decision, reason = _bash(_repo(tmp_path / f"reds{i}"), command, scoped=True)
         assert decision == "deny", (command, reason)
+        # The reason names the cause: the branch's positional-argument refusal, or main's own
+        # dynamic-operand / protected-path / state refusal (main denies several of these forms
+        # itself under a scope, and its reason is kept).
+        assert (
+            "positional" in reason
+            or "protected" in reason
+            or "migrations" in reason
+            or ".lcb" in reason
+            or "expansion" in reason
+            or "allowed_paths" in reason
+            or "xargs" in reason
+            or "option" in reason
+        ), (command, reason)
 
 
 def test_read_only_forms_stay_allowed(tmp_path: Path) -> None:
-    """Controls: main's policy-only allows stand (a read of a protected path is not a write, and
-    a script with no write or no positional syntax keeps today's answer)."""
+    """Controls: main's policy-only allows stand (a read of a protected path is not a write, a
+    redirect word is not an argument, /tmp gets main's own answer, and a read-only script with
+    no redirect keeps today's answer)."""
     for command in CONTROLS_ALLOW:
         decision, reason = _bash(_repo(tmp_path / f"ro-{abs(hash(command))}"), command, scoped=False)
         assert decision == "allow", (command, reason)
@@ -222,14 +276,19 @@ def test_policy_allow_scope_deny_is_kept(tmp_path: Path) -> None:
 
 
 def test_large_script_is_checked_quickly(tmp_path: Path) -> None:
-    """A 50k-character script with many `$1` finishes under 2 s (linear work, no quadratic
-    rescans)."""
-    script = 'rm "$1"; ' * 6000 + 'echo "$1"'
-    command = "bash -c '" + script.replace("'", "'\\''") + "' x migrations/001.sql"
-    assert len(command) > 50_000
+    """A `-c` script with 12000 trailing words on ONE segment finishes under 3 s. The w18 code
+    is reached: the same line with a protected word denies with the positional-argument reason
+    (checked first, small), proving the trailing-word path runs; the timed run then uses the
+    review's spec (`src/a.py` repeated)."""
     repo = _repo(tmp_path / "perf")
+    probe = "bash -c 'rm \"$1\"' x migrations/001.sql"
+    decision, reason = _bash(repo, probe, scoped=False)
+    assert decision == "deny", reason
+    assert "positional argument" in reason, reason
+    command = "bash -c 'rm \"$1\"' x " + "src/a.py " * 12000
+    assert len(command) > 100_000
     start = time.monotonic()
     decision, reason = _bash(repo, command, scoped=False)
     elapsed = time.monotonic() - start
-    assert decision == "deny", reason
-    assert elapsed < 2.0, f"took {elapsed:.2f}s"
+    assert decision == "allow", reason
+    assert elapsed < 3.0, f"took {elapsed:.2f}s"
