@@ -239,9 +239,6 @@ def test_a_second_profile_after_a_squashing_fs_refusal_starts_clean(
     assert stat.S_ISDIR(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o755, oct(st.st_mode)
 
 
-# --- review round 1: git's own warning is the trigger, and submodules are not walked -------------------
-
-
 def _big_ignored_tree(repo: Path) -> None:
     """A git-ignored tree the size of a real `node_modules`: the hash must not walk it."""
     (repo / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
@@ -251,78 +248,172 @@ def _big_ignored_tree(repo: Path) -> None:
         (big / f"m{i}.js").write_text("module.exports = 1\n", encoding="utf-8")
 
 
-def test_a_tree_git_can_list_performs_no_walk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Git only opens directories it does not ignore, so when it reports no unreadable directory there is
-    nothing to look for: the hash must not run a Python walk over the work tree (a JS or Rust repo's
-    `node_modules`/`target` would cost seconds on every Stop hook)."""
+# --- review round 2: git's warning is the trigger AND the source of the refused paths ------------------
+
+
+def _ls_files_env() -> dict[str, str]:
+    """The environment `compute_tree_hash`'s untracked listing runs with (locale pinned for the trigger)."""
+    return {"LC_ALL": "C", "LANGUAGE": ""}
+
+
+def _unreadable(repo: Path, name: str) -> Path:
+    d = repo / name
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "f.txt").write_text("x = 1\n", encoding="utf-8")
+    os.chmod(d, 0)
+    return d
+
+
+def _gitlink_with_space(repo: Path, path: str) -> None:
+    """A staged gitlink whose path contains a space (`git ls-files -s` separates path with a TAB, so the
+    space is part of the name; round 1 parsed the line on spaces and read `a/b` for `x a/b`)."""
+    sha = git_run(repo, "rev-parse", "HEAD").stdout.strip()
+    git_run(repo, "update-index", "--add", "--cacheinfo", f"160000,{sha},{path}")
+
+
+def test_a_gitlink_path_with_a_space_does_not_hide_the_real_unreadable_dir(
+    tmp_path: Path, run_lcb: Runner
+) -> None:
+    """RED on a980006: `_gitlink_dirs` split `ls-files -s` output on spaces, so the gitlink `x a/b` was read
+    as `a/b`; the walk pruned the unreadable regular directory `a/b`, `_walk_skips` dropped git's warning
+    about it, and the hash bound an empty tree for what is inside it."""
+    repo = _repo(tmp_path)
+    _gitlink_with_space(repo, "x a/b")
+    hidden = _unreadable(repo, "a/b")
+    try:
+        with pytest.raises(LcbError) as exc:
+            git_ops.compute_tree_hash(repo)
+        err = exc.value
+        assert err.code == "unstorable_path", err
+        assert err.details["paths"] == ["a/b"], err.details
+        assert "git cannot list what is inside a/b" in str(err), err
+    finally:
+        os.chmod(hidden, 0o755)
+
+
+def test_a_planted_empty_git_file_does_not_hide_the_unreadable_dir_inside(tmp_path: Path) -> None:
+    """RED on a980006: a planted empty `foo/.git` file is not a nested repository, so git recurses into
+    `foo` and warns about `foo/hidden`; the walk pruned `foo` (a `.git` entry) and `_walk_skips` dropped
+    the warned path, so nothing was refused."""
+    repo = _repo(tmp_path)
+    (repo / "foo").mkdir()
+    (repo / "foo" / ".git").write_text("", encoding="utf-8")
+    hidden = _unreadable(repo, "foo/hidden")
+    try:
+        with pytest.raises(LcbError) as exc:
+            git_ops.compute_tree_hash(repo)
+        assert exc.value.code == "unstorable_path", exc.value
+        assert exc.value.details["paths"] == ["foo/hidden"], exc.value.details
+    finally:
+        os.chmod(hidden, 0o755)
+
+
+def test_a_planted_empty_git_dir_does_not_hide_the_unreadable_dir_inside(tmp_path: Path) -> None:
+    """Same as the file variant, with an empty `.git` directory planted beside the mode-000 directory."""
+    repo = _repo(tmp_path)
+    (repo / "foo" / ".git").mkdir(parents=True)
+    hidden = _unreadable(repo, "foo/hidden")
+    try:
+        with pytest.raises(LcbError) as exc:
+            git_ops.compute_tree_hash(repo)
+        assert exc.value.code == "unstorable_path", exc.value
+        assert exc.value.details["paths"] == ["foo/hidden"], exc.value.details
+    finally:
+        os.chmod(hidden, 0o755)
+
+
+@pytest.mark.skipif(ROOT, reason="root reads a mode-000 directory")
+def test_an_unreadable_dir_named_with_a_newline_is_refused(tmp_path: Path) -> None:
+    """RED on a980006: git prints the path raw, so the warning line itself contains the newline and the
+    line-by-line parser found neither the prefix nor the `'/': ` marker -> no trigger, no refusal."""
+    repo = _repo(tmp_path)
+    hidden = _unreadable(repo, "nl\ndir")
+    try:
+        with pytest.raises(LcbError) as exc:
+            git_ops.compute_tree_hash(repo)
+        err = exc.value
+        assert err.code == "unstorable_path", err
+        assert err.details["paths"] == ["nl\ndir"], err.details
+    finally:
+        os.chmod(hidden, 0o755)
+
+
+@pytest.mark.skipif(ROOT, reason="root reads a mode-000 directory")
+def test_an_unreadable_dir_named_with_u2028_is_refused(tmp_path: Path) -> None:
+    """RED on a980006: `str.splitlines` splits on U+2028, so the warning line was cut in two and the
+    line-by-line parser never matched; the whole-text parse reads the name as it is."""
+    repo = _repo(tmp_path)
+    hidden = _unreadable(repo, "u\u2028dir")
+    try:
+        with pytest.raises(LcbError) as exc:
+            git_ops.compute_tree_hash(repo)
+        err = exc.value
+        assert err.code == "unstorable_path", err
+        assert err.details["paths"] == ["u\u2028dir"], err.details
+    finally:
+        os.chmod(hidden, 0o755)
+
+
+def test_a_real_submodule_prints_no_warning_and_the_hash_stands(tmp_path: Path) -> None:
+    """Control: a real submodule is one gitlink entry; git prints no warning about it, no walk runs and
+    the hash is exactly what it is without the submodule's contents."""
+    repo = _repo(tmp_path)
+    sub_src = tmp_path / "sub-src"
+    sub_src.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(sub_src)], check=True)
+    (sub_src / "s.txt").write_text("s\n", encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    subprocess.run(["git", "-C", str(sub_src), "add", "-A"], check=True, env=env, capture_output=True)
+    subprocess.run(["git", "-C", str(sub_src), "-c", "user.email=s@e", "-c", "user.name=s", "commit", "-qm", "s"],
+                   check=True, env=env, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "protocol.file.allow=always", "submodule", "add", str(sub_src), "sub"],
+        check=True, env=env, capture_output=True,
+        cwd=str(repo),
+    )
+    listed = git_ops.run_git(
+        repo, ["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "-z"],
+        env=_ls_files_env(), check=True,
+    )
+    assert "could not open directory" not in listed.stderr, listed.stderr
+    assert git_ops.compute_tree_hash(repo)
+
+
+def test_a_gitlink_with_a_space_and_no_unreadable_dir_does_not_refuse(tmp_path: Path) -> None:
+    """Control: the gitlink itself is storable (git stores the entry); only an unreadable directory that
+    git reports makes the hash refuse."""
+    repo = _repo(tmp_path)
+    _gitlink_with_space(repo, "x a/b")
+    assert git_ops.compute_tree_hash(repo)
+
+
+def test_an_ordinary_tree_performs_no_walk_or_extra_git_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Control: git reports nothing it cannot open, so the hash runs no walk of the work tree (a JS/Rust
+    repo's ignored `node_modules` would cost seconds per Stop hook) and no extra git call either."""
     repo = _repo(tmp_path)
     _big_ignored_tree(repo)
 
     def boom(*args: Any, **kwargs: Any) -> list[str]:
         raise AssertionError("the hash walked the work tree although git reported no unreadable directory")
 
+    real_run_git = git_ops.run_git
+
+    def no_gitlink_listing(repo_arg: Any, args: Any, **kwargs: Any) -> Any:  # type: ignore[no-untyped-def]
+        if "ls-files" in args and "-s" in args:
+            raise AssertionError("the hash listed gitlinks although git reported no unreadable directory")
+        return real_run_git(repo_arg, args, **kwargs)
+
     monkeypatch.setattr(git_ops, "_walk_work_tree", boom)
+    monkeypatch.setattr(git_ops, "run_git", no_gitlink_listing)
     assert git_ops.compute_tree_hash(repo)
 
 
-def test_git_pins_the_warning_text_the_trigger_parses(tmp_path: Path) -> None:
-    """The trigger parses git's own wording, pinned by `LC_ALL=C`/`LANGUAGE=`; a translated or reworded
-    message would silently stop triggering the check, so the exact line is asserted here."""
-    repo = _repo(tmp_path)
-    res = git_ops.run_git(
-        repo,
-        ["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "-z"],
-        env={"LC_ALL": "C", "LANGUAGE": ""},
-    )
-    assert res.returncode == 0 and res.stderr == "", res.stderr
-
-
 @pytest.mark.skipif(ROOT, reason="root reads a mode-000 directory")
-def test_git_pins_the_warning_text_for_an_unreadable_directory(tmp_path: Path) -> None:
-    repo = _repo(tmp_path)
-    hidden = repo / "hidden"
-    hidden.mkdir()
-    (hidden / "f.txt").write_text("x = 1\n", encoding="utf-8")
-    os.chmod(hidden, 0)
-    try:
-        res = git_ops.run_git(
-            repo,
-            ["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "-z"],
-            env={"LC_ALL": "C", "LANGUAGE": ""},
-        )
-        assert res.returncode == 0, res.stderr
-        assert "warning: could not open directory 'hidden/': Permission denied" in res.stderr, res.stderr
-    finally:
-        os.chmod(hidden, 0o755)
-
-
-@pytest.mark.skipif(ROOT, reason="root reads a mode-000 directory")
-def test_the_race_fallback_still_refuses_with_what_git_named(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Git could not open the directory but the walk finds nothing (it became readable in between, or the
-    walk pruned it): the hash still refuses, naming the directory parsed from git's warning (fail closed)."""
-    repo = _repo(tmp_path)
-    hidden = repo / "hidden"
-    hidden.mkdir()
-    (hidden / "f.txt").write_text("x = 1\n", encoding="utf-8")
-    os.chmod(hidden, 0)
-    try:
-        monkeypatch.setattr(git_ops, "_walk_work_tree", lambda *a, **k: [])  # the race: nothing found
-        with pytest.raises(LcbError) as exc:
-            git_ops.compute_tree_hash(repo)
-        err = exc.value
-        assert err.code == "unstorable_path", err
-        assert err.details["paths"] == ["hidden"], err.details
-        assert "git cannot list what is inside hidden" in str(err), err
-    finally:
-        os.chmod(hidden, 0o755)
-
-
-@pytest.mark.skipif(ROOT, reason="root reads a mode-000 directory")
-def test_an_unreadable_lcb_git_warns_about_is_not_a_refusal(tmp_path: Path) -> None:
-    """Git warns about an unignored unreadable `.lcb` too, but the hash never binds `.lcb` (the walk prunes
-    it, as `verify`'s does): the trigger must not turn that warning into a refusal."""
+def test_an_unreadable_root_lcb_git_warns_about_is_not_a_refusal(tmp_path: Path) -> None:
+    """The only exemption: the hash excludes the root `.lcb` (string equality on the root-relative path),
+    so git's warning about it is skipped exactly as the walk always pruned it."""
     repo = _repo(tmp_path)
     lcb = repo / ".lcb"
     lcb.mkdir()
@@ -334,51 +425,58 @@ def test_an_unreadable_lcb_git_warns_about_is_not_a_refusal(tmp_path: Path) -> N
         os.chmod(lcb, 0o755)
 
 
-def _nested_repo_with_unreadable_dir(repo: Path, name: str) -> None:
-    nested = repo / name
-    nested.mkdir()
-    subprocess.run(["git", "init", "-q", "-b", "main", str(nested)], check=True)
-    (nested / "f.txt").write_text("x = 1\n", encoding="utf-8")
-    hidden = nested / "hidden"
-    hidden.mkdir()
-    (hidden / "g.txt").write_text("x = 1\n", encoding="utf-8")
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    subprocess.run(["git", "-C", str(nested), "add", "-A"], check=True, env=env,
-                   capture_output=True)
-    subprocess.run(["git", "-C", str(nested), "-c", "user.email=n@e", "-c", "user.name=n", "commit", "-qm", "n"],
-                   check=True, env=env, capture_output=True)
-    os.chmod(hidden, 0)
-
-
 @pytest.mark.skipif(ROOT, reason="root reads a mode-000 directory")
-def test_a_nested_repo_with_an_unreadable_dir_does_not_refuse_the_hash(tmp_path: Path) -> None:
-    """Git never descends into a nested repository for `--others`, so it reports nothing about the mode-000
-    directory inside it: no warning, no walk, no refusal — the parent's hash stores only the gitlink."""
+def test_an_unreadable_nested_lcb_is_refused(tmp_path: Path) -> None:
+    """A nested `x/.lcb` is NOT the root `.lcb`: no prefix or substring match, so it is refused."""
     repo = _repo(tmp_path)
-    _nested_repo_with_unreadable_dir(repo, "nested")
+    hidden = _unreadable(repo, "x/.lcb")
     try:
-        assert git_ops.compute_tree_hash(repo)
+        with pytest.raises(LcbError) as exc:
+            git_ops.compute_tree_hash(repo)
+        assert exc.value.code == "unstorable_path", exc.value
+        assert exc.value.details["paths"] == ["x/.lcb"], exc.value.details
     finally:
-        os.chmod(repo / "nested" / "hidden", 0o755)
+        os.chmod(hidden, 0o755)
+
+
+def test_a_warning_that_parses_to_nothing_refuses_generically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fail closed: the trigger fired (the substring is there) but no path could be parsed — git's message
+    was truncated or reworded — so the hash refuses with a generic refusal quoting git's stderr."""
+    repo = _repo(tmp_path)
+    real_run_git = git_ops.run_git
+    bad = "warning: could not open directory 'somewhere-that-never-ends"
+
+    def fake_run_git(repo_arg: Any, args: Any, **kwargs: Any) -> Any:  # type: ignore[no-untyped-def]
+        res = real_run_git(repo_arg, args, **kwargs)
+        if "ls-files" in args and "--others" in args:
+            res.stderr = bad
+        return res
+
+    monkeypatch.setattr(git_ops, "run_git", fake_run_git)
+    with pytest.raises(LcbError) as exc:
+        git_ops.compute_tree_hash(repo)
+    err = exc.value
+    assert err.code == "unstorable_path", err
+    assert "could not open directory" in str(err), err
+    assert bad in str(err), err  # git's own words are quoted, truncated sensibly
 
 
 @pytest.mark.skipif(ROOT, reason="root reads a mode-000 directory")
-def test_a_triggered_walk_does_not_report_submodule_internals(tmp_path: Path) -> None:
-    """A real unreadable directory triggers the walk; the walk must not then also report a submodule's (or
-    nested clone's) internals — `git check-ignore` dies on them ("path is in submodule"), which would turn
-    every hash into a refusal although the hash stores only the gitlink."""
+def test_the_unreadable_directory_wording_is_used_for_warned_paths(tmp_path: Path) -> None:
+    """Finding 5: a path from git's warning gets the unreadable-directory text (the same one `verify` uses
+    for a directory its walk cannot read), never the 'not a regular file' FIFO text."""
     repo = _repo(tmp_path)
-    _nested_repo_with_unreadable_dir(repo, "nested")
-    hidden = repo / "hidden"
-    hidden.mkdir()
-    (hidden / "f.txt").write_text("x = 1\n", encoding="utf-8")
-    os.chmod(hidden, 0)
+    hidden = _unreadable(repo, "hidden")
     try:
         with pytest.raises(LcbError) as exc:
             git_ops.compute_tree_hash(repo)
         err = exc.value
-        assert err.code == "unstorable_path", err
-        assert err.details["paths"] == ["hidden"], err.details  # never "nested/hidden"
+        assert err.code == "unstorable_path" and err.details["paths"] == ["hidden"], err
+        violation = err.details["violations"][0]
+        assert "is a directory lcb cannot read" in violation["message"], violation
+        assert "make it readable or remove it" in violation["next"], violation
+        assert "not a regular file" not in violation["message"], violation
     finally:
         os.chmod(hidden, 0o755)
-        os.chmod(repo / "nested" / "hidden", 0o755)
