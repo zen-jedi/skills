@@ -20,6 +20,12 @@ from typing import Any
 
 from .git_ops import LcbError, git_state_dir, is_test_path, realpath_in_repo, run_git
 from .policy import inline_write_regex, protected_tracked_files, relative_target_may_hit
+from .positional_params import (
+    positional_find_exec_denial,
+    positional_line_denial,
+    positional_script_denial,
+    positional_xargs_denial,
+)
 from .triage import _glob_to_regex, _matches_glob, _normalize_rel, tamper_next_step
 
 # `check_write(root, cwd, scope, raw_target, existing_nontest, *, allow_outside_tmp, policy,
@@ -2297,6 +2303,28 @@ def _stop_lane_denial(scope: dict[str, Any], what: str) -> str:
     return _with_next(f"LCB scope lane is stop_for_human; {what} are blocked", _NEXT_STOP)
 
 
+def _positional_recurse(
+    root: Path,
+    cur_cwd: Path,
+    scope: dict[str, Any] | None,
+    policy: dict[str, Any] | None,
+    script: str,
+    existing_nontest: set[str],
+    check_write: WriteCheck,
+    _depth: int,
+    work_budget: list[int],
+) -> str | None:
+    """debt-w18: check a substituted `-c` script as its own command line, exactly as
+    `_recurse_script` does, but with the work budget shared (never re-created)."""
+    charge = _budget_charge(work_budget, "substituted -c scripts")
+    if charge is not None:
+        return charge
+    return _check_run_command(
+        root, cur_cwd, scope, script, existing_nontest, policy, check_write=check_write,
+        _depth=_depth + 1, _work_budget=work_budget,
+    )
+
+
 def _check_run_command(
     root: Path,
     base_cwd: Path,
@@ -2579,5 +2607,38 @@ def _check_run_command(
                 rel, _err = _resolve_hook_target_rel(root, seg_cwd, target)
                 if rel is not None and not is_test_path(rel):
                     prospective_nontest.add(rel)
+
+    # --- debt-w18 additions: positional parameters in a shell `-c` script, checked after the
+    # segment loop so the pinned body above is untouched. Each segment's tokens are re-derived
+    # exactly as the loop derives them, and the whole line is also checked with shlex's
+    # quote-aware token list (the segment split is quote-blind: a `;` inside quotes cuts a `-c`
+    # script in half).
+    for seg in segments:
+        try:
+            seg_tokens = shlex.split(seg)
+        except ValueError:
+            seg_tokens = seg.split()
+        seg_tokens = _strip_env_prefix(seg_tokens)
+        new_denial = positional_script_denial(
+            root, cur_cwd, scope, policy, seg_tokens, existing_nontest, check_write, _depth,
+            _work_budget, _positional_recurse,
+        )
+        if new_denial is not None:
+            return new_denial
+        new_denial = positional_xargs_denial(scope, policy, seg_tokens)
+        if new_denial is not None:
+            return new_denial
+        new_denial = positional_find_exec_denial(
+            root, cur_cwd, scope, policy, seg_tokens, existing_nontest, check_write, _depth,
+            _work_budget, _positional_recurse,
+        )
+        if new_denial is not None:
+            return new_denial
+    new_denial = positional_line_denial(
+        root, cur_cwd, scope, policy, cmd_line, existing_nontest, check_write, _depth, _work_budget,
+        _positional_recurse,
+    )
+    if new_denial is not None:
+        return new_denial
 
     return None
