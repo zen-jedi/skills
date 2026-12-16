@@ -17,8 +17,8 @@ Review round 2: main's own option reading (81abba6) still runs first, verbatim, 
 so every input main refuses stays refused even where the getopt reading would allow it (main took a
 `C`/`D` anywhere in a cluster as a chdir: `sudo -nuD migrations rm 001.sql`).
 
-Every test in the bypass sections fails on origin/main (measured per input through the hook); the
-controls and the regression pin keep main's answer. All
+Every bypass test and every fail-closed test except the policy-free one fails on origin/main
+(measured per input through the hook); the controls and the regression pins keep main's answer. All
 cases run through the pretool hook, as the existing shell-guard tests do, so the scope lock, the
 policy load and the write check all run as on a real harness. Deny-only: nothing main denies turns
 allowed, and policy-free repositories are unchanged.
@@ -235,7 +235,7 @@ def test_sudo_disagreeing_directories_stay_denied(tmp_path: Path) -> None:
 def test_main_reading_denials_stay_denied(tmp_path: Path) -> None:
     """Regression pins (policy only): main's reading refuses each of these (a `C`/`D` anywhere in
     a cluster is a chdir, `-a`/`--argv0`/`--u` are skipped without a value, an unbalanced split
-    value); the getopt reading alone would allow them, so main's reading runs first as a denial."""
+    value, an attached `-S` whose dropped argv leaves an empty `-C` value); the getopt reading alone would allow them, so main's reading runs first as a denial."""
     repo = _repo(tmp_path)
     for cmd in (
         "env -a -C migrations rm 001.sql",

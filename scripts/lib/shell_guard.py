@@ -1913,7 +1913,7 @@ def _wrapper_inner_line(tokens: list[str]) -> str | None:
 
 
 # debt-w14: main's own env/sudo option reading (81abba6), kept verbatim apart from the renamed
-# names and run as an extra denial before the getopt reading below, so the wave stays strictly
+# names and run first inside `_wrapper_chdir_denial` (before the getopt reading), so the wave stays strictly
 # deny-only: every input main's reading refuses is still refused, whatever the new reading says
 # (main took a `C`/`D` anywhere in a cluster as a chdir and skipped some options without their value).
 _MAIN_WRAPPER_VALUE_OPTS: dict[str, frozenset[str]] = {
