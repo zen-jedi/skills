@@ -23,6 +23,7 @@ from .policy import inline_write_regex, protected_tracked_files, relative_target
 from .positional_params import (
     _DIR_CHANGE_CMDS,
     _DIR_CHANGE_PREFIXES,
+    background_segments,
     positional_find_exec_denial,
     positional_script_denial,
     positional_xargs_denial,
@@ -2602,6 +2603,7 @@ def _check_run_command(
         seg_cwd = base_cwd
         cwd_uncertain = False
         all_segments = list(segments)
+        w20_background = background_segments(cmd_line)
         for extra in quote_aware_segments(cmd_line):
             if extra not in all_segments:
                 all_segments.append(extra)
@@ -2639,14 +2641,10 @@ def _check_run_command(
             # Re-walk the tracked cwd exactly as the pinned body above does. `builtin cd` /
             # `command cd` (and pushd/popd forms) count as a directory change too, but the
             # prefixed form makes the cwd UNCERTAIN rather than resolved (deny-only): the
-            # guard does not model `builtin`/`command` option reading. A segment that ends with
-            # a single `&` runs in a background subshell: its own `cd` cannot affect the parent
-            # cwd, but the segment AFTER it starts from an uncertain cwd (the guard cannot
-            # prove the subshell finished — or that the `&` was a separator at all).
-            seg_is_background = seg.rstrip().endswith("&") and not seg.rstrip().endswith("&&")
-            if seg_is_background:
-                cwd_uncertain = True
-            elif seg_cmd == "cd":
+            # guard does not model `builtin`/`command` option reading. A segment that a single
+            # `&` ends runs in a background subshell: its own `cd` does not move the parent's
+            # cwd, so after it the cwd is UNCERTAIN (checks run at both cwds, deny-only).
+            if seg_cmd == "cd":
                 pos = [arg for arg in seg_rest if arg != "--" and not arg.startswith("-")]
                 if len(pos) == 1:
                     dest = pos[0]
@@ -2661,6 +2659,9 @@ def _check_run_command(
             elif seg_cmd in _DIR_CHANGE_CMDS:
                 cwd_uncertain = True
             if seg_cmd in _DIR_CHANGE_PREFIXES and seg_rest and Path(seg_rest[0]).name in _DIR_CHANGE_CMDS:
+                cwd_uncertain = True
+            if seg in w20_background:
+                # The walk above still resolves a literal `cd` (both cwds stay checked).
                 cwd_uncertain = True
 
     return None

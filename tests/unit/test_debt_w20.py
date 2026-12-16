@@ -47,6 +47,13 @@ RED = [
     "bash -c 'true & cd migrations; rm \"$1\"' x migrations/001.sql",
     "true & bash -c 'rm \"$1\"' x migrations/001.sql",
     "builtin cd migrations && bash -c 'rm \"$1\"' x 001.sql",
+    # Supervisor additions: the brief's relative form, a `cd` that a single `&` puts in a
+    # background subshell (it does not move the parent's cwd, so the cwd after it is uncertain),
+    # and an apostrophe inside a double-quoted `-c` script.
+    "bash -c 'true & cd migrations; rm \"$1\"' x 001.sql",
+    "cd src & bash -c 'rm \"$1\"' x migrations/001.sql",
+    "cd migrations & bash -c 'rm \"$1\"' x 001.sql",
+    "bash -c \"echo it's & rm \\\"\\$1\\\"\" x migrations/001.sql",
 ]
 
 # Controls: main's measured answers stay unchanged (measured on origin/main @ 1ab53c2, both
@@ -66,6 +73,11 @@ CONTROLS_ALLOW_BOTH = [
     "builtin cd src && ls",
     "command cd src && cat a.py",
     "bash -c 'echo \"$1\" > /tmp/out' x 'hello world'",
+    "bash -c 'echo \"$1\" & echo \"$2\"' x src/a.py migrations/001.sql",
+    "bash -c 'echo a & echo b' x",
+    "bash -c 'grep -c x \"$1\" 2>&- ' x migrations/001.sql",
+    "echo \"a & b\" && bash -c 'cat \"$1\"' x migrations/001.sql",
+    "python3 -m pytest -q & wait",
 ]
 CONTROLS_DENY_BOTH = [
     "bash -c 'sleep 1 & echo \"$1\"' x migrations/001.sql",
@@ -212,3 +224,15 @@ def test_controls_keep_main_answers_policy_allow_scope_deny(tmp_path: Path) -> N
         assert decision == "allow", (command, reason)
         decision, reason = _bash(_repo(tmp_path / f"pds-{abs(hash(command))}"), command, scoped=True)
         assert decision == "deny", (command, reason)
+
+
+def test_background_segments_mark_only_a_single_ampersand() -> None:
+    """Only a segment that a single unquoted `&` ends is a background segment; `&&`, `|&` and
+    the redirect spellings are not separators of that kind, and a quoted `&` is plain text."""
+    from lib.positional_params import background_segments, quote_aware_segments
+
+    line = "cd src & ls >&2 && cat a 2>&1 |& head; echo 'x & y' &>/dev/null"
+    assert background_segments(line) == {"cd src"}
+    assert quote_aware_segments(line) == [
+        "cd src", "ls >&2", "cat a 2>&1", "head", "echo 'x & y' &>/dev/null",
+    ]

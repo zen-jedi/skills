@@ -82,7 +82,18 @@ def quote_aware_segments(line: str) -> list[str]:
     `-c` script at a `;` inside quotes. A backslash outside quotes escapes the next character
     (`find -exec ... backslash-semicolon`). Used only as the UNION with main's own segments:
     extra segments only add checks."""
-    segments: list[str] = []
+    return [seg for seg, _background in _scan_segments(line)]
+
+
+def background_segments(line: str) -> set[str]:
+    """The quote-aware segments that a single `&` ends: they run in a background subshell, so a
+    `cd` there does not move the parent's directory, and the guard cannot rely on either cwd."""
+    return {seg for seg, background in _scan_segments(line) if background}
+
+
+def _scan_segments(line: str) -> list[tuple[str, bool]]:
+    """`quote_aware_segments` with, for each segment, whether a single `&` ended it."""
+    segments: list[tuple[str, bool]] = []
     cur: list[str] = []
     in_single = in_double = False
     i = 0
@@ -102,24 +113,19 @@ def quote_aware_segments(line: str) -> list[str]:
         elif not in_single and not in_double:
             two = line[i : i + 2]
             if ch in (";", "|", "\n") or two in ("&&", "||", "|&"):
-                segments.append("".join(cur))
+                segments.append(("".join(cur), False))
                 cur = []
                 i += 2 if two in ("&&", "||", "|&") else 1
                 continue
             if ch == "&" and _amp_is_separator(line, i):
-                segments.append("".join(cur))
-                cur = []
-                i += 1
-                continue
-            if ch == "&" and _amp_is_separator(line, i):
-                segments.append("".join(cur))
+                segments.append(("".join(cur), True))
                 cur = []
                 i += 1
                 continue
         cur.append(ch)
         i += 1
-    segments.append("".join(cur))
-    return [s.strip() for s in segments if s.strip()]
+    segments.append(("".join(cur), False))
+    return [(seg.strip(), background) for seg, background in segments if seg.strip()]
 
 
 def _tokens(text: str) -> list[str]:
