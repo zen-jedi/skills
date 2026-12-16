@@ -271,6 +271,7 @@ def _gitlink_with_space(repo: Path, path: str) -> None:
     git_run(repo, "update-index", "--add", "--cacheinfo", f"160000,{sha},{path}")
 
 
+@pytest.mark.skipif(ROOT, reason="root reads a mode-000 directory")
 def test_a_gitlink_path_with_a_space_does_not_hide_the_real_unreadable_dir(
     tmp_path: Path, run_lcb: Runner
 ) -> None:
@@ -291,6 +292,7 @@ def test_a_gitlink_path_with_a_space_does_not_hide_the_real_unreadable_dir(
         os.chmod(hidden, 0o755)
 
 
+@pytest.mark.skipif(ROOT, reason="root reads a mode-000 directory")
 def test_a_planted_empty_git_file_does_not_hide_the_unreadable_dir_inside(tmp_path: Path) -> None:
     """RED on a980006: a planted empty `foo/.git` file is not a nested repository, so git recurses into
     `foo` and warns about `foo/hidden`; the walk pruned `foo` (a `.git` entry) and `_walk_skips` dropped
@@ -308,6 +310,7 @@ def test_a_planted_empty_git_file_does_not_hide_the_unreadable_dir_inside(tmp_pa
         os.chmod(hidden, 0o755)
 
 
+@pytest.mark.skipif(ROOT, reason="root reads a mode-000 directory")
 def test_a_planted_empty_git_dir_does_not_hide_the_unreadable_dir_inside(tmp_path: Path) -> None:
     """Same as the file variant, with an empty `.git` directory planted beside the mode-000 directory."""
     repo = _repo(tmp_path)
@@ -420,6 +423,9 @@ def test_an_unreadable_root_lcb_git_warns_about_is_not_a_refusal(tmp_path: Path)
     (lcb / "verify_receipt.json").write_text("{}\n", encoding="utf-8")
     os.chmod(lcb, 0)
     try:
+        listed = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"], cwd=repo, capture_output=True,
+                                text=True, env={**os.environ, "LC_ALL": "C", "LANGUAGE": ""})
+        assert "could not open directory '.lcb/'" in listed.stderr, listed.stderr  # the exemption is exercised
         assert git_ops.compute_tree_hash(repo)
     finally:
         os.chmod(lcb, 0o755)
@@ -480,3 +486,48 @@ def test_the_unreadable_directory_wording_is_used_for_warned_paths(tmp_path: Pat
         assert "not a regular file" not in violation["message"], violation
     finally:
         os.chmod(hidden, 0o755)
+
+
+def test_an_unparsed_occurrence_beside_the_exempt_lcb_refuses_generically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 3: the root `.lcb` warning parses, a second (truncated) one does not; the count of
+    occurrences must exceed the parsed paths, so the hash refuses generically instead of going ahead."""
+    repo = _repo(tmp_path)
+    real_run_git = git_ops.run_git
+    bad = ("warning: could not open directory '.lcb/': Permission denied\n"
+           "warning: could not open directory 'x")
+
+    def fake_run_git(repo_arg: Any, args: Any, **kwargs: Any) -> Any:  # type: ignore[no-untyped-def]
+        res = real_run_git(repo_arg, args, **kwargs)
+        if "ls-files" in args and "--others" in args:
+            res.stderr = bad
+        return res
+
+    monkeypatch.setattr(git_ops, "run_git", fake_run_git)
+    with pytest.raises(LcbError) as exc:
+        git_ops.compute_tree_hash(repo)
+    assert exc.value.code == "unstorable_path", exc.value
+    assert "could not open directory 'x" in str(exc.value), exc.value
+
+
+def test_a_warned_path_that_lstat_cannot_confirm_still_gets_the_unreadable_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 3: a warned path is named with the unreadable-directory text even when the disk no
+    longer shows it as one (a race, or a non-UTF-8 name decoded with replacement characters)."""
+    repo = _repo(tmp_path)
+    real_run_git = git_ops.run_git
+
+    def fake_run_git(repo_arg: Any, args: Any, **kwargs: Any) -> Any:  # type: ignore[no-untyped-def]
+        res = real_run_git(repo_arg, args, **kwargs)
+        if "ls-files" in args and "--others" in args:
+            res.stderr = "warning: could not open directory '\ufffdd/': Permission denied\n"
+        return res
+
+    monkeypatch.setattr(git_ops, "run_git", fake_run_git)
+    with pytest.raises(LcbError) as exc:
+        git_ops.compute_tree_hash(repo)
+    violation = exc.value.details["violations"][0]
+    assert "is a directory lcb cannot read" in violation["message"], violation
+    assert "not a regular file" not in violation["message"], violation

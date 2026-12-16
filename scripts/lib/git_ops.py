@@ -890,7 +890,7 @@ def _readable_hint() -> str:
     return "make it readable or remove it, then run the lcb command again"
 
 
-def unstorable_error(paths: Sequence[str], root: Path | None = None) -> LcbError:
+def unstorable_error(paths: Sequence[str], root: Path | None = None, *, unreadable_dirs: bool = False) -> LcbError:
     """Exit 3 `unstorable_path`: git cannot store these paths, so no tree hash binds what the tests read.
 
     Classification runs on the raw relative path (a non-UTF-8 name reaches git as a surrogate-escaped str,
@@ -900,13 +900,15 @@ def unstorable_error(paths: Sequence[str], root: Path | None = None) -> LcbError
     even `lstat` (EACCES on a readable-but-not-searchable parent) — gets its own truth and its own next
     step (make it readable or remove it); every other path (a FIFO, a socket) keeps the special-file text.
     `root` is None for callers whose paths git listed (it never lists what it cannot read), so no path
-    there is an unreadable directory."""
+    there is an unreadable directory. With `unreadable_dirs` every path is one git itself reported it could not
+    open, so each gets the unreadable-directory text without a second look at the disk (by then it may be
+    readable again, or carry a name `run_git` decoded with replacement characters)."""
     raw = sorted(set(paths))
     paths = sorted({_display_path(rel) for rel in raw})  # a non-UTF-8 name must not break the JSON output
     shown = ", ".join(paths[:5]) + (f" and {len(paths) - 5} more" if len(paths) > 5 else "")
-    dirs = {rel for rel in raw if root is not None and is_unreadable_dir(root, rel)}
-    target_links = {rel for rel in raw if root is not None and is_unreadable_target_link(root, rel)}
-    uninspectable = {rel for rel in raw if root is not None and is_uninspectable_path(root, rel)}
+    dirs = set(raw) if unreadable_dirs else {rel for rel in raw if root is not None and is_unreadable_dir(root, rel)}
+    target_links = {rel for rel in raw if root is not None and rel not in dirs and is_unreadable_target_link(root, rel)}
+    uninspectable = {rel for rel in raw if root is not None and rel not in dirs and is_uninspectable_path(root, rel)}
     unreadable = dirs | target_links | uninspectable
     files = [rel for rel in raw if rel not in unreadable]
     file_hint = (
@@ -1161,7 +1163,7 @@ def compute_tree_hash(repo: str | Path, exclude_lcb: bool = True) -> str:
         if "could not open directory" in listed.stderr:
             unreadable = sorted({rel for rel in warned if rel != ".lcb"})
             if unreadable:
-                raise unstorable_error(unreadable, root)
+                raise unstorable_error(unreadable, root, unreadable_dirs=True)
             if warned != [".lcb"] or listed.stderr.count("could not open directory") != len(warned):
                 raise _unreadable_generic_error(listed.stderr) from None
         is_placeholder = untracked_placeholder_test(root)
