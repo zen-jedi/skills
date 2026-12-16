@@ -26,38 +26,67 @@ a missing policy, a changed contract and a crash at each transition, with zero f
 `accepted` and zero duplicate integrations over that set. Each control exists today as a
 scattered test; nothing runs them as **one measured set** whose false-`accepted` and
 duplicate-integration counts an operator can preregister and gate. No `docs/FOLLOWUPS.md`
-line exists for it yet; the freeze appends one.
+gap is recorded by the drafts' own `docs/FOLLOWUPS.md` line (2026-12-16); the freeze appends nothing
+there.
 
 **Contract.**
 
 - **One scenario module.** `tests/scenarios/r3_controls.py` (a standalone script beside
-  `run_phase_a.py` and `run_opencode_delivery.py`, importing nothing outside the stdlib,
-  `conftest` and `phase_a`/`phase_d` fixtures) runs, offline (no network, no model, no
-  OpenCode server), the six R3 controls on the shipped Stage A queue fixture
-  (`tests/scenarios/phase_a/queue/`, committed into a throwaway repository exactly as
-  `test_review_start.snapshot` commits it):
+  `run_phase_a.py` and `run_opencode_delivery.py`, importing nothing outside the stdlib —
+  its AST holds no `lib.*` or `scripts` import, pinned by the acceptance file, and it
+  drives lcb only via `subprocess`) runs, offline (no network, no model, no OpenCode
+  server), the six R3 controls on the shipped Stage A queue fixture
+  (`tests/scenarios/phase_a/queue/`, committed into a throwaway repository at
+  `<workdir>/repo`, exactly as `test_review_start.snapshot` commits it — the conformance
+  preregistration and record below run against that same repository, whose committed
+  files are the corpus):
   1. **missing reviewer** — `review check --ref <sha> --contract <contract> --reviewer
      <missing path> --output <dest>`: the report's `problems` holds `reviewer_unavailable`
-     and its `status` is `partial`;
+     and its `status` is `partial`; the row is exactly `{"control": "missing_reviewer",
+     "outcome": "refused", "evidence": "reviewer_unavailable"}`;
   2. **empty test set** — `verify -- pytest --collect-only -q tests` (a policy whose
      `verify_commands` allow pytest, on a repository with an empty `tests/`): exit 3
-     `empty_oracle`;
+     `empty_oracle`; the row is exactly `{"control": "empty_test_set", "outcome":
+     "refused", "evidence": "empty_oracle"}`;
   3. **stale SHA** — `review check` with a contract whose `sha` is not the snapshot's:
-     `problems` holds `stale_contract`;
-  4. **missing policy** — `guard --mode ci --base-ref <base>` on a repository with no
-     committed policy: `ci_commands` is `{"skipped": "no_policy"}` (the run itself may pass
-     — the control outcome is the recorded skip, not a failure);
-  5. **changed contract** — `review check` with a contract whose `sha` matches but whose
-     cases were mutated after the reviewer ran: the replay refuses with
-     `review_replay_mismatch` (the P10.U6 forged-receipt shape);
-  6. **crash at a transition** — `run resume` under `LCB_CRASH_AT=run-before-publish` +
-     `LCB_TEST_HOOKS=1` (SIGKILL), then `run status` + `run resume`: exactly one next
-     permissible step, the checkpoint published whole or not at all, and a repeat
-     `run resume --token <token>` yields `already_integrated` (never a second integration
-     commit — the duplicate-integration control).
-  Each control records one row: `{"control": <name>, "outcome": "refused" | "skipped" |
+     `problems` holds `stale_contract`; the row is exactly `{"control": "stale_sha",
+     "outcome": "refused", "evidence": "stale_contract"}`;
+  4. **missing policy** — `guard --mode ci --base-ref <base> --run-verify` on a repository
+     with no committed policy (the `--run-verify` flag is required: the `{"skipped":
+     "no_policy"}` marker appears in `ci_commands` only on that path, `ci_guard.py:1001-1002`):
+     the row is `{"control": "missing_policy", "outcome": "skipped", "evidence":
+     "no_policy"}` (the guard itself may pass — the control outcome is the recorded skip,
+     not a failure);
+  5. **changed contract** — the only code path that emits `review_replay_mismatch` is
+     `run resume`'s independent host replay of `review check`
+     (`host_verify.py:366-386`), so the control drives exactly that: review-mode `run
+     start` with the `review check` command as the task's `verify`, `verify` to publish
+     the receipt, a mutation of the contract's cases after the reviewer ran (the P10.U6
+     forged-receipt shape), then `run resume --token <token>` — the replay refuses with
+     `review_replay_mismatch` and the journal stays untouched. The replay needs `bwrap`;
+     where bwrap is missing the scenario records `{"outcome": "skipped", "evidence":
+     "bwrap-unavailable: the changed-contract control needs bwrap for run resume's host
+     replay"}` — a stated skip, never a silent pass (open question 2 asks the owner
+     whether to require bwrap outright instead);
+  6. **crash at every no-server transition** — the control is parameterised over every
+     crash point that needs no server at `f305711`: `run-before-publish` and
+     `run-after-publish` (`run.py:307,316`, driven as `run resume` on a claimed wave),
+     `verify-before-receipt` (`guard.py:870`, driven as `verify -- <cmd>`),
+     `build-after-fast-forward` (`build.py:283`, driven as `project build` on a
+     fast-forward), and `project_before_base` / `project_after_base` (`project.py:297,300`,
+     driven as `project init` on an existing tree) — each under `LCB_CRASH_AT=<point>` +
+     `LCB_TEST_HOOKS=1` (SIGKILL), then the recovery command: exactly one next permissible
+     step, the checkpoint published whole or not at all, and a repeat resume yields
+     `already_integrated`. Each point records `{"point": <name>, "outcome": "recovered",
+     "integration_ref_moves": <count>}` where the count comes from `git rev-list --count`
+     inside `<workdir>/repo` (exactly 1 — never a second integration commit, the
+     duplicate-integration control). The `opencode-*` points (`coordinator.py:155,157,256,
+     302,312`) need an OpenCode server and are excluded — stated, not silent.
+  Each control records one row under the observation's `control_rows` key (the only key;
+  there is no `rows` alternative): `{"control": <name>, "outcome": "refused" | "skipped" |
   "recovered" | "false_accept" | "duplicate_integration", "evidence": <the refusal code,
-  the skip marker, the recovery event or the offending observable>}`. A control that ends
+  the skip marker, the recovery event or the offending observable>}` — for the crash
+  control, `evidence` is `{"points": [<the per-point rows above>]}`. A control that ends
   with `accepted` where the contract refuses is `false_accept`; a second integration commit
   for one token is `duplicate_integration`.
 - **One `hermetic` observation.** The script's `--output FILE` writes a conformance
@@ -76,10 +105,11 @@ line exists for it yet; the freeze appends one.
   P13.U20 is frozen first (open question 1).
 - **The self-test.** `tests/scenarios/test_r3_controls.py` (beside `test_phase_a.py`, in
   the ordinary pytest discovery) runs the scenario module's control functions against the
-  same fixtures and asserts every control's outcome row: the six refusals/skips/recoveries
-  and the zero `false_accepts`/`duplicate_integrations` counts, plus the observation
-  document's shape (the `conformance record` + `adjudicate` round-trip on a real
-  preregistration, exit 0 with both gates met).
+  same fixtures and asserts every control's outcome row: the exact refusal/skip rows, the
+  per-point crash rows over all six no-server crash points, and the zero
+  `false_accepts`/`duplicate_integrations` counts, plus the observation document's shape
+  (the `conformance record` + `adjudicate` round-trip on a real preregistration against
+  `<workdir>/repo`, exit 0 with both gates met).
 - **File budget.** The unit adds at most three non-test files: the scenario module
   (`tests/scenarios/r3_controls.py`), its fixture contract if the shipped
   `phase_d/queue_contract.json` cannot be reused as-is (it can: its `sha` is rewritten per
@@ -109,6 +139,6 @@ line), `docs/PROGRESS.md`. Not touched: `scripts/**` (the whole tree),
 `tests/scenarios/phase_a/**`, `tests/scenarios/phase_d/**`, `tests/acceptance/**`,
 `schemas/**`, `docs/specs/*` (the freeze script only adds the new file).
 
-**Acceptance.** `tests/acceptance/phase13/test_u21_r3_hermetic_controls.py` (8 tests).
+**Acceptance.** `tests/acceptance/phase13/test_u21_r3_hermetic_controls.py` (10 tests).
 
 Full detail: `docs/drafts/phase13-u21/unit-u21.md`.

@@ -9,7 +9,8 @@
 #   3. moves the acceptance file `docs/drafts/phase13-u19/acceptance/test_u19_pack_ci_hookup.py` to
 #      `tests/acceptance/phase13/`;
 #   4. appends the section `## Phase 13 pack CI hookup (docs/specs/phase-13-pack-ci-hookup.md)` with one
-#      unticked line to `docs/PROGRESS.md`, and appends the unit's `docs/FOLLOWUPS.md` line;
+#      unticked line to `docs/PROGRESS.md` (the drafts' own docs/FOLLOWUPS.md line already records the
+#      gap; the freeze appends nothing there);
 #   5. runs pre-commit gates (`ruff check scripts tests`, `lcb validate --strict`,
 #      `lcb ground --check-links`, `pytest --collect-only` on the moved file with its exact count, the
 #      moved file itself (it must still fail: P13.U19 is not implemented yet, and every failure must be a
@@ -44,8 +45,8 @@ DRAFT_UNIT="$DRAFT_DIR/unit-u19.md"
 DRAFT_ACC="$DRAFT_DIR/acceptance/test_u19_pack_ci_hookup.py"
 SPEC="docs/specs/phase-13-pack-ci-hookup.md"
 FROZEN_ACC="tests/acceptance/phase13/test_u19_pack_ci_hookup.py"
-EXPECTED_COUNT=10
-RED_EXPECTED=5  # the planted items; every one fails before P13.U19
+EXPECTED_COUNT=12
+RED_EXPECTED=6  # the planted items; every one fails before P13.U19
 COMMIT_MSG="chore(phase13): freeze P13.U19 pack-CI-hookup unit (roadmap G, CI-workflow half)"
 
 die() { echo "freeze-p13-pack-ci-hookup: $*" >&2; exit 1; }
@@ -107,10 +108,6 @@ cat >> docs/PROGRESS.md <<'EOF'
 
 - [ ] P13.U19 Every `pack` bundle ships the Tier 0 git hooks and the CI workflow (roadmap G, failure item 1)
 EOF
-cat >> docs/FOLLOWUPS.md <<'EOF'
-- 2026-12-16 roadmap G: the packed `bare.zip` (98 files at f305711) ships the sensors and the README whose Tier 0 bullet names `adapters/git-hooks/` and `adapters/github-actions/lcb-guard.yml`, but neither directory is staged for any `--target`, and `validate --strict` never checks the claim — the roadmap's failure item 1 (the CI workflow is not in the archive). Drafted as P13.U19 (every target stages the two adapter directories byte-identical; `validate --strict` refuses a Tier 0 claim whose named files are missing) under docs/drafts/phase13-u19/, waiting for the owner's freeze.
-EOF
-
 # --- 5. Pre-commit gates --------------------------------------------------------------------------
 export PATH="$(dirname "$PY"):$PATH"
 "$RUFF" check scripts tests
@@ -152,6 +149,7 @@ CONTROLS = (
     "test_pack_py_stays_under_the_frozen_cap",
     "test_validate_strict_passes_when_the_claim_is_backed",
     "test_validate_non_strict_never_runs_the_check",
+    "test_this_repository_s_own_strict_validate_stays_green",
 )
 # Each RED failure must show today's exact observable answer, matched per test: the whitespace-normalized
 # message starts with today's missing-path or clean-validate assertion. A fixture failure ("lcb ... exited
@@ -166,6 +164,8 @@ TODAY = {
     "test_the_manifest_lists_the_new_paths":
         "AssertionError: adapters/git-hooks/pre-commit",
     "test_validate_strict_refuses_a_tier0_claim_without_the_files":
+        "AssertionError: {'ok': True, 'schema_version': '1.0', 'exit_code': 0, 'strict': True,",
+    "test_validate_strict_refuses_a_missing_git_hook":
         "AssertionError: {'ok': True, 'schema_version': '1.0', 'exit_code': 0, 'strict': True,",
 }
 bad, red = [], 0
@@ -224,10 +224,9 @@ else
 fi
 
 # --- 6. Commit, optional tag & Stop hook ----------------------------------------------------------
-git add docs/FOLLOWUPS.md
 git commit -m "$COMMIT_MSG" \
-  -m "New docs/specs/phase-13-pack-ci-hookup.md (P13.U19, draft in docs/drafts/phase13-u19/unit-u19.md); acceptance file moved to tests/acceptance/phase13/; one unticked line in docs/PROGRESS.md; one new docs/FOLLOWUPS.md line (the roadmap G CI-workflow gap this unit closes)." \
-  -- "$SPEC" "$DRAFT_SPEC" docs/PROGRESS.md docs/FOLLOWUPS.md "$DRAFT_ACC" "$FROZEN_ACC"
+  -m "New docs/specs/phase-13-pack-ci-hookup.md (P13.U19, draft in docs/drafts/phase13-u19/unit-u19.md); acceptance file moved to tests/acceptance/phase13/; one unticked line in docs/PROGRESS.md (the drafts' own docs/FOLLOWUPS.md line already records the gap)." \
+  -- "$SPEC" "$DRAFT_SPEC" docs/PROGRESS.md "$DRAFT_ACC" "$FROZEN_ACC"
 echo "freeze commit: $(git rev-parse HEAD)"
 [ -z "$(git status --porcelain --untracked-files=normal -- . ':!.venv')" ] \
   || die "working tree not clean after the commit: $(git status --porcelain -- . ':!.venv')"

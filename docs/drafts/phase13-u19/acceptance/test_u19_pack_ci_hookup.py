@@ -47,6 +47,15 @@ def _stage_repo(tmp_path: Path, *, with_hooks: bool = True) -> Path:
             "# Alpha\n\nCanonical single-source skill body.\n"
         ),
     }
+    # The authors' own workflow files, committed so the no-.claude/ control observes the staging
+    # refusing them (a fixture without them is vacuous).
+    files.update({
+        ".claude/agents/reviewer.md": "# read-only reviewer\n",
+        "CLAUDE.md": "# developer instructions\n",
+        "docs/PROGRESS.md": "# progress\n",
+        "tests/test_x.py": "def test_x():\n    assert True\n",
+        ".review/unit.diff": "-- a/x\n+++ b/x\n",
+    })
     repo = new_repo(tmp_path / "repo", files=files)
     if with_hooks:
         for rel in ("adapters/git-hooks", "adapters/github-actions"):
@@ -151,6 +160,16 @@ def test_a_repository_without_the_directories_stages_nothing(tmp_path: Path) -> 
     assert not any("git-hooks" in p.as_posix() for p in out.rglob("*"))
 
 
+def test_this_repository_s_own_strict_validate_stays_green() -> None:
+    """The exact-list rule keeps the check off the bullet's other backticked names (`python3`,
+    `3.11+`, `git`, `sh`, `schemas/`, `skills/lcb-*/SKILL.md`): the real repository's own strict
+    validate — the same command the freeze gate and CI run — stays green with no
+    `tier0_hookup_missing` error."""
+    rc, out = lcb(ROOT, "validate", "--strict", "--require-skills", "--builtin-collisions")
+    assert rc == 0, out
+    assert not any(e["code"] == "tier0_hookup_missing" for e in out["errors"]), out
+
+
 def test_pack_py_stays_under_the_frozen_cap() -> None:
     """The frozen phase-11 pin, restated: `scripts/lib/pack.py` stays `< 1957` lines."""
     lines = len((ROOT / "scripts" / "lib" / "pack.py").read_text("utf-8").splitlines())
@@ -173,6 +192,24 @@ def test_validate_strict_refuses_a_tier0_claim_without_the_files(tmp_path: Path)
     codes = [e["code"] for e in out["errors"]]
     assert codes.count("tier0_hookup_missing") == 1, out
     assert any("lcb-guard.yml" in str(e.get("path") or e.get("message", "")) for e in out["errors"]), out
+    assert not any("pre-commit" in str(e.get("path") or e.get("message", "")) for e in out["errors"]), out
+
+
+def test_validate_strict_refuses_a_missing_git_hook(tmp_path: Path) -> None:
+    """The git-hooks half of the claim: the README names `adapters/git-hooks/` and `pre-commit` is
+    gone (the workflow intact): `validate --strict` exits 3 with exactly one `tier0_hookup_missing`
+    error naming `pre-commit` — not the workflow, and not both hooks (`pre-push` still exists)."""
+    repo = _stage_repo(tmp_path)
+    _readme(repo)
+    (repo / "adapters" / "git-hooks" / "pre-commit").unlink()
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "drop a hook")
+    rc, out = lcb(repo, "validate", "--strict")
+    assert rc == 3, out
+    codes = [e["code"] for e in out["errors"]]
+    assert codes.count("tier0_hookup_missing") == 1, out
+    assert any("pre-commit" in str(e.get("path") or e.get("message", "")) for e in out["errors"]), out
+    assert not any("lcb-guard.yml" in str(e.get("path") or e.get("message", "")) for e in out["errors"]), out
 
 
 def test_validate_strict_passes_when_the_claim_is_backed(tmp_path: Path) -> None:

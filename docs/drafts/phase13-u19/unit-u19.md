@@ -7,7 +7,7 @@ file staged as `docs/drafts/phase13-u19/acceptance/test_u19_pack_ci_hookup.py` (
 `docs/drafts/phase13-u19/freeze-p13-pack-ci-hookup.sh`.
 Repository line references are to `f305711` (origin/main, the merge of PR #79).
 
-**Closes.** The roadmap's step G row (`docs/autonomy-roadmap.ru.md`, «Конкретные места отказа», item 1, line 29):
+**Closes.** The roadmap's step G row (`docs/autonomy-roadmap.ru.md`, «Конкретные места отказа», item 1, line 33):
 "В самом репозитории есть поштучные спецификации, `PROGRESS.md`, Stop hook и read-only reviewer. Автор вручную
 готовит `.review/unit.diff` и вызывает reviewer перед очисткой сессии. В собранном `bare.zip` 31 файл и 4 навыка.
 Этот reviewer, реестр прогресса, проектные спецификации и workflow CI в архив не входят." — the CI-workflow half.
@@ -17,11 +17,14 @@ the per-unit specifications stay out (owner decision 2). No `docs/FOLLOWUPS.md` 
 freeze script appends one.
 
 **Dependencies.** None for the staging (the unit touches `_collect_pack_entries`, which no frozen unit owns
-exclusively; P11.U4 froze the `probed`/`unverified` split, not the entry set). The strict `validate` check composes
-with the parked P13.U4 amendment (`docs/drafts/phase13-debt/unit-u4-amendment.md` moves the CI installer check to a
-new `scripts/lib/ci_install.py`): the two checks are disjoint (this one reads `README.md`'s Tier 0 bullet and the
-existence of the named adapter files; P13.U4's reads `ci_commands` entries), and both may live in `pack.py` or
-`pack_validate.py` — stated as open question 1. Independent of P13.U13–U16 (none touches `pack.py`).
+exclusively; P11.U4 froze the `probed`/`unverified` split, not the entry set). The unit does **not** depend on the
+parked P13.U4 amendment: P13.U4's installer check lives in `scripts/lib/ci_guard.py` and its amendment moves it to a
+new `scripts/lib/ci_install.py` (`docs/drafts/phase13-debt/unit-u4-amendment.md:81-89`), both run from the CI
+policy path, never from `validate_repository` — so this unit's strict check (in `pack.py` or `pack_validate.py`,
+reading `README.md`'s Tier 0 bullet) and P13.U4's touch disjoint modules and can be implemented and frozen in either
+order. The one shared file is `adapters/github-actions/lcb-guard.yml`: P13.U4's amendment changes a comment in it,
+this unit ships it byte-identical — the composition is stated as open question 3. Independent of P13.U13–U16 (none
+touches `pack.py`).
 
 ## Problem (measured on `f305711`)
 
@@ -63,11 +66,16 @@ The normative text is the staged spec section (`phase-13-pack-ci-hookup.md`, P13
    when `item.stat().st_mode & 0o100`). The two hook scripts are committed executable (`git ls-files -s
    adapters/git-hooks/` shows `100755`), so they ship `0o755`; the workflow and the README ship `0o644`.
 2. **The strict validate check.** `validate_repository` with `strict=True` reads `README.md`'s first `**Tier 0`
-   list item, extracts the backticked repository-relative paths it names, and adds one `tier0_hookup_missing`
-   error per named path that is not an existing regular file. The check is additive: `errors` grows, `ok` flips to
-   `false` only when a named file is missing, and the report gains no new top-level key. Non-strict `validate`
-   never runs it. This is what makes the README's Tier 0 claim self-enforcing for the repository itself (the
-   bundle side is covered by the staging).
+   list item and checks an exactly stated file list: `adapters/github-actions/lcb-guard.yml` when the bullet names
+   it, and `adapters/git-hooks/pre-commit` + `adapters/git-hooks/pre-push` when the bullet names
+   `adapters/git-hooks/`. Each missing or non-regular file is one `tier0_hookup_missing` error naming the path.
+   Nothing else is checked — the bullet's other backticked names are program names, versions or directories other
+   checks own (`python3`, `3.11+`, `git`, `sh`, `schemas/`, `skills/lcb-*/SKILL.md`), so this repository's own
+   `lcb.py --repo . validate --strict` stays green (pinned). The check is additive: `errors` grows, `ok` flips to
+   `false` only when a listed file is missing, and the report gains no new top-level key. Non-strict `validate`
+   never runs it. Because `handle_pack` calls `validate_repository(root, strict=True)` (`pack.py:1664`), the check
+   also gates every `pack` invocation — the pack self-check the roadmap's G step asks for. This is what makes the
+   README's Tier 0 claim self-enforcing for the repository itself (the bundle side is covered by the staging).
 3. **No `.claude/`, no `CLAUDE.md`, no `docs/`, no `tests/` in the bundle.** The staging adds only the two adapter
    directories; `_EXCLUDED_BUNDLE_SEGMENTS` (`pack.py:77`) refuses `tests`/`dist`/`.lcb`/`.git`/`__pycache__`/
    `.pytest_cache`/`.venv`/`node_modules` segments, and `.claude`/`CLAUDE.md`/`docs/` are simply never staged. The
@@ -82,8 +90,9 @@ The normative text is the staged spec section (`phase-13-pack-ci-hookup.md`, P13
 
 - **By construction:** every manifest entry other than the four new paths (same bytes, modes and ordering rule —
   `sorted(entries.keys(), key=lambda p: p.encode("utf-8"))` at `pack.py:1691` is unchanged); every `validate`
-  result for a repository whose Tier 0 bullet names only existing files; non-strict `validate`; every other
-  subcommand; the `probed`/`unverified` split and `--allow-unverified` gate (untouched).
+  result for a repository whose Tier 0 bullet names only existing files; non-strict `validate`; every subcommand
+  other than `validate --strict` and `pack` (both run the new check); the `probed`/`unverified` split and
+  `--allow-unverified` gate (untouched).
 - **Intended additions:** every bundle gains `adapters/git-hooks/pre-commit` (`0o755`),
   `adapters/git-hooks/pre-push` (`0o755`), `adapters/git-hooks/README.md` (`0o644`) and
   `adapters/github-actions/lcb-guard.yml` (`0o644`); `bare` goes from 98 to 102 files. Byte-reproducibility is
@@ -116,7 +125,7 @@ decision 3), `adapters/README.md`, `schemas/pack_manifest.schema.json`, `scripts
 
 ## Acceptance
 
-`tests/acceptance/phase13/test_u19_pack_ci_hookup.py`, 10 items, all through the public `lcb.py pack` and
+`tests/acceptance/phase13/test_u19_pack_ci_hookup.py`, 12 items, all through the public `lcb.py pack` and
 `validate` CLIs as subprocesses on a copy of this repository's own packing inputs (a synthetic committed
 repository holding `plugin.json`, `scripts/lcb.py`, one skill, the schemas the manifest needs, and the real
 `adapters/git-hooks/` + `adapters/github-actions/` trees copied from the checkout), built with `p13_helpers`:
@@ -129,10 +138,16 @@ repository holding `plugin.json`, `scripts/lcb.py`, one skill, the schemas the m
 | `test_the_manifest_lists_the_new_paths` | RED | `pack_manifest.json`'s `files` holds the four paths with correct `sha256` |
 | `test_the_bundle_stays_free_of_claude_and_docs` | control | the `bare` and `all` bundles hold no `.claude/` entry, no `CLAUDE.md`, no `docs/` entry, no `tests/` entry |
 | `test_a_repository_without_the_directories_stages_nothing` | control | a stage-repo without `adapters/git-hooks/` packs exactly as before the unit (no new paths, exit 0) |
-| `test_validate_strict_refuses_a_tier0_claim_without_the_files` | RED | a copy whose `adapters/github-actions/lcb-guard.yml` is deleted: `validate --strict` exits 3 with one `tier0_hookup_missing` error naming the path |
+| `test_validate_strict_refuses_a_tier0_claim_without_the_files` | RED | a copy whose `adapters/github-actions/lcb-guard.yml` is deleted: `validate --strict` exits 3 with exactly one `tier0_hookup_missing` error naming the path |
+| `test_validate_strict_refuses_a_missing_git_hook` | RED | a copy whose `adapters/git-hooks/pre-commit` is deleted (the workflow intact): `validate --strict` exits 3 with exactly one `tier0_hookup_missing` error naming `pre-commit` |
 | `test_validate_strict_passes_when_the_claim_is_backed` | control | the intact copy: `validate --strict` reports no `tier0_hookup_missing` error |
 | `test_validate_non_strict_never_runs_the_check` | control | the copy with the deleted workflow: `validate` (non-strict) reports no `tier0_hookup_missing` error |
+| `test_this_repository_s_own_strict_validate_stays_green` | control | the real repo: `lcb.py --repo <repo> validate --strict --require-skills --builtin-collisions` exits 0 with no `tier0_hookup_missing` error (the exact-list rule keeps the bullet's other backticked names out of the check) |
 | `test_pack_py_stays_under_the_frozen_cap` | control | `scripts/lib/pack.py` is `< 1957` lines (the frozen phase-11 pin, restated so the implementing session cannot miss it) |
+
+The no-`.claude` control's fixture commits `.claude/agents/reviewer.md`, `CLAUDE.md`, `docs/PROGRESS.md`,
+`tests/test_x.py` and `.review/unit.diff` into the stage repository, so the pin actually observes the staging
+refusing them (a fixture without them is vacuous).
 
 ## Evidence (RED on `f305711`)
 
@@ -140,13 +155,19 @@ The draft file copied temporarily to `tests/acceptance/phase13/` in this working
 committed), `TMPDIR=/var/tmp/lcb-glm-tmp/d4 HOME=/var/tmp/lcb-glm-tmp/d4 .venv/bin/python3 -m pytest -q -p
 no:cacheprovider tests/acceptance/phase13/test_u19_pack_ci_hookup.py` (CPython 3.14):
 
-- **`5 failed, 5 passed in 17.72s`.** The 5 failures are exactly the planted items: the four staging tests fail
+- **`6 failed, 6 passed in 23.04s`.** The 6 failures are exactly the planted items: the four staging tests fail
   on their first assertion (`AssertionError: ... is not in the bare bundle` / the manifest's mode lookup returns
-  `None` — today the bundle and its manifest hold none of the four Tier 0 paths), and the strict-validate test
-  fails on the missing refusal (`lcb validate --strict` exited 0 with `ok: True` where the contract wants exit 3
-  and one `tier0_hookup_missing` error). The 5 passes are the controls (no-`.claude`/`docs/`/`tests/` entries,
-  the no-directories repository, the non-strict run, the intact-claim run, the line cap).
-- The same run under `--junitxml` confirms no error and no other failure kind.
+  `None` — today the bundle and its manifest hold none of the four Tier 0 paths), and the two strict-validate
+  tests fail on the missing refusal (`lcb validate --strict` exited 0 with `ok: True` where the contract wants
+  exit 3 and exactly one `tier0_hookup_missing` error — once for the deleted workflow, once for the deleted
+  `pre-commit` hook). The 6 passes are the controls (no-`.claude`/`docs/`/`tests/`/`CLAUDE.md`/`PROGRESS.md`/
+  `.review/` entries — the fixture now commits all of them so the pin observes the staging refusing them, the
+  no-directories repository, the non-strict run, the intact-claim run, the real repository's own
+  `validate --strict --require-skills --builtin-collisions` staying green — the exact-list rule keeps the
+  README bullet's other backticked names out of the check, and the line cap).
+- The same run under `--junitxml` confirms no error and no other failure kind, and every RED failure's
+  whitespace-normalized junit message starts with the exact today-observable the freeze gate's `TODAY` table
+  records (verified entry by entry against the run).
 - Python 3.11 was not run for this draft (the changes are stdlib file reads and one argparse flag; the owner's
   freeze gate runs the suite on both).
 

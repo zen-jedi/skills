@@ -9,7 +9,8 @@
 #   3. moves the acceptance file `docs/drafts/phase13-u21/acceptance/test_u21_r3_hermetic_controls.py` to
 #      `tests/acceptance/phase13/`;
 #   4. appends the section `## Phase 13 R3 hermetic controls (docs/specs/phase-13-r3-hermetic-controls.md)`
-#      with one unticked line to `docs/PROGRESS.md`, and appends the unit's `docs/FOLLOWUPS.md` line;
+#      with one unticked line to `docs/PROGRESS.md` (the drafts' own docs/FOLLOWUPS.md line already
+#      records the gap; the freeze appends nothing there);
 #   5. runs pre-commit gates (`ruff check scripts tests`, `lcb validate --strict`,
 #      `lcb ground --check-links`, `pytest --collect-only` on the moved file with its exact count, the
 #      moved file itself (it must still fail: P13.U21 is not implemented yet, and every failure must be
@@ -43,8 +44,8 @@ DRAFT_UNIT="$DRAFT_DIR/unit-u21.md"
 DRAFT_ACC="$DRAFT_DIR/acceptance/test_u21_r3_hermetic_controls.py"
 SPEC="docs/specs/phase-13-r3-hermetic-controls.md"
 FROZEN_ACC="tests/acceptance/phase13/test_u21_r3_hermetic_controls.py"
-EXPECTED_COUNT=8
-RED_EXPECTED=7  # the planted items; every one fails before P13.U21
+EXPECTED_COUNT=10
+RED_EXPECTED=10  # every item: the scenario module does not exist yet (the AST control needs the file too)
 COMMIT_MSG="chore(phase13): freeze P13.U21 R3-hermetic-controls unit (roadmap R3 control set)"
 
 die() { echo "freeze-p13-r3-hermetic-controls: $*" >&2; exit 1; }
@@ -100,17 +101,13 @@ git mv "$DRAFT_SPEC" "$SPEC"
 # --- 3. Move the acceptance file ------------------------------------------------------------------
 git mv "$DRAFT_ACC" "$FROZEN_ACC"
 
-# --- 4. Append the Phase 13 R3 hermetic controls section to docs/PROGRESS.md and the FOLLOWUPS line
+# --- 4. Append the Phase 13 R3 hermetic controls section to docs/PROGRESS.md
 cat >> docs/PROGRESS.md <<'EOF'
 
 ## Phase 13 R3 hermetic controls (docs/specs/phase-13-r3-hermetic-controls.md)
 
 - [ ] P13.U21 One offline scenario runs every R3 control and writes a `hermetic` conformance observation (roadmap R3)
 EOF
-cat >> docs/FOLLOWUPS.md <<'EOF'
-- 2026-12-16 roadmap R3: the R3 control set (missing reviewer, empty test set, stale SHA, missing policy, changed contract, crash at a transition) is pinned only by scattered tests, and no offline harness runs it as one measured set whose false-`accepted` and duplicate-integration counts an operator can preregister and gate — the release matrix measures them only over live model-server runs. Drafted as P13.U21 (`tests/scenarios/r3_controls.py`, one `hermetic` observation scoreable by `conformance record`/`adjudicate`; `false_stops` only after P13.U20) under docs/drafts/phase13-u21/, waiting for the owner's freeze.
-EOF
-
 # --- 5. Pre-commit gates --------------------------------------------------------------------------
 export PATH="$(dirname "$PY"):$PATH"
 "$RUFF" check scripts tests
@@ -146,15 +143,15 @@ import sys
 import xml.etree.ElementTree as ET
 
 # The control, excluded by name: a failure in it is never "red as intended".
-CONTROLS = (
-    "test_no_scripts_file_changed",
-)
+CONTROLS = ()
 # Each RED failure must show today's exact observable answer (the missing scenario module), matched
-# per test: the whitespace-normalized message starts with the missing path or the scenario's exit 2.
-# A fixture failure or an error never matches, so it cannot count as "red as intended".
+# per test: the whitespace-normalized message starts with the missing-module assertion (for the two
+# is-missing tests, on the `tests/scenarios/r3_controls.py is missing` suffix — the junit message
+# holds the gate tree's absolute path) or the scenario's exit 2. A fixture failure or an error never
+# matches, so it cannot count as "red as intended".
 TODAY = {
     "test_the_scenario_module_exists_and_collects":
-        "AssertionError: ",
+        "AssertionError: tests/scenarios/r3_controls.py is missing (matched on the path suffix; the junit message holds the gate tree's absolute path)",
     "test_the_scenario_runs_offline_and_writes_the_observation":
         "AssertionError: the scenario must exit 0 after recording the measurements assert 2 == 0",
     "test_every_r3_control_is_measured":
@@ -163,10 +160,16 @@ TODAY = {
         "assert 2 == 0",
     "test_the_empty_test_set_is_an_empty_oracle":
         "assert 2 == 0",
-    "test_the_crash_control_recovers_without_a_duplicate_integration":
+    "test_the_missing_policy_control_records_the_skip":
+        "assert 2 == 0",
+    "test_the_changed_contract_control_refuses_on_replay":
+        "assert 2 == 0",
+    "test_the_crash_control_recovers_at_every_no_server_crash_point":
         "assert 2 == 0",
     "test_the_observation_round_trips_through_conformance":
         "AssertionError: {} assert (2 == 0)",
+    "test_the_scenario_imports_no_scripts_module":
+        "AssertionError: tests/scenarios/r3_controls.py is missing (matched on the path suffix; the junit message holds the gate tree's absolute path)",
 }
 bad, red = [], 0
 for case in ET.parse(sys.argv[1]).getroot().iter("testcase"):
@@ -179,7 +182,16 @@ for case in ET.parse(sys.argv[1]).getroot().iter("testcase"):
     red += 1
     message = " ".join((failure.get("message") or "").split())
     expected = TODAY.get(name)
-    if name.startswith(CONTROLS) or expected is None or not message.startswith(expected):
+    # entries whose expected text names a path suffix (the parenthetical note) match with endswith,
+    # every other entry with startswith — the junit message holds the gate tree's absolute path
+    if expected.endswith("(matched on the path suffix; the junit message holds the gate tree's absolute path)"):
+        # the expected text's path part follows "AssertionError: " and the junit message holds the
+        # gate tree's absolute path before it — match on the path-plus-reason fragment
+        needle = expected.split("AssertionError: ", 1)[1].split(" (matched on the path suffix;")[0]
+        matched = needle in message
+    else:
+        matched = message.startswith(expected)
+    if name.startswith(CONTROLS) or expected is None or not matched:
         bad.append(f"unexpected failure: {name}: {message[:200]}")
 if red != int(sys.argv[2]):
     bad.append(f"{red} failures, expected {sys.argv[2]}")
@@ -224,10 +236,9 @@ else
 fi
 
 # --- 6. Commit, optional tag & Stop hook ----------------------------------------------------------
-git add docs/FOLLOWUPS.md
 git commit -m "$COMMIT_MSG" \
-  -m "New docs/specs/phase-13-r3-hermetic-controls.md (P13.U21, draft in docs/drafts/phase13-u21/unit-u21.md); acceptance file moved to tests/acceptance/phase13/; one unticked line in docs/PROGRESS.md; one new docs/FOLLOWUPS.md line (the roadmap R3 control-set gap this unit closes)." \
-  -- "$SPEC" "$DRAFT_SPEC" docs/PROGRESS.md docs/FOLLOWUPS.md "$DRAFT_ACC" "$FROZEN_ACC"
+  -m "New docs/specs/phase-13-r3-hermetic-controls.md (P13.U21, draft in docs/drafts/phase13-u21/unit-u21.md); acceptance file moved to tests/acceptance/phase13/; one unticked line in docs/PROGRESS.md (the drafts' own docs/FOLLOWUPS.md line already records the gap)." \
+  -- "$SPEC" "$DRAFT_SPEC" docs/PROGRESS.md "$DRAFT_ACC" "$FROZEN_ACC"
 echo "freeze commit: $(git rev-parse HEAD)"
 [ -z "$(git status --porcelain --untracked-files=normal -- . ':!.venv')" ] \
   || die "working tree not clean after the commit: $(git status --porcelain -- . ':!.venv')"

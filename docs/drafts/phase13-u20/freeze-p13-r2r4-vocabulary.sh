@@ -12,7 +12,8 @@
 #   3. moves the acceptance file `docs/drafts/phase13-u20/acceptance/test_u20_r2r4_vocabulary.py` to
 #      `tests/acceptance/phase13/`;
 #   4. appends the section `## Phase 13 R2-R4 conformance vocabulary (docs/specs/phase-13-r2r4-vocabulary.md)`
-#      with one unticked line to `docs/PROGRESS.md`, and appends the unit's `docs/FOLLOWUPS.md` line;
+#      with one unticked line to `docs/PROGRESS.md` (the drafts' own docs/FOLLOWUPS.md line already
+#      records the gap; the freeze appends nothing there);
 #   5. runs pre-commit gates (`ruff check scripts tests`, `lcb validate --strict`,
 #      `lcb ground --check-links`, `pytest --collect-only` on the moved file with its exact count, the
 #      moved file itself (it must still fail: P13.U20 is not implemented yet, and every failure must be
@@ -47,8 +48,8 @@ DRAFT_UNIT="$DRAFT_DIR/unit-u20.md"
 DRAFT_ACC="$DRAFT_DIR/acceptance/test_u20_r2r4_vocabulary.py"
 SPEC="docs/specs/phase-13-r2r4-vocabulary.md"
 FROZEN_ACC="tests/acceptance/phase13/test_u20_r2r4_vocabulary.py"
-EXPECTED_COUNT=11
-RED_EXPECTED=8  # the planted items; every one fails before P13.U20
+EXPECTED_COUNT=12
+RED_EXPECTED=9  # the planted items; every one fails before P13.U20
 COMMIT_MSG="chore(phase13): freeze P13.U20 R2-R4-vocabulary unit (roadmap R3/R4 vocabulary)"
 
 die() { echo "freeze-p13-r2r4-vocabulary: $*" >&2; exit 1; }
@@ -123,10 +124,29 @@ EDITS = [
      "  `p50_wall_seconds`, `p95_wall_seconds` (exact nearest-rank percentile),\n"
      "  `tokens_per_pass` (total tokens across all attempts divided by passing count;\n"
      "  zero passes fails closed with `metric_not_measured:tokens_per_pass`), and\n"
-     "  (P13.U20) `all_repeats_rate` (the share of task groups whose every attempt\n"
-     "  passed unassisted), `false_stops` and `human_requests` (summed counts) and\n"
-     "  `reviewer_tokens_per_pass` (summed reviewer tokens divided by passing count;\n"
-     "  zero passes fails closed the same way)."),
+     "  (P13.U20) `assisted_rate` (assisted attempts over all attempts; attempts\n"
+     "  with `assisted: true` leave `pass_rate`), `all_repeats_rate` (the share of\n"
+     "  task groups whose every attempt passed unassisted), `false_stops` and\n"
+     "  `human_requests` (summed counts) and `reviewer_tokens_per_pass` (summed\n"
+     "  reviewer tokens divided by passing count; zero passes fails closed the\n"
+     "  same way)."),
+    # P13.U20: phase-13 P13.U3, the directional-metrics sentence's default-direction lists
+    ("docs/specs/phase-13.md", "P13.U20",
+     "  (`\"min\" | \"max\"`; default `\"min\"` for `recall`, `precision`,\n"
+     "  `control_quality`, `pass_rate`, `first_attempt_rate`, and `\"max\"` for\n"
+     "  `false_accepts`, `duplicate_integrations`, `timeout_rate`,\n"
+     "  `p50_wall_seconds`, `p95_wall_seconds`, `tokens_per_pass`).",
+     "  (`\"min\" | \"max\"`; default `\"min\"` for `recall`, `precision`,\n"
+     "  `control_quality`, `pass_rate`, `first_attempt_rate`, `all_repeats_rate`,\n"
+     "  and `\"max\"` for `false_accepts`, `duplicate_integrations`, `timeout_rate`,\n"
+     "  `p50_wall_seconds`, `p95_wall_seconds`, `tokens_per_pass`, `assisted_rate`,\n"
+     "  `false_stops`, `human_requests`, `reviewer_tokens_per_pass`)."),
+    # P13.U20: phase-13 P13.U3, the Wilson-interval sentence's rate-metric list
+    ("docs/specs/phase-13.md", "P13.U20",
+     "  (`{\"low\", \"high\", \"n\"}`) for defined rate metrics (`recall`, `precision`,\n"
+     "  `pass_rate`, `timeout_rate`).",
+     "  (`{\"low\", \"high\", \"n\"}`) for defined rate metrics (`recall`, `precision`,\n"
+     "  `pass_rate`, `timeout_rate`, `assisted_rate`, `all_repeats_rate`)."),
 ]
 
 text = Path("docs/specs/phase-13.md").read_text(encoding="utf-8")
@@ -144,17 +164,13 @@ PY
 # --- 3. Move the acceptance file ------------------------------------------------------------------
 git mv "$DRAFT_ACC" "$FROZEN_ACC"
 
-# --- 4. Append the Phase 13 R2-R4 vocabulary section to docs/PROGRESS.md and the FOLLOWUPS line ----
+# --- 4. Append the Phase 13 R2-R4 vocabulary section to docs/PROGRESS.md ---------------------------------
 cat >> docs/PROGRESS.md <<'EOF'
 
 ## Phase 13 R2-R4 conformance vocabulary (docs/specs/phase-13-r2r4-vocabulary.md)
 
 - [ ] P13.U20 Assisted attempts, false stops, human requests and reviewer cost as first-class conformance fields and metrics (roadmap R3/R4)
 EOF
-cat >> docs/FOLLOWUPS.md <<'EOF'
-- 2026-12-16 roadmap R3/R4: the frozen conformance vocabulary cannot express the roadmap's R3 counts (false stops, unplanned human requests), R4's all-repeats success rate or the reviewer's separate time/cost, and an operator-hinted run is indistinguishable from an unassisted one (`ATTEMPT_METRIC_FIELDS` holds seven fields; `record` silently drops any other attempt key; `preregister` refuses the metric names as `unsupported_metric`). Drafted as P13.U20 (five additive attempt fields — `assisted`, `false_stops`, `human_requests`, `reviewer_tokens`, `reviewer_wall_seconds` — and four metrics — `all_repeats_rate`, `false_stops`, `human_requests`, `reviewer_tokens_per_pass`; old-shape records adjudicate byte-identically) under docs/drafts/phase13-u20/, waiting for the owner's freeze.
-EOF
-
 # --- 5. Pre-commit gates --------------------------------------------------------------------------
 export PATH="$(dirname "$PY"):$PATH"
 "$RUFF" check scripts tests
@@ -203,7 +219,9 @@ TODAY = {
         "AssertionError: assisted assert [None, None] == [False, True]",
     "test_record_rejects_mistyped_new_fields":
         "AssertionError: ({'assisted': 'yes'}, {'ok': True,",
-    "test_assisted_never_flips_passed":
+    "test_pass_rate_excludes_assisted_attempts":
+        "AssertionError: {'ok': True, 'registration_digest':",
+    "test_assisted_rate_reports_the_assisted_share":
         "AssertionError: {'ok': False, 'error':",
     "test_all_repeats_rate_scores_unassisted_groups":
         "AssertionError: {'ok': False, 'error':",
@@ -272,10 +290,9 @@ else
 fi
 
 # --- 6. Commit, optional tag & Stop hook ----------------------------------------------------------
-git add docs/FOLLOWUPS.md
 git commit -m "$COMMIT_MSG" \
-  -m "New docs/specs/phase-13-r2r4-vocabulary.md (P13.U20, draft in docs/drafts/phase13-u20/unit-u20.md); amended the additive attempt-fields list and the scoring sentence of ### P13.U3 in docs/specs/phase-13.md (the five new fields and four new metrics this unit adds); acceptance file moved to tests/acceptance/phase13/; one unticked line in docs/PROGRESS.md; one new docs/FOLLOWUPS.md line (the roadmap R3/R4 vocabulary gap this unit closes)." \
-  -- "$SPEC" "$DRAFT_SPEC" docs/specs/phase-13.md docs/PROGRESS.md docs/FOLLOWUPS.md "$DRAFT_ACC" "$FROZEN_ACC"
+  -m "New docs/specs/phase-13-r2r4-vocabulary.md (P13.U20, draft in docs/drafts/phase13-u20/unit-u20.md); amended the additive attempt-fields list and the scoring sentence of ### P13.U3 in docs/specs/phase-13.md (the five new fields and four new metrics this unit adds); acceptance file moved to tests/acceptance/phase13/; one unticked line in docs/PROGRESS.md (the drafts' own docs/FOLLOWUPS.md line already records the gap)." \
+  -- "$SPEC" "$DRAFT_SPEC" docs/specs/phase-13.md docs/PROGRESS.md "$DRAFT_ACC" "$FROZEN_ACC"
 echo "freeze commit: $(git rev-parse HEAD)"
 [ -z "$(git status --porcelain --untracked-files=normal -- . ':!.venv')" ] \
   || die "working tree not clean after the commit: $(git status --porcelain -- . ':!.venv')"

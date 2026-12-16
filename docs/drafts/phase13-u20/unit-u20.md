@@ -44,8 +44,10 @@ roadmap's R3/R4 rows:
 
 The gap is invisible to every gate: `preregister` refuses only unknown metric *names*
 (`_validate_metrics`, line 355, against `SUPPORTED_METRICS`), so an operator who wants to gate on false stops
-today cannot even name the gate; `record` silently drops unknown attempt fields (`additionalProperties: false` in
-`schemas/conformance_record.schema.json` refuses them at the schema check, exit 2 `invalid_conformance_row`).
+today cannot even name the gate; `record` never schema-checks the raw observation against the record schema — it
+runs the typed `_validate_attempt` checks (which know none of the new names) and copies only
+`ATTEMPT_METRIC_FIELDS` into the row (line 520-528), so the five fields are silently dropped and the row passes
+its own schema check (exit 0, fields absent).
 
 ## Contract
 
@@ -56,14 +58,23 @@ The normative text is the staged spec section (`phase-13-r2r4-vocabulary.md`, P1
    "reviewer_tokens", "reviewer_wall_seconds")`. `_validate_attempt` (line 206) type-checks each exactly as its
    frozen sibling: `assisted` a boolean (`invalid_counts` otherwise), `false_stops`/`human_requests`/
    `reviewer_tokens` non-negative integers via `_count`, `reviewer_wall_seconds` a finite number `>= 0` (the
-   `wall_seconds` rule, line 258-263). The existing copy loop (line 526-528) needs no change — it iterates
-   `ATTEMPT_METRIC_FIELDS`. The schema adds the five properties; `schema_version` stays `"1.0"`.
-2. **`assisted` never flips `passed`.** The roadmap counts an operator-hinted run *separately*, not as a failure:
-   `assisted: true` with `passed: true` is a valid, recorded, passing attempt. `pass_rate` and `first_attempt_rate`
-   keep their frozen definitions over all attempts. The separation lives in the new metric:
+   `wall_seconds` rule, line 258-263). `record` never schema-checks the raw observation against the record
+   schema — the typed `_validate_attempt` checks and the `ATTEMPT_METRIC_FIELDS` copy loop (line 520-528) are the
+   whole path — so both the checks and the loop must learn the five names (a mistyped value is refused
+   `invalid_counts` before any copy; a well-typed value is copied verbatim). The schema adds the five properties
+   so the written row and `adjudicate`'s reader agree; `schema_version` stays `"1.0"`.
+2. **`assisted` never flips `passed`, and leaves `pass_rate`.** The roadmap counts an operator-hinted run
+   *separately* («прогон с подсказкой оператора учитывается отдельно»): `assisted: true` with `passed: true` is a
+   valid, recorded, passing attempt (the flag marks a dependence, never a failure), but it leaves `pass_rate`'s
+   numerator and denominator — the unassisted pass rate is the frozen metric's meaning, and a hinted pass must not
+   inflate it. The exclusion is additive: old rows carry no `assisted`, so every attempt counts as unassisted and
+   every old-shape record keeps its exact frozen `pass_rate` (pinned). The assisted share itself is reported
+   separately by the new `assisted_rate` (attempts with `assisted: true` over all attempts, direction `max`,
+   Wilson interval, the `_defined` partial-data rule). `first_attempt_rate` keeps its frozen definition.
 3. **`all_repeats_rate`.** Grouped exactly as `_firsts` groups (line 715: every attempt carries `task_id` or none
    does; the earliest attempt per `task_id`, else the single global stream) — but over *all* attempts of each
-   group, not the first: a group counts when every attempt is `passed: true` and no attempt is `assisted: true`.
+   group, not the first: a group counts when every attempt is `passed: true` and no attempt is `assisted: true`
+   (the same assisted exclusion `pass_rate` now applies, so the two rates stay comparable).
    The denominator is the group count. Partial data fails closed (`metric_not_measured`) when any attempt misses
    `passed`, or when any attempt in the cell carries `assisted` and any attempt misses it — the `_defined` rule.
    Direction `min`, rate (Wilson interval, added to the uncertainty block beside `pass_rate`).
@@ -71,10 +82,11 @@ The normative text is the staged spec section (`phase-13-r2r4-vocabulary.md`, P1
    913-916: `_defined` then `sum`); direction `max`. `reviewer_tokens_per_pass` sums `reviewer_tokens` and divides
    by the passing count — the `tokens_per_pass` pattern (line 922-930), zero passes fails closed, direction `max`.
    `reviewer_wall_seconds` is a recorded field only, not a gate metric (open question 3).
-5. **The registries.** `SUPPORTED_METRICS` (line 53) gains `all_repeats_rate`, `false_stops`, `human_requests`,
-   `reviewer_tokens_per_pass`; `DEFAULT_DIRECTIONS` (line 59) maps them (`min`, `max`, `max`, `max`); `RATE_METRICS`
-   (line 66) gains `all_repeats_rate`; `R2R4_METRICS` (line 75) gains all four (so a build-only cell with
-   `seeded == 0` and no `recall` adjudicates without `zero_denominator`, the line 861 rule).
+5. **The registries.** `SUPPORTED_METRICS` (line 53) gains `assisted_rate`, `all_repeats_rate`, `false_stops`,
+   `human_requests`, `reviewer_tokens_per_pass`; `DEFAULT_DIRECTIONS` (line 59) maps them (`max`, `min`, `max`,
+   `max`, `max`); `RATE_METRICS` (line 66) gains `assisted_rate` and `all_repeats_rate`; `R2R4_METRICS` (line 75)
+   gains all five (so a build-only cell with `seeded == 0` and no `recall` adjudicates without `zero_denominator`,
+   the line 861 rule).
 6. **Additivity, pinned.** A P13.U3-shaped record (no new fields) against a P13.U3-shaped preregistration (no new
    metrics) produces a byte-identical adjudication report — the acceptance file pins the full report equality.
    The registration digest changes only when a preregistration names a new metric (the digest is a pure function
@@ -109,11 +121,16 @@ The normative text is the staged spec section (`phase-13-r2r4-vocabulary.md`, P1
      period.
   2. `docs/specs/phase-13.md` P13.U3, the scoring sentence's metric enumeration
      ("`SUPPORTED_METRICS` includes `pass_rate`, `first_attempt_rate` ... and
-     `tokens_per_pass`") gains "`all_repeats_rate` (the share of task groups whose every
-     attempt passed unassisted), `false_stops`, `human_requests` (summed counts) and
-     `reviewer_tokens_per_pass` (P13.U20)" — the freeze script states the exact old and
-     new text.
-  No other frozen sentence changes: the digest rule, the refusal codes, the Wilson rule and the
+     `tokens_per_pass`") gains "`assisted_rate` (the assisted share), `all_repeats_rate`
+     (the share of task groups whose every attempt passed unassisted), `false_stops`,
+     `human_requests` (summed counts) and `reviewer_tokens_per_pass` (P13.U20)" — the
+     freeze script states the exact old and new text.
+  3. `docs/specs/phase-13.md` P13.U3, the directional-metrics sentence's default-direction
+     lists (phase-13.md:79-83): the `min` list gains `all_repeats_rate` and the `max` list
+     gains `assisted_rate`, `false_stops`, `human_requests`, `reviewer_tokens_per_pass`.
+  4. `docs/specs/phase-13.md` P13.U3, the Wilson-interval sentence's rate-metric list
+     (phase-13.md:105-107): gains `assisted_rate` and `all_repeats_rate`.
+  No other frozen sentence changes: the digest rule, the refusal codes and the
   build-only-cell rule are untouched (the new metrics join `R2R4_METRICS`, which those rules already parameterize).
 
 ## May touch
@@ -122,13 +139,14 @@ The normative text is the staged spec section (`phase-13-r2r4-vocabulary.md`, P1
 file stays flat and single-module), `schemas/conformance_record.schema.json` (the five attempt properties),
 `schemas/adjudication.schema.json` (no change expected; only if a review round needs one),
 `tests/unit/test_conformance.py` (new cases), `README.md` (the conformance section's metric list only),
-`docs/FOLLOWUPS.md` (the freeze appends the unit's line), `docs/PROGRESS.md`. Not touched: `scripts/lcb.py`,
+`docs/PROGRESS.md` (the drafts' own 2026-12-16 `docs/FOLLOWUPS.md` line already records the gap; the freeze
+appends nothing there). Not touched: `scripts/lcb.py`,
 `scripts/lib/review.py`, `scripts/lib/release.py`, `tests/scenarios/release_matrix/*`, `docs/specs/phase-13.md`
 (amended only by the freeze script).
 
 ## Acceptance
 
-`tests/acceptance/phase13/test_u20_r2r4_vocabulary.py`, 11 items, all through the public `lcb.py conformance` CLI
+`tests/acceptance/phase13/test_u20_r2r4_vocabulary.py`, 12 items, all through the public `lcb.py conformance` CLI
 as subprocesses on benign synthetic committed corpora (the `p13_helpers` + `test_u1` fixture shape: a repo with a
 two-file corpus and per-attempt output artifacts):
 
@@ -136,15 +154,16 @@ two-file corpus and per-attempt output artifacts):
 |---|---|---|
 | `test_record_persists_the_five_new_attempt_fields` | RED | a record with all five fields: the recorded row carries them verbatim |
 | `test_record_rejects_mistyped_new_fields` | RED | `assisted: "yes"`, `false_stops: -1`, `reviewer_wall_seconds: "x"`: each exit 2 `invalid_counts` |
-| `test_assisted_never_flips_passed` | RED | `assisted: true, passed: true` records (exit 0) and `pass_rate` still counts it (1.0) |
+| `test_pass_rate_excludes_assisted_attempts` | RED | one assisted pass + one unassisted fail: `pass_rate` is 0.0 (the assisted attempt leaves numerator and denominator), not 0.5 |
+| `test_assisted_rate_reports_the_assisted_share` | RED | 2 of 3 attempts assisted: `assisted_rate` is 2/3, direction `max` (today `unsupported_metric` at preregister) |
 | `test_all_repeats_rate_scores_unassisted_groups` | RED | 2 task groups, one all-pass-unassisted, one with a failed attempt: `all_repeats_rate == 0.5` |
 | `test_all_repeats_rate_excludes_assisted_groups` | RED | a group whose every attempt passed but one is assisted: the group does not count (rate 0.0 while `pass_rate` is 1.0) |
 | `test_all_repeats_rate_fails_closed_on_partial_assisted_data` | RED | one attempt with `assisted`, one without: `metric_not_measured:all_repeats_rate`, the gate value is `null` |
-| `test_false_stops_and_human_requests_sum_over_the_cell` | RED | attempts with `false_stops` 1/0/2 and `human_requests` 0/1/0: scores 3 and 1, `max` gates |
+| `test_false_stops_and_human_requests_sum_over_the_cell` | RED | attempts with `false_stops` 1/0 and `human_requests` 0/1: scores 1 and 1, `max` gates |
 | `test_reviewer_tokens_per_pass_uses_the_passing_denominator` | RED | `reviewer_tokens` 100/50 with one pass: 150.0; zero passes: `metric_not_measured` |
-| `test_an_old_shape_record_adjudicates_byte_identically` | control | a P13.U3-shaped record + preregistration: the report equals today's exactly (scores, gates, uncertainty, exit 0) |
+| `test_an_old_shape_record_adjudicates_byte_identically` | control | a P13.U3-shaped record + preregistration: the whole cell dict equals today's exactly (every key, `registration_digest` re-derived from the frozen formula), the recorded row's attempt keys are exactly the frozen set, exit 4 `threshold_not_met` |
 | `test_an_old_metric_preregistration_keeps_its_digest` | control | a preregistration naming only frozen metrics: its `registration_digest` equals the one computed before this unit (hard-coded expected digest) |
-| `test_self_collects_exact_count` | control | the file holds exactly 11 test items |
+| `test_self_collects_exact_count` | control | the file holds exactly 12 test items |
 
 ## Evidence (RED on `f305711`)
 
@@ -152,17 +171,22 @@ The draft file copied temporarily to `tests/acceptance/phase13/` in this working
 committed), `TMPDIR=/var/tmp/lcb-glm-tmp/d4 HOME=/var/tmp/lcb-glm-tmp/d4 .venv/bin/python3 -m pytest -q -p
 no:cacheprovider tests/acceptance/phase13/test_u20_r2r4_vocabulary.py` (CPython 3.14):
 
-- **`8 failed, 3 passed in 28.99s`.** The 8 failures are exactly the planted items, each with today's exact
+- **`9 failed, 3 passed in 33.08s`.** The 9 failures are exactly the planted items, each with today's exact
   observable: `test_record_persists_the_five_new_attempt_fields` fails because the recorded row carries `None`
-  where the fields should be — today `record` **silently drops** unknown attempt keys (exit 0, the row omits
-  them; the copy loop iterates only the frozen `ATTEMPT_METRIC_FIELDS`); `test_record_rejects_mistyped_new_fields`
-  fails because the same mistyped payloads record cleanly today (`ok: True`, no `invalid_counts` — there is no
-  type check for a field that does not exist); the five metric tests fail at preregistration with today's
-  `unsupported_metric` refusal naming the frozen metric list (today `preregister` refuses
-  `all_repeats_rate`/`false_stops`/`human_requests`/`reviewer_tokens_per_pass` as unknown names, so the gate
-  cannot even be named). The 3 passes are the controls (the old-shape adjudication with today's exact
-  `threshold_not_met` exit 4 report, the old-metric digest re-derived from the frozen formula, the self-count).
-- The same run under `--junitxml` confirms no error and no other failure kind.
+  where the fields should be — today `record` never schema-checks the raw observation and **silently drops**
+  unknown attempt keys (exit 0, the row omits them; the copy loop iterates only the frozen
+  `ATTEMPT_METRIC_FIELDS`); `test_record_rejects_mistyped_new_fields` fails because the same mistyped payloads
+  record cleanly today (`ok: True`, no `invalid_counts` — there is no type check for a field that does not
+  exist); `test_pass_rate_excludes_assisted_attempts` fails with today's `pass_rate` 0.5 where the assisted
+  exclusion would give 0.0 (the assisted pass is indistinguishable today); the six remaining metric tests fail
+  at preregistration with today's `unsupported_metric` refusal naming the frozen metric list (today
+  `preregister` refuses `assisted_rate`/`all_repeats_rate`/`false_stops`/`human_requests`/
+  `reviewer_tokens_per_pass` as unknown names, so the gate cannot even be named). The 3 passes are the controls
+  (the old-shape adjudication with today's exact `threshold_not_met` exit 4 report and the whole cell dict
+  compared, the old-metric digest re-derived from the frozen formula, the self-count).
+- The same run under `--junitxml` confirms no error and no other failure kind, and every RED failure's
+  whitespace-normalized junit message starts with the exact today-observable the freeze gate's `TODAY` table
+  records (verified entry by entry against the run).
 - Python 3.11 was not run for this draft (the changes are stdlib JSON arithmetic; the owner's freeze gate runs
   the suite on both).
 
@@ -182,11 +206,16 @@ no:cacheprovider tests/acceptance/phase13/test_u20_r2r4_vocabulary.py` (CPython 
 
 ## Owner decisions
 
-1. **`assisted` semantics.** *Recommended: a recorded flag that never flips `passed`, scored only through
-   `all_repeats_rate`* (the contract above): the roadmap says assisted runs are counted separately ("учитывается
-   отдельно"), not punished, and `pass_rate`'s frozen definition stays untouched. The alternative — excluding
-   assisted attempts from `pass_rate`'s numerator — changes a frozen metric's meaning and every recorded
-   comparison.
+1. **`assisted` semantics.** *Recommended (the review round's F7 resolution): attempts with `assisted: true`
+   leave `pass_rate`'s numerator and denominator, and the assisted share is reported separately as the rate
+   metric `assisted_rate`* (attempts with `assisted: true` over all attempts, direction `max`). The roadmap says
+   assisted runs are counted separately ("учитывается отдельно") — a separate rate is the literal reading, and
+   the exclusion is additive: old rows carry no `assisted`, so every attempt counts as unassisted and every
+   old-shape record keeps its exact frozen `pass_rate` (pinned by the acceptance file's whole-cell control). The
+   alternative — keeping `pass_rate` over all attempts and separating only through `all_repeats_rate` — leaves
+   the headline pass rate inflated by hinted passes, which is what R2 asks to expose. A count alternative
+   (`assisted_attempts`) was rejected: a rate is comparable across cells with different attempt counts, and
+   `false_stops`/`human_requests` already cover the raw counts pattern.
 2. **The all-repeats denominator.** *Recommended: task groups (the `_firsts` grouping), unassisted only.* The
    alternative — all attempts must pass, assisted or not — would make the metric equal `pass_rate == 1.0` for
    single-attempt cells and hide exactly the assisted share R2 wants separated.

@@ -32,7 +32,11 @@ for this gap yet; the freeze script appends one.
 `adjudicate` and the `hermetic` state as frozen). **After P13.U20 if `false_stops` is to be reported** (open
 question 1): the observation's `false_stops` field exists only once P13.U20's vocabulary lands; the contract above
 reports it only in that case, so the two freezes commute (this unit's acceptance file never asserts `false_stops`).
-Independent of P13.U13-U16 and P13.U19 (none touches `tests/scenarios/`).
+**Independent of the parked P13.U4 amendment**: that amendment touches `scripts/lib/ci_guard.py`, a new
+`scripts/lib/ci_install.py`, `scripts/lib/junit.py`, schemas and `tests/unit/` (`docs/drafts/phase13-debt/
+unit-u4-amendment.md:81-89`) — none of them `tests/scenarios/**`, and this unit touches no script, so the two
+freezes commute in either order (the one shared surface is the CI policy vocabulary, which this unit only drives
+through the public `guard` CLI). Independent of P13.U13-U16 and P13.U19 (none touches `tests/scenarios/`).
 
 ## Problem (measured on `f305711`)
 
@@ -55,19 +59,37 @@ only for the live runs that happened to be executed.
 The normative text is the staged spec section (`phase-13-r3-hermetic-controls.md`, P13.U21). In short:
 
 1. **The scenario module** (`tests/scenarios/r3_controls.py`) is a standalone script in the `run_phase_a.py` shape:
-   stdlib + `conftest` + the shipped `phase_a`/`phase_d` fixtures only, `argparse` with `--output FILE` (the
-   observation document) and `--workdir DIR` (default a `tempfile.TemporaryDirectory`), exit 0 after recording the
-   measurements (failed controls are recorded, not raised — the `run_phase_a.py` "runner exits successfully after
-   recording" rule). It commits the Stage A queue fixture (`tests/scenarios/phase_a/queue/*.py`) into a throwaway
-   repository exactly as `test_review_start.snapshot` does (fixed author/committer dates for reproducibility), then
-   runs the six controls through the public CLI as subprocesses with a clean environment.
+   **stdlib only** — its AST holds no `lib.*` or `scripts` import (pinned by the acceptance file, so the unit can
+   never grow a `scripts/**` dependency and later units that legitimately change `scripts/` do not break the
+   control), and it drives lcb only via `subprocess`. `argparse` with `--output FILE` (the observation document)
+   and `--workdir DIR` (default a `tempfile.TemporaryDirectory`), exit 0 after recording the measurements (failed
+   controls are recorded, not raised — the `run_phase_a.py` "runner exits successfully after recording" rule). It
+   commits the Stage A queue fixture (`tests/scenarios/phase_a/queue/*.py`) into a throwaway repository at
+   `<workdir>/repo` exactly as `test_review_start.snapshot` does (fixed author/committer dates for
+   reproducibility), then runs the six controls through the public CLI as subprocesses with a clean environment.
+   The conformance preregistration and record (item 4) run against that same `<workdir>/repo`, whose committed
+   files are the corpus.
 2. **The control rows.** Each control is one function returning `{"control": <name>, "outcome": ..., "evidence":
-   ...}` with the outcome enum `refused | skipped | recovered | false_accept | duplicate_integration`. The contract
+   ...}` with the outcome enum `refused | skipped | recovered | false_accept | duplicate_integration`; the rows
+   live under the observation's `control_rows` key (the only key — no `rows` alternative). The contract
    for each control is the shipped behaviour pinned by today's tests (the table above) — this unit adds no new
    refusal, only the measurement. `false_accept` is recorded when a control that must refuse/skip/recover instead
    ends `accepted` (e.g. `review check` returns `status: accepted` with a missing reviewer); `duplicate_integration`
    when the crash-recovery control's repeat `resume --token` integrates again (a second commit on the integration
    ref).
+   The exact recipes (each verified against the shipped code at `f305711`): the missing-policy control runs
+   `guard --mode ci --base-ref <base> --run-verify` — the `--run-verify` flag is required, because the
+   `{"skipped": "no_policy"}` marker appears in `ci_commands` only on that path (`ci_guard.py:1001-1002`); the
+   changed-contract control drives the only `review_replay_mismatch` emitter — `run resume`'s independent host
+   replay of `review check` (`host_verify.py:366-386`) — as review-mode `run start` (the `review check` command
+   as the task's `verify`) → `verify` → contract mutation → `run resume --token`, which needs `bwrap` and skips
+   with the stated reason where bwrap is missing (open question 2); the crash control is parameterised over
+   every no-server crash point — `run-before-publish`/`run-after-publish` (`run.py:307,316`), 
+   `verify-before-receipt` (`guard.py:870`), `build-after-fast-forward` (`build.py:283`) and
+   `project_before_base`/`project_after_base` (`project.py:297,300`) — recording per point `{"point": <name>,
+   "outcome": "recovered", "integration_ref_moves": <git rev-list --count inside <workdir>/repo>}`, with the
+   `opencode-*` points (`coordinator.py:155,157,256,302,312`) excluded because they need a server (stated, not
+   silent).
 3. **The observation document.** `--output FILE` writes the `conformance record` input shape: `state: "hermetic"`,
    the cell `{"host": "freehand", "backend": "none", "profile": "python-public-api"}` (a shipped-inventory cell:
    `HOSTS` holds `freehand`, `BACKENDS` holds `none`, `PROFILES` holds `python-public-api`), the identity fields
@@ -93,11 +115,13 @@ The normative text is the staged spec section (`phase-13-r3-hermetic-controls.md
 ## Compatibility
 
 - **By construction:** every shipped behaviour — the unit adds files under `tests/scenarios/` and changes no
-  script, schema, spec or acceptance file. The scenario module imports `conftest`, `phase_a`, `phase_d` and the
-  stdlib read-only, exactly as `test_review_check.py` does.
+  script, schema, spec or acceptance file. The scenario module imports only the stdlib and drives lcb via
+  `subprocess` (no `conftest`/`phase_a`/`phase_d` import either: the module is a standalone script, so the
+  no-`scripts`-import pin is structural — later units that legitimately change `scripts/` do not break it).
 - **The crash control reuses the frozen crash hook unchanged** (`git_ops.crash_point`, P3.U2's contract:
-  `LCB_TEST_HOOKS=1` + `LCB_CRASH_AT=run-before-publish` → SIGKILL; `without_crash_hook` keeps every command lcb
-  runs free of the two variables). The scenario sets them only for its own `run resume` subprocess.
+  `LCB_TEST_HOOKS=1` + `LCB_CRASH_AT=<point>` → SIGKILL, parameterised over every no-server point;
+  `without_crash_hook` keeps every command lcb runs free of the two variables). The scenario sets them only for
+  its own crash-control subprocesses.
 - **Existing scenario tests:** none changes; the new self-test is additive. `ruff check scripts tests` covers the
   new files (the `tests/**` per-file target `py311`).
 - **Frozen spec sentences amended:** none. The freeze only adds the new spec file.
@@ -105,26 +129,28 @@ The normative text is the staged spec section (`phase-13-r3-hermetic-controls.md
 ## May touch
 
 `tests/scenarios/r3_controls.py` (new, the scenario module), `tests/scenarios/test_r3_controls.py` (new, the
-self-test), `tests/scenarios/README.md` (one paragraph), `docs/FOLLOWUPS.md` (the freeze appends the unit's line),
+self-test), `tests/scenarios/README.md` (one paragraph), `docs/FOLLOWUPS.md` (the drafts' own 2026-12-16 line already records the gap; the freeze appends nothing),
 `docs/PROGRESS.md`. Not touched: `scripts/**` (the whole tree), `tests/scenarios/phase_a/**`,
 `tests/scenarios/phase_d/**`, `tests/scenarios/release_matrix/**`, `tests/acceptance/**`, `schemas/**`,
 `docs/specs/*` (the freeze script only adds the new file), `CLAUDE.md`, `.claude/`.
 
 ## Acceptance
 
-`tests/acceptance/phase13/test_u21_r3_hermetic_controls.py`, 8 items, all through the public CLIs
+`tests/acceptance/phase13/test_u21_r3_hermetic_controls.py`, 10 items, all through the public CLIs
 (`scripts/lcb.py` and `python3 tests/scenarios/r3_controls.py`) as subprocesses:
 
 | Test | Kind | Checks |
 |---|---|---|
-| `test_the_scenario_module_exists_and_collects` | RED | `tests/scenarios/r3_controls.py` exists and exposes the six control functions and `build_observation` |
+| `test_the_scenario_module_exists_and_collects` | RED | `tests/scenarios/r3_controls.py` exists, exposes the six control functions and `build_observation`, and its AST holds no `lib.*`/`scripts` import |
 | `test_the_scenario_runs_offline_and_writes_the_observation` | RED | `python3 tests/scenarios/r3_controls.py --output ...` exits 0 offline (no network, no model, no server) and writes the observation document |
-| `test_every_r3_control_is_measured` | RED | the observation's control rows hold all six names, each with an outcome in the enum and evidence |
-| `test_missing_reviewer_and_stale_sha_are_refused` | RED | the two `review check` controls report `refused` with `reviewer_unavailable`/`stale_contract` evidence |
-| `test_the_empty_test_set_is_an_empty_oracle` | RED | the `verify` control reports `refused` with `empty_oracle` evidence |
-| `test_the_crash_control_recovers_without_a_duplicate_integration` | RED | the crash control reports `recovered` (or `duplicate_integration` when it fails), and the integration ref moved exactly once |
-| `test_the_observation_round_trips_through_conformance` | RED | preregister (hermetic cell, the two R3 metrics) → `record` → `adjudicate`: exit 0, `ok: true`, both gates met at 0 |
-| `test_no_scripts_file_changed` | control | `git diff --name-only` between `spec-frozen` and `HEAD` holds no `scripts/**` path (the unit's Not-touched list, restated) |
+| `test_every_r3_control_is_measured` | RED | the observation's `control_rows` hold all six names, each with an outcome in the enum and evidence |
+| `test_missing_reviewer_and_stale_sha_are_refused` | RED | the two `review check` controls report exactly `refused`/`reviewer_unavailable` and `refused`/`stale_contract` |
+| `test_the_empty_test_set_is_an_empty_oracle` | RED | the `verify` control reports exactly `refused`/`empty_oracle` |
+| `test_the_missing_policy_control_records_the_skip` | RED | the `guard --mode ci --base-ref <base> --run-verify` control reports exactly `skipped`/`no_policy` |
+| `test_the_changed_contract_control_refuses_on_replay` | RED | the changed-contract control reports `refused`/`review_replay_mismatch` (via `run resume`'s host replay, bwrap required), or `skipped` with the stated bwrap reason |
+| `test_the_crash_control_recovers_at_every_no_server_crash_point` | RED | the crash control's evidence lists all six no-server crash points, each `recovered` with `integration_ref_moves == 1` (measured via `git rev-list --count` inside `<workdir>/repo`) |
+| `test_the_observation_round_trips_through_conformance` | RED | preregister (hermetic cell, the two R3 metrics) → `record` → `adjudicate` against `<workdir>/repo`: exit 0, `ok: true`, both gates met at 0 |
+| `test_the_scenario_imports_no_scripts_module` | control | the scenario module's AST holds no `lib.*`/`scripts` import and drives lcb only via `subprocess` (structural, so later `scripts/` changes do not break it) |
 
 ## Evidence (RED on `f305711`)
 
@@ -132,11 +158,19 @@ The draft file copied temporarily to `tests/acceptance/phase13/` in this working
 committed), `TMPDIR=/var/tmp/lcb-glm-tmp/d4 HOME=/var/tmp/lcb-glm-tmp/d4 .venv/bin/python3 -m pytest -q -p
 no:cacheprovider tests/acceptance/phase13/test_u21_r3_hermetic_controls.py` (CPython 3.14):
 
-- **`7 failed, 1 passed in 3.1s`.** The 7 failures are exactly the planted items, and every one fails on its first
-  assertion for the same reason: `tests/scenarios/r3_controls.py` does not exist at `f305711`, so the module-level
-  import fails (`ModuleNotFoundError: No module named 'r3_controls'`) — the scenario, its control rows and its
-  observation are exactly what the unit adds. The 1 pass is the control (`git diff --name-only spec-frozen` holds
-  no `scripts/**` path — true today and pinned for the implementing session).
+- **`10 failed in 0.62s`.** All 10 items fail, and every one fails on its first assertion for the same reason:
+  `tests/scenarios/r3_controls.py` does not exist at `f305711`. The two existence tests fail on the
+  `SCENARIO.is_file()` assertion (the junit message names the missing path); the seven scenario tests fail
+  because `python3 tests/scenarios/r3_controls.py` is a missing script, so the subprocess exits with Python's
+  exit 2 (`can't open file ... No such file or directory`) and every downstream assertion sees rc 2 or an empty
+  document — not a `ModuleNotFoundError` (nothing imports the module); the round-trip test fails on the empty
+  observation document. There is no passing control: the old `git diff` control is replaced by the AST
+  no-`scripts`-import control (F11), which also needs the file — so the freeze gate's `CONTROLS` set is empty
+  and `RED_EXPECTED` is 10.
+- The same run under `--junitxml` confirms no error and no other failure kind, and every RED failure's
+  whitespace-normalized junit message matches the freeze gate's `TODAY` table entry (verified entry by entry
+  against the run; the two existence entries match on the path fragment because the junit message holds the
+  gate tree's absolute path).
 - Python 3.11 was not run for this draft (the scenario module is stdlib subprocess driving; the owner's freeze
   gate runs the suite on both).
 
@@ -147,18 +181,24 @@ no:cacheprovider tests/acceptance/phase13/test_u21_r3_hermetic_controls.py` (CPy
   this unit gives R3 a reproducible floor that runs on any POSIX host with git and Python 3.11+.
 - **`false_stops` needs P13.U20** (open question 1): the observation reports it only when that vocabulary is
   frozen; until then the R3 zero-metrics are `false_accepts` and `duplicate_integrations` alone.
-- **The crash control covers one transition** (`run-before-publish`), not every transition the roadmap names ("сбой
-  на каждом переходе"): the durable-run contract has two publish crash points and a verify-receipt point, and the
-  coordinator has three OpenCode points that need a server. The module's control function is parameterized by
-  crash point; the shipped default is the one that needs no server. Open question 2 proposes the set to add.
+- **The crash control covers every no-server transition, and only those** (F16): the six points
+  `run-before-publish`, `run-after-publish` (`run.py:307,316`), `verify-before-receipt` (`guard.py:870`),
+  `build-after-fast-forward` (`build.py:283`) and `project_before_base`/`project_after_base`
+  (`project.py:297,300`) — the complete set of crash points that need no server at `f305711`. The coordinator's
+  five OpenCode points (`coordinator.py:155,157,256,302,312`) need the plan-session server and are excluded
+  (stated in the evidence, not silent); a hermetic stand-in would test the stand-in, not the transition. Open
+  question 2 asks the owner whether to add them via a fake local HTTP server anyway.
 - **The observation's identity fields are the harness's own** (`platform.python_version()`, fixed placeholders for
   model/limits): a hermetic cell's `model` is not a model at all. The conformance family already allows this (the
   identity is operator-attested), but a preregistration binding a live model's identity cannot reuse this
   observation — by design.
-- **bwrap-dependent controls skip where the namespace cannot be created** (the `sandbox` fixture's rule): on such a
-  host the `review check` controls record `skipped` with `isolation_unavailable`-adjacent evidence rather than
-  `refused`, and the observation honestly reports fewer `hits`. The acceptance file's RED run executed on a host
-  where bwrap works.
+- **The changed-contract control needs bwrap and says so** (F15): `review_replay_mismatch` is emitted only by
+  `run resume`'s independent host replay of `review check` (`host_verify.py:366-386`), which runs in a Bubblewrap
+  namespace — `review check` itself never emits the code. Where bwrap is missing the scenario records `skipped`
+  with the stated reason (`bwrap-unavailable: ...`) rather than a silent pass, and the observation honestly
+  reports fewer `hits`. Open question 2 asks the owner whether to require bwrap outright instead (the acceptance
+  file's RED-run host has bwrap, so the `refused` path is what CI measures). The other five controls need no
+  namespace.
 
 ## Owner decisions
 
@@ -166,11 +206,17 @@ no:cacheprovider tests/acceptance/phase13/test_u21_r3_hermetic_controls.py` (CPy
   the field does not exist today, and an unfrozen dependency would make this unit's acceptance file assert
   vocabulary another unit may still change. The alternative — freezing this unit after P13.U20 and always reporting
   it — couples the two freezes; the owner may prefer that once both drafts are reviewed.
-2. **Which crash transitions.** *Recommended: ship `run-before-publish` (the checkpoint boundary, the P3.U2
-  golden) and leave the coordinator's OpenCode points to a live follow-up*: they need the plan-session server, and
-  a hermetic stand-in would test the stand-in, not the transition. The alternative — driving the coordinator
-  points against a fake local HTTP server (the `tests/acceptance/phase5/test_u4_opencode.py` pattern) — is more
-  coverage but a second harness to maintain.
+2. **The changed-contract control's bwrap requirement, and the crash transitions.** *Recommended (F15): keep the
+  real `review_replay_mismatch` path — `run resume`'s host replay, bwrap required — and record a stated skip
+  where bwrap is missing* (the contract above): it is the only emitter of the code the roadmap's "изменившийся
+  контракт" control names, and a different control (e.g. `stale_contract` again) would not measure contract
+  change at all. The alternative — requiring bwrap outright and failing the unit on hosts without it — is one
+  flag away if the owner prefers a hard requirement; say the word and the skip branch becomes a refusal.
+  *Recommended (F16): parameterise the crash control over all six no-server crash points* (the contract above):
+  the roadmap says "сбой на каждом переходе", and every no-server point at `f305711` is drivable offline. The
+  coordinator's five OpenCode points stay excluded (they need the plan-session server; a fake local HTTP server
+  — the `tests/acceptance/phase5/test_u4_opencode.py` pattern — is more coverage but a second harness to
+  maintain).
 3. **Where the observation's corpus lives.** *Recommended: commit the control-row JSONL into the throwaway
   repository and point the attempt's `output` at it* (the contract above): `conformance record` digests real
   committed bytes and refuses a path outside the repository, so the observation is bound to the exact run. The

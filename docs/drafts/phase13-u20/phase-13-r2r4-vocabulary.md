@@ -25,7 +25,8 @@ rate) and measuring "Отдельно ... время/расход на пров�
 separately). None of the four is expressible in the frozen conformance vocabulary: an
 operator-hinted attempt is indistinguishable from an unassisted one, a false stop and a
 human request have no field, and the reviewer's tokens and wall time are folded into the
-attempt's totals. No `docs/FOLLOWUPS.md` line exists for it yet; the freeze appends one.
+attempt's totals. The gap is recorded by the drafts' own `docs/FOLLOWUPS.md` line (2026-12-16); the freeze
+appends nothing there.
 
 **Contract.**
 
@@ -83,12 +84,15 @@ Wilson intervals and the exit codes are pure functions of unchanged inputs — p
 every refusal (a mistyped new field is refused as `invalid_counts` exactly as a mistyped
 `tokens` is). Intended additions, measured on `f305711` and planted in the acceptance
 file: a record carrying the new fields records them; a preregistration naming a new metric
-gates on it; `assisted` attempts are excluded from `all_repeats_rate` and counted
-separately. Amends no frozen spec sentence: `docs/specs/phase-13.md` P13.U3's "Additive
-R2-R4 attempt fields" list grows by the five names via the freeze script's
-old-text-occurs-exactly-once replacement (the list's intro sentence and every frozen
-behaviour around it are unchanged), and its `SUPPORTED_METRICS` sentence gains the four
-names the same way.
+gates on it; `assisted` attempts leave `pass_rate` and are reported as `assisted_rate`.
+Amends four frozen sentences in `docs/specs/phase-13.md` P13.U3, each via the freeze
+script's old-text-occurs-exactly-once replacement: the "Additive R2-R4 attempt fields"
+list grows by the five names; the `SUPPORTED_METRICS` sentence gains the five metric
+names; the directional-metrics sentence's default-direction lists gain `assisted_rate`
+(max) and `all_repeats_rate` (min); and the Wilson-interval sentence's rate-metric list
+gains `assisted_rate` and `all_repeats_rate`. The digest rule, the refusal codes and the
+build-only-cell rule are untouched (the new metrics join `R2R4_METRICS`, which those rules
+already parameterize).
 
 **May touch.** `scripts/lib/conformance.py` (`ATTEMPT_METRIC_FIELDS`,
 `SUPPORTED_METRICS`, `DEFAULT_DIRECTIONS`, `RATE_METRICS`, `R2R4_METRICS`,
@@ -102,6 +106,6 @@ unit's line), `docs/PROGRESS.md`. Not touched: `scripts/lcb.py`, `scripts/lib/re
 (the registration site), `scripts/lib/release.py`, `tests/scenarios/release_matrix/*`,
 the frozen `registration_digest` computation for old-metric preregistrations.
 
-**Acceptance.** `tests/acceptance/phase13/test_u20_r2r4_vocabulary.py` (11 tests).
+**Acceptance.** `tests/acceptance/phase13/test_u20_r2r4_vocabulary.py` (12 tests).
 
 Full detail: `docs/drafts/phase13-u20/unit-u20.md`.

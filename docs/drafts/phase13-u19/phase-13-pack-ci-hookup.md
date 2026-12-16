@@ -21,7 +21,7 @@ and this file differ, this file decides, and the implementing session never edit
 the reviewer, the progress registry, the per-unit specifications and the CI workflow are not
 in the archive. This unit closes the CI-workflow half of that row for every host target; the
 reviewer and the progress registry stay out (owner decision 2). No `docs/FOLLOWUPS.md` line
-exists for it yet; the freeze appends one.
+is recorded by the drafts' own `docs/FOLLOWUPS.md` line (2026-12-16); the freeze appends nothing there.
 
 **Contract.**
 
@@ -44,13 +44,24 @@ exists for it yet; the freeze appends one.
   (`additionalProperties: true` at the top level; `files[*]` is unconstrained beyond
   `path`/`sha256`/`mode`).
 - **`validate` refuses a Tier 0 claim the bundle does not back up.**
-  `pack.validate_repository` (`scripts/lib/pack.py:1185`) gains one strict-mode check:
-  when `strict=True` and the repository's `README.md` names
-  `adapters/github-actions/lcb-guard.yml` (or `adapters/git-hooks/`) in its Tier 0 bullet,
-  each named file must exist as a regular file. A missing or non-regular named file is one
-  `tier0_hookup_missing` error per path. The check reads only `README.md`'s Tier 0 bullet
-  (the first `**Tier 0` list item); it never parses other sections, and a `README.md`
-  without the bullet adds no error. Non-strict `validate` never runs the check.
+  `pack.validate_repository` (`scripts/lib/pack.py:1185`) gains one strict-mode check with
+  an exactly stated file list: when `strict=True` and `README.md`'s Tier 0 bullet (the
+  first `**Tier 0` list item) names `adapters/github-actions/lcb-guard.yml`, that file
+  must exist as a regular file; when the bullet names `adapters/git-hooks/`, both
+  `adapters/git-hooks/pre-commit` and `adapters/git-hooks/pre-push` must exist as regular
+  files. Each missing or non-regular file is one `tier0_hookup_missing` error naming the
+  path. Nothing else is checked — not the other backticked names the bullet carries
+  (`python3`, `3.11+`, `git`, `sh`, `schemas/`, `skills/lcb-*/SKILL.md`), which are
+  program names, versions or directories other checks own, and not any other section of
+  `README.md`. A `README.md` without the bullet adds no error. Non-strict `validate`
+  never runs the check. This repository's own `README.md` names both, and its files
+  exist, so `lcb.py --repo . validate --strict` stays green (pinned by the acceptance
+  file).
+- **The check also gates `pack`.** `handle_pack` calls
+  `validate_repository(root, strict=True)` before staging (`pack.py:1664`), so the new
+  check runs on every `pack` invocation too: a repository whose README claims a Tier 0
+  hookup it does not have refuses to pack until the claim or the files are fixed. That is
+  the pack self-check the roadmap's G step asks for.
 - **No `.claude/` in the bundle.** The bundle never stages `.claude/`, `CLAUDE.md`,
   `docs/`, `tests/` or `.review/`: the staging is the two adapter directories above, and
   `_EXCLUDED_BUNDLE_SEGMENTS` (`scripts/lib/pack.py:77`) plus `_has_excluded_segment`
@@ -66,7 +77,10 @@ exists for it yet; the freeze appends one.
 **Compatibility.** Byte-identical: every bundle entry other than the new Tier 0 paths
 (same bytes, same modes, same manifest ordering rule); every `validate` result for a
 repository whose `README.md` Tier 0 bullet names only existing files; non-strict
-`validate`; every other subcommand. Intended additions, measured on `f305711` and planted
+`validate`; every subcommand other than `validate --strict` and `pack` (both run the new
+check). Intended refusals: `validate --strict` and `pack` on a repository whose Tier 0
+bullet names a missing file — the self-enforcing claim, and the reason the check gates
+both entry points. Intended additions, measured on `f305711` and planted
 in the acceptance file: `bare` grows from 98 to 102 files (the three hook files plus the
 workflow; the README is already shipped at the bundle root, so `adapters/git-hooks/README.md`
 is the fourth new path), and every host target grows by the same four paths. No frozen
@@ -83,11 +97,12 @@ and `claude` stay `probed`" (unchanged) and never lists the `bare` entry set;
 moves there), `tests/unit/test_adapter_parity.py` and `tests/unit/test_validate_pack.py`
 (new assertions only), `SUPPORT.md` (the `bare.zip` file-count note only), `README.md`
 (no change expected; the Tier 0 bullet already names the files), `docs/FOLLOWUPS.md`
-(the freeze appends the unit's line), `docs/PROGRESS.md`. Not touched:
+(the drafts' own 2026-12-16 line already records the gap; the freeze appends nothing there),
+`docs/PROGRESS.md`. Not touched:
 `adapters/git-hooks/*` and `adapters/github-actions/lcb-guard.yml` (shipped as-is — their
 content is parked P13.U4 territory, owner decision 3), `adapters/README.md`,
 `schemas/pack_manifest.schema.json`, `scripts/lcb.py`, `.claude/`, `CLAUDE.md`.
 
-**Acceptance.** `tests/acceptance/phase13/test_u19_pack_ci_hookup.py` (10 tests).
+**Acceptance.** `tests/acceptance/phase13/test_u19_pack_ci_hookup.py` (12 tests).
 
 Full detail: `docs/drafts/phase13-u19/unit-u19.md`.
