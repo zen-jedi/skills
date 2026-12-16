@@ -22,9 +22,9 @@ from .git_ops import LcbError, git_state_dir, is_test_path, realpath_in_repo, ru
 from .policy import inline_write_regex, protected_tracked_files, relative_target_may_hit
 from .positional_params import (
     positional_find_exec_denial,
-    positional_line_denial,
     positional_script_denial,
     positional_xargs_denial,
+    quote_aware_segments,
 )
 from .triage import _glob_to_regex, _matches_glob, _normalize_rel, tamper_next_step
 
@@ -2303,28 +2303,6 @@ def _stop_lane_denial(scope: dict[str, Any], what: str) -> str:
     return _with_next(f"LCB scope lane is stop_for_human; {what} are blocked", _NEXT_STOP)
 
 
-def _positional_recurse(
-    root: Path,
-    cur_cwd: Path,
-    scope: dict[str, Any] | None,
-    policy: dict[str, Any] | None,
-    script: str,
-    existing_nontest: set[str],
-    check_write: WriteCheck,
-    _depth: int,
-    work_budget: list[int],
-) -> str | None:
-    """debt-w18: check a substituted `-c` script as its own command line, exactly as
-    `_recurse_script` does, but with the work budget shared (never re-created)."""
-    charge = _budget_charge(work_budget, "substituted -c scripts")
-    if charge is not None:
-        return charge
-    return _check_run_command(
-        root, cur_cwd, scope, script, existing_nontest, policy, check_write=check_write,
-        _depth=_depth + 1, _work_budget=work_budget,
-    )
-
-
 def _check_run_command(
     root: Path,
     base_cwd: Path,
@@ -2608,37 +2586,51 @@ def _check_run_command(
                 if rel is not None and not is_test_path(rel):
                     prospective_nontest.add(rel)
 
-    # --- debt-w18 additions: positional parameters in a shell `-c` script, checked after the
-    # segment loop so the pinned body above is untouched. Each segment's tokens are re-derived
-    # exactly as the loop derives them, and the whole line is also checked with shlex's
-    # quote-aware token list (the segment split is quote-blind: a `;` inside quotes cuts a `-c`
-    # script in half).
-    for seg in segments:
-        try:
-            seg_tokens = shlex.split(seg)
-        except ValueError:
-            seg_tokens = seg.split()
-        seg_tokens = _strip_env_prefix(seg_tokens)
-        new_denial = positional_script_denial(
-            root, cur_cwd, scope, policy, seg_tokens, existing_nontest, check_write, _depth,
-            _work_budget, _positional_recurse,
-        )
-        if new_denial is not None:
-            return new_denial
-        new_denial = positional_xargs_denial(scope, policy, seg_tokens)
-        if new_denial is not None:
-            return new_denial
-        new_denial = positional_find_exec_denial(
-            root, cur_cwd, scope, policy, seg_tokens, existing_nontest, check_write, _depth,
-            _work_budget, _positional_recurse,
-        )
-        if new_denial is not None:
-            return new_denial
-    new_denial = positional_line_denial(
-        root, cur_cwd, scope, policy, cmd_line, existing_nontest, check_write, _depth, _work_budget,
-        _positional_recurse,
-    )
-    if new_denial is not None:
-        return new_denial
+    # --- debt-w18 additions (review round 1): a `-c` script's trailing words are checked as
+    # write targets, after the segment loop so the pinned body above is untouched. The line is
+    # split at separators OUTSIDE quotes (main's regex split is quote-blind and cuts a `-c`
+    # script at a `;` inside quotes), each segment's tokens are re-derived exactly as the loop
+    # derives them, and the tracked working directory is re-walked with the same cd/pushd/popd
+    # reading, so every segment is checked with its OWN cwd (`bash -c 'rm "$1"' x
+    # migrations/001.sql ; cd src` must not resolve the word under src/).
+    if scope is not None or policy is not None:
+        seg_cwd = base_cwd
+        cwd_uncertain = False
+        for seg in quote_aware_segments(cmd_line):
+            try:
+                seg_tokens = shlex.split(seg)
+            except ValueError:
+                seg_tokens = seg.split()
+            seg_tokens = _strip_env_prefix(seg_tokens)
+            seg_cmd = Path(seg_tokens[0]).name if seg_tokens else ""
+            seg_rest = seg_tokens[1:] if seg_tokens else []
+            check_cwds = [seg_cwd, base_cwd] if cwd_uncertain else [seg_cwd]
+            for check_cwd in check_cwds:
+                new_denial = positional_script_denial(
+                    root, check_cwd, scope, policy, seg_tokens, existing_nontest, check_write,
+                )
+                if new_denial is not None:
+                    return new_denial
+                new_denial = positional_xargs_denial(root, check_cwd, scope, policy, seg_tokens)
+                if new_denial is not None:
+                    return new_denial
+                new_denial = positional_find_exec_denial(root, check_cwd, scope, policy, seg_tokens)
+                if new_denial is not None:
+                    return new_denial
+            # Re-walk the tracked cwd exactly as the pinned body above does.
+            if seg_cmd == "cd":
+                pos = [arg for arg in seg_rest if arg != "--" and not arg.startswith("-")]
+                if len(pos) == 1:
+                    dest = pos[0]
+                    if any(ch in dest for ch in ("$", "`", "~")):
+                        cwd_uncertain = True
+                    else:
+                        cand = Path(dest) if Path(dest).is_absolute() else (seg_cwd / dest)
+                        seg_cwd = cand.resolve(strict=False)
+                        cwd_uncertain = False
+                else:
+                    cwd_uncertain = True
+            elif seg_cmd in ("pushd", "popd"):
+                cwd_uncertain = True
 
     return None

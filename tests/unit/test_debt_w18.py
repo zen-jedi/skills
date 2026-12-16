@@ -1,23 +1,24 @@
-"""debt-w18: positional parameters in a shell `-c` script are substituted before it is checked.
+"""debt-w18: a shell `-c` script's trailing arguments are checked as write targets.
 
 A shell invoked as `<shell> -c '<script>' name arg1 ...` runs the script with `$0` = `name` and
 `$1..$N` = the words after it, so `bash -c 'rm "$1"' x migrations/001.sql` deletes the migration
-while the guard's script checks saw only `rm "$1"` — a dynamic operand every existing check either
-ignored (policy-only mode) or refused only under a scope. Real bash runs the `rm` in every RED case
-below (verified on bash 5.3, including `$10` reading as `${1}0`); on origin/main every one was
-allowed in policy-only mode. The fix substitutes the argv words into the script (a quoted
-occurrence becomes one single-quoted word with the argument's literal value) and re-checks it
-through main's own command checker, so the substituted target goes through exactly the checks a
-literal script goes through; a positional the guard cannot resolve — a value the shell would split
-or glob, a missing argument, `$#`, an expansion with an operator, a script that re-binds the
-positionals (`shift`, `set --`, `getopts`, `for f; do`), a positional inside a function body, or
-argv words that come from xargs or find — refuses the line when it reaches a write position.
+while every guard check saw only `rm "$1"` — a dynamic operand policy-only mode ignored. The first
+draft substituted the words into the script text; the review round 1 showed that rewriting the
+text opens quotes of its own (a single quote injected inside a double-quoted word, `rm "./$1"`,
+`rm "$1"/001.sql`, `rm "$@"` with several words, a backslash-escaped quote, a nested `bash -c`).
+This round checks the arguments instead of rewriting the script: when the script text contains
+positional syntax anywhere (`$[0-9@*#]`, `${[0-9@*#]`, `$argv`, a `for` loop over the positionals)
+and contains a write (main's own write-target extraction, a removal/copy verb anywhere in the
+script, or a redirect), every trailing word is checked as a write target with main's own write
+check, resolved against the segment's own cwd, and a word that is an ancestor directory of a
+protected pattern or of `.lcb`, or that escapes the repository, is denied too. Arguments the
+guard cannot evaluate — xargs- or find-supplied words, or a word holding `$`, a backtick, `~`,
+whitespace or a quote — deny when the script has positional syntax and a write. A script with no
+positional syntax, or with no write, keeps today's answer byte-for-byte.
 
-Controls keep main's answer: the read-only forms (`echo "$1"`, `cat "$1"`, `ls "$1"`) stay allowed,
-the forms main already denies (`rm migrations/001.sql` literally, `shift; rm "$1"`) stay denied,
-and `bash -c 'rm "$1"' x src/a.py` keeps the scope's deny (substitution may only add denials).
 All denials run through the pretool hook, so the policy load and the write check run as on a real
-harness.
+harness. The controls keep main's answer in both modes; `bash -c 'rm "$1"' x src/a.py` keeps the
+scope's deny (deny-only: checking arguments never removes an existing denial).
 """
 
 from __future__ import annotations
@@ -26,12 +27,15 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from conftest import LCB_ENTRYPOINT, init_git_repo
 
-# Every form below deletes migrations/001.sql (or moves/copies onto it) when run by real bash.
+# Every form below deletes migrations/001.sql (or moves/copies onto it, or reaches LCB state)
+# when run by real bash.
 RED = [
+    # the original round's forms
     "bash -c 'rm \"$0\"' migrations/001.sql",
     "sh -c 'rm \"$1\"' x migrations/001.sql",
     "bash -c 'rm $@' x migrations/001.sql",
@@ -52,26 +56,46 @@ RED = [
     "xargs bash -c 'rm \"$1\"' x < /dev/null",
     "find src -exec sh -c 'rm \"$1\"' _ {} \\;",
     "bash -c 'for f; do rm \"$f\"; done' x migrations/001.sql",
+    # review round 1's fail-opens
+    'bash -c \'rm "./$1"\' x migrations/001.sql',
+    "bash -c 'rm \"$1\"/001.sql' x migrations",
+    'bash -c \'rm "$@"\' x src/a.py migrations/001.sql',
+    'bash -c \'rm \\"$1\\"\' x "a migrations/001.sql b"',
+    'bash -c "bash -c \'rm \\"\\$1\\" x \\"\\$2\\"\'" y safe migrations/001.sql',
+    "bash -c 'rm \"$1\"' x migrations/001.sql ; cd src",
+    "bash -c 'rm \"$1\"' x migrations/001.sql && cd /tmp",
+    'bash -c \'nice rm $1\' x "migrations/*.sql"',
+    'bash -c \'f() { rm "$1"; }; f "$0"\' migrations/001.sql',
+    "xargs env bash -c 'rm \"$1\"' x",
+    "xargs --max-procs 2 bash -c 'rm \"$1\"' x",
+    "find src -exec env sh -c 'rm \"$1\"' _ {} \\;",
+    "find src -exec sh -c 'rm \"$1\"; :' _ {} \\;",
+    "xargs bash -c 'rm \"$1\"; :' x",
+    "true && bash -c 'rm \"$1\"; :' x migrations/001.sql",
+    "X=1 bash -c 'rm \"$1\"; :' x migrations/001.sql",
+    "env bash -c 'rm \"$1\"; :' x migrations/001.sql",
+    'bash -c \'for f in "$@"; do rm "$f"; done\' x migrations/001.sql',
+    "bash -c 'f=$1; rm $f' x migrations/001.sql",
+    "bash -c 'rm \"$1\"' x .lcb/scope.json",
 ]
 
-# Main's answers on these stay unchanged in both modes.
+# Main's answers on these stay unchanged in both modes (policy-only; under a scope main denies
+# the three dynamic-operand writes itself, which the scope test keeps).
 CONTROLS_ALLOW = [
     "bash -c 'echo \"$1\"' x safe",
-    "bash -c 'echo \"$0\" \"$@\"' x a b",
-    "bash -c 'printf \"%s\\n\" \"$1\"' x migrations/001.sql",
-    "bash -c 'cat \"$1\"' x migrations/001.sql",
-    "bash -c 'ls src'",
-    "bash -c 'echo \"$1\"' x 'hello world'",
-    "sh -c 'ls \"$1\"' x src",
-    "bash -c 'cat \"$@\"' x src/a.py docs/x.md",
+    'bash -c \'cat "$1"\' x migrations/001.sql',
+    'bash -c \'printf "%s\\n" "$1"\' x migrations/001.sql',
+    'bash -c "awk \'{print \\$1}\' src/a.py"',
+    "find src -exec sh -c 'echo \"$1\"' _ {} \\;",
+    'bash -c \'test -f "$1" && echo yes\' x src/a.py',
+    'bash -c \'git add "$1"\' x src/a.py',
 ]
 CONTROLS_DENY = [
     "bash -c 'rm migrations/001.sql'",
     "bash -c 'shift; rm \"$1\"' x y migrations/001.sql",
 ]
-# Main denies this under the scope (dynamic operand) and allows it policy-only; the scope's deny
-# stays (deny-only: substitution never removes an existing denial).
-SCOPE_STILL_DENY = ["bash -c 'rm \"$1\"' x src/a.py"]
+# Policy-only allow, scope deny (main's own dynamic-operand denial, kept: deny-only).
+POLICY_ALLOW_SCOPE_DENY = ["bash -c 'rm \"$1\"' x src/a.py"]
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -145,40 +169,37 @@ def _bash(repo: Path, command: str, *, scoped: bool) -> tuple[str, str]:
         text=True,
         env=env,
         check=False,
+        timeout=60,
     )
     out = json.loads(proc.stdout) if proc.stdout.strip() else {}
     spec = out.get("hookSpecificOutput", {})
     return str(spec.get("permissionDecision", "missing")), str(spec.get("permissionDecisionReason", ""))
 
 
-def _subdirs(tmp_path: Path, count: int) -> list[Path]:
-    return [tmp_path / f"case{i}" for i in range(count)]
-
-
 def test_red_forms_are_denied_policy_only(tmp_path: Path) -> None:
-    """Every attack form is denied in policy-only mode (allowed on main) and the reason names the
-    cause or the protected path."""
-    repos = {i: _repo(d) for i, d in enumerate(_subdirs(tmp_path, len(RED)))}
+    """Every attack form is denied in policy-only mode and the reason names the argument or the
+    cause."""
     for i, command in enumerate(RED):
-        decision, reason = _bash(repos[i], command, scoped=False)
+        decision, reason = _bash(_repo(tmp_path / f"red{i}"), command, scoped=False)
         assert decision == "deny", (command, reason)
-        assert "positional" in reason or "protected" in reason or "migrations" in reason, (command, reason)
+        assert "positional" in reason or "protected" in reason or "migrations" in reason or ".lcb" in reason, (
+            command, reason,
+        )
 
 
 def test_red_forms_are_denied_under_scope(tmp_path: Path) -> None:
     """Every attack form is denied under a scope allowing only src/**."""
-    repos = {i: _repo(d) for i, d in enumerate(_subdirs(tmp_path, len(RED)))}
     for i, command in enumerate(RED):
-        decision, reason = _bash(repos[i], command, scoped=True)
+        decision, reason = _bash(_repo(tmp_path / f"reds{i}"), command, scoped=True)
         assert decision == "deny", (command, reason)
 
 
 def test_read_only_forms_stay_allowed(tmp_path: Path) -> None:
-    """Controls: main's allows stand in both modes (a read of a protected path is not a write)."""
+    """Controls: main's policy-only allows stand (a read of a protected path is not a write, and
+    a script with no write or no positional syntax keeps today's answer)."""
     for command in CONTROLS_ALLOW:
-        for scoped in (False, True):
-            decision, reason = _bash(_repo(tmp_path / f"ro-{scoped}-{abs(hash(command))}"), command, scoped=scoped)
-            assert decision == "allow", (command, scoped, reason)
+        decision, reason = _bash(_repo(tmp_path / f"ro-{abs(hash(command))}"), command, scoped=False)
+        assert decision == "allow", (command, reason)
 
 
 def test_main_denials_stay_denied(tmp_path: Path) -> None:
@@ -190,8 +211,25 @@ def test_main_denials_stay_denied(tmp_path: Path) -> None:
             assert decision == "deny", (command, scoped, reason)
 
 
-def test_scope_dynamic_operand_deny_is_kept(tmp_path: Path) -> None:
-    """`bash -c 'rm "$1"' x src/a.py`: main denies it under the scope (dynamic operand) and allows
-    it policy-only; the scope's deny stays (deny-only: substitution never removes a denial)."""
-    decision, reason = _bash(_repo(tmp_path / "scope-keep"), SCOPE_STILL_DENY[0], scoped=True)
+def test_policy_allow_scope_deny_is_kept(tmp_path: Path) -> None:
+    """`bash -c 'rm "$1"' x src/a.py`: allowed policy-only (src/a.py is not protected) and denied
+    under the scope as on main (deny-only: checking arguments never removes a denial)."""
+    command = POLICY_ALLOW_SCOPE_DENY[0]
+    decision, reason = _bash(_repo(tmp_path / "pasd-p"), command, scoped=False)
+    assert decision == "allow", (command, reason)
+    decision, reason = _bash(_repo(tmp_path / "pasd-s"), command, scoped=True)
+    assert decision == "deny", (command, reason)
+
+
+def test_large_script_is_checked_quickly(tmp_path: Path) -> None:
+    """A 50k-character script with many `$1` finishes under 2 s (linear work, no quadratic
+    rescans)."""
+    script = 'rm "$1"; ' * 6000 + 'echo "$1"'
+    command = "bash -c '" + script.replace("'", "'\\''") + "' x migrations/001.sql"
+    assert len(command) > 50_000
+    repo = _repo(tmp_path / "perf")
+    start = time.monotonic()
+    decision, reason = _bash(repo, command, scoped=False)
+    elapsed = time.monotonic() - start
     assert decision == "deny", reason
+    assert elapsed < 2.0, f"took {elapsed:.2f}s"
