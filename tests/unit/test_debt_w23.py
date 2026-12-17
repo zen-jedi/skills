@@ -185,10 +185,16 @@ def test_cwd_of_each_occurrence_and_uncertain_base(tmp_path: Path) -> None:
     base cwd when the walk's cwd is uncertain (a dynamic or prefixed `cd` came before)."""
     for i, command in enumerate((
         "true |& rm 001.sql; cd migrations; true |& rm 001.sql",
-        'cd docs; cd "$X"; true |& rm migrations/001.sql',
+        'cd docs; cd "$X"; true |& rm migrations/001.sql',  # debt-w18 uncertain
+        "cd docs; builtin cd ..; true |& rm migrations/001.sql",  # debt-w20 uncertain
     )):
-        decision, reason = _bash(_repo(tmp_path / f"occ{i}"), command, scoped=False)
-        assert decision == "deny", (command, reason)
+        for scoped in (False, True):
+            decision, reason = _bash(_repo(tmp_path / f"occ{i}-{int(scoped)}"), command, scoped=scoped)
+            assert decision == "deny", (command, scoped, reason)
+            assert "LCB guard failed" not in reason, (command, reason)
+            assert any(
+                word in reason for word in ("migrations", "001.sql", "protected", "allowed_paths")
+            ), (command, reason)
 
 
 def test_ampersand_chain_is_one_recheck(tmp_path: Path, monkeypatch) -> None:
@@ -206,7 +212,7 @@ def test_ampersand_chain_is_one_recheck(tmp_path: Path, monkeypatch) -> None:
     entry = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(entry)
     repo = _repo(tmp_path / "chain")
-    for key in ("GIT_DIR", "GIT_WORKTREE", "GIT_INDEX_FILE", "LCB_REQUIRE_SCOPE"):
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "LCB_REQUIRE_SCOPE"):
         monkeypatch.delenv(key, raising=False)
     totals = []
     for n in (300, 600):
