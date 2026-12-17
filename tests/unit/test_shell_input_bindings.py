@@ -198,3 +198,15 @@ def test_nested_wrappers_and_distinct_quote_maps(repo, source):
 def test_repeated_identically_quoted_inputs_do_not_spend_the_budget_twice(repo):
     source = """bash -s -- 'src/[[:alpha:]]/001.sql' 'src/[[:alpha:]]/001.sql' <<< 'touch "$@"'"""
     assert check(repo, source, budget=[2]) is None
+
+
+def test_bash_named_fd_is_not_stdin(repo):
+    source = """bash -s -- migrations/001.sql <<< 'touch "$1"' {log}<<< 'cat "$1"'"""
+    reason = check(repo, source)
+    assert reason and "migrations/001.sql" in reason, reason
+    assert check(repo, """bash -s -- migrations/001.sql <<< 'cat "$1"' {log}<<< 'touch "$1"'""") is None
+
+
+def test_nonzero_fd_does_not_supply_a_script_to_a_pipeline(repo):
+    reason = check(repo, "printf x | bash -s 3<<< 'cat'")
+    assert reason and "pipeline" in reason and "Next:" in reason
