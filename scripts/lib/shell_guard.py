@@ -1479,8 +1479,10 @@ def _rm_entry_scope_denial(
     charge = _budget_charge(work_budget, "rm directory entries")
     if charge is not None:
         return charge
+    # Path strips a trailing slash or /., which requires a directory and
+    # cannot unlink the link itself. The target still goes through check_write.
     entry = cwd / operand
-    if entry.is_symlink():
+    if not operand.endswith(("/", "/.")) and entry.is_symlink():
         # The parent can itself be an alias. Do not resolve the final component.
         try:
             own = entry.parent.resolve(strict=True) / entry.name
