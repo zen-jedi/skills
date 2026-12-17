@@ -48,13 +48,31 @@ def _without_redirects(words: list[str]) -> list[str]:
     return out
 
 
+# The debt-w21 re-checks may re-read at most this many characters in all, per hook call: twice
+# the first command line they see, plus a fixed allowance for short commands. That keeps their
+# extra work linear in the command's size whatever the nesting (each re-read costs what main pays
+# to read that text typed directly); a command that needs more is refused, never passed.
+_RECHECK_FACTOR = 2
+_RECHECK_SLACK = 8192
+
+
+def init_recheck_allowance(work_budget: list[int], cmd_line: str) -> None:
+    """Give `work_budget` its debt-w21 character allowance (slot 1), once per hook call."""
+    if len(work_budget) < 2:
+        work_budget.append(_RECHECK_FACTOR * len(cmd_line) + _RECHECK_SLACK)
+
+
 def _charge_line(work_budget: list[int], line: str, what: str) -> str | None:
-    """Charge a re-check of `line` to the shared work budget in proportion to its size: one unit
-    per quote-aware segment (at least one), so nested re-checks of long lines stop early."""
+    """Charge a re-check of `line`: one unit per quote-aware segment (at least one) to the shared
+    work budget, and its length to the debt-w21 character allowance. Either running out refuses
+    the command (fail closed)."""
     from .shell_guard import _with_next
 
     work_budget[0] -= max(1, len(quote_aware_segments(line)))
-    if work_budget[0] < 0:
+    if len(work_budget) < 2:
+        init_recheck_allowance(work_budget, line)
+    work_budget[1] -= len(line)
+    if work_budget[0] < 0 or work_budget[1] < 0:
         return _with_next(
             f"Blocked {what}: the guard cannot check that many commands in one command line",
             "run fewer commands per line, with literal paths below the repository root.",

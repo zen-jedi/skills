@@ -29,7 +29,7 @@ from .positional_params import (
     quote_aware_segments,
 )
 from .triage import _glob_to_regex, _matches_glob, _normalize_rel, tamper_next_step
-from .wrapper_writes import busybox_applet_denial, time_output_denial
+from .wrapper_writes import busybox_applet_denial, init_recheck_allowance, time_output_denial
 
 # `check_write(root, cwd, scope, raw_target, existing_nontest, *, allow_outside_tmp, policy,
 # content_write)`: a deny reason for writing `raw_target`, or None. `content_write` is True only for
@@ -2644,6 +2644,7 @@ def _check_run_command(
             # run at debt-w18's cwds only (the segment's own, plus the base when it is uncertain),
             # not at every debt-w20 alternative: each re-checks a whole command line, and main
             # checks a plain applet only at its own cwd too.
+            init_recheck_allowance(_work_budget, cmd_line)
             for check_cwd in ([seg_cwd, base_cwd] if cwd_uncertain else [seg_cwd]):
                 new_denial = time_output_denial(
                     root, check_cwd, scope, policy, seg_tokens, existing_nontest, check_write,

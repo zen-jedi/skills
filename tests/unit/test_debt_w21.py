@@ -277,3 +277,79 @@ def test_wide_busybox_fan_out_is_bounded(tmp_path: Path) -> None:
     decision, reason = _bash(repo, command, scoped=False)
     assert decision == "deny", reason
     assert _time.monotonic() - start < 30.0
+
+
+def _cds(prefix: str) -> str:
+    return " & ".join(f"cd {prefix}{i}" for i in range(16)) + " & "
+
+
+def _wide_busybox(width: int, *, tail: str = "") -> str:
+    inner = _cds("e") + " & ".join(f"true{i}" for i in range(width))
+    level1 = _cds("d") + " & ".join(f'busybox sh -c "{inner}"' for _ in range(12))
+    return _cds("c") + "busybox sh -c '" + level1 + "'" + tail
+
+
+def _rechecked_chars(repo: Path, command: str, monkeypatch) -> tuple[str, int, list[int]]:
+    """Run the hook in-process and add up the characters the debt-w21 re-checks charge."""
+    import contextlib
+    import importlib.util
+    import io
+
+    import lib.wrapper_writes as ww
+
+    spec = importlib.util.spec_from_file_location("lcb_w21_entry", LCB_ENTRYPOINT)
+    entry = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(entry)
+    charged: list[int] = []
+    real = ww._charge_line
+
+    def counting(work_budget, line, what):
+        charged.append(len(line))
+        return real(work_budget, line, what)
+
+    monkeypatch.setattr(ww, "_charge_line", counting)
+    for key in ("GIT_DIR", "GIT_WORKTREE", "GIT_INDEX_FILE", "LCB_REQUIRE_SCOPE"):
+        monkeypatch.delenv(key, raising=False)
+    payload = json.dumps({"cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": command}})
+    monkeypatch.setattr(sys, "stdin", io.StringIO(payload))
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.suppress(SystemExit):
+        entry.main(["--repo", str(repo), "guard", "--mode", "hook-zcode-pretool"])
+    decision = "deny" if '"permissionDecision": "deny"' in out.getvalue().replace('":"', '": "') else "allow"
+    return decision, sum(charged), charged
+
+
+def test_recheck_work_is_linear_in_the_command(tmp_path: Path, monkeypatch) -> None:
+    """Parent condition (W21 last round): the re-checks' work is bounded by a counter, not a clock.
+    Whatever the nesting, the characters they re-read stay within twice the command plus a fixed
+    allowance, and doubling the input at most about doubles them (no superlinear growth)."""
+    from lib.wrapper_writes import _RECHECK_FACTOR, _RECHECK_SLACK
+
+    repo = _repo(tmp_path / "lin")
+    totals = []
+    for width in (50, 100, 200):
+        command = _wide_busybox(width)
+        decision, total, _ = _rechecked_chars(repo, command, monkeypatch)
+        assert total > 0  # the re-checks did run
+        # The allowance is checked after a line is charged, so the last line may overshoot it.
+        assert total <= _RECHECK_FACTOR * len(command) + _RECHECK_SLACK + len(command), decision
+        totals.append((len(command), total))
+    for (len_a, tot_a), (len_b, tot_b) in zip(totals, totals[1:], strict=False):
+        # characters re-read per character of input do not grow with the input
+        assert tot_b / len_b <= 1.25 * tot_a / len_a + _RECHECK_SLACK / len_b
+
+
+def test_recheck_allowance_exhaustion_denies(tmp_path: Path, monkeypatch) -> None:
+    """Running out of the debt-w21 allowance refuses the command (fail closed), never skips."""
+    from lib.wrapper_writes import _charge_line
+
+    assert _charge_line([4096, 100], "x" * 100, "busybox applets") is None
+    reason = _charge_line([4096, 100], "x" * 101, "busybox applets")
+    assert reason is not None and "cannot check that many" in reason
+    assert _charge_line([0, 10**6], "ls", "busybox applets") is not None  # the shared budget too
+    # End to end: main allows this wide nesting (it never reads inside the quotes); the branch
+    # re-reads more than its allowance and refuses with the budget reason.
+    repo = _repo(tmp_path / "exh")
+    decision, reason = _bash(repo, _wide_busybox(400), scoped=False)
+    assert decision == "deny"
+    assert "cannot check that many" in reason
