@@ -83,6 +83,9 @@ def test_range_in_state_directory(repo):
     'echo x >& "$DEST"',
     'echo x <> "$DEST"',
     'bash -c \'echo > "$D/001.sql"\'',
+    """sh -c 'echo > "${LOG}"' name arg""",
+    """sh -c 'LOG=src/out; echo > "${LOG}"'""",
+    'echo "$(echo > "${LOG}")"',
 ])
 def test_dynamic_redirect_fails_closed(repo, source):
     reason = check(repo, source)
