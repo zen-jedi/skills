@@ -74,3 +74,9 @@ def test_no_scope_or_policy_and_existing_denial(repo: Path) -> None:
     refusal = check(repo, "rm migrations/001.sql", SCOPE)
     assert refusal and "migrations/001.sql" in refusal
     assert check(repo, "rm migrations/001.sql; " + "; ".join(changes(repo, 17)), SCOPE) == refusal
+
+
+def test_overflow_is_sticky_even_after_later_convergence(repo: Path) -> None:
+    cd = shlex.join(["cd", str(repo / "src")])
+    reason = check(repo, "; ".join([*changes(repo, 17), cd, "true"]), SCOPE)
+    assert reason and "16" in reason

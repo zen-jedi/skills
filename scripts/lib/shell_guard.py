@@ -2623,6 +2623,7 @@ def _check_run_command(
                 all_segments.append(extra)
         # Preserve check order and count distinct paths even when a later cd merges them.
         w20_alt_cwds: dict[Path, None] = {}
+        cwd_limit_hit = False
         w20_uncertain = False
         for seg in all_segments:
             odd_quotes = bool(seg.count("'") % 2 or seg.count('"') % 2)
@@ -2700,11 +2701,10 @@ def _check_run_command(
                         cand = Path(dests[0]) if Path(dests[0]).is_absolute() else (start / dests[0])
                         cand = cand.resolve(strict=False)
                         if cand not in w20_alt_cwds and len(w20_alt_cwds) >= _MAX_ALTERNATIVE_CWDS:
-                            return _with_next(
-                                f"Blocked command with more than {_MAX_ALTERNATIVE_CWDS} alternative working "
-                                "directories: the guard cannot check them all",
-                                "split the directory changes into separate commands.",
-                            )
+                            # Keep checking the bounded set so existing write and work-budget
+                            # refusals take precedence. Later convergence cannot clear this flag.
+                            cwd_limit_hit = True
+                            break
                         w20_alt_cwds[cand] = None
             if not w18_walks_seg:
                 continue
@@ -2728,5 +2728,12 @@ def _check_run_command(
                     cwd_uncertain = True
             elif seg_cmd in ("pushd", "popd"):
                 cwd_uncertain = True
+
+        if cwd_limit_hit:
+            return _with_next(
+                f"Blocked more than {_MAX_ALTERNATIVE_CWDS} alternative working directories: "
+                "the guard cannot check that many directories in one command",
+                "split the directory changes into separate commands.",
+            )
 
     return None
