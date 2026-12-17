@@ -648,22 +648,72 @@ def _has_unsupported_constructs(seg: str | shell.Program) -> bool:
     )
 
 
-def _glob_expand_words(operand: str, seg_cwd: Path) -> list[str] | None:
+def _glob_expand_words(operand: str, seg_cwd: Path, *, write_work: _Budget | None = None) -> list[str] | None:
     """Brace- and glob-expand one operand the way the removal/state checks do; None when the expansion
     exceeds `_MAX_GLOB_EXPANSION` words, so the caller refuses instead of checking a partial view."""
     expanded = _brace_expand(operand)
     for word in list(expanded):
         if any(ch in word for ch in "*?["):
-            pattern = Path(word) if Path(word).is_absolute() else seg_cwd / word
-            expanded.extend(sorted(islice(glob.iglob(str(pattern), recursive=True), _MAX_GLOB_EXPANSION + 1)))  # `*` skips dotfiles
+            if write_work is not None:
+                candidates = _write_candidates(word, seg_cwd, write_work)
+                if candidates is None:
+                    return None
+                expanded.extend(item for item in candidates if item != word)
+            else:
+                pattern = Path(word) if Path(word).is_absolute() else seg_cwd / word
+                expanded.extend(sorted(islice(glob.iglob(str(pattern), recursive=True), _MAX_GLOB_EXPANSION + 1)))
         if len(expanded) > _MAX_GLOB_EXPANSION:
             return None
     return expanded
 
 
+_POSIX_CLASS = re.compile(r"\[[!^]?\]?[^][/]*\[:[a-zA-Z]+:\]")
+
+
+def _write_candidates(target: str, cwd: Path, work: _Budget | None) -> list[str] | None:
+    """Keep the historical glob view, then check the shell's view under the same match cap.
+
+    An unmatched pattern is passed literally even if the OTHER view matched.
+    A quoted component can coexist with an active wildcard in the same word.
+    """
+    if not any(c in target for c in "*?["):
+        return [target]
+    patterns = [str(cwd / target)]
+    literal = False
+    if work is not None:
+        token = target.token if isinstance(target, shell.Word) else None
+        pattern = str(target)
+        if token is None or token.value != target:
+            # Sliced operands (dd of=...), projected words and pre-separated
+            # argv no longer have an exact quote map. Include the name itself.
+            literal = True
+        elif token.quoted:
+            pattern = "".join(glob.escape(p.value) if p.quoted else p.value for p in token.parts)
+        if work.word_denial is None and _POSIX_CLASS.search(pattern):
+            # An existing, more specific scope or policy refusal takes precedence.
+            work.word_denial = _with_next(
+                f"Blocked write to '{target}': the guard cannot expand POSIX character classes",
+                "write to literal paths below the repository root.",
+            )
+        # The cwd is resolved data, even if it contains brackets.
+        patterns.append(str(Path(glob.escape(str(cwd))) / pattern.replace("[^", "[!")))
+
+    candidates: dict[str, None] = {}
+    matches: set[str] = set()
+    for pattern in dict.fromkeys(patterns):
+        paths = sorted(islice(glob.iglob(pattern, recursive=True), _MAX_GLOB_EXPANSION + 1))
+        matches.update(paths)
+        if len(paths) > _MAX_GLOB_EXPANSION or len(matches) > _MAX_GLOB_EXPANSION:
+            return None
+        candidates.update(dict.fromkeys(paths or [target]))
+    if literal:
+        candidates[target] = None
+    return list(candidates)
+
+
 def _brace_expand(word: str, limit: int = 64) -> list[str]:
     """Shell brace expansion of `{a,b}` lists (nested too; quoting ignored, so it may over-expand).
-    Ranges use the additional _range_projection after the literal check. Past `limit` words
+    Ranges use the additional _word_projection after the literal check. Past `limit` words
     the rest of a list are returned unexpanded."""
     done: list[str] = []
     todo = [word]
@@ -680,14 +730,14 @@ def _brace_expand(word: str, limit: int = 64) -> list[str]:
 _BRACE_RANGE = re.compile(r"\{([+-]?[0-9]+|[a-zA-Z])\.\.([+-]?[0-9]+|[a-zA-Z])(?:\.\.([+-]?[0-9]+))?\}")
 
 
-class _RangeOverflow(ValueError):
+class _BraceOverflow(ValueError):
     """The guard cannot account for every generated word."""
 
 
 def _range_values(match: re.Match[str]) -> Iterator[str]:
     left, right, stride = match.groups()
     if max(len(left), len(right), len(stride or "")) > 20:
-        raise _RangeOverflow(match.string)
+        raise _BraceOverflow(match.string)
     letters = left.isalpha()
     start, end = (ord(left), ord(right)) if letters else (int(left), int(right))
     step = abs(int(stride or "1")) or 1
@@ -703,52 +753,84 @@ def _range_values(match: re.Match[str]) -> Iterator[str]:
             yield text
 
 
-def _range_words(word: shell.Word, work: list[int]) -> Iterator[shell.Word]:
-    """Keep brace alternatives in argv. Never turn cooked text back into shell source.
+def _list_boundaries(shape: str) -> list[int] | None:
+    """Indices of the outer list's opening brace, top-level commas and closing brace.
 
-    The literal command has already passed. A child script owns its own ranges.
-    Work is charged before building each alternative, including intermediate
-    products. Stop before materializing a large sequence or multiplying a long prefix.
+    Expand the outer list first: {a,{b,c}} contributes a,b,c, never a,b,a,c.
+    Quoted punctuation was masked at the word's original token boundaries.
     """
-    if "{" not in word or ".." not in word or word.dynamic or word.unresolved or word.child is not None:
+    stack: list[list[int]] = []
+    first = None
+    for match in re.finditer(r"[{},]", shape):
+        if match[0] == "{":
+            stack.append([match.start()])
+        elif stack:
+            if match[0] == ",":
+                stack[-1].append(match.start())
+            else:
+                group = stack.pop()
+                if len(group) > 1 and (first is None or group[0] < first[0]):
+                    first = [*group, match.start()]
+                if not stack and first is not None:
+                    return first
+    return first
+
+
+def _brace_words(word: shell.Word, work: list[int]) -> Iterator[shell.Word]:
+    """Project argv without reinterpreting cooked text as source or expanding a child script."""
+    if "{" not in word or word.dynamic or word.unresolved or word.child is not None:
         yield word
         return
-    todo = [str(word)]
+    shape = str(word)
+    if word.token and word.token.quoted:
+        shape = "".join("_" * len(p.value) if p.quoted else p.value for p in word.token.parts)
+    todo = [(str(word), shape)]
     while todo:
-        current = todo.pop()
-        match = next((m for m in _BRACE_RANGE.finditer(current) if m[1].isalpha() == m[2].isalpha()), None)
-        if match:
-            choices = _range_values(match)
-        elif current != word and (match := _BRACE_RE.search(current)):
-            choices = iter(match[1].split(",", work[0] + 1))
+        current, shape = todo.pop()
+        group = _list_boundaries(shape) if "," in shape else None
+        if group:
+            start, end = group[0], group[-1] + 1
+            choices = ((current[a + 1:b], shape[a + 1:b]) for a, b in zip(group, group[1:], strict=False))
+        elif match := next((m for m in _BRACE_RANGE.finditer(current) if m[1].isalpha() == m[2].isalpha()), None):
+            # Keep U12's conservative reading of ranges even in quoted text.
+            start, end = match.span()
+            choices = ((value, value) for value in _range_values(match))
         else:
             yield word if current == word else shell.Word(current, word.token)
             continue
-        prefix, suffix = current[:match.start()], current[match.end():]
         batch = []
-        for value in choices:
+        for value, mask in choices:
             work[0] -= 1
-            size = len(prefix) + len(value) + len(suffix)
+            size = start + len(value) + len(current) - end
             if work[0] < 0 or size > work[1]:
-                raise _RangeOverflow(word)
+                raise _BraceOverflow(word)
             work[1] -= size
-            batch.append(prefix + value + suffix)
+            batch.append((current[:start] + value + current[end:], shape[:start] + mask + shape[end:]))
         todo.extend(reversed(batch))
 
 
-def _range_projection(parsed: shell.Program, work: list[int]) -> shell.Program | None:
-    """One extra view of the original occurrences, with the same frames and cwd transitions."""
-    if not parsed.tokens or ".." not in parsed.source or "{" not in parsed.source:
+def _word_projection(parsed: shell.Program, work: list[int]) -> shell.Program | None:
+    """One extra view after the original checks, preserving the same frames and cwd transitions."""
+    if not parsed.tokens or "{" not in parsed.source:
         return None
     from dataclasses import replace
 
+    # Bash allocates a descriptor for an adjacent, unquoted {name}> or
+    # {name}<. A quoted name, a space or a numeric prefix leaves it in argv.
+    redirect_starts = {t.start for t in parsed.tokens if t.kind == "REDIR" and t.value.startswith(("<", ">"))}
+
+    def descriptor(word: shell.Word) -> bool:
+        token = word.token
+        return bool(token and not token.quoted and token.end in redirect_starts
+                    and re.fullmatch(r"\{[a-zA-Z_][a-zA-Z_0-9]*\}", word))
+
     commands = []
     for seg in parsed.commands:
-        argv = tuple(item for word in seg.argv for item in _range_words(word, work))
+        argv = tuple(item for word in seg.argv if not descriptor(word) for item in _brace_words(word, work))
         redirects = tuple(
             replace(r, target=item)
             for r in seg.redirects
-            for item in (_range_words(r.target, work) if r.writes else (r.target,))
+            for item in (_brace_words(r.target, work) if r.writes else (r.target,))
         )
         commands.append(replace(seg, argv=argv, redirects=redirects))
     projected = tuple(commands)
@@ -1644,7 +1726,7 @@ def _find_start_point_write_denial(
             )
         # Bash supports POSIX classes anywhere in a bracket expression, including
         # [x[:alpha:]]. Python glob cannot enumerate those targets reliably.
-        if re.search(r"\[[!^]?\]?[^][/]*\[:[a-zA-Z]+:\]", operand):
+        if _POSIX_CLASS.search(operand):
             return _with_next(
                 f"Blocked destructive `find` on '{operand}': the guard cannot expand POSIX character classes",
                 "use literal start points below the repository root.",
@@ -2734,15 +2816,15 @@ def _check_run_command(
         # invocation have had the chance to report the more specific reason.
         if work.word_denial is None:
             work.word_denial = _redirect_denial(parsed, _standalone_c and scope is None)
-        if work.word_denial is None and (expanded := _range_projection(parsed, work)) is not None:
+        if work.word_denial is None and (expanded := _word_projection(parsed, work)) is not None:
             work.compound, work.uncertain, work.possible = compound, uncertain, possible
             denial = _walk_program(root, base_cwd, scope, expanded, existing_nontest, policy, check_write, _depth, work)
             if denial:
                 work.word_denial = denial
         return None if _depth and work is _work_budget else work.word_denial
-    except _RangeOverflow as error:
+    except _BraceOverflow as error:
         return _with_next(
-            f"Blocked oversized brace range '{error}': the guard cannot check that many words",
+            f"Blocked oversized brace range or list '{error}': the guard cannot check that many words",
             "run it on fewer, literal paths below the repository root.",
         )
     except (shell.ShellSyntaxError, RecursionError) as error:
@@ -2919,14 +3001,20 @@ def _walk_program(
         if enrolled:
             if cwd_uncertain and policy is not None and protected_files is None:
                 protected_files = protected_tracked_files(root, policy)
-            for fn in (time_output_denial, busybox_applet_denial):
-                denial = fn(root, cur_cwd, scope, policy, tokens, existing_nontest, check_write,
-                            _work_budget, _depth)
-                if denial:
-                    return denial
             check_cwds = {cur_cwd, *alternatives}
             if cwd_uncertain:
                 check_cwds.add(base_cwd)
+            denial = time_output_denial(
+                root, cur_cwd, scope, policy, tokens, existing_nontest, check_write, _work_budget, _depth,
+                check_cwds, protected_files if cwd_uncertain else None,
+            )
+            if denial:
+                return denial
+            denial = busybox_applet_denial(
+                root, cur_cwd, scope, policy, tokens, existing_nontest, check_write, _work_budget, _depth,
+            )
+            if denial:
+                return denial
             for here in sorted(check_cwds):
                 for fn in (positional_script_denial, positional_xargs_denial, positional_find_exec_denial):
                     denial = fn(root, here, scope, policy, tokens, existing_nontest, check_write,
@@ -3067,49 +3155,28 @@ def _walk_program(
 
         for raw_target, content_write in write_targets:
             for target in _brace_expand(raw_target):
-                has_glob = any(ch in target for ch in ("*", "?", "["))
-                if has_glob:
-                    pat_path = Path(target) if Path(target).is_absolute() else (seg_cwd / target)
-                    matches = sorted(islice(glob.iglob(str(pat_path), recursive=True), _MAX_GLOB_EXPANSION + 1))
-                    if len(matches) > _MAX_GLOB_EXPANSION:
-                        return _with_next(
-                            f"Blocked oversized write pattern '{target}': the guard cannot see all its targets",
-                            "run it on fewer, literal paths below the repository root.",
-                        )
-                    if matches:
-                        for match_path in matches:
-                            denial = check_write(
-                                root,
-                                seg_cwd,
-                                scope,
-                                match_path,
-                                prospective_nontest,
-                                allow_outside_tmp=True,
-                                policy=policy,
-                                content_write=content_write,
-                            )
-                            if denial is not None:
-                                return denial
-                            rel, _err = _resolve_hook_target_rel(root, seg_cwd, match_path)
-                            if rel is not None and not is_test_path(rel):
-                                prospective_nontest.add(rel)
-                        continue
-
-                denial = check_write(
-                    root,
-                    seg_cwd,
-                    scope,
-                    target,
-                    prospective_nontest,
-                    allow_outside_tmp=True,
-                    policy=policy,
-                    content_write=content_write,
-                )
-                if denial is not None:
-                    return denial
-                rel, _err = _resolve_hook_target_rel(root, seg_cwd, target)
-                if rel is not None and not is_test_path(rel):
-                    prospective_nontest.add(rel)
+                candidates = _write_candidates(target, seg_cwd, _work_budget if enrolled else None)
+                if candidates is None:
+                    return _with_next(
+                        f"Blocked oversized write pattern '{target}': the guard cannot see all its targets",
+                        "run it on fewer, literal paths below the repository root.",
+                    )
+                for candidate in candidates:
+                    denial = check_write(
+                        root,
+                        seg_cwd,
+                        scope,
+                        candidate,
+                        prospective_nontest,
+                        allow_outside_tmp=True,
+                        policy=policy,
+                        content_write=content_write,
+                    )
+                    if denial is not None:
+                        return denial
+                    rel, _err = _resolve_hook_target_rel(root, seg_cwd, candidate)
+                    if rel is not None and not is_test_path(rel):
+                        prospective_nontest.add(rel)
 
         if scope is not None and scope.get("lane") == "stop_for_human" and cmd in _ARCHIVE_EXTRACTORS:
             if _work_budget.word_denial is None and not _archive_lists_only(cmd, rest):
