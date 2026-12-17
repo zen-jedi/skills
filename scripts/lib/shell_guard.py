@@ -852,6 +852,13 @@ def _find_is_destructive(args: list[str]) -> bool:
     return False
 
 
+def _find_writing_action(action: str, argv: list[str]) -> bool:
+    """Only actual actions enroll the extra checks, never primary values or reader arguments."""
+    return action == "-delete" or (
+        action in _FIND_EXEC_ACTIONS and bool(argv) and Path(argv[0]).name not in _READ_ONLY_CMDS - {"cd"}
+    )
+
+
 def _find_start_views(rest: list[str]) -> Iterator[tuple[list[str], list[str]]]:
     """Preserve W24's original operands and expression, including its implicit dot.
 
@@ -880,7 +887,8 @@ def _find_start_views(rest: list[str]) -> Iterator[tuple[list[str], list[str]]]:
     # The old implicit-dot and expression readings remain authoritative. A
     # second view adds just the previously invisible operands with their filter.
     extra = walk.starts[len(starts):] if walk.starts[:len(starts)] == starts else walk.starts
-    if extra:
+    legacy_punctuation = k < len(rest) and rest[k] in ("-", ",", ")")
+    if extra and (legacy_punctuation or any(_find_writing_action(*item) for item in walk.actions())):
         yield extra, walk.expression
 
 
@@ -2898,8 +2906,6 @@ def _find_action_denial(
     action: str, argv: list[str], prospective: set[str], check_write: WriteCheck, depth: int, work: _Budget,
 ) -> str | None:
     """Check an action once as argv. Its operands are independent of traversal name filters."""
-    if not argv or Path(argv[0]).name in _READ_ONLY_CMDS - {"cd"}:
-        return None
     program = shell.from_argv(argv)
     if charge := _charge_wrapper_line(work, program, "find actions"):
         return charge
@@ -3232,15 +3238,15 @@ def _walk_program(
         find_actions = []
         if enrolled and cmd == "find" and _find_is_destructive(rest):
             walk = find_args.traversal(rest)
-            find_actions = list(walk.actions())
-            actions = {action for action, _ in find_actions}
-            if "-files0-from" in actions:
+            actions = list(walk.actions())
+            find_actions = [item for item in actions if _find_writing_action(*item)]
+            if find_actions and any(name == "-files0-from" for name, _ in actions):
                 return _with_next(
                     "Blocked destructive find -files0-from: its roots come from a file or stdin "
                     "and may change after this check",
                     "pass literal starting paths to find.",
                 )
-            if walk.logical or "-follow" in actions:
+            if find_actions and (walk.logical or any(name == "-follow" for name, _ in actions)):
                 return _with_next(
                     "Blocked destructive find following symlinks: the starting paths do not "
                     "bound the files reached through links",
