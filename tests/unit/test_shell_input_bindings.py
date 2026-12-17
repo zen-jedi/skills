@@ -165,3 +165,20 @@ def test_only_the_active_stdin_receives_argument_bindings(repo, source):
 def test_effective_stdin_and_changed_directory(repo, source):
     reason = check(repo, source)
     assert reason and "migrations" in reason, reason
+
+
+def test_find_and_nested_scripts_share_the_index(repo, monkeypatch):
+    original = policy.run_git
+    calls = []
+
+    def record(root, args, *pos, **kwargs):
+        if "ls-files" in args and "-z" in args:
+            calls.append(tuple(args))
+        return original(root, args, *pos, **kwargs)
+
+    monkeypatch.setattr(policy, "run_git", record)
+    line = """find src -name '*.pyc' -delete; bash -c 'cd src && touch "$1"' x log"""
+    assert check(repo, line) is None
+    assert len(calls) == 1, calls
+    assert check(repo, "find migrations -delete")
+    assert len(calls) == 2, calls
