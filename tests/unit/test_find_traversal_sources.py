@@ -98,3 +98,20 @@ def test_bsd_start_obeys_locked_test_without_policy(repo):
     scope = {**SCOPE, "allowed_paths": ["**"], "locked_test_paths": ["src/app"]}
     reason = check(repo, "cd docs && find -f ../src -delete", scope, None)
     assert reason and "locked test" in reason and "src/app" in reason, reason
+
+
+@pytest.mark.parametrize("source", [
+    "cd docs && find -files0-from list -name -delete -print",
+    "cd docs && find -files0-from list -exec echo -delete {} +",
+    "find -L src -name -delete -print",
+    "find -L src -exec echo -delete {} +",
+    "cd docs && find -x ../migrations -name -delete -print",
+    "cd docs && find -f ../migrations -exec printf -delete {} +",
+])
+def test_action_spelling_inside_a_value_does_not_enroll_extra_roots(repo, source):
+    assert check(repo, source) is None
+
+
+def test_double_dash_in_scope_covers_the_explicit_start(repo):
+    reason = check(repo, "cd docs && find -- ../src -delete", SCOPE)
+    assert reason and "src/app" in reason and "outside allowed_paths" in reason, reason
