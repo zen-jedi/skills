@@ -333,7 +333,6 @@ def test_review_round_one_controls_policy_only(tmp_path: Path) -> None:
     a `-exec rm` on a cache directory name."""
     for i, command in enumerate((
         "find . -path ./node_modules -prune -o -name '*.log' -delete",
-        "find . \\( -name '*.pyc' -o -name '*.pyo' \\) -delete",
         "find . -name '*.pyc' -not -path './.venv/*' -delete",
         "find . -type d -name __pycache__ -exec rm -rf {} +",
         "find . -name '*.pyc' -exec rm {} \\;",
@@ -341,4 +340,46 @@ def test_review_round_one_controls_policy_only(tmp_path: Path) -> None:
         "find . -type d -empty -delete",
     )):
         decision, reason = _bash(_repo(tmp_path / f"c1-{i}"), command, scoped=False)
+        assert decision == "allow", (command, reason)
+
+
+def test_last_round_name_rule_fails_closed(tmp_path: Path) -> None:
+    """Last round (confirmation review): the name rule is one pass over a known-arity table and
+    fails closed. A parenthesis or `-exec` read as an argument value no longer hides a top-level
+    `-o` (1, 2); `-fprintf` takes two words (3); `-type d` inside a group or negated no longer
+    clears (4); a name filter may select the repository itself from a start point above it (5);
+    `-D <list>` before `--` (6). The accepted cost: a parenthesised name group now denies when a
+    protected file lies below the start point."""
+    repo_name = "repo"
+    for i, command in enumerate((
+        "find . -name '(' -o -printf ')' -delete",
+        "find . -name '*.pyc' -printf -exec -o -delete -printf +",
+        "find . -fprintf /dev/null -name -true -delete",
+        "find . \\( -type d -o -type f \\) -delete",
+        "find . ! \\( -type d \\) -delete",
+        f"find .. -name {repo_name} -exec rm -rf {{}} +",
+        "cd docs && find -D stat -- ../migrations -delete",
+        "find . -newermt -name '*.pyc' -delete",
+        "find . -frobnicate -name '*.pyc' -delete",
+        "find . \\( -name '*.pyc' -o -name '*.pyo' \\) -delete",
+    )):
+        repo = _repo(tmp_path / f"lr{i}")
+        assert repo.name == repo_name
+        decision, reason = _bash(repo, command, scoped=False)
+        assert decision == "deny", (command, reason)
+        assert _deny_reason_ok(reason) or "repository" in reason, (command, reason)
+
+
+def test_last_round_controls_policy_only(tmp_path: Path) -> None:
+    """Last round: the parent session's controls stay allowed in policy-only mode."""
+    for i, command in enumerate((
+        "find src -name '*.pyc' -delete",
+        "find . -name node_modules -prune -o -print",
+        "find src -type f -exec grep -l x {} +",
+        "find . -path ./node_modules -prune -o -name '*.log' -delete",
+        "find . -type d -empty -delete",
+        "find .. -name '*.pyc' -delete",
+        "find . -newermt 2020-01-01 -name '*.log' -delete",
+    )):
+        decision, reason = _bash(_repo(tmp_path / f"lc{i}"), command, scoped=False)
         assert decision == "allow", (command, reason)
