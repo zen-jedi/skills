@@ -3134,7 +3134,7 @@ def _walk_program(
                 charge = _budget_charge(_work_budget, "destructive find traversals")
                 if charge is not None:
                     return charge
-                w24_protected = _w24_protected_files(root, policy, _work_budget)
+                w24_protected = _work_budget.protected(root, policy)
                 if w24_protected:
                     find_denial = _w24_find_start_point_denial(
                         root, seg_cwd, w24_find_rest, w24_protected, cwd_uncertain=cwd_uncertain
@@ -3233,22 +3233,6 @@ _W24_ARG_PRIMARIES = frozenset({
     "-inum", "-samefile", "-maxdepth", "-mindepth", "-fstype", "-printf", "-fprint", "-fprint0",
     "-fls", "-regextype", "-context",
 })
-
-
-_W24_PROTECTED: dict[int, tuple[list[int], list[str]]] = {}
-
-
-def _w24_protected_files(root: Path, policy: dict[str, Any], work_budget: list[int]) -> list[str]:
-    """`protected_tracked_files` once per hook call (keyed on the call's shared work budget), not
-    once per nested `_check_run_command`."""
-    entry = _W24_PROTECTED.get(id(work_budget))
-    if entry is not None and entry[0] is work_budget:
-        return entry[1]
-    if len(_W24_PROTECTED) > 32:
-        _W24_PROTECTED.clear()
-    protected = protected_tracked_files(root, policy)
-    _W24_PROTECTED[id(work_budget)] = (work_budget, protected)
-    return protected
 
 
 _W24_ZERO_ARG = frozenset({
