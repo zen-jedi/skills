@@ -661,6 +661,46 @@ def _glob_expand_words(operand: str, seg_cwd: Path) -> list[str] | None:
     return expanded
 
 
+_POSIX_CLASS = re.compile(r"\[[!^]?\]?[^][/]*\[:[a-zA-Z]+:\]")
+
+
+def _write_candidates(target: str, cwd: Path, enrolled: bool) -> list[str] | None:
+    """Keep the historical glob view, then check the shell's view under the same match cap.
+
+    An unmatched pattern is passed literally even if the OTHER view matched.
+    A quoted component can coexist with an active wildcard in the same word.
+    """
+    if not any(c in target for c in "*?["):
+        return [target]
+    patterns = [str(cwd / target)]
+    literal = False
+    if enrolled:
+        token = target.token if isinstance(target, shell.Word) else None
+        pattern = str(target)
+        if token is None or token.value != target:
+            # Sliced operands (dd of=...), projected words and pre-separated
+            # argv no longer have an exact quote map. Include the name itself.
+            literal = True
+        elif token.quoted:
+            pattern = "".join(glob.escape(p.value) if p.quoted else p.value for p in token.parts)
+        if _POSIX_CLASS.search(pattern):
+            raise shell.ShellSyntaxError("unsupported POSIX character class in write pattern")
+        # The cwd is resolved data, even if it contains brackets.
+        patterns.append(str(Path(glob.escape(str(cwd))) / pattern.replace("[^", "[!")))
+
+    candidates: dict[str, None] = {}
+    matches: set[str] = set()
+    for pattern in dict.fromkeys(patterns):
+        paths = sorted(islice(glob.iglob(pattern, recursive=True), _MAX_GLOB_EXPANSION + 1))
+        matches.update(paths)
+        if len(paths) > _MAX_GLOB_EXPANSION or len(matches) > _MAX_GLOB_EXPANSION:
+            return None
+        candidates.update(dict.fromkeys(paths or [target]))
+    if literal:
+        candidates[target] = None
+    return list(candidates)
+
+
 def _brace_expand(word: str, limit: int = 64) -> list[str]:
     """Shell brace expansion of `{a,b}` lists (nested too; quoting ignored, so it may over-expand).
     Ranges use the additional _range_projection after the literal check. Past `limit` words
@@ -1644,7 +1684,7 @@ def _find_start_point_write_denial(
             )
         # Bash supports POSIX classes anywhere in a bracket expression, including
         # [x[:alpha:]]. Python glob cannot enumerate those targets reliably.
-        if re.search(r"\[[!^]?\]?[^][/]*\[:[a-zA-Z]+:\]", operand):
+        if _POSIX_CLASS.search(operand):
             return _with_next(
                 f"Blocked destructive `find` on '{operand}': the guard cannot expand POSIX character classes",
                 "use literal start points below the repository root.",
@@ -3067,49 +3107,28 @@ def _walk_program(
 
         for raw_target, content_write in write_targets:
             for target in _brace_expand(raw_target):
-                has_glob = any(ch in target for ch in ("*", "?", "["))
-                if has_glob:
-                    pat_path = Path(target) if Path(target).is_absolute() else (seg_cwd / target)
-                    matches = sorted(islice(glob.iglob(str(pat_path), recursive=True), _MAX_GLOB_EXPANSION + 1))
-                    if len(matches) > _MAX_GLOB_EXPANSION:
-                        return _with_next(
-                            f"Blocked oversized write pattern '{target}': the guard cannot see all its targets",
-                            "run it on fewer, literal paths below the repository root.",
-                        )
-                    if matches:
-                        for match_path in matches:
-                            denial = check_write(
-                                root,
-                                seg_cwd,
-                                scope,
-                                match_path,
-                                prospective_nontest,
-                                allow_outside_tmp=True,
-                                policy=policy,
-                                content_write=content_write,
-                            )
-                            if denial is not None:
-                                return denial
-                            rel, _err = _resolve_hook_target_rel(root, seg_cwd, match_path)
-                            if rel is not None and not is_test_path(rel):
-                                prospective_nontest.add(rel)
-                        continue
-
-                denial = check_write(
-                    root,
-                    seg_cwd,
-                    scope,
-                    target,
-                    prospective_nontest,
-                    allow_outside_tmp=True,
-                    policy=policy,
-                    content_write=content_write,
-                )
-                if denial is not None:
-                    return denial
-                rel, _err = _resolve_hook_target_rel(root, seg_cwd, target)
-                if rel is not None and not is_test_path(rel):
-                    prospective_nontest.add(rel)
+                candidates = _write_candidates(target, seg_cwd, enrolled)
+                if candidates is None:
+                    return _with_next(
+                        f"Blocked oversized write pattern '{target}': the guard cannot see all its targets",
+                        "run it on fewer, literal paths below the repository root.",
+                    )
+                for candidate in candidates:
+                    denial = check_write(
+                        root,
+                        seg_cwd,
+                        scope,
+                        candidate,
+                        prospective_nontest,
+                        allow_outside_tmp=True,
+                        policy=policy,
+                        content_write=content_write,
+                    )
+                    if denial is not None:
+                        return denial
+                    rel, _err = _resolve_hook_target_rel(root, seg_cwd, candidate)
+                    if rel is not None and not is_test_path(rel):
+                        prospective_nontest.add(rel)
 
         if scope is not None and scope.get("lane") == "stop_for_human" and cmd in _ARCHIVE_EXTRACTORS:
             if _work_budget.word_denial is None and not _archive_lists_only(cmd, rest):
