@@ -488,6 +488,7 @@ class Redirect:
     operator: str
     target: Word
     body: Word | None = None
+    fd: str = ""
 
     @property
     def writes(self) -> bool:
@@ -557,7 +558,7 @@ def _commands(tokens: tuple[Token, ...]) -> Iterator[Command]:
                 body = Word(doc.value, doc)
             else:
                 expansions(target)
-            redirects.append(Redirect(op, Word(target.value, target), body))
+            redirects.append(Redirect(op, Word(target.value, target), body, t.value.removesuffix(op)))
             continue
         if t.role == "header" or t.kind == "WORD":
             expansions(t)
@@ -607,10 +608,11 @@ def eval_source(argv: Sequence[str]) -> Word:
     return source
 
 
-def from_argv(words: Sequence[str]) -> Program:
+def from_argv(words: Sequence[str], *, stdin: Redirect | None = None) -> Program:
     """Already separated arguments have no shell operators, including a literal '>'."""
     argv = tuple(w if isinstance(w, Word) else Word(w) for w in words)
-    return Program("", (), (Command(argv),) if argv else (), sum(map(len, argv)) + max(0, len(argv) - 1))
+    commands = (Command(argv, (stdin,) if stdin is not None else ()),) if argv else ()
+    return Program("", (), commands, sum(map(len, argv)) + max(0, len(argv) - 1))
 
 
 def segments(line: str, *, amp: bool = True) -> Iterator[tuple[str, bool]]:

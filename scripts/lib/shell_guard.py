@@ -29,6 +29,7 @@ from .positional_params import (
     positional_find_exec_denial,
     positional_script_denial,
     positional_xargs_denial,
+    shell_arguments,
 )
 from .triage import _glob_to_regex, _matches_glob, _normalize_rel, tamper_next_step
 from .wrapper_writes import _charge_line as _charge_wrapper_line
@@ -2262,6 +2263,7 @@ def _wrapper_chdir_denial(
     check_write: WriteCheck,
     _depth: int,
     work_budget: list[int],
+    stdin: shell.Redirect | None,
 ) -> str | None:
     """Deny-only addition for wrappers that change directory (`env -C`/`--chdir`, `sudo -D`/
     `--chdir`) or re-split a string (`env -S`): the inner command is checked AGAIN from the changed
@@ -2317,7 +2319,7 @@ def _wrapper_chdir_denial(
         except ValueError:
             return _with_next("Blocked an incomplete env -S value", _NEXT_EDIT_TOOLS)
         prefix = ["env", *(["-C", chdir] if chdir is not None else [])]
-        line = shell.from_argv([*prefix, *expanded, *tail])
+        line = shell.from_argv([*prefix, *expanded, *tail], stdin=stdin)
         charge = _charge_wrapper_line(work_budget, line, "env -S argument recheck")
         if charge is not None:
             return charge
@@ -2335,7 +2337,7 @@ def _wrapper_chdir_denial(
         )
     # the inner command: everything after the wrapper's options (main's unwrap already checked it
     # from the outer cwd; here it is checked from each candidate directory)
-    inner_line = _wrapper_inner_line(tokens)
+    inner_line = _wrapper_inner_line(tokens, stdin)
     if inner_line is None:
         return None
     for inner_cwd in chdir_cwds:
@@ -2351,7 +2353,7 @@ def _wrapper_chdir_denial(
     return None
 
 
-def _wrapper_inner_line(tokens: list[str]) -> shell.Program | None:
+def _wrapper_inner_line(tokens: list[str], stdin: shell.Redirect | None) -> shell.Program | None:
     """Project an `env`/`sudo` subcommand while preserving each argv slot. Read the words after
     the wrapper's options and their values, read by `_read_wrapper_options` the same way the tool
     itself reads them (GNU getopt), but never guessing at unknown options — an unreadable cluster
@@ -2366,7 +2368,7 @@ def _wrapper_inner_line(tokens: list[str]) -> shell.Program | None:
     _chdir, split_words, _argv0, inner_idx = read
     if split_words is not None:
         return None  # the split string is handled by the -S branch
-    return shell.from_argv(tokens[1:][inner_idx:]) or None
+    return shell.from_argv(tokens[1:][inner_idx:], stdin=stdin) or None
 
 
 # debt-w14: main's own env/sudo option reading (81abba6), kept verbatim apart from the renamed
@@ -2622,22 +2624,26 @@ def _unknown_operand(target: str) -> bool:
     return any(ch in target for ch in "$`~")
 
 
-def _reads_shell_stdin(tokens: list[str]) -> bool:
-    """Input remains attached through argv wrappers. A -c script owns its own input."""
+def _shell_stdin_arguments(tokens: list[str]) -> list[str] | None:
+    """None for a data reader, otherwise the positional inputs of an stdin script."""
     for _ in range(5):
         if not tokens:
-            return False
+            return None
         name = Path(tokens[0]).name
         if name == "busybox" and len(tokens) > 1:
             tokens = tokens[1:]
             continue
         inner, script = _unwrap_command(tokens)
         if name in _SHELL_NAMES or name == "fish":
-            return script is None
+            if name in _SHELL_NAMES:
+                command, words = shell_arguments(tokens[1:], read_stdin=True)
+                if words is not None and command is None:
+                    return words
+            return [] if script is None else None
         if name == "env":
             options = _read_wrapper_options(tokens)
             if options and options[1]:
-                return True  # an env split string can introduce a shell
+                return []  # the env split-string recheck binds the actual arguments
         tokens = inner or []
     raise shell.ShellSyntaxError("unbounded input wrapper")
 
@@ -2941,8 +2947,11 @@ def _walk_program(
 
         children = list(seg.substitutions)
         piped_input = index > 0 and parsed.commands[index - 1].separator in {"|", "|&"}
-        if (seg.redirects or piped_input) and _reads_shell_stdin(tokens):
-            if piped_input and not any(r.operator in {"<<<", "<<", "<<-"} for r in seg.redirects):
+        stdin = next((r for r in reversed(seg.redirects) if r.operator.startswith("<") and not r.fd.strip("0")), None)
+        inputs = _shell_stdin_arguments(tokens) if seg.redirects or piped_input else None
+        binding = None
+        if inputs is not None:
+            if piped_input and (stdin is None or stdin.operator not in {"<<<", "<<", "<<-"}):
                 raise shell.ShellSyntaxError("unbounded shell input from a pipeline")
             for redir in seg.redirects:
                 if redir.body is not None:
@@ -2955,6 +2964,10 @@ def _walk_program(
                     if redir.target.dynamic:
                         raise shell.ShellSyntaxError("dynamic shell input")
                     children.append(redir.target)
+            # Only the last redirect of fd 0 supplies positional script source.
+            # Earlier bodies still receive U25's original structural checks.
+            if inputs and stdin and stdin.operator in {"<<<", "<<", "<<-"}:
+                binding = (stdin.body if stdin.body is not None else stdin.target, inputs)
         for child in children:
             denial = _recurse_script(root, cur_cwd, scope, policy, child, existing_nontest, check_write,
                                      _depth, _work_budget)
@@ -2982,7 +2995,8 @@ def _walk_program(
         if new_denial is not None:
             return new_denial
         new_denial = _wrapper_chdir_denial(
-            root, cur_cwd, scope, policy, tokens, existing_nontest, check_write, _depth, _work_budget
+            root, cur_cwd, scope, policy, tokens, existing_nontest, check_write, _depth, _work_budget,
+            stdin if enrolled and stdin and stdin.operator in {"<<<", "<<", "<<-"} else None,
         )
         if new_denial is not None:
             return new_denial
@@ -3027,6 +3041,13 @@ def _walk_program(
                 for fn in (positional_script_denial, positional_xargs_denial, positional_find_exec_denial):
                     denial = fn(root, here, scope, policy, tokens, existing_nontest, check_write,
                                 _work_budget, protected_files, cwd_uncertain)
+                    if denial is not None:
+                        return denial
+                if binding is not None:
+                    denial = positional_script_denial(
+                        root, here, scope, policy, tokens, existing_nontest, check_write,
+                        _work_budget, protected_files, cwd_uncertain, stdin=binding,
+                    )
                     if denial is not None:
                         return denial
                 for target, content in write_targets:
