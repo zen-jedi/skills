@@ -1,6 +1,13 @@
 # Phase 13 shell words — the shell guard also reads a command line as bash does
 
-Status: **frozen** (2026-12-14). One debt unit, `P13.U12`, that closes
+**Draft, revised by owner decision on 2026-12-17.** The frozen P13.U25 contract
+in `docs/specs/phase-13-shell-tokenizer.md` supersedes the historical construction
+below wherever it prescribes a second reader, byte-identical definitions or an
+append-only change. Retain the behavioral cases and no-loosening rule. The two
+source-hash checks in this draft describe the old baseline only. Re-measure the
+behavioral cases and update the freeze procedure before proposing U12 for freeze.
+
+Historical proposal (2026-12-14). One debt unit, `P13.U12`, that closes
 `docs/FOLLOWUPS.md` lines 39, 40, 54 and 55 (line numbers as of `52fece5`). It is
 numbered in Phase 13 because the Stop hook and CI run only `P<n>.U<k>` units; it is
 not F11 work. `P13.U11` stays reserved for the drafted unit that waits for a live
