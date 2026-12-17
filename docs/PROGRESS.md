@@ -136,3 +136,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 - [x] P13.U8 Local `guard` checks locked-test coverage per test, not per file (FOLLOWUPS 245)
 - [x] P13.U9 A file path triage writes into `allowed_paths` admits that file only (FOLLOWUPS 252)
 - [x] P13.U10 A planted `pyvenv.cfg` no longer hides a path from `verify`'s tree walks (FOLLOWUPS 123)
+
+## Phase 13 shell tokenizer (docs/specs/phase-13-shell-tokenizer.md)
+
+- [ ] P13.U25 Shared shell token stream and compound write checks (W18–W23)

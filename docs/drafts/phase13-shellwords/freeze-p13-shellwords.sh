@@ -61,6 +61,7 @@ check_blob() {
 }
 
 # --- 0. Preflight ---------------------------------------------------------------------------------
+[ ! -f docs/specs/phase-13-shell-tokenizer.md ] || die "U25 supersedes the U12 source pins. Rebase this draft's behavioral checks before freezing it."
 [ "$GATE_SUITE" = "1" ] || [ "$REHEARSAL" = "1" ] || die "LCB_GATE_SUITE=0 is allowed only with LCB_REHEARSAL=1"
 [ -x "$PY" ] || die "interpreter $PY not found (set LCB_PY or create .venv)"
 "$PY" -c 'import sys; assert sys.version_info >= (3, 11)' || die "$PY is older than 3.11"

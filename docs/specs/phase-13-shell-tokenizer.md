@@ -1,9 +1,9 @@
 # Phase 13 — One shell token stream for the pretool guard
 
-**Draft for owner review.** P13.U25 is staged in `docs/drafts/phase13-u25/`. It grants no
-new permissions and changes no running hook. The candidate acceptance file is
-`acceptance/test_u25_shell_tokenizer.py` beside this document. Only the owner can freeze it
-into `tests/acceptance/phase13/` and this specification into `docs/specs/`.
+**Frozen 2026-12-17.** Both decisions in section 4 were approved by the owner.
+The acceptance file is `tests/acceptance/phase13/test_u25_shell_tokenizer.py`.
+The pre-implementation commit is separate from the implementation and keeps
+P13.U25 unchecked until the acceptance and regression gates pass.
 
 ### P13.U25 — Shared lexical boundaries and compound write checks
 
@@ -120,7 +120,7 @@ without treating its first input as a Bash script name. An unresolvable write in
 forms must deny. Never interpolate a supplied value into script syntax. Keep W18–W22
 denials even when an inner command is in a different shell dialect.
 
-**Proposed cost.** In a guarded loop or function, refuse a dynamic write operand even
+**Approved cost.** In a guarded loop or function, refuse a dynamic write operand even
 if the visible iteration list contains only an in-scope name. That list does not prove
 the value at the write. A static in-scope target still uses the ordinary write check.
 Do not refuse all loops, functions, redirects or shell scripts. A missing terminator
@@ -152,15 +152,14 @@ No Cartesian replay of all source text for all possible directories.
   Preserve that decision separately from the grammatical interpretation. Removing
   an old false block would need its own adjudication outside this unit. Keep historical
   refusal messages and precedence where pinned, including the P12.U5 git option checks.
-- Proposed ordering for the owner: reconcile the **unfrozen** U12 byte pins and
-  additive-only requirement before freezing U25. Preserve U12's behavioral cases,
-  including redirects, brace ranges, `time -o` and stop-lane archives. Recheck their
-  baseline and keep their independent scope. This draft neither retires U12 nor
-  claims those features are delivered. It does not amend P1.U1, any frozen test,
-  `SKILL.md` or a host protocol.
-- The second approval is the conservative refusal policy for unresolved writes in
-  section 3. Once approved, the owner can freeze the reconciled contract and its
-  acceptance file. A green documentation PR does not authorize runtime changes.
+- U25 supersedes the byte pins and additive-only construction of the unfrozen U12
+  draft. Preserve U12's behavioral cases, including redirects, brace ranges,
+  `time -o` and stop-lane archives. Recheck their baseline separately before any
+  U12 freeze. U25 does not claim those features are delivered. No existing frozen
+  test, P1.U1 requirement, skill instruction or host protocol is superseded.
+- The owner approved conservative refusal of unresolved writes in compound bodies
+  as specified in section 3. Read-only bodies and provable static targets keep the
+  stated controls.
 
 #### 5. Acceptance and measured baseline
 
@@ -176,7 +175,7 @@ the correct event and an explicit decision. A refusal must carry the matching re
 a policy with a `stop_for_human` scope, and neither policy nor scope. The two base
 modes cover every command. Twelve cases also run in the other three modes.
 
-| Test group | Items | Already meet the draft | Still need a denial or the scanner |
+| Test group | Items | Already meet the contract | Still need a denial or the scanner |
 | --- | ---: | ---: | ---: |
 | `test_w18` | 12 | 7 | 5 |
 | `test_w19` | 46 | 11 | 35 |
@@ -199,10 +198,10 @@ Reproduce from the checkout root on each supported CI interpreter with the proje
 test dependencies installed:
 
 ```sh
-python -m pytest -q -p no:cacheprovider docs/drafts/phase13-u25/acceptance/test_u25_shell_tokenizer.py
+python -m pytest -q -p no:cacheprovider tests/acceptance/phase13/test_u25_shell_tokenizer.py
 ```
 
-On the baseline, 60 hook decisions are allows where this draft requires denial.
+On the baseline, 60 hook decisions are allows where this contract requires denial.
 The other three failures must be explicit missing-scanner assertions. Collection
 errors, skipped tests, exceptions, timeouts and malformed results are never evidence.
 No expected-failure markers. After implementation require all 179 green on Python
