@@ -2761,6 +2761,13 @@ class _Budget(list[int]):
     uncertain = False
     possible: frozenset[Path] = frozenset()
     word_denial: str | None = None
+    _protected: list[str] | None = None
+
+    def protected(self, root: Path, policy: dict[str, Any]) -> list[str]:
+        """One index snapshot for this invocation and its nested shell walks only."""
+        if self._protected is None:
+            self._protected = protected_tracked_files(root, policy)
+        return self._protected
 
 
 def _redirect_denial(parsed: shell.Program, standalone_c: bool) -> str | None:
@@ -3001,7 +3008,7 @@ def _walk_program(
             cwd.include(cur_cwd, _work_budget)
         if enrolled:
             if cwd_uncertain and policy is not None and protected_files is None:
-                protected_files = protected_tracked_files(root, policy)
+                protected_files = _work_budget.protected(root, policy)
             check_cwds = {cur_cwd, *alternatives}
             if cwd_uncertain:
                 check_cwds.add(base_cwd)
@@ -3154,7 +3161,7 @@ def _walk_program(
                 )
             if cwd_uncertain and write_targets:
                 if protected_files is None:
-                    protected_files = protected_tracked_files(root, policy)
+                    protected_files = _work_budget.protected(root, policy)
                 for target, _content_write in write_targets:
                     if not Path(target.strip("\"'")).is_absolute() and relative_target_may_hit(target, protected_files):
                         return _with_next(

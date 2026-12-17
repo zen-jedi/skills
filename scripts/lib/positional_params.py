@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from . import shell_tokens as shell
 
 if TYPE_CHECKING:  # shell_guard imports this module; its types are needed only for annotations
-    from .shell_guard import WriteCheck
+    from .shell_guard import WriteCheck, _Budget
 
 # GNU xargs/parallel long options that take a value and main's `_XARGS_VALUE_OPTS` lacks; used
 # only as an ADDITIONAL reading of where the command word starts (extra readings only add checks).
@@ -128,7 +128,7 @@ def _check_word(
     word: str,
     existing_nontest: set[str],
     check_write: WriteCheck,
-    work_budget: list[int],
+    work_budget: _Budget,
     protected_files: list[str] | None,
     cwd_uncertain: bool,
 ) -> str | None:
@@ -146,7 +146,7 @@ def _check_word(
     charge = _budget_charge(work_budget, "positional arguments of a -c script")
     if charge is not None:
         return charge
-    expanded = _glob_expand_words(word, seg_cwd)
+    expanded = _glob_expand_words(word, seg_cwd, write_work=work_budget)
     if expanded is None:
         return _pos_reason(
             f"Blocked '{word}', a positional argument of a `-c` script: the guard cannot see all "
@@ -187,7 +187,7 @@ def positional_script_denial(
     tokens: list[str],
     existing_nontest: set[str],
     check_write: WriteCheck,
-    work_budget: list[int],
+    work_budget: _Budget,
     protected_files: list[str] | None,
     cwd_uncertain: bool,
 ) -> str | None:
@@ -216,9 +216,7 @@ def positional_script_denial(
     uncertain = cwd_uncertain or _script_changes_dir(script)
     prot = protected_files
     if uncertain and prot is None and policy is not None:
-        from .policy import protected_tracked_files
-
-        prot = protected_tracked_files(root, policy)
+        prot = work_budget.protected(root, policy)
     # Repeated operands of this one invocation share the same base and
     # policy. Bound expansion work by distinct paths (W18's 12,000 operands).
     for word in dict.fromkeys(words):
@@ -270,7 +268,7 @@ def positional_xargs_denial(
     tokens: list[str],
     existing_nontest: set[str],
     check_write: WriteCheck,
-    work_budget: list[int],
+    work_budget: _Budget,
     protected_files: list[str] | None,
     cwd_uncertain: bool,
 ) -> str | None:
@@ -330,7 +328,7 @@ def positional_find_exec_denial(
     tokens: list[str],
     existing_nontest: set[str],
     check_write: WriteCheck,
-    work_budget: list[int],
+    work_budget: _Budget,
     protected_files: list[str] | None,
     cwd_uncertain: bool,
 ) -> str | None:
