@@ -13,7 +13,7 @@ import glob
 import os
 import re
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -29,6 +29,7 @@ from .positional_params import (
     quote_aware_segments,
 )
 from .triage import _glob_to_regex, _matches_glob, _normalize_rel, tamper_next_step
+from .wrapper_writes import _charge_line as _charge_wrapper_line
 from .wrapper_writes import busybox_applet_denial, init_recheck_allowance, time_output_denial
 
 # `check_write(root, cwd, scope, raw_target, existing_nontest, *, allow_outside_tmp, policy,
@@ -1516,7 +1517,25 @@ def _find_start_point_write_denial(
                 "expansion, so the guard cannot see which files it deletes",
                 "run it on literal paths below the repository root.",
             )
+        # Bash supports POSIX classes anywhere in a bracket expression, including
+        # [x[:alpha:]]. Python glob cannot enumerate those targets reliably.
+        if re.search(r"\[[!^]?\]?[^][/]*\[:[a-zA-Z]+:\]", operand):
+            return _with_next(
+                f"Blocked destructive `find` on '{operand}': the guard cannot expand POSIX character classes",
+                "use literal start points below the repository root.",
+            )
         expanded = _glob_expand_words(operand, seg_cwd)
+        if expanded is not None and "[^" in operand:
+            # Bash reads [^s] as [!s]. Keep all Python matches and literal
+            # candidates as well. Multiple classes need one extra expansion.
+            shell = _glob_expand_words(operand.replace("[^", "[!"), seg_cwd)
+            if shell is None:
+                expanded = None
+            else:
+                seen = set(expanded)
+                expanded.extend(word for word in dict.fromkeys(shell) if word not in seen)
+                if len(expanded) > _MAX_GLOB_EXPANSION:
+                    expanded = None
         if expanded is None:
             return _with_next(
                 f"Blocked oversized `find` operand '{operand}': the guard cannot see all its targets",
@@ -1755,6 +1774,42 @@ def _budget_charge(work_budget: list[int], what: str) -> str | None:
     return None
 
 
+def _additional_shell_scripts(name: str, args: list[str]) -> Iterator[str]:
+    """Recover option scripts obscured by fish initialization or a separate mksh tty.
+
+    Stop before a script file or --. Each yielded script is checked separately
+    with the caller's existing recursion and shared work limit.
+    """
+    words = iter(args)
+    if name == "fish":
+        for arg in words:
+            if arg in ("--", "-") or not arg.startswith("-"):
+                break
+            if arg in ("-C", "--init-command", "-c", "--command"):
+                yield next(words, "")
+            elif arg.startswith(("--init-command=", "--command=")):
+                yield arg.partition("=")[2]
+            elif arg.startswith(("-C", "-c")):
+                yield arg[2:]
+            elif arg in ("-d", "--debug", "-o", "--debug-output", "-p", "--profile", "--profile-startup",
+                         "-f", "--features"):
+                next(words, None)
+    elif name == "mksh":
+        tty = False
+        for arg in words:
+            if arg in ("--", "-", "+") or not arg.startswith(("-", "+")):
+                break
+            if arg == "-T":
+                next(words, None)
+                tty = True
+            elif arg in ("-o", "+o"):
+                next(words, None)
+            elif arg.startswith("-") and "c" in arg[1:]:
+                if tty:
+                    yield next(words, "")
+                break
+
+
 def _shell_option_denial(
     root: Path,
     cur_cwd: Path,
@@ -1782,6 +1837,19 @@ def _shell_option_denial(
         return None
     name = Path(tokens[0]).name
     rest = tokens[1:]
+    if (name == "fish" or (name == "mksh" and "-T" in rest)) and (scope is not None or policy is not None):
+        # The main wrapper pass already checked this exact script from this cwd.
+        _, checked = _unwrap_command(tokens)
+        for extra in _additional_shell_scripts(name, rest):
+            if not extra or extra == checked:
+                continue
+            if _depth >= 4:
+                return _with_next("Blocked deeply nested wrapper commands", "run the inner command directly.")
+            denial = _recurse_script(
+                root, cur_cwd, scope, policy, extra, existing_nontest, check_write, _depth, work_budget,
+            )
+            if denial is not None:
+                return denial
     if name == "busybox":
         while rest and rest[0] == "busybox":
             rest = rest[1:]
@@ -2043,9 +2111,34 @@ def _wrapper_chdir_denial(
             return inner_denial
         # the split words can themselves carry a chdir (`env -S '-C .git rm ...'`), and a chdir
         # given before `-S` applies to the split command (`env -C migrations -S'rm 001.sql'`)
-        return _wrapper_chdir_denial(
-            root, cur_cwd, scope, policy, ["env", *(["-C", chdir] if chdir is not None else []), *split_argv],
+        prefix = ["env", *(["-C", chdir] if chdir is not None else [])]
+        nested_denial = _wrapper_chdir_denial(
+            root, cur_cwd, scope, policy, [*prefix, *split_argv],
             existing_nontest, check_write, _depth + 1, work_budget,
+        )
+        if nested_denial is not None:
+            return nested_denial
+        # env splits only the option's value. Preserve a quoted word inside
+        # it and each subsequent argv element, including whitespace and empty
+        # arguments. Keep both earlier checks for compatibility.
+        try:
+            argv = [*shlex.split(words[0]), *words[1:]]
+        except ValueError:
+            return _with_next(
+                "Blocked an incomplete env -S string: the guard cannot split the option value",
+                "spell the command directly, without env -S.",
+            )
+        if argv == split_argv and argv == inner_line.split():
+            return None
+        # Use the regular env path for assignments and chdir in either position.
+        # Charge the extra reading against the same text budget as time and busybox.
+        line = shlex.join([*prefix, *argv])
+        charge = _charge_wrapper_line(work_budget, line, "env -S argument recheck")
+        if charge is not None:
+            return charge
+        return _check_run_command(
+            root, cur_cwd, scope, line, existing_nontest, policy, check_write=check_write,
+            _depth=_depth + 1, _work_budget=work_budget,
         )
     assert chdir is not None
     chdir_cwds = _wrapper_chdir_cwds(cur_cwd, chdir)
