@@ -182,3 +182,19 @@ def test_find_and_nested_scripts_share_the_index(repo, monkeypatch):
     assert len(calls) == 1, calls
     assert check(repo, "find migrations -delete")
     assert len(calls) == 2, calls
+
+
+@pytest.mark.parametrize("source", [
+    """nice env -C migrations bash -s -- new.sql <<< 'touch "$1"'""",
+    """timeout 5 env -S 'sh -s --' migrations/001.sql <<< 'touch "$1"'""",
+    """bash -c 'touch "$@"' name 'src/[[:alpha:]]/001.sql' src/[[:alpha:]]/001.sql""",
+    """sh -s -- 'src/[[:alpha:]]/001.sql' src/[[:alpha:]]/001.sql <<< 'touch "$@"'""",
+])
+def test_nested_wrappers_and_distinct_quote_maps(repo, source):
+    reason = check(repo, source)
+    assert reason and ("migrations" in reason or "POSIX" in reason), reason
+
+
+def test_repeated_identically_quoted_inputs_do_not_spend_the_budget_twice(repo):
+    source = """bash -s -- 'src/[[:alpha:]]/001.sql' 'src/[[:alpha:]]/001.sql' <<< 'touch "$@"'"""
+    assert check(repo, source, budget=[2]) is None
