@@ -856,6 +856,37 @@ def _find_is_destructive(args: list[str]) -> bool:
     return False
 
 
+def _find_start_views(rest: list[str]) -> Iterator[tuple[list[str], list[str]]]:
+    """Preserve W24's original operands and expression, including its implicit dot.
+
+    Before an expression GNU find accepts a lone dash, comma or closing
+    parenthesis as a path. Check the additional start points with their own
+    expression so a real name filter still applies to them.
+    """
+    k = 0
+    while k < len(rest):
+        tok = rest[k]
+        if tok in ("-H", "-L", "-P") or (tok.startswith("-O") and tok[2:].isdigit()):
+            k += 1
+        elif tok == "-D":
+            k += 2
+        elif tok == "--":
+            k += 1
+            break
+        else:
+            break
+    starts: list[str] = []
+    while k < len(rest) and not rest[k].startswith("-") and rest[k] not in ("(", "!", ",", ")"):
+        starts.append(rest[k])
+        k += 1
+    yield starts, rest[k:]
+    if k < len(rest) and rest[k] in ("-", ",", ")"):
+        first = k
+        while k < len(rest) and rest[k] not in ("(", "!") and (rest[k] == "-" or not rest[k].startswith("-")):
+            k += 1
+        yield rest[first:k], rest[k:]
+
+
 def _find_start_points(args: list[str]) -> list[str]:
     starts: list[str] = []
     skip = False
@@ -871,7 +902,15 @@ def _find_start_points(args: list[str]) -> list[str]:
         if arg.startswith("-") or arg in ("(", "!", ")", "\\(", "\\)"):
             break
         starts.append(arg)
-    return starts or ["."]
+    # Keep the original scope/state reading as well as all GNU operands.
+    starts = starts or ["."]
+    seen = set(starts)
+    for group, _ in _find_start_views(args):
+        for operand in group:
+            if operand not in seen:
+                starts.append(operand)
+                seen.add(operand)
+    return starts
 
 
 _COPY_DEST_VALUE_OPTS = frozenset({"-t", "--target-directory"})
@@ -3290,29 +3329,6 @@ def _w24_arity(tok: str) -> int | None:
     return None
 
 
-def _w24_split_find(rest: list[str]) -> tuple[list[str], list[str]]:
-    """`(start points, expression)` of `find`'s argv after the command word: leading `-H`/`-L`/
-    `-P`/`-O<n>`/`-D <list>` options and an optional `--` are dropped, start points run up to the
-    first word that starts with `-` or is `(`/`!`/`,`."""
-    k = 0
-    while k < len(rest):
-        tok = rest[k]
-        if tok in ("-H", "-L", "-P") or (tok.startswith("-O") and tok[2:].isdigit()):
-            k += 1
-        elif tok == "-D":
-            k += 2
-        elif tok == "--":
-            k += 1
-            break
-        else:
-            break
-    starts: list[str] = []
-    while k < len(rest) and not rest[k].startswith("-") and rest[k] not in ("(", "!", ",", ")"):
-        starts.append(rest[k])
-        k += 1
-    return (starts or ["."]), rest[k:]
-
-
 def _w24_find_name_pairs(expr: list[str]) -> tuple[list[tuple[bool, str]] | None, bool]:
     """`(pairs, cleared)` for a destructive `find` expression. `pairs` are the `(case_insensitive,
     pattern)` name filters that restrict what it acts on, or None when the debt-w24 rule cannot
@@ -3399,7 +3415,16 @@ def _w24_find_start_point_denial(
     protected tracked files, with the wave's `-name`/`-iname` rule (`find . -name '*.pyc' -delete`
     stays allowed). `rest` is the argv after the `find` word; it decides against `protected`
     directly, because policy-only mode has no `allowed_paths` to enforce."""
-    starts, expr = _w24_split_find(rest)
+    for starts, expr in _find_start_views(rest):
+        denial = _w24_check_starts(root, seg_cwd, starts or ["."], expr, protected, cwd_uncertain)
+        if denial:
+            return denial
+    return None
+
+
+def _w24_check_starts(
+    root: Path, seg_cwd: Path, starts: list[str], expr: list[str], protected: list[str], cwd_uncertain: bool,
+) -> str | None:
     name_pairs, cleared = _w24_find_name_pairs(expr)
     if cleared:
         return None  # every acting branch is `-type d ... -delete`: only empty directories go
@@ -3438,14 +3463,18 @@ def _w24_find_start_point_denial(
             abs_word = Path(word) if Path(word).is_absolute() else seg_cwd / word
             try:
                 start_res = abs_word.resolve()
-                above = root_res != start_res and root_res.is_relative_to(start_res)
+                covers_root = root_res.is_relative_to(start_res)
             except OSError:
-                above = False
-            if above:
-                # A start point above the repository root holds all of it; a name filter may
-                # also match the root or a directory between the start point and the root.
+                covers_root = False
+            if covers_root:
+                # find compares the spelling of the starting name. Resolving
+                # "." or "docs/.." must not turn it into the repository basename.
                 rel = "."
-                between = [start_res.name, *root_res.relative_to(start_res).parts]
+                if start_res == root_res:
+                    spelling = word.rstrip("/").rsplit("/", 1)[-1]
+                    between = [] if spelling in (".", "..") else [spelling]
+                else:
+                    between = [start_res.name, *root_res.relative_to(start_res).parts]
                 if name_pairs is not None and _w24_name_selects("/".join(p for p in between if p), name_pairs):
                     return _with_next(
                         f"Blocked destructive `find` traversal on '{word}': its name filter may select "
