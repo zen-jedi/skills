@@ -245,3 +245,38 @@ def test_control_cited_guards_and_real_assertion(audit):
     passed, details, *_ = evaluate()
     assert passed, details
     assert all(details["leave_as_is"]["covered"].values())
+
+
+def test_stream_error_cannot_be_masked_by_success_footer(discover):
+    error = json.dumps({"event": "error", "message": "transport closed"})
+    result = discover([NEG], ok(error + "\n" + stream()))
+    assert not result["valid"] and not result["records"][0]["correct"]
+
+
+def test_control_install_is_bound_to_home_and_content(discover, monkeypatch, tmp_path):
+    plugin = tmp_path / "home/.gemini/config/plugins/lcb"
+    installed = plugin / "skills" / SKILL / "SKILL.md"
+    installed.parent.mkdir(parents=True)
+    installed.write_bytes(READ.read_bytes())
+    monkeypatch.setattr(run_eval, "prepare_clean_workspace", lambda **_: {
+        "tmp_home": tmp_path / "home", "tmp_work": tmp_path, "extra_env": {}, "plugin_dir": plugin,
+    })
+    result = discover([POS], ok(stream(installed)))
+    assert result["valid"] and result["positive_recall"] == 1
+    assert result["provenance"]["skill_sha256"][SKILL]
+    assert result["provenance"]["timeout_seconds"] == 180
+    other = tmp_path / "other/lcb/skills" / SKILL / "SKILL.md"
+    assert discover([POS], ok(stream(other)))["positive_recall"] == 0
+    installed.write_text("unrelated")
+    assert discover([POS], ok(stream(installed)))["positive_recall"] == 0
+
+
+def test_control_planner_only_read_stays_diagnostic(tmp_path):
+    logs = tmp_path / ".gemini/antigravity-cli/brain/c/.system_generated/logs"
+    logs.mkdir(parents=True)
+    (logs / "transcript_full.jsonl").write_text(json.dumps({
+        "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file", "args": {"Path": str(READ)}}],
+    }))
+    parsed = run_eval.parse_agy_run_artifacts('{"event":"init","conversation_id":"c"}', "", tmp_path)
+    assert parsed["skill_reads"] == [str(READ)]
+    assert parsed["confirmed_reads"] == []
