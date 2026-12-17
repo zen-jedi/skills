@@ -66,3 +66,15 @@ def test_rm_literal_target_and_allowed_link_are_not_confused(repo):
 
 def test_ordinary_glob_without_a_literal_entry_stays_allowed(repo):
     assert _run(repo, "rm app/users/[ij]/other", {**SCOPE, "allowed_paths": ["app/users/i"]}) is None
+
+
+def test_rm_cannot_silently_exhaust_the_entry_budget(repo):
+    reason = _check_run_command(
+        repo, repo, {**SCOPE, "allowed_paths": ["**"]}, "rm src/control", set(), None,
+        check_write=guard._check_proposed_write, _work_budget=[0],
+    )
+    assert reason and "rm directory entries" in reason
+
+
+def test_non_removal_commands_keep_their_normal_target_semantics(repo):
+    assert _run(repo, f"touch {LINK}") is None
