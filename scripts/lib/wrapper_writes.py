@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 from . import shell_tokens as shell
 
 if TYPE_CHECKING:  # shell_guard imports this module; its types are needed only for annotations
-    from .shell_guard import WriteCheck
+    from .shell_guard import WriteCheck, _Budget
 
 
 def _without_redirects(words: list[str]) -> list[str]:
@@ -153,19 +153,22 @@ def time_output_denial(
     tokens: list[str],
     existing_nontest: set[str],
     check_write: WriteCheck,
-    work_budget: list[int],
+    work_budget: _Budget,
     depth: int,
+    check_cwds: set[Path],
+    uncertain_protected: list[str] | None,
 ) -> str | None:
     """Deny-only addition (debt-w21): a `time` output file is a write target.
 
     Wherever main unwraps `time` as a prefix (bare, a path to it, after `command`/`env`/`nice`/
     ... wrappers), every output file its options name goes through main's own write check with
-    the segment's own cwd, in policy-only AND scope modes. A file the guard cannot evaluate
+    each possible cwd, in policy-only AND scope modes. A file the guard cannot evaluate
     statically (a `$`, backtick or `~`) denies; an option word that cannot be read exactly
     refuses the command rather than guessing. The command after `time` keeps today's check and,
     when options come before it, is ALSO checked as its own command line from the position GNU
     time reads (main's unwrap takes a value of `--output F`, `-ao F` or `-vf FMT` as the command).
     Projected argv already excludes shell redirects."""
+    from .policy import relative_target_may_hit
     from .shell_guard import (
         _PREFIX_CMDS,
         _budget_charge,
@@ -231,23 +234,33 @@ def time_output_denial(
                 f"Blocked `time` output file '{word}': it cannot be evaluated statically",
                 "run time with -o naming a literal path below the repository root.",
             )
-        charge = _budget_charge(work_budget, "`time` output files")
-        if charge is not None:
-            return charge
-        expanded = _glob_expand_words(word, seg_cwd)
-        if expanded is None:
+        # Recheck only the output, not the entire timed command, at each
+        # alternative. Absolute paths have the same meaning in every cwd.
+        directories = [seg_cwd]
+        if not Path(word).is_absolute():
+            directories.extend(sorted(check_cwds - {seg_cwd}))
+        for here in directories:
+            charge = _budget_charge(work_budget, "`time` output files")
+            if charge is not None:
+                return charge
+            expanded = _glob_expand_words(word, here, write_work=work_budget)
+            if expanded is None:
+                return _with_next(
+                    f"Blocked `time` output file '{word}': the guard cannot see all the paths it expands to",
+                    "run time with -o naming a literal path below the repository root.",
+                )
+            for target in expanded:
+                denial = check_write(
+                    root, here, scope, target, existing_nontest, allow_outside_tmp=True,
+                    policy=policy, content_write=True,
+                )
+                if denial is not None:
+                    return f"Blocked `time` output file: {denial}"
+        if uncertain_protected and not Path(word).is_absolute() and relative_target_may_hit(word, uncertain_protected):
             return _with_next(
-                f"Blocked `time` output file '{word}': the guard cannot see all the paths it "
-                "expands to",
-                "run time with -o naming a literal path below the repository root.",
+                f"Blocked `time` output file '{word}' after a directory change: it may name a protected path",
+                "run time with a literal working directory and output path.",
             )
-        for target in expanded:
-            denial = check_write(
-                root, seg_cwd, scope, target, existing_nontest, allow_outside_tmp=True,
-                policy=policy, content_write=True,
-            )
-            if denial is not None:
-                return f"Blocked `time` output file: {denial}"
     return None
 
 

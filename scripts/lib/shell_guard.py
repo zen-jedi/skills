@@ -648,14 +648,20 @@ def _has_unsupported_constructs(seg: str | shell.Program) -> bool:
     )
 
 
-def _glob_expand_words(operand: str, seg_cwd: Path) -> list[str] | None:
+def _glob_expand_words(operand: str, seg_cwd: Path, *, write_work: _Budget | None = None) -> list[str] | None:
     """Brace- and glob-expand one operand the way the removal/state checks do; None when the expansion
     exceeds `_MAX_GLOB_EXPANSION` words, so the caller refuses instead of checking a partial view."""
     expanded = _brace_expand(operand)
     for word in list(expanded):
         if any(ch in word for ch in "*?["):
-            pattern = Path(word) if Path(word).is_absolute() else seg_cwd / word
-            expanded.extend(sorted(islice(glob.iglob(str(pattern), recursive=True), _MAX_GLOB_EXPANSION + 1)))  # `*` skips dotfiles
+            if write_work is not None:
+                candidates = _write_candidates(word, seg_cwd, write_work)
+                if candidates is None:
+                    return None
+                expanded.extend(item for item in candidates if item != word)
+            else:
+                pattern = Path(word) if Path(word).is_absolute() else seg_cwd / word
+                expanded.extend(sorted(islice(glob.iglob(str(pattern), recursive=True), _MAX_GLOB_EXPANSION + 1)))
         if len(expanded) > _MAX_GLOB_EXPANSION:
             return None
     return expanded
@@ -664,7 +670,7 @@ def _glob_expand_words(operand: str, seg_cwd: Path) -> list[str] | None:
 _POSIX_CLASS = re.compile(r"\[[!^]?\]?[^][/]*\[:[a-zA-Z]+:\]")
 
 
-def _write_candidates(target: str, cwd: Path, enrolled: bool) -> list[str] | None:
+def _write_candidates(target: str, cwd: Path, work: _Budget | None) -> list[str] | None:
     """Keep the historical glob view, then check the shell's view under the same match cap.
 
     An unmatched pattern is passed literally even if the OTHER view matched.
@@ -674,7 +680,7 @@ def _write_candidates(target: str, cwd: Path, enrolled: bool) -> list[str] | Non
         return [target]
     patterns = [str(cwd / target)]
     literal = False
-    if enrolled:
+    if work is not None:
         token = target.token if isinstance(target, shell.Word) else None
         pattern = str(target)
         if token is None or token.value != target:
@@ -683,8 +689,12 @@ def _write_candidates(target: str, cwd: Path, enrolled: bool) -> list[str] | Non
             literal = True
         elif token.quoted:
             pattern = "".join(glob.escape(p.value) if p.quoted else p.value for p in token.parts)
-        if _POSIX_CLASS.search(pattern):
-            raise shell.ShellSyntaxError("unsupported POSIX character class in write pattern")
+        if work.word_denial is None and _POSIX_CLASS.search(pattern):
+            # An existing, more specific scope or policy refusal takes precedence.
+            work.word_denial = _with_next(
+                f"Blocked write to '{target}': the guard cannot expand POSIX character classes",
+                "write to literal paths below the repository root.",
+            )
         # The cwd is resolved data, even if it contains brackets.
         patterns.append(str(Path(glob.escape(str(cwd))) / pattern.replace("[^", "[!")))
 
@@ -2991,14 +3001,20 @@ def _walk_program(
         if enrolled:
             if cwd_uncertain and policy is not None and protected_files is None:
                 protected_files = protected_tracked_files(root, policy)
-            for fn in (time_output_denial, busybox_applet_denial):
-                denial = fn(root, cur_cwd, scope, policy, tokens, existing_nontest, check_write,
-                            _work_budget, _depth)
-                if denial:
-                    return denial
             check_cwds = {cur_cwd, *alternatives}
             if cwd_uncertain:
                 check_cwds.add(base_cwd)
+            denial = time_output_denial(
+                root, cur_cwd, scope, policy, tokens, existing_nontest, check_write, _work_budget, _depth,
+                check_cwds, protected_files if cwd_uncertain else None,
+            )
+            if denial:
+                return denial
+            denial = busybox_applet_denial(
+                root, cur_cwd, scope, policy, tokens, existing_nontest, check_write, _work_budget, _depth,
+            )
+            if denial:
+                return denial
             for here in sorted(check_cwds):
                 for fn in (positional_script_denial, positional_xargs_denial, positional_find_exec_denial):
                     denial = fn(root, here, scope, policy, tokens, existing_nontest, check_write,
@@ -3139,7 +3155,7 @@ def _walk_program(
 
         for raw_target, content_write in write_targets:
             for target in _brace_expand(raw_target):
-                candidates = _write_candidates(target, seg_cwd, enrolled)
+                candidates = _write_candidates(target, seg_cwd, _work_budget if enrolled else None)
                 if candidates is None:
                     return _with_next(
                         f"Blocked oversized write pattern '{target}': the guard cannot see all its targets",
