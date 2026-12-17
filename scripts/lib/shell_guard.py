@@ -1516,7 +1516,25 @@ def _find_start_point_write_denial(
                 "expansion, so the guard cannot see which files it deletes",
                 "run it on literal paths below the repository root.",
             )
+        # Bash supports POSIX classes anywhere in a bracket expression, including
+        # [x[:alpha:]]. Python glob cannot enumerate those targets reliably.
+        if re.search(r"\[[!^]?\]?[^][/]*\[:[a-zA-Z]+:\]", operand):
+            return _with_next(
+                f"Blocked destructive `find` on '{operand}': the guard cannot expand POSIX character classes",
+                "use literal start points below the repository root.",
+            )
         expanded = _glob_expand_words(operand, seg_cwd)
+        if expanded is not None and "[^" in operand:
+            # Bash reads [^s] as [!s]. Keep all Python matches and literal
+            # candidates as well. Multiple classes need one extra expansion.
+            shell = _glob_expand_words(operand.replace("[^", "[!"), seg_cwd)
+            if shell is None:
+                expanded = None
+            else:
+                seen = set(expanded)
+                expanded.extend(word for word in dict.fromkeys(shell) if word not in seen)
+                if len(expanded) > _MAX_GLOB_EXPANSION:
+                    expanded = None
         if expanded is None:
             return _with_next(
                 f"Blocked oversized `find` operand '{operand}': the guard cannot see all its targets",
