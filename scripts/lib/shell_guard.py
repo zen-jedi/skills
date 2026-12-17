@@ -610,8 +610,12 @@ _NEXT_STATE_SHELL = (
 
 
 # Bounded-analysis limits: past these the guard stops expanding and refuses instead of analyzing a
-# truncated view of the command. Both are far above any documented maintenance command.
+# truncated view of the command.
 _MAX_SEGMENTS = 256
+_MAX_ALTERNATIVE_CWDS = 16
+# The shared budget holds remaining work and the recheck character allowance in slots
+# 0 and 1. Append a sticky overflow marker only after both have been initialized.
+_CWD_OVERFLOW = 2
 _MAX_GLOB_EXPANSION = 4096
 
 _BRACE_RE = re.compile(r"\{([^{}]*,[^{}]*)\}")
@@ -2620,7 +2624,8 @@ def _check_run_command(
         for extra in quote_aware_segments(cmd_line):
             if extra not in all_segments:
                 all_segments.append(extra)
-        w20_alt_cwds: list[Path] = []
+        # Preserve check order and count distinct paths even when a later cd merges them.
+        w20_alt_cwds: dict[Path, None] = {}
         w20_uncertain = False
         for seg in all_segments:
             odd_quotes = bool(seg.count("'") % 2 or seg.count('"') % 2)
@@ -2697,8 +2702,13 @@ def _check_run_command(
                     for start in [seg_cwd, *w20_alt_cwds]:
                         cand = Path(dests[0]) if Path(dests[0]).is_absolute() else (start / dests[0])
                         cand = cand.resolve(strict=False)
-                        if cand not in w20_alt_cwds and len(w20_alt_cwds) < 16:
-                            w20_alt_cwds.append(cand)
+                        if cand not in w20_alt_cwds and len(w20_alt_cwds) >= _MAX_ALTERNATIVE_CWDS:
+                            # Keep checking the bounded set so existing write and work-budget
+                            # refusals take precedence. Later convergence cannot clear this flag.
+                            if len(_work_budget) == _CWD_OVERFLOW:
+                                _work_budget.append(1)
+                            break
+                        w20_alt_cwds[cand] = None
             if not w18_walks_seg:
                 continue
             # debt-w18's walk, unchanged: re-walk the tracked cwd exactly as the pinned body above
@@ -2713,13 +2723,22 @@ def _check_run_command(
                         cand = Path(dest) if Path(dest).is_absolute() else (seg_cwd / dest)
                         seg_cwd = cand.resolve(strict=False)
                         cwd_uncertain = False
-                        w20_alt_cwds = [
+                        w20_alt_cwds = dict.fromkeys(
                             (Path(dest) if Path(dest).is_absolute() else (alt / dest)).resolve(strict=False)
                             for alt in w20_alt_cwds
-                        ]
+                        )
                 else:
                     cwd_uncertain = True
             elif seg_cmd in ("pushd", "popd"):
                 cwd_uncertain = True
+
+        # Let enclosing wrapper checks spend the shared budget and report any earlier
+        # denial. Only the top-level walk may turn an otherwise successful check into a refusal.
+        if _depth == 0 and len(_work_budget) > _CWD_OVERFLOW:
+            return _with_next(
+                f"Blocked more than {_MAX_ALTERNATIVE_CWDS} alternative working directories: "
+                "the guard cannot check them all",
+                "split the directory changes into separate commands.",
+            )
 
     return None
