@@ -163,7 +163,7 @@ def _check_word(
         )
     for target in expanded:
         if cwd_uncertain and not Path(target.strip("\"'")).is_absolute():
-            if protected_files and relative_target_may_hit(target, protected_files):
+            if protected_files and relative_target_may_hit(target, protected_files, checkout=root.name):
                 return _pos_reason(
                     f"Blocked write to '{target}', a positional argument of a `{option}` script, after "
                     "dynamic cd/pushd/popd: it may resolve to a protected path (LCB policy "

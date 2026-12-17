@@ -3297,7 +3297,9 @@ def _walk_program(
                 if protected_files is None:
                     protected_files = _work_budget.protected(root, policy)
                 for target, _content_write in write_targets:
-                    if not Path(target.strip("\"'")).is_absolute() and relative_target_may_hit(target, protected_files):
+                    if not Path(target.strip("\"'")).is_absolute() and relative_target_may_hit(
+                        target, protected_files, checkout=root.name,
+                    ):
                         return _with_next(
                             f"Blocked write to '{target}' after dynamic cd/pushd/popd: it may resolve to a "
                             "protected path (LCB policy protected_paths)",
@@ -3466,22 +3468,10 @@ def _w24_find_start_point_denial(
 def _unknown_cwd_find_hit(
     basename: str, operand: str, protected: list[str], names: list[tuple[bool, str]] | None,
 ) -> bool:
-    # A dynamic cd can land in the parent of the checkout. Compare against
-    # the root-prefixed paths too, without changing the policy for a plain rm.
-    if relative_target_may_hit(operand, protected) and (
-        names is None or any(_w24_name_selects(p, names) for p in protected)
-    ):
+    if names and fnmatchcase(basename, os.path.normpath(operand)) and _w24_name_selects(basename, names):
         return True
-    relative = os.path.normpath(operand)
-    first, _, tail = relative.partition("/")
-    if not fnmatchcase(basename, first):
-        return False
-    if not tail and names is not None and _w24_name_selects(basename, names):
-        return True
-    return any(
-        (not tail or relative_target_may_hit(tail, [path]))
-        and (names is None or _w24_name_selects(path, names))
-        for path in protected
+    return relative_target_may_hit(operand, protected, checkout=basename) and (
+        names is None or any(_w24_name_selects(path, names) for path in protected)
     )
 
 

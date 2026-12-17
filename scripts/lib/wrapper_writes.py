@@ -256,7 +256,9 @@ def time_output_denial(
                 )
                 if denial is not None:
                     return f"Blocked `time` output file: {denial}"
-        if uncertain_protected and not Path(word).is_absolute() and relative_target_may_hit(word, uncertain_protected):
+        if uncertain_protected and not Path(word).is_absolute() and relative_target_may_hit(
+            word, uncertain_protected, checkout=root.name,
+        ):
             return _with_next(
                 f"Blocked `time` output file '{word}' after a directory change: it may name a protected path",
                 "run time with a literal working directory and output path.",

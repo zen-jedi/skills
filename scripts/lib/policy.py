@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 from fnmatch import fnmatchcase
@@ -163,7 +164,7 @@ def protected_tracked_files(root: Path, policy: dict[str, Any]) -> list[str]:
     return sorted(f for f in files if _protected_match(f, policy) is not None)
 
 
-def relative_target_may_hit(target: str, protected_files: list[str]) -> bool:
+def relative_target_may_hit(target: str, protected_files: list[str], *, checkout: str | None = None) -> bool:
     """True when a relative `target`, resolved from an unknown directory, could name a protected file.
 
     Compares `target` (shell wildcards allowed) against every run of consecutive path components of
@@ -174,8 +175,17 @@ def relative_target_may_hit(target: str, protected_files: list[str]) -> bool:
         return False
     if norm in (".", "..") or norm.startswith("../"):
         return True
+    # The unknown cwd can be the checkout's parent. In that case the tail
+    # must match a prefix starting at the root, never an arbitrary suffix.
+    # Keep the original spelling for all existing in-tree comparisons.
+    first, _, tail = os.path.normpath(norm).partition("/")
+    from_parent = bool(checkout and fnmatchcase(checkout, first))
+    if from_parent and not tail:
+        return True
     for f in protected_files:
         parts = PurePosixPath(f).parts
+        if from_parent and any(fnmatchcase("/".join(parts[:j]), tail) for j in range(1, len(parts) + 1)):
+            return True
         for i in range(len(parts)):
             for j in range(i + 1, len(parts) + 1):
                 if fnmatchcase("/".join(parts[i:j]), norm):
