@@ -59,6 +59,12 @@ RED = [
     "true & rm migrations/001.sql; cd src",
     "true & rm migrations/001.sql && cd /tmp",
     "cd src; rm 001.sql; cd ../migrations; true & rm 001.sql",
+    # Review round 2: a main segment shlex cannot read (main cut it at a quoted `;`) still has
+    # its pieces checked; a repeated identical segment is checked again at its own cwd; a
+    # piece of a fragment main cut open is also checked at the base cwd. allow/allow on main.
+    "true & rm migrations/001.sql & echo 'x;y'",
+    "cd src; true & rm 001.sql; cd ../migrations; true & rm 001.sql",
+    "echo 'a;b' & rm migrations/001.sql; cd src",
 ]
 
 # Controls: allow in BOTH modes on main (measured), and they must stay allowed.
@@ -242,8 +248,8 @@ def test_piece_keeps_its_own_cwd_no_false_block(tmp_path: Path) -> None:
 
 def test_segment_cap_counts_pieces_behind_ampersand(tmp_path: Path) -> None:
     """Review round 1: main refuses more than `_MAX_SEGMENTS` segments; the commands behind a
-    single `&` count too, so thousands of `&`-separated writes cannot keep the hook re-checking
-    past its timeout (a hook timeout is an allow). Under the cap they are still checked."""
+    single `&` count too, so thousands of `&`-separated writes on one line are refused at once
+    instead of re-checked one by one. Under the cap they are still checked."""
     from lib.shell_guard import _MAX_SEGMENTS
 
     repo = _repo(tmp_path / "cap")

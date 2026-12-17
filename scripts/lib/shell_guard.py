@@ -2627,6 +2627,7 @@ def _check_run_command(
         w22_seg_pieces: dict[str, list[str]] = {}
         w22_pieces: set[str] = set()
         w22_protected: list[list[str]] = []  # computed once per call, on first need
+        w22_done: set[tuple[str, Path, bool, bool]] = set()
         if w20_background:
             for main_seg in dict.fromkeys(segments):
                 if background_segments(main_seg):
@@ -2653,6 +2654,67 @@ def _check_run_command(
         w20_uncertain = False
         for seg in all_segments:
             odd_quotes = bool(seg.count("'") % 2 or seg.count('"') % 2)
+            # --- debt-w22 addition (deny-only): a single unquoted `&` separates commands exactly
+            # as `;` does, but main's own quote-blind split does not cut there, so `true & rm
+            # migrations/001.sql` was ONE main segment whose command is `true`. Each piece is
+            # ALSO checked as its own command line through `_check_run_command` itself, so it
+            # passes every main segment check (write targets, scope, policy, `sh -c` recursion,
+            # ...), at debt-w18's cwds for the segment that holds it (its own cwd, plus the base
+            # when the walk marks it uncertain) — NOT at every debt-w20 alternative (multiplying
+            # re-checks by the alternatives can push the hook past its timeout, which harnesses
+            # treat as allow). A piece after a backgrounded directory change (in this segment or
+            # earlier) is ALSO checked under main's own uncertain-cwd rule. A piece has no
+            # unquoted single `&`, so the recursive call normally never takes this path again.
+            # It runs before the shlex split below, so a segment shlex cannot read still has its
+            # pieces checked. A repeated identical segment is checked again at its own cwd.
+            line_level = seg in w22_pieces
+            w22_key = (seg, seg_cwd, cwd_uncertain, w20_uncertain)
+            if w22_key in w22_done:
+                pieces_here = []
+            elif seg in w22_seg_pieces:
+                pieces_here = w22_seg_pieces[seg]
+            elif line_level:
+                pieces_here = [seg]
+            else:
+                pieces_here = []
+            w22_done.add(w22_key)
+            # A line-level piece comes from a fragment main's quote-blind split cut open; the walk
+            # reaches it only after every main segment, so its true cwd is not known: it is also
+            # checked at the base cwd and under the uncertain-cwd rule.
+            bg_dir_change = w20_uncertain or line_level
+            seen_pieces: set[tuple[str, bool]] = set()
+            for piece in pieces_here:
+                if (piece, bg_dir_change) in seen_pieces:
+                    continue  # the same piece at the same cwd has the same answer
+                seen_pieces.add((piece, bg_dir_change))
+                charge = _budget_charge(_work_budget, "commands behind a single &")
+                if charge is not None:
+                    return charge
+                piece_cwds = [seg_cwd, base_cwd] if cwd_uncertain else [seg_cwd]
+                if w20_uncertain or line_level:
+                    piece_cwds.append(base_cwd)
+                for piece_cwd in dict.fromkeys(piece_cwds):
+                    # Same `_depth`: `a & b` split into `a` and `b` is not nesting. Each piece
+                    # is strictly shorter than the segment it came from and the budget is
+                    # shared, so the recursion ends.
+                    piece_denial = _check_run_command(
+                        root, piece_cwd, scope, piece, existing_nontest, policy,
+                        check_write=check_write, _depth=_depth, _work_budget=_work_budget,
+                    )
+                    if piece_denial is not None:
+                        return piece_denial
+                if bg_dir_change:
+                    uncertain_denial = _backgrounded_cwd_piece_denial(
+                        root, policy, piece, w22_protected,
+                    )
+                    if uncertain_denial is not None:
+                        return uncertain_denial
+                try:
+                    piece_tokens = _strip_env_prefix(shlex.split(piece))
+                except ValueError:
+                    piece_tokens = []
+                if any(is_dir_change_at(piece_tokens, k) for k in range(len(piece_tokens))):
+                    bg_dir_change = True  # a later piece may or may not run in its target
             try:
                 seg_tokens = shlex.split(seg)
             except ValueError:
@@ -2707,57 +2769,6 @@ def _check_run_command(
                 )
                 if new_denial is not None:
                     return new_denial
-            # --- debt-w22 addition (deny-only): a single unquoted `&` separates commands exactly
-            # as `;` does, but main's own quote-blind split does not cut there, so `true & rm
-            # migrations/001.sql` was ONE main segment whose command is `true`. Each piece is
-            # ALSO checked as its own command line through `_check_run_command` itself, so it
-            # passes every main segment check (write targets, scope, policy, `sh -c` recursion,
-            # ...), at debt-w18's cwds for the segment that holds it (its own cwd, plus the base
-            # when the walk marks it uncertain) — NOT at every debt-w20 alternative (multiplying
-            # re-checks by the alternatives can push the hook past its timeout, which harnesses
-            # treat as allow). A piece after a backgrounded directory change (in this segment or
-            # earlier) is ALSO checked under main's own uncertain-cwd rule. A piece has no
-            # unquoted single `&`, so the recursive call normally never takes this path again.
-            if seg in w22_seg_pieces:
-                pieces_here = w22_seg_pieces.pop(seg)  # a repeated identical segment: once
-            elif seg in w22_pieces:
-                pieces_here = [seg]
-            else:
-                pieces_here = []
-            bg_dir_change = w20_uncertain
-            seen_pieces: set[tuple[str, bool]] = set()
-            for piece in pieces_here:
-                if (piece, bg_dir_change) in seen_pieces:
-                    continue  # the same piece at the same cwd has the same answer
-                seen_pieces.add((piece, bg_dir_change))
-                charge = _budget_charge(_work_budget, "commands behind a single &")
-                if charge is not None:
-                    return charge
-                piece_cwds = [seg_cwd, base_cwd] if cwd_uncertain else [seg_cwd]
-                if w20_uncertain:
-                    piece_cwds.append(base_cwd)
-                for piece_cwd in dict.fromkeys(piece_cwds):
-                    # Same `_depth`: `a & b` split into `a` and `b` is not nesting. Each piece
-                    # is strictly shorter than the segment it came from and the budget is
-                    # shared, so the recursion ends.
-                    piece_denial = _check_run_command(
-                        root, piece_cwd, scope, piece, existing_nontest, policy,
-                        check_write=check_write, _depth=_depth, _work_budget=_work_budget,
-                    )
-                    if piece_denial is not None:
-                        return piece_denial
-                if bg_dir_change:
-                    uncertain_denial = _backgrounded_cwd_piece_denial(
-                        root, policy, piece, w22_protected,
-                    )
-                    if uncertain_denial is not None:
-                        return uncertain_denial
-                try:
-                    piece_tokens = _strip_env_prefix(shlex.split(piece))
-                except ValueError:
-                    piece_tokens = []
-                if any(is_dir_change_at(piece_tokens, k) for k in range(len(piece_tokens))):
-                    bg_dir_change = True  # a later piece may or may not run in its target
             # debt-w20: a directory change that may or may not run in this shell adds its target
             # (from the current cwd and every alternative) to the alternatives.
             dir_idx = next(
