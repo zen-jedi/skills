@@ -13,7 +13,7 @@ import glob
 import os
 import re
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -1755,6 +1755,42 @@ def _budget_charge(work_budget: list[int], what: str) -> str | None:
     return None
 
 
+def _additional_shell_scripts(name: str, args: list[str]) -> Iterator[str]:
+    """Recover option scripts obscured by fish initialization or a separate mksh tty.
+
+    Stop before a script file or --. Each yielded script is checked separately
+    with the caller's existing recursion and shared work limit.
+    """
+    words = iter(args)
+    if name == "fish":
+        for arg in words:
+            if arg in ("--", "-") or not arg.startswith("-"):
+                break
+            if arg in ("-C", "--init-command", "-c", "--command"):
+                yield next(words, "")
+            elif arg.startswith(("--init-command=", "--command=")):
+                yield arg.partition("=")[2]
+            elif arg.startswith(("-C", "-c")):
+                yield arg[2:]
+            elif arg in ("-d", "--debug", "-o", "--debug-output", "-p", "--profile", "--profile-startup",
+                         "-f", "--features"):
+                next(words, None)
+    elif name == "mksh":
+        tty = False
+        for arg in words:
+            if arg in ("--", "-", "+") or not arg.startswith(("-", "+")):
+                break
+            if arg == "-T":
+                next(words, None)
+                tty = True
+            elif arg in ("-o", "+o"):
+                next(words, None)
+            elif arg.startswith("-") and "c" in arg[1:]:
+                if tty:
+                    yield next(words, "")
+                break
+
+
 def _shell_option_denial(
     root: Path,
     cur_cwd: Path,
@@ -1782,6 +1818,19 @@ def _shell_option_denial(
         return None
     name = Path(tokens[0]).name
     rest = tokens[1:]
+    if (name == "fish" or (name == "mksh" and "-T" in rest)) and (scope is not None or policy is not None):
+        # The main wrapper pass already checked this exact script from this cwd.
+        _, checked = _unwrap_command(tokens)
+        for extra in _additional_shell_scripts(name, rest):
+            if not extra or extra == checked:
+                continue
+            if _depth >= 4:
+                return _with_next("Blocked deeply nested wrapper commands", "run the inner command directly.")
+            denial = _recurse_script(
+                root, cur_cwd, scope, policy, extra, existing_nontest, check_write, _depth, work_budget,
+            )
+            if denial is not None:
+                return denial
     if name == "busybox":
         while rest and rest[0] == "busybox":
             rest = rest[1:]
