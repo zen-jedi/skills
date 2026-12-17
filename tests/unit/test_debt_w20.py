@@ -72,6 +72,11 @@ RED = [
     "true & cd migrations; bash -c 'rm \"$1\"' x 001.sql",
     "command cd migrations && bash -c 'touch \"$1\"' x 002.sql",
     "cd migrations & bash -c 'touch \"$1\"' x 002.sql",
+    # Final review: the subshell form of N1, a glued `|&cd` (a pipeline subshell), and a
+    # trailing `3>` word that debt-w18 checks (all denied on main too: regression guards).
+    "cd migrations; (true & cd ../docs); bash -c 'true; touch \"$1\"' x 002.sql",
+    "true |&cd docs; bash -c 'true; rm \"$1\"' x migrations/001.sql",
+    "cd migrations && bash -c 'touch \"$1\"' /tmp/x '3>'",
 ]
 # Already denied on main in BOTH modes (kept as regression guards): the two `cd it\'s` rows.
 # Already denied on main under a scope (main's own dynamic-operand or allowed_paths check), so
@@ -294,3 +299,12 @@ def test_dir_change_position() -> None:
         assert is_dir_change_at(toks, i), toks
     for toks, i in no:
         assert not is_dir_change_at(toks, i), toks
+
+
+def test_debt_w18_split_is_kept_without_amp() -> None:
+    """`amp=False` reproduces debt-w18's split: no single `&`, and `|&` is a `|` followed by a
+    segment that starts with `&` (debt-w18's cwd walk must see exactly its old segments)."""
+    from lib.positional_params import quote_aware_segments
+
+    assert quote_aware_segments("true |&cd docs; ls", amp=False) == ["true", "&cd docs", "ls"]
+    assert quote_aware_segments("cd src & ls", amp=False) == ["cd src & ls"]

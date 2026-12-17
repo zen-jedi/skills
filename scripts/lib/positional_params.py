@@ -107,10 +107,11 @@ def _scan_segments(line: str, *, amp: bool = True) -> list[tuple[str, bool]]:
             in_double = not in_double
         elif not in_single and not in_double:
             two = line[i : i + 2]
-            if ch in (";", "|", "\n") or two in ("&&", "||", "|&"):
+            pairs = ("&&", "||", "|&") if amp else ("&&", "||")  # amp=False: debt-w18's split
+            if ch in (";", "|", "\n") or two in pairs:
                 segments.append(("".join(cur), False))
                 cur = []
-                i += 2 if two in ("&&", "||", "|&") else 1
+                i += 2 if two in pairs else 1
                 continue
             if amp and ch == "&" and _amp_is_separator(line, i):
                 segments.append(("".join(cur), True))
@@ -303,8 +304,9 @@ def _pos_reason(reason: str) -> str:
     )
 
 
+# debt-w18's set, unchanged: a word outside it stays a checked word, as before.
 _BARE_REDIRECT_WORDS = frozenset({
-    ">", ">>", "<", "2>", "2>>", "&>", "&>>", "1>", "1>>", ">&", "2>&", "1>&", "3>", "3>>",
+    ">", ">>", "<", "2>", "2>>", "&>", "&>>", "1>", "1>>", ">&",
 })
 
 
@@ -327,8 +329,8 @@ def _strip_redirect_words(words: list[str]) -> list[str]:
         if word in _BARE_REDIRECT_WORDS:
             skip_target = True  # the next word is the redirect target
             continue
-        if word in ("2>&1", "1>&2", ">&1", ">&2", "2>&-", ">&-", "2>&2", "1>&1"):
-            continue  # a duplication/close: no target word follows
+        if word in ("2>&1", "1>&2", ">&1", ">&2"):
+            continue  # a duplication: no target word follows
         if word.startswith((">", "<")) or word.startswith(("2>", "1>", "&>")):
             continue  # an attached redirect target (`>/dev/null`, `2>/dev/null`)
         out.append(word)
