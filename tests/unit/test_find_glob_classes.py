@@ -94,6 +94,8 @@ def test_unsupported_posix_classes_are_explicit(tmp_path: Path, point: str) -> N
     "find app/[^s]* -name '*.tsx'",
     "find app/[[:alpha:]]* -print",
     "find app/[xyz]* -delete",
+    "find app/[xy:]* -delete",
+    "find app/[xy][:a:]* -delete",
 ])
 def test_ordinary_and_read_only_operations_stay_allowed(tmp_path: Path, command: str) -> None:
     decision, reason = _bash(_repo(tmp_path), command)
