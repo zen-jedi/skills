@@ -613,6 +613,9 @@ _NEXT_STATE_SHELL = (
 # truncated view of the command.
 _MAX_SEGMENTS = 256
 _MAX_ALTERNATIVE_CWDS = 16
+# The shared budget holds remaining work and the recheck character allowance in slots
+# 0 and 1. Append a sticky overflow marker only after both have been initialized.
+_CWD_OVERFLOW = 2
 _MAX_GLOB_EXPANSION = 4096
 
 _BRACE_RE = re.compile(r"\{([^{}]*,[^{}]*)\}")
@@ -2623,7 +2626,6 @@ def _check_run_command(
                 all_segments.append(extra)
         # Preserve check order and count distinct paths even when a later cd merges them.
         w20_alt_cwds: dict[Path, None] = {}
-        cwd_limit_hit = False
         w20_uncertain = False
         for seg in all_segments:
             odd_quotes = bool(seg.count("'") % 2 or seg.count('"') % 2)
@@ -2703,7 +2705,8 @@ def _check_run_command(
                         if cand not in w20_alt_cwds and len(w20_alt_cwds) >= _MAX_ALTERNATIVE_CWDS:
                             # Keep checking the bounded set so existing write and work-budget
                             # refusals take precedence. Later convergence cannot clear this flag.
-                            cwd_limit_hit = True
+                            if len(_work_budget) == _CWD_OVERFLOW:
+                                _work_budget.append(1)
                             break
                         w20_alt_cwds[cand] = None
             if not w18_walks_seg:
@@ -2729,10 +2732,12 @@ def _check_run_command(
             elif seg_cmd in ("pushd", "popd"):
                 cwd_uncertain = True
 
-        if cwd_limit_hit:
+        # Let enclosing wrapper checks spend the shared budget and report any earlier
+        # denial. Only the top-level walk may turn an otherwise successful check into a refusal.
+        if _depth == 0 and len(_work_budget) > _CWD_OVERFLOW:
             return _with_next(
                 f"Blocked more than {_MAX_ALTERNATIVE_CWDS} alternative working directories: "
-                "the guard cannot check that many directories in one command",
+                "the guard cannot check them all",
                 "split the directory changes into separate commands.",
             )
 

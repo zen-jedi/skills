@@ -80,3 +80,11 @@ def test_overflow_is_sticky_even_after_later_convergence(repo: Path) -> None:
     cd = shlex.join(["cd", str(repo / "src")])
     reason = check(repo, "; ".join([*changes(repo, 17), cd, "true"]), SCOPE)
     assert reason and "16" in reason
+
+
+def test_a_nested_overflow_reaches_the_outer_command(repo: Path) -> None:
+    # An inner shell shares the parent's work budget. No actual command is run.
+    script = " & ".join([*changes(repo, 17), "true"])
+    line = shlex.join(["sh", "-c", script])
+    reason = check(repo, line, SCOPE)
+    assert reason and "16" in reason and "alternative working directories" in reason
