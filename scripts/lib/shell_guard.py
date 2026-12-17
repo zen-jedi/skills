@@ -2807,6 +2807,7 @@ class _Budget(list[int]):
     compound = False
     uncertain = False
     possible: frozenset[Path] = frozenset()
+    find_action: str | None = None
     word_denial: str | None = None
     _protected: list[str] | None = None
 
@@ -2892,6 +2893,27 @@ def _check_run_command(
             _work_budget[:] = work
 
 
+def _find_action_denial(
+    root: Path, cwd: Path, scope: dict[str, Any] | None, policy: dict[str, Any] | None,
+    action: str, argv: list[str], prospective: set[str], check_write: WriteCheck, depth: int, work: _Budget,
+) -> str | None:
+    """Check an action once as argv. Its operands are independent of traversal name filters."""
+    if not argv or Path(argv[0]).name in _READ_ONLY_CMDS - {"cd"}:
+        return None
+    program = shell.from_argv(argv)
+    if charge := _charge_wrapper_line(work, program, "find actions"):
+        return charge
+    previous = work.find_action
+    work.find_action = action
+    try:
+        return _check_run_command(
+            root, cwd, scope, program, prospective, policy, check_write=check_write,
+            _depth=depth + 1, _work_budget=work,
+        )
+    finally:
+        work.find_action = previous
+
+
 def _walk_program(
     root: Path, base_cwd: Path, scope: dict[str, Any] | None, parsed: shell.Program,
     existing_nontest: set[str], policy: dict[str, Any] | None,
@@ -2941,7 +2963,9 @@ def _walk_program(
                     return charge
 
     protected_files: list[str] | None = None
-    prospective_nontest = set(existing_nontest)
+    # An action is part of the same invocation. Count its explicit targets
+    # alongside the traversal and all other actions, never in the caller's set.
+    prospective_nontest = existing_nontest if _work_budget.find_action else set(existing_nontest)
     functions: dict[str, _Function] = {}
     parent_compound, parent_uncertain = _work_budget.compound, _work_budget.uncertain
     for index, (seg, cwd) in enumerate(_locations(parsed, base_cwd, _work_budget)):
@@ -2961,6 +2985,22 @@ def _walk_program(
             if seg.separator == "&" and (charge := _budget_charge(_work_budget, "background commands")):
                 return charge
         write_targets, is_mutating = _extract_shell_write_targets(seg)
+        if _work_budget.find_action:
+            # A bare placeholder is covered by the traversal. A substitution
+            # inside a path can leave that traversal. Directory-local actions
+            # resolve relative paths at the selected entry's parent, not here.
+            write_targets = [(word, content) for word, content in write_targets if word != "{}"]
+            for word, _ in write_targets:
+                if "{}" in word:
+                    return _with_next(
+                        f"Blocked computed find {_work_budget.find_action} write to '{word}': "
+                        "substitution can change the destination", _NEXT_EDIT_TOOLS,
+                    )
+                if _work_budget.find_action.endswith("dir") and not Path(word).is_absolute():
+                    return _with_next(
+                        f"Blocked relative find {_work_budget.find_action} write to '{word}': "
+                        "the containing directory depends on the match", _NEXT_EDIT_TOOLS,
+                    )
         if scope is not None and is_mutating:
             # P1.U1 pins conservative scope checks that used to come from
             # treating input operators and words after & as write operands.
@@ -3189,9 +3229,11 @@ def _walk_program(
                 if tar_env_denial is not None:
                     return tar_env_denial
 
+        find_actions = []
         if enrolled and cmd == "find" and _find_is_destructive(rest):
             walk = find_args.traversal(rest)
-            actions = {action for action, _ in walk.actions()}
+            find_actions = list(walk.actions())
+            actions = {action for action, _ in find_actions}
             if "-files0-from" in actions:
                 return _with_next(
                     "Blocked destructive find -files0-from: its roots come from a file or stdin "
@@ -3291,6 +3333,15 @@ def _walk_program(
                     rel, _err = _resolve_hook_target_rel(root, seg_cwd, candidate)
                     if rel is not None and not is_test_path(rel):
                         prospective_nontest.add(rel)
+
+        for action, payload in find_actions:
+            if action in _FIND_EXEC_ACTIONS:
+                denial = _find_action_denial(
+                    root, seg_cwd, scope, policy, action, payload, prospective_nontest,
+                    check_write, _depth, _work_budget,
+                )
+                if denial:
+                    return denial
 
         if scope is not None and scope.get("lane") == "stop_for_human" and cmd in _ARCHIVE_EXTRACTORS:
             if _work_budget.word_denial is None and not _archive_lists_only(cmd, rest):
