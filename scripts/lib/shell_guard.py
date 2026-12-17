@@ -663,7 +663,8 @@ def _glob_expand_words(operand: str, seg_cwd: Path) -> list[str] | None:
 
 def _brace_expand(word: str, limit: int = 64) -> list[str]:
     """Shell brace expansion of `{a,b}` lists (nested too; quoting ignored, so it may over-expand).
-    Ranges (`{a..c}`) are not expanded. Past `limit` words the rest are returned unexpanded."""
+    Ranges use the additional _range_projection after the literal check. Past `limit` words
+    the rest of a list are returned unexpanded."""
     done: list[str] = []
     todo = [word]
     while todo and len(done) + len(todo) <= limit:
@@ -674,6 +675,84 @@ def _brace_expand(word: str, limit: int = 64) -> list[str]:
             continue
         todo.extend(cur[: match.start()] + alt + cur[match.end() :] for alt in match.group(1).split(","))
     return done + todo
+
+
+_BRACE_RANGE = re.compile(r"\{([+-]?[0-9]+|[a-zA-Z])\.\.([+-]?[0-9]+|[a-zA-Z])(?:\.\.([+-]?[0-9]+))?\}")
+
+
+class _RangeOverflow(ValueError):
+    """The guard cannot account for every generated word."""
+
+
+def _range_values(match: re.Match[str]) -> Iterator[str]:
+    left, right, stride = match.groups()
+    if max(len(left), len(right), len(stride or "")) > 20:
+        raise _RangeOverflow(match.string)
+    letters = left.isalpha()
+    start, end = (ord(left), ord(right)) if letters else (int(left), int(right))
+    step = abs(int(stride or "1")) or 1
+    direction = 1 if start <= end else -1
+    padded = any(len(v.lstrip("+-")) > 1 and v.lstrip("+-").startswith("0") for v in (left, right))
+    for number in range(start, end + direction, direction * step):
+        if letters:
+            yield chr(number)
+        else:
+            text = str(number)
+            if padded and len(text) < max(len(left), len(right)):
+                yield text.zfill(max(len(left), len(right)))
+            yield text
+
+
+def _range_words(word: shell.Word, work: list[int]) -> Iterator[shell.Word]:
+    """Keep brace alternatives in argv. Never turn cooked text back into shell source.
+
+    The literal command has already passed. A child script owns its own ranges.
+    Work is charged before building each alternative, including intermediate
+    products. Stop before materializing a large sequence or multiplying a long prefix.
+    """
+    if "{" not in word or ".." not in word or word.dynamic or word.unresolved or word.child is not None:
+        yield word
+        return
+    todo = [str(word)]
+    while todo:
+        current = todo.pop()
+        match = next((m for m in _BRACE_RANGE.finditer(current) if m[1].isalpha() == m[2].isalpha()), None)
+        if match:
+            choices = _range_values(match)
+        elif current != word and (match := _BRACE_RE.search(current)):
+            choices = iter(match[1].split(",", work[0] + 1))
+        else:
+            yield word if current == word else shell.Word(current, word.token)
+            continue
+        prefix, suffix = current[:match.start()], current[match.end():]
+        batch = []
+        for value in choices:
+            work[0] -= 1
+            size = len(prefix) + len(value) + len(suffix)
+            if work[0] < 0 or size > work[1]:
+                raise _RangeOverflow(word)
+            work[1] -= size
+            batch.append(prefix + value + suffix)
+        todo.extend(reversed(batch))
+
+
+def _range_projection(parsed: shell.Program, work: list[int]) -> shell.Program | None:
+    """One extra view of the original occurrences, with the same frames and cwd transitions."""
+    if not parsed.tokens or ".." not in parsed.source or "{" not in parsed.source:
+        return None
+    from dataclasses import replace
+
+    commands = []
+    for seg in parsed.commands:
+        argv = tuple(item for word in seg.argv for item in _range_words(word, work))
+        redirects = tuple(
+            replace(r, target=item)
+            for r in seg.redirects
+            for item in (_range_words(r.target, work) if r.writes else (r.target,))
+        )
+        commands.append(replace(seg, argv=argv, redirects=redirects))
+    projected = tuple(commands)
+    return replace(parsed, commands=projected) if projected != parsed.commands else None
 
 
 def _find_is_destructive(args: list[str]) -> bool:
@@ -947,6 +1026,31 @@ def _command_is_read_only(cmd_line: str | shell.Program | shell.Command) -> bool
 _ARCHIVE_EXTRACTORS = frozenset({"tar", "bsdtar", "gtar", "unzip", "cpio", "7z", "7za"})
 _COPY_CMDS = frozenset({"cp", "rsync", "install"})
 _DYNAMIC_PATH_CHARS = ("$", "`", "~")
+
+
+_TAR_LIST_OPTIONS = frozenset({
+    "-v", "-z", "-j", "-J", "-f", "--verbose", "--list", "--gzip", "--bzip2", "--xz", "--file",
+})
+
+
+def _archive_lists_only(cmd: str, args: list[shell.Word]) -> bool:
+    """Only proven list/test modes are exempt from the stop lane's write prohibition."""
+    if not args or any(arg.unresolved or _unknown_operand(arg) for arg in args):
+        return False
+    first, *later = args
+    if cmd in ("tar", "bsdtar", "gtar"):
+        listing = first == "--list" or ("t" in first and re.fullmatch(r"-?[tvfzjJ]+", first))
+        return bool(listing) and all(
+            not arg.startswith("-") or arg in _TAR_LIST_OPTIONS or arg.startswith("--file=")
+            for arg in later
+        )
+    if cmd in ("7z", "7za"):
+        return first in ("l", "t")
+    if any(arg.startswith("-") for arg in later):
+        return False
+    if cmd == "unzip":
+        return bool(re.fullmatch(r"-[lvtqZz1]+", first) and set(first) & set("lvtZz"))
+    return cmd == "cpio" and "t" in first and bool(re.fullmatch(r"-[itv]+", first))
 
 
 def _archive_destination(cmd: str, rest: list[str]) -> str | None:
@@ -2573,6 +2677,26 @@ class _Budget(list[int]):
     compound = False
     uncertain = False
     possible: frozenset[Path] = frozenset()
+    word_denial: str | None = None
+
+
+def _redirect_denial(parsed: shell.Program, standalone_c: bool) -> str | None:
+    for seg in parsed.commands:
+        for output in seg.outputs:
+            # W18 permits a quoted bare named parameter under policy alone
+            # in a single -c command with no argument bindings.
+            if (
+                standalone_c and len(parsed.commands) == 1
+                and output.token and any(p.quoted and p.kind == "parameter" for p in output.token.parts)
+                and re.fullmatch(r"\$\{[a-zA-Z_]\w*\}", output)
+            ):
+                continue
+            if _unknown_operand(output) or not output or output != output.strip(" \t'\""):
+                return _with_next(
+                    f"Blocked write to '{output}': the guard cannot evaluate the redirect target",
+                    "write to a literal path without expansions or unusual edge characters.",
+                )
+    return None
 
 
 def _check_run_command(
@@ -2586,6 +2710,7 @@ def _check_run_command(
     check_write: WriteCheck,
     _depth: int = 0,
     _work_budget: list[int] | None = None,
+    _standalone_c: bool = False,
 ) -> str | None:
     """Validate one submitted source, child source or already-separated argv."""
     work = _work_budget if isinstance(_work_budget, _Budget) else _Budget(
@@ -2601,7 +2726,25 @@ def _check_run_command(
         if _depth and (charge := _budget_charge(work, "nested shell commands")):
             return charge
         parsed = shell.program(cmd_line)
-        return _walk_program(root, base_cwd, scope, parsed, existing_nontest, policy, check_write, _depth, work)
+        denial = _walk_program(root, base_cwd, scope, parsed, existing_nontest, policy, check_write, _depth, work)
+        if denial or (scope is None and policy is None):
+            return denial
+        # A wrapper may still bind a positional redirect to a protected file.
+        # Keep the new refusal pending until the original checks on the entire
+        # invocation have had the chance to report the more specific reason.
+        if work.word_denial is None:
+            work.word_denial = _redirect_denial(parsed, _standalone_c and scope is None)
+        if work.word_denial is None and (expanded := _range_projection(parsed, work)) is not None:
+            work.compound, work.uncertain, work.possible = compound, uncertain, possible
+            denial = _walk_program(root, base_cwd, scope, expanded, existing_nontest, policy, check_write, _depth, work)
+            if denial:
+                work.word_denial = denial
+        return None if _depth and work is _work_budget else work.word_denial
+    except _RangeOverflow as error:
+        return _with_next(
+            f"Blocked oversized brace range '{error}': the guard cannot check that many words",
+            "run it on fewer, literal paths below the repository root.",
+        )
     except (shell.ShellSyntaxError, RecursionError) as error:
         return _with_next(
             f"Blocked shell input with unknown effects on protected paths ({error})", _NEXT_EDIT_TOOLS,
@@ -2737,6 +2880,7 @@ def _walk_program(
             inner_denial = _check_run_command(
                 root, cur_cwd, scope, inner_line, existing_nontest, policy, check_write=check_write,
                 _depth=_depth + 1, _work_budget=_work_budget,
+                _standalone_c=cmd in _SHELLS and inner_script is tokens[-1],
             )
             if inner_denial is not None:
                 return inner_denial
@@ -2966,6 +3110,10 @@ def _walk_program(
                 rel, _err = _resolve_hook_target_rel(root, seg_cwd, target)
                 if rel is not None and not is_test_path(rel):
                     prospective_nontest.add(rel)
+
+        if scope is not None and scope.get("lane") == "stop_for_human" and cmd in _ARCHIVE_EXTRACTORS:
+            if _work_budget.word_denial is None and not _archive_lists_only(cmd, rest):
+                _work_budget.word_denial = _stop_lane_denial(scope, "mutating shell commands")
 
     if enrolled and _depth == 0 and len(_work_budget) > _CWD_OVERFLOW:
         return _with_next(
