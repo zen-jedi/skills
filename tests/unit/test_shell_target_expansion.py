@@ -135,3 +135,28 @@ def test_cooked_operands_cannot_skip_the_literal(repo, source):
 def test_cwd_glob_characters_do_not_hide_the_literal_directory(repo):
     reason = check(repo, "cd 'src/[id]' && tee *.sql")
     assert reason and "migrations" in reason, reason
+
+
+@pytest.mark.parametrize("source", [
+    "command cd migrations && time -o 001.sql true",
+    "builtin cd migrations && env time --output=untracked.sql true",
+    "command cd migrations && /usr/bin/time -ao another.sql true",
+    "pushd migrations && time -o 001.sql true",
+    "time -o src/[^i]/001.sql true",
+])
+def test_time_output_in_possible_directories(repo, source):
+    reason = check(repo, source)
+    assert reason and "time" in reason and "Next:" in reason, reason
+
+
+@pytest.mark.parametrize("source", [
+    "command cd src && time -o log true", "pushd src && time -o log true",
+    "command cd migrations && time -f 001.sql true",
+])
+def test_time_allows_safe_outputs_and_formats(repo, source):
+    assert check(repo, source) is None
+
+
+def test_posix_refusal_preserves_existing_scope_diagnostic(repo):
+    reason = check(repo, "rm app/users/[[:alpha:]]*/page", SCOPE)
+    assert reason and "outside allowed_paths" in reason, reason
