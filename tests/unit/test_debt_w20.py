@@ -113,7 +113,6 @@ CONTROLS_ALLOW_BOTH = [
     "(cd docs && ls) ; touch src/a.py",
     "cd src && touch a.py",
     "cd src && bash -c 'touch \"$1\"' x new.py",
-    "cd src & bash -c 'touch \"$1\"' x src/new.py",
 ]
 CONTROLS_DENY_BOTH = [
     "bash -c 'sleep 1 & echo \"$1\"' x migrations/001.sql",
@@ -122,6 +121,10 @@ CONTROLS_DENY_BOTH = [
 # Policy-only allow, scope deny — main's own dynamic-operand denial, kept (deny-only).
 CONTROLS_POLICY_ALLOW_SCOPE_DENY = [
     "cd src & echo; touch src/new.py",  # main's own answer (its plain path does not split `&`)
+    # debt-w22 closes the `&` split in main's own segment loop, so this form is now read as
+    # `bash -c 'touch "$1"' x src/new.py`, which main itself denies under a scope ($1 outside
+    # allowed_paths); policy-only keeps main's allow (src/new.py is not protected).
+    "cd src & bash -c 'touch \"$1\"' x src/new.py",
     "bash -c 'builtin cd src && ls \"$1\"' x a.py",
     "bash -c 'rm -f \"$1\"' _ src/a.pyc > /dev/null",
     "bash -c 'rm -f \"$1\"' _ src/a.pyc 2> /dev/null",

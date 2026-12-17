@@ -2827,6 +2827,36 @@ def _check_run_command(
         # one, every later segment is ALSO checked at each alternative and at the base cwd with
         # the uncertain-cwd rule: a superset of debt-w18's checks (deny-only).
         w20_background = background_segments(cmd_line)
+        # debt-w22: the quote-aware pieces main's own loop never saw as segments (only when the
+        # line has an unquoted single `&`; a piece is one quote-aware segment, so it holds no
+        # separator `&` and the re-check below cannot recurse into itself). Pieces are taken
+        # PER MAIN SEGMENT, so each is re-checked at the cwd the walk has at that segment
+        # (`true & rm migrations/001.sql; cd src` must not resolve the word under src/, and a
+        # piece is compared only with the segment that holds it). The line-level remainder
+        # covers fragments main's quote-blind split cut open.
+        w22_seg_pieces: dict[str, list[str]] = {}
+        w22_pieces: set[str] = set()
+        w22_protected: list[list[str]] = []  # computed once per call, on first need
+        w22_done: set[tuple[str, Path, bool, bool]] = set()
+        if w20_background:
+            for main_seg in dict.fromkeys(segments):
+                if background_segments(main_seg):
+                    w22_seg_pieces[main_seg] = [
+                        piece for piece in quote_aware_segments(main_seg) if piece != main_seg
+                    ]
+            covered = {piece for pieces in w22_seg_pieces.values() for piece in pieces}
+            w22_pieces = set(quote_aware_segments(cmd_line)) - set(segments) - covered
+            # Main's own segment cap counts the commands behind a single `&` too: bash runs
+            # each of them, and each is re-checked below (`a; b; …` past the cap is refused).
+            pieces_total = len(segments) + len(w22_pieces) + sum(
+                len(quote_aware_segments(main_seg)) - 1
+                for main_seg in segments if main_seg in w22_seg_pieces
+            )
+            if pieces_total > _MAX_SEGMENTS:
+                return _with_next(
+                    "Blocked oversized command: the guard cannot see all its targets",
+                    "run it on fewer, literal paths below the repository root.",
+                )
         for extra in quote_aware_segments(cmd_line):
             if extra not in all_segments:
                 all_segments.append(extra)
@@ -2835,6 +2865,67 @@ def _check_run_command(
         w20_uncertain = False
         for seg in all_segments:
             odd_quotes = bool(seg.count("'") % 2 or seg.count('"') % 2)
+            # --- debt-w22 addition (deny-only): a single unquoted `&` separates commands exactly
+            # as `;` does, but main's own quote-blind split does not cut there, so `true & rm
+            # migrations/001.sql` was ONE main segment whose command is `true`. Each piece is
+            # ALSO checked as its own command line through `_check_run_command` itself, so it
+            # passes every main segment check (write targets, scope, policy, `sh -c` recursion,
+            # ...), at debt-w18's cwds for the segment that holds it (its own cwd, plus the base
+            # when the walk marks it uncertain) — NOT at every debt-w20 alternative (multiplying
+            # re-checks by the alternatives can push the hook past its timeout, which harnesses
+            # treat as allow). A piece after a backgrounded directory change (in this segment or
+            # earlier) is ALSO checked under main's own uncertain-cwd rule. A piece has no
+            # unquoted single `&`, so the recursive call normally never takes this path again.
+            # It runs before the shlex split below, so a segment shlex cannot read still has its
+            # pieces checked. A repeated identical segment is checked again at its own cwd.
+            line_level = seg in w22_pieces
+            w22_key = (seg, seg_cwd, cwd_uncertain, w20_uncertain)
+            if w22_key in w22_done:
+                pieces_here = []
+            elif seg in w22_seg_pieces:
+                pieces_here = w22_seg_pieces[seg]
+            elif line_level:
+                pieces_here = [seg]
+            else:
+                pieces_here = []
+            w22_done.add(w22_key)
+            # A line-level piece comes from a fragment main's quote-blind split cut open; the walk
+            # reaches it only after every main segment, so its true cwd is not known: it is also
+            # checked at the base cwd and under the uncertain-cwd rule.
+            bg_dir_change = w20_uncertain or line_level
+            seen_pieces: set[tuple[str, bool]] = set()
+            for piece in pieces_here:
+                if (piece, bg_dir_change) in seen_pieces:
+                    continue  # the same piece at the same cwd has the same answer
+                seen_pieces.add((piece, bg_dir_change))
+                charge = _budget_charge(_work_budget, "commands behind a single &")
+                if charge is not None:
+                    return charge
+                piece_cwds = [seg_cwd, base_cwd] if cwd_uncertain else [seg_cwd]
+                if w20_uncertain or line_level:
+                    piece_cwds.append(base_cwd)
+                for piece_cwd in dict.fromkeys(piece_cwds):
+                    # Same `_depth`: `a & b` split into `a` and `b` is not nesting. Each piece
+                    # is strictly shorter than the segment it came from and the budget is
+                    # shared, so the recursion ends.
+                    piece_denial = _check_run_command(
+                        root, piece_cwd, scope, piece, existing_nontest, policy,
+                        check_write=check_write, _depth=_depth, _work_budget=_work_budget,
+                    )
+                    if piece_denial is not None:
+                        return piece_denial
+                if bg_dir_change:
+                    uncertain_denial = _backgrounded_cwd_piece_denial(
+                        root, policy, piece, w22_protected,
+                    )
+                    if uncertain_denial is not None:
+                        return uncertain_denial
+                try:
+                    piece_tokens = _strip_env_prefix(shlex.split(piece))
+                except ValueError:
+                    piece_tokens = []
+                if any(is_dir_change_at(piece_tokens, k) for k in range(len(piece_tokens))):
+                    bg_dir_change = True  # a later piece may or may not run in its target
             try:
                 seg_tokens = shlex.split(seg)
             except ValueError:
@@ -2958,4 +3049,37 @@ def _check_run_command(
                 "split the directory changes into separate commands.",
             )
 
+    return None
+
+
+def _backgrounded_cwd_piece_denial(
+    root: Path,
+    policy: dict[str, Any] | None,
+    piece: str,
+    protected_cache: list[list[str]],
+) -> str | None:
+    """Main's own uncertain-cwd rule (the one a dynamic `cd "$X"` triggers), applied to a piece
+    behind a single `&` when debt-w20 marked the cwd uncertain: a relative write target the
+    guard cannot locate is compared against every protected file, because it cannot know which
+    file a later relative word names (`cd migrations & rm 001.sql`)."""
+    if policy is None:
+        return None
+    targets, _mutating = _extract_shell_write_targets(piece)
+    if not targets:
+        return None
+    if not protected_cache:  # `git ls-files` once per call, not once per piece
+        protected_cache.append(protected_tracked_files(root, policy))
+    protected = protected_cache[0]
+    if not protected:
+        return None
+    for raw_target, _content_write in targets:
+        for target in _brace_expand(raw_target):
+            if not target or Path(target.strip("\"'")).is_absolute():
+                continue
+            if relative_target_may_hit(target, protected):
+                return _with_next(
+                    f"Blocked write to '{target}' after a backgrounded cd/pushd/popd: it may "
+                    "resolve to a protected path (LCB policy protected_paths)",
+                    _NEXT_LITERAL_CD,
+                )
     return None
