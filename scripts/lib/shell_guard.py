@@ -822,18 +822,13 @@ def _word_projection(parsed: shell.Program, work: list[int]) -> shell.Program | 
         return None
     from dataclasses import replace
 
-    # Bash allocates a descriptor for an adjacent, unquoted {name}> or
-    # {name}<. A quoted name, a space or a numeric prefix leaves it in argv.
-    redirect_starts = {t.start for t in parsed.tokens if t.kind == "REDIR" and t.value.startswith(("<", ">"))}
-
-    def descriptor(word: shell.Word) -> bool:
-        token = word.token
-        return bool(token and not token.quoted and token.end in redirect_starts
-                    and re.fullmatch(r"\{[a-zA-Z_][a-zA-Z_0-9]*\}", word))
-
     commands = []
     for seg in parsed.commands:
-        argv = tuple(item for word in seg.argv if not descriptor(word) for item in _brace_words(word, work))
+        descriptors = {r.named_fd.start for r in seg.redirects if r.named_fd is not None}
+        argv = tuple(
+            item for word in seg.argv if word.token is None or word.token.start not in descriptors
+            for item in _brace_words(word, work)
+        )
         redirects = tuple(
             replace(r, target=item)
             for r in seg.redirects

@@ -489,6 +489,7 @@ class Redirect:
     target: Word
     body: Word | None = None
     fd: str = ""
+    named_fd: Token | None = None
 
     @property
     def writes(self) -> bool:
@@ -514,7 +515,7 @@ class Command:
     def stdin_source(self) -> Redirect | None:
         """Only the last input for descriptor zero can supply an inline script."""
         for redir in reversed(self.redirects):
-            if redir.operator.startswith("<") and not redir.fd.strip("0"):
+            if redir.operator.startswith("<") and redir.named_fd is None and not redir.fd.strip("0"):
                 return redir if redir.operator in {"<<<", "<<", "<<-"} else None
         return None
 
@@ -566,7 +567,15 @@ def _commands(tokens: tuple[Token, ...]) -> Iterator[Command]:
                 body = Word(doc.value, doc)
             else:
                 expansions(target)
-            redirects.append(Redirect(op, Word(target.value, target), body, t.value.removesuffix(op)))
+            # Preserve the original argv view, but record the adjacent Bash
+            # descriptor once for both stdin selection and the projected argv.
+            fd = t.value.removesuffix(op)
+            previous = argv[-1].token if argv else None
+            named = None
+            if (not fd and op.startswith(("<", ">")) and previous and not previous.quoted
+                    and previous.end == t.start and re.fullmatch(r"\{[a-zA-Z_][a-zA-Z_0-9]*\}", previous.value)):
+                named = previous
+            redirects.append(Redirect(op, Word(target.value, target), body, fd, named))
             continue
         if t.role == "header" or t.kind == "WORD":
             expansions(t)
