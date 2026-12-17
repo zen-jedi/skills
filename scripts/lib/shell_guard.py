@@ -2873,7 +2873,7 @@ def _check_run_command(
             # debt-w22 (gated on a single `&`) never sees it either. The segment without its
             # leading `&` is ALSO checked as its own command line through
             # `_check_run_command` itself, at the same cwds debt-w22 uses for that segment
-            # (its own cwd, plus the base cwd when the walk marks it uncertain), whether or
+            # (its own cwd, plus the base cwd when debt-w18 or debt-w20 marks it uncertain), whether or
             # not the line has a single `&`. Same `_depth`: the rest is strictly shorter.
             if seg in segments and seg.startswith("&") and not seg.startswith(("&&", "&>", "&>>")):
                 rest = seg[1:].strip()
@@ -2882,6 +2882,8 @@ def _check_run_command(
                     if charge is not None:
                         return charge
                     rest_cwds = [seg_cwd, base_cwd] if cwd_uncertain else [seg_cwd]
+                    if w20_uncertain:
+                        rest_cwds.append(base_cwd)
                     for rest_cwd in dict.fromkeys(rest_cwds):
                         rest_denial = _check_run_command(
                             root, rest_cwd, scope, rest, existing_nontest, policy,
