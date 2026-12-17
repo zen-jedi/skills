@@ -140,6 +140,12 @@ def test_quoted_text_and_unrelated_commands_stay_allowed(repo: Path) -> None:
     assert _run(repo, "ls src; cp src/app.py src/app2.py", SCOPE) is None
 
 
+def test_export_after_extraction_does_not_retroactively_change_it(repo: Path) -> None:
+    line = "export TAR_OPTIONS=--verbose; tar -xf a.tar -C src; export TAR_OPTIONS=-P"
+    assert _run(repo, line, SCOPE) is None
+    assert _run(repo, line + "; tar -xf b.tar -C src", SCOPE) is not None
+
+
 def test_legacy_policy_only_contract_stays_allowed(repo: Path) -> None:
     # The archive state lane is scope-only, exactly as pinned in test_debt_w1ba.py.
     assert _run(repo, "tar -xPf a.tar -C /tmp", None, POLICY) is None
@@ -151,6 +157,7 @@ def test_main_denials_stay_denied(repo: Path) -> None:
     # Preserve the historical first match even where it is conservative.
     assert _run(repo, "echo 'TAR_OPTIONS=-P'; tar -xf a.tar -C src", SCOPE) is not None
     assert _run(repo, "sudo TAR_OPTIONS=-P tar -xf a.tar -C src", SCOPE) is not None
+    assert _run(repo, "export TAR_OPT'IONS'=-P; tar -xf a.tar -C src", SCOPE) is not None
     assert _run(repo, "tar -xPf a.tar -C /tmp", SCOPE) is not None
     assert _run(repo, "TAR_OPTIONS=-P tar -xf a.tar -C /tmp", SCOPE) is not None
     assert _run(repo, "export TAR_OPTIONS=--absolute-names && tar -xf a.tar -C /tmp", SCOPE) is not None

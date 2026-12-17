@@ -966,9 +966,7 @@ def _tar_member_denial(cmd: str, what: str) -> str | None:
 
 
 def _exported_tar_options_denial(cmd: str, cmd_line: str) -> str | None:
-    """`export TAR_OPTIONS=...` (or a bare assignment) in an earlier segment of the same command
-    line, before a tar/bsdtar/gtar/cpio extraction: the variable reaches the extraction with the
-    same effect as an env prefix. Under a policy or an active scope only."""
+    """Preserve the original first-match refusal, then check later actual assignments."""
     for seg in cmd_line.split("&&") + cmd_line.split(";"):
         seg = seg.strip()
         if not seg:
@@ -981,7 +979,23 @@ def _exported_tar_options_denial(cmd: str, cmd_line: str) -> str | None:
             if word == "export":
                 continue
             if word.startswith("TAR_OPTIONS="):
-                return _tar_options_env_denial(cmd, [word])
+                return _tar_options_env_denial(cmd, [word]) or _later_tar_options_denial(cmd, cmd_line)
+    return None
+
+
+def _later_tar_options_denial(cmd: str, cmd_line: str) -> str | None:
+    """Check further assignments only before extraction. An argument to echo is not an export."""
+    pending = None
+    for segment in quote_aware_segments(cmd_line):
+        try:
+            words = shlex.split(segment)
+        except ValueError:
+            continue
+        command = _strip_env_prefix(words)
+        if not command or command[0] == "export":
+            pending = pending or _tar_options_env_denial(cmd, words)
+        elif pending and Path(command[0]).name == cmd and _tar_extracts(command[1:]):
+            return pending
     return None
 
 
@@ -1008,6 +1022,23 @@ def _tar_options_env_denial(cmd: str, raw_tokens: list[str]) -> str | None:
     return None
 
 
+def _tar_extracts(rest: list[str]) -> bool:
+    """Use the same extraction grammar for explicit arguments and options from env."""
+    first = rest[0] if rest else ""
+
+    def _is_extract_flag(a: str) -> bool:
+        if a in ("--extract", "--get"):
+            return True
+        if a.startswith("--"):
+            head = a.split("=", 1)[0]
+            return head != "--" and ("--extract".startswith(head) or "--get".startswith(head))
+        return a.startswith("-") and "x" in a[1:]
+
+    return any(_is_extract_flag(a) for a in rest) or (
+        bool(first) and not first.startswith("-") and "x" in first
+    )  # fmt: skip
+
+
 def _archive_absolute_member_denial(cmd: str, rest: list[str]) -> str | None:
     """Deny an archive extraction whose member names the extraction directory does not bound.
 
@@ -1020,18 +1051,7 @@ def _archive_absolute_member_denial(cmd: str, rest: list[str]) -> str | None:
     """
     if cmd in ("tar", "bsdtar", "gtar"):
         first = rest[0] if rest else ""
-        def _is_extract_flag(a: str) -> bool:
-            if a in ("--extract", "--get"):
-                return True
-            if a.startswith("--"):
-                head = a.split("=", 1)[0]
-                return head != "--" and ("--extract".startswith(head) or "--get".startswith(head))
-            return a.startswith("-") and "x" in a[1:]
-
-        extracting = any(_is_extract_flag(a) for a in rest) or (
-            bool(first) and not first.startswith("-") and "x" in first
-        )  # fmt: skip
-        if not extracting:
+        if not _tar_extracts(rest):
             return None
         for arg in rest:
             if arg.startswith("--"):
@@ -1598,7 +1618,9 @@ def _resolve_wrapper_long(name: str, head: str) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
-def _read_wrapper_options(tokens: list[str]) -> tuple[str | None, list[str] | None, str | None, int] | None:
+def _read_wrapper_options(
+    tokens: list[str], *, assignments: list[str] | None = None,
+) -> tuple[str | None, list[str] | None, str | None, int] | None:
     """Read an `env`/`sudo` option word sequence the way the tool itself reads it (GNU getopt).
 
     Short clusters: the flag letters come first, and the first value-taking letter takes the rest of
@@ -1611,6 +1633,7 @@ def _read_wrapper_options(tokens: list[str]) -> tuple[str | None, list[str] | No
     or ambiguous long option, a value option at the end of argv, or two directory options that
     disagree (`sudo -D migrations -R /`). The caller then refuses instead of guessing.
 
+    When supplied, assignments receives only env assignment operands, never option values.
     The chdir value is None when the wrapper keeps the current directory. `sudo -R/--chroot DIR`
     keeps the caller's directory inside the new root, so it records `.`, never DIR. The split-string
     words are None unless `env -S` was seen; then they are the split value followed by every argv word
@@ -1664,6 +1687,8 @@ def _read_wrapper_options(tokens: list[str]) -> tuple[str | None, list[str] | No
             else:
                 return None  # a value letter at the end of argv
         elif name == "env" and "=" in arg and arg.split("=", 1)[0].isidentifier():
+            if assignments is not None:
+                assignments.append(arg)
             idx += 1
             continue  # a variable assignment before the command
         else:
@@ -1929,7 +1954,18 @@ def _wrapper_chdir_denial(
     )
     if main_denial is not None:
         return main_denial
-    read = _read_wrapper_options(tokens)
+    assignments: list[str] = []
+    read = _read_wrapper_options(tokens, assignments=assignments)
+    if scope is not None and name == "env" and read is not None and read[1] is None:
+        # The regular unwrap discards assignments. After -- or a bare - they can also
+        # precede the executable in the returned tail. Never inspect its arguments as env.
+        tail = tokens[1 + read[3]:]
+        argv = _strip_env_prefix(tail)
+        if argv and Path(argv[0]).name in ("tar", "gtar", "bsdtar") and _tar_extracts(argv[1:]):
+            assignments.extend(tail[:len(tail) - len(argv)])
+            denial = _tar_options_env_denial(Path(argv[0]).name, assignments)
+            if denial is not None:
+                return denial
     if read is not None and read[0] is None and read[1] is None:
         return None
     if scope is None and policy is None:
