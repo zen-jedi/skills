@@ -1507,8 +1507,11 @@ def _find_start_point_write_denial(
             # find can unlink the starting link itself, even when a directory
             # walk below expands only its target. Resolve the parent, never
             # the last component, relative to this segment's working directory.
+            # A final slash or /. addresses the directory, not the link.
+            # Path strips both, including from the pattern used to glob.
+            follows_dir = operand.endswith(("/", "/.")) or word.endswith(("/", "/."))
             start = seg_cwd / word
-            if start.is_symlink():
+            if not follows_dir and start.is_symlink():
                 try:
                     own = start.parent.resolve(strict=True) / start.name
                 except (OSError, RuntimeError):
