@@ -1461,8 +1461,9 @@ def _symlink_own_path_denial(
             "leave the locked test unchanged and fix the code under test; if the test itself is wrong, "
             "record it in QUIRKS.md.",
         )
-    allowed = [str(p) for p in scope["allowed_paths"]]
-    if not any(_matches_glob(rel, pat) for pat in allowed):
+    from .scope_rules import allowed_by_scope  # local to avoid the junit import cycle
+
+    if not allowed_by_scope(rel, scope):
         return _with_next(
             f"Blocked write outside allowed_paths: '{rel}'",
             "if the file belongs to this task, commit or revert your edits, run `lcb.py scope release`, and "
@@ -1548,6 +1549,24 @@ def _find_start_point_write_denial(
                 # shell passes when the glob matches nothing (bash hands `find` the word verbatim),
                 # so it is checked as that path, exactly like a start point without metacharacters
                 continue
+            # find can unlink the starting link itself, even when a directory
+            # walk below expands only its target. Resolve the parent, never
+            # the last component, relative to this segment's working directory.
+            # A final slash or /. addresses the directory, not the link.
+            # Path strips both, including from the pattern used to glob.
+            follows_dir = operand.endswith(("/", "/.")) or word.endswith(("/", "/."))
+            start = seg_cwd / word
+            if not follows_dir and start.is_symlink():
+                try:
+                    own = start.parent.resolve(strict=True) / start.name
+                except (OSError, RuntimeError):
+                    return _with_next(
+                        f"Blocked destructive `find` on '{word}': cannot resolve the link's parent",
+                        "use a readable start point below the repository root.",
+                    )
+                denial = _symlink_own_path_denial(root, seg_cwd, scope, str(own))
+                if denial is not None:
+                    return denial
             rel, err = _resolve_hook_target_rel(root, seg_cwd, word)
             if err is not None or rel is None:
                 # outside the root (or a special device): the start point itself goes through the
