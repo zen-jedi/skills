@@ -21,10 +21,12 @@ from typing import Any
 from .git_ops import LcbError, git_state_dir, is_test_path, realpath_in_repo, run_git
 from .policy import inline_write_regex, protected_tracked_files, relative_target_may_hit
 from .positional_params import (
+    busybox_applet_denial,
     positional_find_exec_denial,
     positional_script_denial,
     positional_xargs_denial,
     quote_aware_segments,
+    time_output_denial,
 )
 from .triage import _glob_to_regex, _matches_glob, _normalize_rel, tamper_next_step
 
@@ -2620,6 +2622,21 @@ def _check_run_command(
             seg_cmd = Path(seg_tokens[0]).name if seg_tokens else ""
             seg_rest = seg_tokens[1:] if seg_tokens else []
             for check_cwd in ([seg_cwd, base_cwd] if cwd_uncertain else [seg_cwd]):
+                # debt-w21 additions (after the pinned body above): `time`'s output file is a
+                # write target, and `busybox <applet>` under a scope is checked as the applet's
+                # own command line; each with this segment's own tracked cwd.
+                new_denial = time_output_denial(
+                    root, check_cwd, scope, policy, seg_tokens, existing_nontest, check_write,
+                    _work_budget,
+                )
+                if new_denial is not None:
+                    return new_denial
+                new_denial = busybox_applet_denial(
+                    root, check_cwd, scope, policy, seg_tokens, existing_nontest, check_write,
+                    _work_budget,
+                )
+                if new_denial is not None:
+                    return new_denial
                 new_denial = positional_script_denial(
                     root, check_cwd, scope, policy, seg_tokens, existing_nontest, check_write,
                     _work_budget, w18_protected, cwd_uncertain,

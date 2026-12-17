@@ -1,0 +1,186 @@
+"""debt-w21: `time -o FILE` writes and `busybox <applet>` under a scope.
+
+Two deny-only holes on main, measured through the real hook (`guard --mode hook-zcode-pretool`)
+on a repo with a committed policy protecting `migrations/**` (and, under a scope, one allowing
+`src/**`):
+
+- `_PREFIX_CMDS["time"]` treats `-o` as an option whose value is skipped, so the file GNU time
+  writes (`-o FILE`/`-oFILE`/`--output FILE`/`--output=FILE`, an unambiguous abbreviation of
+  `--output`, a bundle ending in `o` like `-ao FILE`/`-aoFILE`) was never a write target. It now
+  goes through main's own write check (`check_write`), in policy-only AND scope modes, wherever
+  main unwraps `time` as a prefix (bare, a path to it, after `command`/`env`/`nice`/...). A
+  dynamic file (`$`, backtick, `~`) denies (fail closed); `-f FORMAT` stays a value to skip; the
+  command after `time` keeps today's check.
+- `busybox <applet> ...`: policy-only mode checks a removal applet's operands, but the scope path
+  never did, so `busybox rm migrations/001.sql` escaped the scope. Under a scope the applet's
+  whole argv is now checked as if it were the command line, through main's own scope path, in
+  addition to today's checks.
+
+Main's measured answers (both modes) that these tests pin as CONTROLS: every control below is
+`allow` in policy-only mode on main, and `allow` under a scope on main — including
+`time -o src/timing.log pytest -q` (inside `src/**`) and `/usr/bin/time -o /tmp/claude-time.log`
+(main's own /tmp answer). Of the RED rows, main already denies `busybox rm migrations/001.sql`,
+`busybox rm -f migrations/001.sql` and `busybox busybox rm migrations/001.sql` in POLICY-ONLY
+mode (its removal-applet check); every other RED row is `allow` on main in both modes.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from conftest import LCB_ENTRYPOINT, init_git_repo
+
+# Rows main allows in both modes (the measured table), plus the extra spellings. The three
+# busybox rows are main-denied in policy-only mode only; the comment on each marks it.
+RED = [
+    "time -o migrations/001.sql true",  # main: allow/allow
+    "/usr/bin/time -o migrations/001.sql true",  # main: allow/allow
+    "time --output=migrations/001.sql true",  # main: allow/allow
+    "time -ao migrations/001.sql true",  # main: allow/allow
+    "command time -o migrations/001.sql ls",  # main: allow/allow
+    "busybox rm migrations/001.sql",  # main: DENY policy-only, allow scope
+    "time --out=migrations/001.sql true",  # main: allow/allow
+    "time -aomigrations/001.sql true",  # main: allow/allow
+    "env time -o migrations/001.sql true",  # main: allow/allow
+    "nice time -o migrations/001.sql true",  # main: allow/allow
+    'time -o "$F" true',  # main: allow/allow
+    "busybox rm -f migrations/001.sql",  # main: DENY policy-only, allow scope
+    "busybox busybox rm migrations/001.sql",  # main: DENY policy-only, allow scope
+]
+
+# Controls: main's measured answer is `allow` in BOTH modes for every one of these.
+CONTROLS = [
+    "time ls src",
+    "time -p ls src",
+    "time -f %e ls src",
+    "/usr/bin/time -o /tmp/claude-time.log ls src",
+    "time -o src/timing.log pytest -q",
+    "time pytest -q",
+    "busybox ls src",
+    "busybox rm src/a.py",
+    "busybox --help",
+    "busybox sh -c 'ls src'",
+]
+
+
+def _git(repo: Path, *args: str) -> None:
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORKTREE", "GIT_INDEX_FILE")}
+    subprocess.run(
+        ["git", "-c", "user.email=p@example.com", "-c", "user.name=p", *args],
+        cwd=repo, check=True, capture_output=True, text=True, env=env,
+    )
+
+
+def _repo(tmp_path: Path) -> Path:
+    repo = init_git_repo(
+        tmp_path / "repo",
+        files={
+            "README.md": "# r\n",
+            "src/app.py": "x = 1\n",
+            "src/a.py": "a\n",
+            "migrations/001.sql": "create table t (id int);\n",
+        },
+    )
+    # The hook loads the policy from HEAD, so it must be committed.
+    policy = {
+        "schema_version": "1.0",
+        "verify_commands": [[sys.executable, "-c"]],
+        "ci_commands": [[sys.executable, "-c", "pass"]],
+        "protected_paths": ["migrations/**"],
+        "locked_tests": [],
+        "approvers": [],
+    }
+    (repo / ".lcb-policy.json").write_text(json.dumps(policy) + "\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "policy")
+    return repo
+
+
+def _scope(repo: Path) -> None:
+    from lib.git_ops import head_sha
+
+    data = {
+        "schema_version": "1.0",
+        "allowed_paths": ["src/**"],
+        "locked_test_paths": [],
+        "locked_tests_base_ref": None,
+        "max_nontest_files": 10,
+        "lane": "direct",
+        "base_ref": head_sha(repo),
+        "verification_cmd": f"{sys.executable} -m pytest -q -p no:cacheprovider tests",
+        "created_at": "2026-12-16T00:00:00Z",
+        "stop_criteria_triggered": [],
+        "wave_id": None,
+        "targets": ["src/app.py"],
+    }
+    (repo / ".lcb").mkdir(exist_ok=True)
+    (repo / ".lcb" / "scope.json").write_text(json.dumps(data) + "\n", encoding="utf-8")
+
+
+def _bash(repo: Path, command: str, *, scoped: bool) -> tuple[str, str]:
+    """Run the command through the pretool hook, as the existing shell-guard tests do."""
+    if scoped:
+        _scope(repo)
+    payload = json.dumps({"cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": command}})
+    env = os.environ.copy()
+    for key in ("GIT_DIR", "GIT_WORKTREE", "GIT_INDEX_FILE", "LCB_REQUIRE_SCOPE"):
+        env.pop(key, None)
+    proc = subprocess.run(
+        [sys.executable, str(LCB_ENTRYPOINT), "--repo", str(repo), "guard", "--mode", "hook-zcode-pretool"],
+        cwd=repo,
+        input=payload,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+        timeout=90,
+    )
+    out = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    spec = out.get("hookSpecificOutput", {})
+    return str(spec.get("permissionDecision", "missing")), str(spec.get("permissionDecisionReason", ""))
+
+
+def test_red_forms_are_denied_policy_only(tmp_path: Path) -> None:
+    """Every RED form is denied in policy-only mode (main already denies the three busybox rows
+    here; the time rows are new denials) and the reason names the path or the cause."""
+    for i, command in enumerate(RED):
+        decision, reason = _bash(_repo(tmp_path / f"red{i}"), command, scoped=False)
+        assert decision == "deny", (command, reason)
+        assert "LCB guard failed" not in reason, (command, reason)
+        assert (
+            "migrations" in reason
+            or "protected" in reason
+            or "time" in reason
+            or "evaluated statically" in reason
+        ), (command, reason)
+
+
+def test_red_forms_are_denied_under_scope(tmp_path: Path) -> None:
+    """Every RED form is denied under a scope allowing only src/** (all of them are new denials
+    under a scope: main allowed every row there, including the busybox rows)."""
+    for i, command in enumerate(RED):
+        decision, reason = _bash(_repo(tmp_path / f"reds{i}"), command, scoped=True)
+        assert decision == "deny", (command, reason)
+        assert "LCB guard failed" not in reason, (command, reason)
+        assert (
+            "migrations" in reason
+            or "protected" in reason
+            or "time" in reason
+            or "evaluated statically" in reason
+        ), (command, reason)
+
+
+def test_controls_keep_main_answers(tmp_path: Path) -> None:
+    """Controls: main's measured answer (`allow` in both modes) is kept — the timed command is
+    checked exactly as today, `-f FORMAT` stays a value to skip, /tmp and src/** get main's own
+    answers, and busybox read/applet forms are untouched."""
+    for command in CONTROLS:
+        for scoped in (False, True):
+            decision, reason = _bash(
+                _repo(tmp_path / f"ctl-{int(scoped)}-{abs(hash(command))}"), command, scoped=scoped
+            )
+            assert decision == "allow", (command, scoped, reason)
