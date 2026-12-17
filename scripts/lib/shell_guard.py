@@ -29,6 +29,7 @@ from .positional_params import (
     positional_find_exec_denial,
     positional_script_denial,
     positional_xargs_denial,
+    shell_arguments,
 )
 from .triage import _glob_to_regex, _matches_glob, _normalize_rel, tamper_next_step
 from .wrapper_writes import _charge_line as _charge_wrapper_line
@@ -671,6 +672,14 @@ def _glob_expand_words(operand: str, seg_cwd: Path, *, write_work: _Budget | Non
 _POSIX_CLASS = re.compile(r"\[[!^]?\]?[^][/]*\[:[a-zA-Z]+:\]")
 
 
+def _write_pattern(target: str) -> str:
+    """The quote-aware pattern, also used to distinguish equal cooked argv slots."""
+    token = target.token if isinstance(target, shell.Word) else None
+    if token and token.quoted and token.value == target:
+        return "".join(glob.escape(p.value) if p.quoted else p.value for p in token.parts)
+    return str(target)
+
+
 def _write_candidates(target: str, cwd: Path, work: _Budget | None) -> list[str] | None:
     """Keep the historical glob view, then check the shell's view under the same match cap.
 
@@ -683,13 +692,10 @@ def _write_candidates(target: str, cwd: Path, work: _Budget | None) -> list[str]
     literal = False
     if work is not None:
         token = target.token if isinstance(target, shell.Word) else None
-        pattern = str(target)
-        if token is None or token.value != target:
-            # Sliced operands (dd of=...), projected words and pre-separated
-            # argv no longer have an exact quote map. Include the name itself.
-            literal = True
-        elif token.quoted:
-            pattern = "".join(glob.escape(p.value) if p.quoted else p.value for p in token.parts)
+        # Sliced operands and projected words can lack their original quote
+        # map. Include the literal name in that case.
+        literal = token is None or token.value != target
+        pattern = _write_pattern(target)
         if work.word_denial is None and _POSIX_CLASS.search(pattern):
             # An existing, more specific scope or policy refusal takes precedence.
             work.word_denial = _with_next(
@@ -816,18 +822,13 @@ def _word_projection(parsed: shell.Program, work: list[int]) -> shell.Program | 
         return None
     from dataclasses import replace
 
-    # Bash allocates a descriptor for an adjacent, unquoted {name}> or
-    # {name}<. A quoted name, a space or a numeric prefix leaves it in argv.
-    redirect_starts = {t.start for t in parsed.tokens if t.kind == "REDIR" and t.value.startswith(("<", ">"))}
-
-    def descriptor(word: shell.Word) -> bool:
-        token = word.token
-        return bool(token and not token.quoted and token.end in redirect_starts
-                    and re.fullmatch(r"\{[a-zA-Z_][a-zA-Z_0-9]*\}", word))
-
     commands = []
     for seg in parsed.commands:
-        argv = tuple(item for word in seg.argv if not descriptor(word) for item in _brace_words(word, work))
+        descriptors = {r.named_fd.start for r in seg.redirects if r.named_fd is not None}
+        argv = tuple(
+            item for word in seg.argv if word.token is None or word.token.start not in descriptors
+            for item in _brace_words(word, work)
+        )
         redirects = tuple(
             replace(r, target=item)
             for r in seg.redirects
@@ -850,6 +851,37 @@ def _find_is_destructive(args: list[str]) -> bool:
     return False
 
 
+def _find_start_views(rest: list[str]) -> Iterator[tuple[list[str], list[str]]]:
+    """Preserve W24's original operands and expression, including its implicit dot.
+
+    Before an expression GNU find accepts a lone dash, comma or closing
+    parenthesis as a path. Check the additional start points with their own
+    expression so a real name filter still applies to them.
+    """
+    k = 0
+    while k < len(rest):
+        tok = rest[k]
+        if tok in ("-H", "-L", "-P") or (tok.startswith("-O") and tok[2:].isdigit()):
+            k += 1
+        elif tok == "-D":
+            k += 2
+        elif tok == "--":
+            k += 1
+            break
+        else:
+            break
+    starts: list[str] = []
+    while k < len(rest) and not rest[k].startswith("-") and rest[k] not in ("(", "!", ",", ")"):
+        starts.append(rest[k])
+        k += 1
+    yield starts, rest[k:]
+    if k < len(rest) and rest[k] in ("-", ",", ")"):
+        first = k
+        while k < len(rest) and rest[k] not in ("(", "!") and (rest[k] == "-" or not rest[k].startswith("-")):
+            k += 1
+        yield rest[first:k], rest[k:]
+
+
 def _find_start_points(args: list[str]) -> list[str]:
     starts: list[str] = []
     skip = False
@@ -865,7 +897,15 @@ def _find_start_points(args: list[str]) -> list[str]:
         if arg.startswith("-") or arg in ("(", "!", ")", "\\(", "\\)"):
             break
         starts.append(arg)
-    return starts or ["."]
+    # Keep the original scope/state reading as well as all GNU operands.
+    starts = starts or ["."]
+    seen = set(starts)
+    for group, _ in _find_start_views(args):
+        for operand in group:
+            if operand not in seen:
+                starts.append(operand)
+                seen.add(operand)
+    return starts
 
 
 _COPY_DEST_VALUE_OPTS = frozenset({"-t", "--target-directory"})
@@ -2262,6 +2302,7 @@ def _wrapper_chdir_denial(
     check_write: WriteCheck,
     _depth: int,
     work_budget: list[int],
+    stdin: shell.Redirect | None,
 ) -> str | None:
     """Deny-only addition for wrappers that change directory (`env -C`/`--chdir`, `sudo -D`/
     `--chdir`) or re-split a string (`env -S`): the inner command is checked AGAIN from the changed
@@ -2317,7 +2358,7 @@ def _wrapper_chdir_denial(
         except ValueError:
             return _with_next("Blocked an incomplete env -S value", _NEXT_EDIT_TOOLS)
         prefix = ["env", *(["-C", chdir] if chdir is not None else [])]
-        line = shell.from_argv([*prefix, *expanded, *tail])
+        line = shell.from_argv([*prefix, *expanded, *tail], stdin=stdin)
         charge = _charge_wrapper_line(work_budget, line, "env -S argument recheck")
         if charge is not None:
             return charge
@@ -2335,7 +2376,7 @@ def _wrapper_chdir_denial(
         )
     # the inner command: everything after the wrapper's options (main's unwrap already checked it
     # from the outer cwd; here it is checked from each candidate directory)
-    inner_line = _wrapper_inner_line(tokens)
+    inner_line = _wrapper_inner_line(tokens, stdin)
     if inner_line is None:
         return None
     for inner_cwd in chdir_cwds:
@@ -2351,7 +2392,7 @@ def _wrapper_chdir_denial(
     return None
 
 
-def _wrapper_inner_line(tokens: list[str]) -> shell.Program | None:
+def _wrapper_inner_line(tokens: list[str], stdin: shell.Redirect | None) -> shell.Program | None:
     """Project an `env`/`sudo` subcommand while preserving each argv slot. Read the words after
     the wrapper's options and their values, read by `_read_wrapper_options` the same way the tool
     itself reads them (GNU getopt), but never guessing at unknown options — an unreadable cluster
@@ -2366,7 +2407,7 @@ def _wrapper_inner_line(tokens: list[str]) -> shell.Program | None:
     _chdir, split_words, _argv0, inner_idx = read
     if split_words is not None:
         return None  # the split string is handled by the -S branch
-    return shell.from_argv(tokens[1:][inner_idx:]) or None
+    return shell.from_argv(tokens[1:][inner_idx:], stdin=stdin) or None
 
 
 # debt-w14: main's own env/sudo option reading (81abba6), kept verbatim apart from the renamed
@@ -2622,22 +2663,26 @@ def _unknown_operand(target: str) -> bool:
     return any(ch in target for ch in "$`~")
 
 
-def _reads_shell_stdin(tokens: list[str]) -> bool:
-    """Input remains attached through argv wrappers. A -c script owns its own input."""
+def _shell_stdin_arguments(tokens: list[str]) -> list[str] | None:
+    """None for a data reader, otherwise the positional inputs of a script on stdin."""
     for _ in range(5):
         if not tokens:
-            return False
+            return None
         name = Path(tokens[0]).name
         if name == "busybox" and len(tokens) > 1:
             tokens = tokens[1:]
             continue
         inner, script = _unwrap_command(tokens)
+        if name in _SHELL_NAMES:
+            command, words = shell_arguments(tokens[1:], read_stdin=True)
+            if words is not None and command is None:
+                return words
         if name in _SHELL_NAMES or name == "fish":
-            return script is None
+            return [] if script is None else None
         if name == "env":
             options = _read_wrapper_options(tokens)
             if options and options[1]:
-                return True  # an env split string can introduce a shell
+                return []  # the env split-string recheck binds the actual arguments
         tokens = inner or []
     raise shell.ShellSyntaxError("unbounded input wrapper")
 
@@ -2761,6 +2806,13 @@ class _Budget(list[int]):
     uncertain = False
     possible: frozenset[Path] = frozenset()
     word_denial: str | None = None
+    _protected: list[str] | None = None
+
+    def protected(self, root: Path, policy: dict[str, Any]) -> list[str]:
+        """One index snapshot for this invocation and its nested shell walks only."""
+        if self._protected is None:
+            self._protected = protected_tracked_files(root, policy)
+        return self._protected
 
 
 def _redirect_denial(parsed: shell.Program, standalone_c: bool) -> str | None:
@@ -2934,8 +2986,11 @@ def _walk_program(
 
         children = list(seg.substitutions)
         piped_input = index > 0 and parsed.commands[index - 1].separator in {"|", "|&"}
-        if (seg.redirects or piped_input) and _reads_shell_stdin(tokens):
-            if piped_input and not any(r.operator in {"<<<", "<<", "<<-"} for r in seg.redirects):
+        stdin = seg.stdin_source
+        inputs = _shell_stdin_arguments(tokens) if seg.redirects or piped_input else None
+        binding = None
+        if inputs is not None:
+            if piped_input and stdin is None:
                 raise shell.ShellSyntaxError("unbounded shell input from a pipeline")
             for redir in seg.redirects:
                 if redir.body is not None:
@@ -2948,6 +3003,10 @@ def _walk_program(
                     if redir.target.dynamic:
                         raise shell.ShellSyntaxError("dynamic shell input")
                     children.append(redir.target)
+            # Only the last redirect of fd 0 supplies positional script source.
+            # Earlier bodies still receive U25's original structural checks.
+            if inputs and stdin is not None:
+                binding = (stdin.body if stdin.body is not None else stdin.target, inputs)
         for child in children:
             denial = _recurse_script(root, cur_cwd, scope, policy, child, existing_nontest, check_write,
                                      _depth, _work_budget)
@@ -2957,7 +3016,15 @@ def _walk_program(
         # A wrapper runs another command: check that command (or script) as its own command line.
         inner_argv, inner_script = _unwrap_command(tokens)
         if inner_script is not None or inner_argv is not None:
-            inner_line = inner_script if inner_script is not None else shell.from_argv(inner_argv or [])
+            # A nested prefix may change cwd or split its own arguments. Keep
+            # its actual input attached for that recheck and let the innermost
+            # wrapper bind the positional words once at each possible cwd.
+            forward = enrolled and inner_argv and Path(inner_argv[0]).name in _PREFIX_CMDS
+            if forward:
+                binding = None
+            inner_line = inner_script if inner_script is not None else shell.from_argv(
+                inner_argv or [], stdin=stdin if forward else None,
+            )
             if _depth >= 4:
                 return _with_next("Blocked deeply nested wrapper commands", "run the inner command directly.")
             inner_denial = _check_run_command(
@@ -2975,7 +3042,8 @@ def _walk_program(
         if new_denial is not None:
             return new_denial
         new_denial = _wrapper_chdir_denial(
-            root, cur_cwd, scope, policy, tokens, existing_nontest, check_write, _depth, _work_budget
+            root, cur_cwd, scope, policy, tokens, existing_nontest, check_write, _depth, _work_budget,
+            stdin if enrolled else None,
         )
         if new_denial is not None:
             return new_denial
@@ -3001,7 +3069,7 @@ def _walk_program(
             cwd.include(cur_cwd, _work_budget)
         if enrolled:
             if cwd_uncertain and policy is not None and protected_files is None:
-                protected_files = protected_tracked_files(root, policy)
+                protected_files = _work_budget.protected(root, policy)
             check_cwds = {cur_cwd, *alternatives}
             if cwd_uncertain:
                 check_cwds.add(base_cwd)
@@ -3020,6 +3088,13 @@ def _walk_program(
                 for fn in (positional_script_denial, positional_xargs_denial, positional_find_exec_denial):
                     denial = fn(root, here, scope, policy, tokens, existing_nontest, check_write,
                                 _work_budget, protected_files, cwd_uncertain)
+                    if denial is not None:
+                        return denial
+                if binding is not None:
+                    denial = positional_script_denial(
+                        root, here, scope, policy, tokens, existing_nontest, check_write,
+                        _work_budget, protected_files, cwd_uncertain, stdin=binding,
+                    )
                     if denial is not None:
                         return denial
                 for target, content in write_targets:
@@ -3127,7 +3202,7 @@ def _walk_program(
                 charge = _budget_charge(_work_budget, "destructive find traversals")
                 if charge is not None:
                     return charge
-                w24_protected = _w24_protected_files(root, policy, _work_budget)
+                w24_protected = _work_budget.protected(root, policy)
                 if w24_protected:
                     find_denial = _w24_find_start_point_denial(
                         root, seg_cwd, w24_find_rest, w24_protected, cwd_uncertain=cwd_uncertain
@@ -3154,7 +3229,7 @@ def _walk_program(
                 )
             if cwd_uncertain and write_targets:
                 if protected_files is None:
-                    protected_files = protected_tracked_files(root, policy)
+                    protected_files = _work_budget.protected(root, policy)
                 for target, _content_write in write_targets:
                     if not Path(target.strip("\"'")).is_absolute() and relative_target_may_hit(target, protected_files):
                         return _with_next(
@@ -3228,22 +3303,6 @@ _W24_ARG_PRIMARIES = frozenset({
 })
 
 
-_W24_PROTECTED: dict[int, tuple[list[int], list[str]]] = {}
-
-
-def _w24_protected_files(root: Path, policy: dict[str, Any], work_budget: list[int]) -> list[str]:
-    """`protected_tracked_files` once per hook call (keyed on the call's shared work budget), not
-    once per nested `_check_run_command`."""
-    entry = _W24_PROTECTED.get(id(work_budget))
-    if entry is not None and entry[0] is work_budget:
-        return entry[1]
-    if len(_W24_PROTECTED) > 32:
-        _W24_PROTECTED.clear()
-    protected = protected_tracked_files(root, policy)
-    _W24_PROTECTED[id(work_budget)] = (work_budget, protected)
-    return protected
-
-
 _W24_ZERO_ARG = frozenset({
     "-print", "-print0", "-ls", "-prune", "-quit", "-true", "-false", "-depth", "-d", "-empty",
     "-readable", "-writable", "-executable", "-nouser", "-nogroup", "-xdev", "-mount", "-noleaf",
@@ -3263,29 +3322,6 @@ def _w24_arity(tok: str) -> int | None:
     if tok == "-fprintf":
         return 2
     return None
-
-
-def _w24_split_find(rest: list[str]) -> tuple[list[str], list[str]]:
-    """`(start points, expression)` of `find`'s argv after the command word: leading `-H`/`-L`/
-    `-P`/`-O<n>`/`-D <list>` options and an optional `--` are dropped, start points run up to the
-    first word that starts with `-` or is `(`/`!`/`,`."""
-    k = 0
-    while k < len(rest):
-        tok = rest[k]
-        if tok in ("-H", "-L", "-P") or (tok.startswith("-O") and tok[2:].isdigit()):
-            k += 1
-        elif tok == "-D":
-            k += 2
-        elif tok == "--":
-            k += 1
-            break
-        else:
-            break
-    starts: list[str] = []
-    while k < len(rest) and not rest[k].startswith("-") and rest[k] not in ("(", "!", ",", ")"):
-        starts.append(rest[k])
-        k += 1
-    return (starts or ["."]), rest[k:]
 
 
 def _w24_find_name_pairs(expr: list[str]) -> tuple[list[tuple[bool, str]] | None, bool]:
@@ -3374,7 +3410,16 @@ def _w24_find_start_point_denial(
     protected tracked files, with the wave's `-name`/`-iname` rule (`find . -name '*.pyc' -delete`
     stays allowed). `rest` is the argv after the `find` word; it decides against `protected`
     directly, because policy-only mode has no `allowed_paths` to enforce."""
-    starts, expr = _w24_split_find(rest)
+    for starts, expr in _find_start_views(rest):
+        denial = _w24_check_starts(root, seg_cwd, starts or ["."], expr, protected, cwd_uncertain)
+        if denial:
+            return denial
+    return None
+
+
+def _w24_check_starts(
+    root: Path, seg_cwd: Path, starts: list[str], expr: list[str], protected: list[str], cwd_uncertain: bool,
+) -> str | None:
     name_pairs, cleared = _w24_find_name_pairs(expr)
     if cleared:
         return None  # every acting branch is `-type d ... -delete`: only empty directories go
@@ -3413,14 +3458,18 @@ def _w24_find_start_point_denial(
             abs_word = Path(word) if Path(word).is_absolute() else seg_cwd / word
             try:
                 start_res = abs_word.resolve()
-                above = root_res != start_res and root_res.is_relative_to(start_res)
+                covers_root = root_res.is_relative_to(start_res)
             except OSError:
-                above = False
-            if above:
-                # A start point above the repository root holds all of it; a name filter may
-                # also match the root or a directory between the start point and the root.
+                covers_root = False
+            if covers_root:
+                # find compares the spelling of the starting name. Resolving
+                # "." or "docs/.." must not turn it into the repository basename.
                 rel = "."
-                between = [start_res.name, *root_res.relative_to(start_res).parts]
+                if start_res == root_res:
+                    spelling = word.rstrip("/").rsplit("/", 1)[-1]
+                    between = [] if spelling in (".", "..") else [spelling]
+                else:
+                    between = [start_res.name, *root_res.relative_to(start_res).parts]
                 if name_pairs is not None and _w24_name_selects("/".join(p for p in between if p), name_pairs):
                     return _with_next(
                         f"Blocked destructive `find` traversal on '{word}': its name filter may select "

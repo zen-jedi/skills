@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from . import shell_tokens as shell
 
 if TYPE_CHECKING:  # shell_guard imports this module; its types are needed only for annotations
-    from .shell_guard import WriteCheck
+    from .shell_guard import WriteCheck, _Budget
 
 # GNU xargs/parallel long options that take a value and main's `_XARGS_VALUE_OPTS` lacks; used
 # only as an ADDITIONAL reading of where the command word starts (extra readings only add checks).
@@ -61,6 +61,36 @@ def _words_are_write_targets(script: str) -> bool:
     return False
 
 
+def shell_arguments(rest: list[str], *, read_stdin: bool = False) -> tuple[str | None, list[str] | None]:
+    """Read shell options once per argv view. In the stdin view -s has no script-name slot.
+
+    The legacy -c view remains conservative even for apparent options after --.
+    An explicit -c before the end of options selects command text even with -s.
+    """
+    stdin = False
+    skip_next = False
+    for idx, arg in enumerate(rest):
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in ("-o", "+o", "-O", "+O"):
+            skip_next = idx + 1 < len(rest) and not rest[idx + 1].startswith("-")
+            continue
+        if read_stdin and arg in ("--", "-"):
+            return None, rest[idx + 1:] if stdin else None
+        if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+            if "c" in arg[1:]:
+                script = rest[idx + 1] if idx + 1 < len(rest) else ""
+                return script, rest[idx + 2:]
+            if read_stdin and "s" in arg[1:]:
+                stdin = True
+            continue
+        if arg.startswith(("--", "+")):
+            continue
+        return None, rest[idx:] if stdin else None
+    return None, [] if stdin else None
+
+
 def _trailing_words(tokens: list[str]) -> tuple[str | None, list[str] | None]:
     """(script, trailing words) of the `-c` invocation `tokens` runs, using main's own wrapper
     reader `_unwrap_command` at every level (busybox stripped as main does). (None, None) when
@@ -87,29 +117,7 @@ def _trailing_words(tokens: list[str]) -> tuple[str | None, list[str] | None]:
                     return argv[i + 1], argv[i + 2:]
             return None, None
         if name in _SHELL_NAMES:
-            # Read the options exactly as main's `_shell_option_denial` walk does: `-o`/`+o`/
-            # `-O`/`+O` take the next word as their value, a short cluster carrying `c` makes
-            # the next word the script, and `--` options are skipped.
-            rest = argv[1:]
-            skip_next = False
-            for idx, arg in enumerate(rest):
-                if skip_next:
-                    skip_next = False
-                    continue
-                if arg in ("-o", "+o", "-O", "+O"):
-                    if idx + 1 < len(rest) and not rest[idx + 1].startswith("-"):
-                        skip_next = True
-                    continue
-                if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
-                    if "c" in arg[1:]:
-                        script = rest[idx + 1] if idx + 1 < len(rest) else ""
-                        return script, rest[idx + 2 :]
-                    continue
-                if arg.startswith("--"):
-                    continue
-                if not arg.startswith("+"):
-                    break  # a script file: its contents are not visible
-            return None, None
+            return shell_arguments(argv[1:])
         inner_argv, inner_script = _unwrap_command(argv)
         if inner_script is not None:
             # A wrapper's split string (`env -S`) or `eval` words: read them as a command line.
@@ -128,9 +136,10 @@ def _check_word(
     word: str,
     existing_nontest: set[str],
     check_write: WriteCheck,
-    work_budget: list[int],
+    work_budget: _Budget,
     protected_files: list[str] | None,
     cwd_uncertain: bool,
+    option: str,
 ) -> str | None:
     """Check one trailing word exactly as main checks a literal write operand: dynamic words
     deny, glob/brace words go through main's expansion (None or oversized denies, each expansion
@@ -140,23 +149,23 @@ def _check_word(
 
     if _dynamic(word):
         return _pos_reason(
-            f"Blocked '{word}', a positional argument of a `-c` script: it cannot be evaluated "
+            f"Blocked '{word}', a positional argument of a `{option}` script: it cannot be evaluated "
             "statically, and the script writes through a positional parameter"
         )
-    charge = _budget_charge(work_budget, "positional arguments of a -c script")
+    charge = _budget_charge(work_budget, f"positional arguments of a {option} script")
     if charge is not None:
         return charge
-    expanded = _glob_expand_words(word, seg_cwd)
+    expanded = _glob_expand_words(word, seg_cwd, write_work=work_budget)
     if expanded is None:
         return _pos_reason(
-            f"Blocked '{word}', a positional argument of a `-c` script: the guard cannot see all "
+            f"Blocked '{word}', a positional argument of a `{option}` script: the guard cannot see all "
             "the paths it expands to"
         )
     for target in expanded:
         if cwd_uncertain and not Path(target.strip("\"'")).is_absolute():
             if protected_files and relative_target_may_hit(target, protected_files):
                 return _pos_reason(
-                    f"Blocked write to '{target}', a positional argument of a `-c` script, after "
+                    f"Blocked write to '{target}', a positional argument of a `{option}` script, after "
                     "dynamic cd/pushd/popd: it may resolve to a protected path (LCB policy "
                     "protected_paths)"
                 )
@@ -165,7 +174,7 @@ def _check_word(
             content_write=True,
         )
         if denial is not None:
-            return f"Blocked '{target}', a positional argument of a `-c` script: {denial}"
+            return f"Blocked '{target}', a positional argument of a `{option}` script: {denial}"
     return None
 
 
@@ -187,18 +196,16 @@ def positional_script_denial(
     tokens: list[str],
     existing_nontest: set[str],
     check_write: WriteCheck,
-    work_budget: list[int],
+    work_budget: _Budget,
     protected_files: list[str] | None,
     cwd_uncertain: bool,
+    *,
+    stdin: tuple[shell.Word, list[str]] | None = None,
 ) -> str | None:
-    """Deny-only addition (debt-w18): check a `-c` script's trailing words as write targets.
-
-    Runs wherever main recognises a shell `-c` invocation, with that segment's own cwd and main's
-    shared work budget. A script with no trailing words, or a read-only script with no redirect,
-    keeps today's answer."""
+    """Check -c or -s positional inputs with the same cwd, work budget and write rules."""
     if scope is None and policy is None:
         return None
-    script, words = _trailing_words(tokens)
+    script, words = stdin if stdin is not None else _trailing_words(tokens)
     if script is None or words is None or not words:
         return None
     if not _script_is_writing(script):
@@ -207,7 +214,7 @@ def positional_script_denial(
         return None
     # Redirects never enter argv. A quoted operator can be $0 like
     # any other word. Fish has no Bash-style name slot in its $argv.
-    if scope is not None:
+    if stdin is None and scope is not None:
         refs = ("$0", "${0", "${!", "${@:", "${*:", "$argv", "${argv", "$@", "$*", "${@}", "${*}")
         if not any(ref in script for ref in refs):
             words = words[1:]
@@ -216,15 +223,20 @@ def positional_script_denial(
     uncertain = cwd_uncertain or _script_changes_dir(script)
     prot = protected_files
     if uncertain and prot is None and policy is not None:
-        from .policy import protected_tracked_files
+        prot = work_budget.protected(root, policy)
+    # Preserve W18's 12,000 repeated operands without merging quoted and
+    # active patterns that happen to have the same cooked spelling.
+    from .shell_guard import _write_pattern
 
-        prot = protected_tracked_files(root, policy)
-    # Repeated operands of this one invocation share the same base and
-    # policy. Bound expansion work by distinct paths (W18's 12,000 operands).
-    for word in dict.fromkeys(words):
+    seen: set[tuple[str, str]] = set()
+    for word in words:
+        key = (word, _write_pattern(word))
+        if key in seen:
+            continue
+        seen.add(key)
         denial = _check_word(
             root, seg_cwd, scope, policy, word, existing_nontest, check_write, work_budget, prot,
-            uncertain,
+            uncertain, "-s" if stdin is not None else "-c",
         )
         if denial is not None:
             return denial
@@ -270,7 +282,7 @@ def positional_xargs_denial(
     tokens: list[str],
     existing_nontest: set[str],
     check_write: WriteCheck,
-    work_budget: list[int],
+    work_budget: _Budget,
     protected_files: list[str] | None,
     cwd_uncertain: bool,
 ) -> str | None:
@@ -330,7 +342,7 @@ def positional_find_exec_denial(
     tokens: list[str],
     existing_nontest: set[str],
     check_write: WriteCheck,
-    work_budget: list[int],
+    work_budget: _Budget,
     protected_files: list[str] | None,
     cwd_uncertain: bool,
 ) -> str | None:

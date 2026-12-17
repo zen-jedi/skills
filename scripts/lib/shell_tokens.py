@@ -488,6 +488,8 @@ class Redirect:
     operator: str
     target: Word
     body: Word | None = None
+    fd: str = ""
+    named_fd: Token | None = None
 
     @property
     def writes(self) -> bool:
@@ -508,6 +510,14 @@ class Command:
     @property
     def guarded(self) -> bool:
         return any(t.role in {"for", "select", "while", "until", "function"} for t in self.frames)
+
+    @property
+    def stdin_source(self) -> Redirect | None:
+        """Only the last input for descriptor zero can supply an inline script."""
+        for redir in reversed(self.redirects):
+            if redir.operator.startswith("<") and redir.named_fd is None and not redir.fd.strip("0"):
+                return redir if redir.operator in {"<<<", "<<", "<<-"} else None
+        return None
 
     @property
     def outputs(self) -> tuple[Word, ...]:
@@ -557,7 +567,15 @@ def _commands(tokens: tuple[Token, ...]) -> Iterator[Command]:
                 body = Word(doc.value, doc)
             else:
                 expansions(target)
-            redirects.append(Redirect(op, Word(target.value, target), body))
+            # Preserve the original argv view, but record the adjacent Bash
+            # descriptor once for both stdin selection and the projected argv.
+            fd = t.value.removesuffix(op)
+            previous = argv[-1].token if argv else None
+            named = None
+            if (not fd and op.startswith(("<", ">")) and previous and not previous.quoted
+                    and previous.end == t.start and re.fullmatch(r"\{[a-zA-Z_][a-zA-Z_0-9]*\}", previous.value)):
+                named = previous
+            redirects.append(Redirect(op, Word(target.value, target), body, fd, named))
             continue
         if t.role == "header" or t.kind == "WORD":
             expansions(t)
@@ -607,10 +625,11 @@ def eval_source(argv: Sequence[str]) -> Word:
     return source
 
 
-def from_argv(words: Sequence[str]) -> Program:
+def from_argv(words: Sequence[str], *, stdin: Redirect | None = None) -> Program:
     """Already separated arguments have no shell operators, including a literal '>'."""
     argv = tuple(w if isinstance(w, Word) else Word(w) for w in words)
-    return Program("", (), (Command(argv),) if argv else (), sum(map(len, argv)) + max(0, len(argv) - 1))
+    commands = (Command(argv, (stdin,) if stdin is not None else ()),) if argv else ()
+    return Program("", (), commands, sum(map(len, argv)) + max(0, len(argv) - 1))
 
 
 def segments(line: str, *, amp: bool = True) -> Iterator[tuple[str, bool]]:
