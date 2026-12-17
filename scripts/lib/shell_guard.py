@@ -2863,6 +2863,7 @@ def _check_run_command(
         # Preserve check order and count distinct paths even when a later cd merges them.
         w20_alt_cwds: dict[Path, None] = {}
         w20_uncertain = False
+        w23_done: set[tuple[str, tuple[Path, ...], bool, bool]] = set()
         for seg in all_segments:
             odd_quotes = bool(seg.count("'") % 2 or seg.count('"') % 2)
             # --- debt-w23 addition (deny-only): `_SHELL_SPLIT_RE` splits `|&` at the `|`, so the
@@ -2873,17 +2874,28 @@ def _check_run_command(
             # debt-w22 (gated on a single `&`) never sees it either. The segment without its
             # leading `&` is ALSO checked as its own command line through
             # `_check_run_command` itself, at the same cwds debt-w22 uses for that segment
-            # (its own cwd, plus the base cwd when debt-w18 or debt-w20 marks it uncertain), whether or
-            # not the line has a single `&`. Same `_depth`: the rest is strictly shorter.
-            if seg in segments and seg.startswith("&") and not seg.startswith(("&&", "&>", "&>>")):
-                rest = seg[1:].strip()
-                if rest:
-                    charge = _budget_charge(_work_budget, "commands after a |&")
+            # (its own cwd, plus the base cwd when debt-w18 or debt-w20 marks it uncertain),
+            # whether or not the line has a single `&`. Same `_depth`: the rest is strictly shorter and has
+            # no leading single `&`, so the recursive call never takes this path for it again.
+            if seg in segments and seg.startswith("&") and not seg.startswith(("&&", "&>")):
+                # Strip EVERY leading single `&` in one step (`|& & & … x` from quoted text would
+                # otherwise recurse once per `&`, re-reading the whole remainder each time).
+                rest = seg
+                while rest.startswith("&") and not rest.startswith(("&&", "&>")):
+                    rest = rest[1:].lstrip()
+                rest_cwds = [seg_cwd, base_cwd] if cwd_uncertain else [seg_cwd]
+                if w20_uncertain:
+                    rest_cwds.append(base_cwd)
+                rest_key = (rest, tuple(dict.fromkeys(rest_cwds)), cwd_uncertain, w20_uncertain)
+                if rest and rest_key not in w23_done:
+                    w23_done.add(rest_key)
+                    # The shared work budget, as the debt-w21 re-checks: one unit per segment
+                    # of the re-read line and its characters against the allowance; running
+                    # out refuses the command.
+                    init_recheck_allowance(_work_budget, cmd_line)
+                    charge = _charge_wrapper_line(_work_budget, rest, "commands after a |&")
                     if charge is not None:
                         return charge
-                    rest_cwds = [seg_cwd, base_cwd] if cwd_uncertain else [seg_cwd]
-                    if w20_uncertain:
-                        rest_cwds.append(base_cwd)
                     for rest_cwd in dict.fromkeys(rest_cwds):
                         rest_denial = _check_run_command(
                             root, rest_cwd, scope, rest, existing_nontest, policy,

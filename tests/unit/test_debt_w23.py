@@ -178,3 +178,54 @@ def test_controls_keep_main_answers_allow(tmp_path: Path) -> None:
                 _repo(tmp_path / f"ca-{int(scoped)}-{abs(hash(command))}"), command, scoped=scoped
             )
             assert decision == "allow", (command, scoped, reason)
+
+
+def test_cwd_of_each_occurrence_and_uncertain_base(tmp_path: Path) -> None:
+    """Review round 1: the remainder is checked at the cwd of ITS occurrence, and also at the
+    base cwd when the walk's cwd is uncertain (a dynamic or prefixed `cd` came before)."""
+    for i, command in enumerate((
+        "true |& rm 001.sql; cd migrations; true |& rm 001.sql",
+        'cd docs; cd "$X"; true |& rm migrations/001.sql',
+    )):
+        decision, reason = _bash(_repo(tmp_path / f"occ{i}"), command, scoped=False)
+        assert decision == "deny", (command, reason)
+
+
+def test_ampersand_chain_is_one_recheck(tmp_path: Path, monkeypatch) -> None:
+    """Review round 1: `|& & & … x` (quoted text main's split cuts) is ONE re-check of the text
+    after every leading `&`, charged to the shared budget, so doubling the input at most doubles
+    the characters re-read (a counter, not a clock); before, it recursed once per `&` (40 s at
+    900 `&`, past the hook timeout, which harnesses treat as allow)."""
+    import contextlib
+    import importlib.util
+    import io
+
+    import lib.shell_guard as sg
+
+    spec = importlib.util.spec_from_file_location("lcb_w23_entry", LCB_ENTRYPOINT)
+    entry = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(entry)
+    repo = _repo(tmp_path / "chain")
+    for key in ("GIT_DIR", "GIT_WORKTREE", "GIT_INDEX_FILE", "LCB_REQUIRE_SCOPE"):
+        monkeypatch.delenv(key, raising=False)
+    totals = []
+    for n in (300, 600):
+        command = "echo '|& " + "& " * n + "x" * (8 * n) + "'"
+        charged: list[str] = []
+        real = sg._charge_wrapper_line
+
+        def counting(work_budget, line, what, _real=real, _charged=charged):
+            if "|&" in what:
+                _charged.append(line)
+            return _real(work_budget, line, what)
+
+        monkeypatch.setattr(sg, "_charge_wrapper_line", counting)
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(
+            {"cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": command}}
+        )))
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.suppress(SystemExit):
+            entry.main(["--repo", str(repo), "guard", "--mode", "hook-zcode-pretool"])
+        assert len(charged) == 1, len(charged)  # one re-check, whatever the number of `&`
+        totals.append((len(command), sum(len(line) for line in charged)))
+    (len_a, tot_a), (len_b, tot_b) = totals
+    assert tot_b / len_b <= 1.25 * tot_a / len_a
