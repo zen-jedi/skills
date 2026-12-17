@@ -105,3 +105,18 @@ def test_allowed_link_and_read_only_controls(repo):
     assert _run(repo, "find app/link -print", SCOPE) is None
     assert _run(repo, "find app/link -delete", None, POLICY) is None
     assert _run(repo, "find app/link -delete", None) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "find app/dir/ -delete",
+    "find app/dir/. -delete",
+    "find app/dir/// -delete",
+    "find app/di*/ -delete",
+    "find app/di*/. -delete",
+    "cd app && find dir/ -delete",
+])
+def test_directory_suffix_traverses_target_without_unlinking_start(repo, cmd):
+    assert _run(repo, cmd, SCOPE) is None
+    # The traversal still needs permission for the file under the resolved directory.
+    reason = _run(repo, cmd, {**SCOPE, "allowed_paths": ["app/**"]})
+    assert reason and "src/deep/b.txt" in reason, reason
