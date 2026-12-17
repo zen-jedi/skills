@@ -59,6 +59,15 @@ RED = [
     "busybox cp src/a.py migrations/x.sql",  # main: allow/allow
     "busybox sed -i s/a/b/ migrations/001.sql",  # main: allow/allow
     "busybox tee migrations/001.sql",  # main: allow/allow
+    # Review round 1: a redirect word before the options (bash removes it from time's argv),
+    # and a timed command main's unwrap misreads after `--output F` / `-ao F` / `-vf FMT`.
+    "/usr/bin/time 2>/dev/null -o migrations/001.sql true",  # main: allow/allow
+    "command time >/dev/null -o migrations/001.sql true",  # main: allow/allow
+    "busybox 2>/dev/null rm migrations/001.sql",  # main: allow/allow
+    "time --output /tmp/t.log rm migrations/001.sql",  # main: allow/allow
+    "time -ao /tmp/t.log rm migrations/001.sql",  # main: allow/allow
+    "time -vf %e rm migrations/001.sql",  # main: allow/allow
+    "time -ao /tmp/t.log /usr/bin/time -o migrations/001.sql true",  # main: allow/allow
 ]
 
 # Controls: main's measured answer is `allow` in BOTH modes for every one of these.
@@ -80,6 +89,9 @@ CONTROLS = [
     "time -V",
     "busybox cp src/a.py src/b.py",
     'busybox rm "src/a b.py"',
+    'time -o "src/timing log.txt" pytest -q',
+    "time -o /tmp/t.log pytest -q",
+    "time --format %e ls src",
 ]
 
 
@@ -170,7 +182,7 @@ def test_red_forms_are_denied_policy_only(tmp_path: Path) -> None:
         assert (
             "migrations" in reason
             or "protected" in reason
-            or "time" in reason
+            or "`time`" in reason
             or "evaluated statically" in reason
             or "LCB state" in reason  # the `.lcb/scope.json` row: main's own state-file reason
         ), (command, reason)
@@ -186,7 +198,7 @@ def test_red_forms_are_denied_under_scope(tmp_path: Path) -> None:
         assert (
             "migrations" in reason
             or "protected" in reason
-            or "time" in reason
+            or "`time`" in reason
             or "evaluated statically" in reason
             or "LCB state" in reason  # the `.lcb/scope.json` row: main's own state-file reason
         ), (command, reason)
@@ -202,3 +214,38 @@ def test_controls_keep_main_answers(tmp_path: Path) -> None:
                 _repo(tmp_path / f"ctl-{int(scoped)}-{abs(hash(command))}"), command, scoped=scoped
             )
             assert decision == "allow", (command, scoped, reason)
+
+
+def test_time_option_reader() -> None:
+    """GNU time's option reading: files, the timed command's position, and refusals."""
+    from lib.wrapper_writes import _time_output_files, _without_redirects
+
+    assert _time_output_files(["-o", "f", "ls"]) == (["f"], 2)
+    assert _time_output_files(["-fo", "ls"]) == ([], 1)  # `-f o`: the format is "o"
+    assert _time_output_files(["-of", "ls"]) == (["f"], 1)
+    assert _time_output_files(["--output", "f", "--", "ls"]) == (["f"], 3)
+    assert _time_output_files(["--form=%e", "--outp=f", "ls"]) == (["f"], 2)
+    assert _time_output_files(["-vao", "f", "ls"]) == (["f"], 2)
+    assert _time_output_files(["ls", "-o", "x"]) == ([], 0)  # options after the command are its own
+    assert _time_output_files(["-o"]) is None  # a missing value
+    assert _time_output_files(["--v", "ls"]) is None  # ambiguous: --verbose / --version
+    assert _time_output_files(["--append=x", "ls"]) is None  # a flag given a value
+    assert _time_output_files(["-O", "ls"]) is None  # unknown
+    assert _without_redirects(["2>/dev/null", "-o", "f", ">", "log", "ls", "2>&1"]) == ["-o", "f", "ls"]
+
+
+def test_nested_busybox_fan_out_is_bounded(tmp_path: Path) -> None:
+    """Nested `busybox sh -c` scripts that fan out over many alternative cwds are charged to the
+    shared work budget and the nesting depth: the hook answers quickly, and fails closed."""
+    import shlex as _shlex
+    import time as _time
+
+    inner = "ls"
+    for _ in range(3):
+        cds = " & ".join(f"cd d{i}" for i in range(16))
+        inner = "busybox sh -c " + _shlex.quote(cds + " & " + inner)
+    repo = _repo(tmp_path / "fan")
+    start = _time.monotonic()
+    decision, reason = _bash(repo, inner + " ; rm migrations/001.sql", scoped=False)
+    assert decision == "deny", reason
+    assert _time.monotonic() - start < 20.0

@@ -5,11 +5,10 @@ pinned body; every check is main's own (`check_write`, `_check_run_command`)."""
 
 from __future__ import annotations
 
+import re
 import shlex
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-
-from .positional_params import _dynamic
 
 if TYPE_CHECKING:  # shell_guard imports this module; its types are needed only for annotations
     from .shell_guard import WriteCheck
@@ -23,6 +22,35 @@ if TYPE_CHECKING:  # shell_guard imports this module; its types are needed only 
 # main's own `check_write`.
 
 # GNU time's long options, each mapped to whether it takes a value; only `--output` names a file.
+# A redirect word: an operator alone (its target is the next word) or with the target attached.
+_REDIRECT_OP_RE = re.compile(r"^(?:\d+|&)?(?:>>?|>\||<>|<<?|>&|<&)$")
+_REDIRECT_ATTACHED_RE = re.compile(r"^(?:\d+|&)?(?:>>?|>\||<>|<|>&|<&)\S")
+
+
+def _without_redirects(words: list[str]) -> list[str]:
+    """`words` with redirect words removed, as bash removes them from a command's argv before it
+    runs (`/usr/bin/time 2>/dev/null -o F cmd` gives time `-o F cmd`). Only used to find option
+    and command positions; the redirect targets themselves are main's to check."""
+    out: list[str] = []
+    skip = False
+    for word in words:
+        if skip:
+            skip = False
+            continue
+        if _REDIRECT_OP_RE.match(word):
+            skip = True
+            continue
+        if _REDIRECT_ATTACHED_RE.match(word):
+            continue
+        out.append(word)
+    return out
+
+
+def _is_dynamic(word: str) -> bool:
+    """A word whose value the guard cannot know: a parameter, a command substitution, a tilde."""
+    return any(ch in word for ch in "$`~")
+
+
 _TIME_LONG_OPTS = {
     "--output": True,
     "--format": True,
@@ -35,17 +63,19 @@ _TIME_LONG_OPTS = {
 }
 
 
-def _time_output_files(rest: list[str]) -> list[str] | None:
+def _time_output_files(rest: list[str]) -> tuple[list[str], int] | None:
     """Output files named by a `time` argv (after the `time` word itself), read the way GNU time
     reads its options: `-o FILE`/`-oFILE`, `--output FILE`/`--output=FILE`, an unambiguous
     abbreviation of `--output`, and a short bundle whose last letter is `o` (`-ao FILE`, `-vao`,
     `-aoFILE`); `-f FORMAT` (and its bundle/abbreviation spellings) stays a value to skip. None
-    when an option word cannot be read exactly, so the caller refuses instead of guessing."""
+    when an option word cannot be read exactly, so the caller refuses instead of guessing. The
+    second item is the index of the timed command's first word (`len(rest)` when there is none)."""
     files: list[str] = []
     idx = 0
     while idx < len(rest):
         arg = rest[idx]
         if arg == "--":
+            idx += 1
             break
         if arg.startswith("--"):
             head, eq, value = arg.partition("=")
@@ -102,7 +132,7 @@ def _time_output_files(rest: list[str]) -> list[str] | None:
             idx += 1
             continue
         break  # the timed command: not an option
-    return files
+    return files, idx
 
 
 def time_output_denial(
@@ -114,6 +144,7 @@ def time_output_denial(
     existing_nontest: set[str],
     check_write: WriteCheck,
     work_budget: list[int],
+    depth: int,
 ) -> str | None:
     """Deny-only addition (debt-w21): a `time` output file is a write target.
 
@@ -121,8 +152,18 @@ def time_output_denial(
     ... wrappers), every output file its options name goes through main's own write check with
     the segment's own cwd, in policy-only AND scope modes. A file the guard cannot evaluate
     statically (a `$`, backtick or `~`) denies; an option word that cannot be read exactly
-    refuses the command rather than guessing. The command after `time` keeps today's check."""
-    from .shell_guard import _PREFIX_CMDS, _unwrap_command, _with_next
+    refuses the command rather than guessing. The command after `time` keeps today's check and,
+    when options come before it, is ALSO checked as its own command line from the position GNU
+    time reads (main's unwrap takes a value of `--output F`, `-ao F` or `-vf FMT` as the command).
+    Redirect words are removed first, as bash removes them from time's argv."""
+    from .shell_guard import (
+        _PREFIX_CMDS,
+        _budget_charge,
+        _check_run_command,
+        _glob_expand_words,
+        _unwrap_command,
+        _with_next,
+    )
 
     if scope is None and policy is None:
         return None
@@ -141,25 +182,42 @@ def time_output_denial(
             argv = inner_argv
             continue
         if name == "time":
-            found = _time_output_files(argv[1:])
+            time_args = _without_redirects(argv[1:])
+            found = _time_output_files(time_args)
             if found is None:
                 return _with_next(
-                    "Blocked `time` with an option the guard does not know: it cannot see the file "
-                    "the command writes",
+                    "Blocked `time` with an option the guard does not know or a missing value: it "
+                    "cannot see the file the command writes",
                     "run time with -o FILE naming a literal path below the repository root.",
                 )
-            files.extend(found)
+            found_files, cmd_index = found
+            files.extend(found_files)
+            timed = time_args[cmd_index:]
+            if cmd_index > 0 and timed:
+                if depth >= 4:
+                    return _with_next(
+                        "Blocked `time` nested too deeply for the guard to read its command",
+                        "run the timed command directly.",
+                    )
+                charge = _budget_charge(work_budget, "`time` commands")
+                if charge is not None:
+                    return charge
+                denial = _check_run_command(
+                    root, seg_cwd, scope, shlex.join(timed), existing_nontest, policy,
+                    check_write=check_write, _depth=depth + 1, _work_budget=work_budget,
+                )
+                if denial is not None:
+                    return denial
         break
     if not files:
         return None
-    from .shell_guard import _budget_charge, _glob_expand_words, _with_next
 
     seen: set[str] = set()
     for word in files:
         if word in seen:
             continue  # an identical word from the same cwd has the same answer
         seen.add(word)
-        if _dynamic(word):
+        if _is_dynamic(word):
             return _with_next(
                 f"Blocked `time` output file '{word}': it cannot be evaluated statically",
                 "run time with -o naming a literal path below the repository root.",
@@ -193,6 +251,7 @@ def busybox_applet_denial(
     existing_nontest: set[str],
     check_write: WriteCheck,
     work_budget: list[int],
+    depth: int,
 ) -> str | None:
     """Deny-only addition (debt-w21): under a scope or a policy, `busybox <applet> ...` is checked
     as the command line `<applet> ...` too.
@@ -203,20 +262,28 @@ def busybox_applet_denial(
     scope path, in addition to today's checks. Policy-only mode checked only removal applets
     (`busybox cp src/a.py migrations/x.sql` and `busybox sed -i … migrations/001.sql` passed);
     it gets the same re-check through main's policy path."""
-    from .shell_guard import _check_run_command
+    from .shell_guard import _budget_charge, _check_run_command, _with_next
 
     if (scope is None and policy is None) or not tokens:
         return None
     name = Path(tokens[0]).name
     if name != "busybox":
         return None
-    rest = tokens[1:]
+    rest = _without_redirects(tokens[1:])
     while rest and rest[0] == "busybox":
         rest = rest[1:]
     if not rest or rest[0].startswith("-"):
         return None  # an option or nothing: main's own paths cover it
+    if depth >= 4:
+        return _with_next(
+            "Blocked `busybox` nested too deeply for the guard to read its applet",
+            "run the applet's command directly.",
+        )
+    charge = _budget_charge(work_budget, "busybox applets")
+    if charge is not None:
+        return charge
     applet_line = shlex.join(rest)  # keep each argument one word for main's reader
     return _check_run_command(
         root, seg_cwd, scope, applet_line, existing_nontest, policy, check_write=check_write,
-        _work_budget=work_budget,
+        _depth=depth + 1, _work_budget=work_budget,
     )

@@ -2646,13 +2646,13 @@ def _check_run_command(
                 # own command line; each at every cwd this segment is checked at.
                 new_denial = time_output_denial(
                     root, check_cwd, scope, policy, seg_tokens, existing_nontest, check_write,
-                    _work_budget,
+                    _work_budget, _depth,
                 )
                 if new_denial is not None:
                     return new_denial
                 new_denial = busybox_applet_denial(
                     root, check_cwd, scope, policy, seg_tokens, existing_nontest, check_write,
-                    _work_budget,
+                    _work_budget, _depth,
                 )
                 if new_denial is not None:
                     return new_denial
