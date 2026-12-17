@@ -703,7 +703,7 @@ def _write_candidates(target: str, cwd: Path, enrolled: bool) -> list[str] | Non
 
 def _brace_expand(word: str, limit: int = 64) -> list[str]:
     """Shell brace expansion of `{a,b}` lists (nested too; quoting ignored, so it may over-expand).
-    Ranges use the additional _range_projection after the literal check. Past `limit` words
+    Ranges use the additional _word_projection after the literal check. Past `limit` words
     the rest of a list are returned unexpanded."""
     done: list[str] = []
     todo = [word]
@@ -720,14 +720,14 @@ def _brace_expand(word: str, limit: int = 64) -> list[str]:
 _BRACE_RANGE = re.compile(r"\{([+-]?[0-9]+|[a-zA-Z])\.\.([+-]?[0-9]+|[a-zA-Z])(?:\.\.([+-]?[0-9]+))?\}")
 
 
-class _RangeOverflow(ValueError):
+class _BraceOverflow(ValueError):
     """The guard cannot account for every generated word."""
 
 
 def _range_values(match: re.Match[str]) -> Iterator[str]:
     left, right, stride = match.groups()
     if max(len(left), len(right), len(stride or "")) > 20:
-        raise _RangeOverflow(match.string)
+        raise _BraceOverflow(match.string)
     letters = left.isalpha()
     start, end = (ord(left), ord(right)) if letters else (int(left), int(right))
     step = abs(int(stride or "1")) or 1
@@ -743,52 +743,84 @@ def _range_values(match: re.Match[str]) -> Iterator[str]:
             yield text
 
 
-def _range_words(word: shell.Word, work: list[int]) -> Iterator[shell.Word]:
-    """Keep brace alternatives in argv. Never turn cooked text back into shell source.
+def _list_boundaries(shape: str) -> list[int] | None:
+    """Indices of the outer list's opening brace, top-level commas and closing brace.
 
-    The literal command has already passed. A child script owns its own ranges.
-    Work is charged before building each alternative, including intermediate
-    products. Stop before materializing a large sequence or multiplying a long prefix.
+    Expand the outer list first: {a,{b,c}} contributes a,b,c, never a,b,a,c.
+    Quoted punctuation was masked at the word's original token boundaries.
     """
-    if "{" not in word or ".." not in word or word.dynamic or word.unresolved or word.child is not None:
+    stack: list[list[int]] = []
+    first = None
+    for match in re.finditer(r"[{},]", shape):
+        if match[0] == "{":
+            stack.append([match.start()])
+        elif stack:
+            if match[0] == ",":
+                stack[-1].append(match.start())
+            else:
+                group = stack.pop()
+                if len(group) > 1 and (first is None or group[0] < first[0]):
+                    first = [*group, match.start()]
+                if not stack and first is not None:
+                    return first
+    return first
+
+
+def _brace_words(word: shell.Word, work: list[int]) -> Iterator[shell.Word]:
+    """Project argv without reinterpreting cooked text as source or expanding a child script."""
+    if "{" not in word or word.dynamic or word.unresolved or word.child is not None:
         yield word
         return
-    todo = [str(word)]
+    shape = str(word)
+    if word.token and word.token.quoted:
+        shape = "".join("_" * len(p.value) if p.quoted else p.value for p in word.token.parts)
+    todo = [(str(word), shape)]
     while todo:
-        current = todo.pop()
-        match = next((m for m in _BRACE_RANGE.finditer(current) if m[1].isalpha() == m[2].isalpha()), None)
-        if match:
-            choices = _range_values(match)
-        elif current != word and (match := _BRACE_RE.search(current)):
-            choices = iter(match[1].split(",", work[0] + 1))
+        current, shape = todo.pop()
+        group = _list_boundaries(shape) if "," in shape else None
+        if group:
+            start, end = group[0], group[-1] + 1
+            choices = ((current[a + 1:b], shape[a + 1:b]) for a, b in zip(group, group[1:], strict=False))
+        elif match := next((m for m in _BRACE_RANGE.finditer(current) if m[1].isalpha() == m[2].isalpha()), None):
+            # Keep U12's conservative reading of ranges even in quoted text.
+            start, end = match.span()
+            choices = ((value, value) for value in _range_values(match))
         else:
             yield word if current == word else shell.Word(current, word.token)
             continue
-        prefix, suffix = current[:match.start()], current[match.end():]
         batch = []
-        for value in choices:
+        for value, mask in choices:
             work[0] -= 1
-            size = len(prefix) + len(value) + len(suffix)
+            size = start + len(value) + len(current) - end
             if work[0] < 0 or size > work[1]:
-                raise _RangeOverflow(word)
+                raise _BraceOverflow(word)
             work[1] -= size
-            batch.append(prefix + value + suffix)
+            batch.append((current[:start] + value + current[end:], shape[:start] + mask + shape[end:]))
         todo.extend(reversed(batch))
 
 
-def _range_projection(parsed: shell.Program, work: list[int]) -> shell.Program | None:
-    """One extra view of the original occurrences, with the same frames and cwd transitions."""
-    if not parsed.tokens or ".." not in parsed.source or "{" not in parsed.source:
+def _word_projection(parsed: shell.Program, work: list[int]) -> shell.Program | None:
+    """One extra view after the original checks, preserving the same frames and cwd transitions."""
+    if not parsed.tokens or "{" not in parsed.source:
         return None
     from dataclasses import replace
 
+    # Bash allocates a descriptor for an adjacent, unquoted {name}> or
+    # {name}<. A quoted name, a space or a numeric prefix leaves it in argv.
+    redirect_starts = {t.start for t in parsed.tokens if t.kind == "REDIR" and t.value.startswith(("<", ">"))}
+
+    def descriptor(word: shell.Word) -> bool:
+        token = word.token
+        return bool(token and not token.quoted and token.end in redirect_starts
+                    and re.fullmatch(r"\{[a-zA-Z_][a-zA-Z_0-9]*\}", word))
+
     commands = []
     for seg in parsed.commands:
-        argv = tuple(item for word in seg.argv for item in _range_words(word, work))
+        argv = tuple(item for word in seg.argv if not descriptor(word) for item in _brace_words(word, work))
         redirects = tuple(
             replace(r, target=item)
             for r in seg.redirects
-            for item in (_range_words(r.target, work) if r.writes else (r.target,))
+            for item in (_brace_words(r.target, work) if r.writes else (r.target,))
         )
         commands.append(replace(seg, argv=argv, redirects=redirects))
     projected = tuple(commands)
@@ -2774,15 +2806,15 @@ def _check_run_command(
         # invocation have had the chance to report the more specific reason.
         if work.word_denial is None:
             work.word_denial = _redirect_denial(parsed, _standalone_c and scope is None)
-        if work.word_denial is None and (expanded := _range_projection(parsed, work)) is not None:
+        if work.word_denial is None and (expanded := _word_projection(parsed, work)) is not None:
             work.compound, work.uncertain, work.possible = compound, uncertain, possible
             denial = _walk_program(root, base_cwd, scope, expanded, existing_nontest, policy, check_write, _depth, work)
             if denial:
                 work.word_denial = denial
         return None if _depth and work is _work_budget else work.word_denial
-    except _RangeOverflow as error:
+    except _BraceOverflow as error:
         return _with_next(
-            f"Blocked oversized brace range '{error}': the guard cannot check that many words",
+            f"Blocked oversized brace range or list '{error}': the guard cannot check that many words",
             "run it on fewer, literal paths below the repository root.",
         )
     except (shell.ShellSyntaxError, RecursionError) as error:
