@@ -69,3 +69,11 @@ def test_scope_checks_the_other_explicit_start_points(repo, prefix):
     }
     reason = check(repo, f"cd docs && find {prefix} ../src -delete", scope)
     assert reason and "outside allowed_paths" in reason and "src/app" in reason, reason
+
+
+def test_scope_does_not_gain_an_implicit_dot_for_an_existing_comma_operand(repo):
+    scope = {
+        "lane": "direct", "allowed_paths": ["docs/,/**"], "locked_test_paths": [],
+        "max_nontest_files": 10, "tampered": None,
+    }
+    assert check(repo, "cd docs && find , -delete", scope) is None
