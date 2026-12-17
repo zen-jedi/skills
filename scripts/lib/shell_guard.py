@@ -2865,6 +2865,30 @@ def _check_run_command(
         w20_uncertain = False
         for seg in all_segments:
             odd_quotes = bool(seg.count("'") % 2 or seg.count('"') % 2)
+            # --- debt-w23 addition (deny-only): `_SHELL_SPLIT_RE` splits `|&` at the `|`, so the
+            # remainder of the pipe is a MAIN segment that begins with `&` (not `&&`, `&>` or
+            # `&>>`): its command word is `&`, so main's segment loop extracts no target from it
+            # and the write behind a `|&` was never checked (`true |& rm migrations/001.sql`
+            # was allow/allow). debt-w20's quote-aware reader treats `|&` as one pipe, so
+            # debt-w22 (gated on a single `&`) never sees it either. The segment without its
+            # leading `&` is ALSO checked as its own command line through
+            # `_check_run_command` itself, at the same cwds debt-w22 uses for that segment
+            # (its own cwd, plus the base cwd when the walk marks it uncertain), whether or
+            # not the line has a single `&`. Same `_depth`: the rest is strictly shorter.
+            if seg in segments and seg.startswith("&") and not seg.startswith(("&&", "&>", "&>>")):
+                rest = seg[1:].strip()
+                if rest:
+                    charge = _budget_charge(_work_budget, "commands after a |&")
+                    if charge is not None:
+                        return charge
+                    rest_cwds = [seg_cwd, base_cwd] if cwd_uncertain else [seg_cwd]
+                    for rest_cwd in dict.fromkeys(rest_cwds):
+                        rest_denial = _check_run_command(
+                            root, rest_cwd, scope, rest, existing_nontest, policy,
+                            check_write=check_write, _depth=_depth, _work_budget=_work_budget,
+                        )
+                        if rest_denial is not None:
+                            return rest_denial
             # --- debt-w22 addition (deny-only): a single unquoted `&` separates commands exactly
             # as `;` does, but main's own quote-blind split does not cut there, so `true & rm
             # migrations/001.sql` was ONE main segment whose command is `true`. Each piece is
