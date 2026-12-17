@@ -15,9 +15,10 @@ import re
 import shlex
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from functools import lru_cache
 from itertools import islice
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from . import shell_tokens as shell
@@ -3113,6 +3114,26 @@ def _walk_program(
 
         if scope is None and policy is not None:
             # Policy-only mode: no scope lock, but protected paths must stay untouched.
+            # debt-w24: a destructive `find` (or `busybox find`) whose start point holds a
+            # protected tracked file, unless its `-name` filter selects none of them.
+            w24_find_rest = rest if cmd == "find" else None
+            if cmd == "busybox":
+                w24_applet = list(rest)
+                while w24_applet and w24_applet[0] == "busybox":
+                    w24_applet = w24_applet[1:]
+                if w24_applet and w24_applet[0] == "find":
+                    w24_find_rest = w24_applet[1:]
+            if w24_find_rest is not None and _find_is_destructive(w24_find_rest):
+                charge = _budget_charge(_work_budget, "destructive find traversals")
+                if charge is not None:
+                    return charge
+                w24_protected = _w24_protected_files(root, policy, _work_budget)
+                if w24_protected:
+                    find_denial = _w24_find_start_point_denial(
+                        root, seg_cwd, w24_find_rest, w24_protected, cwd_uncertain=cwd_uncertain
+                    )
+                    if find_denial is not None:
+                        return find_denial
             if cmd == "busybox" and rest and not rest[0].startswith("-"):
                 applet_rest = rest
                 while applet_rest and applet_rest[0] == "busybox":
@@ -3188,4 +3209,240 @@ def _walk_program(
             "the guard cannot check them all",
             "split the directory changes into separate commands.",
         )
+    return None
+
+
+# --- debt-w24 (deny-only): policy-only destructive `find` start points (FOLLOWUPS line 44).
+# Without a scope there is no allowed_paths to enforce, but a traversal whose start point holds a
+# protected tracked file deletes it; a `-name` filter that selects no protected file keeps the
+# allow (`find . -name '*.pyc' -delete`). stdlib only.
+
+_W24_ACTIONS = frozenset({"-delete", *_FIND_EXEC_ACTIONS})
+# `find` primaries that take one argument (skipped as a value, never read as an operator).
+_W24_ARG_PRIMARIES = frozenset({
+    "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-lname", "-ilname",
+    "-type", "-xtype", "-size", "-perm", "-user", "-group", "-uid", "-gid", "-newer", "-anewer",
+    "-cnewer", "-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin", "-used", "-links",
+    "-inum", "-samefile", "-maxdepth", "-mindepth", "-fstype", "-printf", "-fprint", "-fprint0",
+    "-fls", "-regextype", "-context",
+})
+
+
+_W24_PROTECTED: dict[int, tuple[list[int], list[str]]] = {}
+
+
+def _w24_protected_files(root: Path, policy: dict[str, Any], work_budget: list[int]) -> list[str]:
+    """`protected_tracked_files` once per hook call (keyed on the call's shared work budget), not
+    once per nested `_check_run_command`."""
+    entry = _W24_PROTECTED.get(id(work_budget))
+    if entry is not None and entry[0] is work_budget:
+        return entry[1]
+    if len(_W24_PROTECTED) > 32:
+        _W24_PROTECTED.clear()
+    protected = protected_tracked_files(root, policy)
+    _W24_PROTECTED[id(work_budget)] = (work_budget, protected)
+    return protected
+
+
+_W24_ZERO_ARG = frozenset({
+    "-print", "-print0", "-ls", "-prune", "-quit", "-true", "-false", "-depth", "-d", "-empty",
+    "-readable", "-writable", "-executable", "-nouser", "-nogroup", "-xdev", "-mount", "-noleaf",
+    "-follow", "-ignore_readdir_race", "-noignore_readdir_race", "-daystart", "-warn", "-nowarn",
+    "-a", "-and",
+})
+_W24_NEWER_XY_RE = re.compile(r"^-newer[aBcm][aBcmt]$")
+
+
+def _w24_arity(tok: str) -> int | None:
+    """How many argument words a `find` primary takes, or None for a word the debt-w24 rule does
+    not know (the caller then fails closed)."""
+    if tok in _W24_ZERO_ARG or tok == "-delete":
+        return 0
+    if tok in _W24_ARG_PRIMARIES or tok in ("-name", "-iname", "-files0-from") or _W24_NEWER_XY_RE.match(tok):
+        return 1
+    if tok == "-fprintf":
+        return 2
+    return None
+
+
+def _w24_split_find(rest: list[str]) -> tuple[list[str], list[str]]:
+    """`(start points, expression)` of `find`'s argv after the command word: leading `-H`/`-L`/
+    `-P`/`-O<n>`/`-D <list>` options and an optional `--` are dropped, start points run up to the
+    first word that starts with `-` or is `(`/`!`/`,`."""
+    k = 0
+    while k < len(rest):
+        tok = rest[k]
+        if tok in ("-H", "-L", "-P") or (tok.startswith("-O") and tok[2:].isdigit()):
+            k += 1
+        elif tok == "-D":
+            k += 2
+        elif tok == "--":
+            k += 1
+            break
+        else:
+            break
+    starts: list[str] = []
+    while k < len(rest) and not rest[k].startswith("-") and rest[k] not in ("(", "!", ",", ")"):
+        starts.append(rest[k])
+        k += 1
+    return (starts or ["."]), rest[k:]
+
+
+def _w24_find_name_pairs(expr: list[str]) -> tuple[list[tuple[bool, str]] | None, bool]:
+    """`(pairs, cleared)` for a destructive `find` expression. `pairs` are the `(case_insensitive,
+    pattern)` name filters that restrict what it acts on, or None when the debt-w24 rule cannot
+    clear it. One pass over a known-arity table, failing closed: an unknown word, a parenthesis,
+    `,`, `!`/`-not` before anything but a plain primary, or an `-exec` without its `;`/`+` gives
+    None. The expression is split at `-o`/`-or`; every branch that acts needs a positive
+    `-name`/`-iname` before its first action (`find` evaluates left to right), except a branch
+    whose only action is `-delete` with a positive top-level `-type d` (it removes only empty
+    directories). Other filters, negated ones included, only narrow and are skipped."""
+    branches: list[list[tuple[str, tuple[str, ...], bool]]] = [[]]
+    k = 0
+    while k < len(expr):
+        tok = expr[k]
+        if tok in ("-o", "-or"):
+            branches.append([])
+            k += 1
+            continue
+        negated = False
+        if tok in ("!", "-not"):
+            negated = True
+            k += 1
+            if k >= len(expr):
+                return None, False
+            tok = expr[k]
+        if tok in _FIND_EXEC_ACTIONS:
+            if negated:
+                return None, False
+            end = k + 1
+            while end < len(expr) and expr[end] not in (";", "+"):
+                end += 1
+            if end >= len(expr):
+                return None, False
+            branches[-1].append((tok, tuple(expr[k + 1 : end]), False))
+            k = end + 1
+            continue
+        arity = _w24_arity(tok)
+        if arity is None or (arity and k + arity >= len(expr)):
+            return None, False
+        if negated and tok == "-delete":
+            return None, False
+        branches[-1].append((tok, tuple(expr[k + 1 : k + 1 + arity]), negated))
+        k += 1 + arity
+    pairs: list[tuple[bool, str]] = []
+    acting = 0
+    for branch in branches:
+        first_action = next((i for i, (t, _a, _n) in enumerate(branch) if t in _W24_ACTIONS), None)
+        if first_action is None:
+            continue
+        acting += 1
+        before = branch[:first_action]
+        names = [(t == "-iname", args[0]) for t, args, neg in before if t in ("-name", "-iname") and not neg]
+        if names:
+            pairs.extend(names)
+            continue
+        actions = {t for t, _a, _n in branch if t in _W24_ACTIONS}
+        if actions == {"-delete"} and any(t == "-type" and args == ("d",) and not neg for t, args, neg in before):
+            continue  # `-type d ... -delete` removes only empty directories: no protected file
+        return None, False
+    if not acting:
+        return None, False
+    return pairs, not pairs
+
+
+def _w24_name_selects(prot: str, name_pairs: list[tuple[bool, str]]) -> bool:
+    """True when a `-name`/`-iname` pattern may match a component of a protected path: `-exec rm
+    -rf {}` on a matched directory removes everything below it. A bash-only bracket form Python's
+    `fnmatch` does not read (`[[:digit:]]`, a backslash escape) may match anything; `[^x]` is
+    bash's `[!x]`."""
+    parts = PurePosixPath(prot).parts
+    for insens, pat in name_pairs:
+        if "\\" in pat or "[:" in pat:
+            return True
+        pat = pat.replace("[^", "[!")
+        for part in parts:
+            if fnmatchcase(part.lower(), pat.lower()) if insens else fnmatchcase(part, pat):
+                return True
+    return False
+
+
+def _w24_find_start_point_denial(
+    root: Path, seg_cwd: Path, rest: list[str], protected: list[str], *, cwd_uncertain: bool = False,
+) -> str | None:
+    """Deny-only (debt-w24): a destructive `find` start point is compared against the policy's
+    protected tracked files, with the wave's `-name`/`-iname` rule (`find . -name '*.pyc' -delete`
+    stays allowed). `rest` is the argv after the `find` word; it decides against `protected`
+    directly, because policy-only mode has no `allowed_paths` to enforce."""
+    starts, expr = _w24_split_find(rest)
+    name_pairs, cleared = _w24_find_name_pairs(expr)
+    if cleared:
+        return None  # every acting branch is `-type d ... -delete`: only empty directories go
+    root_res = root.resolve()
+    for operand in starts:
+        if any(ch in operand for ch in _DYNAMIC_PATH_CHARS):
+            # A start point that depends on a variable, `~` or a substitution is left open in
+            # policy-only mode, exactly as main leaves `rm -rf "$X"`; a scope refuses it.
+            continue
+        if (
+            cwd_uncertain and not Path(operand).is_absolute() and relative_target_may_hit(operand, protected)
+            and (name_pairs is None or any(_w24_name_selects(p, name_pairs) for p in protected))
+        ):
+            return _with_next(
+                f"Blocked destructive `find` traversal on '{operand}' after dynamic cd/pushd/popd: it may "
+                "start at a protected path (LCB policy protected_paths)",
+                _NEXT_LITERAL_CD,
+            )
+        expanded = None
+        if not re.search(r"\[[!^]?\]?[^][/]*\[:[a-zA-Z]+:\]", operand):
+            # POSIX classes cannot be enumerated with Python's glob (main's scope lane refuses
+            # them too); bash reads `[^x]` as `[!x]`, so both readings are expanded.
+            expanded = _glob_expand_words(operand, seg_cwd)
+            if expanded is not None and "[^" in operand:
+                shell = _glob_expand_words(operand.replace("[^", "[!"), seg_cwd)
+                expanded = None if shell is None else list(dict.fromkeys([*expanded, *shell]))
+        if expanded is None or len(expanded) > _MAX_GLOB_EXPANSION:
+            return _with_next(
+                f"Blocked destructive `find` traversal on '{operand}': the guard cannot see all the "
+                "paths it starts from (LCB policy protected_paths)",
+                "run it on literal paths below the repository root.",
+            )
+        for word in expanded:
+            if any(ch in word for ch in "*?[") and not _is_literal_existing_path(root, seg_cwd, word):
+                continue  # a pattern that matched nothing deletes nothing
+            abs_word = Path(word) if Path(word).is_absolute() else seg_cwd / word
+            try:
+                start_res = abs_word.resolve()
+                above = root_res != start_res and root_res.is_relative_to(start_res)
+            except OSError:
+                above = False
+            if above:
+                # A start point above the repository root holds all of it; a name filter may
+                # also match the root or a directory between the start point and the root.
+                rel = "."
+                between = [start_res.name, *root_res.relative_to(start_res).parts]
+                if name_pairs is not None and _w24_name_selects("/".join(p for p in between if p), name_pairs):
+                    return _with_next(
+                        f"Blocked destructive `find` traversal on '{word}': its name filter may select "
+                        "the repository itself (LCB policy protected_paths)",
+                        "run it on literal paths below the repository root.",
+                    )
+            else:
+                rel, err = _resolve_hook_target_rel(root, seg_cwd, word)
+                if err is not None or rel is None:
+                    continue  # outside the root (or a device): the policy protects nothing there
+                rel = rel.rstrip("/") or "."
+            below = [p for p in protected if p == rel or p.startswith(rel + "/") or rel == "."]
+            if not below:
+                continue
+            hit = below[0] if name_pairs is None else next(
+                (prot for prot in below if _w24_name_selects(prot, name_pairs)), None
+            )
+            if hit is not None:
+                return _with_next(
+                    f"Blocked destructive `find` traversal on '{word}': it may delete or change the protected "
+                    f"file '{hit}' (LCB policy protected_paths)",
+                    "run it on literal paths below the repository root, or exclude the protected "
+                    "files with a `-name` filter.",
+                )
     return None
