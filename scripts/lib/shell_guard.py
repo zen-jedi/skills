@@ -1,7 +1,7 @@
 """Shell-command analysis for the PreToolUse hooks (Python 3 stdlib only).
 
 `_check_run_command` decides whether a shell command line may run under the committed policy and the
-active scope: it splits the line into segments, unwraps wrappers (`env`, `timeout`, `<shell> -c`, ...),
+active scope. It walks typed commands, unwraps wrappers (`env`, `timeout`, `<shell> -c`, ...),
 tracks `cd`, finds write targets (redirects, `cp`/`mv`/`rm`/`tee`/`sed -i`/`ln`/..., `{a,b}` braces) and
 denies commands that bypass git hooks or touch LCB state. Each write target goes to the caller's
 `check_write` (guard.py's `_check_proposed_write`), so this module never imports guard.py.
@@ -14,19 +14,20 @@ import os
 import re
 import shlex
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
+from . import shell_tokens as shell
 from .git_ops import LcbError, git_state_dir, is_test_path, realpath_in_repo, run_git
 from .policy import inline_write_regex, protected_tracked_files, relative_target_may_hit
 from .positional_params import (
-    background_segments,
     is_dir_change_at,
     positional_find_exec_denial,
     positional_script_denial,
     positional_xargs_denial,
-    quote_aware_segments,
 )
 from .triage import _glob_to_regex, _matches_glob, _normalize_rel, tamper_next_step
 from .wrapper_writes import _charge_line as _charge_wrapper_line
@@ -37,8 +38,6 @@ from .wrapper_writes import busybox_applet_denial, init_recheck_allowance, time_
 # operations that rewrite an existing file's content in place (the hard-link refusal needs it).
 WriteCheck = Callable[..., "str | None"]
 
-_SHELL_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\||\n)\s*")
-_REDIRECT_RE = re.compile(r"(?:^|\s)(?:\d+|&)?>>?\|?\s*([^\s;&|]+)")
 _INLINE_LCB_WRITE_RE = re.compile(
     r"(?:\bopen\s*\([^)]*\.lcb|\bwrite(?:File|Text|Bytes)|unlink|rmtree|remove|rmSync|rmdir|truncate|rename)[^;\n]*\.lcb"
     r"|\.lcb[^;\n]*(?:open\s*\(|write|unlink|rmtree|remove|rmSync|rmdir|truncate|rename)",
@@ -321,7 +320,7 @@ def _parse_git_invocation(
     return c_dirs, global_opts, None, []
 
 
-def _extract_shell_write_targets(segment: str) -> tuple[list[tuple[str, bool]], bool]:
+def _extract_shell_write_targets(segment: shell.Command | str) -> tuple[list[tuple[str, bool]], bool]:
     """Return (candidate_write_paths, has_mutating_command) for a single shell pipeline segment.
 
     Each write target is a `(path, content_write)` pair: `content_write` is True only when the operation
@@ -330,24 +329,16 @@ def _extract_shell_write_targets(segment: str) -> tuple[list[tuple[str, bool]], 
     `rmdir`, `mv`, `git rm`/`git mv`, `ln`, `git checkout`/`restore`/`switch` path operands) never changes
     the inode a hard link shares, so those are tagged False and the caller's hard-link refusal skips them.
     """
-    targets: list[tuple[str, bool]] = []
-    mutating = False
-
-    for match in _REDIRECT_RE.finditer(segment):
-        targets.append((match.group(1), True))
-        mutating = True
-
-    cleaned_seg = _REDIRECT_RE.sub(" ", segment).strip()
-    if not cleaned_seg:
-        return targets, mutating
-
-    try:
-        tokens = shlex.split(cleaned_seg)
-    except ValueError:
-        tokens = cleaned_seg.split()
-    if not tokens:
-        return targets, mutating
-
+    if isinstance(segment, str):
+        results = [_extract_shell_write_targets(cmd) for cmd in shell.program(segment).commands]
+        return [pair for targets, _ in results for pair in targets], any(m for _, m in results)
+    # Descriptor operands were already removed. An ampersand still in
+    # a file name is literal, even for legacy path helpers that exempt "&N".
+    targets: list[tuple[str, bool]] = [
+        ("./" + word if word.startswith("&") else word, True) for word in segment.outputs
+    ]
+    mutating = bool(targets)
+    tokens = list(segment.argv)
     tokens = _strip_env_prefix(tokens)
     if not tokens:
         return targets, mutating
@@ -636,20 +627,25 @@ _CWD_OVERFLOW = 2
 _MAX_GLOB_EXPANSION = 4096
 
 _BRACE_RE = re.compile(r"\{([^{}]*,[^{}]*)\}")
-_HEREDOC_RE = re.compile(r"(?:^|[\s;&|])<<<?\s*\S")
 
 
-def _has_unsupported_constructs(seg: str) -> bool:
-    """True when `seg` uses shell syntax the token-level analysis cannot represent: command or process
-    substitution, or a heredoc feeding a segment that also writes a file. Such a segment is never
-    classified read-only; the guard refuses rather than guessing an interpretation."""
-    if any(tok in seg for tok in ("$(", "`", "<(", ">(")):
-        return True
-    if _HEREDOC_RE.search(seg):
-        for match in _REDIRECT_RE.finditer(seg):
-            if not (match.group(1).startswith("&") or match.group(1) in ("/dev/null", "/dev/stdout", "/dev/stderr")):
-                return True
-    return False
+def _has_unsupported_constructs(seg: str | shell.Program) -> bool:
+    """State reads require a proof even for syntax accepted elsewhere.
+
+    The standalone helper also accepts a here-document *header* for callers
+    examining an incomplete line. Live callers always supply a complete program.
+    """
+    if isinstance(seg, str):
+        try:
+            return shell.header_has_unknown_effects(seg, _NULL_OUTPUTS)
+        except shell.ShellSyntaxError:
+            return True
+    return any(
+        c.substitutions or (
+            any(r.body is not None for r in c.redirects)
+            and any(path not in _NULL_OUTPUTS for path in c.outputs)
+        ) for c in seg.commands
+    )
 
 
 def _glob_expand_words(operand: str, seg_cwd: Path) -> list[str] | None:
@@ -659,7 +655,7 @@ def _glob_expand_words(operand: str, seg_cwd: Path) -> list[str] | None:
     for word in list(expanded):
         if any(ch in word for ch in "*?["):
             pattern = Path(word) if Path(word).is_absolute() else seg_cwd / word
-            expanded.extend(sorted(glob.glob(str(pattern), recursive=True)))  # `*` skips dotfiles
+            expanded.extend(sorted(islice(glob.iglob(str(pattern), recursive=True), _MAX_GLOB_EXPANSION + 1)))  # `*` skips dotfiles
         if len(expanded) > _MAX_GLOB_EXPANSION:
             return None
     return expanded
@@ -897,12 +893,15 @@ def _is_lcb_cli(tokens: list[str]) -> bool:
     return False
 
 
-def _mentions_lcb_state(root: Path, cmd_line: str) -> bool:
+def _mentions_lcb_state(root: Path, parsed: shell.Program) -> bool:
     """The command names `.lcb`, or both the git dir (`.git`, `$GIT_DIR`, `rev-parse --git-dir`, its
     absolute path) and `lcb`: a candidate for reaching LCB state through a variable, `$(...)`, `xargs`
     or a script the guard cannot follow."""
-    if "{" in cmd_line:
-        cmd_line = " ".join([cmd_line, *(w for tok in cmd_line.split() if "{" in tok for w in _brace_expand(tok))])
+    cmd_line = parsed.source
+    for cmd in parsed.commands:
+        for word in (*cmd.argv, *cmd.outputs):
+            if ("lcb" in word.lower() or "{" in word) and any(_LCB_DIR_MENTION_RE.search(w) for w in _brace_expand(word)):
+                return True
     if _LCB_DIR_MENTION_RE.search(cmd_line):
         return True
     if not _LCB_WORD_RE.search(cmd_line):
@@ -912,19 +911,21 @@ def _mentions_lcb_state(root: Path, cmd_line: str) -> bool:
     return any(str(state.parent) in cmd_line for state in _lcb_state_dirs(root)[1:])
 
 
-def _command_is_read_only(cmd_line: str) -> bool:
-    """Every segment only reads (a plain reader, a non-destructive `find`, a safe git subcommand, or lcb
-    itself), without command substitution, variable assignments, or redirects to files."""
-    if _has_unsupported_constructs(cmd_line):
+_NULL_OUTPUTS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr"})
+
+
+def _command_is_read_only(cmd_line: str | shell.Program | shell.Command) -> bool:
+    """Classify every occurrence, including the redirects of simple commands."""
+    try:
+        parsed = shell.program(cmd_line)
+    except shell.ShellSyntaxError:
         return False
-    for seg in (s.strip() for s in _SHELL_SPLIT_RE.split(cmd_line) if s.strip()):
-        for match in _REDIRECT_RE.finditer(seg):
-            if not (match.group(1).startswith("&") or match.group(1) in ("/dev/null", "/dev/stdout", "/dev/stderr")):
-                return False
-        try:
-            tokens = shlex.split(_REDIRECT_RE.sub(" ", seg))
-        except ValueError:
+    if _has_unsupported_constructs(parsed) or any(t.incomplete for t in parsed.tokens):
+        return False
+    for seg in parsed.commands:
+        if any(word not in _NULL_OUTPUTS for word in seg.outputs):
             return False
+        tokens = list(seg.argv)
         stripped = _strip_env_prefix(tokens)
         if not stripped or len(stripped) != len(tokens):
             return False
@@ -986,32 +987,19 @@ def _tar_member_denial(cmd: str, what: str) -> str | None:
     )
 
 
-def _exported_tar_options_denial(cmd: str, cmd_line: str) -> str | None:
-    """Preserve the original first-match refusal, then check later actual assignments."""
-    for seg in cmd_line.split("&&") + cmd_line.split(";"):
-        seg = seg.strip()
-        if not seg:
-            continue
-        try:
-            words = shlex.split(seg)
-        except ValueError:
-            continue
-        for word in words:
-            if word == "export":
-                continue
-            if word.startswith("TAR_OPTIONS="):
-                return _tar_options_env_denial(cmd, [word]) or _later_tar_options_denial(cmd, cmd_line)
-    return None
-
-
-def _later_tar_options_denial(cmd: str, cmd_line: str) -> str | None:
-    """Check further assignments only before extraction. An argument to echo is not an export."""
+def _exported_tar_options_denial(cmd: str, parsed: shell.Program) -> str | None:
+    """Preserve the first-match refusal. Later exports precede an actual extraction."""
+    first = True
     pending = None
-    for segment in quote_aware_segments(cmd_line):
-        try:
-            words = shlex.split(segment)
-        except ValueError:
-            continue
+    for seg in parsed.commands:
+        words = list(seg.argv)
+        if first:
+            for word in words:
+                if word.startswith("TAR_OPTIONS="):
+                    first = False
+                    if denial := _tar_options_env_denial(cmd, [word]):
+                        return denial
+                    break
         command = _strip_env_prefix(words)
         if not command or command[0] == "export":
             pending = pending or _tar_options_env_denial(cmd, words)
@@ -1892,7 +1880,7 @@ def _shell_option_denial(
         # The main wrapper pass already checked this exact script from this cwd.
         _, checked = _unwrap_command(tokens)
         for extra in _additional_shell_scripts(name, rest):
-            if not extra or extra == checked:
+            if not extra or extra is checked:
                 continue
             if _depth >= 4:
                 return _with_next("Blocked deeply nested wrapper commands", "run the inner command directly.")
@@ -1916,6 +1904,7 @@ def _shell_option_denial(
     leading = _shell_leading_option_denial(scope, policy, tokens)
     if leading is not None:
         return leading
+    _, checked = _unwrap_command(tokens)
     skip_next = False
     seen_c = False
     script: str | None = None
@@ -1947,13 +1936,15 @@ def _shell_option_denial(
         if arg.startswith("--"):
             continue
         if seen_c:
+            if (script if script is not None else arg) is checked:
+                return None
             return _recurse_script(
                 root, cur_cwd, scope, policy, script if script is not None else arg,
                 existing_nontest, check_write, _depth, work_budget,
             )
         # a script file before any -c: main already treated it as not-a-wrapper
         return None
-    if script is not None:
+    if script is not None and script is not checked:
         return _recurse_script(root, cur_cwd, scope, policy, script, existing_nontest, check_write, _depth, work_budget)
     return None
 
@@ -2068,9 +2059,6 @@ def _recurse_script(
     _depth: int,
     work_budget: list[int],
 ) -> str | None:
-    charge = _budget_charge(work_budget, "deeply nested shell scripts")
-    if charge is not None:
-        return charge
     return _check_run_command(
         root, cur_cwd, scope, script, existing_nontest, policy, check_write=check_write,
         _depth=_depth + 1, _work_budget=work_budget,
@@ -2132,58 +2120,17 @@ def _wrapper_chdir_denial(
         )
     chdir, split_words, _argv0, _inner_idx = read
     if split_words is not None:
-        # `env -S WORDS`: split with env's rules and re-parse as env's own arguments, so a `-C`
-        # inside the string is honored. Unreadable strings are refused.
-        words = split_words
-        joined = " ".join(words)
-        if any(tok in joined for tok in ("$", "${", "\\")) or not words:
-            return _with_next(
-                "Blocked `env -S` with a string the guard cannot read exactly: it cannot see what the "
-                "command changes",
-                "spell the command directly, without env -S.",
-            )
+        # Only the option value has env's split-string grammar. The remaining
+        # argv slots, including literal quote/operator words, pass through.
+        value, *tail = split_words
+        if not value or any(ch in word for word in split_words for ch in "$\\"):
+            return _with_next("Blocked an unreadable env -S value", _NEXT_EDIT_TOOLS)
         try:
-            split_argv = shlex.split(joined)
+            expanded = shlex.split(value)
         except ValueError:
-            return _with_next(
-                "Blocked `env -S` with a string the guard cannot split exactly: it cannot see what the "
-                "command changes",
-                "spell the command directly, without env -S.",
-            )
-        charge = _budget_charge(work_budget, "env -S re-parsing")
-        if charge is not None:
-            return charge
-        inner_line = " ".join(split_argv)
-        inner_denial = _check_run_command(
-            root, cur_cwd, scope, inner_line, existing_nontest, policy, check_write=check_write,
-            _depth=_depth + 1, _work_budget=work_budget,
-        )
-        if inner_denial is not None:
-            return inner_denial
-        # the split words can themselves carry a chdir (`env -S '-C .git rm ...'`), and a chdir
-        # given before `-S` applies to the split command (`env -C migrations -S'rm 001.sql'`)
+            return _with_next("Blocked an incomplete env -S value", _NEXT_EDIT_TOOLS)
         prefix = ["env", *(["-C", chdir] if chdir is not None else [])]
-        nested_denial = _wrapper_chdir_denial(
-            root, cur_cwd, scope, policy, [*prefix, *split_argv],
-            existing_nontest, check_write, _depth + 1, work_budget,
-        )
-        if nested_denial is not None:
-            return nested_denial
-        # env splits only the option's value. Preserve a quoted word inside
-        # it and each subsequent argv element, including whitespace and empty
-        # arguments. Keep both earlier checks for compatibility.
-        try:
-            argv = [*shlex.split(words[0]), *words[1:]]
-        except ValueError:
-            return _with_next(
-                "Blocked an incomplete env -S string: the guard cannot split the option value",
-                "spell the command directly, without env -S.",
-            )
-        if argv == split_argv and argv == inner_line.split():
-            return None
-        # Use the regular env path for assignments and chdir in either position.
-        # Charge the extra reading against the same text budget as time and busybox.
-        line = shlex.join([*prefix, *argv])
+        line = shell.from_argv([*prefix, *expanded, *tail])
         charge = _charge_wrapper_line(work_budget, line, "env -S argument recheck")
         if charge is not None:
             return charge
@@ -2217,8 +2164,8 @@ def _wrapper_chdir_denial(
     return None
 
 
-def _wrapper_inner_line(tokens: list[str]) -> str | None:
-    """The command an `env`/`sudo` prefix runs, as a line (None when there is none): the words after
+def _wrapper_inner_line(tokens: list[str]) -> shell.Program | None:
+    """Project an `env`/`sudo` subcommand while preserving each argv slot. Read the words after
     the wrapper's options and their values, read by `_read_wrapper_options` the same way the tool
     itself reads them (GNU getopt), but never guessing at unknown options — an unreadable cluster
     yields None (main's unwrap already checked that reading; this line is only re-checked from the
@@ -2232,7 +2179,7 @@ def _wrapper_inner_line(tokens: list[str]) -> str | None:
     _chdir, split_words, _argv0, inner_idx = read
     if split_words is not None:
         return None  # the split string is handled by the -S branch
-    return shlex.join(tokens[1:][inner_idx:]) or None
+    return shell.from_argv(tokens[1:][inner_idx:]) or None
 
 
 # debt-w14: main's own env/sudo option reading (81abba6), kept verbatim apart from the renamed
@@ -2335,39 +2282,16 @@ def _main_wrapper_chdir_denial(
     if scope is None and policy is None:
         return None
     if chdir is True:
-        # `env -S WORDS`: split with env's rules and re-parse as env's own arguments, so a `-C`
-        # inside the string is honored. Unreadable strings are refused.
-        words = split_words or []
-        joined = " ".join(words)
-        if any(tok in joined for tok in ("$", "${", "\\")) or not words:
-            return _with_next(
-                "Blocked `env -S` with a string the guard cannot read exactly: it cannot see what the "
-                "command changes",
-                "spell the command directly, without env -S.",
-            )
-        try:
-            split_argv = shlex.split(joined)
-        except ValueError:
-            return _with_next(
-                "Blocked `env -S` with a string the guard cannot split exactly: it cannot see what the "
-                "command changes",
-                "spell the command directly, without env -S.",
-            )
-        charge = _budget_charge(work_budget, "env -S re-parsing")
-        if charge is not None:
-            return charge
-        inner_line = " ".join(split_argv)
-        inner_denial = _check_run_command(
-            root, cur_cwd, scope, inner_line, existing_nontest, policy, check_write=check_write,
-            _depth=_depth + 1, _work_budget=work_budget,
-        )
-        if inner_denial is not None:
-            return inner_denial
-        # the split words can themselves carry a chdir (`env -S '-C .git rm ...'`)
-        return _main_wrapper_chdir_denial(
-            root, cur_cwd, scope, policy, ["env", *split_argv], existing_nontest, check_write,
-            _depth + 1, work_budget,
-        )
+        # W14 conservatively checked the attached split value on its own.
+        # A dangling directory flag cannot borrow a later positional word.
+        if split_words and len(split_words) == 1:
+            try:
+                argv = shlex.split(split_words[0])
+            except ValueError:
+                return _with_next("Blocked an incomplete env -S value", _NEXT_EDIT_TOOLS)
+            if _read_wrapper_options(["env", *argv]) is None:
+                return _with_next("Blocked ambiguous env -S options", _NEXT_EDIT_TOOLS)
+        return None
     assert isinstance(chdir, str)
     chdir_cwds = _wrapper_chdir_cwds(cur_cwd, chdir)
     if chdir_cwds is None:
@@ -2394,8 +2318,8 @@ def _main_wrapper_chdir_denial(
     return None
 
 
-def _main_wrapper_inner_line(tokens: list[str]) -> str | None:
-    """The command an `env`/`sudo` prefix runs, as a line (None when there is none): the words after
+def _main_wrapper_inner_line(tokens: list[str]) -> shell.Program | None:
+    """Project an `env`/`sudo` subcommand while preserving each argv slot. Read the words after
     the wrapper's options and their values, using the same option knowledge as `_main_wrapper_chdir_value`
     but never guessing at unknown options — an unknown option word ends the scan conservatively at
     the next word (main's unwrap already checked that reading; this line is only re-checked from the
@@ -2410,7 +2334,7 @@ def _main_wrapper_inner_line(tokens: list[str]) -> str | None:
             skip_next = False
             continue
         if arg == "--":
-            return shlex.join(rest[idx + 1 :]) or None
+            return shell.from_argv(rest[idx + 1 :]) or None
         if arg.startswith("--"):
             head = arg.split("=", 1)[0]
             if head != "--" and "--chdir".startswith(head):
@@ -2439,7 +2363,7 @@ def _main_wrapper_inner_line(tokens: list[str]) -> str | None:
             continue
         if name == "env" and "=" in arg and arg.split("=", 1)[0].isidentifier():
             continue
-        return shlex.join(rest[idx:]) or None
+        return shell.from_argv(rest[idx:]) or None
     return None
 
 
@@ -2467,13 +2391,14 @@ def _wrapper_chdir_cwds(base_cwd: Path, chdir: str) -> list[Path] | None:
 
 def _unwrap_command(tokens: list[str]) -> tuple[list[str] | None, str | None]:
     """(inner argv, inner script) of a wrapper: `env/nice/timeout/sudo/... cmd`, `bash -c '<script>'`,
-    `env -S '<cmd>'`, `eval <words>`. (None, None) when `tokens` is not a wrapper."""
+    `eval <words>`. (None, None) when `tokens` is not a wrapper."""
     if not tokens:
         return None, None
     name = Path(tokens[0]).name
     rest = tokens[1:]
     if name == "eval":
-        return None, " ".join(rest)
+        # eval itself constructs a new source from its arguments.
+        return None, shell.eval_source(tokens)
     if name in _SHELLS:
         if name == "busybox" and rest and rest[0] in _SHELLS:
             rest = rest[1:]
@@ -2489,10 +2414,8 @@ def _unwrap_command(tokens: list[str]) -> tuple[list[str] | None, str | None]:
     idx = 0
     while idx < len(rest):
         arg = rest[idx]
-        if name == "env" and arg in ("-S", "--split-string") and idx + 1 < len(rest):
-            return None, " ".join(rest[idx + 1 :])
-        if name == "env" and arg.startswith("--split-string="):
-            return None, " ".join([arg.split("=", 1)[1], *rest[idx + 1 :]])
+        if name == "env" and (arg in ("-S", "--split-string") or arg.startswith("--split-string=")):
+            return None, None  # the env option reader owns this grammar
         if arg in value_opts:
             idx += 2
             continue
@@ -2506,6 +2429,32 @@ def _unwrap_command(tokens: list[str]) -> tuple[list[str] | None, str | None]:
     return (inner or None), None
 
 
+def _unknown_operand(target: str) -> bool:
+    if isinstance(target, shell.Word) and target.token:
+        return target.dynamic or (target.startswith("~") and not target.token.parts[0].quoted)
+    return any(ch in target for ch in "$`~")
+
+
+def _reads_shell_stdin(tokens: list[str]) -> bool:
+    """Input remains attached through argv wrappers. A -c script owns its own input."""
+    for _ in range(5):
+        if not tokens:
+            return False
+        name = Path(tokens[0]).name
+        if name == "busybox" and len(tokens) > 1:
+            tokens = tokens[1:]
+            continue
+        inner, script = _unwrap_command(tokens)
+        if name in _SHELL_NAMES or name == "fish":
+            return script is None
+        if name == "env":
+            options = _read_wrapper_options(tokens)
+            if options and options[1]:
+                return True  # an env split string can introduce a shell
+        tokens = inner or []
+    raise shell.ShellSyntaxError("unbounded input wrapper")
+
+
 def _stop_lane_denial(scope: dict[str, Any], what: str) -> str:
     if scope.get("tampered"):
         return _with_next(
@@ -2516,11 +2465,121 @@ def _stop_lane_denial(scope: dict[str, Any], what: str) -> str:
     return _with_next(f"LCB scope lane is stop_for_human; {what} are blocked", _NEXT_STOP)
 
 
+@dataclass
+class _Directories:
+    """Location of the next occurrence, plus bounded conditional destinations."""
+
+    current: Path
+    dynamic: bool = False
+    alternatives: set[Path] = field(default_factory=set)
+    jobs: set[Path] = field(default_factory=set)
+
+    def copy(self) -> _Directories:
+        return _Directories(self.current, self.dynamic, self.alternatives.copy(), self.jobs.copy())
+
+    def include(self, dest: Path, work: list[int], *, job: bool = False) -> None:
+        if dest in self.alternatives:
+            if not job:
+                self.jobs.discard(dest)
+            return
+        if len(self.alternatives) < _MAX_ALTERNATIVE_CWDS:
+            self.alternatives.add(dest)
+            if job:
+                self.jobs.add(dest)
+        elif len(work) == _CWD_OVERFLOW:
+            work.append(1)
+
+    def advance(self, command: shell.Command, tokens: list[str], work: list[int]) -> None:
+        idx = next((i for i in range(len(tokens)) if is_dir_change_at(tokens, i)), None)
+        if idx is None:
+            return
+        args = [a for a in tokens[idx + 1:] if not a.startswith("-")]
+        if tokens[idx] != "cd" or len(args) != 1 or any(c in args[0] for c in "$`~"):
+            self.dynamic = True
+            return
+        dest = Path(args[0])
+        if idx or command.separator in {"&", "||"} or command.pipeline:
+            # Preserve W20's additional checks without moving the caller.
+            for start in (self.current, *self.alternatives):
+                self.include((start / dest).resolve(), work, job=command.separator == "&" or command.pipeline)
+        else:
+            self.current = (self.current / dest).resolve()
+            self.dynamic = self.dynamic and not dest.is_absolute()
+            # Background jobs never move the caller. Their extra W20 checks
+            # end at the next explicit foreground change of directory.
+            self.alternatives = {(base / dest).resolve() for base in self.alternatives - self.jobs}
+            self.jobs.clear()
+
+
+def _locations(parsed: shell.Program, base: Path, work: _Budget) -> Iterator[tuple[shell.Command, _Directories]]:
+    """Leave subshells and definitions at their original cwd. Merge branch exits."""
+    cwd = _Directories(base, work.uncertain, set(work.possible))
+    stack: list[tuple[shell.Token, _Directories]] = []
+    list_start = None
+    for command in parsed.commands:
+        frames = command.frames
+        while stack and (len(stack) > len(frames) or stack[-1][0] is not frames[len(stack) - 1]):
+            frame, parent = stack.pop()
+            if frame.role == "{":
+                continue  # braces execute in the caller, unlike a subshell
+            if frame.role not in {"subshell", "function"}:
+                if cwd.current != parent.current:
+                    parent.include(cwd.current, work)
+                for dest in cwd.alternatives:
+                    parent.include(dest, work)
+                parent.dynamic |= cwd.dynamic
+            cwd = parent
+        for frame in frames[len(stack):]:
+            stack.append((frame, cwd))
+            cwd = cwd.copy()
+        if list_start is None and command.separator in {"&&", "||"}:
+            list_start = cwd.copy()
+        yield command, cwd
+        if command.separator == "&" and list_start is not None:
+            # A job backgrounds its entire AND-OR list. Do not carry a cd
+            # from its left hand side over to a later foreground command.
+            if cwd.current != list_start.current:
+                list_start.include(cwd.current, work, job=True)
+            cwd = list_start
+        if command.separator not in {"&&", "||", "|", "|&"}:
+            list_start = None
+
+
+@dataclass
+class _Function:
+    """Effects already inspected at a definition. Never expand a function call as text."""
+
+    frame: shell.Token
+    base: Path
+    writes: bool = False
+    exits: set[Path] = field(default_factory=set)
+    dynamic: bool = False
+
+    def apply(self, cwd: _Directories, work: list[int]) -> None:
+        moved = cwd.current != self.base or cwd.dynamic or bool(cwd.alternatives)
+        if moved and self.writes:
+            raise shell.ShellSyntaxError("function write in a different working directory")
+        if self.frame.value == "(":
+            return
+        for dest in self.exits:
+            cwd.include(dest, work)
+        if self.dynamic or (moved and self.exits):
+            cwd.dynamic = True
+
+
+class _Budget(list[int]):
+    """Shared counters. Restore the caller's execution context on return."""
+
+    compound = False
+    uncertain = False
+    possible: frozenset[Path] = frozenset()
+
+
 def _check_run_command(
     root: Path,
     base_cwd: Path,
     scope: dict[str, Any] | None,
-    cmd_line: str,
+    cmd_line: str | shell.Program,
     existing_nontest: set[str],
     policy: dict[str, Any] | None = None,
     *,
@@ -2528,14 +2587,38 @@ def _check_run_command(
     _depth: int = 0,
     _work_budget: list[int] | None = None,
 ) -> str | None:
-    """Validate a run_command CommandLine against the committed policy and active LCB scope lock.
+    """Validate one submitted source, child source or already-separated argv."""
+    work = _work_budget if isinstance(_work_budget, _Budget) else _Budget(
+        _work_budget if _work_budget is not None else [_MAX_NEW_CHECK_WORK]
+    )
+    if _depth > 4:
+        return _with_next("Blocked deeply nested wrapper commands", "run the inner command directly.")
+    init_recheck_allowance(work, cmd_line)
+    compound, uncertain, possible = work.compound, work.uncertain, work.possible
+    try:
+        if isinstance(cmd_line, shell.Word) and cmd_line.unresolved:
+            raise shell.ShellSyntaxError("unresolved shell script")
+        if _depth and (charge := _budget_charge(work, "nested shell commands")):
+            return charge
+        parsed = shell.program(cmd_line)
+        return _walk_program(root, base_cwd, scope, parsed, existing_nontest, policy, check_write, _depth, work)
+    except (shell.ShellSyntaxError, RecursionError) as error:
+        return _with_next(
+            f"Blocked shell input with unknown effects on protected paths ({error})", _NEXT_EDIT_TOOLS,
+        )
+    finally:
+        work.compound, work.uncertain, work.possible = compound, uncertain, possible
+        if _work_budget is not None and _work_budget is not work:
+            _work_budget[:] = work
 
-    With `scope=None` only write targets are checked, and only against the policy. Every write target
-    found goes through `check_write`.
-    """
-    if not cmd_line.strip():
-        return None
 
+def _walk_program(
+    root: Path, base_cwd: Path, scope: dict[str, Any] | None, parsed: shell.Program,
+    existing_nontest: set[str], policy: dict[str, Any] | None,
+    check_write: WriteCheck, _depth: int, _work_budget: _Budget,
+) -> str | None:
+    cmd_line = parsed.source
+    enrolled = scope is not None or policy is not None
     if policy is not None and inline_write_regex(policy).search(cmd_line):
         return _with_next(
             "Blocked inline command attempting to write a protected path (LCB policy protected_paths or "
@@ -2543,54 +2626,112 @@ def _check_run_command(
             f"leave protected files unchanged and {_record_hint(scope)}; write other files with an edit tool "
             "or a shell redirect, whose target the guard can see.",
         )
-
-    # Check inline script `.lcb` tampering.
-    if (scope is not None or policy is not None) and _INLINE_LCB_WRITE_RE.search(cmd_line):
+    if enrolled and _INLINE_LCB_WRITE_RE.search(cmd_line):
         return _with_next("Blocked inline command attempting to modify .lcb/ state", _NEXT_LCB_STATE)
-    # Variables, `$(...)`, `xargs` and scripts hide their targets; a command that names LCB state must
-    # only read.
-    if scope is not None and _mentions_lcb_state(root, cmd_line) and not _command_is_read_only(cmd_line):
+    if (
+        (scope is not None or (enrolled and any(t.incomplete for t in parsed.tokens)))
+        and _mentions_lcb_state(root, parsed) and not _command_is_read_only(parsed)
+    ):
         return _with_next(
             "Blocked command that names LCB state (.lcb/ or <git-dir>/lcb/) and does more than read it",
             _NEXT_STATE_SHELL,
         )
-
-    protected_files: list[str] | None = None
-
-    cur_cwd = base_cwd
-    cwd_uncertain = False
-    prospective_nontest = set(existing_nontest)
-
-    segments = [seg.strip() for seg in _SHELL_SPLIT_RE.split(cmd_line) if seg.strip()]
-    if len(segments) > _MAX_SEGMENTS:
+    if len(parsed.commands) > _MAX_SEGMENTS:
         return _with_next(
             "Blocked oversized command: the guard cannot see all its targets",
             "run it on fewer, literal paths below the repository root.",
         )
-    if _work_budget is None:
-        _work_budget = [_MAX_NEW_CHECK_WORK]
-    for seg in segments:
-        try:
-            raw_tokens = shlex.split(seg)
-        except ValueError:
-            # Ambiguous quoting: fall back for unguarded target extraction, but a segment that names
-            # LCB state under a scope or policy is never read-only on the strength of this fallback.
-            raw_tokens = seg.split()
-            if (scope is not None or policy is not None) and _mentions_lcb_state(root, seg):
-                return _with_next(
-                    "Blocked command with ambiguous quoting that names LCB state (.lcb/ or <git-dir>/lcb/)",
-                    _NEXT_STATE_SHELL,
-                )
+    if enrolled:
+        for token in parsed.tokens:
+            if token.incomplete and not (
+                not _depth and len(parsed.commands) == 1 and parsed.commands[0].argv[:1] == ("echo",)
+                and all(t.kind == "WORD" and all(p.kind in {"literal", "single", "double", "escaped"}
+                                                for p in t.parts) for t in parsed.tokens)
+            ):
+                raise shell.ShellSyntaxError("incomplete shell word")
+            # Historical W22 refusal is independent of grammar. A comment
+            # containing a command boundary never becomes executable input.
+            if token.kind == "COMMENT" and any(c in token.value for c in "&;|>"):
+                return _with_next("Blocked ambiguous command text in a comment near protected paths",
+                                  "put the comment on a separate line without shell operators.")
+            if token.kind == "WORD" and token.quoted and "|&" in token.value:
+                # W23 also bounds the inspection of quoted pipe-like text.
+                charge = _charge_wrapper_line(_work_budget, shell.from_argv([token.value]), "quoted |& data")
+                if charge:
+                    return charge
+
+    protected_files: list[str] | None = None
+    prospective_nontest = set(existing_nontest)
+    functions: dict[str, _Function] = {}
+    parent_compound, parent_uncertain = _work_budget.compound, _work_budget.uncertain
+    for index, (seg, cwd) in enumerate(_locations(parsed, base_cwd, _work_budget)):
+        raw_tokens = list(seg.argv)
         tokens = _strip_env_prefix(raw_tokens)
         cmd = Path(tokens[0]).name if tokens else ""
-        rest = tokens[1:] if tokens else []
-
+        rest = tokens[1:]
+        cur_cwd = cwd.current
+        alternatives = set(cwd.alternatives)
+        cwd_uncertain = parent_uncertain or cwd.dynamic or bool(alternatives)
+        _work_budget.compound = parent_compound or seg.guarded
+        _work_budget.uncertain = cwd_uncertain
+        _work_budget.possible = frozenset(alternatives)
+        if enrolled:
+            if tokens and (tokens[0].unresolved or tokens[0].dynamic):
+                raise shell.ShellSyntaxError("unresolved executable")
+            if seg.separator == "&" and (charge := _budget_charge(_work_budget, "background commands")):
+                return charge
         write_targets, is_mutating = _extract_shell_write_targets(seg)
+        if scope is not None and is_mutating:
+            # P1.U1 pins conservative scope checks that used to come from
+            # treating input operators and words after & as write operands.
+            # Keep those decisions without manufacturing extra argv or paths.
+            if seg.outputs and any(r.body is not None and ">" in r.body for r in seg.redirects):
+                return _with_next("Blocked ambiguous here-document output under allowed_paths",
+                                  "use the file edit tools for a body containing redirect text.")
+            if cmd == "tee" and any(r.operator == "<" for r in seg.redirects):
+                return _with_next("Blocked tee with redirected input under allowed_paths",
+                                  "feed tee through a pipe or use an output redirect.")
+            if seg.separator == "&" and index + 1 < len(parsed.commands) and (
+                cmd in _REMOVAL_CMDS or any("&" in w or (";" in w and seg.outputs) for w in rest)
+            ):
+                return _with_next("Blocked ambiguous background write under allowed_paths",
+                                  "run the write separately in the foreground.")
+        if enrolled and is_mutating:
+            if any(w.unresolved for w in (*tokens, *seg.outputs)):
+                raise shell.ShellSyntaxError("unknown write operand")
+            if _work_budget.compound and (
+                any(_unknown_operand(t) for t, _ in write_targets)
+                or (cwd.dynamic and any(not Path(t).is_absolute() for t, _ in write_targets))
+                or (not write_targets and any(w.dynamic for w in rest))
+            ):
+                return _with_next("Blocked dynamic or positional write in a loop or function", _NEXT_EDIT_TOOLS)
+
+        children = list(seg.substitutions)
+        piped_input = index > 0 and parsed.commands[index - 1].separator in {"|", "|&"}
+        if (seg.redirects or piped_input) and _reads_shell_stdin(tokens):
+            if piped_input and not any(r.operator in {"<<<", "<<", "<<-"} for r in seg.redirects):
+                raise shell.ShellSyntaxError("unbounded shell input from a pipeline")
+            for redir in seg.redirects:
+                if redir.body is not None:
+                    if not redir.body.token.quoted and any(c in redir.body for c in "$`\\"):
+                        raise shell.ShellSyntaxError("unbounded shell input from here-document")
+                    children.append(redir.body)
+                elif redir.operator == "<" and redir.target != "/dev/null":
+                    raise shell.ShellSyntaxError("unbounded shell input from a file")
+                elif redir.operator == "<<<":
+                    if redir.target.dynamic:
+                        raise shell.ShellSyntaxError("dynamic shell input")
+                    children.append(redir.target)
+        for child in children:
+            denial = _recurse_script(root, cur_cwd, scope, policy, child, existing_nontest, check_write,
+                                     _depth, _work_budget)
+            if denial is not None:
+                return denial
 
         # A wrapper runs another command: check that command (or script) as its own command line.
         inner_argv, inner_script = _unwrap_command(tokens)
         if inner_script is not None or inner_argv is not None:
-            inner_line = inner_script if inner_script is not None else shlex.join(inner_argv or [])
+            inner_line = inner_script if inner_script is not None else shell.from_argv(inner_argv or [])
             if _depth >= 4:
                 return _with_next("Blocked deeply nested wrapper commands", "run the inner command directly.")
             inner_denial = _check_run_command(
@@ -2600,7 +2741,7 @@ def _check_run_command(
             if inner_denial is not None:
                 return inner_denial
 
-        # --- debt-w1b additions: separate deny-only checks, each in addition to main's flow above.
+        # Retain the more conservative option interpretations from W1b and W14.
         new_denial = _shell_option_denial(
             root, cur_cwd, scope, policy, tokens, existing_nontest, check_write, _depth, _work_budget
         )
@@ -2612,29 +2753,56 @@ def _check_run_command(
         if new_denial is not None:
             return new_denial
 
-        # Update tracked working directory for cd / pushd / popd before enforcing writes.
-        if cmd == "cd":
-            pos = [arg for arg in rest if arg != "--" and not arg.startswith("-")]
-            if len(pos) == 1:
-                dest = pos[0]
-                if any(ch in dest for ch in ("$", "`", "~")):
-                    cwd_uncertain = True
-                else:
-                    cand = Path(dest) if Path(dest).is_absolute() else (cur_cwd / dest)
-                    cur_cwd = cand.resolve(strict=False)
-                    cwd_uncertain = False
-            elif len(pos) == 0:
-                cwd_uncertain = True
-            else:
-                cwd_uncertain = True
-            # Note: `cd -` has '-' skipped by startswith("-"), giving len(pos) == 0 -> uncertain.
-            if not write_targets:
-                continue
-        elif cmd in ("pushd", "popd"):
-            cwd_uncertain = True
-            if not write_targets:
-                continue
-
+        # The command's own redirects use the incoming cwd. Changes apply
+        # only to later occurrences, including after an early continue.
+        cwd.advance(seg, tokens, _work_budget)
+        if enrolled:
+            if cmd in functions:
+                functions[cmd].apply(cwd, _work_budget)
+            for frame in seg.frames:
+                if not frame.function:
+                    continue
+                effect = functions.get(frame.function)
+                if effect is None or effect.frame is not frame:
+                    effect = functions[frame.function] = _Function(frame, cur_cwd)
+                effect.writes |= not _command_is_read_only(seg)
+                if cwd.current != effect.base:
+                    effect.exits.add(cwd.current)
+                effect.dynamic |= cwd.dynamic
+        if index and parsed.commands[index - 1].separator == "&" and cwd.current != cur_cwd:
+            # W20 also checked the previous location when cd followed a job.
+            cwd.include(cur_cwd, _work_budget)
+        if enrolled:
+            if cwd_uncertain and policy is not None and protected_files is None:
+                protected_files = protected_tracked_files(root, policy)
+            for fn in (time_output_denial, busybox_applet_denial):
+                denial = fn(root, cur_cwd, scope, policy, tokens, existing_nontest, check_write,
+                            _work_budget, _depth)
+                if denial:
+                    return denial
+            check_cwds = {cur_cwd, *alternatives}
+            if cwd_uncertain:
+                check_cwds.add(base_cwd)
+            for here in sorted(check_cwds):
+                for fn in (positional_script_denial, positional_xargs_denial, positional_find_exec_denial):
+                    denial = fn(root, here, scope, policy, tokens, existing_nontest, check_write,
+                                _work_budget, protected_files, cwd_uncertain)
+                    if denial is not None:
+                        return denial
+                for target, content in write_targets:
+                    if here != cur_cwd:
+                        if charge := _budget_charge(_work_budget, "alternative working directories"):
+                            return charge
+                        denial = check_write(root, here, scope, target, prospective_nontest,
+                                             allow_outside_tmp=True, policy=policy, content_write=content)
+                        if denial:
+                            return denial
+                    if scope is not None and cmd == "rm" and not content:
+                        denial = _rm_entry_scope_denial(
+                            root, here, scope, policy, target, prospective_nontest, check_write, _work_budget,
+                        )
+                        if denial is not None:
+                            return denial
         seg_cwd = cur_cwd
         if cmd == "git":
             c_dirs, global_opts, sub, sub_args = _parse_git_invocation(tokens)
@@ -2707,7 +2875,7 @@ def _check_run_command(
             if cmd in _ARCHIVE_EXTRACTORS:
                 tar_env_denial = _tar_options_env_denial(cmd, raw_tokens)
                 if tar_env_denial is None:
-                    tar_env_denial = _exported_tar_options_denial(cmd, cmd_line)
+                    tar_env_denial = _exported_tar_options_denial(cmd, parsed)
                 if tar_env_denial is not None:
                     return tar_env_denial
 
@@ -2747,7 +2915,7 @@ def _check_run_command(
                 return _with_next("Blocked shell patch command while LCB scope lock is active", _NEXT_EDIT_TOOLS)
             if cwd_uncertain and (write_targets or is_mutating):
                 return _with_next(
-                    "Blocked mutating command after dynamic cd/pushd/popd while LCB scope lock is active",
+                    "Blocked mutating command after dynamic cd/pushd/popd: cannot prove allowed_paths",
                     _NEXT_LITERAL_CD,
                 )
             if scope.get("lane") == "stop_for_human" and is_mutating:
@@ -2758,7 +2926,7 @@ def _check_run_command(
                 has_glob = any(ch in target for ch in ("*", "?", "["))
                 if has_glob:
                     pat_path = Path(target) if Path(target).is_absolute() else (seg_cwd / target)
-                    matches = sorted(glob.glob(str(pat_path), recursive=True))
+                    matches = sorted(islice(glob.iglob(str(pat_path), recursive=True), _MAX_GLOB_EXPANSION + 1))
                     if len(matches) > _MAX_GLOB_EXPANSION:
                         return _with_next(
                             f"Blocked oversized write pattern '{target}': the guard cannot see all its targets",
@@ -2799,325 +2967,10 @@ def _check_run_command(
                 if rel is not None and not is_test_path(rel):
                     prospective_nontest.add(rel)
 
-    # --- debt-w18 additions (review round 2): a `-c` script's trailing words are checked as
-    # write targets, after the segment loop so the pinned body above is untouched. The UNION of
-    # main's own `_SHELL_SPLIT_RE` segments and a quote-aware split runs (extra segments only add
-    # checks; main's regex split is quote-blind and cuts a `-c` script at a `;` inside quotes, so
-    # the quote-aware pass recovers those). Each segment's tokens are re-derived exactly as the
-    # loop derives them, and the tracked working directory is re-walked with the same
-    # cd/pushd/popd reading, so every segment is checked with its OWN cwd (`bash -c 'rm "$1"' x
-    # migrations/001.sql ; cd src` must not resolve the word under src/). The work budget is the
-    # shared one, and the protected tracked files are computed once per call.
-    if scope is not None or policy is not None:
-        w18_protected: list[str] | None = None
-        seg_cwd = base_cwd
-        cwd_uncertain = False
-        all_segments = list(segments)
-        # debt-w18's walk visits main's segments and the quote-aware extras WITHOUT the `&`
-        # split, and moves `seg_cwd` exactly as before; debt-w20 never changes that walk.
-        w18_walked = list(segments)
-        for extra in quote_aware_segments(cmd_line, amp=False):
-            if extra not in all_segments:
-                all_segments.append(extra)
-                w18_walked.append(extra)
-        # debt-w20 adds segments split at a single `&`, and a sticky set of ALTERNATIVE cwds: the
-        # targets of directory changes that may or may not take effect in this shell (a `cd`
-        # that a single `&` backgrounds, one found only by the `&` split or inside a fragment
-        # main's quote-blind split cut open, a `builtin`/`command` prefixed one). Once there is
-        # one, every later segment is ALSO checked at each alternative and at the base cwd with
-        # the uncertain-cwd rule: a superset of debt-w18's checks (deny-only).
-        w20_background = background_segments(cmd_line)
-        # debt-w22: the quote-aware pieces main's own loop never saw as segments (only when the
-        # line has an unquoted single `&`; a piece is one quote-aware segment, so it holds no
-        # separator `&` and the re-check below cannot recurse into itself). Pieces are taken
-        # PER MAIN SEGMENT, so each is re-checked at the cwd the walk has at that segment
-        # (`true & rm migrations/001.sql; cd src` must not resolve the word under src/, and a
-        # piece is compared only with the segment that holds it). The line-level remainder
-        # covers fragments main's quote-blind split cut open.
-        w22_seg_pieces: dict[str, list[str]] = {}
-        w22_pieces: set[str] = set()
-        w22_protected: list[list[str]] = []  # computed once per call, on first need
-        w22_done: set[tuple[str, Path, bool, bool]] = set()
-        if w20_background:
-            for main_seg in dict.fromkeys(segments):
-                if background_segments(main_seg):
-                    w22_seg_pieces[main_seg] = [
-                        piece for piece in quote_aware_segments(main_seg) if piece != main_seg
-                    ]
-            covered = {piece for pieces in w22_seg_pieces.values() for piece in pieces}
-            w22_pieces = set(quote_aware_segments(cmd_line)) - set(segments) - covered
-            # Main's own segment cap counts the commands behind a single `&` too: bash runs
-            # each of them, and each is re-checked below (`a; b; …` past the cap is refused).
-            pieces_total = len(segments) + len(w22_pieces) + sum(
-                len(quote_aware_segments(main_seg)) - 1
-                for main_seg in segments if main_seg in w22_seg_pieces
-            )
-            if pieces_total > _MAX_SEGMENTS:
-                return _with_next(
-                    "Blocked oversized command: the guard cannot see all its targets",
-                    "run it on fewer, literal paths below the repository root.",
-                )
-        for extra in quote_aware_segments(cmd_line):
-            if extra not in all_segments:
-                all_segments.append(extra)
-        # Preserve check order and count distinct paths even when a later cd merges them.
-        w20_alt_cwds: dict[Path, None] = {}
-        w20_uncertain = False
-        w23_done: set[tuple[str, tuple[Path, ...], bool, bool]] = set()
-        for seg in all_segments:
-            odd_quotes = bool(seg.count("'") % 2 or seg.count('"') % 2)
-            # --- debt-w23 addition (deny-only): `_SHELL_SPLIT_RE` splits `|&` at the `|`, so the
-            # remainder of the pipe is a MAIN segment that begins with `&` (not `&&`, `&>` or
-            # `&>>`): its command word is `&`, so main's segment loop extracts no target from it
-            # and the write behind a `|&` was never checked (`true |& rm migrations/001.sql`
-            # was allow/allow). debt-w20's quote-aware reader treats `|&` as one pipe, so
-            # debt-w22 (gated on a single `&`) never sees it either. The segment without its
-            # leading `&` is ALSO checked as its own command line through
-            # `_check_run_command` itself, at the same cwds debt-w22 uses for that segment
-            # (its own cwd, plus the base cwd when debt-w18 or debt-w20 marks it uncertain),
-            # whether or not the line has a single `&`. Same `_depth`: the rest is strictly shorter and has
-            # no leading single `&`, so the recursive call never takes this path for it again.
-            if seg in segments and seg.startswith("&") and not seg.startswith(("&&", "&>")):
-                # Strip EVERY leading single `&` in one step (`|& & & … x` from quoted text would
-                # otherwise recurse once per `&`, re-reading the whole remainder each time).
-                rest = seg
-                while rest.startswith("&") and not rest.startswith(("&&", "&>")):
-                    rest = rest[1:].lstrip()
-                rest_cwds = [seg_cwd, base_cwd] if cwd_uncertain else [seg_cwd]
-                if w20_uncertain:
-                    rest_cwds.append(base_cwd)
-                rest_key = (rest, tuple(dict.fromkeys(rest_cwds)), cwd_uncertain, w20_uncertain)
-                if rest and rest_key not in w23_done:
-                    w23_done.add(rest_key)
-                    # The shared work budget, as the debt-w21 re-checks: one unit per segment
-                    # of the re-read line and its characters against the allowance; running
-                    # out refuses the command.
-                    init_recheck_allowance(_work_budget, cmd_line)
-                    charge = _charge_wrapper_line(_work_budget, rest, "commands after a |&")
-                    if charge is not None:
-                        return charge
-                    for rest_cwd in dict.fromkeys(rest_cwds):
-                        rest_denial = _check_run_command(
-                            root, rest_cwd, scope, rest, existing_nontest, policy,
-                            check_write=check_write, _depth=_depth, _work_budget=_work_budget,
-                        )
-                        if rest_denial is not None:
-                            return rest_denial
-            # --- debt-w22 addition (deny-only): a single unquoted `&` separates commands exactly
-            # as `;` does, but main's own quote-blind split does not cut there, so `true & rm
-            # migrations/001.sql` was ONE main segment whose command is `true`. Each piece is
-            # ALSO checked as its own command line through `_check_run_command` itself, so it
-            # passes every main segment check (write targets, scope, policy, `sh -c` recursion,
-            # ...), at debt-w18's cwds for the segment that holds it (its own cwd, plus the base
-            # when the walk marks it uncertain) — NOT at every debt-w20 alternative (multiplying
-            # re-checks by the alternatives can push the hook past its timeout, which harnesses
-            # treat as allow). A piece after a backgrounded directory change (in this segment or
-            # earlier) is ALSO checked under main's own uncertain-cwd rule. A piece has no
-            # unquoted single `&`, so the recursive call normally never takes this path again.
-            # It runs before the shlex split below, so a segment shlex cannot read still has its
-            # pieces checked. A repeated identical segment is checked again at its own cwd.
-            line_level = seg in w22_pieces
-            w22_key = (seg, seg_cwd, cwd_uncertain, w20_uncertain)
-            if w22_key in w22_done:
-                pieces_here = []
-            elif seg in w22_seg_pieces:
-                pieces_here = w22_seg_pieces[seg]
-            elif line_level:
-                pieces_here = [seg]
-            else:
-                pieces_here = []
-            w22_done.add(w22_key)
-            # A line-level piece comes from a fragment main's quote-blind split cut open; the walk
-            # reaches it only after every main segment, so its true cwd is not known: it is also
-            # checked at the base cwd and under the uncertain-cwd rule.
-            bg_dir_change = w20_uncertain or line_level
-            seen_pieces: set[tuple[str, bool]] = set()
-            for piece in pieces_here:
-                if (piece, bg_dir_change) in seen_pieces:
-                    continue  # the same piece at the same cwd has the same answer
-                seen_pieces.add((piece, bg_dir_change))
-                charge = _budget_charge(_work_budget, "commands behind a single &")
-                if charge is not None:
-                    return charge
-                piece_cwds = [seg_cwd, base_cwd] if cwd_uncertain else [seg_cwd]
-                if w20_uncertain or line_level:
-                    piece_cwds.append(base_cwd)
-                for piece_cwd in dict.fromkeys(piece_cwds):
-                    # Same `_depth`: `a & b` split into `a` and `b` is not nesting. Each piece
-                    # is strictly shorter than the segment it came from and the budget is
-                    # shared, so the recursion ends.
-                    piece_denial = _check_run_command(
-                        root, piece_cwd, scope, piece, existing_nontest, policy,
-                        check_write=check_write, _depth=_depth, _work_budget=_work_budget,
-                    )
-                    if piece_denial is not None:
-                        return piece_denial
-                if bg_dir_change:
-                    uncertain_denial = _backgrounded_cwd_piece_denial(
-                        root, policy, piece, w22_protected,
-                    )
-                    if uncertain_denial is not None:
-                        return uncertain_denial
-                try:
-                    piece_tokens = _strip_env_prefix(shlex.split(piece))
-                except ValueError:
-                    piece_tokens = []
-                if any(is_dir_change_at(piece_tokens, k) for k in range(len(piece_tokens))):
-                    bg_dir_change = True  # a later piece may or may not run in its target
-            try:
-                seg_tokens = shlex.split(seg)
-            except ValueError:
-                # Ambiguous quoting: main's own checks already ran on the fallback tokens; this
-                # additional pass needs correct tokens only, and the quote-aware union re-reads
-                # the line, so the fragment is skipped here.
-                continue
-            seg_tokens = _strip_env_prefix(seg_tokens)
-            seg_cmd = Path(seg_tokens[0]).name if seg_tokens else ""
-            seg_rest = seg_tokens[1:] if seg_tokens else []
-            check_cwds = [seg_cwd, base_cwd] if cwd_uncertain else [seg_cwd]
-            if w20_uncertain:
-                for alt in [*w20_alt_cwds, base_cwd]:
-                    if alt not in check_cwds:
-                        check_cwds.append(alt)
-            # debt-w21 additions (after the pinned body above): `time`'s output file is a write
-            # target, and `busybox <applet>` is checked as the applet's own command line. They
-            # run at debt-w18's cwds only (the segment's own, plus the base when it is uncertain),
-            # not at every debt-w20 alternative: each re-checks a whole command line, and main
-            # checks a plain applet only at its own cwd too.
-            init_recheck_allowance(_work_budget, cmd_line)
-            for check_cwd in ([seg_cwd, base_cwd] if cwd_uncertain else [seg_cwd]):
-                new_denial = time_output_denial(
-                    root, check_cwd, scope, policy, seg_tokens, existing_nontest, check_write,
-                    _work_budget, _depth,
-                )
-                if new_denial is not None:
-                    return new_denial
-                new_denial = busybox_applet_denial(
-                    root, check_cwd, scope, policy, seg_tokens, existing_nontest, check_write,
-                    _work_budget, _depth,
-                )
-                if new_denial is not None:
-                    return new_denial
-            if scope is not None and seg_cmd == "rm":
-                entries, _ = _extract_shell_write_targets(seg)
-                for operand, content_write in entries:
-                    if content_write:  # redirections do not unlink their destination
-                        continue
-                    for check_cwd in check_cwds:
-                        denial = _rm_entry_scope_denial(
-                            root, check_cwd, scope, policy, operand, prospective_nontest, check_write, _work_budget,
-                        )
-                        if denial is not None:
-                            return denial
-            for check_cwd in check_cwds:
-                uncertain_here = cwd_uncertain or w20_uncertain
-                new_denial = positional_script_denial(
-                    root, check_cwd, scope, policy, seg_tokens, existing_nontest, check_write,
-                    _work_budget, w18_protected, uncertain_here,
-                )
-                if new_denial is not None:
-                    return new_denial
-                new_denial = positional_xargs_denial(
-                    root, check_cwd, scope, policy, seg_tokens, existing_nontest, check_write,
-                    _work_budget, w18_protected, uncertain_here,
-                )
-                if new_denial is not None:
-                    return new_denial
-                new_denial = positional_find_exec_denial(
-                    root, check_cwd, scope, policy, seg_tokens, existing_nontest, check_write,
-                    _work_budget, w18_protected, uncertain_here,
-                )
-                if new_denial is not None:
-                    return new_denial
-            # debt-w20: a directory change that may or may not run in this shell adds its target
-            # (from the current cwd and every alternative) to the alternatives.
-            dir_idx = next(
-                (k for k in range(len(seg_tokens)) if is_dir_change_at(seg_tokens, k)), None,
-            )
-            w18_walks_seg = seg in w18_walked and not odd_quotes
-            if dir_idx is not None and (
-                not w18_walks_seg or dir_idx > 0 or seg in w20_background
-            ):
-                w20_uncertain = True
-                dests = [
-                    arg for arg in seg_tokens[dir_idx + 1:] if arg != "--" and not arg.startswith("-")
-                ]
-                if seg_tokens[dir_idx] == "cd" and dests and not any(
-                    ch in dests[0] for ch in ("$", "`", "~")
-                ):
-                    for start in [seg_cwd, *w20_alt_cwds]:
-                        cand = Path(dests[0]) if Path(dests[0]).is_absolute() else (start / dests[0])
-                        cand = cand.resolve(strict=False)
-                        if cand not in w20_alt_cwds and len(w20_alt_cwds) >= _MAX_ALTERNATIVE_CWDS:
-                            # Keep checking the bounded set so existing write and work-budget
-                            # refusals take precedence. Later convergence cannot clear this flag.
-                            if len(_work_budget) == _CWD_OVERFLOW:
-                                _work_budget.append(1)
-                            break
-                        w20_alt_cwds[cand] = None
-            if not w18_walks_seg:
-                continue
-            # debt-w18's walk, unchanged: re-walk the tracked cwd exactly as the pinned body above
-            # does. A literal `cd` it resolves also moves every debt-w20 alternative.
-            if seg_cmd == "cd":
-                pos = [arg for arg in seg_rest if arg != "--" and not arg.startswith("-")]
-                if len(pos) == 1:
-                    dest = pos[0]
-                    if any(ch in dest for ch in ("$", "`", "~")):
-                        cwd_uncertain = True
-                    else:
-                        cand = Path(dest) if Path(dest).is_absolute() else (seg_cwd / dest)
-                        seg_cwd = cand.resolve(strict=False)
-                        cwd_uncertain = False
-                        w20_alt_cwds = dict.fromkeys(
-                            (Path(dest) if Path(dest).is_absolute() else (alt / dest)).resolve(strict=False)
-                            for alt in w20_alt_cwds
-                        )
-                else:
-                    cwd_uncertain = True
-            elif seg_cmd in ("pushd", "popd"):
-                cwd_uncertain = True
-
-        # Let enclosing wrapper checks spend the shared budget and report any earlier
-        # denial. Only the top-level walk may turn an otherwise successful check into a refusal.
-        if _depth == 0 and len(_work_budget) > _CWD_OVERFLOW:
-            return _with_next(
-                f"Blocked more than {_MAX_ALTERNATIVE_CWDS} alternative working directories: "
-                "the guard cannot check them all",
-                "split the directory changes into separate commands.",
-            )
-
-    return None
-
-
-def _backgrounded_cwd_piece_denial(
-    root: Path,
-    policy: dict[str, Any] | None,
-    piece: str,
-    protected_cache: list[list[str]],
-) -> str | None:
-    """Main's own uncertain-cwd rule (the one a dynamic `cd "$X"` triggers), applied to a piece
-    behind a single `&` when debt-w20 marked the cwd uncertain: a relative write target the
-    guard cannot locate is compared against every protected file, because it cannot know which
-    file a later relative word names (`cd migrations & rm 001.sql`)."""
-    if policy is None:
-        return None
-    targets, _mutating = _extract_shell_write_targets(piece)
-    if not targets:
-        return None
-    if not protected_cache:  # `git ls-files` once per call, not once per piece
-        protected_cache.append(protected_tracked_files(root, policy))
-    protected = protected_cache[0]
-    if not protected:
-        return None
-    for raw_target, _content_write in targets:
-        for target in _brace_expand(raw_target):
-            if not target or Path(target.strip("\"'")).is_absolute():
-                continue
-            if relative_target_may_hit(target, protected):
-                return _with_next(
-                    f"Blocked write to '{target}' after a backgrounded cd/pushd/popd: it may "
-                    "resolve to a protected path (LCB policy protected_paths)",
-                    _NEXT_LITERAL_CD,
-                )
+    if enrolled and _depth == 0 and len(_work_budget) > _CWD_OVERFLOW:
+        return _with_next(
+            f"Blocked more than {_MAX_ALTERNATIVE_CWDS} alternative working directories: "
+            "the guard cannot check them all",
+            "split the directory changes into separate commands.",
+        )
     return None

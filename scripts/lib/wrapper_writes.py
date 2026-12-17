@@ -1,50 +1,26 @@
-"""Deny-only additions (debt-w21) for wrapper commands whose own options write or run something
-main's prefix unwrapping does not check: GNU `time`'s output file (`-o FILE`) and a `busybox
-<applet>` under a scope. Called from `_check_run_command`'s debt-w18 tail loop, after main's
-pinned body; every check is main's own (`check_write`, `_check_run_command`)."""
+"""Checks for time output files and busybox applets on projected shell argv."""
 
 from __future__ import annotations
 
-import re
-import shlex
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .positional_params import quote_aware_segments
+from . import shell_tokens as shell
 
 if TYPE_CHECKING:  # shell_guard imports this module; its types are needed only for annotations
     from .shell_guard import WriteCheck
 
-# --- debt-w21: `time`'s output file and `busybox <applet>` under a scope -------------------------------
-# Two deny-only additions, called from `_check_run_command`'s debt-w18 tail loop (after main's
-# pinned body), once per segment with that segment's own tracked cwd. `time` is a prefix command
-# main unwraps, so the command after it keeps today's check; but its output file (`-o FILE`, GNU
-# time) was never a write target. `busybox <applet> ...` under a scope never had its operands
-# checked against the scope (policy-only mode does). Both additions reuse main's own readers and
-# main's own `check_write`.
-
-# GNU time's long options, each mapped to whether it takes a value; only `--output` names a file.
-# A redirect word: an operator alone (its target is the next word) or with the target attached.
-_REDIRECT_OP_RE = re.compile(r"^(?:\d+|&)?(?:>>?|>\||<>|<<?|>&|<&)$")
-_REDIRECT_ATTACHED_RE = re.compile(r"^(?:\d+|&)?(?:>>?|>\||<>|<|>&|<&)\S")
-
 
 def _without_redirects(words: list[str]) -> list[str]:
-    """`words` with redirect words removed, as bash removes them from a command's argv before it
-    runs (`/usr/bin/time 2>/dev/null -o F cmd` gives time `-o F cmd`). Only used to find option
-    and command positions; the redirect targets themselves are main's to check."""
-    out: list[str] = []
-    skip = False
-    for word in words:
-        if skip:
-            skip = False
-            continue
-        if _REDIRECT_OP_RE.match(word):
-            skip = True
-            continue
-        if _REDIRECT_ATTACHED_RE.match(word):
-            continue
-        out.append(word)
+    """Legacy helper for isolated argv tests. Live argv is already projected."""
+    out = []
+    args = iter(words)
+    for word in args:
+        op = shell.redirect_prefix(word)
+        if not op:
+            out.append(word)
+        elif op == word:
+            next(args, None)
     return out
 
 
@@ -56,19 +32,19 @@ _RECHECK_FACTOR = 2
 _RECHECK_SLACK = 8192
 
 
-def init_recheck_allowance(work_budget: list[int], cmd_line: str) -> None:
+def init_recheck_allowance(work_budget: list[int], cmd_line: str | shell.Program) -> None:
     """Give `work_budget` its debt-w21 character allowance (slot 1), once per hook call."""
     if len(work_budget) < 2:
         work_budget.append(_RECHECK_FACTOR * len(cmd_line) + _RECHECK_SLACK)
 
 
-def _charge_line(work_budget: list[int], line: str, what: str) -> str | None:
+def _charge_line(work_budget: list[int], line: str | shell.Program, what: str) -> str | None:
     """Charge a re-check of `line`: one unit per quote-aware segment (at least one) to the shared
     work budget, and its length to the debt-w21 character allowance. Either running out refuses
     the command (fail closed)."""
     from .shell_guard import _with_next
 
-    work_budget[0] -= max(1, len(quote_aware_segments(line)))
+    work_budget[0] -= max(1, len(shell.program(line).commands))
     if len(work_budget) < 2:
         init_recheck_allowance(work_budget, line)
     work_budget[1] -= len(line)
@@ -189,8 +165,7 @@ def time_output_denial(
     refuses the command rather than guessing. The command after `time` keeps today's check and,
     when options come before it, is ALSO checked as its own command line from the position GNU
     time reads (main's unwrap takes a value of `--output F`, `-ao F` or `-vf FMT` as the command).
-    The options are read both with redirect words removed (as bash runs it) and on the raw words
-    (a quoted format can look like a redirect once unquoted), and both readings are checked."""
+    Projected argv already excludes shell redirects."""
     from .shell_guard import (
         _PREFIX_CMDS,
         _budget_charge,
@@ -217,30 +192,17 @@ def time_output_denial(
             argv = inner_argv
             continue
         if name == "time":
-            # Read the options twice and use both readings (deny-only): on the words with redirect
-            # words removed, as bash runs it, and on the raw words, because the tokens arrive
-            # unquoted and a quoted format such as `-f '>%e'` looks like a redirect.
-            raw_args = argv[1:]
-            stripped_args = _without_redirects(raw_args)
-            timed_lines: list[str] = []
-            for time_args in ([stripped_args, raw_args] if stripped_args != raw_args else [raw_args]):
-                found = _time_output_files(time_args)
-                if found is None:
-                    return _with_next(
-                        "Blocked `time` with an option the guard does not know or a missing value: "
-                        "it cannot see the file the command writes",
-                        "run time with -o FILE naming a literal path below the repository root.",
-                    )
-                found_files, cmd_index = found
-                files.extend(found_files)
-                timed = time_args[cmd_index:]
-                # Main's unwrap reads only an exact `-f`/`-o` value and no redirect word: re-check
-                # the timed command when options or redirect words came before it.
-                if timed and (cmd_index > 0 or stripped_args != raw_args):
-                    line = shlex.join(timed)
-                    if line not in timed_lines:
-                        timed_lines.append(line)
-            for timed_line in timed_lines:
+            args = argv[1:]
+            found = _time_output_files(args)
+            if found is None:
+                return _with_next(
+                    "Blocked `time` with an option the guard does not know or a missing value: "
+                    "it cannot see the file the command writes",
+                    "run time with -o FILE naming a literal path below the repository root.",
+                )
+            files, cmd_index = found
+            if cmd_index and cmd_index < len(args):
+                timed_line = shell.from_argv(args[cmd_index:])
                 if depth >= 4:
                     return _with_next(
                         "Blocked `time` nested too deeply for the guard to read its command",
@@ -316,7 +278,7 @@ def busybox_applet_denial(
     name = Path(tokens[0]).name
     if name != "busybox":
         return None
-    rest = _without_redirects(tokens[1:])
+    rest = tokens[1:]
     while rest and rest[0] == "busybox":
         rest = rest[1:]
     if not rest or rest[0].startswith("-"):
@@ -326,7 +288,7 @@ def busybox_applet_denial(
             "Blocked `busybox` nested too deeply for the guard to read its applet",
             "run the applet's command directly.",
         )
-    applet_line = shlex.join(rest)  # keep each argument one word for main's reader
+    applet_line = shell.from_argv(rest)
     charge = _charge_line(work_budget, applet_line, "busybox applets")
     if charge is not None:
         return charge
