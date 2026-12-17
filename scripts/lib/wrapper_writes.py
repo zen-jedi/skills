@@ -10,6 +10,8 @@ import shlex
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .positional_params import quote_aware_segments
+
 if TYPE_CHECKING:  # shell_guard imports this module; its types are needed only for annotations
     from .shell_guard import WriteCheck
 
@@ -44,6 +46,20 @@ def _without_redirects(words: list[str]) -> list[str]:
             continue
         out.append(word)
     return out
+
+
+def _charge_line(work_budget: list[int], line: str, what: str) -> str | None:
+    """Charge a re-check of `line` to the shared work budget in proportion to its size: one unit
+    per quote-aware segment (at least one), so nested re-checks of long lines stop early."""
+    from .shell_guard import _with_next
+
+    work_budget[0] -= max(1, len(quote_aware_segments(line)))
+    if work_budget[0] < 0:
+        return _with_next(
+            f"Blocked {what}: the guard cannot check that many commands in one command line",
+            "run fewer commands per line, with literal paths below the repository root.",
+        )
+    return None
 
 
 def _is_dynamic(word: str) -> bool:
@@ -155,7 +171,8 @@ def time_output_denial(
     refuses the command rather than guessing. The command after `time` keeps today's check and,
     when options come before it, is ALSO checked as its own command line from the position GNU
     time reads (main's unwrap takes a value of `--output F`, `-ao F` or `-vf FMT` as the command).
-    Redirect words are removed first, as bash removes them from time's argv."""
+    The options are read both with redirect words removed (as bash runs it) and on the raw words
+    (a quoted format can look like a redirect once unquoted), and both readings are checked."""
     from .shell_guard import (
         _PREFIX_CMDS,
         _budget_charge,
@@ -182,28 +199,40 @@ def time_output_denial(
             argv = inner_argv
             continue
         if name == "time":
-            time_args = _without_redirects(argv[1:])
-            found = _time_output_files(time_args)
-            if found is None:
-                return _with_next(
-                    "Blocked `time` with an option the guard does not know or a missing value: it "
-                    "cannot see the file the command writes",
-                    "run time with -o FILE naming a literal path below the repository root.",
-                )
-            found_files, cmd_index = found
-            files.extend(found_files)
-            timed = time_args[cmd_index:]
-            if cmd_index > 0 and timed:
+            # Read the options twice and use both readings (deny-only): on the words with redirect
+            # words removed, as bash runs it, and on the raw words, because the tokens arrive
+            # unquoted and a quoted format such as `-f '>%e'` looks like a redirect.
+            raw_args = argv[1:]
+            stripped_args = _without_redirects(raw_args)
+            timed_lines: list[str] = []
+            for time_args in ([stripped_args, raw_args] if stripped_args != raw_args else [raw_args]):
+                found = _time_output_files(time_args)
+                if found is None:
+                    return _with_next(
+                        "Blocked `time` with an option the guard does not know or a missing value: "
+                        "it cannot see the file the command writes",
+                        "run time with -o FILE naming a literal path below the repository root.",
+                    )
+                found_files, cmd_index = found
+                files.extend(found_files)
+                timed = time_args[cmd_index:]
+                # Main's unwrap reads only an exact `-f`/`-o` value and no redirect word: re-check
+                # the timed command when options or redirect words came before it.
+                if timed and (cmd_index > 0 or stripped_args != raw_args):
+                    line = shlex.join(timed)
+                    if line not in timed_lines:
+                        timed_lines.append(line)
+            for timed_line in timed_lines:
                 if depth >= 4:
                     return _with_next(
                         "Blocked `time` nested too deeply for the guard to read its command",
                         "run the timed command directly.",
                     )
-                charge = _budget_charge(work_budget, "`time` commands")
+                charge = _charge_line(work_budget, timed_line, "`time` commands")
                 if charge is not None:
                     return charge
                 denial = _check_run_command(
-                    root, seg_cwd, scope, shlex.join(timed), existing_nontest, policy,
+                    root, seg_cwd, scope, timed_line, existing_nontest, policy,
                     check_write=check_write, _depth=depth + 1, _work_budget=work_budget,
                 )
                 if denial is not None:
@@ -262,7 +291,7 @@ def busybox_applet_denial(
     scope path, in addition to today's checks. Policy-only mode checked only removal applets
     (`busybox cp src/a.py migrations/x.sql` and `busybox sed -i … migrations/001.sql` passed);
     it gets the same re-check through main's policy path."""
-    from .shell_guard import _budget_charge, _check_run_command, _with_next
+    from .shell_guard import _check_run_command, _with_next
 
     if (scope is None and policy is None) or not tokens:
         return None
@@ -279,10 +308,10 @@ def busybox_applet_denial(
             "Blocked `busybox` nested too deeply for the guard to read its applet",
             "run the applet's command directly.",
         )
-    charge = _budget_charge(work_budget, "busybox applets")
+    applet_line = shlex.join(rest)  # keep each argument one word for main's reader
+    charge = _charge_line(work_budget, applet_line, "busybox applets")
     if charge is not None:
         return charge
-    applet_line = shlex.join(rest)  # keep each argument one word for main's reader
     return _check_run_command(
         root, seg_cwd, scope, applet_line, existing_nontest, policy, check_write=check_write,
         _depth=depth + 1, _work_budget=work_budget,

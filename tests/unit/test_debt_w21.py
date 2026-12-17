@@ -68,6 +68,12 @@ RED = [
     "time -ao /tmp/t.log rm migrations/001.sql",  # main: allow/allow
     "time -vf %e rm migrations/001.sql",  # main: allow/allow
     "time -ao /tmp/t.log /usr/bin/time -o migrations/001.sql true",  # main: allow/allow
+    # Review round 2: a redirect word alone before the timed command, and a quoted format that
+    # looks like a redirect once unquoted.
+    "time 2>/dev/null rm migrations/001.sql",  # main: allow/allow
+    "/usr/bin/time >/dev/null rm migrations/001.sql",  # main: allow/allow
+    "/usr/bin/time -f '>%e' -o migrations/001.sql true",  # main: allow/allow
+    "time --format '<%e>' -o migrations/001.sql true",  # main: allow/allow
 ]
 
 # Controls: main's measured answer is `allow` in BOTH modes for every one of these.
@@ -92,6 +98,9 @@ CONTROLS = [
     'time -o "src/timing log.txt" pytest -q',
     "time -o /tmp/t.log pytest -q",
     "time --format %e ls src",
+    "time 2>/dev/null ls src",
+    "time -f '>%e' ls src",
+    "time -p pytest -q >/dev/null",
 ]
 
 
@@ -249,3 +258,22 @@ def test_nested_busybox_fan_out_is_bounded(tmp_path: Path) -> None:
     decision, reason = _bash(repo, inner + " ; rm migrations/001.sql", scoped=False)
     assert decision == "deny", reason
     assert _time.monotonic() - start < 20.0
+
+
+def test_wide_busybox_fan_out_is_bounded(tmp_path: Path) -> None:
+    """Review round 2: a WIDE two-level busybox nesting after many `&`-backgrounded `cd`s (each
+    re-check covers a whole long line) is charged per segment and runs at debt-w18's cwds only, so
+    the hook still answers in seconds and the trailing positional write is denied."""
+    import time as _time
+
+    def cds(prefix: str) -> str:
+        return " & ".join(f"cd {prefix}{i}" for i in range(16)) + " & "
+
+    inner = cds("e") + " & ".join(f"true{i}" for i in range(200))
+    level1 = cds("d") + " & ".join(f'busybox sh -c "{inner}"' for _ in range(12))
+    command = cds("c") + "busybox sh -c '" + level1 + "' & bash -c 'rm \"$1\"' x migrations/001.sql"
+    repo = _repo(tmp_path / "wide")
+    start = _time.monotonic()
+    decision, reason = _bash(repo, command, scoped=False)
+    assert decision == "deny", reason
+    assert _time.monotonic() - start < 30.0
