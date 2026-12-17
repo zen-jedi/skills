@@ -50,6 +50,15 @@ RED = [
     'time -o "$F" true',  # main: allow/allow
     "busybox rm -f migrations/001.sql",  # main: DENY policy-only, allow scope
     "busybox busybox rm migrations/001.sql",  # main: DENY policy-only, allow scope
+    # Supervisor additions: long-option abbreviations before `--output`, a `--` after the file,
+    # a state file, and non-removal busybox applets writing a protected path (policy-only mode
+    # checked only removal applets).
+    "time --verb --outp migrations/001.sql true",  # main: allow/allow
+    "time -o migrations/001.sql -- true",  # main: allow/allow
+    "time -o .lcb/scope.json true",  # main: allow policy-only, deny scope
+    "busybox cp src/a.py migrations/x.sql",  # main: allow/allow
+    "busybox sed -i s/a/b/ migrations/001.sql",  # main: allow/allow
+    "busybox tee migrations/001.sql",  # main: allow/allow
 ]
 
 # Controls: main's measured answer is `allow` in BOTH modes for every one of these.
@@ -64,6 +73,13 @@ CONTROLS = [
     "busybox rm src/a.py",
     "busybox --help",
     "busybox sh -c 'ls src'",
+    # GNU time's other long options and flags are read, not refused.
+    "time --verbose ls",
+    "time --format=%e ls",
+    "/usr/bin/time -v python3 -c pass",
+    "time -V",
+    "busybox cp src/a.py src/b.py",
+    'busybox rm "src/a b.py"',
 ]
 
 
@@ -156,12 +172,13 @@ def test_red_forms_are_denied_policy_only(tmp_path: Path) -> None:
             or "protected" in reason
             or "time" in reason
             or "evaluated statically" in reason
+            or "LCB state" in reason  # the `.lcb/scope.json` row: main's own state-file reason
         ), (command, reason)
 
 
 def test_red_forms_are_denied_under_scope(tmp_path: Path) -> None:
-    """Every RED form is denied under a scope allowing only src/** (all of them are new denials
-    under a scope: main allowed every row there, including the busybox rows)."""
+    """Every RED form is denied under a scope allowing only src/** (each is a new denial under a
+    scope except the `.lcb/scope.json` row, which main's state-file rule already denies there)."""
     for i, command in enumerate(RED):
         decision, reason = _bash(_repo(tmp_path / f"reds{i}"), command, scoped=True)
         assert decision == "deny", (command, reason)
@@ -171,6 +188,7 @@ def test_red_forms_are_denied_under_scope(tmp_path: Path) -> None:
             or "protected" in reason
             or "time" in reason
             or "evaluated statically" in reason
+            or "LCB state" in reason  # the `.lcb/scope.json` row: main's own state-file reason
         ), (command, reason)
 
 

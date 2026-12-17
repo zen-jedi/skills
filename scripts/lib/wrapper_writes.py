@@ -22,7 +22,17 @@ if TYPE_CHECKING:  # shell_guard imports this module; its types are needed only 
 # checked against the scope (policy-only mode does). Both additions reuse main's own readers and
 # main's own `check_write`.
 
-_TIME_LONG_OPTS = ("--output",)  # the only long option of GNU time that names a file
+# GNU time's long options, each mapped to whether it takes a value; only `--output` names a file.
+_TIME_LONG_OPTS = {
+    "--output": True,
+    "--format": True,
+    "--append": False,
+    "--portability": False,
+    "--quiet": False,
+    "--verbose": False,
+    "--help": False,
+    "--version": False,
+}
 
 
 def _time_output_files(rest: list[str]) -> list[str] | None:
@@ -39,21 +49,27 @@ def _time_output_files(rest: list[str]) -> list[str] | None:
             break
         if arg.startswith("--"):
             head, eq, value = arg.partition("=")
-            named = None
-            if head == "--output":
-                named = head
+            if head in _TIME_LONG_OPTS:
+                named: str | None = head
             else:
                 matches = [opt for opt in _TIME_LONG_OPTS if opt.startswith(head)]
                 named = matches[0] if len(matches) == 1 else None
             if named is None:
                 return None  # an unknown or ambiguous long option: refuse instead of guessing
+            if not _TIME_LONG_OPTS[named]:
+                if eq:
+                    return None  # a flag given a value: not a spelling GNU time accepts
+                idx += 1
+                continue
             if eq:
-                files.append(value)
+                option_value = value
             elif idx + 1 < len(rest):
-                files.append(rest[idx + 1])
+                option_value = rest[idx + 1]
                 idx += 1
             else:
                 return None  # the value is missing: the command itself is malformed
+            if named == "--output":
+                files.append(option_value)
             idx += 1
             continue
         if arg.startswith("-") and len(arg) > 1:
@@ -78,7 +94,7 @@ def _time_output_files(rest: list[str]) -> list[str] | None:
                         return None
                     skip = True
                     break
-                if ch not in "apqv":  # GNU time's plain flags: -a -p -q -v (and -h/-O on BSD time)
+                if ch not in "apqvVhl":  # flags: GNU -a -p -q -v -V, BSD -h -l
                     return None  # an unknown short flag: refuse instead of guessing
             if skip:
                 idx += 1
@@ -178,16 +194,18 @@ def busybox_applet_denial(
     check_write: WriteCheck,
     work_budget: list[int],
 ) -> str | None:
-    """Deny-only addition (debt-w21): under a scope, `busybox <applet> ...` is checked as the
-    command line `<applet> ...` too.
+    """Deny-only addition (debt-w21): under a scope or a policy, `busybox <applet> ...` is checked
+    as the command line `<applet> ...` too.
 
     Main's scope path never looked past the `busybox` word (policy-only mode does), so a removal
     applet's operands escaped the scope's allowed_paths and protected-path rules. The whole
     applet argv is re-checked as its own command line through main's own `_check_run_command`
-    scope path, in addition to today's checks; without a scope, main's answer stands."""
+    scope path, in addition to today's checks. Policy-only mode checked only removal applets
+    (`busybox cp src/a.py migrations/x.sql` and `busybox sed -i … migrations/001.sql` passed);
+    it gets the same re-check through main's policy path."""
     from .shell_guard import _check_run_command
 
-    if scope is None or not tokens:
+    if (scope is None and policy is None) or not tokens:
         return None
     name = Path(tokens[0]).name
     if name != "busybox":
