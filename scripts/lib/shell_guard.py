@@ -1472,6 +1472,38 @@ def _symlink_own_path_denial(
     return None
 
 
+def _rm_entry_scope_denial(
+    root: Path, cwd: Path, scope: dict[str, Any], policy: dict[str, Any] | None,
+    operand: str, prospective: set[str], check_write: WriteCheck, work_budget: list[int],
+) -> str | None:
+    """Supplement the glob/target pass for the actual name removed by rm."""
+    charge = _budget_charge(work_budget, "rm directory entries")
+    if charge is not None:
+        return charge
+    # Path strips a trailing slash or /., which requires a directory and
+    # cannot unlink the link itself. The target still goes through check_write.
+    entry = cwd / operand
+    if not operand.endswith(("/", "/.")) and entry.is_symlink():
+        # The parent can itself be an alias. Do not resolve the final component.
+        try:
+            own = entry.parent.resolve(strict=True) / entry.name
+        except (OSError, RuntimeError):
+            return _with_next(
+                f"Blocked rm on '{operand}': cannot resolve the link's parent",
+                "use a readable path below the repository root.",
+            )
+        denial = _symlink_own_path_denial(root, cwd, scope, str(own))
+        if denial is not None:
+            return denial
+    # Quotes are gone here. When a bracket pattern and a literal entry both
+    # exist, the original write pass may have seen only the class matches.
+    if "[" in operand and _is_literal_existing_path(root, cwd, operand):
+        return check_write(
+            root, cwd, scope, operand, prospective, allow_outside_tmp=True, policy=policy, content_write=False,
+        )
+    return None
+
+
 def _is_literal_existing_path(root: Path, seg_cwd: Path, word: str) -> bool:
     """True when `word`, metacharacters and all, names an existing path: a shell that found no glob
     match passes the word to `find` verbatim, and `find` treats it as a literal path (Next.js
@@ -2837,6 +2869,17 @@ def _check_run_command(
                 )
                 if new_denial is not None:
                     return new_denial
+            if scope is not None and seg_cmd == "rm":
+                entries, _ = _extract_shell_write_targets(seg)
+                for operand, content_write in entries:
+                    if content_write:  # redirections do not unlink their destination
+                        continue
+                    for check_cwd in check_cwds:
+                        denial = _rm_entry_scope_denial(
+                            root, check_cwd, scope, policy, operand, prospective_nontest, check_write, _work_budget,
+                        )
+                        if denial is not None:
+                            return denial
             for check_cwd in check_cwds:
                 uncertain_here = cwd_uncertain or w20_uncertain
                 new_denial = positional_script_denial(
