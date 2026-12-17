@@ -139,4 +139,4 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 ## Phase 13 shell tokenizer (docs/specs/phase-13-shell-tokenizer.md)
 
-- [ ] P13.U25 Shared shell token stream and compound write checks (W18–W23)
+- [x] P13.U25 Shared shell token stream and compound write checks (W18–W23)

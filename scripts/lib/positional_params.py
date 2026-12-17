@@ -1,137 +1,36 @@
-"""debt-w18 (review round 2): a shell `-c` script's trailing words are checked as write targets.
+"""Check positional inputs without interpolating values into shell source.
 
-A shell invoked as `<shell> -c '<script>' name arg1 ...` runs the script with `$0` = `name` and
-`$1..$N` = the words after it, so `bash -c 'rm "$1"' x migrations/001.sql` deletes the migration
-while every guard check saw only `rm "$1"` — a dynamic operand policy-only mode ignored. The
-arguments are checked, never rewritten into the script (rewriting opens quotes of its own):
-whenever a recognised `-c` invocation has at least one trailing word and its script is a writing
-script (NOT main's `_command_is_read_only`, or the script contains a redirect anywhere), each
-trailing word goes through main's own write check with the segment's own cwd — glob- and
-brace-expanded with main's `_glob_expand_words` (None or oversized denies), and under an unknown
-cwd or a script that changes directory, relative words go through main's `relative_target_may_hit`
-exactly as main does for literal operands. Words the guard cannot evaluate (xargs- or
-find-supplied arguments, or a word holding `$`, a backtick or `~`) deny. Option reading reuses
-main's own readers: `_unwrap_command`/`_PREFIX_CMDS` for wrappers (busybox stripped at every
-level as main does), `_xargs_deep_command`'s option walk for xargs/parallel, and main's
-`_FIND_EXEC_ACTIONS` for find. A read-only script with no trailing words keeps today's answer
-byte-for-byte; the check is deny-only, so no main denial is ever removed.
+All invocations use the guard's projected argv. A child script belongs to
+one Word occurrence. Its syntax is shared across directory, write-target
+and read-only checks, while each decision uses the current directory.
 """
 
 from __future__ import annotations
 
-import re
-import shlex
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import shell_tokens as shell
+
 if TYPE_CHECKING:  # shell_guard imports this module; its types are needed only for annotations
     from .shell_guard import WriteCheck
-
-# A word the guard cannot evaluate statically: shell syntax that expands at run time, or
-# whitespace/quote characters (the shell may split the word, or it may interact with the
-# script's own quoting, as `rm \"$1\"` with a spaced argument shows).
-_DYNAMIC_WORD_RE = r"[$`~\t\n'\" ]"
 
 # GNU xargs/parallel long options that take a value and main's `_XARGS_VALUE_OPTS` lacks; used
 # only as an ADDITIONAL reading of where the command word starts (extra readings only add checks).
 _XARGS_GNU_VALUE_OPTS = frozenset({
     "--max-procs", "--max-args", "--max-chars", "--arg-file", "--delimiter", "--replace",
-    "--max-load", "--jobs",
+    "--max-load", "--jobs", "-j",
 })
-
-# Redirect spellings (main's `_REDIRECT_RE` covers `>`/`>>`/`>|`/`&>`/`N>`; the bare forms are
-# re-checked here so a script whose only redirect is inside a word (`echo x>"$1"`) still counts).
-_REDIRECT_CHARS = (">",)
-
-# Redirects that write no file: a descriptor duplicated or closed (`2>&1`, `>&2`, `1>&2-`, `2>&-`,
-# `<&3`) and a redirect to /dev/null (`>/dev/null`, `2>>/dev/null`, `&>/dev/null`, `>|/dev/null`).
-# The target must end the word, so `>&2x`, `>&"$1"` and `>/dev/null"$1"` stay writing. Removing
-# one of these can only remove its own `>`, never another redirect, so the check stays fail-closed.
-_HARMLESS_REDIRECT_RE = re.compile(
-    r"(?:\d+|&)?(?:>>?|>\|)\s*/dev/null(?=$|[\s;&|)])"
-    r"|\d*[<>]&(?:\d+-?|-)(?=$|[\s;&|)])"
-)
-
-
-def _amp_is_separator(line: str, i: int) -> bool:
-    """True when the `&` at `line[i]` separates two commands: a single unquoted `&` (background
-    or subshell-list separator), exactly like `;`. NOT a separator: `&&`, `>&`, `<&`, `&>`,
-    `&>>`, `N>&M`, `N>&-`, `>&N` (redirects), and `|&` (a pipe that also takes stderr, treated
-    as one pipe separator). The caller guarantees the position is outside quotes."""
-    prev = line[i - 1] if i > 0 else ""
-    nxt = line[i + 1] if i + 1 < len(line) else ""
-    if nxt == "&":
-        return False  # `&&`
-    if prev == "|" or nxt == "|":
-        return False  # `|&`
-    if prev in ("<", ">") or nxt == ">":
-        return False  # `>&`, `<&`, `&>`, `&>>`, and so `N>&M`, `N>&-`, `>&N`
-    # An `&` after digits is a separator in bash, even right after a redirect (`2>&1&`,
-    # `>&2&`, `>2&`): only the character before it decides, as above.
-    return True
 
 
 def quote_aware_segments(line: str, *, amp: bool = True) -> list[str]:
-    """Split a command line at shell separators (`;`, `&&`, `||`, `|`, `|&`, newline, and a
-    single unquoted `&`) OUTSIDE quotes, unlike main's quote-blind regex split, which cuts a
-    `-c` script at a `;` inside quotes. A backslash outside quotes escapes the next character
-    (`find -exec ... backslash-semicolon`). Used only as the UNION with main's own segments:
-    extra segments only add checks. `amp=False` keeps debt-w18's split (no single `&`)."""
-    return [seg for seg, _background in _scan_segments(line, amp=amp)]
+    return [seg for seg, _ in shell.segments(line, amp=amp)]
 
 
 def background_segments(line: str) -> set[str]:
-    """The quote-aware segments that a single `&` ends: they run in a background subshell, so a
-    `cd` there does not move the parent's directory, and the guard cannot rely on either cwd."""
-    return {seg for seg, background in _scan_segments(line) if background}
+    return {seg for seg, background in shell.segments(line) if background}
 
 
-def _scan_segments(line: str, *, amp: bool = True) -> list[tuple[str, bool]]:
-    """`quote_aware_segments` with, for each segment, whether a single `&` ended it."""
-    segments: list[tuple[str, bool]] = []
-    cur: list[str] = []
-    in_single = in_double = False
-    i = 0
-    n = len(line)
-    while i < n:
-        ch = line[i]
-        if ch == "\\" and not in_single:
-            cur.append(ch)
-            if i + 1 < n:
-                cur.append(line[i + 1])
-            i += 2
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-        elif not in_single and not in_double:
-            two = line[i : i + 2]
-            pairs = ("&&", "||", "|&") if amp else ("&&", "||")  # amp=False: debt-w18's split
-            if ch in (";", "|", "\n") or two in pairs:
-                segments.append(("".join(cur), False))
-                cur = []
-                i += 2 if two in pairs else 1
-                continue
-            if amp and ch == "&" and _amp_is_separator(line, i):
-                segments.append(("".join(cur), True))
-                cur = []
-                i += 1
-                continue
-        cur.append(ch)
-        i += 1
-    segments.append(("".join(cur), False))
-    return [(seg.strip(), background) for seg, background in segments if seg.strip()]
-
-
-def _tokens(text: str) -> list[str]:
-    try:
-        return shlex.split(text)
-    except ValueError:
-        return text.split()
-
-
-# The characters themselves (the regex spelling is for the pattern; iteration needs the set).
 _DYNAMIC_CHARS = "$`~\t\n'\" "
 
 
@@ -140,53 +39,24 @@ def _dynamic(word: str) -> bool:
 
 
 def _script_is_writing(script: str) -> bool:
-    """(b): a writing script is NOT main's read-only script, or one with a redirect anywhere
-    other than a descriptor duplication/close or /dev/null (`_HARMLESS_REDIRECT_RE`).
-    An unknown command counts as writing, exactly as in main's read-only classification.
-    Each segment of the script is evaluated on its own (a single `&` separates segments exactly
-    as `;` does), so `true & rm "$1"` is a writing script while main's reader reads only `true`."""
-    from .shell_guard import _command_is_read_only  # local: shell_guard imports this module
+    from .shell_guard import _command_is_read_only
 
-    if any(ch in _HARMLESS_REDIRECT_RE.sub(" ", script) for ch in _REDIRECT_CHARS):
-        return True
-    if not _command_is_read_only(script):
-        return True
-    # Main's reader splits quote-blind and without `&`: re-read each quote-aware segment, so a
-    # write hidden after a single `&` (or inside quotes main cut open) still counts.
-    for seg in quote_aware_segments(script):
-        if any(ch in _HARMLESS_REDIRECT_RE.sub(" ", seg) for ch in _REDIRECT_CHARS):
-            return True
-        if not _command_is_read_only(seg):
-            return True
-    return False
+    parsed = shell.program(script)
+    # W20 also checked positional inputs of a combined stdout/stderr pipeline.
+    return any(c.separator == "|&" for c in parsed.commands) or not _command_is_read_only(parsed)
 
 
 def _words_are_write_targets(script: str) -> bool:
-    """True when the script's trailing words are write targets: a write goes through a positional
-    (an extracted write target is dynamic), or the write cannot be located (no target extracted
-    from a writing segment — `true; sed -i d "$1"`, `nice truncate -s0 "$1"`, `f() { rm "$1"; }`,
-    `for f do rm "$f"`, a redirect glued to the word). A script whose every extracted target is
-    literal (`echo "$1" > src/out`) writes only where it says, so its words stay arguments.
-    Targets are the union over the script's quote-aware segments (a single `&` separates them
-    exactly as `;` does); a writing segment that yields no target counts as unlocatable."""
-    from .shell_guard import _extract_shell_write_targets
+    """An unlocated write in ANY command may use the positional inputs."""
+    from .shell_guard import _command_is_read_only, _extract_shell_write_targets
 
-    # Main's whole-script reading first (deny-only: the segment pass only adds denials).
-    targets, _mutating = _extract_shell_write_targets(script)
-    if not targets:
-        return True  # the write cannot be located: the words may be it
-    if any(any(ch in t for ch in "$`~") for t, _content in targets):
-        return True
-    # The write is located and literal in main's reading; re-read each quote-aware segment (a
-    # single `&` separates segments exactly as `;` does) so a write hidden behind one still
-    # counts (`true & rm "$1"`: main's reader reads only `true`).
-    for seg in quote_aware_segments(script):
-        if not _script_is_writing(seg):
+    for command in shell.program(script).commands:
+        if command.separator == "|&":
+            return True
+        if _command_is_read_only(command):
             continue
-        seg_targets, _mutating = _extract_shell_write_targets(seg)
-        if not seg_targets:
-            return True  # the write cannot be located: the words may be it
-        if any(any(ch in t for ch in "$`~") for t, _content in seg_targets):
+        targets, _ = _extract_shell_write_targets(command)
+        if not targets or any(any(ch in t for ch in "$`~") for t, _ in targets):
             return True
     return False
 
@@ -211,6 +81,11 @@ def _trailing_words(tokens: list[str]) -> tuple[str | None, list[str] | None]:
                 return None, None  # an applet or a leading option: main's own paths cover it
             argv = ["sh", *rest[1:]]
             continue
+        if name == "fish":
+            for i, arg in enumerate(argv[1:], 1):
+                if arg in ("-c", "--command") and i + 1 < len(argv):
+                    return argv[i + 1], argv[i + 2:]
+            return None, None
         if name in _SHELL_NAMES:
             # Read the options exactly as main's `_shell_option_denial` walk does: `-o`/`+o`/
             # `-O`/`+O` take the next word as their value, a short cluster carrying `c` makes
@@ -238,7 +113,7 @@ def _trailing_words(tokens: list[str]) -> tuple[str | None, list[str] | None]:
         inner_argv, inner_script = _unwrap_command(argv)
         if inner_script is not None:
             # A wrapper's split string (`env -S`) or `eval` words: read them as a command line.
-            return _trailing_words(_tokens(inner_script))
+            return None, None  # evaluated code is checked in its own source
         if inner_argv is None:
             return None, None
         argv = inner_argv
@@ -304,39 +179,6 @@ def _pos_reason(reason: str) -> str:
     )
 
 
-# debt-w18's set, unchanged: a word outside it stays a checked word, as before.
-_BARE_REDIRECT_WORDS = frozenset({
-    ">", ">>", "<", "2>", "2>>", "&>", "&>>", "1>", "1>>", ">&",
-})
-
-
-def _strip_redirect_words(words: list[str]) -> list[str]:
-    """(g): redirect words after the arguments (`> /dev/null`, `2> /dev/null`, `2>&1`) are shell
-    redirections, not positional arguments — drop the operator. The word after a bare operator is
-    KEPT as a checked word unless it is exactly `/dev/null`: tokens arrive unquoted, so a quoted
-    `'<'` argument cannot be told from a real redirect target, and checking it with the same write
-    check is deny-only (main checks real outer redirect targets the same way). Duplications
-    (`2>&1`, `>&2`, ...) and attached targets (`>/dev/null`, `2>/dev/null`) stay dropped."""
-    out: list[str] = []
-    skip_target = False
-    for word in words:
-        if skip_target:
-            skip_target = False
-            if word == "/dev/null":
-                continue
-            out.append(word)
-            continue
-        if word in _BARE_REDIRECT_WORDS:
-            skip_target = True  # the next word is the redirect target
-            continue
-        if word in ("2>&1", "1>&2", ">&1", ">&2"):
-            continue  # a duplication: no target word follows
-        if word.startswith((">", "<")) or word.startswith(("2>", "1>", "&>")):
-            continue  # an attached redirect target (`>/dev/null`, `2>/dev/null`)
-        out.append(word)
-    return out
-
-
 def positional_script_denial(
     root: Path,
     seg_cwd: Path,
@@ -363,33 +205,23 @@ def positional_script_denial(
         return None
     if not _words_are_write_targets(script):
         return None
-    # (g): under a scope, `$0` (the first trailing word) is the process name unless the script
-    # references it or uses `$@`/`$*`; policy-only checks it like the others (the write check is
-    # the policy's own, which does not know process names). `$0` is decided on the RAW words,
-    # before redirect words are stripped: a bare `'>'` at `$0` must not shift `$1` into `$0`.
-    skip_zero = False
-    if scope is not None and words:
-        rest = words[1:]
-        uses_zero = "$0" in script or "${0}" in script
-        uses_all = "$@" in script or "$*" in script or "${@}" in script or "${*}" in script
-        if not uses_zero and not uses_all:
-            skip_zero = True
-        words = rest if skip_zero else words
-    words = _strip_redirect_words(words)
+    # Redirects never enter argv. A quoted operator can be $0 like
+    # any other word. Fish has no Bash-style name slot in its $argv.
+    if scope is not None:
+        refs = ("$0", "${0", "${!", "${@:", "${*:", "$argv", "${argv", "$@", "$*", "${@}", "${*}")
+        if not any(ref in script for ref in refs):
+            words = words[1:]
     if not words:
         return None
-    # (d): an unknown cwd, or a script that changes directory, makes relative words uncertain.
     uncertain = cwd_uncertain or _script_changes_dir(script)
     prot = protected_files
     if uncertain and prot is None and policy is not None:
         from .policy import protected_tracked_files
 
         prot = protected_tracked_files(root, policy)
-    seen: set[str] = set()
-    for word in words:
-        if word in seen:
-            continue  # an identical word from the same cwd has the same answer
-        seen.add(word)
+    # Repeated operands of this one invocation share the same base and
+    # policy. Bound expansion work by distinct paths (W18's 12,000 operands).
+    for word in dict.fromkeys(words):
         denial = _check_word(
             root, seg_cwd, scope, policy, word, existing_nontest, check_write, work_budget, prot,
             uncertain,
@@ -424,14 +256,10 @@ def _script_changes_dir(script: str) -> bool:
     """The script itself runs `cd`/`pushd`/`popd` (bare, or after `builtin`/`command` prefixes at
     command position), so its arguments resolve from an unknown directory (`cd . && dd of="$1"`
     keeps the cwd, but the guard cannot prove which `cd` runs)."""
-    for seg in quote_aware_segments(script):
-        try:
-            toks = shlex.split(seg)
-        except ValueError:
-            toks = seg.split()
-        if any(is_dir_change_at(toks, i) for i in range(len(toks))):
-            return True
-    return False
+    return any(
+        is_dir_change_at(command.argv, i)
+        for command in shell.program(script).commands for i in range(len(command.argv))
+    )
 
 
 def positional_xargs_denial(

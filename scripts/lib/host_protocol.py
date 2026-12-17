@@ -177,6 +177,10 @@ def _shell_command_from_input(
         if argv_lists and isinstance(val, list):
             val = " ".join(str(part) for part in val)
         if isinstance(val, str) and val.strip():
+            # A literal NUL cannot cross an exec boundary. Keep invalid payloads
+            # on the hook failure path. Shell escape sequences are still source.
+            if "\x00" in val:
+                raise ValueError("embedded null byte in shell command")
             return val
     return ""
 
