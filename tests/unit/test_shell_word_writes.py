@@ -132,6 +132,16 @@ def test_nested_bare_parameter_keeps_w18_policy_control(repo):
     assert check(repo, """sh -c 'echo hi > "${LOG}"'""") is None
 
 
+def test_positional_refusal_names_the_bound_protected_target(repo):
+    reason = check(repo, """bash -c 'echo x > "$1"' x migrations/001.sql""")
+    assert reason and "positional argument" in reason and "migrations/001.sql" in reason
+
+
+def test_child_refusal_survives_a_successful_parent_check(repo):
+    reason = check(repo, """bash -c 'echo x > "$1"' x src/out""")
+    assert reason and "redirect target" in reason and "Next:" in reason
+
+
 def test_ranges_share_the_command_budget(repo):
     assert check(repo, "touch src/f{1..3}", budget=[3]) is None
     for line in (

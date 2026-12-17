@@ -14,7 +14,7 @@ import os
 import re
 import shlex
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import islice
 from pathlib import Path
@@ -740,6 +740,8 @@ def _range_projection(parsed: shell.Program, work: list[int]) -> shell.Program |
     """One extra view of the original occurrences, with the same frames and cwd transitions."""
     if not parsed.tokens or ".." not in parsed.source or "{" not in parsed.source:
         return None
+    from dataclasses import replace
+
     commands = []
     for seg in parsed.commands:
         argv = tuple(item for word in seg.argv for item in _range_words(word, work))
@@ -2675,6 +2677,26 @@ class _Budget(list[int]):
     compound = False
     uncertain = False
     possible: frozenset[Path] = frozenset()
+    word_denial: str | None = None
+
+
+def _redirect_denial(parsed: shell.Program, standalone_c: bool) -> str | None:
+    for seg in parsed.commands:
+        for output in seg.outputs:
+            # W18 permits a quoted bare named parameter under policy alone
+            # in a single -c command with no argument bindings.
+            if (
+                standalone_c and len(parsed.commands) == 1
+                and output.token and any(p.quoted and p.kind == "parameter" for p in output.token.parts)
+                and re.fullmatch(r"\$\{[a-zA-Z_]\w*\}", output)
+            ):
+                continue
+            if _unknown_operand(output) or not output or output != output.strip(" \t'\""):
+                return _with_next(
+                    f"Blocked write to '{output}': the guard cannot evaluate the redirect target",
+                    "write to a literal path without expansions or unusual edge characters.",
+                )
+    return None
 
 
 def _check_run_command(
@@ -2707,26 +2729,17 @@ def _check_run_command(
         denial = _walk_program(root, base_cwd, scope, parsed, existing_nontest, policy, check_write, _depth, work)
         if denial or (scope is None and policy is None):
             return denial
-        for seg in parsed.commands:
-            for output in seg.outputs:
-                # W18 permits a quoted bare named parameter under policy alone
-                # in a single -c command with no argument bindings.
-                if (
-                    _standalone_c and scope is None and len(parsed.commands) == 1
-                    and output.token and any(p.quoted and p.kind == "parameter" for p in output.token.parts)
-                    and re.fullmatch(r"\$\{[a-zA-Z_]\w*\}", output)
-                ):
-                    continue
-                if _unknown_operand(output) or not output or output != output.strip(" \t'\""):
-                    return _with_next(
-                        f"Blocked write to '{output}': the guard cannot evaluate the redirect target",
-                        "write to a literal path without expansions or unusual edge characters.",
-                    )
-        expanded = _range_projection(parsed, work)
-        if expanded is None:
-            return None
-        work.compound, work.uncertain, work.possible = compound, uncertain, possible
-        return _walk_program(root, base_cwd, scope, expanded, existing_nontest, policy, check_write, _depth, work)
+        # A wrapper may still bind a positional redirect to a protected file.
+        # Keep the new refusal pending until the original checks on the entire
+        # invocation have had the chance to report the more specific reason.
+        if work.word_denial is None:
+            work.word_denial = _redirect_denial(parsed, _standalone_c and scope is None)
+        if work.word_denial is None and (expanded := _range_projection(parsed, work)) is not None:
+            work.compound, work.uncertain, work.possible = compound, uncertain, possible
+            denial = _walk_program(root, base_cwd, scope, expanded, existing_nontest, policy, check_write, _depth, work)
+            if denial:
+                work.word_denial = denial
+        return None if _depth and work is _work_budget else work.word_denial
     except _RangeOverflow as error:
         return _with_next(
             f"Blocked oversized brace range '{error}': the guard cannot check that many words",
@@ -3099,8 +3112,8 @@ def _walk_program(
                     prospective_nontest.add(rel)
 
         if scope is not None and scope.get("lane") == "stop_for_human" and cmd in _ARCHIVE_EXTRACTORS:
-            if not _archive_lists_only(cmd, rest):
-                return _stop_lane_denial(scope, "mutating shell commands")
+            if _work_budget.word_denial is None and not _archive_lists_only(cmd, rest):
+                _work_budget.word_denial = _stop_lane_denial(scope, "mutating shell commands")
 
     if enrolled and _depth == 0 and len(_work_budget) > _CWD_OVERFLOW:
         return _with_next(
