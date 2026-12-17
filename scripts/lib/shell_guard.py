@@ -29,6 +29,7 @@ from .positional_params import (
     quote_aware_segments,
 )
 from .triage import _glob_to_regex, _matches_glob, _normalize_rel, tamper_next_step
+from .wrapper_writes import _charge_line as _charge_wrapper_line
 from .wrapper_writes import busybox_applet_denial, init_recheck_allowance, time_output_denial
 
 # `check_write(root, cwd, scope, raw_target, existing_nontest, *, allow_outside_tmp, policy,
@@ -2017,9 +2018,34 @@ def _wrapper_chdir_denial(
             return inner_denial
         # the split words can themselves carry a chdir (`env -S '-C .git rm ...'`), and a chdir
         # given before `-S` applies to the split command (`env -C migrations -S'rm 001.sql'`)
-        return _wrapper_chdir_denial(
-            root, cur_cwd, scope, policy, ["env", *(["-C", chdir] if chdir is not None else []), *split_argv],
+        prefix = ["env", *(["-C", chdir] if chdir is not None else [])]
+        nested_denial = _wrapper_chdir_denial(
+            root, cur_cwd, scope, policy, [*prefix, *split_argv],
             existing_nontest, check_write, _depth + 1, work_budget,
+        )
+        if nested_denial is not None:
+            return nested_denial
+        # env splits only the option's value. Preserve a quoted word inside
+        # it and each subsequent argv element, including whitespace and empty
+        # arguments. Keep both earlier checks for compatibility.
+        try:
+            argv = [*shlex.split(words[0]), *words[1:]]
+        except ValueError:
+            return _with_next(
+                "Blocked an incomplete env -S string: the guard cannot split the option value",
+                "spell the command directly, without env -S.",
+            )
+        if argv == split_argv and argv == inner_line.split():
+            return None
+        # Use the regular env path for assignments and chdir in either position.
+        # Charge the extra reading against the same text budget as time and busybox.
+        line = shlex.join([*prefix, *argv])
+        charge = _charge_wrapper_line(work_budget, line, "env -S argument recheck")
+        if charge is not None:
+            return charge
+        return _check_run_command(
+            root, cur_cwd, scope, line, existing_nontest, policy, check_write=check_write,
+            _depth=_depth + 1, _work_budget=work_budget,
         )
     assert chdir is not None
     chdir_cwds = _wrapper_chdir_cwds(cur_cwd, chdir)

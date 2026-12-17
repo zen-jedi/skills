@@ -1,17 +1,4 @@
-"""FOLLOWUPS line 52: `env -S` operand word boundaries.
-
-`_read_wrapper_options` returns the `-S` value followed by every argv word after it, and
-`_wrapper_chdir_denial` joins them with `" ".join` before `shlex.split`, so a trailing operand
-that itself contains spaces is re-split into two words: `env -S touch "src/keep me"` (the policy
-lists `src/keep me` as protected) is checked as `touch src/keep me` and allowed in policy-only
-mode, while plain `touch "src/keep me"` is denied. GNU env splits only the option value and
-appends the remaining argv verbatim.
-
-These tests pin a bounded, deny-only second check that splits only the `-S` value and appends the
-remaining argv words with their boundaries preserved, using the existing shlex/guard machinery: no
-new parser, no change to main's own reading (the joined check and every main denial stay), and no
-duplicate fan-out for a nested `env -S` inside the split value.
-"""
+"""Keep env -S value splitting separate from the trailing argv (FOLLOWUPS 52)."""
 
 from __future__ import annotations
 
@@ -164,3 +151,12 @@ def test_exact_operand_at_the_effective_cwd(repo: Path, cmd: str) -> None:
 ])
 def test_other_spaced_arguments_stay_allowed(repo: Path, cmd: str) -> None:
     assert _run(repo, cmd, None) is None
+
+
+def test_added_argument_recheck_cannot_exceed_shared_text_budget(repo: Path) -> None:
+    budget = [4096, 1]
+    reason = _check_run_command(
+        repo, repo, None, 'env -S touch "src/other file"', set(), POLICY,
+        check_write=guard._check_proposed_write, _work_budget=budget,
+    )
+    assert reason and "env -S argument recheck" in reason
