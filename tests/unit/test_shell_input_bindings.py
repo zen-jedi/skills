@@ -145,3 +145,23 @@ def test_scoped_first_input_outside_allowed_paths(repo):
     scope = {**SCOPE, "allowed_paths": ["src/**", "$1"]}
     reason = check(repo, """bash -s -- docs/guide.md <<< 'touch "$1"'""", scope)
     assert reason and "docs/guide.md" in reason and "outside allowed_paths" in reason, reason
+
+
+@pytest.mark.parametrize("source", [
+    """bash -s -- migrations/001.sql 3<<< 'touch "$1"' <<< 'cat "$1"'""",
+    """sh -s migrations/001.sql <<< 'touch "$1"' 0<<< 'cat "$1"'""",
+    """env -C src sh -s -- log <<< 'touch "$1"'""",
+    """env -S 'sh -s' src/log <<< 'touch "$1"'""",
+])
+def test_only_the_active_stdin_receives_argument_bindings(repo, source):
+    assert check(repo, source) is None
+
+
+@pytest.mark.parametrize("source", [
+    """bash -s -- migrations/001.sql 00<<< 'touch "$1"' 3<<< 'cat "$1"'""",
+    """bash -s -- migrations/001.sql <<< 'cat "$1"' <<< 'touch "$1"'""",
+    """env -C migrations -S 'bash -s --' new.sql <<< 'touch "$1"'""",
+])
+def test_effective_stdin_and_changed_directory(repo, source):
+    reason = check(repo, source)
+    assert reason and "migrations" in reason, reason
