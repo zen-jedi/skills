@@ -71,3 +71,13 @@ def test_benign_scripts_and_arguments_stay_allowed(repo, command):
 
 def test_unprotected_lane_stays_allowed(repo):
     assert _run(repo, "fish -C 'touch migrations/001.sql' -c 'echo ok'", None, None) is None
+
+
+def test_nested_initializers_respect_the_wrapper_depth_limit(repo):
+    import shlex
+
+    cmd = "echo ok"
+    for _ in range(5):
+        cmd = f"fish -C {shlex.quote(cmd)}"
+    reason = _run(repo, cmd, SCOPE)
+    assert reason and "deeply nested" in reason
