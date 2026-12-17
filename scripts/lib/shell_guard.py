@@ -22,15 +22,14 @@ from .git_ops import LcbError, git_state_dir, is_test_path, realpath_in_repo, ru
 from .policy import inline_write_regex, protected_tracked_files, relative_target_may_hit
 from .positional_params import (
     background_segments,
-    busybox_applet_denial,
     is_dir_change_at,
     positional_find_exec_denial,
     positional_script_denial,
     positional_xargs_denial,
     quote_aware_segments,
-    time_output_denial,
 )
 from .triage import _glob_to_regex, _matches_glob, _normalize_rel, tamper_next_step
+from .wrapper_writes import busybox_applet_denial, time_output_denial
 
 # `check_write(root, cwd, scope, raw_target, existing_nontest, *, allow_outside_tmp, policy,
 # content_write)`: a deny reason for writing `raw_target`, or None. `content_write` is True only for
