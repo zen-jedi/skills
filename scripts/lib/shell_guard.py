@@ -2616,6 +2616,12 @@ def _check_run_command(
         # one, every later segment is ALSO checked at each alternative and at the base cwd with
         # the uncertain-cwd rule: a superset of debt-w18's checks (deny-only).
         w20_background = background_segments(cmd_line)
+        # debt-w22: the quote-aware pieces main's own loop never saw as segments (only when the
+        # line has an unquoted single `&`; a piece is one quote-aware segment, so it holds no
+        # separator `&` and the re-check below cannot recurse into itself).
+        w22_pieces: set[str] = set()
+        if w20_background:
+            w22_pieces = set(quote_aware_segments(cmd_line)) - set(segments)
         for extra in quote_aware_segments(cmd_line):
             if extra not in all_segments:
                 all_segments.append(extra)
@@ -2658,6 +2664,43 @@ def _check_run_command(
                 )
                 if new_denial is not None:
                     return new_denial
+            # --- debt-w22 addition (deny-only): a single unquoted `&` separates commands exactly
+            # as `;` does, but main's own quote-blind split does not cut there, so `true & rm
+            # migrations/001.sql` was ONE main segment whose command is `true`. Each quote-aware
+            # segment that is NOT identical to one of main's own segments is ALSO checked as its
+            # own command line through `_check_run_command` itself, so it passes every main
+            # segment check (write targets, scope, policy, `sh -c` recursion, ...), at this
+            # segment's own cwd from the walk (plus the base cwd when the tail marks it
+            # uncertain) — NOT at every debt-w20 alternative (each re-check reads a whole piece;
+            # multiplying re-checks by the alternatives can push the hook past its timeout,
+            # which harnesses treat as allow). When debt-w20 marked the cwd uncertain (a
+            # backgrounded `cd` came before), the piece is ALSO checked once under main's own
+            # uncertain-cwd rule, so at most three re-checks per piece. A piece has no unquoted
+            # single `&` (it is one quote-aware segment), so the recursive call never takes this
+            # path again: the recursion terminates.
+            if seg in w22_pieces:
+                if _depth >= 4:
+                    return _with_next(
+                        "Blocked deeply nested commands behind a single &",
+                        "run each command on its own line.",
+                    )
+                charge = _budget_charge(_work_budget, "commands behind a single &")
+                if charge is not None:
+                    return charge
+                piece_cwds = [seg_cwd, base_cwd] if cwd_uncertain else [seg_cwd]
+                if w20_uncertain and base_cwd not in piece_cwds:
+                    piece_cwds.append(base_cwd)
+                for piece_cwd in dict.fromkeys(piece_cwds):
+                    piece_denial = _check_run_command(
+                        root, piece_cwd, scope, seg, existing_nontest, policy,
+                        check_write=check_write, _depth=_depth + 1, _work_budget=_work_budget,
+                    )
+                    if piece_denial is not None:
+                        return piece_denial
+                if w20_uncertain:
+                    uncertain_denial = _backgrounded_cwd_piece_denial(root, policy, seg)
+                    if uncertain_denial is not None:
+                        return uncertain_denial
             # debt-w20: a directory change that may or may not run in this shell adds its target
             # (from the current cwd and every alternative) to the alternatives.
             dir_idx = next(
@@ -2702,4 +2745,34 @@ def _check_run_command(
             elif seg_cmd in ("pushd", "popd"):
                 cwd_uncertain = True
 
+    return None
+
+
+def _backgrounded_cwd_piece_denial(
+    root: Path,
+    policy: dict[str, Any] | None,
+    piece: str,
+) -> str | None:
+    """Main's own uncertain-cwd rule (the one a dynamic `cd "$X"` triggers), applied to a piece
+    behind a single `&` when debt-w20 marked the cwd uncertain: a relative write target the
+    guard cannot locate is compared against every protected file, because it cannot know which
+    file a later relative word names (`cd migrations & rm 001.sql`)."""
+    if policy is None:
+        return None
+    targets, _mutating = _extract_shell_write_targets(piece)
+    if not targets:
+        return None
+    protected = protected_tracked_files(root, policy)
+    if not protected:
+        return None
+    for raw_target, _content_write in targets:
+        for target in _brace_expand(raw_target):
+            if not target or Path(target.strip("\"'")).is_absolute():
+                continue
+            if relative_target_may_hit(target, protected):
+                return _with_next(
+                    f"Blocked write to '{target}' after a backgrounded cd/pushd/popd: it may "
+                    "resolve to a protected path (LCB policy protected_paths)",
+                    _NEXT_LITERAL_CD,
+                )
     return None
