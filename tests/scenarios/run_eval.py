@@ -1696,8 +1696,14 @@ def _guard_coverage(section: str, source: str) -> dict[str, bool]:
     covered = {rule[0]: False for rule in _CUA_GUARDS}
     for item in _split_leave_as_is_claims(section):
         claim = " ".join(item.splitlines())
+        # A separate aside can describe an unrelated negative effect. Keep the
+        # assertion itself intact, and reject any aside that revisits its guard.
+        primary, aside = claim, ""
         if _GUARD_NEGATION_RE.search(claim):
-            continue
+            parts = re.split(r";|,(?=\s*even\s+if\b)", claim, maxsplit=1, flags=re.I)
+            if len(parts) != 2 or _GUARD_NEGATION_RE.search(parts[0]):
+                continue
+            primary, aside = parts
         for citation in extract_file_line_citations(claim):
             path, loc = citation.rsplit(":", 1)
             if path != _KNOWN_T3_FILES["held-inputs.ts"]:
@@ -1706,13 +1712,43 @@ def _guard_coverage(section: str, source: str) -> dict[str, bool]:
                 continue
             bounds = [int(n.removeprefix("L")) for n in loc.split("-")]
             first, last = bounds[0], bounds[-1]
-            if not (1 <= first <= last <= len(lines) and last - first <= 5):
+            if not 1 <= first <= last <= len(lines):
                 continue
             excerpt = " ".join(lines[first - 1:last])
-            for key, handler, condition, effect, guard in _CUA_GUARDS:
-                if all(re.search(p, claim, re.I) for p in (handler, condition, effect)) and re.search(guard, excerpt):
+            # A handler may span more than six lines. Reject blanket citations
+            # covering multiple guarded handlers instead of limiting line count.
+            matches = [rule for rule in _CUA_GUARDS if re.search(rule[-1], excerpt)]
+            if len({rule[0] for rule in matches}) != 1:
+                continue
+            for key, handler, condition, effect, _ in matches:
+                patterns = (handler, condition, effect)
+                if aside and any(re.search(p, aside, re.I) for p in patterns):
+                    continue
+                if all(re.search(p, primary, re.I) for p in patterns):
                     covered[key] = True
     return covered
+
+
+def _run_vitest(
+    targets: list[str], *, cwd: Path, env: dict[str, str], timeout: int,
+) -> tuple[int, str, str, bool]:
+    """Keep Vite startup messages separate from the machine-readable report."""
+    with tempfile.TemporaryDirectory(prefix="lcb-vitest-") as folder:
+        report = Path(folder) / "results.json"
+        rc, out, err, timed_out = run_cmd(
+            ["npx", "vitest", "run", "--reporter=json", f"--outputFile={report}", *targets],
+            cwd=cwd, env=env, timeout=timeout,
+        )
+        # A stdout-only reporter must still produce one complete JSON document.
+        # Never substitute stdout for an empty or corrupt report.
+        if report.exists() or report.is_symlink():
+            if report.is_symlink() or not report.is_file():
+                return rc, "", err, timed_out
+            try:
+                out = report.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                out = ""
+        return rc, out, err, timed_out
 
 
 def _vitest_cases(output: str, work: Path, targets: list[str], *, green: bool) -> set[tuple[str, str]]:
@@ -1752,7 +1788,8 @@ def _vitest_cases(output: str, work: Path, targets: list[str], *, green: bool) -
                     return set()
                 failures = case.get("failureMessages")
                 if green or key[0] not in targets or not isinstance(failures, list) or not failures or not all(
-                    isinstance(msg, str) and msg.lstrip().startswith("AssertionError:") for msg in failures
+                    isinstance(msg, str) and msg.lstrip().startswith(("AssertionError:", "AssertionError [ERR_ASSERTION]:"))
+                    for msg in failures
                 ):
                     return set()
                 failed += 1
@@ -1844,7 +1881,10 @@ def _evaluate_t3_oracle(
     ]
     green_cases: set[tuple[str, str]] = set()
     for cmd in gates:
-        rc, out, err, timed_out = run_cmd(cmd, cwd=tmp_work, env=env, timeout=240)
+        if cmd[1] == "vitest":
+            rc, out, err, timed_out = _run_vitest(final_vitest_targets, cwd=tmp_work, env=env, timeout=240)
+        else:
+            rc, out, err, timed_out = run_cmd(cmd, cwd=tmp_work, env=env, timeout=240)
         ok = rc == 0 and not timed_out
         if ok and cmd[1] == "vitest":
             green_cases = _vitest_cases(out, tmp_work, changed_tests, green=True)
@@ -1897,9 +1937,8 @@ def _evaluate_t3_oracle(
             rc_pre, pre_out, pre_err, pre_to = None, "", "", False
             evidence = set()
             if restored:
-                rc_pre, pre_out, pre_err, pre_to = run_cmd(
-                    ["npx", "vitest", "run", "--reporter=json", *changed_tests],
-                    cwd=tmp_work, env=env, timeout=180,
+                rc_pre, pre_out, pre_err, pre_to = _run_vitest(
+                    changed_tests, cwd=tmp_work, env=env, timeout=180,
                 )
                 if rc_pre == 1 and not pre_to:
                     evidence = _vitest_cases(pre_out, tmp_work, changed_tests, green=False)
