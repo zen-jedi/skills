@@ -21,6 +21,7 @@ from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from . import find_args
 from . import shell_tokens as shell
 from .git_ops import LcbError, git_state_dir, is_test_path, realpath_in_repo, run_git
 from .policy import inline_write_regex, protected_tracked_files, relative_target_may_hit
@@ -603,7 +604,7 @@ _READ_ONLY_CMDS = frozenset(
 # git subcommands that cannot remove untracked or ignored files.
 _STATE_SAFE_GIT = frozenset({"status", "log", "diff", "show", "rev-parse", "ls-files", "check-ignore", "cat-file",
                              "ls-tree", "commit", "add"})  # fmt: skip
-_FIND_EXEC_ACTIONS = ("-exec", "-execdir", "-ok", "-okdir")
+_FIND_EXEC_ACTIONS = find_args.EXEC_ACTIONS
 _FIND_WRITE_ACTIONS = ("-fprint", "-fprint0", "-fprintf", "-fls")
 _XARGS_VALUE_OPTS = frozenset({"-I", "-n", "-P", "-d", "-E", "-L", "-s", "-a"})
 _COPY_DEST_LONG_PREFIX = re.compile(r"--target-director(?:y)?(?:=.*)?$")
@@ -851,6 +852,13 @@ def _find_is_destructive(args: list[str]) -> bool:
     return False
 
 
+def _find_writing_action(action: str, argv: list[str]) -> bool:
+    """Only actual actions enroll the extra checks, never primary values or reader arguments."""
+    return action == "-delete" or (
+        action in _FIND_EXEC_ACTIONS and bool(argv) and Path(argv[0]).name not in _READ_ONLY_CMDS - {"cd"}
+    )
+
+
 def _find_start_views(rest: list[str]) -> Iterator[tuple[list[str], list[str]]]:
     """Preserve W24's original operands and expression, including its implicit dot.
 
@@ -875,11 +883,13 @@ def _find_start_views(rest: list[str]) -> Iterator[tuple[list[str], list[str]]]:
         starts.append(rest[k])
         k += 1
     yield starts, rest[k:]
-    if k < len(rest) and rest[k] in ("-", ",", ")"):
-        first = k
-        while k < len(rest) and rest[k] not in ("(", "!") and (rest[k] == "-" or not rest[k].startswith("-")):
-            k += 1
-        yield rest[first:k], rest[k:]
+    walk = find_args.traversal(rest)
+    # The old implicit-dot and expression readings remain authoritative. A
+    # second view adds just the previously invisible operands with their filter.
+    extra = walk.starts[len(starts):] if walk.starts[:len(starts)] == starts else walk.starts
+    legacy_punctuation = k < len(rest) and rest[k] in ("-", ",", ")")
+    if extra and (legacy_punctuation or any(_find_writing_action(*item) for item in walk.actions())):
+        yield extra, walk.expression
 
 
 def _find_start_points(args: list[str]) -> list[str]:
@@ -2805,6 +2815,7 @@ class _Budget(list[int]):
     compound = False
     uncertain = False
     possible: frozenset[Path] = frozenset()
+    find_action: str | None = None
     word_denial: str | None = None
     _protected: list[str] | None = None
 
@@ -2890,6 +2901,25 @@ def _check_run_command(
             _work_budget[:] = work
 
 
+def _find_action_denial(
+    root: Path, cwd: Path, scope: dict[str, Any] | None, policy: dict[str, Any] | None,
+    action: str, argv: list[str], prospective: set[str], check_write: WriteCheck, depth: int, work: _Budget,
+) -> str | None:
+    """Check an action once as argv. Its operands are independent of traversal name filters."""
+    program = shell.from_argv(argv)
+    if charge := _charge_wrapper_line(work, program, "find actions"):
+        return charge
+    previous = work.find_action
+    work.find_action = action
+    try:
+        return _check_run_command(
+            root, cwd, scope, program, prospective, policy, check_write=check_write,
+            _depth=depth + 1, _work_budget=work,
+        )
+    finally:
+        work.find_action = previous
+
+
 def _walk_program(
     root: Path, base_cwd: Path, scope: dict[str, Any] | None, parsed: shell.Program,
     existing_nontest: set[str], policy: dict[str, Any] | None,
@@ -2939,7 +2969,9 @@ def _walk_program(
                     return charge
 
     protected_files: list[str] | None = None
-    prospective_nontest = set(existing_nontest)
+    # An action is part of the same invocation. Count its explicit targets
+    # alongside the traversal and all other actions, never in the caller's set.
+    prospective_nontest = existing_nontest if _work_budget.find_action else set(existing_nontest)
     functions: dict[str, _Function] = {}
     parent_compound, parent_uncertain = _work_budget.compound, _work_budget.uncertain
     for index, (seg, cwd) in enumerate(_locations(parsed, base_cwd, _work_budget)):
@@ -2959,6 +2991,22 @@ def _walk_program(
             if seg.separator == "&" and (charge := _budget_charge(_work_budget, "background commands")):
                 return charge
         write_targets, is_mutating = _extract_shell_write_targets(seg)
+        if _work_budget.find_action:
+            # A bare placeholder is covered by the traversal. A substitution
+            # inside a path can leave that traversal. Directory-local actions
+            # resolve relative paths at the selected entry's parent, not here.
+            write_targets = [(word, content) for word, content in write_targets if word != "{}"]
+            for word, _ in write_targets:
+                if "{}" in word:
+                    return _with_next(
+                        f"Blocked computed find {_work_budget.find_action} write to '{word}': "
+                        "substitution can change the destination", _NEXT_EDIT_TOOLS,
+                    )
+                if _work_budget.find_action.endswith("dir") and not Path(word).is_absolute():
+                    return _with_next(
+                        f"Blocked relative find {_work_budget.find_action} write to '{word}': "
+                        "the containing directory depends on the match", _NEXT_EDIT_TOOLS,
+                    )
         if scope is not None and is_mutating:
             # P1.U1 pins conservative scope checks that used to come from
             # treating input operators and words after & as write operands.
@@ -3187,6 +3235,24 @@ def _walk_program(
                 if tar_env_denial is not None:
                     return tar_env_denial
 
+        find_actions = []
+        if enrolled and cmd == "find" and _find_is_destructive(rest):
+            walk = find_args.traversal(rest)
+            actions = list(walk.actions())
+            find_actions = [item for item in actions if _find_writing_action(*item)]
+            if find_actions and any(name == "-files0-from" for name, _ in actions):
+                return _with_next(
+                    "Blocked destructive find -files0-from: its roots come from a file or stdin "
+                    "and may change after this check",
+                    "pass literal starting paths to find.",
+                )
+            if find_actions and (walk.logical or any(name == "-follow" for name, _ in actions)):
+                return _with_next(
+                    "Blocked destructive find following symlinks: the starting paths do not "
+                    "bound the files reached through links",
+                    "run find on literal paths without -L or -follow.",
+                )
+
         if scope is None and policy is not None:
             # Policy-only mode: no scope lock, but protected paths must stay untouched.
             # debt-w24: a destructive `find` (or `busybox find`) whose start point holds a
@@ -3231,7 +3297,9 @@ def _walk_program(
                 if protected_files is None:
                     protected_files = _work_budget.protected(root, policy)
                 for target, _content_write in write_targets:
-                    if not Path(target.strip("\"'")).is_absolute() and relative_target_may_hit(target, protected_files):
+                    if not Path(target.strip("\"'")).is_absolute() and relative_target_may_hit(
+                        target, protected_files, checkout=root.name,
+                    ):
                         return _with_next(
                             f"Blocked write to '{target}' after dynamic cd/pushd/popd: it may resolve to a "
                             "protected path (LCB policy protected_paths)",
@@ -3274,6 +3342,15 @@ def _walk_program(
                     if rel is not None and not is_test_path(rel):
                         prospective_nontest.add(rel)
 
+        for action, payload in find_actions:
+            if action in _FIND_EXEC_ACTIONS:
+                denial = _find_action_denial(
+                    root, seg_cwd, scope, policy, action, payload, prospective_nontest,
+                    check_write, _depth, _work_budget,
+                )
+                if denial:
+                    return denial
+
         if scope is not None and scope.get("lane") == "stop_for_human" and cmd in _ARCHIVE_EXTRACTORS:
             if _work_budget.word_denial is None and not _archive_lists_only(cmd, rest):
                 _work_budget.word_denial = _stop_lane_denial(scope, "mutating shell commands")
@@ -3293,35 +3370,6 @@ def _walk_program(
 # allow (`find . -name '*.pyc' -delete`). stdlib only.
 
 _W24_ACTIONS = frozenset({"-delete", *_FIND_EXEC_ACTIONS})
-# `find` primaries that take one argument (skipped as a value, never read as an operator).
-_W24_ARG_PRIMARIES = frozenset({
-    "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-lname", "-ilname",
-    "-type", "-xtype", "-size", "-perm", "-user", "-group", "-uid", "-gid", "-newer", "-anewer",
-    "-cnewer", "-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin", "-used", "-links",
-    "-inum", "-samefile", "-maxdepth", "-mindepth", "-fstype", "-printf", "-fprint", "-fprint0",
-    "-fls", "-regextype", "-context",
-})
-
-
-_W24_ZERO_ARG = frozenset({
-    "-print", "-print0", "-ls", "-prune", "-quit", "-true", "-false", "-depth", "-d", "-empty",
-    "-readable", "-writable", "-executable", "-nouser", "-nogroup", "-xdev", "-mount", "-noleaf",
-    "-follow", "-ignore_readdir_race", "-noignore_readdir_race", "-daystart", "-warn", "-nowarn",
-    "-a", "-and",
-})
-_W24_NEWER_XY_RE = re.compile(r"^-newer[aBcm][aBcmt]$")
-
-
-def _w24_arity(tok: str) -> int | None:
-    """How many argument words a `find` primary takes, or None for a word the debt-w24 rule does
-    not know (the caller then fails closed)."""
-    if tok in _W24_ZERO_ARG or tok == "-delete":
-        return 0
-    if tok in _W24_ARG_PRIMARIES or tok in ("-name", "-iname", "-files0-from") or _W24_NEWER_XY_RE.match(tok):
-        return 1
-    if tok == "-fprintf":
-        return 2
-    return None
 
 
 def _w24_find_name_pairs(expr: list[str]) -> tuple[list[tuple[bool, str]] | None, bool]:
@@ -3359,7 +3407,7 @@ def _w24_find_name_pairs(expr: list[str]) -> tuple[list[tuple[bool, str]] | None
             branches[-1].append((tok, tuple(expr[k + 1 : end]), False))
             k = end + 1
             continue
-        arity = _w24_arity(tok)
+        arity = find_args.arity(tok)
         if arity is None or (arity and k + arity >= len(expr)):
             return None, False
         if negated and tok == "-delete":
@@ -3417,6 +3465,16 @@ def _w24_find_start_point_denial(
     return None
 
 
+def _unknown_cwd_find_hit(
+    basename: str, operand: str, protected: list[str], names: list[tuple[bool, str]] | None,
+) -> bool:
+    if names and fnmatchcase(basename, os.path.normpath(operand)) and _w24_name_selects(basename, names):
+        return True
+    return relative_target_may_hit(operand, protected, checkout=basename) and (
+        names is None or any(_w24_name_selects(path, names) for path in protected)
+    )
+
+
 def _w24_check_starts(
     root: Path, seg_cwd: Path, starts: list[str], expr: list[str], protected: list[str], cwd_uncertain: bool,
 ) -> str | None:
@@ -3429,9 +3487,8 @@ def _w24_check_starts(
             # A start point that depends on a variable, `~` or a substitution is left open in
             # policy-only mode, exactly as main leaves `rm -rf "$X"`; a scope refuses it.
             continue
-        if (
-            cwd_uncertain and not Path(operand).is_absolute() and relative_target_may_hit(operand, protected)
-            and (name_pairs is None or any(_w24_name_selects(p, name_pairs) for p in protected))
+        if cwd_uncertain and not Path(operand).is_absolute() and (
+            _unknown_cwd_find_hit(root_res.name, operand, protected, name_pairs)
         ):
             return _with_next(
                 f"Blocked destructive `find` traversal on '{operand}' after dynamic cd/pushd/popd: it may "
