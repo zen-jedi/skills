@@ -78,3 +78,27 @@ def test_rm_cannot_silently_exhaust_the_entry_budget(repo):
 
 def test_non_removal_commands_keep_their_normal_target_semantics(repo):
     assert _run(repo, f"touch {LINK}") is None
+
+
+@pytest.fixture(scope="module")
+def linked_dir(tmp_path_factory):
+    root = init_git_repo(
+        tmp_path_factory.mktemp("directory") / "repo",
+        files={"src/deep/data": "x", "docs/readme": "docs"},
+    )
+    (root / "docs/latest").symlink_to("../src/deep")
+    git_run(root, "add", "-A")
+    git_run(root, "commit", "-m", "directory link")
+    return root
+
+
+@pytest.mark.parametrize("cmd", [
+    "rm -rf docs/latest/", "rm -rf docs/latest///", "rm -rf docs/latest/.",
+    "cd docs && rm -rf latest/",
+])
+def test_rm_directory_suffix_does_not_unlink_the_link(linked_dir, cmd):
+    scope = {**SCOPE, "allowed_paths": ["src/**"], "literal_paths": []}
+    assert _run(linked_dir, cmd, scope) is None
+    assert _run(linked_dir, cmd, {**scope, "allowed_paths": ["docs/**"]}) is not None
+    reason = _run(linked_dir, "rm -rf docs/latest", scope)
+    assert reason and "docs/latest" in reason, reason
