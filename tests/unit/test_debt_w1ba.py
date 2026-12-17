@@ -102,8 +102,11 @@ def test_destructive_find_start_point_allowed_by_scope_and_policy_stays_allowed(
 
 def test_policy_only_destructive_find_stays_allowed(repo: Path) -> None:
     # The triage note's scope-only rule: without a scope there is no allowed_paths to enforce.
+    # debt-w24 narrows this: a start point whose traversal would delete a protected file is
+    # denied in policy-only mode too, unless a `-name` filter provably excludes it.
     assert _run(repo, "find . -name '*.pyc' -delete", None, POLICY) is None
-    assert _run(repo, "find migrations -delete", None, POLICY) is None
+    assert _run(repo, "find migrations -name '*.pyc' -delete", None, POLICY) is None
+    assert _run(repo, "find migrations -delete", None, POLICY) is not None
 
 
 def test_destructive_find_start_point_glob_outside_allowed_paths_is_denied(repo: Path) -> None:
