@@ -121,3 +121,17 @@ def test_list_projection_is_bounded(repo):
     line = "time {" + ",".join(["x"] * 5000) + "}"
     reason = check(repo, line)
     assert reason and "brace" in reason and "Next:" in reason, reason
+
+
+@pytest.mark.parametrize("source", [
+    "dd if=src/log of='src/[id]/001.sql'",
+    shell_tokens.from_argv(["tee", "src/[id]/001.sql"]),
+])
+def test_cooked_operands_cannot_skip_the_literal(repo, source):
+    reason = check(repo, source)
+    assert reason and "migrations" in reason, reason
+
+
+def test_cwd_glob_characters_do_not_hide_the_literal_directory(repo):
+    reason = check(repo, "cd 'src/[id]' && tee *.sql")
+    assert reason and "migrations" in reason, reason
