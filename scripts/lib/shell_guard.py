@@ -188,7 +188,19 @@ _GIT_CONFIG_VERBS = _GIT_CONFIG_READ_VERBS | frozenset(
 )
 
 
-def _parse_git_config_args(sub_args: list[str]) -> tuple[str | None, list[str]]:
+# Git accepts unambiguous long-option prefixes. --f/--fi also match --fixed-value,
+# --b matches --bool, and --u can mean --unset. Keep the original parse as well:
+# even a filename that looks like a protected key must retain its earlier refusal.
+_GIT_CONFIG_VALUE_ABBREVS = frozenset(
+    option[:length]
+    for option in _GIT_CONFIG_VALUE_OPTS if option.startswith("--")
+    for length in range({"--file": 5, "--blob": 4, "--url": 4}.get(option, 3), len(option))
+)
+
+
+def _parse_git_config_args(
+    sub_args: list[str], *, abbreviations: bool = False,
+) -> tuple[str | None, list[str]]:
     """Classify `git config` sub-arguments by the documented grammar: `(verb, operands)`.
 
     The first non-option token is the modern subcommand verb when it is one (`set`, `get`, ...);
@@ -216,7 +228,8 @@ def _parse_git_config_args(sub_args: list[str]) -> tuple[str | None, list[str]]:
                     verb = name
                 idx += 1
             elif arg.startswith("--"):
-                idx += 1 if (name not in _GIT_CONFIG_VALUE_OPTS or "=" in arg) else 2
+                valued = name in _GIT_CONFIG_VALUE_OPTS or (abbreviations and name in _GIT_CONFIG_VALUE_ABBREVS)
+                idx += 2 if valued and "=" not in arg else 1
             else:  # short option: a valued one consumes its value detached or attached
                 idx += 1 if arg not in ("-f", "-t") else 2  # an exact match has no `=value`
             continue
@@ -237,7 +250,10 @@ def _git_hooks_path_config_arg(sub_args: list[str]) -> bool:
     historical bare-key refusal (the key spelling with no value) is preserved, and `--` ends
     option recognition only, so operands after it are still classified.
     """
-    verb, operands = _parse_git_config_args(sub_args)
+    return _git_config_targets_hooks_path(*_parse_git_config_args(sub_args))
+
+
+def _git_config_targets_hooks_path(verb: str | None, operands: list[str]) -> bool:
     if verb in _GIT_CONFIG_READ_VERBS:
         return False
     if not operands:
@@ -1175,6 +1191,16 @@ def _git_state_denial(sub: str | None, sub_args: list[str]) -> str | None:
             include_denial = _git_config_abbrev_denial(sub_args)
         if include_denial is not None:
             return include_denial
+        if any(arg in _GIT_CONFIG_VALUE_ABBREVS for arg in sub_args):
+            # Only a detached value can shift the key. The same parser consumes option
+            # values and respects --, so a flag-looking filename is never parsed twice.
+            verb, operands = _parse_git_config_args(sub_args, abbreviations=True)
+            if _git_config_targets_hooks_path(verb, operands):
+                return _with_next(
+                    "Blocked git config core.hooksPath modification while LCB scope lock is active",
+                    _NEXT_NO_BYPASS,
+                )
+            return _git_config_include_denial(verb, operands)
     return None
 
 
