@@ -511,6 +511,14 @@ class Command:
         return any(t.role in {"for", "select", "while", "until", "function"} for t in self.frames)
 
     @property
+    def stdin_source(self) -> Redirect | None:
+        """Only the last input for descriptor zero can supply an inline script."""
+        for redir in reversed(self.redirects):
+            if redir.operator.startswith("<") and not redir.fd.strip("0"):
+                return redir if redir.operator in {"<<<", "<<", "<<-"} else None
+        return None
+
+    @property
     def outputs(self) -> tuple[Word, ...]:
         return tuple(r.target for r in self.redirects if r.writes)
 

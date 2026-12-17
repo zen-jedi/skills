@@ -672,6 +672,14 @@ def _glob_expand_words(operand: str, seg_cwd: Path, *, write_work: _Budget | Non
 _POSIX_CLASS = re.compile(r"\[[!^]?\]?[^][/]*\[:[a-zA-Z]+:\]")
 
 
+def _write_pattern(target: str) -> str:
+    """The quote-aware pattern, also used to distinguish equal cooked argv slots."""
+    token = target.token if isinstance(target, shell.Word) else None
+    if token and token.quoted and token.value == target:
+        return "".join(glob.escape(p.value) if p.quoted else p.value for p in token.parts)
+    return str(target)
+
+
 def _write_candidates(target: str, cwd: Path, work: _Budget | None) -> list[str] | None:
     """Keep the historical glob view, then check the shell's view under the same match cap.
 
@@ -684,13 +692,10 @@ def _write_candidates(target: str, cwd: Path, work: _Budget | None) -> list[str]
     literal = False
     if work is not None:
         token = target.token if isinstance(target, shell.Word) else None
-        pattern = str(target)
-        if token is None or token.value != target:
-            # Sliced operands (dd of=...), projected words and pre-separated
-            # argv no longer have an exact quote map. Include the name itself.
-            literal = True
-        elif token.quoted:
-            pattern = "".join(glob.escape(p.value) if p.quoted else p.value for p in token.parts)
+        # Sliced operands and projected words can lack their original quote
+        # map. Include the literal name in that case.
+        literal = token is None or token.value != target
+        pattern = _write_pattern(target)
         if work.word_denial is None and _POSIX_CLASS.search(pattern):
             # An existing, more specific scope or policy refusal takes precedence.
             work.word_denial = _with_next(
@@ -2625,7 +2630,7 @@ def _unknown_operand(target: str) -> bool:
 
 
 def _shell_stdin_arguments(tokens: list[str]) -> list[str] | None:
-    """None for a data reader, otherwise the positional inputs of an stdin script."""
+    """None for a data reader, otherwise the positional inputs of a script on stdin."""
     for _ in range(5):
         if not tokens:
             return None
@@ -2634,11 +2639,11 @@ def _shell_stdin_arguments(tokens: list[str]) -> list[str] | None:
             tokens = tokens[1:]
             continue
         inner, script = _unwrap_command(tokens)
+        if name in _SHELL_NAMES:
+            command, words = shell_arguments(tokens[1:], read_stdin=True)
+            if words is not None and command is None:
+                return words
         if name in _SHELL_NAMES or name == "fish":
-            if name in _SHELL_NAMES:
-                command, words = shell_arguments(tokens[1:], read_stdin=True)
-                if words is not None and command is None:
-                    return words
             return [] if script is None else None
         if name == "env":
             options = _read_wrapper_options(tokens)
@@ -2947,11 +2952,11 @@ def _walk_program(
 
         children = list(seg.substitutions)
         piped_input = index > 0 and parsed.commands[index - 1].separator in {"|", "|&"}
-        stdin = next((r for r in reversed(seg.redirects) if r.operator.startswith("<") and not r.fd.strip("0")), None)
+        stdin = seg.stdin_source
         inputs = _shell_stdin_arguments(tokens) if seg.redirects or piped_input else None
         binding = None
         if inputs is not None:
-            if piped_input and (stdin is None or stdin.operator not in {"<<<", "<<", "<<-"}):
+            if piped_input and stdin is None:
                 raise shell.ShellSyntaxError("unbounded shell input from a pipeline")
             for redir in seg.redirects:
                 if redir.body is not None:
@@ -2966,7 +2971,7 @@ def _walk_program(
                     children.append(redir.target)
             # Only the last redirect of fd 0 supplies positional script source.
             # Earlier bodies still receive U25's original structural checks.
-            if inputs and stdin and stdin.operator in {"<<<", "<<", "<<-"}:
+            if inputs and stdin is not None:
                 binding = (stdin.body if stdin.body is not None else stdin.target, inputs)
         for child in children:
             denial = _recurse_script(root, cur_cwd, scope, policy, child, existing_nontest, check_write,
@@ -2977,7 +2982,15 @@ def _walk_program(
         # A wrapper runs another command: check that command (or script) as its own command line.
         inner_argv, inner_script = _unwrap_command(tokens)
         if inner_script is not None or inner_argv is not None:
-            inner_line = inner_script if inner_script is not None else shell.from_argv(inner_argv or [])
+            # A nested prefix may change cwd or split its own arguments. Keep
+            # its actual input attached for that recheck and let the innermost
+            # wrapper bind the positional words once at each possible cwd.
+            forward = enrolled and inner_argv and Path(inner_argv[0]).name in _PREFIX_CMDS
+            if forward:
+                binding = None
+            inner_line = inner_script if inner_script is not None else shell.from_argv(
+                inner_argv or [], stdin=stdin if forward else None,
+            )
             if _depth >= 4:
                 return _with_next("Blocked deeply nested wrapper commands", "run the inner command directly.")
             inner_denial = _check_run_command(
@@ -2996,7 +3009,7 @@ def _walk_program(
             return new_denial
         new_denial = _wrapper_chdir_denial(
             root, cur_cwd, scope, policy, tokens, existing_nontest, check_write, _depth, _work_budget,
-            stdin if enrolled and stdin and stdin.operator in {"<<<", "<<", "<<-"} else None,
+            stdin if enrolled else None,
         )
         if new_denial is not None:
             return new_denial

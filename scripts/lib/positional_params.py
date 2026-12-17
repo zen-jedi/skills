@@ -224,9 +224,16 @@ def positional_script_denial(
     prot = protected_files
     if uncertain and prot is None and policy is not None:
         prot = work_budget.protected(root, policy)
-    # Repeated operands of this one invocation share the same base and
-    # policy. Bound expansion work by distinct paths (W18's 12,000 operands).
-    for word in dict.fromkeys(words):
+    # Preserve W18's 12,000 repeated operands without merging quoted and
+    # active patterns that happen to have the same cooked spelling.
+    from .shell_guard import _write_pattern
+
+    seen: set[tuple[str, str]] = set()
+    for word in words:
+        key = (word, _write_pattern(word))
+        if key in seen:
+            continue
+        seen.add(key)
         denial = _check_word(
             root, seg_cwd, scope, policy, word, existing_nontest, check_write, work_budget, prot,
             uncertain, "-s" if stdin is not None else "-c",
