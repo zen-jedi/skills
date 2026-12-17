@@ -350,6 +350,9 @@ def test_recheck_allowance_exhaustion_denies(tmp_path: Path, monkeypatch) -> Non
     # End to end: main allows this wide nesting (it never reads inside the quotes); the branch
     # re-reads more than its allowance and refuses with the budget reason.
     repo = _repo(tmp_path / "exh")
-    decision, reason = _bash(repo, _wide_busybox(400), scoped=False)
+    # Width 200 (216 commands per inner script): debt-w22 counts the commands behind a single
+    # `&` against main's 256-segment cap, so a 416-command inner script is now refused as
+    # oversized before any budget runs out.
+    decision, reason = _bash(repo, _wide_busybox(200), scoped=False)
     assert decision == "deny"
     assert "cannot check that many" in reason

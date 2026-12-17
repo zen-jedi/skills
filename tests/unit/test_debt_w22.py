@@ -53,6 +53,12 @@ RED = [
     # The backgrounded `cd` may not apply, but the guard cannot know which file a later
     # relative word names — main's own uncertain-cwd rule (allow/allow on main).
     "cd migrations & rm 001.sql",
+    # Review round 1: a piece is checked at the cwd of the segment that holds it, not where the
+    # walk ends (a later `cd` must not move it), and a piece identical to an earlier main
+    # segment is still checked at its own cwd. Both allow/allow on main.
+    "true & rm migrations/001.sql; cd src",
+    "true & rm migrations/001.sql && cd /tmp",
+    "cd src; rm 001.sql; cd ../migrations; true & rm 001.sql",
 ]
 
 # Controls: allow in BOTH modes on main (measured), and they must stay allowed.
@@ -169,7 +175,7 @@ def test_red_forms_are_denied_policy_only(tmp_path: Path) -> None:
             or "001.sql" in reason
             or "protected" in reason
             or "allowed_paths" in reason
-            or "cd" in reason
+            or "backgrounded cd" in reason
         ), (command, reason)
 
 
@@ -184,7 +190,7 @@ def test_red_forms_are_denied_under_scope(tmp_path: Path) -> None:
             or "001.sql" in reason
             or "protected" in reason
             or "allowed_paths" in reason
-            or "cd" in reason
+            or "backgrounded cd" in reason
         ), (command, reason)
 
 
@@ -225,3 +231,26 @@ def test_no_depth_refusal_for_quoted_ampersand_and_quoted_semicolon(tmp_path: Pa
             )
             assert decision == "allow", (command, scoped, reason)
             assert "nested" not in reason.lower(), (command, reason)
+
+
+def test_piece_keeps_its_own_cwd_no_false_block(tmp_path: Path) -> None:
+    """Review round 1: `true & touch new.py; cd migrations` writes ./new.py (the `cd` comes after
+    it); policy-only allows it, as main allows `touch new.py; cd migrations`."""
+    decision, reason = _bash(_repo(tmp_path / "own"), "true & touch new.py; cd migrations", scoped=False)
+    assert decision == "allow", reason
+
+
+def test_segment_cap_counts_pieces_behind_ampersand(tmp_path: Path) -> None:
+    """Review round 1: main refuses more than `_MAX_SEGMENTS` segments; the commands behind a
+    single `&` count too, so thousands of `&`-separated writes cannot keep the hook re-checking
+    past its timeout (a hook timeout is an allow). Under the cap they are still checked."""
+    from lib.shell_guard import _MAX_SEGMENTS
+
+    repo = _repo(tmp_path / "cap")
+    over = "true & " + " & ".join(f"touch src/a{i}" for i in range(_MAX_SEGMENTS))
+    decision, reason = _bash(repo, over, scoped=False)
+    assert decision == "deny" and "oversized command" in reason, reason
+    under = "true & " + " & ".join(f"touch src/a{i}" for i in range(_MAX_SEGMENTS - 10))
+    assert _bash(repo, under, scoped=False)[0] == "allow"
+    under_bad = under + " & rm migrations/001.sql"
+    assert _bash(repo, under_bad, scoped=False)[0] == "deny"
