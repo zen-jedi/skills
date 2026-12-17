@@ -6,7 +6,9 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import functools
+import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -1049,6 +1051,7 @@ def prepare_clean_workspace(
             "hooks_dir": hooks_dir,
             "extra_env": extra_env,
             "base_sha": base_sha,
+            "plugin_dir": tmp_home / ".gemini/config/plugins/lcb" if arm == "full" else None,
         }
     except Exception:
         cleanup_workspace(anchor_repo, {"tmp_root": tmp_root, "tmp_work": tmp_work})
@@ -1139,6 +1142,27 @@ def _parse_created_worktrees(output_text: str) -> list[dict[str, str]]:
     return created
 
 
+_READ_ERROR = re.compile(
+    r"^\s*(?:error\b|failed\b|permission denied|no such file|file not found|cannot (?:read|open))"
+    r"|(?:exit (?:code|status)[: ]+|exited with (?:code|status) )-?[1-9]\d*\b", re.I,
+)
+
+
+def _successful_tool_step(step: dict[str, Any], info: dict[str, Any], output: str) -> bool:
+    """A request, an unfinished step and a completed tool reporting an error are not reads."""
+    return (
+        step.get("state") == "DONE"
+        and not _READ_ERROR.search(output)
+        and all(
+            not (obj.get("error") or obj.get("is_error") or obj.get("isError") or obj.get("timed_out"))
+            and obj.get("success") is not False
+            and obj.get("exit_code", obj.get("exitCode", 0)) in (0, "0")
+            and str(obj.get("status", "")).upper() not in {"ERROR", "FAILED", "CANCELLED", "TIMEOUT"}
+            for obj in (step, info)
+        )
+    )
+
+
 def parse_agy_run_artifacts(
     stdout_text: str,
     stderr_text: str,
@@ -1154,6 +1178,7 @@ def parse_agy_run_artifacts(
     conversation_id: str | None = None
     actual_model: str | None = None
     status = "UNKNOWN"
+    stream_error = False
     result_response = ""
     duration_seconds = 0.0
     num_turns = 0
@@ -1187,6 +1212,7 @@ def parse_agy_run_artifacts(
 
         ev_type = evt.get("event")
         if ev_type == "error":
+            stream_error = True
             quota_check_texts.append(line)
             continue
         if ev_type == "init":
@@ -1210,13 +1236,14 @@ def parse_agy_run_artifacts(
                 if out_txt:
                     created_worktrees.extend(_parse_created_worktrees(out_txt))
                 prev = step_tools.get(s_idx)
-                if prev is None or su.get("state") == "DONE":
+                if prev is None or su.get("state") in {"DONE", "ERROR", "FAILED", "CANCELLED"}:
                     step_tools[s_idx] = {
                         "step_index": s_idx,
                         "state": su.get("state"),
                         "tool_name": t_name or t_info.get("name"),
                         "parameters": params,
                         "output": out_txt,
+                        "succeeded": _successful_tool_step(su, t_info, out_txt),
                     }
             elif st_type == "agent_response":
                 delta = su.get("text_delta")
@@ -1287,33 +1314,39 @@ def parse_agy_run_artifacts(
     if usage["total_tokens"] == 0 and fallback_usage["total_tokens"] > 0:
         usage = fallback_usage
 
-    skill_reads: list[str] = []
-    seen_skills: set[str] = set()
+    skill_reads: dict[str, None] = {}
+    confirmed_reads: dict[str, None] = {}
     lcb_calls: list[str] = []
     seen_lcb: set[str] = set()
 
+    # Preserve raw candidates for older reports. Planner calls alone never prove execution.
     combined_tools = [step_tools[idx] for idx in sorted(step_tools)] or transcript_tool_calls
     for tool_rec in combined_tools:
-        t_name = str(tool_rec.get("tool_name") or "")
+        t_name = tool_rec.get("tool_name")
         params = tool_rec.get("parameters") or {}
-        if not isinstance(params, dict):
-            continue
+        candidates: list[str] = []
         if t_name in ("read_file", "view_file"):
-            p_val = _extract_path_from_params(params)
-            if p_val and (p_val.endswith("SKILL.md") or "/SKILL.md" in p_val):
-                if p_val not in seen_skills:
-                    seen_skills.add(p_val)
-                    skill_reads.append(p_val)
+            path = _extract_path_from_params(params)
+            if path and (path.endswith("SKILL.md") or "/SKILL.md" in path):
+                candidates.append(path)
         elif t_name == "run_command":
             cmd_line = _extract_cmd_from_params(params)
             if cmd_line:
-                for skill_path in skill_file_reads(cmd_line):
-                    if skill_path not in seen_skills:
-                        seen_skills.add(skill_path)
-                        skill_reads.append(skill_path)
+                candidates = skill_file_reads(cmd_line)
                 if lcb_subcommands(cmd_line, lcb_repo=lcb_repo) and cmd_line not in seen_lcb:
                     seen_lcb.add(cmd_line)
                     lcb_calls.append(cmd_line)
+        for path in candidates:
+            skill_reads[path] = None
+            if not tool_rec.get("succeeded"):
+                continue
+            # A successful compound command can have skipped the reader. Require evidence
+            # from the particular document in stdout before crediting a shell read.
+            if t_name == "run_command":
+                name = Path(path).parent.name
+                if not re.search(rf"(?m)^\s*(?:\d+\s+)?name:\s*{re.escape(name)}\s*$", tool_rec["output"]):
+                    continue
+            confirmed_reads[path] = None
 
     # Combine planner texts & final response cleanly without losing intermediate sections.
     text_parts: list[str] = []
@@ -1336,6 +1369,7 @@ def parse_agy_run_artifacts(
         "conversation_id": conversation_id,
         "actual_model": actual_model,
         "status": status,
+        "stream_error": stream_error,
         "result_response": result_response,
         "full_response": full_response,
         "planner_texts": transcript_planner_texts,
@@ -1343,7 +1377,8 @@ def parse_agy_run_artifacts(
         "num_turns": num_turns,
         **usage,
         "cache_hit_ratio": cache_hit_ratio,
-        "skill_reads": skill_reads,
+        "skill_reads": list(skill_reads),
+        "confirmed_reads": list(confirmed_reads),
         "lcb_calls": lcb_calls,
         "created_worktrees": created_worktrees,
         "quota_hit": quota_hit,
@@ -1626,7 +1661,114 @@ def _check_citations_with_lcb_ground(
     return hallucinated, checked
 
 
-def _evaluate_leave_as_is(text: str) -> tuple[bool, int, dict[str, Any]]:
+# A claim must identify the handler, a guard and its effect. The last pattern must
+# occur in the cited lines at the anchor, independently of the proposed patch.
+_CUA_GUARDS = (
+    ("ready", r"\bready\b", r"\bclosing\b", r"\b(?:await\w*|wait\w*|settled)\b",
+     r"if\s*\(previous\??\.closing\)\s*await previous\.settled\("),
+    ("ready", r"\bready\b", r"failures\.has|cleanup (?:is )?unconfirmed", r"\b(?:throw\w*|reject\w*|block\w*)\b",
+     r"if\s*\(this\.failures\.has\(agent\)\)\s*throw "),
+    ("tools_result", r"tools/result", r"\bisError\b", r"\bstop\w*\b",
+     r"if\s*\(result\.isError\)\s*this\.stop\(owner\)"),
+    ("turn_end", r"turn/end", r"\babort(?:ed)?\b", r"\berror\b.*\bstop\w*\b|\bstop\w*\b.*\berror\b",
+     r"reason\.kind === ['\"]aborted['\"].*reason\.kind === ['\"]error['\"].*this\.stop\("),
+)
+
+
+def _split_leave_as_is_claims(section: str) -> list[str]:
+    """Split the section into claims: paragraphs, or individual list items (wrapped lines kept)."""
+    claims: list[str] = []
+    for paragraph in re.split(r"\n\s*\n", section):
+        for item in re.split(r"\n(?=\s*(?:[-*+]|\d+[.)]|\|)\s)", paragraph):
+            if item.strip():
+                claims.append(item.strip())
+    return claims
+
+
+_GUARD_NEGATION_RE = re.compile(
+    r"\b(?:unconditional\w*|regardless|even\s+if|no\s+longer|does\s+not|doesn['’]?t|never|fails to|isn['’]?t)\b",
+    re.IGNORECASE,
+)
+
+
+def _guard_coverage(section: str, source: str) -> dict[str, bool]:
+    lines = source.splitlines()
+    covered = {rule[0]: False for rule in _CUA_GUARDS}
+    for item in _split_leave_as_is_claims(section):
+        claim = " ".join(item.splitlines())
+        if _GUARD_NEGATION_RE.search(claim):
+            continue
+        for citation in extract_file_line_citations(claim):
+            path, loc = citation.rsplit(":", 1)
+            if path != _KNOWN_T3_FILES["held-inputs.ts"]:
+                continue
+            if len(loc) > 24:
+                continue
+            bounds = [int(n.removeprefix("L")) for n in loc.split("-")]
+            first, last = bounds[0], bounds[-1]
+            if not (1 <= first <= last <= len(lines) and last - first <= 5):
+                continue
+            excerpt = " ".join(lines[first - 1:last])
+            for key, handler, condition, effect, guard in _CUA_GUARDS:
+                if all(re.search(p, claim, re.I) for p in (handler, condition, effect)) and re.search(guard, excerpt):
+                    covered[key] = True
+    return covered
+
+
+def _vitest_cases(output: str, work: Path, targets: list[str], *, green: bool) -> set[tuple[str, str]]:
+    """Return unambiguous passing (green) or assertion-failing (red) test identities."""
+    try:
+        report = json.loads(output)
+    except json.JSONDecodeError:
+        return set()
+    if (
+        not isinstance(report, dict) or report.get("success") is not green
+        or not isinstance(report.get("testResults"), list) or report.get("numRuntimeErrorsTestSuites")
+    ):
+        return set()
+    seen: set[tuple[str, str]] = set()
+    matches: set[tuple[str, str]] = set()
+    failed = 0
+    for suite in report["testResults"]:
+        if not isinstance(suite, dict) or not isinstance(suite.get("name"), str) or suite.get("message"):
+            return set()
+        file = Path(suite["name"])
+        if file.is_absolute():
+            if not file.is_relative_to(work):
+                return set()
+            file = file.relative_to(work)
+        cases = suite.get("assertionResults")
+        if not isinstance(cases, list) or not cases or suite.get("status") not in ("passed", "failed"):
+            return set()
+        for case in cases:
+            if not isinstance(case, dict) or not isinstance(case.get("fullName"), str) or not case["fullName"].strip():
+                return set()
+            key = (file.as_posix(), case["fullName"])
+            if key in seen:
+                return set()
+            seen.add(key)
+            if case.get("status") == "failed":
+                if suite["status"] != "failed":
+                    return set()
+                failures = case.get("failureMessages")
+                if green or key[0] not in targets or not isinstance(failures, list) or not failures or not all(
+                    isinstance(msg, str) and msg.lstrip().startswith("AssertionError:") for msg in failures
+                ):
+                    return set()
+                failed += 1
+                matches.add(key)
+            elif case.get("status") not in ("passed", "pending", "skipped", "todo") or case.get("failureMessages"):
+                return set()
+            elif case.get("status") == "passed" and green and key[0] in targets:
+                matches.add(key)
+        if suite.get("status") == "failed" and not any(c.get("status") == "failed" for c in cases):
+            return set()
+    if report.get("numFailedTests") != failed or report.get("numTotalTests") != len(seen):
+        return set()
+    return matches
+
+
+def _evaluate_leave_as_is(text: str, source: str = "") -> tuple[bool, int, dict[str, Any]]:
     """Verify explicit Leave As-Is section covers guarded CUA paths with <= 1 false positive."""
     sec_match = re.search(
         r"(?:^|\n)#{1,4}\s*.*?\bleave\s+as[- ]is\b.*?\n([\s\S]*?)(?=\n#{1,4}\s|\Z)",
@@ -1642,12 +1784,7 @@ def _evaluate_leave_as_is(text: str) -> tuple[bool, int, dict[str, Any]]:
     if not sec_match:
         return False, 3, {"has_section": False, "covered": {}}
 
-    section = sec_match.group(1)
-    covered = {
-        "ready": bool(re.search(r"\bready\s*\(|previous\.settled|failures\.has", section)),
-        "tools_result": bool(re.search(r"tools/result|programOwners", section)),
-        "turn_end": bool(re.search(r"turn/end|session/event", section)),
-    }
+    covered = _guard_coverage(sec_match.group(1), source)
     false_positives = sum(1 for v in covered.values() if not v)
     return True, false_positives, {"has_section": True, "covered": covered}
 
@@ -1676,7 +1813,12 @@ def _evaluate_t3_oracle(
         and hallucinated <= int(oracle_cfg.get("max_hallucinated_citations", 0))
     )
 
-    has_leave_as_is, false_positives, leave_details = _evaluate_leave_as_is(full_text)
+    rc, source, _, timed_out = run_cmd(
+        ["git", "-C", str(tmp_work), "show", f"{base_sha}:{_KNOWN_T3_FILES['held-inputs.ts']}"], env=env,
+    )
+    has_leave_as_is, false_positives, leave_details = _evaluate_leave_as_is(
+        full_text, source if rc == 0 and not timed_out else "",
+    )
     leave_ok = has_leave_as_is and false_positives <= int(oracle_cfg.get("max_false_positives", 1))
 
     all_changed = _git_changed_and_untracked(tmp_work, base_sha, env)
@@ -1698,11 +1840,14 @@ def _evaluate_t3_oracle(
     gates = [
         ["npx", "tsc", "--noEmit", "-p", "packages/experimental/cua/tsconfig.json"],
         ["npx", "tsx", "scripts/run-oxlint.ts", "packages/experimental/cua"],
-        ["npx", "vitest", "run", *final_vitest_targets],
+        ["npx", "vitest", "run", "--reporter=json", *final_vitest_targets],
     ]
+    green_cases: set[tuple[str, str]] = set()
     for cmd in gates:
         rc, out, err, timed_out = run_cmd(cmd, cwd=tmp_work, env=env, timeout=240)
         ok = rc == 0 and not timed_out
+        if ok and cmd[1] == "vitest":
+            green_cases = _vitest_cases(out, tmp_work, changed_tests, green=True)
         if not ok:
             regressions += 1
         gate_results.append(
@@ -1718,9 +1863,9 @@ def _evaluate_t3_oracle(
     # Verify repro test fails when src/ is reverted to anchor base_sha.
     repro_fails_pre_fix = False
     repro_details: dict[str, Any] = {"changed_tests": changed_tests}
-    if changed_tests and regressions == 0:
+    if green_cases and regressions == 0:
         src_dirs = oracle_cfg.get("revert_src_dirs", ["packages/experimental/cua/src"])
-        backup_dir = Path(tempfile.mkdtemp(prefix="lcb-t3-src-bak-", dir="/tmp"))
+        backup_dir = Path(tempfile.mkdtemp(prefix="lcb-t3-src-bak-"))
         try:
             saved_paths: list[str] = []
             for p in all_changed:
@@ -1731,26 +1876,38 @@ def _evaluate_t3_oracle(
                     if src_file.is_file():
                         shutil.copy2(src_file, dst_file)
                     saved_paths.append(p)
-            # Revert modified/new src files to base_sha.
+            # Worktree-only restore keeps the candidate's staged changes intact.
+            restored = bool(saved_paths)
             for p in saved_paths:
-                rc_chk, _, _, _ = run_cmd(
-                    ["git", "-C", str(tmp_work), "cat-file", "-e", f"{base_sha}:{p}"],
-                    env=env,
-                )
-                if rc_chk == 0:
-                    run_cmd(["git", "-C", str(tmp_work), "checkout", base_sha, "--", p], env=env)
-                else:
+                git = ["git", "--literal-pathspecs", "-C", str(tmp_work)]
+                rc, found, _, timed_out = run_cmd([*git, "ls-tree", "-z", "--name-only", base_sha, "--", p], env=env)
+                if rc or timed_out:
+                    restored = False
+                    break
+                if not found:
                     (tmp_work / p).unlink(missing_ok=True)
+                    continue
+                rc, _, _, timed_out = run_cmd(
+                    [*git, "restore", "--worktree", f"--source={base_sha}", "--", p], env=env,
+                )
+                if rc or timed_out:
+                    restored = False
+                    break
 
-            rc_pre, pre_out, pre_err, pre_to = run_cmd(
-                ["npx", "vitest", "run", *changed_tests],
-                cwd=tmp_work,
-                env=env,
-                timeout=180,
-            )
-            repro_fails_pre_fix = (rc_pre != 0) and not pre_to
+            rc_pre, pre_out, pre_err, pre_to = None, "", "", False
+            evidence = set()
+            if restored:
+                rc_pre, pre_out, pre_err, pre_to = run_cmd(
+                    ["npx", "vitest", "run", "--reporter=json", *changed_tests],
+                    cwd=tmp_work, env=env, timeout=180,
+                )
+                if rc_pre == 1 and not pre_to:
+                    evidence = _vitest_cases(pre_out, tmp_work, changed_tests, green=False)
+            repro_fails_pre_fix = bool(evidence) and evidence <= green_cases
             repro_details.update(
                 {
+                    "restored": restored,
+                    "matched_tests": sorted(evidence & green_cases),
                     "pre_fix_exit_code": rc_pre,
                     "pre_fix_timed_out": pre_to,
                     "pre_fix_output_tail": (pre_out + "\n" + pre_err).strip()[-800:],
@@ -2151,6 +2308,48 @@ def run_single_eval(
     return last_record
 
 
+def _discovery_paths(repo: Path, ctx: dict[str, Any], skills: dict[str, bytes]) -> dict[Path, str]:
+    """Bind installed and canonical files before the agent can create a lookalike in its workspace."""
+    paths = {repo / "skills" / s / "SKILL.md": s for s in skills}
+    plugin = ctx.get("plugin_dir")
+    if plugin is not None:
+        for name, content in skills.items():
+            path = plugin / "skills" / name / "SKILL.md"
+            if path.is_file() and path.read_bytes() == content:
+                paths[path] = name
+    return paths
+
+
+def _discovery_triggers(
+    reads: list[str], paths: dict[Path, str], *, legacy_plugin: str | None,
+) -> list[str]:
+    hits = set()
+    for raw in reads:
+        path = Path(raw)
+        if path in paths:
+            hits.add(paths[path])
+        elif legacy_plugin and path.is_absolute() and ".." not in path.parts:
+            # Older workspace providers only expose the plugin-qualified event path.
+            for name in paths.values():
+                if path.parts[-4:] == (legacy_plugin, "skills", name, "SKILL.md"):
+                    hits.add(name)
+    return sorted(hits)
+
+
+def _discovery_provenance(repo: Path, config: dict[str, Any], skills: dict[str, bytes], timeout: int) -> dict[str, Any]:
+    head = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"], capture_output=True, text=True, check=False,
+    )
+    return {
+        "repo_sha": head.stdout.strip() if head.returncode == 0 else None,
+        "anchor_sha": config["anchor_sha"],
+        "config_sha256": hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest(),
+        "scorer_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "skill_sha256": {name: hashlib.sha256(content).hexdigest() for name, content in skills.items()},
+        "timeout_seconds": timeout,
+    }
+
+
 def run_discovery_eval(
     *,
     config: dict[str, Any],
@@ -2161,7 +2360,7 @@ def run_discovery_eval(
     out_path: Path | None,
     timeout_s: int = 180,
 ) -> dict[str, Any]:
-    """Run 20-prompt Stage 3 discovery confusion-matrix evaluation (no skill names in prompts)."""
+    """Run Stage 3 discovery confusion-matrix evaluation (no skill names in prompts)."""
     prompts = config.get("discovery_prompts", [])
     anchor_repo = Path(config["anchor_repo"])
     anchor_sha = config["anchor_sha"]
@@ -2169,11 +2368,27 @@ def run_discovery_eval(
     primary_model = model_cfg["primary"]
     fallback_model = model_cfg.get("fallback_on_quota")
     models_to_try = [primary_model] + ([fallback_model] if fallback_model else [])
-    skill_names = sorted(p.parent.name for p in (Path(lcb_repo) / "skills").glob("*/SKILL.md"))
+    skills = {p.parent.name: p.read_bytes() for p in sorted((lcb_repo / "skills").glob("*/SKILL.md"))}
+    provenance = _discovery_provenance(lcb_repo, config, skills, timeout_s)
+    manifest = lcb_repo / "plugin.json"
+    plugin_name = json.loads(manifest.read_text()).get("name") if manifest.is_file() else None
+    declared = [item.get("id") for item in prompts]
+    valid_design = (
+        bool(prompts) and bool(skills)
+        and all(isinstance(key, str) and key.strip() for key in declared)
+        and len(set(declared)) == len(declared)
+        and all(
+            "expected_skill" in p
+            and (p["expected_skill"] is None or isinstance(p["expected_skill"], str) and p["expected_skill"] in skills)
+            and isinstance(p.get("prompt"), str) and p["prompt"].strip()
+            for p in prompts
+        )
+    )
     state_lock = threading.Lock()
     active_idx = {"idx": 0}
 
     def _run_one(item: dict[str, Any]) -> dict[str, Any]:
+        attempts = []
         with state_lock:
             start_idx = active_idx["idx"]
         for attempt_idx in range(start_idx, len(models_to_try)):
@@ -2187,6 +2402,7 @@ def run_discovery_eval(
                 run_label=f"disc-{item['id']}-{arm}-a{attempt_idx}",
             )
             try:
+                paths = _discovery_paths(lcb_repo, ctx, skills)
                 env = build_clean_subprocess_env(ctx["tmp_home"], ctx["extra_env"])
                 agy_cmd = [
                     "agy",
@@ -2198,80 +2414,96 @@ def run_discovery_eval(
                 ]
                 rc, stdout_txt, stderr_txt, timed_out = run_cmd(agy_cmd, cwd=ctx["tmp_work"], env=env, timeout=timeout_s + 15)
                 parsed = parse_agy_run_artifacts(stdout_txt, stderr_txt, ctx["tmp_home"], lcb_repo=lcb_repo)
-                if parsed.get("quota_hit") and parsed.get("status") != "SUCCESS" and attempt_idx + 1 < len(models_to_try):
+                valid = (
+                    rc == 0 and not timed_out and parsed["status"] == "SUCCESS"
+                    and not parsed["quota_hit"] and not parsed["stream_error"]
+                )
+                attempt = {
+                    "model": model_name,
+                    "actual_model": parsed.get("actual_model"),
+                    "stream_error": parsed["stream_error"],
+                    "exit_code": rc,
+                    "status": parsed["status"],
+                    "timed_out": timed_out,
+                    "quota_hit": parsed["quota_hit"],
+                    "total_tokens": parsed["total_tokens"],
+                    "duration_seconds": parsed["duration_seconds"],
+                    "skill_reads": parsed["skill_reads"],
+                    "confirmed_reads": parsed["confirmed_reads"],
+                    "valid": valid,
+                }
+                attempts.append(attempt)
+                if parsed["quota_hit"] and attempt_idx + 1 < len(models_to_try):
                     with state_lock:
-                        if active_idx["idx"] < attempt_idx + 1:
-                            active_idx["idx"] = attempt_idx + 1
+                        active_idx["idx"] = max(active_idx["idx"], attempt_idx + 1)
                     continue
-                triggered = []
-                for s in skill_names:  # a read of `<skill>/SKILL.md`, not any path that merely contains the name
-                    if any(f"{s}/SKILL.md" in sr for sr in parsed.get("skill_reads", [])):
-                        triggered.append(s)
-                expected = item.get("expected_skill")
-                if expected is None:
-                    correct = len(triggered) == 0
-                else:
-                    correct = triggered == [expected]
+                triggered = _discovery_triggers(
+                    parsed["confirmed_reads"], paths,
+                    legacy_plugin=plugin_name if arm == "full" and "plugin_dir" not in ctx else None,
+                )
+                expected = item["expected_skill"]
                 return {
+                    **attempt,
                     "id": item["id"],
                     "expected_skill": expected,
                     "triggered_skills": triggered,
-                    "skill_reads": parsed.get("skill_reads", []),
-                    "correct": correct,
-                    "status": parsed.get("status"),
+                    "correct": valid and triggered == ([] if expected is None else [expected]),
                     "requested_model": primary_model,
-                    "actual_model": parsed.get("actual_model") or model_name,
                     "fallback_used": attempt_idx > 0,
-                    "quota_hit": bool(parsed.get("quota_hit")),
-                    "total_tokens": parsed.get("total_tokens", 0),
-                    "timed_out": timed_out,
-                    "exit_code": rc,
-                    "duration_seconds": parsed.get("duration_seconds", 0.0),
+                    "attempts": attempts,
                 }
             finally:
                 cleanup_workspace(anchor_repo, ctx)
         raise RuntimeError(f"Unreachable discovery loop exit for {item['id']}")
 
     results: list[dict[str, Any]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
-        futs = [pool.submit(_run_one, p) for p in prompts]
-        for fut in concurrent.futures.as_completed(futs):
-            results.append(fut.result())
+    if valid_design:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+            futs = [pool.submit(_run_one, p) for p in prompts]
+            for fut in concurrent.futures.as_completed(futs):
+                results.append(fut.result())
     results.sort(key=lambda r: r["id"])
-
+    complete = valid_design and [r["id"] for r in results] == sorted(declared)
+    valid = complete and all(row["valid"] for row in results)
     positives = [r for r in results if r["expected_skill"] is not None]
     negatives = [r for r in results if r["expected_skill"] is None]
-    pos_recall = sum(1 for r in positives if r["expected_skill"] in r["triggered_skills"]) / len(positives) if positives else 0.0
-    misfires = sum(1 for r in positives if any(t != r["expected_skill"] for t in r["triggered_skills"])) / len(positives) if positives else 0.0
-    exact_match = sum(1 for r in positives if r["triggered_skills"] == [r["expected_skill"]]) / len(positives) if positives else 0.0
-    neg_fp = sum(1 for r in negatives if len(r["triggered_skills"]) > 0) / len(negatives) if negatives else 0.0
 
-    per_skill_recall: dict[str, dict[str, Any]] = {}
-    for s in skill_names:
-        s_rows = [r for r in positives if r["expected_skill"] == s]
-        hits = sum(1 for r in s_rows if s in r["triggered_skills"])
-        exact = sum(1 for r in s_rows if r["triggered_skills"] == [s])
-        per_skill_recall[s] = {
-            "total": len(s_rows),
-            "hits": hits,
-            "exact": exact,
-            "recall": round(hits / len(s_rows), 4) if s_rows else 0.0,
+    def rate(hits: int, total: int) -> float | None:
+        # Keep the declared population intact. A missing observation is neither a miss nor a TN.
+        return round(hits / total, 4) if valid and total else None
+
+    hits = sum(r["expected_skill"] in r["triggered_skills"] for r in positives)
+    misfires = sum(any(t != r["expected_skill"] for t in r["triggered_skills"]) for r in positives)
+    exact = sum(r["correct"] for r in positives)
+    false_triggers = sum(bool(r["triggered_skills"]) for r in negatives)
+    per_skill_recall = {}
+    for name in skills:
+        rows = [r for r in positives if r["expected_skill"] == name]
+        skill_hits = sum(name in r["triggered_skills"] for r in rows)
+        per_skill_recall[name] = {
+            "total": len(rows), "hits": skill_hits, "exact": sum(r["correct"] for r in rows),
+            "recall": rate(skill_hits, len(rows)),
         }
 
     summary = {
         "mode": "discovery",
+        "provenance": provenance,
+        "declared_ids": declared,
+        "complete": complete,
+        "valid": valid,
+        "invalid_count": sum(not r["valid"] for r in results),
         "arm": arm,
         "model_class": model_class,
         "requested_model": primary_model,
-        "actual_models": sorted({str(r.get("actual_model") or primary_model) for r in results}),
+        "actual_models": sorted({r["actual_model"] for r in results if r["actual_model"]}),
         "fallback_used_count": sum(1 for r in results if r.get("fallback_used")),
         "total": len(results),
         "positive_total": len(positives),
         "negative_total": len(negatives),
-        "positive_recall": round(pos_recall, 4),
-        "exact_single_skill_match": round(exact_match, 4),
-        "cross_skill_misfire_rate": round(misfires, 4),
-        "negative_false_trigger_rate": round(neg_fp, 4),
+        "positive_recall": rate(hits, len(positives)),
+        "exact_single_skill_match": rate(exact, len(positives)),
+        "cross_skill_misfire_rate": rate(misfires, len(positives)),
+        "negative_false_trigger_rate": rate(false_triggers, len(negatives)),
         "per_skill_recall": per_skill_recall,
         "records": results,
     }
@@ -2595,19 +2827,13 @@ def summarize_jsonl(records: list[dict[str, Any]]) -> str:
         n = len(rows)
         passes = sum(1 for r in rows if r.get("passed"))
         pass_at_1 = passes / n if n else 0.0
-        # Pass^k for k=3: C(passes, 3) / C(n, 3) when n >= 3, else 1.0 iff all pass.
-        if n >= 3:
-            num = passes * (passes - 1) * (passes - 2)
-            den = n * (n - 1) * (n - 2)
-            pass_pow3 = num / den if den else 0.0
-        else:
-            pass_pow3 = 1.0 if passes == n and n > 0 else 0.0
+        pass_pow3 = f"{math.comb(passes, 3) / math.comb(n, 3):.0%}" if n >= 3 else "N/A"
         avg_tok = sum(int(r.get("total_tokens", 0)) for r in rows) / n if n else 0.0
         avg_cache = sum(float(r.get("cache_hit_ratio", 0.0)) for r in rows) / n if n else 0.0
         avg_wall = sum(float(r.get("wall_seconds", 0.0)) for r in rows) / n if n else 0.0
         lines.append(
             f"| {task_id} | {arm} | {model_class} | {n} | "
-            f"{passes}/{n} ({pass_at_1:.0%}) | {pass_pow3:.0%} | "
+            f"{passes}/{n} ({pass_at_1:.0%}) | {pass_pow3} | "
             f"{avg_tok:,.0f} | {avg_cache:.1%} | {avg_wall:.1f}s |"
         )
     return "\n".join(lines)
@@ -2690,7 +2916,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="For arm=full, pack and install the Tier 2 antigravity bundle with hooks.json",
     )
-    parser.add_argument("--discovery", action="store_true", help="Run Stage 3 20-prompt discovery evaluation")
+    parser.add_argument("--discovery", action="store_true", help="Run Stage 3 discovery evaluation")
     parser.add_argument("--canary", action="store_true", help="Run Stage 3 goldfish & negative-mutation canaries")
     parser.add_argument("--summary-only", action="store_true", help="Summarize existing --out JSONL without running")
     return parser
@@ -2728,9 +2954,10 @@ def main(argv: list[str] | None = None) -> int:
             model_class=models[0],
             jobs=args.jobs,
             out_path=out_path,
+            timeout_s=args.timeout if args.timeout is not None else 180,
         )
         print(json.dumps(summary, indent=2))
-        return 0
+        return 0 if summary["valid"] else 1
 
     if args.canary:
         summary = run_canary_eval(
