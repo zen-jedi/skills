@@ -2725,9 +2725,12 @@ class _Directories:
     dynamic: bool = False
     alternatives: set[Path] = field(default_factory=set)
     jobs: set[Path] = field(default_factory=set)
+    # Keep the original tracked-path decision for pushd and HOME. For a new
+    # leaf we can additionally locate a single, unambiguous destination.
+    creation_base: Path | None = None
 
     def copy(self) -> _Directories:
-        return _Directories(self.current, self.dynamic, self.alternatives.copy(), self.jobs.copy())
+        return _Directories(self.current, self.dynamic, self.alternatives.copy(), self.jobs.copy(), self.creation_base)
 
     def include(self, dest: Path, work: list[int], *, job: bool = False) -> None:
         if dest in self.alternatives:
@@ -2741,12 +2744,28 @@ class _Directories:
         elif len(work) == _CWD_OVERFLOW:
             work.append(1)
 
-    def advance(self, command: shell.Command, tokens: list[str], work: list[int]) -> None:
+    def advance(
+        self, command: shell.Command, tokens: list[str], work: list[int], *, policy_only: bool, initial: bool,
+    ) -> None:
         idx = next((i for i in range(len(tokens)) if is_dir_change_at(tokens, i)), None)
         if idx is None:
             return
         args = [a for a in tokens[idx + 1:] if not a.startswith("-")]
+        self.creation_base = None
         if tokens[idx] != "cd" or len(args) != 1 or any(c in args[0] for c in "$`~"):
+            if policy_only and not self.dynamic and not self.alternatives:
+                if (
+                    initial and len(tokens) == 2 and tokens[0] == "cd"
+                    and tokens[1] in {"$HOME", "${HOME}"} and tokens[1].dynamic
+                    and (home := os.environ.get("HOME")) and Path(home).is_absolute()
+                ):
+                    self.creation_base = Path(home)
+                elif (
+                    tokens[idx] == "pushd" and len(tokens) == idx + 2
+                    and not tokens[-1].startswith(("-", "+"))
+                    and not any(c in tokens[-1] for c in "$`~*?[")
+                ):
+                    self.creation_base = self.current / tokens[-1]
             self.dynamic = True
             return
         dest = Path(args[0])
@@ -2765,7 +2784,10 @@ class _Directories:
 
 def _locations(parsed: shell.Program, base: Path, work: _Budget) -> Iterator[tuple[shell.Command, _Directories]]:
     """Leave subshells and definitions at their original cwd. Merge branch exits."""
-    cwd = _Directories(base, work.dynamic, set(work.possible))
+    parent = work.location
+    cwd = _Directories(base) if parent is None else _Directories(
+        base, parent.dynamic, parent.alternatives.copy(), creation_base=parent.creation_base,
+    )
     stack: list[tuple[shell.Token, _Directories]] = []
     list_start = None
     for command in parsed.commands:
@@ -2779,6 +2801,8 @@ def _locations(parsed: shell.Program, base: Path, work: _Budget) -> Iterator[tup
                     parent.include(cwd.current, work)
                 for dest in cwd.alternatives:
                     parent.include(dest, work)
+                if cwd.dynamic and cwd.creation_base != parent.creation_base:
+                    parent.creation_base = None
                 parent.dynamic |= cwd.dynamic
             cwd = parent
         for frame in frames[len(stack):]:
@@ -2817,6 +2841,7 @@ class _Function:
             cwd.include(dest, work)
         if self.dynamic or (moved and self.exits):
             cwd.dynamic = True
+            cwd.creation_base = None
 
 
 class _Budget(list[int]):
@@ -2824,9 +2849,8 @@ class _Budget(list[int]):
 
     compound = False
     uncertain = False
-    dynamic = False
+    location: _Directories | None = None
     arguments: list[str] | None = None
-    possible: frozenset[Path] = frozenset()
     find_action: str | None = None
     word_denial: str | None = None
     _protected: list[str] | None = None
@@ -2844,13 +2868,22 @@ class _Budget(list[int]):
         """Check a possible creation without treating a removal as a new file."""
         if not policy["protected_paths"] or not target or Path(target).is_absolute():
             return None
-        if self._creation_dirs is None:
-            self.protected(root, policy)
-            self._creation_dirs = creation_directories(root, policy, self._tracked_dirs or set())
+        if self.location is None or not self.location.dynamic:
+            return None
+        if self.location.creation_base is not None:
+            rel, _ = _resolve_hook_target_rel(root, self.location.creation_base, target)
+            if rel is None:
+                return None
+            candidates = iter((rel,))
+        else:
+            if self._creation_dirs is None:
+                self.protected(root, policy)
+                self._creation_dirs = creation_directories(root, policy, self._tracked_dirs or set())
+            candidates = creation_candidates(root, os.path.normpath(_normalize_rel(target)), self._creation_dirs)
         name = os.path.normpath(_normalize_rel(target))
         if name == ".." or name.startswith("../"):
             return _with_next("Blocked relative creation above an unknown directory near protected paths", _NEXT_LITERAL_CD)
-        for candidate in creation_candidates(root, name, self._creation_dirs):
+        for candidate in candidates:
             if charge := _budget_charge(self, "possible protected destinations"):
                 return charge
             if protected_write_reason(candidate, policy) and (root / candidate).parent.is_dir():
@@ -2933,8 +2966,8 @@ def _check_run_command(
     if _depth > 4:
         return _with_next("Blocked deeply nested wrapper commands", "run the inner command directly.")
     init_recheck_allowance(work, cmd_line)
-    compound, uncertain, possible = work.compound, work.uncertain, work.possible
-    dynamic, arguments = work.dynamic, work.arguments
+    compound, uncertain, location = work.compound, work.uncertain, work.location
+    arguments = work.arguments
     if _arguments is not None:
         work.arguments = _arguments
     try:
@@ -2952,8 +2985,7 @@ def _check_run_command(
         if work.word_denial is None:
             work.word_denial = _redirect_denial(parsed, _standalone_c and scope is None)
         if work.word_denial is None and (expanded := _word_projection(parsed, work)) is not None:
-            work.compound, work.uncertain, work.possible = compound, uncertain, possible
-            work.dynamic = dynamic
+            work.compound, work.uncertain, work.location = compound, uncertain, location
             denial = _walk_program(root, base_cwd, scope, expanded, existing_nontest, policy, check_write, _depth, work)
             if denial:
                 work.word_denial = denial
@@ -2968,8 +3000,8 @@ def _check_run_command(
             f"Blocked shell input with unknown effects on protected paths ({error})", _NEXT_EDIT_TOOLS,
         )
     finally:
-        work.compound, work.uncertain, work.possible = compound, uncertain, possible
-        work.dynamic, work.arguments = dynamic, arguments
+        work.compound, work.uncertain, work.location = compound, uncertain, location
+        work.arguments = arguments
         if _work_budget is not None and _work_budget is not work:
             _work_budget[:] = work
 
@@ -3058,8 +3090,7 @@ def _walk_program(
         cwd_uncertain = parent_uncertain or dynamic or bool(alternatives)
         _work_budget.compound = parent_compound or seg.guarded
         _work_budget.uncertain = cwd_uncertain
-        _work_budget.dynamic = dynamic
-        _work_budget.possible = frozenset(alternatives)
+        _work_budget.location = cwd.copy() if cwd_uncertain else None
         if enrolled:
             if tokens and (tokens[0].unresolved or tokens[0].dynamic):
                 raise shell.ShellSyntaxError("unresolved executable")
@@ -3177,19 +3208,10 @@ def _walk_program(
 
         # The command's own redirects use the incoming cwd. Changes apply
         # only to later occurrences, including after an early continue.
-        # A leading, plain home change has an explicit destination in the
-        # hook environment. Keep the original uncertain-path check via the
-        # alternative and never assume HOME after an assignment or a wrapper.
-        home = os.environ.get("HOME")
-        if (
-            scope is None and policy is not None and not index and not _depth and not seg.frames
-            and len(tokens) == len(raw_tokens) == 2 and tokens[0] == "cd"
-            and tokens[1] in {"$HOME", "${HOME}"} and tokens[1].dynamic
-            and home and Path(home).is_absolute() and seg.separator == "&&"
-        ):
-            cwd.include(Path(home).resolve(), _work_budget)
-        else:
-            cwd.advance(seg, tokens, _work_budget)
+        cwd.advance(
+            seg, tokens, _work_budget, policy_only=scope is None and policy is not None,
+            initial=not index and not _depth and not seg.frames and len(raw_tokens) == len(tokens),
+        )
         if enrolled:
             if cmd in functions:
                 functions[cmd].apply(cwd, _work_budget)

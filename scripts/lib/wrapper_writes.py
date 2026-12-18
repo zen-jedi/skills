@@ -263,7 +263,7 @@ def time_output_denial(
                 f"Blocked `time` output file '{word}' after a directory change: it may name a protected path",
                 "run time with a literal working directory and output path.",
             )
-        if scope is None and policy is not None and work_budget.dynamic:
+        if scope is None and policy is not None and uncertain_protected:
             if denial := work_budget.creation_denial(root, policy, word):
                 return f"Blocked `time` output file: {denial}"
     return None
