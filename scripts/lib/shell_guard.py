@@ -2746,7 +2746,7 @@ class _Directories:
             work.append(1)
 
     def advance(
-        self, command: shell.Command, tokens: list[str], work: list[int], *, policy_only: bool, initial: bool,
+        self, command: shell.Command, tokens: list[str], work: list[int], *, has_policy: bool, initial: bool,
     ) -> None:
         idx = next((i for i in range(len(tokens)) if is_dir_change_at(tokens, i)), None)
         if idx is None:
@@ -2754,7 +2754,7 @@ class _Directories:
         args = [a for a in tokens[idx + 1:] if not a.startswith("-")]
         self.creation_base = None
         if tokens[idx] != "cd" or len(args) != 1 or any(c in args[0] for c in "$`~"):
-            if policy_only and not self.dynamic and not self.alternatives:
+            if has_policy and not self.dynamic and not self.alternatives:
                 if (
                     initial and len(tokens) == 2 and tokens[0] == "cd"
                     and tokens[1] in {"$HOME", "${HOME}"} and tokens[1].dynamic
@@ -3267,7 +3267,7 @@ def _walk_program(
         # The command's own redirects use the incoming cwd. Changes apply
         # only to later occurrences, including after an early continue.
         cwd.advance(
-            seg, tokens, _work_budget, policy_only=scope is None and policy is not None,
+            seg, tokens, _work_budget, has_policy=policy is not None,
             initial=not index and not _depth and not seg.frames and len(raw_tokens) == len(tokens),
         )
         if enrolled:
