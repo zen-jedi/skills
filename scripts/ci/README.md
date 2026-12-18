@@ -1,11 +1,19 @@
-# `scripts/ci/` — single-use CI qualification drivers
+# `scripts/ci/` — CI checks and qualification drivers
 
 Not part of the product (`scripts/lcb.py` never imports from here; `validate` does not
-treat it as a command). One purpose only: drive the live qualification steps of
+treat it as a command). One purpose only: drive checks and live qualification steps of
 `.github/workflows/ci.yml` and `.github/workflows/f12-browser.yml` that need more
 than a few lines of shell. Everything here is run only by the named CI step that
 calls it, in the disposable runner environment.
 
+- `pytest_results.py` — the Test step loads this optional pytest plugin on both
+  Python versions. The controller records per-phase outcomes, durations, worker
+  IDs and skip or xfail reasons in a seven-day JSON artifact. It omits captured
+  output and tracebacks.
+
+- `check_repo_budgets.py` — the Validate step checks this repository's README
+  headroom and guard line limit before running qualifications. It consumes the
+  strict validation report and leaves the public validator's ceiling unchanged.
 - `oci_isolation_fixture.py` — preloads the official `python` image at the verified
   immutable digest committed in `oci_isolation_fixture_pin.json` into the step's
   temporary per-process podman store, then prints the `name@sha256:...` reference the
