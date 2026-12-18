@@ -112,3 +112,34 @@ def test_one_snapshot_for_a_nested_walk_and_a_fresh_one_for_the_next(repo, monke
     assert len(reads) == 1
     assert check(repo, command, ["migrations/*.csv"]) is None
     assert len(reads) == 2
+
+
+@pytest.mark.parametrize("line", [
+    "touch -r 002.sql notes", "touch -t 202601020304 notes",
+    "truncate --size 1024 notes", "truncate -r 002.sql notes", "mv 002.sql notes",
+    "ln 002.sql notes", "cp 002.sql notes", "cat 002.sql >notes",
+    "find src -name -fprint -print", r"find src -exec echo -fprint 002.sql \;",
+])
+def test_read_operands_are_not_new_destinations(repo, line):
+    assert check(repo, 'cd "$X" && ' + line, ["migrations/*.sql", "migrations/1024", "migrations/202601020304"]) is None
+
+
+@pytest.mark.parametrize("line", [
+    "touch -- -new.sql", "touch -r notes 002.sql", "truncate -s 0 002.sql",
+    "touch -- 002.sql", "cp -t archive /tmp/002.sql", "mv -t archive /tmp/002.sql",
+])
+def test_creation_operands_still_work_after_options(repo, line):
+    reason = check(repo, 'cd "$X" && ' + line, ["migrations/**/*.sql"])
+    assert reason and "protected" in reason, reason
+
+
+def test_home_is_checked_at_its_actual_location(repo, monkeypatch):
+    monkeypatch.setenv("HOME", str(repo / "migrations"))
+    assert check(repo, 'cd "$HOME" && touch new.sql')
+    assert check(repo, 'cd "$HOME" && touch 001.sql')
+
+
+def test_nested_parents_and_work_limit(tmp_path):
+    repo = init_git_repo(tmp_path / "r", files={"migrations/v1/region/.keep": ""})
+    assert check(repo, 'cd "$X" && touch region/002.sql')
+    assert check(repo, 'cd "$X" && touch notes', ["migrations/*.sql"], budget=[0])
