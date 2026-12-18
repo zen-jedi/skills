@@ -33,6 +33,8 @@ from .policy import (
     relative_target_may_hit,
 )
 from .positional_params import (
+    creation_arguments,
+    creation_words,
     is_dir_change_at,
     positional_find_exec_denial,
     positional_script_denial,
@@ -2302,10 +2304,11 @@ def _recurse_script(
     check_write: WriteCheck,
     _depth: int,
     work_budget: list[int],
+    arguments: list[str] | None = None,
 ) -> str | None:
     return _check_run_command(
         root, cur_cwd, scope, script, existing_nontest, policy, check_write=check_write,
-        _depth=_depth + 1, _work_budget=work_budget,
+        _depth=_depth + 1, _work_budget=work_budget, _arguments=arguments,
     )
 
 
@@ -2762,7 +2765,7 @@ class _Directories:
 
 def _locations(parsed: shell.Program, base: Path, work: _Budget) -> Iterator[tuple[shell.Command, _Directories]]:
     """Leave subshells and definitions at their original cwd. Merge branch exits."""
-    cwd = _Directories(base, work.uncertain, set(work.possible))
+    cwd = _Directories(base, work.dynamic, set(work.possible))
     stack: list[tuple[shell.Token, _Directories]] = []
     list_start = None
     for command in parsed.commands:
@@ -2821,6 +2824,8 @@ class _Budget(list[int]):
 
     compound = False
     uncertain = False
+    dynamic = False
+    arguments: list[str] | None = None
     possible: frozenset[Path] = frozenset()
     find_action: str | None = None
     word_denial: str | None = None
@@ -2919,6 +2924,7 @@ def _check_run_command(
     _depth: int = 0,
     _work_budget: list[int] | None = None,
     _standalone_c: bool = False,
+    _arguments: list[str] | None = None,
 ) -> str | None:
     """Validate one submitted source, child source or already-separated argv."""
     work = _work_budget if isinstance(_work_budget, _Budget) else _Budget(
@@ -2928,6 +2934,9 @@ def _check_run_command(
         return _with_next("Blocked deeply nested wrapper commands", "run the inner command directly.")
     init_recheck_allowance(work, cmd_line)
     compound, uncertain, possible = work.compound, work.uncertain, work.possible
+    dynamic, arguments = work.dynamic, work.arguments
+    if _arguments is not None:
+        work.arguments = _arguments
     try:
         if isinstance(cmd_line, shell.Word) and cmd_line.unresolved:
             raise shell.ShellSyntaxError("unresolved shell script")
@@ -2944,6 +2953,7 @@ def _check_run_command(
             work.word_denial = _redirect_denial(parsed, _standalone_c and scope is None)
         if work.word_denial is None and (expanded := _word_projection(parsed, work)) is not None:
             work.compound, work.uncertain, work.possible = compound, uncertain, possible
+            work.dynamic = dynamic
             denial = _walk_program(root, base_cwd, scope, expanded, existing_nontest, policy, check_write, _depth, work)
             if denial:
                 work.word_denial = denial
@@ -2959,6 +2969,7 @@ def _check_run_command(
         )
     finally:
         work.compound, work.uncertain, work.possible = compound, uncertain, possible
+        work.dynamic, work.arguments = dynamic, arguments
         if _work_budget is not None and _work_budget is not work:
             _work_budget[:] = work
 
@@ -3047,6 +3058,7 @@ def _walk_program(
         cwd_uncertain = parent_uncertain or dynamic or bool(alternatives)
         _work_budget.compound = parent_compound or seg.guarded
         _work_budget.uncertain = cwd_uncertain
+        _work_budget.dynamic = dynamic
         _work_budget.possible = frozenset(alternatives)
         if enrolled:
             if tokens and (tokens[0].unresolved or tokens[0].dynamic):
@@ -3119,8 +3131,10 @@ def _walk_program(
             if inputs and stdin is not None:
                 binding = (stdin.body if stdin.body is not None else stdin.target, inputs)
         for child in children:
+            # Only the effective stdin script receives the words following -s.
+            arguments = ["", *binding[1]] if binding and child is binding[0] else None
             denial = _recurse_script(root, cur_cwd, scope, policy, child, existing_nontest, check_write,
-                                     _depth, _work_budget)
+                                     _depth, _work_budget, arguments)
             if denial is not None:
                 return denial
 
@@ -3142,6 +3156,8 @@ def _walk_program(
                 root, cur_cwd, scope, inner_line, existing_nontest, policy, check_write=check_write,
                 _depth=_depth + 1, _work_budget=_work_budget,
                 _standalone_c=cmd in _SHELLS and inner_script is tokens[-1],
+                _arguments=creation_arguments(tokens, inner_script)
+                if inner_script is not None and cmd in _SHELL_NAMES | _SHELLS else None,
             )
             if inner_denial is not None:
                 return inner_denial
@@ -3383,9 +3399,10 @@ def _walk_program(
 
             if dynamic and is_mutating:
                 for raw in _creation_targets(seg, cmd, rest, write_targets):
-                    for target in _brace_expand(raw):
-                        if denial := _work_budget.creation_denial(root, policy, target):
-                            return denial
+                    for word in _brace_expand(raw):
+                        for target in creation_words(word, _work_budget.arguments or []):
+                            if denial := _work_budget.creation_denial(root, policy, target):
+                                return denial
 
         if scope is not None:
             if cmd == "patch" and "--dry-run" not in rest:

@@ -7,6 +7,7 @@ and read-only checks, while each decision uses the current directory.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -126,6 +127,29 @@ def _trailing_words(tokens: list[str]) -> tuple[str | None, list[str] | None]:
             return None, None
         argv = inner_argv
     return None, None
+
+
+def creation_arguments(tokens: list[str], script: str) -> list[str]:
+    """Positional slots for the very same script occurrence the guard is entering."""
+    source, words = _trailing_words(tokens)
+    if source is not script or words is None:
+        return []
+    # Fish has no name slot. Keep its first argument at index one like stdin.
+    return ["", *words] if Path(tokens[0]).name == "fish" else words
+
+
+def creation_words(word: str, arguments: list[str]) -> list[str]:
+    """Project whole parameter operands as data, never interpolate them into shell source."""
+    if not arguments or (isinstance(word, shell.Word) and word.token and not word.dynamic):
+        return [word]
+    if word in ("$@", "${@}", "$*", "${*}"):
+        return arguments[1:]
+    slot = re.fullmatch(r"\$(?:([0-9])|\{([0-9]{1,8})\})", word)
+    if slot:
+        index = int(slot[1] or slot[2])
+        if index < len(arguments):
+            return [arguments[index]]
+    return [word]
 
 
 def _check_word(
