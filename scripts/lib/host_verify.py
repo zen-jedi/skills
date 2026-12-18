@@ -323,7 +323,7 @@ def replay_review_check(root: Path, args: argparse.Namespace) -> subprocess.Comp
 
     Validates inputs and the published `--output` directory through pinned fd reads, then privately re-executes
     `findings._report` in an isolated namespace into a fresh host-owned TemporaryDirectory and verifies that
-    the independently derived complete verdict and snapshot agree exactly with the published result. Isolation
+    the verdict, snapshot and reviewer record agree with the published result. Isolation
     failures propagate as `isolation_unavailable`; any missing, partial, or disagreeing result fails closed.
     """
     from . import findings
@@ -346,7 +346,7 @@ def replay_review_check(root: Path, args: argparse.Namespace) -> subprocess.Comp
                                  "reviewer")
         published_snapshot: Any = None
         with _pinned_result(output) as (names, read):
-            published = findings.published_report(root, args.ref, names, read, contract, reviewer)
+            published = findings.published_review(root, args.ref, names, read, contract, reviewer)
             if published is not None:
                 try:
                     published_snapshot = json.loads(read("snapshot.json"))
@@ -356,11 +356,16 @@ def replay_review_check(root: Path, args: argparse.Namespace) -> subprocess.Comp
             raise LcbError(f"No complete published `review check` result for this ref, contract and reviewer at "
                            f"{output}; publish a complete result before `run resume` privately replays and "
                            "verifies it.", EXIT_POLICY_FAIL, code="review_not_published")
+        published_report, published_reviewer = published
         with tempfile.TemporaryDirectory(prefix="lcb-host-review-") as tmp:
             private_dest = Path(tmp) / "result"
             private_dest.mkdir()
             replayed = findings._report(args, root, private_dest, contract, reviewer_bytes=reviewer)
             replayed_snapshot = json.loads((private_dest / "snapshot.json").read_text(encoding="utf-8"))
+            try:
+                replayed_reviewer = json.loads((private_dest / "reviewer.json").read_bytes())
+            except (OSError, ValueError, RecursionError):
+                replayed_reviewer = None
         if "isolation_unavailable" in replayed.get("problems", ()):
             raise _isolation_unavailable("`bwrap` cannot create the namespace for independent review replay")
         if replayed.get("status") != "complete":
@@ -371,20 +376,18 @@ def replay_review_check(root: Path, args: argparse.Namespace) -> subprocess.Comp
                 code="review_replay_mismatch",
                 details={"replayed_status": replayed.get("status"), "replayed_problems": replayed.get("problems", [])},
             )
-        if not _json_equal(findings, published, replayed):
-            raise LcbError(
-                "Independent host replay of `review check` disagreed with the published report.",
-                EXIT_POLICY_FAIL,
-                code="review_replay_mismatch",
-                details={"reason": "report_differs"},
-            )
-        if not _json_equal(findings, published_snapshot, replayed_snapshot):
-            raise LcbError(
-                "Independent host replay of `review check` disagreed with the published snapshot.",
-                EXIT_POLICY_FAIL,
-                code="review_replay_mismatch",
-                details={"reason": "snapshot_differs"},
-            )
+        for name, saved, actual in (
+            ("report", published_report, replayed),
+            ("snapshot", published_snapshot, replayed_snapshot),
+            ("reviewer", published_reviewer, replayed_reviewer),
+        ):
+            if not _json_equal(findings, saved, actual):
+                raise LcbError(
+                    f"Independent host replay of `review check` disagreed with the published {name}.",
+                    EXIT_POLICY_FAIL,
+                    code="review_replay_mismatch",
+                    details={"reason": f"{name}_differs"},
+                )
         with redirect_stdout(out):
             json_emit(replayed, pretty=bool(getattr(args, "pretty", False)))
         code = 0
