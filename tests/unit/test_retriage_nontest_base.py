@@ -249,3 +249,18 @@ def test_failed_accounting_diff_is_not_an_empty_diff(run_lcb, repo, monkeypatch)
     with pytest.raises(LcbError) as exc:
         guard._hook_existing_nontest(repo, scope, None)
     assert exc.value.code == "invalid_base_ref"
+
+
+def test_an_untouched_first_commit_stays_visible_through_multiple_moves(run_lcb, repo):
+    original = head_sha(repo)
+    _triage(run_lcb, repo, "--max-nontest-files", "1")
+    _commit(repo, "src/a.py")
+    _triage(run_lcb, repo)
+    _commit(repo, "src/b.py")
+    _triage(run_lcb, repo)
+    # No working edit may reintroduce a path that the second move forgot.
+    assert not git_run(repo, "status", "--porcelain", "--untracked-files=no").stdout
+    report = _guard(run_lcb, repo, "--mode", "cli", rc=3)
+    assert report["nontest_files"] == ["src/a.py", "src/b.py"]
+    assert [v["code"] for v in report["violations"]] == ["nontest_file_cap_exceeded"]
+    assert json.loads((repo / SCOPE).read_text())["nontest_base_ref"] == original
