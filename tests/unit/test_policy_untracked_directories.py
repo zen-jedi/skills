@@ -134,3 +134,54 @@ def test_unreadable_directory_has_a_structured_refusal_and_closes_fds(repo, monk
     assert reason and "protected" in reason and "Next:" in reason and "guard failed" not in reason, reason
     if count is not None:
         assert len(os.listdir("/proc/self/fd")) == count
+
+
+@pytest.mark.parametrize(("rule", "name"), [
+    ("db/*/schema/**", "drafts/a.sql"),
+    ("db/*/schema/", "drafts/a.sql"),
+    ("db/*/schema/**", "schema/drafts/a.sql"),
+    ("db/*/schema/*.sql", "schem?/a.sql"),
+    ("db/*/schema/*.sql", "te[ae]m/schema/a.sql"),
+])
+def test_nested_suffixes_and_shell_patterns_use_real_parents(repo, rule, name):
+    base = repo / "db/team/schema"
+    (base / "drafts").mkdir(parents=True)
+    (base / "a.sql").touch()
+    assert "protected" in (check(repo, 'cd "$X" && touch ' + name, [rule]) or "")
+
+
+@pytest.mark.parametrize("parent", ["notes", "unrelated/data", "schema-copy"])
+def test_impossible_parent_suffix_does_not_list_a_large_directory(repo, monkeypatch, parent):
+    def unexpected(*args, **kwargs):
+        pytest.fail("a literal directory suffix already excludes this target")
+
+    monkeypatch.setattr(os, "scandir", unexpected)
+    assert check(repo, 'cd "$X" && touch ' + parent + "/x.sql") is None
+
+
+def test_regular_files_count_towards_the_shared_limit(repo):
+    for i in range(30):
+        (repo / f"db/doc-{i}").touch()
+    work = [12]
+    reason = check(repo, 'cd "$X" && touch 002.sql', budget=work)
+    assert reason and "protected" in reason and work[0] < 0
+
+
+def test_a_link_cannot_be_substituted_between_listing_and_open(repo, tmp_path, monkeypatch):
+    other = tmp_path / "other"
+    (other / "schema").mkdir(parents=True)
+    child = repo / "db/tenant"
+    child.mkdir()
+    real = os.open
+    swapped = []
+
+    def swap(path, flags, *args, **kwargs):
+        if path == "tenant" and not swapped:
+            swapped.append(path)
+            child.rmdir()
+            child.symlink_to(other, target_is_directory=True)
+        return real(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", swap)
+    assert check(repo, 'cd "$DIR" && touch 002.sql') is None
+    assert swapped == ["tenant"]
