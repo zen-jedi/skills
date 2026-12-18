@@ -97,3 +97,11 @@ def test_literal_pushd_retains_its_actual_alternative(repo, writer):
     assert check(repo, 'pushd "$DIR" && ' + writer)
     assert check(repo, "pushd +1 && " + writer)
     assert check(repo, 'cd "$X" && pushd src && ' + writer)
+
+
+@pytest.mark.parametrize("body", [
+    "for i in a; do touch notes; done", "for i in a; do rm file; done", "f() { rm file; }; f",
+])
+def test_nested_compound_guard_keeps_its_conservative_cwd(repo, body):
+    reason = check(repo, f"cd src || sh -c '{body}'")
+    assert reason and "loop or function" in reason, reason
