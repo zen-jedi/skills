@@ -1907,6 +1907,8 @@ _PREFIX_CMDS: dict[str, frozenset[str]] = {
     "exec": frozenset({"-a"}),
     "nohup": frozenset(),
     "setsid": frozenset(),
+    "taskset": frozenset(),
+    "chrt": frozenset({"-T", "-P", "-D", "--sched-runtime", "--sched-period", "--sched-deadline"}),
     "time": frozenset({"-f", "-o"}),
     "nice": frozenset({"-n", "--adjustment"}),
     "ionice": frozenset({"-c", "-n", "-p"}),
@@ -1928,6 +1930,13 @@ _PREFIX_CMDS: dict[str, frozenset[str]] = {
 # `sudo --help` (sudo-rs). A spelling that matches no option, or more than one, cannot be read
 # exactly: the caller refuses instead of guessing.
 _WRAPPER_LONG_OPTS: dict[str, dict[str, bool]] = {
+    "taskset": dict.fromkeys(("--all-tasks", "--pid", "--cpu-list", "--help", "--version"), False),
+    "chrt": {
+        "--batch": False, "--deadline": False, "--fifo": False, "--idle": False, "--other": False,
+        "--rr": False, "--reset-on-fork": False, "--sched-runtime": True, "--sched-period": True,
+        "--sched-deadline": True, "--all-tasks": False, "--max": False, "--pid": False,
+        "--verbose": False, "--help": False, "--version": False,
+    },
     "env": {
         "--ignore-environment": False, "--chdir": True, "--null": False, "--file": True, "--unset": True,
         "--debug": False, "--split-string": True, "--argv0": True, "--ignore-signal": False,
@@ -1954,6 +1963,7 @@ _WRAPPER_LONG_OPTS: dict[str, dict[str, bool]] = {
 _WRAPPER_SHORT_VALUE: dict[str, frozenset[str]] = {
     "env": frozenset("uCSaf"),
     "sudo": frozenset("DugChprtTUR"),
+    "chrt": frozenset("TPD"),
 }
 # Short option letters that are plain flags, per tool (sudo(1): -A -B -b -E -e -H -i -K -k -l -N -n
 # -P -S -s -V -v; env: -i, -v, -0, and -h/-V for help and version). Any other letter makes a cluster
@@ -1961,6 +1971,8 @@ _WRAPPER_SHORT_VALUE: dict[str, frozenset[str]] = {
 _WRAPPER_SHORT_FLAGS: dict[str, str] = {
     "env": "iv0hV",
     "sudo": "ABbEeHiKklNnPsSvV",
+    "taskset": "apchV",
+    "chrt": "bdfiorRampvhV",
 }
 
 
@@ -1977,7 +1989,7 @@ def _resolve_wrapper_long(name: str, head: str) -> str | None:
 def _read_wrapper_options(
     tokens: list[str], *, assignments: list[str] | None = None,
 ) -> tuple[str | None, list[str] | None, str | None, int] | None:
-    """Read an `env`/`sudo` option word sequence the way the tool itself reads it (GNU getopt).
+    """Read prefix command options up to its first operand (GNU getopt).
 
     Short clusters: the flag letters come first, and the first value-taking letter takes the rest of
     the word or, when the word ends there, the next word. Long options resolve by exact spelling or
@@ -2053,7 +2065,7 @@ def _read_wrapper_options(
         if name == "env" and option in ("-S", "--split-string"):
             return chdir, [value, *rest[idx + step :]], argv0, len(rest)
         new_dir: str | None = None
-        if option in ("--chdir", "-C" if name == "env" else "-D"):
+        if option == "--chdir" or (name, option) in (("env", "-C"), ("sudo", "-D")):
             new_dir = value
         elif name == "sudo" and option in ("-R", "--chroot"):
             new_dir = "."
@@ -2757,7 +2769,7 @@ def _wrapper_chdir_cwds(base_cwd: Path, chdir: str) -> list[Path] | None:
     return out
 
 
-def _unwrap_command(tokens: list[str]) -> tuple[list[str] | None, str | None]:
+def _unwrap_command(tokens: list[str], *, enrolled: bool = True) -> tuple[list[str] | None, str | None]:
     """(inner argv, inner script) of a wrapper: `env/nice/timeout/sudo/... cmd`, `bash -c '<script>'`,
     `eval <words>`. (None, None) when `tokens` is not a wrapper."""
     if not tokens:
@@ -2776,6 +2788,23 @@ def _unwrap_command(tokens: list[str]) -> tuple[list[str] | None, str | None]:
             if not arg.startswith("-") and not arg.startswith("+"):
                 break  # a script file: its contents are not visible
         return None, None
+    if name in ("taskset", "chrt"):
+        if not enrolled:
+            return None, None
+        options = _read_wrapper_options(tokens)
+        if options is None:
+            raise shell.ShellSyntaxError(f"unrecognized {name} options")
+        # util-linux consumes a mask/list or a priority before the executable.
+        # Only chrt also accepts a separator after that operand.
+        index = options[3]
+        if index >= len(rest):
+            return None, None
+        if _unknown_operand(rest[index]):
+            raise shell.ShellSyntaxError(f"unresolved {name} operand")
+        index += 1
+        if name == "chrt" and rest[index:index + 1] == ["--"]:
+            index += 1
+        return rest[index:] or None, None
     value_opts = _PREFIX_CMDS.get(name)
     if value_opts is None:
         return None, None
@@ -2803,7 +2832,7 @@ def _unknown_operand(target: str) -> bool:
     return any(ch in target for ch in "$`~")
 
 
-def _shell_stdin_arguments(tokens: list[str]) -> list[str] | None:
+def _shell_stdin_arguments(tokens: list[str], *, enrolled: bool) -> list[str] | None:
     """None for a data reader, otherwise the positional inputs of a script on stdin."""
     for _ in range(5):
         if not tokens:
@@ -2812,7 +2841,7 @@ def _shell_stdin_arguments(tokens: list[str]) -> list[str] | None:
         if name == "busybox" and len(tokens) > 1:
             tokens = tokens[1:]
             continue
-        inner, script = _unwrap_command(tokens)
+        inner, script = _unwrap_command(tokens, enrolled=enrolled)
         if name in _SHELL_NAMES:
             command, words = shell_arguments(tokens[1:], read_stdin=True)
             if words is not None and command is None:
@@ -3343,7 +3372,7 @@ def _walk_program(
         children = list(seg.substitutions)
         piped_input = index > 0 and parsed.commands[index - 1].separator in {"|", "|&"}
         stdin = seg.stdin_source
-        inputs = _shell_stdin_arguments(tokens) if seg.redirects or piped_input else None
+        inputs = _shell_stdin_arguments(tokens, enrolled=enrolled) if seg.redirects or piped_input else None
         binding = None
         if inputs is not None:
             if piped_input and stdin is None:
@@ -3372,7 +3401,7 @@ def _walk_program(
                 return denial
 
         # A wrapper runs another command: check that command (or script) as its own command line.
-        inner_argv, inner_script = _unwrap_command(tokens)
+        inner_argv, inner_script = _unwrap_command(tokens, enrolled=enrolled)
         if inner_script is not None or inner_argv is not None:
             # A nested prefix may change cwd or split its own arguments. Keep
             # its actual input attached for that recheck and let the innermost
