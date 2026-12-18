@@ -2786,9 +2786,12 @@ class _Directories:
 def _locations(parsed: shell.Program, base: Path, work: _Budget) -> Iterator[tuple[shell.Command, _Directories]]:
     """Leave subshells and definitions at their original cwd. Merge branch exits."""
     parent = work.location
-    cwd = _Directories(base) if parent is None else _Directories(
-        base, parent.dynamic, parent.alternatives.copy(), creation_base=parent.creation_base,
-    )
+    # Legacy loop and function checks inherit uncertainty even when all
+    # alternatives are known. A new leaf can use their explicit bases.
+    cwd = _Directories(base, work.uncertain)
+    if parent is not None:
+        cwd.alternatives = parent.alternatives.copy()
+        cwd.creation_base = parent.creation_base if parent.dynamic else base
     stack: list[tuple[shell.Token, _Directories]] = []
     list_start = None
     for command in parsed.commands:
