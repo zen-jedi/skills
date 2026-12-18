@@ -456,8 +456,9 @@ def _scope_committed_changes(
     An explicit guard --base-ref selects its own snapshot or range. Re-triage's
     --base-ref is different: it cannot reset accounting for a still-active scope.
     """
+    pin = nontest_base_ref(root, scope)
     changed = _collect_diff_changes(root, diff_spec)
-    if not explicit and (pin := nontest_base_ref(root, scope)) is not None:
+    if pin is not None and not explicit:
         original = _git_nul_paths(
             root, ["diff", "--no-renames", "--name-only", "-z", pin, "HEAD", "--"], required_base=pin
         )

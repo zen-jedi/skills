@@ -65,7 +65,8 @@ def nontest_base_ref(root: Path, scope: dict[str, Any]) -> str | None:
         raise _invalid("nontest_base_ref must be a full commit ID", field="nontest_base_ref")
     if _resolve_commit(root, pin) != pin:
         raise LcbError(
-            f"Cannot resolve nontest_base_ref '{pin}' to its original commit",
+            f"Cannot resolve nontest_base_ref '{pin}' to its original commit. Restore the missing history "
+            "or release the scope on a clean tree and run triage again.",
             EXIT_CLI_ERROR, code="invalid_base_ref", details={"nontest_base_ref": pin},
         )
     return pin
