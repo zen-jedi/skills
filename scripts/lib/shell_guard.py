@@ -24,8 +24,18 @@ from typing import Any
 from . import find_args
 from . import shell_tokens as shell
 from .git_ops import LcbError, git_state_dir, is_test_path, realpath_in_repo, run_git
-from .policy import inline_write_regex, protected_tracked_files, relative_target_may_hit
+from .policy import (
+    creation_candidates,
+    creation_directories,
+    inline_write_regex,
+    possible_creation_leaf,
+    protected_tracked_files,
+    protected_write_reason,
+    relative_target_may_hit,
+)
 from .positional_params import (
+    creation_arguments,
+    creation_words,
     is_dir_change_at,
     positional_find_exec_denial,
     positional_script_denial,
@@ -605,7 +615,7 @@ _READ_ONLY_CMDS = frozenset(
 _STATE_SAFE_GIT = frozenset({"status", "log", "diff", "show", "rev-parse", "ls-files", "check-ignore", "cat-file",
                              "ls-tree", "commit", "add"})  # fmt: skip
 _FIND_EXEC_ACTIONS = find_args.EXEC_ACTIONS
-_FIND_WRITE_ACTIONS = ("-fprint", "-fprint0", "-fprintf", "-fls")
+_FIND_WRITE_ACTIONS = find_args.OUTPUT_ACTIONS
 _XARGS_VALUE_OPTS = frozenset({"-I", "-n", "-P", "-d", "-E", "-L", "-s", "-a"})
 _COPY_DEST_LONG_PREFIX = re.compile(r"--target-director(?:y)?(?:=.*)?$")
 _LCB_DIR_MENTION_RE = re.compile(r"(?<![\w.-])\.lcb(?![\w-])", re.IGNORECASE)
@@ -2295,10 +2305,11 @@ def _recurse_script(
     check_write: WriteCheck,
     _depth: int,
     work_budget: list[int],
+    arguments: list[str] | None = None,
 ) -> str | None:
     return _check_run_command(
         root, cur_cwd, scope, script, existing_nontest, policy, check_write=check_write,
-        _depth=_depth + 1, _work_budget=work_budget,
+        _depth=_depth + 1, _work_budget=work_budget, _arguments=arguments,
     )
 
 
@@ -2715,9 +2726,12 @@ class _Directories:
     dynamic: bool = False
     alternatives: set[Path] = field(default_factory=set)
     jobs: set[Path] = field(default_factory=set)
+    # Keep the original tracked-path decision for pushd and HOME. For a new
+    # leaf we can additionally locate a single, unambiguous destination.
+    creation_base: Path | None = None
 
     def copy(self) -> _Directories:
-        return _Directories(self.current, self.dynamic, self.alternatives.copy(), self.jobs.copy())
+        return _Directories(self.current, self.dynamic, self.alternatives.copy(), self.jobs.copy(), self.creation_base)
 
     def include(self, dest: Path, work: list[int], *, job: bool = False) -> None:
         if dest in self.alternatives:
@@ -2731,12 +2745,28 @@ class _Directories:
         elif len(work) == _CWD_OVERFLOW:
             work.append(1)
 
-    def advance(self, command: shell.Command, tokens: list[str], work: list[int]) -> None:
+    def advance(
+        self, command: shell.Command, tokens: list[str], work: list[int], *, has_policy: bool, initial: bool,
+    ) -> None:
         idx = next((i for i in range(len(tokens)) if is_dir_change_at(tokens, i)), None)
         if idx is None:
             return
         args = [a for a in tokens[idx + 1:] if not a.startswith("-")]
+        self.creation_base = None
         if tokens[idx] != "cd" or len(args) != 1 or any(c in args[0] for c in "$`~"):
+            if has_policy and not self.dynamic and not self.alternatives:
+                if (
+                    initial and len(tokens) == 2 and tokens[0] == "cd"
+                    and tokens[1] in {"$HOME", "${HOME}"} and tokens[1].dynamic
+                    and (home := os.environ.get("HOME")) and Path(home).is_absolute()
+                ):
+                    self.creation_base = Path(home)
+                elif (
+                    tokens[idx] == "pushd" and len(tokens) == idx + 2
+                    and not tokens[-1].startswith(("-", "+"))
+                    and not any(c in tokens[-1] for c in "$`~*?[")
+                ):
+                    self.creation_base = self.current / tokens[-1]
             self.dynamic = True
             return
         dest = Path(args[0])
@@ -2755,7 +2785,13 @@ class _Directories:
 
 def _locations(parsed: shell.Program, base: Path, work: _Budget) -> Iterator[tuple[shell.Command, _Directories]]:
     """Leave subshells and definitions at their original cwd. Merge branch exits."""
-    cwd = _Directories(base, work.uncertain, set(work.possible))
+    parent = work.location
+    # Legacy loop and function checks inherit uncertainty even when all
+    # alternatives are known. A new leaf can use their explicit bases.
+    cwd = _Directories(base, work.uncertain)
+    if parent is not None:
+        cwd.alternatives = parent.alternatives.copy()
+        cwd.creation_base = parent.creation_base if parent.dynamic else base
     stack: list[tuple[shell.Token, _Directories]] = []
     list_start = None
     for command in parsed.commands:
@@ -2769,6 +2805,8 @@ def _locations(parsed: shell.Program, base: Path, work: _Budget) -> Iterator[tup
                     parent.include(cwd.current, work)
                 for dest in cwd.alternatives:
                     parent.include(dest, work)
+                if cwd.dynamic and cwd.creation_base != parent.creation_base:
+                    parent.creation_base = None
                 parent.dynamic |= cwd.dynamic
             cwd = parent
         for frame in frames[len(stack):]:
@@ -2807,6 +2845,7 @@ class _Function:
             cwd.include(dest, work)
         if self.dynamic or (moved and self.exits):
             cwd.dynamic = True
+            cwd.creation_base = None
 
 
 class _Budget(list[int]):
@@ -2814,16 +2853,135 @@ class _Budget(list[int]):
 
     compound = False
     uncertain = False
-    possible: frozenset[Path] = frozenset()
+    location: _Directories | None = None
+    arguments: list[str] | None = None
     find_action: str | None = None
     word_denial: str | None = None
     _protected: list[str] | None = None
+    _tracked_dirs: set[str] | None = None
+    _creation_dirs: tuple[str, ...] | None = None
 
     def protected(self, root: Path, policy: dict[str, Any]) -> list[str]:
         """One index snapshot for this invocation and its nested shell walks only."""
         if self._protected is None:
-            self._protected = protected_tracked_files(root, policy)
+            self._tracked_dirs = set()
+            self._protected = protected_tracked_files(root, policy, directories=self._tracked_dirs)
         return self._protected
+
+    def creation_denial(self, root: Path, policy: dict[str, Any], target: str) -> str | None:
+        """Check a possible creation without treating a removal as a new file."""
+        if not policy["protected_paths"] or not target or Path(target).is_absolute():
+            return None
+        if self.location is None or not self.location.dynamic:
+            return None
+        if charge := _budget_charge(self, "possible protected destinations"):
+            return charge
+        name = os.path.normpath(_normalize_rel(target))
+        if name == ".." or name.startswith("../"):
+            return _with_next("Blocked relative creation above an unknown directory near protected paths", _NEXT_LITERAL_CD)
+        if self.location.creation_base is not None:
+            rel, _ = _resolve_hook_target_rel(root, self.location.creation_base, target)
+            if rel is None:
+                return None
+            candidates = iter((rel,))
+        else:
+            if not possible_creation_leaf(name, policy):
+                return None
+            if self._creation_dirs is None:
+                self.protected(root, policy)
+                self._creation_dirs = creation_directories(root, policy, self._tracked_dirs or set())
+            candidates = creation_candidates(root, name, self._creation_dirs)
+        for index, candidate in enumerate(candidates):
+            if index and (charge := _budget_charge(self, "possible protected destinations")):
+                return charge
+            if protected_write_reason(candidate, policy) and (root / candidate).parent.is_dir():
+                return _with_next(
+                    f"Blocked creation of '{target}' after dynamic cd/pushd/popd: it may resolve to a "
+                    "protected path (LCB policy protected_paths)",
+                    _NEXT_LITERAL_CD,
+                )
+        return None
+
+
+def _link_creations(args: list[str]) -> Iterator[str]:
+    """Read link names, including the basename created inside a destination directory."""
+    directory = None
+    single = False
+    sources: list[str] = []
+    words = iter(args)
+    for word in words:
+        if word == "--":
+            sources.extend(words)
+            break
+        if word in ("-t", "--target-directory"):
+            directory = next(words, "")
+        elif word.startswith("--target-directory="):
+            directory = word.split("=", 1)[1]
+        elif word == "--suffix":
+            next(words, None)
+        elif word == "--no-target-directory":
+            single = True
+        elif word.startswith("-") and not word.startswith("--") and word != "-":
+            for i, flag in enumerate(word[1:], 2):
+                if flag in "St":
+                    value = word[i:] or next(words, "")
+                    if flag == "t":
+                        directory = value
+                    break
+                single |= flag == "T"
+        elif not word.startswith("--"):
+            sources.append(word)
+    if directory is None:
+        if len(sources) < 2:
+            if sources:
+                yield Path(sources[0]).name
+            return
+        directory = sources.pop()
+        yield directory
+        if single:
+            return
+    for source in sources:
+        yield str(Path(directory) / Path(source).name)
+
+
+def _creation_targets(seg: shell.Command, cmd: str, rest: list[str], targets: list[tuple[str, bool]]) -> Iterator[str]:
+    """Creation is distinct from hard-link content writes. A removed name is never a destination."""
+    outputs = seg.outputs
+    yield from outputs
+    operands = targets[len(outputs):]
+    if cmd in {"touch", "truncate"}:
+        values = {"--reference", "--date" if cmd == "touch" else "--size"}
+        short_value = r"-[acfmh]*[rdt]" if cmd == "touch" else r"-[co]*[rs]"
+        words = iter(rest)
+        for word in words:
+            if word == "--":
+                yield from words
+                break
+            if word in values or re.fullmatch(short_value, word):
+                next(words, None)
+            elif not word.startswith("-"):
+                yield word
+    elif cmd in {"tee", "dd", "rsync"}:
+        yield from (name for name, _ in operands)
+    elif cmd in {"cp", "install", "mv"}:
+        directory, paths = _copy_destination_dir(rest)
+        if directory is not None:
+            yield from (name for name, _ in operands)
+        elif paths:
+            dest = paths[-1]
+            yield dest
+            # The last operand can itself be a directory. The existing
+            # parent check discards children under a nonexistent directory.
+            if "-T" not in rest and "--no-target-directory" not in rest:
+                for source in paths[:-1]:
+                    yield str(Path(dest) / Path(source).name)
+    elif cmd == "ln":
+        yield from _link_creations(rest)
+    elif cmd == "find":
+        # Action payloads are rechecked independently with their actual argv.
+        for action, args in find_args.traversal(rest).actions():
+            if action in _FIND_WRITE_ACTIONS:
+                yield args[0]
 
 
 def _redirect_denial(parsed: shell.Program, standalone_c: bool) -> str | None:
@@ -2857,6 +3015,7 @@ def _check_run_command(
     _depth: int = 0,
     _work_budget: list[int] | None = None,
     _standalone_c: bool = False,
+    _arguments: list[str] | None = None,
 ) -> str | None:
     """Validate one submitted source, child source or already-separated argv."""
     work = _work_budget if isinstance(_work_budget, _Budget) else _Budget(
@@ -2865,7 +3024,10 @@ def _check_run_command(
     if _depth > 4:
         return _with_next("Blocked deeply nested wrapper commands", "run the inner command directly.")
     init_recheck_allowance(work, cmd_line)
-    compound, uncertain, possible = work.compound, work.uncertain, work.possible
+    compound, uncertain, location = work.compound, work.uncertain, work.location
+    arguments = work.arguments
+    if _arguments is not None:
+        work.arguments = _arguments
     try:
         if isinstance(cmd_line, shell.Word) and cmd_line.unresolved:
             raise shell.ShellSyntaxError("unresolved shell script")
@@ -2881,7 +3043,7 @@ def _check_run_command(
         if work.word_denial is None:
             work.word_denial = _redirect_denial(parsed, _standalone_c and scope is None)
         if work.word_denial is None and (expanded := _word_projection(parsed, work)) is not None:
-            work.compound, work.uncertain, work.possible = compound, uncertain, possible
+            work.compound, work.uncertain, work.location = compound, uncertain, location
             denial = _walk_program(root, base_cwd, scope, expanded, existing_nontest, policy, check_write, _depth, work)
             if denial:
                 work.word_denial = denial
@@ -2896,7 +3058,8 @@ def _check_run_command(
             f"Blocked shell input with unknown effects on protected paths ({error})", _NEXT_EDIT_TOOLS,
         )
     finally:
-        work.compound, work.uncertain, work.possible = compound, uncertain, possible
+        work.compound, work.uncertain, work.location = compound, uncertain, location
+        work.arguments = arguments
         if _work_budget is not None and _work_budget is not work:
             _work_budget[:] = work
 
@@ -2981,10 +3144,11 @@ def _walk_program(
         rest = tokens[1:]
         cur_cwd = cwd.current
         alternatives = set(cwd.alternatives)
-        cwd_uncertain = parent_uncertain or cwd.dynamic or bool(alternatives)
+        dynamic = cwd.dynamic
+        cwd_uncertain = parent_uncertain or dynamic or bool(alternatives)
         _work_budget.compound = parent_compound or seg.guarded
         _work_budget.uncertain = cwd_uncertain
-        _work_budget.possible = frozenset(alternatives)
+        _work_budget.location = cwd.copy() if cwd_uncertain else None
         if enrolled:
             if tokens and (tokens[0].unresolved or tokens[0].dynamic):
                 raise shell.ShellSyntaxError("unresolved executable")
@@ -3056,8 +3220,10 @@ def _walk_program(
             if inputs and stdin is not None:
                 binding = (stdin.body if stdin.body is not None else stdin.target, inputs)
         for child in children:
+            # Only the effective stdin script receives the words following -s.
+            arguments = ["", *binding[1]] if binding and child is binding[0] else None
             denial = _recurse_script(root, cur_cwd, scope, policy, child, existing_nontest, check_write,
-                                     _depth, _work_budget)
+                                     _depth, _work_budget, arguments)
             if denial is not None:
                 return denial
 
@@ -3079,6 +3245,8 @@ def _walk_program(
                 root, cur_cwd, scope, inner_line, existing_nontest, policy, check_write=check_write,
                 _depth=_depth + 1, _work_budget=_work_budget,
                 _standalone_c=cmd in _SHELLS and inner_script is tokens[-1],
+                _arguments=creation_arguments(tokens, inner_script)
+                if inner_script is not None and cmd in _SHELL_NAMES | _SHELLS else None,
             )
             if inner_denial is not None:
                 return inner_denial
@@ -3098,7 +3266,10 @@ def _walk_program(
 
         # The command's own redirects use the incoming cwd. Changes apply
         # only to later occurrences, including after an early continue.
-        cwd.advance(seg, tokens, _work_budget)
+        cwd.advance(
+            seg, tokens, _work_budget, has_policy=policy is not None,
+            initial=not index and not _depth and not seg.frames and len(raw_tokens) == len(tokens),
+        )
         if enrolled:
             if cmd in functions:
                 functions[cmd].apply(cwd, _work_budget)
@@ -3305,6 +3476,15 @@ def _walk_program(
                             "protected path (LCB policy protected_paths)",
                             _NEXT_LITERAL_CD,
                         )
+
+            if dynamic and is_mutating:
+                for raw in _creation_targets(seg, cmd, rest, write_targets):
+                    if _work_budget.find_action and raw == "{}":
+                        continue  # Covered by the enclosing traversal.
+                    for word in _brace_expand(raw):
+                        for target in creation_words(word, _work_budget.arguments or []):
+                            if denial := _work_budget.creation_denial(root, policy, target):
+                                return denial
 
         if scope is not None:
             if cmd == "patch" and "--dry-run" not in rest:

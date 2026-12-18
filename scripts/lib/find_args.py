@@ -6,6 +6,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 
+OUTPUT_ACTIONS = ("-fprint", "-fprint0", "-fprintf", "-fls")
 EXEC_ACTIONS = ("-exec", "-execdir", "-ok", "-okdir")
 # `find` primaries that take one argument (skipped as a value, never read as an operator).
 _ARG_PRIMARIES = frozenset({
@@ -60,7 +61,9 @@ class Traversal:
                 yield tok, words[start:i]
                 i += 1
             else:
-                if tok in ("-follow", "-files0-from", "-delete"):
+                if tok in OUTPUT_ACTIONS and i < len(words):
+                    yield tok, words[i:i + 1]
+                elif tok in ("-follow", "-files0-from", "-delete"):
                     yield tok, []
                 i += arity(tok) or 0
 
