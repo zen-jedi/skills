@@ -298,6 +298,82 @@ def _script_changes_dir(script: str) -> bool:
     )
 
 
+def _xargs_wrapper_denial(tokens: list[str], index: int, work: _Budget) -> str | None:
+    """Follow the input command through applets and split strings as argv.
+
+    This scope-only view supplements the old checks on the original command.
+    One env invocation can split its options repeatedly before it runs a program.
+    """
+    from .shell_guard import (
+        _PREFIX_CMDS,
+        _XARGS_VALUE_OPTS,
+        _XARGS_WRITERS,
+        _env_split_argv,
+        _read_wrapper_options,
+        _unwrap_command,
+    )
+    from .wrapper_writes import _charge_line
+
+    parallel = Path(tokens[0]).name == "parallel"
+    argv = tokens[index + 1:]
+    if parallel and ":::" in argv:
+        argv = argv[:argv.index(":::")]
+    replacement = "{}" if parallel else None
+    options = iter(tokens[1:index + 1])
+    for option in options:
+        if option in _XARGS_VALUE_OPTS:
+            value = next(options, None)
+            if option == "-I":
+                replacement = value
+
+    depth = splits = 0
+    while argv:
+        # GNU xargs replaces arguments, not the initial executable name.
+        if (depth or parallel) and replacement and replacement in argv[0]:
+            return _pos_reason("Blocked an input-dependent command under xargs/parallel")
+        if splits and argv[0].startswith("#"):
+            return _pos_reason("Blocked an ambiguous env -S comment at the command position")
+        name = Path(argv[0]).name
+        if name != "busybox" and name not in _PREFIX_CMDS:
+            if depth:
+                script, _ = _trailing_words(argv)
+                if name in _XARGS_WRITERS or (script is not None and _script_is_writing(script)):
+                    return _pos_reason(f"Blocked xargs/parallel running {name} on unknown input paths")
+            return None
+        if depth == 4:
+            return _pos_reason("Blocked deeply nested xargs/parallel wrappers")
+        if name == "busybox":
+            argv = argv[1:]
+        elif name == "env":
+            options_read = _read_wrapper_options(argv)
+            if options_read is None:
+                return _pos_reason("Blocked unreadable env options under xargs/parallel")
+            _, split, _, inner = options_read
+            if split is not None:
+                if splits == 4:
+                    return _pos_reason("Blocked too many env -S splits under xargs/parallel")
+                expanded = _env_split_argv(split)
+                if isinstance(expanded, str):
+                    return expanded
+                argv = ["env", *expanded]
+                if charge := _charge_line(work, shell.from_argv(argv), "xargs/parallel env -S"):
+                    return charge
+                splits += 1
+                continue
+            # env accepts names that are not shell identifiers, including after --.
+            start = 1 + inner
+            while start < len(argv) and "=" in argv[start]:
+                start += 1
+            argv = argv[start:]
+        else:
+            inner_argv, _ = _unwrap_command(argv)
+            argv = inner_argv or []
+        depth += 1
+    if splits:
+        return _pos_reason("Blocked xargs/parallel env -S with no fixed command")
+    return None
+
+
 def positional_xargs_denial(
     root: Path,
     seg_cwd: Path,
@@ -322,6 +398,8 @@ def positional_xargs_denial(
 
     rest = tokens[1:]
     readings = [_xargs_command_word_index(rest)]
+    if scope is not None and (denial := _xargs_wrapper_denial(tokens, readings[0], work_budget)):
+        return denial
     # GNU long value options main's walk does not know (`--max-procs 2`, `--replace {}`): an
     # additional reading that skips their values too — extra readings only add checks.
     gnu_idx: int | None = None

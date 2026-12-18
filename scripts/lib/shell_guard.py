@@ -631,6 +631,7 @@ _STATE_SAFE_GIT = frozenset({"status", "log", "diff", "show", "rev-parse", "ls-f
                              "ls-tree", "commit", "add"})  # fmt: skip
 _FIND_EXEC_ACTIONS = find_args.EXEC_ACTIONS
 _FIND_WRITE_ACTIONS = find_args.OUTPUT_ACTIONS
+_XARGS_WRITERS = _REMOVAL_CMDS | {"find", "ln", "cp", "rsync", "tar"}
 _XARGS_VALUE_OPTS = frozenset({"-I", "-n", "-P", "-d", "-E", "-L", "-s", "-a"})
 _COPY_DEST_LONG_PREFIX = re.compile(r"--target-director(?:y)?(?:=.*)?$")
 _LCB_DIR_MENTION_RE = re.compile(r"(?<![\w.-])\.lcb(?![\w-])", re.IGNORECASE)
@@ -1503,9 +1504,7 @@ def _lcb_state_segment_denial(
                 "run find without -L, on a literal directory below the repository root.",
             )
         operands = _find_start_points(rest)
-    elif cmd in ("xargs", "parallel") and (
-        _xargs_command(rest) in _REMOVAL_CMDS or _xargs_command(rest) in ("find", "ln", "cp", "rsync", "tar")
-    ):
+    elif cmd in ("xargs", "parallel") and _xargs_command(rest) in _XARGS_WRITERS:
         return _with_next(
             f"Blocked `{cmd} {_xargs_command(rest)}` while an LCB scope is active: the paths it changes come from "
             "stdin, so the guard cannot see whether they include .lcb/ or <git-dir>/lcb/",
@@ -1572,7 +1571,7 @@ def _lcb_state_segment_denial(
                 "the guard cannot see whether they include .lcb/ or <git-dir>/lcb/",
                 "run the command on literal paths, whose targets the guard can check.",
             )
-        if deep_name in _REMOVAL_CMDS or deep_name in ("find", "ln", "cp", "rsync", "tar"):
+        if deep_name in _XARGS_WRITERS:
             return _with_next(
                 f"Blocked `{cmd} {deep_name}` while an LCB scope is active: the paths it changes come from "
                 "stdin, so the guard cannot see whether they include .lcb/ or <git-dir>/lcb/",
@@ -2334,6 +2333,18 @@ def _recurse_script(
     )
 
 
+def _env_split_argv(split_words: list[str]) -> list[str] | str:
+    """Return the expanded argv or a denial. Split only the option value, never the tail."""
+    value, *tail = split_words
+    if not value or any(ch in word for word in split_words for ch in "$\\"):
+        return _with_next("Blocked an unreadable env -S value", _NEXT_EDIT_TOOLS)
+    try:
+        expanded = shlex.split(value)
+    except ValueError:
+        return _with_next("Blocked an incomplete env -S value", _NEXT_EDIT_TOOLS)
+    return [*expanded, *tail]
+
+
 def _wrapper_chdir_denial(
     root: Path,
     cur_cwd: Path,
@@ -2390,17 +2401,11 @@ def _wrapper_chdir_denial(
         )
     chdir, split_words, _argv0, _inner_idx = read
     if split_words is not None:
-        # Only the option value has env's split-string grammar. The remaining
-        # argv slots, including literal quote/operator words, pass through.
-        value, *tail = split_words
-        if not value or any(ch in word for word in split_words for ch in "$\\"):
-            return _with_next("Blocked an unreadable env -S value", _NEXT_EDIT_TOOLS)
-        try:
-            expanded = shlex.split(value)
-        except ValueError:
-            return _with_next("Blocked an incomplete env -S value", _NEXT_EDIT_TOOLS)
+        expanded = _env_split_argv(split_words)
+        if isinstance(expanded, str):
+            return expanded
         prefix = ["env", *(["-C", chdir] if chdir is not None else [])]
-        line = shell.from_argv([*prefix, *expanded, *tail], stdin=stdin)
+        line = shell.from_argv([*prefix, *expanded], stdin=stdin)
         charge = _charge_wrapper_line(work_budget, line, "env -S argument recheck")
         if charge is not None:
             return charge
