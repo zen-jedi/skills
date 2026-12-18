@@ -209,3 +209,43 @@ def test_same_base_needs_no_extra_pin_and_a_failed_widening_is_atomic(run_lcb, r
     assert refused["code"] == "scope_widening_blocked"
     assert (repo / SCOPE).read_bytes() == before
     assert _guard(run_lcb, repo, "--mode", "cli")["nontest_files"] == ["src/a.py"]
+
+
+def test_scoped_ci_uses_the_same_file_cap(run_lcb, repo):
+    _triage(run_lcb, repo, "--max-nontest-files", "1")
+    _commit(repo, "src/a.py", "src/b.py")
+    _triage(run_lcb, repo)
+    report = _guard(run_lcb, repo, "--mode", "ci", rc=3)
+    assert report["nontest_count"] == 2
+    assert "nontest_file_cap_exceeded" in {item["code"] for item in report["violations"]}
+
+
+def test_an_explicit_range_does_not_make_a_malformed_pin_valid(tmp_path, run_lcb):
+    repo = init_git_repo(tmp_path / "repo", files={"src/a.py": "a = 1\n"})
+    scope = _triage(run_lcb, repo, "--verification-cmd", "pytest")["scope"]
+    scope["nontest_base_ref"] = "main"
+    (repo / SCOPE).write_text(json.dumps(scope))
+    assert _guard(run_lcb, repo, "--mode", "cli", "--base-ref", "HEAD", rc=2)["code"] == "invalid_scope"
+
+
+def test_failed_accounting_diff_is_not_an_empty_diff(run_lcb, repo, monkeypatch):
+    import subprocess
+
+    from lib import guard
+    from lib.git_ops import LcbError
+
+    _triage(run_lcb, repo)
+    _commit(repo, "src/a.py")
+    scope = _triage(run_lcb, repo)["scope"]
+    pin = scope["nontest_base_ref"]
+    real_git = guard.run_git
+
+    def fail_pinned_diff(root, args, **kwargs):
+        if "diff" in args and pin in args:
+            return subprocess.CompletedProcess(args, 128, stdout="", stderr="read error")
+        return real_git(root, args, **kwargs)
+
+    monkeypatch.setattr(guard, "run_git", fail_pinned_diff)
+    with pytest.raises(LcbError) as exc:
+        guard._hook_existing_nontest(repo, scope, None)
+    assert exc.value.code == "invalid_base_ref"
