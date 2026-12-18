@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+from collections.abc import Iterator
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -156,10 +157,16 @@ def protected_write_reason(rel: str, policy: dict[str, Any] | None, root: Path |
     return None
 
 
-def protected_tracked_files(root: Path, policy: dict[str, Any]) -> list[str]:
+def protected_tracked_files(
+    root: Path, policy: dict[str, Any], *, directories: set[str] | None = None,
+) -> list[str]:
     """Tracked files (plus the policy file) that the policy protects."""
     listing = run_git(root, ["-c", "core.quotePath=false", "ls-files", "-z"])
     files = {_normalize_rel(item) for item in listing.stdout.split("\0") if item}
+    if directories is not None:
+        # A rule such as db/*/schema/*.sql can cover the first SQL file in a
+        # directory whose only tracked entry is a README. Keep the same snapshot.
+        directories.update(f.rpartition("/")[0] for f in files)
     files.add(POLICY_PATH)
     return sorted(f for f in files if _protected_match(f, policy) is not None)
 
@@ -197,6 +204,39 @@ def _literal_prefix(pattern: str) -> str:
     norm = _normalize_rel(pattern)
     cut = min((norm.find(ch) for ch in "*?[" if ch in norm), default=len(norm))
     return norm[:cut]
+
+
+def creation_directories(root: Path, policy: dict[str, Any], tracked: set[str]) -> tuple[str, ...]:
+    """Index possible working directories once, without walking the working tree."""
+    bases = {""}
+    for pattern in policy["protected_paths"]:
+        prefix = _literal_prefix(pattern)
+        if prefix.startswith("/") or ".." in prefix.split("/"):
+            continue
+        # A named directory can be empty. A wildcard directory can already
+        # have tracked children, none of which matches the protected leaf.
+        parent = prefix.rpartition("/")[0]
+        bases.add(parent)
+        if prefix and (root / prefix).is_dir():
+            bases.add(prefix.rstrip("/"))
+        if "**" in pattern or any(c in _normalize_rel(pattern).rpartition("/")[0] for c in "*?["):
+            bases.update(d for d in tracked if not parent or d.startswith(parent + "/"))
+    for directory in tuple(bases):
+        while "/" in directory:
+            directory = directory.rpartition("/")[0]
+            if directory in bases:
+                break
+            bases.add(directory)
+    return tuple(sorted(bases))
+
+
+def creation_candidates(root: Path, name: str, bases: tuple[str, ...]) -> Iterator[str]:
+    """Place a new leaf under possible working directories, including the checkout's parent."""
+    first, _, tail = name.partition("/")
+    if tail and fnmatchcase(root.name, first):
+        yield tail
+    for base in bases:
+        yield f"{base}/{name}" if base else name
 
 
 def inline_write_regex(policy: dict[str, Any]) -> re.Pattern[str]:

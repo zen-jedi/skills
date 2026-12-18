@@ -24,7 +24,14 @@ from typing import Any
 from . import find_args
 from . import shell_tokens as shell
 from .git_ops import LcbError, git_state_dir, is_test_path, realpath_in_repo, run_git
-from .policy import inline_write_regex, protected_tracked_files, relative_target_may_hit
+from .policy import (
+    creation_candidates,
+    creation_directories,
+    inline_write_regex,
+    protected_tracked_files,
+    protected_write_reason,
+    relative_target_may_hit,
+)
 from .positional_params import (
     is_dir_change_at,
     positional_find_exec_denial,
@@ -605,7 +612,7 @@ _READ_ONLY_CMDS = frozenset(
 _STATE_SAFE_GIT = frozenset({"status", "log", "diff", "show", "rev-parse", "ls-files", "check-ignore", "cat-file",
                              "ls-tree", "commit", "add"})  # fmt: skip
 _FIND_EXEC_ACTIONS = find_args.EXEC_ACTIONS
-_FIND_WRITE_ACTIONS = ("-fprint", "-fprint0", "-fprintf", "-fls")
+_FIND_WRITE_ACTIONS = find_args.OUTPUT_ACTIONS
 _XARGS_VALUE_OPTS = frozenset({"-I", "-n", "-P", "-d", "-E", "-L", "-s", "-a"})
 _COPY_DEST_LONG_PREFIX = re.compile(r"--target-director(?:y)?(?:=.*)?$")
 _LCB_DIR_MENTION_RE = re.compile(r"(?<![\w.-])\.lcb(?![\w-])", re.IGNORECASE)
@@ -2818,12 +2825,67 @@ class _Budget(list[int]):
     find_action: str | None = None
     word_denial: str | None = None
     _protected: list[str] | None = None
+    _tracked_dirs: set[str] | None = None
+    _creation_dirs: tuple[str, ...] | None = None
 
     def protected(self, root: Path, policy: dict[str, Any]) -> list[str]:
         """One index snapshot for this invocation and its nested shell walks only."""
         if self._protected is None:
-            self._protected = protected_tracked_files(root, policy)
+            self._tracked_dirs = set()
+            self._protected = protected_tracked_files(root, policy, directories=self._tracked_dirs)
         return self._protected
+
+    def creation_denial(self, root: Path, policy: dict[str, Any], target: str) -> str | None:
+        """Check a possible creation without treating a removal as a new file."""
+        if not policy["protected_paths"] or not target or Path(target).is_absolute():
+            return None
+        if self._creation_dirs is None:
+            self.protected(root, policy)
+            self._creation_dirs = creation_directories(root, policy, self._tracked_dirs or set())
+        name = os.path.normpath(_normalize_rel(target))
+        if name == ".." or name.startswith("../"):
+            return _with_next("Blocked relative creation above an unknown directory near protected paths", _NEXT_LITERAL_CD)
+        for candidate in creation_candidates(root, name, self._creation_dirs):
+            if charge := _budget_charge(self, "possible protected destinations"):
+                return charge
+            if protected_write_reason(candidate, policy) and (root / candidate).parent.is_dir():
+                return _with_next(
+                    f"Blocked creation of '{target}' after dynamic cd/pushd/popd: it may resolve to a "
+                    "protected path (LCB policy protected_paths)",
+                    _NEXT_LITERAL_CD,
+                )
+        return None
+
+
+def _creation_targets(seg: shell.Command, cmd: str, rest: list[str], targets: list[tuple[str, bool]]) -> Iterator[str]:
+    """Creation is distinct from hard-link content writes. A removed name is never a destination."""
+    outputs = seg.outputs
+    yield from outputs
+    operands = targets[len(outputs):]
+    if cmd in {"touch", "truncate"}:
+        values = {"-r", "--reference"}
+        values.update({"-t", "-d", "--date"} if cmd == "touch" else {"-s", "--size"})
+        words = iter(rest)
+        for word in words:
+            if word == "--":
+                yield from words
+                break
+            if word in values:
+                next(words, None)
+            elif not word.startswith("-"):
+                yield word
+    elif cmd in {"tee", "dd", "cp", "install", "rsync"}:
+        yield from (name for name, _ in operands)
+    elif cmd == "mv":
+        directory, _ = _copy_destination_dir(rest)
+        yield from (name for name, _ in (operands if directory is not None else operands[-1:]))
+    elif cmd == "ln" and operands:
+        yield operands[0][0]
+    elif cmd == "find":
+        # Action payloads are rechecked independently with their actual argv.
+        for action, args in find_args.traversal(rest).actions():
+            if action in _FIND_WRITE_ACTIONS:
+                yield args[0]
 
 
 def _redirect_denial(parsed: shell.Program, standalone_c: bool) -> str | None:
@@ -2981,7 +3043,8 @@ def _walk_program(
         rest = tokens[1:]
         cur_cwd = cwd.current
         alternatives = set(cwd.alternatives)
-        cwd_uncertain = parent_uncertain or cwd.dynamic or bool(alternatives)
+        dynamic = cwd.dynamic
+        cwd_uncertain = parent_uncertain or dynamic or bool(alternatives)
         _work_budget.compound = parent_compound or seg.guarded
         _work_budget.uncertain = cwd_uncertain
         _work_budget.possible = frozenset(alternatives)
@@ -3098,7 +3161,19 @@ def _walk_program(
 
         # The command's own redirects use the incoming cwd. Changes apply
         # only to later occurrences, including after an early continue.
-        cwd.advance(seg, tokens, _work_budget)
+        # A leading, plain home change has an explicit destination in the
+        # hook environment. Keep the original uncertain-path check via the
+        # alternative and never assume HOME after an assignment or a wrapper.
+        home = os.environ.get("HOME")
+        if (
+            scope is None and policy is not None and not index and not _depth and not seg.frames
+            and len(tokens) == len(raw_tokens) == 2 and tokens[0] == "cd"
+            and tokens[1] in {"$HOME", "${HOME}"} and tokens[1].dynamic
+            and home and Path(home).is_absolute() and seg.separator == "&&"
+        ):
+            cwd.include(Path(home).resolve(), _work_budget)
+        else:
+            cwd.advance(seg, tokens, _work_budget)
         if enrolled:
             if cmd in functions:
                 functions[cmd].apply(cwd, _work_budget)
@@ -3305,6 +3380,12 @@ def _walk_program(
                             "protected path (LCB policy protected_paths)",
                             _NEXT_LITERAL_CD,
                         )
+
+            if dynamic and is_mutating:
+                for raw in _creation_targets(seg, cmd, rest, write_targets):
+                    for target in _brace_expand(raw):
+                        if denial := _work_budget.creation_denial(root, policy, target):
+                            return denial
 
         if scope is not None:
             if cmd == "patch" and "--dry-run" not in rest:
