@@ -75,3 +75,11 @@ verification state and full provenance. The short digest is for display only. Pa
 least three observations and distinct repetition numbers when recorded. Unknown identities and
 failed identity checks cannot establish this rate. Historical class-only rows retain their
 descriptive statistics under a legacy label. They do not establish a qualified run.
+
+Replay a saved discovery report offline from its original revision with the same inputs.
+For the one-worker example use `python3 tests/scenarios/verify_discovery.py /tmp/discovery.json --jobs 1`.
+Supply the same tasks file, model override, arm and timeout if customized. Exit 0 means verified
+fixture agreement, 1 a verified non-qualifying observation and 2 insufficient or mismatched
+evidence. Old reports remain readable as historical data. The verifier compares recorded
+attempts, bound reads and aggregate scores against the selected corpus, source hashes and
+settings. Local digests do not prove who generated a receipt or that runs were independent.

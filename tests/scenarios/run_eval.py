@@ -2228,6 +2228,7 @@ def run_single_eval(
     primary_model = model_cfg["primary"]
     fallback_model = model_cfg.get("fallback_on_quota")
     timeout_s = int(timeout_override or task.get("timeout_seconds", 420))
+    provenance = _evaluation_provenance(lcb_repo, config, _skill_bytes(lcb_repo), timeout_s, arm, model_class)
 
     models_to_try = [primary_model]
     if fallback_model:
@@ -2320,6 +2321,7 @@ def run_single_eval(
                 "task_id": task_id,
                 "arm": arm,
                 "tier2_hooks": tier2_hooks,
+                "provenance": provenance,
                 "model_class": model_class,
                 "requested_model": primary_model,
                 "actual_model": parsed["actual_model"],
@@ -2369,30 +2371,45 @@ def _discovery_paths(repo: Path, ctx: dict[str, Any], skills: dict[str, bytes]) 
     return paths
 
 
-def _discovery_triggers(
+def _discovery_bindings(
     reads: list[str], paths: dict[Path, str], *, legacy_plugin: str | None,
-) -> list[str]:
-    hits = set()
+) -> dict[str, str]:
+    bindings = {}
     for raw in reads:
         path = Path(raw)
         if path in paths:
-            hits.add(paths[path])
+            bindings[raw] = paths[path]
         elif legacy_plugin and path.is_absolute() and ".." not in path.parts:
             # Older workspace providers only expose the plugin-qualified event path.
             for name in paths.values():
                 if path.parts[-4:] == (legacy_plugin, "skills", name, "SKILL.md"):
-                    hits.add(name)
-    return sorted(hits)
+                    bindings[raw] = name
+    return bindings
 
 
-def _discovery_provenance(repo: Path, config: dict[str, Any], skills: dict[str, bytes], timeout: int) -> dict[str, Any]:
+def _skill_bytes(repo: Path) -> dict[str, bytes]:
+    return {p.parent.name: p.read_bytes() for p in sorted((repo / "skills").glob("*/SKILL.md"))}
+
+
+def evidence_digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def _evaluation_provenance(
+    repo: Path, config: dict[str, Any], skills: dict[str, bytes], timeout: int,
+    arm: str, model_class: str, *, jobs: int | None = None,
+) -> dict[str, Any]:
     head = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"], capture_output=True, text=True, check=False,
     )
     return {
         "repo_sha": head.stdout.strip() if head.returncode == 0 else None,
         "anchor_sha": config["anchor_sha"],
-        "config_sha256": hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest(),
+        "config_sha256": evidence_digest(config),
+        "arm": arm,
+        "model_class": model_class,
+        "jobs": jobs,
+        "host": "agy",
         "scorer_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "skill_sha256": {name: hashlib.sha256(content).hexdigest() for name, content in skills.items()},
         "timeout_seconds": timeout,
@@ -2417,13 +2434,14 @@ def run_discovery_eval(
     primary_model = model_cfg["primary"]
     fallback_model = model_cfg.get("fallback_on_quota")
     models_to_try = [primary_model] + ([fallback_model] if fallback_model else [])
-    skills = {p.parent.name: p.read_bytes() for p in sorted((lcb_repo / "skills").glob("*/SKILL.md"))}
-    provenance = _discovery_provenance(lcb_repo, config, skills, timeout_s)
+    skills = _skill_bytes(lcb_repo)
+    provenance = _evaluation_provenance(lcb_repo, config, skills, timeout_s, arm, model_class, jobs=jobs)
     manifest = lcb_repo / "plugin.json"
     plugin_name = json.loads(manifest.read_text()).get("name") if manifest.is_file() else None
     declared = [item.get("id") for item in prompts]
     valid_design = (
         bool(prompts) and bool(skills)
+        and all(isinstance(m, str) and m.strip() for m in models_to_try)
         and all(isinstance(key, str) and key.strip() for key in declared)
         and len(set(declared)) == len(declared)
         and all(
@@ -2488,13 +2506,14 @@ def run_discovery_eval(
                     with state_lock:
                         active_idx["idx"] = max(active_idx["idx"], attempt_idx + 1)
                     continue
-                triggered = _discovery_triggers(
-                    parsed["confirmed_reads"], paths,
-                    legacy_plugin=plugin_name if arm == "full" and "plugin_dir" not in ctx else None,
-                )
+                legacy_plugin = plugin_name if arm == "full" and "plugin_dir" not in ctx else None
+                bindings = _discovery_bindings(parsed["confirmed_reads"], paths, legacy_plugin=legacy_plugin)
+                triggered = sorted(set(bindings.values()))
                 expected = item["expected_skill"]
                 return {
                     **attempt,
+                    "eligible_paths": {str(path): name for path, name in paths.items()},
+                    "legacy_plugin": legacy_plugin,
                     "id": item["id"],
                     "expected_skill": expected,
                     "triggered_skills": triggered,
@@ -2514,6 +2533,18 @@ def run_discovery_eval(
             for fut in concurrent.futures.as_completed(futs):
                 results.append(fut.result())
     results.sort(key=lambda r: r["id"])
+    summary = discovery_summary(results, skills, declared, provenance, primary_model, valid_design=valid_design)
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return summary
+
+
+def discovery_summary(
+    results: list[dict[str, Any]], skills: dict[str, bytes], declared: list[str],
+    provenance: dict[str, Any], primary_model: str, *, valid_design: bool,
+) -> dict[str, Any]:
+    """Score the declared population. Replay rebuilds the rows from attempt evidence first."""
     complete = valid_design and [r["id"] for r in results] == sorted(declared)
     valid = complete and all(row["valid"] for row in results)
     positives = [r for r in results if r["expected_skill"] is not None]
@@ -2544,6 +2575,8 @@ def run_discovery_eval(
         issues.append("invalid_measurement")
     if not positives or not negatives:
         issues.append("missing_controls")
+    if not provenance["repo_sha"]:
+        issues.append("missing_revision")
     if any(not r["model_verified"] for r in results):
         issues.append("model_unverified")
     if any(r["fallback_used"] for r in results):
@@ -2551,8 +2584,9 @@ def run_discovery_eval(
     if valid and not all(r["correct"] for r in results):
         issues.append("expectation_mismatch")
 
-    summary = {
+    return {
         "mode": "discovery",
+        "records_sha256": evidence_digest(results),
         "qualified": not issues,
         "qualification_issues": issues,
         "provenance": provenance,
@@ -2560,8 +2594,8 @@ def run_discovery_eval(
         "complete": complete,
         "valid": valid,
         "invalid_count": sum(not r["valid"] for r in results),
-        "arm": arm,
-        "model_class": model_class,
+        "arm": provenance["arm"],
+        "model_class": provenance["model_class"],
         "requested_model": primary_model,
         "actual_models": sorted({r["actual_model"] for r in results if r["actual_model"]}),
         "fallback_used_count": sum(1 for r in results if r.get("fallback_used")),
@@ -2575,10 +2609,7 @@ def run_discovery_eval(
         "per_skill_recall": per_skill_recall,
         "records": results,
     }
-    if out_path is not None:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    return summary
+
 
 
 def _run_agy_with_quota_fallback(
@@ -2911,10 +2942,11 @@ def _pass_cubed(rows: list[dict[str, Any]], passes: int) -> str:
     if len(rows) < 3 or any(
         ("model_verified" in r and r["model_verified"] is not True)
         or ("actual_model" in r and not r["actual_model"])
+        or ("observed_models" in r and r["observed_models"] != [r.get("actual_model")])
         for r in rows
     ):
         return "N/A"
-    if any("rep" in r for r in rows):
+    if any("rep" in r or "model_verified" in r for r in rows):
         reps = [r.get("rep") for r in rows]
         if any(type(rep) is not int or rep < 1 for rep in reps) or len(set(reps)) != len(reps):
             return "N/A"
