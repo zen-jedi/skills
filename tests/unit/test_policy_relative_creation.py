@@ -172,3 +172,18 @@ def test_leaf_misses_do_not_spend_the_budget_once_per_directory(tmp_path, patter
     assert check(repo, 'cd "$X" && touch a b c d e f g h i j', [pattern]) is None
     name = "config.lock" if pattern.endswith(".lock") else "002.sql"
     assert "protected" in (check(repo, 'cd "$X" && touch ' + name, [pattern]) or "")
+
+
+@pytest.mark.parametrize("writer", ["cp", "mv", "install"])
+def test_implicit_directory_destination_adds_the_source_basename(repo, writer):
+    rule = ["migrations/*.new"]
+    assert check(repo, f'cd "$X" && {writer} /tmp/002.new migrations', rule)
+    assert check(repo, f'cd "$X" && {writer} /tmp/002.new docs', rule) is None
+    assert check(repo, f'cd "$X" && {writer} -T /tmp/002.new migrations', rule) is None
+
+
+@pytest.mark.parametrize("writer", ["touch", "truncate -s0", "tee"])
+def test_find_selection_is_not_an_invented_literal_brace_filename(repo, writer):
+    command = 'cd "$X" && find project/src -exec ' + writer
+    assert check(repo, command + r" {} \;") is None
+    assert check(repo, command + r" {} new.sql \;")
