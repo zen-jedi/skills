@@ -255,6 +255,18 @@ def creation_candidates(root: Path, name: str, bases: tuple[str, ...]) -> Iterat
         yield f"{base}/{name}" if base else name
 
 
+def _possible_parent_suffix(suffix: str, pattern: str) -> bool:
+    """A fixed trailing directory component must agree before any directory is listed."""
+    if not suffix or any(c in suffix for c in "*?["):
+        return True
+    for name, part in zip(reversed(suffix.split("/")), reversed(pattern.split("/")), strict=False):
+        if "**" in part:
+            break
+        if not _matches_glob(name, part):
+            return False
+    return True
+
+
 def wildcard_creation_hit(
     root: Path, name: str, policy: dict[str, Any], work: list[int], cache: dict[str, tuple[str, ...]],
 ) -> bool:
@@ -269,14 +281,20 @@ def wildcard_creation_hit(
             continue
         if not possible_creation_leaf(name, {"protected_paths": [pattern]}):
             continue
+        if suffix and norm.endswith("/**"):
+            parent = norm  # The target may be deeper than the last named directory.
+        if not _possible_parent_suffix(suffix, parent):
+            continue
         if parent not in cache:
             cache[parent] = policy_dirs.matching_directories(root, parent, work)
         for directory in cache[parent]:
             work[0] -= 1
             if work[0] < 0:
                 raise policy_dirs.DirectoryLimit
-            if suffix and not (directory == suffix or directory.endswith("/" + suffix)):
-                continue
+            if suffix:
+                tail = "/".join(directory.split("/")[-len(suffix.split("/")):])
+                if not _matches_glob(tail, suffix):
+                    continue
             candidate = f"{directory}/{leaf}" if directory else leaf
             if _protected_match(candidate, policy):
                 return True
