@@ -2962,17 +2962,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Clean-room LCB benchmark runner")
     parser.add_argument(
         "--arm",
-        default=None,
+        action="append",
         help="baseline|cli|full|all (comma-separated allowed; defaults to full for --discovery, else baseline)",
     )
-    parser.add_argument("--tasks", default="t1,t2,t3,t4", help="Comma-separated task IDs (t1,t2,t3,t4)")
-    parser.add_argument("--models", default="strong,fast", help="Comma-separated model classes (strong,fast)")
+    parser.add_argument("--tasks", help="Comma-separated task IDs (t1,t2,t3,t4)")
+    parser.add_argument("--models", action="append", help="Model classes (default: strong,fast; discovery: strong)")
     parser.add_argument(
         "--model-override",
         default=None,
         help="Comma-separated model overrides (e.g. strong=<id>,fast=<id>)",
     )
-    parser.add_argument("--reps", type=int, default=3, help="Repetitions per (task, arm, model_class)")
+    parser.add_argument("--reps", type=int, action="append", help="Repetitions per cell (default: 3; discovery: 1)")
     parser.add_argument("--jobs", type=int, default=4, help="Max parallel eval workers")
     parser.add_argument("--resume", action="store_true", help="Skip (task, arm, model, rep) already in --out")
     parser.add_argument("--out", default=str(_SCENARIOS_DIR / "results" / "eval_results.jsonl"), help="Output JSONL path")
@@ -2996,6 +2996,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     config = load_tasks_config(Path(args.tasks_file))
     valid_model_classes = set(config.get("models", {}).keys()) or {"strong", "fast"}
+    for option in ("arm", "models", "reps"):
+        values = getattr(args, option)
+        if values and len(values) != 1:
+            parser.error(f"specify --{option} once")
+    arm = args.arm[0] if args.arm else ("full" if args.discovery else "baseline")
+    model = args.models[0] if args.models else ("strong" if args.discovery else "strong,fast")
+    reps = args.reps[0] if args.reps else (1 if args.discovery else 3)
+    if args.discovery:
+        if args.summary_only or args.canary or args.resume or args.tier2_hooks or args.tasks is not None:
+            parser.error("discovery does not support --summary-only, --canary, --resume, --tier2-hooks or --tasks")
+        if arm not in {"baseline", "cli", "full"} or model not in valid_model_classes or reps != 1:
+            parser.error("discovery requires one --arm, one --models class and --reps 1 per output file")
+        if args.jobs < 1 or (args.timeout is not None and args.timeout < 1):
+            parser.error("discovery requires positive --jobs and --timeout")
     overrides = parse_model_overrides(args.model_override, valid_model_classes)
     config = apply_model_overrides(config, overrides)
     lcb_repo = Path(args.lcb_repo).resolve()
@@ -3010,16 +3024,12 @@ def main(argv: list[str] | None = None) -> int:
         print(summarize_jsonl(records))
         return 0
 
-    raw_arm = args.arm if args.arm is not None else ("full" if args.discovery else "baseline")
-    arms = _expand_csv_arg(raw_arm, {"baseline", "cli", "full", "all"}, ["baseline", "cli", "full"])
-    models = _expand_csv_arg(args.models, valid_model_classes)
-
     if args.discovery:
         summary = run_discovery_eval(
             config=config,
             lcb_repo=lcb_repo,
-            arm=arms[0],
-            model_class=models[0],
+            arm=arm,
+            model_class=model,
             jobs=args.jobs,
             out_path=out_path,
             timeout_s=args.timeout if args.timeout is not None else 180,
@@ -3027,6 +3037,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
         return 0 if summary["qualified"] else 1
 
+    arms = _expand_csv_arg(arm, {"baseline", "cli", "full", "all"}, ["baseline", "cli", "full"])
+    models = _expand_csv_arg(model, valid_model_classes)
     if args.canary:
         summary = run_canary_eval(
             config=config,
@@ -3043,7 +3055,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if ok else 1
 
     valid_tasks = set(config["tasks"].keys())
-    tasks = _expand_csv_arg(args.tasks, valid_tasks)
+    tasks = _expand_csv_arg(args.tasks if args.tasks is not None else "t1,t2,t3,t4", valid_tasks)
 
     completed_keys: set[tuple[str, str, str, int]] = set()
     existing_records: list[dict[str, Any]] = []
@@ -3066,7 +3078,7 @@ def main(argv: list[str] | None = None) -> int:
     for task_id in tasks:
         for arm in arms:
             for model_class in models:
-                for rep in range(1, args.reps + 1):
+                for rep in range(1, reps + 1):
                     key = (task_id, arm, model_class, rep)
                     if key not in completed_keys:
                         schedule_items.append(key)

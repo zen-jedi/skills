@@ -64,3 +64,8 @@ in an isolated evaluation environment. Discovery writes one JSON object. Inspect
 - `qualified` (exit 0) requires valid transport, both positive and negative controls, the requested primary model,
   and exact agreement on every declared prompt. `qualification_issues` explains exit 1. This checks the supplied
   fixtures only. Generalization and release thresholds require separately registered experiments.
+
+One discovery file represents one arm, model class and repetition (defaults: full, strong, 1).
+Use distinct invocations and output files for other cells. A matrix, repeated selection flags,
+or unsupported task-mode options fail with usage status 2 before the runner starts. Ordinary
+task evaluation keeps its multi-arm, multi-model and three-repetition defaults.

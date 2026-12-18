@@ -110,3 +110,36 @@ def test_matching_model_and_expectations_qualify(discovery):
     assert code == 0 and report["valid"] and report["qualified"]
     assert report["qualification_issues"] == []
     assert all(row["model_verified"] for row in report["records"])
+
+
+@pytest.mark.parametrize("options", [
+    ["--models", "strong,fast"], ["--models", "fast,fast"], ["--arm", "full,cli"], ["--arm", "all"],
+    ["--reps", "3"], ["--reps", "0"], ["--models", ""], ["--arm", ""],
+    ["--jobs", "0"], ["--timeout", "-1"], ["--resume"], ["--tier2-hooks"], ["--tasks", "t1"],
+    ["--summary-only"], ["--canary"], ["--models", "strong", "--models", "fast"],
+    ["--arm", "cli", "--arm", "full"], ["--reps", "3", "--reps", "1"],
+])
+def test_discovery_refuses_unrepresentable_requests_before_work(tmp_path, monkeypatch, options):
+    out = tmp_path / "report.json"
+    out.write_text("existing report")
+    monkeypatch.setattr(runner, "run_discovery_eval", lambda **kw: pytest.fail("dispatched a partial request"))
+    with pytest.raises(SystemExit) as err:
+        runner.main(["--discovery", "--out", str(out), *options])
+    assert err.value.code == 2
+    assert out.read_text() == "existing report"
+
+
+@pytest.mark.parametrize(("options", "model", "arm"), [
+    ([], "strong", "full"),
+    (["--models", "fast", "--arm", "cli", "--reps", "1"], "fast", "cli"),
+])
+def test_discovery_dispatches_one_explicit_cell(monkeypatch, tmp_path, options, model, arm):
+    calls = []
+
+    def capture(**kwargs):
+        calls.append((kwargs["model_class"], kwargs["arm"]))
+        return {"valid": True, "qualified": True}
+
+    monkeypatch.setattr(runner, "run_discovery_eval", capture)
+    assert runner.main(["--discovery", "--out", str(tmp_path / "report.json"), *options]) == 0
+    assert calls == [(model, arm)]
