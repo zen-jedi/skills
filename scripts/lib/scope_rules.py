@@ -588,6 +588,33 @@ def _pytest_config_widening_between(
                 dropped.append(f"{key}: {value}")
     return dropped
 
+
+def locked_files_changed_between(
+    root: Path, old_sha: str | None, new_sha: str, scope: dict[str, Any]
+) -> list[str] | None:
+    """Currently locked files whose content differs between the scope's locked base and `new_sha`.
+
+    The locked base is `locked_tests_base_ref`, else `base_ref` (what the guard diffs against).
+    Returns None when that base cannot be resolved or diffed, so the caller fails closed.
+    """
+    from .triage import _normalize_rel
+
+    patterns = [str(p) for p in scope["locked_test_paths"]]
+    if not patterns:
+        return []
+    if old_sha is None:
+        return None
+    if old_sha == new_sha:
+        return []
+    res = run_git(
+        root, ["-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "-z", old_sha, new_sha, "--"]
+    )
+    if res.returncode != 0:
+        return None
+    changed = {_normalize_rel(raw) for raw in res.stdout.split("\0") if raw}
+    return locked_or_reached(root, old_sha, patterns, changed)  # a locked symlink also locks its target
+
+
 def _dropped_pytest_patterns(
     root: Path, old_sha: str | None, new_sha: str, scope: dict[str, Any]
 ) -> list[str]:

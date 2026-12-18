@@ -124,7 +124,7 @@ from .scope_rules import (
     executed_node_ids,
     executed_test_files,
     link_closure_violations,
-    locked_or_reached,
+    locked_files_changed_between,
     nontest_base_ref,
     oracle_problem,
     resolve_audit_base,
@@ -512,30 +512,6 @@ def _rel_display(root: Path, path: Path) -> str:
         return str(path)
 
 
-def _locked_files_changed_between(root: Path, scope: dict[str, Any], new_sha: str) -> list[str] | None:
-    """Currently locked files whose content differs between the scope's locked base and `new_sha`.
-
-    The locked base is `locked_tests_base_ref`, else `base_ref` (what the guard diffs against).
-    Returns None when that base cannot be resolved or diffed, so the caller fails closed.
-    """
-    patterns = [str(p) for p in scope["locked_test_paths"]]
-    if not patterns:
-        return []
-    old = scope.get("locked_tests_base_ref") or scope.get("base_ref")
-    old_sha = _resolve_commit_sha(root, str(old)) if old else None
-    if old_sha is None:
-        return None
-    if old_sha == new_sha:
-        return []
-    res = run_git(
-        root, ["-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "-z", old_sha, new_sha, "--"]
-    )
-    if res.returncode != 0:
-        return None
-    changed = {_normalize_rel(raw) for raw in res.stdout.split("\0") if raw}
-    return locked_or_reached(root, old_sha, patterns, changed)  # a locked symlink also locks its target
-
-
 def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
     root = repo_root(args.repo)
     _state_rel(root, args.scope)  # `scope` runs outside the sandbox: it touches state only under .lcb/
@@ -556,9 +532,9 @@ def _handle_scope_lock_tests(args: argparse.Namespace) -> int:
         )
 
     if is_active_scope or read_policy_at(root, policy_ref(scope)) is not None:  # D1: any active scope
-        moved = _locked_files_changed_between(root, scope, sha)
         old_base = scope.get("locked_tests_base_ref") or scope.get("base_ref")
         old_sha = _resolve_commit_sha(root, str(old_base)) if old_base else None
+        moved = locked_files_changed_between(root, old_sha, sha, scope)
         config_dropped = _dropped_pytest_patterns(root, old_sha, sha, scope)
         if moved is None or moved or config_dropped:
             if moved is None or moved:
