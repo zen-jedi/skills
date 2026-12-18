@@ -92,6 +92,36 @@ def shell_arguments(rest: list[str], *, read_stdin: bool = False) -> tuple[str |
     return None, [] if stdin else None
 
 
+def mksh_tty_command(args: list[str]) -> tuple[str | None, list[str] | None]:
+    """Locate the command and its actual positional words after mksh's terminal option.
+
+    T and o consume the rest of the cluster or one detached value. A preceding
+    c selects command mode, but the script comes after the remaining options.
+    Keep the original word objects so a quoted argument stays data.
+    """
+    tty = command = False
+    words = iter(args)
+    for arg in words:
+        if arg == "--":
+            arg = next(words, None)
+            break
+        if arg in ("-", "+") or not arg.startswith(("-", "+")):
+            break
+        for i, flag in enumerate(arg[1:], 1):
+            if flag in "To":
+                tty |= flag == "T"
+                if i == len(arg) - 1:
+                    next(words, None)
+                break
+            if flag == "c" and arg.startswith("-"):
+                command = True
+    else:
+        return None, None
+    if tty and command and arg is not None:
+        return arg, list(words)
+    return None, None
+
+
 def _trailing_words(tokens: list[str]) -> tuple[str | None, list[str] | None]:
     """(script, trailing words) of the `-c` invocation `tokens` runs, using main's own wrapper
     reader `_unwrap_command` at every level (busybox stripped as main does). (None, None) when
@@ -118,7 +148,10 @@ def _trailing_words(tokens: list[str]) -> tuple[str | None, list[str] | None]:
                     return argv[i + 1], argv[i + 2:]
             return None, None
         if name in _SHELL_NAMES:
-            return shell_arguments(argv[1:])
+            script, words = shell_arguments(argv[1:])
+            if name == "mksh" and script is None:
+                return mksh_tty_command(argv[1:])
+            return script, words
         inner_argv, inner_script = _unwrap_command(argv)
         if inner_script is not None:
             # A wrapper's split string (`env -S`) or `eval` words: read them as a command line.
@@ -132,6 +165,10 @@ def _trailing_words(tokens: list[str]) -> tuple[str | None, list[str] | None]:
 def creation_arguments(tokens: list[str], script: str) -> list[str]:
     """Positional slots for the very same script occurrence the guard is entering."""
     source, words = _trailing_words(tokens)
+    if source is not script and tokens and Path(tokens[0]).name == "mksh":
+        # With -cT the conservative reading also checks the tty word. Bind
+        # the recovered script to its own slots, never to that earlier view.
+        source, words = mksh_tty_command(tokens[1:])
     if source is not script or words is None:
         return []
     # Fish has no name slot. Keep its first argument at index one like stdin.
