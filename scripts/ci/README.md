@@ -6,6 +6,11 @@ treat it as a command). One purpose only: drive checks and live qualification st
 than a few lines of shell. Everything here is run only by the named CI step that
 calls it, in the disposable runner environment.
 
+- `pytest_results.py` — the Test step loads this optional pytest plugin on both
+  Python versions. The controller records per-phase outcomes, durations, worker
+  IDs and skip or xfail reasons in a seven-day JSON artifact. It omits captured
+  output and tracebacks.
+
 - `check_repo_budgets.py` — the Validate step checks this repository's README
   headroom and guard line limit before running qualifications. It consumes the
   strict validation report and leaves the public validator's ceiling unchanged.
