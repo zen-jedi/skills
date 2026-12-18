@@ -21,7 +21,7 @@ from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from . import find_args
+from . import find_args, policy_dirs
 from . import shell_tokens as shell
 from .git_ops import LcbError, git_state_dir, is_test_path, realpath_in_repo, run_git
 from .policy import (
@@ -32,6 +32,7 @@ from .policy import (
     protected_tracked_files,
     protected_write_reason,
     relative_target_may_hit,
+    wildcard_creation_hit,
 )
 from .positional_params import (
     creation_arguments,
@@ -2860,6 +2861,7 @@ class _Budget(list[int]):
     _protected: list[str] | None = None
     _tracked_dirs: set[str] | None = None
     _creation_dirs: tuple[str, ...] | None = None
+    _wildcard_dirs: dict[str, tuple[str, ...]] | None = None
 
     def protected(self, root: Path, policy: dict[str, Any]) -> list[str]:
         """One index snapshot for this invocation and its nested shell walks only."""
@@ -2895,12 +2897,25 @@ class _Budget(list[int]):
             if index and (charge := _budget_charge(self, "possible protected destinations")):
                 return charge
             if protected_write_reason(candidate, policy) and (root / candidate).parent.is_dir():
+                break
+        else:
+            if self.location.creation_base is not None:
+                return None
+            if self._wildcard_dirs is None:
+                self._wildcard_dirs = {}
+            try:
+                if not wildcard_creation_hit(root, name, policy, self, self._wildcard_dirs):
+                    return None
+            except (OSError, policy_dirs.DirectoryLimit, RecursionError):
                 return _with_next(
-                    f"Blocked creation of '{target}' after dynamic cd/pushd/popd: it may resolve to a "
-                    "protected path (LCB policy protected_paths)",
+                    "Blocked creation after dynamic cd: cannot check all protected directories",
                     _NEXT_LITERAL_CD,
                 )
-        return None
+        return _with_next(
+            f"Blocked creation of '{target}' after dynamic cd/pushd/popd: it may resolve to a "
+            "protected path (LCB policy protected_paths)",
+            _NEXT_LITERAL_CD,
+        )
 
 
 def _link_creations(args: list[str]) -> Iterator[str]:

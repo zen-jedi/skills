@@ -11,6 +11,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from . import policy_dirs
 from .git_ops import EXIT_CLI_ERROR, EXIT_POLICY_FAIL, LcbError, run_git
 from .triage import _glob_syntax_problem, _matches_glob, _normalize_rel
 
@@ -252,6 +253,52 @@ def creation_candidates(root: Path, name: str, bases: tuple[str, ...]) -> Iterat
         yield tail
     for base in bases:
         yield f"{base}/{name}" if base else name
+
+
+def _possible_parent_suffix(suffix: str, pattern: str) -> bool:
+    """A fixed trailing directory component must agree before any directory is listed."""
+    if not suffix or any(c in suffix for c in "*?["):
+        return True
+    for name, part in zip(reversed(suffix.split("/")), reversed(pattern.split("/")), strict=False):
+        if "**" in part:
+            break
+        if not _matches_glob(name, part):
+            return False
+    return True
+
+
+def wildcard_creation_hit(
+    root: Path, name: str, policy: dict[str, Any], work: list[int], cache: dict[str, tuple[str, ...]],
+) -> bool:
+    """Consult unindexed directories only after the fast checks have found no destination."""
+    suffix, _, leaf = name.rpartition("/")
+    for pattern in policy["protected_paths"]:
+        norm = _normalize_rel(pattern)
+        if pattern.endswith(("/", "\\")):
+            norm += "/**"
+        parent = norm.rpartition("/")[0]
+        if not any(c in parent for c in "*?["):
+            continue
+        if not possible_creation_leaf(name, {"protected_paths": [pattern]}):
+            continue
+        if suffix and norm.endswith("/**"):
+            parent = norm  # The target may be deeper than the last named directory.
+        if not _possible_parent_suffix(suffix, parent):
+            continue
+        if parent not in cache:
+            cache[parent] = policy_dirs.matching_directories(root, parent, work)
+        for directory in cache[parent]:
+            work[0] -= 1
+            if work[0] < 0:
+                raise policy_dirs.DirectoryLimit
+            if suffix:
+                tail = "/".join(directory.split("/")[-len(suffix.split("/")):])
+                if not _matches_glob(tail, suffix):
+                    continue
+            candidate = f"{directory}/{leaf}" if directory else leaf
+            if _protected_match(candidate, policy):
+                return True
+    return False
 
 
 def inline_write_regex(policy: dict[str, Any]) -> re.Pattern[str]:
