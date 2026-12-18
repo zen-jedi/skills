@@ -11,6 +11,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from . import policy_dirs
 from .git_ops import EXIT_CLI_ERROR, EXIT_POLICY_FAIL, LcbError, run_git
 from .triage import _glob_syntax_problem, _matches_glob, _normalize_rel
 
@@ -252,6 +253,34 @@ def creation_candidates(root: Path, name: str, bases: tuple[str, ...]) -> Iterat
         yield tail
     for base in bases:
         yield f"{base}/{name}" if base else name
+
+
+def wildcard_creation_hit(
+    root: Path, name: str, policy: dict[str, Any], work: list[int], cache: dict[str, tuple[str, ...]],
+) -> bool:
+    """Consult unindexed directories only after the fast checks have found no destination."""
+    suffix, _, leaf = name.rpartition("/")
+    for pattern in policy["protected_paths"]:
+        norm = _normalize_rel(pattern)
+        if pattern.endswith(("/", "\\")):
+            norm += "/**"
+        parent = norm.rpartition("/")[0]
+        if not any(c in parent for c in "*?["):
+            continue
+        if not possible_creation_leaf(name, {"protected_paths": [pattern]}):
+            continue
+        if parent not in cache:
+            cache[parent] = policy_dirs.matching_directories(root, parent, work)
+        for directory in cache[parent]:
+            work[0] -= 1
+            if work[0] < 0:
+                raise policy_dirs.DirectoryLimit
+            if suffix and not (directory == suffix or directory.endswith("/" + suffix)):
+                continue
+            candidate = f"{directory}/{leaf}" if directory else leaf
+            if _protected_match(candidate, policy):
+                return True
+    return False
 
 
 def inline_write_regex(policy: dict[str, Any]) -> re.Pattern[str]:
