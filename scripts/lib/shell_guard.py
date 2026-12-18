@@ -271,6 +271,96 @@ def _parse_git_config_args(
     return verb, operands
 
 
+def _git_config_file_write(args: list[str]) -> tuple[str, bool] | None:
+    """Return the explicit file and whether an editor could rewrite its inode.
+
+    The key checks retain their historical conservative readings. For a path,
+    Git stops parsing options at the first operand and the last file wins.
+    Ordinary updates replace the file via a lock rather than editing in place.
+    """
+    path = None
+    verb = args[0] if args and not args[0].startswith("-") and args[0] in _GIT_CONFIG_VERBS else None
+    idx = int(verb is not None)
+    while idx < len(args):
+        arg = args[idx]
+        if not arg.startswith("-") or arg == "-":
+            break
+        idx += 1
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            name, equal, attached = arg.partition("=")
+            if name in _GIT_CONFIG_VALUE_OPTS or name in _GIT_CONFIG_VALUE_ABBREVS:
+                if not equal:
+                    if idx == len(args):
+                        return None
+                    attached = args[idx]
+                    idx += 1
+                if name in ("--file", "--fil"):
+                    path = attached
+            elif name == "--no-file":
+                path = None
+            elif name.startswith("--get-"):
+                return None
+            elif name in _GIT_CONFIG_VERBS:
+                verb = name
+            elif name in ("--ed", "--edi"):
+                verb = "--edit"
+            elif name.startswith(("--unset-", "--remo")):
+                verb = name  # Abbreviated actions with a single operand.
+            continue
+        for pos, flag in enumerate(arg[1:], 1):
+            if flag in "ft":
+                value = arg[pos + 1:]
+                if not value:
+                    if idx == len(args):
+                        return None
+                    value = args[idx]
+                    idx += 1
+                if flag == "f":
+                    path = value
+                break
+            if flag in "el":
+                verb = "-" + flag
+    if not path or path == "-" or verb in _GIT_CONFIG_READ_VERBS:
+        return None
+    if verb is None and len(args) - idx < 2:  # A single key is a legacy query.
+        return None
+    return path, verb in ("edit", "--edit", "-e")
+
+
+def _git_config_file_denial(
+    root: Path, cwd: Path, scope: dict[str, Any] | None, policy: dict[str, Any],
+    args: list[str], dirs: list[str], uncertain: bool, existing: set[str], check_write: WriteCheck, work: _Budget,
+) -> str | None:
+    """Check explicit destinations against policy, preserving ordinary Git configuration under a scope."""
+    write = _git_config_file_write(args)
+    if write is None:
+        return None
+    path, content = write
+    if _unknown_operand(path) or (not Path(path).is_absolute() and (
+        uncertain or any(_unknown_operand(d) for d in dirs) or (work.find_action and work.find_action.endswith("dir"))
+    )):
+        return _with_next("Blocked unresolved git config destination", _NEXT_EDIT_TOOLS)
+    if work.find_action and "{}" in path:
+        return _with_next("Blocked computed git config destination in find", _NEXT_EDIT_TOOLS)
+    for word in _brace_expand("./" + path if path.startswith("&") else path):
+        candidates = _write_candidates(word, cwd, work)
+        if candidates is None:
+            return _with_next("Blocked oversized git config file pattern", _NEXT_EDIT_TOOLS)
+        for candidate in candidates:
+            # A scope may carry a verified approval for a protected destination.
+            # Ordinary config files remain subject to the existing Git key checks.
+            denial = check_write(root, cwd, None, candidate, existing, allow_outside_tmp=True,
+                                 policy=policy, content_write=content)
+            if denial and scope is not None:
+                denial = check_write(root, cwd, scope, candidate, existing, allow_outside_tmp=True,
+                                     policy=policy, content_write=content)
+            if denial:
+                return denial
+    return None
+
+
 def _git_hooks_path_config_arg(sub_args: list[str]) -> bool:
     """True when `git config` could write the `core.hooksPath` key.
 
@@ -3673,6 +3763,13 @@ def _walk_program(
                             )
                     except (OSError, RuntimeError):
                         pass
+            if sub == "config" and policy is not None:
+                denial = _git_config_file_denial(
+                    root, seg_cwd, scope, policy, sub_args, c_dirs, cwd_uncertain,
+                    prospective_nontest, check_write, _work_budget,
+                )
+                if denial:
+                    return denial
             # Bypass checks apply only under a scope lock; policy-only mode checks write targets below.
             if scope is not None:
                 for opt_name, opt_val in global_opts:
