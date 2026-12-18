@@ -59,6 +59,7 @@ jobs:
       - name: Enforce LCB policy paths, scope and <=10 non-test file cap
         run: '"$LCB_PY" -I -S "$LCB" --repo . guard --mode ci $BASE_ARGS'
 
+      # To install the change itself, use the self-install entry in base ci_commands (see adapters/README.md).
       # Install and oracle share one step: code that runs during the install can write $GITHUB_ENV and
       # $GITHUB_PATH (PATH, LD_PRELOAD, LCB, ...), which reach only later steps, and the shell's own
       # variables were set before it ran. Dependencies are listed at the base commit and installed by an

@@ -129,7 +129,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 ## Phase 13 debt (docs/specs/phase-13-debt.md)
 
-- [ ] P13.U4 One supported way to install the change's own package in CI (FOLLOWUPS 24)
+- [x] P13.U4 One supported way to install the change's own package in CI (FOLLOWUPS 24)
 - [x] P13.U5 `sandbox-profile` refuses an interpreter the agent can edit (FOLLOWUPS 68)
 - [x] P13.U6 lcb's git processes start from an allowlisted `GIT_*` environment (FOLLOWUPS 120)
 - [x] P13.U7 A locked test that is a symlink also locks the file it points to (FOLLOWUPS 28)

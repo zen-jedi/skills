@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .approval import apply_ci_approval
+from .ci_install import ci_install_violations
 from .git_ops import (
     EXIT_CLI_ERROR,
     LcbError,
@@ -812,8 +813,8 @@ def _locked_test_violations(
 
 def _run_ci_commands(
     root: Path, policy: dict[str, Any], base_sha: str
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Run every `ci_commands` entry; report `verify_failed` and `locked_tests_not_run`.
+) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]]]:
+    """Return None for refused installs, an empty list for a policy with no commands.
 
     Once the first entry runs, the change's code controls the checkout and `.git` (replace refs,
     `core.fsmonitor`, textconv, hooks), so everything read from git is read before it and no git
@@ -854,6 +855,8 @@ def _run_ci_commands(
     inventory_errors: dict[str, list[dict[str, str]]] = {}
     ran_pytest = False
     violations.extend(sourceless_violations(root, _sourceless_bytecode(root)))
+    if refused := ci_install_violations(policy, root):
+        return None, violations + refused
     for argv in policy["ci_commands"]:
         is_pytest = is_pytest_command(argv)
         is_unittest = is_unittest_command(argv)
@@ -1007,7 +1010,10 @@ def _evaluate_ci_policy(root: Path, base_ref_override: str | None, run_verify: b
     violations.extend(apply_ci_approval(root, base_sha, policy, path_violations, out, _ci_uncommitted_paths))
     if run_verify:
         results, verify_violations = _run_ci_commands(root, policy, base_sha)
-        out["ci_commands"] = results
-        out["tests_executed"] = sum(r["tests_executed"] or 0 for r in results)
+        if results is None:
+            out["ci_commands"] = {"skipped": "ci_install_not_isolated"}
+        else:
+            out["ci_commands"] = results
+            out["tests_executed"] = sum(r["tests_executed"] or 0 for r in results)
         violations.extend(verify_violations)
     return out

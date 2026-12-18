@@ -105,7 +105,7 @@
       "type": ["string", "null"]
     },
     "ci_commands": {
-      "$comment": "ci mode with --run-verify: one result per policy ci_commands entry, or {skipped: no_policy}.",
+      "$comment": "ci mode with --run-verify: one result per policy ci_commands entry, or {skipped: no_policy}, or {skipped: ci_install_not_isolated} when an installer entry was refused.",
       "oneOf": [
         {
           "type": "array",
@@ -125,7 +125,7 @@
         {
           "type": "object",
           "required": ["skipped"],
-          "properties": { "skipped": { "const": "no_policy" } }
+          "properties": { "skipped": { "enum": ["no_policy", "ci_install_not_isolated"] } }
         }
       ]
     },
