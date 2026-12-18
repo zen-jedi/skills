@@ -143,3 +143,32 @@ def test_nested_parents_and_work_limit(tmp_path):
     repo = init_git_repo(tmp_path / "r", files={"migrations/v1/region/.keep": ""})
     assert check(repo, 'cd "$X" && touch region/002.sql')
     assert check(repo, 'cd "$X" && touch notes', ["migrations/*.sql"], budget=[0])
+
+
+@pytest.mark.parametrize("line", [
+    "ln -t migrations /tmp/002.new", "ln -st migrations /tmp/002.new",
+    "ln -stmigrations /tmp/002.new", "ln --target-directory=migrations /tmp/002.new",
+    "ln -s --target-directory migrations /tmp/other /tmp/002.new",
+    "ln -s /tmp/002.new migrations", "ln -s /tmp/002.new", "ln -t . /tmp/002.new",
+    "ln -t migrations -- /tmp/002.new", "ln -sT /tmp/other 002.new",
+])
+def test_link_destination_is_the_new_entry_not_just_the_option_value(repo, line):
+    reason = check(repo, 'cd "$X" && ' + line, ["migrations/*.new"])
+    assert reason and "protected" in reason, reason
+
+
+@pytest.mark.parametrize("line", [
+    "ln -st migrations /tmp/other", "ln -s /tmp/002.new other", "ln -s /tmp/002.new docs",
+    "ln -t docs /tmp/002.new", "touch -ar 002.new notes", "touch -amr 002.new notes",
+    "touch -cr 002.new notes", "touch -mr002.new notes", "truncate -cr 002.new notes",
+])
+def test_option_arguments_and_unrelated_link_entries_stay_allowed(repo, line):
+    assert check(repo, 'cd "$X" && ' + line, ["migrations/*.new"]) is None
+
+
+@pytest.mark.parametrize("pattern", ["**/config.lock", "tenants/*/*.sql"])
+def test_leaf_misses_do_not_spend_the_budget_once_per_directory(tmp_path, pattern):
+    repo = init_git_repo(tmp_path / "project", files={f"tenants/t{i}/file": "" for i in range(500)})
+    assert check(repo, 'cd "$X" && touch a b c d e f g h i j', [pattern]) is None
+    name = "config.lock" if pattern.endswith(".lock") else "002.sql"
+    assert "protected" in (check(repo, 'cd "$X" && touch ' + name, [pattern]) or "")
