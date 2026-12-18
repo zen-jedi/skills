@@ -2081,49 +2081,122 @@ def _budget_charge(work_budget: list[int], what: str) -> str | None:
     return None
 
 
-def _additional_shell_scripts(name: str, args: list[str]) -> Iterator[str]:
-    """Recover option scripts obscured by fish initialization or mksh terminal options.
-
-    Stop before a script file or --. Each yielded script is checked separately
-    with the caller's existing recursion and shared work limit.
-    """
+def _mksh_scripts(args: list[str]) -> Iterator[str]:
+    """Recover scripts obscured by mksh terminal options."""
     words = iter(args)
-    if name == "fish":
+    script, _ = mksh_tty_command(args)
+    if script is not None:
+        yield script
+    # Preserve W15's earlier reading of a separate -T, including a
+    # possible script word that mksh itself would read as an option.
+    if "-T" not in args:
+        return
+    tty = False
+    for arg in words:
+        if arg in ("--", "-", "+") or not arg.startswith(("-", "+")):
+            break
+        if arg == "-T":
+            next(words, None)
+            tty = True
+        elif arg in ("-o", "+o"):
+            next(words, None)
+        elif arg.startswith("-") and "c" in arg[1:]:
+            if tty:
+                previous = next(words, "")
+                if previous is not script:
+                    yield previous
+            break
+
+
+@dataclass
+class _FishScripts:
+    initializers: list[str] = field(default_factory=list)
+    commands: list[str] = field(default_factory=list)
+    arguments: list[str] = field(default_factory=list)
+
+    @classmethod
+    def read(cls, args: list[str]) -> _FishScripts:
+        """Read fish option values once. Only commands receive the argument tail."""
+        result = cls()
+        words = iter(args)
         for arg in words:
-            if arg in ("--", "-") or not arg.startswith("-"):
+            if arg == "--":
+                result.arguments = list(words)
+                break
+            if arg == "-" or not arg.startswith("-"):
+                result.arguments = [arg, *words]
                 break
             if arg in ("-C", "--init-command", "-c", "--command"):
-                yield next(words, "")
+                script = next(words, "")
             elif arg.startswith(("--init-command=", "--command=")):
-                yield arg.partition("=")[2]
+                script = shell.Word(arg.partition("=")[2])
             elif arg.startswith(("-C", "-c")):
-                yield arg[2:]
-            elif arg in ("-d", "--debug", "-o", "--debug-output", "-p", "--profile", "--profile-startup",
-                         "-f", "--features"):
-                next(words, None)
-    elif name == "mksh":
-        script, _ = mksh_tty_command(args)
-        if script is not None:
-            yield script
-        # Preserve W15's earlier reading of a separate -T, including a
-        # possible script word that mksh itself would read as an option.
-        if "-T" not in args:
+                script = shell.Word(arg[2:])
+            else:
+                if arg in ("-d", "--debug", "-o", "--debug-output", "-p", "--profile", "--profile-startup",
+                           "-f", "--features"):
+                    next(words, None)
+                continue
+            if arg.startswith(("-C", "--init-command")):
+                result.initializers.append(script)
+            else:
+                result.commands.append(script)
+        return result
+
+    def sequence(self) -> _FishSequence | None:
+        """Share the typed commands in execution order, without joining scripts as source."""
+        scripts = self.initializers + self.commands
+        binds = self.arguments and any("$argv" in script for script in self.commands)
+        if not binds and len(scripts) < 2:
+            return None
+        parts = [shell.program(script) for script in scripts]
+        if not binds and not any(
+            is_dir_change_at(command.argv, i)
+            for part in parts[:-1] for command in part.commands for i in range(len(command.argv))
+        ):
+            return None
+        commands = tuple(command for part in parts for command in part.commands)
+        start = sum(len(part.commands) for part in parts[:len(self.initializers)])
+        return _FishSequence(shell.Program("", (), commands, sum(map(len, parts))), start, self.arguments)
+
+
+@dataclass
+class _FishSequence:
+    program: shell.Program
+    first_command: int
+    arguments: list[str]
+
+    def write_arguments(
+        self, index: int, targets: list[tuple[str, bool]], work: list[int],
+    ) -> Iterator[tuple[str, bool]]:
+        """Bind whole fish operands as paths only. Never parse input data as a script."""
+        if index < self.first_command or not self.arguments:
             return
-        tty = False
-        for arg in words:
-            if arg in ("--", "-", "+") or not arg.startswith(("-", "+")):
-                break
-            if arg == "-T":
-                next(words, None)
-                tty = True
-            elif arg in ("-o", "+o"):
-                next(words, None)
-            elif arg.startswith("-") and "c" in arg[1:]:
-                if tty:
-                    previous = next(words, "")
-                    if previous is not script:
-                        yield previous
-                break
+        for word, content in targets:
+            if not isinstance(word, shell.Word) or not word.token:
+                continue
+            parameter = next((p for p in word.token.parts if p.kind == "parameter" and p.value == "$argv"), None)
+            if parameter is None:
+                continue
+            values = self.arguments
+            if slot := re.fullmatch(r"\$argv\[(-?[1-9][0-9]{0,7})\]", word):
+                number = int(slot[1])
+                if abs(number) > len(values):
+                    continue
+                values = [values[number - 1 if number > 0 else number]]
+            elif word != "$argv":
+                raise shell.ShellSyntaxError("unresolved fish argument in write path")
+            work[0] -= len(values)
+            if work[0] < 0 or _charge_wrapper_line(work, shell.from_argv(values), "fish arguments"):
+                raise shell.ShellSyntaxError("too many fish write arguments")
+            if any(_unknown_operand(value) for value in values):
+                raise shell.ShellSyntaxError("unresolved fish write argument")
+            if parameter.quoted:
+                # Double-quoted list expansion is one filename, never a new script.
+                yield " ".join(values), content
+            else:
+                for value in values:
+                    yield value, content
 
 
 def _shell_option_denial(
@@ -2156,7 +2229,9 @@ def _shell_option_denial(
     if name in ("fish", "mksh") and (scope is not None or policy is not None):
         # The main wrapper pass already checked this exact script from this cwd.
         _, checked = _unwrap_command(tokens)
-        for extra in _additional_shell_scripts(name, rest):
+        fish = _FishScripts.read(rest) if name == "fish" else None
+        scripts = fish.initializers + fish.commands if fish else _mksh_scripts(rest)
+        for extra in scripts:
             if not extra or extra is checked:
                 continue
             if _depth >= 4:
@@ -2167,6 +2242,13 @@ def _shell_option_denial(
             )
             if denial is not None:
                 return denial
+        if fish and (sequence := fish.sequence()) is not None:
+            if charge := _charge_wrapper_line(work_budget, sequence.program, "fish commands"):
+                return charge
+            return _check_run_command(
+                root, cur_cwd, scope, sequence.program, existing_nontest, policy, check_write=check_write,
+                _depth=_depth + 1, _work_budget=work_budget, _fish_sequence=sequence,
+            )
     if name == "busybox":
         while rest and rest[0] == "busybox":
             rest = rest[1:]
@@ -3066,6 +3148,7 @@ def _check_run_command(
     _depth: int = 0,
     _work_budget: list[int] | None = None,
     _standalone_c: bool = False,
+    _fish_sequence: _FishSequence | None = None,
     _arguments: list[str] | None = None,
 ) -> str | None:
     """Validate one submitted source, child source or already-separated argv."""
@@ -3085,7 +3168,10 @@ def _check_run_command(
         if _depth and (charge := _budget_charge(work, "nested shell commands")):
             return charge
         parsed = shell.program(cmd_line)
-        denial = _walk_program(root, base_cwd, scope, parsed, existing_nontest, policy, check_write, _depth, work)
+        denial = _walk_program(
+            root, base_cwd, scope, parsed, existing_nontest, policy, check_write, _depth, work,
+            fish_sequence=_fish_sequence,
+        )
         if denial or (scope is None and policy is None):
             return denial
         # A wrapper may still bind a positional redirect to a protected file.
@@ -3095,7 +3181,10 @@ def _check_run_command(
             work.word_denial = _redirect_denial(parsed, _standalone_c and scope is None)
         if work.word_denial is None and (expanded := _word_projection(parsed, work)) is not None:
             work.compound, work.uncertain, work.location = compound, uncertain, location
-            denial = _walk_program(root, base_cwd, scope, expanded, existing_nontest, policy, check_write, _depth, work)
+            denial = _walk_program(
+                root, base_cwd, scope, expanded, existing_nontest, policy, check_write, _depth, work,
+                fish_sequence=_fish_sequence,
+            )
             if denial:
                 work.word_denial = denial
         return None if _depth and work is _work_budget else work.word_denial
@@ -3138,6 +3227,7 @@ def _walk_program(
     root: Path, base_cwd: Path, scope: dict[str, Any] | None, parsed: shell.Program,
     existing_nontest: set[str], policy: dict[str, Any] | None,
     check_write: WriteCheck, _depth: int, _work_budget: _Budget,
+    *, fish_sequence: _FishSequence | None = None,
 ) -> str | None:
     cmd_line = parsed.source
     enrolled = scope is not None or policy is not None
@@ -3187,6 +3277,7 @@ def _walk_program(
     # alongside the traversal and all other actions, never in the caller's set.
     prospective_nontest = existing_nontest if _work_budget.find_action else set(existing_nontest)
     functions: dict[str, _Function] = {}
+    may_have_written = False
     parent_compound, parent_uncertain = _work_budget.compound, _work_budget.uncertain
     for index, (seg, cwd) in enumerate(_locations(parsed, base_cwd, _work_budget)):
         raw_tokens = list(seg.argv)
@@ -3206,6 +3297,8 @@ def _walk_program(
             if seg.separator == "&" and (charge := _budget_charge(_work_budget, "background commands")):
                 return charge
         write_targets, is_mutating = _extract_shell_write_targets(seg)
+        if fish_sequence and write_targets:
+            write_targets += list(fish_sequence.write_arguments(index, write_targets, _work_budget))
         if _work_budget.find_action:
             # A bare placeholder is covered by the traversal. A substitution
             # inside a path can leave that traversal. Directory-local actions
@@ -3321,6 +3414,15 @@ def _walk_program(
             seg, tokens, _work_budget, has_policy=policy is not None,
             initial=not index and not _depth and not seg.frames and len(raw_tokens) == len(tokens),
         )
+        if fish_sequence:
+            if cwd.current != cur_cwd and not (cwd.current.is_dir() and os.access(cwd.current, os.X_OK)):
+                # A failed cd leaves fish in the previous directory. A prior
+                # write could have created the destination, so keep both then.
+                if may_have_written or cwd_uncertain:
+                    cwd.include(cur_cwd, _work_budget)
+                else:
+                    cwd.current = cur_cwd
+            may_have_written |= not _command_is_read_only(seg)
         if enrolled:
             if cmd in functions:
                 functions[cmd].apply(cwd, _work_budget)
