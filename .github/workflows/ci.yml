@@ -32,7 +32,12 @@ jobs:
         run: ruff check scripts tests
 
       - name: Validate
-        run: python scripts/lcb.py --repo . validate --strict --require-skills --builtin-collisions
+        run: |
+          set -o pipefail
+          report="$(mktemp)"
+          trap 'rm -f -- "$report"' EXIT
+          python scripts/lcb.py --repo . validate --strict --require-skills --builtin-collisions | tee "$report"
+          python -I scripts/ci/check_repo_budgets.py "$report"
 
       - name: Ground docs and links
         env:
