@@ -404,6 +404,47 @@ def _edit_rule(root: Path, path: Path) -> str:
     return f"Edit(/{path.as_posix()})"
 
 
+def _worktree_config_enabled(root: Path) -> bool:
+    # Git selects this extension from the shared repository config. A setting in
+    # the user's global config or in config.worktree itself cannot turn it off.
+    result = run_git(root, ["config", "--local", "--bool", "--get", "extensions.worktreeConfig"])
+    if result.returncode == 1 and not result.stdout and not result.stderr:
+        return False  # no such key
+    value = result.stdout.strip()
+    if result.returncode or value not in ("true", "false"):
+        raise _cannot_read_config(root, result.stderr.strip()[:200] or "unknown extensions.worktreeConfig")
+    return value == "true"
+
+
+def _ensure_worktree_config(root: Path, directory: Path) -> None:
+    """Prepare an empty file for a missing config without ever opening an existing one for writing."""
+    name = "config.worktree"
+    path = directory / name
+    try:
+        parent = _open_at(str(directory), _DIR_FLAGS | os.O_NOFOLLOW)
+        try:
+            try:
+                fd = _open_at(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+            except FileExistsError:
+                original = _lstat_at(name, dir_fd=parent)
+            else:
+                try:
+                    os.fchmod(fd, 0o600)  # the caller's umask may have masked owner read access
+                    original = os.fstat(fd)
+                finally:
+                    os.close(fd)
+            if not stat.S_ISREG(original.st_mode) or not os.path.samestat(original, path.lstat()):
+                raise OSError("expected a stable regular file")
+        finally:
+            os.close(parent)
+    except OSError as exc:
+        raise _refuse(
+            f"Cannot protect {path} ({exc}). Next: ask a human to check this Git config file "
+            "and its parent directory, then run `sandbox-profile --harness claude` again.",
+            "invalid_path", path=str(path), repo_root=str(root),
+        ) from None
+
+
 def _git_config_rules(root: Path, git_dir: Path) -> list[str]:
     """Deny the config and hooks of the work tree's git dir and, for a linked worktree, of the common dir."""
     res = run_git(root, ["rev-parse", "--git-common-dir"])
@@ -417,9 +458,13 @@ def _git_config_rules(root: Path, git_dir: Path) -> list[str]:
     # Only paths that exist now: Linux's sandbox blocks a missing denied path by planting an unreadable file
     # there, which breaks every git command inside it. lcb never needs a missing `commondir` or `gitdir`
     # denied, since it pins its git dirs through GIT_DIR/GIT_COMMON_DIR (`git_ops.git_dirs`).
+    worktree_config = _worktree_config_enabled(root)
     for d in dict.fromkeys([git_dir, common]):
-        rules += [_edit_rule(root, d / n) for n in ("config", "config.worktree", "commondir", "gitdir")
-                  if os.path.lexists(d / n)]
+        if worktree_config:
+            _ensure_worktree_config(root, d)
+        for name in ("config", "config.worktree", "commondir", "gitdir"):
+            if (worktree_config and name == "config.worktree") or os.path.lexists(d / name):
+                rules.append(_edit_rule(root, d / name))
         if os.path.lexists(d / "hooks"):
             rules.append(_edit_tree_rule(root, d / "hooks"))
     if (root / ".git").is_file():  # a linked worktree's gitfile names its git dir
