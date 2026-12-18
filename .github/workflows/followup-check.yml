@@ -1,0 +1,40 @@
+name: Follow-up Stop verification
+on:
+  push:
+    branches: [codex/followup-scheduling-prefixes-stop]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: [stop]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 02fc714aabc9033f02802d3a7c6418693cd68da1
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - name: Install dependencies
+        run: |
+          python -m pip install -r requirements-dev.txt
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap python3-pytest
+      - name: Verify exact candidate with two workers
+        env:
+          CANDIDATE: 02fc714aabc9033f02802d3a7c6418693cd68da1
+          PIN: 4bd51c17d39fb91b2a7d9e56d3e94c0f66d50d26
+          GATE: ${{ matrix.gate }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          git diff --exit-code "$PIN" HEAD -- .claude CLAUDE.md tests/acceptance docs/specs
+          test "$(git rev-parse spec-frozen)" = "$PIN"
+          printf '{}' | CLAUDE_PROJECT_DIR="$PWD" LCB_STOP_PYTEST_WORKERS=2 python .claude/hooks/stop_check.py
+          test -z "$(git status --porcelain)"
