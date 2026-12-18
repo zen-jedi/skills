@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import sys
 from collections.abc import Callable
 from os import environ
@@ -168,14 +169,14 @@ def _shell_command_from_input(
 ) -> str:
     """The command line a shell tool's payload carries, else "".
 
-    With `argv_lists`, a list value (Codex CLI's shell tool sends an argv array) is
-    joined with spaces before the string keys are probed; `keys` overrides the probe
+    With `argv_lists`, serialize a list as individual shell words, preserving a
+    shell's entire -c script and empty positional arguments. `keys` overrides the probe
     order (the legacy `hook-pretool` payload probes `CommandLine` first).
     """
     for key in keys:
         val = tool_input.get(key)
         if argv_lists and isinstance(val, list):
-            val = " ".join(str(part) for part in val)
+            val = shlex.join(str(part) for part in val)
         if isinstance(val, str) and val.strip():
             # A literal NUL cannot cross an exec boundary. Keep invalid payloads
             # on the hook failure path. Shell escape sequences are still source.

@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import re
 import shlex
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
@@ -53,6 +54,22 @@ _DATA_SUFFIXES = frozenset(
 
 def _invalid(message: str, **details: Any) -> LcbError:
     return LcbError(f"Invalid scope.json: {message}", EXIT_CLI_ERROR, code="invalid_scope", details=details or None)
+
+
+def nontest_base_ref(root: Path, scope: dict[str, Any]) -> str | None:
+    """An existing accounting pin must name that exact commit, never a movable ref or a tag."""
+    if "nontest_base_ref" not in scope:
+        return None
+    pin = scope["nontest_base_ref"]
+    if not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", pin):
+        raise _invalid("nontest_base_ref must be a full commit ID", field="nontest_base_ref")
+    if _resolve_commit(root, pin) != pin:
+        raise LcbError(
+            f"Cannot resolve nontest_base_ref '{pin}' to its original commit. Restore the missing history "
+            "or release the scope on a clean tree and run triage again.",
+            EXIT_CLI_ERROR, code="invalid_base_ref", details={"nontest_base_ref": pin},
+        )
+    return pin
 
 
 def validate_scope(scope: dict[str, Any]) -> dict[str, Any]:
@@ -570,6 +587,33 @@ def _pytest_config_widening_between(
             elif not any(_name_pattern_covers(new_opt, value) for new_opt in new_values):
                 dropped.append(f"{key}: {value}")
     return dropped
+
+
+def locked_files_changed_between(
+    root: Path, old_sha: str | None, new_sha: str, scope: dict[str, Any]
+) -> list[str] | None:
+    """Currently locked files whose content differs between the scope's locked base and `new_sha`.
+
+    The locked base is `locked_tests_base_ref`, else `base_ref` (what the guard diffs against).
+    Returns None when that base cannot be resolved or diffed, so the caller fails closed.
+    """
+    from .triage import _normalize_rel
+
+    patterns = [str(p) for p in scope["locked_test_paths"]]
+    if not patterns:
+        return []
+    if old_sha is None:
+        return None
+    if old_sha == new_sha:
+        return []
+    res = run_git(
+        root, ["-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "-z", old_sha, new_sha, "--"]
+    )
+    if res.returncode != 0:
+        return None
+    changed = {_normalize_rel(raw) for raw in res.stdout.split("\0") if raw}
+    return locked_or_reached(root, old_sha, patterns, changed)  # a locked symlink also locks its target
+
 
 def _dropped_pytest_patterns(
     root: Path, old_sha: str | None, new_sha: str, scope: dict[str, Any]
