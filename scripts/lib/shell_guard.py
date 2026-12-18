@@ -1907,6 +1907,7 @@ _PREFIX_CMDS: dict[str, frozenset[str]] = {
     "exec": frozenset({"-a"}),
     "nohup": frozenset(),
     "setsid": frozenset(),
+    "flock": frozenset({"-w", "-E", "--timeout", "--wait", "--conflict-exit-code"}),
     "taskset": frozenset(),
     "chrt": frozenset({"-T", "-P", "-D", "--sched-runtime", "--sched-period", "--sched-deadline"}),
     "time": frozenset({"-f", "-o"}),
@@ -1930,6 +1931,12 @@ _PREFIX_CMDS: dict[str, frozenset[str]] = {
 # `sudo --help` (sudo-rs). A spelling that matches no option, or more than one, cannot be read
 # exactly: the caller refuses instead of guessing.
 _WRAPPER_LONG_OPTS: dict[str, dict[str, bool]] = {
+    "flock": {
+        # --nonblock is a unique prefix of util-linux's --nonblocking.
+        "--shared": False, "--exclusive": False, "--unlock": False, "--nonblocking": False,
+        "--timeout": True, "--wait": True, "--conflict-exit-code": True, "--close": False,
+        "--no-fork": False, "--fcntl": False, "--verbose": False, "--help": False, "--version": False,
+    },
     "taskset": dict.fromkeys(("--all-tasks", "--pid", "--cpu-list", "--help", "--version"), False),
     "chrt": {
         "--batch": False, "--deadline": False, "--fifo": False, "--idle": False, "--other": False,
@@ -1964,6 +1971,7 @@ _WRAPPER_SHORT_VALUE: dict[str, frozenset[str]] = {
     "env": frozenset("uCSaf"),
     "sudo": frozenset("DugChprtTUR"),
     "chrt": frozenset("TPD"),
+    "flock": frozenset("wE"),
 }
 # Short option letters that are plain flags, per tool (sudo(1): -A -B -b -E -e -H -i -K -k -l -N -n
 # -P -S -s -V -v; env: -i, -v, -0, and -h/-V for help and version). Any other letter makes a cluster
@@ -1973,6 +1981,7 @@ _WRAPPER_SHORT_FLAGS: dict[str, str] = {
     "sudo": "ABbEeHiKklNnPsSvV",
     "taskset": "apchV",
     "chrt": "bdfiorRampvhV",
+    "flock": "sxunoFhV",
 }
 
 
@@ -2769,6 +2778,54 @@ def _wrapper_chdir_cwds(base_cwd: Path, chdir: str) -> list[Path] | None:
     return out
 
 
+@dataclass(frozen=True)
+class _FlockInvocation:
+    path: str | None = None
+    argv: list[str] | None = None
+    script: str | None = None
+
+    def creation(self, cwd: Path, uncertain: bool) -> str | None:
+        # Opening an existing lock does not rewrite its contents. Follow
+        # symlinks because a dangling link can cause a new file to be created.
+        if self.path is None:
+            return None
+        try:
+            if not uncertain and (cwd / self.path).exists():
+                return None
+        except (OSError, ValueError):
+            pass
+        return "./" + self.path if self.path.startswith("&") else self.path
+
+
+def _flock_invocation(tokens: list[str]) -> _FlockInvocation:
+    """Return the lock path and either child argv or one shell source (util-linux flock)."""
+    options = _read_wrapper_options(tokens)
+    if options is None:
+        raise shell.ShellSyntaxError("unrecognized flock options")
+    index = 1 + options[3]
+    # Expansion before the executable can move its argv slot. A quoted
+    # wildcard or an already separated argv slot is literal data.
+    for word in tokens[1:index + 1]:
+        if isinstance(word, shell.Word) and word.token and any(
+            not part.quoted and any(ch in part.value for ch in "*?[") for part in word.token.parts
+        ):
+            raise shell.ShellSyntaxError("unbounded flock operand expansion")
+    if index + 1 >= len(tokens):
+        # A lone operand denotes an open descriptor. With a command, even
+        # a number is a path, and a missing file can be created.
+        return _FlockInvocation()
+    lock = tokens[index]
+    if any(_unknown_operand(word) for word in tokens[1:index + 1]):
+        raise shell.ShellSyntaxError("unresolved flock option or lock path")
+    rest = tokens[index + 1:]
+    # getopt stops at the lock. Only these exact spellings select a script.
+    if rest[0] in ("-c", "--command"):
+        if len(rest) != 2 or _unknown_operand(rest[1]):
+            raise shell.ShellSyntaxError("flock requires one literal command string")
+        return _FlockInvocation(lock, script=rest[1])
+    return _FlockInvocation(lock, argv=rest)
+
+
 def _unwrap_command(tokens: list[str], *, enrolled: bool = True) -> tuple[list[str] | None, str | None]:
     """(inner argv, inner script) of a wrapper: `env/nice/timeout/sudo/... cmd`, `bash -c '<script>'`,
     `eval <words>`. (None, None) when `tokens` is not a wrapper."""
@@ -2788,6 +2845,11 @@ def _unwrap_command(tokens: list[str], *, enrolled: bool = True) -> tuple[list[s
             if not arg.startswith("-") and not arg.startswith("+"):
                 break  # a script file: its contents are not visible
         return None, None
+    if name == "flock":
+        if not enrolled:
+            return None, None
+        invocation = _flock_invocation(tokens)
+        return invocation.argv, invocation.script
     if name in ("taskset", "chrt"):
         if not enrolled:
             return None, None
@@ -3123,7 +3185,7 @@ def _creation_targets(seg: shell.Command, cmd: str, rest: list[str], targets: li
                 next(words, None)
             elif not word.startswith("-"):
                 yield word
-    elif cmd in {"tee", "dd", "rsync"}:
+    elif cmd in {"tee", "dd", "rsync", "flock"}:
         yield from (name for name, _ in operands)
     elif cmd in {"cp", "install", "mv"}:
         directory, paths = _copy_destination_dir(rest)
@@ -3326,6 +3388,17 @@ def _walk_program(
             if seg.separator == "&" and (charge := _budget_charge(_work_budget, "background commands")):
                 return charge
         write_targets, is_mutating = _extract_shell_write_targets(seg)
+        flock = _flock_invocation(tokens) if enrolled and cmd == "flock" else None
+        child_nontest = existing_nontest
+        if flock and (lock := flock.creation(cur_cwd, cwd_uncertain)) is not None:
+            write_targets.append((lock, False))
+            is_mutating = True
+            if scope is not None:
+                # The lock is opened before the child runs. Count it once,
+                # without changing the caller's set or the outer write check.
+                rel, _ = _resolve_hook_target_rel(root, cur_cwd, lock)
+                if rel is not None and not is_test_path(rel):
+                    child_nontest = prospective_nontest | {rel}
         if fish_sequence and write_targets:
             write_targets += list(fish_sequence.write_arguments(index, write_targets, _work_budget))
         if _work_budget.find_action:
@@ -3401,7 +3474,10 @@ def _walk_program(
                 return denial
 
         # A wrapper runs another command: check that command (or script) as its own command line.
-        inner_argv, inner_script = _unwrap_command(tokens, enrolled=enrolled)
+        if flock:
+            inner_argv, inner_script = flock.argv, flock.script
+        else:
+            inner_argv, inner_script = _unwrap_command(tokens, enrolled=enrolled)
         if inner_script is not None or inner_argv is not None:
             # A nested prefix may change cwd or split its own arguments. Keep
             # its actual input attached for that recheck and let the innermost
@@ -3415,7 +3491,7 @@ def _walk_program(
             if _depth >= 4:
                 return _with_next("Blocked deeply nested wrapper commands", "run the inner command directly.")
             inner_denial = _check_run_command(
-                root, cur_cwd, scope, inner_line, existing_nontest, policy, check_write=check_write,
+                root, cur_cwd, scope, inner_line, child_nontest, policy, check_write=check_write,
                 _depth=_depth + 1, _work_budget=_work_budget,
                 _standalone_c=cmd in _SHELLS and inner_script is tokens[-1],
                 _arguments=creation_arguments(tokens, inner_script)
