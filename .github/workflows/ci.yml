@@ -355,7 +355,7 @@ jobs:
           test_home="$(mktemp -d)"
           trap 'rm -rf -- "$test_home"' EXIT
           HOME="$test_home" python -m pytest -q -rs -p no:cacheprovider --durations=50 \
-            "${report[@]}" "${base[@]}" "${acceptance[@]}"
+            -n 2 --dist load --max-worker-restart=0 "${report[@]}" "${base[@]}" "${acceptance[@]}"
 
       - name: Retain test results
         if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}

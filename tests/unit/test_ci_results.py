@@ -71,7 +71,8 @@ def test_test_step_keeps_exact_phase_results_and_exit_status(tmp_path: Path, fai
         expected.append((node, "teardown", "passed"))
     rows = data["reports"]
     assert Counter((r["nodeid"], r["phase"], r["outcome"]) for r in rows) == Counter(expected)
-    assert all(r["duration"] >= 0 and r["worker"] for r in rows)
+    assert {r["worker"] for r in rows} == {"gw0", "gw1"}
+    assert all(r["duration"] >= 0 for r in rows)
     assert any("explicit skip" in r.get("reason", "") for r in rows)
     assert any("known issue" in r.get("wasxfail", "") for r in rows)
     assert any("unexpected pass" in r.get("wasxfail", "") and r["outcome"] == "passed" for r in rows)
