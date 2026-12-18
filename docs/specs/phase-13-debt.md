@@ -85,8 +85,12 @@ phase 1" (CI install-step code). No existing unit test changes
 (`tests/unit/test_ci_base_install.py` and `tests/unit/test_ci_workflow.py` stay
 as they are).
 
-**May touch.** `scripts/lib/ci_guard.py` (`_run_ci_commands` preflight and a
-new `_installer_problem(argv, root)`; net `<= +90` lines), `scripts/lib/junit.py`
+**May touch.** `scripts/lib/ci_guard.py` (only `_run_ci_commands`'s preflight,
+the `skipped` handling in `_evaluate_ci_policy` and their imports; net `<= +12`
+lines, and the file stays `<= 1030` lines), new `scripts/lib/ci_install.py`
+(stdlib only, `<= 200` lines; it exposes `ci_install_violations(policy, root)`
+and `installer_problem(argv, root)` and holds every helper of the installer
+check), `scripts/lib/junit.py`
 (only to export the existing `_python_m_pytest_args`/`uv_run_command` helpers,
 no behaviour change), `schemas/guard_result.schema.json` (the `skipped` enum),
 `adapters/github-actions/lcb-guard.yml` (comment only), `adapters/README.md`
@@ -95,7 +99,12 @@ word-neutral within its frozen pin), `docs/FOLLOWUPS.md` (resolve line 24),
 `docs/PROGRESS.md`, new `tests/unit/test_ci_installer_entries.py`. Not touched:
 `scripts/lib/policy.py`, the workflow's `run:` blocks.
 
-**Acceptance.** `tests/acceptance/phase13/test_u4_ci_self_install.py` (26 tests).
+**Acceptance.** `tests/acceptance/phase13/test_u4_ci_self_install.py` (26 tests)
+and `tests/acceptance/phase13/test_u4_ci_install_module.py` (8 tests: the module,
+its two entry points, `ci_guard.py` delegating to it, and both line caps).
+Amended on the owner's decision of 2026-12-15 (the first implementation needed
+net +271 lines in `ci_guard.py`); full detail:
+`docs/drafts/phase13-debt/unit-u4-amendment.md`.
 
 Full detail: `docs/drafts/phase13-debt/unit-u4.md`.
 
