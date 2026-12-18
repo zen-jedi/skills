@@ -314,6 +314,9 @@ jobs:
           if-no-files-found: error
 
       - name: Test
+        id: tests
+        env:
+          LCB_CI_RESULTS: ${{ runner.temp }}/pytest-results.json
         # Like the local Stop hook: everything outside tests/acceptance, plus the acceptance file of
         # every unit ever ticked in docs/PROGRESS.md (unticking a unit does not drop its tests).
         run: |
@@ -343,4 +346,22 @@ jobs:
               base+=("$p")
             fi
           done
-          HOME="$(mktemp -d)" python -m pytest -q -rs -p no:cacheprovider "${base[@]}" "${acceptance[@]}"
+          report=()
+          if [[ -n "${LCB_CI_RESULTS:-}" ]]; then
+            report=(-p scripts.ci.pytest_results --lcb-results "$LCB_CI_RESULTS")
+            # Test fixtures also run this script in miniature repos without the CI plugin.
+            unset LCB_CI_RESULTS
+          fi
+          test_home="$(mktemp -d)"
+          trap 'rm -rf -- "$test_home"' EXIT
+          HOME="$test_home" python -m pytest -q -rs -p no:cacheprovider --durations=50 \
+            "${report[@]}" "${base[@]}" "${acceptance[@]}"
+
+      - name: Retain test results
+        if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pytest-results-${{ matrix.python-version }}
+          path: ${{ runner.temp }}/pytest-results.json
+          if-no-files-found: error
+          retention-days: 7
