@@ -87,3 +87,13 @@ def test_static_script_cd_does_not_turn_into_an_arbitrary_directory(repo):
     assert check(repo, """sh -c 'touch "$1"; cd "$DIR"' name 002.sql""") is None
     assert check(repo, """cd src || env touch 002.sql""") is None
     assert check(repo, """cd src || /usr/bin/time -o 002.sql true""") is None
+
+
+@pytest.mark.parametrize("writer", ["touch 002.sql", "env touch 002.sql", "/usr/bin/time -o 002.sql true"])
+def test_literal_pushd_retains_its_actual_alternative(repo, writer):
+    assert check(repo, "pushd src && " + writer) is None
+    reason = check(repo, "pushd migrations && " + writer)
+    assert reason and "protected" in reason, reason
+    assert check(repo, 'pushd "$DIR" && ' + writer)
+    assert check(repo, "pushd +1 && " + writer)
+    assert check(repo, 'cd "$X" && pushd src && ' + writer)
