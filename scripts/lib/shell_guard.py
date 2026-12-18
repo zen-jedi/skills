@@ -1907,6 +1907,7 @@ _PREFIX_CMDS: dict[str, frozenset[str]] = {
     "exec": frozenset({"-a"}),
     "nohup": frozenset(),
     "setsid": frozenset(),
+    "strace": frozenset(),  # Uses the typed option reader below.
     "flock": frozenset({"-w", "-E", "--timeout", "--wait", "--conflict-exit-code"}),
     "taskset": frozenset(),
     "chrt": frozenset({"-T", "-P", "-D", "--sched-runtime", "--sched-period", "--sched-deadline"}),
@@ -1931,6 +1932,24 @@ _PREFIX_CMDS: dict[str, frozenset[str]] = {
 # `sudo --help` (sudo-rs). A spelling that matches no option, or more than one, cannot be read
 # exactly: the caller refuses instead of guessing.
 _WRAPPER_LONG_OPTS: dict[str, dict[str, bool]] = {
+    # strace 6.19. Optional arguments on long options require an equals sign.
+    "strace": {
+        **dict.fromkeys((
+            "--daemonize", "--follow-forks", "--kill-on-exit", "--successful-only", "--failed-only",
+            "--color", "--instruction-pointer", "--stack-trace", "--syscall-number", "--arg-names",
+            "--output-append-mode", "--output-separately", "--relative-timestamps", "--absolute-timestamps",
+            "--syscall-times", "--no-abbrev", "--strings-in-hex", "--decode-fds", "--always-show-pid",
+            "--summary-only", "--summary", "--summary-wall-clock", "--debug", "--help", "--seccomp-bpf",
+            "--tips", "--version",
+        ), False),
+        **dict.fromkeys((
+            "--env", "--attach", "--user", "--argv0", "--detach-on", "--interruptible", "--trace",
+            "--signal", "--status", "--trace-fds", "--trace-path", "--columns", "--abbrev", "--verbose",
+            "--raw", "--read", "--write", "--quiet", "--kvm", "--namespace", "--stack-trace-frame-limit",
+            "--output", "--string-limit", "--const-print-style", "--decode-pids", "--summary-syscall-overhead",
+            "--summary-sort-by", "--summary-columns", "--syscall-limit", "--inject", "--fault",
+        ), True),
+    },
     "flock": {
         # --nonblock is a unique prefix of util-linux's --nonblocking.
         "--shared": False, "--exclusive": False, "--unlock": False, "--nonblocking": False,
@@ -1972,6 +1991,7 @@ _WRAPPER_SHORT_VALUE: dict[str, frozenset[str]] = {
     "sudo": frozenset("DugChprtTUR"),
     "chrt": frozenset("TPD"),
     "flock": frozenset("wE"),
+    "strace": frozenset("abeEIoOpPsSuUX"),
 }
 # Short option letters that are plain flags, per tool (sudo(1): -A -B -b -E -e -H -i -K -k -l -N -n
 # -P -S -s -V -v; env: -i, -v, -0, and -h/-V for help and version). Any other letter makes a cluster
@@ -1982,6 +2002,7 @@ _WRAPPER_SHORT_FLAGS: dict[str, str] = {
     "taskset": "apchV",
     "chrt": "bdfiorRampvhV",
     "flock": "sxunoFhV",
+    "strace": "AcCdDfhiknNqrtTvVwxyYzZ",
 }
 
 
@@ -1997,6 +2018,7 @@ def _resolve_wrapper_long(name: str, head: str) -> str | None:
 
 def _read_wrapper_options(
     tokens: list[str], *, assignments: list[str] | None = None,
+    observe: Callable[[str, str | None], None] | None = None,
 ) -> tuple[str | None, list[str] | None, str | None, int] | None:
     """Read prefix command options up to its first operand (GNU getopt).
 
@@ -2011,6 +2033,7 @@ def _read_wrapper_options(
     disagree (`sudo -D migrations -R /`). The caller then refuses instead of guessing.
 
     When supplied, assignments receives only env assignment operands, never option values.
+    The optional observer receives each resolved flag and value in order, including clustered flags.
     The chdir value is None when the wrapper keeps the current directory. `sudo -R/--chroot DIR`
     keeps the caller's directory inside the new root, so it records `.`, never DIR. The split-string
     words are None unless `env -S` was seen; then they are the split value followed by every argv word
@@ -2038,6 +2061,8 @@ def _read_wrapper_options(
             if option is None:
                 return None  # an unknown or ambiguous long option
             if not long_opts[option]:
+                if observe is not None:
+                    observe(option, None)
                 idx += 1
                 continue
             if eq:
@@ -2052,6 +2077,8 @@ def _read_wrapper_options(
             while pos < len(body) and body[pos] not in short_value:
                 if body[pos] not in short_flags:
                     return None  # an unknown letter: the cluster cannot be read exactly
+                if observe is not None:
+                    observe("-" + body[pos], None)
                 pos += 1
             if pos == len(body):
                 idx += 1  # only flag letters: the word is consumed
@@ -2071,6 +2098,8 @@ def _read_wrapper_options(
         else:
             return chdir, None, argv0, idx
         assert value is not None
+        if observe is not None:
+            observe(option, value)
         if name == "env" and option in ("-S", "--split-string"):
             return chdir, [value, *rest[idx + step :]], argv0, len(rest)
         new_dir: str | None = None
@@ -2779,41 +2808,78 @@ def _wrapper_chdir_cwds(base_cwd: Path, chdir: str) -> list[Path] | None:
 
 
 @dataclass(frozen=True)
-class _FlockInvocation:
+class _FileWrapper:
+    """An optional wrapper-owned file plus a child argv or an explicit shell source."""
+
     path: str | None = None
     argv: list[str] | None = None
     script: str | None = None
+    content_write: bool = False
 
-    def creation(self, cwd: Path, uncertain: bool) -> str | None:
+    def write_target(self, cwd: Path, uncertain: bool) -> str | None:
         # Opening an existing lock does not rewrite its contents. Follow
         # symlinks because a dangling link can cause a new file to be created.
         if self.path is None:
             return None
         try:
-            if not uncertain and (cwd / self.path).exists():
+            if not self.content_write and not uncertain and (cwd / self.path).exists():
                 return None
         except (OSError, ValueError):
             pass
         return "./" + self.path if self.path.startswith("&") else self.path
 
 
-def _flock_invocation(tokens: list[str]) -> _FlockInvocation:
+def _check_wrapper_expansion(name: str, words: list[str]) -> None:
+    # Expansion before the executable can move its argv slot. A quoted
+    # wildcard or an already separated argv slot is literal data.
+    for word in words:
+        if isinstance(word, shell.Word) and word.token and any(
+            not part.quoted and any(ch in part.value for ch in "*?[") for part in word.token.parts
+        ):
+            raise shell.ShellSyntaxError(f"unbounded {name} operand expansion")
+
+
+def _strace_invocation(tokens: list[str]) -> _FileWrapper:
+    """A final -o selects the output. Repeated -f and --output-separately add PID suffixes."""
+    output = None
+    forks = 0
+    separate = False
+
+    def observe(option: str, value: str | None) -> None:
+        nonlocal output, forks, separate
+        if option in ("-o", "--output"):
+            output = value
+        elif option == "-f":
+            forks += 1
+        elif option == "--output-separately":
+            separate = True
+
+    options = _read_wrapper_options(tokens, observe=observe)
+    if options is None:
+        raise shell.ShellSyntaxError("unrecognized strace options")
+    index = 1 + options[3]
+    _check_wrapper_expansion("strace", tokens[1:index])
+    if any(_unknown_operand(word) for word in tokens[1:index]):
+        raise shell.ShellSyntaxError("unresolved strace options")
+    if output is not None:
+        # A pipe starts a second command. Per-process files have a runtime
+        # suffix. Neither is the single literal path the write check needs.
+        if not output or output.startswith(("|", "!")) or separate or forks > 1:
+            raise shell.ShellSyntaxError("strace requires a single literal output file")
+    return _FileWrapper(output, argv=tokens[index:] or None, content_write=True)
+
+
+def _flock_invocation(tokens: list[str]) -> _FileWrapper:
     """Return the lock path and either child argv or one shell source (util-linux flock)."""
     options = _read_wrapper_options(tokens)
     if options is None:
         raise shell.ShellSyntaxError("unrecognized flock options")
     index = 1 + options[3]
-    # Expansion before the executable can move its argv slot. A quoted
-    # wildcard or an already separated argv slot is literal data.
-    for word in tokens[1:index + 1]:
-        if isinstance(word, shell.Word) and word.token and any(
-            not part.quoted and any(ch in part.value for ch in "*?[") for part in word.token.parts
-        ):
-            raise shell.ShellSyntaxError("unbounded flock operand expansion")
+    _check_wrapper_expansion("flock", tokens[1:index + 1])
     if index + 1 >= len(tokens):
         # A lone operand denotes an open descriptor. With a command, even
         # a number is a path, and a missing file can be created.
-        return _FlockInvocation()
+        return _FileWrapper()
     lock = tokens[index]
     if any(_unknown_operand(word) for word in tokens[1:index + 1]):
         raise shell.ShellSyntaxError("unresolved flock option or lock path")
@@ -2822,8 +2888,11 @@ def _flock_invocation(tokens: list[str]) -> _FlockInvocation:
     if rest[0] in ("-c", "--command"):
         if len(rest) != 2 or _unknown_operand(rest[1]):
             raise shell.ShellSyntaxError("flock requires one literal command string")
-        return _FlockInvocation(lock, script=rest[1])
-    return _FlockInvocation(lock, argv=rest)
+        return _FileWrapper(lock, script=rest[1])
+    return _FileWrapper(lock, argv=rest)
+
+
+_FILE_WRAPPERS = {"flock": _flock_invocation, "strace": _strace_invocation}
 
 
 def _unwrap_command(tokens: list[str], *, enrolled: bool = True) -> tuple[list[str] | None, str | None]:
@@ -2845,10 +2914,10 @@ def _unwrap_command(tokens: list[str], *, enrolled: bool = True) -> tuple[list[s
             if not arg.startswith("-") and not arg.startswith("+"):
                 break  # a script file: its contents are not visible
         return None, None
-    if name == "flock":
+    if name in _FILE_WRAPPERS:
         if not enrolled:
             return None, None
-        invocation = _flock_invocation(tokens)
+        invocation = _FILE_WRAPPERS[name](tokens)
         return invocation.argv, invocation.script
     if name in ("taskset", "chrt"):
         if not enrolled:
@@ -3185,7 +3254,7 @@ def _creation_targets(seg: shell.Command, cmd: str, rest: list[str], targets: li
                 next(words, None)
             elif not word.startswith("-"):
                 yield word
-    elif cmd in {"tee", "dd", "rsync", "flock"}:
+    elif cmd in {"tee", "dd", "rsync"} or cmd in _FILE_WRAPPERS:
         yield from (name for name, _ in operands)
     elif cmd in {"cp", "install", "mv"}:
         directory, paths = _copy_destination_dir(rest)
@@ -3388,15 +3457,15 @@ def _walk_program(
             if seg.separator == "&" and (charge := _budget_charge(_work_budget, "background commands")):
                 return charge
         write_targets, is_mutating = _extract_shell_write_targets(seg)
-        flock = _flock_invocation(tokens) if enrolled and cmd == "flock" else None
+        wrapper = _FILE_WRAPPERS[cmd](tokens) if enrolled and cmd in _FILE_WRAPPERS else None
         child_nontest = existing_nontest
-        if flock and (lock := flock.creation(cur_cwd, cwd_uncertain)) is not None:
-            write_targets.append((lock, False))
+        if wrapper and (output := wrapper.write_target(cur_cwd, cwd_uncertain)) is not None:
+            write_targets.append((output, wrapper.content_write))
             is_mutating = True
             if scope is not None:
-                # The lock is opened before the child runs. Count it once,
+                # The file is opened before the child runs. Count it once,
                 # without changing the caller's set or the outer write check.
-                rel, _ = _resolve_hook_target_rel(root, cur_cwd, lock)
+                rel, _ = _resolve_hook_target_rel(root, cur_cwd, output)
                 if rel is not None and not is_test_path(rel):
                     child_nontest = prospective_nontest | {rel}
         if fish_sequence and write_targets:
@@ -3474,8 +3543,8 @@ def _walk_program(
                 return denial
 
         # A wrapper runs another command: check that command (or script) as its own command line.
-        if flock:
-            inner_argv, inner_script = flock.argv, flock.script
+        if wrapper:
+            inner_argv, inner_script = wrapper.argv, wrapper.script
         else:
             inner_argv, inner_script = _unwrap_command(tokens, enrolled=enrolled)
         if inner_script is not None or inner_argv is not None:
