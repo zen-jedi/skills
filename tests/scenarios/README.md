@@ -64,3 +64,54 @@ in an isolated evaluation environment. Discovery writes one JSON object. Inspect
 - `qualified` (exit 0) requires valid transport, both positive and negative controls, the requested primary model,
   and exact agreement on every declared prompt. `qualification_issues` explains exit 1. This checks the supplied
   fixtures only. Generalization and release thresholds require separately registered experiments.
+
+One discovery file represents one arm, model class and repetition (defaults: full, strong, 1).
+Use distinct invocations and output files for other cells. A matrix, repeated selection flags,
+or unsupported task-mode options fail with usage status 2 before the runner starts. Ordinary
+task evaluation keeps its multi-arm, multi-model and three-repetition defaults.
+
+Task summaries separate the requested and observed model, fallback route, hook configuration,
+verification state and full provenance. The short digest is for display only. Pass^3 requires at
+least three observations and distinct repetition numbers when recorded. Unknown identities and
+failed identity checks cannot establish this rate. Historical class-only rows retain their
+descriptive statistics under a legacy label. They do not establish a qualified run.
+
+Replay a saved discovery report offline from its original revision with the same inputs.
+For the one-worker example use `python3 tests/scenarios/verify_discovery.py /tmp/discovery.json --jobs 1`.
+Supply the same tasks file, model override, arm and timeout if customized. Exit 0 means verified
+fixture agreement, 1 a verified non-qualifying observation and 2 insufficient or mismatched
+evidence. Old reports remain readable as historical data. The verifier compares recorded
+attempts, bound reads and aggregate scores against the selected corpus, source hashes and
+settings. Local digests do not prove who generated a receipt or that runs were independent.
+
+### Offline replay of the Pi routing baseline
+
+Recompute both [December 19 corpora](results/pi_discovery_20261219/manifest.json) from the repository
+root with the development dependencies installed. The command makes no network or model calls.
+
+```sh
+python3 tests/scenarios/score_pi_discovery.py tests/scenarios/results/pi_discovery_20261219 \
+  --revision 7315ed46962c00be48ac9501b90aee0f9b1b2875
+```
+
+Keep the replay tool and receipts from this report together. The revision pins the measured
+inputs and shared scoring logic. Replay compares the local bytes of both corpora, all seven
+skill files and `run_eval.py` to the recorded hashes. A future change to these inputs requires
+a new run or replay from this report's checkout. Exit 2 indicates inconsistent evidence.
+Exit 1 is expected for this baseline. Inspect each corpus separately for invalid sessions
+and routing errors. Exit 0 requires every expectation in both corpora to pass.
+
+Pi 1.9.1 ran one fresh session per ID with only `read`, the seven skills mounted read-only
+at `/skills` and an empty read-only working directory. Network access was restricted to a
+local relay for the selected model. The relay capped each session at eight upstream requests,
+with 1,200 output tokens per request, temperature zero, thinking off and a 105-second session
+timeout. The order was a seeded shuffle (Python `random.Random(20261219)`) of JSON then YAML
+cases. The prompt contained the original text and the fixed plan-only suffix in the manifest.
+No case IDs or expected labels were supplied as instructions.
+
+The [observations](results/pi_discovery_20261219/observations.jsonl) retain hashed upstream
+request IDs, observed model names from both the stream and Pi, completion status, usage,
+elapsed time and skill read receipts. A hit requires a successful read of the canonical file
+whose returned text matches its full SHA-256. A failed read or a mention in prose earns no hit.
+The YAML `expected_skill` field determines the target, including referrals from one skill's
+negative examples to another skill. The two corpora share a prompt and stay separate.

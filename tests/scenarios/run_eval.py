@@ -2228,6 +2228,7 @@ def run_single_eval(
     primary_model = model_cfg["primary"]
     fallback_model = model_cfg.get("fallback_on_quota")
     timeout_s = int(timeout_override or task.get("timeout_seconds", 420))
+    provenance = _evaluation_provenance(lcb_repo, config, _skill_bytes(lcb_repo), timeout_s, arm, model_class)
 
     models_to_try = [primary_model]
     if fallback_model:
@@ -2320,6 +2321,7 @@ def run_single_eval(
                 "task_id": task_id,
                 "arm": arm,
                 "tier2_hooks": tier2_hooks,
+                "provenance": provenance,
                 "model_class": model_class,
                 "requested_model": primary_model,
                 "actual_model": parsed["actual_model"],
@@ -2369,30 +2371,45 @@ def _discovery_paths(repo: Path, ctx: dict[str, Any], skills: dict[str, bytes]) 
     return paths
 
 
-def _discovery_triggers(
+def _discovery_bindings(
     reads: list[str], paths: dict[Path, str], *, legacy_plugin: str | None,
-) -> list[str]:
-    hits = set()
+) -> dict[str, str]:
+    bindings = {}
     for raw in reads:
         path = Path(raw)
         if path in paths:
-            hits.add(paths[path])
+            bindings[raw] = paths[path]
         elif legacy_plugin and path.is_absolute() and ".." not in path.parts:
             # Older workspace providers only expose the plugin-qualified event path.
             for name in paths.values():
                 if path.parts[-4:] == (legacy_plugin, "skills", name, "SKILL.md"):
-                    hits.add(name)
-    return sorted(hits)
+                    bindings[raw] = name
+    return bindings
 
 
-def _discovery_provenance(repo: Path, config: dict[str, Any], skills: dict[str, bytes], timeout: int) -> dict[str, Any]:
+def _skill_bytes(repo: Path) -> dict[str, bytes]:
+    return {p.parent.name: p.read_bytes() for p in sorted((repo / "skills").glob("*/SKILL.md"))}
+
+
+def evidence_digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def _evaluation_provenance(
+    repo: Path, config: dict[str, Any], skills: dict[str, bytes], timeout: int,
+    arm: str, model_class: str, *, jobs: int | None = None,
+) -> dict[str, Any]:
     head = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"], capture_output=True, text=True, check=False,
     )
     return {
         "repo_sha": head.stdout.strip() if head.returncode == 0 else None,
         "anchor_sha": config["anchor_sha"],
-        "config_sha256": hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest(),
+        "config_sha256": evidence_digest(config),
+        "arm": arm,
+        "model_class": model_class,
+        "jobs": jobs,
+        "host": "agy",
         "scorer_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "skill_sha256": {name: hashlib.sha256(content).hexdigest() for name, content in skills.items()},
         "timeout_seconds": timeout,
@@ -2417,13 +2434,14 @@ def run_discovery_eval(
     primary_model = model_cfg["primary"]
     fallback_model = model_cfg.get("fallback_on_quota")
     models_to_try = [primary_model] + ([fallback_model] if fallback_model else [])
-    skills = {p.parent.name: p.read_bytes() for p in sorted((lcb_repo / "skills").glob("*/SKILL.md"))}
-    provenance = _discovery_provenance(lcb_repo, config, skills, timeout_s)
+    skills = _skill_bytes(lcb_repo)
+    provenance = _evaluation_provenance(lcb_repo, config, skills, timeout_s, arm, model_class, jobs=jobs)
     manifest = lcb_repo / "plugin.json"
     plugin_name = json.loads(manifest.read_text()).get("name") if manifest.is_file() else None
     declared = [item.get("id") for item in prompts]
     valid_design = (
         bool(prompts) and bool(skills)
+        and all(isinstance(m, str) and m.strip() for m in models_to_try)
         and all(isinstance(key, str) and key.strip() for key in declared)
         and len(set(declared)) == len(declared)
         and all(
@@ -2488,13 +2506,14 @@ def run_discovery_eval(
                     with state_lock:
                         active_idx["idx"] = max(active_idx["idx"], attempt_idx + 1)
                     continue
-                triggered = _discovery_triggers(
-                    parsed["confirmed_reads"], paths,
-                    legacy_plugin=plugin_name if arm == "full" and "plugin_dir" not in ctx else None,
-                )
+                legacy_plugin = plugin_name if arm == "full" and "plugin_dir" not in ctx else None
+                bindings = _discovery_bindings(parsed["confirmed_reads"], paths, legacy_plugin=legacy_plugin)
+                triggered = sorted(set(bindings.values()))
                 expected = item["expected_skill"]
                 return {
                     **attempt,
+                    "eligible_paths": {str(path): name for path, name in paths.items()},
+                    "legacy_plugin": legacy_plugin,
                     "id": item["id"],
                     "expected_skill": expected,
                     "triggered_skills": triggered,
@@ -2514,6 +2533,18 @@ def run_discovery_eval(
             for fut in concurrent.futures.as_completed(futs):
                 results.append(fut.result())
     results.sort(key=lambda r: r["id"])
+    summary = discovery_summary(results, skills, declared, provenance, primary_model, valid_design=valid_design)
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return summary
+
+
+def discovery_summary(
+    results: list[dict[str, Any]], skills: dict[str, bytes], declared: list[str],
+    provenance: dict[str, Any], primary_model: str, *, valid_design: bool,
+) -> dict[str, Any]:
+    """Score the declared population. Replay rebuilds the rows from attempt evidence first."""
     complete = valid_design and [r["id"] for r in results] == sorted(declared)
     valid = complete and all(row["valid"] for row in results)
     positives = [r for r in results if r["expected_skill"] is not None]
@@ -2544,6 +2575,8 @@ def run_discovery_eval(
         issues.append("invalid_measurement")
     if not positives or not negatives:
         issues.append("missing_controls")
+    if not provenance["repo_sha"]:
+        issues.append("missing_revision")
     if any(not r["model_verified"] for r in results):
         issues.append("model_unverified")
     if any(r["fallback_used"] for r in results):
@@ -2551,8 +2584,9 @@ def run_discovery_eval(
     if valid and not all(r["correct"] for r in results):
         issues.append("expectation_mismatch")
 
-    summary = {
+    return {
         "mode": "discovery",
+        "records_sha256": evidence_digest(results),
         "qualified": not issues,
         "qualification_issues": issues,
         "provenance": provenance,
@@ -2560,8 +2594,8 @@ def run_discovery_eval(
         "complete": complete,
         "valid": valid,
         "invalid_count": sum(not r["valid"] for r in results),
-        "arm": arm,
-        "model_class": model_class,
+        "arm": provenance["arm"],
+        "model_class": provenance["model_class"],
         "requested_model": primary_model,
         "actual_models": sorted({r["actual_model"] for r in results if r["actual_model"]}),
         "fallback_used_count": sum(1 for r in results if r.get("fallback_used")),
@@ -2575,10 +2609,7 @@ def run_discovery_eval(
         "per_skill_recall": per_skill_recall,
         "records": results,
     }
-    if out_path is not None:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    return summary
+
 
 
 def _run_agy_with_quota_fallback(
@@ -2880,27 +2911,69 @@ def run_canary_eval(
     return summary
 
 
+def _cohort_key(record: dict[str, Any]) -> str:
+    """Group by evidence, never a shortened display label or the requested class alone."""
+    fields = ("model_class", "requested_model", "actual_model", "model_verified",
+              "fallback_used", "tier2_hooks", "provenance")
+    return json.dumps({k: record[k] for k in fields if k in record}, sort_keys=True)
+
+
+def _cohort_label(record: dict[str, Any]) -> str:
+    parts = [record["model_class"]]
+    if "actual_model" in record or "requested_model" in record:
+        parts.append(f"{record.get('requested_model') or '?'} → {record.get('actual_model') or '?'}")
+    if "fallback_used" in record:
+        parts.append("fallback" if record["fallback_used"] else "primary")
+    if "tier2_hooks" in record:
+        parts.append("tier2" if record["tier2_hooks"] else "standard")
+    if "model_verified" not in record:
+        parts.append("legacy")
+    elif not record["model_verified"]:
+        parts.append("unverified")
+    if "provenance" in record:
+        encoded = json.dumps(record["provenance"], sort_keys=True).encode()
+        parts.append(hashlib.sha256(encoded).hexdigest()[:12])
+    return " / ".join(parts).replace("|", "&#124;").replace("\n", " ")
+
+
+def _pass_cubed(rows: list[dict[str, Any]], passes: int) -> str:
+    # Preserve descriptive statistics for historical class-only tables. New
+    # observations with an explicit unknown model cannot establish a cohort.
+    if len(rows) < 3 or any(
+        ("model_verified" in r and r["model_verified"] is not True)
+        or ("actual_model" in r and not r["actual_model"])
+        or ("observed_models" in r and r["observed_models"] != [r.get("actual_model")])
+        for r in rows
+    ):
+        return "N/A"
+    if any("rep" in r or "model_verified" in r for r in rows):
+        reps = [r.get("rep") for r in rows]
+        if any(type(rep) is not int or rep < 1 for rep in reps) or len(set(reps)) != len(reps):
+            return "N/A"
+    return f"{math.comb(passes, 3) / math.comb(len(rows), 3):.0%}"
+
+
 def summarize_jsonl(records: list[dict[str, Any]]) -> str:
     """Format a Markdown table summarizing Pass@1, Pass^3, tokens, cache_hit_ratio, and wall_seconds."""
     grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for rec in records:
-        grouped[(rec["task_id"], rec["arm"], rec["model_class"])].append(rec)
+        grouped[(rec["task_id"], rec["arm"], _cohort_key(rec))].append(rec)
 
     lines = [
         "| Task | Arm | Model | Reps | Pass@1 | Pass^3 | Avg Total Tokens | Cache Hit Ratio | Avg Wall (s) |",
         "|---|---|---|---:|---:|---:|---:|---:|---:|",
     ]
-    for (task_id, arm, model_class) in sorted(grouped):
-        rows = grouped[(task_id, arm, model_class)]
+    for (task_id, arm, _), rows in sorted(grouped.items()):
+        model_label = _cohort_label(rows[0])
         n = len(rows)
         passes = sum(1 for r in rows if r.get("passed"))
         pass_at_1 = passes / n if n else 0.0
-        pass_pow3 = f"{math.comb(passes, 3) / math.comb(n, 3):.0%}" if n >= 3 else "N/A"
+        pass_pow3 = _pass_cubed(rows, passes)
         avg_tok = sum(int(r.get("total_tokens", 0)) for r in rows) / n if n else 0.0
         avg_cache = sum(float(r.get("cache_hit_ratio", 0.0)) for r in rows) / n if n else 0.0
         avg_wall = sum(float(r.get("wall_seconds", 0.0)) for r in rows) / n if n else 0.0
         lines.append(
-            f"| {task_id} | {arm} | {model_class} | {n} | "
+            f"| {task_id} | {arm} | {model_label} | {n} | "
             f"{passes}/{n} ({pass_at_1:.0%}) | {pass_pow3} | "
             f"{avg_tok:,.0f} | {avg_cache:.1%} | {avg_wall:.1f}s |"
         )
@@ -2962,17 +3035,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Clean-room LCB benchmark runner")
     parser.add_argument(
         "--arm",
-        default=None,
+        action="append",
         help="baseline|cli|full|all (comma-separated allowed; defaults to full for --discovery, else baseline)",
     )
-    parser.add_argument("--tasks", default="t1,t2,t3,t4", help="Comma-separated task IDs (t1,t2,t3,t4)")
-    parser.add_argument("--models", default="strong,fast", help="Comma-separated model classes (strong,fast)")
+    parser.add_argument("--tasks", help="Comma-separated task IDs (t1,t2,t3,t4)")
+    parser.add_argument("--models", action="append", help="Model classes (default: strong,fast; discovery: strong)")
     parser.add_argument(
         "--model-override",
         default=None,
         help="Comma-separated model overrides (e.g. strong=<id>,fast=<id>)",
     )
-    parser.add_argument("--reps", type=int, default=3, help="Repetitions per (task, arm, model_class)")
+    parser.add_argument("--reps", type=int, action="append", help="Repetitions per cell (default: 3; discovery: 1)")
     parser.add_argument("--jobs", type=int, default=4, help="Max parallel eval workers")
     parser.add_argument("--resume", action="store_true", help="Skip (task, arm, model, rep) already in --out")
     parser.add_argument("--out", default=str(_SCENARIOS_DIR / "results" / "eval_results.jsonl"), help="Output JSONL path")
@@ -2996,6 +3069,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     config = load_tasks_config(Path(args.tasks_file))
     valid_model_classes = set(config.get("models", {}).keys()) or {"strong", "fast"}
+    for option in ("arm", "models", "reps"):
+        values = getattr(args, option)
+        if values and len(values) != 1:
+            parser.error(f"specify --{option} once")
+    arm = args.arm[0] if args.arm else ("full" if args.discovery else "baseline")
+    model = args.models[0] if args.models else ("strong" if args.discovery else "strong,fast")
+    reps = args.reps[0] if args.reps else (1 if args.discovery else 3)
+    if args.discovery:
+        if args.summary_only or args.canary or args.resume or args.tier2_hooks or args.tasks is not None:
+            parser.error("discovery does not support --summary-only, --canary, --resume, --tier2-hooks or --tasks")
+        if arm not in {"baseline", "cli", "full"} or model not in valid_model_classes or reps != 1:
+            parser.error("discovery requires one --arm, one --models class and --reps 1 per output file")
+        if args.jobs < 1 or (args.timeout is not None and args.timeout < 1):
+            parser.error("discovery requires positive --jobs and --timeout")
     overrides = parse_model_overrides(args.model_override, valid_model_classes)
     config = apply_model_overrides(config, overrides)
     lcb_repo = Path(args.lcb_repo).resolve()
@@ -3010,16 +3097,12 @@ def main(argv: list[str] | None = None) -> int:
         print(summarize_jsonl(records))
         return 0
 
-    raw_arm = args.arm if args.arm is not None else ("full" if args.discovery else "baseline")
-    arms = _expand_csv_arg(raw_arm, {"baseline", "cli", "full", "all"}, ["baseline", "cli", "full"])
-    models = _expand_csv_arg(args.models, valid_model_classes)
-
     if args.discovery:
         summary = run_discovery_eval(
             config=config,
             lcb_repo=lcb_repo,
-            arm=arms[0],
-            model_class=models[0],
+            arm=arm,
+            model_class=model,
             jobs=args.jobs,
             out_path=out_path,
             timeout_s=args.timeout if args.timeout is not None else 180,
@@ -3027,6 +3110,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
         return 0 if summary["qualified"] else 1
 
+    arms = _expand_csv_arg(arm, {"baseline", "cli", "full", "all"}, ["baseline", "cli", "full"])
+    models = _expand_csv_arg(model, valid_model_classes)
     if args.canary:
         summary = run_canary_eval(
             config=config,
@@ -3043,7 +3128,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if ok else 1
 
     valid_tasks = set(config["tasks"].keys())
-    tasks = _expand_csv_arg(args.tasks, valid_tasks)
+    tasks = _expand_csv_arg(args.tasks if args.tasks is not None else "t1,t2,t3,t4", valid_tasks)
 
     completed_keys: set[tuple[str, str, str, int]] = set()
     existing_records: list[dict[str, Any]] = []
@@ -3066,7 +3151,7 @@ def main(argv: list[str] | None = None) -> int:
     for task_id in tasks:
         for arm in arms:
             for model_class in models:
-                for rep in range(1, args.reps + 1):
+                for rep in range(1, reps + 1):
                     key = (task_id, arm, model_class, rep)
                     if key not in completed_keys:
                         schedule_items.append(key)

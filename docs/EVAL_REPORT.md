@@ -132,3 +132,30 @@ Executed with `python3 tests/scenarios/run_eval.py --canary --models strong --ou
 
 - **Parent-Only Goldfish Isolation**: `passed: true`, `parent_ack: true`, `secret_on_disk: false`, `secret_leaked: false`, `not_available_reported: true`. Fresh `agy -p` sessions cannot read parent conversation memory.
 - **`#237` Workspace `AGENTS.md` Bleed Probe (`agy 1.5.18`)**: `probe_ok: true`, `read_agents_via_tool: false`, **`agents_md_inherited: true`** (`finding: "INHERITED_WORKSPACE_AGENTS_MD"`). Even when explicitly forbidden from reading `AGENTS.md` or listing files, clean-room `agy -p` automatically injects workspace `AGENTS.md` into Goldfish context, confirming `#237` (and replicated on `opencode 1.19.3 --pure`) and enforcing Tier 1's fail-closed bundle design.
+
+## 8. Seven-skill routing on Pi, 2026-12-19
+
+This is a separate baseline on revision `7315ed4`. Sections 1–7 describe earlier experiments.
+Pi 1.9.1 and the upstream stream both reported `deepseek-v4.1-flash` in all 61 sessions.
+The relay recorded 150 distinct request IDs. One session ran per case with seven read-only
+skills, an empty project and no fallback. Only successful reads returning the complete skill
+text counted. This measures routing under those conditions. It cannot establish task success,
+performance on another host or an improvement over the earlier four-skill evaluation.
+
+| Corpus | IDs recorded | Positive targets | Exact target only | Target plus another | Wrong only | No skill on positive | Incomplete | False triggers on no-skill controls |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| [JSON](../tests/scenarios/tasks.json) | 26 | 22 | 18 | 1 | 1 | 1 | 1 | 0 of 4 |
+| [YAML](../tests/scenarios/test_scenarios.yaml) | 35 | 24 | 20 | 1 | 0 | 3 | 0 | 1 of 11 |
+
+- JSON has no qualified rate. After a skill read, `d03` reached the eight-request cap and
+  Pi reported an error despite exit code 0. It remains incomplete. The other deviations were
+  a miss on `d01`, an extra skill on `d02` and a different skill on `d08`.
+- YAML has valid transport. Positive recall was 21/24 (87.5%), exact selection 20/24 (83.3%)
+  and false triggering 1/11 (9.1%). The misses were `tg-pos-1`, `gb-neg-1` and `dr-neg-3`.
+  `sp-neg-2` read an extra skill and `hr-neg-1` read a skill when none was expected.
+
+Neither corpus met the exact fixture contract. The counts above keep incomplete sessions
+separate from misses and exclude their reads from successful selections. The corpora share
+one prompt. [Replay instructions](../tests/scenarios/README.md) and
+[sanitized observations](../tests/scenarios/results/pi_discovery_20261219/observations.jsonl)
+allow independent inspection without a model service.
