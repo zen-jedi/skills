@@ -105,3 +105,27 @@ def test_literal_pushd_retains_its_actual_alternative(repo, writer):
 def test_nested_compound_guard_keeps_its_conservative_cwd(repo, body):
     reason = check(repo, f"cd src || sh -c '{body}'")
     assert reason and "loop or function" in reason, reason
+
+
+@pytest.mark.parametrize("line", [
+    'cd "$X" && time -o report true',
+    'cd "$X" && /usr/bin/time --output=report true',
+    'cd "$X" && env time -ao report true',
+    'pushd "$X" && time -o report true',
+])
+def test_scope_including_every_path_cannot_override_the_creation_policy(repo, line):
+    scope = {
+        "lane": "direct", "allowed_paths": ["**"], "locked_test_paths": [],
+        "max_nontest_files": 10, "tampered": None,
+    }
+    rules = {"protected_paths": ["migrations/**"], "locked_tests": []}
+
+    def scoped(source):
+        return shell_guard._check_run_command(
+            repo, repo, scope, source, set(), rules, check_write=guard._check_proposed_write,
+        )
+
+    assert "protected" in (scoped(line) or "")
+    assert scoped("cd src && time -o report true") is None
+    assert scoped("pushd src && time -o report true") is None
+    assert scoped('cd "$X" && time -f report true') is None
