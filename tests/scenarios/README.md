@@ -69,3 +69,9 @@ One discovery file represents one arm, model class and repetition (defaults: ful
 Use distinct invocations and output files for other cells. A matrix, repeated selection flags,
 or unsupported task-mode options fail with usage status 2 before the runner starts. Ordinary
 task evaluation keeps its multi-arm, multi-model and three-repetition defaults.
+
+Task summaries separate the requested and observed model, fallback route, hook configuration,
+verification state and full provenance. The short digest is for display only. Pass^3 requires at
+least three observations and distinct repetition numbers when recorded. Unknown identities and
+failed identity checks cannot establish this rate. Historical class-only rows retain their
+descriptive statistics under a legacy label. They do not establish a qualified run.

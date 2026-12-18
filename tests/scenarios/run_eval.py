@@ -2880,27 +2880,68 @@ def run_canary_eval(
     return summary
 
 
+def _cohort_key(record: dict[str, Any]) -> str:
+    """Group by evidence, never a shortened display label or the requested class alone."""
+    fields = ("model_class", "requested_model", "actual_model", "model_verified",
+              "fallback_used", "tier2_hooks", "provenance")
+    return json.dumps({k: record[k] for k in fields if k in record}, sort_keys=True)
+
+
+def _cohort_label(record: dict[str, Any]) -> str:
+    parts = [record["model_class"]]
+    if "actual_model" in record or "requested_model" in record:
+        parts.append(f"{record.get('requested_model') or '?'} → {record.get('actual_model') or '?'}")
+    if "fallback_used" in record:
+        parts.append("fallback" if record["fallback_used"] else "primary")
+    if "tier2_hooks" in record:
+        parts.append("tier2" if record["tier2_hooks"] else "standard")
+    if "model_verified" not in record:
+        parts.append("legacy")
+    elif not record["model_verified"]:
+        parts.append("unverified")
+    if "provenance" in record:
+        encoded = json.dumps(record["provenance"], sort_keys=True).encode()
+        parts.append(hashlib.sha256(encoded).hexdigest()[:12])
+    return " / ".join(parts).replace("|", "&#124;").replace("\n", " ")
+
+
+def _pass_cubed(rows: list[dict[str, Any]], passes: int) -> str:
+    # Preserve descriptive statistics for historical class-only tables. New
+    # observations with an explicit unknown model cannot establish a cohort.
+    if len(rows) < 3 or any(
+        ("model_verified" in r and r["model_verified"] is not True)
+        or ("actual_model" in r and not r["actual_model"])
+        for r in rows
+    ):
+        return "N/A"
+    if any("rep" in r for r in rows):
+        reps = [r.get("rep") for r in rows]
+        if any(type(rep) is not int or rep < 1 for rep in reps) or len(set(reps)) != len(reps):
+            return "N/A"
+    return f"{math.comb(passes, 3) / math.comb(len(rows), 3):.0%}"
+
+
 def summarize_jsonl(records: list[dict[str, Any]]) -> str:
     """Format a Markdown table summarizing Pass@1, Pass^3, tokens, cache_hit_ratio, and wall_seconds."""
     grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for rec in records:
-        grouped[(rec["task_id"], rec["arm"], rec["model_class"])].append(rec)
+        grouped[(rec["task_id"], rec["arm"], _cohort_key(rec))].append(rec)
 
     lines = [
         "| Task | Arm | Model | Reps | Pass@1 | Pass^3 | Avg Total Tokens | Cache Hit Ratio | Avg Wall (s) |",
         "|---|---|---|---:|---:|---:|---:|---:|---:|",
     ]
-    for (task_id, arm, model_class) in sorted(grouped):
-        rows = grouped[(task_id, arm, model_class)]
+    for (task_id, arm, _), rows in sorted(grouped.items()):
+        model_label = _cohort_label(rows[0])
         n = len(rows)
         passes = sum(1 for r in rows if r.get("passed"))
         pass_at_1 = passes / n if n else 0.0
-        pass_pow3 = f"{math.comb(passes, 3) / math.comb(n, 3):.0%}" if n >= 3 else "N/A"
+        pass_pow3 = _pass_cubed(rows, passes)
         avg_tok = sum(int(r.get("total_tokens", 0)) for r in rows) / n if n else 0.0
         avg_cache = sum(float(r.get("cache_hit_ratio", 0.0)) for r in rows) / n if n else 0.0
         avg_wall = sum(float(r.get("wall_seconds", 0.0)) for r in rows) / n if n else 0.0
         lines.append(
-            f"| {task_id} | {arm} | {model_class} | {n} | "
+            f"| {task_id} | {arm} | {model_label} | {n} | "
             f"{passes}/{n} ({pass_at_1:.0%}) | {pass_pow3} | "
             f"{avg_tok:,.0f} | {avg_cache:.1%} | {avg_wall:.1f}s |"
         )

@@ -143,3 +143,54 @@ def test_discovery_dispatches_one_explicit_cell(monkeypatch, tmp_path, options, 
     monkeypatch.setattr(runner, "run_discovery_eval", capture)
     assert runner.main(["--discovery", "--out", str(tmp_path / "report.json"), *options]) == 0
     assert calls == [(model, arm)]
+
+
+def observations():
+    return [
+        {"task_id": "t1", "arm": "full", "model_class": "strong", "actual_model": "primary",
+         "requested_model": "primary", "model_verified": True, "fallback_used": False, "passed": True, "rep": i}
+        for i in (1, 2, 3)
+    ]
+
+
+def table(rows):
+    return [[c.strip() for c in line.split("|")[1:-1]] for line in runner.summarize_jsonl(rows).splitlines()[2:]]
+
+
+@pytest.mark.parametrize("change", [
+    {"actual_model": "other"}, {"requested_model": "other"}, {"fallback_used": True},
+    {"model_verified": False}, {"tier2_hooks": True}, {"provenance": {"repo_sha": "changed"}},
+])
+def test_no_cross_cohort_pass_cubed(change):
+    rows = observations()
+    rows[2].update(change)
+    groups = table(rows)
+    assert len(groups) == 2
+    assert sorted(g[3] for g in groups) == ["1", "2"]
+    assert all(g[5] == "N/A" for g in groups)
+    assert len({g[2] for g in groups}) == 2
+
+
+def test_real_fallback_is_not_a_third_primary_trial():
+    original = (ROOT / "tests/scenarios/results/red_baseline.jsonl").read_text()
+    rows = [json.loads(line) for line in original.splitlines()]
+    sample = [r for r in rows if (r["task_id"], r["arm"], r["model_class"]) == ("t3", "cli", "strong")]
+    assert len(sample) == 3
+    groups = table(sample)
+    assert len(groups) == 2 and all(g[5] == "N/A" for g in groups)
+    assert any("gemini-4-neon-high" in g[2] and "fallback" in g[2] for g in groups)
+    assert any("claude-sonnet-5-5-medium" in g[2] and g[3] == "2" for g in groups)
+
+
+def test_no_pass_cubed_for_missing_identity_or_repeated_rep():
+    rows = observations()
+    assert table(rows)[0][5] == "100%"
+    rows[2]["rep"] = 2
+    assert table(rows)[0][5] == "N/A"
+    assert table([dict(r, actual_model=None, model_verified=False) for r in observations()])[0][5] == "N/A"
+
+
+def test_verified_fallback_can_estimate_only_its_own_rate():
+    rows = [dict(r, actual_model="backup", fallback_used=True) for r in observations()]
+    group, = table(rows)
+    assert group[5] == "100%" and "backup" in group[2] and "fallback" in group[2]
