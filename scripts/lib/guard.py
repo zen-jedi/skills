@@ -125,6 +125,7 @@ from .scope_rules import (
     executed_test_files,
     link_closure_violations,
     locked_or_reached,
+    nontest_base_ref,
     oracle_problem,
     resolve_audit_base,
     verify_report_args,
@@ -325,8 +326,15 @@ def _state_rel(root: Path, raw: str) -> str:
     return rel
 
 
-def _git_nul_paths(root: Path, args: list[str], *, skip_tool_caches: bool = False) -> set[str]:
+def _git_nul_paths(
+    root: Path, args: list[str], *, skip_tool_caches: bool = False, required_base: str | None = None
+) -> set[str]:
     res = run_git(root, ["-c", "core.quotePath=false", *args])
+    if res.returncode and required_base is not None:
+        raise LcbError(
+            f"Cannot compare non-test changes against {required_base}",
+            EXIT_CLI_ERROR, code="invalid_base_ref", details={"nontest_base_ref": required_base},
+        )
     paths: set[str] = set()
     is_placeholder = untracked_placeholder_test(root)
     for raw in res.stdout.split("\0") if res.returncode == 0 else []:
@@ -438,6 +446,23 @@ def _collect_diff_changes(root: Path, ref_spec: str | None) -> set[str]:
             details={"base_ref": ref_spec},
         )
     return _git_nul_paths(root, ["diff", "--no-renames", "--name-only", "-z", f"{ref_spec}..HEAD"])
+
+
+def _scope_committed_changes(
+    root: Path, scope: dict[str, Any], diff_spec: str, *, explicit: bool
+) -> set[str]:
+    """Keep the requested diff, supplementing normal checks with earlier non-test work.
+
+    An explicit guard --base-ref selects its own snapshot or range. Re-triage's
+    --base-ref is different: it cannot reset accounting for a still-active scope.
+    """
+    changed = _collect_diff_changes(root, diff_spec)
+    if not explicit and (pin := nontest_base_ref(root, scope)) is not None:
+        original = _git_nul_paths(
+            root, ["diff", "--no-renames", "--name-only", "-z", pin, "HEAD", "--"], required_base=pin
+        )
+        changed.update(p for p in original if not is_test_path(p))
+    return changed
 
 
 def _check_verify_receipt(
@@ -965,7 +990,7 @@ def _evaluate_guard(
     diff_spec, audit_base = resolve_audit_base(root, effective_base_ref, explicit=base_ref_override is not None)
 
     working_changed = _collect_working_changes(root)
-    committed_changed = _collect_diff_changes(root, diff_spec)
+    committed_changed = _scope_committed_changes(root, scope, diff_spec, explicit=base_ref_override is not None)
     changed_files = sorted(working_changed | committed_changed)
 
     locked_committed_changed = _collect_diff_changes(root, str(locked_base_ref) if locked_base_ref else None)
@@ -1456,10 +1481,9 @@ def _hook_existing_nontest(root: Path, scope: dict[str, Any] | None, base_ref_ov
     if scope is None:
         return set()
     effective_base = base_ref_override if base_ref_override is not None else str(scope["base_ref"])
-    changed = (
-        _collect_working_changes(root)
-        | _collect_diff_changes(root, resolve_audit_base(root, effective_base, explicit=base_ref_override is not None)[0])
-    )
+    explicit = base_ref_override is not None
+    diff_spec, _ = resolve_audit_base(root, effective_base, explicit=explicit)
+    changed = _collect_working_changes(root) | _scope_committed_changes(root, scope, diff_spec, explicit=explicit)
     return {p for p in changed if not is_test_path(p)}
 
 

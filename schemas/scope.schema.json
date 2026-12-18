@@ -67,6 +67,11 @@
       "type": "string",
       "minLength": 1
     },
+    "nontest_base_ref": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+      "description": "Original commit for non-test path and file-cap checks when re-triage moves base_ref."
+    },
     "verification_cmd": {
       "type": [
         "string",

@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import re
 import shlex
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
@@ -53,6 +54,21 @@ _DATA_SUFFIXES = frozenset(
 
 def _invalid(message: str, **details: Any) -> LcbError:
     return LcbError(f"Invalid scope.json: {message}", EXIT_CLI_ERROR, code="invalid_scope", details=details or None)
+
+
+def nontest_base_ref(root: Path, scope: dict[str, Any]) -> str | None:
+    """An existing accounting pin must name that exact commit, never a movable ref or a tag."""
+    if "nontest_base_ref" not in scope:
+        return None
+    pin = scope["nontest_base_ref"]
+    if not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", pin):
+        raise _invalid("nontest_base_ref must be a full commit ID", field="nontest_base_ref")
+    if _resolve_commit(root, pin) != pin:
+        raise LcbError(
+            f"Cannot resolve nontest_base_ref '{pin}' to its original commit",
+            EXIT_CLI_ERROR, code="invalid_base_ref", details={"nontest_base_ref": pin},
+        )
+    return pin
 
 
 def validate_scope(scope: dict[str, Any]) -> dict[str, Any]:

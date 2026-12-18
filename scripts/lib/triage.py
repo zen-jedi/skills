@@ -2041,7 +2041,7 @@ def _handle_triage(args: argparse.Namespace) -> int:
 
     from .approval import approval_request, verify_approval  # local import: approval imports this module
     from .policy import read_policy_at as _read_policy_at  # local import: policy imports this module
-    from .scope_rules import allowed_by_scope  # local import: scope_rules reads triage's helpers
+    from .scope_rules import allowed_by_scope, nontest_base_ref, resolve_audit_base
 
     # Equal to HEAD's policy unless --dry-run skipped the match check; either one turns legacy mode off.
     policy = _read_policy_at(root, scope_base_ref) or _read_policy_at(root, "HEAD")
@@ -2288,6 +2288,17 @@ def _handle_triage(args: argparse.Namespace) -> int:
                 code="scope_widening_blocked",
                 details={"widening": widening, "current_allowed_paths": active_scope["allowed_paths"]},
             )
+
+        # Policy, approvals and test inventory follow the new base. Non-test work still
+        # belongs to this scope until release, even after several successive re-triages.
+        pin = nontest_base_ref(root, active_scope)
+        if pin is None and active_scope.get("base_ref") != scope_base_ref:
+            old = active_scope.get("base_ref")
+            if not isinstance(old, str) or not old.strip():
+                raise LcbError("Invalid previous scope base_ref", EXIT_CLI_ERROR, code="invalid_base_ref")
+            _, pin = resolve_audit_base(root, old)
+        if pin is not None and pin != scope_base_ref:
+            scope_payload["nontest_base_ref"] = pin
 
     scope_path_rel: str | None = None
     if not args.dry_run:
