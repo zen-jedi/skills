@@ -28,6 +28,7 @@ from .policy import (
     creation_candidates,
     creation_directories,
     inline_write_regex,
+    possible_creation_leaf,
     protected_tracked_files,
     protected_write_reason,
     relative_target_may_hit,
@@ -2870,21 +2871,25 @@ class _Budget(list[int]):
             return None
         if self.location is None or not self.location.dynamic:
             return None
+        if charge := _budget_charge(self, "possible protected destinations"):
+            return charge
+        name = os.path.normpath(_normalize_rel(target))
+        if name == ".." or name.startswith("../"):
+            return _with_next("Blocked relative creation above an unknown directory near protected paths", _NEXT_LITERAL_CD)
         if self.location.creation_base is not None:
             rel, _ = _resolve_hook_target_rel(root, self.location.creation_base, target)
             if rel is None:
                 return None
             candidates = iter((rel,))
         else:
+            if not possible_creation_leaf(name, policy):
+                return None
             if self._creation_dirs is None:
                 self.protected(root, policy)
                 self._creation_dirs = creation_directories(root, policy, self._tracked_dirs or set())
-            candidates = creation_candidates(root, os.path.normpath(_normalize_rel(target)), self._creation_dirs)
-        name = os.path.normpath(_normalize_rel(target))
-        if name == ".." or name.startswith("../"):
-            return _with_next("Blocked relative creation above an unknown directory near protected paths", _NEXT_LITERAL_CD)
-        for candidate in candidates:
-            if charge := _budget_charge(self, "possible protected destinations"):
+            candidates = creation_candidates(root, name, self._creation_dirs)
+        for index, candidate in enumerate(candidates):
+            if index and (charge := _budget_charge(self, "possible protected destinations")):
                 return charge
             if protected_write_reason(candidate, policy) and (root / candidate).parent.is_dir():
                 return _with_next(
@@ -2895,20 +2900,61 @@ class _Budget(list[int]):
         return None
 
 
+def _link_creations(args: list[str]) -> Iterator[str]:
+    """Read link names, including the basename created inside a destination directory."""
+    directory = None
+    single = False
+    sources: list[str] = []
+    words = iter(args)
+    for word in words:
+        if word == "--":
+            sources.extend(words)
+            break
+        if word in ("-t", "--target-directory"):
+            directory = next(words, "")
+        elif word.startswith("--target-directory="):
+            directory = word.split("=", 1)[1]
+        elif word == "--suffix":
+            next(words, None)
+        elif word == "--no-target-directory":
+            single = True
+        elif word.startswith("-") and not word.startswith("--") and word != "-":
+            for i, flag in enumerate(word[1:], 2):
+                if flag in "St":
+                    value = word[i:] or next(words, "")
+                    if flag == "t":
+                        directory = value
+                    break
+                single |= flag == "T"
+        elif not word.startswith("--"):
+            sources.append(word)
+    if directory is None:
+        if len(sources) < 2:
+            if sources:
+                yield Path(sources[0]).name
+            return
+        directory = sources.pop()
+        yield directory
+        if single:
+            return
+    for source in sources:
+        yield str(Path(directory) / Path(source).name)
+
+
 def _creation_targets(seg: shell.Command, cmd: str, rest: list[str], targets: list[tuple[str, bool]]) -> Iterator[str]:
     """Creation is distinct from hard-link content writes. A removed name is never a destination."""
     outputs = seg.outputs
     yield from outputs
     operands = targets[len(outputs):]
     if cmd in {"touch", "truncate"}:
-        values = {"-r", "--reference"}
-        values.update({"-t", "-d", "--date"} if cmd == "touch" else {"-s", "--size"})
+        values = {"--reference", "--date" if cmd == "touch" else "--size"}
+        short_value = r"-[acfmh]*[rdt]" if cmd == "touch" else r"-[co]*[rs]"
         words = iter(rest)
         for word in words:
             if word == "--":
                 yield from words
                 break
-            if word in values:
+            if word in values or re.fullmatch(short_value, word):
                 next(words, None)
             elif not word.startswith("-"):
                 yield word
@@ -2917,8 +2963,8 @@ def _creation_targets(seg: shell.Command, cmd: str, rest: list[str], targets: li
     elif cmd == "mv":
         directory, _ = _copy_destination_dir(rest)
         yield from (name for name, _ in (operands if directory is not None else operands[-1:]))
-    elif cmd == "ln" and operands:
-        yield operands[0][0]
+    elif cmd == "ln":
+        yield from _link_creations(rest)
     elif cmd == "find":
         # Action payloads are rechecked independently with their actual argv.
         for action, args in find_args.traversal(rest).actions():

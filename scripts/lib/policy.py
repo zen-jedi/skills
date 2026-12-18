@@ -206,6 +206,21 @@ def _literal_prefix(pattern: str) -> str:
     return norm[:cut]
 
 
+def possible_creation_leaf(name: str, policy: dict[str, Any]) -> bool:
+    """Reject a leaf mismatch once, before testing the possible parent directories."""
+    if any(c in name for c in "*?["):
+        return True
+    leaf = name.rpartition("/")[2]
+    for pattern in policy["protected_paths"]:
+        # Literal policies also cover descendants. Bracket patterns retain
+        # legacy matches, including classes containing a separator.
+        if "[" in pattern or pattern.endswith(("/", "\\")) or not any(c in pattern for c in "*?"):
+            return True
+        if _matches_glob(leaf, _normalize_rel(pattern).rpartition("/")[2]):
+            return True
+    return False
+
+
 def creation_directories(root: Path, policy: dict[str, Any], tracked: set[str]) -> tuple[str, ...]:
     """Index possible working directories once, without walking the working tree."""
     bases = {""}
