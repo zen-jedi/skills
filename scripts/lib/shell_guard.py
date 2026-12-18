@@ -632,7 +632,7 @@ _STATE_SAFE_GIT = frozenset({"status", "log", "diff", "show", "rev-parse", "ls-f
                              "ls-tree", "commit", "add"})  # fmt: skip
 _FIND_EXEC_ACTIONS = find_args.EXEC_ACTIONS
 _FIND_WRITE_ACTIONS = find_args.OUTPUT_ACTIONS
-_XARGS_WRITERS = _REMOVAL_CMDS | {"find", "ln", "cp", "rsync", "tar"}
+_XARGS_WRITERS = _REMOVAL_CMDS | {"find", "ln", "cp", "rsync", "tar", "touch"}
 _XARGS_VALUE_OPTS = frozenset({"-I", "-n", "-P", "-d", "-E", "-L", "-s", "-a"})
 _COPY_DEST_LONG_PREFIX = re.compile(r"--target-director(?:y)?(?:=.*)?$")
 _LCB_DIR_MENTION_RE = re.compile(r"(?<![\w.-])\.lcb(?![\w-])", re.IGNORECASE)
