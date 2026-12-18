@@ -2958,11 +2958,20 @@ def _creation_targets(seg: shell.Command, cmd: str, rest: list[str], targets: li
                 next(words, None)
             elif not word.startswith("-"):
                 yield word
-    elif cmd in {"tee", "dd", "cp", "install", "rsync"}:
+    elif cmd in {"tee", "dd", "rsync"}:
         yield from (name for name, _ in operands)
-    elif cmd == "mv":
-        directory, _ = _copy_destination_dir(rest)
-        yield from (name for name, _ in (operands if directory is not None else operands[-1:]))
+    elif cmd in {"cp", "install", "mv"}:
+        directory, paths = _copy_destination_dir(rest)
+        if directory is not None:
+            yield from (name for name, _ in operands)
+        elif paths:
+            dest = paths[-1]
+            yield dest
+            # The last operand can itself be a directory. The existing
+            # parent check discards children under a nonexistent directory.
+            if "-T" not in rest and "--no-target-directory" not in rest:
+                for source in paths[:-1]:
+                    yield str(Path(dest) / Path(source).name)
     elif cmd == "ln":
         yield from _link_creations(rest)
     elif cmd == "find":
@@ -3467,6 +3476,8 @@ def _walk_program(
 
             if dynamic and is_mutating:
                 for raw in _creation_targets(seg, cmd, rest, write_targets):
+                    if _work_budget.find_action and raw == "{}":
+                        continue  # Covered by the enclosing traversal.
                     for word in _brace_expand(raw):
                         for target in creation_words(word, _work_budget.arguments or []):
                             if denial := _work_budget.creation_denial(root, policy, target):
