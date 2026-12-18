@@ -38,6 +38,7 @@ from .positional_params import (
     creation_arguments,
     creation_words,
     is_dir_change_at,
+    mksh_tty_command,
     positional_find_exec_denial,
     positional_script_denial,
     positional_xargs_denial,
@@ -2081,7 +2082,7 @@ def _budget_charge(work_budget: list[int], what: str) -> str | None:
 
 
 def _additional_shell_scripts(name: str, args: list[str]) -> Iterator[str]:
-    """Recover option scripts obscured by fish initialization or a separate mksh tty.
+    """Recover option scripts obscured by fish initialization or mksh terminal options.
 
     Stop before a script file or --. Each yielded script is checked separately
     with the caller's existing recursion and shared work limit.
@@ -2101,6 +2102,13 @@ def _additional_shell_scripts(name: str, args: list[str]) -> Iterator[str]:
                          "-f", "--features"):
                 next(words, None)
     elif name == "mksh":
+        script, _ = mksh_tty_command(args)
+        if script is not None:
+            yield script
+        # Preserve W15's earlier reading of a separate -T, including a
+        # possible script word that mksh itself would read as an option.
+        if "-T" not in args:
+            return
         tty = False
         for arg in words:
             if arg in ("--", "-", "+") or not arg.startswith(("-", "+")):
@@ -2112,7 +2120,9 @@ def _additional_shell_scripts(name: str, args: list[str]) -> Iterator[str]:
                 next(words, None)
             elif arg.startswith("-") and "c" in arg[1:]:
                 if tty:
-                    yield next(words, "")
+                    previous = next(words, "")
+                    if previous is not script:
+                        yield previous
                 break
 
 
@@ -2143,7 +2153,7 @@ def _shell_option_denial(
         return None
     name = Path(tokens[0]).name
     rest = tokens[1:]
-    if (name == "fish" or (name == "mksh" and "-T" in rest)) and (scope is not None or policy is not None):
+    if name in ("fish", "mksh") and (scope is not None or policy is not None):
         # The main wrapper pass already checked this exact script from this cwd.
         _, checked = _unwrap_command(tokens)
         for extra in _additional_shell_scripts(name, rest):
@@ -2153,6 +2163,7 @@ def _shell_option_denial(
                 return _with_next("Blocked deeply nested wrapper commands", "run the inner command directly.")
             denial = _recurse_script(
                 root, cur_cwd, scope, policy, extra, existing_nontest, check_write, _depth, work_budget,
+                creation_arguments(tokens, extra) if name == "mksh" else None,
             )
             if denial is not None:
                 return denial
