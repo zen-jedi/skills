@@ -213,7 +213,7 @@ _GIT_CONFIG_VALUE_ABBREVS = frozenset(
 
 
 def _parse_git_config_args(
-    sub_args: list[str], *, abbreviations: bool = False,
+    sub_args: list[str], *, abbreviations: bool = False, legacy_prefix: bool = False,
 ) -> tuple[str | None, list[str]]:
     """Classify `git config` sub-arguments by the documented grammar: `(verb, operands)`.
 
@@ -224,6 +224,8 @@ def _parse_git_config_args(
     option recognition only, so every later token is an operand.
     A value-taking option consumes exactly one operand in detached spelling and none attached,
     including the common short forms `-f`/`-t` (detached and attached).
+    The optional legacy-prefix pass also recognizes editor selection and short clusters
+    before the first operand. It supplements the original scope checks.
     """
     verb: str | None = None
     operands: list[str] = []
@@ -236,6 +238,18 @@ def _parse_git_config_args(
             idx += 1
             continue
         if not opts_done and arg.startswith("-") and arg != "-":
+            if legacy_prefix and verb is None and not operands:
+                # Git selects the editor even with trailing words. Only the option prefix
+                # counts: `user.name -e` stores a value and `-fe` names a file.
+                if arg in ("--ed", "--edi"):
+                    return "--edit", []
+                if not arg.startswith("--"):
+                    short = arg[1:].lstrip("z")  # -z takes no value, unlike -f and -t
+                    if short.startswith("e"):
+                        return "--edit", []
+                    if short in ("f", "t"):
+                        idx += 2
+                        continue
             name = arg.split("=", 1)[0]
             if name in _GIT_CONFIG_VERBS:
                 if verb is None:
@@ -1452,16 +1466,22 @@ def _git_state_denial(sub: str | None, sub_args: list[str]) -> str | None:
             include_denial = _git_config_abbrev_denial(sub_args)
         if include_denial is not None:
             return include_denial
-        if any(arg in _GIT_CONFIG_VALUE_ABBREVS for arg in sub_args):
-            # Only a detached value can shift the key. The same parser consumes option
-            # values and respects --, so a flag-looking filename is never parsed twice.
-            verb, operands = _parse_git_config_args(sub_args, abbreviations=True)
+        # Keep both earlier readings: a key-like filename they refused must not
+        # become allowed when a short cluster now consumes it as an option value.
+        for legacy in (False, True):
+            if legacy:
+                if not any(arg in ("--ed", "--edi") or arg.startswith(("-e", "-z")) for arg in sub_args):
+                    continue
+            elif not any(arg in _GIT_CONFIG_VALUE_ABBREVS for arg in sub_args):
+                continue
+            verb, operands = _parse_git_config_args(sub_args, abbreviations=True, legacy_prefix=legacy)
             if _git_config_targets_hooks_path(verb, operands):
                 return _with_next(
                     "Blocked git config core.hooksPath modification while LCB scope lock is active",
                     _NEXT_NO_BYPASS,
                 )
-            return _git_config_include_denial(verb, operands)
+            if denial := _git_config_include_denial(verb, operands):
+                return denial
     return None
 
 
