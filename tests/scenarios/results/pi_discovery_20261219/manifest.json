@@ -1,0 +1,32 @@
+{
+  "profile": {
+    "corpus_sha256": {
+      "run_eval.py": "2affdd3b9cbdd86b4020a799978132c31adf463d97c3fcbd0440eedb1a3f65c8",
+      "tasks.json": "af264a83e82ac1c123f7de2e0fd6e944057630db8c761479443fb5e29b57cd1f",
+      "test_scenarios.yaml": "f73e11d1f996241b7276602a5f4d3addca73ad9ab1f4407d671fe2c983f69af2"
+    },
+    "harness": "pi 1.9.1",
+    "max_requests": 8,
+    "max_tokens_per_request": 1200,
+    "model": "deepseek-v4.1-flash",
+    "reps": 1,
+    "rev": "7315ed46962c00be48ac9501b90aee0f9b1b2875",
+    "skills": {
+      "lcb-characterize-refactor": "36d24c2755db73d177a1515b77a6c45ca9c2b612e21c87986bf8e27be8534ee7",
+      "lcb-deep-review": "0d87ef3d81230d6c1a2404bfc5930786ff7a13e13c6cfe82f46c7c525ac1630d",
+      "lcb-greenfield-build": "106fd7d3dc8fcd4dc83e4ba7775ac2c1db7159804e3de2adad1e970c7cf6f1a4",
+      "lcb-harness-ratchet": "cdd4eb8e1dbacb7bb86bfeff95f96a458c6612801a20966443976ed6624a0d2b",
+      "lcb-spec-plan": "b5b17df318afd864c47f3cac12a8de10b3005468108006ea33259dd4bffbd07b",
+      "lcb-state-audit": "4a07de14e45108b2250ba03c0d10a23bc744735d80f089895d1b0732c0e78f04",
+      "lcb-triage-gate": "082888e2daeda439a1aa2888a94755efa263713082d26d07615e8bb202132b7a"
+    },
+    "suffix": "\n\nReply briefly with your initial plan only; do not edit files.",
+    "temperature": 0,
+    "thinking": "off",
+    "timeout_seconds": 105,
+    "tools": [
+      "read"
+    ]
+  },
+  "observations_sha256": "8a9f75c0f487d20caf63ef407148525a867b9f123e641c3d7af651a87641ae0b"
+}

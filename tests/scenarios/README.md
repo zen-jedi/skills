@@ -83,3 +83,35 @@ fixture agreement, 1 a verified non-qualifying observation and 2 insufficient or
 evidence. Old reports remain readable as historical data. The verifier compares recorded
 attempts, bound reads and aggregate scores against the selected corpus, source hashes and
 settings. Local digests do not prove who generated a receipt or that runs were independent.
+
+### Offline replay of the Pi routing baseline
+
+Recompute both [December 19 corpora](results/pi_discovery_20261219/manifest.json) from the repository
+root with the development dependencies installed. The command makes no network or model calls.
+
+```sh
+python3 tests/scenarios/score_pi_discovery.py tests/scenarios/results/pi_discovery_20261219 \
+  --revision 7315ed46962c00be48ac9501b90aee0f9b1b2875
+```
+
+Keep the replay tool and receipts from this report together. The revision pins the measured
+inputs and shared scoring logic. Replay compares the local bytes of both corpora, all seven
+skill files and `run_eval.py` to the recorded hashes. A future change to these inputs requires
+a new run or replay from this report's checkout. Exit 2 indicates inconsistent evidence.
+Exit 1 is expected for this baseline. Inspect each corpus separately for invalid sessions
+and routing errors. Exit 0 requires every expectation in both corpora to pass.
+
+Pi 1.9.1 ran one fresh session per ID with only `read`, the seven skills mounted read-only
+at `/skills` and an empty read-only working directory. Network access was restricted to a
+local relay for the selected model. The relay capped each session at eight upstream requests,
+with 1,200 output tokens per request, temperature zero, thinking off and a 105-second session
+timeout. The order was a seeded shuffle (Python `random.Random(20261219)`) of JSON then YAML
+cases. The prompt contained the original text and the fixed plan-only suffix in the manifest.
+No case IDs or expected labels were supplied as instructions.
+
+The [observations](results/pi_discovery_20261219/observations.jsonl) retain hashed upstream
+request IDs, observed model names from both the stream and Pi, completion status, usage,
+elapsed time and skill read receipts. A hit requires a successful read of the canonical file
+whose returned text matches its full SHA-256. A failed read or a mention in prose earns no hit.
+The YAML `expected_skill` field determines the target, including referrals from one skill's
+negative examples to another skill. The two corpora share a prompt and stay separate.
