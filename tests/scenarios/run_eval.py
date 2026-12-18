@@ -1176,7 +1176,14 @@ def parse_agy_run_artifacts(
     repository); `skill_reads` holds the `SKILL.md` paths read with the read tool or printed by `cat`/`head`/`sed`.
     """
     conversation_id: str | None = None
-    actual_model: str | None = None
+    # A request parameter is not evidence of the provider that served a turn.
+    observed_models: set[str] = set()
+
+    def observe_model(event: dict[str, Any]) -> None:
+        model = event.get("model")
+        if isinstance(model, str) and model.strip():
+            observed_models.add(model)
+
     status = "UNKNOWN"
     stream_error = False
     result_response = ""
@@ -1218,8 +1225,8 @@ def parse_agy_run_artifacts(
         if ev_type == "init":
             conversation_id = evt.get("conversation_id") or conversation_id
             init_obj = evt.get("init") or {}
-            if isinstance(init_obj, dict) and isinstance(init_obj.get("model"), str):
-                actual_model = init_obj["model"]
+            if isinstance(init_obj, dict):
+                observe_model(init_obj)
         elif ev_type == "step_update":
             su = evt.get("step_update") or {}
             if not isinstance(su, dict):
@@ -1252,6 +1259,7 @@ def parse_agy_run_artifacts(
         elif ev_type == "result":
             res = evt.get("result") or {}
             if isinstance(res, dict):
+                observe_model(res)
                 conversation_id = res.get("conversation_id") or conversation_id
                 if isinstance(res.get("status"), str):
                     status = res["status"]
@@ -1287,8 +1295,7 @@ def parse_agy_run_artifacts(
             if not isinstance(rec, dict):
                 continue
             if rec.get("type") == "PLANNER_RESPONSE":
-                if not actual_model and isinstance(rec.get("model"), str):
-                    actual_model = rec["model"]
+                observe_model(rec)
                 content = rec.get("content")
                 if isinstance(content, str) and content.strip():
                     transcript_planner_texts.append(content)
@@ -1367,7 +1374,8 @@ def parse_agy_run_artifacts(
 
     return {
         "conversation_id": conversation_id,
-        "actual_model": actual_model,
+        "actual_model": next(iter(observed_models)) if len(observed_models) == 1 else None,
+        "observed_models": sorted(observed_models),
         "status": status,
         "stream_error": stream_error,
         "result_response": result_response,
@@ -2314,7 +2322,9 @@ def run_single_eval(
                 "tier2_hooks": tier2_hooks,
                 "model_class": model_class,
                 "requested_model": primary_model,
-                "actual_model": parsed.get("actual_model") or model_name,
+                "actual_model": parsed["actual_model"],
+                "observed_models": parsed["observed_models"],
+                "model_verified": parsed["actual_model"] == model_name,
                 "fallback_used": attempt_idx > 0,
                 "rep": rep,
                 "conversation_id": parsed.get("conversation_id"),
@@ -2459,7 +2469,9 @@ def run_discovery_eval(
                 )
                 attempt = {
                     "model": model_name,
-                    "actual_model": parsed.get("actual_model"),
+                    "actual_model": parsed["actual_model"],
+                    "observed_models": parsed["observed_models"],
+                    "model_verified": parsed["actual_model"] == model_name,
                     "stream_error": parsed["stream_error"],
                     "exit_code": rc,
                     "status": parsed["status"],
@@ -2524,8 +2536,25 @@ def run_discovery_eval(
             "recall": rate(skill_hits, len(rows)),
         }
 
+    # Transport validity keeps a poor score measurable. A passing fixture run
+    # additionally has to establish whose behavior was measured and match
+    # every declared expectation. This is not a statistical release threshold.
+    issues = []
+    if not valid:
+        issues.append("invalid_measurement")
+    if not positives or not negatives:
+        issues.append("missing_controls")
+    if any(not r["model_verified"] for r in results):
+        issues.append("model_unverified")
+    if any(r["fallback_used"] for r in results):
+        issues.append("fallback_used")
+    if valid and not all(r["correct"] for r in results):
+        issues.append("expectation_mismatch")
+
     summary = {
         "mode": "discovery",
+        "qualified": not issues,
+        "qualification_issues": issues,
         "provenance": provenance,
         "declared_ids": declared,
         "complete": complete,
@@ -2996,7 +3025,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout_s=args.timeout if args.timeout is not None else 180,
         )
         print(json.dumps(summary, indent=2))
-        return 0 if summary["valid"] else 1
+        return 0 if summary["qualified"] else 1
 
     if args.canary:
         summary = run_canary_eval(

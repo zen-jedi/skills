@@ -52,3 +52,15 @@ The recorded comparison used agy 1.5.23, `gemini-4-neon-high`, one attempt per c
 | CLI from scratch | Timed out at 180 s. No exported entry point | Timed out at 180 s. Two distinct LCB commands appeared in the trace. No exported entry point |
 
 Both agents identified the duplicate effect and correctly retained the guarded handler. Neither delivered an executable CLI within the recorded budget. One paired observation leaves the effect of LCB on model reliability unresolved. During development a preliminary ordinary-agent trial left a CLI that passed the earlier checks at timeout. The published comparison uses the final judge, which also exercises new IDs on subsequent imports, independent writes to two stores and multiple invalid record shapes.
+
+## Discovery measurements
+
+Run `python3 tests/scenarios/run_eval.py --discovery --models strong --jobs 1 --out /tmp/discovery.json`
+in an isolated evaluation environment. Discovery writes one JSON object. Inspect the report even on exit 1.
+
+- `valid` means the declared observations arrived with successful transport. A measured miss stays in the denominator.
+- `model_verified` requires a single observed identity matching the attempted model. Missing or contradictory
+  evidence cannot be replaced by the requested name. A verified quota fallback still belongs to a different cohort.
+- `qualified` (exit 0) requires valid transport, both positive and negative controls, the requested primary model,
+  and exact agreement on every declared prompt. `qualification_issues` explains exit 1. This checks the supplied
+  fixtures only. Generalization and release thresholds require separately registered experiments.
