@@ -14,6 +14,9 @@ calls it, in the disposable runner environment.
 - `compare_pytest_results.py` — Compare serial and xdist evidence runs a fixed
   sample twice on each interpreter, with separate homes. Require the same test IDs,
   phases, outcomes and skip or xfail reasons. Timing and worker assignment can vary.
+  The companion `tests/scenarios/compare_execution.py` requires a nonzero count of
+  call events that agrees with the product's JUnit count. Both XML files stay in
+  the temporary directory and are removed with the sample.
   The grounding controls compare cold and indexed reports, count file reads and
   symbol parses, exercise eviction and change a transitive input between calls.
   A match covers this sample only. The full Test job remains required.

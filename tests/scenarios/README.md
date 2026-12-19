@@ -143,6 +143,28 @@ whose returned text matches its full SHA-256. A failed read or a mention in pros
 The YAML `expected_skill` field determines the target, including referrals from one skill's
 negative examples to another skill. The two corpora share a prompt and stay separate.
 
+## Independent evidence checks
+
+Run `python -m pytest -q tests/unit/test_reference_checks.py tests/unit/test_evidence_graph.py`
+with the development dependencies, Git, SSH signing tools and working bubblewrap.
+These controls use disposable projects and local transcripts. They never call a model.
+
+- `compare_execution.py` compares the serial and parallel CI sample's JUnit counts
+  with complete controller call events. It counts failures and xpasses, excludes
+  skips and xfails, and rejects empty, interrupted or incomplete samples.
+- Pi replay also reconstructs hit, exact, misfire and false-trigger sets from successful
+  full skill reads by case ID. A discrepancy is an evidence error (exit 2). A valid
+  measurement with a routing miss still exits 1.
+- `reference_checks.project_snapshot` takes trusted schema-checked spec bytes, a fresh
+  unaligned project receipt and separately obtained Git, signer and checker identities.
+  It rebuilds every expected observation and result digest. It does not authenticate
+  the inputs or replace the signed clean-room run.
+- `evidence_graph.shadow` compares two such snapshots after both runs. A wave key
+  covers global declarations, its claims and all upstream keys. The report separates
+  structural matches from results with identical spec bytes and external bindings.
+  It never infers independence from file paths, skips a check, fills missing evidence,
+  or permits an old receipt to authorize acceptance.
+
 ## Offline R3 controls
 
 With Git, working bubblewrap and the development test dependencies, choose a new directory

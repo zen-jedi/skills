@@ -1,0 +1,147 @@
+"""Independent checks on local test evidence. No controller, scorer or evaluator imports."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+
+
+def _canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def digest(value):
+    return hashlib.sha256(_canonical(value)).hexdigest()
+
+
+def _require(condition, detail):
+    if not condition:
+        raise ValueError(detail)
+
+
+def executed(journal):
+    """Count completed calls from controller events, independently of JUnit suite counters.
+
+    Scope: ordinary test sessions including setup skips, xfail, xpass and failing calls.
+    Interrupted sessions, fixture errors and reruns have no count in this reference.
+    """
+    cases = defaultdict(dict)
+    for row in journal["reports"]:
+        case = cases[row["nodeid"]]
+        phase = row["phase"]
+        _require(row["nodeid"] and phase not in case, "missing ID or duplicate phase")
+        case[phase] = row["outcome"]
+    _require(cases and type(journal["collected"]) is int and len(cases) == journal["collected"], "incomplete run")
+    outcomes = Counter()
+    for name, phases in cases.items():
+        if phases == {"setup": "skipped", "teardown": "passed"}:
+            continue
+        call = phases.get("call")
+        _require(call in {"passed", "failed", "skipped"} and
+                 phases == {"setup": "passed", "call": call, "teardown": "passed"}, f"incomplete case {name}")
+        outcomes[call] += 1
+    count = outcomes["passed"] + outcomes["failed"]
+    _require(count and type(journal["exitstatus"]) is int and
+             journal["exitstatus"] == int(bool(outcomes["failed"])), "empty or interrupted run")
+    return count
+
+
+def compare_routing(cases, plan, sessions, scores):
+    """Reconstruct routing outcomes from canonical full-file reads, before any row aggregation.
+
+    The primary reader owns transport schema, prompt and request validation. Here the axes
+    are sets of case IDs. A read of another skill can be both a hit and a misfire.
+    """
+    raw = {r["id"]: r for r in sessions}
+    sources = {source for source, _, _ in cases.values()}
+    _require(cases and len(raw) == len(sessions) and raw.keys() == cases.keys(), "routing population")
+    _require(scores.keys() == sources, "routing corpora")
+    for source in sources:
+        wanted = {key: label for key, (group, _, label) in cases.items() if group == source}
+        positive = {key for key, label in wanted.items() if label is not None}
+        negative = wanted.keys() - positive
+        _require(positive and negative, "missing routing controls")
+        found = {}
+        invalid, unverified = set(), set()
+        for key in wanted:
+            session = raw[key]
+            reads = {(r["path"], r["sha256"]) for r in session["reads"] if r["ok"] is True}
+            found[key] = {skill for skill, sha in plan["skills"].items() if (f"/skills/{skill}/SKILL.md", sha) in reads}
+            if session["exit"] != 0 or session["ended"] is not True or session["stop"] != "stop":
+                invalid.add(key)
+            if any(session[k] != [plan["model"]] for k in ("models", "pi_models")):
+                unverified.add(key)
+        hit = {k for k in positive if wanted[k] in found[k]}
+        extra = {k for k in wanted if found[k] - {wanted[k]}}
+        exact = hit - extra
+
+        def rate(keys, population, *, valid=not invalid):
+            return None if not valid or not population else round(len(keys & population) / len(population), 4)
+
+        by_skill = {}
+        for skill in plan["skills"]:
+            ids = {k for k in positive if wanted[k] == skill}
+            by_skill[skill] = {"total": len(ids), "hits": len(ids & hit), "exact": len((ids & exact) - invalid),
+                               "recall": rate(hit, ids)}
+        expected = {
+            "total": len(wanted), "positive_total": len(positive), "negative_total": len(negative),
+            "complete": True, "valid": not invalid, "invalid_count": len(invalid),
+            "qualified": not (invalid or unverified or extra or positive - hit),
+            "positive_recall": rate(hit, positive), "exact_single_skill_match": rate(exact, positive),
+            "cross_skill_misfire_rate": rate(extra, positive), "negative_false_trigger_rate": rate(extra, negative),
+            "per_skill_recall": by_skill,
+        }
+        actual = scores[source]
+        _require(_canonical({k: actual[k] for k in expected}) == _canonical(expected), f"{source}: routing score")
+        _require(sorted(r["id"] for r in actual["records"]) == sorted(wanted), f"{source}: records")
+        for row in actual["records"]:
+            key = row["id"]
+            correct = key not in invalid and (key in exact or key in negative - extra)
+            _require(row["expected_skill"] == wanted[key] and row["triggered_skills"] == sorted(found[key])
+                     and row["correct"] is correct and row["valid"] is (key not in invalid)
+                     and row["model_verified"] is (key not in unverified), f"{key}: routing record")
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """Inputs for offline comparisons of already replayed, unaligned project fixtures."""
+    spec: bytes
+    context: str
+    results: tuple[tuple[str, str], ...]
+
+
+def project_snapshot(raw, receipt, *, artifact, base, pins, authority, signer, spec_path):
+    """Rebuild an accepted project's entire check sequence from its trusted contract.
+
+    The caller supplies schema-checked spec bytes, Git identities and owner pins separately.
+    This checks correspondence. It neither authenticates the signer nor runs the artifact.
+    """
+    spec = json.loads(raw)
+    identity = hashlib.sha256(b"lcb-project-spec-v2\0" + raw).hexdigest()
+    inputs = {"profile": spec["profile"], "base": base, "spec_id": identity,
+              "approval": {"tag": spec["approval_tag"], "id": identity, "signer_fingerprint": signer}}
+    _require(pins and receipt["checker_files"] == pins and receipt["checker_sha256"] == digest(pins), "checker pins")
+    _require(receipt["schema_version"] == "1.0" and receipt["route"] == "project" and
+             receipt["status"] == "accepted" and receipt["problems"] == [] and
+             receipt["epistemic_level"] == "clean_room_replayed", "project verdict")
+    _require(receipt["artifact"] == artifact and receipt["inputs"] == inputs and
+             receipt["approval_evidence"] == authority, "project bindings")
+    replay = ["project", "accept", "--spec", str(spec_path), "--ref", artifact["commit"]]
+    _require(receipt.get("replay") == replay and "alignment" not in receipt, "project replay")
+    checks, results = [], {}
+    for claim in spec["claims"]:
+        key = claim["id"]
+        _require(key not in results and claim["positive"] and claim["counterexample"], "missing or duplicate obligation")
+        check = {"id": key, "passed": True}
+        for kind in ("positive", "counterexample"):
+            check[kind] = [{"passed": True, "observed": {k: step[k] for k in ("exit", "expect", "value")}}
+                           for step in claim[kind]]
+        checks.append(check)
+        results[key] = {"requirement_sha256": digest(claim), "evidence_sha256": digest(check), "outcome": "passed"}
+    expected = {"status": "green", "commit": artifact["commit"], "checks": checks}
+    _require(checks and _canonical(receipt.get("observation")) == _canonical(expected), "project observations")
+    _require(receipt.get("results") == results, "project evidence")
+    fingerprints = tuple(sorted((k, digest(v)) for k, v in results.items()))
+    return Snapshot(raw, digest([artifact, base, pins, authority, signer]), fingerprints)
