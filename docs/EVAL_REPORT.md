@@ -159,3 +159,30 @@ separate from misses and exclude their reads from successful selections. The cor
 one prompt. [Replay instructions](../tests/scenarios/README.md) and
 [sanitized observations](../tests/scenarios/results/pi_discovery_20261219/observations.jsonl)
 allow independent inspection without a model service.
+
+## 9. Seven-skill routing repeated at `0b1e4ab`, 2026-12-19
+
+Pi 1.9.1 ran `deepseek-v4.1-flash` in 61 fresh read-only sessions, one per ID,
+with 159 model requests. The [manifest](../tests/scenarios/results/pi_discovery_0b1e4ab/manifest.json)
+matches section 8 apart from the source revision and the new observations digest.
+Both runs used the same skill bytes, prompts, order and limits. The
+[observations](../tests/scenarios/results/pi_discovery_0b1e4ab/observations.jsonl)
+can be [replayed offline](../tests/scenarios/README.md).
+
+| Corpus | IDs recorded | Positive targets | Exact target only | Target plus another | Wrong only | No skill on positive | Incomplete | False triggers on no-skill controls |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| JSON | 26 | 22 | 18 | 1 | 2 | 0 | 1 | 0 of 4 |
+| YAML | 35 | 24 | 21 | 0 | 0 | 3 | 0 | 1 of 11 |
+
+- JSON has no qualified rate. `d07` read the target but reached the eight-request cap
+  and Pi reported an error with process exit 0. `d03` completed this time. `d02` read
+  an extra skill and `d04` and `d08` read only a different skill.
+- On YAML, recall and exact selection were both 21/24 (87.5%). `tg-pos-1`, `sa-pos-1`
+  and `dr-neg-3` missed their targets. `hr-neg-1` triggered on a no-skill control
+  (1/11, 9.1%).
+
+Neither corpus met all expectations. Among sessions completed in both runs, the sets
+of skills read differed on `d01`, `d04`, `gb-neg-1`, `sa-pos-1` and `sp-neg-2`.
+The extra exact YAML match alone cannot establish an improvement. These observations
+measure routing on Pi. They do not repeat the historical Gemini benchmark or measure
+task completion, host callbacks or the effect of changing a skill.
