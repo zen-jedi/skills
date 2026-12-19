@@ -175,4 +175,4 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 ## Phase 13 gemini pretool (docs/specs/phase-13-gemini-pretool.md)
 
-- [ ] P13.U24 Check proposed Gemini tool calls in an additive BeforeTool hook
+- [x] P13.U24 Check proposed Gemini tool calls in an additive BeforeTool hook

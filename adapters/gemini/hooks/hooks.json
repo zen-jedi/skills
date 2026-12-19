@@ -10,6 +10,12 @@
             "command": "sh -c 'if [ -e .lcb/scope.json ] || [ -L .lcb/scope.json ]; then LCB_REQUIRE_SCOPE=\"\" python3 \"${extensionPath}/scripts/lcb.py\" guard --mode pre-commit --no-require-verify >/dev/null || { echo \"LCB guard: the working tree breaks the active scope. Next: run python3 ${extensionPath}/scripts/lcb.py guard --no-require-verify to see the violations, then revert out-of-scope or locked-test edits, or record the need in QUIRKS.md.\" >&2; exit 2; }; fi; printf \"{}\\n\"'",
             "timeout": 10000,
             "description": "Run guard when an entry exists at .lcb/scope.json so guard can evaluate the scope."
+          },
+          {
+            "name": "lcb-pretool",
+            "type": "command",
+            "command": "sh -c '\nallow() { printf \"{}\\n\"; exit 0; }\ndeny() {\n  echo \"LCB guard: no valid pretool allow decision. Next: check Python and run guard --no-require-verify.\" >&2\n  exit 2\n}\nabsent() { [ ! -e \"$1\" ] && [ ! -L \"$1\" ]; }\nexport GIT_NO_LAZY_FETCH=1\nif absent .lcb/scope.json && absent .lcb-policy.json &&\n   prefix=$(git rev-parse --show-prefix 2>/dev/null) && [ -z \"$prefix\" ] &&\n   record=$(git rev-parse --git-path lcb 2>/dev/null) && [ -n \"$record\" ] && absent \"$record\" &&\n   policy=$(git ls-tree HEAD -- .lcb-policy.json 2>/dev/null) && [ -z \"$policy\" ]\nthen\n  allow\nfi\nbytes=$(\n  {\n    if LCB_REQUIRE_SCOPE=\"\" python3 \"${extensionPath}/scripts/lcb.py\" guard --mode hook-gemini-pretool --no-require-verify\n    then printf \"+\"\n    else printf \"-\"\n    fi\n  } | LC_ALL=C od -An -v -tx1\n) || deny\nset -f\nset -- $bytes\n[ \"$*\" = \"7b 7d 0a 2b\" ] || deny\nallow\n'",
+            "timeout": 10000
           }
         ]
       }

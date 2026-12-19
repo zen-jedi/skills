@@ -11,6 +11,7 @@ enforcement surface is unchanged.
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import shlex
@@ -19,6 +20,7 @@ from collections.abc import Callable
 from os import environ
 from typing import Any
 
+from .git_ops import EXIT_CLI_ERROR, EXIT_OK, json_emit
 from .sandbox import name_lcb_commands
 from .shell_guard import _with_next
 
@@ -67,6 +69,8 @@ def _claude_project_dir(mode: str) -> str | None:
 
 def _hook_host(mode: str) -> str:
     """The host the hook payload came from, for messages naming whose project directory/root it is."""
+    if mode == "hook-gemini-pretool":
+        return "Gemini CLI"
     for prefix, host in (
         ("hook-claude-", "Claude Code"),
         ("hook-zcode-", "ZCode"),
@@ -341,7 +345,7 @@ def _zcode_pretool_allow() -> dict[str, Any]:
 
 
 def _plain_deny(reason: str) -> dict[str, Any]:
-    """Antigravity and OpenCode deny payload."""
+    """Shared denial payload. Gemini forwards its reason on stderr."""
     return {"decision": "deny", "reason": _deny_reason(reason)}
 
 
@@ -376,8 +380,21 @@ def _codex_pretool_deny(reason: str) -> dict[str, Any]:
         "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}
 
 
+def _emit_hook_response(args: argparse.Namespace, answer: dict[str, Any]) -> int:
+    if args.mode == "hook-gemini-pretool":
+        if answer:
+            print(answer["reason"], file=sys.stderr)
+            return EXIT_CLI_ERROR
+        json_emit({})
+    else:
+        json_emit(answer, pretty=bool(getattr(args, "pretty", False)))
+    return EXIT_OK
+
+
 def _pretool_output(mode: str) -> tuple[Callable[[], dict[str, Any]], Callable[[str], dict[str, Any]]]:
     """(allow, deny) builders. Claude Code: no objection prints `{}`, since `"allow"` skips its permission prompt."""
+    if mode == "hook-gemini-pretool":
+        return dict, _plain_deny
     if mode == "hook-claude-pretool":
         return dict, _claude_pretool_deny
     if mode == "hook-codex-pretool":
