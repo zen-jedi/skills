@@ -2196,7 +2196,12 @@ def _read_wrapper_options(
         if observe is not None:
             observe(option, value)
         if name == "env" and option in ("-S", "--split-string"):
-            return chdir, [value, *rest[idx + step :]], argv0, len(rest)
+            tail = rest[idx + step:]
+            # GNU env and uutils disagree on clustered -iS. Keep the earlier
+            # refusal for dollar signs and escapes when the split is ambiguous.
+            if option == "-S" and not arg.startswith("-S") and any("$" in w or "\\" in w for w in tail):
+                return None
+            return chdir, [value, *tail], argv0, len(rest)
         new_dir: str | None = None
         if option == "--chdir" or (name, option) in (("env", "-C"), ("sudo", "-D")):
             new_dir = value
@@ -2574,8 +2579,16 @@ def _recurse_script(
 def _env_split_argv(split_words: list[str]) -> list[str] | str:
     """Return the expanded argv or a denial. Split only the option value, never the tail."""
     value, *tail = split_words
-    if not value or any(ch in word for word in split_words for ch in "$\\"):
+    if not value or "$" in value or "\\" in value:
         return _with_next("Blocked an unreadable env -S value", _NEXT_EDIT_TOOLS)
+    for word in tail:
+        if "$" not in word and "\\" not in word:
+            continue
+        # env does not parse escapes or variables in the tail. Only trust
+        # words whose original token still proves the complete literal value.
+        if not (isinstance(word, shell.Word) and word.token and word.token.value == word
+                and not word.unresolved and not _unknown_operand(word)):
+            return _with_next("Blocked an unreadable env -S argument", _NEXT_EDIT_TOOLS)
     try:
         expanded = shlex.split(value)
     except ValueError:
