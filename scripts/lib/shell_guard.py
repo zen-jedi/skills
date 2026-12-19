@@ -2134,6 +2134,11 @@ def _read_wrapper_options(
     short_value = _WRAPPER_SHORT_VALUE.get(name, frozenset())
     short_flags = _WRAPPER_SHORT_FLAGS.get(name, "")
     long_opts = _WRAPPER_LONG_OPTS.get(name, {})
+    # sudo(8) uses -h alone for help, but -h HOST before a command.
+    if name == "sudo" and tokens[1:] == ["-h"]:
+        if observe is not None:
+            observe("-h", None)
+        return None, None, None, 1
     chdir: str | None = None
     argv0: str | None = None
     rest = tokens[1:]
@@ -2618,6 +2623,18 @@ def _wrapper_chdir_denial(
             if denial is not None:
                 return denial
     if read is not None and read[0] is None and read[1] is None:
+        if name == "sudo" and (scope is not None or policy is not None):
+            # The legacy prefix reader may take an option value such as the
+            # host for the command. Keep its checks and check the parsed argv too.
+            argv = tokens[1 + read[3]:]
+            if argv and argv != _unwrap_command(tokens)[0]:
+                line = shell.from_argv(argv, stdin=stdin)
+                if charge := _charge_wrapper_line(work_budget, line, "sudo argument recheck"):
+                    return charge
+                return _check_run_command(
+                    root, cur_cwd, scope, line, existing_nontest, policy, check_write=check_write,
+                    _depth=_depth + 1, _work_budget=work_budget,
+                )
         return None
     if scope is None and policy is None:
         return None
