@@ -317,18 +317,45 @@ def test_a_leading_space_pth_line_joins_the_site_dir(tmp_path: Path) -> None:
     assert targets == [site / f" {tmp_path / 'repo' / 'src'}"], targets
 
 
-def test_a_relative_path_entry_resolves_against_lcb_cwd(tmp_path: Path) -> None:
-    """A relative `PATH` entry is resolved against lcb's own working directory, and the probe runs that
-    absolute binary, so the child's `PATH` search cannot pick a different one."""
+def test_a_relative_path_entry_refuses_before_the_probe(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     marker = tmp_path / "started"
     stub_dir = tmp_path / "outside-bin"
     _stub(stub_dir / "python3", marker)
     # `outside-bin` named relative to the repository (lcb's cwd in these tests)
     rel = os.path.relpath(stub_dir, repo)
-    rc, out = _profile(repo, home=tmp_path / "clean-home", PATH=_path_with(Path(rel)))
-    assert rc == 0, out
-    assert marker.exists(), "the stand-in was probed"
+    out = _refusal(repo, tmp_path / "clean-home", "path_relative", PATH=_path_with(Path(rel)))
+    assert out["details"]["path"] == rel and out["details"]["python3"] is None
+    assert not marker.exists(), "the relative interpreter must never start"
+
+
+@pytest.mark.parametrize("path, first", [("/bin::bin", ""), ("/bin:local:.", "local"), ("/bin:", "")])
+def test_first_relative_path_entry_stops_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, first: str
+) -> None:
+    monkeypatch.delenv("PYTHONHOME", raising=False)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.setenv("PATH", path)
+    monkeypatch.setattr(shutil, "which", lambda name: pytest.fail(f"unexpected lookup of {name}"))
+    finding = interpreter_check.check(tmp_path)
+    assert finding and (finding.source, finding.path, finding.python3) == ("path_relative", first, None)
+    monkeypatch.setenv("PYTHONPATH", "src")
+    finding = interpreter_check.check(tmp_path)
+    assert finding and finding.source == "pythonpath"
+
+
+@pytest.mark.parametrize("path", [None, ""])
+def test_absent_or_empty_path_still_uses_which(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str | None
+) -> None:
+    for key in ("PYTHONHOME", "PYTHONPATH", "PATH"):
+        monkeypatch.delenv(key, raising=False)
+    if path is not None:
+        monkeypatch.setenv("PATH", path)
+    looked_up: list[str] = []
+    monkeypatch.setattr(shutil, "which", looked_up.append)
+    assert interpreter_check.check(tmp_path) is None
+    assert looked_up == ["python3"]
 
 
 def test_inside_compares_after_realpath(tmp_path: Path) -> None:
@@ -350,3 +377,38 @@ def test_a_mode_0755_lcb_dir_is_untouched_by_the_refusal(tmp_path: Path) -> None
         assert stat.S_IMODE((repo / ".lcb").stat().st_mode) == 0o755
     finally:
         os.umask(old_umask)
+
+
+@pytest.mark.parametrize("key", ["LCB_CRASH_AT", "LCB_TEST_HOOKS"])
+def test_probe_removes_each_crash_hook_without_changing_the_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    for variable in ("LCB_CRASH_AT", "LCB_TEST_HOOKS"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv(key, "1")
+    monkeypatch.setenv("LCB_OTHER", "keep")
+    before = dict(os.environ)
+
+    def probe(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert argv == ["/usr/bin/python3", "-S", "-c", interpreter_check._PROBE_CODE]
+        assert kwargs["cwd"] == "/" and kwargs["timeout"] == 10
+        assert kwargs["env"] == {k: v for k, v in before.items() if k != key}
+        return subprocess.CompletedProcess(argv, 0, "['/usr', '/usr', [], '/usr/share']")
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    assert interpreter_check._check_probe(tmp_path, "/usr/bin/python3") is None
+    assert dict(os.environ) == before
+
+
+def test_inaccessible_user_site_has_no_loadable_pth_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An inaccessible parent makes a site unusable even before listing it, also on Python 3.11."""
+    site = tmp_path / "other-home" / "site-packages"
+    real_stat = os.stat
+
+    def deny_site(path, *args, **kwargs):
+        if path == site:
+            raise PermissionError("unsearchable parent")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", deny_site)
+    assert interpreter_check._pth_targets(site) == []

@@ -143,20 +143,20 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 ## Phase 13 PATH entries (docs/specs/phase-13-path-entries.md)
 
-- [ ] P13.U13 The interpreter check refuses an empty or relative `PATH` entry (FOLLOWUPS 324)
+- [x] P13.U13 The interpreter check refuses an empty or relative `PATH` entry (FOLLOWUPS 324)
 
 ## Phase 13 venv link skip (docs/specs/phase-13-venv-link-skip.md)
 
-- [ ] P13.U14 The venv-skip test runs on the repository path where the walk meets the directory (FOLLOWUPS 325)
+- [x] P13.U14 The venv-skip test runs on the repository path where the walk meets the directory (FOLLOWUPS 325)
 
 ## Phase 13 pretool closure denial (docs/specs/phase-13-pretool-closure-denial.md)
 
-- [ ] P13.U16 The pretool hooks deny writes to locked-link closure paths (FOLLOWUPS 330)
+- [x] P13.U16 The pretool hooks deny writes to locked-link closure paths (FOLLOWUPS 330)
 
 ## Phase 13 probe crash-hook environment (docs/specs/phase-13-probe-crash-hook-env.md)
 
-- [ ] P13.U17 The interpreter probe runs without the crash-hook variables; the sourceless-bytecode sentence is reworded (FOLLOWUPS 332, 338)
+- [x] P13.U17 The interpreter probe runs without the crash-hook variables; the sourceless-bytecode sentence is reworded (FOLLOWUPS 332, 338)
 
 ## Phase 13 pack CI hookup (docs/specs/phase-13-pack-ci-hookup.md)
 
-- [ ] P13.U19 Every `pack` bundle ships the Tier 0 git hooks and the CI workflow (roadmap G, failure item 1)
+- [x] P13.U19 Every `pack` bundle ships the Tier 0 git hooks and the CI workflow (roadmap G, failure item 1)

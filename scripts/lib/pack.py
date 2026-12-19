@@ -78,6 +78,14 @@ _EXCLUDED_BUNDLE_SEGMENTS = frozenset(
     {"tests", "dist", ".lcb", ".git", "__pycache__", ".pytest_cache", ".venv", "node_modules"}
 )
 
+_TIER0_WORKFLOW = "adapters/github-actions/lcb-guard.yml"
+_TIER0_HOOKS = ("adapters/git-hooks/pre-commit", "adapters/git-hooks/pre-push")
+_TIER0_MODES = {
+    **dict.fromkeys(_TIER0_HOOKS, 0o755),
+    "adapters/git-hooks/README.md": 0o644,
+    _TIER0_WORKFLOW: 0o644,
+}
+
 # First-class hosts (owner decision D4): Antigravity, Claude Code and the headless OpenCode 2.4 HTTP driver
 # (`scripts/lib/opencode.py`, shipped in every bundle). The interactive OpenCode 2.x plugin, Gemini and ZCode
 # adapters have no live conformance run, so packing them needs `--allow-unverified`.
@@ -997,6 +1005,26 @@ def _validate_doc_budgets(
     return budgets
 
 
+def _validate_tier0_hookup(root: Path, readme: str, errors: list[dict[str, Any]]) -> None:
+    """Check only the two adapter claims in the first Tier 0 item of the fence-stripped README."""
+    bullet = re.search(r"^ {0,3}(?:[-+*]|\d+[.)])[ \t]+\*\*Tier 0\b", readme, re.MULTILINE)
+    if not bullet:
+        return
+    # Include wrapped lines, stopping at a blank line, a new item or a heading.
+    item = re.split(r"\n[ \t]*(?:\n|(?:[-+*]|\d+[.)]|#{1,6})[ \t]+)", readme[bullet.end():], maxsplit=1)[0]
+    claims = {_TIER0_WORKFLOW: (_TIER0_WORKFLOW,), "adapters/git-hooks/": _TIER0_HOOKS}
+    for name, required in claims.items():
+        if not re.search(r"(?<![\w./-])" + re.escape(name) + r"(?![\w/-]|\.\w)", item):
+            continue
+        for rel in required:
+            try:
+                if stat.S_ISREG((root / rel).lstat().st_mode):
+                    continue
+            except OSError:
+                pass
+            errors.append(_issue("tier0_hookup_missing", f"README.md Tier 0 requires a regular file at {rel}", rel))
+
+
 def _validate_doc_drift(
     root: Path,
     skill_bodies: dict[str, str],
@@ -1026,6 +1054,8 @@ def _validate_doc_drift(
             resolved_readme = None
         if resolved_readme is not None and resolved_readme.is_file():
             readme_text = _strip_fenced_code(resolved_readme.read_text(encoding="utf-8"))
+            if strict:
+                _validate_tier0_hookup(root, readme_text, errors)
             if actual_schema_files:
                 for match in _README_SCHEMA_COUNT_RE.finditer(readme_text):
                     declared = int(match.group(1))
@@ -1280,6 +1310,8 @@ def _stage_adapter_dir_preserving_subpath(
     src_dir: Path,
     bundle_prefix: str,
     entries: dict[str, tuple[bytes, int]],
+    *,
+    allowed_modes: dict[str, int] | None = None,
 ) -> None:
     if not src_dir.is_dir():
         return
@@ -1290,8 +1322,13 @@ def _stage_adapter_dir_preserving_subpath(
         arc_rel = f"{bundle_prefix}/{rel_sub}" if bundle_prefix else rel_sub
         if _has_excluded_segment(arc_rel):
             continue
+        if allowed_modes is not None:
+            if arc_rel not in allowed_modes:
+                continue
+            mode = allowed_modes[arc_rel]
+        else:
+            mode = 0o755 if (item.suffix in (".sh", ".py") or (item.stat().st_mode & 0o100)) else 0o644
         resolved = realpath_in_repo(root, item)
-        mode = 0o755 if (item.suffix in (".sh", ".py") or (item.stat().st_mode & 0o100)) else 0o644
         entries[arc_rel] = (resolved.read_bytes(), mode)
 
 
@@ -1318,6 +1355,8 @@ def _collect_pack_entries(
 
     # Shared Tier 0 allowlist
     _add("plugin.json", 0o644)
+    for adapter in ("adapters/git-hooks", "adapters/github-actions"):
+        _stage_adapter_dir_preserving_subpath(root, root / adapter, adapter, entries, allowed_modes=_TIER0_MODES)
     for optional_doc in ("README.md", "LICENSE", "SUPPORT.md"):
         if (root / optional_doc).exists():
             _add(optional_doc, 0o644)

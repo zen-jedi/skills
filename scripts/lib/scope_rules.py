@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import re
 import shlex
+from collections.abc import Callable
 from fnmatch import fnmatchcase
+from functools import cache
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -808,7 +810,7 @@ def locked_link_closure(
 
 
 # `locked_test_link_unresolved` is reported by CI and, locally, only by `cli` and the stop-hook modes;
-# the pretool hooks deny direct writes only (P13.U7 owner decision 2), so they never report it.
+# pretool hooks deny only direct matches and fully resolved chains, so they never report it.
 UNRESOLVED_LINK_MODES = (
     "cli",
     "ci",
@@ -849,6 +851,46 @@ def _matches_glob_any(rel: str, patterns: list[str]) -> bool:
     from .triage import _matches_glob  # local import: triage imports this module
 
     return any(_matches_glob(rel, pat) for pat in patterns)
+
+
+def pretool_link_lookup(root: Path, scope: dict[str, Any] | None) -> Callable[[str], str | None]:
+    """A hook-local lookup. Read-only tools and direct matches never need the locked tree."""
+    @cache
+    def resolved() -> dict[str, str]:
+        return pretool_closure(root, scope)
+
+    return lambda rel: _in_closure(rel, resolved())
+
+
+def pretool_closure(root: Path, scope: dict[str, Any] | None) -> dict[str, str]:
+    """Only completed locked chains can deny a proposed write. Keep partial chains local to each walk."""
+    if not scope or not scope.get("locked_test_paths"):
+        return {}
+    patterns = [str(p) for p in scope["locked_test_paths"]]
+    base = scope.get("locked_tests_base_ref") or scope.get("base_ref")
+    try:
+        _, sha = resolve_audit_base(root, str(base) if base else None)
+    except LcbError as exc:
+        if exc.code != "invalid_base_ref" or base == scope.get("base_ref"):
+            raise
+        # As in link_closure_violations, fall back to the scope audit base if the locked pin vanished.
+        _, sha = resolve_audit_base(root, scope.get("base_ref"))
+    if sha is None:
+        return {}
+    entries = _tree_entries(root, sha)
+    links = {path: blob for path, (mode, blob) in entries.items() if mode == "120000"}
+    locked = [path for path in links if _matches_glob_any(path, patterns)]
+    if not locked:
+        return {}
+    texts = _link_texts(root, sorted(set(links.values())))
+    closure: dict[str, str] = {}
+    for link in locked:
+        # The audit map keeps partial paths too. Filtering it afterwards would lose a resolved
+        # path overwritten by a later dangling chain, so merge only successful walks here.
+        chain: dict[str, str] = {}
+        if _resolve_chain(entries, texts, link, chain) is None:
+            closure.update(chain)
+    return closure
 
 
 def link_closure_violations(

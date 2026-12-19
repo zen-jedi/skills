@@ -359,9 +359,9 @@ def allow_shallow(allowed: bool = True) -> None:
 #
 # Where these two variables go, stated once here for the child-starting sites known at debt-w11:
 # - Through `without_crash_hook`, so the child never sees them: the commands lcb runs for the human
-#   (`guard.run_verification`, `ci_guard._run_ci_commands`, `prove_test._run_in`, `ground._run_tsc_projects`)
-#   and lcb's own `ssh-add`/`ssh-keygen` calls (`project_spec.dedicated_keys`). The three runners' environments
-#   differ from the caller's in more ways; see the named function.
+#   (`guard.run_verification`, `ci_guard._run_ci_commands`, `prove_test._run_in`, `ground._run_tsc_projects`),
+#   the interpreter probe (`interpreter_check._check_probe`) and lcb's own `ssh-add`/`ssh-keygen` calls
+#   (`project_spec.dedicated_keys`). See each runner for other changes to the caller's environment.
 # - A fixed or allow-listed environment, so the child never sees them either: reviewers and probes
 #   (`findings._ENV`), `isolation._client_env`, `host_verify`'s `env={}` namespace probe, and driver workers
 #   (`driver_adapters.worker_env`, the caller's environment without `GIT_*` and without `LCB_*` other than
@@ -372,8 +372,7 @@ def allow_shallow(allowed: bool = True) -> None:
 #   only `LC_ALL=C`.
 # - The caller's environment, so the child does see them: lcb starting itself (`coordinator`'s bounded
 #   `verify` runs, `host_verify.driven_host_verification`'s `host_verify_child.py`), deliberately, so a crash
-#   point such as `verify-before-receipt` fires in the child lcb; and `interpreter_check._check_probe`'s probed
-#   interpreter, a known gap (docs/FOLLOWUPS.md) that only an interpreter reading these names could notice.
+#   point such as `verify-before-receipt` fires in the child lcb.
 CRASH_HOOK_ENV = ("LCB_CRASH_AT", "LCB_TEST_HOOKS")
 
 

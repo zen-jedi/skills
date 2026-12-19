@@ -16,6 +16,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from .git_ops import without_crash_hook
+
 # `-S` loads no site-packages, `.pth` or `sitecustomize`; `sys.path[0]` names no repository directory, and
 # nothing is created (a temporary directory would be unusable under a `0777` umask). `site.venv(None)` applies
 # the found interpreter's `pyvenv.cfg` (Python 3.11's `-S` skips that, leaving the base prefix); `site` then
@@ -50,7 +52,10 @@ def _inside_unresolved(repo_root: Path, path: str | Path) -> bool:
 
 def _pth_targets(site_dir: Path) -> list[Path]:
     """Each path a `.pth` file in `site_dir` adds, read as `site.addpackage` reads it."""
-    if not site_dir.is_dir():
+    try:
+        if not site_dir.is_dir():
+            return []
+    except PermissionError:  # Before Python 3.14, is_dir() raises on an inaccessible parent.
         return []
     targets: list[Path] = []
     for pth in sorted(site_dir.glob("*.pth")):
@@ -69,7 +74,8 @@ def _check_probe(root: Path, python3: str) -> InterpreterInsideRepo | None:
     """Probe the interpreter once and check its prefixes, site dirs and `.pth` lines."""
     try:
         proc = subprocess.run([python3, "-S", "-c", _PROBE_CODE], capture_output=True, text=True,
-                              timeout=_PROBE_TIMEOUT, cwd="/")
+                              timeout=_PROBE_TIMEOUT, cwd="/",
+                              env=without_crash_hook(dict(os.environ)))
     except (OSError, subprocess.SubprocessError):
         proc = None  # unreadable output fails closed below, like a non-zero exit
     if proc is None or proc.returncode != 0:
@@ -107,6 +113,11 @@ def check(root: Path) -> InterpreterInsideRepo | None:
         for entry in python_path.split(os.pathsep):
             if not entry or not os.path.isabs(entry) or _inside(repo_root, entry):
                 return InterpreterInsideRepo("pythonpath", entry, None, str(root))
+    path = os.environ.get("PATH")
+    if path:
+        for entry in path.split(os.pathsep):
+            if not os.path.isabs(entry):
+                return InterpreterInsideRepo("path_relative", entry, None, str(root))
     found = shutil.which("python3")
     if found is None:
         return None

@@ -130,7 +130,7 @@ def _pycache_argv(argv: list[str], prefix: str) -> list[str]:
 
 def _sourceless_bytecode(root: Path) -> list[str]:
     """`.pyc` files outside `__pycache__`: Python imports them without any source (`pkg/__init__.pyc`
-    shadows `pkg.py`), whatever the cache prefix. `.git` and virtualenvs (`pyvenv.cfg`) are skipped.
+    shadows `pkg.py`), whatever the cache prefix. Skip `.git` and virtualenvs exempt at the walked path.
 
     Directory symlinks are followed (`followlinks=True`) so bytecode reached through a link inside the
     tree is found; a visited-realpath set stops loops and double visits. A symlink that resolves outside
@@ -164,25 +164,18 @@ def _sourceless_bytecode(root: Path) -> list[str]:
                 continue
             if target != resolved_root and resolved_root not in target.parents:
                 # The link leaves the repository: report it instead of walking the foreign tree, unless
-                # it is a virtualenv (a `pyvenv.cfg` at its top), which no walk descends into (P13.U10).
+                # it is an external virtualenv (a `pyvenv.cfg` at its top).
                 if not os.path.isfile(Path(dirpath, d, "pyvenv.cfg")):
                     found.append(link.relative_to(root).as_posix())
+                continue
+            # Check the path as encountered. A skipped alias must not mark its target as visited.
+            if os.path.isfile(link / "pyvenv.cfg") and _venv_skippable(root, link.relative_to(root).as_posix()):
                 continue
             if link.is_symlink():
                 key = str(target)
                 if key in visited:
                     continue  # a loop or a second link to the same directory: already walked
                 visited.add(key)
-                # A virtualenv reached through a link is never walked (P13.U10): the walk does not
-                # descend into a link, so the venv behind it keeps its exemption however it is named.
-                if os.path.isfile(Path(dirpath, d, "pyvenv.cfg")):  # os.path swallows OSError (EACCES)
-                    continue
-                keep.append(d)
-                continue
-            if os.path.isfile(Path(dirpath, d, "pyvenv.cfg")) and _venv_skippable(
-                root, Path(dirpath, d).relative_to(root).as_posix()
-            ):
-                continue  # a skippable virtualenv: not walked
             keep.append(d)
         dirnames[:] = keep
         if Path(dirpath).name != "__pycache__":

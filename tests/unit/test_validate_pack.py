@@ -86,6 +86,64 @@ def test_validate_real_repo_strict_passes(run_lcb) -> None:
     assert payload["adapters_checked"] >= 6
 
 
+def test_tier0_staging_is_limited_to_the_advertised_files(run_lcb, tmp_path: Path) -> None:
+    repo = _make_valid_plugin_repo(tmp_path / "tier0")
+    paths = {
+        "adapters/git-hooks/pre-commit": 0o755,
+        "adapters/git-hooks/pre-push": 0o755,
+        "adapters/github-actions/lcb-guard.yml": 0o644,
+    }
+    for rel in [*paths, "adapters/git-hooks/local.txt", "adapters/github-actions/other.yml"]:
+        source = repo / rel
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(f"# {rel}\n", encoding="utf-8")
+        source.chmod(paths.get(rel, 0o644))
+    output = tmp_path / "bare.zip"
+    result = run_lcb("--repo", str(repo), "pack", "--target", "bare", "--format", "zip", "--output", str(output))
+    assert result.returncode == EXIT_OK, result.stdout
+    with zipfile.ZipFile(output) as archive:
+        assert {name for name in archive.namelist() if name.startswith("adapters/")} == set(paths)
+        for rel, mode in paths.items():
+            assert archive.read(rel) == (repo / rel).read_bytes()
+            assert (archive.getinfo(rel).external_attr >> 16) & 0o777 == mode
+
+
+def test_pack_refuses_every_unbacked_tier0_claim_before_staging(run_lcb, tmp_path: Path) -> None:
+    repo = _make_valid_plugin_repo(tmp_path / "claims")
+    (repo / "README.md").write_text(
+        "- **Tier 0** ships adapters/git-hooks/\n  and adapters/github-actions/lcb-guard.yml.\n",
+        encoding="utf-8",
+    )
+    hooks = repo / "adapters/git-hooks"
+    hooks.mkdir(parents=True)
+    (hooks / "pre-push").mkdir()
+    (hooks / "pre-commit").symlink_to("../../README.md")
+    output = tmp_path / "refused.zip"
+    result = run_lcb("--repo", str(repo), "pack", "--target", "bare", "--format", "zip", "--output", str(output))
+    assert result.returncode == EXIT_POLICY_FAIL and not output.exists()
+    error = json.loads(result.stdout)
+    assert error["code"] == "validation_failed"
+    missing = [e["path"] for e in error["details"]["errors"] if e["code"] == "tier0_hookup_missing"]
+    assert sorted(missing) == [
+        "adapters/git-hooks/pre-commit", "adapters/git-hooks/pre-push", "adapters/github-actions/lcb-guard.yml",
+    ]
+
+
+@pytest.mark.parametrize("text", [
+    "**Tier 0** adapters/git-hooks/\n",
+    "- **Tier 01** adapters/git-hooks/\n",
+    "- **Tier 0** tools\n- **Tier 0** adapters/git-hooks/\n",
+    "- **Tier 0** tools\n## Installation\nSee adapters/git-hooks/\n",
+    "- **Tier 0** adapters/git-hooks/README.md and adapters/github-actions/lcb-guard.yml.old\n",
+    "~~~md\n- **Tier 0** adapters/git-hooks/\n~~~\n",
+])
+def test_strict_validation_ignores_unrelated_tier0_mentions(run_lcb, tmp_path: Path, text: str) -> None:
+    repo = _make_valid_plugin_repo(tmp_path / "mentions")
+    (repo / "README.md").write_text(text, encoding="utf-8")
+    result = run_lcb("--repo", str(repo), "validate", "--strict")
+    assert result.returncode == EXIT_OK, result.stdout
+
+
 def test_validate_zero_skills_warning_vs_require_skills(run_lcb, tmp_path: Path) -> None:
     repo = _make_valid_plugin_repo(tmp_path / "no-skills")
     res = run_lcb("--repo", str(repo), "validate", "--strict")

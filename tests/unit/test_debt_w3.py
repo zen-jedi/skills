@@ -75,14 +75,14 @@ def test_a_symlink_loop_is_not_walked_forever(tmp_path: Path) -> None:
     assert ci_guard._sourceless_bytecode(repo) == []
 
 
-def test_a_pyc_through_a_venv_symlink_is_still_skipped(tmp_path: Path) -> None:
+def test_a_visible_link_into_an_ignored_venv_reports_bytecode(tmp_path: Path) -> None:
     repo = _repo(tmp_path, {".gitignore": "realvenv/\n"})
     venv = repo / "realvenv"
     venv.mkdir()
     (venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
     _plant_pyc(venv / "lib" / "vendored.pyc")
     (repo / "link").symlink_to("realvenv", target_is_directory=True)
-    assert ci_guard._sourceless_bytecode(repo) == []
+    assert ci_guard._sourceless_bytecode(repo) == ["link/lib/vendored.pyc"]
 
 
 def test_verify_refuses_bytecode_reached_through_a_symlinked_directory(
