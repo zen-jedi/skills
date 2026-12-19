@@ -31,6 +31,7 @@ from .ci_guard import (
     _sourceless_bytecode,
 )
 from .ci_guard import _static_tests as _static_tests  # re-exported for tests/unit/test_ci_policy.py
+from .gemini_pretool import gemini_tool
 from .git_ops import (
     EXIT_CLI_ERROR,
     EXIT_MISSING_BINARY,
@@ -71,6 +72,7 @@ from .host_protocol import (  # noqa: F401 - re-exported: hook modes, tests and 
     _claude_project_dir,
     _codex_pretool_deny,
     _deny_reason,
+    _emit_hook_response,
     _extract_apply_patch_targets,
     _extract_multiedit_targets,
     _hook_failure_release,
@@ -1669,12 +1671,14 @@ def _handle_hook_stop(args: argparse.Namespace) -> int:
 
 
 def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
-    pretty = bool(getattr(args, "pretty", False))
+    return _emit_hook_response(args.mode, _pretool_decision(args), json_emit, pretty=getattr(args, "pretty", False))
+
+
+def _pretool_decision(args: argparse.Namespace) -> dict[str, Any]:
     allow, deny = _pretool_output(args.mode)
     payload, stdin_err = _read_hook_stdin()
     if stdin_err is not None:
-        json_emit(deny(_stdin_error_reason(stdin_err)), pretty=pretty)
-        return EXIT_OK
+        return deny(_stdin_error_reason(stdin_err))
 
     cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     try:
@@ -1684,37 +1688,36 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
     except LcbError as exc:
         if exc.code in ("project_not_a_repo", "invalid_project_root"):
             raise  # `_hook_failure` gives its own one-hint reason
-        json_emit(deny(_state_error_reason(exc)), pretty=pretty)
-        return EXIT_OK
+        return deny(_state_error_reason(exc))
 
     enrolled = _enforce_required_policy_pretool(args, root)
     if enrolled is not None:
-        json_emit(enrolled, pretty=pretty)
-        return EXIT_OK
+        return enrolled
     if root is None:
-        json_emit(allow(), pretty=pretty)
-        return EXIT_OK
+        return allow()
 
     try:
         scope, policy, check_write = _load_hook_scope_and_policy(root, scope_file)
     except LcbError as exc:
-        json_emit(deny(_state_error_reason(exc)), pretty=pretty)
-        return EXIT_OK
+        return deny(_state_error_reason(exc))
     if scope is None and policy is None:
-        json_emit(allow(), pretty=pretty)
-        return EXIT_OK
+        return allow()
 
     tool_name = _tool_name_from_payload(payload, "tool_name", "toolName")
     if tool_name is None:
-        json_emit(deny(_missing_tool_reason(scope)), pretty=pretty)
-        return EXIT_OK
+        return deny(_missing_tool_reason(scope))
     tool_input = _tool_input_from_payload(payload, "tool_input", "toolInput")
 
     try:
         existing_nontest = _hook_existing_nontest(root, scope, args.base_ref)
     except LcbError as exc:
-        json_emit(deny(_state_error_reason(exc)), pretty=pretty)
-        return EXIT_OK
+        return deny(_state_error_reason(exc))
+
+    if args.mode == "hook-gemini-pretool":
+        try:
+            tool_name, tool_input, base_cwd = gemini_tool(root, base_cwd, tool_name, tool_input)
+        except ValueError as exc:
+            return deny(str(exc))
 
     denial: str | None = None
     if tool_name in _ZCODE_WRITE_TOOLS or tool_name in _WRITE_TOOLS:
@@ -1747,11 +1750,7 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
         cmd_line = _shell_command_from_input(tool_input, argv_lists=True)  # Codex CLI sends an argv array
         denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest, policy, check_write=check_write)
 
-    if denial is not None:
-        json_emit(deny(denial), pretty=pretty)
-    else:
-        json_emit(allow(), pretty=pretty)
-    return EXIT_OK
+    return deny(denial) if denial is not None else allow()
 
 
 _HUMAN_ONLY_CODES = frozenset({"stop_for_human", "scope_state_tampered"})
@@ -2119,6 +2118,7 @@ _HOOK_HANDLERS = {
     "hook-zcode-stop": _handle_hook_zcode_stop,
     "hook-opencode-pretool": _handle_hook_opencode_pretool,
     "hook-opencode-stop": _handle_hook_opencode_stop,
+    "hook-gemini-pretool": _handle_hook_zcode_pretool,
     "hook-gemini-stop": _handle_hook_gemini_stop,
     # Codex CLI shares the zcode payload; only the printed decisions differ.
     "hook-codex-pretool": _handle_hook_zcode_pretool,
@@ -2182,8 +2182,8 @@ def _handle_guard(args: argparse.Namespace) -> int:
             require_safe_git_config(_hook_config_dir(raw, args.repo, args.mode, bound_root))  # before any git call
             return hook(args)
         except Exception as exc:  # noqa: BLE001 - any crash must still deny, with a Next: hint
-            json_emit(_hook_failure(args.mode, exc, raw), pretty=bool(getattr(args, "pretty", False)))
-            return EXIT_OK
+            answer = _hook_failure(args.mode, exc, raw)
+            return _emit_hook_response(args.mode, answer, json_emit, pretty=getattr(args, "pretty", False))
 
     run_verify = bool(getattr(args, "run_verify", False))
     if run_verify and args.mode != "ci":
@@ -2393,6 +2393,7 @@ def register_subparsers(subparsers: Any) -> None:
             "hook-zcode-stop",
             "hook-opencode-pretool",
             "hook-opencode-stop",
+            "hook-gemini-pretool",
             "hook-gemini-stop",
             "hook-codex-pretool",
             "hook-codex-stop",

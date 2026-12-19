@@ -208,7 +208,27 @@
           },
           "passed": {
             "type": "boolean",
-            "description": "R2 attempt outcome; the pass_rate and tokens_per_pass denominators."
+            "description": "Attempt outcome before filtering by assistance."
+          },
+          "assisted": {
+            "type": "boolean",
+            "description": "An assisted attempt is reported separately from the unaided pass rate."
+          },
+          "false_stops": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "human_requests": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "reviewer_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "reviewer_wall_seconds": {
+            "type": "number",
+            "minimum": 0
           },
           "timed_out": {
             "type": "boolean",

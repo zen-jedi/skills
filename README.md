@@ -77,6 +77,11 @@ python3 scripts/lcb.py pack --target opencode --format dir --output /tmp/lcb-oc 
 
 Global flags `--repo <path>` and `--pretty` work both before and after any subcommand.
 
+For a file such as `app/[id]/page.tsx`, use `triage --literal-targets 'app/[id]/page.tsx'`.
+Quote the path so the shell passes the brackets through. The file and its parent may be new.
+Triage resolves links and records the repository-relative destination. You can add disjoint
+`--targets` entries. Omit `--allowed-paths` when declaring literal files.
+
 ### Resume a verified wave
 
 `run start` takes a JSON plan. Keep the plan outside the checkout or commit it before claiming work. The example uses an existing project test.

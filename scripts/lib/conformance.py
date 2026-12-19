@@ -46,34 +46,25 @@ MEASURED_STATES = ("live", "hermetic")
 # never claims interactive policy support for that host (that is pack.py's verification surface).
 HOSTS = frozenset({"agy", "claude", "codex", "cursor", "aider", "freehand", "gemini", "muse",
                    "omp", "opencode", "pi", "zcode"})
-# Metrics the adjudicator can actually compute. Anything else is refused at preregistration, not
-# silently scored as unmeasured after a run.
-# R1-R4 gate metrics: three review metrics plus the directional R2-R4 build metrics
-# (pass rate, first-attempt rate, integrity counts, timeout rate, latency percentiles, token cost).
-SUPPORTED_METRICS = frozenset({
-    "recall", "precision", "control_quality",
-    "pass_rate", "first_attempt_rate", "false_accepts", "duplicate_integrations", "timeout_rate",
-    "p50_wall_seconds", "p95_wall_seconds", "tokens_per_pass",
-})
 # Gate direction defaults (R1-R4): "min" passes on value >= threshold, "max" on value <= threshold.
 DEFAULT_DIRECTIONS = {
     "recall": "min", "precision": "min", "control_quality": "min",
     "pass_rate": "min", "first_attempt_rate": "min",
     "false_accepts": "max", "duplicate_integrations": "max", "timeout_rate": "max",
     "p50_wall_seconds": "max", "p95_wall_seconds": "max", "tokens_per_pass": "max",
+    "assisted_rate": "max", "all_repeats_rate": "min", "false_stops": "max",
+    "human_requests": "max", "reviewer_tokens_per_pass": "max",
 }
-# Rate metrics are proportions: their thresholds stay within [0, 1] (count/latency/token metrics
-# allow any finite threshold >= 0).
+SUPPORTED_METRICS = frozenset(DEFAULT_DIRECTIONS)
+R2R4_METRICS = SUPPORTED_METRICS - {"recall", "precision", "control_quality"}
 RATE_METRICS = frozenset({"recall", "precision", "control_quality", "pass_rate", "first_attempt_rate",
-                          "timeout_rate"})
-# Optional R2-R4 attempt fields validated and copied verbatim into recorded rows.
-ATTEMPT_METRIC_FIELDS = ("passed", "timed_out", "false_accepts", "duplicate_integrations", "wall_seconds",
-                         "tokens", "task_id")
-# Small-sample 95% Wilson score interval (normal quantile for a two-sided 95% confidence level).
+                          "timeout_rate", "assisted_rate", "all_repeats_rate"})
+COUNT_METRICS = ("false_accepts", "duplicate_integrations", "false_stops", "human_requests")
+COST_FIELDS = ("tokens", "reviewer_tokens")
+TIME_FIELDS = ("wall_seconds", "reviewer_wall_seconds")
+ATTEMPT_METRIC_FIELDS = ("passed", "timed_out", *COUNT_METRICS, *TIME_FIELDS, *COST_FIELDS, "task_id", "assisted")
+# Normal quantile for a two-sided 95% Wilson score interval.
 WILSON_Z = 1.959963984540054
-# Metrics computed from the optional per-attempt R2-R4 fields.
-R2R4_METRICS = ("pass_rate", "first_attempt_rate", "false_accepts", "duplicate_integrations",
-                "timeout_rate", "p50_wall_seconds", "p95_wall_seconds", "tokens_per_pass")
 BACKENDS = frozenset({"bwrap", "none"})
 # The shipped `profiles/` inventory at this revision: the legacy service profiles plus the
 # versioned F12 `python-library-v1` / `browser-static-v1` profiles (spec version 2.1). A
@@ -240,27 +231,24 @@ def _validate_attempt(attempt: Any, where: str) -> None:
     # Optional additive R2-R4 attempt fields: strictly typed, never silently coerced. A partial
     # field is allowed here (adjudication fails that metric closed instead of shrinking the
     # denominator), but a mistyped or contradictory field never enters a recorded row.
-    if "passed" in attempt and not isinstance(attempt["passed"], bool):
-        raise LcbError(f"{where}: passed must be a boolean, not {type(attempt['passed']).__name__}",
-                       EXIT_CLI_ERROR, code="invalid_counts")
-    if "timed_out" in attempt and not isinstance(attempt["timed_out"], bool):
-        raise LcbError(f"{where}: timed_out must be a boolean, not {type(attempt['timed_out']).__name__}",
-                       EXIT_CLI_ERROR, code="invalid_counts")
+    for key in ("passed", "timed_out", "assisted"):
+        if key in attempt and not isinstance(attempt[key], bool):
+            raise LcbError(f"{where}: {key} must be a boolean, not {type(attempt[key]).__name__}",
+                           EXIT_CLI_ERROR, code="invalid_counts")
     if attempt.get("passed") is True and attempt.get("timed_out") is True:
         # one attempt cannot both pass and time out: a contradictory row is refused, never averaged
         raise LcbError(f"{where}: an attempt cannot be both passed and timed_out",
                        EXIT_CLI_ERROR, code="invalid_counts")
-    if "false_accepts" in attempt:
-        _count(attempt, "false_accepts", where)
-    if "duplicate_integrations" in attempt:
-        _count(attempt, "duplicate_integrations", where)
-    if "tokens" in attempt:
-        _count(attempt, "tokens", where)
-    if "wall_seconds" in attempt:
-        wall = attempt["wall_seconds"]
-        if isinstance(wall, bool) or not isinstance(wall, (int, float)) or not math.isfinite(wall) or wall < 0:
-            raise LcbError(f"{where}: wall_seconds must be a finite number >= 0", EXIT_CLI_ERROR,
-                           code="invalid_counts")
+    for key in (*COUNT_METRICS, *COST_FIELDS):
+        if key in attempt:
+            _count(attempt, key, where)
+    for key in TIME_FIELDS:
+        if key in attempt:
+            wall = attempt[key]
+            if (isinstance(wall, bool) or not isinstance(wall, (int, float)) or wall < 0
+                    or (isinstance(wall, float) and not math.isfinite(wall))):
+                raise LcbError(f"{where}: {key} must be a finite number >= 0", EXIT_CLI_ERROR,
+                               code="invalid_counts")
     if "task_id" in attempt and not (isinstance(attempt["task_id"], str) and attempt["task_id"].strip()):
         raise LcbError(f"{where}: task_id must be a non-empty string", EXIT_CLI_ERROR, code="invalid_counts")
 
@@ -730,6 +718,32 @@ def _firsts(attempts: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
     return [min(attempts, key=lambda a: a["attempt"])]
 
 
+def _outcome_rates(attempts: list[dict[str, Any]]) -> dict[str, tuple[int, int]]:
+    """Share exact numerators and denominators between scoring and Wilson intervals."""
+    rates: dict[str, tuple[int, int]] = {}
+    if any("assisted" in row for row in attempts):
+        if not _defined(attempts, "assisted"):
+            return rates
+        rates["assisted_rate"] = sum(row["assisted"] for row in attempts), len(attempts)
+    if not _defined(attempts, "passed"):
+        return rates
+
+    # Rows predating the assisted flag keep the historical pass denominator.
+    unaided = [row for row in attempts if not row.get("assisted")]
+    if unaided:
+        rates["pass_rate"] = sum(row["passed"] for row in unaided), len(unaided)
+
+    if any("task_id" in row for row in attempts) and not _defined(attempts, "task_id"):
+        return rates
+    groups: dict[str, bool] = {}
+    for row in attempts:
+        task = row.get("task_id", "")
+        groups[task] = groups.get(task, True) and row["passed"] and not row.get("assisted")
+    if groups:
+        rates["all_repeats_rate"] = sum(groups.values()), len(groups)
+    return rates
+
+
 def _nearest_rank(sorted_vals: list[float], q: float) -> float:
     """Exact nearest-rank percentile: the ceil(q * n)-th smallest value (1-indexed)."""
     return sorted_vals[math.ceil(q * len(sorted_vals)) - 1]
@@ -888,25 +902,19 @@ def _handle_adjudicate(args: argparse.Namespace) -> int:
         if controls_total:
             scores["control_quality"] = _finite_score(controls_ok / controls_total, cell_id)
         # --- R2-R4 build metrics: every one fails closed on partially missing attempt fields ---
-        if "pass_rate" in binding["metrics"]:
-            if _defined(attempts, "passed"):
-                scores["pass_rate"] = _finite_score(
-                    sum(1 for a in attempts if a["passed"]) / len(attempts), cell_id)
-            # unmeasured metrics are recorded once by the unified gate loop below
+        rates = _outcome_rates(attempts)
+        for name, (successes, total) in rates.items():
+            if name in binding["metrics"]:
+                scores[name] = _finite_score(successes / total, cell_id)
         if "first_attempt_rate" in binding["metrics"]:
             firsts = _firsts(attempts)
             if firsts is not None and all("passed" in a for a in firsts):
                 scores["first_attempt_rate"] = _finite_score(
                     sum(1 for a in firsts if a["passed"]) / len(firsts), cell_id)
             # unmeasured metrics are recorded once by the unified gate loop below
-        if "false_accepts" in binding["metrics"]:
-            if _defined(attempts, "false_accepts"):
-                scores["false_accepts"] = sum(a["false_accepts"] for a in attempts)
-            # unmeasured metrics are recorded once by the unified gate loop below
-        if "duplicate_integrations" in binding["metrics"]:
-            if _defined(attempts, "duplicate_integrations"):
-                scores["duplicate_integrations"] = sum(a["duplicate_integrations"] for a in attempts)
-            # unmeasured metrics are recorded once by the unified gate loop below
+        for name in COUNT_METRICS:
+            if name in binding["metrics"] and _defined(attempts, name):
+                scores[name] = sum(a[name] for a in attempts)
         if "timeout_rate" in binding["metrics"]:
             if _defined(attempts, "timed_out"):
                 scores["timeout_rate"] = _finite_score(
@@ -919,15 +927,13 @@ def _handle_adjudicate(args: argparse.Namespace) -> int:
                 vals = sorted(a["wall_seconds"] for a in attempts)
                 scores[name] = _finite_score(_nearest_rank(vals, quantile), cell_id)
             # unmeasured metrics are recorded once by the unified gate loop below
-        if "tokens_per_pass" in binding["metrics"]:
-            passed_count = sum(1 for a in attempts if a.get("passed") is True)
-            if _defined(attempts, "tokens") and _defined(attempts, "passed") and passed_count >= 1:
-                # failed and timed-out attempts stay in the token numerator: the cost of a passing
-                # run includes its retries
-                scores["tokens_per_pass"] = _finite_score(
-                    sum(a["tokens"] for a in attempts) / passed_count, cell_id)
-            # zero passes never divide and never report a fabricated 0; an unmeasured
-            # metric is recorded once by the unified gate loop below
+        # Both cost metrics include all retries and all passing attempts, including assisted ones.
+        if _defined(attempts, "passed"):
+            passes = sum(a["passed"] for a in attempts)
+            for field in COST_FIELDS:
+                name = f"{field}_per_pass"
+                if passes and name in binding["metrics"] and _defined(attempts, field):
+                    scores[name] = _finite_score(sum(a[field] for a in attempts) / passes, cell_id)
         gates = {}
         for name, spec in sorted(binding["metrics"].items()):
             direction = _effective_direction(name, spec)
@@ -958,8 +964,9 @@ def _handle_adjudicate(args: argparse.Namespace) -> int:
             uncertainty["recall"] = _wilson(numerator, denominator)
         if "precision" in scores:
             uncertainty["precision"] = _wilson(precision_num, precision_den)
-        if "pass_rate" in scores:
-            uncertainty["pass_rate"] = _wilson(sum(1 for a in attempts if a["passed"]), len(attempts))
+        for name, counts in rates.items():
+            if name in scores:
+                uncertainty[name] = _wilson(*counts)
         if "timeout_rate" in scores:
             uncertainty["timeout_rate"] = _wilson(sum(1 for a in attempts if a["timed_out"]), len(attempts))
         cell_failed = bool(failures)

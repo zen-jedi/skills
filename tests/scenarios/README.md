@@ -115,3 +115,22 @@ elapsed time and skill read receipts. A hit requires a successful read of the ca
 whose returned text matches its full SHA-256. A failed read or a mention in prose earns no hit.
 The YAML `expected_skill` field determines the target, including referrals from one skill's
 negative examples to another skill. The two corpora share a prompt and stay separate.
+
+## Offline R3 controls
+
+With Git, working bubblewrap and the development test dependencies, choose a new directory
+and output file outside the checkout. Run this command from the repository root.
+
+```sh
+python tests/scenarios/r3_controls.py --workdir /tmp/lcb-r3-run --output /tmp/lcb-r3.json
+```
+
+The driver runs the pinned pytest cases in a clean home. The OpenCode delivery fixture uses
+a loopback server. No model credentials are needed. The output is a single hermetic
+observation. In the work directory, `repo` contains a Git commit with the queue corpus,
+recipe hashes, `journal.json` and `controls.jsonl`. Use that repository for conformance
+preregistration and recording. Register one attempt with the two zero-count gates
+`false_accepts` and `duplicate_integrations`. These controls have no seeded recall denominator.
+
+An unavailable replay, a skip or incomplete evidence returns exit 3. Inspect the diagnostic
+and use fresh paths for a retry. The driver preserves existing evidence.

@@ -163,16 +163,16 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 ## Phase 13 literal targets (docs/specs/phase-13-literal-targets.md)
 
-- [ ] P13.U15 Declare literal file targets without changing existing glob semantics
+- [x] P13.U15 Declare literal file targets without changing existing glob semantics
 
 ## Phase 13 assisted metrics (docs/specs/phase-13-assisted-metrics.md)
 
-- [ ] P13.U20 Separate assisted attempts and measure repeat success and reviewer costs
+- [x] P13.U20 Separate assisted attempts and measure repeat success and reviewer costs
 
 ## Phase 13 hermetic controls (docs/specs/phase-13-hermetic-controls.md)
 
-- [ ] P13.U21 Bind recovery and refusal controls to one offline R3 observation
+- [x] P13.U21 Bind recovery and refusal controls to one offline R3 observation
 
 ## Phase 13 gemini pretool (docs/specs/phase-13-gemini-pretool.md)
 
-- [ ] P13.U24 Check proposed Gemini tool calls in an additive BeforeTool hook
+- [x] P13.U24 Check proposed Gemini tool calls in an additive BeforeTool hook
