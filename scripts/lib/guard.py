@@ -12,8 +12,10 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from contextlib import nullcontext, suppress
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -127,6 +129,7 @@ from .scope_rules import (
     locked_files_changed_between,
     nontest_base_ref,
     oracle_problem,
+    pretool_link_lookup,
     resolve_audit_base,
     verify_report_args,
 )
@@ -134,6 +137,7 @@ from .scope_rules import commands_match as _commands_match  # noqa: F401  (goldf
 from .scope_rules import validate_scope as _validate_scope
 from .shell_guard import (
     _NEXT_LCB_STATE,
+    WriteCheck,
     _check_run_command,
     _hits_git_dir,
     _hits_lcb_state,
@@ -1259,6 +1263,7 @@ def _check_proposed_write(
     allow_external_memory: bool = False,
     policy: dict[str, Any] | None = None,
     content_write: bool = True,
+    locked_link: Callable[[str], str | None] | None = None,
 ) -> str | None:
     """Validate a prospective write/delete path against the committed policy and active scope.
 
@@ -1335,9 +1340,15 @@ def _check_proposed_write(
 
     locked_test_paths = [str(p) for p in scope["locked_test_paths"]]
     has_wild = any(ch in rel for ch in ("*", "?", "["))
-    if any(_matches_glob(rel, pat) or (has_wild and _matches_glob(pat, rel)) for pat in locked_test_paths):
+    direct = any(_matches_glob(rel, pat) or (has_wild and _matches_glob(pat, rel)) for pat in locked_test_paths)
+    try:
+        via = locked_link(rel) if locked_link and not direct else None
+    except LcbError as exc:
+        return _state_error_reason(exc)
+    if direct or via is not None:
+        suffix = f" reached through the locked symlink '{via}'" if via is not None else ""
         return _with_next(
-            f"Blocked modification to locked test path: '{rel}'",
+            f"Blocked modification to locked test path: '{rel}'{suffix}",
             "leave the locked test unchanged and fix the code under test; if the test itself is wrong, "
             "record it in QUIRKS.md.",
         )
@@ -1448,10 +1459,11 @@ def _resolve_hook_repo_and_scope(
 
 def _load_hook_scope_and_policy(
     root: Path, scope_file: Path | None
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Load the active scope (if any) and the policy committed at its base_ref (HEAD without a scope)."""
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, WriteCheck]:
+    """Load the scope and its committed policy, sharing a lazy locked-link lookup across all write targets."""
     scope = _active_guard_scope(root, scope_file) if scope_file is not None else None
-    return scope, read_policy_at(root, policy_ref(scope))
+    check_write = partial(_check_proposed_write, locked_link=pretool_link_lookup(root, scope))
+    return scope, read_policy_at(root, policy_ref(scope)), check_write
 
 
 def _hook_existing_nontest(root: Path, scope: dict[str, Any] | None, base_ref_override: str | None) -> set[str]:
@@ -1539,7 +1551,7 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     try:
-        scope, policy = _load_hook_scope_and_policy(root, scope_file)
+        scope, policy, check_write = _load_hook_scope_and_policy(root, scope_file)
     except LcbError as exc:
         json_emit(_plain_deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
@@ -1576,7 +1588,7 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
         if target_val is None:
             denial = _missing_path_reason(tool_name)
         else:
-            denial = _check_proposed_write(
+            denial = check_write(
                 root,
                 base_cwd,
                 scope,
@@ -1587,7 +1599,7 @@ def _handle_hook_pretool(args: argparse.Namespace) -> int:
             )
     elif tool_name == "run_command":
         cmd_line = _shell_command_from_input(tool_args, keys=("CommandLine", "command", "cmd"))
-        denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest, policy, check_write=_check_proposed_write)
+        denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest, policy, check_write=check_write)
 
     if denial is not None:
         json_emit(_plain_deny(denial), pretty=pretty)
@@ -1685,7 +1697,7 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     try:
-        scope, policy = _load_hook_scope_and_policy(root, scope_file)
+        scope, policy, check_write = _load_hook_scope_and_policy(root, scope_file)
     except LcbError as exc:
         json_emit(deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
@@ -1711,7 +1723,7 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
         if target_val is None:
             denial = _missing_path_reason(tool_name)
         else:
-            denial = _check_proposed_write(
+            denial = check_write(
                 root,
                 base_cwd,
                 scope,
@@ -1729,12 +1741,12 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
             _unknown_patch_targets_reason("patch", tool_name)
             if not targets
             else _check_patch_targets(
-                _check_proposed_write, root, base_cwd, scope, policy, tool_input, targets, existing_nontest
+                check_write, root, base_cwd, scope, policy, tool_input, targets, existing_nontest
             )
         )
     elif tool_name in _ZCODE_SHELL_TOOLS:
         cmd_line = _shell_command_from_input(tool_input, argv_lists=True)  # Codex CLI sends an argv array
-        denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest, policy, check_write=_check_proposed_write)
+        denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest, policy, check_write=check_write)
 
     if denial is not None:
         json_emit(deny(denial), pretty=pretty)
@@ -1903,7 +1915,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     try:
-        scope, policy = _load_hook_scope_and_policy(root, scope_file)
+        scope, policy, check_write = _load_hook_scope_and_policy(root, scope_file)
     except LcbError as exc:
         json_emit(_plain_deny(_state_error_reason(exc)), pretty=pretty)
         return EXIT_OK
@@ -1929,7 +1941,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
         if target_val is None:
             denial = _missing_path_reason(tool_name)
         else:
-            denial = _check_proposed_write(
+            denial = check_write(
                 root,
                 base_cwd,
                 scope,
@@ -1945,7 +1957,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
         else:
             prospective_nontest = set(existing_nontest)
             for target in targets:
-                denial = _check_proposed_write(
+                denial = check_write(
                     root,
                     base_cwd,
                     scope,
@@ -1965,7 +1977,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
             _unknown_patch_targets_reason("patch", tool_name)
             if not targets
             else _check_patch_targets(
-                _check_proposed_write, root, base_cwd, scope, policy, tool_input, targets, existing_nontest
+                check_write, root, base_cwd, scope, policy, tool_input, targets, existing_nontest
             )
         )
     elif tool_name in _ZCODE_SHELL_TOOLS:
@@ -1976,7 +1988,7 @@ def _handle_hook_opencode_pretool(args: argparse.Namespace) -> int:
             wd = raw_workdir.strip()
             wd_path = Path(wd) if Path(wd).is_absolute() else (base_cwd / wd)
             bash_cwd = wd_path.resolve(strict=False)
-        denial = _check_run_command(root, bash_cwd, scope, cmd_line, existing_nontest, policy, check_write=_check_proposed_write)
+        denial = _check_run_command(root, bash_cwd, scope, cmd_line, existing_nontest, policy, check_write=check_write)
 
     if denial is not None:
         json_emit(_plain_deny(denial), pretty=pretty)

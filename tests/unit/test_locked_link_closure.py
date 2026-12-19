@@ -250,6 +250,74 @@ def test_pretool_never_reports_locked_test_link_unresolved(tmp_path: Path) -> No
         assert out["decision"] in ("allow", "continue", "deny"), out
 
 
+def test_codex_patch_denies_a_descendant_of_a_locked_directory(tmp_path: Path) -> None:
+    repo, base = _link_repo(tmp_path, "../suite", {"suite/cases.py": TWO_TESTS})
+    _scope(repo, base, pinned=False)
+    event = {
+        "cwd": str(repo), "tool_name": "apply_patch",
+        "tool_input": {"patch": "*** Begin Patch\n*** Delete File: suite/cases.py\n*** End Patch\n"},
+    }
+    rc, result = _run(repo, "guard", "--mode", "hook-codex-pretool", stdin=json.dumps(event))
+    assert rc == 0 and result["decision"] == "block"
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert f"reached through the locked symlink '{LINK}'" in result["reason"]
+    assert "suite/cases.py" in result["reason"]
+
+
+@pytest.mark.parametrize("reason", REASONS)
+def test_pretool_omits_the_entire_unresolved_chain(tmp_path: Path, reason: str) -> None:
+    from lib.scope_rules import pretool_closure
+
+    repo, base = _reason_repo(tmp_path, reason)
+    assert pretool_closure(repo, {"base_ref": base, "locked_test_paths": [LINK]}) == {}
+
+
+def test_no_pretool_tree_or_base_lookup_without_locked_patterns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lib import scope_rules
+
+    monkeypatch.setattr(scope_rules, "resolve_audit_base", lambda *_: pytest.fail("unexpected base lookup"))
+    assert scope_rules.pretool_closure(tmp_path, None) == {}
+    assert scope_rules.pretool_closure(tmp_path, {"locked_test_paths": []}) == {}
+
+
+def test_pretool_multiedit_reads_the_locked_tree_once_per_invocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from argparse import Namespace
+
+    from lib import git_ops, guard, sandbox, scope_rules
+
+    monkeypatch.setattr(sandbox, "_hint_root", None)
+    monkeypatch.setattr(git_ops, "_CHECKED_GIT_DIRS", {})
+    repo, base = _chain_repo(tmp_path, 3)
+    _scope(repo, base)
+    event = {"cwd": str(repo), "tool": "multiedit",
+             "args": {"edits": [{"filePath": "src/app.py"}, {"filePath": "suite/target.py"}]}}
+    monkeypatch.setattr(guard, "_read_hook_stdin", lambda: (event, None))
+    args = Namespace(mode="hook-opencode-pretool", repo=str(repo), scope=guard.SCOPE_REL, base_ref=None)
+    calls: list[list[str]] = []
+    run_git = scope_rules.run_git
+
+    def spy(root, argv, *rest, **kwargs):
+        calls.append(argv)
+        return run_git(root, argv, *rest, **kwargs)
+
+    monkeypatch.setattr(scope_rules, "run_git", spy)
+    event["tool"] = "read"
+    assert guard._handle_hook_opencode_pretool(args) == 0
+    assert json.loads(capsys.readouterr().out)["decision"] == "allow"
+    assert not any("ls-tree" in argv for argv in calls)
+    event["tool"] = "multiedit"
+    for _ in range(2):
+        calls.clear()
+        assert guard._handle_hook_opencode_pretool(args) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["decision"] == "deny" and LINK in result["reason"]
+        assert "suite/target.py" in result["reason"] and "Next:" in result["reason"]
+        assert sum("ls-tree" in argv for argv in calls) == 1
+        assert calls.count(["cat-file", "--batch"]) == 1
+
+
 # --- review round 1 --------------------------------------------------------------------------------------
 
 

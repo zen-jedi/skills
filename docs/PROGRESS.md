@@ -151,7 +151,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 ## Phase 13 pretool closure denial (docs/specs/phase-13-pretool-closure-denial.md)
 
-- [ ] P13.U16 The pretool hooks deny writes to locked-link closure paths (FOLLOWUPS 330)
+- [x] P13.U16 The pretool hooks deny writes to locked-link closure paths (FOLLOWUPS 330)
 
 ## Phase 13 probe crash-hook environment (docs/specs/phase-13-probe-crash-hook-env.md)
 
