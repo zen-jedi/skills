@@ -1273,7 +1273,8 @@ def _command_is_read_only(cmd_line: str | shell.Program | shell.Command) -> bool
     return True
 
 
-_ARCHIVE_EXTRACTORS = frozenset({"tar", "bsdtar", "gtar", "unzip", "cpio", "7z", "7za"})
+_TAR_COMMANDS = frozenset({"tar", "bsdtar", "gtar"})
+_ARCHIVE_EXTRACTORS = _TAR_COMMANDS | {"unzip", "cpio", "7z", "7za"}
 _COPY_CMDS = frozenset({"cp", "rsync", "install"})
 _DYNAMIC_PATH_CHARS = ("$", "`", "~")
 
@@ -1288,7 +1289,7 @@ def _archive_lists_only(cmd: str, args: list[shell.Word]) -> bool:
     if not args or any(arg.unresolved or _unknown_operand(arg) for arg in args):
         return False
     first, *later = args
-    if cmd in ("tar", "bsdtar", "gtar"):
+    if cmd in _TAR_COMMANDS:
         listing = first == "--list" or ("t" in first and re.fullmatch(r"-?[tvfzjJ]+", first))
         return bool(listing) and all(
             not arg.startswith("-") or arg in _TAR_LIST_OPTIONS or arg.startswith("--file=")
@@ -1305,7 +1306,7 @@ def _archive_lists_only(cmd: str, args: list[shell.Word]) -> bool:
 
 def _archive_destination(cmd: str, rest: list[str]) -> str | None:
     """Directory an archive command extracts into ("." when not given), or None when it does not extract."""
-    if cmd in ("tar", "bsdtar", "gtar"):
+    if cmd in _TAR_COMMANDS:
         first = rest[0] if rest else ""
         extracting = any(a in ("--extract", "--get") or (a.startswith("-") and not a.startswith("--") and "x" in a)
                          for a in rest) or (bool(first) and not first.startswith("-") and "x" in first)  # fmt: skip
@@ -1412,7 +1413,7 @@ def _archive_absolute_member_denial(cmd: str, rest: list[str]) -> str | None:
     matching pair. Only extraction is denied; creating an archive with these options writes nothing
     the extraction directory bounds. Scope-only, like the rest of the archive state lane.
     """
-    if cmd in ("tar", "bsdtar", "gtar"):
+    if cmd in _TAR_COMMANDS:
         first = rest[0] if rest else ""
         if not _tar_extracts(rest):
             return None
@@ -2630,7 +2631,7 @@ def _wrapper_chdir_denial(
         # precede the executable in the returned tail. Never inspect its arguments as env.
         tail = tokens[1 + read[3]:]
         argv = _strip_env_prefix(tail)
-        if argv and Path(argv[0]).name in ("tar", "gtar", "bsdtar") and _tar_extracts(argv[1:]):
+        if argv and Path(argv[0]).name in _TAR_COMMANDS and _tar_extracts(argv[1:]):
             assignments.extend(tail[:len(tail) - len(argv)])
             denial = _tar_options_env_denial(Path(argv[0]).name, assignments)
             if denial is not None:
@@ -3853,7 +3854,7 @@ def _walk_program(
                 )
                 if find_write_denial is not None:
                     return find_write_denial
-            if cmd in _ARCHIVE_EXTRACTORS:
+            if cmd in _TAR_COMMANDS:
                 tar_env_denial = _tar_options_env_denial(cmd, raw_tokens)
                 if tar_env_denial is None:
                     tar_env_denial = _exported_tar_options_denial(cmd, parsed)
