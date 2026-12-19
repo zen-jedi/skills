@@ -171,7 +171,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 ## Phase 13 hermetic controls (docs/specs/phase-13-hermetic-controls.md)
 
-- [ ] P13.U21 Bind recovery and refusal controls to one offline R3 observation
+- [x] P13.U21 Bind recovery and refusal controls to one offline R3 observation
 
 ## Phase 13 gemini pretool (docs/specs/phase-13-gemini-pretool.md)
 
