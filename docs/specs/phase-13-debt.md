@@ -124,13 +124,19 @@ itself runs in. In order, the first hit refuses:
 1. `PYTHONHOME` set, non-empty and inside the repository: source `pythonhome`.
 2. `PYTHONPATH` set and non-empty, and any `os.pathsep`-separated entry is
    empty, relative, or inside the repository: source `pythonpath`.
-3. `python3` resolved with `shutil.which("python3")`. Not found: no further
+3. `PATH` set and non-empty, and any of its `os.pathsep`-separated entries
+   empty or relative: source `path_relative` (P13.U13; the session resolves
+   commands against its own working directory, which lcb cannot know — the same
+   rule as a relative `PYTHONPATH` entry). Then `python3` resolved with
+   `shutil.which("python3")`. Not found: no further
    interpreter check (the profile is printed as today). Found: the found path
    (unresolved, absolute) inside the repository: source `path`; its realpath
    inside: source `realpath`. lcb never starts an interpreter that fails these
    two checks.
 4. Otherwise lcb probes it once: `<python3> -S -c <fixed code>`, 10 s timeout,
-   the caller's environment, working directory `/`. The code imports only `sys`
+   the caller's environment minus `git_ops.CRASH_HOOK_ENV` (P13.U17; the crash-hook
+   variables are lcb's own test hook and no business of the probed interpreter),
+   working directory `/`. The code imports only `sys`
    and `site` and prints a Python literal of `sys.prefix`, `sys.exec_prefix`,
    `site.getsitepackages()` and `site.getusersitepackages()`, read with
    `ast.literal_eval`. Non-zero exit, timeout or unreadable output: source
@@ -165,7 +171,8 @@ existing unit test changes (`tests/unit/test_sandbox.py` stays green because
 the probe runs from `/`).
 
 **May touch.** `scripts/lib/sandbox.py` (`build_profile_and_warnings`: one
-call), new `scripts/lib/interpreter_check.py` (stdlib only; `<= 140` lines),
+call), new `scripts/lib/interpreter_check.py` (stdlib only; `<= 145` lines after P13.U13,
+`<= 150` after P13.U13 and P13.U17),
 `adapters/claude/README.md` (one paragraph), `scripts/lib/README.md` (one
 sentence on the sandbox bullet, word-neutral within its frozen pin),
 `SUPPORT.md` (the known limit), `docs/FOLLOWUPS.md` (resolve line 68),
@@ -288,9 +295,14 @@ Full detail: `docs/drafts/phase13-debt/unit-u6.md`.
   exit `3` `scope_widening_blocked`, `details.changed_locked_files` lists it
   (with the directly locked files, sorted), `.lcb/scope.json` byte-identical.
   An unborn `B` has no tree, so the closure is empty.
-- **Not in this unit.** The pretool hooks do not deny writes to closure paths
-  (the stop hook, `pre-commit`, `pre-push` and CI report them); one
-  `docs/FOLLOWUPS.md` line records it.
+- **Not in this unit.** ~~The pretool hooks do not deny writes to closure
+  paths (the stop hook, `pre-commit`, `pre-push` and CI report them); one
+  `docs/FOLLOWUPS.md` line records it.~~ (P13.U7 owner decision 2 deferred
+  this, it did not reject it; P13.U16 closes it: the pretool hooks and the
+  shell guard's write checks deny a write, rename or removal whose target
+  is in the closure read from the locked base per call, at most one closure
+  computation per hook call, with the unresolved links still out of the
+  pretool path.)
 
 **Compatibility.** Byte-identical: every result for a repository with no
 locked symlink; the run check; `tests_executed`; CI's `changed_files`,
@@ -475,12 +487,19 @@ reports ignored (frozen P2.U3) and refuses the rest with exit `3`
 `unstorable_path` (same `details.paths`, `violations`, message and `Next:`);
 the sourceless-bytecode walk refuses a `.pyc` outside `__pycache__` like any
 other (`verify` exit `3` `sourceless_bytecode` with `details.paths`, nothing
-runs; CI one `sourceless_bytecode` violation per path) and, apart from the skip
-decision, never asks git about ignored files. A directory whose name is not
+runs; CI one `sourceless_bytecode` violation per path); apart from the skip decision it asks git about
+ignored files only for directories the walk cannot read (debt-w3's
+fail-closed unreadable-directory rule, kept by P13.U14). A directory whose name is not
 UTF-8 is never sent to git, so it is never skippable; paths under it are
 reported through `_display_path` (`v\xff/pipe`). If `check-ignore` or
 `ls-files` fails or returns fewer fields than expected, no directory is skipped
-(fail closed). Symlinks are never descended into. No new reason code. When
+(fail closed). The sourceless-bytecode walk follows in-tree directory
+symlinks (debt-w3) and takes its venv-skip decision on the repository path
+where it meets the directory, so a non-ignored link to an ignored virtualenv
+is walked and its `.pyc` reported (P13.U14); a link that resolves outside
+the repository is never walked, and it is not reported either when its target
+holds a `pyvenv.cfg`; the special-file walk never descends into a symlink.
+No new reason code. When
 neither walk refuses, `verify`'s receipt and JSON and CI's result are
 byte-identical to today's; an ignored, untracked virtualenv (`.venv/` in a
 tracked `.gitignore`) is skipped as today. A Python 3.13+ virtualenv ignored
