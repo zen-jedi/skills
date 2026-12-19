@@ -167,7 +167,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 ## Phase 13 assisted metrics (docs/specs/phase-13-assisted-metrics.md)
 
-- [ ] P13.U20 Separate assisted attempts and measure repeat success and reviewer costs
+- [x] P13.U20 Separate assisted attempts and measure repeat success and reviewer costs
 
 ## Phase 13 hermetic controls (docs/specs/phase-13-hermetic-controls.md)
 
