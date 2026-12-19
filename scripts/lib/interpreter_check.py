@@ -107,6 +107,11 @@ def check(root: Path) -> InterpreterInsideRepo | None:
         for entry in python_path.split(os.pathsep):
             if not entry or not os.path.isabs(entry) or _inside(repo_root, entry):
                 return InterpreterInsideRepo("pythonpath", entry, None, str(root))
+    path = os.environ.get("PATH")
+    if path:
+        for entry in path.split(os.pathsep):
+            if not os.path.isabs(entry):
+                return InterpreterInsideRepo("path_relative", entry, None, str(root))
     found = shutil.which("python3")
     if found is None:
         return None

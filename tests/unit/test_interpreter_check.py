@@ -317,18 +317,45 @@ def test_a_leading_space_pth_line_joins_the_site_dir(tmp_path: Path) -> None:
     assert targets == [site / f" {tmp_path / 'repo' / 'src'}"], targets
 
 
-def test_a_relative_path_entry_resolves_against_lcb_cwd(tmp_path: Path) -> None:
-    """A relative `PATH` entry is resolved against lcb's own working directory, and the probe runs that
-    absolute binary, so the child's `PATH` search cannot pick a different one."""
+def test_a_relative_path_entry_refuses_before_the_probe(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     marker = tmp_path / "started"
     stub_dir = tmp_path / "outside-bin"
     _stub(stub_dir / "python3", marker)
     # `outside-bin` named relative to the repository (lcb's cwd in these tests)
     rel = os.path.relpath(stub_dir, repo)
-    rc, out = _profile(repo, home=tmp_path / "clean-home", PATH=_path_with(Path(rel)))
-    assert rc == 0, out
-    assert marker.exists(), "the stand-in was probed"
+    out = _refusal(repo, tmp_path / "clean-home", "path_relative", PATH=_path_with(Path(rel)))
+    assert out["details"]["path"] == rel and out["details"]["python3"] is None
+    assert not marker.exists(), "the relative interpreter must never start"
+
+
+@pytest.mark.parametrize("path, first", [("/bin::bin", ""), ("/bin:local:.", "local"), ("/bin:", "")])
+def test_first_relative_path_entry_stops_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, first: str
+) -> None:
+    monkeypatch.delenv("PYTHONHOME", raising=False)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.setenv("PATH", path)
+    monkeypatch.setattr(shutil, "which", lambda name: pytest.fail(f"unexpected lookup of {name}"))
+    finding = interpreter_check.check(tmp_path)
+    assert finding and (finding.source, finding.path, finding.python3) == ("path_relative", first, None)
+    monkeypatch.setenv("PYTHONPATH", "src")
+    finding = interpreter_check.check(tmp_path)
+    assert finding and finding.source == "pythonpath"
+
+
+@pytest.mark.parametrize("path", [None, ""])
+def test_absent_or_empty_path_still_uses_which(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str | None
+) -> None:
+    for key in ("PYTHONHOME", "PYTHONPATH", "PATH"):
+        monkeypatch.delenv(key, raising=False)
+    if path is not None:
+        monkeypatch.setenv("PATH", path)
+    looked_up: list[str] = []
+    monkeypatch.setattr(shutil, "which", looked_up.append)
+    assert interpreter_check.check(tmp_path) is None
+    assert looked_up == ["python3"]
 
 
 def test_inside_compares_after_realpath(tmp_path: Path) -> None:
