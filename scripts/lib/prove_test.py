@@ -310,7 +310,7 @@ if _OUT:
 # debt-w13: the runner's group leader. lcb starts this supervisor instead of the runner itself, and the
 # supervisor starts the real runner as its own child in the same process group (the group lcb kills on
 # timeout, error and return). The supervisor is the session leader (lcb's `start_new_session=True`), so its
-# pid is the group's pgid and everything the runner starts joins it. It arms PR_SET_PDEATHSIG(SIGTERM)
+# pid is the group's pgid and everything the runner starts joins it. It arms PR_SET_PDEATHSIG(SIGRTMIN)
 # against lcb, so a SIGKILL of lcb -- where no lcb code can run, so debt-w6's signal forwarding and group
 # kill cannot fire -- still reaches the supervisor, whose handler kills the whole group: the runner, its
 # workers and any child a test left behind. PDEATHSIG fires when the *creating thread* exits, not the
@@ -337,20 +337,29 @@ def _kill_group(*_args):  # a signal handler is handed (signum, frame); it may a
     os._exit(0)
 
 
-# debt-w13 review: the runner must inherit lcb's SIGTERM disposition, as it would if lcb started it
-# directly (debt-w6's contract): a caught handler would be reset to SIG_DFL across the exec anyway, so
-# only an inherited SIG_IGN has to be carried over -- by re-arming it in the child before the exec.
-ign = signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
-signal.signal(signal.SIGTERM, _kill_group)
+# A group SIGTERM belongs to the runner. Keep its inherited disposition in both processes.
+# Only the supervisor needs to receive the kernel's parent-death notification.
+death_signal = signal.SIGRTMIN
+ignored = signal.signal(death_signal, _kill_group) == signal.SIG_IGN
+blocked = death_signal in signal.pthread_sigmask(signal.SIG_UNBLOCK, {death_signal})
+
+
+def restore_runner_signals():
+    if ignored:
+        signal.signal(death_signal, signal.SIG_IGN)
+    if blocked:
+        signal.pthread_sigmask(signal.SIG_BLOCK, {death_signal})
+
+
 try:
-    ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+    ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, death_signal, 0, 0, 0)
 except (AttributeError, OSError):
     pass  # no prctl here: today's behaviour, the runner runs on without a death signal
 if os.getppid() != parent:  # lcb died before the death signal was armed: the fork/prctl race guard
     _kill_group()
 try:
-    proc = subprocess.Popen(runner, preexec_fn=(lambda: signal.signal(signal.SIGTERM, signal.SIG_IGN))
-                            if ign else None)  # single-threaded supervisor: preexec_fn is safe here
+    # This supervisor is single-threaded. Caught handlers reset on exec.
+    proc = subprocess.Popen(runner, preexec_fn=restore_runner_signals if ignored or blocked else None)
 except OSError as exc:
     # debt-w13 review: lcb's own Popen would have raised this OSError; hand its errno back so lcb can
     # raise it again in its own process (the file is read after the leader is reaped, then removed).
