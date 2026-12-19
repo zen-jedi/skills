@@ -16,6 +16,13 @@ calls it, in the disposable runner environment.
   phases, outcomes and skip or xfail reasons. Timing and worker assignment can vary.
   A match covers this sample only. The full Test job remains required.
 
+- `check_imports.py` — Review library import boundaries parses the flat library
+  without executing it. Exit 1 flags a potential import-time cycle or a new direct
+  dependency outside the listed foundational boundaries. Exit 2 indicates missing
+  or unreadable input. Imports inside functions are checked separately, including
+  the documented deferred edges. Conditional imports are conservative and dynamic
+  loads are outside the analysis. The job reports issues for review and continues.
+
 - `check_repo_budgets.py` — the Validate step checks this repository's README
   headroom and guard line limit before running qualifications. It consumes the
   strict validation report and leaves the public validator's ceiling unchanged.

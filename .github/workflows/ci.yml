@@ -31,6 +31,11 @@ jobs:
       - name: Lint
         run: ruff check scripts tests
 
+      - name: Review library import boundaries
+        if: matrix.python-version == '3.14'
+        continue-on-error: true
+        run: python -I scripts/ci/check_imports.py
+
       - name: Validate
         run: |
           set -o pipefail
