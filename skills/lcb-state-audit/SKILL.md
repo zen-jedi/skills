@@ -1,6 +1,6 @@
 ---
 name: lcb-state-audit
-description: Use when auditing or fixing races between handlers, lifecycle transitions, stale state, concurrent cancellation or partial teardown across files. Do NOT use for scope assessment, single-file bugs, structural refactors or read-only PR reviews.
+description: Use when tracing lifecycle transitions across files to find or fix races, stale state, cancellation or partial teardown. Identify guarded handlers before editing. Do NOT use for scoping, single-file bugs, refactors or read-only PR reviews.
 ---
 
 # LCB State Audit
@@ -9,7 +9,7 @@ description: Use when auditing or fixing races between handlers, lifecycle trans
 
 **Entry Gate:** `IF coupled_states < 3 OR single_file THEN exit lcb-state-audit and patch directly.`
 
-Initial plan only? Defer inspection.
+Planning only? Defer file inspection.
 
 ## CLI Resolution
 
