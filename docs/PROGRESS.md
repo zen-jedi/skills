@@ -148,3 +148,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 ## Phase 13 venv link skip (docs/specs/phase-13-venv-link-skip.md)
 
 - [ ] P13.U14 The venv-skip test runs on the repository path where the walk meets the directory (FOLLOWUPS 325)
+
+## Phase 13 pretool closure denial (docs/specs/phase-13-pretool-closure-denial.md)
+
+- [ ] P13.U16 The pretool hooks deny writes to locked-link closure paths (FOLLOWUPS 330)

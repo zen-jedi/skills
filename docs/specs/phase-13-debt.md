@@ -293,9 +293,14 @@ Full detail: `docs/drafts/phase13-debt/unit-u6.md`.
   exit `3` `scope_widening_blocked`, `details.changed_locked_files` lists it
   (with the directly locked files, sorted), `.lcb/scope.json` byte-identical.
   An unborn `B` has no tree, so the closure is empty.
-- **Not in this unit.** The pretool hooks do not deny writes to closure paths
-  (the stop hook, `pre-commit`, `pre-push` and CI report them); one
-  `docs/FOLLOWUPS.md` line records it.
+- **Not in this unit.** ~~The pretool hooks do not deny writes to closure
+  paths (the stop hook, `pre-commit`, `pre-push` and CI report them); one
+  `docs/FOLLOWUPS.md` line records it.~~ (P13.U7 owner decision 2 deferred
+  this, it did not reject it; P13.U16 closes it: the pretool hooks and the
+  shell guard's write checks deny a write, rename or removal whose target
+  is in the closure read from the locked base per call, at most one closure
+  computation per hook call, with the unresolved links still out of the
+  pretool path.)
 
 **Compatibility.** Byte-identical: every result for a repository with no
 locked symlink; the run check; `tests_executed`; CI's `changed_files`,
