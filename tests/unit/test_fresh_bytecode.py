@@ -292,13 +292,32 @@ def test_a_staged_entry_below_the_gitignore_path_does_not_make_it_tracked(
     assert git_ops._venv_skippable(repo, ".venv") is True
 
 
-def test_a_pyc_in_a_non_ignored_venv_reached_through_a_symlink_is_found_in_the_real_directory(
+def test_a_non_ignored_venv_is_walked_under_both_names(
     tmp_path: Path, clean_git_config: None
 ) -> None:
-    """P13.U10: a `pyvenv.cfg` alone hides nothing. The real directory is walked (nothing ignores it); the
-    link to it is not walked, as the acceptance control for a venv behind a symlink pins (a venv reached
-    through a link keeps its exemption however it is ignored), and the link itself is storable."""
+    """A pyvenv.cfg alone exempts neither the real directory nor a link to it."""
     repo = _repo(tmp_path)
     _plant_venv(repo, "realvenv")
     (repo / "link").symlink_to("realvenv", target_is_directory=True)
-    assert ci_guard._sourceless_bytecode(repo) == ["realvenv/lib/vendored.pyc"]
+    assert ci_guard._sourceless_bytecode(repo) == ["link/lib/vendored.pyc", "realvenv/lib/vendored.pyc"]
+
+
+@pytest.mark.parametrize("visible", [False, True])
+def test_an_ignored_alias_does_not_consume_the_visible_link_visit(
+    tmp_path: Path, clean_git_config: None, monkeypatch: pytest.MonkeyPatch, visible: bool
+) -> None:
+    repo = _repo(tmp_path)
+    (repo / ".gitignore").write_text(".venv/\nalias\n", encoding="utf-8")
+    _plant_venv(repo)
+    (repo / "alias").symlink_to(".venv", target_is_directory=True)
+    if visible:
+        (repo / "src" / "visible").symlink_to("../.venv", target_is_directory=True)
+    walk = os.walk
+
+    def alias_first(*args: Any, **kwargs: Any):
+        for path, dirs, files in walk(*args, **kwargs):
+            dirs.sort(key=lambda name: name != "alias")
+            yield path, dirs, files
+
+    monkeypatch.setattr(os, "walk", alias_first)
+    assert ci_guard._sourceless_bytecode(repo) == (["src/visible/lib/vendored.pyc"] if visible else [])
