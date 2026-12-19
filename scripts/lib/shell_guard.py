@@ -1173,6 +1173,20 @@ def _xargs_command_word_index(args: list[str]) -> int:
     return idx
 
 
+def _xargs_reader_prefix(args: list[str], index: int) -> bool:
+    """Only direct readers with self-contained options. No wrapper or command substitution."""
+    if index == len(args) or args[index] not in {"cat", "echo", "printf", "wc"}:
+        return False
+    if any(isinstance(w, shell.Word) and (w.dynamic or w.unresolved) for w in args[:index + 1]):
+        return False
+    if index and args[index - 1] == "--":
+        index -= 1
+    return all(
+        word in {"-0", "-r", "-I{}"} or re.fullmatch(r"-n[1-9][0-9]*", word)
+        for word in args[:index]
+    )
+
+
 def _xargs_deep_command(args: list[str]) -> tuple[str | None, str | None]:
     """(command name, inline script) `xargs`/`parallel` runs when that command is itself a wrapper
     (`env`, `sudo`, `<shell> -c`, `busybox <applet>`), by unwrapping it with `_unwrap_command`.
@@ -1645,10 +1659,11 @@ def _lcb_state_segment_denial(
     if cmd in ("xargs", "parallel"):
         # An option the deep check does not know could hide the command that runs on the stdin
         # paths (GNU long abbreviations, `-j`, `--max-procs`): refuse it under the active scope.
+        index = _xargs_command_word_index(rest)
         if any(
             a.startswith("-") and a not in _XARGS_VALUE_OPTS and a != "--"
-            for a in rest[: _xargs_command_word_index(rest)]
-        ):
+            for a in rest[:index]
+        ) and not (cmd == "xargs" and _xargs_reader_prefix(rest, index)):
             return _with_next(
                 f"Blocked `{cmd}` with an option the guard does not know while an LCB scope is active: it "
                 "cannot see the command that runs on the paths from stdin",
