@@ -42,6 +42,12 @@ def test_exact_spellings_keep_protected_writes_blocked(repo, prefix, scope):
     assert check(repo, f"bash {prefix} -c 'ls src'", scope) is None
 
 
+@pytest.mark.parametrize("reads", ["ls;cat src/app.py", "ls src; cat src/app.py"])
+def test_each_quoted_reader_is_checked_independently_of_spacing(repo, reads):
+    assert check(repo, f"bash -euo pipefail -c '{reads}'") is None
+    assert check(repo, f"bash -euo pipefail -c '{reads}; touch src/output'")
+
+
 def test_exact_cluster_uses_the_recursive_guard(repo):
     line = '/bin/bash -euo pipefail -c "cat src/app.py"'
     assert check(repo, line, policy=None) is None
