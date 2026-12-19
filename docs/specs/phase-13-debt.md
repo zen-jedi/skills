@@ -134,7 +134,9 @@ itself runs in. In order, the first hit refuses:
    inside: source `realpath`. lcb never starts an interpreter that fails these
    two checks.
 4. Otherwise lcb probes it once: `<python3> -S -c <fixed code>`, 10 s timeout,
-   the caller's environment, working directory `/`. The code imports only `sys`
+   the caller's environment minus `git_ops.CRASH_HOOK_ENV` (P13.U17; the crash-hook
+   variables are lcb's own test hook and no business of the probed interpreter),
+   working directory `/`. The code imports only `sys`
    and `site` and prints a Python literal of `sys.prefix`, `sys.exec_prefix`,
    `site.getsitepackages()` and `site.getusersitepackages()`, read with
    `ast.literal_eval`. Non-zero exit, timeout or unreadable output: source
