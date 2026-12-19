@@ -29,6 +29,25 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
 - **Fail-closed hooks with narrow external memory exception:** Git hooks (`pre-commit`, `pre-push`) and host `PreToolUse`/`Stop` hooks (`hook-pretool`, `hook-claude-*`, `hook-zcode-*`, `hook-opencode-*`) allow when `.lcb/scope.json` is absent, fail closed when active on bypass attempts or missing verification, and allow external harness memory writes only for structured file edit/patch tools via `[scripts/lib/guard.py:_is_allowed_external_write]` (never in `[scripts/lib/shell_guard.py:_check_run_command]`).
 - **Deterministic verification & packaging:** `[scripts/lib/worktree.py:handle_worktree_remove]` requires clean merged state (`land-check` `ok=True`) and never uses `--force`; `[scripts/lib/pack.py:handle_pack]` enforces strict validation, refuses target overwrites, gates unverified targets behind `--allow-unverified`, and checks output skill SHA-256 parity.
 
+### What each result establishes
+
+Use the current artifact, inputs and command result together. A successful diagnostic
+can narrow a problem while leaving the final decision open.
+
+| Evidence | What was checked | What remains unverified |
+|---|---|---|
+| `ground` | A path, line, symbol or link resolves in the inspected scope. `--assumptions` identifies selected mocks, skips and patches. | The interpretation of a citation and behavior hidden by uninspected assumptions. |
+| `verify` and `guard` | The recorded command met its configured checks. The guard checks the current scope and applicable receipt bindings. | Whether the chosen tests cover the requirement. Wrapped commands can lack an empty-oracle check. |
+| `prove-test` | A fresh `PROVEN` receipt binds a passing candidate and an in-scope assertion failure on the base to the named tests. | Untested behavior, other snapshots and general correctness. |
+| `review` | A replay establishes only its reproduced findings on the pinned snapshot. | Gaps, unreplayed suggestions and undiscovered defects. Keep `unverified_extra` out of the verdict. |
+| `project accept` | `accepted` records completion of the required checks on the bound inputs. `partial` leaves acceptance open. | Whether the approved spec captures user intent. Read `epistemic_level` separately. A critic assertion leaves author identity unverified. |
+| `conformance` | The recorded protocol and evidence cover the named cells. | Other hosts, versions, models, workloads and resource limits. |
+
+These conclusions depend on the trusted controller and installation, the approval
+authority where required, and the actual isolation backend and tools. Digests detect
+changed bytes. They cannot establish who produced an observation. A timing sample,
+a routing score or a cached analysis never replaces fresh acceptance.
+
 ## Global Side Effects
 
 - **Repository state & git object store:** `triage` (unless `--dry-run`), `scope lock-tests`, and `verify` create/update `.lcb/scope.json` and `.lcb/verify_receipt.json`; `[scripts/lib/git_ops.py:compute_tree_hash]` creates temporary index directories (`lcb-idx-`) and writes blob/tree objects to the git object store without modifying the real index; `worktree create`/`remove` create and delete branches (`lcb/<slug>`) and linked worktree directories (deleting `.lcb/` before removal).
@@ -95,6 +114,30 @@ For a file such as `app/[id]/page.tsx`, use `triage --literal-targets 'app/[id]/
 Quote the path so the shell passes the brackets through. The file and its parent may be new.
 Triage resolves links and records the repository-relative destination. You can add disjoint
 `--targets` entries. Omit `--allowed-paths` when declaring literal files.
+
+### Compare project specifications
+
+Run `python3 scripts/lcb.py --repo . project spec-diff --old before.json --new after.json`
+in a standalone checkout. Both inputs undergo the same strict validation as unsigned
+`project spec-check`. The command reads no approval authority or saved receipt, executes
+no project code and writes no project state. Exit 0 means the comparison completed.
+Invalid inputs return the normal CLI error without a partial report.
+
+- `claims` and `waves` list additions, removals and edits by ID. `changed_fields` also
+  detects array reordering. A moved claim affects both owners. `affected_waves` includes
+  downstream dependencies from both revisions, and `affected_claims` includes the
+  claims those waves own. A change to source, decisions, assumptions, profile, version
+  or entrypoint conservatively affects every wave. Undeclared runtime edges are unknown.
+- `checks` maps each affected wave still present in the new spec to its claim IDs
+  and manual test selector in slice order. These are inspection hints. Always run
+  the full required checks and obtain fresh approval before building.
+- `stale_evidence` lists evidence categories bound to the old spec ID, including alignment
+  when used. Even a whitespace-only edit changes that ID. Equal IDs say nothing about
+  the checkout, authority or checker pins. `reuse_permitted` is always false.
+
+For example, changing a counterexample in a storage wave also affects a dependent API
+wave. An independent reporting wave stays outside that impact list. The acceptance
+receipt for the original spec still cannot establish acceptance of the new spec.
 
 ### Resume a verified wave
 
@@ -256,7 +299,7 @@ Bounded language, by design:
 
 ### Upgrading an installation
 
-`project` commands verify the installation's checker bytes against `observer-pins.json` committed in the authority's `project-approvals/` repository. Upgrading or reinstalling the installation from a release that changed a pinned checker file, or added one to the pinned set, therefore turns a green signed project into exit 5 `infrastructure_error` with reason `observer_pin_mismatch` until the owner re-reviews the changed files and commits fresh pin digests to the authority (the fail-closed pin design of `docs/specs/phase-9.md`, not a regression). Phase 11 changed the pinned `git_ops.py`, `project_cli.py`, `project_seed.py`, `project.py`, `release.py` and `schemas/project_spec.schema.json`, and grew the pin set with `alignment.py` and `schemas/alignment_review.schema.json`; see [SUPPORT.md](SUPPORT.md) for the full list.
+Signed project checks and acceptance verify the installation's checker bytes against `observer-pins.json` committed in the authority's `project-approvals/` repository. Upgrading or reinstalling the installation from a release that changed a pinned checker file, or added one to the pinned set, therefore turns a green signed project into exit 5 `infrastructure_error` with reason `observer_pin_mismatch` until the owner re-reviews the changed files and commits fresh pin digests to the authority (the fail-closed pin design of `docs/specs/phase-9.md`, not a regression). Phase 11 changed the pinned `git_ops.py`, `project_cli.py`, `project_seed.py`, `project.py`, `release.py` and `schemas/project_spec.schema.json`, and grew the pin set with `alignment.py` and `schemas/alignment_review.schema.json`; see [SUPPORT.md](SUPPORT.md) for the full list.
 
 ### Deployment qualification (F6, read-only)
 

@@ -12,6 +12,7 @@ import shutil
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -1818,18 +1819,33 @@ def _parse_citation(raw: str) -> tuple[str, str | None, str | None]:
     return item, None, None
 
 
+@dataclass
+class _CitationSource:
+    """One immutable text snapshot. Line-only citations never need a symbol parse."""
+
+    rel_path: str
+    path: Path
+    text: str
+    read: Callable[[str], str | None]
+
+    @cached_property
+    def line_count(self) -> int:
+        return len(self.text.splitlines())
+
+    @cached_property
+    def symbols(self):
+        return _extract_symbols_for_text(self.path, self.text, self.read, self.rel_path)
+
+
 def _ground_citation_against_text(
     *,
     raw_target: str,
-    rel_path: str,
-    path_obj: Path,
-    text: str,
+    source: _CitationSource,
     spec: str | None,
     anchor: str | None,
-    read: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
-    lines = text.splitlines()
-    total_lines = len(lines)
+    rel_path = source.rel_path
+    total_lines = source.line_count
 
     if spec is None and anchor is None:
         return {
@@ -1900,7 +1916,7 @@ def _ground_citation_against_text(
                 "reason": None,
             }
 
-        symbols, _, method, parse_err = _extract_symbols_for_text(path_obj, text, read, rel_path)
+        symbols, _, method, parse_err = source.symbols
         if parse_err is not None:
             return {
                 "target": raw_target,
@@ -1940,7 +1956,7 @@ def _ground_citation_against_text(
 
     # Markdown #anchor citation
     assert anchor is not None
-    symbols, anchors, method, _ = _extract_symbols_for_text(path_obj, text)
+    symbols, anchors, method, _ = _extract_symbols_for_text(source.path, source.text)
     norm_anchor = unquote(anchor).lower()
     if norm_anchor not in anchors and anchor not in symbols:
         return {
@@ -2054,12 +2070,9 @@ def _ground_citation(root: Path, raw_target: str) -> tuple[dict[str, Any], Path 
     text = resolved.read_text(encoding="utf-8", errors="replace")
     result = _ground_citation_against_text(
         raw_target=raw_target,
-        rel_path=rel_path,
-        path_obj=resolved,
-        text=text,
+        source=_CitationSource(rel_path, resolved, text, lambda rel: _read_target_text(root, rel, None)),
         spec=spec,
         anchor=anchor,
-        read=lambda rel: _read_target_text(root, rel, None),
     )
     return result, resolved
 
@@ -2322,6 +2335,8 @@ def _check_diff_drift(
     head_sha: str | None,
     display_base_ref: str,
     explicit_docs: list[str],
+    *,
+    index_limit: int = 32,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Compare exports of changed source files and flag stale citations/mentions in linked docs."""
     changes, deleted_files = _collect_diff_changes(root, base_sha, head_sha)
@@ -2382,9 +2397,17 @@ def _check_diff_drift(
     text_cache: dict[str, str | None] = {}
 
     def _get_target(rel: str) -> str | None:
+        if index_limit == 0:
+            return _read_target_text(root, rel, head_sha)
         if rel not in text_cache:
             text_cache[rel] = _read_target_text(root, rel, head_sha)
         return text_cache[rel]
+
+    # The index and its one-hop dependency reader live only for this invocation.
+    # A zero limit runs the same resolution path with a fresh index per citation.
+    @lru_cache(maxsize=index_limit)
+    def _source(rel: str, text: str) -> _CitationSource:
+        return _CitationSource(rel, Path(rel), text, _get_target)
 
     for doc_rel in linked_docs:
         doc_text = _get_target(doc_rel)
@@ -2429,12 +2452,9 @@ def _check_diff_drift(
 
             res = _ground_citation_against_text(
                 raw_target=raw_cite,
-                rel_path=matched_rel,
-                path_obj=Path(matched_rel),
-                text=matched_text,
+                source=_source(matched_rel, matched_text),
                 spec=spec,
                 anchor=anchor,
-                read=_get_target,
             )
             if not res["exists"]:
                 stale_mentions.append({

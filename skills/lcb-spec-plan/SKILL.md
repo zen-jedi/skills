@@ -1,6 +1,6 @@
 ---
 name: lcb-spec-plan
-description: Use when a brief or spec is ambiguous before any code exists and needs open TBDs resolved, two-way vs one-way doors marked, and <=10-file waves planned. Do NOT use for edits to existing code, bug fixes, or refactors.
+description: Use when turning an ambiguous brief into a checked specification and small build waves, resolving open decisions before coding. Do NOT use for brainstorming options, implementing an approved spec or changing existing code.
 ---
 
 # LCB Spec Plan
