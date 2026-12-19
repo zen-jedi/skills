@@ -140,3 +140,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 ## Phase 13 shell tokenizer (docs/specs/phase-13-shell-tokenizer.md)
 
 - [x] P13.U25 Shared shell token stream and compound write checks (W18–W23)
+
+## Phase 13 PATH entries (docs/specs/phase-13-path-entries.md)
+
+- [ ] P13.U13 The interpreter check refuses an empty or relative `PATH` entry (FOLLOWUPS 324)

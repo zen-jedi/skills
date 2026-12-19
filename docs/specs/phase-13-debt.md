@@ -124,7 +124,11 @@ itself runs in. In order, the first hit refuses:
 1. `PYTHONHOME` set, non-empty and inside the repository: source `pythonhome`.
 2. `PYTHONPATH` set and non-empty, and any `os.pathsep`-separated entry is
    empty, relative, or inside the repository: source `pythonpath`.
-3. `python3` resolved with `shutil.which("python3")`. Not found: no further
+3. `PATH` set and non-empty, and any of its `os.pathsep`-separated entries
+   empty or relative: source `path_relative` (P13.U13; the session resolves
+   commands against its own working directory, which lcb cannot know — the same
+   rule as a relative `PYTHONPATH` entry). Then `python3` resolved with
+   `shutil.which("python3")`. Not found: no further
    interpreter check (the profile is printed as today). Found: the found path
    (unresolved, absolute) inside the repository: source `path`; its realpath
    inside: source `realpath`. lcb never starts an interpreter that fails these
@@ -165,7 +169,8 @@ existing unit test changes (`tests/unit/test_sandbox.py` stays green because
 the probe runs from `/`).
 
 **May touch.** `scripts/lib/sandbox.py` (`build_profile_and_warnings`: one
-call), new `scripts/lib/interpreter_check.py` (stdlib only; `<= 140` lines),
+call), new `scripts/lib/interpreter_check.py` (stdlib only; `<= 145` lines after P13.U13,
+`<= 150` after P13.U13 and P13.U17),
 `adapters/claude/README.md` (one paragraph), `scripts/lib/README.md` (one
 sentence on the sandbox bullet, word-neutral within its frozen pin),
 `SUPPORT.md` (the known limit), `docs/FOLLOWUPS.md` (resolve line 68),
