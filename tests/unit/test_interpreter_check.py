@@ -377,3 +377,24 @@ def test_a_mode_0755_lcb_dir_is_untouched_by_the_refusal(tmp_path: Path) -> None
         assert stat.S_IMODE((repo / ".lcb").stat().st_mode) == 0o755
     finally:
         os.umask(old_umask)
+
+
+@pytest.mark.parametrize("key", ["LCB_CRASH_AT", "LCB_TEST_HOOKS"])
+def test_probe_removes_each_crash_hook_without_changing_the_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    for variable in ("LCB_CRASH_AT", "LCB_TEST_HOOKS"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv(key, "1")
+    monkeypatch.setenv("LCB_OTHER", "keep")
+    before = dict(os.environ)
+
+    def probe(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert argv == ["/usr/bin/python3", "-S", "-c", interpreter_check._PROBE_CODE]
+        assert kwargs["cwd"] == "/" and kwargs["timeout"] == 10
+        assert kwargs["env"] == {k: v for k, v in before.items() if k != key}
+        return subprocess.CompletedProcess(argv, 0, "['/usr', '/usr', [], '/usr/share']")
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    assert interpreter_check._check_probe(tmp_path, "/usr/bin/python3") is None
+    assert dict(os.environ) == before

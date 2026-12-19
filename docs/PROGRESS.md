@@ -155,7 +155,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 ## Phase 13 probe crash-hook environment (docs/specs/phase-13-probe-crash-hook-env.md)
 
-- [ ] P13.U17 The interpreter probe runs without the crash-hook variables; the sourceless-bytecode sentence is reworded (FOLLOWUPS 332, 338)
+- [x] P13.U17 The interpreter probe runs without the crash-hook variables; the sourceless-bytecode sentence is reworded (FOLLOWUPS 332, 338)
 
 ## Phase 13 pack CI hookup (docs/specs/phase-13-pack-ci-hookup.md)
 
