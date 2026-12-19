@@ -3,6 +3,7 @@
 import base64
 import binascii
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -343,7 +344,69 @@ def slice_plan(args):
     return 0
 
 
+def _changed(left, right):
+    # Match the receipt's type-sensitive JSON representation, including nested 1 versus true.
+    return json.dumps(left, sort_keys=True, allow_nan=False) != json.dumps(right, sort_keys=True, allow_nan=False)
+
+
+def _delta(before, after):
+    return {
+        "added": sorted(after.keys() - before.keys()),
+        "removed": sorted(before.keys() - after.keys()),
+        "changed": sorted(key for key in before.keys() & after.keys() if _changed(before[key], after[key])),
+    }
+
+
+def _impact(old, new, old_id, new_id):
+    """Explain declared dependencies only. No authority access, plan generation or receipt reuse."""
+    fields = sorted(k for k in old.keys() | new.keys() if _changed(old.get(k), new.get(k)))
+    claims = [{c["id"]: c for c in spec["claims"]} for spec in (old, new)]
+    waves = [{w["id"]: w for w in spec["waves"]} for spec in (old, new)]
+    claim_delta, wave_delta = _delta(*claims), _delta(*waves)
+    changed_claims = set().union(*claim_delta.values())
+    direct = set().union(*wave_delta.values())
+    # A moved or removed claim also affects its former owner.
+    for index in claims:
+        direct.update(index[key]["wave"] for key in changed_claims & index.keys())
+    if set(fields) - {"claims", "waves", "approval_tag"}:
+        direct.update(waves[0].keys() | waves[1].keys())
+
+    # Walk each DAG independently so a path assembled from two revisions cannot invent a dependency.
+    affected = set()
+    for spec, index in zip((old, new), waves, strict=True):
+        dirty = direct & index.keys()
+        for name in wave_order(spec):
+            if dirty.intersection(index[name]["depends_on"]):
+                dirty.add(name)
+        affected.update(dirty)
+    impacted_claims = {c["id"] for index in claims for c in index.values() if c["wave"] in affected}
+    return {
+        "informational_only": True,
+        "reuse_permitted": False,
+        "old_spec_id": old_id,
+        "new_spec_id": new_id,
+        "changed_fields": fields,
+        "claims": claim_delta,
+        "waves": wave_delta,
+        "affected_claims": sorted(impacted_claims),
+        "affected_waves": sorted(affected),
+        "checks": [name for name in wave_order(new) if name in affected],
+        "stale_evidence": ["approval", "alignment", "project_accept"] if old_id != new_id else [],
+    }
+
+
+def spec_diff(args):
+    old, previous, _ = read(args.old, approved=False)
+    new, current, _ = read(args.new, approved=False)
+    json_emit(_impact(old, new, previous["id"], current["id"]), pretty=args.pretty)
+    return 0
+
+
 def register(actions):
+    diff = actions.add_parser("spec-diff", help="Explain changes to two specs without approving or reusing evidence")
+    diff.add_argument("--old", type=Path, required=True)
+    diff.add_argument("--new", type=Path, required=True)
+    diff.set_defaults(func=spec_diff)
     plan = actions.add_parser("slice", help="Compile an approved CLI contract into a manual plan")
     plan.add_argument("--spec", type=Path, required=True)
     plan.set_defaults(func=slice_plan)
