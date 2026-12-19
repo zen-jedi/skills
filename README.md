@@ -128,8 +128,9 @@ Invalid inputs return the normal CLI error without a partial report.
   downstream dependencies from both revisions, and `affected_claims` includes the
   claims those waves own. A change to source, decisions, assumptions, profile, version
   or entrypoint conservatively affects every wave. Undeclared runtime edges are unknown.
-- `checks` lists the affected wave IDs still present in the new spec in slice order.
-  This helps locate the first checks to inspect. Always run the full required checks.
+- `checks` maps each affected wave still present in the new spec to its claim IDs
+  and manual test selector in slice order. These are inspection hints. Always run
+  the full required checks and obtain fresh approval before building.
 - `stale_evidence` lists evidence categories bound to the old spec ID, including alignment
   when used. Even a whitespace-only edit changes that ID. Equal IDs say nothing about
   the checkout, authority or checker pins. `reuse_permitted` is always false.

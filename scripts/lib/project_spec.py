@@ -390,7 +390,11 @@ def _impact(old, new, old_id, new_id):
         "waves": wave_delta,
         "affected_claims": sorted(impacted_claims),
         "affected_waves": sorted(affected),
-        "checks": [name for name in wave_order(new) if name in affected],
+        "checks": [
+            {"wave": name, "claim_ids": sorted(c["id"] for c in new["claims"] if c["wave"] == name),
+             "verify": selector(name)}
+            for name in wave_order(new) if name in affected
+        ],
         "stale_evidence": ["approval", "alignment", "project_accept"] if old_id != new_id else [],
     }
 

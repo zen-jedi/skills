@@ -47,7 +47,11 @@ def test_changed_claim_propagates_only_downstream(compare):
     assert report["claims"] == {"added": [], "removed": [], "changed": ["c"]}
     assert report["affected_waves"] == ["core", "last", "second"]
     assert report["affected_claims"] == ["c", "last", "second"]
-    assert report["checks"] == ["core", "second", "last"]
+    assert [check["wave"] for check in report["checks"]] == ["core", "second", "last"]
+    assert report["checks"][0] == {
+        "wave": "core", "claim_ids": ["c"],
+        "verify": ["python3", "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "test_wave_core.py"],
+    }
     assert report["stale_evidence"] == ["approval", "alignment", "project_accept"]
     assert report == compare(old, new)
 
@@ -72,7 +76,8 @@ def test_removed_and_added_wave_checks_are_distinct(compare):
     new["claims"][1].update(id="added", wave="added")
     report = compare(old, new)
     assert report["waves"] == report["claims"] == {"added": ["added"], "removed": ["side"], "changed": []}
-    assert report["affected_waves"] == ["added", "side"] and report["checks"] == ["added"]
+    assert report["affected_waves"] == ["added", "side"]
+    assert [check["wave"] for check in report["checks"]] == ["added"]
 
 
 @pytest.mark.parametrize("field,value", [("version", "2.1"), ("source", "q and more"), ("assumptions", ["test"])])
