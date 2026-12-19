@@ -2,7 +2,7 @@
 
 **Evidence** — Read the current `prove-test` output or its matching `.lcb/prove_receipt.json`. Check `tree_hash`, `base_sha`, `tests` and `cmd`. A stale receipt cannot decide this wave.
 
-**Diagnosis** — Follow `reason` in this order. A failing base cannot rescue a broken candidate.
+**Diagnosis** — Stop at the first matching row. Inspect the candidate before the base, regardless of display order. If both runs executed zero tests, the reason is `candidate_no_tests`. A failing base cannot rescue a broken candidate.
 
 | Reason | What to inspect next |
 | --- | --- |
