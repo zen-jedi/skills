@@ -36,7 +36,9 @@ def test_literal_xargs_readers(repo, line):
 @pytest.mark.parametrize("flag", ["-0", "-r", "-n1", "-I{}"])
 @pytest.mark.parametrize("command", ["touch", "env touch", "busybox touch", "cat > out"])
 def test_xargs_write_checks_still_apply(repo, flag, command):
-    assert "Next:" in (check(repo, f"xargs {flag} {command}") or "")
+    reason = check(repo, f"xargs {flag} {command}")
+    expected = "outside allowed_paths" if command == "cat > out" else "touch"
+    assert reason and expected in reason and "Next:" in reason
 
 
 @pytest.mark.parametrize("line", [

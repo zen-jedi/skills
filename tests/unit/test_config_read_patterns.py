@@ -39,8 +39,13 @@ def test_git_reads_a_section_like_pattern_as_data(repo, verb, marker, pattern):
 @pytest.mark.parametrize("args", [
     "--rename-sec include core", "--copy-sec include core",
     "--get --rename-sec include core", "--get --copy-section include core",
-    "--file -- --rename-sec include core", "--get -- core.worktree --rename-sec",
-    "--get example.value --rename-sec > out",
+    "--file -- --rename-sec include core",
 ])
 def test_actions_and_other_write_checks_remain_in_force(repo, args):
-    assert "Next:" in (check(repo, *args.split()) or "")
+    reason = check(repo, *args.split())
+    assert reason and "rename/copy-section" in reason and "Next:" in reason
+
+
+def test_protected_keys_and_output_destinations_still_have_their_own_checks(repo):
+    assert "core.worktree" in (check(repo, "--get", "--", "core.worktree", "--rename-sec") or "")
+    assert "outside allowed_paths" in (check(repo, "--get", "example.value", "--rename-sec", ">", "out") or "")

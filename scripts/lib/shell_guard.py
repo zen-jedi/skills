@@ -1177,14 +1177,14 @@ def _xargs_reader_prefix(args: list[str], index: int) -> bool:
     """Only direct readers with self-contained options. No wrapper or command substitution."""
     if index == len(args) or args[index] not in {"cat", "echo", "printf", "wc"}:
         return False
-    if any(isinstance(w, shell.Word) and (w.dynamic or w.unresolved) for w in args[:index + 1]):
-        return False
-    if index and args[index - 1] == "--":
-        index -= 1
-    return all(
-        word in {"-0", "-r", "-I{}"} or re.fullmatch(r"-n[1-9][0-9]*", word)
-        for word in args[:index]
-    )
+    for i, word in enumerate(args[:index + 1]):
+        if isinstance(word, shell.Word) and (word.dynamic or word.unresolved):
+            return False
+        if i == index or (i == index - 1 and word == "--"):
+            continue
+        if word not in {"-0", "-r", "-I{}"} and not re.fullmatch(r"-n[1-9][0-9]*", word):
+            return False
+    return True
 
 
 def _xargs_deep_command(args: list[str]) -> tuple[str | None, str | None]:
@@ -1518,7 +1518,13 @@ def _git_config_include_denial(verb: str | None, operands: list[str]) -> str | N
 def _git_config_abbrev_denial(sub_args: list[str]) -> str | None:
     """`git config --rename-sec…`/`--copy-sec…` (unambiguous abbreviations): the arg parser, which
     is main's and untouched, drops unknown long options, so the verb never reaches the include
-    check. This additive pass reads the raw words for those abbreviations."""
+    check. Read the raw words, excluding the value pattern of a simple legacy query."""
+    # These legacy reads take a value pattern after the key. Only recognize the
+    # simple form: elsewhere even a standalone -- can be a preceding option's value.
+    if sub_args and sub_args[0] in ("--get", "--get-all", "--get-regexp"):
+        operands = sub_args[2:] if sub_args[1:2] == ["--"] else sub_args[1:]
+        if len(operands) == 2 and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9-]*\.[a-zA-Z][a-zA-Z0-9-]*", operands[0]):
+            return None
     for arg in sub_args:
         if arg.startswith("--") and arg != "--":
             head = re.split(r"[=,]", arg, maxsplit=1)[0]

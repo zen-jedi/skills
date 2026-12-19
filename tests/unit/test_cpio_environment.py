@@ -46,12 +46,15 @@ def test_tar_environment_does_not_change_a_bounded_cpio_extraction(repo, prefix)
     "TAR_OPTIONS=-P cpio -i --no-absolute-filenames < archive.cpio",
 ])
 def test_cpio_still_checks_its_own_options_and_the_destination(repo, line):
-    assert "Next:" in (check(repo, line) or "")
+    reason = check(repo, line)
+    expected = "LCB state" if "--no-absolute-filenames" in line else "without --no-absolute-filenames"
+    assert reason and expected in reason and "Next:" in reason
 
 
 def test_stop_lane_still_blocks_cpio_writes(repo):
     command = "cd src && TAR_OPTIONS=-P cpio -i --no-absolute-filenames < archive.cpio"
-    assert "Next:" in (check(repo, command, {**SCOPE, "lane": "stop_for_human"}) or "")
+    reason = check(repo, command, {**SCOPE, "lane": "stop_for_human"})
+    assert reason and "stop_for_human" in reason and "Next:" in reason
 
 
 @pytest.mark.parametrize("tar", ["tar", "bsdtar", "gtar"])
@@ -60,4 +63,3 @@ def test_tar_still_reads_its_options_after_cpio(repo, tar):
     command = f"{prefix} && {tar} -xf archive.tar"
     reason = check(repo, command)
     assert reason and f"`{tar}`" in reason and "TAR_OPTIONS" in reason and "Next:" in reason
-
