@@ -313,6 +313,22 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+      - name: Compare serial and xdist evidence
+        # Same interpreter and named controls. The full Test selection below remains authoritative.
+        run: |
+          evidence="$(mktemp -d)"
+          trap 'rm -rf -- "$evidence"' EXIT
+          mkdir "$evidence"/{serial,parallel}
+          sample=(tests/unit/test_ci_results.py tests/unit/test_pi_discovery.py
+                  tests/unit/test_eval_qualification.py tests/scenarios/test_r3_controls.py
+                  tests/unit/test_debt_w18.py::test_large_script_is_checked_quickly)
+          common=(-q -p no:cacheprovider -p scripts.ci.pytest_results)
+          HOME="$evidence/serial" python -m pytest "${common[@]}" -n 0 \
+            --lcb-results "$evidence/serial.json" "${sample[@]}"
+          HOME="$evidence/parallel" python -m pytest "${common[@]}" -n 2 --dist load --max-worker-restart=0 \
+            --lcb-results "$evidence/parallel.json" "${sample[@]}"
+          python -I scripts/ci/compare_pytest_results.py "$evidence/serial.json" "$evidence/parallel.json"
+
       - name: Test
         id: tests
         env:

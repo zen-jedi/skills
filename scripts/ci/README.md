@@ -11,6 +11,11 @@ calls it, in the disposable runner environment.
   IDs and skip or xfail reasons in a seven-day JSON artifact. It omits captured
   output and tracebacks.
 
+- `compare_pytest_results.py` — Compare serial and xdist evidence runs a fixed
+  sample twice on each interpreter, with separate homes. Require the same test IDs,
+  phases, outcomes and skip or xfail reasons. Timing and worker assignment can vary.
+  A match covers this sample only. The full Test job remains required.
+
 - `check_repo_budgets.py` — the Validate step checks this repository's README
   headroom and guard line limit before running qualifications. It consumes the
   strict validation report and leaves the public validator's ceiling unchanged.
