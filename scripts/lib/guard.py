@@ -1671,7 +1671,7 @@ def _handle_hook_stop(args: argparse.Namespace) -> int:
 
 
 def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
-    return _emit_hook_response(args, _pretool_decision(args))
+    return _emit_hook_response(args.mode, _pretool_decision(args), json_emit, pretty=getattr(args, "pretty", False))
 
 
 def _pretool_decision(args: argparse.Namespace) -> dict[str, Any]:
@@ -2182,7 +2182,8 @@ def _handle_guard(args: argparse.Namespace) -> int:
             require_safe_git_config(_hook_config_dir(raw, args.repo, args.mode, bound_root))  # before any git call
             return hook(args)
         except Exception as exc:  # noqa: BLE001 - any crash must still deny, with a Next: hint
-            return _emit_hook_response(args, _hook_failure(args.mode, exc, raw))
+            answer = _hook_failure(args.mode, exc, raw)
+            return _emit_hook_response(args.mode, answer, json_emit, pretty=getattr(args, "pretty", False))
 
     run_verify = bool(getattr(args, "run_verify", False))
     if run_verify and args.mode != "ci":

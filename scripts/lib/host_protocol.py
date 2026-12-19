@@ -11,7 +11,6 @@ enforcement surface is unchanged.
 
 from __future__ import annotations
 
-import argparse
 import json
 import re
 import shlex
@@ -20,7 +19,7 @@ from collections.abc import Callable
 from os import environ
 from typing import Any
 
-from .git_ops import EXIT_CLI_ERROR, EXIT_OK, json_emit
+from .git_ops import EXIT_CLI_ERROR, EXIT_OK
 from .sandbox import name_lcb_commands
 from .shell_guard import _with_next
 
@@ -380,14 +379,17 @@ def _codex_pretool_deny(reason: str) -> dict[str, Any]:
         "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}
 
 
-def _emit_hook_response(args: argparse.Namespace, answer: dict[str, Any]) -> int:
-    if args.mode == "hook-gemini-pretool":
+def _emit_hook_response(
+    mode: str, answer: dict[str, Any], emit: Callable[..., None], *, pretty: bool,
+) -> int:
+    """Keep the caller's JSON writer for both the held answer and a late Git refusal."""
+    if mode == "hook-gemini-pretool":
         if answer:
             print(answer["reason"], file=sys.stderr)
             return EXIT_CLI_ERROR
-        json_emit({})
+        emit({})
     else:
-        json_emit(answer, pretty=bool(getattr(args, "pretty", False)))
+        emit(answer, pretty=pretty)
     return EXIT_OK
 
 
