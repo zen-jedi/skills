@@ -144,3 +144,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 ## Phase 13 PATH entries (docs/specs/phase-13-path-entries.md)
 
 - [ ] P13.U13 The interpreter check refuses an empty or relative `PATH` entry (FOLLOWUPS 324)
+
+## Phase 13 venv link skip (docs/specs/phase-13-venv-link-skip.md)
+
+- [ ] P13.U14 The venv-skip test runs on the repository path where the walk meets the directory (FOLLOWUPS 325)

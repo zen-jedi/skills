@@ -480,12 +480,19 @@ reports ignored (frozen P2.U3) and refuses the rest with exit `3`
 `unstorable_path` (same `details.paths`, `violations`, message and `Next:`);
 the sourceless-bytecode walk refuses a `.pyc` outside `__pycache__` like any
 other (`verify` exit `3` `sourceless_bytecode` with `details.paths`, nothing
-runs; CI one `sourceless_bytecode` violation per path) and, apart from the skip
-decision, never asks git about ignored files. A directory whose name is not
+runs; CI one `sourceless_bytecode` violation per path); apart from the skip decision it asks git about
+ignored files only for directories the walk cannot read (debt-w3's
+fail-closed unreadable-directory rule, kept by P13.U14). A directory whose name is not
 UTF-8 is never sent to git, so it is never skippable; paths under it are
 reported through `_display_path` (`v\xff/pipe`). If `check-ignore` or
 `ls-files` fails or returns fewer fields than expected, no directory is skipped
-(fail closed). Symlinks are never descended into. No new reason code. When
+(fail closed). The sourceless-bytecode walk follows in-tree directory
+symlinks (debt-w3) and takes its venv-skip decision on the repository path
+where it meets the directory, so a non-ignored link to an ignored virtualenv
+is walked and its `.pyc` reported (P13.U14); a link that resolves outside
+the repository is never walked, and it is not reported either when its target
+holds a `pyvenv.cfg`; the special-file walk never descends into a symlink.
+No new reason code. When
 neither walk refuses, `verify`'s receipt and JSON and CI's result are
 byte-identical to today's; an ignored, untracked virtualenv (`.venv/` in a
 tracked `.gitignore`) is skipped as today. A Python 3.13+ virtualenv ignored
