@@ -77,6 +77,14 @@ python3 scripts/lcb.py pack --target opencode --format dir --output /tmp/lcb-oc 
 
 Global flags `--repo <path>` and `--pretty` work both before and after any subcommand.
 
+**Partial clones.** Prepare the objects needed by the check before running lcb. Its Git reads
+set `GIT_NO_LAZY_FETCH=1`. Use a Git build that honors this setting or use a full clone.
+Upstream [Git 2.44.1](https://github.com/git/git/blob/v2.44.1/promisor-remote.c#L24-L30)
+and [2.43.4](https://github.com/git/git/blob/v2.43.4/promisor-remote.c#L24-L30) include
+the backport. [2.44.0](https://github.com/git/git/blob/v2.44.0/promisor-remote.c#L17-L34)
+lacks it. To check a vendor build locally with the development dependencies installed, run
+`python3 -m pytest -q tests/unit/test_git_partial_clone.py`. The test uses a local file remote.
+
 For a file such as `app/[id]/page.tsx`, use `triage --literal-targets 'app/[id]/page.tsx'`.
 Quote the path so the shell passes the brackets through. The file and its parent may be new.
 Triage resolves links and records the repository-relative destination. You can add disjoint
