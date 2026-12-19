@@ -1,6 +1,6 @@
 # Phase 13 probe crash-hook environment — the interpreter probe runs without the crash-hook variables
 
-Status: **frozen** (2026-12-16). One debt unit, `P13.U17`, that closes `docs/FOLLOWUPS.md` lines ~332
+Status: **frozen** (2026-12-19). One debt unit, `P13.U17`, that closes `docs/FOLLOWUPS.md` lines ~332
 and ~338 (line numbers as of `f305711`). It is numbered in Phase 13 because the Stop hook and CI
 run only `P<n>.U<k>` units; it is not F11 work. The rules of `docs/specs/phase-13.md` and
 `CLAUDE.md` apply unchanged: one unit per session; the unit is done when its acceptance file passes

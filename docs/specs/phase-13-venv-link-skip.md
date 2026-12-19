@@ -1,6 +1,6 @@
 # Phase 13 venv link skip — the venv-skip test runs on the repository path where the walk meets the directory
 
-Status: **frozen** (2026-12-15). One debt unit, `P13.U14`, that closes
+Status: **frozen** (2026-12-19). One debt unit, `P13.U14`, that closes
 `docs/FOLLOWUPS.md` line 325 (line numbers as of `0c8b1f3`). It is numbered in
 Phase 13 because the Stop hook and CI run only `P<n>.U<k>` units; it is not F11
 work. The rules of `docs/specs/phase-13.md` and `CLAUDE.md` apply unchanged: one

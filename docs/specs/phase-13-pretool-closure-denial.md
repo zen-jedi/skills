@@ -1,6 +1,6 @@
 # Phase 13 pretool closure denial — the pretool hooks deny writes to locked-link closure paths
 
-Status: **frozen** (2026-12-15). One debt unit, `P13.U16`, that closes
+Status: **frozen** (2026-12-19). One debt unit, `P13.U16`, that closes
 `docs/FOLLOWUPS.md` line 330 (line numbers as of `8f3a687`). It is numbered
 in Phase 13 because the Stop hook and CI run only `P<n>.U<k>` units; it is
 not F11 work. The rules of `docs/specs/phase-13.md` and `CLAUDE.md` apply

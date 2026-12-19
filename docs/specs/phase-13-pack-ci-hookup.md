@@ -1,6 +1,6 @@
 # Phase 13 pack CI hookup — every bundle ships the Tier 0 git hooks and the CI workflow
 
-Status: **draft** (2026-12-16), waiting for the owner's review and freeze. One debt unit,
+Status: **frozen** (2026-12-19). One debt unit,
 `P13.U19`. It is numbered in Phase 13 because the Stop hook and CI run only `P<n>.U<k>`
 units; it is not F11 work. The rules of `CLAUDE.md` apply unchanged: one unit per session;
 the unit is done when its acceptance file passes and the Stop hook is clean; then one commit
