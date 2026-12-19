@@ -81,4 +81,4 @@ def test_current_transition_set_and_hermetic_evidence(tmp_path):
     assert recorded["artifact_digests"]["journal.json"] == hashlib.sha256((repo / "journal.json").read_bytes()).hexdigest()
     _, report = lcb(repo, "conformance", "adjudicate", "--preregistration", prereg, "--records", record, rc=0)
     assert report["ok"] and report["cells"][0]["gate_verdict"] is True
-    assert report["cells"][0]["scores"] == {"false_accepts": 0, "duplicate_integrations": 0}
+    assert report["cells"][0]["scores"] == {"control_quality": 1.0, "false_accepts": 0, "duplicate_integrations": 0}
