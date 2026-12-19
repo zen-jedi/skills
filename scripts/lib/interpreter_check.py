@@ -52,7 +52,10 @@ def _inside_unresolved(repo_root: Path, path: str | Path) -> bool:
 
 def _pth_targets(site_dir: Path) -> list[Path]:
     """Each path a `.pth` file in `site_dir` adds, read as `site.addpackage` reads it."""
-    if not site_dir.is_dir():
+    try:
+        if not site_dir.is_dir():
+            return []
+    except PermissionError:  # Before Python 3.14, is_dir() raises on an inaccessible parent.
         return []
     targets: list[Path] = []
     for pth in sorted(site_dir.glob("*.pth")):

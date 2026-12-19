@@ -398,3 +398,17 @@ def test_probe_removes_each_crash_hook_without_changing_the_parent(
     monkeypatch.setattr(subprocess, "run", probe)
     assert interpreter_check._check_probe(tmp_path, "/usr/bin/python3") is None
     assert dict(os.environ) == before
+
+
+def test_inaccessible_user_site_has_no_loadable_pth_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An inaccessible parent makes a site unusable even before listing it, also on Python 3.11."""
+    site = tmp_path / "other-home" / "site-packages"
+    real_stat = os.stat
+
+    def deny_site(path, *args, **kwargs):
+        if path == site:
+            raise PermissionError("unsearchable parent")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", deny_site)
+    assert interpreter_check._pth_targets(site) == []
