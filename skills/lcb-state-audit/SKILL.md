@@ -1,6 +1,6 @@
 ---
 name: lcb-state-audit
-description: Use when diagnosing or fixing a multi-file state machine bug involving handler races, stale events, cancellation, inbox ordering or partial teardown. Do NOT use for general coupling, linear bugs, refactors or read-only PR reviews.
+description: Use when auditing or fixing multi-handler lifecycle transitions, stale state, async cancellation, inbox races or partial teardown across files. Do NOT use for scope planning, single-file bugs, structural refactors or read-only PR review.
 ---
 
 # LCB State Audit
