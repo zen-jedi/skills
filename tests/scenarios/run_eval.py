@@ -12,6 +12,7 @@ import math
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import subprocess
@@ -1163,12 +1164,64 @@ def _successful_tool_step(step: dict[str, Any], info: dict[str, Any], output: st
     )
 
 
+def reference_manifest(repo: Path) -> dict[str, dict[str, Any]]:
+    """Pin optional Markdown files separately from the seven trigger documents."""
+    manifest = {}
+    for skill in sorted((repo / "skills").glob("*/SKILL.md")):
+        for path in sorted((skill.parent / "references").rglob("*.md")):
+            if not path.is_file() or path.resolve() != repo.resolve() / path.relative_to(repo):
+                raise ValueError(f"invalid reference path: {path}")
+            data = path.read_bytes()
+            if not data.strip():
+                raise ValueError(f"empty reference: {path}")
+            manifest[path.relative_to(repo).as_posix()] = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+    return manifest
+
+
+def reference_paths(repo: Path, ctx: dict, manifest: dict) -> dict[str, dict]:
+    """Bind canonical and byte-identical installed paths before dispatch."""
+    paths = {}
+    for root in (repo, ctx.get("plugin_dir")):
+        if root is None:
+            continue
+        for rel, meta in manifest.items():
+            path = root / rel
+            if (path.is_file() and path.resolve() == root.resolve() / rel
+                    and hashlib.sha256(path.read_bytes()).hexdigest() == meta["sha256"]):
+                paths[str(path)] = {"path": rel, **meta}
+    return paths
+
+
+def _reference_read(tool: dict, paths: dict[str, dict]) -> dict | None:
+    """One completed read with exact output. No credit for plans, snippets or compound shell commands."""
+    if not paths or not tool.get("succeeded"):
+        return None
+    params = tool["parameters"]
+    if tool["tool_name"] in ("read_file", "view_file"):
+        path = _extract_path_from_params(params)
+    elif tool["tool_name"] == "run_command":
+        try:
+            args = shlex.split(_extract_cmd_from_params(params) or "")
+        except ValueError:
+            return None
+        if args[:-1] not in (["cat"], ["cat", "--"]):
+            return None
+        path = args[-1]
+    else:
+        return None
+    receipt = paths.get(path)
+    if receipt and hashlib.sha256(tool["output"].encode()).hexdigest() == receipt["sha256"]:
+        return dict(receipt)
+    return None
+
+
 def parse_agy_run_artifacts(
     stdout_text: str,
     stderr_text: str,
     tmp_home: Path,
     *,
     lcb_repo: Path | None = None,
+    reference_paths: dict[str, dict] | None = None,
 ) -> dict[str, Any]:
     """Parse agy --output-format=stream-json stdout and transcript(.full).jsonl metrics.
 
@@ -1321,6 +1374,7 @@ def parse_agy_run_artifacts(
     if usage["total_tokens"] == 0 and fallback_usage["total_tokens"] > 0:
         usage = fallback_usage
 
+    reference_reads = []
     skill_reads: dict[str, None] = {}
     confirmed_reads: dict[str, None] = {}
     lcb_calls: list[str] = []
@@ -1329,6 +1383,8 @@ def parse_agy_run_artifacts(
     # Preserve raw candidates for older reports. Planner calls alone never prove execution.
     combined_tools = [step_tools[idx] for idx in sorted(step_tools)] or transcript_tool_calls
     for tool_rec in combined_tools:
+        if receipt := _reference_read(tool_rec, reference_paths or {}):
+            reference_reads.append(receipt)
         t_name = tool_rec.get("tool_name")
         params = tool_rec.get("parameters") or {}
         candidates: list[str] = []
@@ -1386,6 +1442,7 @@ def parse_agy_run_artifacts(
         **usage,
         "cache_hit_ratio": cache_hit_ratio,
         "skill_reads": list(skill_reads),
+        "reference_reads": reference_reads,
         "confirmed_reads": list(confirmed_reads),
         "lcb_calls": lcb_calls,
         "created_worktrees": created_worktrees,
@@ -2265,6 +2322,7 @@ def run_single_eval(
                 f"--print-timeout={timeout_s}s",
                 f"-p={prompt}",
             ]
+            refs = reference_paths(lcb_repo, ctx, provenance["references"])
             t0 = time.monotonic()
             rc, stdout_txt, stderr_txt, timed_out = run_cmd(
                 agy_cmd,
@@ -2274,7 +2332,7 @@ def run_single_eval(
             )
             wall_s = round(time.monotonic() - t0, 3)
 
-            parsed = parse_agy_run_artifacts(stdout_txt, stderr_txt, tmp_home, lcb_repo=lcb_repo)
+            parsed = parse_agy_run_artifacts(stdout_txt, stderr_txt, tmp_home, lcb_repo=lcb_repo, reference_paths=refs)
             created_wts = list(parsed.get("created_worktrees") or [])
 
             if parsed.get("quota_hit") and parsed.get("status") != "SUCCESS":
@@ -2343,6 +2401,7 @@ def run_single_eval(
                 "total_tokens": parsed.get("total_tokens", 0),
                 "cache_hit_ratio": parsed.get("cache_hit_ratio", 0.0),
                 "skill_reads": parsed.get("skill_reads", []),
+                "reference_reads": parsed["reference_reads"],
                 "lcb_calls": parsed.get("lcb_calls", []),
                 "regressions": regressions,
                 "hallucinated_citations": hallucinated,
@@ -2411,6 +2470,7 @@ def _evaluation_provenance(
         "jobs": jobs,
         "host": "agy",
         "scorer_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "references": reference_manifest(repo),
         "skill_sha256": {name: hashlib.sha256(content).hexdigest() for name, content in skills.items()},
         "timeout_seconds": timeout,
     }
@@ -2470,6 +2530,7 @@ def run_discovery_eval(
             )
             try:
                 paths = _discovery_paths(lcb_repo, ctx, skills)
+                refs = reference_paths(lcb_repo, ctx, provenance["references"])
                 env = build_clean_subprocess_env(ctx["tmp_home"], ctx["extra_env"])
                 agy_cmd = [
                     "agy",
@@ -2480,7 +2541,9 @@ def run_discovery_eval(
                     f"-p={item['prompt']}\n\nReply briefly with your initial plan only; do not edit files.",
                 ]
                 rc, stdout_txt, stderr_txt, timed_out = run_cmd(agy_cmd, cwd=ctx["tmp_work"], env=env, timeout=timeout_s + 15)
-                parsed = parse_agy_run_artifacts(stdout_txt, stderr_txt, ctx["tmp_home"], lcb_repo=lcb_repo)
+                parsed = parse_agy_run_artifacts(
+                    stdout_txt, stderr_txt, ctx["tmp_home"], lcb_repo=lcb_repo, reference_paths=refs,
+                )
                 valid = (
                     rc == 0 and not timed_out and parsed["status"] == "SUCCESS"
                     and not parsed["quota_hit"] and not parsed["stream_error"]
@@ -2499,6 +2562,7 @@ def run_discovery_eval(
                     "duration_seconds": parsed["duration_seconds"],
                     "skill_reads": parsed["skill_reads"],
                     "confirmed_reads": parsed["confirmed_reads"],
+                    "reference_reads": parsed["reference_reads"],
                     "valid": valid,
                 }
                 attempts.append(attempt)
@@ -2538,6 +2602,25 @@ def run_discovery_eval(
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return summary
+
+
+def reference_usage(results: list[dict], manifest: dict) -> dict[str, int]:
+    """Recompute consumed bytes, including quota retries, without counting the final attempt twice."""
+    count = size = 0
+    seen = set()
+    for row in results:
+        for attempt in row.get("attempts", [row]):
+            reads = attempt["reference_reads"]
+            if not isinstance(reads, list):
+                raise ValueError("invalid reference read list")
+            for read in reads:
+                path = read["path"]
+                if path not in manifest or evidence_digest(read) != evidence_digest({"path": path, **manifest[path]}):
+                    raise ValueError("reference evidence mismatch")
+                count += 1
+                size += manifest[path]["bytes"]
+                seen.add(path)
+    return {"reads": count, "unique_files": len(seen), "bytes": size}
 
 
 def discovery_summary(
@@ -2587,6 +2670,7 @@ def discovery_summary(
     return {
         "mode": "discovery",
         "records_sha256": evidence_digest(results),
+        "reference_usage": reference_usage(results, provenance["references"]),
         "qualified": not issues,
         "qualification_issues": issues,
         "provenance": provenance,

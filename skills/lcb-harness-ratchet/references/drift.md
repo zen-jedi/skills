@@ -1,0 +1,7 @@
+# When the drift check flags a document
+
+**Evidence** — Inspect `links` and `diff_drift.stale_mentions` for the exact range in step 2. Identify the document, line, target and changed symbol. A link that resolves can still describe a removed export.
+
+**Diagnosis** — On `missing_file`, check for a rename or deletion in the range. For a stale symbol, compare the exported name and its caller before rewriting the mention. For a broken anchor, check the destination heading. Keep unrelated documents out of the patch and report unresolved out-of-scope drift separately. Check required localized siblings in the affected package.
+
+**Decision** — Repeat the scoped check against a range containing the correction. A clean range covers only the inspected mentions and links. Report sensor rejection on the planted defect, recovery after repair, budget headroom, full verification and guard independently. A skipped or unavailable check stays explicit.

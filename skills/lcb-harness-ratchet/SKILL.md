@@ -13,7 +13,7 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
 
 ## 1. Sensor Escalation Ladder
 
-Pick the lowest rung making the defect class impossible:
+Pick the lowest effective rung:
 1. Type, schema, or database constraint.
 2. Custom lint rule with self-fixing error.
 3. Repo static/architecture gate or negative-tested regression test.
@@ -23,7 +23,7 @@ Record `Sensor_Rejection_Proof`: the new sensor/test **FAILS** on the unfixed de
 
 ## 2. Diff-Scoped Doc Drift
 
-Run `lcb.py --repo . ground --diff HEAD~1..HEAD --check-links`. Edit **ONLY** diff-scoped docs (including mandatory localized/i18n sibling docs when present in that package). **NEVER** edit nested architecture docs or packages outside the diff.
+Run `lcb.py --repo . ground --diff HEAD~1..HEAD --check-links`. [Diagnose drift](references/drift.md). Edit **ONLY** diff-scoped docs (including mandatory localized/i18n sibling docs when present in that package). **NEVER** edit nested architecture docs or packages outside the diff.
 
 ## 3. `AGENTS.md` 3-Slot Index Contract (`<=100` Lines / `<=950` Words)
 
