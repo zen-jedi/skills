@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
+
+from .shell_tokens import Word
 
 OUTPUT_ACTIONS = ("-fprint", "-fprint0", "-fprintf", "-fls")
 EXEC_ACTIONS = ("-exec", "-execdir", "-ok", "-okdir")
@@ -25,6 +28,31 @@ _ZERO_ARG = frozenset({
     "-a", "-and",
 })
 _NEWER_XY_RE = re.compile(r"^-newer[aBcm][aBcmt]$")
+
+
+def delete_filter(args: list[str]) -> Callable[[str], bool] | None:
+    """Narrow only the file count for DIR -[i]name PATTERN -delete.
+
+    No options, glob roots, shell-expanded patterns, classes, escapes or
+    additional predicates. Non-ASCII names retain the full charge because
+    locale-dependent matching need not agree with Python.
+    """
+    if len(args) != 4:
+        return None
+    start, op, pattern, action = args
+    if (op not in ("-name", "-iname") or action != "-delete" or start.startswith("-")
+            or not re.fullmatch(r"[A-Za-z0-9_./+-]+", start)
+            or not re.fullmatch(r"[A-Za-z0-9_.*?+-]{1,255}", pattern)):
+        return None
+    if not isinstance(pattern, Word) or not pattern.token or pattern.token.value != pattern:
+        return None
+    if any(not part.quoted and ("*" in part.value or "?" in part.value) for part in pattern.token.parts):
+        return None
+    pattern = str(pattern)  # Do not retain the source token in the fnmatch cache.
+    if op == "-iname":
+        folded = pattern.lower()
+        return lambda name: not name.isascii() or fnmatchcase(name.lower(), folded)
+    return lambda name: not name.isascii() or fnmatchcase(name, pattern)
 
 
 def arity(tok: str) -> int | None:

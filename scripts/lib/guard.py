@@ -1263,15 +1263,14 @@ def _check_proposed_write(
     allow_external_memory: bool = False,
     policy: dict[str, Any] | None = None,
     content_write: bool = True,
+    count_nontest: bool = True,
     locked_link: Callable[[str], str | None] | None = None,
 ) -> str | None:
     """Validate a prospective write/delete path against the committed policy and active scope.
 
-    With `scope=None` only the policy applies (protected paths and the policy file); everything
-    else keeps the no-scope behavior. `content_write` is True only for operations that rewrite an
-    existing file's content in place; removals and renames pass False so the hard-link refusal
-    below skips them (removing or renaming a name never changes the inode a hard link shares).
-    Returns a denial reason or None.
+    Without a scope only the committed policy applies. Removals and renames pass
+    content_write=False because they leave the shared inode unchanged. A find entry
+    excluded by a name filter passes count_nontest=False but still needs every path check.
     """
     cleaned = raw_target.strip().strip("\"'")
     if (scope is not None or policy is not None) and _hits_lcb_state(root, base_cwd, raw_target, ancestors=False):
@@ -1376,7 +1375,7 @@ def _check_proposed_write(
         f"keep this wave within {effective_cap} non-test files: revert a file you do not need, or record "
         "the rest in QUIRKS.md for a later wave."
     )
-    if not is_test_path(rel) and rel not in counted:
+    if count_nontest and not is_test_path(rel) and rel not in counted:
         if len(counted) + 1 > effective_cap:
             return _with_next(
                 f"Blocked write to '{rel}': would modify {len(counted) + 1} non-test files (cap {effective_cap})",

@@ -1895,6 +1895,8 @@ def _find_start_point_write_denial(
     prospective_nontest: set[str],
     check_write: WriteCheck,
     work_budget: list[int] | None = None,
+    *,
+    selected: Callable[[str], bool] | None = None,
 ) -> str | None:
     """Destructive `find` start points go through the caller's write check, like `rm` operands.
 
@@ -1904,7 +1906,7 @@ def _find_start_point_write_denial(
     points. A start point the guard cannot evaluate exactly (a dynamic value, an oversized expansion)
     is refused under the active scope; a glob start point is checked through its expansions, exactly
     as the write-target loop checks a glob target. A directory start point stands for the files under
-    it (the traversal deletes them, whatever the predicate selects), so each file under it goes
+    it. Even with a known name filter for the non-test cap, each file under it goes
     through `check_write` — the same view `rm -rf <dir>`'s operands get through the protected-path
     directory expansion — never the directory name alone, which `allowed_paths` patterns like `src/**`
     do not match.
@@ -1985,8 +1987,12 @@ def _find_start_point_write_denial(
                     # is checked too; a non-empty one stands for its entries (rm -rf's view)
                     words_to_check = under or [word]
             for target in words_to_check:
+                # Match the directory entry before link resolution. A start
+                # point itself may have been spelled through an alias.
+                charge = selected is None or target == word or selected(Path(target).name)
                 denial = check_write(
-                    root, seg_cwd, scope, target, prospective_nontest, allow_outside_tmp=True, policy=policy
+                    root, seg_cwd, scope, target, prospective_nontest, allow_outside_tmp=True,
+                    policy=policy, count_nontest=charge,
                 )
                 if denial is None and Path(target).is_symlink():
                     # a symlink is deleted at its own path (find unlinks the link, not the target),
@@ -1999,7 +2005,7 @@ def _find_start_point_write_denial(
                 # covered `find src -name '*.pyc' -delete` is not denied by max_nontest_files when
                 # the equivalent literal targets are not; only test files are exempt, as on main.
                 rel_t, _err_t = _resolve_hook_target_rel(root, seg_cwd, target)
-                if rel_t is not None and not is_test_path(rel_t):
+                if charge and rel_t is not None and not is_test_path(rel_t):
                     prospective_nontest.add(rel_t)
                 work_budget[0] -= 1
                 if work_budget[0] < 0:
@@ -2371,6 +2377,34 @@ class _FishSequence:
                     yield value, content
 
 
+def _direct_literals(parsed: shell.Program, seg: shell.Command, depth: int) -> bool:
+    """Require an unwrapped, unexpanded command in the original source."""
+    return (
+        depth == 0 and len(parsed.commands) == 1 and not seg.frames and not seg.redirects
+        and not seg.substitutions and not seg.pipeline and seg.separator in ("", "\n")
+        and "$'" not in parsed.source and '$"' not in parsed.source
+        and all(w.token and not w.token.incomplete and w.token.value == w
+                and all(p.kind in {"literal", "single", "double"} for p in w.token.parts)
+                for w in seg.argv)
+    )
+
+
+def _pipefail_reader(rest: list[str]) -> bool:
+    """Only the three attached forms missing from the ordinary -o reader."""
+    if len(rest) != 4 or rest[0] not in {"-eo", "-euo", "-euxo"} or rest[1:3] != ["pipefail", "-c"]:
+        return False
+    script = rest[-1]
+    if (not isinstance(script, shell.Word) or not script.token
+            or not script.token.quoted or not all(part.quoted for part in script.token.parts)):
+        return False
+    child = shell.program(script)
+    return bool(child.commands) and _command_is_read_only(child) and all(
+        cmd.argv and cmd.argv[0] in _READ_ONLY_CMDS and not cmd.redirects
+        and not cmd.substitutions and not cmd.frames and not any(w.dynamic or w.unresolved for w in cmd.argv)
+        for cmd in child.commands
+    )
+
+
 def _shell_option_denial(
     root: Path,
     cur_cwd: Path,
@@ -2381,15 +2415,17 @@ def _shell_option_denial(
     check_write: WriteCheck,
     _depth: int,
     work_budget: list[int],
+    *,
+    direct: bool = False,
 ) -> str | None:
-    """Deny-only addition for shell invocations whose option spelling main's `_unwrap_command`
+    """Additional checks for shell invocations whose option spelling main's `_unwrap_command`
     cannot read: a short cluster carrying `o`/`O` (an option that takes a value, e.g. `-euo
     pipefail`, `-co pipefail`, `-oc pipefail`, `+o posix`) makes the script position impossible to
     locate exactly, and `-c` before the options makes the FIRST non-option word after all options
     and their values the script (verified against real bash). Runs in addition to main's own
     unwrapping: whatever main found is already checked; this only adds.
 
-    For a cluster with `o`/`O` the line is refused under a policy or an active scope (without
+    Except for exact Bash pipefail readers, refuse clusters with `o`/`O` under policy or scope (without
     either, main's result stands). For `-c` before options the script is recovered and checked with
     main's own `_check_run_command`. Covers `sh/bash/zsh/dash/ksh/mksh/ash/hush` directly and after
     any number of `busybox` levels (a leading option after busybox keeps main's shell path, so
@@ -2436,6 +2472,9 @@ def _shell_option_denial(
     leading = _shell_leading_option_denial(scope, policy, tokens)
     if leading is not None:
         return leading
+    if direct and name == "bash" and _pipefail_reader(rest):
+        return _recurse_script(root, cur_cwd, scope, policy, rest[-1], existing_nontest, check_write,
+                               _depth, work_budget)
     _, checked = _unwrap_command(tokens)
     skip_next = False
     seen_c = False
@@ -3712,8 +3751,13 @@ def _walk_program(
                 return inner_denial
 
         # Retain the more conservative option interpretations from W1b and W14.
+        direct = (
+            enrolled and cmd in {"bash", "find"} and len(tokens) == len(raw_tokens)
+            and tokens[0] in (cmd, f"/bin/{cmd}", f"/usr/bin/{cmd}") and _direct_literals(parsed, seg, _depth)
+        )
         new_denial = _shell_option_denial(
-            root, cur_cwd, scope, policy, tokens, existing_nontest, check_write, _depth, _work_budget
+            root, cur_cwd, scope, policy, tokens, existing_nontest, check_write, _depth, _work_budget,
+            direct=direct,
         )
         if new_denial is not None:
             return new_denial
@@ -3871,7 +3915,8 @@ def _walk_program(
                 return traversal_denial
             if cmd == "find" and _find_is_destructive(rest):
                 find_write_denial = _find_start_point_write_denial(
-                    root, seg_cwd, scope, policy, rest, prospective_nontest, check_write, _work_budget
+                    root, seg_cwd, scope, policy, rest, prospective_nontest, check_write, _work_budget,
+                    selected=find_args.delete_filter(rest) if direct else None,
                 )
                 if find_write_denial is not None:
                     return find_write_denial
