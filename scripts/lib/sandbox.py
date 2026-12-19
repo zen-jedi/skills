@@ -25,6 +25,7 @@ from .git_ops import (
     LcbError,
     git_dirs,
     git_state_dir,
+    is_empty_mount_point,
     json_emit,
     repo_root,
     require_files_ref_storage,
@@ -319,7 +320,18 @@ def require_safe_git_config(directory: str | Path) -> None:
 
 
 # What marks a directory as the root of an lcb-managed repository, seen without running git.
-_LCB_ROOT_MARKERS = (".lcb-policy.json", ".lcb", os.path.join(".git", "lcb"))
+_WORKTREE_MARKERS = (".lcb-policy.json", ".lcb")
+
+
+def _has_record_marker(root: Path) -> bool:
+    """Use the host-side P6.U7 rule without opening the record or invoking Git."""
+    try:
+        record = (root / ".git" / "lcb").lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True  # An unreadable record cannot establish absence.
+    return not is_empty_mount_point(record)
 
 
 def inside_an_lcb_worktree(path: Path) -> bool:
@@ -332,7 +344,7 @@ def inside_an_lcb_worktree(path: Path) -> bool:
     top = next((d for d in (start, *start.parents) if (d / ".git").exists()), None)
     if top is None:
         return False
-    return any(p.exists() for p in (top / ".lcb-policy.json", top / ".lcb", top / ".git" / "lcb"))
+    return any((top / marker).exists() for marker in _WORKTREE_MARKERS) or _has_record_marker(top)
 
 
 def project_not_a_repo(project_dir: str, cwd: Path, host: str = "Claude Code") -> LcbError:
@@ -364,7 +376,7 @@ def lcb_root_above(project_dir: str) -> Path | None:
     except (OSError, RuntimeError):
         return None
     for d in start.parents:
-        if any(os.path.lexists(d / marker) for marker in _LCB_ROOT_MARKERS):
+        if any(os.path.lexists(d / marker) for marker in _WORKTREE_MARKERS) or _has_record_marker(d):
             return d
     return None
 
