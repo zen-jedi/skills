@@ -159,4 +159,4 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 ## Phase 13 pack CI hookup (docs/specs/phase-13-pack-ci-hookup.md)
 
-- [ ] P13.U19 Every `pack` bundle ships the Tier 0 git hooks and the CI workflow (roadmap G, failure item 1)
+- [x] P13.U19 Every `pack` bundle ships the Tier 0 git hooks and the CI workflow (roadmap G, failure item 1)
