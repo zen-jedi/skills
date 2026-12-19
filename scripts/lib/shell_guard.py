@@ -1173,6 +1173,20 @@ def _xargs_command_word_index(args: list[str]) -> int:
     return idx
 
 
+def _xargs_reader_prefix(args: list[str], index: int) -> bool:
+    """Only direct readers with self-contained options. No wrapper or command substitution."""
+    if index == len(args) or args[index] not in {"cat", "echo", "printf", "wc"}:
+        return False
+    for i, word in enumerate(args[:index + 1]):
+        if isinstance(word, shell.Word) and (word.dynamic or word.unresolved):
+            return False
+        if i == index or (i == index - 1 and word == "--"):
+            continue
+        if word not in {"-0", "-r", "-I{}"} and not re.fullmatch(r"-n[1-9][0-9]*", word):
+            return False
+    return True
+
+
 def _xargs_deep_command(args: list[str]) -> tuple[str | None, str | None]:
     """(command name, inline script) `xargs`/`parallel` runs when that command is itself a wrapper
     (`env`, `sudo`, `<shell> -c`, `busybox <applet>`), by unwrapping it with `_unwrap_command`.
@@ -1273,7 +1287,8 @@ def _command_is_read_only(cmd_line: str | shell.Program | shell.Command) -> bool
     return True
 
 
-_ARCHIVE_EXTRACTORS = frozenset({"tar", "bsdtar", "gtar", "unzip", "cpio", "7z", "7za"})
+_TAR_COMMANDS = frozenset({"tar", "bsdtar", "gtar"})
+_ARCHIVE_EXTRACTORS = _TAR_COMMANDS | {"unzip", "cpio", "7z", "7za"}
 _COPY_CMDS = frozenset({"cp", "rsync", "install"})
 _DYNAMIC_PATH_CHARS = ("$", "`", "~")
 
@@ -1288,7 +1303,7 @@ def _archive_lists_only(cmd: str, args: list[shell.Word]) -> bool:
     if not args or any(arg.unresolved or _unknown_operand(arg) for arg in args):
         return False
     first, *later = args
-    if cmd in ("tar", "bsdtar", "gtar"):
+    if cmd in _TAR_COMMANDS:
         listing = first == "--list" or ("t" in first and re.fullmatch(r"-?[tvfzjJ]+", first))
         return bool(listing) and all(
             not arg.startswith("-") or arg in _TAR_LIST_OPTIONS or arg.startswith("--file=")
@@ -1305,7 +1320,7 @@ def _archive_lists_only(cmd: str, args: list[shell.Word]) -> bool:
 
 def _archive_destination(cmd: str, rest: list[str]) -> str | None:
     """Directory an archive command extracts into ("." when not given), or None when it does not extract."""
-    if cmd in ("tar", "bsdtar", "gtar"):
+    if cmd in _TAR_COMMANDS:
         first = rest[0] if rest else ""
         extracting = any(a in ("--extract", "--get") or (a.startswith("-") and not a.startswith("--") and "x" in a)
                          for a in rest) or (bool(first) and not first.startswith("-") and "x" in first)  # fmt: skip
@@ -1412,7 +1427,7 @@ def _archive_absolute_member_denial(cmd: str, rest: list[str]) -> str | None:
     matching pair. Only extraction is denied; creating an archive with these options writes nothing
     the extraction directory bounds. Scope-only, like the rest of the archive state lane.
     """
-    if cmd in ("tar", "bsdtar", "gtar"):
+    if cmd in _TAR_COMMANDS:
         first = rest[0] if rest else ""
         if not _tar_extracts(rest):
             return None
@@ -1503,7 +1518,13 @@ def _git_config_include_denial(verb: str | None, operands: list[str]) -> str | N
 def _git_config_abbrev_denial(sub_args: list[str]) -> str | None:
     """`git config --rename-sec…`/`--copy-sec…` (unambiguous abbreviations): the arg parser, which
     is main's and untouched, drops unknown long options, so the verb never reaches the include
-    check. This additive pass reads the raw words for those abbreviations."""
+    check. Read the raw words, excluding the value pattern of a simple legacy query."""
+    # These legacy reads take a value pattern after the key. Only recognize the
+    # simple form: elsewhere even a standalone -- can be a preceding option's value.
+    if sub_args and sub_args[0] in ("--get", "--get-all", "--get-regexp"):
+        operands = sub_args[2:] if sub_args[1:2] == ["--"] else sub_args[1:]
+        if len(operands) == 2 and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9-]*\.[a-zA-Z][a-zA-Z0-9-]*", operands[0]):
+            return None
     for arg in sub_args:
         if arg.startswith("--") and arg != "--":
             head = re.split(r"[=,]", arg, maxsplit=1)[0]
@@ -1644,10 +1665,11 @@ def _lcb_state_segment_denial(
     if cmd in ("xargs", "parallel"):
         # An option the deep check does not know could hide the command that runs on the stdin
         # paths (GNU long abbreviations, `-j`, `--max-procs`): refuse it under the active scope.
+        index = _xargs_command_word_index(rest)
         if any(
             a.startswith("-") and a not in _XARGS_VALUE_OPTS and a != "--"
-            for a in rest[: _xargs_command_word_index(rest)]
-        ):
+            for a in rest[:index]
+        ) and not (cmd == "xargs" and _xargs_reader_prefix(rest, index)):
             return _with_next(
                 f"Blocked `{cmd}` with an option the guard does not know while an LCB scope is active: it "
                 "cannot see the command that runs on the paths from stdin",
@@ -2630,7 +2652,7 @@ def _wrapper_chdir_denial(
         # precede the executable in the returned tail. Never inspect its arguments as env.
         tail = tokens[1 + read[3]:]
         argv = _strip_env_prefix(tail)
-        if argv and Path(argv[0]).name in ("tar", "gtar", "bsdtar") and _tar_extracts(argv[1:]):
+        if argv and Path(argv[0]).name in _TAR_COMMANDS and _tar_extracts(argv[1:]):
             assignments.extend(tail[:len(tail) - len(argv)])
             denial = _tar_options_env_denial(Path(argv[0]).name, assignments)
             if denial is not None:
@@ -3853,7 +3875,7 @@ def _walk_program(
                 )
                 if find_write_denial is not None:
                     return find_write_denial
-            if cmd in _ARCHIVE_EXTRACTORS:
+            if cmd in _TAR_COMMANDS:
                 tar_env_denial = _tar_options_env_denial(cmd, raw_tokens)
                 if tar_env_denial is None:
                     tar_env_denial = _exported_tar_options_denial(cmd, parsed)
