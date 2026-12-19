@@ -1,6 +1,6 @@
 ---
 name: lcb-harness-ratchet
-description: Use when pruning bloated AGENTS.md/CLAUDE.md and doc budgets, reconciling diff-scoped export/README drift, or adding static gates for recurring bugs. Do NOT use for product features, runtime debugging, PR reviews, or README bootstrapping.
+description: Use when preventing recurring bugs with lint or regression checks, trimming AGENTS.md or CLAUDE.md, or fixing README and export drift in a diff. Do NOT use for README bootstrapping, one-off bug fixes, features or read-only reviews.
 ---
 
 # LCB Harness Ratchet

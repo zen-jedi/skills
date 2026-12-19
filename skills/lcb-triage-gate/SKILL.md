@@ -1,6 +1,6 @@
 ---
 name: lcb-triage-gate
-description: Use when simplifying, renaming, or changing persistence contracts, public APIs, legacy migrations, or cross-package callers needing blast-radius triage and stop-criteria checks. Do NOT use for greenfield builds, race debugging, or typos.
+description: Use when assessing blast radius, safe scope, rollback or sign-off before changing coupled files, public APIs, persistence or cross-package callers. Do NOT use for behavior-preserving refactors, race fixes, greenfield work or typos.
 ---
 
 # LCB Triage Gate

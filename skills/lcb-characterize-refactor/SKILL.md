@@ -1,6 +1,6 @@
 ---
 name: lcb-characterize-refactor
-description: Use when extracting classes or subsystems from large modules or refactoring coupled legacy code in <=10-file waves while preserving exports and runtime bindings. Do NOT use for greenfield features, race bugs, or behavior changes.
+description: Use when extracting, splitting or refactoring legacy code across files while preserving behavior, callers, exports and runtime bindings. Do NOT use for contract changes, scope assessment alone, new features or race fixes.
 ---
 
 # LCB Characterize Before Refactor

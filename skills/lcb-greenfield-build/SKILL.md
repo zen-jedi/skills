@@ -1,6 +1,6 @@
 ---
 name: lcb-greenfield-build
-description: Use when building a new project or module 0->1->N from an approved spec or an empty directory in <=10-file waves with strict types and database invariants. Do NOT use for legacy rewrites, race-condition fixes, or doc ratchets.
+description: Use when implementing a new project or module from an approved specification, including initialization, build waves and release acceptance. Do NOT use for vague briefs, standalone helpers, legacy rewrites or bug fixes.
 ---
 
 # LCB Greenfield Build
