@@ -84,7 +84,25 @@ evidence. Old reports remain readable as historical data. The verifier compares 
 attempts, bound reads and aggregate scores against the selected corpus, source hashes and
 settings. Local digests do not prove who generated a receipt or that runs were independent.
 
+### Diagnostic reference evidence
+
+The run profile pins each packaged Markdown reference by repository-relative path,
+SHA-256 and byte length. Only a completed read returning the entire matching text
+earns a `reference_reads` entry. The native runner binds source and installed paths
+before dispatch and accepts direct file reads or a single plain `cat`. Partial or
+decorated output, errors and planner mentions earn no credit. Pi replay rejects a
+successful reference receipt with an unknown path or mismatched hash.
+
+Discovery reports sum `reference_usage.reads`, `unique_files` and `bytes` across
+attempts, including quota retries. Repeated reads cost bytes each time. These
+counts are a lower bound on observed full reads. Total tokens and time apply to
+the whole session. A reference read cannot trigger a skill or qualify a run.
+Use the original checkout for historical measurements without this evidence.
+
 ### Offline replay of the Pi routing baseline
+
+Use the pre-reference report checkout `65d6c0630c8a8384c1e830426b1107e1d1adc9f6`
+for both commands below. Keep current skills and their scorer together for new runs.
 
 Recompute both [December 19 corpora](results/pi_discovery_20261219/manifest.json) from the repository
 root with the development dependencies installed. The command makes no network or model calls.

@@ -44,13 +44,14 @@ def profile(revision):
         "timeout_seconds": 105, "max_requests": 8, "max_tokens_per_request": 1200, "thinking": "off", "temperature": 0,
         "corpus_sha256": {f: digest((HERE / f).read_bytes())
                           for f in ("tasks.json", "test_scenarios.yaml", "run_eval.py")},
+        "references": runner.reference_manifest(ROOT),
         "skills": {name: digest(data) for name, data in runner._skill_bytes(ROOT).items()},
     }
 
 
 def score(plan, rows):
     """Recompute every outcome from receipts and the locally pinned prompts and skill bytes."""
-    if not re.fullmatch("[0-9a-f]{40}", plan["rev"]) or plan != profile(plan["rev"]):
+    if not re.fullmatch("[0-9a-f]{40}", plan["rev"]) or runner.evidence_digest(plan) != runner.evidence_digest(profile(plan["rev"])):
         raise ValueError("profile or source drift")
     cases = corpus()
     if sorted(row["id"] for row in rows) != sorted(cases):
@@ -78,19 +79,30 @@ def score(plan, rows):
                 or not isinstance(row["stop"], str) or not isinstance(row["reads"], list)):
             raise ValueError(f"{key}: malformed session")
         hits = set()
+        references = []
         for read in row["reads"]:
             if (type(read.get("ok")) is not bool or not isinstance(read["path"], str)
                     or not re.fullmatch("[0-9a-f]{64}", read["sha256"])):
                 raise ValueError(f"{key}: malformed read receipt")
+            if not read["ok"]:
+                continue
             name = allowed.get(read["path"])
-            if name and read["ok"] is True:
+            if name:
                 if read["sha256"] != plan["skills"][name]:
                     raise ValueError(f"{key}: skill bytes do not match")
                 hits.add(name)
+            elif "references" in Path(read["path"]).parts:
+                rel = read["path"].removeprefix("/")
+                meta = plan["references"].get(rel)
+                if not meta or read["path"] != "/" + rel or read["sha256"] != meta["sha256"]:
+                    raise ValueError(f"{key}: reference path or bytes do not match")
+                references.append({"path": rel, **meta})
         valid = row["exit"] == 0 and row["ended"] is True and row["stop"] == "stop"
         model_ok = row["models"] == row["pi_models"] == [plan["model"]]
         groups[source].append({
             "id": key, "expected_skill": expected, "triggered_skills": sorted(hits),
+            "reference_reads": references, "total_tokens": row["tokens"], "wall_seconds": wall,
+            "request_count": len(row["requests"]),
             "valid": valid, "correct": valid and hits == ({expected} if expected else set()),
             "actual_model": row["models"][0] if len(row["models"]) == 1 else None,
             "model_verified": model_ok, "fallback_used": False,

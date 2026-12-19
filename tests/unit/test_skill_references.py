@@ -29,3 +29,11 @@ def test_installed_diagnostics(run_lcb, tmp_path, target):
             data = card.read_bytes()
             assert data.strip() and data == (REPO_ROOT / rel).read_bytes()
             assert hashes[rel] == hashlib.sha256(data).hexdigest()
+
+
+def test_proof_diagnostics_cover_the_receipt_schema():
+    schema = json.loads((REPO_ROOT / "schemas/prove_receipt.schema.json").read_bytes())
+    reasons = set(schema["properties"]["reason"]["enum"]) - {None}
+    guide = REPO_ROOT / "skills/lcb-characterize-refactor/references/prove-test.md"
+    identifiers = set(re.findall(r"`([a-z_]+)`", guide.read_text(encoding="utf-8")))
+    assert reasons and reasons <= identifiers
