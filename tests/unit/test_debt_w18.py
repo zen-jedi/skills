@@ -27,7 +27,6 @@ import json
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 from conftest import LCB_ENTRYPOINT, init_git_repo
@@ -275,23 +274,61 @@ def test_policy_allow_scope_deny_is_kept(tmp_path: Path) -> None:
     assert decision == "deny", (command, reason)
 
 
-def test_large_script_is_checked_quickly(tmp_path: Path) -> None:
-    """A `-c` script with 12000 trailing words on ONE segment finishes under 3 s. The w18 code
-    is reached: the same line with a protected word denies with the positional-argument reason
-    (checked first, small), proving the trailing-word path runs; the timed run then uses the
-    review's spec (`src/a.py` repeated)."""
+def test_large_script_is_checked_quickly(tmp_path: Path, monkeypatch) -> None:
+    """Keep the end-to-end decisions and bound the repeated work independently of machine load."""
+    from lib import guard, positional_params, shell_guard, shell_tokens
+
     repo = _repo(tmp_path / "perf")
-    probe = "bash -c 'rm \"$1\"' x migrations/001.sql"
-    decision, reason = _bash(repo, probe, scoped=False)
+    prefix = "bash -c 'rm \"$1\"' x "
+    decision, reason = _bash(repo, prefix + "migrations/001.sql", scoped=False)
     assert decision == "deny", reason
     assert "positional argument" in reason, reason
-    command = "bash -c 'rm \"$1\"' x " + "src/a.py " * 12000
+    command = prefix + "src/a.py " * 12000
     assert len(command) > 100_000
-    start = time.monotonic()
     decision, reason = _bash(repo, command, scoped=False)
-    elapsed = time.monotonic() - start
     assert decision == "allow", reason
-    assert elapsed < 3.0, f"took {elapsed:.2f}s"
+
+    decision, reason = _bash(repo, command + "migrations/001.sql", scoped=False)
+    assert decision == "deny" and "positional argument" in reason and "migrations/001.sql" in reason, reason
+
+    # A fast but incomplete implementation could just discard the tail. Exercise the real lexer,
+    # pattern projection and write checks, counting work on the same input plus a final new path.
+    policy = json.loads((repo / ".lcb-policy.json").read_text())
+    parsed_chars = 0
+    projected = 0
+    checked: list[str] = []
+    tokenize = shell_tokens.tokenize
+    pattern = shell_guard._write_pattern
+    check_word = positional_params._check_word
+
+    def count_parse(source):
+        nonlocal parsed_chars
+        parsed_chars += len(source)
+        return tokenize(source)
+
+    def count_projection(word):
+        nonlocal projected
+        projected += 1
+        return pattern(word)
+
+    def count_check(root, cwd, scope, policy, word, *args, **kwargs):
+        checked.append(str(word))
+        return check_word(root, cwd, scope, policy, word, *args, **kwargs)
+
+    monkeypatch.setattr(shell_tokens, "tokenize", count_parse)
+    monkeypatch.setattr(shell_guard, "_write_pattern", count_projection)
+    monkeypatch.setattr(positional_params, "_check_word", count_check)
+    for n in (6000, 12000):
+        line = prefix + "src/a.py " * n + "migrations/001.sql"
+        parsed_chars = projected = 0
+        checked.clear()
+        denial = shell_guard._check_run_command(
+            repo, repo, None, line, set(), policy, check_write=guard._check_proposed_write,
+        )
+        assert denial and "positional argument" in denial and "migrations/001.sql" in denial
+        assert len(line) <= parsed_chars <= 2 * len(line)
+        assert n <= projected <= 2 * (n + 2)
+        assert sorted(checked) == ["migrations/001.sql", "src/a.py", "x"]
 
 
 # A descriptor duplication/close or a /dev/null redirect writes no file, so it does not make a
