@@ -331,10 +331,11 @@ jobs:
                   tests/unit/test_debt_w18.py::test_large_script_is_checked_quickly)
           common=(-q -p no:cacheprovider -p scripts.ci.pytest_results)
           HOME="$evidence/serial" python -m pytest "${common[@]}" -n 0 \
-            --lcb-results "$evidence/serial.json" "${sample[@]}"
+            --lcb-results "$evidence/serial.json" --junitxml "$evidence/serial.xml" "${sample[@]}"
           HOME="$evidence/parallel" python -m pytest "${common[@]}" -n 2 --dist load --max-worker-restart=0 \
-            --lcb-results "$evidence/parallel.json" "${sample[@]}"
+            --lcb-results "$evidence/parallel.json" --junitxml "$evidence/parallel.xml" "${sample[@]}"
           python -I scripts/ci/compare_pytest_results.py "$evidence/serial.json" "$evidence/parallel.json"
+          python -I tests/scenarios/compare_execution.py "$evidence"
 
       - name: Test
         id: tests

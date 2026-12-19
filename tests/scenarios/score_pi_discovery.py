@@ -11,6 +11,7 @@ import re
 import sys
 from pathlib import Path
 
+import reference_checks
 import run_eval as runner
 import yaml
 
@@ -108,13 +109,15 @@ def score(plan, rows):
             "model_verified": model_ok, "fallback_used": False,
         })
     provenance = {**plan, "repo_sha": plan["rev"], "arm": "full", "model_class": "local"}
-    return {
+    scores = {
         source: runner.discovery_summary(
             sorted(group, key=lambda r: r["id"]), skills, [k for k in cases if cases[k][0] == source],
             provenance, plan["model"], valid_design=True,
         )
         for source, group in groups.items()
     }
+    reference_checks.compare_routing(cases, plan, rows, scores)
+    return scores
 
 
 def main() -> int:
