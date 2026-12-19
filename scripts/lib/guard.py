@@ -1263,6 +1263,7 @@ def _check_proposed_write(
     allow_external_memory: bool = False,
     policy: dict[str, Any] | None = None,
     content_write: bool = True,
+    count_nontest: bool = True,
     locked_link: Callable[[str], str | None] | None = None,
 ) -> str | None:
     """Validate a prospective write/delete path against the committed policy and active scope.
@@ -1376,7 +1377,8 @@ def _check_proposed_write(
         f"keep this wave within {effective_cap} non-test files: revert a file you do not need, or record "
         "the rest in QUIRKS.md for a later wave."
     )
-    if not is_test_path(rel) and rel not in counted:
+    # A find entry excluded by a literal name filter still needs all path checks above.
+    if count_nontest and not is_test_path(rel) and rel not in counted:
         if len(counted) + 1 > effective_cap:
             return _with_next(
                 f"Blocked write to '{rel}': would modify {len(counted) + 1} non-test files (cap {effective_cap})",
