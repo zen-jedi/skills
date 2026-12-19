@@ -637,9 +637,13 @@ def _published(root, args, output, contract):
 
 
 def published_report(root, ref, names, read, contract, reviewer):
-    """`_published`'s decision on what was read: `names` are the output directory's entries, `read(name)` returns
-    the bytes of one of its result files, `reviewer` is the reviewer adapter's bytes. `run resume` calls this too,
-    with its own pinned reads (P8.U2)."""
+    """Return only the report to an ordinary review check retry."""
+    saved = published_review(root, ref, names, read, contract, reviewer)
+    return saved[0] if saved is not None else None
+
+
+def published_review(root, ref, names, read, contract, reviewer):
+    """Read the report and reviewer record together so host replay can compare the same pinned bytes."""
     try:
         if sorted(names) != _RESULT_FILES:
             return None
@@ -656,7 +660,7 @@ def published_report(root, ref, names, read, contract, reviewer):
         return None
     if not _equal(saved_contract, contract) or saved_reviewer.get("adapter_sha256") != digest:
         return None
-    return report
+    return report, saved_reviewer
 
 
 def output_location(args, root, cwd):
