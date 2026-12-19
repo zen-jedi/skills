@@ -14,7 +14,7 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
 ## Procedure
 
 1. **Map:** Run `lcb.py --repo . review start --ref <sha>` for areas and edges, and `lcb.py --repo . ground --assumptions` to list the mocks, monkeypatches, skips, and xfails that hide behavior from the Python tests.
-2. **Replay:** For Python code, replay documented behavior with `lcb.py --repo . review discover --ref <sha>`. When the owner supplies a review contract and reviewer adapter, adjudicate hypotheses on the pinned snapshot with `lcb.py --repo . review check --ref <sha> --contract <file> --reviewer <file> --output <dir_outside_checkout>`. Only replayed findings count as verified; model-only claims go under `unverified_extra` and never decide the verdict.
+2. **Replay:** For Python code, replay documented behavior with `lcb.py --repo . review discover --ref <sha>`. When the owner supplies a review contract and reviewer adapter, adjudicate hypotheses on the pinned snapshot with `lcb.py --repo . review check --ref <sha> --contract <file> --reviewer <file> --output <dir_outside_checkout>`. Only replayed findings count as verified; model-only claims go under `unverified_extra` and never decide the verdict. [Classify incomplete evidence](references/evidence.md).
 3. **Ground Citations:** Run `lcb.py --repo . ground --citations <path:line...>` and drop every claim that does not resolve.
 4. **Bound the Rounds:** At most 2 review rounds. Anything still open becomes an explicit gap, not a third round.
 
