@@ -379,10 +379,45 @@ def _walk_dir_files(root: Path, dir_rel: str) -> list[str]:
     return results
 
 
+def _literal_target(root: Path, raw: str) -> tuple[str, bool]:
+    """Resolve the entire file path, including a final link and any uncreated suffix."""
+    def invalid(why: str, status: int = EXIT_CLI_ERROR) -> LcbError:
+        return LcbError(f"Invalid literal target {raw!r}: {why}", status,
+                        code="invalid_target", details={"target": raw})
+
+    def check(spelling: str) -> None:
+        if _is_lcb_path(spelling):
+            raise invalid("internal .lcb path", EXIT_POLICY_FAIL)
+        if (spelling != spelling.strip() or any(c in spelling for c in "*?\\")
+                or _glob_syntax_problem(spelling)):
+            raise invalid("use a single file path without wildcards or malformed classes")
+
+    if Path(raw).is_absolute():
+        raise LcbError(f"Literal target must be repository relative: {raw!r}", EXIT_POLICY_FAIL,
+                       code="path_escapes_repo", details={"target": raw})
+    if raw.split("/")[-1] in ("", ".", ".."):
+        raise invalid("expected a file basename")
+    check(raw)
+    try:
+        resolved = realpath_in_repo(root, raw)
+        rel = resolved.relative_to(root).as_posix()
+        check(rel)
+        try:
+            info = resolved.lstat()
+        except FileNotFoundError:
+            return rel, True
+    except (OSError, RuntimeError) as exc:
+        raise invalid("cannot resolve file path") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise invalid("expected a regular file")
+    return rel, False
+
+
 def _resolve_targets(
     root: Path,
     raw_targets: list[str],
     repo_files: list[str],
+    *, literal_targets: list[str] | None = None,
 ) -> tuple[list[str], list[str], list[str], set[str], set[str]]:
     """Resolve CLI targets into (expanded_files, default_allowed_globs, warnings, planned_targets,
     literal_file_paths)."""
@@ -477,6 +512,20 @@ def _resolve_targets(
                 details={"target": raw},
             )
 
+    if literal_targets:
+        from .scope_rules import allowed_by_scope
+
+        ordinary = {"allowed_paths": allowed_globs.copy(), "literal_paths": sorted(literal_files)}
+        for raw in literal_targets:
+            rel, planned = _literal_target(root, raw)
+            if allowed_by_scope(rel, ordinary):
+                raise LcbError(f"Literal target {raw!r} overlaps --targets", EXIT_CLI_ERROR,
+                               code="invalid_target", details={"target": raw})
+            _add_file(rel)
+            _add_glob(rel)
+            literal_files.add(rel)
+            if planned:
+                planned_targets.add(rel)
     return expanded, allowed_globs, warnings, planned_targets, literal_files
 
 
@@ -1897,11 +1946,9 @@ def _widening_patterns(
     (the only patterns whose match is closed under appending `/...`). Otherwise `src/*` would admit
     a planned target `src/newdir` and with it `src/newdir/**`.
 
-    P13.U9: a new entry equal to a current entry is covered only when the two scopes read it the
-    same way — an entry the active scope lists in `literal_paths` is covered only if the new scope
-    lists it too, so re-requesting a literal entry as a glob (for example through
-    `--allowed-paths`) is widening. An entry the new scope lists in `literal_paths` is a glob-free
-    file name for the coverage rule above.
+    Reusing a P13.U9 literal entry as a glob (including via `--allowed-paths`) is widening.
+    A P13.U15 file name without glob characters has identical matching semantics in both
+    representations. A new literal entry counts as a file name for the coverage rule above.
     """
     from .scope_rules import allowed_by_scope  # local import: scope_rules reads triage's helpers
 
@@ -1914,7 +1961,7 @@ def _widening_patterns(
     for raw in new:
         pat = _normalize_rel(raw)
         if pat in cur:
-            if pat not in cur_literal or pat in new_literal_set:
+            if pat not in cur_literal or pat in new_literal_set or not any(c in pat for c in _GLOB_CHARS):
                 continue
             widening.append(pat)
             continue
@@ -2008,6 +2055,13 @@ def _require_current_request(
 
 
 def _handle_triage(args: argparse.Namespace) -> int:
+    if not args.targets and not args.literal_targets:
+        raise LcbError("Specify --targets or --literal-targets", EXIT_CLI_ERROR, code="invalid_target")
+    if args.literal_targets and args.allowed_paths is not None:
+        raise LcbError("--literal-targets cannot be combined with --allowed-paths",
+                       EXIT_CLI_ERROR, code="invalid_target")
+    if set(args.targets or ()).intersection(args.literal_targets or ()):
+        raise LcbError("Same path in --targets and --literal-targets", EXIT_CLI_ERROR, code="invalid_target")
     root = repo_root(args.repo)
     if args.since_commits < 1:
         raise LcbError("--since-commits must be >= 1", EXIT_CLI_ERROR, code="invalid_argument")
@@ -2036,7 +2090,7 @@ def _handle_triage(args: argparse.Namespace) -> int:
         root, resolved_base, current_head=current_head
     )
     target_files, auto_allowed_globs, warnings, planned_targets, literal_file_paths = _resolve_targets(
-        root, list(args.targets), repo_files
+        root, args.targets or [], repo_files, literal_targets=args.literal_targets
     )
 
     from .approval import approval_request, verify_approval  # local import: approval imports this module
@@ -2349,7 +2403,9 @@ def register_subparsers(subparsers: Any) -> None:
         "triage",
         help="Assess git churn, temporal coupling, package boundaries, stop-criteria, and write .lcb/scope.json",
     )
-    parser.add_argument("--targets", nargs="+", required=True, help="Target file or directory paths")
+    parser.add_argument("--targets", nargs="+", help="Target file or directory paths")
+    parser.add_argument("--literal-targets", nargs="+", action="extend",
+                        help="Individual existing or planned file paths, treating brackets literally")
     parser.add_argument("--base-ref", default="HEAD", help="Git base ref (default: HEAD)")
     parser.add_argument("--since-commits", type=int, default=500, help="Commit window for churn/coupling")
     parser.add_argument("--coupling-min-cochanges", type=int, default=3, help="Minimum co-change count")

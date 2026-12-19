@@ -163,7 +163,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 ## Phase 13 literal targets (docs/specs/phase-13-literal-targets.md)
 
-- [ ] P13.U15 Declare literal file targets without changing existing glob semantics
+- [x] P13.U15 Declare literal file targets without changing existing glob semantics
 
 ## Phase 13 assisted metrics (docs/specs/phase-13-assisted-metrics.md)
 
