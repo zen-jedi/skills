@@ -105,7 +105,7 @@ extension interfaces only ([docs/F3-INTEGRATION.md](docs/F3-INTEGRATION.md)):
 | `schemas/` | JSON Schema drafts (`17` files) | Verified | Covers `adjudication`, `alignment_review`, `conformance_record`, `goldfish_bundle`, `ground_result`, `guard_result`, `pack_manifest`, `policy`, `project_spec`, `project_spec-v2.1`, `prove_receipt`, `release_receipt`, `review_finding`, `run`, `scope`, `triage_result`, `verify_receipt` |
 | `adapters/git-hooks/` | POSIX `sh` (`pre-commit`, `pre-push`) | Verified | Delegates to `scripts/lcb.py guard --mode pre-commit\|pre-push`; tested with real `git commit` / `git push` hooks |
 | `adapters/github-actions/` | GitHub Actions workflow (`lcb-guard.yml`) | Static / CI Stub | Runs `guard --mode ci --base-ref <base> --run-verify` with `scripts/` taken from the base commit, then `ground --diff ... --check-links`. Authoritative only when the workflow itself cannot be changed by the pull request (see note 7) |
-| Reproducible `bare.zip` | `lcb.py pack --target bare --format zip` | Verified | `108` files including `pack_manifest.json`, byte-reproducible (`mtime=0`, `1980-01-01` zip timestamps); archive SHA-256 recorded in [`docs/EVAL_REPORT.md`](docs/EVAL_REPORT.md) |
+| Reproducible `bare.zip` | `lcb.py pack --target bare --format zip --output PATH` | Verified | Read `files_count` (including `pack_manifest.json`) and `archive_sha256` from the command’s JSON output. The manifest lists each payload file with its mode and SHA-256. Two builds from the same checkout and toolchain must match byte for byte. |
 
 ### Seven-skill inventory on 2026-12-19
 
