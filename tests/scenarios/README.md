@@ -94,6 +94,15 @@ python3 tests/scenarios/score_pi_discovery.py tests/scenarios/results/pi_discove
   --revision 7315ed46962c00be48ac9501b90aee0f9b1b2875
 ```
 
+Replay the [independent repeat](results/pi_discovery_0b1e4ab/manifest.json) with the same
+profile and a new source revision. It also exits 1. The JSON session that reached the
+request cap was `d07` in this run and `d03` in the earlier one.
+
+```sh
+python3 tests/scenarios/score_pi_discovery.py tests/scenarios/results/pi_discovery_0b1e4ab \
+  --revision 0b1e4ab4f1a9bdf894771587026a332cf3eaee34
+```
+
 Keep the replay tool and receipts from this report together. The revision pins the measured
 inputs and shared scoring logic. Replay compares the local bytes of both corpora, all seven
 skill files and `run_eval.py` to the recorded hashes. A future change to these inputs requires

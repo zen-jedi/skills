@@ -107,6 +107,25 @@ extension interfaces only ([docs/F3-INTEGRATION.md](docs/F3-INTEGRATION.md)):
 | `adapters/github-actions/` | GitHub Actions workflow (`lcb-guard.yml`) | Static / CI Stub | Runs `guard --mode ci --base-ref <base> --run-verify` with `scripts/` taken from the base commit, then `ground --diff ... --check-links`. Authoritative only when the workflow itself cannot be changed by the pull request (see note 7) |
 | Reproducible `bare.zip` | `lcb.py pack --target bare --format zip` | Verified | `108` files including `pack_manifest.json`, byte-reproducible (`mtime=0`, `1980-01-01` zip timestamps); archive SHA-256 recorded in [`docs/EVAL_REPORT.md`](docs/EVAL_REPORT.md) |
 
+### Seven-skill inventory on 2026-12-19
+
+At `0b1e4ab`, each client below listed all seven canonical `lcb-*` names.
+For each target, run `python3 scripts/lcb.py pack --target TARGET --format dir --output DIR`
+in a clean checkout. Add `--allow-unverified` for OpenCode, Gemini and ZCode.
+All seven packed `SKILL.md` files matched the source bytes in each bundle. Each
+client ran offline in its own Linux namespace with a fresh home and Git project.
+
+| Client | Route checked with the packed directory | Evidence |
+|---|---|---|
+| Antigravity 1.6.0 | `agy plugin validate DIR --strict --json`, `agy plugin install DIR`, `agy plugin list --json` | One informational logo note. Seven installed files matched the bundle byte for byte. The installer also registered one hook bundle. |
+| OpenCode 2.6.4 | Copy the bundle contents into the project, run `opencode serve` on loopback and query `GET /api/skill?directory=PROJECT` | The server loaded `adapters/opencode/server.mjs`. All seven paths and Markdown bodies matched after removing front matter and trimming whitespace. The first successful response was empty. Poll with a deadline for the expected set. |
+| Gemini CLI 0.47.0 | `gemini extensions validate DIR`, `gemini extensions link DIR --consent`, `gemini skills list --all` | All seven entries were enabled and pointed into the linked bundle. |
+| ZCode 0.18.4 | `zcode plugins validate DIR`, copy the packed `skills/` to the project's `.zcode/skills/`, then run `zcode skills list` | All seven entries had project scope and matched the packed files. Direct `plugins install DIR` treated the path as a marketplace name and failed. |
+
+This checks installation or discovery through the listed route only. Model selection,
+live tool callbacks and Stop payloads require separate checks. The four-skill results
+in the matrix below belong to earlier client versions. Their support ratings still apply.
+
 ## Tier 1 & Tier 2 Host Matrix
 
 | Host / Harness | Version | Tier 1 (Goldfish Spawn) | Tier 2 (Host Hooks / Bundle) | Status | Verified Capabilities & Limits |

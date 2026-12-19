@@ -51,6 +51,12 @@ All `7` canonical skills (`<= 450` words strict; byte budgets and SHA-256 digest
 
 ## Clean-Room Evaluation Summary
 
+**Seven skills, 2026-12-19.** The [host inventory](SUPPORT.md) covers installation
+or discovery on four clients. In the [Pi routing repeat](docs/EVAL_REPORT.md),
+21 of 24 YAML targets matched exactly and 1 of 11 no-skill controls triggered.
+One incomplete JSON session prevents a qualified JSON rate. The four-skill
+benchmark below is historical.
+
 Full 3-Arm x 2-Model benchmark, ablation verdicts, discovery matrix, and canary evidence are documented in [`docs/EVAL_REPORT.md`](docs/EVAL_REPORT.md) with raw logs in [`tests/scenarios/results/`](tests/scenarios/results/) *(v0.1.0 benchmark snapshot captured prior to ZCode 245-char description tightening & anchor-repo de-specification)*:
 
 - **Arm 1 (`baseline`) & Arm 2 (`cli`) (`red_baseline.jsonl`, `48` runs)**: `0/48` passed (`0%` `Pass@1`, `0%` `Pass^3`) across both `strong` (`claude-sonnet-5-5-medium`, `1` `t3/cli` quota fallback to `gemini-4-neon-high`) and `fast` (`gemini-3.8-flash-low`) — agents bypassed CLI sensors (`0/48` skill reads; `fast` burned `3–15` unguided `lcb` calls per `cli` run), skipped pre-refactor characterization commits (`0/12`), or skipped verification gates.
@@ -76,6 +82,14 @@ python3 scripts/lcb.py pack --target opencode --format dir --output /tmp/lcb-oc 
 ```
 
 Global flags `--repo <path>` and `--pretty` work both before and after any subcommand.
+
+**Partial clones.** Prepare the objects needed by the check before running lcb. Its Git reads
+set `GIT_NO_LAZY_FETCH=1`. Use a Git build that honors this setting or use a full clone.
+Upstream [Git 2.44.1](https://github.com/git/git/blob/v2.44.1/promisor-remote.c#L24-L30)
+and [2.43.4](https://github.com/git/git/blob/v2.43.4/promisor-remote.c#L24-L30) include
+the backport. [2.44.0](https://github.com/git/git/blob/v2.44.0/promisor-remote.c#L17-L34)
+lacks it. To check a vendor build locally with the development dependencies installed, run
+`python3 -m pytest -q tests/unit/test_git_partial_clone.py`. The test uses a local file remote.
 
 For a file such as `app/[id]/page.tsx`, use `triage --literal-targets 'app/[id]/page.tsx'`.
 Quote the path so the shell passes the brackets through. The file and its parent may be new.
