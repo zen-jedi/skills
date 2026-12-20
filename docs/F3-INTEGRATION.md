@@ -59,6 +59,52 @@ Trusted root: `input.location.project.canonical` is passed to the guard as
 | Plugin variables | `${CLAUDE_PLUGIN_ROOT}` (and the 0.18.4 alias `${ZCODE_PLUGIN_ROOT}`) in hook `args` | Both forms are expanded by 0.18.4 (`replaceAll` on `t.loaded.rootPath`); the shipped hooks use the `CLAUDE_PLUGIN_ROOT` form that 0.18.0 also accepted |
 | Live session | headless `-p` / desktop | **Unavailable in this pass** (Desktop needs X; headless `-p` needs Desktop's built-in provider config per the host inventory) |
 
+## ZCode CLI callback check on 2026-12-21
+
+At `6637d67` the installed ZCode 0.18.4 CLI invoked both hooks from a
+[local marketplace installation](../adapters/zcode/README.md#local-marketplace-installation).
+The 12 December table above describes the earlier run. This check used real
+CLI processes and a scripted loopback provider. Desktop, a live model and
+release qualification remain untested here. Keep `--allow-unverified`.
+
+### Setup
+
+- Pack the directory with `pack --target zcode --format dir --allow-unverified`.
+  Validate it, install `lcb@local-check` in a fresh home and check `plugins list`
+  and `skills list`. All seven user-scope entries pointed into the installed
+  plugin. Their seven skill files and nine references matched the Git tree.
+  The installed and packed hook files had the same SHA-256,
+  `5fed1d960acd3ebde580c036584cdedaa1c60a4276df6b8b4a7b8dd02603013d`.
+- Run the bundled `resources/glm/zcode.cjs` with Node 24.16.0 inside a
+  private Linux network namespace with only loopback. Make the packaged
+  `resources/config/provider` available at `/config/provider`. Select a
+  [custom provider](https://zcode.z.ai/en/docs/configuration) in the isolated
+  `~/.zcode/v2/provider_config.json` with an explicit default model.
+  A local Chat Completions fixture returned a single Bash call when requested,
+  then final text. For Stop-only cases it returned final text immediately.
+- Start each session with `-p`, `--mode build` and `--json` in a disposable Git
+  repository. Commit a policy protecting `protected/**`. For scoped cases
+  run `triage --targets sample.txt --allowed-paths sample.txt --verification-cmd "python3 -m pytest"`.
+  Read the tool result in the next request and check the actual file contents.
+
+### Observations
+
+All seven sessions exited zero and reached idle, including the denials.
+Checking only process status would have missed both refusals.
+
+| State and action | Observed result |
+|---|---|
+| Policy only, two sessions | Bash read `sample.txt` and returned its contents. A write to `protected/fixture.txt` returned the policy refusal to the provider and left the file unchanged. Each Stop returned `{}`. |
+| Direct scope, three sessions | Two in-scope writes changed `sample.txt` to the expected bytes. The protected write returned the refusal and left the file unchanged. All three sessions received a Stop reminder before finishing. |
+| Direct scope, missing receipt, final text only | Stop returned `block` with `stale_or_missing_verify_receipt`. The CLI made a second request carrying the reason. The repeated Stop had `stop_hook_active=true` and returned `{}`. |
+| Direct scope, current receipt, final text only | After `verify -- python3 -m pytest` passed, the first Stop returned `{}`. The session ended after one provider request. |
+
+A logging launcher forwarded hook input, output and exit status unchanged
+in five sessions. The other two ran directly with the system interpreter.
+Those two reproduced the in-scope write, protected refusal and Stop reminders
+without the launcher. This checks the Bash route only. It does not establish
+coverage for the other tool names in the matcher.
+
 ## Compatibility
 
 - The 1.x plugin (`index.mjs`: `config`, `shell.env`, `tool.execute.before`, `session.idle`)

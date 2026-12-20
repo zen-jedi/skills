@@ -137,11 +137,22 @@ For the ZCode 0.18.4 CLI, mounting the packaged
 `resources/config/provider/zcode-builtin.json` alongside `resources/glm/`
 made the built-in configuration available. In the offline home, a separate
 headless prompt reported that no model was selected and reached the timeout.
-No ZCode hook callback was observed.
+No ZCode hook callback was observed during that inventory check.
 
 This checks installation or discovery through the listed route only. Model selection,
 live tool callbacks and Stop payloads require separate checks. The four-skill results
 in the matrix below belong to earlier client versions. Their support ratings still apply.
+
+### ZCode CLI callbacks on 2026-12-21
+
+At `6637d67`, ZCode 0.18.4 installed the packed plugin from a local
+marketplace. The CLI listed all seven skills from the installed directory.
+With a scripted loopback provider, PreToolUse allowed an in-scope Bash
+write and blocked a protected write. Stop requested another response when
+verification was missing and finished immediately with a current receipt.
+See the [seven-session check](docs/F3-INTEGRATION.md#zcode-cli-callback-check-on-2026-12-21)
+for the controls and limits. Desktop and live-model behavior remain unmeasured.
+The package still requires `--allow-unverified`.
 
 ### Antigravity Stop on 2026-12-20
 
