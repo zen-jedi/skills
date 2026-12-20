@@ -7,6 +7,8 @@ description: Use when extracting, splitting or refactoring legacy code across fi
 
 **Iron Law:** `NO SOURCE EDIT BEFORE CHARACTERIZATION COMMIT + lcb.py scope lock-tests.`
 
+Initial plan only? Outline the gates without inspecting files.
+
 ## CLI Resolution
 
 Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.py`, `./scripts/lcb.py`, `$LCB_ROOT/scripts/lcb.py`, `$LCB_BIN`. Invoke `python3 <lcb_root>/scripts/lcb.py --repo . ...`.
