@@ -7,6 +7,8 @@ description: Use when turning recurring defects or review misses into lint rules
 
 **Iron Law:** `NEVER FIX A RECURRING BUG CLASS WITH PROSE ALONE — ADD A NEGATIVE-TESTED SENSOR + >=5% BUDGET HEADROOM + FULL lcb.py verify && guard.`
 
+Planning only? Defer file inspection.
+
 ## CLI Resolution
 
 Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.py`, `./scripts/lcb.py`, `$LCB_ROOT/scripts/lcb.py`, `$LCB_BIN`. Invoke `python3 <lcb_root>/scripts/lcb.py --repo . ...`.
@@ -19,7 +21,7 @@ Pick the lowest effective rung:
 3. Repo static/architecture gate or negative-tested regression test.
 4. Git or `lcb.py` hook.
 
-Record `Sensor_Rejection_Proof`: the new sensor/test **FAILS** on the unfixed defect and **PASSES** after the fix.
+Record `Sensor_Rejection_Proof`: the sensor/test **FAILS** before the fix and **PASSES** afterward.
 
 ## 2. Diff-Scoped Doc Drift
 
