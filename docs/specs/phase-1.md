@@ -59,7 +59,7 @@ An annotated tag in the checkout whose first message line is `lcb-approve <id>` 
 
 **Closes.** B8.1.
 
-**Contract.** New module `scripts/lib/shell_guard.py` owns the shell-command analysis: at least `_check_run_command`, `_extract_shell_write_targets`, `_brace_expand` and `_unwrap_command`, plus the regexes they use. `guard.py` imports from it, `shell_guard.py` never imports `guard.py`, and `guard.py` drops to 2700 lines or fewer. Behaviour must not change. The acceptance file checks a recorded set of hook decisions and fails if any `deny` became `allow`. That check stays in force for the rest of the project, so later units may tighten a decision but never loosen one.
+**Contract.** New module `scripts/lib/shell_guard.py` owns the shell-command analysis: at least `_check_run_command`, `_extract_shell_write_targets`, `_brace_expand` and `_unwrap_command`, plus the regexes they use. `guard.py` imports from it, `shell_guard.py` never imports `guard.py`, and `guard.py` drops to 2700 lines or fewer. Behaviour must not change. The acceptance file checks a recorded set of hook decisions and fails if any `deny` became `allow`. That recorded check remains in force without exceptions. Outside its corpus, later units may tighten a decision but never loosen one except for the two specific Bash reader cases approved in [P13.U18](phase-13-bash-reader-options.md). All U18 conditions must hold.
 
 **May touch.** `scripts/lib/guard.py`, new `scripts/lib/shell_guard.py`, `scripts/lib/README.md`. No test changes are expected.
 
