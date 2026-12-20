@@ -150,7 +150,9 @@ No Cartesian replay of all source text for all possible directories.
   cannot turn an earlier denial into an allow. In particular, comment text must
   not produce executable tokens even where a prior conservative denial is retained.
   Preserve that decision separately from the grammatical interpretation. Removing
-  an old false block would need its own adjudication outside this unit. Keep historical
+  an old false block requires its own adjudication outside this unit. The owner
+  approved only the two conditional Bash reader exceptions in
+  [P13.U18](phase-13-bash-reader-options.md) on 2026-12-21. Keep historical
   refusal messages and precedence where pinned, including the P12.U5 git option checks.
 - U25 supersedes the byte pins and additive-only construction of the unfrozen U12
   draft. Preserve U12's behavioral cases, including redirects, brace ranges,
@@ -214,7 +216,8 @@ and traces a harmless nested script at the module boundary.
 unit suites unchanged. Include subsequently merged wrapper and pipeline checks.
 Preserve W21's charged-character test and W22's segment bound. Run the same cases
 on the integration base and the candidate with identical policy, scope and files.
-Reject any deny-to-allow change. Investigate any new refusal outside the enumerated
+Reject any deny-to-allow change outside the two approved U18 cases. No decision in
+the frozen U25 corpus may change. Investigate any new refusal outside the enumerated
 effects. Re-measure on the freeze base if it advances. Never use aggregate counts
 to replace the identity of a changed case.
 

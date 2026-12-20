@@ -180,3 +180,7 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 ## Phase 13 Antigravity Stop (docs/specs/phase-13-agy-stop.md)
 
 - [x] P13.U11 Release a confirmed repeated Stop only when the guard did not answer
+
+## Phase 13 Bash reader options (docs/specs/phase-13-bash-reader-options.md)
+
+- [ ] P13.U18 Check one literal read under two exact Bash option sequences
