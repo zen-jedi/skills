@@ -1,6 +1,6 @@
 ---
 name: lcb-triage-gate
-description: Use when planning public field renames, migration removals or schema changes, or assessing scope, blast radius and rollback across coupled files or packages. Do NOT use for behavior-preserving extraction, race fixes, new builds or typos.
+description: Use when asked to rename public fields, remove migrations or change a schema. Start here to assess scope, blast radius and rollback across coupled files or packages. Do NOT use for behavior-preserving extraction, race fixes, new builds or typos.
 ---
 
 # LCB Triage Gate
@@ -13,14 +13,14 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
 
 ## Procedure
 
-1. **Triage first.** Initial plan only? Outline triage without inspection. Reuse valid prior triage only for unchanged targets within an active wave scope. Otherwise run:
+1. **Triage first.** Initial plan only? Outline triage without inspection. Reuse valid triage only for unchanged targets in the active wave. Otherwise run:
    `python3 <lcb_root>/scripts/lcb.py --repo . triage --targets <paths>`
    Defer questions, slow tests and typechecks until `triage` writes `.lcb/scope.json`.
 2. **Enforce Hard Stop-Criteria:**
    - `IF triage exits 4 (stop_for_human)`: **NEVER** pass `--allow-public-api` to bypass a breaking public-API or migration stop, and **NEVER** edit any file. Inspect only the targeted contract, version/SDK parity and policy files. Report the 4-part Triage Verdict plus `approval_request.message` for human signing, and stop. [Interpret stops](references/stops.md).
    - `IF non_hotspot OR (<3 coupled states AND linear dataflow)`: set `Lane: Direct`.
    - `IF git_revert_safe == NO OR oracle_missing`: set `Lane: Stop-for-Human`.
-   - `IF 2-3 coupled non-test files in 1 package` (no hard stop): set `Lane: Plan` (`plan_required: true`, `wave_id: null`; `triage`'s `lane` field wins when rules overlap). List files, edit order and oracle before editing. `plan_required` is advisory (`guard.py` does not enforce it).
+   - `IF 2-3 coupled non-test files in 1 package` (no hard stop): set `Lane: Plan` (`plan_required: true`, `wave_id: null`; `triage`'s `lane` field wins when rules overlap). Write a short edit plan (files, edit order, oracle) in the reply before editing; `plan_required` is advisory and not enforced by `guard.py`.
    - `IF coupled_nontest_files > 3 OR packages >= 2`: set `Lane: Wave` (`<=10` non-test files per wave).
 3. **Emit Structured 4-Part Triage Verdict:**
    - **1. Stop-Criteria & Seam Check:** Cite exact importer/fan-in counts, `door_kind`, persisted format/schema version and cross-language SDK parity, and caller-policy gates.
