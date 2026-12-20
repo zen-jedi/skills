@@ -1,6 +1,6 @@
 ---
 name: lcb-triage-gate
-description: Use when asked to rename public fields, remove migrations or change a schema. Start here to assess scope, blast radius and rollback across coupled files or packages. Do NOT use for behavior-preserving extraction, race fixes, new builds or typos.
+description: Use when asked to rename public fields, remove migrations or change a schema. Start here to scope edits across unfamiliar files or packages and plan checks and rollback. Do NOT use for refactors, race fixes, new builds or typos.
 ---
 
 # LCB Triage Gate
