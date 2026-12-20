@@ -1,6 +1,6 @@
 ---
 name: lcb-state-audit
-description: Use when checking event order across handlers or fixing races, stale state, cancellation or partial teardown across files. Start here to audit lifecycle transitions. Do NOT use for scoping, single-file bugs, refactors or read-only PR reviews.
+description: Use when checking event order across handlers or fixing races, cancellation, stale state or partial teardown across files. Audit lifecycle transitions before reading code. Do NOT use for scoping, single-file bugs, refactors or PR reviews.
 ---
 
 # LCB State Audit
