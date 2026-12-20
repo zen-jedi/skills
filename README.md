@@ -70,11 +70,10 @@ All `7` canonical skills (`<= 450` words strict; byte budgets and SHA-256 digest
 
 ## Clean-Room Evaluation Summary
 
-**Seven skills, 2026-12-19.** The [host inventory](SUPPORT.md) covers installation
-or discovery on four clients. In the [Pi routing repeat](docs/EVAL_REPORT.md),
-21 of 24 YAML targets matched exactly and 1 of 11 no-skill controls triggered.
-One incomplete JSON session prevents a qualified JSON rate. The four-skill
-benchmark below is historical.
+**Seven skills, 2026-12-20.** The [Pi routing check](docs/EVAL_REPORT.md) at
+`44573ab` matched 61/61 original and 22/22 supplemental cases used during tuning.
+The [host inventory](SUPPORT.md) covers installation or discovery on four clients.
+The four-skill benchmark below is historical.
 
 Full 3-Arm x 2-Model benchmark, ablation verdicts, discovery matrix, and canary evidence are documented in [`docs/EVAL_REPORT.md`](docs/EVAL_REPORT.md) with raw logs in [`tests/scenarios/results/`](tests/scenarios/results/) *(v0.1.0 benchmark snapshot captured prior to ZCode 245-char description tightening & anchor-repo de-specification)*:
 

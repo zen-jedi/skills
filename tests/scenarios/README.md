@@ -157,6 +157,15 @@ manifest and requires 83 unique case IDs in one run. Request receipts must be un
 across all three groups. The original 61-case profile still replays without the flag.
 A subset cannot qualify as the extended run.
 
+Replay the [extended run](results/pi_discovery_44573ab/manifest.json) at the
+measured revision using the report checkout. Expect three qualified groups
+(26 JSON, 35 YAML, 22 controls) and exit 0.
+
+```sh
+python3 tests/scenarios/score_pi_discovery.py tests/scenarios/results/pi_discovery_44573ab \
+  --revision 44573ab9646bbd95a5d24b5dda5fb5c2b8f38dc8 --with-controls
+```
+
 ## Independent evidence checks
 
 Run `python -m pytest -q tests/unit/test_reference_checks.py tests/unit/test_evidence_graph.py`

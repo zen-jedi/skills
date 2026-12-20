@@ -186,3 +186,43 @@ of skills read differed on `d01`, `d04`, `gb-neg-1`, `sa-pos-1` and `sp-neg-2`.
 The extra exact YAML match alone cannot establish an improvement. These observations
 measure routing on Pi. They do not repeat the historical Gemini benchmark or measure
 task completion, host callbacks or the effect of changing a skill.
+
+## 10. Seven-skill routing with lifecycle and scope controls, 2026-12-20
+
+At `44573ab`, Pi selected exactly the expected set of skills on 83 of 83 case IDs.
+The same run design at `60dbf5d` matched 79. All 166 sessions finished normally.
+The only differences were `h00`, `u00` and `u02` (state audit) and `h06` (triage).
+Neither arm triggered a skill on any of the 21 no-skill controls.
+
+| Corpus | Positive / no skill | Base exact | Revised exact |
+|---|---:|---:|---:|
+| JSON | 22 / 4 | 26/26 | 26/26 |
+| YAML | 24 / 11 | 35/35 | 35/35 |
+| [Supplemental controls](../tests/scenarios/routing_controls.json) | 16 / 6 | 18/22 | 22/22 |
+
+The base and candidate ran in adjacent, shuffled pairs. Each session used Pi 1.9.1,
+`deepseek-v4.1-flash`, the same plan-only suffix and a fresh read-only sandbox with
+an empty working directory. The model had only `read`. The relay allowed eight
+requests per session with thinking off, temperature zero and a 105-second limit.
+Model requests totaled 176 on the base and 163 on the candidate. Attempts to read
+`/work` fell from 56 to 22. These counts describe this run only.
+
+A separate paired check repeated each of the four targets five times. The base
+matched 0/20, including two incomplete `h06` sessions counted as failures. The
+candidate matched 20/20. It read the target first in 18/20, with earlier
+workspace probes on two `h06` sessions. Both arms matched all 15 neighboring checks.
+These repeats do not contribute to the table.
+
+The prompts informed selection. Screening and verification covered 410 distinct
+candidate skill sets, so this is a regression check on known inputs. It cannot
+estimate accuracy on unseen requests. Even fixed settings varied. For example,
+an earlier draft (`353fe9b`) matched 82/83, then 81/83 with the order reversed.
+It missed `h02` both times and hit the request cap on `hr-pos-1` in the repeat.
+The two base runs matched 77/83 and 79/83. No observations from those runs were
+substituted into the final comparison.
+
+Replay the [candidate manifest](../tests/scenarios/results/pi_discovery_44573ab/manifest.json)
+and [83 observations](../tests/scenarios/results/pi_discovery_44573ab/observations.jsonl)
+with the [offline instructions](../tests/scenarios/README.md). The evidence records
+read paths, hashes and usage, without model replies. This measures routing on Pi.
+The historical Gemini benchmark, task completion and live host callbacks remain separate.
