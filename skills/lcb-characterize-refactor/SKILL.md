@@ -1,13 +1,13 @@
 ---
 name: lcb-characterize-refactor
-description: Use when extracting, splitting or refactoring legacy code across files while preserving behavior, callers, exports and runtime bindings. Do NOT use for contract changes, scope assessment alone, new features or race fixes.
+description: Use when extracting, splitting or refactoring legacy code across files while preserving behavior, callers, exports and runtime bindings. Do NOT use for contract changes, planning scope alone, new features or race fixes.
 ---
 
 # LCB Characterize Before Refactor
 
 **Iron Law:** `NO SOURCE EDIT BEFORE CHARACTERIZATION COMMIT + lcb.py scope lock-tests.`
 
-Initial plan only? Outline the gates without inspecting files.
+Initial plan only? Defer file inspection.
 
 ## CLI Resolution
 
