@@ -4,13 +4,15 @@ Status: **probed** (first-class host, owner decision D4). `pack --target antigra
 
 ## How the hooks find lcb
 
-Antigravity runs each hook command in the workspace, which is usually a foreign repository without its own `scripts/lcb.py`. Both commands (`guard --mode hook-pretool` on `PreToolUse`, `guard --mode hook-stop` on `Stop`) resolve the guard in this order:
+In agy 1.6.0 the hook working directory was the installed plugin directory. The event's `cwd` identified the foreign Git project. Both commands (`guard --mode hook-pretool` on `PreToolUse` and `guard --mode hook-stop` on `Stop`) resolve the guard in this order.
 
-1. `$LCB_ROOT/scripts/lcb.py` when `LCB_ROOT` is set. Set it to the absolute path of the installed bundle directory. A set `LCB_ROOT` that is relative or holds no `scripts/lcb.py` is a misconfiguration and fails closed; the workspace copy is not tried.
-2. `./scripts/lcb.py` in the workspace, for a repository that carries lcb itself. Set `LCB_ROOT` so that a foreign repository cannot substitute its own guard.
-3. Otherwise the hook fails closed without running Python: `PreToolUse` prints `{"decision": "deny", ...}` and `Stop` prints `{"decision": "continue", ...}`, each naming `LCB_ROOT` with a `Next:` step.
+1. When `LCB_ROOT` is set, use `$LCB_ROOT/scripts/lcb.py`. Set it to the absolute path of the installed bundle directory. A relative or missing root prevents trying a different copy.
+2. Otherwise use `./scripts/lcb.py` in the hook working directory. Set `LCB_ROOT` explicitly on hosts where that directory can be the project.
+3. If neither path works or the guard gives no reply, `PreToolUse` denies and the first `Stop` asks the agent to continue. Both include the cause and a `Next:` step naming `LCB_ROOT`.
 
-The guard's output is passed through unchanged. If it prints nothing (`python3` is not on `PATH`, or `lcb.py` fails before it can answer), the hook prints the same fail-closed decision instead of an empty reply.
+A nonempty guard reply always takes precedence. With no reply, a repeated `Stop` returns exactly `{"decision": "allow"}` only when the remaining stdin confirms the top-level JSON boolean `continuationActive` is true. This ends the turn after one warning. If the guard consumed the payload or the fallback cannot confirm the flag, it repeats the warning. A release does not certify the project or enable writes.
+
+The fallback runs without Python. Its `sed -E` program recognizes the host's literal field names. It reserves its own markers, masks escapes and converts complete strings to `K` (the repeat key) or `S` (another string) before removing whitespace. It marks true as `T` and other scalars as `V`, folds nested arrays and objects to `V`, then requires one `K:T` member in the outer object. Escaped field names, duplicate repeat fields, missing tools and unrecognized input keep the warning. Payload text is never executed.
 
 The commands do not use `$PLUGIN_ROOT`, because `agy plugin validate --strict` warns on it.
 

@@ -179,4 +179,4 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 ## Phase 13 Antigravity Stop (docs/specs/phase-13-agy-stop.md)
 
-- [ ] P13.U11 Release a confirmed repeated Stop only when the guard did not answer
+- [x] P13.U11 Release a confirmed repeated Stop only when the guard did not answer
