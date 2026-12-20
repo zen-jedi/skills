@@ -2389,15 +2389,43 @@ def _direct_literals(parsed: shell.Program, seg: shell.Command, depth: int) -> b
     )
 
 
-def _pipefail_reader(rest: list[str]) -> bool:
-    """Only the three attached forms missing from the ordinary -o reader."""
-    if len(rest) != 4 or rest[0] not in {"-eo", "-euo", "-euxo"} or rest[1:3] != ["pipefail", "-c"]:
+def _single_static_command(child: shell.Program) -> bool:
+    """U18 requires one simple command with no active argument expansion."""
+    if len(child.commands) != 1:
         return False
-    script = rest[-1]
+    cmd = child.commands[0]
+    if cmd.pipeline or cmd.separator not in ("", "\n"):
+        return False
+    # The shared reader check matches argv[0] exactly, including the '[' builtin.
+    for word in islice(cmd.argv, 1, None):
+        if not word.token or _unknown_operand(word):
+            return False
+        if any(not part.quoted and any(c in part.value for c in "*?[{") for part in word.token.parts):
+            return False
+    return True
+
+
+def _pipefail_reader(rest: list[str], scope: dict[str, Any] | None) -> bool:
+    """Match complete Bash argv shapes. Only the original three permit lists of reads."""
+    match rest:
+        case ["-eo" | "-euo" | "-euxo", "pipefail", "-c", script]:
+            single = False
+        case ["-eou", "pipefail", "-c", script] | ["-oo", "pipefail", "errexit", "-c", script]:
+            if scope is not None and (scope.get("tampered") or scope.get("lane") not in ("direct", "plan", "wave")):
+                return False
+            single = True
+        case _:
+            return False
     if (not isinstance(script, shell.Word) or not script.token
             or not script.token.quoted or not all(part.quoted for part in script.token.parts)):
         return False
+    # The direct-command check already excluded escapes and expansions. Exactly
+    # two quote delimiters distinguish a single quoted script from joined words.
+    if single and script.token.end - script.token.start != len(script) + 2:
+        return False
     child = shell.program(script)
+    if single and not _single_static_command(child):
+        return False
     return bool(child.commands) and _command_is_read_only(child) and all(
         cmd.argv and cmd.argv[0] in _READ_ONLY_CMDS and not cmd.redirects
         and not cmd.substitutions and not cmd.frames and not any(w.dynamic or w.unresolved for w in cmd.argv)
@@ -2472,7 +2500,7 @@ def _shell_option_denial(
     leading = _shell_leading_option_denial(scope, policy, tokens)
     if leading is not None:
         return leading
-    if direct and name == "bash" and _pipefail_reader(rest):
+    if direct and name == "bash" and _pipefail_reader(rest, scope):
         return _recurse_script(root, cur_cwd, scope, policy, rest[-1], existing_nontest, check_write,
                                _depth, work_budget)
     _, checked = _unwrap_command(tokens)
