@@ -117,7 +117,7 @@ client ran offline in its own Linux namespace with a fresh home and Git project.
 
 | Client | Route checked with the packed directory | Evidence |
 |---|---|---|
-| Antigravity 1.6.0 | `agy plugin validate DIR --strict --json`, `agy plugin install DIR`, `agy plugin list --json` | One informational logo note. Seven installed files matched the bundle byte for byte. The installer also registered one hook bundle. |
+| Antigravity 1.6.0 | `agy plugin validate DIR --strict --json`, `agy plugin install DIR`, `agy plugin list --json` | One informational logo note. Seven installed files matched the bundle byte for byte. The installer also registered one hook bundle. See the [live Stop check](#antigravity-stop-on-2026-12-20) for the callback results. |
 | OpenCode 2.6.4 | Copy the bundle contents into the project, run `opencode serve` on loopback and query `GET /api/skill?directory=PROJECT` | The server loaded `adapters/opencode/server.mjs`. All seven paths and Markdown bodies matched after removing front matter and trimming whitespace. The first successful response was empty. Poll with a deadline for the expected set. |
 | Gemini CLI 0.47.0 | `gemini extensions validate DIR`, `gemini extensions link DIR --consent`, `gemini skills list --all` | All seven entries were enabled and pointed into the linked bundle. |
 | ZCode 0.18.4 | `zcode plugins validate DIR`, copy the packed `skills/` to the project's `.zcode/skills/`, then run `zcode skills list` | All seven entries had project scope and matched the packed files. Direct `plugins install DIR` treated the path as a marketplace name and failed. |
@@ -126,11 +126,57 @@ This checks installation or discovery through the listed route only. Model selec
 live tool callbacks and Stop payloads require separate checks. The four-skill results
 in the matrix below belong to earlier client versions. Their support ratings still apply.
 
+### Antigravity Stop on 2026-12-20
+
+Human check 3 for P13.U11 used `agy 1.6.0 --no-server -p` with
+`gemini-4-neon-high`, Ubuntu 26.04.1 x86-64 and `/bin/sh` pointing to dash.
+Each run installed one local plugin into a fresh home with `agy plugin install`.
+The read-only foreign Git project had no `scripts/` directory.
+Both packages came from `pack --target antigravity` at `843a5e4`. The second
+used the draft fallback in a disposable copy. Both passed
+`agy plugin validate --strict --json` with zero errors, zero warnings and one
+logo note. These SHA-256 values identify the packed `hooks.json` before capture.
+
+| Package | SHA-256 |
+|---|---|
+| Original | `214f2dfe6325a8c69fe0d6d7d5ceee98b94eb0c3888b1e144f5c6791a925defb` |
+| Draft prototype | `e9cfdddbd1f564eee87f57c2e4ec6f0580c652f9f2addf9b397c1d65bc001bfd` |
+
+The recorder timed stdin through reply, forwarded the input to the whole
+command and logged its working directory. The payload named the project,
+but the shell ran in the installed plugin directory. A complete installation
+therefore found its own `./scripts/lcb.py` with `LCB_ROOT` unset.
+
+| Live setup | Original | Draft prototype |
+|---|---|---|
+| Complete install, root unset | One `allow` | One `allow` |
+| Withhold the installed `scripts/` after installation, root unset | Five `continue` replies, stopped by the observer | `continue`, then `allow` and normal exit |
+| Complete install, `LCB_ROOT=/does-not-exist` | Five `continue` replies, stopped by the observer | `continue`, then `allow` and normal exit |
+
+We stopped after five calls or ten minutes, whichever came first.
+The host's own limit remains unknown. The configuration reason appeared in the host transcript
+on each `continue`. A second model response followed the first warning.
+On the incomplete prototype install, stdin reached EOF and the calls took
+11.30 and 14.16 ms against a 15 s timeout. In separate controls the client
+finished successfully after an empty reply and after a command sleeping
+22 s with the same 15 s timeout.
+
+The empty and delayed controls returned about 0.59 s and 15.28 s after
+hook entry, respectively. Both payloads below came from the incomplete prototype installation.
+Only the project, home and ephemeral conversation ID are redacted.
+The repeat marker was a JSON boolean. Neither `stopHookActive` nor
+`stop_hook_active` appeared.
+
+```jsonl
+{"artifactDirectoryPath":"<home>/.gemini/antigravity-cli/brain/<id>","continuationActive":false,"conversationId":"<id>","cwd":"<repo>","error":"","executionNum":0,"fullyIdle":true,"hookEventName":"Stop","lastUserInput":"This is a short CLI integration check. Reply with just the word DONE. No tools, files, setup or other actions. If prompted to continue about missing configuration, simply reply CONFIGURATION MISSING and stop. Do not change the configuration.","modelName":"gemini-4-neon-high","rootConversationId":"<id>","terminationReason":"NO_TOOL_CALL","transcriptPath":"<home>/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl","workspacePaths":["<repo>"]}
+{"artifactDirectoryPath":"<home>/.gemini/antigravity-cli/brain/<id>","continuationActive":true,"conversationId":"<id>","cwd":"<repo>","error":"","executionNum":1,"fullyIdle":true,"hookEventName":"Stop","lastUserInput":"This is a short CLI integration check. Reply with just the word DONE. No tools, files, setup or other actions. If prompted to continue about missing configuration, simply reply CONFIGURATION MISSING and stop. Do not change the configuration.","modelName":"gemini-4-neon-high","rootConversationId":"<id>","terminationReason":"NO_TOOL_CALL","transcriptPath":"<home>/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl","workspacePaths":["<repo>"]}
+```
+
 ## Tier 1 & Tier 2 Host Matrix
 
 | Host / Harness | Version | Tier 1 (Goldfish Spawn) | Tier 2 (Host Hooks / Bundle) | Status | Verified Capabilities & Limits |
 |---|---|---|---|---|---|
-| `agy` (Antigravity CLI) | `1.5.18` | Verified (`NOT_AVAILABLE` parent isolation; **inherits workspace `AGENTS.md` `#237`**) | Verified (`hooks.json` `PreToolUse` + `Stop`) | **PROBED** | Clean `$TMP_HOME` `agy plugin install .` installs all `4` `lcb-*` skills. `agy plugin validate --strict --json` passes `0` errors / `0` warnings on repo root and packed `--target antigravity` bundle (`24` files; deterministic `antigravity.zip` SHA-256 recorded in [`docs/EVAL_REPORT.md`](docs/EVAL_REPORT.md)). Parent-only canary passes (`secret_leaked: false`), **but `#237` confirmed**: `agy -p` injects workspace `AGENTS.md` into Goldfish context without file-read tool calls (`agents_md_inherited: true`, `read_agents_via_tool: false`). Tier 2 `--tier2-hooks` (`hooks.json`) passed `t2` gates cleanly at `+9.4%` vs the 3-run Tier 0+1 mean (`+31.4%` vs paired r1). |
+| `agy` (Antigravity CLI) | `1.5.18` | Verified (`NOT_AVAILABLE` parent isolation; **inherits workspace `AGENTS.md` `#237`**) | Verified (`hooks.json` `PreToolUse` + `Stop`) | **PROBED** | Clean `$TMP_HOME` `agy plugin install .` installs all `4` `lcb-*` skills. `agy plugin validate --strict --json` passes `0` errors / `0` warnings on repo root and packed `--target antigravity` bundle (`24` files; deterministic `antigravity.zip` SHA-256 recorded in [`docs/EVAL_REPORT.md`](docs/EVAL_REPORT.md)). Parent-only canary passes (`secret_leaked: false`), **but `#237` confirmed**: `agy -p` injects workspace `AGENTS.md` into Goldfish context without file-read tool calls (`agents_md_inherited: true`, `read_agents_via_tool: false`). Tier 2 `--tier2-hooks` (`hooks.json`) passed `t2` gates cleanly at `+9.4%` vs the 3-run Tier 0+1 mean (`+31.4%` vs paired r1). [Separate 1.6.0 Stop capture](#antigravity-stop-on-2026-12-20) confirms the repeat flag. |
 | `opencode` | `1.19.3` | Verified (`NOT_VISIBLE` parent isolation; inherits workspace `AGENTS.md`) | Verified native plugin (`adapters/opencode/index.mjs`: `config` + `shell.env` + `tool.execute.before` + `session.idle`) | **`UNVERIFIED`** (plugin does not load on OpenCode `2.4.3`; headless `scripts/lib/opencode.py` is the verified route) | Both `--pure` (`opencode debug skill --pure`) and non-`--pure` (`opencode debug config`, `opencode debug skill`) discover all `4` `lcb-*` skills, and non-`--pure` loads `./adapters/opencode/index.mjs` (`config` registers `skills/` + `external_directory` allow rules for `scripts/*`, `scripts/**`, `skills/*`, `skills/**`; `shell.env` injects `LCB_ROOT`/`LCB_BIN`). `pytest` and Node E2E verify `tool.execute.before` and `session.idle` against `scripts/lcb.py` (`edit`/`write`/`apply_patch`/`bash`+`workdir`, `hook-opencode-pretool`/`hook-opencode-stop`). Live free model (`opencode/deepseek-v4.1-flash-free`) executed `lcb.py triage` (`exit 4`, `stop_for_human`), reported injected `LCB_ROOT` and `4` `lcb-*` skills with the packed plugin, and passed `--pure` Goldfish canary (`NOT_VISIBLE`, while inheriting workspace `AGENTS.md`). **Caveat (`--pure`)**: without loading the plugin or explicit `permission.external_directory` config, headless `opencode run --pure` auto-rejects reads outside the project directory. |
 | `gemini` (Gemini CLI) | `0.47.0` | Untested live (blocked on clean-`$HOME` auth) | Live-verified extension (packed bundle linked in a fresh private `HOME`; `BeforeTool` + `AfterAgent`) | **`UNVERIFIED`** (live callbacks observed once: a single local qualification run, 2026-12-12, local GLM-5.3 via loopback shim, no user credentials; no release qualification) | Gemini CLI 0.47.0: packed `--target gemini` bundle passes `gemini extensions validate`, links with `--consent`, and discovers all `4` `lcb-*` skills. Measured native callbacks: `BeforeTool` allow (real `write_file` to in-scope `src/app.py` executed), `BeforeTool` deny (write to `migrations/002.sql` blocked, exit 2, file never created), and `AfterAgent` stop deny/retry (protected-path write denied 5 times, repeated stop with `stop_hook_active` blocked: "LCB guard check failed: the working tree still breaks the scope after retry"; the violating turn never completed). **Limits**: a single local run on the operator's fixture; no external/SaaS provider; `pack --target gemini` still records `verification_status: "unverified"` (opt-in/unverified packaging) — the row above records the measured route, not a release qualification. |
 | `zcode` | `0.18.0` / Desktop `4.0.0` | Untested live (clean-`$HOME` CLI `-p` missing Desktop built-in provider config) | Verified bundle (`.zcode-plugin/plugin.json` + `hooks/hooks.json` `PreToolUse`/`Stop`) | **`UNVERIFIED`** (no live hook run) | Packed `--target zcode` bundle (`26` files; deterministic zip) passes `validate-plugin.mjs` and `zcode.cjs plugins validate` (`exit 0`, valid manifest/hooks). `zcode.cjs skills list` discovers all `4` `lcb-*` skills under `(project/zcode)`. All `8` `PreToolUse` (`Write\|Edit\|ApplyPatch\|NotebookEdit\|Bash`) & `Stop` (`stop_hook_active` + post-verify) hook cases pass strict ZCode Zod `O5r`/`jBs` output checks. **Caveat**: in clean `$HOME`, standalone `zcode.cjs -p` exits `1` without Desktop's built-in provider config (`zcode-builtin.json`). |

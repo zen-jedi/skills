@@ -16,9 +16,7 @@ measurements, RED evidence, known limits, the owner's decisions of 2026-12-14)
 is `docs/drafts/phase13-debt/unit-u<k>.md`. The drafts are background, not
 frozen: where a draft and this file differ, this file decides, and an
 implementing session never edits the drafts. Sentences of earlier frozen specs that a unit
-changes were amended by the freeze commit and carry the unit id. `P13.U11` is
-reserved for a drafted unit that waits for a live human check
-(`docs/drafts/phase13-debt/unit-u11.md`); it is not frozen here.
+changes were amended by the freeze commit and carry the unit id. [P13.U11](phase-13-agy-stop.md) was frozen separately after the live Stop check.
 
 ## Units
 
