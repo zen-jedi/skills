@@ -75,7 +75,7 @@ def test_pretool_reader_decisions(tmp_path, run_lcb, clean_home, monkeypatch, ca
 
     expected = {}
     for attached, separate in OPTION_PAIRS:
-        expected[f"bash {attached} -c 'ls src'"] = "deny"
+        expected[f"bash {attached} -c 'ls src'"] = "allow"
         expected[f"bash {separate} -c 'ls src'"] = "allow"
     # Vary the first command separately from the spaces around the separator.
     for first in ("ls", "ls src"):

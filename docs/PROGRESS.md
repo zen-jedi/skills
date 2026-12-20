@@ -183,4 +183,4 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 
 ## Phase 13 Bash reader options (docs/specs/phase-13-bash-reader-options.md)
 
-- [ ] P13.U18 Check one literal read under two exact Bash option sequences
+- [x] P13.U18 Check one literal read under two exact Bash option sequences

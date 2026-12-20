@@ -57,9 +57,13 @@ def test_exact_cluster_uses_the_recursive_guard(repo):
     assert check(repo, "bash -euo pipefail -c 'echo x > README.md'", policy=None)
 
 
+def test_mid_cluster_literal_read(repo):
+    assert check(repo, "bash -eou pipefail -c 'ls src'") is None
+
+
 @pytest.mark.parametrize("line", [
     "sh -euo pipefail -c 'ls src'", "busybox bash -euo pipefail -c 'ls src'",
-    "bash -eou pipefail -c 'ls src'", "bash -euo posix -c 'ls src'",
+    "bash -euo posix -c 'ls src'",
     "bash -euo pipefail -c 'ls src' arg", "bash -euo pipefail -c $'ls src'",
     "bash -euo pipefail -c 'ls '$'src'", 'bash -euo pipefail -c "$script"',
     "bash -euo pipefail -c 'ls src' > src/out", "bash -euo pipefail -c 'touch src/out'",
