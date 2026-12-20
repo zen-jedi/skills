@@ -122,6 +122,23 @@ client ran offline in its own Linux namespace with a fresh home and Git project.
 | Gemini CLI 0.47.0 | `gemini extensions validate DIR`, `gemini extensions link DIR --consent`, `gemini skills list --all` | All seven entries were enabled and pointed into the linked bundle. |
 | ZCode 0.18.4 | `zcode plugins validate DIR`, copy the packed `skills/` to the project's `.zcode/skills/`, then run `zcode skills list` | All seven entries had project scope and matched the packed files. Direct `plugins install DIR` treated the path as a marketplace name and failed. |
 
+Repeated on 2026-12-21 at `c94af84` after all seven skill files changed
+and nine reference files were added. In each of the four bundles, all
+16 paths and their bytes matched the Git tree under `skills/`. The same
+comparisons passed for the Antigravity installation and the project copies
+used by ZCode and OpenCode. Gemini listed seven enabled skills at the
+expected paths in the linked bundle.
+
+OpenCode 2.6.4 returned three empty `data` arrays before returning the seven
+entries. Use an authenticated loopback request and check each entry's `path`
+and `content`. A successful HTTP status alone does not confirm discovery.
+
+For the ZCode 0.18.4 CLI, mounting the packaged
+`resources/config/provider/zcode-builtin.json` alongside `resources/glm/`
+made the built-in configuration available. In the offline home, a separate
+headless prompt reported that no model was selected and reached the timeout.
+No ZCode hook callback was observed.
+
 This checks installation or discovery through the listed route only. Model selection,
 live tool callbacks and Stop payloads require separate checks. The four-skill results
 in the matrix below belong to earlier client versions. Their support ratings still apply.
