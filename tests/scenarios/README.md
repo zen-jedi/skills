@@ -143,6 +143,29 @@ whose returned text matches its full SHA-256. A failed read or a mention in pros
 The YAML `expected_skill` field determines the target, including referrals from one skill's
 negative examples to another skill. The two corpora share a prompt and stay separate.
 
+### Supplemental routing controls
+
+For a new extended run, use `profile(revision, with_controls=True)` and
+`corpus(with_controls=True)` from `score_pi_discovery.py`. Send only each prompt and
+the fixed suffix to Pi. The [22 controls](routing_controls.json) cover 16 positive
+routes and six requests that should select no skill. In particular, h00, u00 and
+u02 exercise delayed callbacks across lifecycle changes. Case h06 asks whether a
+cross-package edit should be split into waves.
+
+Pass `--with-controls` during offline replay. This pins the supplemental file in the
+manifest and requires 83 unique case IDs in one run. Request receipts must be unique
+across all three groups. The original 61-case profile still replays without the flag.
+A subset cannot qualify as the extended run.
+
+Replay the [extended run](results/pi_discovery_44573ab/manifest.json) at the
+measured revision using the report checkout. Expect three qualified groups
+(26 JSON, 35 YAML, 22 controls) and exit 0.
+
+```sh
+python3 tests/scenarios/score_pi_discovery.py tests/scenarios/results/pi_discovery_44573ab \
+  --revision 44573ab9646bbd95a5d24b5dda5fb5c2b8f38dc8 --with-controls
+```
+
 ## Independent evidence checks
 
 Run `python -m pytest -q tests/unit/test_reference_checks.py tests/unit/test_evidence_graph.py`

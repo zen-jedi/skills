@@ -1,11 +1,13 @@
 ---
 name: lcb-harness-ratchet
-description: Use when turning recurring defects or review misses into lint rules and regression tests, pruning AGENTS.md or CLAUDE.md, or fixing existing README/export drift. Do NOT use for creating READMEs, feature work, one-off fixes or read-only reviews.
+description: Use when turning recurring defects or review misses into lint rules and regression tests, pruning AGENTS.md or CLAUDE.md, or fixing existing README/export drift. Do NOT use for generating docs, feature work, one-off fixes or read-only reviews.
 ---
 
 # LCB Harness Ratchet
 
 **Iron Law:** `NEVER FIX A RECURRING BUG CLASS WITH PROSE ALONE — ADD A NEGATIVE-TESTED SENSOR + >=5% BUDGET HEADROOM + FULL lcb.py verify && guard.`
+
+Planning only? Defer file inspection.
 
 ## CLI Resolution
 
@@ -19,7 +21,7 @@ Pick the lowest effective rung:
 3. Repo static/architecture gate or negative-tested regression test.
 4. Git or `lcb.py` hook.
 
-Record `Sensor_Rejection_Proof`: the new sensor/test **FAILS** on the unfixed defect and **PASSES** after the fix.
+Record `Sensor_Rejection_Proof`: the sensor/test **FAILS** before the fix and **PASSES** afterward.
 
 ## 2. Diff-Scoped Doc Drift
 

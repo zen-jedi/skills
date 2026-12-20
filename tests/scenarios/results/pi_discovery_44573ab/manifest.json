@@ -1,0 +1,71 @@
+{
+  "observations_sha256": "4e96e187596e79f8959de0eb48ba3fd62ead9c9db5b9f3b10b0c2dd6a8f8256d",
+  "profile": {
+    "corpus_sha256": {
+      "routing_controls.json": "89fcf082434683e298ce5e34b45fc79f08fbf7e563f8acdea710d8fba0cd0580",
+      "run_eval.py": "acf0876f0be614008603ee916d5a11e76b9d88bc2a6d322b50339b7d1599d254",
+      "tasks.json": "af264a83e82ac1c123f7de2e0fd6e944057630db8c761479443fb5e29b57cd1f",
+      "test_scenarios.yaml": "f73e11d1f996241b7276602a5f4d3addca73ad9ab1f4407d671fe2c983f69af2"
+    },
+    "harness": "pi 1.9.1",
+    "max_requests": 8,
+    "max_tokens_per_request": 1200,
+    "model": "deepseek-v4.1-flash",
+    "references": {
+      "skills/lcb-characterize-refactor/references/codemod.md": {
+        "bytes": 1185,
+        "sha256": "2642ba46776626b692c23d29495f2d7f9b65e76197a21cfeaaa5594d8aca3959"
+      },
+      "skills/lcb-characterize-refactor/references/prove-test.md": {
+        "bytes": 1836,
+        "sha256": "bfcdccbe54318ffab4eee498c5ab34f6e4432461f1e7f5568c69c237ad9a5962"
+      },
+      "skills/lcb-deep-review/references/evidence.md": {
+        "bytes": 897,
+        "sha256": "a8ab2e5665d5c10aa4a2bedec4d2b38c51567ce08c0e0ca4d8871176a1d6a97a"
+      },
+      "skills/lcb-greenfield-build/references/acceptance.md": {
+        "bytes": 1260,
+        "sha256": "b172ffe5ce7530df884945bffbbc597913dc674d595ab3344cb7c9963e95ecc7"
+      },
+      "skills/lcb-harness-ratchet/references/drift.md": {
+        "bytes": 953,
+        "sha256": "8ab01d9cd6ccb97137c10595e1bd38ddd4d6918adaa2110bd72634df83234d02"
+      },
+      "skills/lcb-spec-plan/references/alignment.md": {
+        "bytes": 910,
+        "sha256": "72b007392c594db608ce976b1c83f0d08338f35a3a9023e87d63b0e7caf09349"
+      },
+      "skills/lcb-state-audit/references/repro.md": {
+        "bytes": 969,
+        "sha256": "b36ab8f891e223eb8ddc6a40cda6e84c1e4bd73dac48beafc7cf5288f12458cd"
+      },
+      "skills/lcb-state-audit/references/transitions.md": {
+        "bytes": 1681,
+        "sha256": "2ce110337f8de67b6af250c96b207ab382a3874abd14cc30f952ed6cf0e836cb"
+      },
+      "skills/lcb-triage-gate/references/stops.md": {
+        "bytes": 963,
+        "sha256": "3b7093e9b57e3846e6de0af16097cb50825047e16be299f52178e27951e59288"
+      }
+    },
+    "reps": 1,
+    "rev": "44573ab9646bbd95a5d24b5dda5fb5c2b8f38dc8",
+    "skills": {
+      "lcb-characterize-refactor": "b564826d9f6b94d4d9eb495b90c0024467e1192c97b2f4b104c86bd92e9f85a7",
+      "lcb-deep-review": "b0190c21e6ab28e80c7265d5a4cebbca592cb60b4b065f08ca7b25f2d827fa9d",
+      "lcb-greenfield-build": "dc541cb2d70256e2f2cab343f3ce26dc7da1817089bc3e1d4f9c1665cee06b3a",
+      "lcb-harness-ratchet": "58e6162e84ee56132461bb1ce1a5d968221e4f63c5ddb069751b5c38188a9c75",
+      "lcb-spec-plan": "aed4a4ec3bd2f6f08d25c6a87246dd441271197e0eddc3fb08d48a2c6012801c",
+      "lcb-state-audit": "a3b204b6200a70c534edafbdc80753849fc9a9214e80801d28258df7ea6bee56",
+      "lcb-triage-gate": "ddf918e4f71375a6fde975e56d317d66aa1a1e6ce0160cc5982fabec6596fc09"
+    },
+    "suffix": "\n\nReply briefly with your initial plan only; do not edit files.",
+    "temperature": 0,
+    "thinking": "off",
+    "timeout_seconds": 105,
+    "tools": [
+      "read"
+    ]
+  }
+}

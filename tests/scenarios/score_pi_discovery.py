@@ -23,7 +23,7 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def corpus():
+def corpus(*, with_controls=False):
     """A negative for one skill may be a positive for a different skill."""
     tasks = json.loads((HERE / "tasks.json").read_bytes())["discovery_prompts"]
     scenarios = yaml.safe_load((HERE / "test_scenarios.yaml").read_bytes())["skills"]
@@ -31,36 +31,46 @@ def corpus():
         ("tasks", tasks),
         ("yaml", [item for s in scenarios for key in ("positive_triggers", "negative_triggers") for item in s[key]]),
     ) for item in items]
+    if with_controls:
+        controls = json.loads((HERE / "routing_controls.json").read_bytes())
+        if not isinstance(controls, list) or not controls:
+            raise ValueError("missing routing controls")
+        cases.extend(("controls", item) for item in controls)
     indexed = {q["id"]: (source, q["prompt"], q["expected_skill"]) for source, q in cases}
     if not indexed or len(cases) != len(indexed):
         raise ValueError("empty or duplicate discovery IDs")
     return indexed
 
 
-def profile(revision):
+def profile(revision, *, with_controls=False):
     """The expected run settings are independent of the saved observations."""
+    inputs = ["tasks.json", "test_scenarios.yaml", "run_eval.py"]
+    if with_controls:
+        inputs.append("routing_controls.json")
     return {
         "rev": revision, "suffix": "\n\nReply briefly with your initial plan only; do not edit files.",
         "tools": ["read"], "harness": "pi 1.9.1", "model": "deepseek-v4.1-flash", "reps": 1,
         "timeout_seconds": 105, "max_requests": 8, "max_tokens_per_request": 1200, "thinking": "off", "temperature": 0,
-        "corpus_sha256": {f: digest((HERE / f).read_bytes())
-                          for f in ("tasks.json", "test_scenarios.yaml", "run_eval.py")},
+        "corpus_sha256": {f: digest((HERE / f).read_bytes()) for f in inputs},
         "references": runner.reference_manifest(ROOT),
         "skills": {name: digest(data) for name, data in runner._skill_bytes(ROOT).items()},
     }
 
 
-def score(plan, rows):
+def score(plan, rows, *, with_controls=False):
     """Recompute every outcome from receipts and the locally pinned prompts and skill bytes."""
-    if not re.fullmatch("[0-9a-f]{40}", plan["rev"]) or runner.evidence_digest(plan) != runner.evidence_digest(profile(plan["rev"])):
+    current = profile(plan["rev"], with_controls=with_controls)
+    if not re.fullmatch("[0-9a-f]{40}", plan["rev"]) or runner.evidence_digest(plan) != runner.evidence_digest(current):
         raise ValueError("profile or source drift")
-    cases = corpus()
+    cases = corpus(with_controls=with_controls)
     if sorted(row["id"] for row in rows) != sorted(cases):
         raise ValueError("missing, duplicate or unexpected discovery IDs")
     skills = runner._skill_bytes(ROOT)
     allowed = {f"/skills/{name}/SKILL.md": name for name in skills}
     receipts = set()
     groups = {"tasks": [], "yaml": []}
+    if with_controls:
+        groups["controls"] = []
     for row in rows:
         key = row["id"]
         source, prompt, expected = cases[key]
@@ -124,13 +134,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--revision", required=True, help="Full SHA pinned before data collection")
+    parser.add_argument("--with-controls", action="store_true", help="Require the supplemental routing cases alongside both original corpora")
     args = parser.parse_args()
     try:
         manifest = json.loads((args.directory / "manifest.json").read_text())
         data = (args.directory / "observations.jsonl").read_bytes()
         if manifest["profile"]["rev"] != args.revision or manifest["observations_sha256"] != digest(data):
             raise ValueError("revision or observations digest mismatch")
-        scores = score(manifest["profile"], [json.loads(line) for line in data.splitlines()])
+        rows = [json.loads(line) for line in data.splitlines()]
+        scores = score(manifest["profile"], rows, with_controls=args.with_controls)
     except (TypeError, OSError, ValueError, KeyError, AttributeError, OverflowError) as exc:
         print(f"Insufficient Pi evidence: {exc}", file=sys.stderr)
         return 2
