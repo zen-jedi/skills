@@ -1,6 +1,6 @@
 ---
 name: lcb-state-audit
-description: Use when tracing lifecycle transitions across files to find or fix races, stale state, cancellation or partial teardown. Identify guarded handlers before editing. Do NOT use for scoping, single-file bugs, refactors or read-only PR reviews.
+description: Use when auditing lifecycle transitions or fixing races across files. Start here before reading handlers to trace guards, stale state and partial teardown. Do NOT use for scoping, single-file bugs, refactors or read-only PR reviews.
 ---
 
 # LCB State Audit
@@ -17,7 +17,7 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
 
 ## Procedure
 
-1. **Trace & Ground Citations:** Read all coupled handlers and lifecycle files. Audit synchronous transitions and async interleavings (in-flight promises settling after clear/release/re-register, stale owners/generations). Record repo-relative `path/to/file:line` chains and ground citations via `lcb.py --repo . ground --citations <path:line...>`.
+1. **Trace & Ground Citations:** Read all coupled handlers and lifecycle files. [Audit synchronous transitions](references/transitions.md) and async interleavings (in-flight promises settling after clear/release/re-register, stale owners/generations). Record repo-relative `path/to/file:line` chains and ground citations via `lcb.py --repo . ground --citations <path:line...>`.
 2. **Audit Guarded Handlers First:** Inspect sibling handlers (readiness, result, turn-end, and session/abort cleanup) before claiming missing guards. List every guarded handler under `Leave As-Is`.
 3. **Standalone Focused Repro (`<3s`):** Write a **new** isolated unit repro with minimal stubs (never mutate heavy e2e/composition suites). Confirm RED with ONLY that repro. **NEVER** rerun slow suites inside loops.
 4. **Surgical Fix & Green Check:** Patch only the confirmed race/desync, confirm the focused repro turns GREEN (`<3s`), prove it with `lcb.py --repo . prove-test --test <repro_path> -- <pytest_cmd>` on the uncommitted fix (`PROVEN` only; pytest/unittest only, else `Prove_Test: NOT_RUN`), and lock the repro path in `.lcb/scope.json` when using scope guards. [Diagnose refusals](references/repro.md).
