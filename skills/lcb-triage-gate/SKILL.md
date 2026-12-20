@@ -1,6 +1,6 @@
 ---
 name: lcb-triage-gate
-description: Use when planning public field renames, migration removals or schema changes, or assessing scope, blast radius and rollback across coupled files or packages. Do NOT use for behavior-preserving extraction, race fixes, new builds or typos.
+description: Use when asked to rename public fields, remove migrations or change a schema. Start here to assess scope, blast radius and rollback across coupled files or packages. Do NOT use for behavior-preserving extraction, race fixes, new builds or typos.
 ---
 
 # LCB Triage Gate
@@ -13,7 +13,7 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
 
 ## Procedure
 
-1. **Triage first.** If asked only for an initial plan, outline triage without inspecting files. Otherwise run:
+1. **Triage first.** Initial plan only? Outline triage without inspection. Reuse valid triage only for unchanged targets in the active wave. Otherwise run:
    `python3 <lcb_root>/scripts/lcb.py --repo . triage --targets <paths>`
    Defer questions, slow tests and typechecks until `triage` writes `.lcb/scope.json`.
 2. **Enforce Hard Stop-Criteria:**
