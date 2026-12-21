@@ -44,7 +44,7 @@ from .positional_params import (
     positional_xargs_denial,
     shell_arguments,
 )
-from .triage import _glob_to_regex, _matches_glob, _normalize_rel, tamper_next_step
+from .triage import _glob_to_regex, _normalize_rel, tamper_next_step
 from .wrapper_writes import _charge_line as _charge_wrapper_line
 from .wrapper_writes import busybox_applet_denial, init_recheck_allowance, time_output_denial
 
@@ -832,7 +832,7 @@ def _write_pattern(target: str) -> str:
     return str(target)
 
 
-def _write_candidates(target: str, cwd: Path, work: _Budget | None) -> list[str] | None:
+def _write_candidates(target: str, cwd: Path, work: _Budget | None, *, entry_only: bool = False) -> list[str] | None:
     """Keep the historical glob view, then check the shell's view under the same match cap.
 
     An unmatched pattern is passed literally even if the OTHER view matched.
@@ -840,7 +840,9 @@ def _write_candidates(target: str, cwd: Path, work: _Budget | None) -> list[str]
     """
     if not any(c in target for c in "*?["):
         return [target]
-    patterns = [str(cwd / target)]
+    # Historical target checks also consider the unquoted spelling. Only the
+    # shell's actual pattern can select a sibling entry for removal.
+    patterns = [] if entry_only and work is not None else [str(cwd / target)]
     literal = False
     if work is not None:
         token = target.token if isinstance(target, shell.Word) else None
@@ -1840,69 +1842,116 @@ def _files_under(directory: Path, limit: int = _MAX_GLOB_EXPANSION) -> list[str]
 _MAX_NEW_CHECK_WORK = 4096
 
 
-def _symlink_own_path_denial(
-    root: Path, seg_cwd: Path, scope: dict[str, Any] | None, target: str
+def _entry_denial(
+    root: Path, cwd: Path, scope: dict[str, Any] | None, policy: dict[str, Any] | None, entry: Path,
+    prospective: set[str], check_write: WriteCheck, *, include_target: bool = False,
 ) -> str | None:
-    """A `find -delete` traversal unlinks a symlink at its own path; the write check resolves
-    through it, so the link's own relative path is matched against the scope here (allowed_paths,
-    locked test paths, stop lane). Scope-only, additive, never called for a non-symlink."""
-    if scope is None:
+    """Use the write gate for the entry and retain the normal target or traversal check."""
+    if not entry.is_symlink():
         return None
-    link = Path(target)
     try:
-        own = link.relative_to(root)
+        # Resolve dot components and parent aliases, but never dereference the final name.
+        own = entry.parent.resolve(strict=True) / entry.name
+        rel = own.relative_to(root).as_posix()
     except ValueError:
-        return None
-    rel = _normalize_rel(own.as_posix())
-    if scope.get("lane") == "stop_for_human":
-        return _stop_lane_denial(scope, "all file modifications")
-    locked = [str(p) for p in scope["locked_test_paths"]]
-    if any(_matches_glob(rel, pat) or _matches_glob(pat, rel) for pat in locked):
+        return None  # An outside entry is still subject to the normal target check.
+    except (OSError, RuntimeError):
         return _with_next(
-            f"Blocked modification to locked test path: '{rel}'",
-            "leave the locked test unchanged and fix the code under test; if the test itself is wrong, "
-            "record it in QUIRKS.md.",
+            f"Blocked removal of '{entry}': cannot resolve the link's parent",
+            "use a readable path below the repository root.",
         )
-    from .scope_rules import allowed_by_scope  # local to avoid the junit import cycle
-
-    if not allowed_by_scope(rel, scope):
-        return _with_next(
-            f"Blocked write outside allowed_paths: '{rel}'",
-            "if the file belongs to this task, commit or revert your edits, run `lcb.py scope release`, and "
-            "triage again with `lcb.py triage --allowed-paths`; otherwise record it in QUIRKS.md.",
-        )
-    return None
+    denial = check_write(root, cwd, scope, str(own), prospective, policy=policy,
+                         content_write=False, count_nontest=False, entry_rel=rel)
+    if denial or not include_target:
+        return denial
+    # The normal write list can contain just one side of a move into a directory.
+    return check_write(root, cwd, scope, str(own), prospective, policy=policy,
+                       allow_outside_tmp=True, content_write=False, count_nontest=False)
 
 
-def _rm_entry_scope_denial(
-    root: Path, cwd: Path, scope: dict[str, Any], policy: dict[str, Any] | None,
-    operand: str, prospective: set[str], check_write: WriteCheck, work_budget: list[int],
+def _removal_operands(cmd: str, rest: list[str], cwd: Path) -> Iterator[tuple[str, Path | None]]:
+    """Pair each removal with the directory where a move may replace a child of the same name."""
+    if cmd == "mv":
+        dest, operands = _copy_destination_dir(rest)
+        flags = rest[:rest.index("--")] if "--" in rest else rest
+        replace = any(w == "--no-target-directory" or re.fullmatch(r"-[^-]*T.*", w) for w in flags)
+        if dest is None and operands and not replace and (cwd / operands[-1]).is_dir():
+            dest = operands.pop()
+        for word in operands:
+            yield word, cwd / dest if dest else None
+        return
+    if cmd not in {"rm", "unlink", "shred"}:
+        return
+    flags = rest[:rest.index("--")] if "--" in rest else rest
+    if cmd == "shred" and not any(
+        w == "--remove" or w.startswith("--remove=") or re.fullmatch(r"-[^-]*u.*", w) for w in flags
+    ):
+        return
+    for i, word in enumerate(rest):
+        if not word.startswith("-") or i > len(flags):
+            yield word, None
+
+
+def _removal_candidates(operands: list[str], cwd: Path, work: _Budget) -> dict[str, bool] | None:
+    """Preserve directory suffixes that glob drops. Any unsuffixed use checks the entry."""
+    paths: dict[str, bool] = {}
+    for operand in operands:
+        for word in _brace_expand(operand):
+            candidates = _write_candidates(word, cwd, work, entry_only=True)
+            if candidates is None:
+                return None
+            follows_dir = word.endswith(("/", "/."))
+            for candidate in candidates:
+                paths[candidate] = follows_dir and paths.get(candidate, True)
+                if len(paths) > _MAX_GLOB_EXPANSION:
+                    return None
+    return paths
+
+
+def _removal_entry_denial(
+    root: Path, cwd: Path, scope: dict[str, Any] | None, policy: dict[str, Any] | None, cmd: str, rest: list[str],
+    prospective: set[str], check_write: WriteCheck, work: _Budget,
 ) -> str | None:
-    """Supplement the glob/target pass for the actual name removed by rm."""
-    charge = _budget_charge(work_budget, "rm directory entries")
-    if charge is not None:
-        return charge
-    # Path strips a trailing slash or /., which requires a directory and
-    # cannot unlink the link itself. The target still goes through check_write.
-    entry = cwd / operand
-    if not operand.endswith(("/", "/.")) and entry.is_symlink():
-        # The parent can itself be an alias. Do not resolve the final component.
-        try:
-            own = entry.parent.resolve(strict=True) / entry.name
-        except (OSError, RuntimeError):
+    for operand, directory in _removal_operands(cmd, rest, cwd):
+        # The positional pass charges the bound words. A parameter token is
+        # not itself a directory entry. Retain the older scoped rm charge.
+        values = creation_words(operand, work.arguments or [])
+        bound = len(values) != 1 or values[0] is not operand
+        scoped_rm = scope is not None and cmd == "rm"
+        if not bound or scoped_rm:
+            if charge := _budget_charge(work, f"{cmd} directory entries"):
+                return charge
+        if bound:
+            values = list({(v, _write_pattern(v)): v for v in values}.values())
+        if scoped_rm:
+            # Preserve the literal bracket check beside the expanded glob view.
+            if "[" in operand and _is_literal_existing_path(root, cwd, operand):
+                denial = check_write(root, cwd, scope, operand, prospective,
+                                     allow_outside_tmp=True, policy=policy, content_write=False)
+                if denial:
+                    return denial
+        candidates = _removal_candidates(values, cwd, work)
+        if candidates is None:
             return _with_next(
-                f"Blocked rm on '{operand}': cannot resolve the link's parent",
-                "use a readable path below the repository root.",
+                f"Blocked oversized write pattern '{operand}': the guard cannot see all its targets",
+                "run it on fewer, literal paths below the repository root.",
             )
-        denial = _symlink_own_path_denial(root, cwd, scope, str(own))
-        if denial is not None:
-            return denial
-    # Quotes are gone here. When a bracket pattern and a literal entry both
-    # exist, the original write pass may have seen only the class matches.
-    if "[" in operand and _is_literal_existing_path(root, cwd, operand):
-        return check_write(
-            root, cwd, scope, operand, prospective, allow_outside_tmp=True, policy=policy, content_write=False,
-        )
+        for i, (candidate, follows_dir) in enumerate(candidates.items()):
+            if i >= len(values) and (charge := _budget_charge(work, f"{cmd} directory entries")):
+                return charge
+            entries = [] if follows_dir else [cwd / candidate]
+            if directory is not None:
+                entries.append(directory / Path(candidate).name)
+            for entry in entries:
+                denial = _entry_denial(root, cwd, scope, policy, entry, prospective, check_write, include_target=True)
+                if denial:
+                    return denial
+        # A literal entry can coexist with pattern matches. Keep the earlier
+        # direct check even when a glob expansion did not return the word.
+        if (not bound or scoped_rm) and operand not in candidates and not operand.endswith(("/", "/.")):
+            denial = _entry_denial(root, cwd, scope, policy, cwd / operand, prospective, check_write, include_target=True)
+            if denial:
+                return denial
     return None
 
 
@@ -1992,15 +2041,8 @@ def _find_start_point_write_denial(
             # Path strips both, including from the pattern used to glob.
             follows_dir = operand.endswith(("/", "/.")) or word.endswith(("/", "/."))
             start = seg_cwd / word
-            if not follows_dir and start.is_symlink():
-                try:
-                    own = start.parent.resolve(strict=True) / start.name
-                except (OSError, RuntimeError):
-                    return _with_next(
-                        f"Blocked destructive `find` on '{word}': cannot resolve the link's parent",
-                        "use a readable start point below the repository root.",
-                    )
-                denial = _symlink_own_path_denial(root, seg_cwd, scope, str(own))
+            if not follows_dir:
+                denial = _entry_denial(root, seg_cwd, scope, policy, start, prospective_nontest, check_write)
                 if denial is not None:
                     return denial
             rel, err = _resolve_hook_target_rel(root, seg_cwd, word)
@@ -2028,11 +2070,8 @@ def _find_start_point_write_denial(
                     root, seg_cwd, scope, target, prospective_nontest, allow_outside_tmp=True,
                     policy=policy, count_nontest=charge,
                 )
-                if denial is None and Path(target).is_symlink():
-                    # a symlink is deleted at its own path (find unlinks the link, not the target),
-                    # but check_write resolves through it; the link's own relative path is checked
-                    # against the same scope rules the write check applies to a resolved rel
-                    denial = _symlink_own_path_denial(root, seg_cwd, scope, target)
+                if denial is None and target != word:
+                    denial = _entry_denial(root, seg_cwd, scope, policy, Path(target), prospective_nontest, check_write)
                 if denial is not None:
                     return denial
                 # count a non-test target exactly as the literal-target loop counts one, so a
@@ -3904,12 +3943,11 @@ def _walk_program(
                                              allow_outside_tmp=True, policy=policy, content_write=content)
                         if denial:
                             return denial
-                    if scope is not None and cmd == "rm" and not content:
-                        denial = _rm_entry_scope_denial(
-                            root, here, scope, policy, target, prospective_nontest, check_write, _work_budget,
-                        )
-                        if denial is not None:
-                            return denial
+                denial = _removal_entry_denial(
+                    root, here, scope, policy, cmd, rest, prospective_nontest, check_write, _work_budget,
+                )
+                if denial is not None:
+                    return denial
         seg_cwd = cur_cwd
         if cmd == "git":
             c_dirs, global_opts, sub, sub_args = _parse_git_invocation(tokens)
@@ -4030,7 +4068,10 @@ def _walk_program(
                 w24_protected = _work_budget.protected(root, policy)
                 if w24_protected:
                     find_denial = _w24_find_start_point_denial(
-                        root, seg_cwd, w24_find_rest, w24_protected, cwd_uncertain=cwd_uncertain
+                        root, seg_cwd, w24_find_rest, w24_protected, cwd_uncertain=cwd_uncertain,
+                        check_entry=lambda path, cwd=seg_cwd: _entry_denial(
+                            root, cwd, None, policy, path, prospective_nontest, check_write,
+                        ),
                     )
                     if find_denial is not None:
                         return find_denial
@@ -4221,13 +4262,14 @@ def _w24_name_selects(prot: str, name_pairs: list[tuple[bool, str]]) -> bool:
 
 def _w24_find_start_point_denial(
     root: Path, seg_cwd: Path, rest: list[str], protected: list[str], *, cwd_uncertain: bool = False,
+    check_entry: Callable[[Path], str | None] | None = None,
 ) -> str | None:
     """Deny-only (debt-w24): a destructive `find` start point is compared against the policy's
     protected tracked files, with the wave's `-name`/`-iname` rule (`find . -name '*.pyc' -delete`
     stays allowed). `rest` is the argv after the `find` word; it decides against `protected`
     directly, because policy-only mode has no `allowed_paths` to enforce."""
     for starts, expr in _find_start_views(rest):
-        denial = _w24_check_starts(root, seg_cwd, starts or ["."], expr, protected, cwd_uncertain)
+        denial = _w24_check_starts(root, seg_cwd, starts or ["."], expr, protected, cwd_uncertain, check_entry)
         if denial:
             return denial
     return None
@@ -4245,6 +4287,7 @@ def _unknown_cwd_find_hit(
 
 def _w24_check_starts(
     root: Path, seg_cwd: Path, starts: list[str], expr: list[str], protected: list[str], cwd_uncertain: bool,
+    check_entry: Callable[[Path], str | None] | None = None,
 ) -> str | None:
     name_pairs, cleared = _w24_find_name_pairs(expr)
     if cleared:
@@ -4281,6 +4324,11 @@ def _w24_check_starts(
             if any(ch in word for ch in "*?[") and not _is_literal_existing_path(root, seg_cwd, word):
                 continue  # a pattern that matched nothing deletes nothing
             abs_word = Path(word) if Path(word).is_absolute() else seg_cwd / word
+            if (check_entry and not operand.endswith(("/", "/.")) and not word.endswith(("/", "/."))
+                    and (name_pairs is None or _w24_name_selects(abs_word.name, name_pairs))):
+                denial = check_entry(abs_word)
+                if denial is not None:
+                    return denial
             try:
                 start_res = abs_word.resolve()
                 covers_root = root_res.is_relative_to(start_res)

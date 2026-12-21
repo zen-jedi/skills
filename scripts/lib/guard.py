@@ -1267,12 +1267,12 @@ def _check_proposed_write(
     content_write: bool = True,
     count_nontest: bool = True,
     locked_link: Callable[[str], str | None] | None = None,
+    entry_rel: str | None = None,
 ) -> str | None:
     """Validate a prospective write/delete path against the committed policy and active scope.
 
-    Without a scope only the committed policy applies. Removals and renames pass
-    content_write=False because they leave the shared inode unchanged. A find entry
-    excluded by a name filter passes count_nontest=False but still needs every path check.
+    Removals leave shared inodes unchanged. Entry checks and filtered find paths
+    still enforce the policy and scope without charging the file count twice.
     """
     cleaned = raw_target.strip().strip("\"'")
     if (scope is not None or policy is not None) and _hits_lcb_state(root, base_cwd, raw_target, ancestors=False):
@@ -1301,7 +1301,8 @@ def _check_proposed_write(
     if allow_external_memory and _is_allowed_external_write(root, cleaned):
         return None
 
-    rel, err = _resolve_hook_target_rel(root, base_cwd, raw_target)
+    # For an entry removal the shell passes the canonical parent plus the untouched basename.
+    rel, err = (entry_rel, None) if entry_rel is not None else _resolve_hook_target_rel(root, base_cwd, raw_target)
     if err is not None:
         if scope is None:
             return None
@@ -1340,8 +1341,8 @@ def _check_proposed_write(
         return _stop_lane_denial(scope, "all file modifications")
 
     locked_test_paths = [str(p) for p in scope["locked_test_paths"]]
-    has_wild = any(ch in rel for ch in ("*", "?", "["))
-    direct = any(_matches_glob(rel, pat) or (has_wild and _matches_glob(pat, rel)) for pat in locked_test_paths)
+    reverse = entry_rel is not None or any(ch in rel for ch in ("*", "?", "["))
+    direct = any(_matches_glob(rel, pat) or (reverse and _matches_glob(pat, rel)) for pat in locked_test_paths)
     try:
         via = locked_link(rel) if locked_link and not direct else None
     except LcbError as exc:
