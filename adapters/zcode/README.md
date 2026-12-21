@@ -24,7 +24,35 @@ node /opt/ZCode/resources/glm/zcode.cjs plugins validate <dir>
 
 ## Local Marketplace Installation
 
-Register the packed directory in a local `marketplace.json` catalog and install it through ZCode **Settings → Plugin Management**.
+On CLI 0.18.4, `plugins install` expects a plugin ID. Put the unpacked
+bundle at `/catalog/lcb` with its `.zcode-plugin/plugin.json` intact.
+Create `/catalog/marketplace.json` alongside the bundle.
+
+```json
+{
+  "name": "local-check",
+  "owner": {"name": "LCB"},
+  "plugins": [
+    {"name": "lcb", "source": "./lcb", "description": "Local LCB integration check", "version": "0.1.0"}
+  ]
+}
+```
+
+Substitute the absolute catalog directory on your machine. The following
+commands install the plugin for the current user. Use a disposable home
+to try it without changing your regular ZCode setup.
+
+```sh
+zcode plugins marketplace add /catalog --json
+zcode plugins install lcb@local-check --scope user --json
+zcode plugins list --json
+zcode skills list --json
+```
+
+Check that `lcb@local-check` is enabled and all seven `lcb-*` paths point
+into its install directory. Copying just the skills into a project leaves
+out the hooks. Desktop users can register the catalog through **Settings →
+Plugin Management**.
 
 ## Trusted project root
 
