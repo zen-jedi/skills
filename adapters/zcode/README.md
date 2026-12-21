@@ -1,6 +1,6 @@
 # ZCode Adapter (Thin Single-Source Stub)
 
-Status: **unverified**: no live ZCode session has run these hooks. `pack --target zcode` needs `--allow-unverified` and records `verification_status: "unverified"`.
+The package remains **unverified**. `pack --target zcode` needs `--allow-unverified` and records `verification_status: "unverified"`. A local ZCode 0.18.4 CLI check exercised Bash through PreToolUse and Stop with a live model. A scripted provider also exercised Write and Edit. Desktop and the remaining matcher tools are unmeasured.
 
 This adapter packages `.zcode-plugin/plugin.json` and `hooks/hooks.json` for ZCode 4.0.0 (`zcode 0.18.0`) without duplicating `skills/` or CLI logic.
 

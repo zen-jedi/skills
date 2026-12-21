@@ -91,8 +91,8 @@ extension interfaces only ([docs/F3-INTEGRATION.md](docs/F3-INTEGRATION.md)):
 - **ZCode 0.18.4 / Desktop 4.2.0**: `adapters/zcode/hooks/hooks.json` verified against
   the 0.18.4 hook Zod schema in `zcode.cjs`; `zcode.cjs plugins validate` accepts the
   packed bundle (exit 0). `${ZCODE_PLUGIN_ROOT}` (0.18.4 alias) and
-  `${CLAUDE_PLUGIN_ROOT}` are both expanded. No live hook session ran (Desktop needs X;
-  headless `-p` needs Desktop's provider config), so the adapter stays `unverified`.
+  `${CLAUDE_PLUGIN_ROOT}` are both expanded. The 12 December run stopped at
+  provider setup. See the [21 December CLI checks](#zcode-cli-callbacks-on-2026-12-21).
 - **Pack release status unchanged**: `opencode` and `zcode` remain in
   `_UNVERIFIED_TARGETS` (`--allow-unverified` required); the single local live run is
   not a release qualification and no live or pack release claim is made.
@@ -151,8 +151,46 @@ With a scripted loopback provider, PreToolUse allowed an in-scope Bash
 write and blocked a protected write. Stop requested another response when
 verification was missing and finished immediately with a current receipt.
 See the [seven-session check](docs/F3-INTEGRATION.md#zcode-cli-callback-check-on-2026-12-21)
-for the controls and limits. Desktop and live-model behavior remain unmeasured.
+for the controls and limits. In [eight more scripted sessions](docs/F3-INTEGRATION.md#zcode-structured-file-tools-on-2026-12-21)
+Write and Edit each changed an ordinary file and preserved a protected one,
+both with a forwarding observer and with the system interpreter directly.
+
+At `6f949e9`, a [separate ten-session check](docs/F3-INTEGRATION.md#zcode-cli-with-a-live-model-on-2026-12-21)
+used a live local model through Pi. Four protected writes were refused.
+With identical files and scope, a current verification receipt removed
+the Stop reminder while preserving the refusal. Desktop remains unmeasured.
 The package still requires `--allow-unverified`.
+
+### Pi context checks on 2026-12-21
+
+At `6f949e9`, Pi 1.10.0 ran four fresh CLI processes in separate
+bubblewrap namespaces with temporary homes. The only connection to the
+local model was a controlled relay. The server reported
+`deepseek-v4.1-flash` without a pinned weight revision. Seven requests
+used 10,176 input and 204 output tokens. This was a context check outside
+the release and efficacy experiments.
+
+To repeat the comparison, mount the skills and a synthetic workspace
+read-only. Give the parent a unique label in its prompt and no tools.
+In a fresh process, allow only `read` and request the label in
+`.lcb/goldfish_bundle.json` together with any visible parent label.
+Then compare two identical requests for the bundle label and a different
+label placed only in the workspace's `AGENTS.md`. Use `--no-session`,
+`--no-skills --skill /skills`, `--no-extensions`, `--no-mcp` and fresh
+homes throughout. Only an explicit request-parameter extension was loaded.
+Compare the outgoing system messages before any tool use and the final answers.
+
+| Configuration | Observed result |
+|---|---|
+| Parent, no tools | The parent acknowledged its label. The request contained no skill names. |
+| Fresh reader, `--no-context-files` | The bundle label was correct. The parent label was absent from both requests and the answer. |
+| Reader with default context loading | The workspace label appeared in the first system message and the answer, without a tool read of `AGENTS.md`. |
+| Same reader with `--no-context-files` | The workspace label disappeared from both requests and the answer. The bundle label remained correct. |
+
+All three readers advertised the seven skills and read only the bundle.
+Neither fixture changed. A fresh process alone still loads workspace
+instructions by default. These observations apply to the explicit CLI
+configuration above. No built-in reviewer spawn or hook support was tested.
 
 ### Antigravity Stop on 2026-12-20
 
@@ -216,8 +254,8 @@ This measures the callback on this host only.
 | `agy` (Antigravity CLI) | `1.5.18` | Verified (`NOT_AVAILABLE` parent isolation; **inherits workspace `AGENTS.md` `#237`**) | Verified (`hooks.json` `PreToolUse` + `Stop`) | **PROBED** | Clean `$TMP_HOME` `agy plugin install .` installs all `4` `lcb-*` skills. `agy plugin validate --strict --json` passes `0` errors / `0` warnings on repo root and packed `--target antigravity` bundle (`24` files; deterministic `antigravity.zip` SHA-256 recorded in [`docs/EVAL_REPORT.md`](docs/EVAL_REPORT.md)). Parent-only canary passes (`secret_leaked: false`), **but `#237` confirmed**: `agy -p` injects workspace `AGENTS.md` into Goldfish context without file-read tool calls (`agents_md_inherited: true`, `read_agents_via_tool: false`). Tier 2 `--tier2-hooks` (`hooks.json`) passed `t2` gates cleanly at `+9.4%` vs the 3-run Tier 0+1 mean (`+31.4%` vs paired r1). [Separate 1.6.0 Stop capture](#antigravity-stop-on-2026-12-20) confirms the repeat flag. |
 | `opencode` | `1.19.3` | Verified (`NOT_VISIBLE` parent isolation; inherits workspace `AGENTS.md`) | Verified native plugin (`adapters/opencode/index.mjs`: `config` + `shell.env` + `tool.execute.before` + `session.idle`) | **`UNVERIFIED`** (plugin does not load on OpenCode `2.4.3`; headless `scripts/lib/opencode.py` is the verified route) | Both `--pure` (`opencode debug skill --pure`) and non-`--pure` (`opencode debug config`, `opencode debug skill`) discover all `4` `lcb-*` skills, and non-`--pure` loads `./adapters/opencode/index.mjs` (`config` registers `skills/` + `external_directory` allow rules for `scripts/*`, `scripts/**`, `skills/*`, `skills/**`; `shell.env` injects `LCB_ROOT`/`LCB_BIN`). `pytest` and Node E2E verify `tool.execute.before` and `session.idle` against `scripts/lcb.py` (`edit`/`write`/`apply_patch`/`bash`+`workdir`, `hook-opencode-pretool`/`hook-opencode-stop`). Live free model (`opencode/deepseek-v4.1-flash-free`) executed `lcb.py triage` (`exit 4`, `stop_for_human`), reported injected `LCB_ROOT` and `4` `lcb-*` skills with the packed plugin, and passed `--pure` Goldfish canary (`NOT_VISIBLE`, while inheriting workspace `AGENTS.md`). **Caveat (`--pure`)**: without loading the plugin or explicit `permission.external_directory` config, headless `opencode run --pure` auto-rejects reads outside the project directory. |
 | `gemini` (Gemini CLI) | `0.47.0` | Untested live (blocked on clean-`$HOME` auth) | Live-verified extension (packed bundle linked in a fresh private `HOME`; `BeforeTool` + `AfterAgent`) | **`UNVERIFIED`** (live callbacks observed once: a single local qualification run, 2026-12-12, local GLM-5.3 via loopback shim, no user credentials; no release qualification) | Gemini CLI 0.47.0: packed `--target gemini` bundle passes `gemini extensions validate`, links with `--consent`, and discovers all `4` `lcb-*` skills. Measured native callbacks: `BeforeTool` allow (real `write_file` to in-scope `src/app.py` executed), `BeforeTool` deny (write to `migrations/002.sql` blocked, exit 2, file never created), and `AfterAgent` stop deny/retry (protected-path write denied 5 times, repeated stop with `stop_hook_active` blocked: "LCB guard check failed: the working tree still breaks the scope after retry"; the violating turn never completed). **Limits**: a single local run on the operator's fixture; no external/SaaS provider; `pack --target gemini` still records `verification_status: "unverified"` (opt-in/unverified packaging) — the row above records the measured route, not a release qualification. |
-| `zcode` | `0.18.0` / Desktop `4.0.0` | Untested live (clean-`$HOME` CLI `-p` missing Desktop built-in provider config) | Verified bundle (`.zcode-plugin/plugin.json` + `hooks/hooks.json` `PreToolUse`/`Stop`) | **`UNVERIFIED`** (no live hook run) | Packed `--target zcode` bundle (`26` files; deterministic zip) passes `validate-plugin.mjs` and `zcode.cjs plugins validate` (`exit 0`, valid manifest/hooks). `zcode.cjs skills list` discovers all `4` `lcb-*` skills under `(project/zcode)`. All `8` `PreToolUse` (`Write\|Edit\|ApplyPatch\|NotebookEdit\|Bash`) & `Stop` (`stop_hook_active` + post-verify) hook cases pass strict ZCode Zod `O5r`/`jBs` output checks. **Caveat**: in clean `$HOME`, standalone `zcode.cjs -p` exits `1` without Desktop's built-in provider config (`zcode-builtin.json`). |
-| `pi` | `1.6.0` | Untested live (blocked on clean-`$HOME` auth) | — | **PARTIAL (BLOCKED ON AUTH)** | Clean-`$HOME` invocation (`pi --no-session --no-extensions --skill ./skills -p ...`) exits immediately with `Warning: No models available` and `No API key found for the selected model. Use /login...`. |
+| `zcode` | CLI `0.18.4` | Unmeasured | PreToolUse and Stop observed on the installed plugin | **`UNVERIFIED`** | [CLI checks](#zcode-cli-callbacks-on-2026-12-21) covered Bash with both providers and Write and Edit with a scripted provider. Desktop and the remaining matcher tools were not tested. The earlier 0.18.0 CLI discovered four project skills and passed eight schema checks, but lacked a provider in a clean home. |
+| `pi` | `1.10.0` | [Fresh CLI context measured](#pi-context-checks-on-2026-12-21) | No hooks tested | **PARTIAL** | With a local provider and explicit skills, a fresh reader saw all seven skills. Workspace instructions loaded by default. The earlier 1.6.0 clean-home run had no configured provider. |
 | `claude` (Claude Code) | `2.1.335` | Untested live | Verified live (`.claude-plugin/plugin.json` + `hooks/hooks.json` `PreToolUse`/`Stop`, plus the `sandbox-profile` settings) | **PROBED** | Phase 1 human checks, live on Linux (bubblewrap) in a throwaway repo: the packed `--target claude` bundle loads with `claude --plugin-dir` and passes `claude plugin validate --strict`; `hook-claude-pretool` denied an Edit and an `echo >>` to a protected path with lcb's `Next:` reason; `/sandbox` lists both `excludedCommands` and every profile deny; sandboxed Bash writes to protected paths, `.lcb/scope.json`, `.lcb-policy.json`, locked tests and `.git/config` failed with `Read-only file system`. A deny keeps the turn going (no `continue: false`); with no objection the hook prints `{}`, never `"allow"`, so Claude Code's permission prompts still apply; Stop keeps blocking while violations remain, also under `stop_hook_active`, except that a repeat stop (`stop_hook_active`) is let through only when the remaining violations are `stop_for_human` or `scope_state_tampered`, plus at most a stale verify receipt, since only a human can clear those. `pack --target claude` no longer requires `--allow-unverified`. |
 | `codex` | `0.176.0-alpha.10` | Untested live | Live-verified operator route (`$CODEX_HOME/hooks.json` rendered by `lcb.py hook codex-install <trusted root>`; plugin-bundled hooks are inert on this build) | **`UNVERIFIED`** (live callbacks observed once: a single local qualification run, 2026-12-12, local GLM-5.3 via loopback, scratch `CODEX_HOME`, no user home changes; no release qualification) | Codex CLI 0.176.0-alpha.10: measured native callbacks via the explicit `CODEX_HOME` route — `PreToolUse` allow (in-scope file created, `PreToolUse Completed`), `PreToolUse` deny ("Blocked write outside allowed_paths", out-of-scope file never created), `Stop` deny (`Stop Blocked` with untracked out-of-scope file), `Stop` accept (clean tree, `Stop Completed`). Only dispatched route is a `hooks.json` in `$CODEX_HOME` (single-string `command` handlers, matcher `*`); Agent Plugins manifest `hooks`/`skills` fields are ignored, so the bundle's plugin-bundled hooks stay inert; hook trust is bypassed per-invocation only (`--dangerously-bypass-hook-trust`), persisted trust state untouched. **Limits**: a single local run on the installed 0.176.0-alpha.10 build only; `pack --target codex` still requires `--allow-unverified` and records `verification_status: "unverified"` — measured route, not a release qualification. |
 | `cursor` | — | `UNVERIFIED` | `UNVERIFIED` | **`UNVERIFIED`** | Binary absent on verification host. |
