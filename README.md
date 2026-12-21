@@ -138,6 +138,37 @@ For example, changing a counterexample in a storage wave also affects a dependen
 wave. An independent reporting wave stays outside that impact list. The acceptance
 receipt for the original spec still cannot establish acceptance of the new spec.
 
+### Replay affected public examples
+
+Before signing, `project spec-check` and `project align-pack` flag identical input
+histories with inconsistent expectations and claims with a single successful JSON
+result. Add a contrasting example where the answer should vary. These cues change
+neither the signing request nor the alignment packet ID.
+
+After approval, use a standalone project checkout and a trusted LCB installation
+with current observer pins. When upgrading, the owner must review the updated
+checker hashes, including `project.py`, `project_cli.py`, `project_spec.py` and
+`alignment.py`, and provision the pins for each installed profile and spec version.
+
+```sh
+python3 /opt/lcb/scripts/lcb.py --repo . project observe-changes \
+  --spec /path/to/approved.json --base-ref HEAD~1 --ref HEAD
+```
+
+The command compares two commits, including both sides of renames. It matches
+exact declared paths and follows dependent waves. Add `--previous-spec before.json`
+to include requirement changes and the earlier graph. That input supplies no
+executable examples. The pinned observer runs positive and counterexample steps
+in order against the tip, using only the current approved spec.
+
+The report binds the spec IDs, commit IDs, and observed steps to each claim ID.
+Exit 0 reports a completed observation. Read `outcome` for `matched`, `mismatch`,
+or `no_affected_claims`. The last outcome means nothing ran. Check
+`undeclared_path_count` for changes outside the graph. Undeclared dependencies
+may affect any claim. Invalid input, missing approval and failed execution return
+nonzero. No outcome issues a receipt or permits reuse. Run the full `project check`
+and `project accept` for acceptance.
+
 ### Resume a verified wave
 
 `run start` takes a JSON plan. Keep the plan outside the checkout or commit it before claiming work. The example uses an existing project test.

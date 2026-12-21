@@ -74,7 +74,7 @@ def _load_review_schema() -> dict[str, Any]:
 
 def _advisory_prompts(spec: dict[str, Any]) -> list[dict[str, str]]:
     """Deterministic, non-exhaustive advisory prompts for a fresh-context semantic critic."""
-    prompts: list[dict[str, str]] = []
+    prompts = project_spec.example_prompts(spec)
     for claim in spec["claims"]:
         cid = claim["id"]
         pos_ints = [

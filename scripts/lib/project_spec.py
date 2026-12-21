@@ -328,10 +328,40 @@ def read(path, *, approved, repo=None, verify_schema_pin=False):
     return data, request, record
 
 
+def example_prompts(spec):
+    """Compare inputs from the same fresh state. No guesses about application semantics."""
+    seen, prompts = {}, []
+    for claim in spec["claims"]:
+        cid = claim["id"]
+        answers = set()
+        for case in ("positive", "counterexample"):
+            history = []
+            for number, step in enumerate(claim[case], 1):
+                history.append(tuple(step["argv"]))
+                answer = json.dumps([step["exit"], step["expect"], step["value"]], sort_keys=True, allow_nan=False)
+                here = f"{cid}.{case}[{number}]"
+                previous, expected = seen.setdefault(tuple(history), (here, answer))
+                if expected != answer:
+                    prompts.append({
+                        "claim_id": cid, "kind": "conflicting_examples",
+                        "prompt": f"{previous} and {here} expect different results after identical inputs "
+                                  "from a fresh state. Resolve the discrepancy before asking for a signature.",
+                    })
+                if step["exit"] == 0 and step["expect"] == "json":
+                    answers.add(answer)
+        if len(answers) == 1:
+            prompts.append({
+                "claim_id": cid, "kind": "single_result",
+                "prompt": "If the result should vary, add another successful input with a different expected "
+                          "value. Keep a constant result when the requirement calls for it.",
+            })
+    return prompts
+
+
 def spec_check(args):
     data, request, record = read(args.spec, approved=args.require_approval, repo=args.repo)
     json_emit({**access_report(), "version": data["version"], "profile": data["profile"],
-               "approval_request": request, "approval": record}, pretty=args.pretty)
+               "advisory_prompts": example_prompts(data), "approval_request": request, "approval": record}, pretty=args.pretty)
     return 0
 
 
@@ -357,7 +387,7 @@ def _delta(before, after):
     }
 
 
-def _impact(old, new, old_id, new_id):
+def _impact(old, new, old_id, new_id, *, changed_paths=()):
     """Explain declared dependencies only. No authority access, plan generation or receipt reuse."""
     fields = sorted(k for k in old.keys() | new.keys() if _changed(old.get(k), new.get(k)))
     claims = [{c["id"]: c for c in spec["claims"]} for spec in (old, new)]
@@ -365,6 +395,9 @@ def _impact(old, new, old_id, new_id):
     claim_delta, wave_delta = _delta(*claims), _delta(*waves)
     changed_claims = set().union(*claim_delta.values())
     direct = set().union(*wave_delta.values())
+    touched = set(changed_paths)
+    for index in waves:
+        direct.update(name for name, wave in index.items() if touched.intersection(wave["paths"]))
     # A moved or removed claim also affects its former owner.
     for index in claims:
         direct.update(index[key]["wave"] for key in changed_claims & index.keys())
