@@ -181,3 +181,28 @@ def test_one_match_fits_one_entry_check_and_a_second_match_exhausts_it(checkout)
 
     assert one_entry("rm src/i*") is None
     assert "rm directory entries" in one_entry("rm src/*")
+
+
+@pytest.mark.parametrize("source", [
+    """bash -s -- PATHS <<< 'rm "$@"'""",
+    """bash -c 'unlink "$1"' name PATHS""",
+])
+def test_positional_entry_checks_charge_the_bound_words_once(checkout, source):
+    def bound(paths, budget):
+        return _check_run_command(
+            checkout, checkout, None, source.replace("PATHS", paths), set(), POLICY,
+            check_write=guard._check_proposed_write, _work_budget=[budget],
+        )
+
+    assert bound("src/item src/other", 4) is None
+    assert "aliases/item" in bound("aliases/item", 4)
+    assert "positional" in bound("src/item src/other", 2)
+
+
+def test_stdin_two_inputs_fit_the_existing_three_units(checkout):
+    source = """bash -s -- src/item src/other <<< 'rm "$@"'"""
+    budget = [3]
+    assert _check_run_command(
+        checkout, checkout, None, source, set(), POLICY, check_write=guard._check_proposed_write, _work_budget=budget,
+    ) is None
+    assert budget[0] == 0

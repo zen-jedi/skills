@@ -1892,17 +1892,20 @@ def _removal_operands(cmd: str, rest: list[str], cwd: Path) -> Iterator[tuple[st
             yield word, None
 
 
-def _removal_candidates(operand: str, cwd: Path, work: _Budget) -> list[str] | None:
-    """Keep the direct entry and bound expanded names independently of the pattern itself."""
-    paths: dict[str, None] = {}
-    for word in _brace_expand(operand):
-        candidates = _write_candidates(word, cwd, work, entry_only=True)
-        if candidates is None:
-            return None
-        paths.update(dict.fromkeys(candidates))
-        if len(paths) > _MAX_GLOB_EXPANSION:
-            return None
-    return list(paths)
+def _removal_candidates(operands: list[str], cwd: Path, work: _Budget) -> dict[str, bool] | None:
+    """Preserve directory suffixes that glob drops. Any unsuffixed use checks the entry."""
+    paths: dict[str, bool] = {}
+    for operand in operands:
+        for word in _brace_expand(operand):
+            candidates = _write_candidates(word, cwd, work, entry_only=True)
+            if candidates is None:
+                return None
+            follows_dir = word.endswith(("/", "/."))
+            for candidate in candidates:
+                paths[candidate] = follows_dir and paths.get(candidate, True)
+                if len(paths) > _MAX_GLOB_EXPANSION:
+                    return None
+    return paths
 
 
 def _removal_entry_denial(
@@ -1910,25 +1913,33 @@ def _removal_entry_denial(
     prospective: set[str], check_write: WriteCheck, work: _Budget,
 ) -> str | None:
     for operand, directory in _removal_operands(cmd, rest, cwd):
-        if charge := _budget_charge(work, f"{cmd} directory entries"):
-            return charge
-        if cmd == "rm" and scope is not None:
+        # The positional pass charges the bound words. A parameter token is
+        # not itself a directory entry. Retain the older scoped rm charge.
+        values = creation_words(operand, work.arguments or [])
+        bound = len(values) != 1 or values[0] is not operand
+        scoped_rm = scope is not None and cmd == "rm"
+        if not bound or scoped_rm:
+            if charge := _budget_charge(work, f"{cmd} directory entries"):
+                return charge
+        if bound:
+            values = list({(v, _write_pattern(v)): v for v in values}.values())
+        if scoped_rm:
             # Preserve the literal bracket check beside the expanded glob view.
             if "[" in operand and _is_literal_existing_path(root, cwd, operand):
                 denial = check_write(root, cwd, scope, operand, prospective,
                                      allow_outside_tmp=True, policy=policy, content_write=False)
                 if denial:
                     return denial
-        candidates = _removal_candidates(operand, cwd, work)
+        candidates = _removal_candidates(values, cwd, work)
         if candidates is None:
             return _with_next(
                 f"Blocked oversized write pattern '{operand}': the guard cannot see all its targets",
                 "run it on fewer, literal paths below the repository root.",
             )
-        for i, candidate in enumerate(candidates):
-            if i and (charge := _budget_charge(work, f"{cmd} directory entries")):
+        for i, (candidate, follows_dir) in enumerate(candidates.items()):
+            if i >= len(values) and (charge := _budget_charge(work, f"{cmd} directory entries")):
                 return charge
-            entries = [] if operand.endswith(("/", "/.")) else [cwd / candidate]
+            entries = [] if follows_dir else [cwd / candidate]
             if directory is not None:
                 entries.append(directory / Path(candidate).name)
             for entry in entries:
@@ -1937,7 +1948,7 @@ def _removal_entry_denial(
                     return denial
         # A literal entry can coexist with pattern matches. Keep the earlier
         # direct check even when a glob expansion did not return the word.
-        if operand not in candidates and not operand.endswith(("/", "/.")):
+        if (not bound or scoped_rm) and operand not in candidates and not operand.endswith(("/", "/.")):
             denial = _entry_denial(root, cwd, scope, policy, cwd / operand, prospective, check_write, include_target=True)
             if denial:
                 return denial
