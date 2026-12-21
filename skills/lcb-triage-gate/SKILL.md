@@ -17,7 +17,8 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
    `python3 <lcb_root>/scripts/lcb.py --repo . triage --targets <paths>`
    Defer questions, slow tests and typechecks until `triage` writes `.lcb/scope.json`.
 2. **Enforce Hard Stop-Criteria:**
-   - `IF triage exits 4 (stop_for_human)`: **NEVER** pass `--allow-public-api` to bypass a breaking public-API or migration stop, and **NEVER** edit any file. Inspect only the targeted contract, version/SDK parity and policy files. Report the 4-part Triage Verdict plus `approval_request.message` for human signing, and stop. [Interpret stops](references/stops.md).
+   - `IF triage exits 4 (stop_for_human)`: **NEVER** pass `--allow-public-api` to bypass a breaking public-API or migration stop, and **NEVER** edit any file. Inspect only the targeted contract, version/SDK parity and policy files. Report the 4-part Triage Verdict plus `approval_request.message` for human signing, and stop.
+   - On exit 4 or a protected write denial (even in Direct), stop and [distinguish local approval from CI approval](references/stops.md).
    - `IF non_hotspot OR (<3 coupled states AND linear dataflow)`: set `Lane: Direct`.
    - `IF git_revert_safe == NO OR oracle_missing`: set `Lane: Stop-for-Human`.
    - `IF 2-3 coupled non-test files in 1 package` (no hard stop): set `Lane: Plan` (`plan_required: true`, `wave_id: null`; `triage`'s `lane` field wins when rules overlap). Write a short edit plan (files, edit order, oracle) in the reply before editing; `plan_required` is advisory and not enforced by `guard.py`.
