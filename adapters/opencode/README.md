@@ -100,7 +100,7 @@ Both load paths share `[adapters/opencode/guard-core.mjs]` so `1.x` and `2.x` en
 - **2.x plugin (`server.mjs`):** `setup(input)` registers `tool.hook("execute.before", cb)` for tools in `GUARDED_TOOLS` (`write`, `edit`, `apply_patch`, `applypatch`, `patch`, `multiedit`, `notebook_edit`, `notebookedit`, `bash`, `run_command`, `shell`), `session.hook("experimental.idle", cb)` for the stop guard with a per-session `stopNotified` continuation set, and prompts via `input.session.prompt` on block (rejections swallowed).
 - **1.x plugin (`index.mjs`):** unchanged from the 1.19.3 adapter; see git history for its hook contract.
 - **Manifests:**
-  - `opencode.json`: `"plugin": ["./index.mjs"]` at the repo adapter root (1.x file path; **2.x hosts must use the directory form**, which `lcb.py pack` writes as `["./adapters/opencode"]` in packed bundles), `skills.paths: ["../../skills"]` (rewritten to `["./skills"]` when packed).
+  - `opencode.json`: `"plugin": ["./index.mjs"]` at the repo adapter root (1.x file path; **2.x hosts must use the directory form**, which `lcb.py pack` writes as `["./adapters/opencode"]` in packed bundles), `"skills": ["../../skills"]` (rewritten to `"skills": ["./skills"]` when packed). Existing projects using the older `skills.paths` object can keep their configuration.
   - `package.json`: `"type": "module"`, `"main": "index.mjs"` (1.x fallback), `"exports": { ".": "./index.mjs", "./server": "./server.mjs" }` so a 2.x host loading the adapter *directory* resolves the setup plugin.
 
 ## Invariants

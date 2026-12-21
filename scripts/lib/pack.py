@@ -1447,7 +1447,7 @@ def _collect_pack_entries(
         if (oc_dir / "opencode.json").is_file():
             oc_cfg = json.loads(_read_repo_file_bytes(root, "adapters/opencode/opencode.json").decode("utf-8"))
             if isinstance(oc_cfg, dict):
-                oc_cfg["skills"] = {"paths": ["./skills"]}
+                oc_cfg["skills"] = ["./skills"]
                 # 2.x resolves plugin directories via package `exports` (`./server.mjs`);
                 # 1.x accepted the `index.mjs` file path but does not load this bundle.
                 oc_cfg["plugin"] = ["./adapters/opencode"]

@@ -27,7 +27,7 @@ def test_repo_adapters_are_thin_and_contain_zero_copied_skills() -> None:
 
     # OpenCode native plugin references canonical skills/ and scripts/lcb.py.
     oc_cfg = json.loads((adapters_dir / "opencode" / "opencode.json").read_text(encoding="utf-8"))
-    assert oc_cfg["skills"]["paths"] == ["../../skills"]
+    assert oc_cfg["skills"] == ["../../skills"]
     assert oc_cfg["plugin"] == ["./index.mjs"]
     oc_index = (adapters_dir / "opencode" / "index.mjs").read_text(encoding="utf-8")
     assert '"tool.execute.before"' in oc_index and '"shell.env"' in oc_index
@@ -195,7 +195,7 @@ def test_pack_stages_all_adapters_preserving_canonical_skill_hashes(
     oc_res = run_lcb("--repo", str(repo), "pack", "--target", "opencode", "--output", str(oc_out), "--allow-unverified")
     assert oc_res.returncode == EXIT_OK, oc_res.stdout
     oc_root_cfg = json.loads((oc_out / "opencode.json").read_text(encoding="utf-8"))
-    assert oc_root_cfg["skills"]["paths"] == ["./skills"]
+    assert oc_root_cfg["skills"] == ["./skills"]
     assert oc_root_cfg["plugin"] == ["./adapters/opencode"]
     assert (oc_out / "adapters" / "opencode" / "index.mjs").is_file()
     assert list((oc_out / "adapters").rglob("SKILL.md")) == []
@@ -251,7 +251,7 @@ def test_pack_stages_all_adapters_preserving_canonical_skill_hashes(
     assert (all_out / "opencode.json").is_file()
     all_oc_cfg = json.loads((all_out / "opencode.json").read_text(encoding="utf-8"))
     assert all_oc_cfg["plugin"] == ["./adapters/opencode"]
-    assert all_oc_cfg["skills"]["paths"] == ["./skills"]
+    assert all_oc_cfg["skills"] == ["./skills"]
     assert (all_out / ".zcode-plugin" / "plugin.json").is_file()
     all_zc_manifest = json.loads(
         (all_out / ".zcode-plugin" / "plugin.json").read_text(encoding="utf-8")
