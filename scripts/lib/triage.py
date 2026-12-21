@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ast
 import functools
+import heapq
 import json
 import os
 import re
@@ -547,9 +548,10 @@ def _resolve_base_ref(root: Path, base_ref: str) -> tuple[str, str | None]:
     return sha, sha
 
 
-def _dirty_status_paths(root: Path, *, untracked: bool = True) -> list[str]:
+def _dirty_status_paths(root: Path, *, untracked: bool = True, literal_names: bool = False) -> list[str]:
     """Return dirty working tree paths from git status --porcelain -z, excluding .lcb/.
 
+    Literal names are for display only. Filter on the same normalized paths the guard uses.
     With `untracked=False`, only tracked files that differ from HEAD (staged or not) are returned.
     """
     # Untracked files one by one (`all`): a `dir/` entry would hide whether it holds only sandbox placeholders.
@@ -572,15 +574,33 @@ def _dirty_status_paths(root: Path, *, untracked: bool = True) -> list[str]:
         path_part = entry[3:] if len(entry) > 3 else ""
         norm = _normalize_rel(path_part)
         if status_code[0] in ("R", "C") and idx < len(tokens):
-            orig = _normalize_rel(tokens[idx])
+            old_path = tokens[idx]
+            orig = _normalize_rel(old_path)
             idx += 1
             if orig and not _is_lcb_path(orig):
-                dirty.append(orig)
+                dirty.append(old_path if literal_names else orig)
         if status_code == "??" and is_placeholder(path_part):
             continue  # an untracked sandbox placeholder (`git_ops.is_sandbox_placeholder`)
         if norm and not _is_lcb_path(norm):
-            dirty.append(norm)
+            dirty.append(path_part if literal_names else norm)
     return dirty
+
+
+def _dirty_warning(paths: list[str]) -> str:
+    """Keep filenames quoted, including terminal controls, and bound the rendered size."""
+    def display(path: str) -> str:
+        prefix = path[:120]
+        while len(json.dumps(prefix)) > 122:
+            prefix = prefix[:-1]
+        return json.dumps(prefix) + ("..." if len(prefix) < len(path) else "")
+
+    sample = heapq.nsmallest(5, paths)
+    remainder = len(paths) - len(sample)
+    names = ", ".join(display(path) for path in sample)
+    if remainder:
+        names += f" and {remainder} more"
+    noun = "path" if len(paths) == 1 else "paths"
+    return f"mixed_tidy_and_fix found {len(paths)} dirty {noun} ({names})."
 
 
 def _parse_git_log_commits(
@@ -2188,8 +2208,12 @@ def _handle_triage(args: argparse.Namespace) -> int:
         hard_stop = True
 
     # 4. mixed_tidy_and_fix (hard stop -> exit 4)
-    dirty_paths = _dirty_status_paths(root)
-    if args.intent == "mixed" or len(dirty_paths) > 0:
+    dirty_paths = _dirty_status_paths(root, literal_names=True)
+    if args.intent == "mixed" or dirty_paths:
+        if args.intent == "mixed":
+            warnings.append("mixed_tidy_and_fix triggered by --intent mixed.")
+        if dirty_paths:
+            warnings.append(_dirty_warning(dirty_paths))
         stop_criteria.append("mixed_tidy_and_fix")
         hard_stop = True
 
