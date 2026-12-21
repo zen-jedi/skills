@@ -43,14 +43,19 @@ changes were amended by the freeze commit and carry the unit id. [P13.U11](phase
   `..`, not absolute, no `[extras]`, no `@`, no `://`, no `==`/version
   specifier, no `file:`) naming a directory inside the checkout; whether it
   exists is not checked (pip then fails the entry).
-- **Installer entries.** With `--run-verify` and a base policy,
-  `_run_ci_commands` first checks every `ci_commands` entry. After an optional
-  `uv` prefix as `junit.uv_run_command` parses it, an entry is an installer
-  entry when its executable basename is `pip`, `pip3` or `pip3.<n>` and its
-  first non-option argument is `install`, `download` or `wheel`; or it is
-  `<python> [options] -m pip` (also `-mpip`) followed by `install`, `download`
-  or `wheel`; or it is `uv pip install`, `uv pip sync`, `uv sync` or `uv add`.
-  `uv run ...` is not an installer entry.
+- **Installer entries (owner amendment, 2026-12-21).** With `--run-verify`
+  and a base policy, check every `ci_commands` entry before the first one runs.
+  Recognize `install`, `download`, `wheel` and `lock` as pip subcommands through
+  the existing pip executables and Python modules, plus `-m pip.__pip-runner__`
+  and `-m runpy pip`. Recognize `uv pip install`, `uv pip sync`, `uv sync`
+  and `uv add` through the uv executable and `python -m uv`. Parse module
+  and interpreter options at their real argument boundaries. An explicit
+  installer inside a recognized `uv run` uses the same check, including
+  module mode. Ordinary `uv run` and implicit environment synchronization
+  stay unchanged. Unknown uv options remain outside this grammar.
+  None of the additional forms qualifies for the self-install exception.
+  Preserve direct isolated `-m pip` and its existing `pip.__main__` spelling.
+  Regression coverage lives in `tests/unit/test_ci_installer_modules.py`.
 - **Refusal.** If any installer entry is not the supported shape: no
   `ci_commands` entry runs (not even the ones before it); one violation per
   offending entry, in policy order,
