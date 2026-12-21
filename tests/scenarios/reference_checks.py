@@ -145,3 +145,34 @@ def project_snapshot(raw, receipt, *, artifact, base, pins, authority, signer, s
     _require(receipt.get("results") == results, "project evidence")
     fingerprints = tuple(sorted((k, digest(v)) for k, v in results.items()))
     return Snapshot(raw, digest([artifact, base, pins, authority, signer]), fingerprints)
+
+
+def claim_order(checkpoints, *, tip, tasks):
+    """Check one ordering rule on an existing, trusted chain of run checkpoints.
+
+    Inputs are (journal commit, previous journal commit or None, decoded state),
+    oldest first. The caller pins the terminal commit and task IDs independently.
+    A gap is missing evidence. Only a continuous chain can contradict the rule.
+    """
+    wanted = set(tasks)
+    _require(tip and wanted and len(wanted) == len(tasks), "missing run identity")
+    seen, previous, completed, claim = set(), None, {}, None
+    bindings = None
+    violations = []
+    for revision, parent, state in checkpoints:
+        _require(revision and revision not in seen and parent == previous, "incomplete journal")
+        seen.add(revision)
+        identity = (state["run_id"], state["plan_version"])
+        _require(all(identity) and (bindings is None or identity == bindings), "different run")
+        bindings = identity
+        current = state["completed"]
+        _require(completed.keys() <= current.keys() <= wanted, "invalid completion history")
+        _require(all(digest(current[k]) == digest(v) for k, v in completed.items()), "changed completion")
+        for task in sorted(current.keys() - completed.keys()):
+            proof = current[task]
+            if not (claim and claim["task"] == task and claim["token"] == proof["token"]
+                    and claim["worker"] == proof["worker"] and proof["token"] and proof["worker"]):
+                violations.append(task)
+        completed, claim, previous = current, state["claim"], revision
+    _require(previous == tip and completed.keys() == wanted and claim is None, "incomplete journal")
+    return {"completed": len(completed), "missing_matching_claim": violations}
