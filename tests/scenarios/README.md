@@ -230,3 +230,39 @@ timeout yields `no_data` and exit 5. The runner consumes no saved coverage.
 Tests and instrumentation share an interpreter. A call alone demonstrates
 neither an assertion nor fault detection. Keep the result outside release
 decisions and required CI commands.
+
+## Public example sensitivity and checkpoint order
+
+Use the development dependencies, a standalone checkout, SSH signing tools
+and working bubblewrap. The small regression tests include one real signed
+expectation change and a run journal. The optional command then runs 18
+installed `project check` invocations on disposable math projects.
+
+```sh
+python -m pytest -q tests/scenarios/test_claim_sensitivity.py tests/scenarios/test_claim_history.py
+python -I tests/scenarios/claim_sensitivity.py
+```
+
+- **Expectation control.** On an unchanged program, a change to one expected
+  value first invalidates the old signature. After a new fixture signature
+  only the intended step fails. The observed value and unrelated checks stay
+  identical. An equivalent spelling of the operand still passes.
+- **Implementation controls.** The same six commits run with two distinct
+  answers, then an additional zero case, then a negative second operand.
+  Only the product expression varies. The original and an equivalent
+  implementation must survive. The four known faults have specific failing
+  steps. The report counts each fault once per set and shows which faults
+  each added example reveals. The denominator for each rate is child CPU
+  time for all six checks in that set, excluding packing and signing.
+  An invalid baseline, missing step, changed snapshot, refusal, timeout or
+  infrastructure error prevents a complete score. These public controls
+  measure the fixture alone. They provide no estimate of project-wide recall.
+- **Journal control.** `reference_checks.claim_order` reads trusted, decoded
+  checkpoints in chronological order, with independently supplied tip and
+  task IDs. At the first integration of a task, the preceding checkpoint must
+  hold its matching claim, worker and token. Extra checkpoints may retain the
+  claim. A broken chain is insufficient evidence. The control uses a disposable
+  local journal and keeps no new event history. It cannot authenticate a journal
+  or establish the order of client actions absent from that journal.
+
+These measurements grant no acceptance or release authority.
