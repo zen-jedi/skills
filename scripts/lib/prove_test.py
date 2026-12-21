@@ -54,6 +54,7 @@ from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import Any
 
+from . import process_group
 from .git_ops import (
     EXIT_CLI_ERROR,
     EXIT_MISSING_BINARY,
@@ -990,19 +991,28 @@ def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path
                                           stdout=out, stderr=err, start_new_session=True)
                 runner_pgid.append(leader.pid)
                 drain()  # a signal from the fork window is delivered now that the group is known
+                owned = True
+                denied = False
                 try:
-                    # Reap the leader only after the group kill: `waitid(WNOWAIT)` reports its exit without
-                    # reaping it, so while it is waited on its pid (the group's pgid) cannot be recycled and
-                    # `killpg` never hits a stranger (the same rule as verify_budget's bounded runs).
-                    os.waitid(os.P_PID, leader.pid, os.WEXITED | os.WNOWAIT)
+                    process_group.exited(leader.pid, block=True)
+                except process_group.OwnershipLost:
+                    owned = False
+                    raise
                 finally:
                     try:
-                        os.killpg(leader.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    reaped.append(True)  # first: a signal between the two lines must find the reaped
-                    runner_pgid.clear()  # window, not the pending one (it would never be drained); until
-                    returncode = leader.wait()  # wait() runs the pid is not reaped, so a killpg was safe
+                        if owned:
+                            process_group.send(leader, signal.SIGKILL)
+                    except process_group.GroupError:
+                        denied = True
+                        raise
+                    finally:
+                        # Disarm forwarding before the only reap, even on a denied sweep.
+                        reaped.append(True)
+                        runner_pgid.clear()
+                        if denied:
+                            process_group.abort_leader(leader)
+                        elif owned:
+                            returncode = leader.wait()
                 if _PDEATHSIG and (rundir / "supervisor.err").is_file():
                     # debt-w13 review: the runner could not be started (the supervisor's Popen failed where
                     # lcb's own would have): re-raise the same OSError here, so the handling -- missing_binary

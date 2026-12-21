@@ -11,7 +11,7 @@ from pathlib import Path
 # Restrict foundational components, not every coordinator. A new edge merits review.
 ALLOWED = {
     **dict.fromkeys(("git_ops", "ground_links", "host_hooks", "pack_validate", "c_source",
-                     "schema_check", "shell_tokens", "verify_budget"), frozenset()),
+                     "schema_check", "shell_tokens"), frozenset()),
     "polyglot_graph": {"c_source"},
     "assumptions": {"git_ops"},
     "conformance": {"git_ops", "schema_check"},
@@ -21,7 +21,9 @@ ALLOWED = {
     "weakened_tests": {"git_ops"},
     "project_spec": {"approval", "git_ops", "policy", "sandbox", "schema_check"},
     "alignment": {"git_ops", "project_spec", "schema_check"},
-    "driver_adapters": {"git_ops"},
+    "process_group": {"git_ops"},
+    "verify_budget": {"process_group"},
+    "driver_adapters": {"git_ops", "process_group"},
 }
 # Only inside function bodies. Hoisting one of these changes the import-time graph.
 DEFERRED = {

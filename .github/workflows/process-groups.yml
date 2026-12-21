@@ -1,0 +1,48 @@
+name: Native process groups
+
+on:
+  pull_request:
+    paths: &process_paths
+      - '.github/workflows/process-groups.yml'
+      - 'scripts/lib/process_group.py'
+      - 'scripts/lib/prove_test.py'
+      - 'scripts/lib/verify_budget.py'
+      - 'scripts/lib/driver_adapters.py'
+      - 'tests/unit/test_process_portability.py'
+      - 'tests/acceptance/phase11/test_u3_prove_test.py'
+  push:
+    branches: [main]
+    paths: *process_paths
+
+permissions:
+  contents: read
+
+jobs:
+  process-groups:
+    runs-on: macos-15
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.12', '3.13', '3.14']
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Exercise process ownership and both proof runners
+        run: |
+          set -euo pipefail
+          python -VV
+          sw_vers
+          python -m pip install 'pytest>=8' 'jsonschema>=4.18'
+          test_home="$(mktemp -d)"
+          trap 'rm -rf -- "$test_home"' EXIT
+          HOME="$test_home" python -m pytest -q -rA -p no:cacheprovider \
+            tests/unit/test_process_portability.py \
+            tests/acceptance/phase11/test_u3_prove_test.py::test_regression_test_is_proven_and_receipt_binds_the_tree \
+            tests/acceptance/phase11/test_u3_prove_test.py::test_unittest_runner_is_proven_from_its_failure_counts \
+            tests/acceptance/phase11/test_u3_prove_test.py::test_weak_or_broken_proofs_are_unproven

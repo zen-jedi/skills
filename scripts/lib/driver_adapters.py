@@ -19,6 +19,7 @@ import time
 import unicodedata
 from pathlib import Path
 
+from . import process_group
 from .git_ops import EXIT_POLICY_FAIL, LcbError, run_git
 
 SUBPROCESS_KINDS = ("claude-cli", "antigravity-cli")
@@ -281,6 +282,7 @@ class SubprocessDriver:
         self.kind = plan["driver"]["kind"]
         self.command = list(plan["driver"]["command"])
         self.proc: subprocess.Popen | None = None
+        self._owns_group = False
         self._output: int | None = None  # the pipe's read end, non-blocking; None once at EOF or closed
         self._selector: selectors.BaseSelector | None = None  # watches `_output`; closed with it
         self._tail = bytearray()
@@ -309,6 +311,7 @@ class SubprocessDriver:
                     code="driver_unavailable",
                     details={"kind": self.kind, "command": self.command},
                 ) from exc
+        self._owns_group = True
         self._output = self.proc.stdout.fileno()
         self._tail = bytearray()
         try:
@@ -360,16 +363,16 @@ class SubprocessDriver:
                 self.proc.stdout.close()
 
     def _exited(self) -> bool:
-        """True once the worker has exited, leaving it unreaped where possible so its process group stays ours."""
+        """Never reap here. The result is consumed only after the group sweep."""
         assert self.proc is not None
-        if self.proc.returncode is not None:
-            return True
-        if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
-            try:
-                return os.waitid(os.P_PID, self.proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
-            except ChildProcessError:
-                return True
-        return self.proc.poll() is not None
+        if self.proc.returncode is not None or not self._owns_group:
+            self._owns_group = False
+            raise process_group.OwnershipLost()
+        try:
+            return process_group.exited(self.proc.pid)
+        except process_group.OwnershipLost:
+            self._owns_group = False
+            raise
 
     def poll(self, deadline: float) -> tuple[str, dict]:
         assert self.proc is not None
@@ -379,8 +382,7 @@ class SubprocessDriver:
                 self.cancel()
                 return "pending", {"reason": "wait_timeout"}
             self._drain(min(0.05, remaining))
-        self._kill_group()  # anything the worker left running in its group
-        code = self.proc.wait()
+        code = self._finish_group(exited=True)
         # The group is gone, so what it wrote is in the pipe; a process that left the group may keep it open (no
         # EOF) and keep writing, so drain only until the pipe is empty, for at most one second.
         settle = time.monotonic() + 1.0
@@ -392,18 +394,25 @@ class SubprocessDriver:
         self._tail = bytearray()
         return "answered", {"exit_code": code, "text": text}
 
-    def _kill_group(self) -> None:
-        assert self.proc is not None
+    def _finish_group(self, *, exited: bool = False) -> int:
+        assert self.proc is not None and self._owns_group
+        self._owns_group = False
         try:
-            os.killpg(self.proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+            if not exited:
+                process_group.exited(self.proc.pid)  # cancel can run before the first poll
+            process_group.send(self.proc, signal.SIGKILL)
+        except process_group.OwnershipLost:
+            raise
+        except LcbError:
+            process_group.abort_leader(self.proc)
+            raise
+        return self.proc.wait()
 
     def cancel(self) -> None:
-        if self.proc is not None and self.proc.returncode is None:
-            self._kill_group()
-            self.proc.wait()
-        if self._output is not None or self._selector is not None:
+        try:
+            if self._owns_group and self.proc is not None and self.proc.returncode is None:
+                self._finish_group()
+        finally:
             self._close_output()
 
 

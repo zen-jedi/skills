@@ -21,6 +21,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import process_group
+
 DEFAULT_VERIFY_SECONDS = 900  # the documented bounded default: 15 minutes
 _GRACE_SECONDS = 0.2  # SIGTERM at the deadline, then this long before SIGKILL
 _TAIL_BYTES = 4096  # a timed-out tail is bounded: cut mid-write, never judged
@@ -42,34 +44,23 @@ def valid_budget(value: Any) -> bool:  # a positive finite number of seconds, ne
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value > 0
 
 
-def _kill(pgid: int, sig: int) -> None:  # signal the run's own group; a gone group is fine
-    try:
-        os.killpg(pgid, sig)
-    except (ProcessLookupError, PermissionError):
-        pass
+def _stop_group(proc: subprocess.Popen) -> None:
+    process_group.send(proc, signal.SIGTERM)
+    time.sleep(_GRACE_SECONDS)
+    process_group.send(proc, signal.SIGKILL)
 
 
-def _stop_group(pgid: int) -> None:  # SIGTERM, a short grace, then SIGKILL on the run's group
-    _kill(pgid, signal.SIGTERM)
-    time.sleep(_GRACE_SECONDS)  # SIGKILL follows if the group ignored the TERM
-    _kill(pgid, signal.SIGKILL)
-
-
-def _await_leader(proc: subprocess.Popen, budget: float) -> tuple[bool, bool]:
-    """(exited, owned): wait up to `budget` seconds for the leader without reaping it. `owned`
-    is False only when waitid lost the child (ChildProcessError): then never signal."""
+def _await_leader(proc: subprocess.Popen, budget: float) -> bool:
+    """Wait up to budget seconds without consuming the leader's exit status."""
     try:
         pidfd = os.pidfd_open(proc.pid)
     except (AttributeError, OSError):  # no pidfds: waitid(WNOWAIT) on short bounded sleeps
         end = time.monotonic() + budget
-        while time.monotonic() < end:
-            try:
-                if os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
-                    return True, True
-            except ChildProcessError:
-                return True, False  # ownership lost: never signal this pid again
-            time.sleep(0.05)
-        return False, True
+        while (remaining := end - time.monotonic()) > 0:
+            if process_group.exited(proc.pid):
+                return True
+            time.sleep(min(0.05, remaining))
+        return False
     try:
         poller = select.poll()
         poller.register(pidfd, select.POLLIN)
@@ -77,9 +68,9 @@ def _await_leader(proc: subprocess.Popen, budget: float) -> tuple[bool, bool]:
         while True:  # bounded chunks: select.poll takes an int ms timeout
             remaining_ms = math.ceil((end - time.monotonic()) * 1000)
             if remaining_ms <= 0:
-                return False, True
+                return False
             if poller.poll(min(remaining_ms, 1000)):  # readable = leader exited
-                return True, True
+                return True
     finally:
         os.close(pidfd)
 
@@ -140,30 +131,29 @@ def run_bounded(
         finally:
             if stdin_handle is not None:
                 stdin_handle.close()  # the child holds its own copy
-        error: BaseException | None = None
         try:
             try:
-                exited, owned = _await_leader(proc, timeout)
-            except BaseException as exc:  # interrupted while waiting: the leader is unreaped
-                error = exc
-                exited, owned = False, True
+                exited = _await_leader(proc, timeout)
+            except process_group.OwnershipLost:
+                raise  # no more signals to this pid
+            except BaseException:
+                _stop_group(proc)
+                raise
             if exited:
-                if owned:  # leader exited: one SIGKILL sweeps leftover descendants, no delay
-                    _kill(proc.pid, signal.SIGKILL)
-            elif owned:  # deadline (or interrupt): TERM, grace, KILL while still unreaped
-                _stop_group(proc.pid)
-            code = _reap(proc)  # the leader is reaped only after the last signal it will get
-        except BaseException as exc:  # never leak a live group on an unexpected error
-            if error is None:
-                error = exc
-        # streams are read outside any handler that can still signal
-        hit = error is None and not exited
-        if hit:
-            out, err = _read(out_file, True), _read(err_file, True)
-        else:
-            out, err = _read(out_file), _read(err_file)
-        if error is not None:
-            raise error
+                process_group.send(proc, signal.SIGKILL)
+            else:
+                _stop_group(proc)
+        except process_group.OwnershipLost:
+            raise
+        except process_group.GroupError:
+            process_group.abort_leader(proc)
+            raise
+        except BaseException:
+            _reap(proc)
+            raise
+        code = _reap(proc)
+        hit = not exited
+        out, err = _read(out_file, hit), _read(err_file, hit)
         return (None if hit else code), out, err, hit
 
 
