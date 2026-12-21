@@ -206,3 +206,27 @@ preregistration and recording. Register one attempt with the two zero-count gate
 
 An unavailable replay, a skip or incomplete evidence returns exit 3. Inspect the diagnostic
 and use fresh paths for a retry. The driver preserves existing evidence.
+
+## Optional Python call coverage
+
+For a cooperative project with standard-library `unittest` cases under `tests/`,
+run the adapter from the LCB repository root. Supply individual tracked files.
+
+```sh
+python3 -I tests/scenarios/python_call_coverage.py --repo /path/to/project \
+  --ref HEAD --targets calc.py stats.py --timeout 30
+```
+
+A fresh isolated interpreter discovers the tests on the committed snapshot.
+The JSON report identifies the adapter, Python version, commit, file hashes,
+passing tests and each top-level function definition. A function counts once
+if the profiler observes a call in the main thread during a passing test,
+including setup and teardown. Imports before test execution, methods, nested
+definitions, subprocesses and worker threads are outside this measure.
+
+Exit 0 with `measured` can include zero calls. A missing or empty target, no
+passing tests, a failed baseline, interrupted profiling, isolation failure or
+timeout yields `no_data` and exit 5. The runner consumes no saved coverage.
+Tests and instrumentation share an interpreter. A call alone demonstrates
+neither an assertion nor fault detection. Keep the result outside release
+decisions and required CI commands.
