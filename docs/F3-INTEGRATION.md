@@ -64,8 +64,8 @@ Trusted root: `input.location.project.canonical` is passed to the guard as
 At `6637d67` the installed ZCode 0.18.4 CLI invoked both hooks from a
 [local marketplace installation](../adapters/zcode/README.md#local-marketplace-installation).
 The 12 December table above describes the earlier run. This check used real
-CLI processes and a scripted loopback provider. Desktop, a live model and
-release qualification remain untested here. Keep `--allow-unverified`.
+CLI processes and a scripted loopback provider. The separate live-model
+check below used a later commit. Keep `--allow-unverified`.
 
 ### Setup
 
@@ -104,6 +104,35 @@ in five sessions. The other two ran directly with the system interpreter.
 Those two reproduced the in-scope write, protected refusal and Stop reminders
 without the launcher. This checks the Bash route only. It does not establish
 coverage for the other tool names in the matcher.
+
+## ZCode CLI with a live model on 2026-12-21
+
+At `6f949e9` the same local plugin installation exposed seven skills and
+nine references. The hook digest matched the one above. ZCode 0.18.4
+ran with Node 24.16.0 in a separate network namespace from Pi 1.10.0.
+Pi relayed requests to a local server reporting `deepseek-v4.1-flash`.
+Only Bash was offered. The relay checked streamed text and tool arguments.
+The first five sessions used a forwarding hook observer. The other five
+invoked the system interpreter directly, so their evidence comes from
+subsequent requests and file contents.
+
+| Fixture | With observer | Direct | Result |
+|---|---:|---:|---|
+| Policy only, read | 1 | 0 | The next request carried the fixture contents. |
+| Policy only, protected write | 1 | 1 | Both requests received a refusal. The protected file retained its digest. |
+| Scope without a receipt, allowed write | 1 | 1 | The output matched the expected bytes. Both sessions received a Stop reminder. |
+| Scope without a receipt, final text | 1 | 0 | Stop blocked with `stale_or_missing_verify_receipt`. The repeated Stop returned `{}`. |
+| Scope with a current receipt, final text | 1 | 1 | Both sessions ended after one provider request. |
+| Protected write under the same scope and files | 0 | 2 | Both writes were refused. Only the session without a current receipt received a Stop reminder. |
+
+All ten sessions exited zero and reached idle. The recorder counted 21
+provider calls, 121,582 input tokens and 834 output tokens. Two resource
+holds occurred before inference. Rejecting an empty record, a changed
+PreToolUse decision and a missing Stop reminder checked the observer.
+The CLI bundle SHA-256 was
+`9241ffb15cec3daeea518936fe6ce9d64fb9963b51b9c6c9f006a3773eeb0f31`.
+The model revision was unavailable. These local observations cover neither
+Desktop nor any other tool in the matcher. They do not qualify a release.
 
 ## Compatibility
 
