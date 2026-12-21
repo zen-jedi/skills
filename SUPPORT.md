@@ -120,6 +120,13 @@ does not qualify another OS.
 | Bounded verification in `run drive` and `project build` | [Completion, timeouts and group ownership](tests/unit/test_verify_budget.py) | Unverified in that report. This path uses a pidfd when available. |
 | CLI workers in `run drive` | [Output, cancellation and cleanup](tests/unit/test_driver_adapters.py) | Unverified in that report. A worker reply alone cannot establish cleanup. |
 
+For later revisions, the [native process checks](.github/workflows/process-groups.yml)
+exercise macOS 15 on Python 3.11–3.14 when these execution paths change.
+Read the version and test results for the exact revision. These checks cover
+both proof runners, group ownership, cancellation and cleanup with local CLI
+workers. They do not qualify a live model, the browser or Linux isolation.
+A missing non-reaping wait or unconfirmed cleanup stops the operation.
+
 Commands that require Linux namespaces or Bubblewrap retain those requirements.
 The OpenCode HTTP driver has a separate lifecycle. A successful CLI check does
 not establish a client's hook coverage.
