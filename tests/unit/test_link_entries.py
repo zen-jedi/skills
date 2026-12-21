@@ -161,3 +161,23 @@ def test_link_to_directory_with_a_locked_descendant_stays_locked(checkout):
 def test_existing_parser_refusals_still_precede_the_entry_check(checkout):
     assert "incomplete shell word" in check(checkout, "rm aliases/item'")
     assert check(checkout, "shred -n 1 aliases/item")
+
+
+def test_quoted_directory_and_active_wildcard_only_select_the_literal_child(checkout):
+    (checkout / "[ab]").mkdir()
+    (checkout / "[ab]/item").write_text("literal", encoding="utf-8")
+    (checkout / "a").mkdir()
+    (checkout / "a/item").symlink_to("../src/item")
+    permitted = {**SCOPE, "allowed_paths": ["src/**", "[ab]"], "literal_paths": ["[ab]"]}
+    assert check(checkout, "rm '[ab]'/*", scope=permitted) is None
+    assert "a/item" in check(checkout, "rm [ab]/*", scope=permitted)
+
+
+def test_one_match_fits_one_entry_check_and_a_second_match_exhausts_it(checkout):
+    def one_entry(command):
+        return _check_run_command(
+            checkout, checkout, SCOPE, command, set(), check_write=guard._check_proposed_write, _work_budget=[1],
+        )
+
+    assert one_entry("rm src/i*") is None
+    assert "rm directory entries" in one_entry("rm src/*")

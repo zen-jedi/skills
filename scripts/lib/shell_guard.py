@@ -832,7 +832,7 @@ def _write_pattern(target: str) -> str:
     return str(target)
 
 
-def _write_candidates(target: str, cwd: Path, work: _Budget | None) -> list[str] | None:
+def _write_candidates(target: str, cwd: Path, work: _Budget | None, *, entry_only: bool = False) -> list[str] | None:
     """Keep the historical glob view, then check the shell's view under the same match cap.
 
     An unmatched pattern is passed literally even if the OTHER view matched.
@@ -840,7 +840,9 @@ def _write_candidates(target: str, cwd: Path, work: _Budget | None) -> list[str]
     """
     if not any(c in target for c in "*?["):
         return [target]
-    patterns = [str(cwd / target)]
+    # Historical target checks also consider the unquoted spelling. Only the
+    # shell's actual pattern can select a sibling entry for removal.
+    patterns = [] if entry_only and work is not None else [str(cwd / target)]
     literal = False
     if work is not None:
         token = target.token if isinstance(target, shell.Word) else None
@@ -1890,12 +1892,25 @@ def _removal_operands(cmd: str, rest: list[str], cwd: Path) -> Iterator[tuple[st
             yield word, None
 
 
+def _removal_candidates(operand: str, cwd: Path, work: _Budget) -> list[str] | None:
+    """Keep the direct entry and bound expanded names independently of the pattern itself."""
+    paths: dict[str, None] = {}
+    for word in _brace_expand(operand):
+        candidates = _write_candidates(word, cwd, work, entry_only=True)
+        if candidates is None:
+            return None
+        paths.update(dict.fromkeys(candidates))
+        if len(paths) > _MAX_GLOB_EXPANSION:
+            return None
+    return list(paths)
+
+
 def _removal_entry_denial(
     root: Path, cwd: Path, scope: dict[str, Any] | None, policy: dict[str, Any] | None, cmd: str, rest: list[str],
     prospective: set[str], check_write: WriteCheck, work: _Budget,
 ) -> str | None:
     for operand, directory in _removal_operands(cmd, rest, cwd):
-        if charge := _budget_charge(work, "removal operands"):
+        if charge := _budget_charge(work, f"{cmd} directory entries"):
             return charge
         if cmd == "rm" and scope is not None:
             # Preserve the literal bracket check beside the expanded glob view.
@@ -1904,11 +1919,14 @@ def _removal_entry_denial(
                                      allow_outside_tmp=True, policy=policy, content_write=False)
                 if denial:
                     return denial
-        candidates = _glob_expand_words(operand, cwd, write_work=work)
+        candidates = _removal_candidates(operand, cwd, work)
         if candidates is None:
-            return _with_next("Blocked oversized removal pattern", "use fewer, literal operands.")
-        for i, candidate in enumerate(dict.fromkeys([operand, *candidates])):
-            if i and (charge := _budget_charge(work, "removal candidates")):
+            return _with_next(
+                f"Blocked oversized write pattern '{operand}': the guard cannot see all its targets",
+                "run it on fewer, literal paths below the repository root.",
+            )
+        for i, candidate in enumerate(candidates):
+            if i and (charge := _budget_charge(work, f"{cmd} directory entries")):
                 return charge
             entries = [] if operand.endswith(("/", "/.")) else [cwd / candidate]
             if directory is not None:
@@ -1917,6 +1935,12 @@ def _removal_entry_denial(
                 denial = _entry_denial(root, cwd, scope, policy, entry, prospective, check_write, include_target=True)
                 if denial:
                     return denial
+        # A literal entry can coexist with pattern matches. Keep the earlier
+        # direct check even when a glob expansion did not return the word.
+        if operand not in candidates and not operand.endswith(("/", "/.")):
+            denial = _entry_denial(root, cwd, scope, policy, cwd / operand, prospective, check_write, include_target=True)
+            if denial:
+                return denial
     return None
 
 
