@@ -32,8 +32,8 @@ _NEXT = (
 )
 
 
-def _python_pip(args: list[str]) -> tuple[int, bool] | None:
-    """Find pip's first argument and whether CPython saw -I before choosing the module."""
+def _python_module(args: list[str]) -> tuple[str, int, bool] | None:
+    """Find the selected module, its argument offset and CPython's isolated flag."""
     isolated = False
     i = 0
     while i < len(args):
@@ -51,7 +51,7 @@ def _python_pip(args: list[str]) -> tuple[int, bool] | None:
                 if not module and i < len(args):
                     module = args[i]
                     i += 1
-                return (i, isolated) if module in _PIP_MODULES else None
+                return module, i, isolated
             elif flag in "WX":
                 # A value, including any I or m, consumes the tail or the next token.
                 if pos == len(arg) - 1:
@@ -106,6 +106,38 @@ def _target_problem(target: str, root: Path) -> str | None:
     return None
 
 
+def _installer_command(argv: list[str]) -> tuple[str, list[str], bool] | None:
+    """Unwrap only explicit interpreter and uv module forms. Preserve option boundaries."""
+    command, module = argv, False
+    while command:
+        name, args = command[0], command[1:]
+        exe = Path(name).name.lower()
+        isolated = False
+        if not module and _PYTHON_EXE_RE.fullmatch(exe):
+            found = _python_module(args)
+            if found is None:
+                return None
+            name, offset, isolated = found
+            args, module = args[offset:], True
+        if module:
+            if name == "runpy" and args and args[0] in _PIP_MODULES:
+                return "pip", args[1:], False
+            if name in _PIP_MODULES or name == "pip.__pip-runner__":
+                return "pip", args, isolated and command is argv and name in _PIP_MODULES
+            if name != "uv":
+                return None
+        elif re.fullmatch(r"pip(?:3(?:\.\d+)?)?(?:\.exe)?", exe):
+            return "pip", args, False
+        elif exe not in ("uv", "uv.exe"):
+            return None
+        run = uv_run_command(["uv", *args])
+        if run is None:
+            return "uv", args, False
+        start, module = run
+        command = args[start - 1:]  # consumes at least uv and run on each iteration
+    return None
+
+
 def installer_problem(argv: list[str], root: Path) -> dict[str, Any] | None:
     """Return one violation for an unsupported installer, otherwise None."""
     def refuse(reason: str, missing: list[str] | None = None) -> dict[str, Any]:
@@ -115,16 +147,11 @@ def installer_problem(argv: list[str], root: Path) -> dict[str, Any] | None:
             "message": f"ci_commands entry '{' '.join(argv)}' is not an isolated self-install ({reason}). {_NEXT}",
         }
 
-    start, module = uv_run_command(argv) or (0, False)
-    if start >= len(argv):
+    entry = _installer_command(argv)
+    if entry is None:
         return None
-    exe = Path(argv[start]).name.lower()
-    args = argv[start + 1:]
-    isolated = False
-    if module:
-        if argv[start] not in _PIP_MODULES:
-            return None
-    elif exe in ("uv", "uv.exe"):
+    exe, args, isolated = entry
+    if exe == "uv":
         at = _subcommand(args, ("pip", "sync", "add"), _UV_FLAGS, _UV_GLOBAL_VALUES)
         if at is None:
             return None
@@ -132,19 +159,10 @@ def installer_problem(argv: list[str], root: Path) -> dict[str, Any] | None:
             if _subcommand(args[at + 1:], ("install", "sync"), _UV_FLAGS, _UV_GLOBAL_VALUES) is None:
                 return None
         return refuse("not_isolated_mode")
-    elif _PYTHON_EXE_RE.fullmatch(exe):
-        found = _python_pip(args)
-        if found is None:
-            return None
-        offset, isolated = found
-        args = args[offset:]
-    elif not re.fullmatch(r"pip(?:3(?:\.\d+)?)?(?:\.exe)?", exe):
-        return None
-
-    at = _subcommand(args, ("install", "download", "wheel"), _PIP_FLAGS, _PIP_VALUES)
+    at = _subcommand(args, ("install", "download", "wheel", "lock"), _PIP_FLAGS, _PIP_VALUES)
     if at is None:
         return None
-    if start or not isolated:
+    if not isolated:
         return refuse("not_isolated_mode")
     if at:
         return refuse("option_not_allowed")
