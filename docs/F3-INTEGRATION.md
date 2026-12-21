@@ -105,6 +105,28 @@ Those two reproduced the in-scope write, protected refusal and Stop reminders
 without the launcher. This checks the Bash route only. It does not establish
 coverage for the other tool names in the matcher.
 
+## ZCode structured file tools on 2026-12-21
+
+At `6f949e9`, two fresh loopback environments installed the same plugin
+from a local marketplace. The 0.18.4 CLI offered three names from the
+hook matcher in build mode with this provider. They were Bash, Write and
+Edit. MultiEdit, NotebookEdit and ApplyPatch were absent from the requests.
+
+The scripted provider requested a Read of a tracked text file followed
+by a Write of the complete replacement or an Edit of the original string.
+Each tool had its own file under `protected/**` and a separate ordinary
+file. The repository had a committed policy and no active scope.
+
+| Four sessions per environment | Protected files | Ordinary files |
+|---|---|---|
+| Forwarding observer | Both PreToolUse decisions were `deny`. Both files retained the original bytes. | Both decisions were `allow`. Both files contained the replacement. |
+| System Python directly | Both tool results reported the policy refusal. Neither file changed. | Both tool results reported success. Both files changed as expected. |
+
+All eight sessions exited zero after three provider requests each. The
+observer saw Stop in all four instrumented sessions. Empty results,
+a flipped decision, missing feedback and wrong file contents were rejected.
+This test used no live model.
+
 ## ZCode CLI with a live model on 2026-12-21
 
 At `6f949e9` the same local plugin installation exposed seven skills and
