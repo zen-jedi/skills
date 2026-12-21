@@ -1,7 +1,10 @@
-"""Opt-in Go/Rust/Java/SQL static call edges for `review start --polyglot` (F2 graph milestone).
+"""Opt-in C/Go/Rust/Java/SQL static call edges for `review start --polyglot` (F2 graph milestone).
 
 Deliberate language matrix (supported constructs and limits):
 
+- **C**: direct local calls and uniquely defined external functions visible through
+  a prototype in the source or a directly included local header. The same C lexer
+  supplies symbol spans for grounding and literal include names for triage.
 - **Go**: top-level ``func`` declarations and methods are indexed per package directory.
   Bare in-package calls and import-qualified cross-package calls (parsed ``import``
   statements, alias or package-name qualifier, longest unambiguous directory suffix
@@ -42,7 +45,9 @@ import re
 from bisect import bisect_right
 from pathlib import PurePosixPath
 
-POLYGLOT_SUFFIXES = frozenset({".go", ".rs", ".java", ".sql"})
+from . import c_source
+
+POLYGLOT_SUFFIXES = frozenset({".go", ".rs", ".java", ".sql"}) | c_source.SUFFIXES
 MAX_DIAGNOSTICS = 12
 
 _GO_BUILTINS = frozenset(
@@ -336,6 +341,7 @@ class PolyglotIndex:
         # Committed source text already read once by the caller; `analyse` reuses it so
         # the polyglot mode never reads any blob a second time.
         self.blobs = dict(blobs) if blobs else {}
+        self.c = c_source.CIndex()
         # Go
         self.go_dirs: set[str] = set()
         self.go_package: dict[str, str | None] = {}
@@ -361,7 +367,9 @@ class PolyglotIndex:
 
     def collect(self, path: str, source: str) -> None:
         suffix = PurePosixPath(path).suffix
-        if suffix == ".go":
+        if suffix in c_source.SUFFIXES:
+            self.c.collect(path, source)
+        elif suffix == ".go":
             self._collect_go(path, source)
         elif suffix == ".rs":
             self._collect_rust(path, source)
@@ -497,6 +505,8 @@ class PolyglotIndex:
 
     def analyse(self, path: str, source: str, area: dict) -> list[dict]:
         suffix = PurePosixPath(path).suffix
+        if suffix in c_source.SUFFIXES:
+            return self.c.analyse(path, _Scan(path, source, area))
         if suffix == ".go":
             return self._analyse_go(path, source, area)
         if suffix == ".rs":
