@@ -193,3 +193,48 @@ Desktop nor any other tool in the matcher. They do not qualify a release.
   schema conformance and byte-identical staging by `pack --target zcode`.
 
 All tests are hermetic (tmp repos, no network, no host settings).
+
+## Fresh process context controls
+
+On 22 December 2026 in Asia/Almaty, the [five CLI checks](../SUPPORT.md#fresh-cli-context-on-2026-12-22)
+used the `skills` Git tree `6350792c0687c9f9430ebc70bd361a3c9906a686` from
+`77bbfcd`. The scenario-only changes in `f90eb6c` have the same tree under
+`skills/`. No model requests left the disposable environments.
+
+1. For each row run two series. Give each series a private bubblewrap
+   namespace with loopback only, a fresh home and a synthetic Git repository.
+   Copy the seven skills into the indicated project directory. Put distinct
+   markers in the project instruction file, a parent prompt and the file
+   `.lcb/goldfish_bundle.json`. Use a minimal JSON marker fixture, without
+   inferring bundle schema validity. Share the home and project across the
+   three processes in a series. Do not resume a previous session.
+2. Use a local scripted endpoint with placeholder credentials. Select
+   Anthropic Messages for Claude, a custom Responses provider for Codex,
+   the Gemini API for Gemini and Chat Completions for OpenCode and ZCode.
+   Point `ANTHROPIC_BASE_URL` and `GOOGLE_GEMINI_BASE_URL` to the loopback
+   origin. Use its `/v1` path as the base URL in the three other clients.
+   Gemini used API-key mode with workspace trust set only for the synthetic
+   project in that process. Without a selected auth method or trust, the
+   client stopped before sending a request. ZCode used the CLI bundled with
+   Desktop with a local provider in `~/.zcode/v2/provider_config.json` and
+   a matching default model in `setting.json`. Run the Node clients on
+   Node 24.16.0. No account, active checkout or persistent client settings
+   are needed.
+3. Send the parent prompt with the instruction file present. Start two
+   fresh readers with the same prompt, once with that file and once without.
+   Reverse the reader order in the second series and restore the exact
+   original instruction bytes. Return fixed text without tools for Claude,
+   Codex, Gemini and OpenCode. For ZCode readers return one `Read` of the
+   marker fixture followed by fixed text.
+4. Check requests by marker presence and skill names, independent of final
+   text. Require a successful exit and the scripted answer. Confirm the parent
+   marker in its own request, the workspace marker in the instruction-present
+   reader, and their absence from the clean reader. The parent marker must
+   also be absent from the instruction-present reader. Require the bundle
+   marker to be absent before any read. Compare both series by condition.
+
+The six launches per CLI produced 40 provider requests in total. All paired
+observations agreed. Empty and truncated series, a planted parent marker and
+a dropped skill name each failed the comparison. Setup failures and a trial
+with mismatched restored bytes were discarded and rerun. No request bodies
+or real conversation histories are needed to report the result.
