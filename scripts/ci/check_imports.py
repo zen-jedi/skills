@@ -10,8 +10,9 @@ from pathlib import Path
 
 # Restrict foundational components, not every coordinator. A new edge merits review.
 ALLOWED = {
-    **dict.fromkeys(("git_ops", "ground_links", "host_hooks", "pack_validate", "polyglot_graph",
+    **dict.fromkeys(("git_ops", "ground_links", "host_hooks", "pack_validate", "c_source",
                      "schema_check", "shell_tokens", "verify_budget"), frozenset()),
+    "polyglot_graph": {"c_source"},
     "assumptions": {"git_ops"},
     "conformance": {"git_ops", "schema_check"},
     "find_args": {"shell_tokens"},

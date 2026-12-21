@@ -348,7 +348,7 @@ def _analyse(root, path, oid, files, packages, area, *, discovery=False, index=N
     """Read one supported source file from the snapshot; return its edges.
 
     With `index` (an opt-in `--polyglot` `PolyglotIndex` already finalized over the whole
-    snapshot), Go/Rust/Java/SQL files resolve direct, unambiguous in-project routine
+    snapshot), C/Go/Rust/Java/SQL files resolve direct, unambiguous in-project routine
     calls; everything ambiguous, dynamic or unsupported stays bounded incomplete evidence.
     `read` (the single-shard mode's counted reader) replaces the direct blob fetch so every
     actual blob read is instrumented.
@@ -393,7 +393,7 @@ def _analyse(root, path, oid, files, packages, area, *, discovery=False, index=N
 def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False, shard_paths=None, read_counter=None):
     """Map the committed snapshot `ref` resolves to; `review start`, `goldfish pack --ref` and `review check` share it.
 
-    `polyglot=True` (the opt-in `review start --polyglot` mode) additionally reads Go/Rust/Java/SQL
+    `polyglot=True` (the opt-in `review start --polyglot` mode) additionally reads C/Go/Rust/Java/SQL
     sources and emits direct, unambiguous in-project call edges for them. The default output and
     behaviour are unchanged: without the flag, those files keep the `no_source_analyzer` boundary.
 
@@ -865,6 +865,6 @@ def register_subparsers(subparsers):
     start.add_argument(
         "--polyglot",
         action="store_true",
-        help="Also map Go, Rust, Java and SQL call edges (opt-in; default output is unchanged)",
+        help="Also map C, Go, Rust, Java and SQL call edges (opt-in; default output is unchanged)",
     )
     start.set_defaults(func=_review)

@@ -19,6 +19,7 @@ from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from . import c_source
 from .git_ops import (
     EXIT_CLI_ERROR,
     EXIT_OK,
@@ -1009,6 +1010,16 @@ def _extract_file_imports(
 ) -> list[tuple[str, str, str | None]]:
     """Return list of (specifier, target_pkg, resolved_target_file_or_none)."""
     fpath = root / relpath
+    if PurePosixPath(relpath).suffix in c_source.SUFFIXES:
+        try:
+            if (not fpath.resolve().is_relative_to(root.resolve()) or fpath.is_symlink()
+                    or not fpath.is_file() or fpath.stat().st_size > 1024 * 1024):
+                return []
+            unit = c_source.parse(fpath.read_text(encoding="utf-8"), includes_only=True)
+        except (OSError, RuntimeError, UnicodeError):
+            return []
+        return [(spec, file_pkg[dest], dest) for spec, _ in unit.includes
+                if (dest := c_source.local_header(relpath, spec)) in file_pkg]
     if not fpath.is_file():
         return []
     suffix = PurePosixPath(relpath).suffix.lower()
@@ -1234,6 +1245,9 @@ def _collect_import_grep_patterns(
         stem = posix.stem
         suffix = posix.suffix.lower()
         is_ep = t in pkg_entrypoints.get(t_pkg, set())
+        if posix.suffix in c_source.SUFFIXES:
+            _add(posix.name)
+            continue
 
         if is_ep:
             for pkg_name in root_to_names.get(t_pkg, ()):
@@ -1279,7 +1293,8 @@ def _analyze_packages_and_imports(
     pkg_cache: dict[str, str] = {}
 
     code_exts = _PY_EXTS | _TS_JS_EXTS
-    code_files = [f for f in repo_files if PurePosixPath(f).suffix.lower() in code_exts]
+    code_files = [f for f in repo_files if PurePosixPath(f).suffix.lower() in code_exts
+                  or PurePosixPath(f).suffix in c_source.SUFFIXES]
     code_file_set = set(code_files)
 
     file_pkg: dict[str, str] = {}

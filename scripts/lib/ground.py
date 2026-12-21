@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+from bisect import bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
@@ -17,7 +18,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
-from . import ground_links
+from . import c_source, ground_links
 from .git_ops import (
     EXIT_CLI_ERROR,
     EXIT_MISSING_BINARY,
@@ -37,6 +38,11 @@ TSX_EXTENSIONS = frozenset({".tsx", ".jsx"})
 MD_EXTENSIONS = frozenset({".md", ".markdown", ".mdx"})
 JSON_EXTENSIONS = frozenset({".json"})
 SOURCE_EXTENSIONS = PY_EXTENSIONS | TS_EXTENSIONS
+
+
+def _source_path(path: Path) -> bool:
+    return path.suffix.lower() in SOURCE_EXTENSIONS or path.suffix in c_source.SUFFIXES
+
 
 _LINE_RANGE_RE = re.compile(r"^L?(\d+)(?:-L?(\d+))?$")
 _URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
@@ -1769,6 +1775,16 @@ def _extract_symbols_for_text(
     `export * from './x'` adds the exports of `./x` one hop deep (P11.U2).
     """
     ext = path.suffix.lower()
+    if path.suffix in c_source.SUFFIXES:
+        lines = [m.start() for m in re.finditer("\n", text)]
+        syms = {}
+        for s in c_source.parse(text).symbols:
+            if s.name in syms and s.kind == "prototype":
+                continue
+            public = path.suffix == ".h" or (s.kind == "function" and not s.internal)
+            syms[s.name] = SymbolEntry(s.name, s.kind, bisect_right(lines, s.start) + 1,
+                                       bisect_right(lines, s.end) + 1, exported=public)
+        return syms, {name for name, s in syms.items() if s.exported}, "c_lexer", None
     if ext in PY_EXTENSIONS:
         syms, exps, err = _extract_python_symbols(text, filename=str(path))
         return syms, exps, "ast", err
@@ -2298,7 +2314,7 @@ def _extract_doc_citations_and_refs(doc_text: str) -> tuple[list[tuple[int, str]
 
         for m in bracket_cite_re.finditer(line):
             item = m.group(1)
-            if _URL_SCHEME_RE.match(item):
+            if _URL_SCHEME_RE.match(item) and Path(item.split(":", 1)[0]).suffix not in c_source.SUFFIXES:
                 continue
             key = (line_no, item)
             if key not in seen_cites:
@@ -2309,7 +2325,7 @@ def _extract_doc_citations_and_refs(doc_text: str) -> tuple[list[tuple[int, str]
             inner = m.group(1).strip()
             if not inner or " " in inner or "*" in inner or "<" in inner or "{" in inner:
                 continue
-            if _URL_SCHEME_RE.match(inner):
+            if _URL_SCHEME_RE.match(inner) and not re.fullmatch(r"[\w.-]+\.[ch]:[\w.-]+", inner):
                 continue
             if ":" in inner:
                 file_part, _ = inner.rsplit(":", 1)
@@ -2318,8 +2334,9 @@ def _extract_doc_citations_and_refs(doc_text: str) -> tuple[list[tuple[int, str]
                     if key not in seen_cites:
                         seen_cites.add(key)
                         citations.append(key)
-            elif "/" in inner and Path(inner.split("#", 1)[0]).suffix.lower() in (
-                SOURCE_EXTENSIONS | MD_EXTENSIONS | JSON_EXTENSIONS
+            elif "/" in inner and (
+                _source_path(Path(inner.split("#", 1)[0]))
+                or Path(inner.split("#", 1)[0]).suffix.lower() in MD_EXTENSIONS | JSON_EXTENSIONS
             ):
                 key = (line_no, inner.split("#", 1)[0])
                 if key not in seen_files:
@@ -2347,7 +2364,7 @@ def _check_diff_drift(
 
     for status, relpath, old_relpath in changes:
         ext = Path(relpath).suffix.lower()
-        if ext in SOURCE_EXTENSIONS:
+        if _source_path(Path(relpath)):
             changed_sources.append(relpath)
             source_paths_for_docs.append(relpath)
             if old_relpath is not None and old_relpath not in source_paths_for_docs:
@@ -2356,7 +2373,7 @@ def _check_diff_drift(
             changed_docs.append(relpath)
 
         old_lookup = old_relpath if old_relpath is not None else relpath
-        if Path(old_lookup).suffix.lower() not in SOURCE_EXTENSIONS:
+        if not _source_path(Path(old_lookup)):
             continue
 
         base_text = _git_show_text(root, base_sha, old_lookup)
