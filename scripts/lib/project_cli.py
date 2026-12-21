@@ -198,6 +198,10 @@ def observation(sample):
 
 
 def check(root, sha, spec, approval, *, seed=False, checker_hashes=None):
+    return _sample_claims(root, sha, spec, approval, spec["claims"], seed=seed, checker_hashes=checker_hashes)
+
+
+def _sample_claims(root, sha, spec, approval, claims, *, seed=False, checker_hashes=None):
     profile, version, contents = spec["profile"], spec["version"], {}
     try:
         observe, digests = sampler(approval["authority_commit"], seed, profile, contents, version)
@@ -264,8 +268,10 @@ def check(root, sha, spec, approval, *, seed=False, checker_hashes=None):
             return failure("infrastructure_error", built["error"])
         if built["exit"]:
             return failure("invalid_artifact", "build_failed")
+        if not claims:
+            return failure("invalid_artifact", "missing_claims")
         checks = []
-        for claim in spec["claims"]:
+        for claim in claims:
             check_row = {"id": claim["id"]}
             for kind in ("positive", "counterexample"):
                 rows = []
@@ -283,6 +289,44 @@ def check(root, sha, spec, approval, *, seed=False, checker_hashes=None):
             checks.append(check_row)
         green = all(row["passed"] for row in checks)
         return {"status": "green" if green else "red", "checks": checks, "commit": sha}, 0 if green else 3
+
+
+def observe_changes(args):
+    """Informational replay of approved public cases. Never issue a partial acceptance receipt."""
+    from .release import _resolve
+
+    root = repo_root(args.repo)
+    spec, request, approval = project_spec.read(args.spec, approved=True, repo=root, verify_schema_pin=True)
+    old, prior = spec, request
+    if args.previous_spec is not None:
+        old, prior, _ = project_spec.read(args.previous_spec, approved=False)
+    base = _resolve(root, args.base_ref)
+    tip = _resolve(root, args.ref)
+    delta = run_git(root, ["diff-tree", "--no-commit-id", "--no-renames", "-r", "-z", "--name-only", base, tip],
+                    check=True, binary_output=True).stdout
+    paths = {os.fsdecode(path) for path in delta.split(b"\0") if path}
+    declared = {path for revision in (old, spec) for wave in revision["waves"] for path in wave["paths"]}
+    impact = project_spec._impact(old, spec, prior["id"], request["id"], changed_paths=paths)
+    selected = {row["wave"] for row in impact["checks"]}
+    claims = [claim for claim in spec["claims"] if claim["wave"] in selected]
+    report = {
+        "informational_only": True, "reuse_permitted": False, "spec_id": request["id"],
+        "previous_spec_id": prior["id"], "base_commit": base, "commit": tip,
+        "changed_paths": sorted(paths & declared), "undeclared_path_count": len(paths - declared),
+        "affected_waves": [row["wave"] for row in impact["checks"]],
+        "checks": [], "outcome": "no_affected_claims",
+    }
+    rc = 0
+    if claims:
+        # Keep each ordered case intact. Only the approved new spec can supply executable inputs.
+        result, rc = _sample_claims(root, tip, spec, approval, claims)
+        if result["status"] in ("green", "red"):
+            report.update(outcome="matched" if rc == 0 else "mismatch", checks=result["checks"])
+            rc = 0  # A mismatch is a completed observation, not an additional gate.
+        else:
+            report.update(outcome=result["status"], reason=result["reason"])
+    json_emit({**report, **project_spec.access_report()}, pretty=args.pretty)
+    return rc
 
 
 def handle_check(args):

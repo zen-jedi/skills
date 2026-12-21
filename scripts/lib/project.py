@@ -478,6 +478,8 @@ def _handle(args):
                 raise LcbError("Unable to observe the baseline", rc, code=report["status"], details=report)
             from . import project_seed
             return project_seed.initialize(args, spec, approval)
+        if args.operation == "observe-changes":
+            return project_cli.observe_changes(args)
         return project_cli.handle_check(args)
     contract = _requirements(args.brief)
     if args.operation == "init":
@@ -529,11 +531,16 @@ def register_subparsers(subparsers):
     inputs.add_argument("--brief", type=Path, help="Owner brief (defaults to the installed records CLI brief)")
     check.add_argument("--ref", default="HEAD")
     check.add_argument("--seed", help="Repeat a previous check's generated record IDs")
+    observe = actions.add_parser("observe-changes", help="Replay affected public examples from an approved spec")
+    observe.add_argument("--spec", type=Path, required=True)
+    observe.add_argument("--previous-spec", type=Path, help="Earlier spec for impact analysis only")
+    observe.add_argument("--base-ref", required=True)
+    observe.add_argument("--ref", default="HEAD")
     from .release import register_accept
 
     register_accept(actions)
     from .build import register_build
 
     register_build(actions)
-    for command in (init, check):
+    for command in (init, check, observe):
         command.set_defaults(func=_handle)
