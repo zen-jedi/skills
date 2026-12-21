@@ -271,14 +271,18 @@ def _parse_git_config_args(
     return verb, operands
 
 
-def _git_config_file_write(args: list[str]) -> tuple[str, bool] | None:
-    """Return the explicit file and whether an editor could rewrite its inode.
+_GIT_CONFIG_ENV = frozenset({"GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"})
+
+
+def _git_config_file_write(args: list[str], assignments: list[str]) -> tuple[str, bool, bool] | None:
+    """Return the selected file, whether it is edited in place and whether it is root-relative.
 
     The key checks retain their historical conservative readings. For a path,
     Git stops parsing options at the first operand and the last file wins.
     Ordinary updates replace the file via a lock rather than editing in place.
     """
     path = None
+    use_global = use_system = False
     verb = args[0] if args and not args[0].startswith("-") and args[0] in _GIT_CONFIG_VERBS else None
     idx = int(verb is not None)
     while idx < len(args):
@@ -300,6 +304,14 @@ def _git_config_file_write(args: list[str]) -> tuple[str, bool] | None:
                     path = attached
             elif name == "--no-file":
                 path = None
+            elif name.startswith("--g") and "--global".startswith(name):
+                use_global = True
+            elif name.startswith("--s") and "--system".startswith(name):
+                use_system = True
+            elif name.startswith("--no-g") and "--no-global".startswith(name):
+                use_global = False
+            elif name.startswith("--no-s") and "--no-system".startswith(name):
+                use_system = False
             elif name.startswith("--get-"):
                 return None
             elif name in _GIT_CONFIG_VERBS:
@@ -322,28 +334,50 @@ def _git_config_file_write(args: list[str]) -> tuple[str, bool] | None:
                 break
             if flag in "el":
                 verb = "-" + flag
-    if not path or path == "-" or verb in _GIT_CONFIG_READ_VERBS:
+    if verb in _GIT_CONFIG_READ_VERBS:
         return None
     if verb is None and len(args) - idx < 2:  # A single key is a legacy query.
         return None
-    return path, verb in ("edit", "--edit", "-e")
+    # --file wins over GIT_CONFIG. Only the selected global/system file
+    # uses Git's repository setup directory instead of the caller's prefix.
+    from_root = path is None and (use_global or use_system)
+    if path is None:
+        key = "GIT_CONFIG_GLOBAL" if use_global else "GIT_CONFIG_SYSTEM" if use_system else "GIT_CONFIG"
+        for assignment in reversed(assignments):
+            name, _, value = assignment.partition("=")
+            if name == key:
+                path = value
+                break
+    if not path or path == "-":
+        return None
+    return path, verb in ("edit", "--edit", "-e"), from_root
 
 
 def _git_config_file_denial(
     root: Path, cwd: Path, scope: dict[str, Any] | None, policy: dict[str, Any],
     args: list[str], dirs: list[str], uncertain: bool, existing: set[str], check_write: WriteCheck, work: _Budget,
+    assignments: list[str],
 ) -> str | None:
-    """Check explicit destinations against policy, preserving ordinary Git configuration under a scope."""
-    write = _git_config_file_write(args)
+    """Check command-local destinations without consulting the hook's own environment."""
+    write = _git_config_file_write(args, assignments)
     if write is None:
         return None
-    path, content = write
+    path, content, from_root = write
     if _unknown_operand(path) or (not Path(path).is_absolute() and (
         uncertain or any(_unknown_operand(d) for d in dirs) or (work.find_action and work.find_action.endswith("dir"))
     )):
         return _with_next("Blocked unresolved git config destination", _NEXT_EDIT_TOOLS)
     if work.find_action and "{}" in path:
         return _with_next("Blocked computed git config destination in find", _NEXT_EDIT_TOOLS)
+    if from_root and not Path(path).is_absolute():
+        # A nested checkout has its own setup directory. Never walk above the
+        # policy root or guess the setup directory of an external repository.
+        if not cwd.is_relative_to(root):
+            return _with_next("Blocked unresolved git config repository", _NEXT_EDIT_TOOLS)
+        while cwd != root and not (cwd / ".git").exists():
+            if charge := _budget_charge(work, "git config parent directories"):
+                return charge
+            cwd = cwd.parent
     for word in _brace_expand("./" + path if path.startswith("&") else path):
         candidates = _write_candidates(word, cwd, work)
         if candidates is None:
@@ -2714,17 +2748,22 @@ def _wrapper_chdir_denial(
         return main_denial
     assignments: list[str] = []
     read = _read_wrapper_options(tokens, assignments=assignments)
-    if scope is not None and name == "env" and read is not None and read[1] is None:
+    git_line = None
+    if name == "env" and read is not None and read[1] is None and (scope is not None or policy is not None):
         # The regular unwrap discards assignments. After -- or a bare - they can also
         # precede the executable in the returned tail. Never inspect its arguments as env.
         tail = tokens[1 + read[3]:]
         argv = _strip_env_prefix(tail)
-        if argv and Path(argv[0]).name in _TAR_COMMANDS and _tar_extracts(argv[1:]):
-            assignments.extend(tail[:len(tail) - len(argv)])
+        assignments.extend(tail[:len(tail) - len(argv)])
+        if policy is not None and argv and Path(argv[0]).name == "git":
+            config = [a for a in assignments if a.partition("=")[0] in _GIT_CONFIG_ENV]
+            if config and _parse_git_invocation(argv)[2] == "config":
+                git_line = shell.from_argv([*config, *argv], stdin=stdin)
+        if scope is not None and argv and Path(argv[0]).name in _TAR_COMMANDS and _tar_extracts(argv[1:]):
             denial = _tar_options_env_denial(Path(argv[0]).name, assignments)
             if denial is not None:
                 return denial
-    if read is not None and read[0] is None and read[1] is None:
+    if read is not None and read[0] is None and read[1] is None and git_line is None:
         if name == "sudo" and (scope is not None or policy is not None):
             # The legacy prefix reader may take an option value such as the
             # host for the command. Keep its checks and check the parsed argv too.
@@ -2765,21 +2804,21 @@ def _wrapper_chdir_denial(
             root, cur_cwd, scope, line, existing_nontest, policy, check_write=check_write,
             _depth=_depth + 1, _work_budget=work_budget,
         )
-    assert chdir is not None
-    chdir_cwds = _wrapper_chdir_cwds(cur_cwd, chdir)
+    chdir_cwds = _wrapper_chdir_cwds(cur_cwd, chdir) if chdir is not None else [cur_cwd]
     if chdir_cwds is None:
         return _with_next(
             f"Blocked `{name}` chdir to '{chdir}': the directory depends on a variable or expansion, so "
             "the guard cannot see what the inner command changes",
             "use a literal directory below the repository root.",
         )
-    # the inner command: everything after the wrapper's options (main's unwrap already checked it
-    # from the outer cwd; here it is checked from each candidate directory)
-    inner_line = _wrapper_inner_line(tokens, stdin)
+    # Keep config assignments attached when projecting env's command, including
+    # when there is no chdir. The ordinary unwrap already checked the bare argv.
+    inner_line = git_line or _wrapper_inner_line(tokens, stdin)
     if inner_line is None:
         return None
     for inner_cwd in chdir_cwds:
-        charge = _budget_charge(work_budget, "wrapper chdir fan-out")
+        charge = (_charge_wrapper_line(work_budget, inner_line, "env git config recheck")
+                  if git_line else _budget_charge(work_budget, "wrapper chdir fan-out"))
         if charge is not None:
             return charge
         chdir_denial = _check_run_command(
@@ -3890,7 +3929,7 @@ def _walk_program(
             if sub == "config" and policy is not None:
                 denial = _git_config_file_denial(
                     root, seg_cwd, scope, policy, sub_args, c_dirs, cwd_uncertain,
-                    prospective_nontest, check_write, _work_budget,
+                    prospective_nontest, check_write, _work_budget, raw_tokens[:len(raw_tokens) - len(tokens)],
                 )
                 if denial:
                     return denial
