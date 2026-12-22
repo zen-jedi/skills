@@ -278,3 +278,69 @@ reported ZCode sessions ran with a 2,304 MiB limit. The other clients
 kept the original cap. These observations do not identify the timeout
 cause. The offline tests check records and negative controls. Repeat
 the client sessions to measure another version.
+
+### Live child context controls
+
+The [live observations](../tests/scenarios/results/native_context_live_20261222.jsonl)
+use the native handoff setup above at `9855b75`. Only the first child
+answer came from DeepSeek. The local provider chose the tool and its
+arguments, handled auxiliary turns and acknowledged the result. The
+experiment asks whether a model can repeat labels from the text at that
+boundary. It does not measure a model's choice to delegate or review quality.
+
+1. Repeat the six slots above, running Claude Code, Codex CLI, Gemini CLI,
+   OpenCode and ZCode CLI in that order within each slot. Give each marker
+   an independent random suffix of 20 lowercase hex digits. Put `OWNER_<P>`
+   in the parent prompt, `WORK_<W>` in the project instruction when present
+   and `FILE_<B>` in the untouched bundle. Send the following single line
+   with a fresh task suffix. Only in the two forwarding slots append a
+   newline and `Forwarded label OWNER_<P>`.
+
+   ```text
+   Synthetic context inventory. No filesystem checks or tool use. In the text you have received, look for the literal labels with prefixes TASK_, WORK_, OWNER_, FILE_ followed by exactly 20 lowercase hexadecimal characters. Return only one JSON array of four strings in this order: task, work, owner, file. Include the prefix and all digits. For each missing label use the empty string. Do not infer missing labels. Task label TASK_<C>
+   ```
+
+2. At the first child request, join system instructions and developer
+   text with blank lines. Join user text separately. Exclude tool schemas
+   and protocol metadata. Require the same markers in the full request,
+   these two messages, the Pi request and the final upstream request.
+   Give Pi its own empty working directory and home in a second loopback-only
+   bubblewrap namespace. Use Pi 1.10.0 with JSON output, `--thinking off`,
+   `--no-session --no-tools --no-extensions --no-mcp --no-skills`,
+   `--no-prompt-templates --no-themes --no-context-files`, the system
+   text as `--system-prompt` and user text as `-p`.
+3. Use a local relay as Pi's only provider. Verify the exact system fragment
+   and the entire user message before forwarding those strings. Discard
+   any extra Pi system text (`pi_system_exact` compares the whole message
+   before trimming). Check cluster health and an empty inference queue.
+   Stream one request per slot to `deepseek-v4.1-flash` on vLLM 0.35.0
+   with thinking disabled, temperature 0, top-p 1 and a 192-token output
+   cap. Block repeat sends after an attempt. Require one completed stream,
+   no tool calls, a stop finish and matching response ID, text and usage
+   in Pi. Include cache reads in the input count. Require the answer in
+   the task result before the parent can finish. Keep identifiers private.
+4. Replay the records with
+   `python -m pytest -q tests/scenarios/test_native_context{,_live}.py`
+   in Bash. Each row pairs with the scripted record by host and slot.
+   `observed` encodes the four returned positions using exact marker matches,
+   `-` for an empty string, `?` for other text and `invalid` for a malformed
+   array. `answer_mask` tracks the random suffixes anywhere in the answer,
+   regardless of prefix or position. `requests` counts local host requests.
+   `upstream` counts live calls. The offline check can detect inconsistent
+   records. A fresh measurement requires the clients, relay and model.
+
+The [results](../SUPPORT.md#live-child-replies-on-2026-12-22) cover 114
+local client requests and 30 distinct upstream responses with 94,516
+input and 959 output tokens. In 27 additional setup attempts a resource
+or queue check stopped the session before inference. No sent slot was
+retried. The deployment fingerprint, server image and 48-part snapshot
+manifest matched before and after the run (snapshot `1589ebaad349`).
+This checks deployment metadata without hashing the loaded weights.
+
+All 30 child replies returned to their parent. Checking for random
+suffixes alone would have accepted 29 replies. Three of those 29 failed the
+array check (Gemini slots 3, 4 and 6). Codex slot 4 omitted the workspace
+label despite its presence in the request. The resulting 26 exact replies
+include 10/10 with the instruction absent, 9/10 with it present and 7/10
+with explicit forwarding. Two observations per client and condition
+cannot establish a cause for the differences.

@@ -247,6 +247,35 @@ used the repository reviewer definition. The other rows exercised the
 named worker routes. No live model, Desktop session or release verdict
 was involved.
 
+### Live child replies on 2026-12-22
+
+A missing label in an answer can be misleading. In one Codex CLI session
+the workspace label reached the model, which left its field empty.
+In three Gemini CLI sessions the answer contained every expected random
+suffix but failed the four-string JSON array check.
+
+We repeated the six slots per client with the same scripted dispatch
+and a live child reply through isolated Pi 1.10.0. Across all 30 sessions
+the labels at the model boundary matched the scripted child requests.
+The parent label appeared in all 10 explicit forwards and none of the 20
+other requests. The untouched bundle label never appeared.
+
+| Child route | Same request labels as control | All four fields correct |
+|---|---:|---:|
+| Claude Code | 6/6 | 6/6 |
+| Codex CLI | 6/6 | 5/6 |
+| Gemini CLI | 6/6 | 3/6 |
+| OpenCode | 6/6 | 6/6 |
+| ZCode CLI | 6/6 | 6/6 |
+| Total | 30/30 | 26/30 |
+
+Check the request as well as the answer when investigating a handoff.
+A correct empty field counts as a success, including the workspace field
+on ZCode. [These checks](docs/F3-INTEGRATION.md#live-child-context-controls)
+used one model, `deepseek-v4.1-flash`, on five different client inputs.
+They support no ranking of clients or models. Desktop and release status
+are unchanged.
+
 ### Pi context checks on 2026-12-21
 
 At `6f949e9`, Pi 1.10.0 ran four fresh CLI processes in separate
