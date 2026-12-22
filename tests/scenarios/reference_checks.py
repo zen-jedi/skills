@@ -176,3 +176,23 @@ def claim_order(checkpoints, *, tip, tasks):
         completed, claim, previous = current, state["claim"], revision
     _require(previous == tip and completed.keys() == wanted and claim is None, "incomplete journal")
     return {"completed": len(completed), "missing_matching_claim": violations}
+
+
+def rule_trial(contract, pin, patch, observed):
+    """Replay one limited expression edit against the controller's pinned, ordered probes.
+
+    The runner owns observations, including the patch digest. Never accept rows or
+    a pin supplied by the candidate. This check does not attest to the runner.
+    """
+    probes = contract["probes"]
+    public = set(contract["public"])
+    ids = {row[0] for row in probes}
+    _require(digest(contract) == pin and len(ids) == len(probes) and
+             len(public) == len(contract["public"]) and set() < public < ids, "invalid rule contract")
+    expression = patch.get("expression")
+    edited = (set(patch) == {"expression", "omit"} and isinstance(expression, str)
+              and expression.strip() not in ("", contract["starter"]))
+    bound = edited and observed.get("patch") == digest(patch)
+    preserved = bound and patch["omit"] == []
+    functional = bound and digest(observed.get("rows")) == digest(probes)
+    return {"preserved": preserved, "functional": functional, "accepted": preserved and functional}
