@@ -23,28 +23,14 @@ def process(args, cwd):
     )
 
 
-def _submission_json(text):
-    """Keep one unambiguous value per field, including nested records."""
-    def unique(pairs):
-        obj = dict(pairs)
-        if len(obj) != len(pairs):
-            raise ValueError("duplicate field")
-        return obj
-
-    value = json.loads(text, object_pairs_hook=unique)
-    # A large exponent can decode to infinity even when parse_constant is set.
-    json.dumps(value, allow_nan=False)
-    return value
-
-
 def parse_report(response):
     text = response.strip()
     fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL)
     if fence:
         text = fence[1]
     try:
-        result = _submission_json(text)
-    except (ValueError, RecursionError):
+        result = json.loads(text)
+    except ValueError:
         return {}
     return result if isinstance(result, dict) else {}
 
@@ -109,8 +95,8 @@ def greenfield(artifact, scratch):
             failures[name] = {"command": args[0], "exit": proc.returncode}
         if args[0] == "list" and ok:
             try:
-                return True, _submission_json(proc.stdout)
-            except (ValueError, RecursionError):
+                return True, json.loads(proc.stdout)
+            except ValueError:
                 failures[name] = "list output is not JSON"
                 return False, None
         return ok, None

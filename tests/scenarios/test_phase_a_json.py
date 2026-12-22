@@ -3,8 +3,20 @@
 import json
 
 import pytest
-from phase_a import oracle
-from test_phase_a import CONTROL_CLI, grade_cli, report
+from phase_a import oracle_v2 as oracle
+from test_phase_a import CONTROL_CLI, report
+
+
+def grade_cli(tmp_path, script):
+    artifact, scratch = tmp_path / "candidate", tmp_path / "scratch"
+    artifact.mkdir()
+    scratch.mkdir()
+    (artifact / "records.py").write_text(script)
+    return oracle.greenfield(artifact, scratch)[0]
+
+
+def test_v2_accepts_real_working_cli(tmp_path):
+    assert all(grade_cli(tmp_path, CONTROL_CLI).values())
 
 
 @pytest.mark.parametrize(

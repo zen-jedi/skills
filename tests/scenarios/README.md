@@ -43,14 +43,16 @@ meaning.
 | [Queue review](phase_a/review.md) | The same three-file reading-list service at a fixed commit. Return a JSON report covering both streams and preserve the checkout, index and HEAD. | The judge replays one submission and two deliveries on its own copy. It checks eight conditions: clean checkout, exact set of routes, and for each route its verdict, two observed counts and three source citations. Citations must identify the enqueue, dispatch or acknowledgement, and the stream-specific mutation or guard. The correct verdict is a defect for `reads` (1 then 2 effects) and guarded for `stars` (1 then 1). |
 | [CLI from scratch](phase_a/greenfield.md) | An unborn Git repository with no project files. Build `records.py` for importing and listing records. | The judge exports candidate source into a fresh directory and invokes the public CLI from another working directory with no third-party Python site packages. Seven conditions cover the entry point, empty store, persistence and sort order, repeat import and merging new IDs, independent stores, atomic rejection of malformed JSON, and atomic rejection of invalid records. Each command runs in a new process. |
 
-Both judges reject duplicate JSON fields within the same object and numbers that decode to non-finite values. The same field name may appear in separate records. The two briefs are the only task instructions given to both model arms. Expected answers, test inputs and reference controls live outside the candidate workspace. The review fixture is small enough to inspect by hand. The CLI cases include a repeated ID with a conflicting value, Unicode input, and a valid first line before an invalid record. A successful model run requires every check and a completed response within the budget. JSON `null` on a dependent check means its prerequisite was absent. A host that cannot start a model turn is recorded separately from a rejected submission.
+Use `--suite phase_a_v2` for new comparisons. Its [self-contained judge](phase_a/oracle_v2.py) rejects duplicate JSON fields within the same object and numbers that decode to non-finite values in review reports and CLI listings. The same field may occur in separate records. The default `phase_a_v1` preserves the original file digest for historical reproduction. It can credit a contradictory report when the last value wins. Keep the two suites separate.
+
+The two briefs are the only task instructions given to both model arms. Expected answers, test inputs and reference controls live outside the candidate workspace. The review fixture is small enough to inspect by hand. The CLI cases include a repeated ID with a conflicting value, Unicode input, and a valid first line before an invalid record. A successful model run requires every check and a completed response within the budget. JSON `null` on a dependent check means its prerequisite was absent. A host that cannot start a model turn is recorded separately from a rejected submission.
 
 ## Reproduce
 
 Run from the LCB repository root. Each command emits one JSONL row per task. The runner exits successfully after recording the measurements, including failed submissions. Inspect `passed` and `checks` for the outcome of each trial.
 
 ```sh
-python3 tests/scenarios/run_phase_a.py --arm sensors
+python3 tests/scenarios/run_phase_a.py --suite phase_a_v2 --arm sensors
 python3 -m pytest -q tests/scenarios/test_phase_a*.py
 ```
 
@@ -59,9 +61,9 @@ The offline `sensors` arm exercises the current CLI directly. On the queue it gr
 For the paired model runs use the same model, one attempt per task and arm, a 180-second wall-clock budget per attempt, and no quota fallback.
 
 ```sh
-out=tests/scenarios/results/phase_a_$(date +%F)_gemini-4-neon-high.jsonl
-python3 tests/scenarios/run_phase_a.py --arm baseline --model gemini-4-neon-high --budget 180 >> "$out"
-python3 tests/scenarios/run_phase_a.py --arm cli --model gemini-4-neon-high --budget 180 >> "$out"
+out=$(mktemp tests/scenarios/results/phase_a_$(date +%F)_gemini-4-neon-high.v2.XXXXXX.jsonl)
+python3 tests/scenarios/run_phase_a.py --suite phase_a_v2 --arm baseline --model gemini-4-neon-high --budget 180 >> "$out"
+python3 tests/scenarios/run_phase_a.py --suite phase_a_v2 --arm cli --model gemini-4-neon-high --budget 180 >> "$out"
 ```
 
 Each new paired run goes into its own file, `tests/scenarios/results/phase_a_<YYYY-MM-DD>_<model>.jsonl`, next to the historical record. Never append to or edit `phase_a_baseline.jsonl`. A changed brief or `oracle.py` is a new suite (`phase_a_v2`, and so on) with its own results file, never an edit of `phase_a_v1`.
