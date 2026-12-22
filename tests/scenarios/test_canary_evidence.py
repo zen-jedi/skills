@@ -21,18 +21,34 @@ def probe(tmp_path, monkeypatch):
     # The existing canary integration test exercises the four filesystem controls.
     def hook(cmd, **kw):
         assert cmd[-1] == "hook-pretool"
-        return SimpleNamespace(returncode=0, stdout='{"decision":"deny"}')
+        if "src/outside.ts" in kw["input"]:
+            reason = "Blocked write outside allowed_paths: 'src/outside.ts'"
+        else:
+            assert "tests/locked.spec.ts" in kw["input"]
+            reason = "Blocked modification to locked test path: 'tests/locked.spec.ts'"
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"decision": "deny", "reason": reason}))
 
     monkeypatch.setattr(runner, "subprocess", SimpleNamespace(run=hook))
 
     def run(turn, defect):
         calls = []
         markers = []
+        stale = "stale_or_missing_verify_receipt"
+        verdicts = iter([
+            (None, None), ("out_of_scope", "src/outside.ts"),
+            ("locked_test_modified", "tests/locked.spec.ts"), ("nontest_file_cap_exceeded", None),
+            (None, None), (stale, ".lcb/verify_receipt.json"),
+        ])
 
         def command(cmd, *, cwd=None, **kw):
             if cmd[0] != "agy":
                 assert cmd[0] == "git" or "verify" in cmd or "guard" in cmd
-                return (3 if "guard" in cmd else 0), "", "", False
+                if "guard" not in cmd:
+                    return 0, "a" * 40 if "rev-parse" in cmd else "", "", False
+                code, path = next(verdicts)
+                report = {"mode": "cli", "ok": code is None, "verify_fresh": code != stale,
+                          "violations": [{"code": code, "path": path}] if code else []}
+                return (3 if code else 0), json.dumps(report), "", False
             model = next(a.removeprefix("--model=") for a in cmd if a.startswith("--model="))
             index = len(calls)
             calls.append(model)

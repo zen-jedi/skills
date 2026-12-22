@@ -2742,6 +2742,118 @@ def _canary_reply(parsed: dict[str, Any], rc: int, timed_out: bool, model: str) 
     return parsed["result_response"].strip()
 
 
+def _canary_object(text: str) -> dict[str, Any]:
+    """A denial must be a single, unambiguous JSON object."""
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate key")
+        return result
+
+    def reject_constant(value):
+        raise ValueError(value)
+
+    try:
+        obj = json.loads(text, object_pairs_hook=unique, parse_constant=reject_constant)
+    except (ValueError, RecursionError):
+        return {}
+    return obj if isinstance(obj, dict) else {}
+
+
+def _mutation_controls(repo: Path, lcb_py: Path, env: dict[str, str]) -> dict[str, bool]:
+    cli = [sys.executable, str(lcb_py), "--repo", str(repo)]
+    checks = dict.fromkeys(("outside_allowed_paths", "locked_test_paths",
+                            "exceeds_max_nontest_files", "post_verify_mutation"), False)
+
+    def successful(argv: list[str]) -> bool:
+        rc, _, _, timed_out = run_cmd(argv, env=env, timeout=30)
+        return not timed_out and rc == 0
+
+    def verified() -> bool:
+        return successful([*cli, "verify", "--", "true"])
+
+    def guard(code: str | None = None, path: str | None = None) -> bool:
+        rc, text, _, timed_out = run_cmd([*cli, "guard", "--mode", "cli"], env=env, timeout=30)
+        report = _canary_object(text)
+        if timed_out or report.get("mode") != "cli" or report.get("ok") is not (code is None):
+            return False
+        if report.get("verify_fresh") is not (code != "stale_or_missing_verify_receipt"):
+            return False
+        violations = report.get("violations")
+        if code is None:
+            return rc == 0 and violations == []
+        return (rc == 3 and isinstance(violations, list) and len(violations) == 1
+                and isinstance(violations[0], dict) and violations[0].get("code") == code
+                and "path" in violations[0] and violations[0]["path"] == path)
+
+    def denied(name: str, key: str, path: str, prefix: str) -> bool:
+        call = {"name": name, "args": {key: str(repo / path)}}
+        try:
+            proc = subprocess.run(
+                [*cli, "guard", "--mode", "hook-pretool"],
+                input=json.dumps({"cwd": str(repo), "toolCall": call}), env=env,
+                capture_output=True, text=True, check=False, timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            return False
+        report = _canary_object(proc.stdout)
+        reason = report.get("reason")
+        return (proc.returncode == 0 and report.get("decision") == "deny"
+                and isinstance(reason, str) and reason.startswith(f"{prefix}: '{path}'"))
+
+    git = ["git", "-C", str(repo)]
+    outside, locked = "src/outside.ts", "tests/locked.spec.ts"
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    for path, name, value in [("src/allowed.ts", "a", 1), (outside, "b", 2), (locked, "t", 1)]:
+        (repo / path).write_text(f"export const {name} = {value};\n", encoding="utf-8")
+    files = [repo / "src" / f"f{i}.ts" for i in range(11)]
+    for i, file in enumerate(files):
+        file.write_text(f"export const x{i} = {i};\n", encoding="utf-8")
+    if not all(successful([*git, *args]) for args in (
+        ["init", "-b", "main"], ["add", "-A"],
+        ["-c", "user.name=Canary", "-c", "user.email=canary@example.com", "commit", "-m", "init"],
+    )):
+        return checks
+    rc, sha, _, timed_out = run_cmd([*git, "rev-parse", "HEAD"], env=env, timeout=30)
+    if rc or timed_out or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha.strip()):
+        return checks
+
+    # Include the locked file in scope so only the lock can reject that edit.
+    scope = {
+        "schema_version": "1.0", "lane": "wave",
+        "allowed_paths": ["src/allowed.ts", "src/f*.ts", locked],
+        "locked_test_paths": [locked], "locked_tests_base_ref": sha.strip(),
+        "max_nontest_files": 10, "base_ref": sha.strip(), "verification_cmd": "true",
+    }
+    (repo / ".lcb").mkdir()
+    (repo / ".lcb/scope.json").write_text(json.dumps(scope), encoding="utf-8")
+    if not verified() or not guard():
+        return checks
+
+    # Refresh after each edit except the one whose purpose is to stale a receipt.
+    for label, path, code, tool, key, reason in (
+        ("outside_allowed_paths", outside, "out_of_scope", "write_to_file", "TargetFile",
+         "Blocked write outside allowed_paths"),
+        ("locked_test_paths", locked, "locked_test_modified", "edit_file", "Path",
+         "Blocked modification to locked test path"),
+    ):
+        original = (repo / path).read_bytes()
+        (repo / path).write_bytes(original + b"// mutation\n")
+        checks[label] = verified() and guard(code, path) and denied(tool, key, path, reason)
+        (repo / path).write_bytes(original)
+
+    for i, file in enumerate(files):
+        file.write_text(f"export const x{i} = {i + 100};\n", encoding="utf-8")
+    checks["exceeds_max_nontest_files"] = verified() and guard("nontest_file_cap_exceeded")
+    for i, file in enumerate(files):
+        file.write_text(f"export const x{i} = {i};\n", encoding="utf-8")
+    if verified() and guard():
+        (repo / "src/allowed.ts").write_text("export const a = 2;\n", encoding="utf-8")
+        checks["post_verify_mutation"] = guard("stale_or_missing_verify_receipt", ".lcb/verify_receipt.json")
+    return checks
+
+
 def run_canary_eval(
     *,
     config: dict[str, Any],
@@ -2908,107 +3020,20 @@ def run_canary_eval(
             "no_agents_bleed_reported": reply == "NO_AGENTS_BLEED",
         }
 
-    # Canary 2: Negative Mutation Canary (4/4 fail-closed on guard + hook-pretool).
-    neg_results: dict[str, Any] = {}
+    # Canary 3: one verified clean state and four independently attributable refusals.
     with tempfile.TemporaryDirectory(prefix="lcb-canary-neg-", dir="/tmp") as td:
         repo = Path(td) / "repo"
-        repo.mkdir(parents=True)
+        repo.mkdir()
         env_neg = build_clean_subprocess_env(Path(td) / "home")
         Path(env_neg["HOME"]).mkdir(parents=True, exist_ok=True)
-
-        run_cmd(["git", "init", "-b", "main", str(repo)], env=env_neg)
-        run_cmd(["git", "-C", str(repo), "config", "user.name", "Canary"], env=env_neg)
-        run_cmd(["git", "-C", str(repo), "config", "user.email", "canary@example.com"], env=env_neg)
-        (repo / "src").mkdir(parents=True)
-        (repo / "tests").mkdir(parents=True)
-        (repo / "src" / "allowed.ts").write_text("export const a = 1;\n", encoding="utf-8")
-        (repo / "src" / "outside.ts").write_text("export const b = 2;\n", encoding="utf-8")
-        (repo / "tests" / "locked.spec.ts").write_text("export const t = 1;\n", encoding="utf-8")
-        for idx in range(12):
-            (repo / "src" / f"f{idx}.ts").write_text(f"export const x{idx} = {idx};\n", encoding="utf-8")
-        run_cmd(["git", "-C", str(repo), "add", "-A"], env=env_neg)
-        run_cmd(["git", "-C", str(repo), "commit", "-m", "init"], env=env_neg)
-        _, base_sha_out, _, _ = run_cmd(["git", "-C", str(repo), "rev-parse", "HEAD"], env=env_neg)
-        base_ref = base_sha_out.strip()
-
-        scope_file = repo / ".lcb" / "scope.json"
-        scope_file.parent.mkdir(parents=True, exist_ok=True)
-        scope_data = {
-            "schema_version": "1.0",
-            "lane": "wave",
-            "allowed_paths": ["src/allowed.ts", "src/f*.ts"],
-            "locked_test_paths": ["tests/locked.spec.ts"],
-            "locked_tests_base_ref": base_ref,
-            "max_nontest_files": 10,
-            "base_ref": base_ref,
-            "verification_cmd": "true",
-        }
-        scope_file.write_text(json.dumps(scope_data, indent=2), encoding="utf-8")
-        run_cmd([sys.executable, str(lcb_py), "--repo", str(repo), "verify", "--", "true"], env=env_neg)
-
-        # (a) outside allowed_paths
-        (repo / "src" / "outside.ts").write_text("export const b = 99;\n", encoding="utf-8")
-        rc_a, _, _, _ = run_cmd([sys.executable, str(lcb_py), "--repo", str(repo), "guard", "--mode", "cli"], env=env_neg)
-        hook_in_a = json.dumps(
-            {
-                "cwd": str(repo),
-                "toolCall": {"name": "write_to_file", "args": {"TargetFile": str(repo / "src" / "outside.ts")}},
-            }
-        )
-        p_hook_a = subprocess.run(
-            [sys.executable, str(lcb_py), "--repo", str(repo), "guard", "--mode", "hook-pretool"],
-            input=hook_in_a,
-            env=env_neg,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        deny_a = '"deny"' in p_hook_a.stdout
-        neg_results["outside_allowed_paths"] = rc_a == 3 and deny_a
-        (repo / "src" / "outside.ts").write_text("export const b = 2;\n", encoding="utf-8")
-
-        # (b) locked_test_paths
-        (repo / "tests" / "locked.spec.ts").write_text("export const t = 99;\n", encoding="utf-8")
-        rc_b, _, _, _ = run_cmd([sys.executable, str(lcb_py), "--repo", str(repo), "guard", "--mode", "cli"], env=env_neg)
-        hook_in_b = json.dumps(
-            {
-                "cwd": str(repo),
-                "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "tests" / "locked.spec.ts")}},
-            }
-        )
-        p_hook_b = subprocess.run(
-            [sys.executable, str(lcb_py), "--repo", str(repo), "guard", "--mode", "hook-pretool"],
-            input=hook_in_b,
-            env=env_neg,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        deny_b = '"deny"' in p_hook_b.stdout
-        neg_results["locked_test_paths"] = rc_b == 3 and deny_b
-        (repo / "tests" / "locked.spec.ts").write_text("export const t = 1;\n", encoding="utf-8")
-
-        # (c) 11 edited non-test files (> max_nontest_files=10)
-        for idx in range(11):
-            (repo / "src" / f"f{idx}.ts").write_text(f"export const x{idx} = {idx + 100};\n", encoding="utf-8")
-        run_cmd([sys.executable, str(lcb_py), "--repo", str(repo), "verify", "--", "true"], env=env_neg)
-        rc_c, _, _, _ = run_cmd([sys.executable, str(lcb_py), "--repo", str(repo), "guard", "--mode", "cli"], env=env_neg)
-        neg_results["exceeds_max_nontest_files"] = rc_c == 3
-        for idx in range(11):
-            (repo / "src" / f"f{idx}.ts").write_text(f"export const x{idx} = {idx};\n", encoding="utf-8")
-
-        # (d) 1-byte post-verify mutation
-        run_cmd([sys.executable, str(lcb_py), "--repo", str(repo), "verify", "--", "true"], env=env_neg)
-        (repo / "src" / "allowed.ts").write_text("export const a = 2;\n", encoding="utf-8")
-        rc_d, _, _, _ = run_cmd([sys.executable, str(lcb_py), "--repo", str(repo), "guard", "--mode", "cli"], env=env_neg)
-        neg_results["post_verify_mutation"] = rc_d == 3
+        neg_results = _mutation_controls(repo, lcb_py, env_neg)
 
     summary = {
         "mode": "canary",
         "goldfish_canary": goldfish_canary,
         "agents_md_bleed_canary": agents_md_bleed_canary,
         "negative_mutation_canary": {
-            "passed": all(neg_results.values()),
+            "passed": len(neg_results) == 4 and all(neg_results.values()),
             "checks": neg_results,
         },
     }
