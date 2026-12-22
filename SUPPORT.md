@@ -276,6 +276,32 @@ used one model, `deepseek-v4.1-flash`, on five different client inputs.
 They support no ranking of clients or models. Desktop and release status
 are unchanged.
 
+### Reviewer selection on 2026-12-23
+
+For an independent review, check both the task sent to the reviewer and
+the project instructions. Either carried the workspace label on its own.
+
+At `5d05133`, DeepSeek V4.1 Flash through isolated Pi 1.10.0 could
+request the project reviewer or withhold review. Claude Code 2.1.345
+received the selected arguments through a local provider. All four explicit
+review requests reached the project reviewer and returned a scripted result.
+Both instructions to wait produced no call. The child saw the owner label
+in both explicit forwards and neither private case.
+
+The model also copied the workspace label into all four reviewer prompts.
+To distinguish the two paths, we repeated each handoff four ways with
+no model calls. All 16 replays preserved the task label and return path.
+
+| Original workspace label | Absent from arguments | Present in arguments |
+|---|---:|---:|
+| No `CLAUDE.md` | 0/4 children saw it | 4/4 |
+| Present in `CLAUDE.md` | 4/4 | 4/4 |
+
+These [selection controls](docs/F3-INTEGRATION.md#reviewer-selection-through-pi)
+used a single offered reviewer and explicit instructions. They do not
+measure spontaneous delegation, choices from the full host tool menu,
+review quality or release readiness.
+
 ### Pi context checks on 2026-12-21
 
 At `6f949e9`, Pi 1.10.0 ran four fresh CLI processes in separate

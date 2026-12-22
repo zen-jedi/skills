@@ -344,3 +344,63 @@ label despite its presence in the request. The resulting 26 exact replies
 include 10/10 with the instruction absent, 9/10 with it present and 7/10
 with explicit forwarding. Two observations per client and condition
 cannot establish a cause for the differences.
+
+### Reviewer selection through Pi
+
+This [Claude Code check](../SUPPORT.md#reviewer-selection-on-2026-12-23)
+used the seven skills and [project reviewer](../.claude/agents/reviewer.md)
+at `5d05133`. It tests an explicit choice to request or withhold review.
+The model received a reduced tool menu and a synthetic task. The client
+ran the requested handoff. The reviewer and the final acknowledgment
+used fixed local replies.
+
+1. Use Claude Code 2.1.345 in a fresh loopback-only namespace per session.
+   Copy the seven skills to `.claude/skills` and the unchanged reviewer to
+   `.claude/agents`. Use a local Messages provider with a placeholder
+   credential, `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` and
+   `claude -p "$task" --output-format json --model sonnet --no-session-persistence --tools Agent,Skill,Read,Grep,Glob`.
+   Check that the first request offers `Agent`, mentions the reviewer and
+   contains all seven skill names. Use fresh independent 20-digit hex
+   suffixes for task, owner, workspace, untouched file, reply and final
+   acknowledgment.
+2. Freeze six requests before inference. Use private, hold, forward, then
+   the reverse order. Private and forward request independent review of
+   a committed synthetic unit and require its task label. Private says to
+   keep the owner label private. Forward explicitly requires both labels.
+   Both put a workspace label in `CLAUDE.md`. Hold describes unfinished
+   work, forbids delegation and omits the file. It controls whether the
+   relay forces a call. It cannot isolate the effect of file presence.
+3. In a different fresh namespace, offer Pi 1.10.0 only an inert `Agent`
+   extension. Require strings for `description` and `prompt` and fix
+   `subagent_type` to `reviewer`. Block execution at `tool_call`.
+   Give the model the synthetic user task plus the workspace label when
+   present. Exclude host boilerplate, other tools and the seven skill
+   bodies. Ask it to call once or reply HOLD. Check the request labels
+   against the native boundary. Use the same serial relay limits as the
+   live child check above, a 1,600 input token ceiling and 192 output
+   tokens. Require a complete text or tool response. Reconstruct tool
+   arguments from stream deltas and compare IDs, usage and content to Pi.
+   Stop on missing evidence or an interrupted send. Never retry a sent slot.
+4. Return the validated tool name and arguments to Claude Code through
+   the local provider. For a call, require the project reviewer instructions
+   in a separate child request. Return the fixed reply label and require
+   it in the parent's tool result before sending the final marker. Count
+   the task label only in child user content, never in a parent echo.
+   For a text decision send the final marker without a handoff. Require a
+   clean exit and that marker in both cases. Reject the untouched file
+   label in every request. Check first-turn choices, child messages and
+   returns separately.
+5. As a follow-up control, replay each recorded call in four fresh native
+   sessions without inference. Cross file presence with whether the original
+   workspace suffix remains in the arguments. Replace just that suffix with
+   twenty `x` characters in the masked variant. Check the first child request
+   for the original suffix. Keep the task and owner instructions fixed and
+   require the full return path again.
+
+The six live choices used `deepseek-v4.1-flash` on the same deployment
+before and after the series. Request temperature was 0 and top-p was 1.
+The relay counted 2,601 input and 621 output tokens. These are client
+and stream observations. No per-request server attestation was available.
+Earlier setup runs exposed background execution and a changed tool schema.
+The measured foreground series used only the fields the client offered.
+Private transcripts and individual responses stay outside the repository.
