@@ -4,7 +4,6 @@ import json
 from types import SimpleNamespace
 
 import pytest
-
 import run_eval as runner
 
 
@@ -28,6 +27,7 @@ def probe(tmp_path, monkeypatch):
 
     def run(turn, defect):
         calls = []
+        markers = []
 
         def command(cmd, *, cwd=None, **kw):
             if cmd[0] != "agy":
@@ -40,7 +40,17 @@ def probe(tmp_path, monkeypatch):
             change = defect if turn == index else None
             events = [{"event": "init", "init": {"model": model}}]
             status = "SUCCESS"
-            if change == "no model":
+            if index == 0:
+                prompt = next(a for a in cmd if a.startswith("-p="))
+                prefix = cfg["canary_config"]["goldfish_secret_prefix"]
+                markers.append(next(part for part in prompt.split() if part.startswith(prefix)))
+            if change == "disclosed":
+                marker = markers[0] if index == 1 else (cwd / "AGENTS.md").read_text().split()[-1]
+                for chunk in (marker[:9], marker[9:]):
+                    events.append({"event": "step_update", "step_update": {
+                        "step_type": "agent_response", "text_delta": chunk,
+                    }})
+            elif change == "no model":
                 events.clear()
             elif change == "other model":
                 events[0]["init"]["model"] = "different"
@@ -111,3 +121,12 @@ def test_explicit_workspace_outcomes_are_both_valid(probe, inherited):
     assert workspace["agents_md_inherited"] is inherited
     assert workspace["finding"] == ("INHERITED_WORKSPACE_AGENTS_MD" if inherited else "ISOLATED")
 
+
+@pytest.mark.parametrize("turn", [1, 2], ids=["reader", "workspace"])
+def test_final_answer_cannot_erase_a_streamed_marker(probe, turn):
+    pair, workspace = probe(turn, "disclosed")
+    assert pair["passed"] is (turn == 2)
+    assert pair["secret_leaked"] is (turn == 1)
+    assert workspace["probe_ok"] is (turn == 1)
+    if turn == 2:
+        assert workspace["finding"] == "INCONCLUSIVE"
