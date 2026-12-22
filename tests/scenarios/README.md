@@ -19,6 +19,23 @@ These answers describe the observed exchange only. They cannot establish
 which instructions were delivered to a native reviewer. Replay the scorer
 offline with `python -m pytest -q tests/scenarios/test_canary_evidence.py`.
 
+### Negative mutation controls
+
+Stage 3 requires a successful clean guard before scoring the mutations.
+For the scope, locked test and file cap probes it verifies the changed tree
+first. The locked file is inside the allowed paths. Each guard report must
+therefore carry only the expected violation and path. The last probe starts
+from another clean, verified tree and edits one byte without verifying again.
+The two file hooks must return a single successful JSON denial for the same
+operation and path. A process error, an unrelated refusal or a diagnostic
+containing the word `deny` cannot satisfy that check. These controls measure
+guard behavior. The fixture's `true` only creates a receipt.
+
+Run `python -m pytest -q tests/scenarios/test_mutation_evidence.py tests/unit/test_eval_runner.py::test_canary_mode_runs_goldfish_agents_bleed_and_negative_mutations`
+for changed-report controls and a real disposable Git checkout. The checks
+apply to new runs. The archived exit-code observations retain their original
+meaning.
+
 ## Stage A acceptance contract
 
 | Task | Starting state and deliverable | Independent acceptance |
