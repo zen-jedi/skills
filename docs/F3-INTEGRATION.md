@@ -238,3 +238,43 @@ observations agreed. Empty and truncated series, a planted parent marker and
 a dropped skill name each failed the comparison. Setup failures and a trial
 with mismatched restored bytes were discarded and rerun. No request bodies
 or real conversation histories are needed to report the result.
+
+### Native handoff controls
+
+The [CLI matrix](../SUPPORT.md#native-cli-handoffs-on-2026-12-22) counts
+114 provider requests across 30 sessions, including auxiliary requests.
+Each session used its own disposable Git repository, home and bubblewrap
+network namespace with loopback only. Use the same host versions, project
+skill directories and local provider protocols as in the fresh-process
+check. The inputs at `2d80fe2` were the same `skills/` tree and, for
+Claude only, the [project reviewer](../.claude/agents/reviewer.md).
+
+1. Generate separate random markers for the parent prompt (`P`), workspace
+   instruction (`W`), child task (`C`), child reply (`R`), untouched bundle
+   fixture (`B`) and final parent reply (`F`). Keep the bundle on disk.
+   No file tool needs to run. Use a scripted local provider throughout.
+2. Run with the instruction file present, absent, then present with `P`
+   explicitly appended to the child prompt. Repeat in reverse order in
+   fresh sessions. Ask the client to use the tool in the table. Request
+   foreground execution for Claude. Wait for the spawned child in Codex.
+   Gemini's generalist returns `R` in `complete_task` under `result.response`.
+3. Record which markers appear in each request and in each message role.
+   Count distinct project skill names in the entire request. Reply with
+   `R` only to a child task received in a user message. A parent echo of
+   its own dispatch arguments cannot establish a child turn. Require `R`
+   in the returned task result before sending `F`, then require a clean
+   exit and `F` in client output. Check for `B` throughout.
+4. Replay the [marker records](../tests/scenarios/results/native_context_20261222.jsonl)
+   with `python -m pytest -q tests/scenarios/test_native_context.py`.
+   Each record contains the slot, client, exit code, output markers and
+   ordered request observations. `mask` is the set of request markers,
+   `roles` lists marked messages, `tool` labels the dispatch and `sent`
+   marks the scripted reply. No request bodies or answers are needed.
+
+Setup runs included a background dispatch, incomplete task returns and
+a timeout. Two attempts at the ZCode series timed out in the first slot
+with a 1,500 MiB memory limit. Neither produced a complete record. All six
+reported ZCode sessions ran with a 2,304 MiB limit. The other clients
+kept the original cap. These observations do not identify the timeout
+cause. The offline tests check records and negative controls. Repeat
+the client sessions to measure another version.
