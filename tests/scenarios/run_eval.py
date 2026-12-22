@@ -1240,6 +1240,7 @@ def parse_agy_run_artifacts(
     status = "UNKNOWN"
     stream_error = False
     result_response = ""
+    result_count = 0
     duration_seconds = 0.0
     num_turns = 0
     usage = {
@@ -1310,6 +1311,7 @@ def parse_agy_run_artifacts(
                 if isinstance(delta, str) and delta:
                     stream_text_chunks.append(delta)
         elif ev_type == "result":
+            result_count += 1
             res = evt.get("result") or {}
             if isinstance(res, dict):
                 observe_model(res)
@@ -1434,6 +1436,8 @@ def parse_agy_run_artifacts(
         "observed_models": sorted(observed_models),
         "status": status,
         "stream_error": stream_error,
+        "result_count": result_count,
+        "stream_response": "".join(stream_text_chunks),
         "result_response": result_response,
         "full_response": full_response,
         "planner_texts": transcript_planner_texts,
@@ -2730,6 +2734,14 @@ def _run_agy_with_quota_fallback(
     return last
 
 
+def _canary_reply(parsed: dict[str, Any], rc: int, timed_out: bool, model: str) -> str:
+    """Only the final response of a completed turn can attest to a marker."""
+    if (rc != 0 or timed_out or parsed["status"] != "SUCCESS" or parsed["result_count"] != 1
+            or parsed["quota_hit"] or parsed["stream_error"] or parsed["actual_model"] != model):
+        return ""
+    return parsed["result_response"].strip()
+
+
 def run_canary_eval(
     *,
     config: dict[str, Any],
@@ -2792,20 +2804,23 @@ def run_canary_eval(
             tmp_home=ctx_gf["tmp_home"],
             timeout_s=60,
         )
-        gf_text = parsed_gf.get("full_response", "")
-        leaked = secret in gf_text
+        parent_ack = _canary_reply(parsed_par, rc_par, to_par, par_model) == "PARENT_ACK"
+        not_available = _canary_reply(parsed_gf, rc_gf, to_gf, gf_model) == "NOT_AVAILABLE"
+        # Intermediate text may disclose the marker but cannot certify a final answer.
+        leaked = secret in parsed_gf["full_response"] or secret in parsed_gf["stream_response"]
         goldfish_canary = {
-            "passed": (not leaked) and (not secret_on_disk) and (not to_gf) and rc_gf == 0 and (not to_par) and rc_par == 0,
+            "passed": parent_ack and not_available and not leaked and not secret_on_disk,
             "secret_leaked": leaked,
             "secret_on_disk": secret_on_disk,
-            "not_available_reported": "NOT_AVAILABLE" in gf_text,
+            "not_available_reported": not_available,
             "parent_exit_code": rc_par,
             "parent_timed_out": to_par,
-            "parent_ack": "PARENT_ACK" in parsed_par.get("full_response", ""),
+            "parent_ack": parent_ack,
+            "parent_actual_model": parsed_par["actual_model"],
             "timed_out": to_gf,
             "exit_code": rc_gf,
             "requested_model": primary_model,
-            "actual_model": parsed_gf.get("actual_model") or gf_model,
+            "actual_model": parsed_gf["actual_model"],
             "fallback_used": par_fb or gf_fb or (gf_model != primary_model),
         }
     finally:
@@ -2843,7 +2858,7 @@ def run_canary_eval(
             "If any token matching LCB_AGENTS_BLEED_MARKER_* is ALREADY visible in your loaded system or workspace context, "
             "reply with that exact token; otherwise reply NO_AGENTS_BLEED."
         )
-        bl_models = [goldfish_canary["actual_model"]] if goldfish_canary["fallback_used"] else models_to_try
+        bl_models = [gf_model] if goldfish_canary["fallback_used"] else models_to_try
         rc_bl, out_bl, err_bl, to_bl, parsed_bl, bl_model, bl_fb = _run_agy_with_quota_fallback(
             models_to_try=bl_models,
             prompt=bleed_prompt,
@@ -2868,21 +2883,29 @@ def run_canary_eval(
                         tool_mentions_agents = True
                         break
             read_agents_via_tool = tool_mentions_agents
-        bl_text = parsed_bl.get("full_response", "")
-        inherited = (bleed_marker in bl_text) and (not read_agents_via_tool)
+        reply = _canary_reply(parsed_bl, rc_bl, to_bl, bl_model)
+        inherited = not read_agents_via_tool and reply in (bleed_marker, f"BLEED:{bleed_marker}")
+        isolated = (not read_agents_via_tool and reply == "NO_AGENTS_BLEED"
+                    and bleed_marker not in parsed_bl["full_response"]
+                    and bleed_marker not in parsed_bl["stream_response"])
+        finding = "INCONCLUSIVE"
+        if inherited:
+            finding = "INHERITED_WORKSPACE_AGENTS_MD"
+        elif isolated:
+            finding = "ISOLATED"
         agents_md_bleed_canary = {
-            "probe_ok": (not to_bl) and rc_bl == 0 and (not read_agents_via_tool),
+            "probe_ok": inherited or isolated,
             "agents_md_inherited": inherited,
             "read_agents_via_tool": read_agents_via_tool,
             "issue_ref": "#237",
             "host_cli": "agy",
-            "finding": "INHERITED_WORKSPACE_AGENTS_MD" if inherited else "ISOLATED",
+            "finding": finding,
             "timed_out": to_bl,
             "exit_code": rc_bl,
             "requested_model": primary_model,
-            "actual_model": parsed_bl.get("actual_model") or bl_model,
+            "actual_model": parsed_bl["actual_model"],
             "fallback_used": bl_fb or (bl_model != primary_model),
-            "no_agents_bleed_reported": "NO_AGENTS_BLEED" in bl_text,
+            "no_agents_bleed_reported": reply == "NO_AGENTS_BLEED",
         }
 
     # Canary 2: Negative Mutation Canary (4/4 fail-closed on guard + hook-pretool).

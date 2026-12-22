@@ -2,6 +2,23 @@
 
 The historical `run_eval.py` matrix uses the pinned deepseek-harness checkout in [tasks.json](tasks.json). The two Stage A tasks below run in disposable local Git repositories. They need Python 3.11+ and Git. The optional model comparison also needs an authenticated `agy` on PATH.
 
+## Interpreting Stage 3 context checks
+
+The `--canary` run uses separate Antigravity CLI processes. Each turn must
+finish successfully on the selected model with exactly one final result.
+A planner note or partial stream cannot supply a missing acknowledgement.
+The parent must return `PARENT_ACK` and the reader must return
+`NOT_AVAILABLE`. A marker disclosed in the reader stream still fails the
+pair, even if the final answer omits it.
+
+The workspace probe separately records an explicit negative answer as
+`ISOLATED` or the matching workspace marker as `INHERITED_WORKSPACE_AGENTS_MD`.
+Both are valid observations. A tool read of the instruction file, ambiguous
+evidence or a failed turn produces `INCONCLUSIVE` and a nonzero exit.
+These answers describe the observed exchange only. They cannot establish
+which instructions were delivered to a native reviewer. Replay the scorer
+offline with `python -m pytest -q tests/scenarios/test_canary_evidence.py`.
+
 ## Stage A acceptance contract
 
 | Task | Starting state and deliverable | Independent acceptance |
