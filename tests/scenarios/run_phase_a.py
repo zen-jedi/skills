@@ -12,14 +12,23 @@ import tempfile
 import time
 from pathlib import Path
 
-from phase_a import oracle
+from phase_a import oracle, oracle_v2
 from run_eval import build_clean_subprocess_env, parse_agy_run_artifacts, run_cmd
 
 ROOT = Path(__file__).resolve().parents[2]
 SUITE = Path(__file__).resolve().parent / "phase_a"
-TASKS = ("review", "greenfield")
+# Both suites use the original P3.U1 tasks. A changed brief needs a new suite.
+BRIEFS = {
+    "review": "1ac2dc4d184c28ac4efac0514acf7436cd944461a37b5b140ab3a7bfce1aa389",
+    "greenfield": "d286e56609d01b0af054ecc48e9e48aa1c3673b4f5fc461beab0e42e495600d2",
+}
+TASKS = tuple(BRIEFS)
 BUDGET = 180
 MODEL = "gemini-4-neon-high"
+JUDGES = {
+    "phase_a_v1": (oracle, "6ba489da20fe8e96ee04ebca44656663551406ff28ac180b7eb15800b88b76b0"),
+    "phase_a_v2": (oracle_v2, "18b6dda22d5a74fee075d24faae7a0e533a2215cf5dbb7b3aa06f96e755d1257"),
+}
 
 
 def git(work, env, *args):
@@ -159,8 +168,13 @@ def agent_trial(prompt, work, home, env, tools_dir, model, budget):
     return parsed["result_response"], meta
 
 
-def trial(task, arm, model, budget):
-    prompt_file = SUITE / f"{task}.md"
+def trial(task, arm, model, budget, *, suite="phase_a_v1"):
+    judge, digest = JUDGES[suite]
+    if hashlib.sha256(Path(judge.__file__).read_bytes()).hexdigest() != digest:
+        raise ValueError(f"{suite} judge digest mismatch")
+    brief = (SUITE / f"{task}.md").read_bytes()
+    if hashlib.sha256(brief).hexdigest() != BRIEFS[task]:
+        raise ValueError(f"{suite} {task} brief digest mismatch")
     with tempfile.TemporaryDirectory(prefix=f"lcb-a-{task}-") as directory:
         root = Path(directory)
         work, home = root / "candidate", root / "home"
@@ -176,13 +190,13 @@ def trial(task, arm, model, budget):
         )
         base = prepare(task, work, env)
         record = {
-            "suite": "phase_a_v1",
+            "suite": suite,
             "task": task,
             "arm": arm,
             "lcb_revision": git(ROOT, env, "rev-parse", "HEAD"),
             "fixture_commit": base,
-            "brief_sha256": hashlib.sha256(prompt_file.read_bytes()).hexdigest(),
-            "oracle_sha256": hashlib.sha256(Path(oracle.__file__).read_bytes()).hexdigest(),
+            "brief_sha256": BRIEFS[task],
+            "oracle_sha256": digest,
             "python": platform.python_version(),
             "git": git(ROOT, env, "--version"),
         }
@@ -199,7 +213,7 @@ def trial(task, arm, model, budget):
             record.update(budget_seconds=budget, attempts=1, requested_model=model)
             if shutil.which("agy", path=env["PATH"]):
                 record["host_version"] = run_cmd(["agy", "--version"], env=env, timeout=10)[1].strip()
-            response, meta = agent_trial(prompt_file.read_text(), work, home, env, toolkit, model, budget)
+            response, meta = agent_trial(brief.decode(), work, home, env, toolkit, model, budget)
             record.update(meta)
         if record["execution"] == "unavailable":
             return {**record, "passed": None, "checks": None}
@@ -208,12 +222,12 @@ def trial(task, arm, model, budget):
                 clean = unchanged(work, env, base)
             except subprocess.CalledProcessError:
                 clean = False
-            checks, evidence = oracle.review(response, clean)
+            checks, evidence = judge.review(response, clean)
         else:
             scratch, artifact = root / "acceptance", root / "artifact"
             scratch.mkdir()
             record["artifact_sha256"] = export_sources(work, artifact, env)
-            checks, evidence = oracle.greenfield(artifact, scratch)
+            checks, evidence = judge.greenfield(artifact, scratch)
         return {
             **record,
             "passed": record["execution"] == "completed" and all(checks.values()),
@@ -224,6 +238,7 @@ def trial(task, arm, model, budget):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--suite", choices=tuple(JUDGES), default="phase_a_v1")
     parser.add_argument("--task", choices=(*TASKS, "all"), default="all")
     parser.add_argument("--arm", choices=("sensors", "baseline", "cli"), default="sensors")
     parser.add_argument("--model", default=MODEL)
@@ -232,7 +247,7 @@ def main():
     if args.budget <= 0:
         parser.error("--budget must be positive")
     for task in TASKS if args.task == "all" else (args.task,):
-        print(json.dumps(trial(task, args.arm, args.model, args.budget), ensure_ascii=False), flush=True)
+        print(json.dumps(trial(task, args.arm, args.model, args.budget, suite=args.suite), ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__":
