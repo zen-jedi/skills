@@ -15,7 +15,8 @@ import tempfile
 from collections import defaultdict
 from pathlib import Path
 
-from .git_ops import EXIT_CLI_ERROR, EXIT_POLICY_FAIL, LcbError, json_emit, repo_root, run_git, system_binary
+from .git_ops import EXIT_CLI_ERROR, EXIT_POLICY_FAIL, LcbError, json_emit, repo_root, run_git
+from .isolation import _ENV, _bwrap_command
 from .review_map import snapshot_map
 
 MAX_OUTPUT = 1 << 20
@@ -151,10 +152,6 @@ def _copy_snapshot(root, sha, dest):
     return None
 
 
-# The fixed environment of every reviewer and probe: nothing of lcb's own (LCB_CRASH_AT, LCB_TEST_HOOKS) leaks in.
-_ENV = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "LC_ALL": "C.UTF-8"}
-
-
 def _namespace_works(source, timeout):
     """Start a no-op in the same kind of namespace. A missing bwrap and one that cannot create the namespace
     (for example inside an outer sandbox that forbids nesting) both mean `isolation_unavailable`.
@@ -183,38 +180,6 @@ def _namespace_works(source, timeout):
     except (OSError, subprocess.SubprocessError):
         return False
     return probe.returncode == 0
-
-
-def _bwrap_command(source, reviewer=None, helper=None, sampler=None):
-    bwrap = system_binary("bwrap")
-    if not bwrap:
-        return None
-    command = [bwrap, "--unshare-all", "--die-with-parent", "--new-session"]
-    for mount in ("/usr", "/bin", "/lib", "/lib64"):
-        if Path(mount).exists():
-            command.extend(["--ro-bind", mount, mount])
-    command.extend(
-        [
-            "--dev",
-            "/dev",
-            "--proc",
-            "/proc",
-            "--tmpfs",
-            "/tmp",
-            "--ro-bind",
-            str(source),
-            "/snapshot",
-            "--chdir",
-            "/snapshot",
-        ]
-    )
-    if sampler:
-        command.extend(["--ro-bind", str(sampler), "/boundaries.py"])
-    if helper:
-        command.extend(["--ro-bind", str(helper), "/probe_helper.py"])
-    if reviewer:
-        command.extend(["--ro-bind", str(reviewer), "/reviewer.py"])
-    return command
 
 
 def decode_review_json(text):
