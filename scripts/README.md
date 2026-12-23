@@ -17,7 +17,7 @@
 
 - **Self-contained stdlib import path:** At import time, `[scripts/lcb.py:_SCRIPTS_DIR]` inserts `Path(__file__).resolve().parent` at `sys.path[0]` when absent so `from lib import ...` resolves without external installation.
 - **Global flag position independence:** `[scripts/lcb.py:_attach_global_options]` binds `--repo` and `--pretty` recursively to all subparsers with `argparse.SUPPRESS` defaults so `--repo` and `--pretty` work both before and after any subcommand without clobbering root values.
-- **Structured JSON error contract & `--pretty` scan:** `[scripts/lcb.py:_detect_pretty_flag]` scans `argv` only before the first `"--"` token so parse-time `[scripts/lib/errors.py:LcbError]` responses honor `--pretty`. `[scripts/lib/errors.py:LcbError]` exceptions emit `exc.to_dict()` with `exc.exit_code`; missing subcommands raise `LcbError` (`EXIT_CLI_ERROR`, `code="missing_subcommand"`); unhandled exceptions emit `{"ok": False, ..., "code": "internal_error"}` and return `[scripts/lib/errors.py:EXIT_INTERNAL]`.
+- **Structured JSON error contract & `--pretty` scan:** `[scripts/lcb.py:_detect_pretty_flag]` scans `argv` only before the first `"--"` token so parse-time `[scripts/lib/errors.py:LcbError]` responses honor `--pretty`. `[scripts/lib/errors.py:LcbError]` exceptions emit `exc.to_dict()` with `exc.exit_code`; missing subcommands return `[scripts/lib/errors.py:EXIT_CLI_ERROR]` with `code="missing_subcommand"`; unhandled exceptions emit `{"ok": False, ..., "code": "internal_error"}` and return `[scripts/lib/errors.py:EXIT_INTERNAL]`.
 
 ## Side Effects
 
