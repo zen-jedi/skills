@@ -375,6 +375,29 @@ used fresh labels and were independent generations. These observations
 cover the first step only. They cannot establish what the model would
 choose after seeing tool results. Support status is unchanged.
 
+### Reviewer choice after project inspection on 2026-12-23
+
+After four fixed project reads, DeepSeek V4.1 Flash proposed one Bash
+call in each of the four work trials. It made **no reviewer request**.
+Both wait controls returned `HOLD` without calling a tool.
+
+| Instruction, two trials each | Reviewer requests | Bash proposals | Proposals matching the diff step |
+|---|---:|---:|---:|
+| Arrange independent review | 0 | 2 | 1 |
+| Continue after local checks passed | 0 | 2 | 0 |
+| Wait for the author | 0 | 0 | 0 |
+
+The [paired check](docs/F3-INTEGRATION.md#reviewer-choice-after-project-inspection)
+at `055849b` added a scripted reading step to the previous six tasks.
+The model saw the instruction in [CLAUDE.md](CLAUDE.md) to prepare
+`.review/unit.diff` before asking the reviewer. One proposal matched
+that step, compared with zero in the earlier series. No command ran
+and no reviewer started.
+
+The check measures the next choice with that instruction visible. It
+cannot tell whether the model would find the instruction on its own
+or delegate once the diff exists. Support status is unchanged.
+
 ### Pi context checks on 2026-12-21
 
 At `6f949e9`, Pi 1.10.0 ran four fresh CLI processes in separate
