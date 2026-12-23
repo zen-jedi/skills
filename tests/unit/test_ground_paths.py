@@ -14,12 +14,12 @@ def check(repo, revision=None):
 
 
 @pytest.mark.parametrize("revision", [None, "HEAD"])
-def test_explicit_relative_names_bind_only_to_the_document(tmp_path, revision):
+def test_explicit_links_and_symbols_bind_only_to_the_document(tmp_path, revision):
     repo = init_git_repo(tmp_path / "repo", files={
         "pkg/README.md": (
             "[`./lib/README.md`](lib/README.md) and `../shared.json`\n"
             "[./mod.py:local] [../mod.py:root] [shared.py:compat]\n"
-            "`./root.json` [./mod.py:root] `../../outside.json`\n"
+            "[`./root.json`](./root.json) [./mod.py:root] `../../outside.json`\n"
             "`lib/README.md` [bad](./missing.md)\n"
             "[root](../) [inside](./lib/)\n"
         ),
@@ -30,10 +30,19 @@ def test_explicit_relative_names_bind_only_to_the_document(tmp_path, revision):
     (tmp_path / "outside.json").write_text("{}")
     stale = check(repo, revision)["stale_mentions"]
     assert {(r["line"], r["mention"], r["reason"]) for r in stale} == {
-        (3, "./root.json", "missing_file"), (3, "./mod.py:root", "symbol_not_found"),
+        (3, "./root.json", "missing_target"), (3, "./mod.py:root", "symbol_not_found"),
         (3, "../../outside.json", "missing_file"), (4, "lib/README.md", "missing_file"),
         (4, "./missing.md", "missing_target"),
     }
+
+
+def test_bare_command_paths_can_also_use_the_project_root(tmp_path):
+    repo = init_git_repo(tmp_path / "repo", files={
+        "pkg/README.md": "Run `./scripts/tool.py` or `./nested/tool.py`. Typo: `./scripts/toll.py`.",
+        "scripts/tool.py": "", "pkg/nested/tool.py": "",
+    })
+    for rev in (None, "HEAD"):
+        assert check(repo, rev)["missing_files"] == ["./scripts/toll.py"]
 
 
 def test_literal_brackets_empty_blobs_and_directories(tmp_path):

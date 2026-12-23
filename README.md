@@ -120,8 +120,10 @@ Quote the path so the shell passes the brackets through. The file and its parent
 Triage resolves links and records the repository-relative destination. You can add disjoint
 `--targets` entries. Omit `--allowed-paths` when declaring literal files.
 
-In `ground --diff`, start a path with `./` or `../` to refer to the document's directory.
-Plain backticked file paths start at the repository root. For generated JSON, link to the
+In `ground --diff`, explicit `./` and `../` paths start at the document's directory.
+A standalone `./` file example may also refer to a command run from the project root.
+Markdown link destinations and explicit symbol citations get no such fallback.
+Other plain file paths start at the repository root. For generated JSON, link to the
 checked-in schema using a Markdown reference definition such as the ones under
 [Global Side Effects](#global-side-effects). The reference label is `output:<path>`.
 The schema must have the same filename stem and end in `.schema.json`. A link directly

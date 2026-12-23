@@ -1941,14 +1941,21 @@ def _check_diff_drift(
             target = outputs.get(bfile, bfile)
             relative = bfile in outputs or target.startswith(("./", "../"))
             rel = _doc_relative_path(doc_rel, target, head_sha) if relative else target
-            if rel is None or _get_target(rel) is None:
-                missing_files_set.add(target)
-                stale_mentions.append({
-                    "doc": doc_rel,
-                    "line": line_no,
-                    "mention": target,
-                    "reason": "missing_file",
-                })
+            if rel is not None and _get_target(rel) is not None:
+                continue
+            # A bare ./path in command instructions can also name a file from the
+            # project root. Link destinations and symbol citations stay unambiguous.
+            if bfile.startswith("./") and ".." not in Path(bfile).parts:
+                root_rel = Path(bfile).as_posix()
+                if root_rel != rel and _get_target(root_rel) is not None:
+                    continue
+            missing_files_set.add(target)
+            stale_mentions.append({
+                "doc": doc_rel,
+                "line": line_no,
+                "mention": target,
+                "reason": "missing_file",
+            })
 
         # Check relative Markdown links in linked docs for broken file refs
         for link_line, link_target in links:
