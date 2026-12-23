@@ -1,7 +1,6 @@
 """Markdown link extraction, line-list citations and one-hop TS barrels for `ground` (P11.U2).
 
-Flat helper module next to `ground.py`, stdlib only. `ground._extract_markdown_links` stays the name the
-rest of `ground` calls.
+`ground._extract_markdown_links` remains the entry point for Markdown links.
 """
 
 from __future__ import annotations
@@ -9,6 +8,8 @@ from __future__ import annotations
 import posixpath
 import re
 from collections.abc import Callable
+
+from .ts_lexer import _TsLexer
 
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
@@ -108,8 +109,8 @@ def _ts_star_specs(rel_path: str, text: str) -> list[tuple[int, str]]:
     not a legal module string (a malformed or legacy-octal escape) or whose value cannot be a path (a NUL,
     a lone surrogate) yields no specifier, so the statement stays unresolved.
 
-    Scans the `ground` TS lexer's tokens, not lines: several statements on one line, statements after
-    `;` or other code, and none inside a comment, string, template or regex literal. An `export * from`
+    The shared TS lexer handles multiple statements per line and ignores apparent exports inside
+    comments, strings, templates and regex literals. An `export * from`
     is a module item only at the file's top level: below it TypeScript allows one solely inside an
     ambient module block and only with a non-relative specifier (TS2439; a namespace or function body
     is refused outright, TS1194/TS1233), and a non-relative specifier is never followed anyway — so a
@@ -118,8 +119,6 @@ def _ts_star_specs(rel_path: str, text: str) -> list[tuple[int, str]]:
     (`in_ambient_module`, FOLLOWUPS 284). Template `${...}` and JSX `{...}` braces are consumed inside
     their literal, never emitted as puncts, so the depth counts only real blocks.
     """
-    from .ground import _TsLexer  # deferred: `ground` imports this module at load time
-
     tokens = _TsLexer(text, is_tsx=rel_path.lower().endswith((".tsx", ".jsx"))).tokenize()
     specs: list[tuple[int, str]] = []
     depth = 0  # punct `{`/`}` nesting; 0 is the file's top level
