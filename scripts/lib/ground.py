@@ -1937,17 +1937,16 @@ def _check_diff_drift(
         links = _extract_markdown_links(doc_text)
         outputs = ground_links.output_schemas(doc_text, links)
         for line_no, bfile in backtick_files:
-            if bfile in outputs:
-                # The contract, not an incidental local build product, must exist in this snapshot.
-                rel = _doc_relative_path(doc_rel, outputs[bfile], head_sha)
-            else:
-                rel = _doc_relative_path(doc_rel, bfile, head_sha) if bfile.startswith(("./", "../")) else bfile
+            # A generated file depends on its checked-in schema, even if an old output exists.
+            target = outputs.get(bfile, bfile)
+            relative = bfile in outputs or target.startswith(("./", "../"))
+            rel = _doc_relative_path(doc_rel, target, head_sha) if relative else target
             if rel is None or _get_target(rel) is None:
-                missing_files_set.add(bfile)
+                missing_files_set.add(target)
                 stale_mentions.append({
                     "doc": doc_rel,
                     "line": line_no,
-                    "mention": bfile,
+                    "mention": target,
                     "reason": "missing_file",
                 })
 

@@ -75,8 +75,24 @@ def test_outputs_require_an_exact_local_schema_and_never_replace_links(tmp_path,
     (repo / "schemas/state.schema.json").unlink()
     (repo / ".cache").mkdir()
     (repo / ".cache/state.json").write_text("{}")
-    assert "../schemas/state.schema.json" in check(repo)["missing_files"]
+    missing = check(repo)["missing_files"]
+    assert "../schemas/state.schema.json" in missing and ".cache/state.json" not in missing
     assert "../schemas/state.schema.json" not in check(repo, "HEAD")["missing_files"]
+
+
+def test_ambiguous_or_nonlocal_output_definitions_cannot_replace_a_file(tmp_path):
+    repo = init_git_repo(tmp_path / "repo", files={
+        "pkg/README.md": (
+            "`data/a.json` `data/b.json` `data/c.json`\n\n"
+            "[output:data/a.json]: a.schema.json\n[output:data/a.json]: ../a.schema.json\n"
+            "[output:data/b.json]: /b.schema.json\n[output:data/c.json]: c.schema.json\n"
+        ),
+        "pkg/a.schema.json": "{}", "a.schema.json": "{}", "b.schema.json": "{}",
+        "pkg/c.schema.json/inside": "{}",
+    })
+    for revision in (None, "HEAD"):
+        missing = check(repo, revision)["missing_files"]
+        assert {"data/a.json", "data/b.json", "c.schema.json"} <= set(missing)
 
 
 def test_documented_output_names_match_the_writers():

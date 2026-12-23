@@ -2,7 +2,7 @@
 
 ## Overview
 
-`scripts/lib` is the Python 3 stdlib-only core library implementing deterministic git/worktree operations, blast-radius triage, verification receipt checks, scoped edit/hook enforcement, grounded citation/link/TypeScript verification, strict plugin validation, and reproducible bundle packaging for `lcb`.
+`scripts/lib` implements Git and worktree operations, triage, scoped hooks, verification, grounding, plugin validation and packaging for `lcb` using only the Python standard library.
 
 Generated JSON follows the [scope][output:.lcb/scope.json], [receipt][output:.lcb/verify_receipt.json] and [bundle][output:.lcb/goldfish_bundle.json] schemas.
 
