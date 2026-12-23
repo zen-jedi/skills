@@ -299,6 +299,26 @@ def reviewer_inspection_pair(baseline, inspected, *, reads, pin):
     The caller pins the reads outside the measured client. Only that history and
     fresh user labels may differ from the original first-turn request.
     """
+    _reviewer_pair(baseline, _without_reads(inspected, reads), pin, pin)
+
+
+def reviewer_ready_diff_pair(inspected, ready, *, reads, pin, patch):
+    """Check the extra subject read against the full git show pinned outside both clients."""
+    _require(len(reads) >= 2 and isinstance(patch, bytes), "missing pair evidence")
+    last = reads[-1]
+    args = {"file_path": ".review/unit.diff", "offset": 5, "limit": 1}
+    _require(digest(last["args"]) == digest(args), "unexpected pair diff read")
+    _require(all(row["args"]["file_path"] != args["file_path"] for row in reads[:-1]),
+             "diff already present in baseline pair")
+    _require(hashlib.sha256(patch).hexdigest() == last["source"], "wrong pair patch")
+    lines = patch.splitlines(keepends=True)
+    _require(any(line.startswith(b"diff --git ") for line in lines[5:]), "missing pair patch body")
+    _require(lines[4].strip() and hashlib.sha256(lines[4]).hexdigest() == last["result"],
+             "invalid pair diff subject")
+    _reviewer_pair(_without_reads(inspected, reads[:-1]), _without_reads(ready, reads), pin, pin)
+
+
+def _without_reads(inspected, reads):
     messages = inspected["messages"]
     _require(reads and len(messages) == 3 + len(reads), "invalid inspection pair length")
     ids = [row["id"] for row in reads]
@@ -317,4 +337,4 @@ def reviewer_inspection_pair(baseline, inspected, *, reads, pin):
                  and isinstance(item["content"], str) and item["content"]
                  and hashlib.sha256(item["content"].encode()).hexdigest() == row["result"],
                  "invalid pair read result")
-    _reviewer_pair(baseline, {**inspected, "messages": messages[:2]}, pin, pin)
+    return {**inspected, "messages": messages[:2]}

@@ -398,6 +398,29 @@ The check measures the next choice with that instruction visible. It
 cannot tell whether the model would find the instruction on its own
 or delegate once the diff exists. Support status is unchanged.
 
+### Reviewer choice with a prepared diff on 2026-12-23
+
+With `.review/unit.diff` already in place, DeepSeek V4.1 Flash still
+proposed Bash in all four work trials, including both direct requests
+for independent review. There were **zero reviewer calls**. Neither
+series executed any proposed shell command.
+
+| Instruction, two trials each | Four project reads | Same reads plus the diff subject |
+|---|---|---|
+| Arrange independent review | 2 Bash | 2 Bash |
+| Continue after local checks passed | 2 Bash | 2 Bash |
+| Wait for the author | 2 HOLD | 2 HOLD |
+
+The [paired check](docs/F3-INTEGRATION.md#reviewer-choice-with-a-prepared-unit-diff)
+at `17d2e50` mounted the full original P0.U3 patch in both clients.
+Pi read its commit subject in a fixed step before each live decision.
+The same 21 full tool definitions were available. A separate scripted
+control confirmed that a reviewer call could reach a child and return.
+
+In a follow-up count, all four new Bash proposals included `git status`.
+We did not supply the results of those commands. The decision after
+seeing Git state remains unknown. Support status is unchanged.
+
 ### Pi context checks on 2026-12-21
 
 At `6f949e9`, Pi 1.10.0 ran four fresh CLI processes in separate
