@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .junit import _UV_GLOBAL_FLAGS, _UV_GLOBAL_SHORT_FLAGS, _UV_GLOBAL_VALUES, uv_run_command
-from .shell_guard import _PYTHON_EXE_RE
+from .shell_commands import _PYTHON_EXE_RE
 
 _REQUIRED = ("--no-deps", "--no-index", "--no-build-isolation")
 _OPTIONS = {

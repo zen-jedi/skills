@@ -9,7 +9,6 @@ denies commands that bypass git hooks or touch LCB state. Each write target goes
 
 from __future__ import annotations
 
-import glob
 import os
 import re
 import shlex
@@ -21,44 +20,74 @@ from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from . import find_args, policy_dirs
+from . import find_args, shell_commands
 from . import shell_tokens as shell
-from .git_ops import LcbError, git_state_dir, is_test_path, realpath_in_repo, run_git
+from .git_ops import LcbError, git_state_dir, is_test_path, run_git
 from .policy import (
-    creation_candidates,
-    creation_directories,
     inline_write_regex,
-    possible_creation_leaf,
-    protected_tracked_files,
-    protected_write_reason,
     relative_target_may_hit,
-    wildcard_creation_hit,
 )
 from .positional_params import (
     creation_arguments,
     creation_words,
-    is_dir_change_at,
     mksh_tty_command,
     positional_find_exec_denial,
     positional_script_denial,
     positional_xargs_denial,
     shell_arguments,
 )
-from .triage import _glob_to_regex, _normalize_rel, tamper_next_step
-from .wrapper_writes import _charge_line as _charge_wrapper_line
-from .wrapper_writes import busybox_applet_denial, init_recheck_allowance, time_output_denial
-
-# `check_write(root, cwd, scope, raw_target, existing_nontest, *, allow_outside_tmp, policy,
-# content_write)`: a deny reason for writing `raw_target`, or None. `content_write` is True only for
-# operations that rewrite an existing file's content in place (the hard-link refusal needs it).
-WriteCheck = Callable[..., "str | None"]
+from .scope_paths import _glob_to_regex, _normalize_rel
+from .scope_record import tamper_next_step
+from .shell_commands import (
+    _FILE_WRAPPERS,
+    _FIND_EXEC_ACTIONS,
+    _FIND_WRITE_ACTIONS,
+    _NEXT_EDIT_TOOLS,
+    _POSIX_CLASS,
+    _PREFIX_CMDS,
+    _READ_ONLY_CMDS,
+    _REMOVAL_CMDS,
+    _SHELL_NAMES,
+    _SHELLS,
+    _XARGS_VALUE_OPTS,
+    _XARGS_WRITERS,
+    _command_is_read_only,
+    _copy_destination_dir,
+    _env_split_argv,
+    _glob_expand_words,
+    _parse_git_invocation,
+    _read_wrapper_options,
+    _strip_env_prefix,
+    _unknown_operand,
+    _write_candidates,
+    _xargs_command,
+    _xargs_command_word_index,
+)
+from .shell_commands import _MAX_GLOB_EXPANSION as _MAX_GLOB_EXPANSION
+from .shell_commands import _PYTHON_EXE_RE as _PYTHON_EXE_RE
+from .shell_commands import _git_path_restore_operands as _git_path_restore_operands
+from .shell_commands import _has_unsupported_constructs as _has_unsupported_constructs
+from .shell_work import (
+    _CWD_OVERFLOW,
+    _MAX_ALTERNATIVE_CWDS,
+    _NEXT_LITERAL_CD,
+    WriteCheck,
+    _Budget,
+    _budget_charge,
+    _Directories,
+    _resolve_hook_target_rel,
+    _with_next,
+    init_recheck_allowance,
+    is_dir_change_at,
+)
+from .shell_work import _charge_line as _charge_wrapper_line
+from .wrapper_writes import busybox_applet_denial, time_output_denial
 
 _INLINE_LCB_WRITE_RE = re.compile(
     r"(?:\bopen\s*\([^)]*\.lcb|\bwrite(?:File|Text|Bytes)|unlink|rmtree|remove|rmSync|rmdir|truncate|rename)[^;\n]*\.lcb"
     r"|\.lcb[^;\n]*(?:open\s*\(|write|unlink|rmtree|remove|rmSync|rmdir|truncate|rename)",
     re.IGNORECASE,
 )
-_PYTHON_EXE_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?w?(?:\.exe)?$", re.IGNORECASE)
 
 # "Next:" hints used by shell denials; guard.py imports them for its own.
 _NEXT_LCB_STATE = (
@@ -70,26 +99,31 @@ _NEXT_STOP = (
     "`lcb.py scope show` (`git tag -s -m \"lcb-approve <id>\" <tag>`), then run "
     "`lcb.py triage --approval <tag>`, or `lcb.py scope release --approval <tag>`."
 )
-_NEXT_EDIT_TOOLS = "make the change with the file edit tools (Write/Edit), whose target paths the guard can check."
-_NEXT_LITERAL_CD = (
-    "use a literal directory (`cd src && ...`) or a repo-relative or absolute path, so the guard can see "
-    "the target."
-)
 _NEXT_NO_BYPASS = "run the git command without the bypass and fix what the git hooks report."
 
 
-class _Hinted(str):
-    """A deny reason that already ends with a code-written "Next:" hint."""
+def _extract_shell_write_targets(segment: shell.Command | str) -> tuple[list[tuple[str, bool]], bool]:
+    """Collect the write targets of a parsed command or of all commands in shell source."""
+    if isinstance(segment, str):
+        results = [shell_commands.command_write_targets(cmd) for cmd in shell.program(segment).commands]
+        return [pair for targets, _ in results for pair in targets], any(m for _, m in results)
+    return shell_commands.command_write_targets(segment)
 
 
-def _with_next(reason: str, hint: str) -> str:
-    """`reason` followed by "Next: <hint>", unless `_with_next` already added one.
+def _unwrap_command(tokens: list[str], *, enrolled: bool = True) -> tuple[list[str] | None, str | None]:
+    """Read file and scheduling wrappers only for an enrolled command."""
+    if tokens and not enrolled:
+        name = Path(tokens[0]).name
+        if name in _FILE_WRAPPERS or name in shell_commands.SCHEDULING_WRAPPERS:
+            return None, None
+    return shell_commands.unwrap_command(tokens)
 
-    The reason may quote agent-controlled text (a path, an error), so "Next:" inside it does not count.
-    """
-    if isinstance(reason, _Hinted):
-        return reason
-    return _Hinted(f"{reason.rstrip().rstrip('.')}. Next: {hint}")
+
+def _brace_expand(word: str, limit: int = shell_commands.BRACE_LIMIT) -> list[str]:
+    """Keep literal words intact and bound the expansion of brace lists."""
+    if "{" not in word:
+        return [word]
+    return shell_commands.expand_braces(word, limit)
 
 
 def _record_hint(scope: dict[str, Any] | None) -> str:
@@ -97,51 +131,6 @@ def _record_hint(scope: dict[str, Any] | None) -> str:
     if scope is not None and scope.get("lane") == "stop_for_human":
         return "report it to a human; the scope stopped for human review"
     return "record it in QUIRKS.md"
-
-
-def _resolve_hook_target_rel(root: Path, base_cwd: Path, raw_target: str) -> tuple[str | None, str | None]:
-    """Resolve hook target path relative to base_cwd inside root.
-
-    Returns (relpath_or_none, error_reason_or_none). Special harmless devices like /dev/null
-    or /tmp/ paths (not containing '..') return (None, None) when allowed for shell redirects.
-    """
-    cleaned = raw_target.strip().strip("\"'")
-    if not cleaned or cleaned in ("/dev/null", "/dev/stderr", "/dev/stdout") or cleaned.startswith("&"):
-        return None, None
-    candidate = Path(cleaned)
-    if candidate.is_absolute():
-        target_arg = str(candidate)
-    else:
-        target_arg = str(base_cwd / candidate)
-    try:
-        resolved = realpath_in_repo(root, target_arg)
-    except LcbError as exc:
-        return None, exc.message
-    rel = _normalize_rel(resolved.relative_to(root).as_posix()) if resolved != root else "."
-    return rel, None
-
-
-_GIT_VALUE_OPTS = frozenset(
-    {
-        "-C",
-        "-c",
-        "--git-dir",
-        "--work-tree",
-        "--namespace",
-        "--super-prefix",
-        "--config-env",
-        "--list-cmds",
-    }
-)
-_GIT_ATTACHED_VAL_PREFIXES = (
-    "--git-dir=",
-    "--work-tree=",
-    "--namespace=",
-    "--super-prefix=",
-    "--config-env=",
-    "--exec-path=",
-    "--list-cmds=",
-)
 
 
 # Protected Git hook-policy options: `--no-verify` and `core.hooksPath`. Git's documented behavior at
@@ -428,217 +417,6 @@ def _git_option_tokens(sub_args: list[str]) -> list[str]:
     return out
 
 
-def _parse_git_invocation(
-    tokens: list[str],
-) -> tuple[list[str], list[tuple[str, str]], str | None, list[str]]:
-    """Parse git global options to extract -C dirs, global opts, subcommand, and sub_args."""
-    c_dirs: list[str] = []
-    global_opts: list[tuple[str, str]] = []
-    idx = 1
-    while idx < len(tokens):
-        tok = tokens[idx]
-        if tok == "--":
-            idx += 1
-            break
-        if tok in _GIT_VALUE_OPTS:
-            val = tokens[idx + 1] if idx + 1 < len(tokens) else ""
-            global_opts.append((tok, val))
-            if tok == "-C" and val:
-                c_dirs.append(val)
-            idx += 2
-            continue
-        if tok.startswith("-C") and len(tok) > 2:
-            val = tok[2:]
-            global_opts.append(("-C", val))
-            c_dirs.append(val)
-            idx += 1
-            continue
-        if tok.startswith("-c") and len(tok) > 2:
-            val = tok[2:]
-            global_opts.append(("-c", val))
-            idx += 1
-            continue
-        if any(tok.startswith(prefix) for prefix in _GIT_ATTACHED_VAL_PREFIXES):
-            opt_name, opt_val = tok.split("=", 1)
-            global_opts.append((opt_name, opt_val))
-            idx += 1
-            continue
-        if tok.startswith("-"):
-            global_opts.append((tok, ""))
-            idx += 1
-            continue
-        return c_dirs, global_opts, tok, tokens[idx + 1 :]
-    if idx < len(tokens):
-        return c_dirs, global_opts, tokens[idx], tokens[idx + 1 :]
-    return c_dirs, global_opts, None, []
-
-
-def _extract_shell_write_targets(segment: shell.Command | str) -> tuple[list[tuple[str, bool]], bool]:
-    """Return (candidate_write_paths, has_mutating_command) for a single shell pipeline segment.
-
-    Each write target is a `(path, content_write)` pair: `content_write` is True only when the operation
-    rewrites an existing file's content in place (a redirect, `tee`, `sed -i`, `cp`/`install`/`rsync`/`dd`
-    destination, `truncate`, `shred`, a `find -fprint` file). Removing or renaming a name (`rm`, `unlink`,
-    `rmdir`, `mv`, `git rm`/`git mv`, `ln`, `git checkout`/`restore`/`switch` path operands) never changes
-    the inode a hard link shares, so those are tagged False and the caller's hard-link refusal skips them.
-    """
-    if isinstance(segment, str):
-        results = [_extract_shell_write_targets(cmd) for cmd in shell.program(segment).commands]
-        return [pair for targets, _ in results for pair in targets], any(m for _, m in results)
-    # Descriptor operands were already removed. An ampersand still in
-    # a file name is literal, even for legacy path helpers that exempt "&N".
-    targets: list[tuple[str, bool]] = [
-        ("./" + word if word.startswith("&") else word, True) for word in segment.outputs
-    ]
-    mutating = bool(targets)
-    tokens = list(segment.argv)
-    tokens = _strip_env_prefix(tokens)
-    if not tokens:
-        return targets, mutating
-
-    cmd = Path(tokens[0]).name
-    rest = tokens[1:]
-
-    if cmd == "tee":
-        mutating = True
-        targets.extend((arg, True) for arg in rest if not arg.startswith("-"))
-    elif cmd == "sed":
-        has_inplace = any(
-            arg == "--in-place" or arg.startswith("--in-place=") or (arg.startswith("-") and not arg.startswith("--") and "i" in arg[1:])
-            for arg in rest
-        )
-        if has_inplace:
-            mutating = True
-            non_flags: list[str] = []
-            skip_next = False
-            has_expr_flag = False
-            for arg in rest:
-                if skip_next:
-                    skip_next = False
-                    continue
-                if arg in ("-e", "-f", "--expression", "--file"):
-                    has_expr_flag = True
-                    skip_next = True
-                    continue
-                if arg.startswith("-"):
-                    continue
-                non_flags.append(arg)
-            # Without -e/-f, the first positional argument is the sed script expression.
-            file_args = non_flags if has_expr_flag else non_flags[1:]
-            targets.extend((arg, True) for arg in file_args)
-    elif cmd in ("rm", "touch", "truncate", "unlink", "rmdir", "shred"):
-        mutating = True
-        # `truncate` and `shred` rewrite the file's content in place; `rm`/`unlink`/`rmdir` only remove a
-        # name and `touch` only updates timestamps, so none of them changes a hard link's shared inode.
-        content = cmd in ("truncate", "shred")
-        targets.extend((arg, content) for arg in rest if not arg.startswith("-"))
-    elif cmd == "ln":
-        mutating = True
-        pos: list[str] = []
-        skip_next = False
-        target_dir: str | None = None
-        for idx, arg in enumerate(rest):
-            if skip_next:
-                skip_next = False
-                continue
-            if arg in ("-t", "--target-directory"):
-                target_dir = rest[idx + 1] if idx + 1 < len(rest) else None
-                skip_next = True
-            elif arg.startswith("--target-directory="):
-                target_dir = arg.split("=", 1)[1]
-            elif arg in ("-S", "--suffix"):
-                skip_next = True
-            elif not arg.startswith("-") or arg == "-":
-                pos.append(arg)
-        symbolic = any(a in ("-s", "--symbolic") or (a.startswith("-") and not a.startswith("--") and "s" in a[1:]) for a in rest)
-        if target_dir is not None:
-            targets.append((target_dir, False))
-        elif len(pos) >= 2:
-            targets.append((pos[-1], False))
-        elif pos:
-            targets.append((Path(pos[0]).name, False))  # `ln -s x/y` creates ./y
-        if not symbolic:
-            # A hard link makes the source writable through the new name.
-            targets.extend((arg, False) for arg in (pos if target_dir is not None else pos[:-1]))
-    elif cmd == "rsync":
-        mutating = True
-        pos = [arg for arg in rest if not arg.startswith("-")]
-        if pos:
-            targets.append((pos[-1], True))
-    elif cmd == "find":
-        if _find_is_destructive(rest):
-            mutating = True
-        for idx, arg in enumerate(rest):
-            if arg in _FIND_WRITE_ACTIONS and idx + 1 < len(rest):
-                mutating = True
-                targets.append((rest[idx + 1], True))
-            if (
-                arg in _FIND_EXEC_ACTIONS
-                and idx + 1 < len(rest)
-                and Path(rest[idx + 1]).name not in _READ_ONLY_CMDS - {"cd"}
-            ):
-                # A found-path write through -exec/-execdir/-ok/-okdir: the payload's explicit
-                # destination operands become write targets; the selected paths it copies or
-                # removes are covered by the traversal denial in `_check_run_command`.
-                mutating = True
-                targets.extend(_find_exec_write_targets(rest, idx))
-    elif cmd == "xargs":
-        if _xargs_command(rest) not in _READ_ONLY_CMDS:
-            mutating = True
-    elif cmd == "mv":
-        mutating = True
-        dest_dir, pos = _copy_destination_dir(rest)
-        if dest_dir is not None:
-            targets.extend((f"{dest_dir.rstrip('/')}/{Path(arg).name}", False) for arg in pos if arg)
-        else:
-            targets.extend((arg, False) for arg in pos)
-    elif cmd in ("cp", "install"):
-        mutating = True
-        dest_dir, pos = _copy_destination_dir(rest)
-        if dest_dir is not None:
-            # With a destination-directory option, each operand's basename child of that
-            # directory becomes a write target, derived without re-running the shell.
-            targets.extend((f"{dest_dir.rstrip('/')}/{Path(arg).name}", True) for arg in pos if arg)
-        elif pos:
-            targets.append((pos[-1], True))
-    elif cmd == "dd":
-        mutating = True
-        for arg in rest:
-            if arg.startswith("of="):
-                targets.append((arg[3:], True))
-    elif cmd == "patch":
-        if "--dry-run" not in rest:
-            mutating = True
-    elif cmd == "git" and rest:
-        _c_dirs, _global_opts, sub, sub_rest = _parse_git_invocation(tokens)
-        if sub in ("mv", "rm"):
-            mutating = True
-            targets.extend(
-                (arg, False) for arg in sub_rest if not arg.startswith("-") and arg != "--"
-            )
-        elif sub in _GIT_PATHRESTORE_SUBS:
-            # Path restoration: only the explicit path operands after `--` name files; before it,
-            # operands name refs or trees, whose files are unknown at argv level, and the dedicated
-            # locked-file check below compares the explicit path operands against the lock.
-            mutating = True
-            targets.extend((arg, False) for arg in _git_path_restore_operands(sub, sub_rest))
-        elif sub in ("commit", "push", "reset", "clean", "apply", "am"):
-            mutating = True
-
-    return targets, mutating
-
-
-def _strip_env_prefix(tokens: list[str]) -> list[str]:
-    idx = 0
-    while idx < len(tokens) and "=" in tokens[idx] and not tokens[idx].startswith("-"):
-        name_part = tokens[idx].split("=", 1)[0]
-        if name_part.isidentifier():
-            idx += 1
-        else:
-            break
-    return tokens[idx:]
-
-
 def _patch_like_command(tokens: list[str]) -> str | None:
     """Name of a patch-applying command whose target files cannot be read from argv, else None."""
     if not tokens:
@@ -740,25 +518,6 @@ def _hits_lcb_state(root: Path, base_cwd: Path, raw_target: str, *, ancestors: b
     return False
 
 
-# Commands that remove or move their operands; with a scope active, an operand that holds LCB state
-# (`.lcb/`, `<git-dir>/lcb/`, or a directory above them) is denied.
-_REMOVAL_CMDS = frozenset({"rm", "rmdir", "unlink", "shred", "mv", "trash", "trash-put"})
-# Commands that read files and run nothing else; used to tell a read of LCB state from a change to it.
-_READ_ONLY_CMDS = frozenset(
-    {
-        "cat", "head", "tail", "less", "more", "ls", "stat", "wc", "jq", "grep", "egrep", "fgrep", "diff",
-        "cmp", "sha1sum", "sha256sum", "md5sum", "readlink", "realpath", "test", "[", "echo", "printf",
-        "true", "pwd", "du", "basename", "dirname", "cd",
-    }
-)  # fmt: skip
-# git subcommands that cannot remove untracked or ignored files.
-_STATE_SAFE_GIT = frozenset({"status", "log", "diff", "show", "rev-parse", "ls-files", "check-ignore", "cat-file",
-                             "ls-tree", "commit", "add"})  # fmt: skip
-_FIND_EXEC_ACTIONS = find_args.EXEC_ACTIONS
-_FIND_WRITE_ACTIONS = find_args.OUTPUT_ACTIONS
-_XARGS_WRITERS = _REMOVAL_CMDS | {"find", "ln", "cp", "rsync", "tar", "touch"}
-_XARGS_VALUE_OPTS = frozenset({"-I", "-n", "-P", "-d", "-E", "-L", "-s", "-a"})
-_COPY_DEST_LONG_PREFIX = re.compile(r"--target-director(?:y)?(?:=.*)?$")
 _LCB_DIR_MENTION_RE = re.compile(r"(?<![\w.-])\.lcb(?![\w-])", re.IGNORECASE)
 _LCB_WORD_RE = re.compile(r"(?<![\w.-])lcb(?![\w.-])", re.IGNORECASE)
 _GIT_DIR_MENTION_RE = re.compile(
@@ -774,118 +533,6 @@ _NEXT_STATE_SHELL = (
 # Bounded-analysis limits: past these the guard stops expanding and refuses instead of analyzing a
 # truncated view of the command.
 _MAX_SEGMENTS = 256
-_MAX_ALTERNATIVE_CWDS = 16
-# The shared budget holds remaining work and the recheck character allowance in slots
-# 0 and 1. Append a sticky overflow marker only after both have been initialized.
-_CWD_OVERFLOW = 2
-_MAX_GLOB_EXPANSION = 4096
-
-_BRACE_RE = re.compile(r"\{([^{}]*,[^{}]*)\}")
-
-
-def _has_unsupported_constructs(seg: str | shell.Program) -> bool:
-    """State reads require a proof even for syntax accepted elsewhere.
-
-    The standalone helper also accepts a here-document *header* for callers
-    examining an incomplete line. Live callers always supply a complete program.
-    """
-    if isinstance(seg, str):
-        try:
-            return shell.header_has_unknown_effects(seg, _NULL_OUTPUTS)
-        except shell.ShellSyntaxError:
-            return True
-    return any(
-        c.substitutions or (
-            any(r.body is not None for r in c.redirects)
-            and any(path not in _NULL_OUTPUTS for path in c.outputs)
-        ) for c in seg.commands
-    )
-
-
-def _glob_expand_words(operand: str, seg_cwd: Path, *, write_work: _Budget | None = None) -> list[str] | None:
-    """Brace- and glob-expand one operand the way the removal/state checks do; None when the expansion
-    exceeds `_MAX_GLOB_EXPANSION` words, so the caller refuses instead of checking a partial view."""
-    expanded = _brace_expand(operand)
-    for word in list(expanded):
-        if any(ch in word for ch in "*?["):
-            if write_work is not None:
-                candidates = _write_candidates(word, seg_cwd, write_work)
-                if candidates is None:
-                    return None
-                expanded.extend(item for item in candidates if item != word)
-            else:
-                pattern = Path(word) if Path(word).is_absolute() else seg_cwd / word
-                expanded.extend(sorted(islice(glob.iglob(str(pattern), recursive=True), _MAX_GLOB_EXPANSION + 1)))
-        if len(expanded) > _MAX_GLOB_EXPANSION:
-            return None
-    return expanded
-
-
-_POSIX_CLASS = re.compile(r"\[[!^]?\]?[^][/]*\[:[a-zA-Z]+:\]")
-
-
-def _write_pattern(target: str) -> str:
-    """The quote-aware pattern, also used to distinguish equal cooked argv slots."""
-    token = target.token if isinstance(target, shell.Word) else None
-    if token and token.quoted and token.value == target:
-        return "".join(glob.escape(p.value) if p.quoted else p.value for p in token.parts)
-    return str(target)
-
-
-def _write_candidates(target: str, cwd: Path, work: _Budget | None, *, entry_only: bool = False) -> list[str] | None:
-    """Keep the historical glob view, then check the shell's view under the same match cap.
-
-    An unmatched pattern is passed literally even if the OTHER view matched.
-    A quoted component can coexist with an active wildcard in the same word.
-    """
-    if not any(c in target for c in "*?["):
-        return [target]
-    # Historical target checks also consider the unquoted spelling. Only the
-    # shell's actual pattern can select a sibling entry for removal.
-    patterns = [] if entry_only and work is not None else [str(cwd / target)]
-    literal = False
-    if work is not None:
-        token = target.token if isinstance(target, shell.Word) else None
-        # Sliced operands and projected words can lack their original quote
-        # map. Include the literal name in that case.
-        literal = token is None or token.value != target
-        pattern = _write_pattern(target)
-        if work.word_denial is None and _POSIX_CLASS.search(pattern):
-            # An existing, more specific scope or policy refusal takes precedence.
-            work.word_denial = _with_next(
-                f"Blocked write to '{target}': the guard cannot expand POSIX character classes",
-                "write to literal paths below the repository root.",
-            )
-        # The cwd is resolved data, even if it contains brackets.
-        patterns.append(str(Path(glob.escape(str(cwd))) / pattern.replace("[^", "[!")))
-
-    candidates: dict[str, None] = {}
-    matches: set[str] = set()
-    for pattern in dict.fromkeys(patterns):
-        paths = sorted(islice(glob.iglob(pattern, recursive=True), _MAX_GLOB_EXPANSION + 1))
-        matches.update(paths)
-        if len(paths) > _MAX_GLOB_EXPANSION or len(matches) > _MAX_GLOB_EXPANSION:
-            return None
-        candidates.update(dict.fromkeys(paths or [target]))
-    if literal:
-        candidates[target] = None
-    return list(candidates)
-
-
-def _brace_expand(word: str, limit: int = 64) -> list[str]:
-    """Shell brace expansion of `{a,b}` lists (nested too; quoting ignored, so it may over-expand).
-    Ranges use the additional _word_projection after the literal check. Past `limit` words
-    the rest of a list are returned unexpanded."""
-    done: list[str] = []
-    todo = [word]
-    while todo and len(done) + len(todo) <= limit:
-        cur = todo.pop()
-        match = _BRACE_RE.search(cur)
-        if match is None:
-            done.append(cur)
-            continue
-        todo.extend(cur[: match.start()] + alt + cur[match.end() :] for alt in match.group(1).split(","))
-    return done + todo
 
 
 _BRACE_RANGE = re.compile(r"\{([+-]?[0-9]+|[a-zA-Z])\.\.([+-]?[0-9]+|[a-zA-Z])(?:\.\.([+-]?[0-9]+))?\}")
@@ -993,18 +640,6 @@ def _word_projection(parsed: shell.Program, work: list[int]) -> shell.Program | 
     return replace(parsed, commands=projected) if projected != parsed.commands else None
 
 
-def _find_is_destructive(args: list[str]) -> bool:
-    """`find` deletes, or runs a command that is not a plain reader, on what it finds."""
-    for idx, arg in enumerate(args):
-        if arg == "-delete":
-            return True
-        if arg in _FIND_EXEC_ACTIONS:
-            nxt = args[idx + 1] if idx + 1 < len(args) else ""
-            if Path(nxt).name not in _READ_ONLY_CMDS - {"cd"}:
-                return True
-    return False
-
-
 def _find_writing_action(action: str, argv: list[str]) -> bool:
     """Only actual actions enroll the extra checks, never primary values or reader arguments."""
     return action == "-delete" or (
@@ -1071,144 +706,6 @@ def _find_start_points(args: list[str]) -> list[str]:
     return starts
 
 
-_COPY_DEST_VALUE_OPTS = frozenset({"-t", "--target-directory"})
-_COPY_DEST_ATTACHED_PREFIXES = ("--target-directory=",)
-_GIT_PATHRESTORE_SUBS = frozenset({"restore", "checkout", "switch"})
-
-
-def _copy_destination_dir(rest: list[str]) -> tuple[str | None, list[str]]:
-    """Explicit destination directory of `cp`/`install`/`mv`: the value of `-t`/`--target-directory`
-    in detached or attached spelling, together with the remaining operand list.
-
-    The destination-directory option decides the destination only when it appears in the option
-    position (before the first operand): one detached value or one attached value is consumed,
-    `--` ends option recognition, and only a prefix of the long spelling counts, so a differently
-    spelled option can never be read as one of these.
-    """
-    dest: str | None = None
-    operands: list[str] = []
-    idx = 0
-    while idx < len(rest):
-        arg = rest[idx]
-        if arg == "--":
-            operands.extend(rest[idx + 1 :])
-            break
-        if arg in _COPY_DEST_VALUE_OPTS:
-            dest = rest[idx + 1] if idx + 1 < len(rest) else ""
-            idx += 2
-            continue
-        if arg.startswith(_COPY_DEST_ATTACHED_PREFIXES):
-            dest = arg.split("=", 1)[1]
-            idx += 1
-            continue
-        if arg.startswith("--") and _COPY_DEST_LONG_PREFIX.match(arg):
-            if "=" in arg:
-                dest = arg.split("=", 1)[1]
-                idx += 1
-            else:
-                dest = rest[idx + 1] if idx + 1 < len(rest) else ""
-                idx += 2
-            continue
-        if arg.startswith("-") and arg != "-":
-            idx += 1
-            continue
-        operands.append(arg)
-        idx += 1
-    return dest, operands
-
-
-def _git_path_restore_operands(sub: str, sub_args: list[str]) -> list[str]:
-    """The explicit path operands of `git restore`/`checkout`/`switch`, by the documented grammar.
-
-    A `--` always ends option recognition, and the operands after it are paths for every verb.
-    Without one: `restore` takes pathspecs only, so every non-option operand is a path;
-    `checkout` takes one optional tree-ish/commit first, so the operands after the first are
-    paths (a lone operand is a branch or commit, not a path); `switch` takes only a branch, so
-    it has no path operands. These operands are what the active locked-file lock compares."""
-    if "--" in sub_args:
-        return [a for a in sub_args[sub_args.index("--") + 1 :] if a]
-    non_opts = [a for a in sub_args if not a.startswith("-") and a]
-    if sub == "restore":
-        return non_opts
-    if sub == "switch":
-        return []
-    return non_opts[1:] if len(non_opts) >= 2 else []
-
-
-
-def _find_exec_write_targets(args: list[str], exec_idx: int) -> list[tuple[str, bool]]:
-    """Write targets an `find -exec` payload's verbs name, expressed as selected paths.
-
-    The selected paths are the traversal's start points (a selected directory conservatively
-    covers every path under it, including protected descendants). The payload is scanned as a
-    plain token list up to the terminating `;` or `+`; option-driven destination directories (`cp`/`mv`/`install`
-    `-t`/`--target-directory`, detached or attached) resolve through the same centralized helper,
-    and a plain destination operand resolves to the selected path's basename child. `{}` stands
-    for a selected path and is kept as the generic selected-path token. Each target is a
-    `(path, content_write)` pair: only `cp`/`install`/`rsync`/`tar`/`cpio` destinations rewrite
-    content in place (`mv`/`ln` only move or add a name).
-    """
-    end = len(args)
-    for j in range(exec_idx + 1, len(args)):
-        if args[j] in (";", "+", "\\"):
-            end = j
-            break
-    payload = args[exec_idx + 1 : end]
-    if not payload:
-        return []
-    name = Path(payload[0]).name
-    body = payload[1:]
-    out: list[tuple[str, bool]] = []
-    if name in ("cp", "mv", "install", "ln"):
-        content = name in ("cp", "install")
-        dest_dir, pos = _copy_destination_dir(body)
-        if dest_dir is not None:
-            # Copies of the selected paths land in the destination directory.
-            out.append((dest_dir, content))
-        elif pos:
-            out.append((pos[-1], content))
-    elif name in ("rsync", "tar", "cpio"):
-        if body:
-            out.append((body[-1], True))
-    return out
-
-
-def _xargs_command(args: list[str]) -> str:
-    skip = False
-    for arg in args:
-        if skip:
-            skip = False
-            continue
-        if arg in _XARGS_VALUE_OPTS:
-            skip = True
-            continue
-        if arg.startswith("-"):
-            continue
-        return Path(arg).name
-    return "echo"
-
-
-def _xargs_command_word_index(args: list[str]) -> int:
-    """Index of the first token of the command `xargs`/`parallel` runs (len(args) when there is
-    none): the first non-option token after the value options the deep check knows."""
-    idx = 0
-    skip = False
-    for i, arg in enumerate(args):
-        if skip:
-            skip = False
-            continue
-        if arg in _XARGS_VALUE_OPTS:
-            skip = True
-            continue
-        if arg.startswith("-"):
-            continue
-        idx = i
-        break
-    else:
-        idx = len(args)
-    return idx
-
-
 def _xargs_reader_prefix(args: list[str], index: int) -> bool:
     """Only direct readers with self-contained options. No wrapper or command substitution."""
     if index == len(args) or args[index] not in {"cat", "echo", "printf", "wc"}:
@@ -1261,17 +758,6 @@ def _xargs_deep_command(args: list[str]) -> tuple[str | None, str | None]:
     return None, None
 
 
-def _is_lcb_cli(tokens: list[str]) -> bool:
-    """argv runs lcb itself (`lcb.py ...` or `<python> [flags] .../lcb.py ...`)."""
-    name = Path(tokens[0]).name
-    if name == "lcb.py":
-        return True
-    if _PYTHON_EXE_RE.match(name):
-        first = next((t for t in tokens[1:] if not t.startswith("-")), "")
-        return Path(first).name == "lcb.py" and "-c" not in tokens[1:] and "-m" not in tokens[1:]
-    return False
-
-
 def _mentions_lcb_state(root: Path, parsed: shell.Program) -> bool:
     """The command names `.lcb`, or both the git dir (`.git`, `$GIT_DIR`, `rev-parse --git-dir`, its
     absolute path) and `lcb`: a candidate for reaching LCB state through a variable, `$(...)`, `xargs`
@@ -1288,39 +774,6 @@ def _mentions_lcb_state(root: Path, parsed: shell.Program) -> bool:
     if _GIT_DIR_MENTION_RE.search(cmd_line):
         return True
     return any(str(state.parent) in cmd_line for state in _lcb_state_dirs(root)[1:])
-
-
-_NULL_OUTPUTS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr"})
-
-
-def _command_is_read_only(cmd_line: str | shell.Program | shell.Command) -> bool:
-    """Classify every occurrence, including the redirects of simple commands."""
-    try:
-        parsed = shell.program(cmd_line)
-    except shell.ShellSyntaxError:
-        return False
-    if _has_unsupported_constructs(parsed) or any(t.incomplete for t in parsed.tokens):
-        return False
-    for seg in parsed.commands:
-        if any(word not in _NULL_OUTPUTS for word in seg.outputs):
-            return False
-        tokens = list(seg.argv)
-        stripped = _strip_env_prefix(tokens)
-        if not stripped or len(stripped) != len(tokens):
-            return False
-        name = Path(stripped[0]).name
-        if name in _READ_ONLY_CMDS or _is_lcb_cli(stripped):
-            continue
-        if name == "find" and not _find_is_destructive(stripped[1:]) and not any(
-            a in _FIND_WRITE_ACTIONS for a in stripped[1:]
-        ):
-            continue
-        if name == "git":
-            _c, global_opts, sub, _args = _parse_git_invocation(stripped)
-            if sub in _STATE_SAFE_GIT and not global_opts:
-                continue
-        return False
-    return True
 
 
 _TAR_COMMANDS = frozenset({"tar", "bsdtar", "gtar"})
@@ -1644,7 +1097,7 @@ def _lcb_state_segment_denial(
     operands: list[str] = []
     if cmd in _REMOVAL_CMDS:
         operands = [a for a in rest if not a.startswith("-")]
-    elif cmd == "find" and _find_is_destructive(rest):
+    elif cmd == "find" and shell_commands._find_is_destructive(rest):
         if any(a in ("-L", "-follow") for a in rest):
             return _with_next(
                 "Blocked destructive `find -L`/`-follow` while an LCB scope is active: it follows symlinks, so its "
@@ -1696,7 +1149,7 @@ def _lcb_state_segment_denial(
             applet_rest = applet_rest[1:]
         if applet_rest and applet_rest[0] in _REMOVAL_CMDS:
             operands = [a for a in applet_rest[1:] if not a.startswith("-")]
-        elif applet_rest and applet_rest[0] == "find" and _find_is_destructive(applet_rest[1:]):
+        elif applet_rest and applet_rest[0] == "find" and shell_commands._find_is_destructive(applet_rest[1:]):
             operands = _find_start_points(applet_rest[1:])
     if cmd in ("xargs", "parallel"):
         # An option the deep check does not know could hide the command that runs on the stdin
@@ -1775,7 +1228,7 @@ def _locked_traversal_denial(
         return None
     cmd, rest = Path(tokens[0]).name, tokens[1:]
     operands: list[str] = []
-    if cmd == "find" and _find_is_destructive(rest):
+    if cmd == "find" and shell_commands._find_is_destructive(rest):
         operands = _find_start_points(rest)
     if not operands:
         return None
@@ -1822,7 +1275,7 @@ def _locked_traversal_denial(
     return None
 
 
-def _files_under(directory: Path, limit: int = _MAX_GLOB_EXPANSION) -> list[str] | None:
+def _files_under(directory: Path, limit: int = shell_commands._MAX_GLOB_EXPANSION) -> list[str] | None:
     """Every file, symlink and directory under `directory` (tracked or not) — an empty
     subdirectory or a symlink is deleted by the traversal just like a file — as absolute paths the
     caller passes to the write check; None past `limit` entries, so the caller refuses instead of
@@ -1903,7 +1356,7 @@ def _removal_candidates(operands: list[str], cwd: Path, work: _Budget) -> dict[s
             follows_dir = word.endswith(("/", "/."))
             for candidate in candidates:
                 paths[candidate] = follows_dir and paths.get(candidate, True)
-                if len(paths) > _MAX_GLOB_EXPANSION:
+                if len(paths) > shell_commands._MAX_GLOB_EXPANSION:
                     return None
     return paths
 
@@ -1922,7 +1375,7 @@ def _removal_entry_denial(
             if charge := _budget_charge(work, f"{cmd} directory entries"):
                 return charge
         if bound:
-            values = list({(v, _write_pattern(v)): v for v in values}.values())
+            values = list({(v, shell_commands._write_pattern(v)): v for v in values}.values())
         if scoped_rm:
             # Preserve the literal bracket check beside the expanded glob view.
             if "[" in operand and _is_literal_existing_path(root, cwd, operand):
@@ -2020,7 +1473,7 @@ def _find_start_point_write_denial(
             else:
                 seen = set(expanded)
                 expanded.extend(word for word in dict.fromkeys(shell) if word not in seen)
-                if len(expanded) > _MAX_GLOB_EXPANSION:
+                if len(expanded) > shell_commands._MAX_GLOB_EXPANSION:
                     expanded = None
         if expanded is None:
             return _with_next(
@@ -2090,248 +1543,6 @@ def _find_start_point_write_denial(
     return None
 
 
-_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "busybox"})
-# Prefix commands that run the rest of argv as a command, with the options that take a value.
-_PREFIX_CMDS: dict[str, frozenset[str]] = {
-    "env": frozenset({"-u", "--unset", "-C", "--chdir"}),
-    "command": frozenset(),
-    "exec": frozenset({"-a"}),
-    "nohup": frozenset(),
-    "setsid": frozenset(),
-    "strace": frozenset(),  # Uses the typed option reader below.
-    "flock": frozenset({"-w", "-E", "--timeout", "--wait", "--conflict-exit-code"}),
-    "taskset": frozenset(),
-    "chrt": frozenset({"-T", "-P", "-D", "--sched-runtime", "--sched-period", "--sched-deadline"}),
-    "time": frozenset({"-f", "-o"}),
-    "nice": frozenset({"-n", "--adjustment"}),
-    "ionice": frozenset({"-c", "-n", "-p"}),
-    "stdbuf": frozenset({"-i", "-o", "-e"}),
-    "timeout": frozenset({"-s", "--signal", "-k", "--kill-after"}),
-    "sudo": frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"}),
-    "doas": frozenset({"-u", "-C"}),
-    "chronic": frozenset(),
-    "unbuffer": frozenset(),
-}
-
-
-# Long options per tool, each mapped to whether it takes a value, for reading a long option the way
-# GNU getopt_long does: an exact spelling wins, otherwise a unique prefix resolves (`env --ch=DIR`
-# is `--chdir=DIR`, `env --un X` is `--unset X`); a value comes attached (`=VALUE`) or as the next
-# word. Options whose value is optional (`--preserve-env[=list]`, `--ignore-signal[=SIG]`) take one
-# only when attached, so they are listed as flags. `env` per `env --help` on this host (uutils
-# coreutils, which also has `-f/--file <PATH>`) and GNU coreutils; `sudo` per sudo(1) and
-# `sudo --help` (sudo-rs). A spelling that matches no option, or more than one, cannot be read
-# exactly: the caller refuses instead of guessing.
-_WRAPPER_LONG_OPTS: dict[str, dict[str, bool]] = {
-    # strace 6.19. Optional arguments on long options require an equals sign.
-    "strace": {
-        **dict.fromkeys((
-            "--daemonize", "--follow-forks", "--kill-on-exit", "--successful-only", "--failed-only",
-            "--color", "--instruction-pointer", "--stack-trace", "--syscall-number", "--arg-names",
-            "--output-append-mode", "--output-separately", "--relative-timestamps", "--absolute-timestamps",
-            "--syscall-times", "--no-abbrev", "--strings-in-hex", "--decode-fds", "--always-show-pid",
-            "--summary-only", "--summary", "--summary-wall-clock", "--debug", "--help", "--seccomp-bpf",
-            "--tips", "--version",
-        ), False),
-        **dict.fromkeys((
-            "--env", "--attach", "--user", "--argv0", "--detach-on", "--interruptible", "--trace",
-            "--signal", "--status", "--trace-fds", "--trace-path", "--columns", "--abbrev", "--verbose",
-            "--raw", "--read", "--write", "--quiet", "--kvm", "--namespace", "--stack-trace-frame-limit",
-            "--output", "--string-limit", "--const-print-style", "--decode-pids", "--summary-syscall-overhead",
-            "--summary-sort-by", "--summary-columns", "--syscall-limit", "--inject", "--fault",
-        ), True),
-    },
-    "flock": {
-        # --nonblock is a unique prefix of util-linux's --nonblocking.
-        "--shared": False, "--exclusive": False, "--unlock": False, "--nonblocking": False,
-        "--timeout": True, "--wait": True, "--conflict-exit-code": True, "--close": False,
-        "--no-fork": False, "--fcntl": False, "--verbose": False, "--help": False, "--version": False,
-    },
-    "taskset": dict.fromkeys(("--all-tasks", "--pid", "--cpu-list", "--help", "--version"), False),
-    "chrt": {
-        "--batch": False, "--deadline": False, "--fifo": False, "--idle": False, "--other": False,
-        "--rr": False, "--reset-on-fork": False, "--sched-runtime": True, "--sched-period": True,
-        "--sched-deadline": True, "--all-tasks": False, "--max": False, "--pid": False,
-        "--verbose": False, "--help": False, "--version": False,
-    },
-    "env": {
-        "--ignore-environment": False, "--chdir": True, "--null": False, "--file": True, "--unset": True,
-        "--debug": False, "--split-string": True, "--argv0": True, "--ignore-signal": False,
-        "--default-signal": False, "--block-signal": False, "--list-signal-handling": False,
-        "--help": False, "--version": False,
-    },
-    "sudo": {
-        "--askpass": False, "--background": False, "--bell": False, "--chdir": True, "--chroot": True,
-        "--close-from": True, "--command-timeout": True, "--edit": False, "--group": True, "--help": False,
-        "--host": True, "--login": False, "--list": False, "--no-update": False, "--non-interactive": False,
-        "--other-user": True, "--preserve-env": False, "--preserve-groups": False, "--prompt": True,
-        "--remove-timestamp": False, "--reset-timestamp": False, "--role": True, "--set-home": False,
-        "--shell": False, "--stdin": False, "--timeout": True, "--type": True, "--user": True,
-        "--validate": False, "--version": False,
-    },
-}
-# Short option letters that take a value, per tool, for reading a short-option cluster the way GNU
-# getopt does: the flag letters come first, and the first value-taking letter takes the rest of the
-# word or, when the word ends there, the next word. `env` per `env --help` (-u/--unset, -C/--chdir,
-# -S/--split-string, -a/--argv0, and -f/--file, which this host's uutils coreutils lists as
-# `-f, --file <PATH>`; GNU coreutils has no -f, and keeping it only refuses more); `sudo` per the
-# sudo(1) manual and `sudo --help` (-D/--chdir, -g/--group, -h/--host, -p/--prompt, -C/--close-from,
-# -r/--role, -t/--type, -T/--command-timeout, -U/--other-user, -u/--user, -R/--chroot).
-_WRAPPER_SHORT_VALUE: dict[str, frozenset[str]] = {
-    "env": frozenset("uCSaf"),
-    "sudo": frozenset("DugChprtTUR"),
-    "chrt": frozenset("TPD"),
-    "flock": frozenset("wE"),
-    "strace": frozenset("abeEIoOpPsSuUX"),
-}
-# Short option letters that are plain flags, per tool (sudo(1): -A -B -b -E -e -H -i -K -k -l -N -n
-# -P -S -s -V -v; env: -i, -v, -0, and -h/-V for help and version). Any other letter makes a cluster
-# unreadable, and the caller refuses instead of guessing.
-_WRAPPER_SHORT_FLAGS: dict[str, str] = {
-    "env": "iv0hV",
-    "sudo": "ABbEeHiKklNnPsSvV",
-    "taskset": "apchV",
-    "chrt": "bdfiorRampvhV",
-    "flock": "sxunoFhV",
-    "strace": "AcCdDfhiknNqrtTvVwxyYzZ",
-}
-
-
-def _resolve_wrapper_long(name: str, head: str) -> str | None:
-    """The long option `head` names for this tool, as getopt_long resolves it: the exact spelling,
-    else the one option it is a prefix of. None when it names no option or more than one."""
-    table = _WRAPPER_LONG_OPTS.get(name, {})
-    if head in table:
-        return head
-    matches = [opt for opt in table if opt.startswith(head)]
-    return matches[0] if len(matches) == 1 else None
-
-
-def _read_wrapper_options(
-    tokens: list[str], *, assignments: list[str] | None = None,
-    observe: Callable[[str, str | None], None] | None = None,
-) -> tuple[str | None, list[str] | None, str | None, int] | None:
-    """Read prefix command options up to its first operand (GNU getopt).
-
-    Short clusters: the flag letters come first, and the first value-taking letter takes the rest of
-    the word or, when the word ends there, the next word. Long options resolve by exact spelling or
-    unique prefix (`_resolve_wrapper_long`) and take their value attached or in the next word. `--`
-    ends the options; so does `env`'s bare `-` (which also implies `-i`).
-
-    Returns (chdir value, split-string words, argv0 value, index of the first inner-command word in
-    `tokens[1:]`), or None when the words cannot be read exactly: an unknown short letter, an unknown
-    or ambiguous long option, a value option at the end of argv, or two directory options that
-    disagree (`sudo -D migrations -R /`). The caller then refuses instead of guessing.
-
-    When supplied, assignments receives only env assignment operands, never option values.
-    The optional observer receives each resolved flag and value in order, including clustered flags.
-    The chdir value is None when the wrapper keeps the current directory. `sudo -R/--chroot DIR`
-    keeps the caller's directory inside the new root, so it records `.`, never DIR. The split-string
-    words are None unless `env -S` was seen; then they are the split value followed by every argv word
-    after it, because env splits the value and appends the rest of argv (`env -Srm FILE` runs
-    `rm FILE`), and the inner-command index is the end of argv.
-    """
-    name = Path(tokens[0]).name
-    short_value = _WRAPPER_SHORT_VALUE.get(name, frozenset())
-    short_flags = _WRAPPER_SHORT_FLAGS.get(name, "")
-    long_opts = _WRAPPER_LONG_OPTS.get(name, {})
-    # sudo(8) uses -h alone for help, but -h HOST before a command.
-    if name == "sudo" and tokens[1:] == ["-h"]:
-        if observe is not None:
-            observe("-h", None)
-        return None, None, None, 1
-    chdir: str | None = None
-    argv0: str | None = None
-    rest = tokens[1:]
-    idx = 0
-    while idx < len(rest):
-        arg = rest[idx]
-        if arg == "--" or (arg == "-" and name == "env"):
-            return chdir, None, argv0, idx + 1
-        option: str | None = None
-        value: str | None = None
-        step = 1
-        if arg.startswith("--"):
-            head, eq, attached = arg.partition("=")
-            option = _resolve_wrapper_long(name, head)
-            if option is None:
-                return None  # an unknown or ambiguous long option
-            if not long_opts[option]:
-                if observe is not None:
-                    observe(option, None)
-                idx += 1
-                continue
-            if eq:
-                value = attached
-            elif idx + 1 < len(rest):
-                value, step = rest[idx + 1], 2
-            else:
-                return None  # a value option at the end of argv
-        elif arg.startswith("-") and len(arg) > 1:
-            body = arg[1:]
-            pos = 0
-            while pos < len(body) and body[pos] not in short_value:
-                if body[pos] not in short_flags:
-                    return None  # an unknown letter: the cluster cannot be read exactly
-                if observe is not None:
-                    observe("-" + body[pos], None)
-                pos += 1
-            if pos == len(body):
-                idx += 1  # only flag letters: the word is consumed
-                continue
-            option = "-" + body[pos]
-            if body[pos + 1 :]:
-                value = body[pos + 1 :]
-            elif idx + 1 < len(rest):
-                value, step = rest[idx + 1], 2
-            else:
-                return None  # a value letter at the end of argv
-        elif name == "env" and "=" in arg and arg.split("=", 1)[0].isidentifier():
-            if assignments is not None:
-                assignments.append(arg)
-            idx += 1
-            continue  # a variable assignment before the command
-        else:
-            return chdir, None, argv0, idx
-        assert value is not None
-        if observe is not None:
-            observe(option, value)
-        if name == "env" and option in ("-S", "--split-string"):
-            tail = rest[idx + step:]
-            # GNU env and uutils disagree on clustered -iS. Keep the earlier
-            # refusal for dollar signs and escapes when the split is ambiguous.
-            if option == "-S" and not arg.startswith("-S") and any("$" in w or "\\" in w for w in tail):
-                return None
-            return chdir, [value, *tail], argv0, len(rest)
-        new_dir: str | None = None
-        if option == "--chdir" or (name, option) in (("env", "-C"), ("sudo", "-D")):
-            new_dir = value
-        elif name == "sudo" and option in ("-R", "--chroot"):
-            new_dir = "."
-        if new_dir is not None:
-            if chdir is not None and chdir != new_dir:
-                return None  # two directory options that disagree: which one wins is not read
-            chdir = new_dir
-        elif name == "env" and option in ("-a", "--argv0"):
-            argv0 = value
-        idx += step
-    return chdir, None, argv0, idx
-
-
-_SHELL_NAMES = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "hush"})
-
-
-def _budget_charge(work_budget: list[int], what: str) -> str | None:
-    """Charge one unit to the per-command work budget; an oversized refusal above the cap."""
-    work_budget[0] -= 1
-    if work_budget[0] < 0:
-        return _with_next(
-            f"Blocked {what}: the guard cannot check that many targets in one command",
-            "run it on fewer, literal paths below the repository root.",
-        )
-    return None
-
-
 def _mksh_scripts(args: list[str]) -> Iterator[str]:
     """Recover scripts obscured by mksh terminal options."""
     words = iter(args)
@@ -2394,7 +1605,7 @@ class _FishScripts:
                 result.commands.append(script)
         return result
 
-    def sequence(self) -> _FishSequence | None:
+    def build_execution_sequence(self) -> _FishSequence | None:
         """Share the typed commands in execution order, without joining scripts as source."""
         scripts = self.initializers + self.commands
         binds = self.arguments and any("$argv" in script for script in self.commands)
@@ -2551,7 +1762,7 @@ def _shell_option_denial(
             )
             if denial is not None:
                 return denial
-        if fish and (sequence := fish.sequence()) is not None:
+        if fish and (sequence := fish.build_execution_sequence()) is not None:
             if charge := _charge_wrapper_line(work_budget, sequence.program, "fish commands"):
                 return charge
             return _check_run_command(
@@ -2736,26 +1947,6 @@ def _recurse_script(
         root, cur_cwd, scope, script, existing_nontest, policy, check_write=check_write,
         _depth=_depth + 1, _work_budget=work_budget, _arguments=arguments,
     )
-
-
-def _env_split_argv(split_words: list[str]) -> list[str] | str:
-    """Return the expanded argv or a denial. Split only the option value, never the tail."""
-    value, *tail = split_words
-    if not value or "$" in value or "\\" in value:
-        return _with_next("Blocked an unreadable env -S value", _NEXT_EDIT_TOOLS)
-    for word in tail:
-        if "$" not in word and "\\" not in word:
-            continue
-        # env does not parse escapes or variables in the tail. Only trust
-        # words whose original token still proves the complete literal value.
-        if not (isinstance(word, shell.Word) and word.token and word.token.value == word
-                and not word.unresolved and not _unknown_operand(word)):
-            return _with_next("Blocked an unreadable env -S argument", _NEXT_EDIT_TOOLS)
-    try:
-        expanded = shlex.split(value)
-    except ValueError:
-        return _with_next("Blocked an incomplete env -S value", _NEXT_EDIT_TOOLS)
-    return [*expanded, *tail]
 
 
 def _wrapper_chdir_denial(
@@ -3094,162 +2285,6 @@ def _wrapper_chdir_cwds(base_cwd: Path, chdir: str) -> list[Path] | None:
     return out
 
 
-@dataclass(frozen=True)
-class _FileWrapper:
-    """An optional wrapper-owned file plus a child argv or an explicit shell source."""
-
-    path: str | None = None
-    argv: list[str] | None = None
-    script: str | None = None
-    content_write: bool = False
-
-    def write_target(self, cwd: Path, uncertain: bool) -> str | None:
-        # Opening an existing lock does not rewrite its contents. Follow
-        # symlinks because a dangling link can cause a new file to be created.
-        if self.path is None:
-            return None
-        try:
-            if not self.content_write and not uncertain and (cwd / self.path).exists():
-                return None
-        except (OSError, ValueError):
-            pass
-        return "./" + self.path if self.path.startswith("&") else self.path
-
-
-def _check_wrapper_expansion(name: str, words: list[str]) -> None:
-    # Expansion before the executable can move its argv slot. A quoted
-    # wildcard or an already separated argv slot is literal data.
-    for word in words:
-        if isinstance(word, shell.Word) and word.token and any(
-            not part.quoted and any(ch in part.value for ch in "*?[") for part in word.token.parts
-        ):
-            raise shell.ShellSyntaxError(f"unbounded {name} operand expansion")
-
-
-def _strace_invocation(tokens: list[str]) -> _FileWrapper:
-    """A final -o selects the output. Repeated -f and --output-separately add PID suffixes."""
-    output = None
-    forks = 0
-    separate = False
-
-    def observe(option: str, value: str | None) -> None:
-        nonlocal output, forks, separate
-        if option in ("-o", "--output"):
-            output = value
-        elif option == "-f":
-            forks += 1
-        elif option == "--output-separately":
-            separate = True
-
-    options = _read_wrapper_options(tokens, observe=observe)
-    if options is None:
-        raise shell.ShellSyntaxError("unrecognized strace options")
-    index = 1 + options[3]
-    _check_wrapper_expansion("strace", tokens[1:index])
-    if any(_unknown_operand(word) for word in tokens[1:index]):
-        raise shell.ShellSyntaxError("unresolved strace options")
-    if output is not None:
-        # A pipe starts a second command. Per-process files have a runtime
-        # suffix. Neither is the single literal path the write check needs.
-        if not output or output.startswith(("|", "!")) or separate or forks > 1:
-            raise shell.ShellSyntaxError("strace requires a single literal output file")
-    return _FileWrapper(output, argv=tokens[index:] or None, content_write=True)
-
-
-def _flock_invocation(tokens: list[str]) -> _FileWrapper:
-    """Return the lock path and either child argv or one shell source (util-linux flock)."""
-    options = _read_wrapper_options(tokens)
-    if options is None:
-        raise shell.ShellSyntaxError("unrecognized flock options")
-    index = 1 + options[3]
-    _check_wrapper_expansion("flock", tokens[1:index + 1])
-    if index + 1 >= len(tokens):
-        # A lone operand denotes an open descriptor. With a command, even
-        # a number is a path, and a missing file can be created.
-        return _FileWrapper()
-    lock = tokens[index]
-    if any(_unknown_operand(word) for word in tokens[1:index + 1]):
-        raise shell.ShellSyntaxError("unresolved flock option or lock path")
-    rest = tokens[index + 1:]
-    # getopt stops at the lock. Only these exact spellings select a script.
-    if rest[0] in ("-c", "--command"):
-        if len(rest) != 2 or _unknown_operand(rest[1]):
-            raise shell.ShellSyntaxError("flock requires one literal command string")
-        return _FileWrapper(lock, script=rest[1])
-    return _FileWrapper(lock, argv=rest)
-
-
-_FILE_WRAPPERS = {"flock": _flock_invocation, "strace": _strace_invocation}
-
-
-def _unwrap_command(tokens: list[str], *, enrolled: bool = True) -> tuple[list[str] | None, str | None]:
-    """(inner argv, inner script) of a wrapper: `env/nice/timeout/sudo/... cmd`, `bash -c '<script>'`,
-    `eval <words>`. (None, None) when `tokens` is not a wrapper."""
-    if not tokens:
-        return None, None
-    name = Path(tokens[0]).name
-    rest = tokens[1:]
-    if name == "eval":
-        # eval itself constructs a new source from its arguments.
-        return None, shell.eval_source(tokens)
-    if name in _SHELLS:
-        if name == "busybox" and rest and rest[0] in _SHELLS:
-            rest = rest[1:]
-        for idx, arg in enumerate(rest):
-            if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]:
-                return None, rest[idx + 1] if idx + 1 < len(rest) else ""
-            if not arg.startswith("-") and not arg.startswith("+"):
-                break  # a script file: its contents are not visible
-        return None, None
-    if name in _FILE_WRAPPERS:
-        if not enrolled:
-            return None, None
-        invocation = _FILE_WRAPPERS[name](tokens)
-        return invocation.argv, invocation.script
-    if name in ("taskset", "chrt"):
-        if not enrolled:
-            return None, None
-        options = _read_wrapper_options(tokens)
-        if options is None:
-            raise shell.ShellSyntaxError(f"unrecognized {name} options")
-        # util-linux consumes a mask/list or a priority before the executable.
-        # Only chrt also accepts a separator after that operand.
-        index = options[3]
-        if index >= len(rest):
-            return None, None
-        if _unknown_operand(rest[index]):
-            raise shell.ShellSyntaxError(f"unresolved {name} operand")
-        index += 1
-        if name == "chrt" and rest[index:index + 1] == ["--"]:
-            index += 1
-        return rest[index:] or None, None
-    value_opts = _PREFIX_CMDS.get(name)
-    if value_opts is None:
-        return None, None
-    idx = 0
-    while idx < len(rest):
-        arg = rest[idx]
-        if name == "env" and (arg in ("-S", "--split-string") or arg.startswith("--split-string=")):
-            return None, None  # the env option reader owns this grammar
-        if arg in value_opts:
-            idx += 2
-            continue
-        if arg.startswith("-") or (name == "env" and "=" in arg and arg.split("=", 1)[0].isidentifier()):
-            idx += 1
-            continue
-        break
-    inner = rest[idx:]
-    if name == "timeout" and inner:
-        inner = inner[1:]  # the duration
-    return (inner or None), None
-
-
-def _unknown_operand(target: str) -> bool:
-    if isinstance(target, shell.Word) and target.token:
-        return target.dynamic or (target.startswith("~") and not target.token.parts[0].quoted)
-    return any(ch in target for ch in "$`~")
-
-
 def _shell_stdin_arguments(tokens: list[str], *, enrolled: bool) -> list[str] | None:
     """None for a data reader, otherwise the positional inputs of a script on stdin."""
     for _ in range(5):
@@ -3282,71 +2317,6 @@ def _stop_lane_denial(scope: dict[str, Any], what: str) -> str:
             tamper_next_step(scope),
         )
     return _with_next(f"LCB scope lane is stop_for_human; {what} are blocked", _NEXT_STOP)
-
-
-@dataclass
-class _Directories:
-    """Location of the next occurrence, plus bounded conditional destinations."""
-
-    current: Path
-    dynamic: bool = False
-    alternatives: set[Path] = field(default_factory=set)
-    jobs: set[Path] = field(default_factory=set)
-    # Keep the original tracked-path decision for pushd and HOME. For a new
-    # leaf we can additionally locate a single, unambiguous destination.
-    creation_base: Path | None = None
-
-    def copy(self) -> _Directories:
-        return _Directories(self.current, self.dynamic, self.alternatives.copy(), self.jobs.copy(), self.creation_base)
-
-    def include(self, dest: Path, work: list[int], *, job: bool = False) -> None:
-        if dest in self.alternatives:
-            if not job:
-                self.jobs.discard(dest)
-            return
-        if len(self.alternatives) < _MAX_ALTERNATIVE_CWDS:
-            self.alternatives.add(dest)
-            if job:
-                self.jobs.add(dest)
-        elif len(work) == _CWD_OVERFLOW:
-            work.append(1)
-
-    def advance(
-        self, command: shell.Command, tokens: list[str], work: list[int], *, has_policy: bool, initial: bool,
-    ) -> None:
-        idx = next((i for i in range(len(tokens)) if is_dir_change_at(tokens, i)), None)
-        if idx is None:
-            return
-        args = [a for a in tokens[idx + 1:] if not a.startswith("-")]
-        self.creation_base = None
-        if tokens[idx] != "cd" or len(args) != 1 or any(c in args[0] for c in "$`~"):
-            if has_policy and not self.dynamic and not self.alternatives:
-                if (
-                    initial and len(tokens) == 2 and tokens[0] == "cd"
-                    and tokens[1] in {"$HOME", "${HOME}"} and tokens[1].dynamic
-                    and (home := os.environ.get("HOME")) and Path(home).is_absolute()
-                ):
-                    self.creation_base = Path(home)
-                elif (
-                    tokens[idx] == "pushd" and len(tokens) == idx + 2
-                    and not tokens[-1].startswith(("-", "+"))
-                    and not any(c in tokens[-1] for c in "$`~*?[")
-                ):
-                    self.creation_base = self.current / tokens[-1]
-            self.dynamic = True
-            return
-        dest = Path(args[0])
-        if idx or command.separator in {"&", "||"} or command.pipeline:
-            # Preserve W20's additional checks without moving the caller.
-            for start in (self.current, *self.alternatives):
-                self.include((start / dest).resolve(), work, job=command.separator == "&" or command.pipeline)
-        else:
-            self.current = (self.current / dest).resolve()
-            self.dynamic = self.dynamic and not dest.is_absolute()
-            # Background jobs never move the caller. Their extra W20 checks
-            # end at the next explicit foreground change of directory.
-            self.alternatives = {(base / dest).resolve() for base in self.alternatives - self.jobs}
-            self.jobs.clear()
 
 
 def _locations(parsed: shell.Program, base: Path, work: _Budget) -> Iterator[tuple[shell.Command, _Directories]]:
@@ -3412,75 +2382,6 @@ class _Function:
         if self.dynamic or (moved and self.exits):
             cwd.dynamic = True
             cwd.creation_base = None
-
-
-class _Budget(list[int]):
-    """Shared counters. Restore the caller's execution context on return."""
-
-    compound = False
-    uncertain = False
-    location: _Directories | None = None
-    arguments: list[str] | None = None
-    find_action: str | None = None
-    word_denial: str | None = None
-    _protected: list[str] | None = None
-    _tracked_dirs: set[str] | None = None
-    _creation_dirs: tuple[str, ...] | None = None
-    _wildcard_dirs: dict[str, tuple[str, ...]] | None = None
-
-    def protected(self, root: Path, policy: dict[str, Any]) -> list[str]:
-        """One index snapshot for this invocation and its nested shell walks only."""
-        if self._protected is None:
-            self._tracked_dirs = set()
-            self._protected = protected_tracked_files(root, policy, directories=self._tracked_dirs)
-        return self._protected
-
-    def creation_denial(self, root: Path, policy: dict[str, Any], target: str) -> str | None:
-        """Check a possible creation without treating a removal as a new file."""
-        if not policy["protected_paths"] or not target or Path(target).is_absolute():
-            return None
-        if self.location is None or not self.location.dynamic:
-            return None
-        if charge := _budget_charge(self, "possible protected destinations"):
-            return charge
-        name = os.path.normpath(_normalize_rel(target))
-        if name == ".." or name.startswith("../"):
-            return _with_next("Blocked relative creation above an unknown directory near protected paths", _NEXT_LITERAL_CD)
-        if self.location.creation_base is not None:
-            rel, _ = _resolve_hook_target_rel(root, self.location.creation_base, target)
-            if rel is None:
-                return None
-            candidates = iter((rel,))
-        else:
-            if not possible_creation_leaf(name, policy):
-                return None
-            if self._creation_dirs is None:
-                self.protected(root, policy)
-                self._creation_dirs = creation_directories(root, policy, self._tracked_dirs or set())
-            candidates = creation_candidates(root, name, self._creation_dirs)
-        for index, candidate in enumerate(candidates):
-            if index and (charge := _budget_charge(self, "possible protected destinations")):
-                return charge
-            if protected_write_reason(candidate, policy) and (root / candidate).parent.is_dir():
-                break
-        else:
-            if self.location.creation_base is not None:
-                return None
-            if self._wildcard_dirs is None:
-                self._wildcard_dirs = {}
-            try:
-                if not wildcard_creation_hit(root, name, policy, self, self._wildcard_dirs):
-                    return None
-            except (OSError, policy_dirs.DirectoryLimit, RecursionError):
-                return _with_next(
-                    "Blocked creation after dynamic cd: cannot check all protected directories",
-                    _NEXT_LITERAL_CD,
-                )
-        return _with_next(
-            f"Blocked creation of '{target}' after dynamic cd/pushd/popd: it may resolve to a "
-            "protected path (LCB policy protected_paths)",
-            _NEXT_LITERAL_CD,
-        )
 
 
 def _link_creations(args: list[str]) -> Iterator[str]:
@@ -3914,11 +2815,13 @@ def _walk_program(
             denial = time_output_denial(
                 root, cur_cwd, scope, policy, tokens, existing_nontest, check_write, _work_budget, _depth,
                 check_cwds, protected_files if cwd_uncertain else None,
+                recheck=_check_run_command,
             )
             if denial:
                 return denial
             denial = busybox_applet_denial(
                 root, cur_cwd, scope, policy, tokens, existing_nontest, check_write, _work_budget, _depth,
+                recheck=_check_run_command,
             )
             if denial:
                 return denial
@@ -4018,7 +2921,7 @@ def _walk_program(
             traversal_denial = _locked_traversal_denial(root, scope, seg_cwd, tokens)
             if traversal_denial is not None:
                 return traversal_denial
-            if cmd == "find" and _find_is_destructive(rest):
+            if cmd == "find" and shell_commands._find_is_destructive(rest):
                 find_write_denial = _find_start_point_write_denial(
                     root, seg_cwd, scope, policy, rest, prospective_nontest, check_write, _work_budget,
                     selected=find_args.delete_filter(rest) if direct else None,
@@ -4033,7 +2936,7 @@ def _walk_program(
                     return tar_env_denial
 
         find_actions = []
-        if enrolled and cmd == "find" and _find_is_destructive(rest):
+        if enrolled and cmd == "find" and shell_commands._find_is_destructive(rest):
             walk = find_args.traversal(rest)
             actions = list(walk.actions())
             find_actions = [item for item in actions if _find_writing_action(*item)]
@@ -4061,7 +2964,7 @@ def _walk_program(
                     w24_applet = w24_applet[1:]
                 if w24_applet and w24_applet[0] == "find":
                     w24_find_rest = w24_applet[1:]
-            if w24_find_rest is not None and _find_is_destructive(w24_find_rest):
+            if w24_find_rest is not None and shell_commands._find_is_destructive(w24_find_rest):
                 charge = _budget_charge(_work_budget, "destructive find traversals")
                 if charge is not None:
                     return charge
@@ -4314,7 +3217,7 @@ def _w24_check_starts(
             if expanded is not None and "[^" in operand:
                 shell = _glob_expand_words(operand.replace("[^", "[!"), seg_cwd)
                 expanded = None if shell is None else list(dict.fromkeys([*expanded, *shell]))
-        if expanded is None or len(expanded) > _MAX_GLOB_EXPANSION:
+        if expanded is None or len(expanded) > shell_commands._MAX_GLOB_EXPANSION:
             return _with_next(
                 f"Blocked destructive `find` traversal on '{operand}': the guard cannot see all the "
                 "paths it starts from (LCB policy protected_paths)",

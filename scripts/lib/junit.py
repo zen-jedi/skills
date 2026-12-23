@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from .git_ops import EXIT_CLI_ERROR, LcbError, run_git
-from .shell_guard import _PYTHON_EXE_RE
+from .shell_commands import _PYTHON_EXE_RE
 
 REPORT_NAME = "report.xml"
 

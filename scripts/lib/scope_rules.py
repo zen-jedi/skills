@@ -21,10 +21,6 @@ from functools import cache
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .ci_guard import (  # CI's own rules, imported, not edited (P13.U8: the static inventory)
-    _module_disables_collection,  # the CI rule for a base copy that disables collection
-    _static_tests,
-)
 from .git_ops import EXIT_CLI_ERROR, EXIT_POLICY_FAIL, LcbError, head_sha, is_test_path, run_git
 from .junit import (
     PYTEST_COLLECT_DEFAULTS,
@@ -35,6 +31,10 @@ from .junit import (
     pytest_file_matches,
     report_args,
 )
+from .policy import policy_ref, read_policy_at
+from .scope_paths import SCOPE_REL, _glob_syntax_problem, _matches_glob, _normalize_rel
+from .scope_record import RELEASABLE_LANES, read_active_scope, tamper_next_step
+from .test_inventory import _module_disables_collection, _static_tests
 
 REQUIRED_SCOPE_KEYS = ("lane", "allowed_paths", "locked_test_paths", "max_nontest_files", "base_ref")
 SCOPE_LANES = ("direct", "plan", "wave", "stop_for_human")
@@ -81,8 +81,6 @@ def validate_scope(scope: dict[str, Any]) -> dict[str, Any]:
     cannot compile (a reversed bracket range such as `[z-a]`) is refused here, at load, instead of a
     runtime `re.error` on every later match.
     """
-    from .triage import _glob_syntax_problem  # local import: triage imports this module
-
     missing = [k for k in REQUIRED_SCOPE_KEYS if k not in scope]
     if missing:
         raise LcbError(
@@ -126,8 +124,6 @@ def allowed_by_scope(relpath: str, scope: dict[str, Any]) -> bool:
     `_glob_to_regex` or the legacy class translation. Every other entry matches through
     `_matches_glob`, unchanged (P11.U2's literal-or-class reading for human-written globs).
     """
-    from .triage import _matches_glob, _normalize_rel  # local import: triage imports this module
-
     norm = _normalize_rel(relpath)
     literal = scope.get("literal_paths") or []
     for pat in scope["allowed_paths"]:
@@ -246,8 +242,6 @@ def locked_files(root: Path, scope: dict[str, Any]) -> list[str]:
     coverage drop; a scope with no locked test paths has nothing to waive and returns `[]` before any base
     is read).
     """
-    from .triage import _matches_glob, _normalize_rel  # local import: triage imports this module
-
     patterns = [str(p) for p in scope.get("locked_test_paths") or []]
     if not patterns:
         return []
@@ -409,9 +403,6 @@ def guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[st
     Holds with or without a committed policy (D1). A well-formed `stop_for_human` scope is returned (not
     locked) only to a triage that carries `--approval`; the caller verifies the approval is for its request.
     """
-    from .policy import policy_ref, read_policy_at  # local import: policy imports triage
-    from .triage import RELEASABLE_LANES, SCOPE_REL, read_active_scope, tamper_next_step
-
     scope = read_active_scope(root)
     if scope is None:
         return None
@@ -599,8 +590,6 @@ def locked_files_changed_between(
     The locked base is `locked_tests_base_ref`, else `base_ref` (what the guard diffs against).
     Returns None when that base cannot be resolved or diffed, so the caller fails closed.
     """
-    from .triage import _normalize_rel
-
     patterns = [str(p) for p in scope["locked_test_paths"]]
     if not patterns:
         return []
@@ -633,8 +622,6 @@ def _dropped_pytest_patterns(
 
 def _locked_paths_at(root: Path, sha: str, scope: dict[str, Any]) -> list[str]:
     """Tracked files at `sha` matching the scope's `locked_test_paths` patterns, normalized."""
-    from .triage import _matches_glob, _normalize_rel  # local import: triage imports this module
-
     res = run_git(root, ["-c", "core.quotePath=false", "ls-tree", "-r", "-z", "--name-only", sha])
     if res.returncode != 0:
         raise PytestConfigError(f"git ls-tree failed: {res.stderr.strip()}")
@@ -787,8 +774,6 @@ def locked_link_closure(
     (ELOOP beyond, like Linux). Only `sha`'s tree is read, never the working tree, so the change under
     review cannot shrink the closure. An unborn `sha` (no tree) has an empty closure.
     """
-    from .triage import _matches_glob  # local import: triage imports this module
-
     if not patterns or sha is None:
         return {}, {}
     try:
@@ -848,8 +833,6 @@ def unresolved_link_violations(unresolved: dict[str, str]) -> list[dict[str, Any
 
 
 def _matches_glob_any(rel: str, patterns: list[str]) -> bool:
-    from .triage import _matches_glob  # local import: triage imports this module
-
     return any(_matches_glob(rel, pat) for pat in patterns)
 
 

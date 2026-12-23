@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import example_probe, findings
+from lib import example_probe, findings, isolation
 
 
 def _passthrough(monkeypatch, tmp_path):
@@ -50,7 +50,7 @@ def _passthrough(monkeypatch, tmp_path):
     def passthrough(*args, **kwargs):
         return [str(wrapper), *real_command(*args, **kwargs)[1:]]
 
-    monkeypatch.setattr(findings, "_bwrap_command", passthrough)
+    monkeypatch.setattr(isolation, "_bwrap_command", passthrough)
 
 
 def test_partial_line_is_ignored_but_only_at_the_end_of_a_killed_stream():

@@ -35,6 +35,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from .git_ops import EXIT_POLICY_FAIL, LcbError, system_binary
+
 BWRAP = "bwrap"
 PODMAN = "podman"
 
@@ -93,8 +95,6 @@ def tool_path():
 
 
 def _podman_binary():
-    from .git_ops import system_binary
-
     return system_binary(PODMAN)
 
 
@@ -276,6 +276,42 @@ def client_diagnostics():
     return out
 
 
+# The fixed environment of every reviewer and probe: nothing of lcb's own (LCB_CRASH_AT, LCB_TEST_HOOKS) leaks in.
+_ENV = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "LC_ALL": "C.UTF-8"}
+
+
+def _bwrap_command(source, reviewer=None, helper=None, sampler=None):
+    bwrap = system_binary("bwrap")
+    if not bwrap:
+        return None
+    command = [bwrap, "--unshare-all", "--die-with-parent", "--new-session"]
+    for mount in ("/usr", "/bin", "/lib", "/lib64"):
+        if Path(mount).exists():
+            command.extend(["--ro-bind", mount, mount])
+    command.extend(
+        [
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--ro-bind",
+            str(source),
+            "/snapshot",
+            "--chdir",
+            "/snapshot",
+        ]
+    )
+    if sampler:
+        command.extend(["--ro-bind", str(sampler), "/boundaries.py"])
+    if helper:
+        command.extend(["--ro-bind", str(helper), "/probe_helper.py"])
+    if reviewer:
+        command.extend(["--ro-bind", str(reviewer), "/reviewer.py"])
+    return command
+
+
 def snapshot_launch(source, argv, timeout, *, reviewer=None, helper=None, sampler=None):
     """Resolve the backend for one snapshot-observer launch.
 
@@ -289,11 +325,7 @@ def snapshot_launch(source, argv, timeout, *, reviewer=None, helper=None, sample
     requested interpreter contract is not one this backend implements. On success the
     caller must run `command` under its own bounded supervision; this seam guarantees
     bounded supervision of its own and exact-CID cleanup of this seam's probe runs."""
-    from .findings import _ENV
-
     if selected_backend() == BWRAP:
-        from .findings import _bwrap_command
-
         return _bwrap_command(source, reviewer=reviewer, helper=helper, sampler=sampler), None
     if selected_backend() is None:
         return None, "isolation_unavailable"
@@ -362,6 +394,15 @@ class _Launch:
 
 
 
+def _isolation_unavailable(why: str) -> LcbError:
+    return LcbError(
+        f"lcb runs the verification itself in a Bubblewrap namespace before it integrates a wave, and {why}. "
+        "Next: run `run resume` on a host where `bwrap` can create a user namespace, or ask a human.",
+        EXIT_POLICY_FAIL,
+        code="isolation_unavailable",
+    )
+
+
 def assert_supported_role(role):
     """Refuse an explicit operator OCI selection for roles the backend does not implement.
 
@@ -369,8 +410,6 @@ def assert_supported_role(role):
     `LCB_ISOLATION_BACKEND=podman` they refuse (`isolation_unavailable`) rather than run
     unisolated or pretend support. An invalid operator value refuses the same way."""
     if selected_backend() != BWRAP:
-        from .host_verify import _isolation_unavailable
-
         raise _isolation_unavailable(
             f"the selected isolation backend does not implement the {role} role; it covers only "
             "the offline snapshot-observer role. Next: unset LCB_ISOLATION_BACKEND (or set it to "

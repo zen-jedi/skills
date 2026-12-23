@@ -16,30 +16,22 @@ import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from enum import IntEnum
 from fnmatch import fnmatch
 from functools import cache, partial
 from pathlib import Path, PurePosixPath
 from typing import Any, TextIO
 
-
-class ExitCode(IntEnum):
-    """Deterministic LCB CLI exit codes."""
-
-    OK = 0
-    INTERNAL = 1
-    CLI_ERROR = 2
-    POLICY_FAIL = 3
-    STOP_FOR_HUMAN = 4
-    MISSING_BINARY = 5
-
-
-EXIT_OK = int(ExitCode.OK)
-EXIT_INTERNAL = int(ExitCode.INTERNAL)
-EXIT_CLI_ERROR = int(ExitCode.CLI_ERROR)
-EXIT_POLICY_FAIL = int(ExitCode.POLICY_FAIL)
-EXIT_STOP_FOR_HUMAN = int(ExitCode.STOP_FOR_HUMAN)
-EXIT_MISSING_BINARY = int(ExitCode.MISSING_BINARY)
+from . import policy_document
+from .errors import (
+    EXIT_CLI_ERROR,
+    EXIT_INTERNAL,
+    EXIT_MISSING_BINARY,
+    EXIT_POLICY_FAIL,
+    LcbError,
+)
+from .errors import EXIT_OK as EXIT_OK
+from .errors import EXIT_STOP_FOR_HUMAN as EXIT_STOP_FOR_HUMAN
+from .errors import ExitCode as ExitCode
 
 _TEST_DIR_SEGMENTS = frozenset({"tests", "__tests__", "__mocks__"})
 # `test/` and `spec/` hold tests only at a test root: the first path segment (`test/`, `spec/`) or right
@@ -63,38 +55,6 @@ def is_tool_cache_file(relpath: str) -> bool:
         if part in TOOL_CACHE_DIRS:
             return part != "__pycache__" or (idx == len(parts) - 2 and parts[-1].endswith(".pyc"))
     return False
-
-
-class LcbError(Exception):
-    """Structured error carrying a deterministic exit code for JSON emission."""
-
-    def __init__(
-        self,
-        message: str,
-        exit_code: int = EXIT_INTERNAL,
-        *,
-        code: str = "lcb_error",
-        details: dict[str, Any] | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.message = message
-        self.exit_code = int(exit_code)
-        self.code = code
-        self.details = details or {}
-
-    def to_dict(self) -> dict[str, Any]:
-        """Serialize error into a machine-readable JSON payload."""
-        payload: dict[str, Any] = {
-            "ok": False,
-            "error": self.message,
-            "code": self.code,
-            "exit_code": self.exit_code,
-        }
-        if self.details:
-            payload["details"] = self.details
-        if "violations" in self.details:  # a refusal reads like the guard's own violations
-            payload["violations"] = self.details["violations"]
-        return payload
 
 
 def diag(message: str) -> None:
@@ -739,14 +699,17 @@ def is_empty_mount_point(st: os.stat_result) -> bool:
     return stat.S_ISREG(st.st_mode) and st.st_size == 0 and st.st_nlink == 1
 
 
-def _profile_denied_paths(root: Path) -> set[str]:
-    from .sandbox import profile_denied_paths  # sandbox uses git_ops to read the committed policy
-
-    return profile_denied_paths(root)
+def profile_denied_paths(root: Path) -> set[str]:
+    """Return exact paths in the HEAD profile, retaining the policy file on a failed read."""
+    try:
+        policy = policy_document.read_policy_at(root, "HEAD", run_git)
+    except (LcbError, OSError):
+        policy = None
+    return policy_document.denied_paths(policy)
 
 
 def is_sandbox_placeholder(
-    root: Path, rel: str, *, untracked: bool = False, denied_paths: Callable[[Path], set[str]] = _profile_denied_paths
+    root: Path, rel: str, *, untracked: bool = False, denied_paths: Callable[[Path], set[str]] = profile_denied_paths
 ) -> bool:
     """Recognise a /dev/null bind, or its empty host file at a protected untracked path."""
     if "\ufffd" in rel:  # A lossy Git path is ambiguous (see git_can_store).
@@ -768,7 +731,7 @@ def is_sandbox_placeholder(
 
 def untracked_placeholder_test(root: Path) -> Callable[[str], bool]:
     """Build a predicate for one untracked listing; only candidate paths need the policy at HEAD."""
-    return partial(is_sandbox_placeholder, root, untracked=True, denied_paths=cache(_profile_denied_paths))
+    return partial(is_sandbox_placeholder, root, untracked=True, denied_paths=cache(profile_denied_paths))
 
 
 def is_unstorable(root: Path, rel: str) -> bool:

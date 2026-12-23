@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from . import schema_check
 from .git_ops import EXIT_POLICY_FAIL, LcbError
+from .git_ops import crash_point as _default_crash_point
 
 MODEL = {"id": "glm-5.3", "providerID": "vllm"}
 WORKER = "opencode/vllm/glm-5.3"
@@ -170,3 +171,38 @@ class OpenCode:
                       "lcb neither saves nor verifies it.")
             raise HostError("invalid_opencode_response", error=detail) from exc
         return status, data
+
+
+def receive(server, root, attempt, deadline, *, clock=time, crash_point=_default_crash_point):
+    """Observe one session, submitting its immutable prompt at most once."""
+    host = OpenCode(server, deadline)
+    last_error = "wait_timeout"
+    ensured = False
+    submitted = False
+    while clock.monotonic() < deadline:
+        try:
+            if not ensured:
+                host.ensure(root, attempt)
+                ensured = True
+            observed, data = host.observe(attempt)
+            if observed == "unsent" and not submitted:
+                host.submit(attempt)
+                submitted = True
+                crash_point("opencode-after-submit")
+            if observed == "answered":
+                crash_point("opencode-before-record-reply")
+                try:
+                    response = json.loads(data["text"])
+                except ValueError:
+                    response = None
+                if isinstance(response, dict) and response.get("status") == "needs_input" and response.get("question"):
+                    return "needs_input", {**data, "reason": "owner_input_required"}
+            if observed not in ("unsent", "running"):
+                return observed, data
+            last_error = "wait_timeout"
+        except HostError as exc:
+            if not exc.transient:
+                raise
+            last_error = str(exc)
+        clock.sleep(min(0.5, max(0, deadline - clock.monotonic())))
+    return "pending", {"reason": last_error}

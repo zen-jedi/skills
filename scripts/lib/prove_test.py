@@ -81,7 +81,7 @@ from .junit import (
     uv_run_command,
     with_pytest_flags,
 )
-from .shell_guard import _PYTHON_EXE_RE
+from .shell_commands import _PYTHON_EXE_RE
 
 RECEIPT_REL = ".lcb/prove_receipt.json"
 SCHEMA_VERSION = "1.0"

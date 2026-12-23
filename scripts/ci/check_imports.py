@@ -1,4 +1,4 @@
-"""Advisory boundaries for direct imports inside the flat scripts/lib package."""
+"""Check cycles and direct import boundaries inside the flat scripts/lib package."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from pathlib import Path
 
 # Restrict foundational components, not every coordinator. A new edge merits review.
 ALLOWED = {
-    **dict.fromkeys(("git_ops", "ts_lexer", "host_hooks", "pack_validate", "c_source",
+    **dict.fromkeys(("errors", "ts_lexer", "host_hooks", "pack_validate", "c_source",
                      "schema_check", "shell_tokens"), frozenset()),
     "ground_links": {"ts_lexer"},
     "polyglot_graph": {"c_source"},
@@ -18,19 +18,26 @@ ALLOWED = {
     "conformance": {"git_ops", "schema_check"},
     "find_args": {"shell_tokens"},
     "interpreter_check": {"git_ops"},
-    "junit": {"git_ops", "shell_guard"},
+    "junit": {"git_ops", "shell_commands"},
     "weakened_tests": {"git_ops"},
     "project_spec": {"approval", "git_ops", "policy", "sandbox", "schema_check"},
     "alignment": {"git_ops", "project_spec", "schema_check"},
     "process_group": {"git_ops"},
     "verify_budget": {"process_group"},
-    "driver_adapters": {"git_ops", "process_group"},
+    "driver_adapters": {"git_ops", "process_group", "scope_paths"},
+    "git_ops": {"errors", "policy_document"},
+    "policy_document": {"errors", "scope_paths"},
+    "scope_paths": frozenset(),
+    "scope_record": {"approval", "git_ops", "scope_paths"},
+    "test_inventory": {"junit"},
+    "shell_commands": {"find_args", "shell_tokens", "shell_work"},
+    "shell_work": {"git_ops", "policy", "policy_dirs", "scope_paths", "shell_tokens"},
+    "positional_params": {"policy", "shell_commands", "shell_tokens", "shell_work"},
+    "wrapper_writes": {"policy", "shell_commands", "shell_tokens", "shell_work"},
 }
 # Only inside function bodies. Hoisting one of these changes the import-time graph.
 DEFERRED = {
-    "git_ops": {"sandbox"},  # profile_denied_paths reads policy through git_ops
-    "project_spec": {"project_cli"},  # look up version-specific observer pins
-    "driver_adapters": {"opencode", "triage", "coordinator"},  # worker, path filters and receive protocol
+    "driver_adapters": {"opencode"},  # worker
 }
 
 
@@ -71,14 +78,13 @@ def inspect_package(folder: Path) -> dict:
     files = sorted(folder.glob("*.py"))
     if not files:
         raise ValueError("no library modules")
-    eager = {path.stem: set() for path in files}
+    graph = {path.stem: set() for path in files}
     edges = set()
     for path in files:
         tree = ast.parse(path.read_bytes(), filename=str(path))
         for target, local in imports(tree):
             edges.add((path.stem, target, local))
-            if not local:
-                eager[path.stem].add(target)
+            graph[path.stem].add(target)
     violations = []
     for source, target, local in sorted(edges):
         if source not in ALLOWED or target in ALLOWED[source]:
@@ -88,11 +94,11 @@ def inspect_package(folder: Path) -> dict:
         violations.append({"module": source, "dependency": target, "scope": "local" if local else "eager"})
     cycle = []
     try:
-        graphlib.TopologicalSorter({k: sorted(v) for k, v in eager.items()}).prepare()
+        graphlib.TopologicalSorter({k: sorted(v) for k, v in graph.items()}).prepare()
     except graphlib.CycleError as exc:
         cycle = exc.args[1]
-    return {"modules": len(files), "eager_edges": sum(map(len, eager.values())),
-            "all_edges": len({(a, b) for a, b, _ in edges}), "cycle": cycle, "violations": violations}
+    return {"modules": len(files), "eager_edges": sum(not local for _, _, local in edges),
+            "all_edges": sum(map(len, graph.values())), "cycle": cycle, "violations": violations}
 
 
 def main() -> int:

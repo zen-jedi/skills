@@ -4,7 +4,7 @@
 `verify`.
 
 The driven budget (TD-28) supervises the whole second verification — preparation, the replay and the command
-— as one trusted child (`driven_host_verification` + `_driven_child`): nothing inside it is changed, only its
+— as one trusted child (`driven_host_verification` + `host_verify_child.py`): nothing inside it is changed, only its
 process boundary is bounded, so a wedged verifier can no longer hold the coordinator lock forever."""
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from contextlib import contextmanager, redirect_stdout, suppress
 from pathlib import Path
 from typing import Any
 
-from . import verify_budget
+from . import isolation, verify_budget
 from .ci_guard import _PYTEST_ENV_OVERRIDES
 from .git_ops import (
     EXIT_INTERNAL,
@@ -48,15 +48,6 @@ _NS_ETC = ("alternatives", "ca-certificates", "group", "hosts", "ld.so.cache", "
 _NS_ENV = ("PATH", "LANG", "LANGUAGE", "TZ")  # and every LC_* variable
 _NS_CACHES = {"PYTHONPYCACHEPREFIX": "/tmp/lcb-pycache", "RUFF_CACHE_DIR": "/tmp/lcb-ruff-cache",
               "MYPY_CACHE_DIR": "/tmp/lcb-mypy-cache"}
-
-
-def _isolation_unavailable(why: str) -> LcbError:
-    return LcbError(
-        f"lcb runs the verification itself in a Bubblewrap namespace before it integrates a wave, and {why}. "
-        "Next: run `run resume` on a host where `bwrap` can create a user namespace, or ask a human.",
-        EXIT_POLICY_FAIL,
-        code="isolation_unavailable",
-    )
 
 
 def _allowed_env(run_env: dict[str, str], **fixed: str) -> dict[str, str]:
@@ -119,12 +110,11 @@ def _host_namespace(root: Path, argv: list[str], env: dict[str, str],
                     extra: tuple[tuple[Path, Path], ...] = ()) -> list[str]:
     """The bwrap argv for `argv` (whose argv[0] is already absolute); probes the namespace with a no-op first.
     `extra` is (host path, path inside) pairs bound read-only on top: lcb's own review's (`_own_review`)."""
-    from . import isolation
 
     isolation.assert_supported_role("host verification")
     bwrap = system_binary("bwrap")
     if bwrap is None:
-        raise _isolation_unavailable("`bwrap` is not installed")
+        raise isolation._isolation_unavailable("`bwrap` is not installed")
     command = [bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
                "--dev", "/dev", "--proc", "/proc", "--tmpfs", _NS_TMP]
     covered = [Path(t) for t in _NS_SYSTEM]
@@ -156,7 +146,7 @@ def _host_namespace(root: Path, argv: list[str], env: dict[str, str],
                            check=False)
     if probe.returncode:
         why = probe.stderr.decode(errors="replace").strip()[:200]
-        raise _isolation_unavailable(f"`bwrap` cannot create the namespace here ({why})")
+        raise isolation._isolation_unavailable(f"`bwrap` cannot create the namespace here ({why})")
     for key, value in env.items():
         command.extend(["--setenv", key, value])
     return [*command, "--", *argv]
@@ -367,7 +357,7 @@ def replay_review_check(root: Path, args: argparse.Namespace) -> subprocess.Comp
             except (OSError, ValueError, RecursionError):
                 replayed_reviewer = None
         if "isolation_unavailable" in replayed.get("problems", ()):
-            raise _isolation_unavailable("`bwrap` cannot create the namespace for independent review replay")
+            raise isolation._isolation_unavailable("`bwrap` cannot create the namespace for independent review replay")
         if replayed.get("status") != "complete":
             raise LcbError(
                 f"Independent host replay of `review check` did not complete (status={replayed.get('status')}); "
@@ -428,41 +418,6 @@ def prepare_isolated(root: Path, cmd: list[str], run_argv: list[str], run_env: d
 
 
 # --- TD-28: the driven second verification, supervised as one trusted child -------------------------------------
-
-
-def _driven_child() -> int:
-    """The private child half of `driven_host_verification` (never a registered subcommand).
-
-    Reads one JSON request ({"cmd": [...], "reply": str | null, "allow_tree_mutation": bool}) on stdin, runs
-    exactly `guard.run_verification` with `isolated=True` (preparation, the `review check` replay and the
-    command, unchanged), and writes one JSON envelope on stdout: {"receipt": ..., "empty_oracle": bool} on
-    success, or the typed {"lcb_error": <exc.to_dict()>} of the first refusal. The exit code is 0 in both
-    cases (the envelope carries the outcome); anything else is a crash of the child itself.
-    """
-    from . import guard
-
-    request = json.loads(sys.stdin.buffer.read().decode("utf-8"))
-    # Exactly the host verification `run resume` runs: nothing is written to the worktree, so the
-    # `.lcb/verify_receipt.json` hint is left exactly as it was (only `verify` writes a receipt).
-    receipt, empty_oracle = guard.run_verification(
-        Path(request["root"]), list(request["cmd"]), reply=request["reply"],
-        allow_tree_mutation=bool(request["allow_tree_mutation"]), isolated=True,
-    )
-    json_emit({"receipt": receipt, "empty_oracle": empty_oracle})
-    return 0
-
-
-def _child_main() -> int:
-    """`_driven_child` wrapped so every refusal is the typed envelope, not a crash."""
-    try:
-        return _driven_child()
-    except LcbError as exc:
-        json_emit({"lcb_error": exc.to_dict()})
-        return 0
-    except Exception as exc:  # the child crashed; the supervisor reports it as its own infrastructure error
-        json_emit({"lcb_error": {"ok": False, "error": str(exc), "code": "internal_error",
-                                 "exit_code": 5}})
-        return 0
 
 
 def timeout_diagnostic(cmd: list[str], output_tail: str, budget: float) -> dict[str, Any]:

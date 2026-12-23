@@ -11,7 +11,7 @@ from typing import Any
 
 from .ci_guard import _resolve_commit_sha
 from .git_ops import head_sha, run_git
-from .triage import _normalize_rel
+from .scope_paths import _normalize_rel
 
 WAVE_TOKEN = re.compile(r"[0-9a-f]{32}")  # run.schema.json `$defs/token`: what `uuid.uuid4().hex` gives
 WAVE_REFUSALS = {

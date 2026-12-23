@@ -19,7 +19,9 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-from lib import goldfish, ground, guard, pack, project, review, run, sandbox, triage, worktree  # noqa: E402
+from lib import goldfish, ground, guard, pack, review, sandbox, triage, worktree  # noqa: E402
+from lib import project_commands as project  # noqa: E402
+from lib import run_commands as run  # noqa: E402
 from lib.git_ops import (  # noqa: E402
     EXIT_CLI_ERROR,
     EXIT_INTERNAL,

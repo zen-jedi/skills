@@ -21,6 +21,7 @@ from pathlib import Path
 
 from . import process_group
 from .git_ops import EXIT_POLICY_FAIL, LcbError, run_git
+from .scope_paths import _glob_to_regex, _matches_glob, _normalize_rel
 
 SUBPROCESS_KINDS = ("claude-cli", "antigravity-cli")
 KINDS = ("opencode-http", *SUBPROCESS_KINDS)
@@ -71,8 +72,6 @@ def valid_driver(value) -> bool:
 def valid_readonly_glob(glob) -> bool:
     """A glob that can match a repository path: nonempty after normalisation, relative, without `..` or NUL, and
     compiled by the matcher as written and case-folded (`tests/[z-a]*` would raise on every integration)."""
-    from .triage import _glob_to_regex, _normalize_rel
-
     if not isinstance(glob, str) or "\0" in glob:
         return False
     norm = _normalize_rel(glob)
@@ -144,8 +143,6 @@ def _fold(path: str) -> str:
 def readonly_match(path: str, glob: str) -> bool:
     """`triage._matches_glob` (literal `[id]` paths included), widened to case and Unicode-normalisation variants:
     on a case-insensitive checkout `Tests/x.py` is `tests/x.py`."""
-    from .triage import _matches_glob
-
     return _matches_glob(path, glob) or _matches_glob(_fold(path), _fold(glob))
 
 
@@ -187,8 +184,6 @@ def _covers_below(path: str, glob: str) -> bool:
     `*` and `?` outside a bracket expression made concrete and bracket text left to match itself, or by one
     plain name. A glob whose bracket text spans a `/` cannot be classified against the segment split, so it
     counts as covering (the read-only check fails closed)."""
-    from .triage import _normalize_rel
-
     segments = _concrete_segments(_normalize_rel(glob))
     if segments is None:
         return True
@@ -421,7 +416,10 @@ class OpenCodeDriver:
 
     kind = "opencode-http"
 
-    def __init__(self, plan: dict):
+    def __init__(self, plan: dict, *, receive=None):
+        from . import opencode
+
+        self._receive = opencode.receive if receive is None else receive
         self.server = plan["opencode"]["server"]
         self.root: Path | None = None
         self.attempt: dict | None = None
@@ -430,19 +428,17 @@ class OpenCodeDriver:
         self.root, self.attempt = root, attempt
 
     def poll(self, deadline: float) -> tuple[str, dict]:
-        from .coordinator import _receive
-
         assert self.root is not None and self.attempt is not None
-        return _receive(self.server, self.root, self.attempt, deadline)
+        return self._receive(self.server, self.root, self.attempt, deadline)
 
     def cancel(self) -> None:
         """The session keeps its single turn; a later `run drive` observes it again instead of resubmitting."""
 
 
-def for_plan(plan: dict):
+def for_plan(plan: dict, *, receive=None):
     found = kind(plan)
     if found == "opencode-http":
-        return OpenCodeDriver(plan)
+        return OpenCodeDriver(plan, receive=receive)
     if found in SUBPROCESS_KINDS:
         return SubprocessDriver(plan)
     raise LcbError("The run plan has no driver.", EXIT_POLICY_FAIL, code="no_opencode_host")

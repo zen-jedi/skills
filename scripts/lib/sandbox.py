@@ -32,8 +32,10 @@ from .git_ops import (
     run_git,
     worktree_index_dir,
 )
+from .git_ops import profile_denied_paths as profile_denied_paths
 from .policy import POLICY_PATH, read_policy_at
-from .triage import SCOPE_REL, _matches_glob, _normalize_rel
+from .policy_document import is_policy_glob
+from .scope_paths import SCOPE_REL, _matches_glob, _normalize_rel
 
 # Subcommands that write the state the profile denies; they run outside the sandbox. `run drive` is not one: it
 # runs the plan's verifiers, agent-written code. Nor is `project`: `project build` runs from a host shell.
@@ -508,40 +510,11 @@ def _policy_rules(pattern: str) -> list[str]:
     return [f"Edit(./{norm})", f"Edit(./{norm}/**)"]  # a literal path also covers everything below it
 
 
-_WILDCARDS = "*?["
 # A tracked path with one of these gets no exact rule: Claude Code would read it as a pattern or misparse it.
 # U+FFFD is not on the list: `_tracked_at_head` decodes UTF-8 exactly, so a name that genuinely contains it keeps
 # its own spelling. A name that is not UTF-8 is kept out by its per-entry flag, not by a character class.
 _UNSAFE_RULE_PATH_RE = re.compile(r"[*?\[\]()\\\x00-\x1f\x7f]")
 GLOB_WARNING = "glob_not_enforced_by_sandbox"
-
-
-def is_policy_glob(pattern: str) -> bool:
-    """True for a glob entry; False for a directory pattern (`dir/`, `dir/**`, `**`) or an exact path."""
-    norm = _normalize_rel(pattern).lstrip("/")
-    if not any(ch in norm for ch in _WILDCARDS):
-        return False
-    if norm == "**":
-        return False
-    return not (norm.endswith("/**") and not any(ch in norm[:-3] for ch in _WILDCARDS))
-
-
-def profile_denied_paths(root: Path) -> set[str]:
-    """Exact work-tree paths denied at HEAD, including the policy file in a legacy repository."""
-    paths = {POLICY_PATH}
-    try:
-        policy = read_policy_at(root, "HEAD")
-    except (LcbError, OSError):
-        return paths
-    if policy is None:
-        return paths
-    for pattern in [*policy["protected_paths"], *policy["locked_tests"]]:
-        if is_policy_glob(pattern):
-            continue
-        norm = _normalize_rel(pattern).lstrip("/")
-        if norm and norm != "**":
-            paths.add(norm.removesuffix("/**"))
-    return paths
 
 
 def _tracked_at_head(root: Path) -> list[tuple[str, bool]]:

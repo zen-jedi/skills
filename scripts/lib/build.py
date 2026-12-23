@@ -2,20 +2,17 @@
 
 from __future__ import annotations
 
-import argparse
 import ast
 import json
-import os
 import re
 import secrets
-import shlex
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import findings, opencode, project, release, run, verify_budget
-from .git_ops import EXIT_CLI_ERROR, LcbError, compute_tree_hash, crash_point, git_dirs, head_sha, run_git
-from .sandbox import require_safe_git_config, set_hint_root
+from . import findings, project, release, run_steps
+from .git_ops import compute_tree_hash, crash_point, head_sha, run_git
+from .sandbox import require_safe_git_config
 
 PERSIST = ("persist_sorted", "fresh_store", "independent_stores")
 FILES = {"persist": ("records.py", "storage.py"), "validate": ("storage.py",)}
@@ -49,13 +46,13 @@ def plan(contract, server, attempts):
 
 
 def contract_at(root, sha):
-    if not sha or run._ref(root, project.BASE_REF) != sha:
-        raise run._error("missing_project_baseline", "Start from a records-cli-v1 project baseline.")
+    if not sha or run_steps._ref(root, project.BASE_REF) != sha:
+        raise run_steps._error("missing_project_baseline", "Start from a records-cli-v1 project baseline.")
     raw = run_git(root, ["show", sha + ":project/contract.json"], check=True).stdout
     stored = json.loads(raw)
     contract = project.make_contract(stored["goal"], stored.get("storage_format"))
     if raw != project._json(contract):
-        raise run._error("project_contract_changed", "Baseline differs from the installed profile.")
+        raise run_steps._error("project_contract_changed", "Baseline differs from the installed profile.")
     return contract
 
 
@@ -64,7 +61,7 @@ def public_test(root, sha):
         source = Path(tmp)
         reason = findings._copy_snapshot(root, sha, source)
         if reason:
-            raise run._error("invalid_snapshot", reason)
+            raise run_steps._error("invalid_snapshot", reason)
         return findings._isolated(
             source,
             ["/usr/bin/python3", "-I", "-S", "-B", "/reviewer.py"],
@@ -77,7 +74,7 @@ def baseline(root, sha, spec):
     contract = contract_at(root, sha)
     host = spec["opencode"]
     if spec != plan(contract, host["server"], host["max_attempts"]):
-        raise run._error("invalid_build_plan", "Use the two records CLI profile waves.")
+        raise run_steps._error("invalid_build_plan", "Use the two records CLI profile waves.")
     report, _ = project._check(root, sha, contract, "baseline", criteria={"persist_sorted"})
     public = public_test(root, sha).get("output", {})
     if (
@@ -88,7 +85,7 @@ def baseline(root, sha, spec):
         or public.get("errors") != 0
         or "successful import must persist" not in public.get("diagnostic", "")
     ):
-        raise run._error("invalid_red_baseline", "The first test must fail on missing persistence.")
+        raise run_steps._error("invalid_red_baseline", "The first test must fail on missing persistence.")
     return {"sha": sha, "public": public, "first_failure": report["first_failure"], "reason": report["reason"]}
 
 
@@ -239,7 +236,7 @@ def check_candidate(root, state, task):
     contract = contract_at(root, state["base_sha"])
     public = public_test(root, revision)
     if public.get("error"):
-        raise run._error("public_runner_failed", str(public))
+        raise run_steps._error("public_runner_failed", str(public))
     result = public["output"]
     if result["tests"] != 1 or result["errors"] or result["failures"]:
         attempt.update(status="failed", reason="public_test_failed", verification=result)
@@ -252,7 +249,7 @@ def check_candidate(root, state, task):
         behavioral = observation
     if code:
         if behavioral["status"] == "infrastructure_error":
-            raise run._error("project_checker_unavailable", behavioral["reason"])
+            raise run_steps._error("project_checker_unavailable", behavioral["reason"])
         failed = [check["id"] for check in behavioral["checks"] if not check["passed"]]
         attempt.update(
             status="failed",
@@ -274,15 +271,15 @@ def land(root, state):
     revision = candidate["revision"]
     base = state["integrated_sha"]
     head = head_sha(root)
-    if run._branch(root) != state["branch"] or head not in (base, revision):
-        raise run._error("destination_changed", "The destination branch or commit changed.")
+    if run_steps._branch(root) != state["branch"] or head not in (base, revision):
+        raise run_steps._error("destination_changed", "The destination branch or commit changed.")
     if head == base:
         run_git(
             root, ["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", "--no-edit", revision], check=True
         )
     crash_point("build-after-fast-forward")
-    if run._next(root, state, head_sha(root), run._branch(root), compute_tree_hash(root))["action"] != "land":
-        raise run._error("landing_changed", "The worktree or its policy changed during landing.")
+    if run_steps._next(root, state, head_sha(root), run_steps._branch(root), compute_tree_hash(root))["action"] != "land":
+        raise run_steps._error("landing_changed", "The worktree or its policy changed during landing.")
     task = claim["task"]
     proof = {
         "commit": revision,
@@ -290,7 +287,7 @@ def land(root, state):
         "token": claim["token"],
         "worker": claim["worker"],
         "attempts": claim["attempts"],
-        "receipt_sha256": run._digest(candidate),
+        "receipt_sha256": run_steps._digest(candidate),
         "build_receipt": candidate,
         "verification": {
             "cmd": project.PUBLIC_TEST,
@@ -301,66 +298,3 @@ def land(root, state):
     }
     state["completed"][task] = proof
     state.update(integrated_sha=revision, claim=None, stop_reason=None)
-
-
-def _command(root, args):
-    """The `project build` command that repeats this one (from a host shell)."""
-    argv = ["project", "build", "--id", args.id, "--server", args.server, "--max-attempts", str(args.max_attempts)]
-    if args.brief:
-        argv += ["--brief", os.path.abspath(args.brief)]
-    prefix = run.command_prefix(root)
-    return f"{prefix} {shlex.join(argv)}" if prefix else None
-
-
-def _build(args):
-    try:
-        return _build_or_resume(args)
-    except run.JournalDenied as exc:  # a sandboxed build: its journal writes belong to a host shell
-        root = Path(args.repo).resolve()
-        set_hint_root(root)  # a new project had no root when lcb started; its hint names this one
-        raise run.JournalDenied(exc.reason, _command(root, args), host_shell=True) from None
-
-
-def _build_or_resume(args):
-    from .coordinator import drive
-
-    if (
-        not run.ID.fullmatch(args.id)
-        or not opencode.valid_server(args.server)
-        or not 1 <= args.max_attempts <= 20
-        or not 1 <= args.wait_seconds <= 86400
-        or not verify_budget.valid_budget(getattr(args, "verify_seconds", None))
-    ):
-        raise LcbError(
-            "Invalid build ID, local OpenCode server or attempt limit.", EXIT_CLI_ERROR, code="invalid_build"
-        )
-    contract = project._requirements(args.brief)
-    spec = plan(contract, args.server, args.max_attempts)
-    root = Path(args.repo).resolve()
-    with project.locked_target(root):
-        dirs = git_dirs(root)
-        if dirs and dirs[0] != root:  # an ancestor became a repository after the check under the lock
-            raise run._error("nested_project", "Use a dedicated project directory outside another Git repository.")
-        ref = f"refs/worktree/lcb-runs/{args.id}"
-        if not dirs or not run._ref(root, ref):
-            project._bootstrap(root, contract)
-            run.transition(argparse.Namespace(repo=root, id=args.id, operation="start"), plan_data=spec)
-        else:
-            project.project_base(root)  # A resumed build skips bootstrap but still requires a migrated base.
-            status = run.transition(argparse.Namespace(repo=root, id=args.id, operation="status"))
-            if status["run"]["plan"] != spec or contract_at(root, status["run"]["base_sha"]) != contract:
-                raise run._error("build_inputs_changed", "Resume with the original brief and host options.")
-    return drive(args)
-
-
-def register_build(actions):
-    command = actions.add_parser("build", help="Create or resume a records CLI project through OpenCode")
-    command.add_argument("--server", required=True, help="Loopback OpenCode 2.4 API URL")
-    command.add_argument("--max-attempts", default=3, type=int)
-    command.add_argument("--wait-seconds", type=int, default=300)
-    command.add_argument("--verify-seconds", type=float, default=verify_budget.DEFAULT_VERIFY_SECONDS,
-                         help="Positive finite budget in seconds for each verification this coordinator runs "
-                              "itself")
-    command.add_argument("--brief", type=Path)
-    command.add_argument("--id", default="default")
-    command.set_defaults(func=_build)

@@ -16,7 +16,7 @@ import types
 from pathlib import Path
 
 from conftest import LCB_ENTRYPOINT, init_git_repo
-from lib import discovery, example_probe, findings
+from lib import discovery, example_probe, findings, isolation
 
 HELPER = Path(__file__).resolve().parents[2] / "profiles/python-public-api/pytest_probe.py"
 SAMPLER = Path(discovery.__file__).parent / "boundary_probe.py"
@@ -72,7 +72,7 @@ def _passthrough(monkeypatch, tmp_path, source):
     def passthrough(*args, **kwargs):
         return [str(wrapper), *real_command(*args, **kwargs)[1:]]
 
-    monkeypatch.setattr(findings, "_bwrap_command", passthrough)
+    monkeypatch.setattr(isolation, "_bwrap_command", passthrough)
     # The snapshot normally lives at /snapshot inside the namespace; the rewritten
     # copies observe the source tree directly so the passthrough stays faithful.
     # /snapshot, /probe_helper.py and /boundaries.py exist only inside the real

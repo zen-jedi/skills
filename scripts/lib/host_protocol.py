@@ -21,7 +21,7 @@ from typing import Any
 
 from .git_ops import EXIT_CLI_ERROR, EXIT_OK
 from .sandbox import name_lcb_commands
-from .shell_guard import _with_next
+from .shell_work import _with_next
 
 # Write-tool payload path argument keys, in the order each adapter's payload is probed.
 _PATH_ARG_KEYS = ("Path", "path", "file_path", "filePath", "notebook_path", "TargetFile", "target_file")

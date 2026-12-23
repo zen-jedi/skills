@@ -139,37 +139,7 @@ def _driver_prompt(state, task, attempts):
 
 
 def _receive(server, root, attempt, deadline):
-    host = opencode.OpenCode(server, deadline)
-    last_error = "wait_timeout"
-    ensured = False
-    submitted = False
-    while time.monotonic() < deadline:
-        try:
-            if not ensured:
-                host.ensure(root, attempt)
-                ensured = True
-            observed, data = host.observe(attempt)
-            if observed == "unsent" and not submitted:
-                host.submit(attempt)
-                submitted = True
-                crash_point("opencode-after-submit")
-            if observed == "answered":
-                crash_point("opencode-before-record-reply")
-                try:
-                    response = json.loads(data["text"])
-                except ValueError:
-                    response = None
-                if isinstance(response, dict) and response.get("status") == "needs_input" and response.get("question"):
-                    return "needs_input", {**data, "reason": "owner_input_required"}
-            if observed not in ("unsent", "running"):
-                return observed, data
-            last_error = "wait_timeout"
-        except opencode.HostError as exc:
-            if not exc.transient:
-                raise
-            last_error = str(exc)
-        time.sleep(min(0.5, max(0, deadline - time.monotonic())))
-    return "pending", {"reason": last_error}
+    return opencode.receive(server, root, attempt, deadline, clock=time, crash_point=crash_point)
 
 
 def _drive(args, root, lock_fd):
@@ -280,7 +250,7 @@ def _drive(args, root, lock_fd):
                     "packet_only": host.get("packet_only"),
                     "packet_variant": host.get("packet_variant"),
                 }
-                worker = driver_adapters.for_plan(plan)
+                worker = driver_adapters.for_plan(plan, receive=_receive)
                 worker.start(root, dispatch)
                 outcome, data = worker.poll(deadline)
             except opencode.HostError as exc:

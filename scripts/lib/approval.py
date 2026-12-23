@@ -25,7 +25,7 @@ from .git_ops import (
     system_binary,
     without_crash_hook,
 )
-from .triage import _normalize_rel
+from .scope_paths import _normalize_rel
 
 APPROVAL_PREFIX = "lcb-approve"
 _SSH_SIG_BEGIN = "-----BEGIN SSH SIGNATURE-----"

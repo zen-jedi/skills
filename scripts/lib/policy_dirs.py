@@ -6,7 +6,7 @@ import errno
 import os
 from pathlib import Path
 
-from .triage import _matches_glob
+from .scope_paths import _matches_glob
 
 
 class DirectoryLimit(Exception):

@@ -4,17 +4,14 @@ from __future__ import annotations
 
 import argparse
 import ast
-import functools
 import heapq
 import json
 import os
 import re
 import shutil
 import stat
-import warnings
 from collections import defaultdict
 from contextlib import suppress
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
@@ -31,10 +28,8 @@ from .git_ops import (
     git_state_dir,
     head_sha,
     is_empty_mount_point,
-    is_sandbox_placeholder,
     is_test_path,
     json_emit,
-    read_regular_file,
     realpath_in_repo,
     recheck_git_dirs,
     repo_root,
@@ -42,6 +37,14 @@ from .git_ops import (
     untracked_placeholder_test,
     write_state_file,
 )
+from .scope_paths import SCOPE_REL, _glob_syntax_problem, _matches_glob, _normalize_rel
+from .scope_paths import _glob_to_regex as _glob_to_regex
+from .scope_record import LEGACY_STOP_BLOCK, RECORD_FILE
+from .scope_record import RELEASABLE_LANES as RELEASABLE_LANES
+from .scope_record import ScopeState as ScopeState
+from .scope_record import read_active_scope as read_active_scope
+from .scope_record import scope_state as scope_state
+from .scope_record import tamper_next_step as tamper_next_step
 
 _NON_SOURCE_EXTS = frozenset(
     {
@@ -114,13 +117,6 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _normalize_rel(rel: str) -> str:
-    cleaned = rel.replace("\\", "/").strip()
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    return cleaned.rstrip("/")
-
-
 def _is_lcb_path(relpath: str) -> bool:
     norm = _normalize_rel(relpath)
     return norm == ".lcb" or norm.startswith(".lcb/")
@@ -139,120 +135,6 @@ def _is_source_churn_file(relpath: str) -> bool:
     if posix.suffix.lower() in _NON_SOURCE_EXTS:
         return False
     return True
-
-
-def _glob_class(members: str) -> str:
-    """Regex body of a glob class: every member escaped, `-` raw only between two members (a range)."""
-    out: list[str] = []
-    i = 0
-    while i < len(members):
-        out.append(re.escape(members[i]))
-        if i + 2 < len(members) and members[i + 1] == "-":
-            out.append("-" + re.escape(members[i + 2]))
-            i += 3
-        else:
-            i += 1
-    return "".join(out)
-
-
-@functools.lru_cache(maxsize=512)
-def _glob_to_regex(pattern: str, legacy: bool = False) -> re.Pattern[str]:
-    norm = _normalize_rel(pattern)
-    if pattern.replace("\\", "/").endswith("/"):
-        norm = f"{norm}/**" if norm else "**"
-    parts: list[str] = ["^"]
-    i = 0
-    n = len(norm)
-    while i < n:
-        ch = norm[i]
-        if ch == "*":
-            if i + 1 < n and norm[i + 1] == "*":
-                if i + 2 < n and norm[i + 2] == "/":
-                    parts.append("(?:.+/)?")
-                    i += 3
-                    continue
-                if i > 0 and norm[i - 1] == "/":
-                    parts.append(".*")
-                else:
-                    parts.append(".*")
-                i += 2
-                continue
-            parts.append("[^/]*")
-        elif ch == "?":
-            parts.append("[^/]")
-        elif ch == "[" and legacy:
-            # The class-only translation before P11.U2, kept so a pattern never matches less than it did.
-            end = norm.find("]", i + 1)
-            if end == -1:
-                parts.append(re.escape(ch))
-            else:
-                body = norm[i + 1 : end]
-                if body.startswith("!"):
-                    body = "^" + body[1:]
-                parts.append(f"[{body}]")
-                i = end
-        elif ch == "[":
-            end = norm.find("]", i + 1)
-            body = norm[i + 1 : end] if end != -1 else ""
-            negate = body[:1] in ("!", "^")
-            members = body[1:] if negate else body
-            if not members:
-                # An unclosed `[`, or `[]`, `[!]`, `[^]` with no class member, is literal text.
-                stop = i if end == -1 else end
-                parts.append(re.escape(norm[i : stop + 1]))
-                i = stop
-            else:
-                # A bracket expression matches one character of its class, or its own literal text
-                # (`app/users/[id]/page.tsx` names a Next.js dynamic segment).
-                parts.append(f"(?:{re.escape(norm[i : end + 1])}|[{'^' if negate else ''}{_glob_class(members)}])")
-                i = end
-        else:
-            parts.append(re.escape(ch))
-        i += 1
-    parts.append("$")
-    return re.compile("".join(parts))
-
-
-@functools.lru_cache(maxsize=512)
-def _legacy_glob_regex(pattern: str) -> re.Pattern[str] | None:
-    """The pre-P11.U2 translation of a bracket pattern, or None where it did not compile."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", FutureWarning)
-        try:
-            return _glob_to_regex(pattern, legacy=True)
-        except re.error:
-            return None
-
-
-def _glob_syntax_problem(pattern: str) -> str | None:
-    """Why `pattern` cannot compile as a glob (a reversed bracket range such as `[z-a]`), or None.
-
-    The shared boundary check for a user-supplied glob: `policy.validate_policy`, `scope_rules.validate_scope`
-    and triage's own target / allowed-path / locked-test inputs refuse it here with an exact code, so no
-    later `_matches_glob` call dies on a runtime `re.error` that denies the whole call unstructured. Only a
-    pattern the matcher cannot compile is refused; valid classes, wildcards and literals are untouched.
-    """
-    try:
-        _glob_to_regex(pattern)
-    except re.error as exc:
-        return str(exc)
-    return None
-
-
-def _matches_glob(relpath: str, pattern: str) -> bool:
-    norm_path = _normalize_rel(relpath)
-    norm_pat = _normalize_rel(pattern)
-    if not norm_pat:
-        return False
-    if norm_path == norm_pat:
-        return True
-    if not any(ch in norm_pat for ch in "*?[") and not pattern.replace("\\", "/").endswith("/"):
-        return norm_path == norm_pat or norm_path.startswith(f"{norm_pat}/")
-    if _glob_to_regex(pattern).match(norm_path):
-        return True
-    # A protected, locked or allowed bracket pattern never covers less than before P11.U2.
-    legacy = _legacy_glob_regex(pattern) if "[" in norm_pat else None
-    return bool(legacy and legacy.match(norm_path))
 
 
 def _list_repo_and_untracked_files(
@@ -1579,7 +1461,7 @@ def _require_policy_matches_head(root: Path, scope_base_ref: str) -> None:
     Hooks read the policy from the scope's base_ref, so an agent must not pick a base_ref that drops
     or loosens the policy committed at HEAD.
     """
-    from .policy import POLICY_PATH, read_policy_at  # local import: policy imports this module
+    from .policy import POLICY_PATH, read_policy_at
 
     if scope_base_ref == "HEAD":
         return
@@ -1593,14 +1475,11 @@ def _require_policy_matches_head(root: Path, scope_base_ref: str) -> None:
         )
 
 
-SCOPE_REL = ".lcb/scope.json"
 DEFAULT_MAX_NONTEST_FILES = 10
 PLAN_LANE_MIN_FILES = 2
 PLAN_LANE_MAX_FILES = 3
 # Distinct non-test modules of the same package importing a target that make it a public seam (P11.U2).
 INTERNAL_FAN_IN_SEAM_MIN = 5
-# Lanes whose active scope may be narrowed or released on a clean tree; any other lane value is locked.
-RELEASABLE_LANES = frozenset({"direct", "plan", "wave"})
 _GLOB_CHARS = "*?["
 
 
@@ -1612,7 +1491,7 @@ def _lane_guidance(
     `stopped_off_head` marks a `stop_for_human` scope whose base_ref is a commit other than HEAD: no triage
     approval can lift it (the request id binds that base_ref), so the last step says so (U6).
     """
-    from .sandbox import name_lcb_commands, set_hint_root  # local import: sandbox imports this module
+    from .sandbox import name_lcb_commands, set_hint_root
 
     if root is not None:
         set_hint_root(root)
@@ -1659,215 +1538,6 @@ def _lane_guidance(
         "clean tree with `lcb.py scope release`.",
     ]
     return False, [name_lcb_commands(step) for step in steps]
-
-
-RECORD_FILE = "scope.json"  # inside `git_state_dir(root)`, i.e. `<git-dir>/lcb/scope.json`
-# Legacy scopes have no record directory. Keep the Stop block directly in the Git directory.
-LEGACY_STOP_BLOCK = "lcb-stop-block.json"
-
-
-@dataclass(frozen=True)
-class ScopeState:
-    """The active scope as checks must see it.
-
-    `recorded`: a writing triage left a copy of the scope under `<git-dir>/lcb/`.
-    `tampered`: why `.lcb/scope.json` no longer matches that copy (missing, unreadable, a symlink,
-    replaced), or why the record itself is unusable; None when it matches or nothing is recorded.
-    `scope`: the raw scope (`{}` when present but unreadable, None when absent); when tampered, a
-    `stop_for_human` copy of the recorded scope carrying `tampered` (see `_stopped_copy`).
-    `malformed`: why `.lcb/scope.json` (with no record) is a readable regular file whose bytes are not a
-    JSON object (a parse error, or JSON of another type); the scope is then still `{}`, so every lane
-    refuses as before. None in every other case.
-    """
-
-    scope: dict[str, Any] | None
-    recorded: bool
-    tampered: str | None
-    malformed: str | None = None
-
-
-def _parse_scope_bytes(data: bytes) -> dict[str, Any]:
-    try:
-        parsed = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
-def _read_legacy_scope(root: Path) -> tuple[dict[str, Any] | None, str | None]:
-    """(`.lcb/scope.json` with no record, why its bytes are not a JSON object). The scope is None when
-    absent or a sandbox or host placeholder and `{}` when present but not a readable regular file (a
-    device, FIFO, socket or dangling symlink is never opened); the problem is set only for a readable
-    regular file whose bytes do not parse as JSON or parse as something other than an object (CU-20/L157:
-    the scope is then still `{}`, so every lane refuses as before, but the guard can name the JSON
-    problem)."""
-    if is_sandbox_placeholder(root, SCOPE_REL):
-        return None, None
-    try:
-        (root / SCOPE_REL).lstat()
-    except FileNotFoundError:
-        return None, None  # no entry at all: truly absent
-    except OSError:
-        return {}, None
-    scope_file = realpath_in_repo(root, SCOPE_REL)
-    try:
-        if not stat.S_ISREG(scope_file.stat().st_mode):
-            return {}, None
-    except (FileNotFoundError, NotADirectoryError):
-        # The entry exists (lstat above), so the resolved target is missing or below a file: a dangling
-        # symlink is present but unreadable, like a FIFO, not an absent scope (CU-06, FOLLOWUPS L167).
-        return {}, None
-    except OSError:
-        return {}, None
-    try:
-        fd = os.open(scope_file, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-        with os.fdopen(fd, "rb") as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                return {}, None  # swapped for a non-file after the check above
-            data = handle.read()
-            if not data:
-                # Check the lexical path after the read, while the descriptor still pins the inode.
-                current = (root / SCOPE_REL).lstat()
-                if (stat.S_ISREG(current.st_mode) and current.st_nlink == 1 and current.st_size == 0
-                        and os.path.samestat(current, os.fstat(handle.fileno()))):
-                    return None, None
-            try:
-                parsed = json.loads(data.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError) as exc:
-                return {}, f"malformed JSON at {scope_file}: {exc}"
-            if not isinstance(parsed, dict):
-                return {}, f"expected a JSON object at {scope_file}"
-            return parsed, None
-    except OSError:
-        return {}, None
-
-
-# Kept in `<git-dir>/lcb/` beside the scope record, and not part of it.
-_NOT_SCOPE_RECORD = frozenset({WORKTREE_RECORDS, "stop_block.json"})
-
-
-def _read_record(record_dir: Path) -> tuple[bool, bytes | None, str | None]:
-    """(recorded, record bytes, problem). An existing record directory without its file is a missing
-    record (tampered); only `clear_scope_record` removes the directory itself. A directory that holds only
-    `lcb worktree create`'s worktree records (and the Claude Stop record) has no scope recorded. A sandbox
-    placeholder (`is_sandbox_placeholder`) stands for a missing directory; any other non-directory is unusable."""
-    if is_sandbox_placeholder(record_dir.parent, record_dir.name):
-        return False, None, None
-    try:
-        st = record_dir.lstat()
-    except FileNotFoundError:
-        return False, None, None
-    except OSError as exc:
-        return True, None, f"the scope record {record_dir} cannot be read ({exc})"
-    if is_empty_mount_point(st):
-        return False, None, None
-    if not stat.S_ISDIR(st.st_mode):
-        return True, None, f"the scope record directory {record_dir} is a symlink or not a directory"
-    record_file = record_dir / RECORD_FILE
-    try:
-        entries = set(os.listdir(record_dir))
-    except OSError as exc:
-        return True, None, f"the scope record {record_dir} cannot be read ({exc})"
-    if WORKTREE_RECORDS in entries and entries <= _NOT_SCOPE_RECORD:
-        return False, None, None
-    try:
-        return True, read_regular_file(record_file), None
-    except FileNotFoundError:
-        return True, None, f"the scope record {record_file} is missing"
-    except OSError as exc:
-        return True, None, f"the scope record {record_file} is not a regular single-link file ({exc})"
-
-
-def _current_scope_problem(root: Path, recorded: bytes) -> str | None:
-    """Why `.lcb/scope.json` does not match the recorded bytes; None when it does."""
-    lcb_dir = root / ".lcb"
-    try:
-        mode = lcb_dir.lstat().st_mode
-    except FileNotFoundError:
-        return ".lcb/ is missing"
-    except OSError as exc:
-        return f".lcb/ cannot be read ({exc})"
-    if not stat.S_ISDIR(mode):
-        return ".lcb is a symlink or not a directory"
-    scope_file = root / SCOPE_REL
-    if scope_file.is_symlink():
-        return f"{SCOPE_REL} is a symlink"
-    try:
-        current = read_regular_file(scope_file)
-    except FileNotFoundError:
-        return f"{SCOPE_REL} is missing"
-    except OSError as exc:
-        return f"{SCOPE_REL} is not a readable regular single-link file ({exc})"
-    if current != recorded:
-        return f"{SCOPE_REL} differs from the copy triage recorded"
-    return None
-
-
-def _stopped_copy(root: Path, recorded: dict[str, Any] | None, why: str) -> dict[str, Any]:
-    """A `stop_for_human` scope built from the recorded copy: it allows nothing and keeps the
-    recorded base_ref, targets and stop criteria, so a release approval is computed from what triage
-    recorded."""
-    scope = dict(recorded or {})
-    scope.pop("approval", None)
-    locked = scope.get("locked_test_paths")
-    cap = scope.get("max_nontest_files")
-    base = scope.get("base_ref")
-    scope.update(
-        {
-            "lane": "stop_for_human",
-            "allowed_paths": [],
-            "locked_test_paths": locked if isinstance(locked, list) and all(isinstance(p, str) for p in locked) else [],
-            "max_nontest_files": cap if isinstance(cap, int) and not isinstance(cap, bool) else 0,
-            "base_ref": base if isinstance(base, str) and base.strip() else (head_sha(root) or "HEAD"),
-            "tampered": why,
-        }
-    )
-    return scope
-
-
-def scope_state(root: Path) -> ScopeState:
-    """The active scope, checked against the record a writing triage left under `<git-dir>/lcb/`.
-
-    Without a record `.lcb/scope.json` is read as before. With one, a missing, unreadable, symlinked or
-    replaced scope file (or `.lcb` that is not a real directory), and an unusable record, fail closed.
-    A sandbox placeholder at `<git-dir>/lcb` is no record, and at `.lcb/scope.json` with no record no scope.
-    """
-    recorded, record_bytes, problem = _read_record(git_state_dir(root))
-    if not recorded:
-        scope, malformed = _read_legacy_scope(root)
-        return ScopeState(scope, False, None, malformed)
-    if problem is None and record_bytes is not None:
-        problem = _current_scope_problem(root, record_bytes)
-    if problem is None and record_bytes is not None:
-        return ScopeState(_parse_scope_bytes(record_bytes), True, None)
-    recorded_scope = _parse_scope_bytes(record_bytes) if record_bytes is not None else None
-    return ScopeState(_stopped_copy(root, recorded_scope, str(problem)), True, str(problem))
-
-
-def tamper_next_step(scope: dict[str, Any]) -> str:
-    """The way out of a tampered (`stop_for_human`) scope: a human-approved `scope release`.
-
-    The approval id is computed from the recorded copy's base_ref, targets and stop criteria.
-    """
-    from .approval import scope_request_id  # local import: approval imports this module
-
-    request_id = scope_request_id(scope)
-    if request_id:
-        return (
-            "stop editing and ask a human: they check what changed .lcb/, sign the recorded scope's request "
-            f"(`git tag -s -m \"lcb-approve {request_id}\" <tag>`), then run "
-            "`lcb.py scope release --approval <tag>`."
-        )
-    return (
-        "stop editing and ask a human: the record under <git-dir>/lcb/ is unusable, so "
-        "`lcb.py scope release --approval <tag>` has no request to approve; they inspect it, remove "
-        "<git-dir>/lcb/ and .lcb/ by hand, and run `triage` again."
-    )
-
-
-def read_active_scope(root: Path) -> dict[str, Any] | None:
-    """The active scope (`scope_state`): `{}` when present but unreadable, None when absent."""
-    return scope_state(root).scope
 
 
 def _reserve_scope_record_dir(record_dir: Path, command: str = "triage") -> bool:
@@ -1957,7 +1627,7 @@ def clear_scope_record(root: Path) -> None:
 
 def _guarded_active_scope(root: Path, *, approval_given: bool = False) -> dict[str, Any] | None:
     """The active scope a writing triage must not lift or widen (`scope_rules.guarded_active_scope`)."""
-    from .scope_rules import guarded_active_scope  # local import: scope_rules reads triage's helpers
+    from .scope_rules import guarded_active_scope
 
     return guarded_active_scope(root, approval_given=approval_given)
 
@@ -1985,7 +1655,7 @@ def _widening_patterns(
     A P13.U15 file name without glob characters has identical matching semantics in both
     representations. A new literal entry counts as a file name for the coverage rule above.
     """
-    from .scope_rules import allowed_by_scope  # local import: scope_rules reads triage's helpers
+    from .scope_rules import allowed_by_scope
 
     cur = {_normalize_rel(p) for p in current}
     cur_literal = {_normalize_rel(p) for p in (current_literal or [])}
@@ -2062,7 +1732,7 @@ def _require_current_request(
 
     Stops a tag signed for an older base or another target set from lifting an unrelated stop.
     """
-    from .approval import scope_request_id  # local import: approval imports this module
+    from .approval import scope_request_id
 
     current = head_sha(root)
     stopped_base = stopped_scope.get("base_ref") if stopped_scope is not None else None
@@ -2116,7 +1786,7 @@ def _handle_triage(args: argparse.Namespace) -> int:
     raw_cmd = carried["verification_cmd"]
     verification_cmd = raw_cmd.strip() if isinstance(raw_cmd, str) and raw_cmd.strip() else None
     if verification_cmd is not None:
-        from .policy import read_policy_at, require_verify_command  # local import: policy imports this module
+        from .policy import read_policy_at, require_verify_command
 
         # The new scope's base_ref and HEAD (equal policies unless --dry-run skipped the match check).
         for ref in dict.fromkeys([scope_base_ref, "HEAD"]):
@@ -2128,8 +1798,8 @@ def _handle_triage(args: argparse.Namespace) -> int:
         root, args.targets or [], repo_files, literal_targets=args.literal_targets
     )
 
-    from .approval import approval_request, verify_approval  # local import: approval imports this module
-    from .policy import read_policy_at as _read_policy_at  # local import: policy imports this module
+    from .approval import approval_request, verify_approval
+    from .policy import read_policy_at as _read_policy_at
     from .scope_rules import allowed_by_scope, nontest_base_ref, resolve_audit_base
 
     # Equal to HEAD's policy unless --dry-run skipped the match check; either one turns legacy mode off.

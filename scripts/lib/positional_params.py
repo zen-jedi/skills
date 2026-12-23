@@ -9,12 +9,33 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
+from . import shell_commands
 from . import shell_tokens as shell
-
-if TYPE_CHECKING:  # shell_guard imports this module; its types are needed only for annotations
-    from .shell_guard import WriteCheck, _Budget
+from .policy import relative_target_may_hit
+from .shell_commands import (
+    _FIND_EXEC_ACTIONS,
+    _PREFIX_CMDS,
+    _SHELL_NAMES,
+    _XARGS_VALUE_OPTS,
+    _XARGS_WRITERS,
+    _command_is_read_only,
+    _env_split_argv,
+    _glob_expand_words,
+    _read_wrapper_options,
+    _xargs_command_word_index,
+    command_write_targets,
+    unwrap_command,
+)
+from .shell_work import (
+    WriteCheck,
+    _Budget,
+    _budget_charge,
+    _charge_line,
+    _with_next,
+    is_dir_change_at,
+)
 
 # GNU xargs/parallel long options that take a value and main's `_XARGS_VALUE_OPTS` lacks; used
 # only as an ADDITIONAL reading of where the command word starts (extra readings only add checks).
@@ -40,7 +61,6 @@ def _dynamic(word: str) -> bool:
 
 
 def _script_is_writing(script: str) -> bool:
-    from .shell_guard import _command_is_read_only
 
     parsed = shell.program(script)
     # W20 also checked positional inputs of a combined stdout/stderr pipeline.
@@ -49,14 +69,13 @@ def _script_is_writing(script: str) -> bool:
 
 def _words_are_write_targets(script: str) -> bool:
     """An unlocated write in ANY command may use the positional inputs."""
-    from .shell_guard import _command_is_read_only, _extract_shell_write_targets
 
     for command in shell.program(script).commands:
         if command.separator == "|&":
             return True
         if _command_is_read_only(command):
             continue
-        targets, _ = _extract_shell_write_targets(command)
+        targets, _ = command_write_targets(command)
         if not targets or any(any(ch in t for ch in "$`~") for t, _ in targets):
             return True
     return False
@@ -124,10 +143,9 @@ def mksh_tty_command(args: list[str]) -> tuple[str | None, list[str] | None]:
 
 def _trailing_words(tokens: list[str]) -> tuple[str | None, list[str] | None]:
     """(script, trailing words) of the `-c` invocation `tokens` runs, using main's own wrapper
-    reader `_unwrap_command` at every level (busybox stripped as main does). (None, None) when
+    reader `unwrap_command` at every level (busybox stripped as main does). (None, None) when
     `tokens` runs no shell with a `-c` script. The trailing words start at `$0` (the first word
     after the script)."""
-    from .shell_guard import _SHELL_NAMES, _unwrap_command
 
     argv = tokens
     for _ in range(4):  # main's nesting cap
@@ -152,7 +170,7 @@ def _trailing_words(tokens: list[str]) -> tuple[str | None, list[str] | None]:
             if name == "mksh" and script is None:
                 return mksh_tty_command(argv[1:])
             return script, words
-        inner_argv, inner_script = _unwrap_command(argv)
+        inner_argv, inner_script = unwrap_command(argv)
         if inner_script is not None:
             # A wrapper's split string (`env -S`) or `eval` words: read them as a command line.
             return None, None  # evaluated code is checked in its own source
@@ -205,8 +223,6 @@ def _check_word(
     """Check one trailing word exactly as main checks a literal write operand: dynamic words
     deny, glob/brace words go through main's expansion (None or oversized denies, each expansion
     checked), and under an unknown cwd a relative word goes through `relative_target_may_hit`."""
-    from .policy import relative_target_may_hit
-    from .shell_guard import _budget_charge, _glob_expand_words
 
     if _dynamic(word):
         return _pos_reason(
@@ -240,7 +256,6 @@ def _check_word(
 
 
 def _pos_reason(reason: str) -> str:
-    from .shell_guard import _with_next  # local: shell_guard imports this module
 
     return _with_next(
         reason,
@@ -287,11 +302,10 @@ def positional_script_denial(
         prot = work_budget.protected(root, policy)
     # Preserve W18's 12,000 repeated operands without merging quoted and
     # active patterns that happen to have the same cooked spelling.
-    from .shell_guard import _write_pattern
 
     seen: set[tuple[str, str]] = set()
     for word in words:
-        key = (word, _write_pattern(word))
+        key = (word, shell_commands._write_pattern(word))
         if key in seen:
             continue
         seen.add(key)
@@ -302,27 +316,6 @@ def positional_script_denial(
         if denial is not None:
             return denial
     return None
-
-
-_DIR_CHANGE_CMDS = ("cd", "pushd", "popd")
-_DIR_CHANGE_PREFIXES = ("builtin", "command")
-# Tokens after which a word is at command position in a token list (`&` included: a single `&`
-# separates commands exactly as `;` does).
-_SEGMENT_STARTERS = (";", "&&", "||", "|", "&", "do", "then", "else", "{", "}", "(")
-
-
-def is_dir_change_at(toks: list[str], i: int) -> bool:
-    """`toks[i]` is `cd`/`pushd`/`popd` run as a command: at command position, or after any chain
-    of `builtin`/`command` prefixes and their options (`command -p cd`, `builtin command cd`)
-    that itself starts at command position."""
-    if toks[i] not in _DIR_CHANGE_CMDS:
-        return False
-    j = i - 1
-    while j >= 0 and (toks[j] in _DIR_CHANGE_PREFIXES or (toks[j].startswith("-") and j > 0)):
-        j -= 1
-    if j < i - 1 and toks[j + 1] not in _DIR_CHANGE_PREFIXES:
-        return False  # an option word with no prefix before it (`ls -l cd`)
-    return j < 0 or toks[j] in _SEGMENT_STARTERS
 
 
 def _script_changes_dir(script: str) -> bool:
@@ -341,15 +334,6 @@ def _xargs_wrapper_denial(tokens: list[str], index: int, work: _Budget) -> str |
     This scope-only view supplements the old checks on the original command.
     One env invocation can split its options repeatedly before it runs a program.
     """
-    from .shell_guard import (
-        _PREFIX_CMDS,
-        _XARGS_VALUE_OPTS,
-        _XARGS_WRITERS,
-        _env_split_argv,
-        _read_wrapper_options,
-        _unwrap_command,
-    )
-    from .wrapper_writes import _charge_line
 
     parallel = Path(tokens[0]).name == "parallel"
     argv = tokens[index + 1:]
@@ -403,7 +387,7 @@ def _xargs_wrapper_denial(tokens: list[str], index: int, work: _Budget) -> str |
                 start += 1
             argv = argv[start:]
         else:
-            inner_argv, _ = _unwrap_command(argv)
+            inner_argv, _ = unwrap_command(argv)
             argv = inner_argv or []
         depth += 1
     if splits:
@@ -431,7 +415,6 @@ def positional_xargs_denial(
         return None
     if not tokens or Path(tokens[0]).name not in ("xargs", "parallel"):
         return None
-    from .shell_guard import _xargs_command_word_index
 
     rest = tokens[1:]
     readings = [_xargs_command_word_index(rest)]
@@ -493,7 +476,6 @@ def positional_find_exec_denial(
         return None
     if not tokens or Path(tokens[0]).name != "find":
         return None
-    from .shell_guard import _FIND_EXEC_ACTIONS
 
     rest = tokens[1:]
     for idx, arg in enumerate(rest):

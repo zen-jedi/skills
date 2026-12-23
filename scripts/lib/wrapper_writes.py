@@ -2,13 +2,26 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from . import shell_tokens as shell
-
-if TYPE_CHECKING:  # shell_guard imports this module; its types are needed only for annotations
-    from .shell_guard import WriteCheck, _Budget
+from .policy import relative_target_may_hit
+from .shell_commands import (
+    _PREFIX_CMDS,
+    _glob_expand_words,
+    unwrap_command,
+)
+from .shell_work import _RECHECK_FACTOR as _RECHECK_FACTOR
+from .shell_work import _RECHECK_SLACK as _RECHECK_SLACK
+from .shell_work import (
+    WriteCheck,
+    _Budget,
+    _budget_charge,
+    _charge_line,
+    _with_next,
+)
 
 
 def _without_redirects(words: list[str]) -> list[str]:
@@ -22,38 +35,6 @@ def _without_redirects(words: list[str]) -> list[str]:
         elif op == word:
             next(args, None)
     return out
-
-
-# The debt-w21 re-checks may re-read at most this many characters in all, per hook call: twice
-# the first command line they see, plus a fixed allowance for short commands. That keeps their
-# extra work linear in the command's size whatever the nesting (each re-read costs what main pays
-# to read that text typed directly); a command that needs more is refused, never passed.
-_RECHECK_FACTOR = 2
-_RECHECK_SLACK = 8192
-
-
-def init_recheck_allowance(work_budget: list[int], cmd_line: str | shell.Program) -> None:
-    """Give `work_budget` its debt-w21 character allowance (slot 1), once per hook call."""
-    if len(work_budget) < 2:
-        work_budget.append(_RECHECK_FACTOR * len(cmd_line) + _RECHECK_SLACK)
-
-
-def _charge_line(work_budget: list[int], line: str | shell.Program, what: str) -> str | None:
-    """Charge a re-check of `line`: one unit per quote-aware segment (at least one) to the shared
-    work budget, and its length to the debt-w21 character allowance. Either running out refuses
-    the command (fail closed)."""
-    from .shell_guard import _with_next
-
-    work_budget[0] -= max(1, len(shell.program(line).commands))
-    if len(work_budget) < 2:
-        init_recheck_allowance(work_budget, line)
-    work_budget[1] -= len(line)
-    if work_budget[0] < 0 or work_budget[1] < 0:
-        return _with_next(
-            f"Blocked {what}: the guard cannot check that many commands in one command line",
-            "run fewer commands per line, with literal paths below the repository root.",
-        )
-    return None
 
 
 def _is_dynamic(word: str) -> bool:
@@ -157,6 +138,8 @@ def time_output_denial(
     depth: int,
     check_cwds: set[Path],
     uncertain_protected: list[str] | None,
+    *,
+    recheck: Callable[..., str | None],
 ) -> str | None:
     """Deny-only addition (debt-w21): a `time` output file is a write target.
 
@@ -168,15 +151,6 @@ def time_output_denial(
     when options come before it, is ALSO checked as its own command line from the position GNU
     time reads (main's unwrap takes a value of `--output F`, `-ao F` or `-vf FMT` as the command).
     Projected argv already excludes shell redirects."""
-    from .policy import relative_target_may_hit
-    from .shell_guard import (
-        _PREFIX_CMDS,
-        _budget_charge,
-        _check_run_command,
-        _glob_expand_words,
-        _unwrap_command,
-        _with_next,
-    )
 
     if scope is None and policy is None:
         return None
@@ -189,7 +163,7 @@ def time_output_denial(
             break
         name = Path(argv[0]).name
         if name in _PREFIX_CMDS and name != "time":
-            inner_argv, inner_script = _unwrap_command(argv)
+            inner_argv, inner_script = unwrap_command(argv)
             if inner_script is not None or inner_argv is None:
                 break  # a split string or a shell script: main's own paths check it
             argv = inner_argv
@@ -214,7 +188,7 @@ def time_output_denial(
                 charge = _charge_line(work_budget, timed_line, "`time` commands")
                 if charge is not None:
                     return charge
-                denial = _check_run_command(
+                denial = recheck(
                     root, seg_cwd, scope, timed_line, existing_nontest, policy,
                     check_write=check_write, _depth=depth + 1, _work_budget=work_budget,
                 )
@@ -279,6 +253,8 @@ def busybox_applet_denial(
     check_write: WriteCheck,
     work_budget: list[int],
     depth: int,
+    *,
+    recheck: Callable[..., str | None],
 ) -> str | None:
     """Deny-only addition (debt-w21): under a scope or a policy, `busybox <applet> ...` is checked
     as the command line `<applet> ...` too.
@@ -289,7 +265,6 @@ def busybox_applet_denial(
     scope path, in addition to today's checks. Policy-only mode checked only removal applets
     (`busybox cp src/a.py migrations/x.sql` and `busybox sed -i … migrations/001.sql` passed);
     it gets the same re-check through main's policy path."""
-    from .shell_guard import _check_run_command, _with_next
 
     if (scope is None and policy is None) or not tokens:
         return None
@@ -310,7 +285,7 @@ def busybox_applet_denial(
     charge = _charge_line(work_budget, applet_line, "busybox applets")
     if charge is not None:
         return charge
-    return _check_run_command(
+    return recheck(
         root, seg_cwd, scope, applet_line, existing_nontest, policy, check_write=check_write,
         _depth=depth + 1, _work_budget=work_budget,
     )

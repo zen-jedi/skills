@@ -551,7 +551,7 @@ def test_passthrough_backend_still_works(monkeypatch, tmp_path):
     def passthrough(*args, **kwargs):
         return [str(wrapper), *real_command(*args, **kwargs)[1:]]
 
-    monkeypatch.setattr(findings, "_bwrap_command", passthrough)
+    monkeypatch.setattr(isolation, "_bwrap_command", passthrough)
     monkeypatch.delenv(isolation.BACKEND_ENV, raising=False)
     result = findings._isolated(tmp_path, ["python3", "-c", "print(1)"], 10)
     assert result.get("output") == 1
