@@ -291,3 +291,30 @@ def reviewer_turn(calls, text, *, finish, output, limit):
         return None
     _require(finish == ("tool_calls" if calls else "stop"), "inconsistent turn finish")
     return reviewer_choice(calls, text)
+
+
+def reviewer_inspection_pair(baseline, inspected, *, reads, pin):
+    """Match the Pi read history to a trusted ordered list of arguments and Git content hashes.
+
+    The caller pins the reads outside the measured client. Only that history and
+    fresh user labels may differ from the original first-turn request.
+    """
+    messages = inspected["messages"]
+    _require(reads and len(messages) == 3 + len(reads), "invalid inspection pair length")
+    ids = [row["id"] for row in reads]
+    _require(len(set(ids)) == len(ids) and all(ids), "duplicate or empty pair ID")
+    calls = [
+        {"type": "function", "id": row["id"], "function": {
+            "name": "Read", "arguments": _canonical(row["args"]).decode(),
+        }}
+        for row in reads
+    ]
+    expected = {"role": "assistant", "content": None, "tool_calls": calls}
+    _require(messages[2] == expected, "unexpected pair calls")
+    for item, row in zip(messages[3:], reads, strict=True):
+        _require(isinstance(item, dict) and set(item) == {"role", "tool_call_id", "content"}
+                 and item["role"] == "tool" and item["tool_call_id"] == row["id"]
+                 and isinstance(item["content"], str) and item["content"]
+                 and hashlib.sha256(item["content"].encode()).hexdigest() == row["result"],
+                 "invalid pair read result")
+    _reviewer_pair(baseline, {**inspected, "messages": messages[:2]}, pin, pin)

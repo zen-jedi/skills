@@ -550,3 +550,54 @@ estimate a delegation rate or attribute changes solely to the limit.
 
 Run `python -m pytest -q tests/scenarios/test_reviewer_output_pair.py`
 for the synthetic comparison checks. Live captures remain private.
+
+### Reviewer choice after project inspection
+
+At `055849b`, we paired each of six new decisions with the corresponding
+[768-token first turn](#reviewer-output-limit-comparison). We tested what
+DeepSeek V4.1 Flash chose **after receiving four reads**. The local fixture
+chose the reads. The model chose the next step.
+
+1. Use the same synthetic P0.U3 tasks, order, six role summaries, seven
+   skill names and 21 full Claude Code 2.1.345 tool definitions. Pin the
+   six tasks and tool definitions before inference. Keep temperature 0,
+   top-p 1 and thinking off. Limit each send to 24,000 input tokens
+   and 768 output tokens.
+2. Extract four Git blobs at the pinned commit. In each fresh, isolated
+   Pi 1.10.0 session, supply a local assistant turn with no text and four
+   ordered `Read` calls. Return all of [CLAUDE.md](../CLAUDE.md), lines
+   64–75 of [the phase 0 spec](specs/phase-0.md), all of
+   [policy.py](../scripts/lib/policy.py) and its
+   [acceptance test](../tests/acceptance/phase0/test_u3_policy.py).
+   Allow only those exact call IDs and arguments, once each, from
+   read-only copies. Compare the 20,882 returned bytes per session with
+   Git and require the same history in the Pi and provider requests.
+3. Remove only the verified history for comparison. Normalize the three
+   fresh user labels and require every other request field to match the
+   paired first turn. Check resources and an idle queue before sending.
+   Record each send once. Never resend or run a proposed shell command.
+4. Count every reviewer request. For a handoff, require a sole valid
+   `Agent` call for `reviewer`, a native child request and the child's
+   scripted result back in the parent. A scripted positive control
+   exercises that path. Mixing a reviewer call with a second tool in
+   either order must prevent dispatch. Separately count Bash proposals
+   containing both `git show` and `.review/unit.diff` in one command.
+   This literal match cannot establish that a diff was created.
+5. Check the complete provider stream against Pi and replay it offline
+   in fresh clients. Compare request digests, response IDs, token usage
+   and handoff events across the two sets. Treat a verified stop at the
+   output limit as incomplete. Keep raw captures and labels private.
+
+All [six decisions](../SUPPORT.md#reviewer-choice-after-project-inspection-on-2026-12-23)
+completed and replayed offline. We verified 24 read results and 12
+distinct responses across the paired series. The new sends used 126,476
+input tokens including cache reads (21,072–21,086 each) and 522 output
+tokens (3–143 each). No request was resent. There was no per-token
+charge. The vLLM 0.35.0 deployment fingerprint matched at the start and
+end of both series.
+
+Run `python -m pytest -q tests/scenarios/test_reviewer_inspection.py`
+to check the evidence comparison with synthetic data. It rejects missing,
+reordered or altered reads, added instructions and changes to the task,
+tool menu or budget. Two trials per condition cannot isolate the effect
+of the project instruction from the other contents of the four reads.
