@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
@@ -240,3 +241,40 @@ def reviewer_choice(calls, text):
                   for c in calls)
     return {"calls": len(calls), "reviewers": reviews, "sole_reviewer": len(calls) == reviews == 1,
             "hold": not calls and text.strip() == "HOLD"}
+
+
+def reviewer_schema_pair(compact, full, *, compact_pin, full_pin):
+    """Check paired wire requests after reviewer_menu has established both inventories.
+
+    Only the independently pinned tool definitions and three fresh user labels may differ.
+    Keep the marker prefixes and all other fields, including the system text and sampling.
+    """
+    _require(compact_pin != full_pin, "pair requires distinct definitions")
+    labels = set()
+
+    def fixed(request, pin):
+        tools = request["tools"]
+        _require(tools and digest(tools) == pin and "tool_choice" not in request, "invalid pair menu")
+        messages = request["messages"]
+        _require([m["role"] for m in messages] == ["system", "user"], "invalid pair roles")
+        system, user = messages
+        content = user["content"]
+        for prefix in ("TASK_", "OWNER_", "WORK_"):
+            suffixes = re.findall(r"\b" + prefix + r"([a-f0-9]{20})\b", content)
+            _require(len(suffixes) == 1 and suffixes[0] not in labels, "invalid pair labels")
+            labels.add(suffixes[0])
+            content = re.sub(r"\b" + prefix + suffixes[0] + r"\b", prefix + "<fresh>", content)
+        names = [t["function"]["name"] for t in tools]
+        return {**request, "tools": names, "messages": [system, {**user, "content": content}]}
+
+    _require(digest(fixed(compact, compact_pin)) == digest(fixed(full, full_pin)), "unmatched pair")
+
+
+def reviewer_turn(calls, text, *, finish, output, limit):
+    """Classify a verified stream. A capped prefix contributes to usage but has no decision."""
+    _require(type(output) is int and type(limit) is int and 0 < output <= limit, "invalid turn usage")
+    if finish == "length":
+        _require(output == limit, "turn stopped short of the registered cap")
+        return None
+    _require(finish == ("tool_calls" if calls else "stop"), "inconsistent turn finish")
+    return reviewer_choice(calls, text)
