@@ -105,7 +105,7 @@ def _base(root, sha, *, route="review", checker_files=None, checker_digests=None
         files = dict(checker_digests)
     else:
         checker_files = checker_files or [
-            LIB / name for name in ("release.py", "review.py", "findings.py", "triage.py", "git_ops.py")
+            LIB / name for name in ("release.py", "review.py", "review_map.py", "findings.py", "triage.py", "git_ops.py")
         ]
         files = {path.name: _file_digest(path) for path in checker_files}
     return {

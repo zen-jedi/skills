@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .findings import _copy_snapshot, _isolated, _namespace_works
 from .git_ops import EXIT_CLI_ERROR, LcbError, is_test_path, json_emit, repo_root
-from .review import _analyse, snapshot_map
+from .review_map import _analyse, snapshot_map
 
 LIB = Path(__file__).parent
 PROBE = LIB / "example_probe.py"
@@ -46,7 +46,7 @@ class Inventory:
                 sys.version,
                 *(
                     hashlib.sha256((LIB / name).read_bytes()).hexdigest()
-                    for name in ("discovery.py", "review.py", "triage.py")
+                    for name in ("discovery.py", "review.py", "review_map.py", "triage.py")
                 ),
             ]
         )
