@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .host_protocol import _apply_patch_delete_targets
-from .shell_guard import _resolve_hook_target_rel, _with_next
+from .shell_work import _resolve_hook_target_rel, _with_next
 
 
 def _has_extra_hard_link(root: Path, rel: str) -> bool:

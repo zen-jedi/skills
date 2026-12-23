@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from conftest import init_git_repo
-from lib import guard, shell_guard, shell_tokens
+from lib import guard, shell_commands, shell_guard, shell_tokens
 
 POLICY = {"protected_paths": ["migrations/**"], "locked_tests": []}
 SCOPE = {
@@ -104,12 +104,12 @@ def test_argv_is_not_reparsed(repo):
 
 
 def test_union_has_one_limit(repo, monkeypatch):
-    monkeypatch.setattr(shell_guard, "_MAX_GLOB_EXPANSION", 1)
+    monkeypatch.setattr(shell_commands, "_MAX_GLOB_EXPANSION", 1)
     reason = check(repo, "tee src/[^i]i*/001.sql")
     assert reason and "oversized" in reason, reason
 
 def test_union_deduplicates_matches(repo, monkeypatch):
-    monkeypatch.setattr(shell_guard, "_MAX_GLOB_EXPANSION", 1)
+    monkeypatch.setattr(shell_commands, "_MAX_GLOB_EXPANSION", 1)
     assert check(repo, "tee src/i/[^x]*") is None
 
 

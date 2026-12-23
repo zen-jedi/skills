@@ -276,7 +276,7 @@ def test_policy_allow_scope_deny_is_kept(tmp_path: Path) -> None:
 
 def test_large_script_is_checked_quickly(tmp_path: Path, monkeypatch) -> None:
     """Keep the end-to-end decisions and bound the repeated work independently of machine load."""
-    from lib import guard, positional_params, shell_guard, shell_tokens
+    from lib import guard, positional_params, shell_commands, shell_guard, shell_tokens
 
     repo = _repo(tmp_path / "perf")
     prefix = "bash -c 'rm \"$1\"' x "
@@ -298,7 +298,7 @@ def test_large_script_is_checked_quickly(tmp_path: Path, monkeypatch) -> None:
     projected = 0
     checked: list[str] = []
     tokenize = shell_tokens.tokenize
-    pattern = shell_guard._write_pattern
+    pattern = shell_commands._write_pattern
     check_word = positional_params._check_word
 
     def count_parse(source):
@@ -316,7 +316,7 @@ def test_large_script_is_checked_quickly(tmp_path: Path, monkeypatch) -> None:
         return check_word(root, cwd, scope, policy, word, *args, **kwargs)
 
     monkeypatch.setattr(shell_tokens, "tokenize", count_parse)
-    monkeypatch.setattr(shell_guard, "_write_pattern", count_projection)
+    monkeypatch.setattr(shell_commands, "_write_pattern", count_projection)
     monkeypatch.setattr(positional_params, "_check_word", count_check)
     for n in (6000, 12000):
         line = prefix + "src/a.py " * n + "migrations/001.sql"

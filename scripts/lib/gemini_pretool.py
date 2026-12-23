@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .host_protocol import _missing_path_reason
-from .shell_guard import _with_next
+from .shell_work import _with_next
 
 
 def _gemini_shell_cwd(root: Path, base: Path, data: dict[str, Any]) -> Path | None:

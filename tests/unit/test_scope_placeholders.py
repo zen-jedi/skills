@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from conftest import SCRIPTS_DIR, git_run, init_git_repo
-from lib import triage
+from lib import scope_record, triage
 from lib.git_ops import write_state_file
 from lib.triage import RECORD_FILE, SCOPE_REL, read_active_scope, scope_state
 
@@ -34,7 +34,7 @@ def _record(repo: Path) -> Path:
 def _treat_as_placeholder(monkeypatch: pytest.MonkeyPatch, *paths: Path) -> None:
     """Make `is_sandbox_placeholder` accept exactly `paths`, as if the sandbox had bound /dev/null there."""
     wanted = {str(p) for p in paths}
-    monkeypatch.setattr(triage, "is_sandbox_placeholder", lambda root, rel: str(Path(root) / rel) in wanted)
+    monkeypatch.setattr(scope_record, "is_sandbox_placeholder", lambda root, rel: str(Path(root) / rel) in wanted)
 
 
 def test_a_placeholder_scope_file_without_a_record_is_no_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from conftest import init_git_repo
-from lib import shell_guard
+from lib import shell_commands, shell_guard
 from lib.shell_guard import _check_run_command
 
 POLICY = {
@@ -430,7 +430,7 @@ def inert_repo(tmp_path: Path) -> Path:
 def destructive_find(monkeypatch: pytest.MonkeyPatch) -> None:
     # The effect classifier is mocked to "modifies" so the harmless read-only traversal below is
     # analyzed as a modifying one; the traversal itself stays a plain inert read query.
-    monkeypatch.setattr(shell_guard, "_find_is_destructive", lambda _args: True)
+    monkeypatch.setattr(shell_commands, "_find_is_destructive", lambda _args: True)
 
 
 def test_lock_overlap_scoped_and_unscoped(inert_repo: Path, destructive_find: None) -> None:
