@@ -306,6 +306,7 @@ if __name__ == "__main__":
         action="store_true",
         help="Skip every previously allocated directory after a runner interruption",
     )
+    parser.add_argument("--historical-ids", action="store_true", help="Replay the original pre-correction review only")
     args = parser.parse_args()
     tasks = (
         [("build", name, seed) for seed in SPEC["seeds"] for name in SPEC["formats"]]
@@ -316,6 +317,16 @@ if __name__ == "__main__":
         if args.route != "review" or D.name != "correction":
             parser.error("the addendum needs review and MATRIX_ROOT pointing to the correction workspace")
         tasks = [("named", "boltons", 0)]
+    if args.historical_ids and (args.route != "review" or args.corrected_boltons):
+        parser.error("--historical-ids is only for the original review")
+    if args.route == "review":
+        from prepare import check_inputs
+
+        protocol = SPEC if args.historical_ids else json.loads((HERE / "repeat.json").read_text())
+        try:
+            check_inputs(D / "owners", sorted({name for _, name, _ in tasks}), protocol["labels_sha256"])
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            parser.error(f"Invalid review inputs: {exc}. Prepare a fresh workspace with prepare.py --repeat.")
     random.Random(8081).shuffle(tasks)
     jobs = []
     for task in tasks:
