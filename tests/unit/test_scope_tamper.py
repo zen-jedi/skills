@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,7 @@ from typing import Any
 import pytest
 from lcb_worktree import lcb_worktree
 
-from conftest import git_run, init_git_repo
+from conftest import SCRIPTS_DIR, git_run, init_git_repo
 from lib.git_ops import EXIT_OK, EXIT_STOP_FOR_HUMAN, LcbError, read_regular_file, write_state_file
 from lib.triage import scope_state
 
@@ -130,6 +131,23 @@ def test_legacy_triage_writes_no_record(tmp_path: Path, run_lcb: Runner) -> None
     assert not _record(repo).exists()
     (repo / SCOPE).unlink()
     assert scope_state(repo).scope is None
+
+
+def test_legacy_scope_cleanup_without_guard(tmp_path: Path) -> None:
+    repo = _repo(tmp_path, policy=False)
+    block = _record(repo).parent / "lcb-stop-block.json"
+    block.write_text("stale", encoding="utf-8")
+    # A fresh interpreter catches both module-level and deferred imports of guard.
+    cleanup = """
+import sys
+from pathlib import Path
+sys.modules["lib.guard"] = None
+from lib.triage import clear_scope_record
+clear_scope_record(Path(sys.argv[1]))
+"""
+    subprocess.run([sys.executable, "-c", cleanup, str(repo)], cwd=SCRIPTS_DIR, check=True)
+    assert not block.exists()
+    assert not _record(repo).exists()
 
 
 def test_lock_tests_keeps_the_record_in_step(tmp_path: Path, run_lcb: Runner) -> None:

@@ -16,7 +16,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from .git_ops import EXIT_CLI_ERROR, EXIT_POLICY_FAIL, LcbError, json_emit, repo_root, run_git, system_binary
-from .review import snapshot_map
+from .review_map import snapshot_map
 
 MAX_OUTPUT = 1 << 20
 

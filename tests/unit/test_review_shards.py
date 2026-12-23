@@ -14,7 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from conftest import LCB_ENTRYPOINT, REPO_ROOT
+from conftest import LCB_ENTRYPOINT, REPO_ROOT, SCRIPTS_DIR
 
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
@@ -67,6 +67,22 @@ FILES = {
     "web.ts": "import './other';\n",
     "other.ts": "export const x = 1;\n",
 }
+
+
+def test_map_consumers_work_without_review_cli(tmp_path: Path) -> None:
+    repo = _repo(tmp_path, FILES)
+    # Block the CLI in a fresh interpreter, including the deferred import in goldfish pack.
+    pack = """
+import sys
+from argparse import Namespace
+
+sys.modules["lib.review"] = None
+from lib import discovery, findings, goldfish, review_packet
+
+raise SystemExit(goldfish._handle_goldfish_pack(Namespace(repo=sys.argv[1], ref="HEAD", pretty=False)))
+"""
+    result = subprocess.check_output([sys.executable, "-c", pack, str(repo)], cwd=SCRIPTS_DIR)
+    assert json.loads(result) == _start(repo)
 
 
 def test_default_output_is_unchanged_without_the_flag(tmp_path: Path) -> None:

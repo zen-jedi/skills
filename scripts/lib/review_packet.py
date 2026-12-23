@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 from . import discovery
 from .findings import decode_review_json
 from .git_ops import EXIT_CLI_ERROR, LcbError, json_emit, repo_root, run_git
-from .review import MAX_SOURCE_BYTES, _snapshot
+from .review_map import MAX_SOURCE_BYTES, _snapshot
 
 # Every ballot version the expand path can still read. Versions 0..4 are
 # read/expand compatibility only: they are legacy packets from earlier

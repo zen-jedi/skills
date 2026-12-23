@@ -135,7 +135,7 @@ def _handle_goldfish_pack(args: argparse.Namespace) -> int:
         return EXIT_OK
     root = repo_root(args.repo)
     if ref is not None:
-        from .review import snapshot_map
+        from .review_map import snapshot_map
 
         json_emit(snapshot_map(root, ref), pretty=args.pretty)
         return EXIT_OK

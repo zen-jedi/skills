@@ -1662,6 +1662,8 @@ def _lane_guidance(
 
 
 RECORD_FILE = "scope.json"  # inside `git_state_dir(root)`, i.e. `<git-dir>/lcb/scope.json`
+# Legacy scopes have no record directory. Keep the Stop block directly in the Git directory.
+LEGACY_STOP_BLOCK = "lcb-stop-block.json"
 
 
 @dataclass(frozen=True)
@@ -1931,8 +1933,6 @@ def clear_scope_record(root: Path) -> None:
     """
     recheck_git_dirs()  # never lift a scope on git reads a planted `commondir` redirected
     record_dir = git_state_dir(root)
-    from .guard import LEGACY_STOP_BLOCK  # local import: guard reads triage's helpers
-
     with suppress(OSError):
         (record_dir.parent / LEGACY_STOP_BLOCK).unlink()
     try:
