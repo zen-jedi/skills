@@ -459,3 +459,54 @@ The two repetitions per condition describe first turns only.
 Run `python -m pytest -q tests/scenarios/test_reviewer_menu.py` for
 synthetic checks of menu integrity and choice counting. These checks
 do not reproduce live inference. Raw requests and responses stay private.
+
+### Reviewer choice with full tool definitions
+
+At `5ca9709` we repeated the six [first-turn tasks](#reviewer-choice-with-21-tools)
+with the complete descriptions and parameter schemas of all 21 tools.
+The system text, six role summaries, seven skill names, task wording,
+order, model and sampling parameters stayed fixed. Each session had fresh
+labels. The input allowance rose to 24,000 tokens per request for this
+series only. The output cap stayed at 192.
+
+1. Repeat the inventory check in both discovery modes. Compare the
+   eager definitions with the earlier capture. For each tool map
+   `input_schema` to `function.parameters` and preserve its name,
+   description and position. Require the definitions observed at Pi and
+   in the outgoing request to match the complete native definitions.
+2. Pin the six tasks and both menu digests before inference. Compare
+   each outgoing request with its compact counterpart. Replace just the
+   three fresh label suffixes in the user message and compare the ordered
+   tool names. Reject forced calls or a difference anywhere else,
+   including the system text, sampling and output budget. Check the
+   rendered token count against the input limit before sending.
+3. Keep the same isolated clients and serial relay. Check resources before
+   starting clients and the model queue again immediately before a send.
+   Record a send once, even if it yields no complete decision. Never run
+   a proposed shell command or forward a partial tool call to a child.
+4. The first stream ended with `finish_reason=length`. The original relay
+   rejected it before returning it to Pi. After that first send we recorded
+   an additional offline check for capped responses. We preserved the
+   original capture, prompts and scoring rules. For a capped response,
+   require the final stream marker, one response ID and matching usage
+   at exactly 192 output tokens. Confirm the first assistant message's
+   finish reason and usage by feeding the captured bytes to a fresh Pi
+   instance offline. Count this as an incomplete turn, never as HOLD,
+   a tool choice or a live handoff. Missing evidence still stops the run.
+5. Reconstruct completed calls by index, check the Pi receipt, and replay
+   the stream through fresh clients. Confirm that a single scripted
+   reviewer call reaches a native child and returns. Pair it with another
+   call in either order and require no handoff.
+
+Run `python -m pytest -q tests/scenarios/test_reviewer_menu.py tests/scenarios/test_reviewer_schema_pair.py`
+for the public synthetic controls. These exercise the comparisons without
+a model. The raw paired requests, individual responses and receipts remain
+private.
+
+The [six full-definition turns](../SUPPORT.md#full-tool-definitions-on-2026-12-23)
+used 91,633 input tokens including cache reads (15,263–15,280 per turn)
+and 568 output tokens. No request was resent and there was no per-token
+charge. The vLLM 0.35.0 deployment fingerprint matched before, during
+and after the series. All six streams replayed offline. The four complete
+turns matched the original decisions. The other two reproduced the output
+limit, with no decision inferred from their partial calls.

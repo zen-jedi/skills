@@ -327,6 +327,30 @@ delegate after inspecting the project. The earlier single-tool series
 also used different instructions and a fixed role. The difference cannot
 be attributed to menu size alone. Support status is unchanged.
 
+### Full tool definitions on 2026-12-23
+
+At `5ca9709`, both explicit review requests reached the 192-token output
+limit before a complete decision. Whether the model would have chosen
+the reviewer in those two cases is **unknown**. No live handoff occurred.
+
+| Instruction | Compact definitions, two turns | Full definitions, two turns |
+|---|---|---|
+| Arrange independent review | Two Bash calls per turn | Both turns incomplete |
+| Continue after local checks passed | Two Bash calls per turn | One Bash call per turn |
+| Wait for the author | Both returned HOLD | Both returned HOLD |
+
+The [paired check](docs/F3-INTEGRATION.md#reviewer-choice-with-full-tool-definitions)
+used all 21 original tool descriptions and input schemas from Claude
+Code 2.1.345 through isolated Pi 1.10.0 and DeepSeek V4.1 Flash. The role
+summaries and task templates stayed fixed. Only the tool definitions and
+fresh label suffixes differed in the paired requests. The host's full
+system prompt was outside this comparison.
+
+All six sends counted toward usage, including both incomplete turns.
+Four yielded decisions. No proposed command ran. Two repetitions per
+condition cannot establish a general improvement in reviewer selection.
+Support status is unchanged.
+
 ### Pi context checks on 2026-12-21
 
 At `6f949e9`, Pi 1.10.0 ran four fresh CLI processes in separate
