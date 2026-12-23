@@ -7,6 +7,7 @@ import ast
 import glob
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -1572,7 +1573,8 @@ def _parse_diff_spec(root: Path, diff_arg: str) -> tuple[str, str | None, str]:
 
 
 def _git_show_text(root: Path, ref: str, relpath: str) -> str | None:
-    res = run_git(root, ["show", f"{ref}:{relpath}"])
+    # A tree listing or a pathspec with no matches is not a source file.
+    res = run_git(root, ["cat-file", "blob", f"{ref}:{relpath}"])
     if res.returncode != 0:
         return None
     return res.stdout
@@ -1781,6 +1783,16 @@ def _extract_doc_citations_and_refs(doc_text: str) -> tuple[list[tuple[int, str]
     return citations, backtick_files
 
 
+def _doc_relative_path(doc: str, path: str, head_sha: str | None) -> str | None:
+    """Resolve an explicitly document-relative path without consulting a different snapshot."""
+    joined = (Path(doc).parent / path).as_posix()
+    if head_sha is None:
+        # Keep .. intact until realpath_in_repo has followed any worktree symlinks.
+        return joined
+    rel = posixpath.normpath(joined)
+    return None if rel == ".." or rel.startswith("../") else rel
+
+
 def _check_diff_drift(
     root: Path,
     base_sha: str,
@@ -1871,11 +1883,15 @@ def _check_diff_drift(
             file_part, spec, anchor = _parse_citation(raw_cite)
             if not file_part:
                 continue
-            # Resolve relative to repo root or doc parent
-            cand_rels = [file_part]
-            doc_parent = Path(doc_rel).parent
-            if str(doc_parent) != ".":
-                cand_rels.append((doc_parent / file_part).as_posix())
+            # An explicit ./ or ../ never falls back to a same-named file at the root.
+            if file_part.startswith(("./", "../")):
+                rel = _doc_relative_path(doc_rel, file_part, head_sha)
+                cand_rels = [] if rel is None else [rel]
+            else:
+                cand_rels = [file_part]
+                doc_parent = Path(doc_rel).parent
+                if str(doc_parent) != ".":
+                    cand_rels.append((doc_parent / file_part).as_posix())
             matched_rel: str | None = None
             matched_text: str | None = None
             for cand in cand_rels:
@@ -1918,18 +1934,31 @@ def _check_diff_drift(
                     "reason": res["reason"] or "stale_citation",
                 })
 
+        links = _extract_markdown_links(doc_text)
+        outputs = ground_links.output_schemas(doc_text, links)
         for line_no, bfile in backtick_files:
-            if _get_target(bfile) is None:
-                missing_files_set.add(bfile)
-                stale_mentions.append({
-                    "doc": doc_rel,
-                    "line": line_no,
-                    "mention": bfile,
-                    "reason": "missing_file",
-                })
+            # A generated file depends on its checked-in schema, even if an old output exists.
+            target = outputs.get(bfile, bfile)
+            relative = bfile in outputs or target.startswith(("./", "../"))
+            rel = _doc_relative_path(doc_rel, target, head_sha) if relative else target
+            if rel is not None and _get_target(rel) is not None:
+                continue
+            # A bare ./path in command instructions can also name a file from the
+            # project root. Link destinations and symbol citations stay unambiguous.
+            if bfile.startswith("./") and ".." not in Path(bfile).parts:
+                root_rel = Path(bfile).as_posix()
+                if root_rel != rel and _get_target(root_rel) is not None:
+                    continue
+            missing_files_set.add(target)
+            stale_mentions.append({
+                "doc": doc_rel,
+                "line": line_no,
+                "mention": target,
+                "reason": "missing_file",
+            })
 
         # Check relative Markdown links in linked docs for broken file refs
-        for link_line, link_target in _extract_markdown_links(doc_text):
+        for link_line, link_target in links:
             link_res = _check_single_link(root, doc_rel, link_line, link_target, head_sha=head_sha)
             link_failures.append(link_res)
             if not link_res["ok"]:
@@ -2044,28 +2073,15 @@ def _check_single_link(
         return {"source_file": source_rel, "target": raw_target, "line": line_no, "ok": True, "reason": None}
 
     if head_sha is not None and not Path(path_part).is_absolute():
-        combined = (Path(source_rel).parent / path_part)
-        # Normalize without escaping repo root
-        parts: list[str] = []
-        escaped = False
-        for part in combined.parts:
-            if part in ("", "."):
-                continue
-            if part == "..":
-                if not parts:
-                    escaped = True
-                    break
-                parts.pop()
-            else:
-                parts.append(part)
-        if escaped:
+        norm_rel = _doc_relative_path(source_rel, path_part, head_sha)
+        if norm_rel is None:
             return {"source_file": source_rel, "target": raw_target, "line": line_no, "ok": False, "reason": "path_escapes_repo"}
-        norm_rel = "/".join(parts) if parts else "."
         target_text = _git_show_text(root, head_sha, norm_rel)
         if target_text is None:
-            # Check if directory in tree
-            tree_res = run_git(root, ["ls-tree", "-d", "--name-only", head_sha, norm_rel])
-            if tree_res.returncode == 0 and tree_res.stdout.strip():
+            # An empty path after the colon names the root tree.
+            tree_path = "" if norm_rel == "." else norm_rel
+            tree_res = run_git(root, ["cat-file", "-t", f"{head_sha}:{tree_path}"])
+            if tree_res.returncode == 0 and tree_res.stdout.strip() == "tree":
                 if anchor_norm:
                     return {"source_file": source_rel, "target": raw_target, "line": line_no, "ok": False, "reason": "anchor_on_directory"}
                 return {"source_file": source_rel, "target": raw_target, "line": line_no, "ok": True, "reason": None}

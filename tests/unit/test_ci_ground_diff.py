@@ -1,0 +1,53 @@
+"""Exercise the shipped drift gate on real Git snapshots, including a bad control."""
+
+import json
+import subprocess
+import sys
+
+import yaml
+
+from conftest import REPO_ROOT, git_run, init_git_repo
+
+CHECK = REPO_ROOT / "scripts/ci/check_ground_diff.py"
+
+
+def test_ci_uses_the_ground_diff_gate():
+    ci = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text())
+    step = next(step for step in ci["jobs"]["check"]["steps"] if step.get("name") == "Ground docs and links")
+    assert 'python scripts/ci/check_ground_diff.py --diff "$RANGE" --check-links' in step["run"]
+    assert not step.get("continue-on-error")
+
+
+def test_existing_mentions_cannot_pay_for_a_different_missing_path(tmp_path):
+    repo = init_git_repo(tmp_path / "repo", files={
+        "README.md": "`pkg/old.json`\n`pkg/old.json`\n`pkg/other.json`\n", "pkg/file.json": "{}",
+    })
+    base = git_run(repo, "rev-parse", "HEAD").stdout.strip()
+
+    def check(expected):
+        git_run(repo, "add", "-A")
+        git_run(repo, "commit", "-m", "doc change")
+        run = subprocess.run(
+            [sys.executable, str(CHECK), "--diff", base + "..HEAD", "--check-links"],
+            cwd=repo, capture_output=True, text=True, timeout=60,
+        )
+        assert run.returncode == expected, (run.stdout, run.stderr)
+        result = json.loads(run.stdout)
+        assert result["ok"] == (expected == 0)
+        return result
+
+    readme = repo / "README.md"
+    readme.write_text("Moved down\n`pkg/old.json`\n`pkg/other.json`\n")
+    assert check(0)["inherited_missing"] == 2
+    readme.write_text("`pkg/new.json`\n`pkg/other.json`\n`pkg/other.json`\n")
+    (repo / "pkg/README.md").write_text("`pkg/old.json`\n")
+    bad = check(3)
+    assert bad["inherited_missing"] == 1
+    assert {(m["doc"], m["mention"]) for m in bad["bad_drift"]} == {
+        ("README.md", "pkg/new.json"), ("README.md", "pkg/other.json"), ("pkg/README.md", "pkg/old.json"),
+    }
+    readme.write_text("[bad](missing.md) [pkg/missing.py:name]\n")
+    assert check(3)["bad_links"][0]["reason"] == "missing_target"
+    readme.write_text("`pkg/file.json`\n")
+    (repo / "pkg/README.md").unlink()
+    assert check(0)["inherited_missing"] == 0

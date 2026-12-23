@@ -91,6 +91,31 @@ def extract_markdown_links(doc_text: str) -> list[tuple[int, str]]:
     return links
 
 
+def output_schemas(doc_text: str, links: list[tuple[int, str]]) -> dict[str, str]:
+    """Bind an exact generated path to a local schema via [output:path/file.json]: file.schema.json.
+
+    Use only links already recognised outside fences and code. A mismatched name, external
+    destination or ambiguous definition must not excuse a missing repository file.
+    """
+    lines = doc_text.splitlines()
+    schemas: dict[str, str] = {}
+    seen: set[str] = set()
+    for number, dest in links:
+        definition = _REF_DEF_RE.match(lines[number - 1])
+        if not definition or not definition[1].startswith("output:"):
+            continue
+        path = definition[1].removeprefix("output:")
+        if path in seen:
+            schemas.pop(path, None)
+            continue
+        seen.add(path)
+        if (path.endswith(".json") and not path.startswith("/") and posixpath.normpath(path) == path
+                and not path.startswith("../") and not dest.startswith("/")
+                and posixpath.basename(dest) == posixpath.basename(path)[:-5] + ".schema.json"):
+            schemas[path] = dest
+    return schemas
+
+
 def parse_line_list(spec: str) -> list[tuple[int, int]] | None:
     """`(start, end)` pairs for a comma list of lines or ranges, or None when `spec` is not one."""
     if not LINE_LIST_RE.match(spec):

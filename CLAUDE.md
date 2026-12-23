@@ -7,7 +7,7 @@
 - Approval tests need `ssh-keygen` on PATH.
 
 # Process
-- The work is in `docs/specs/phase-N.md`. One unit per session; the next one is the first unchecked line in `docs/PROGRESS.md`.
+- Take the first unchecked unit in [the progress log](docs/PROGRESS.md). Its phase heading names the specification. Work on one unit per session.
 - A unit is done when its acceptance file passes and the Stop hook is clean. Then one commit `feat(p0.uN): ...` that also ticks its line in `docs/PROGRESS.md`.
 - Before `/clear`: `mkdir -p .review && git show HEAD > .review/unit.diff`, then ask the `reviewer` subagent to review the unit. Fix what it reports in a follow-up commit.
 - Frozen for you: `tests/acceptance/`, `docs/specs/`, `.claude/`, this file. If a frozen test looks wrong, write why in `docs/FOLLOWUPS.md` and stop. Do not work around it.
