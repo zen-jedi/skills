@@ -66,6 +66,7 @@ from .shell_commands import (
     _xargs_command,
     _xargs_command_word_index,
 )
+from .shell_commands import _MAX_GLOB_EXPANSION as _MAX_GLOB_EXPANSION
 from .shell_commands import _PYTHON_EXE_RE as _PYTHON_EXE_RE
 from .shell_commands import _git_path_restore_operands as _git_path_restore_operands
 from .shell_commands import _has_unsupported_constructs as _has_unsupported_constructs
@@ -1583,7 +1584,7 @@ class _FishScripts:
                 result.commands.append(script)
         return result
 
-    def sequence(self) -> _FishSequence | None:
+    def build_execution_sequence(self) -> _FishSequence | None:
         """Share the typed commands in execution order, without joining scripts as source."""
         scripts = self.initializers + self.commands
         binds = self.arguments and any("$argv" in script for script in self.commands)
@@ -1740,7 +1741,7 @@ def _shell_option_denial(
             )
             if denial is not None:
                 return denial
-        if fish and (sequence := fish.sequence()) is not None:
+        if fish and (sequence := fish.build_execution_sequence()) is not None:
             if charge := _charge_wrapper_line(work_budget, sequence.program, "fish commands"):
                 return charge
             return _check_run_command(
