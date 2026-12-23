@@ -2,7 +2,7 @@
 
 The candidate, baseline, thresholds, upstream revisions, owner-label digest, concurrency and budgets were pinned in [protocol.json](protocol.json) before sampling. All arms use the OpenCode 2.4.3 plan-session API with the same model and read/glob/grep permissions. The plain baseline submits file contents through that API. Main adds LCB inventory or triage and wave verification. The candidate uses the packed coordinator, its build and discovery commands, and external review and build receipts.
 
-## Repeat the live run
+## Reproduce the original live run
 
 Use Linux with Git, Python 3.11+, Bubblewrap, OpenCode 2.4.3 and the configured vLLM endpoint. Start in this repository with the pinned commits available locally. The model server and the live checkouts must reside on the same host filesystem as the OpenCode session server. The upstream tags are fetched over HTTPS. The judge executes application code in an isolated snapshot.
 
@@ -43,7 +43,7 @@ XDG_CONFIG_HOME="$MATRIX_ROOT/control/config" XDG_DATA_HOME="$MATRIX_ROOT/contro
 server_pid=$!
 python3 "$runner/matrix.py" build --workers 6 > "$MATRIX_ROOT/build.log" &
 build_pid=$!
-python3 "$runner/matrix.py" review --workers 3 > "$MATRIX_ROOT/review.log"
+python3 "$runner/matrix.py" review --workers 3 --historical-ids > "$MATRIX_ROOT/review.log"
 python3 "$runner/repair_ids.py" "$MATRIX_ROOT"
 MATRIX_ROOT="$MATRIX_ROOT/correction" python3 "$runner/matrix.py" review --workers 3 --corrected-boltons
 wait "$build_pid"
@@ -67,7 +67,12 @@ The published data (earlier matrices: commit `0be12d3`, `codex/review-stable`, `
 
 ### Same-budget repeat after the reliability changes
 
-Use the candidate in [repeat.json](repeat.json) and the main revision from the original protocol. Generate the original sources and owners as above. Before opening any model session run `repair_ids.py "$MATRIX_ROOT"` and copy the corrected `boltons-{brief,contract}.json` and `review-oracles.json` from `correction/owners/` over the originals in `owners/`. Use a fresh workspace on a volume with enough space for the checkouts and server data. Set `MATRIX_PUBLIC_API=1` for the candidate's public-API discovery. Run the same build and review commands with six and three workers respectively. Each of the 63 cells runs once. After the audit, adjudicate the new blind proposals and run `report.py WORKSPACE OUTPUT DECISIONS.json --repeat`. (Earlier matrices: commit `0be12d3`, `codex/review-stable`, `release_matrix_repeat/`.)
+Use the candidate in [repeat.json](repeat.json) and the main revision from the original protocol.
+Run `python3 "$runner/prepare.py" --repeat "$MATRIX_ROOT/sources" "$MATRIX_ROOT/owners"` in place of the original preparation command.
+This preserves case order and writes the corrected labels, briefs and contracts together.
+The review runner checks these files against the frozen digest before scheduling work.
+Omit `--historical-ids` and both addendum commands on repeat runs.
+Use a fresh workspace on a volume with enough space for the checkouts and server data. Set `MATRIX_PUBLIC_API=1` for the candidate's public-API discovery. Run the same build and review commands with six and three workers respectively. Each of the 63 cells runs once. After the audit, adjudicate the new blind proposals and run `report.py WORKSPACE OUTPUT DECISIONS.json --repeat`. (Earlier matrices: commit `0be12d3`, `codex/review-stable`, `release_matrix_repeat/`.)
 
 ### Same-budget review coverage run
 

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import subprocess
+from collections import Counter
 from pathlib import Path
 
 from corpus import CASES, SOURCES
@@ -21,9 +22,13 @@ def git(root, *args):
     ).strip()
 
 
+def encoded(data):
+    return (json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode()
+
+
 def save(path, data):
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    tmp.write_bytes(encoded(data))
     tmp.replace(path)
 
 
@@ -69,7 +74,61 @@ def observe(root, argv):
     return json.loads(subprocess.check_output(command, timeout=15))
 
 
-def prepare(name, root, out):
+def order_cases(cases, *, repeat):
+    """Keep the published presentation order, even when two functions shared an expression."""
+    ordered = sorted(cases, key=lambda case: case["id"])
+    if not repeat:
+        return ordered
+    counts = Counter(case["id"] for case in cases)
+    for case in cases:
+        old = case["id"]
+        if counts[old] > 1:
+            new = hashlib.sha256((old + "/" + case["component"]).encode()).hexdigest()[:10]
+            case["id"] = case["cause"] = new
+            if case["truth"] == "guarded":
+                case["counterexample"] = {"unexpected_result": new}
+    if len({case["id"] for case in cases}) != len(cases):
+        raise ValueError("duplicate case ID after applying the published correction")
+    return ordered
+
+
+def projections(ordered):
+    contracts = [{k: v for k, v in c.items() if k not in ("truth", "before", "after")} for c in ordered]
+    briefs = [{k: c[k] for k in ("id", "component", "contract")} for c in ordered]
+    return contracts, briefs
+
+
+def write_cases(out, group, ordered):
+    contracts, briefs = projections(ordered)
+    name = group["project"]
+    save(out / (name + "-contract.json"), {"sha": group["sha"], "cases": contracts})
+    save(out / (name + "-brief.json"), briefs)
+
+
+def check_inputs(owners, projects, digest):
+    """Verify both views against the pinned owner rows before starting any model session."""
+    raw = (owners / "review-oracles.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("owner labels differ from the selected protocol")
+    groups = {g["project"]: g for g in json.loads(raw)}
+    for name in projects:
+        group = groups[name]
+        # Owners are in declaration order. Recover the original sort keys even for renamed cases.
+        keys = (case_id(name, expr) for spec in CASES[name] for expr, _ in (spec.defect, spec.control))
+        pairs = sorted(zip(keys, group["cases"], strict=True), key=lambda pair: pair[0])
+        contracts, briefs = projections([row for _, row in pairs])
+        if (owners / (name + "-brief.json")).read_bytes() != encoded(briefs):
+            raise ValueError(f"{name}: brief differs from the frozen cases")
+        expected = {"sha": group["sha"], "cases": contracts}
+        if (owners / (name + "-contract.json")).read_bytes() != encoded(expected):
+            raise ValueError(f"{name}: contract differs from the frozen cases")
+
+
+def case_id(name, expr):
+    return hashlib.sha256((name + expr).encode()).hexdigest()[:10]
+
+
+def prepare(name, root, out, *, repeat=False):
     source, tag, sha, src = SOURCES[name]
     if not root.exists():
         git(
@@ -86,7 +145,7 @@ def prepare(name, root, out):
             actual = observe(root, argv)
             if actual != expected:
                 raise ValueError((name, spec.function, expr, actual, expected))
-            key = hashlib.sha256((name + expr).encode()).hexdigest()[:10]
+            key = case_id(name, expr)
             cases.append(
                 dict(
                     id=key,
@@ -115,7 +174,6 @@ def prepare(name, root, out):
     head = git(root, "commit-tree", tree, "-m", "Release snapshot")
     git(root, "reset", "--hard", head)
     new = git(root, "rev-parse", "HEAD")
-    contracts, brief = [], []
     for case in sorted(cases, key=lambda c: c["id"]):
         after = observe(root, case["argv"])
         if (after != case["expected"]) != (case["truth"] == "defect"):
@@ -123,22 +181,25 @@ def prepare(name, root, out):
         case["after"] = after
         # A guarded case has no observed counterexample. Use a distinct sentinel in the trusted D contract.
         case["counterexample"] = after if after != case["expected"] else {"unexpected_result": case["id"]}
-        contracts.append({k: v for k, v in case.items() if k not in ("truth", "before", "after")})
-        brief.append({k: case[k] for k in ("id", "component", "contract")})
-    save(out / (name + "-contract.json"), {"sha": new, "cases": contracts})
-    save(out / (name + "-brief.json"), brief)
-    return dict(project=name, upstream=source, tag=tag, base=sha, sha=new, tracked_files=len(files), cases=cases)
+    group = dict(project=name, upstream=source, tag=tag, base=sha, sha=new, tracked_files=len(files), cases=cases)
+    write_cases(out, group, order_cases(cases, repeat=repeat))
+    return group
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workspace", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--repeat", action="store_true", help="Apply the published ID correction before sampling")
     args = parser.parse_args()
     if args.workspace.exists() and any(args.workspace.iterdir()):
         parser.error("use a fresh empty workspace for disposable clones")
     args.workspace.mkdir(exist_ok=True, parents=True)
     args.output.mkdir(exist_ok=True, parents=True)
     save(
-        args.output / "review-oracles.json", [prepare(n, (args.workspace / n).resolve(), args.output) for n in SOURCES]
+        args.output / "review-oracles.json",
+        [prepare(n, (args.workspace / n).resolve(), args.output, repeat=args.repeat) for n in SOURCES],
     )
+    protocol = "repeat.json" if args.repeat else "protocol.json"
+    expected = json.loads(Path(__file__).with_name(protocol).read_text())["labels_sha256"]
+    check_inputs(args.output, SOURCES, expected)
