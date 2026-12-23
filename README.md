@@ -54,6 +54,12 @@ a routing score or a cached analysis never replaces fresh acceptance.
 - **Subprocesses & host hooks:** CLI subcommands spawn `git`, user verification commands (`shell=False`), and optional `tsc --noEmit`; POSIX Git hooks `exec` `lcb.py guard`; the OpenCode plugin mutates in-memory OpenCode config/env (`LCB_ROOT`, `LCB_BIN`) and triggers `python3 scripts/lcb.py` checks or `session.prompt`.
 - **Bundle artifacts & stdio:** `[scripts/lib/pack.py:handle_pack]` writes bundle directories or reproducible `zip`/`tar.gz` archives with `pack_manifest.json`; all CLI commands emit JSON to stdout (`[scripts/lib/git_ops.py:json_emit]`) and diagnostics to stderr (`[scripts/lib/git_ops.py:diag]`).
 
+Generated JSON follows the [scope][output:.lcb/scope.json], [receipt][output:.lcb/verify_receipt.json] and [bundle][output:.lcb/goldfish_bundle.json] schemas.
+
+[output:.lcb/scope.json]: schemas/scope.schema.json
+[output:.lcb/verify_receipt.json]: schemas/verify_receipt.schema.json
+[output:.lcb/goldfish_bundle.json]: schemas/goldfish_bundle.schema.json
+
 ## Skills (`skills/`)
 
 All `7` canonical skills (`<= 450` words strict; byte budgets and SHA-256 digests are owned by `validate` and `pack_manifest.json`; the exact YAML frontmatter subset a `SKILL.md` may use is in [`docs/frontmatter-yaml-subset.md`](docs/frontmatter-yaml-subset.md)):
@@ -109,10 +115,17 @@ the backport. [2.44.0](https://github.com/git/git/blob/v2.44.0/promisor-remote.c
 lacks it. To check a vendor build locally with the development dependencies installed, run
 `python3 -m pytest -q tests/unit/test_git_partial_clone.py`. The test uses a local file remote.
 
-For a file such as `app/[id]/page.tsx`, use `triage --literal-targets 'app/[id]/page.tsx'`.
+For a filename with literal brackets, use `triage --literal-targets 'app/[id]/page.tsx'`.
 Quote the path so the shell passes the brackets through. The file and its parent may be new.
 Triage resolves links and records the repository-relative destination. You can add disjoint
 `--targets` entries. Omit `--allowed-paths` when declaring literal files.
+
+In `ground --diff`, start a path with `./` or `../` to refer to the document's directory.
+Plain backticked file paths start at the repository root. For generated JSON, link to the
+checked-in schema using a Markdown reference definition such as the ones under
+[Global Side Effects](#global-side-effects). The reference label is `output:<path>`.
+The schema must have the same filename stem and end in `.schema.json`. A link directly
+to the output still requires that file.
 
 ### Compare project specifications
 

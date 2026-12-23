@@ -6,6 +6,10 @@ treat it as a command). One purpose only: drive checks and live qualification st
 than a few lines of shell. Everything here is run only by the named CI step that
 calls it, in the disposable runner environment.
 
+- `check_ground_diff.py` runs `ground --diff` on the target revision. If a file is
+  missing, it checks the same document at the base with the same parser. A new
+  path, an extra occurrence on another line, or a missing reference copied to
+  another document fails CI. Moving a line within a document keeps its count.
 - `pytest_results.py` — the Test step loads this optional pytest plugin on both
   Python versions. The controller records per-phase outcomes, durations, worker
   IDs and skip or xfail reasons in a seven-day JSON artifact. It omits captured
@@ -66,7 +70,7 @@ calls it, in the disposable runner environment.
 
 The F12 qualification route (`f12_browser_gh.py`, provisioned by
 `f12_provision_chrome.py`) runs in `.github/workflows/f12-browser.yml` (an ordinary pull_request/push
-job on `ubuntu-22.04`): it pins the runner's packaged official Chrome ELF job-locally (`/etc/lcb/browser-engine.json`,
+job on `ubuntu-22.04`): it pins the runner's packaged official Chrome ELF for that job (`<runner-root>/etc/lcb/browser-engine.json`,
 digest-verified), then drives the real product route — a benign authored static page — through
 `project check` for the positive case, the same external comparator for a deliberately wrong
 expected DOM (which must go red), a tampered pin (typed `engine_unavailable`), and the public

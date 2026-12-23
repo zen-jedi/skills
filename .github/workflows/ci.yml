@@ -56,31 +56,7 @@ jobs:
           else
             RANGE="HEAD"
           fi
-          python - "$RANGE" <<'PY'
-          import json, subprocess, sys
-          range_arg = sys.argv[1]
-          proc = subprocess.run(
-              [sys.executable, "scripts/lcb.py", "--repo", ".", "ground", "--diff", range_arg, "--check-links"],
-              capture_output=True, text=True, check=False,
-          )
-          if proc.returncode not in (0, 3):
-              sys.stderr.write(proc.stderr or proc.stdout)
-              raise SystemExit(proc.returncode)
-          data = json.loads(proc.stdout)
-          skip_docs = {"docs/FOLLOWUPS.md", "docs/specs/phase-5-support.md"}
-          bad_links = [
-              item for item in data.get("links", [])
-              if not item.get("ok") and item.get("source_file") not in skip_docs
-          ]
-          bad_drift = [
-              item for item in (data.get("diff_drift") or {}).get("stale_mentions", [])
-              if item.get("doc") not in skip_docs and item.get("reason") != "missing_file"
-          ]
-          if bad_links or bad_drift:
-              print(json.dumps({"ok": False, "range": range_arg, "bad_links": bad_links, "bad_drift": bad_drift}, indent=2))
-              raise SystemExit(3)
-          print(json.dumps({"ok": True, "range": range_arg, "links_checked": len(data.get("links", []))}))
-          PY
+          python scripts/ci/check_ground_diff.py --diff "$RANGE" --check-links
 
       - name: Install bubblewrap and the distribution pytest
         # `review packet`'s paired-test probes run `/usr/bin/python3 -s -P` inside bwrap's read-only
