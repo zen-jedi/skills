@@ -149,6 +149,7 @@ from .shell_guard import (
     _with_next,
 )
 from .triage import (
+    LEGACY_STOP_BLOCK,
     RELEASABLE_LANES,
     SCOPE_REL,
     _dirty_status_paths,
@@ -1764,10 +1765,6 @@ def _only_a_human_can_help(violations: list[dict[str, Any]]) -> bool:
 
 
 _STOP_BLOCK = "stop_block.json"  # in <git-dir>/lcb/, never created by lcb (without scope.json it reads as tampered)
-# The same Claude Stop budget for a legacy policy-free scope, where `<git-dir>/lcb/` does not exist: the
-# blocked tree is kept in a private git-admin file directly in the git dir, so lcb never creates an empty
-# (or otherwise ambiguous) scope record directory. `clear_scope_record` removes it with the record.
-LEGACY_STOP_BLOCK = "lcb-stop-block.json"
 
 
 def _stop_tree(root: Path) -> str | None:
