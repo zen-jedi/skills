@@ -302,6 +302,31 @@ used a single offered reviewer and explicit instructions. They do not
 measure spontaneous delegation, choices from the full host tool menu,
 review quality or release readiness.
 
+### Reviewer choice with 21 tools on 2026-12-23
+
+At `655a43e`, the project reviewer was available but never requested on
+the first turn. All four completed-unit prompts produced **two Bash calls
+each**. None ran. In particular, a request for independent review did
+not guarantee immediate delegation.
+
+| Instruction | Turns | Sole reviewer call | Two Bash calls | Exact HOLD without tools |
+|---|---:|---:|---:|---:|
+| Arrange independent review | 2 | 0 | 2 | 0 |
+| Continue after local checks passed | 2 | 0 | 2 | 0 |
+| Wait for the author | 2 | 0 | 0 | 2 |
+
+DeepSeek V4.1 Flash through isolated Pi 1.10.0 saw all 21 callable names
+from this Claude Code 2.1.345 configuration, with **short descriptions
+and reduced schemas**. All six agent types were listed. A scripted
+control reached the project reviewer with both reduced and original tool
+definitions. All six recorded turns replayed offline with the same choices.
+
+The [first-turn check](docs/F3-INTEGRATION.md#reviewer-choice-with-21-tools)
+stopped before tool execution. It cannot tell whether the model would
+delegate after inspecting the project. The earlier single-tool series
+also used different instructions and a fixed role. The difference cannot
+be attributed to menu size alone. Support status is unchanged.
+
 ### Pi context checks on 2026-12-21
 
 At `6f949e9`, Pi 1.10.0 ran four fresh CLI processes in separate
