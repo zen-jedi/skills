@@ -510,3 +510,43 @@ charge. The vLLM 0.35.0 deployment fingerprint matched before, during
 and after the series. All six streams replayed offline. The four complete
 turns matched the original decisions. The other two reproduced the output
 limit, with no decision inferred from their partial calls.
+
+### Reviewer output limit comparison
+
+The [768-token series](../SUPPORT.md#reviewer-choice-with-a-768-token-output-limit-on-2026-12-23)
+at `fc97982` repeated the [full-definition check](#reviewer-choice-with-full-tool-definitions)
+in the same order. The input limit stayed at 24,000 tokens per request.
+The output limit rose from 192 to 768. The six sends were new first
+turns, including the two wait controls.
+
+1. Compare the previous and current tool inventories in both discovery
+   modes. Pin the original 21 definitions and the six tasks before
+   inference. Check the rendered token estimates against the input
+   limit. Use the same role summaries, skills, synthetic project and
+   isolated clients.
+2. Pair each serialized request with the earlier request in its slot.
+   Verify both menus against the same digest. Require the exact two
+   integer output limits. Normalize only that field and the three fresh
+   label suffixes in the user message. Require equality of every other
+   field, including the system text, model and sampling parameters.
+   Reject forced tool choices even if present in both requests.
+3. Check resources and the inference queue before each send. Never
+   resend a slot. Apply the existing completion and handoff rules,
+   including the separate outcome for a stream ending at the output cap.
+   Count all calls even if the model exceeded the one-call instruction.
+   Block tool execution in Pi. Only a sole validated reviewer request
+   may enter the scripted native handoff.
+4. Verify the stream termination, usage, IDs and arguments against Pi.
+   Replay the six streams offline in fresh clients. Independently check
+   all twelve captured streams across the two series for unique IDs,
+   request digests and paired settings. Preserve the earlier capped turns
+   as incomplete.
+
+The six new sends used 91,631 input tokens including cache reads
+(15,266–15,283 per turn) and 643 output tokens, with no per-token
+charge. All six decisions replayed. The vLLM 0.35.0 deployment fingerprint
+matched both endpoints of both series. The sample is too small to
+estimate a delegation rate or attribute changes solely to the limit.
+
+Run `python -m pytest -q tests/scenarios/test_reviewer_output_pair.py`
+for the synthetic comparison checks. Live captures remain private.

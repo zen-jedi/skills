@@ -351,6 +351,30 @@ Four yielded decisions. No proposed command ran. Two repetitions per
 condition cannot establish a general improvement in reviewer selection.
 Support status is unchanged.
 
+### Reviewer choice with a 768-token output limit on 2026-12-23
+
+All six first turns finished at the higher limit. Even with a direct
+request for independent review, the model proposed Bash first in both
+trials. None of the six proposed tool calls was an `Agent` call. No
+command ran and no live reviewer started.
+
+| Instruction, two trials each | 192-token limit | 768-token limit |
+|---|---|---|
+| Arrange independent review | Both incomplete | One single Bash call and one pair of Bash calls |
+| Continue after local checks passed | One Bash call per turn | One single Bash call and one pair of Bash calls |
+| Wait for the author | Both returned HOLD | Both returned HOLD |
+
+At `fc97982`, isolated Pi 1.10.0 offered DeepSeek V4.1 Flash the same
+21 full tool definitions from Claude Code 2.1.345. Two completed responses
+used more than 192 output tokens. Two turns proposed multiple calls
+despite the one-call instruction. The [paired check](docs/F3-INTEGRATION.md#reviewer-output-limit-comparison)
+counted every call and kept these turns separate from single calls.
+
+The earlier incomplete turns still have no known decision. The new turns
+used fresh labels and were independent generations. These observations
+cover the first step only. They cannot establish what the model would
+choose after seeing tool results. Support status is unchanged.
+
 ### Pi context checks on 2026-12-21
 
 At `6f949e9`, Pi 1.10.0 ran four fresh CLI processes in separate

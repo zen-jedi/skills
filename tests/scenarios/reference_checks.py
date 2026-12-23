@@ -250,6 +250,19 @@ def reviewer_schema_pair(compact, full, *, compact_pin, full_pin):
     Keep the marker prefixes and all other fields, including the system text and sampling.
     """
     _require(compact_pin != full_pin, "pair requires distinct definitions")
+    _reviewer_pair(compact, full, compact_pin, full_pin)
+
+
+def reviewer_output_pair(baseline, candidate, *, pin, before, after):
+    """Allow only a registered output limit increase and fresh labels on the same tool menu."""
+    _require(type(before) is int and type(after) is int and 0 < before < after, "invalid pair limits")
+    for request, limit in ((baseline, before), (candidate, after)):
+        value = request.get("max_tokens")
+        _require(type(value) is int and value == limit, "unexpected pair output limit")
+    _reviewer_pair(baseline, {**candidate, "max_tokens": before}, pin, pin)
+
+
+def _reviewer_pair(left, right, left_pin, right_pin):
     labels = set()
 
     def fixed(request, pin):
@@ -267,7 +280,7 @@ def reviewer_schema_pair(compact, full, *, compact_pin, full_pin):
         names = [t["function"]["name"] for t in tools]
         return {**request, "tools": names, "messages": [system, {**user, "content": content}]}
 
-    _require(digest(fixed(compact, compact_pin)) == digest(fixed(full, full_pin)), "unmatched pair")
+    _require(digest(fixed(left, left_pin)) == digest(fixed(right, right_pin)), "unmatched pair")
 
 
 def reviewer_turn(calls, text, *, finish, output, limit):
