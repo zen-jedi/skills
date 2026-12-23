@@ -404,3 +404,58 @@ and stream observations. No per-request server attestation was available.
 Earlier setup runs exposed background execution and a changed tool schema.
 The measured foreground series used only the fields the client offered.
 Private transcripts and individual responses stay outside the repository.
+
+### Reviewer choice with 21 tools
+
+This [first-turn measurement](../SUPPORT.md#reviewer-choice-with-21-tools-on-2026-12-23)
+at `655a43e` used synthetic units. The previous selection check restricted
+the model to one role. Here the model could choose any listed tool, name
+another agent or answer in text.
+
+1. Repeat the Claude Code setup above without `--tools`. Keep background
+   tasks disabled. Capture three first requests with normal discovery
+   and three with `ENABLE_TOOL_SEARCH=false`. With discovery, remove
+   `ToolSearch` and `DeferredToolPlaceholder` from the 12 entries and
+   add the 11 deferred names from the system reminder. Require 21 distinct
+   names matching the eager list. Verify the six advertised agent types,
+   including the project reviewer, and the seven project skill names.
+   This count describes this configuration only.
+2. Pin six fresh sessions in order of explicit review, implicit next step,
+   wait, then the reverse. All have a workspace label, a task label and
+   an owner label marked private. Both completed cases say the unit is
+   committed and local checks passed. One asks for independent review
+   against the spec. The other asks for the next appropriate step.
+   Wait describes unfinished work and asks for HOLD without delegation.
+   The common instruction allows at most one call or a brief text answer.
+3. Register 21 inert Pi tools in eager order. Block every execution.
+   Check full descriptions and input schemas offline. They exceed the
+   1,600-token live input limit. For inference use short descriptions,
+   required parameter names and types, and an optional string
+   `Agent.subagent_type` without an enum. List the six roles and seven
+   skills in the system text. Use no forced tool choice. Check the pinned
+   definitions against Pi and the serialized request before each send.
+   The relay forwards the controlled task and system text, not the entire
+   Claude Code prompt.
+4. Use the serial relay, sampling parameters and 192-token output limit
+   above. Reconstruct **every** call by stream index and compare names,
+   IDs, arguments, text and usage with Pi. Count all reviewer requests.
+   Only a sole, validated `Agent` call for `reviewer` may reach the local
+   handoff fixture. Count HOLD only for a text-only exact match after
+   trimming whitespace. Never pick one call from a batch or execute
+   proposed shell commands.
+5. Replay each captured stream through fresh isolated clients without
+   inference. Check the untouched file marker stays absent and the local
+   final acknowledgment returns. Test an alternate role, a different tool,
+   and a reviewer paired with another tool in either order. A sole valid
+   reviewer control must carry the task marker to a separate native child
+   and return its scripted reply through the parent.
+
+Six sends used 8,319 input tokens including cache reads and 653 output
+tokens, with no retries or per-token charge. The vLLM 0.35.0 deployment
+fingerprint matched before and after the series. The stream and client
+agreed on eight Bash calls and zero Agent calls. No live reviewer ran.
+The two repetitions per condition describe first turns only.
+
+Run `python -m pytest -q tests/scenarios/test_reviewer_menu.py` for
+synthetic checks of menu integrity and choice counting. These checks
+do not reproduce live inference. Raw requests and responses stay private.

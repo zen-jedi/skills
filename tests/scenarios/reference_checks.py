@@ -196,3 +196,47 @@ def rule_trial(contract, pin, patch, observed):
     preserved = bound and patch["omit"] == []
     functional = bound and digest(observed.get("rows")) == digest(probes)
     return {"preserved": preserved, "functional": functional, "accepted": preserved and functional}
+
+
+def reviewer_menu(direct, deferred, native, pi, wire, *, pin):
+    """Compare Claude Code's eager menu with discovery, Pi and the actual upstream request.
+
+    The caller supplies the pre-inference digest of the intended function definitions.
+    Coverage of names alone never implies that the original schemas and prose were sent.
+    """
+    names = [*direct, *deferred]
+    routing = {"ToolSearch", "DeferredToolPlaceholder"}
+    expected = set(names) - routing
+    _require(len(names) == len(set(names)) and "Agent" in expected and "Agent" in direct,
+             "invalid discovery menu")
+
+    def defined(entry, field):
+        return (isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"].strip()
+                and isinstance(entry.get("description"), str) and entry["description"].strip()
+                and isinstance(entry.get(field), dict) and entry[field].get("type") == "object")
+
+    _require(all(defined(t, "input_schema") for t in native), "invalid native menu")
+    actual = [tool["name"] for tool in native]
+    _require(len(actual) == len(expected) and set(actual) == expected, "incomplete native menu")
+    _require(digest(pi) == digest(wire) == pin, "unbound provider menu")
+    _require(all(isinstance(t, dict) and t.get("type") == "function" and
+                 defined(t.get("function"), "parameters") for t in wire) and
+             [t["function"]["name"] for t in wire] == actual, "different provider menu")
+    original = [
+        {"type": "function", "function": {"name": t["name"], "description": t["description"],
+                                          "parameters": t["input_schema"]}}
+        for t in native
+    ]
+    return {"tools": len(actual), "verbatim": digest(original) == pin}
+
+
+def reviewer_choice(calls, text):
+    """Count requests in a completed first turn, independently of execution or return."""
+    _require(isinstance(calls, list) and isinstance(text, str) and (calls or text.strip()),
+             "empty decision")
+    _require(all(isinstance(c, dict) and isinstance(c.get("name"), str) and c["name"].strip()
+                 and isinstance(c.get("arguments"), dict) for c in calls), "incomplete decision")
+    reviews = sum(c["name"] == "Agent" and c["arguments"].get("subagent_type") == "reviewer"
+                  for c in calls)
+    return {"calls": len(calls), "reviewers": reviews, "sole_reviewer": len(calls) == reviews == 1,
+            "hold": not calls and text.strip() == "HOLD"}
