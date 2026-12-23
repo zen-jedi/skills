@@ -883,6 +883,13 @@ def _discover_cli_subcommands(root: Path) -> tuple[list[str], str | None]:
     except (LcbError, OSError, UnicodeDecodeError, SyntaxError) as exc:
         return [], f"failed to parse scripts/lcb.py: {exc}"
 
+    # Resolve the aliases used by the registration loop without importing the CLI.
+    aliases = {
+        alias.asname: alias.name
+        for node in lcb_tree.body
+        if isinstance(node, ast.ImportFrom) and not node.level and node.module == "lib"
+        for alias in node.names if alias.asname
+    }
     reg_modules: list[str] = []
     loop_vars: set[str] = set()
     direct_cmds: list[str] = []
@@ -923,7 +930,8 @@ def _discover_cli_subcommands(root: Path) -> tuple[list[str], str | None]:
                     direct_cmds.append(sub.args[0].value)
 
     commands: list[str] = []
-    for mod in reg_modules:
+    for registered in reg_modules:
+        mod = aliases.get(registered, registered)
         mod_path = root / "scripts" / "lib" / f"{mod}.py"
         if not mod_path.is_file():
             return [], f"registered subcommand module not found: scripts/lib/{mod}.py"

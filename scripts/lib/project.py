@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import re
-import secrets
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -20,10 +19,8 @@ from .git_ops import (
     LcbError,
     crash_point,
     git_dirs,
-    json_emit,
     parse_argument_json,
     read_argument_file,
-    repo_root,
     require_files_ref_storage,
     run_git,
     trusted_ref,
@@ -461,86 +458,3 @@ def _check(root, sha, contract, seed, *, criteria=None, cases=None):
             result["first_failure"] = first["id"]
             return outcome("red", first["failure"]["reason"], EXIT_POLICY_FAIL)
         return outcome("green", "profile_checks_passed", 0)
-
-
-def _handle(args):
-    if getattr(args, "spec", None):
-        from . import project_cli
-        if args.operation == "init":
-            from . import project_spec
-            spec, _, approval = project_spec.read(args.spec, approved=True, repo=args.repo, verify_schema_pin=True)
-            # The generator is a checker too: verify every pin, its own included, before importing it or creating
-            # the target.
-            _, _, problems = project_cli.verify_pins(approval["authority_commit"], seed=True, profile=spec["profile"],
-                                     version=spec["version"])
-            if problems:
-                report, rc = project_cli.failure("infrastructure_error", problems[0])
-                raise LcbError("Unable to observe the baseline", rc, code=report["status"], details=report)
-            from . import project_seed
-            return project_seed.initialize(args, spec, approval)
-        if args.operation == "observe-changes":
-            return project_cli.observe_changes(args)
-        return project_cli.handle_check(args)
-    contract = _requirements(args.brief)
-    if args.operation == "init":
-        root = Path(args.repo).resolve()
-        with locked_target(root):
-            sha = _bootstrap(root, contract)
-        report, code = _check(root, sha, contract, "baseline")
-        report["initialized"] = True
-    else:
-        root = repo_root(args.repo)
-        ref = run_git(root, ["rev-parse", "--verify", "--end-of-options", args.ref + "^{commit}"])
-        if ref.returncode:
-            raise LcbError("Cannot resolve project commit", EXIT_CLI_ERROR, code="invalid_project_ref")
-        report, code = _check(root, ref.stdout.strip(), contract, args.seed or secrets.token_hex(6))
-    json_emit(report, pretty=args.pretty)
-    return code
-
-
-def register_subparsers(subparsers):
-    parser = subparsers.add_parser("project", help="Bootstrap and check a records CLI project")
-    # `deploy-qualify` is registered here so `scripts/lcb.py` keeps its canonical module loop
-    # (AST subcommand discovery reads that literal); the parser declaration lives in
-    # deploy_qualify.py's own register_subparsers, which takes the root subparsers action
-    # and names the subcommand literally.
-    from . import deploy_qualify
-
-    deploy_parser = subparsers.add_parser(
-        "deploy-qualify",
-        help="Read-only three-zone deployment qualification (F6); never provisions anything",
-        description="Report observable identities, permissions and the committed authority "
-                    "pins for the controller install, approval authority and workspace, with "
-                    "an honest verdict (qualified | unisolated | incomplete). Read-only; no "
-                    "account, ownership, mode or service changes; no secrets are read or "
-                    "emitted.",
-    )
-    deploy_qualify.register_subparsers(deploy_parser)
-    actions = parser.add_subparsers(dest="operation", required=True)
-    from . import alignment, project_spec
-
-    project_spec.register(actions)
-    alignment.register(actions)
-    init = actions.add_parser("init", help="Initialize an empty directory and capture its first behavioral check")
-    inputs = init.add_mutually_exclusive_group(required=True)
-    inputs.add_argument("--brief", type=Path)
-    inputs.add_argument("--spec", type=Path)
-    check = actions.add_parser("check", help="Run the trusted profile against a committed snapshot")
-    inputs = check.add_mutually_exclusive_group()
-    inputs.add_argument("--spec", type=Path)
-    inputs.add_argument("--brief", type=Path, help="Owner brief (defaults to the installed records CLI brief)")
-    check.add_argument("--ref", default="HEAD")
-    check.add_argument("--seed", help="Repeat a previous check's generated record IDs")
-    observe = actions.add_parser("observe-changes", help="Replay affected public examples from an approved spec")
-    observe.add_argument("--spec", type=Path, required=True)
-    observe.add_argument("--previous-spec", type=Path, help="Earlier spec for impact analysis only")
-    observe.add_argument("--base-ref", required=True)
-    observe.add_argument("--ref", default="HEAD")
-    from .release import register_accept
-
-    register_accept(actions)
-    from .build import register_build
-
-    register_build(actions)
-    for command in (init, check, observe):
-        command.set_defaults(func=_handle)

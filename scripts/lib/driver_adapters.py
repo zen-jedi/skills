@@ -421,7 +421,10 @@ class OpenCodeDriver:
 
     kind = "opencode-http"
 
-    def __init__(self, plan: dict):
+    def __init__(self, plan: dict, *, receive=None):
+        from . import opencode
+
+        self._receive = opencode.receive if receive is None else receive
         self.server = plan["opencode"]["server"]
         self.root: Path | None = None
         self.attempt: dict | None = None
@@ -430,19 +433,17 @@ class OpenCodeDriver:
         self.root, self.attempt = root, attempt
 
     def poll(self, deadline: float) -> tuple[str, dict]:
-        from .coordinator import _receive
-
         assert self.root is not None and self.attempt is not None
-        return _receive(self.server, self.root, self.attempt, deadline)
+        return self._receive(self.server, self.root, self.attempt, deadline)
 
     def cancel(self) -> None:
         """The session keeps its single turn; a later `run drive` observes it again instead of resubmitting."""
 
 
-def for_plan(plan: dict):
+def for_plan(plan: dict, *, receive=None):
     found = kind(plan)
     if found == "opencode-http":
-        return OpenCodeDriver(plan)
+        return OpenCodeDriver(plan, receive=receive)
     if found in SUBPROCESS_KINDS:
         return SubprocessDriver(plan)
     raise LcbError("The run plan has no driver.", EXIT_POLICY_FAIL, code="no_opencode_host")

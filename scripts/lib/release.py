@@ -20,6 +20,7 @@ from .git_ops import (
     repo_root,
     run_git,
 )
+from .project_cli import _resolve
 
 LIB = Path(__file__).resolve().parent
 FORMAT = "1.0"
@@ -51,13 +52,6 @@ def _digest(value):
 
 def _file_digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def _resolve(root, ref):
-    proc = run_git(root, ["rev-parse", "--verify", "--end-of-options", ref + "^{commit}"])
-    if proc.returncode:
-        raise LcbError("Cannot resolve release revision", EXIT_CLI_ERROR, code="invalid_release_ref")
-    return proc.stdout.strip()
 
 
 def _previous(path):

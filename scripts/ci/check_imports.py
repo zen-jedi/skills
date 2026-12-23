@@ -29,8 +29,7 @@ ALLOWED = {
 # Only inside function bodies. Hoisting one of these changes the import-time graph.
 DEFERRED = {
     "git_ops": {"sandbox"},  # profile_denied_paths reads policy through git_ops
-    "project_spec": {"project_cli"},  # look up version-specific observer pins
-    "driver_adapters": {"opencode", "triage", "coordinator"},  # worker, path filters and receive protocol
+    "driver_adapters": {"opencode", "triage"},  # worker and path filters
 }
 
 

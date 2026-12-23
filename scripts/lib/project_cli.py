@@ -8,33 +8,30 @@ from pathlib import Path
 
 from . import findings, project_spec, schema_check
 from .git_ops import EXIT_CLI_ERROR, LcbError, json_emit, repo_root, run_git
+from .project_spec import (
+    CLI_PROFILE,
+    DEFAULT_SPEC_VERSION,
+    SERVICE_PROFILES,
+)
+from .project_spec import (
+    KNOWN_PROFILES as KNOWN_PROFILES,
+)
+from .project_spec import (
+    pins_file as pins_file,
+)
 
 OBSERVER = project_spec.INSTALL / "profiles/cli-json-v1/observer.py"
 ALIGNMENT_SCHEMA = project_spec.INSTALL / "schemas/alignment_review.schema.json"
 LAUNCH = "import runpy,sys; sys.argv.pop(0); sys.path.insert(0, '/snapshot'); runpy.run_path(sys.argv[0], run_name='__main__')"
 _HEX64 = re.compile(r"[0-9a-f]{64}")
-CLI_PROFILE = "cli-json-v1"
-# Service profiles run a pinned in-namespace driver (`profiles/<id>/driver.py`) that their observer launches.
-SERVICE_PROFILES = ("http-sqlite-v1", "queue-worker-v1", "python-library-v1", "browser-static-v1")
-KNOWN_PROFILES = (CLI_PROFILE, *SERVICE_PROFILES)
 DRIVER = "/profile/driver.py"
 # The ONE shared engine contract rides NEXT TO the pinned driver inside the namespace: the driver
 # resolves it by looking beside its own `__file__`, so the in-namespace bind destination must be
 # the driver's own directory — never a separate tree the driver would never find.
 CONTRACT_MOUNT = "/profile/engine_contract.py"
-DEFAULT_SPEC_VERSION = "2.0"
 # browser-static-v1 additionally pins a loopback page server and runs a trusted pinned engine.
 BROWSER_PROFILE = "browser-static-v1"
 BROWSER_FILES = ("observer.py", "driver.py", "serve.py", "engine_contract.py")
-
-
-def pins_file(profile=CLI_PROFILE, version=DEFAULT_SPEC_VERSION):
-    # cli-json-v1 keeps its P9/P11.U0 file; every other profile has its own closed key set in its own file, so
-    # basenames such as observer.py never collide and adding a profile never changes the cli-json-v1 set.
-    # Spec version 2.1 is separately namespaced per (version, profile): its pin file holds only the 2.1 schema
-    # key, so one committed authority can serve 2.0 and 2.1 specs of the same profile at the same time.
-    name = "observer-pins.json" if profile == CLI_PROFILE else f"observer-pins.{profile}.json"
-    return name if version == DEFAULT_SPEC_VERSION else f"{name.removesuffix('.json')}.v{version}.json"
 
 
 def schema_path(version=DEFAULT_SPEC_VERSION):
@@ -291,9 +288,15 @@ def _sample_claims(root, sha, spec, approval, claims, *, seed=False, checker_has
         return {"status": "green" if green else "red", "checks": checks, "commit": sha}, 0 if green else 3
 
 
+def _resolve(root, ref):
+    proc = run_git(root, ["rev-parse", "--verify", "--end-of-options", ref + "^{commit}"])
+    if proc.returncode:
+        raise LcbError("Cannot resolve release revision", EXIT_CLI_ERROR, code="invalid_release_ref")
+    return proc.stdout.strip()
+
+
 def observe_changes(args):
     """Informational replay of approved public cases. Never issue a partial acceptance receipt."""
-    from .release import _resolve
 
     root = repo_root(args.repo)
     spec, request, approval = project_spec.read(args.spec, approved=True, repo=root, verify_schema_pin=True)
@@ -330,7 +333,6 @@ def observe_changes(args):
 
 
 def handle_check(args):
-    from .release import _resolve
 
     root = repo_root(args.repo)
     if getattr(args, "seed", None) is not None:

@@ -27,6 +27,12 @@ from .git_ops import (
 from .policy import read_policy_at
 from .sandbox import require_safe_git_config
 
+CLI_PROFILE = "cli-json-v1"
+# Service profiles run a pinned in-namespace driver (`profiles/<id>/driver.py`) that their observer launches.
+SERVICE_PROFILES = ("http-sqlite-v1", "queue-worker-v1", "python-library-v1", "browser-static-v1")
+KNOWN_PROFILES = (CLI_PROFILE, *SERVICE_PROFILES)
+
+DEFAULT_SPEC_VERSION = "2.0"
 INSTALL = Path(__file__).resolve().parents[2]
 # Bounded, strict spec-version dispatch: every known version names exactly one trusted schema file, and an
 # unknown version is refused before any schema is consulted (no fallback to another version's schema).
@@ -114,11 +120,18 @@ def _peek_version(data):
     return version if isinstance(version, str) else None
 
 
+def pins_file(profile=CLI_PROFILE, version=DEFAULT_SPEC_VERSION):
+    # cli-json-v1 keeps its P9/P11.U0 file; every other profile has its own closed key set in its own file, so
+    # basenames such as observer.py never collide and adding a profile never changes the cli-json-v1 set.
+    # Spec version 2.1 is separately namespaced per (version, profile): its pin file holds only the 2.1 schema
+    # key, so one committed authority can serve 2.0 and 2.1 specs of the same profile at the same time.
+    name = "observer-pins.json" if profile == CLI_PROFILE else f"observer-pins.{profile}.json"
+    return name if version == DEFAULT_SPEC_VERSION else f"{name.removesuffix('.json')}.v{version}.json"
+
+
 def _pin_profile(data):
     profile = data.get("profile") if isinstance(data, dict) else None
-    from . import project_cli
-
-    return profile if isinstance(profile, str) and profile in project_cli.KNOWN_PROFILES else project_cli.CLI_PROFILE
+    return profile if isinstance(profile, str) and profile in KNOWN_PROFILES else CLI_PROFILE
 
 
 def validate(data, *, schema=None):
@@ -283,13 +296,11 @@ def _authority_head():
 
 def _pinned_schema_sha(version, profile):
     """The authority's pinned digest of `version`'s schema file, read from `profile`'s own pin file."""
-    from . import project_cli
-
     try:
         _, revision = _authority_head()
     except LcbError:
         return None
-    obj = run_git(AUTHORITY, ["cat-file", "blob", f"{revision}:{project_cli.pins_file(profile, version)}"],
+    obj = run_git(AUTHORITY, ["cat-file", "blob", f"{revision}:{pins_file(profile, version)}"],
                   binary_output=True)
     if obj.returncode:
         return None
