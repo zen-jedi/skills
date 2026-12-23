@@ -11,7 +11,7 @@ from .policy import relative_target_may_hit
 from .shell_commands import (
     _PREFIX_CMDS,
     _glob_expand_words,
-    _unwrap_command,
+    unwrap_command,
 )
 from .shell_work import _RECHECK_FACTOR as _RECHECK_FACTOR
 from .shell_work import _RECHECK_SLACK as _RECHECK_SLACK
@@ -163,7 +163,7 @@ def time_output_denial(
             break
         name = Path(argv[0]).name
         if name in _PREFIX_CMDS and name != "time":
-            inner_argv, inner_script = _unwrap_command(argv)
+            inner_argv, inner_script = unwrap_command(argv)
             if inner_script is not None or inner_argv is None:
                 break  # a split string or a shell script: main's own paths check it
             argv = inner_argv

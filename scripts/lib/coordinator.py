@@ -139,7 +139,7 @@ def _driver_prompt(state, task, attempts):
 
 
 def _receive(server, root, attempt, deadline):
-    return opencode.receive(server, root, attempt, deadline, clock=time, checkpoint=crash_point)
+    return opencode.receive(server, root, attempt, deadline, clock=time, crash_point=crash_point)
 
 
 def _drive(args, root, lock_fd):

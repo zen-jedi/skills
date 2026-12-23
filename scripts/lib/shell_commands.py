@@ -87,7 +87,7 @@ def _parse_git_invocation(
     return c_dirs, global_opts, None, []
 
 
-def _extract_shell_write_targets(segment: shell.Command | str) -> tuple[list[tuple[str, bool]], bool]:
+def command_write_targets(segment: shell.Command) -> tuple[list[tuple[str, bool]], bool]:
     """Return (candidate_write_paths, has_mutating_command) for a single shell pipeline segment.
 
     Each write target is a `(path, content_write)` pair: `content_write` is True only when the operation
@@ -96,9 +96,6 @@ def _extract_shell_write_targets(segment: shell.Command | str) -> tuple[list[tup
     `rmdir`, `mv`, `git rm`/`git mv`, `ln`, `git checkout`/`restore`/`switch` path operands) never changes
     the inode a hard link shares, so those are tagged False and the caller's hard-link refusal skips them.
     """
-    if isinstance(segment, str):
-        results = [_extract_shell_write_targets(cmd) for cmd in shell.program(segment).commands]
-        return [pair for targets, _ in results for pair in targets], any(m for _, m in results)
     # Descriptor operands were already removed. An ampersand still in
     # a file name is literal, even for legacy path helpers that exempt "&N".
     targets: list[tuple[str, bool]] = [
@@ -273,6 +270,7 @@ _XARGS_WRITERS = _REMOVAL_CMDS | {"find", "ln", "cp", "rsync", "tar", "touch"}
 _XARGS_VALUE_OPTS = frozenset({"-I", "-n", "-P", "-d", "-E", "-L", "-s", "-a"})
 _COPY_DEST_LONG_PREFIX = re.compile(r"--target-director(?:y)?(?:=.*)?$")
 _MAX_GLOB_EXPANSION = 4096
+BRACE_LIMIT = 64
 _BRACE_RE = re.compile(r"\{([^{}]*,[^{}]*)\}")
 
 
@@ -298,7 +296,7 @@ def _has_unsupported_constructs(seg: str | shell.Program) -> bool:
 def _glob_expand_words(operand: str, seg_cwd: Path, *, write_work: _Budget | None = None) -> list[str] | None:
     """Brace- and glob-expand one operand the way the removal/state checks do; None when the expansion
     exceeds `_MAX_GLOB_EXPANSION` words, so the caller refuses instead of checking a partial view."""
-    expanded = _brace_expand(operand)
+    expanded = expand_braces(operand, BRACE_LIMIT)
     for word in list(expanded):
         if any(ch in word for ch in "*?["):
             if write_work is not None:
@@ -365,7 +363,7 @@ def _write_candidates(target: str, cwd: Path, work: _Budget | None, *, entry_onl
     return list(candidates)
 
 
-def _brace_expand(word: str, limit: int = 64) -> list[str]:
+def expand_braces(word: str, limit: int) -> list[str]:
     """Shell brace expansion of `{a,b}` lists (nested too; quoting ignored, so it may over-expand).
     Ranges use the additional _word_projection after the literal check. Past `limit` words
     the rest of a list are returned unexpanded."""
@@ -908,10 +906,11 @@ def _flock_invocation(tokens: list[str]) -> _FileWrapper:
     return _FileWrapper(lock, argv=rest)
 
 
+SCHEDULING_WRAPPERS = frozenset({"taskset", "chrt"})
 _FILE_WRAPPERS = {"flock": _flock_invocation, "strace": _strace_invocation}
 
 
-def _unwrap_command(tokens: list[str], *, enrolled: bool = True) -> tuple[list[str] | None, str | None]:
+def unwrap_command(tokens: list[str]) -> tuple[list[str] | None, str | None]:
     """(inner argv, inner script) of a wrapper: `env/nice/timeout/sudo/... cmd`, `bash -c '<script>'`,
     `eval <words>`. (None, None) when `tokens` is not a wrapper."""
     if not tokens:
@@ -931,13 +930,9 @@ def _unwrap_command(tokens: list[str], *, enrolled: bool = True) -> tuple[list[s
                 break  # a script file: its contents are not visible
         return None, None
     if name in _FILE_WRAPPERS:
-        if not enrolled:
-            return None, None
         invocation = _FILE_WRAPPERS[name](tokens)
         return invocation.argv, invocation.script
-    if name in ("taskset", "chrt"):
-        if not enrolled:
-            return None, None
+    if name in SCHEDULING_WRAPPERS:
         options = _read_wrapper_options(tokens)
         if options is None:
             raise shell.ShellSyntaxError(f"unrecognized {name} options")

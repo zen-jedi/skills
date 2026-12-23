@@ -51,17 +51,14 @@ from .shell_commands import (
     _SHELLS,
     _XARGS_VALUE_OPTS,
     _XARGS_WRITERS,
-    _brace_expand,
     _command_is_read_only,
     _copy_destination_dir,
     _env_split_argv,
-    _extract_shell_write_targets,
     _glob_expand_words,
     _parse_git_invocation,
     _read_wrapper_options,
     _strip_env_prefix,
     _unknown_operand,
-    _unwrap_command,
     _write_candidates,
     _xargs_command,
     _xargs_command_word_index,
@@ -103,6 +100,30 @@ _NEXT_STOP = (
     "`lcb.py triage --approval <tag>`, or `lcb.py scope release --approval <tag>`."
 )
 _NEXT_NO_BYPASS = "run the git command without the bypass and fix what the git hooks report."
+
+
+def _extract_shell_write_targets(segment: shell.Command | str) -> tuple[list[tuple[str, bool]], bool]:
+    """Collect the write targets of a parsed command or of all commands in shell source."""
+    if isinstance(segment, str):
+        results = [shell_commands.command_write_targets(cmd) for cmd in shell.program(segment).commands]
+        return [pair for targets, _ in results for pair in targets], any(m for _, m in results)
+    return shell_commands.command_write_targets(segment)
+
+
+def _unwrap_command(tokens: list[str], *, enrolled: bool = True) -> tuple[list[str] | None, str | None]:
+    """Read file and scheduling wrappers only for an enrolled command."""
+    if tokens and not enrolled:
+        name = Path(tokens[0]).name
+        if name in _FILE_WRAPPERS or name in shell_commands.SCHEDULING_WRAPPERS:
+            return None, None
+    return shell_commands.unwrap_command(tokens)
+
+
+def _brace_expand(word: str, limit: int = shell_commands.BRACE_LIMIT) -> list[str]:
+    """Keep literal words intact and bound the expansion of brace lists."""
+    if "{" not in word:
+        return [word]
+    return shell_commands.expand_braces(word, limit)
 
 
 def _record_hint(scope: dict[str, Any] | None) -> str:

@@ -11,7 +11,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import schema_check
-from .git_ops import EXIT_POLICY_FAIL, LcbError, crash_point
+from .git_ops import EXIT_POLICY_FAIL, LcbError
+from .git_ops import crash_point as _default_crash_point
 
 MODEL = {"id": "glm-5.3", "providerID": "vllm"}
 WORKER = "opencode/vllm/glm-5.3"
@@ -172,7 +173,7 @@ class OpenCode:
         return status, data
 
 
-def receive(server, root, attempt, deadline, *, clock=time, checkpoint=crash_point):
+def receive(server, root, attempt, deadline, *, clock=time, crash_point=_default_crash_point):
     """Observe one session, submitting its immutable prompt at most once."""
     host = OpenCode(server, deadline)
     last_error = "wait_timeout"
@@ -187,9 +188,9 @@ def receive(server, root, attempt, deadline, *, clock=time, checkpoint=crash_poi
             if observed == "unsent" and not submitted:
                 host.submit(attempt)
                 submitted = True
-                checkpoint("opencode-after-submit")
+                crash_point("opencode-after-submit")
             if observed == "answered":
-                checkpoint("opencode-before-record-reply")
+                crash_point("opencode-before-record-reply")
                 try:
                     response = json.loads(data["text"])
                 except ValueError:

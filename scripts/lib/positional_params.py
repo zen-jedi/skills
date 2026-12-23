@@ -22,11 +22,11 @@ from .shell_commands import (
     _XARGS_WRITERS,
     _command_is_read_only,
     _env_split_argv,
-    _extract_shell_write_targets,
     _glob_expand_words,
     _read_wrapper_options,
-    _unwrap_command,
     _xargs_command_word_index,
+    command_write_targets,
+    unwrap_command,
 )
 from .shell_work import (
     WriteCheck,
@@ -75,7 +75,7 @@ def _words_are_write_targets(script: str) -> bool:
             return True
         if _command_is_read_only(command):
             continue
-        targets, _ = _extract_shell_write_targets(command)
+        targets, _ = command_write_targets(command)
         if not targets or any(any(ch in t for ch in "$`~") for t, _ in targets):
             return True
     return False
@@ -143,7 +143,7 @@ def mksh_tty_command(args: list[str]) -> tuple[str | None, list[str] | None]:
 
 def _trailing_words(tokens: list[str]) -> tuple[str | None, list[str] | None]:
     """(script, trailing words) of the `-c` invocation `tokens` runs, using main's own wrapper
-    reader `_unwrap_command` at every level (busybox stripped as main does). (None, None) when
+    reader `unwrap_command` at every level (busybox stripped as main does). (None, None) when
     `tokens` runs no shell with a `-c` script. The trailing words start at `$0` (the first word
     after the script)."""
 
@@ -170,7 +170,7 @@ def _trailing_words(tokens: list[str]) -> tuple[str | None, list[str] | None]:
             if name == "mksh" and script is None:
                 return mksh_tty_command(argv[1:])
             return script, words
-        inner_argv, inner_script = _unwrap_command(argv)
+        inner_argv, inner_script = unwrap_command(argv)
         if inner_script is not None:
             # A wrapper's split string (`env -S`) or `eval` words: read them as a command line.
             return None, None  # evaluated code is checked in its own source
@@ -387,7 +387,7 @@ def _xargs_wrapper_denial(tokens: list[str], index: int, work: _Budget) -> str |
                 start += 1
             argv = argv[start:]
         else:
-            inner_argv, _ = _unwrap_command(argv)
+            inner_argv, _ = unwrap_command(argv)
             argv = inner_argv or []
         depth += 1
     if splits:

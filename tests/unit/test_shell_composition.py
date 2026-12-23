@@ -21,7 +21,10 @@ for helper in sys.argv[2:]:
     __import__("lib." + helper)
 assert "lib.shell_guard" not in sys.modules
 from lib import shell_commands, shell_guard, shell_work
-assert shell_guard._unwrap_command is shell_commands._unwrap_command
+tokens = ["taskset", "1", "echo", "a b"]
+assert shell_guard._unwrap_command(tokens) == shell_commands.unwrap_command(tokens) == (tokens[2:], None)
+assert shell_guard._unwrap_command(tokens, enrolled=False) == (None, None)
+assert shell_guard._unwrap_command(["env", "echo"], enrolled=False) == (["echo"], None)
 assert shell_guard._Budget is shell_work._Budget
 """
     subprocess.run([sys.executable, "-I", "-B", "-c", script, str(SCRIPTS_DIR), first, second],
