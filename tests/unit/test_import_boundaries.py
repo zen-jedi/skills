@@ -63,3 +63,27 @@ def test_type_hints_do_not_create_runtime_cycles_but_else_counts(tmp_path):
              "b": "from . import a", "c": ""}
     assert check(tmp_path, files, 0)["eager_edges"] == 2
     assert set(check(tmp_path, {"c": "import lib.a"}, 1)["cycle"]) == {"a", "c"}
+
+
+@pytest.mark.parametrize("module", ["ground_links", "ts_lexer"])
+def test_typescript_helpers_cannot_import_the_parser_even_lazily(tmp_path, module):
+    files = {"ground": "", module: "def parse():\n    from .ground import _TsLexer\n"}
+    report = check(tmp_path, files, 1)
+    assert report["violations"] == [{"module": module, "dependency": "ground", "scope": "local"}]
+
+
+def test_barrel_scan_does_not_load_the_ground_parser():
+    program = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from lib import ground_links
+source = '''const node = <div>export * from "./ignored"</div>;
+export * from "./index";'''
+assert ground_links._ts_star_specs("file.tsx", source) == [(2, "./index")]
+assert "lib.ground" not in sys.modules
+from lib import ground, ts_lexer
+assert ground._TsLexer is ts_lexer._TsLexer
+assert ground.TsToken is ts_lexer.TsToken
+"""
+    subprocess.run([sys.executable, "-I", "-B", "-c", program, str(REPO_ROOT / "scripts")],
+                   check=True, timeout=30)

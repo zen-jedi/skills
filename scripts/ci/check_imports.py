@@ -10,8 +10,9 @@ from pathlib import Path
 
 # Restrict foundational components, not every coordinator. A new edge merits review.
 ALLOWED = {
-    **dict.fromkeys(("git_ops", "ground_links", "host_hooks", "pack_validate", "c_source",
+    **dict.fromkeys(("git_ops", "ts_lexer", "host_hooks", "pack_validate", "c_source",
                      "schema_check", "shell_tokens"), frozenset()),
+    "ground_links": {"ts_lexer"},
     "polyglot_graph": {"c_source"},
     "assumptions": {"git_ops"},
     "conformance": {"git_ops", "schema_check"},
@@ -28,7 +29,6 @@ ALLOWED = {
 # Only inside function bodies. Hoisting one of these changes the import-time graph.
 DEFERRED = {
     "git_ops": {"sandbox"},  # profile_denied_paths reads policy through git_ops
-    "ground_links": {"ground"},  # share the TypeScript lexer
     "project_spec": {"project_cli"},  # look up version-specific observer pins
     "driver_adapters": {"opencode", "triage", "coordinator"},  # worker, path filters and receive protocol
 }
