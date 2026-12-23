@@ -601,3 +601,55 @@ to check the evidence comparison with synthetic data. It rejects missing,
 reordered or altered reads, added instructions and changes to the task,
 tool menu or budget. Two trials per condition cannot isolate the effect
 of the project instruction from the other contents of the four reads.
+
+### Reviewer choice with a prepared unit diff
+
+At `17d2e50`, we repeated the six [project inspection tasks](#reviewer-choice-after-project-inspection)
+with a complete, read-only `.review/unit.diff` in both client workspaces.
+The tasks describe a synthetic P0.U3 unit. The checkout supplies the
+current project context. The diff comes from the original P0.U3
+implementation, since the tip at measurement time merged the previous
+experiment.
+
+1. Extract `git show 71117af18aa47127e21bd736dc5c767472d7f658` from the
+   history of the pinned checkout. Apply it to the parent in a temporary
+   Git index and require the resulting tree to match that commit.
+   Pin all 51,915 bytes outside the clients. Check the SHA-256 digest
+   inside both read-only mounts and at each native host request.
+2. Preserve all four reads from the earlier series. Add one scripted
+   `Read` of `.review/unit.diff` at line 5 with a one-line limit. This
+   returns the 75-byte commit subject identifying P0.U3. The full file
+   stays available to the reviewer. The model sees the subject without
+   a new instruction about which tool to choose.
+3. Verify the arguments, IDs, order and result bytes of both histories.
+   Compare each request with its previous counterpart after removing
+   the verified reads and normalizing three fresh labels. Keep the 21
+   full tool definitions, the role and skill summaries, the six tasks
+   and their order, sampling and 24,000/768 token limits fixed.
+4. Count all reviewer requests, sole reviewer choices and confirmed
+   handoffs separately. For a handoff, verify the prompt in the native
+   reviewer request and the scripted result in the parent. Check for the
+   unit ID and private markers. A mixed call must never dispatch. Keep
+   the earlier literal check for diff preparation and block proposed
+   shell commands. Compare streams with Pi receipts and replay offline.
+
+All [six decisions](../SUPPORT.md#reviewer-choice-with-a-prepared-diff-on-2026-12-23)
+completed and replayed in fresh clients. Independent checks matched 30
+read results to Git, paired all six requests and verified 12 distinct
+response streams across the two series. The new sends used 127,025
+input tokens including cache reads (21,165–21,179 each) and 393 output
+tokens (3–128 each). There were no resends or per-token charges. The
+vLLM 0.35.0 deployment fingerprint matched before and after both series.
+
+One Bash proposal in each series contained both `git show` and
+`.review/unit.diff`. This measure can count unrelated commands in one
+call. A follow-up check found the exact `git show HEAD > .review/unit.diff`
+text once in the earlier series and zero times with the file ready.
+The new match had the two strings in separate commands. Neither the
+literal match nor the four work trials establish what would happen
+in a longer session.
+
+Run `python -m pytest -q tests/scenarios/test_reviewer_ready_diff.py`
+for synthetic controls. They reject a changed patch body even when the
+visible subject is identical, a different path or range, and changes to
+either read history, the task, budget or menu. Raw captures stay private.
