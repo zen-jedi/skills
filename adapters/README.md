@@ -6,6 +6,7 @@
 
 ## Subdirectories & Boundaries
 
+- `pi` — [HOLD control](pi/hold.mjs) for trusted Pi projects. An explicit wait stops model input and blocks tools until a separate resume. See [usage and limits](../SUPPORT.md#pausing-pi). This source extension is independent of the pack targets.
 - `opencode`: [`./opencode/README.md`](./opencode/README.md) — **Live-probed on OpenCode `2.5.1`** via the 2.x setup plugin (`server.mjs`, loaded through the adapter directory's `exports["./server"]`): PreToolUse blocking, stop-guard blocking with session-prompt continuation, and trusted `--project-root` from `input.location.project.canonical` all verified live against the real host with a local provider (single run, no release claim; [docs/F3-INTEGRATION.md](../docs/F3-INTEGRATION.md)). The legacy `1.19.3` load path (`index.mjs`: `config`, `"shell.env"`, `"tool.execute.before"`, `session.idle`) is preserved and shares `guard-core.mjs`; the headless `scripts/lib/opencode.py` driver remains the verified OpenCode route. `pack --target opencode` still needs `--allow-unverified`.
 - `git-hooks`: [`./git-hooks/README.md`](./git-hooks/README.md) — POSIX `sh` `pre-commit` and `pre-push` scripts delegating commit and push gates to `scripts/lcb.py guard`.
 - `zcode`: [`./zcode/README.md`](./zcode/README.md) — **Unverified** thin ZCode plugin manifest (`./zcode/.zcode-plugin/plugin.json`) and `type: "process"` `PreToolUse`/`Stop` hooks (`./zcode/hooks/hooks.json`).

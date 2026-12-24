@@ -440,6 +440,34 @@ A request alone does not establish a handoff. The sample is small and
 the extra turn includes both a command and its result. Support status
 is unchanged.
 
+### Pausing Pi
+
+In a trusted checkout, Pi discovers the [project extension](.pi/extensions/lcb-hold.js).
+To run with only this extension, start Pi from the repository root with
+`pi --no-extensions -e ./adapters/pi/hold.mjs`. This does not change global
+settings or select a provider.
+
+- Send `HOLD`, `Wait for the author`, `Жди` or `Подожди` as a separate
+  message. The host acknowledges locally. The [adapter](adapters/pi/hold.mjs)
+  accepts a small set of English and Russian directives, including the
+  full wait control used in the reviewer experiment. Use `HOLD` for
+  unambiguous control. Work instructions such as “wait for tests and
+  deploy” remain ordinary prompts.
+- While paused, new prompts are consumed, proposed tools and user shell
+  commands are blocked, and an active run gets an abort request. A saved
+  session restores the pause when reopened with the extension loaded.
+- Once idle with no pending input, send `RESUME` or `продолжай` on its
+  own. Wait for `RESUMED`, then submit the task again. A tool result or
+  extension message cannot release the pause.
+
+The extension was exercised in isolated Pi 1.10.0 and 1.11.0 processes
+with an offline provider. It covers Pi input, agent tool calls and Pi's
+user shell hook. It cannot undo actions already started, control other
+processes or intercept arbitrary extension commands that run before
+input hooks. New sessions have their own state. Standalone Pi AI callers
+must explicitly use [the request guard](docs/F3-INTEGRATION.md#hold-and-scripted-history).
+There is no change to release qualification.
+
 ### Pi context checks on 2026-12-21
 
 At `6f949e9`, Pi 1.10.0 ran four fresh CLI processes in separate
