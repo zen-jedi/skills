@@ -1,6 +1,8 @@
 # When a characterization pin does not bite
 
-**Evidence** — Read the current `prove-test` output or its matching `.lcb/prove_receipt.json`. Check `tree_hash`, `base_sha`, `tests` and `cmd`. A stale receipt cannot decide this wave.
+**Evidence** — Read the current `prove-test` output or its matching `<worktree>/.lcb/prove_receipt.json`. Check `tree_hash`, `base_sha`, `tests` and `cmd`. A stale receipt cannot decide this wave.
+
+**Selector** — Keep the file path in `--test`. After `--`, select just the test for this pin, for example `python -m pytest tests/test_cost.py::test_total` or `python -m unittest tests.test_cost.CostTest.test_total`. Include the parameter ID when cases protect different behaviors. A sibling can fail on the mutant while this pin stays green. Inspect the failure and repeat for each pin. Run the full locked suite separately for verification. Unsupported runners are `NOT_RUN`.
 
 **Diagnosis** — Stop at the first matching row. Inspect the candidate before the base, regardless of display order. If both runs executed zero tests, the reason is `candidate_no_tests`. A failing base cannot rescue a broken candidate.
 

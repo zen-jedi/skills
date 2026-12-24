@@ -15,6 +15,11 @@
     "ok": {
       "type": "boolean"
     },
+    "review_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
+      "description": "Commit checked before and after a successful review snapshot check."
+    },
     "citations": {
       "type": "array",
       "items": {

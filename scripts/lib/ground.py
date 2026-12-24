@@ -2315,12 +2315,46 @@ def _run_tsc_projects(root: Path, tsc_bin: str, projects: list[Path]) -> tuple[b
 # ---------------------------------------------------------------------------
 
 
+def _require_review_snapshot(root: Path, sha: str, evidence: set[str] | None = None) -> None:
+    """Read HEAD and the worktree status together without refreshing the user's index."""
+    if not re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", sha):
+        raise LcbError("Pass the full reviewed commit ID to --review-sha.", EXIT_CLI_ERROR, code="invalid_review_sha")
+    # Git status alone omits ignored files and can hide assume-unchanged or sparse entries.
+    # For positive citations and scanned tests require ordinary cached files (uppercase H).
+    if evidence:
+        entries = run_git(root, ["ls-files", "-v", "-z"], check=True).stdout.split("\0")
+        tracked = {entry[2:] for entry in entries if entry.startswith("H ")}
+        # Git tracks directory contents, never the directory itself.
+        evidence = {
+            path for path in evidence - tracked
+            if not ((root / path).is_dir() and any(name.startswith(path + "/") for name in tracked))
+        }
+    status = run_git(
+        root,
+        [
+            "--no-optional-locks", "status", "--porcelain=v2", "--branch",
+            "--untracked-files=normal", "--ignore-submodules=none",
+        ],
+        check=True,
+    ).stdout.splitlines()
+    if evidence or f"# branch.oid {sha.lower()}" not in status or any(not line.startswith("# ") for line in status):
+        raise LcbError(
+            "Review requires a clean checkout at the requested commit and tracked evidence files.",
+            EXIT_POLICY_FAIL,
+            code="review_snapshot_mismatch",
+            details={"expected_sha": sha.lower()},
+        )
+
+
 def handle_ground(args: argparse.Namespace) -> int:
     """Execute `lcb.py ground` and emit `ground_result.schema.json` payload."""
     from .git_ops import json_emit
 
     root = repo_root(getattr(args, "repo", "."))
     pretty = bool(getattr(args, "pretty", False))
+    review_sha = getattr(args, "review_sha", None)
+    if review_sha is not None:
+        _require_review_snapshot(root, review_sha)
     citation_inputs: list[str] = list(getattr(args, "citations", []) or [])
     diff_arg: str | None = getattr(args, "diff", None)
     doc_globs: list[str] | None = getattr(args, "docs", None)
@@ -2435,6 +2469,12 @@ def handle_ground(args: argparse.Namespace) -> int:
         from .assumptions import scan_assumptions
 
         payload["assumption_footprint"] = scan_assumptions(root, assumptions_arg or None)
+    if review_sha is not None:
+        evidence = {item["path"] for item in citations_out if item["exists"]}
+        if assumptions_arg is not None:
+            evidence.update(payload["assumption_footprint"]["scanned_files"])
+        _require_review_snapshot(root, review_sha, evidence)
+        payload["review_sha"] = review_sha.lower()
     json_emit(payload, pretty=pretty)
     return EXIT_OK if ok else EXIT_POLICY_FAIL
 
@@ -2475,5 +2515,9 @@ def register_subparsers(subparsers: Any) -> None:
         default=None,
         metavar="PATH",
         help="Static pure-AST scan of Python test files (or given paths) for mock, monkeypatch, skip, and xfail assumptions",
+    )
+    parser.add_argument(
+        "--review-sha",
+        help="Require a clean checkout at this full commit ID before and after grounding review evidence.",
     )
     parser.set_defaults(func=handle_ground)

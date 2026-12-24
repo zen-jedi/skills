@@ -36,7 +36,7 @@ can narrow a problem while leaving the final decision open.
 
 | Evidence | What was checked | What remains unverified |
 |---|---|---|
-| `ground` | A path, line, symbol or link resolves in the inspected scope. `--assumptions` identifies selected mocks, skips and patches. | The interpretation of a citation and behavior hidden by uninspected assumptions. |
+| `ground` | A path, line, symbol or link resolves in the inspected scope. Optional `--review-sha <full-commit-id>` checks Git cleanliness and HEAD before and after the scan. `--assumptions` identifies selected mocks, skips and patches. | The interpretation of a citation and behavior hidden by uninspected assumptions. |
 | `verify` and `guard` | The recorded command met its configured checks. The guard checks the current scope and applicable receipt bindings. | Whether the chosen tests cover the requirement. Wrapped commands can lack an empty-oracle check. |
 | `prove-test` | A fresh `PROVEN` receipt binds a passing candidate and an in-scope assertion failure on the base to the named tests. | Untested behavior, other snapshots and general correctness. |
 | `review` | A replay establishes only its reproduced findings on the pinned snapshot. | Gaps, unreplayed suggestions and undiscovered defects. Keep `unverified_extra` out of the verdict. |
