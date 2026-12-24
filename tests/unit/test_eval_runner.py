@@ -989,6 +989,34 @@ def test_every_prefix_of_help_is_a_help_request_in_lcb_parsers() -> None:
 
 
 @pytest.mark.parametrize(
+    ("cmd", "expected"),
+    [
+        ("'$LCB_BIN' triage", []),
+        (r"\$LCB_BIN triage", []),
+        (r'python3 "\$LCB_BIN" triage', []),
+        ("env python3 '${LCB_BIN}' triage", []),
+        ('"$"LCB_BIN triage', []),
+        ("L='$LCB_BIN'; python3 $L triage", []),
+        ('LCB_BIN=other.py; "$LCB_BIN" triage', []),
+        ('$LCB_BIN triage', ["triage"]),
+        ('env python3 "${LCB_BIN}" triage', ["triage"]),
+        ('L="$LCB_BIN"; python3 "$L" triage', ["triage"]),
+        ('LCB_BIN="dir with space/lcb.py"; python3 "$LCB_BIN" triage', ["triage"]),
+        ("""sh -c '"$LCB_BIN" triage'""", ["triage"]),
+    ],
+)
+def test_lcb_bin_expands_only_in_shell_variable_positions(cmd: str, expected: list[str]) -> None:
+    assert run_eval.lcb_subcommands(cmd) == expected
+
+
+def test_transcript_distinguishes_literal_lcb_bin_from_an_attempt(tmp_path: Path) -> None:
+    attempted = 'python3 "$LCB_BIN" triage'
+    stream = _run_command_stream("python3 '$LCB_BIN' triage", attempted, r"\$LCB_BIN triage", attempted)
+    parsed = run_eval.parse_agy_run_artifacts(stream, "", tmp_path)
+    assert parsed["lcb_calls"] == [attempted]
+
+
+@pytest.mark.parametrize(
     "cmd",
     [
         # Known over-counts, accepted for an offline eval counter: docs/FOLLOWUPS.md, "2026-12-10 P11.U5 review
@@ -997,8 +1025,6 @@ def test_every_prefix_of_help_is_a_help_request_in_lcb_parsers() -> None:
         "(L=scripts/lcb.py); python3 $L triage",  # assigned in a subshell
         "L=scripts/lcb.py | true; python3 $L triage",  # assigned in a pipeline stage
         "false && L=scripts/lcb.py; python3 $L triage",  # assigned in a skipped branch
-        "'$LCB_BIN' triage",  # single-quoted: a file literally named `$LCB_BIN`
-        "\\$LCB_BIN triage",  # escaped: the same
         # docs/FOLLOWUPS.md, "2026-12-11 P11.U5 hotfix (compound commands)": the body of a function that is never
         # called counts, as the subshell form `f() ( ... )` already did.
         "f() { python3 scripts/lcb.py triage; }",
