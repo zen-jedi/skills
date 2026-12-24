@@ -22,6 +22,11 @@ Clean-room benchmark, ablation, discovery confusion matrix, canary isolation, an
 
 ## 2. Final Skill Inventory & Reproducible Packaging Hashes
 
+The four skills, file counts and hashes below belong to the original benchmark
+in section 1. For the later seven-skill bundles and their nine reference files,
+see the [dated inventory checks](../SUPPORT.md#seven-skill-inventory-on-2026-12-19).
+A new build has its own manifest. Keep the original hashes when replaying these runs.
+
 | Skill | Description Chars | Body Words | Body Bytes | Canonical `SKILL.md` SHA-256 |
 |---|---:|---:|---:|---|
 | [`lcb-triage-gate`](../skills/lcb-triage-gate/SKILL.md) | `387` | `274` | `2,140` | `788c67c2ee4a52e50928db905c546e5f00d3e9c639ae225f46b71c53dd65f5d9` |

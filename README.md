@@ -12,8 +12,8 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
 
 ## Subdirectories & System Boundaries
 
-- `scripts`: [`./scripts/README.md`](./scripts/README.md) — Top-level CLI dispatcher ([`scripts/lcb.py`](scripts/lcb.py), `[scripts/lcb.py:main]`) and Python 3 stdlib core ([`./scripts/lib/README.md`](./scripts/lib/README.md): `git_ops.py`, `triage.py`, `guard.py`, `ground.py`, `worktree.py`, `pack.py`).
-- `adapters`: [`./adapters/README.md`](./adapters/README.md) — Thin single-source host wrappers, hook configs, and manifests (`opencode`, `git-hooks`, `zcode`, `gemini`, `claude`, `antigravity`, `github-actions`) delegating to `scripts/lcb.py` without skill forks.
+- `scripts`: [`./scripts/README.md`](./scripts/README.md) — Top-level CLI dispatcher ([`scripts/lcb.py`](scripts/lcb.py), `[scripts/lcb.py:main]`) and [Python 3 standard-library modules](./scripts/lib/README.md) for Git operations, triage, guard decisions, grounding, worktrees and packaging.
+- `adapters`: [`./adapters/README.md`](./adapters/README.md) — Host integrations for `antigravity`, `claude`, `codex`, `gemini`, `opencode` and `zcode`, plus `git-hooks` and `github-actions`. The [Pi extension](SUPPORT.md#pausing-pi) handles pause and resume separately.
 - `skills/lcb-spec-plan`: [`./skills/lcb-spec-plan/SKILL.md`](./skills/lcb-spec-plan/SKILL.md) — Pre-code TBD interview, door marking, and wave slicing.
 - `skills/lcb-triage-gate`: [`./skills/lcb-triage-gate/SKILL.md`](./skills/lcb-triage-gate/SKILL.md) — Blast-radius triage & hard stop-criteria gate before reads/edits.
 - `skills/lcb-greenfield-build`: [`./skills/lcb-greenfield-build/SKILL.md`](./skills/lcb-greenfield-build/SKILL.md) — Spec-driven `0 -> 1 -> N` build in `<=10`-file waves.
@@ -26,7 +26,7 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
 
 - **Stdlib-only & zero-fork discipline:** `[scripts/lib/pack.py:_validate_scripts_stdlib_only]` restricts `scripts/**/*.py` to Python stdlib plus internal `lib`/`scripts` imports; `[scripts/lib/pack.py:_validate_adapters_single_source]` forbids `SKILL.md` forks or copied 12-word skill prose anywhere under `adapters/`. `adapters/opencode` adds zero npm dependencies and exposes only `[adapters/opencode/index.mjs:lcbOpenCodePlugin]`.
 - **Containment, scope locks & hard `<=10` cap:** Target paths must resolve inside the repository root via `[scripts/lib/git_ops.py:realpath_in_repo]`; `[scripts/lib/triage.py:_handle_triage]` routes hard stop-criteria (`missing_oracle`, `mixed_tidy_and_fix`, `public_api_or_migration_seam`, `pre_pmf`) to `stop_for_human` (exit `4`); `[scripts/lib/guard.py:_evaluate_guard]` and `[scripts/lib/guard.py:_check_proposed_write]` cap non-test edits at `<= 10` per wave, protect locked baseline tests and `.lcb/` state, and verify hash-bound receipts (`[scripts/lib/guard.py:_check_verify_receipt]`).
-- **Fail-closed hooks with narrow external memory exception:** Git hooks (`pre-commit`, `pre-push`) and host `PreToolUse`/`Stop` hooks (`hook-pretool`, `hook-claude-*`, `hook-zcode-*`, `hook-opencode-*`) allow when `.lcb/scope.json` is absent, fail closed when active on bypass attempts or missing verification, and allow external harness memory writes only for structured file edit/patch tools via `[scripts/lib/guard.py:_is_allowed_external_write]` (never in `[scripts/lib/shell_guard.py:_check_run_command]`).
+- **Fail-closed hooks with narrow external memory exception:** Git hooks (`pre-commit`, `pre-push`) and host tool and stop hooks (`hook-pretool`, `hook-stop`, `hook-claude-*`, `hook-codex-*`, `hook-gemini-*`, `hook-opencode-*`, `hook-zcode-*`) allow when `.lcb/scope.json` is absent, fail closed when active on bypass attempts or missing verification, and allow external harness memory writes only for structured file edit/patch tools via `[scripts/lib/guard.py:_is_allowed_external_write]` (never in `[scripts/lib/shell_guard.py:_check_run_command]`).
 - **Deterministic verification & packaging:** `[scripts/lib/worktree.py:handle_worktree_remove]` requires clean merged state (`land-check` `ok=True`) and never uses `--force`; `[scripts/lib/pack.py:handle_pack]` enforces strict validation, refuses target overwrites, gates unverified targets behind `--allow-unverified`, and checks output skill SHA-256 parity.
 
 ### What each result establishes
@@ -51,7 +51,7 @@ a routing score or a cached analysis never replaces fresh acceptance.
 ## Global Side Effects
 
 - **Repository state & git object store:** `triage` (unless `--dry-run`), `scope lock-tests`, and `verify` create/update `.lcb/scope.json` and `.lcb/verify_receipt.json`; `[scripts/lib/git_ops.py:compute_tree_hash]` creates temporary index directories (`lcb-idx-`) and writes blob/tree objects to the git object store without modifying the real index; `worktree create`/`remove` create and delete branches (`lcb/<slug>`) and linked worktree directories (deleting `.lcb/` before removal).
-- **Subprocesses & host hooks:** CLI subcommands spawn `git`, user verification commands (`shell=False`), and optional `tsc --noEmit`; POSIX Git hooks `exec` `lcb.py guard`; the OpenCode plugin mutates in-memory OpenCode config/env (`LCB_ROOT`, `LCB_BIN`) and triggers `python3 scripts/lcb.py` checks or `session.prompt`.
+- **Subprocesses & host hooks:** CLI subcommands spawn `git`, user verification commands (`shell=False`), and optional `tsc --noEmit`; POSIX Git hooks `exec` `lcb.py guard`; [OpenCode](adapters/opencode/README.md) uses `index.mjs` on 1.x and the `./server` export (`server.mjs`) on 2.x. Only the 1.x route supplies `LCB_ROOT` and `LCB_BIN` through `shell.env`.
 - **Bundle artifacts & stdio:** `[scripts/lib/pack.py:handle_pack]` writes bundle directories or reproducible `zip`/`tar.gz` archives with `pack_manifest.json`; all CLI commands emit JSON to stdout (`[scripts/lib/git_ops.py:json_emit]`) and diagnostics to stderr (`[scripts/lib/git_ops.py:diag]`).
 
 Generated JSON follows the [scope][output:.lcb/scope.json], [receipt][output:.lcb/verify_receipt.json] and [bundle][output:.lcb/goldfish_bundle.json] schemas.
@@ -61,6 +61,8 @@ Generated JSON follows the [scope][output:.lcb/scope.json], [receipt][output:.lc
 [output:.lcb/goldfish_bundle.json]: schemas/goldfish_bundle.schema.json
 
 ## Skills (`skills/`)
+
+The [seven skills](skills/) ship with nine `references/*.md` files. Read the linked references as needed. See the [inventory check](SUPPORT.md#seven-skill-inventory-on-2026-12-19) for the tested hosts.
 
 All `7` canonical skills (`<= 450` words strict; byte budgets and SHA-256 digests are owned by `validate` and `pack_manifest.json`; the exact YAML frontmatter subset a `SKILL.md` may use is in [`docs/frontmatter-yaml-subset.md`](docs/frontmatter-yaml-subset.md)):
 
