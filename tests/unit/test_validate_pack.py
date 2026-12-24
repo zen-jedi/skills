@@ -953,3 +953,16 @@ def test_pack_real_repo_zcode_passes_zcode_plugin_validator(run_lcb, tmp_path: P
         check=False,
     )
     assert val_res.returncode == 0, f"stdout:\n{val_res.stdout}\nstderr:\n{val_res.stderr}"
+
+
+@pytest.mark.parametrize(("invalid", "code"), [("[]", "invalid_plugin_manifest"), ("{", "validation_failed")])
+def test_all_rejects_an_unusable_codex_manifest_before_writing(run_lcb, tmp_path, invalid, code):
+    repo = _make_valid_plugin_repo(tmp_path / "src")
+    _write_skill(repo, "lcb-sample")
+    manifest = repo / "adapters/codex/.codex-plugin/plugin.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(invalid)
+    output = tmp_path / "bundle"
+    result = run_lcb("--repo", str(repo), "pack", "--target", "all", "--output", str(output), "--allow-unverified")
+    assert result.returncode == EXIT_POLICY_FAIL and not output.exists(), result.stdout
+    assert json.loads(result.stdout)["code"] == code

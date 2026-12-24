@@ -174,3 +174,26 @@ def test_render_quotes_paths_with_spaces_and_double_quotes(tmp_path: Path) -> No
         assert str(root) in command and shlex.quote(str(root / "scripts" / "lcb.py")) in command, command
         # The rendered command is exactly one shell string that survives round-tripping.
         assert shlex.split(command)[1] == str(root / "scripts" / "lcb.py"), command
+
+
+def test_all_bundle_preserves_each_hosts_hooks(tmp_path: Path) -> None:
+    root = LCB_ENTRYPOINT.parent.parent
+    bundle = tmp_path / "all"
+    rc, out = _run("pack", "--target", "all", "--output", str(bundle), "--allow-unverified", repo=root)
+    assert rc == 0 and out["unverified"] is True, out
+    # Use the shipped adapters together. Without a real Codex manifest the collision
+    # between Gemini's conventional path and Codex's rendered template is invisible.
+    shared = "hooks/hooks.json"
+    assert (bundle / shared).read_bytes() == (root / "adapters/gemini" / shared).read_bytes()
+    for host in ("claude", "zcode", "codex"):
+        manifest = json.loads((bundle / f".{host}-plugin/plugin.json").read_bytes())
+        assert manifest["hooks"] == f"./adapters/{host}/{shared}"
+        payload = (bundle / manifest["hooks"]).read_bytes()
+        if host == "codex":
+            single = _bundle(tmp_path)
+            assert (single / f".{host}-plugin/plugin.json").read_bytes() == (
+                root / f"adapters/{host}/.{host}-plugin/plugin.json"
+            ).read_bytes()
+            assert payload == (single / shared).read_bytes()
+        else:
+            assert payload == (root / "adapters" / host / shared).read_bytes()
