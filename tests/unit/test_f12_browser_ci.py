@@ -170,7 +170,7 @@ def test_the_public_test_constructs_real_argv_with_no_repr_or_interpolation_into
     assert "setpriv" in body and "--clear-groups" in body and "--reuid=" in body and "--regid=" in body, \
         "drop to the original numeric nonroot UID/GID before any Python/test/Chrome runs"
     assert '"/usr/bin/env", "-i"' in body, "a closed env -i environment with no credentials"
-    assert "mkdtemp" in body and "HOME={" in body, "the runner gets its own disposable temp home"
+    assert "HOME={" in body, "the runner gets its own disposable temp home"
     assert '"PATH=/usr/bin:/bin"' in body, "a closed environment with no credentials"
     assert '"LC_ALL=C.UTF-8"' in body, "the locale is fixed, not inherited"
     assert "_subject_python()" in body, \
@@ -205,7 +205,8 @@ def _captured_public_argv(monkeypatch, tmp_path: Path, root: bool = False) -> li
     monkeypatch.setattr(gh, "ORIG_UID", 1000, raising=False)
     monkeypatch.setattr(gh, "ORIG_GID", 1000, raising=False)
     gh.run_public_test(tmp_path)
-    assert calls, "run_public_test must execute exactly one command"
+    assert len(calls) == 1, "run_public_test must execute exactly one command"
+    assert calls[0][1]["cwd"] == str(tmp_path)
     return calls[0][0]
 
 
@@ -324,16 +325,102 @@ def test_the_public_test_argv_carries_paths_with_spaces_verbatim(monkeypatch, tm
     """A seeded project under a path with spaces (and a temp HOME with spaces) never reaches a
     shell: the path travels as the subprocess cwd / a HOME assignment value, both real argv."""
     spaced = tmp_path / "seeded project with spaces"
-    (spaced / "home dir with spaces").mkdir(parents=True)
+    spaced.mkdir()
+    parent = tmp_path / "home dir with spaces"
+    parent.mkdir()
     gh = _gh()
-    monkeypatch.setattr(gh.tempfile, "mkdtemp", lambda prefix="": str(spaced / "home dir with spaces"))
+    monkeypatch.setattr(gh.tempfile, "tempdir", str(parent))
     argv = _captured_public_argv(monkeypatch, spaced)
     assert argv[5] == gh_script() and '"$@"' in argv[5], "the constant script execs the positional argv"
-    home = next(item for item in argv if item.startswith("HOME="))
-    assert home == "HOME=" + str(spaced / "home dir with spaces"), \
-        "a HOME path with spaces travels as one real argv assignment, never through a shell"
-    cwd = next(item for item in argv if " " in str(item))
-    assert cwd in argv, "the seeded path with spaces is passed as the real subprocess cwd"
+    home = Path(next(item for item in argv if item.startswith("HOME=")).removeprefix("HOME="))
+    assert home.parent == parent
+    assert parent.is_dir() and not home.exists()
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "timeout"])
+def test_public_runner_discards_only_its_own_home(monkeypatch, tmp_path: Path, outcome: str) -> None:
+    gh = _gh()
+    monkeypatch.setattr(gh.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(gh, "ORIG_UID", 1000)
+    monkeypatch.setattr(gh, "ORIG_GID", 1000)
+    monkeypatch.setattr(gh, "_already_isolated_netns", lambda: True)
+    seeded = tmp_path / "project"
+    seeded.mkdir()
+
+    def run(argv, **kw):
+        home = Path(next(arg for arg in argv if arg.startswith("HOME=")).removeprefix("HOME="))
+        assert home.parent == tmp_path and home != seeded and not list(home.iterdir())
+        (home / "generated").touch()
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])
+        if outcome == "failure":
+            return subprocess.CompletedProcess(argv, 1, "malformed", "")
+        counts = {"tests": 1, "skipped": 0, "failures": 0, "errors": 0, "ok": 1}
+        return subprocess.CompletedProcess(argv, 0, "F12COUNTS " + json.dumps(counts), "")
+
+    monkeypatch.setattr(gh, "run", run)
+    if outcome == "timeout":
+        with pytest.raises(subprocess.TimeoutExpired):
+            gh.run_public_test(seeded)
+    else:
+        assert gh._verdict(*gh.run_public_test(seeded)) is (outcome == "success")
+    assert list(tmp_path.iterdir()) == [seeded] and seeded.is_dir()
+
+
+@pytest.mark.parametrize("outcome", ["typed", "malformed", "timeout"])
+def test_qualification_restores_the_pin_and_removes_its_workspace(monkeypatch, tmp_path: Path, outcome: str) -> None:
+    """Exercise the real control flow without changing any host configuration or starting Chrome."""
+    gh = _gh()
+    chrome = tmp_path / "chrome"
+    chrome.write_text("fixture")
+    pin = tmp_path / "browser-engine.json"
+    original = json.dumps({"path": str(chrome), "sha256": gh._sha(chrome)}) + "\n"
+    pin.write_text(original)
+    monkeypatch.setattr(gh.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(gh, "ENGINE_CONFIG", str(pin))
+    monkeypatch.setattr(gh, "engine", lambda: chrome)
+    monkeypatch.setattr(gh, "_engine_trusted", lambda path: path == chrome)
+    monkeypatch.setattr(gh, "_preconfigured_pin", lambda: True)
+    monkeypatch.setattr(gh, "write_pin", lambda *args: None)
+    monkeypatch.setattr(gh, "write_pin_text", pin.write_text)
+    monkeypatch.setattr(gh, "provision_authority", lambda install, work: (work, work / "key"))
+    monkeypatch.setattr(gh, "sign", lambda *args: None)
+    diagnostic_pins = []
+    observed = []
+
+    def diagnose(install):
+        diagnostic_pins.append(json.loads(pin.read_text()))
+        return {"stage": "fixture"}
+
+    monkeypatch.setattr(gh, "engine_stage", diagnose)
+
+    def run(argv, **kw):
+        if "check" in argv:
+            if pin.read_text() == original:
+                expected = json.loads(Path(argv[argv.index("--spec") + 1]).read_text())
+                matches = expected == gh.spec(gh.GROUND_TRUTH)
+                status = "green" if matches else "red"
+                return subprocess.CompletedProcess(argv, int(not matches), json.dumps({"status": status}), "")
+            observed.append(json.loads(pin.read_text()))
+            if outcome == "timeout":
+                raise subprocess.TimeoutExpired(argv, 1)
+            receipt = '{"status":"infrastructure_error","reason":"engine_unavailable"}'
+            return subprocess.CompletedProcess(argv, 1, receipt if outcome == "typed" else "bad", "")
+        if "spec-check" in argv:
+            assert outcome == "typed" and pin.read_text() == original
+            return subprocess.CompletedProcess(argv, 1, "", "")  # Stop after the control.
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(gh, "run", run)
+    if outcome == "timeout":
+        with pytest.raises(subprocess.TimeoutExpired):
+            gh.main()
+    else:
+        assert gh.main() == 1
+    assert observed == [{"path": str(chrome), "sha256": "0" * 64}]
+    assert diagnostic_pins == (observed if outcome == "malformed" else [])
+    assert pin.read_text() == original
+    assert set(tmp_path.iterdir()) == {chrome, pin}
 
 
 def test_the_receipt_parser_rejects_trailing_data_after_one_document() -> None:

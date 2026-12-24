@@ -870,15 +870,16 @@ def test_pack_stages_every_browser_profile_runtime_asset_from_the_canonical_list
     import tarfile
     import tempfile
 
-    out = Path(tempfile.mkdtemp(prefix="lcb-browser-pack-")) / "bundle.tar.gz"
-    res = subprocess.run(
-        [sys.executable, str(ROOT / "scripts/lcb.py"), "--repo", str(ROOT),
-         "pack", "--target", "bare", "--format", "tar.gz", "--output", str(out)],
-        capture_output=True, text=True, check=True)
-    assert json.loads(res.stdout)["ok"] is True, res.stdout
-    with tarfile.open(out, "r:gz") as tf:
-        names = {m.name for m in tf.getmembers() if m.name.startswith(f"profiles/{BROWSER_PROFILE}/")}
-        packed = tf.extractfile(f"profiles/{BROWSER_PROFILE}/engine_contract.py").read()
+    with tempfile.TemporaryDirectory(prefix="lcb-browser-pack-") as work:
+        out = Path(work) / "bundle.tar.gz"
+        res = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/lcb.py"), "--repo", str(ROOT),
+             "pack", "--target", "bare", "--format", "tar.gz", "--output", str(out)],
+            capture_output=True, text=True, check=True)
+        assert json.loads(res.stdout)["ok"] is True, res.stdout
+        with tarfile.open(out, "r:gz") as tf:
+            names = {m.name for m in tf.getmembers() if m.name.startswith(f"profiles/{BROWSER_PROFILE}/")}
+            packed = tf.extractfile(f"profiles/{BROWSER_PROFILE}/engine_contract.py").read()
     assert names == {f"profiles/{BROWSER_PROFILE}/{name}" for name in project_cli.BROWSER_FILES}
     assert hashlib.sha256(packed).hexdigest() == hashlib.sha256(BROWSER_CONTRACT.read_bytes()).hexdigest()
 

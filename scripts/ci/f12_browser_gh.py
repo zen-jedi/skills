@@ -284,8 +284,12 @@ def _preconfigured_pin() -> bool:
 
 
 def main() -> int:
+    with tempfile.TemporaryDirectory(prefix="f12-qual-") as work:
+        return _qualify(Path(work))
+
+
+def _qualify(work: Path) -> int:
     env = sanitize()
-    work = Path(tempfile.mkdtemp(prefix="f12-qual-"))
     chrome = engine()
     engine_metadata: dict[str, str] = {}
     if not _engine_trusted(chrome):
@@ -377,18 +381,19 @@ def main() -> int:
         return 1
 
     # 4. Wrong-pin control: tamper the digest; the comparator must be typed unavailable.
-    backup = work / "browser-engine.json"
-    backup.write_text(Path(ENGINE_CONFIG).read_text())
-    write_pin_text(json.dumps({"path": str(chrome), "sha256": "0" * 64}))
-    rc, payload = check_spec(GROUND_TRUTH)
-    note("wrong-pin", rc=rc, status=payload.get("status") if payload else None,
-         reason=payload.get("reason") if payload else None)
-    if (payload is None or payload.get("reason") != "engine_unavailable"
-            or payload.get("status") != "infrastructure_error"):
-        note("wrong-pin-not-typed-unavailable", payload=payload)
-        note("engine-diagnostic", **engine_stage(install), child_render="not-reached")
-        return 1
-    write_pin_text(backup.read_text())
+    original_pin = Path(ENGINE_CONFIG).read_text()
+    try:
+        write_pin_text(json.dumps({"path": str(chrome), "sha256": "0" * 64}))
+        rc, payload = check_spec(GROUND_TRUTH)
+        note("wrong-pin", rc=rc, status=payload.get("status") if payload else None,
+             reason=payload.get("reason") if payload else None)
+        if (payload is None or payload.get("reason") != "engine_unavailable"
+                or payload.get("status") != "infrastructure_error"):
+            note("wrong-pin-not-typed-unavailable", payload=payload)
+            note("engine-diagnostic", **engine_stage(install), child_render="not-reached")
+            return 1
+    finally:
+        write_pin_text(original_pin)
 
     # 5. Public project route: spec-check, an approved `project init` publishing the red baseline on the
     #    authored benign fixture, a green `project check` after the fixture entrypoint replaces the stub,
@@ -587,7 +592,6 @@ def run_public_test(seeded: Path) -> tuple[subprocess.CompletedProcess, dict]:
     """
     if not (isinstance(ORIG_UID, int) and isinstance(ORIG_GID, int) and ORIG_UID > 0 and ORIG_GID > 0):
         raise SystemExit("public-test runner unavailable: the qualification must run as a nonroot user")
-    home = Path(tempfile.mkdtemp(prefix="f12-public-home-"))
     # The runner program is a single argv ELEMENT handed to the subject interpreter — never text
     # interpolated or repr'd into a shell string (there is no shell between setpriv and Python).
     # It runs the real unittest discovery and reports the runner's own structured counts on one
@@ -602,31 +606,32 @@ def run_public_test(seeded: Path) -> tuple[subprocess.CompletedProcess, dict]:
         " 'ok': int(result.wasSuccessful())}))\n"
         "sys.exit(0 if result.wasSuccessful() and result.testsRun > 0 else 1)\n"
     )
-    payload = ["/usr/bin/env", "-i",
-               f"HOME={home}", "PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8",
-               _subject_python(), "-B", "-c", program]
-    # The outer command is a real argv list too: the constant NETNS_SCRIPT is the only shell text,
-    # and everything after `sh` is positional. When the whole qualification already runs inside
-    # an isolated network namespace whose only interface is the up loopback (the hosted bookworm
-    # guest), `sudo unshare --net` is unavailable (no wildcard sudoers) and the same subject
-    # argv runs directly under the already-isolated namespace with no added privilege.
-    subject = ["/usr/bin/setpriv", f"--reuid={ORIG_UID}", f"--regid={ORIG_GID}", "--clear-groups",
-               *payload]
-    unshare = ["/usr/bin/unshare", "--net", "/bin/sh", "-ec", NETNS_SCRIPT, "sh", *subject]
-    if _already_isolated_netns():
-        # The hosted bookworm guest runs the WHOLE qualification inside a network namespace whose
-        # only interface is the already-up loopback (created by the root setup, which then dropped
-        # to this unprivileged user) and already as the unprivileged user: a second
-        # `sudo unshare --net` or `setpriv` is both unavailable (the deployment has no wildcard
-        # sudoers; the unprivileged user cannot clear groups) and unnecessary, so the SAME
-        # unprivileged payload runs directly — no privilege is added, needed or attempted.
-        argv = payload
-    elif os.geteuid() == 0:
-        argv = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8", "HOME=/tmp", *unshare]
-    else:
-        argv = ["sudo", *unshare]
-    proc = run(argv, cwd=str(seeded), env={}, timeout=1200)
-    return proc, _counts(proc)
+    with tempfile.TemporaryDirectory(prefix="f12-public-home-") as home:
+        payload = ["/usr/bin/env", "-i",
+                   f"HOME={home}", "PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8",
+                   _subject_python(), "-B", "-c", program]
+        # The outer command is a real argv list too: the constant NETNS_SCRIPT is the only shell text,
+        # and everything after `sh` is positional. When the whole qualification already runs inside
+        # an isolated network namespace whose only interface is the up loopback (the hosted bookworm
+        # guest), `sudo unshare --net` is unavailable (no wildcard sudoers) and the same subject
+        # argv runs directly under the already-isolated namespace with no added privilege.
+        subject = ["/usr/bin/setpriv", f"--reuid={ORIG_UID}", f"--regid={ORIG_GID}", "--clear-groups",
+                   *payload]
+        unshare = ["/usr/bin/unshare", "--net", "/bin/sh", "-ec", NETNS_SCRIPT, "sh", *subject]
+        if _already_isolated_netns():
+            # The hosted bookworm guest runs the WHOLE qualification inside a network namespace whose
+            # only interface is the already-up loopback (created by the root setup, which then dropped
+            # to this unprivileged user) and already as the unprivileged user: a second
+            # `sudo unshare --net` or `setpriv` is both unavailable (the deployment has no wildcard
+            # sudoers; the unprivileged user cannot clear groups) and unnecessary, so the SAME
+            # unprivileged payload runs directly — no privilege is added, needed or attempted.
+            argv = payload
+        elif os.geteuid() == 0:
+            argv = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8", "HOME=/tmp", *unshare]
+        else:
+            argv = ["sudo", *unshare]
+        proc = run(argv, cwd=str(seeded), env={}, timeout=1200)
+        return proc, _counts(proc)
 
 
 def _counts(proc: subprocess.CompletedProcess) -> dict:
