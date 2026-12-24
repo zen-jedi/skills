@@ -13,15 +13,15 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
 
 ## Procedure
 
-1. **Triage first.** For planning alone, outline triage without inspection. Reuse valid triage only for unchanged targets in the active wave. Otherwise run:
-   `python3 <lcb_root>/scripts/lcb.py --repo . triage --targets <paths>`
-   Defer questions, slow tests and typechecks until `triage` writes `<worktree>/.lcb/scope.json`.
+1. **Triage first.** Planning only? Outline without inspection. Reuse valid active-wave scope only for identical targets and verification. Otherwise run without probes:
+   `python3 <lcb_root>/scripts/lcb.py --repo . triage --targets <paths> --verification-cmd "<command>"`
+   Record supplied verification without running it. Omit `--verification-cmd` if unspecified. Stop on conflicts. Never release scope to retry. For scope-only success report returned JSON and stop.
 2. **Enforce Hard Stop-Criteria:**
    - `IF triage exits 4 (stop_for_human)`: **NEVER** edit files or bypass API/migration stops with `--allow-public-api`. Inspect only targeted contracts, version/SDK parity and policy. Report the 4-part verdict and `approval_request.message` for human signing. Stop.
    - Exit 4 or protected write denied? Stop even in Direct. [Check local and CI approvals](references/stops.md).
    - `IF non_hotspot OR (<3 coupled states AND linear dataflow)`: set `Lane: Direct`.
    - `IF git_revert_safe == NO OR oracle_missing`: set `Lane: Stop-for-Human`.
-   - `IF 2-3 coupled non-test files in 1 package` (no hard stop): set `Lane: Plan` (`plan_required: true`, `wave_id: null`; `triage`'s `lane` field wins when rules overlap). Before editing, reply with files, order and oracle. `plan_required` is advisory, not enforced by `guard.py`.
+   - `IF 2-3 coupled non-test files in 1 package` (no stop): `Lane: Plan` (`plan_required: true`, `wave_id: null`; returned `lane` wins overlaps). Before editing, reply with files, order and oracle. `plan_required` is advisory, not enforced by `guard.py`.
    - `IF coupled_nontest_files > 3 OR packages >= 2`: set `Lane: Wave` (`<=10` non-test files per wave).
 3. **Emit Structured 4-Part Triage Verdict:**
    - **1. Stop-Criteria & Seam Check:** Cite exact importer/fan-in counts, `door_kind`, persisted format/schema version and cross-language SDK parity, and caller-policy gates.
@@ -31,6 +31,6 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
 
 ## Rationalization Red Flags
 
-- `"Ask clarifying questions before running triage"` -> Run `lcb.py triage` first.
-- `"Run the full test suite to inspect impact"` -> Never run slow suites pre-triage.
-- `"Pass --allow-public-api to unblock exit 4"` -> Forbidden; only a human-signed `--approval <tag>` lifts it.
+- `"Ask clarifying questions before running triage"` -> Triage first.
+- Defer slow suites and typechecks until scoped.
+- `"Pass --allow-public-api to unblock exit 4"` -> Only human-signed `--approval <tag>` lifts it.

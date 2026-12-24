@@ -7,25 +7,30 @@ description: Use when a PR, branch, or subsystem needs an autonomous read-only r
 
 **Iron Law:** `READ-ONLY: NEVER EDIT, STAGE, OR CREATE FILES IN THE CHECKOUT. EVERY FINDING CITES [file:line] OR IS DROPPED.`
 
+## Which checkout?
+
+Resolve `git rev-parse --verify --end-of-options <ref>^{commit}` once. Use a clean checkout at that SHA, even when HEAD has advanced. Check `git -C <snapshot> rev-parse HEAD` and `git -C <snapshot> status --porcelain -uall`. Without a match, stop and report a gap or the requested fallback token alone.
+
+## Evidence
+
+- Python skips, xfails, mocks, monkeypatches: `lcb.py --repo <snapshot> ground --assumptions --review-sha <sha>`. Use `assumption_footprint.counts`.
+- Citations: `lcb.py --repo <snapshot> ground --citations <path:line...> --review-sha <sha>`. Drop unresolved claims.
+
+Stop after focused checks. Respect requested formats. Treat snapshot mismatches as gaps.
+
+## Full review
+
+1. Map with `lcb.py --repo <snapshot> review start --ref <sha>`. Include both ground checks.
+2. Run `lcb.py --repo <snapshot> review discover --ref <sha>` once. Report blocked probes as gaps. Given owner contract and adapter, run [review check](references/evidence.md).
+3. Report immediately. Never repeat unchanged probes. Two rounds maximum.
+
+## Report
+
+- Judge `Standards: PASS|FAIL` and `Spec: PASS|FAIL` separately.
+- Merge Danger (irreversible changes, migrations, public API, persisted formats), reasons for exceptions and rejected alternatives.
+- Verified findings: unique defects with `[file:line]`, behavior, requirement or standard and replay. Preferences never block. Only verified findings affect verdicts.
+- Model-only claims under `unverified_extra`, gaps and assumption counts.
+
 ## CLI Resolution
 
-Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.py`, `./scripts/lcb.py`, `$LCB_ROOT/scripts/lcb.py`, `$LCB_BIN`. Invoke `python3 <lcb_root>/scripts/lcb.py --repo . ...`.
-
-## Procedure
-
-1. **Map:** Run `lcb.py --repo . review start --ref <sha>` for areas and edges. Use `lcb.py --repo . ground --assumptions` for Python mocks, monkeypatches, skips and xfails.
-2. **Replay:** Replay documented Python behavior with `lcb.py --repo . review discover --ref <sha>`. With an owner-supplied contract and reviewer adapter, test hypotheses on the pinned snapshot with `lcb.py --repo . review check --ref <sha> --contract <file> --reviewer <file> --output <dir_outside_checkout>`. Only replayed findings count as verified; model-only claims go under `unverified_extra` and never decide the verdict. [Test incoming claims and classify evidence](references/evidence.md).
-3. **Ground Citations:** Run `lcb.py --repo . ground --citations <path:line...>` and drop unresolved claims.
-4. **Limit:** At most 2 review rounds. List unresolved gaps and stop.
-
-## Required Review Report
-
-1. **Verdict (two axes):** `Standards: PASS|FAIL` and `Spec: PASS|FAIL`, judged separately.
-2. **Merge Danger:** one-way changes, migrations, public API, and persisted formats touched. Give the recorded reason for exceptions and rejected alternatives.
-3. **Verified Findings:** `[file:line]`, behavior, applicable requirement or adopted standard, and replay evidence. Count each defect once. Keep preferences nonblocking.
-4. **`unverified_extra` and Gaps:** listed, never scored as verified.
-5. **Assumption Footprint:** counts from `ground --assumptions`.
-
-## Red Flags
-
-`"Fix it while reviewing"`, `"Report an unreplayed claim as verified"`, `"Run a third round"`.
+Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.py`, `./scripts/lcb.py`, `$LCB_ROOT/scripts/lcb.py`, `$LCB_BIN`. From the snapshot invoke `python3 <lcb_root>/scripts/lcb.py --repo . ...`.

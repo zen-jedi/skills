@@ -25,7 +25,7 @@ Record `Sensor_Rejection_Proof`: the sensor/test **FAILS** before the fix and **
 
 ## 2. Diff-Scoped Doc Drift
 
-Run `lcb.py --repo . ground --diff HEAD~1..HEAD --check-links`. [Diagnose drift](references/drift.md). Edit **ONLY** diff-scoped docs (including mandatory localized/i18n sibling docs when present in that package). **NEVER** edit nested architecture docs or packages outside the diff.
+Cover the entire task with `lcb.py --repo . ground --diff <base>..<tip> --check-links`. For uncommitted work use `--diff <base>`. [Diagnose drift](references/drift.md). Edit **ONLY** scoped docs and required translations. **NEVER** edit nested architecture docs or unrelated packages.
 
 ## 3. `AGENTS.md` 3-Slot Index Contract (`<=100` Lines / `<=950` Words)
 

@@ -1,5 +1,7 @@
 # When the drift check flags a document
 
+**Range** — Use the commit before the first in-scope change as `<base>` and the reviewed commit as `<tip>`. For a branch review, use its merge base with the target branch. Use `HEAD~1..HEAD` only for a single-commit task. To include pending edits, compare the working tree to the same base. If the base is unknown, report the missing range before claiming a clean check.
+
 **Evidence** — Inspect `links` and `diff_drift.stale_mentions` for the exact range in step 2. Identify the document, line, target and changed symbol. A link that resolves can still describe a removed export.
 
 **Diagnosis** — On `missing_file`, check for a rename or deletion in the range. For a stale symbol, compare the exported name and its caller before rewriting the mention. For a broken anchor, check the destination heading. Keep unrelated documents out of the patch and report unresolved out-of-scope drift separately. Check required localized siblings in the affected package.
