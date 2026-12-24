@@ -116,22 +116,55 @@ _UV_RUN_VALUE_OPTIONS = frozenset(
         "--cache-dir", "--python-platform",
     }
 )
-# Lists the top-level subcommands `scripts/lcb.py` registers, from its own argparse parser.
-_LIST_LCB_SUBCOMMANDS = (
-    "import argparse, sys\n"
-    "sys.path.insert(0, sys.argv[1])\n"
-    "import lcb\n"
-    "for action in lcb.build_parser()._actions:\n"
-    "    if isinstance(action, argparse._SubParsersAction):\n"
-    "        print('\\n'.join(action.choices))\n"
-)
+# Inspect the evaluated CLI once, in its own interpreter. Only the grammar crosses
+# the process boundary. Replaying recorded text never calls a handler or a type converter.
+_LIST_LCB_SUBCOMMANDS = """
+import argparse, json, sys
+sys.path.insert(0, sys.argv[1])
+import lcb
+
+def describe(parser):
+    children = {}
+    options = []
+    remainder = False
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            children = {name: describe(sub) for name, sub in action.choices.items()}
+        elif action.option_strings:
+            options.append((action.option_strings, action.nargs, isinstance(action, argparse._HelpAction)))
+        elif action.nargs == argparse.REMAINDER:
+            remainder = True
+    if children or remainder:
+        return dict(children=children, options=options, abbreviate=parser.allow_abbrev)
+    return None  # Ordinary leaf. Only a help request can disqualify its arguments.
+
+print(json.dumps(describe(lcb.build_parser())))
+"""
 
 # A shell word as (text, mode) parts: "u" unquoted, "d" inside double quotes, "s" literal (single-quoted or escaped).
 _Word = list[tuple[str, str]]
 
 
+class _CommandPrefix(argparse.ArgumentParser):
+    """Parse just the options before a subcommand or a forwarded command."""
+
+    def __init__(self, spec: dict[str, Any]) -> None:
+        super().__init__(add_help=False, allow_abbrev=spec["abbreviate"])
+        self.children = {name: _CommandPrefix(child) if child else None for name, child in spec["children"].items()}
+        for flags, nargs, help_request in spec["options"]:
+            if nargs == 0:
+                self.add_argument(*flags, dest="help_requested" if help_request else "ignored", action="store_true")
+            else:
+                self.add_argument(*flags, dest="ignored", nargs=nargs)
+        self.add_argument("tail", nargs=argparse.REMAINDER)
+
+    def error(self, message: str) -> None:
+        # A malformed command in a transcript must never terminate the evaluator.
+        raise ValueError(message)
+
+
 @functools.cache
-def _subcommands_of(scripts_dir: str) -> frozenset[str]:
+def _command_tree(scripts_dir: str) -> _CommandPrefix:
     proc = subprocess.run(
         [sys.executable, "-I", "-B", "-c", _LIST_LCB_SUBCOMMANDS, scripts_dir],
         capture_output=True,
@@ -139,15 +172,23 @@ def _subcommands_of(scripts_dir: str) -> frozenset[str]:
         timeout=120,
         check=False,
     )
-    names = frozenset(proc.stdout.split())
-    if proc.returncode != 0 or not names:
-        raise RuntimeError(f"cannot list the subcommands of {scripts_dir}/lcb.py: {proc.stderr.strip()[-500:]}")
-    return names
+    if proc.returncode == 0:
+        try:
+            spec = json.loads(proc.stdout)
+            if spec and spec["children"]:
+                return _CommandPrefix(spec)
+        except (ValueError, KeyError, TypeError, argparse.ArgumentError) as exc:
+            raise RuntimeError(f"cannot list the subcommands of {scripts_dir}/lcb.py") from exc
+    raise RuntimeError(f"cannot list the subcommands of {scripts_dir}/lcb.py: {proc.stderr.strip()[-500:]}")
+
+
+def _lcb_parser(lcb_repo: Path | None) -> _CommandPrefix:
+    return _command_tree(str((Path(lcb_repo) if lcb_repo else _DEFAULT_LCB_REPO).resolve() / "scripts"))
 
 
 def lcb_known_subcommands(lcb_repo: Path | None = None) -> frozenset[str]:
     """Top-level subcommands `<lcb_repo>/scripts/lcb.py` registers (default: this repository), read once per repo."""
-    return _subcommands_of(str((Path(lcb_repo) if lcb_repo else _DEFAULT_LCB_REPO).resolve() / "scripts"))
+    return frozenset(_lcb_parser(lcb_repo).children)
 
 
 def _shell_tokens(line: str) -> list[tuple[str, Any]]:
@@ -533,17 +574,28 @@ def _shell_command_string(argv: list[str]) -> str | None:
 
 
 def _lcb_subcommand(args: list[str], lcb_repo: Path | None) -> str | None:
-    """`[--repo R] [--pretty] <subcommand> ...` -> subcommand when lcb.py registers it; None for a `--help`/`-h`
-    request (also an abbreviated `--h`/`--he`/`--hel`), no subcommand, or a word lcb.py would refuse with a usage
-    error (`help`, `lock-tests`, `frobnicate`)."""
-    i = 0
-    while i < len(args) and (args[i] in ("--repo", "--pretty") or args[i].startswith("--repo=")):
-        i += 2 if args[i] == "--repo" else 1
-    if i >= len(args) or args[i].startswith("-") or args[i] not in lcb_known_subcommands(lcb_repo):
+    """Count a registered command path, without requiring all of a leaf's arguments."""
+    if not args or args[0] in _HELP_TOKENS:
         return None
-    tail = args[i + 1 :]
-    own = tail[: tail.index("--")] if "--" in tail else tail
-    return None if any(arg in _HELP_TOKENS for arg in own) else args[i]
+    node = _lcb_parser(lcb_repo)
+    command = None
+    while node is not None:
+        try:
+            parsed = node.parse_args(args)
+        except ValueError:
+            return None
+        if getattr(parsed, "help_requested", False):
+            return None
+        if not node.children:
+            # Everything in the REMAINDER belongs to the child, including its --help.
+            return command
+        if not parsed.tail or parsed.tail[0] not in node.children:
+            return None
+        name, *args = parsed.tail
+        command = command or name
+        node = node.children[name]
+    own = args[: args.index("--")] if "--" in args else args
+    return None if any(arg in _HELP_TOKENS for arg in own) else command
 
 
 def _argv_lcb_subcommands(argv: list[str], lcb_repo: Path | None, depth: int) -> list[str]:
@@ -577,7 +629,7 @@ def _argv_lcb_subcommands(argv: list[str], lcb_repo: Path | None, depth: int) ->
 def lcb_subcommands(
     cmd_line: str, *, lcb_repo: Path | None = None, _depth: int = 0, _variables: dict[str, str] | None = None
 ) -> list[str]:
-    """Top-level lcb subcommands a shell command line really runs, in order.
+    """Top-level lcb invocations recognized in recorded shell text, in order.
 
     The line is split only at unquoted shell operators. Reserved words that put the next word in command position
     (`if`, `then`, `elif`, `else`, `while`, `until`, `do`, `{`, `!`, `time`, `coproc`) are dropped from the start of a
@@ -592,9 +644,10 @@ def lcb_subcommands(
     when unquoted. A command substitution inside double quotes (`[ -n "$(.../lcb.py validate)" ]`, backticks
     too) runs while bash builds the segment's words, so its own line is counted, with the variables assigned
     earlier on the line in scope (`L=.../lcb.py; echo "$(python3 $L validate)"` counts `validate`); in single
-    quotes or escaped it is literal text and counts nothing. Global `--repo R`/`--pretty` are skipped, and the subcommand must be one
-    `<lcb_repo>/scripts/lcb.py` registers (default: this repository). Never counted: any other argv[0] (`ls`,
-    `find`, `grep`, `cat`, `echo`, `ps`), `python -c`/`-m`, a `--help`/`-h` before `--`, an unknown subcommand,
+    quotes or escaped it is literal text and counts nothing. The evaluated CLI supplies the command
+    tree and option boundaries. A group needs a registered action. Help for lcb is excluded, but a forwarded
+    command may request its own help with or without an explicit separator. Leaf arguments are not validated.
+    Never counted: other executables (ls, find, grep, cat, echo, ps), Python -c/-m, unknown commands,
     comments, here-document bodies, and a line that cannot be tokenized.
     """
     try:
@@ -1225,8 +1278,9 @@ def parse_agy_run_artifacts(
 ) -> dict[str, Any]:
     """Parse agy --output-format=stream-json stdout and transcript(.full).jsonl metrics.
 
-    `lcb_calls` holds the run_command lines that run a subcommand of `<lcb_repo>/scripts/lcb.py` (default: this
-    repository); `skill_reads` holds the `SKILL.md` paths read with the read tool or printed by `cat`/`head`/`sed`.
+    `lcb_calls` holds distinct run_command lines matching the evaluated CLI's command paths. A match
+    does not establish the script's identity or the outcome of the call. `skill_reads` holds the
+    `SKILL.md` paths read with the read tool or printed by `cat`/`head`/`sed`.
     """
     conversation_id: str | None = None
     # A request parameter is not evidence of the provider that served a turn.
