@@ -91,29 +91,51 @@ def extract_markdown_links(doc_text: str) -> list[tuple[int, str]]:
     return links
 
 
-def output_schemas(doc_text: str, links: list[tuple[int, str]]) -> dict[str, str]:
-    """Bind an exact generated path to a local schema via [output:path/file.json]: file.schema.json.
-
-    Use only links already recognised outside fences and code. A mismatched name, external
-    destination or ambiguous definition must not excuse a missing repository file.
-    """
+def _path_bindings(doc_text: str, links: list[tuple[int, str]], prefix: str) -> dict[str, str]:
+    """Accept unique, local definitions outside code fences for exact relative paths."""
     lines = doc_text.splitlines()
-    schemas: dict[str, str] = {}
+    bindings: dict[str, str] = {}
     seen: set[str] = set()
     for number, dest in links:
         definition = _REF_DEF_RE.match(lines[number - 1])
-        if not definition or not definition[1].startswith("output:"):
+        if not definition or not definition[1].startswith(prefix):
             continue
-        path = definition[1].removeprefix("output:")
+        path = definition[1].removeprefix(prefix)
         if path in seen:
-            schemas.pop(path, None)
+            bindings.pop(path, None)
             continue
         seen.add(path)
-        if (path.endswith(".json") and not path.startswith("/") and posixpath.normpath(path) == path
-                and not path.startswith("../") and not dest.startswith("/")
-                and posixpath.basename(dest) == posixpath.basename(path)[:-5] + ".schema.json"):
-            schemas[path] = dest
-    return schemas
+        if (path and not path.startswith(("/", "../")) and posixpath.normpath(path) == path
+                and not dest.startswith("/")):
+            bindings[path] = dest
+    return bindings
+
+
+def output_schemas(doc_text: str, links: list[tuple[int, str]]) -> dict[str, str]:
+    """Bind a generated path to a matching local schema via [output:path/file.json]."""
+    return {
+        path: dest for path, dest in _path_bindings(doc_text, links, "output:").items()
+        if path.endswith(".json") and posixpath.basename(dest) == posixpath.basename(path)[:-5] + ".schema.json"
+    }
+
+
+def archive_records(
+    doc_text: str, links: list[tuple[int, str]], read: Callable[[str], str | None],
+) -> set[str]:
+    """Require one SHA-256 record for each [archive:path] in a revision's local SHA256SUMS.
+
+    The referenced bytes may only exist in a separate archive. Ground checks the
+    record in the selected snapshot, without fetching or claiming to replay it.
+    """
+    records: set[str] = set()
+    for path, dest in _path_bindings(doc_text, links, "archive:").items():
+        if not re.search(r"(?:^|/)[0-9a-f]{40}/SHA256SUMS$", dest):
+            continue
+        entries = (read(dest) or "").splitlines()
+        matches = [line for line in entries if line.partition("  ")[2] == path]
+        if len(matches) == 1 and re.fullmatch(r"[0-9a-f]{64}  .+", matches[0]):
+            records.add(path)
+    return records
 
 
 def parse_line_list(spec: str) -> list[tuple[int, int]] | None:

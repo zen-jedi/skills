@@ -16,9 +16,15 @@ response and the resulting file when diagnosing a refusal. The CLI can still exi
 `AfterAgent` runs `guard --mode hook-gemini-stop --no-require-verify` once per turn when the
 scope entry exists. A clean tree prints `{}`. A violation returns a denial with a retry reason.
 
-This adapter packages `gemini-extension.json` and `hooks/hooks.json` for Gemini CLI without duplicating `skills/` or CLI logic.
+This adapter packages `gemini-extension.json` and `./hooks/hooks.json` for Gemini CLI without duplicating `skills/` or CLI logic.
 
 - Skills are discovered automatically by Gemini CLI from canonical `skills/*/SKILL.md` in packed bundles.
 - Build a Gemini bundle with `python3 scripts/lcb.py pack --target gemini --output <new_dir> --allow-unverified`.
 
 An empty `.lcb/scope.json` with no record is no scope: on the host, Claude Code's Linux sandbox leaves an empty file there while a sandboxed command runs, and `guard`, not the adapter, decides.
+
+## Generated files
+
+The [scope][output:.lcb/scope.json] schema describes this worktree output.
+
+[output:.lcb/scope.json]: ../../schemas/scope.schema.json

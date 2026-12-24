@@ -15,6 +15,7 @@ def test_ci_uses_the_ground_diff_gate():
     ci = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text())
     step = next(step for step in ci["jobs"]["check"]["steps"] if step.get("name") == "Ground docs and links")
     assert 'python scripts/ci/check_ground_diff.py --diff "$RANGE" --check-links' in step["run"]
+    assert "ground --check-links --diff HEAD..HEAD --docs README.md CLAUDE.md SUPPORT.md" in step["run"]
     assert not step.get("continue-on-error")
 
 
@@ -51,3 +52,16 @@ def test_existing_mentions_cannot_pay_for_a_different_missing_path(tmp_path):
     readme.write_text("`pkg/file.json`\n")
     (repo / "pkg/README.md").unlink()
     assert check(0)["inherited_missing"] == 0
+
+
+def test_followups_cannot_hide_broken_symbols_or_links(tmp_path):
+    repo = init_git_repo(tmp_path / "repo", files={"docs/FOLLOWUPS.md": "Log", "pkg/x.py": "def ok(): pass"})
+    (repo / "docs/FOLLOWUPS.md").write_text("[pkg/x.py:missing] [bad](missing.md)\n")
+    run = subprocess.run(
+        [sys.executable, str(CHECK), "--diff", "HEAD", "--check-links"],
+        cwd=repo, capture_output=True, text=True, timeout=60,
+    )
+    assert run.returncode == 3, (run.stdout, run.stderr)
+    report = json.loads(run.stdout)
+    assert {item["reason"] for item in report["bad_drift"]} == {"symbol_not_found", "missing_target"}
+    assert report["bad_links"][0]["source_file"] == "docs/FOLLOWUPS.md"

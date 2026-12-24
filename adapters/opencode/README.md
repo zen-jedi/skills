@@ -130,3 +130,10 @@ HOME=$(mktemp -d) opencode run --model <provider/model> "Edit README.md ..."   #
 ```
 
 Live evidence captured on 2026-12-12 is recorded in `docs/F3-INTEGRATION.md`.
+
+## Generated files
+
+The [scope][output:.lcb/scope.json] and [verification receipt][output:.lcb/verify_receipt.json] schemas describe these worktree outputs.
+
+[output:.lcb/scope.json]: ../../schemas/scope.schema.json
+[output:.lcb/verify_receipt.json]: ../../schemas/verify_receipt.schema.json

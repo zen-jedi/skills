@@ -13,8 +13,8 @@ installed public binaries on this host:
 Host inventory cross-check: the same-machine host-ABI investigation (dated 2026-12-12)
 verified installed presence and `--version` for both hosts plus their shipped local
 schemas/sources; it also supplies the local `glm-5.3` vLLM provider config used for the
-live model runs. Its receipts (`evidence/receipt-opencode.json`,
-`evidence/receipt-zcode.json`, hook-trigger records keyed to the live session/message
+live model runs. Its receipts (`<run>/evidence/receipt-opencode.json`,
+`<run>/evidence/receipt-zcode.json`, hook-trigger records keyed to the live session/message
 IDs, and the ZCode plugin manifest validation output) are quoted by value in the route
 tables above; nothing in this document depends on a machine-local path.
 
@@ -52,7 +52,7 @@ Trusted root: `input.location.project.canonical` is passed to the guard as
 
 | Route | Interface used | Outcome |
 |---|---|---|
-| Plugin packaging | `.zcode-plugin/plugin.json` + `hooks/hooks.json` (`PreToolUse`/`Stop`, `type:"process"`, `${CLAUDE_PLUGIN_ROOT}` args) | **Supported, schema-verified**: `zcode plugins validate <packed bundle>` (through the
+| Plugin packaging | `<bundle>/.zcode-plugin/plugin.json` + `<bundle>/hooks/hooks.json` (`PreToolUse`/`Stop`, `type:"process"`, `${CLAUDE_PLUGIN_ROOT}` args) | **Supported, schema-verified**: `zcode plugins validate <packed bundle>` (through the
   installed app's bundled CLI launcher) → exit 0, "Plugin manifest is valid" |
 | Hook schema conformance | discriminated `type: process\|command`, optional `matcher`, positive `timeoutMs` | **Verified** against the 0.18.4 Zod schema in `zcode.cjs`; `pack --target zcode` stages the entries unchanged |
 | PreToolUse deny | exit-2 / `permissionDecision:"deny"` + `permissionDecisionReason` | Supported per binary analysis (hook output Zod `O5r`-style checks and the deny-block path in `zcode.cjs`); **no live hook run in this pass** — the adapter stays `unverified` |
@@ -75,7 +75,7 @@ check below used a later commit. Keep `--allow-unverified`.
   plugin. Their seven skill files and nine references matched the Git tree.
   The installed and packed hook files had the same SHA-256,
   `5fed1d960acd3ebde580c036584cdedaa1c60a4276df6b8b4a7b8dd02603013d`.
-- Run the bundled `resources/glm/zcode.cjs` with Node 24.16.0 inside a
+- Run the bundled `<zcode-install>/resources/glm/zcode.cjs` with Node 24.16.0 inside a
   private Linux network namespace with only loopback. Make the packaged
   `resources/config/provider` available at `/config/provider`. Select a
   [custom provider](https://zcode.z.ai/en/docs/configuration) in the isolated
@@ -653,3 +653,9 @@ Run `python -m pytest -q tests/scenarios/test_reviewer_ready_diff.py`
 for synthetic controls. They reject a changed patch body even when the
 visible subject is identical, a different path or range, and changes to
 either read history, the task, budget or menu. Raw captures stay private.
+
+## Generated files
+
+The [Goldfish bundle][output:.lcb/goldfish_bundle.json] schema describes this worktree output.
+
+[output:.lcb/goldfish_bundle.json]: ../schemas/goldfish_bundle.schema.json

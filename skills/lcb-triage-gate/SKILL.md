@@ -15,7 +15,7 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
 
 1. **Triage first.** For planning alone, outline triage without inspection. Reuse valid triage only for unchanged targets in the active wave. Otherwise run:
    `python3 <lcb_root>/scripts/lcb.py --repo . triage --targets <paths>`
-   Defer questions, slow tests and typechecks until `triage` writes `.lcb/scope.json`.
+   Defer questions, slow tests and typechecks until `triage` writes `<worktree>/.lcb/scope.json`.
 2. **Enforce Hard Stop-Criteria:**
    - `IF triage exits 4 (stop_for_human)`: **NEVER** edit files or bypass API/migration stops with `--allow-public-api`. Inspect only targeted contracts, version/SDK parity and policy. Report the 4-part verdict and `approval_request.message` for human signing. Stop.
    - Exit 4 or protected write denied? Stop even in Direct. [Check local and CI approvals](references/stops.md).
@@ -27,7 +27,7 @@ Locate `<lcb_root>/scripts/lcb.py` in order: skill-relative `../../scripts/lcb.p
    - **1. Stop-Criteria & Seam Check:** Cite exact importer/fan-in counts, `door_kind`, persisted format/schema version and cross-language SDK parity, and caller-policy gates.
    - **2. Blast Radius & Hidden-Dep Flags:** Coupled packages, dynamic registries, codegen, external consumers.
    - **3. Lane Selection (`REQUIRED`):** `Git_Revert_Safe: YES|NO`, `Verification_Oracle: <cmd or MISSING>`, `Lane: Direct|Plan|Wave|Stop-for-Human`.
-   - **4. Scope Contract:** Exact `.lcb/scope.json` path (`lane`, `allowed_paths`) plus `plan_required` and `next_steps`.
+   - **4. Scope Contract:** Exact `<worktree>/.lcb/scope.json` path (`lane`, `allowed_paths`) plus `plan_required` and `next_steps`.
 
 ## Rationalization Red Flags
 

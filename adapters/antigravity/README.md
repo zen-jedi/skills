@@ -29,3 +29,9 @@ By default a repository without `.lcb/scope.json` and without a committed `.lcb-
 - Whether Antigravity runs hook commands through a POSIX shell was last checked with `agy` 1.5.18; the resolution chain needs one.
 - A deny with no resolvable lcb also blocks edits in workspaces that lcb does not manage. Install the plugin only where `LCB_ROOT` is set.
 - A hook that Antigravity kills at its `timeout` prints nothing; the hook cannot answer for that case.
+
+## Generated files
+
+The [scope][output:.lcb/scope.json] schema describes this worktree output.
+
+[output:.lcb/scope.json]: ../../schemas/scope.schema.json

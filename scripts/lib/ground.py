@@ -1252,11 +1252,22 @@ def _extract_symbols_for_text(
 # ---------------------------------------------------------------------------
 
 
+# A node ID names a Python definition. Parameters identify collected cases and
+# can themselves contain separators. Grounding is static and never imports tests.
+_PYTEST_NODE_RE = re.compile(
+    r"(?P<path>[^\s:*<{]+\.py)::(?P<name>[^\W\d]\w*(?:::[^\W\d]\w*)*)(?:\[.*\])?"
+)
+_SHELL_ROOT_RE = re.compile(r"^(?:~|\$[A-Za-z_][A-Za-z_0-9]*)/")
+
+
 def _parse_citation(raw: str) -> tuple[str, str | None, str | None]:
     """Parse `[file:symbol]`, `file:L1-L2`, `file#anchor`, or plain path -> (file_part, symbol_or_line_spec, anchor)."""
     item = raw.strip()
     if item.startswith("[") and item.endswith("]") and len(item) >= 2:
         item = item[1:-1].strip()
+
+    if node := _PYTEST_NODE_RE.fullmatch(item):
+        return node["path"], node["name"].replace("::", "."), None
 
     # Split `:spec` from the right (avoid breaking single-char drive prefixes).
     if ":" in item:
@@ -1760,10 +1771,11 @@ def _extract_doc_citations_and_refs(doc_text: str) -> tuple[list[tuple[int, str]
 
         for m in backtick_re.finditer(line):
             inner = m.group(1).strip()
-            if not inner or " " in inner or "*" in inner or "<" in inner or "{" in inner:
-                continue
-            if _URL_SCHEME_RE.match(inner) and not re.fullmatch(r"[\w.-]+\.[ch]:[\w.-]+", inner):
-                continue
+            if not _PYTEST_NODE_RE.fullmatch(inner):
+                if not inner or " " in inner or "*" in inner or "<" in inner or "{" in inner:
+                    continue
+                if _URL_SCHEME_RE.match(inner) and not re.fullmatch(r"[\w.-]+\.[ch]:[\w.-]+", inner):
+                    continue
             if ":" in inner:
                 file_part, _ = inner.rsplit(":", 1)
                 if "/" in file_part or "." in file_part:
@@ -1771,7 +1783,9 @@ def _extract_doc_citations_and_refs(doc_text: str) -> tuple[list[tuple[int, str]
                     if key not in seen_cites:
                         seen_cites.add(key)
                         citations.append(key)
-            elif "/" in inner and (
+            # A bare shell template is not a Git path. Never expand the runner's
+            # environment. Explicit links and symbol citations are still checked.
+            elif "/" in inner and not _SHELL_ROOT_RE.match(inner) and (
                 _source_path(Path(inner.split("#", 1)[0]))
                 or Path(inner.split("#", 1)[0]).suffix.lower() in MD_EXTENSIONS | JSON_EXTENSIONS
             ):
@@ -1936,7 +1950,15 @@ def _check_diff_drift(
 
         links = _extract_markdown_links(doc_text)
         outputs = ground_links.output_schemas(doc_text, links)
+
+        def read_local(dest: str, doc: str = doc_rel) -> str | None:
+            rel = _doc_relative_path(doc, dest, head_sha)
+            return None if rel is None else _get_target(rel)
+
+        archives = ground_links.archive_records(doc_text, links, read_local)
         for line_no, bfile in backtick_files:
+            if bfile in archives and bfile not in outputs:
+                continue
             # A generated file depends on its checked-in schema, even if an old output exists.
             target = outputs.get(bfile, bfile)
             relative = bfile in outputs or target.startswith(("./", "../"))

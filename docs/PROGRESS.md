@@ -184,3 +184,9 @@ Tick a line in the same commit that completes the unit. The Stop hook runs the a
 ## Phase 13 Bash reader options (docs/specs/phase-13-bash-reader-options.md)
 
 - [x] P13.U18 Check one literal read under two exact Bash option sequences
+
+## Generated files
+
+The [scope][output:.lcb/scope.json] schema describes this worktree output.
+
+[output:.lcb/scope.json]: ../schemas/scope.schema.json
