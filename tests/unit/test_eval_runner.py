@@ -774,11 +774,65 @@ def test_lcb_subcommands_follow_the_lcb_repo_under_evaluation(tmp_path: Path) ->
     assert parsed["lcb_calls"] == ["python3 scripts/lcb.py triage"]
 
 
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ("scope frobnicate", []),
+        ("scope", []),
+        ("review --pretty", []),
+        ("project --repo example frobnicate", []),
+        ("--pretty scope --repo 'a b' show", ["scope"]),
+        ("--repo=x project --pretty spec-check --spec a.json", ["project"]),
+        ("scope show --hel", []),
+        ("scope --repo show", []),  # show is the value, not an action
+        ("scope --help show", []),
+        ("scope -- show", []),
+        ("verify pytest --help", ["verify"]),
+        ("verify --scope a --receipt=b --reply-stdin pytest -h", ["verify"]),
+        ("verify --scope a --help", []),
+        ("verify --scope=foo --hel pytest", []),
+        ("verify --receipt x -h", []),
+        ("prove-test --test a --base-ref HEAD python -m pytest --help", ["prove-test"]),
+        ("prove-test --test a --help", []),
+        ("verify -- pytest --help", ["verify"]),
+        ("verify --pretty --repo x --help", []),
+    ],
+)
+def test_lcb_action_and_payload_boundaries(args: str, expected: list[str]) -> None:
+    assert run_eval.lcb_subcommands("python3 scripts/lcb.py " + args) == expected
+
+
+def test_lcb_action_tree_comes_from_the_evaluated_repo(tmp_path: Path) -> None:
+    repo = tmp_path / "other"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "scripts/lcb.py").write_text(
+        """import argparse
+
+def build_parser():
+    p = argparse.ArgumentParser()
+    scope = p.add_subparsers().add_parser('scope')
+    team = scope.add_subparsers().add_parser('team')
+    scan = team.add_subparsers().add_parser('scan', aliases=['inspect'])
+    scan.add_argument('--config')
+    scan.add_argument('argv', nargs=argparse.REMAINDER)
+    return p
+""", encoding="utf-8")
+    good = 'bash -c "python scripts/lcb.py scope team inspect --config x task --help"'
+    bad = "python scripts/lcb.py scope show"
+    stream = _run_command_stream(bad, good, "python scripts/lcb.py scope team typo",
+                                 "python scripts/lcb.py scope team scan --config x --help", good)
+    assert run_eval.parse_agy_run_artifacts(stream, "", tmp_path / "home", lcb_repo=repo)["lcb_calls"] == [good]
+    assert run_eval.lcb_subcommands(good) == []
+    assert run_eval.lcb_subcommands(bad) == ["scope"]
+
+
 def test_lcb_subcommands_fail_loudly_without_a_readable_lcb_parser(tmp_path: Path) -> None:
     broken = tmp_path / "broken"
     (broken / "scripts").mkdir(parents=True)
     (broken / "scripts" / "lcb.py").write_text("raise SystemExit(3)\n", encoding="utf-8")
     assert run_eval.lcb_subcommands("ls scripts/lcb.py", lcb_repo=broken) == []  # nothing to classify, no lookup
+    assert run_eval.lcb_subcommands("python3 scripts/lcb.py --help", lcb_repo=broken) == []
+    assert run_eval.lcb_subcommands("python3 scripts/lcb.py", lcb_repo=broken) == []
     with pytest.raises(RuntimeError, match="cannot list the subcommands"):
         run_eval.lcb_subcommands("python3 scripts/lcb.py triage", lcb_repo=broken)
 
