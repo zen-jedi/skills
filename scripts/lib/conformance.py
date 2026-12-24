@@ -299,26 +299,28 @@ def _validate_row(row: Any, path: str) -> None:
 
 
 def _atomic_write(path: Path, data: dict[str, Any]) -> None:
-    payload = json.dumps(data, sort_keys=True, ensure_ascii=False) + "\n"
+    payload = (json.dumps(data, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", dir=str(path.parent), delete=False, encoding="utf-8") as temp:
-        temp.write(payload)
-        temp.flush()
-        os.fsync(temp.fileno())
-        temp_path = Path(temp.name)
+    temp = tempfile.NamedTemporaryFile("wb", dir=path.parent, delete=False)
     try:
+        with temp:
+            temp.write(payload)
+            temp.flush()
+            os.fsync(temp.fileno())
         try:
-            os.link(temp_path, path)  # never overwrite: an existing path keeps its bytes
+            os.link(temp.name, path)  # never overwrite: an existing path keeps its bytes
         except FileExistsError:
-            existing = path.read_text(encoding="utf-8")
-            if existing != payload:
-                raise LcbError(
-                    f"{path} already holds different evidence; lcb never overwrites immutable evidence",
-                    EXIT_POLICY_FAIL,
-                    code="immutable_evidence",
-                ) from None
+            # Compare exactly, including line endings, without loading an arbitrary existing file.
+            with path.open("rb") as existing:
+                if existing.read(len(payload) + 1) == payload:
+                    return
+            raise LcbError(
+                f"{path} already holds different evidence; lcb never overwrites immutable evidence",
+                EXIT_POLICY_FAIL,
+                code="immutable_evidence",
+            ) from None
     finally:
-        temp_path.unlink(missing_ok=True)
+        Path(temp.name).unlink(missing_ok=True)
 
 
 def _check_output_path(root: Path, output: Path) -> None:

@@ -11,6 +11,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from conftest import init_git_repo
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]  # noqa: F821 guard not needed; imported above
@@ -166,6 +168,33 @@ def test_record_is_idempotent_and_never_overwrites(tmp_path: Path, run_lcb: Runn
     rc, payload = _lcb(run_lcb, repo, "record", "--observation", str(obs), "--output", str(row_path))
     assert (rc, payload["code"]) == (3, "immutable_evidence"), payload
     assert row_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("suffix", [b"\r\n", b"\xff", b"\n "], ids=["crlf", "binary", "extra-byte"])
+def test_record_requires_byte_identical_evidence(tmp_path: Path, run_lcb: Runner, suffix: bytes) -> None:
+    repo = _repo(tmp_path)
+    _, output = _record(run_lcb, repo, tmp_path)
+    original = output.read_bytes()
+    assert original.endswith(b"\n") and not original.endswith(b"\r\n")
+    different = original[:-1] + suffix
+    output.write_bytes(different)
+
+    rc, payload = _lcb(run_lcb, repo, "record", "--observation", str(tmp_path / "obs-row.json"),
+                       "--output", str(output))
+    assert (rc, payload.get("code")) == (3, "immutable_evidence"), payload
+    assert output.read_bytes() == different
+
+
+def test_evidence_sync_failure_removes_staging_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lib import conformance
+
+    def fail_sync(fd: int) -> None:
+        raise OSError("failed to sync evidence")
+
+    monkeypatch.setattr(conformance.os, "fsync", fail_sync)
+    with pytest.raises(OSError, match="failed to sync evidence"):
+        conformance._atomic_write(tmp_path / "row.json", {"state": "live"})
+    assert not list(tmp_path.iterdir())
 
 
 def test_record_rejects_bool_counts_overclaims_and_missing_reasons(tmp_path: Path, run_lcb: Runner) -> None:
