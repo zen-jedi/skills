@@ -6,6 +6,15 @@ treat it as a command). One purpose only: drive checks and live qualification st
 than a few lines of shell. Everything here is run only by the named CI step that
 calls it, in the disposable runner environment.
 
+- The Ground step runs `ground --check-links --diff HEAD..HEAD` over the maintained
+  documents, including the follow-up log. This checks every reference even on a
+  source-only change. A Python pytest node ID resolves to its static definition,
+  without collecting or running parameter cases. Bare shell paths starting with
+  `$VAR/` or `~/` are runtime templates. Explicit links and symbol citations still
+  require a repository target. For frozen text that names an offline artifact,
+  `[archive:path]` must point to a local `<commit>/SHA256SUMS` with exactly one
+  matching record. This checks the citation. Verifying the original bytes still
+  requires the archive.
 - `check_ground_diff.py` runs `ground --diff` on the target revision. If a file is
   missing, it checks the same document at the base with the same parser. A new
   path, an extra occurrence on another line, or a missing reference copied to

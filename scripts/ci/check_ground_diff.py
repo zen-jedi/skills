@@ -9,7 +9,7 @@ from collections import Counter
 from pathlib import Path
 
 LCB = Path(__file__).resolve().parents[1] / "lcb.py"
-HISTORICAL_DOCS = {"docs/FOLLOWUPS.md", "docs/specs/phase-5-support.md"}
+HISTORICAL_DOCS = {"docs/specs/phase-5-support.md"}
 
 
 def ground(*args: str) -> dict:

@@ -48,7 +48,7 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          python scripts/lcb.py --repo . ground --check-links --docs README.md SUPPORT.md "adapters/**/README.md" "scripts/**/README.md" "skills/**/SKILL.md" "tests/**/README.md" "docs/*.md"
+          python scripts/lcb.py --repo . ground --check-links --diff HEAD..HEAD --docs README.md CLAUDE.md SUPPORT.md "adapters/**/README.md" "scripts/**/README.md" "skills/**/SKILL.md" "tests/**/README.md" "docs/*.md"
           if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ]; then
             RANGE="${BASE_SHA}..HEAD"
           elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then

@@ -2,8 +2,8 @@
 
 Status: **verified**. The phase 1 human checks passed live with Claude Code v2.1.335 on Linux (bubblewrap sandbox): the plugin loads and passes `claude plugin validate --strict`, the PreToolUse hook denies protected writes, `/sandbox` shows the profile, and sandboxed Bash writes to denied paths fail. `pack --target claude` no longer needs `--allow-unverified`.
 
-- `.claude-plugin/plugin.json` is the plugin manifest; it references the canonical `./skills/`.
-- `hooks/hooks.json` registers two `command` hooks that run the bundled `scripts/lcb.py`:
+- `./.claude-plugin/plugin.json` is the plugin manifest; it references the canonical `./skills/`.
+- `./hooks/hooks.json` registers two `command` hooks that run the bundled `scripts/lcb.py`:
   - `PreToolUse` on `Write|Edit|MultiEdit|NotebookEdit|Bash`: `guard --mode hook-claude-pretool`. It denies writes outside the active scope, to locked tests, to `protected_paths` and to LCB state.
   - `Stop` runs `guard --mode hook-claude-stop`. It initially blocks on `project_not_a_repo` and tells the human where to start Claude Code or when to repair `.git`. A repeat stop (`stop_hook_active`) passes if that is the sole violation. It also passes for `stop_for_human` or `scope_state_tampered` with at most a stale verify receipt, or when the working tree is unchanged since lcb's own block. Other scope, cap or receipt failures keep blocking.
 - The two modes reach the same decisions as `hook-zcode-pretool`/`hook-zcode-stop`, but print Claude Code output:
@@ -18,7 +18,7 @@ python3 scripts/lcb.py --repo . pack --target claude --format dir --output /tmp/
 claude --plugin-dir /tmp/lcb-claude
 ```
 
-The bundle root holds `.claude-plugin/plugin.json`, `hooks/hooks.json`, `scripts/` and `skills/`. Claude Code finds `hooks/hooks.json` at the plugin root without a manifest entry. Prefer `--target claude`. An `all` bundle also loads, because Claude Code merges the root `hooks/hooks.json` (Gemini's) with the manifest's `./adapters/claude/hooks/hooks.json`, but it ignores Gemini's `BeforeTool` event with a warning, so `claude plugin validate --strict` fails on it.
+The bundle root holds `<bundle>/.claude-plugin/plugin.json`, `<bundle>/hooks/hooks.json`, `scripts/` and `skills/`. Claude Code finds `<bundle>/hooks/hooks.json` at the plugin root without a manifest entry. Prefer `--target claude`. An `all` bundle also loads, because Claude Code merges the root `<bundle>/hooks/hooks.json` (Gemini's) with the manifest's `./adapters/claude/hooks/hooks.json`, but it ignores Gemini's `BeforeTool` event with a warning, so `claude plugin validate --strict` fails on it.
 
 Check a bundle with `claude plugin validate --strict /tmp/lcb-claude`.
 
@@ -75,3 +75,10 @@ What the profile does:
 - Git reads refs through `<git-dir>/commondir` whatever `GIT_COMMON_DIR` says, so a `commondir` in the main `.git`, or a linked worktree's that does not name the main git dir, is refused before lcb's first git call and again after its last: the CLI exits 3 `unexpected_commondir`, hooks deny and Stop blocks with a reason that starts `unexpected_commondir:`, telling a human to inspect and remove the file.
 - Every git process lcb starts gets `GIT_GRAFT_FILE=/dev/null`, over any value the caller set, so a planted `<git-dir>/info/grafts` changes no parent lcb sees (`verify_commands` and `ci_commands` do not get it). A `shallow` file in the git dir or the common dir is refused at the same points as `commondir`, except in `guard --mode ci`: the CLI exits 3 `unexpected_shallow`, hooks deny and Stop blocks with a reason that starts `unexpected_shallow:`. A clone that really is shallow needs `git fetch --unshallow`; otherwise a human removes the file.
 - The hooks (`hook-claude-*`) take the repository from `$CLAUDE_PROJECT_DIR`, which Claude Code sets for hooks; the payload's `cwd` only resolves relative paths, so a repository the agent creates below the project root (a nested `.git`) is never where lcb runs git. Start Claude Code at the repository root: started in a subdirectory, the agent could `git init` that directory itself. When `$CLAUDE_PROJECT_DIR` lies below a directory managed by lcb (holding `.lcb-policy.json`, `.lcb/`, or `.git/lcb`), every PreToolUse call denies and Stop blocks (`project_below_lcb_root`), naming the root directory to restart Claude Code in. When the project directory is in no repository but the working directory is in one that uses lcb (`.lcb-policy.json` or `.lcb/` at its top), the hooks deny and block (`project_not_a_repo`).
+
+## Generated files
+
+The [scope][output:.lcb/scope.json] and [verification receipt][output:.lcb/verify_receipt.json] schemas describe these worktree outputs.
+
+[output:.lcb/scope.json]: ../../schemas/scope.schema.json
+[output:.lcb/verify_receipt.json]: ../../schemas/verify_receipt.schema.json

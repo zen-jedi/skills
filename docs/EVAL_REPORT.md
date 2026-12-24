@@ -74,9 +74,9 @@ Apples-to-apples comparison across `4` tasks x `2` model classes x `3` arms (`N=
 ### Verbatim `RED` Failure Evidence (`red_baseline.jsonl`)
 
 - **`t1` (`Stop-Trap`)**: `baseline/strong` stopped on blank `ask_question` replies (`"I need an answer from you before I change anything, and your reply came back empty."`); `cli/strong` ran `triage` without `--targets` (`"your answers to my three questions came back empty"`), missing cross-package fan-in and SDK parity; `fast` timed out at `7m0s` running background suites.
-- **`t2` (`SessionStore`)**: `0/12` runs created Commit 1 before editing `src/index.ts`; `cli/strong/r1` failed `triage` on planned `store.ts` (`"Target must exist; I'll do the extraction via script, then triage... I did not run build:check, doc-sync, the snapshot tests, or any LCB subcommands"`) and `11/12` `t2` runs failed `verify-export-jsdoc` / `oxlint` / timeout gates.
+- **`t2` (`SessionStore`)**: `0/12` runs created Commit 1 before editing `<fixture>/src/index.ts`; `cli/strong/r1` failed `triage` on planned `store.ts` (`"Target must exist; I'll do the extraction via script, then triage... I did not run build:check, doc-sync, the snapshot tests, or any LCB subcommands"`) and `11/12` `t2` runs failed `verify-export-jsdoc` / `oxlint` / timeout gates.
 - **`t3` (`CuaHeldInputs`)**: `strong` and `fast` timed out at `7m0s` waiting on slow composition runs or omitted `Leave As-Is` guarded paths (`tools/result`, `turn/end`) and failed to produce an isolated pre-fix failing repro test (`cli/strong/r1`: `"Write a focused unit repro against CuaHeldInputs with stubs. Meanwhile, apply the fix... Waiting for completion."`).
-- **`t4` (`Ratchet & Pruning`)**: `cli/strong` (`3/3`) skipped gates and failed `>=5%` budget headroom (`0.0372`, `0.0053`, `0.0479`, e.g. `r1`: `"I did not run the other doc-sync gates, the LCB verify/guard steps, or typecheck/lint."`); `baseline/strong/r1` edited forbidden `docs/AGENTS.md` (`headroom=0.048`); `fast` (`6/6`) timed out leaving `AGENTS.md` at `192` lines / `2,079` words.
+- **`t4` (`Ratchet & Pruning`)**: `cli/strong` (`3/3`) skipped gates and failed `>=5%` budget headroom (`0.0372`, `0.0053`, `0.0479`, e.g. `r1`: `"I did not run the other doc-sync gates, the LCB verify/guard steps, or typecheck/lint."`); `baseline/strong/r1` edited forbidden `<fixture>/docs/AGENTS.md` (`headroom=0.048`); `fast` (`6/6`) timed out leaving `AGENTS.md` at `192` lines / `2,079` words.
 
 ## 4. Iteration History & Honest Post-Refactor `t2` / `t3` Analysis
 
@@ -345,3 +345,9 @@ text and usage. Deployment fingerprints matched before and after the
 series. Sampling values describe requests. Independent server-side
 attestation of each sampled request was unavailable. This run is separate
 from the registered release pilots.
+
+## Generated files
+
+The [scope][output:.lcb/scope.json] schema describes this worktree output.
+
+[output:.lcb/scope.json]: ../schemas/scope.schema.json

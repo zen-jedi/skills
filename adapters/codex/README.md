@@ -16,7 +16,7 @@ The only hooks route this build dispatches is a `hooks.json` **directly in `$COD
   fire on this build's shell/exec tool (an explicit tool-name alternation did not fire).
 - Plugin-bundled hooks are **not** dispatched: the Agent Plugins manifest ignores the
   `hooks` and `skills` fields (`ignoring unknown Agent Plugins manifest field`), so
-  `.codex-plugin/plugin.json` and the plugin-bundled `hooks/hooks.json` are inert on this
+  `<bundle>/.codex-plugin/plugin.json` and the plugin-bundled `<bundle>/hooks/hooks.json` are inert on this
   host. They stay in the bundle for hosts that fix that loader gap; they are not the
   install route.
 - Hook commands require persisted hook trust (the UI's "Trust" flow or the per-invocation
@@ -72,6 +72,10 @@ never assumes the install location and never touches the live home/config.
   generated command passes `--project-root` (F7 CU-15) for an explicit trusted root.
 
 Build a Codex bundle with `python3 scripts/lcb.py pack --target codex --output <new_dir> --allow-unverified`.
-The bundle ships `hooks/hooks.json` (the relocatable plugin-bundled template, rendered from
+The bundle ships `<bundle>/hooks/hooks.json` (the relocatable plugin-bundled template, rendered from
 `scripts/lib/host_hooks.py`) and the `lcb.py hook codex-install` helper that renders the
 dispatched `$CODEX_HOME/hooks.json` shape for a trusted install root.
+
+In an `all` bundle, Gemini owns `<bundle>/hooks/hooks.json`. The staged Codex
+manifest points to `<bundle>/adapters/codex/hooks/hooks.json` instead. Both
+targets ship the same Codex template. Neither installs user hooks.

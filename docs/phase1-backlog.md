@@ -61,7 +61,7 @@ Includes the places where lcb's static model of pytest collection disagrees with
 | B4.4 | A locked class whose test methods are inherited from a class in another module shows as `locked_tests_not_run` even when it ran (pytest reports the base module as `file`). Same-file inheritance and tests `ast` cannot list fall back to one executed test from the file. | P0.U7 | — | closed |
 | B4.5 | `_static_tests` lists tests pytest does not collect, which then show as `missing_tests`: a `Test*` class whose `__init__` is inherited from a base class, and `__test__: bool = False` written as an annotated assignment. | P0.U7 (re-review E) | — | closed |
 | B4.6 | A locked `test_*.py` with no tests (empty, or helpers only) needs an executed test (literal contract), so it is `locked_tests_not_run` on every change until a human edits the policy; only a base copy with module-level `__test__ = False` is exempt. | P0.U7 (re-review 2) | — | closed |
-| B4.7 | `split_node_id` cuts at the first `[`, so a locked path containing `[` (`tests/test_[gh].py`) never matches an executed test and is a false `locked_tests_not_run` when its tests cannot be listed. | P0.U7 (re-review 2) | — | closed |
+| B4.7 | `split_node_id` cuts at the first `[`, so a locked path containing `[` (`<fixture>/tests/test_[gh].py`) never matches an executed test and is a false `locked_tests_not_run` when its tests cannot be listed. | P0.U7 (re-review 2) | — | closed |
 | B4.8 | For a locked file whose tests `ast` cannot list, one executed test from the file is enough: deselecting some of them (two unittest classes not named `Test*`, `-k "not UserModelTests"`) is not detected, and with `--doctest-modules` a doctest item in the file counts. | P0.U7 (re-review 2) | — | open |
 | B4.9 | A locked file that is a symlink is checked by its link text and must run a test, but the target that supplies its tests is not locked, so a change can cut the target down to one trivial test. | P0.U7 (re-review 2) | — | open |
 | B4.10 | The base-copy `__test__ = False` exemption (`_sets_test_false`) matches any top-level falsy assignment, so a base file that later rebinds it (`__test__ = True`, `del __test__`, or a star import from an unlocked module that exports `__test__`) is exempt while pytest may still collect it. Exempt only when the last top-level binding is a falsy constant and no star import follows. | P0.U7 (final review L1) | — | open |
@@ -160,3 +160,9 @@ helpers in `scripts/lib/guard.py`; see B8.1.
 | 7. Docs | 3 | 0 | 0 | 3 |
 | 8. Other | 5 | 2 | 2 | 1 (B8.1) |
 | **Total** | **54** | **33** | **15** | **6** |
+
+## Generated files
+
+The [scope][output:.lcb/scope.json] schema describes this worktree output.
+
+[output:.lcb/scope.json]: ../schemas/scope.schema.json

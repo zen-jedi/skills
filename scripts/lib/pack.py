@@ -1543,11 +1543,23 @@ def _collect_pack_entries(
     if target in ("codex", "all"):
         codex_dir = root / "adapters" / "codex"
         if (codex_dir / ".codex-plugin" / "plugin.json").is_file():
-            # The adapter dir ships a real manifest and hooks config (unverified host).
-            entries[".codex-plugin/plugin.json"] = (
-                _read_repo_file_bytes(root, "adapters/codex/.codex-plugin/plugin.json"),
-                0o644,
-            )
+            codex_manifest = _read_repo_file_bytes(root, "adapters/codex/.codex-plugin/plugin.json")
+            hooks_path = "hooks/hooks.json"
+            if target == "all":
+                # Gemini discovers hooks by convention. Codex has a manifest, so
+                # relocate its template and point only the staged manifest at it.
+                hooks_path = "adapters/codex/hooks/hooks.json"
+                try:
+                    manifest = json.loads(codex_manifest)
+                    if not isinstance(manifest, dict):
+                        raise ValueError("expected an object")
+                except ValueError as exc:
+                    raise LcbError(
+                        f"Invalid Codex plugin manifest: {exc}", EXIT_POLICY_FAIL, code="invalid_plugin_manifest"
+                    ) from exc
+                manifest["hooks"] = "./" + hooks_path
+                codex_manifest = (json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode()
+            entries[".codex-plugin/plugin.json"] = (codex_manifest, 0o644)
             # Single source of truth: the relocatable plugin-bundled hooks document is
             # rendered from the same trusted stdlib module (`lib.host_hooks`) that the
             # public `lcb.py hook codex-install` adapter uses. Plugin-bundled hooks are
@@ -1561,7 +1573,7 @@ def _collect_pack_entries(
                 ensure_ascii=False,
             ) + "\n"
 
-            entries["hooks/hooks.json"] = (plugin_hooks.encode("utf-8"), 0o644)
+            entries[hooks_path] = (plugin_hooks.encode("utf-8"), 0o644)
             if (codex_dir / "README.md").is_file():
                 entries["adapters/codex/README.md"] = (
                     _read_repo_file_bytes(root, "adapters/codex/README.md"),
