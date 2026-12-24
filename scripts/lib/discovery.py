@@ -16,7 +16,7 @@ from .review_map import _analyse, snapshot_map
 
 LIB = Path(__file__).parent
 PROBE = LIB / "example_probe.py"
-FIELDS = ("status", "reason", "evidence", "documented_examples", "example_leads")
+FIELDS = ("status", "reason", "evidence", "documented_examples", "example_leads", "_pytest_setup")
 
 # Cache schema of the static inventory. Generation 2 adds the review ballot
 # generation to the cache identity so an extended (v6) run never reuses or
@@ -46,16 +46,16 @@ class Inventory:
                 sys.version,
                 *(
                     hashlib.sha256((LIB / name).read_bytes()).hexdigest()
-                    for name in ("discovery.py", "review.py", "review_map.py", "triage.py")
+                    for name in ("discovery.py", "review.py", "review_map.py", "review_imports.py", "triage.py")
                 ),
             ]
         )
 
-    def analyse(self, root, path, oid, files, packages, area):
+    def analyse(self, root, path, oid, files, packages, area, *, fixtures=()):
         if self.layout is None:
             self.layout = _hash(sorted(packages.items()))
         if self.directory:
-            key = _hash([self.version, self.layout, path, oid])
+            key = _hash([self.version, self.layout, path, oid, fixtures])
             target = self.directory / (key + ".json")
             try:
                 digest, facts, edges = json.loads(target.read_bytes())
@@ -66,7 +66,7 @@ class Inventory:
             except (FileNotFoundError, ValueError, TypeError):
                 pass
         self.parsed.append(path)
-        edges = _analyse(root, path, oid, files, packages, area, discovery=True)
+        edges = _analyse(root, path, oid, files, packages, area, discovery=True, fixtures=fixtures)
         if self.directory:
             facts = {k: area[k] for k in FIELDS if k in area}
             data = [_hash([key, facts, edges]), facts, edges]

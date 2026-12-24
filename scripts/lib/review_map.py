@@ -9,6 +9,7 @@ from pathlib import PurePosixPath
 
 from .git_ops import EXIT_CLI_ERROR, EXIT_INTERNAL, LcbError, is_test_path, run_git
 from .polyglot_graph import POLYGLOT_SUFFIXES, PolyglotIndex
+from .review_imports import generated_js_imports, test_setup
 from .triage import (
     _PKG_MANIFESTS,
     _TS_COMMENT_BLOCK_RE,
@@ -75,7 +76,7 @@ def _snapshot(root, ref, *, sizes=True):
     return sha, entries, Counter(log.stdout.split("\0"))
 
 
-def _module(importer, name, level, packages, files):
+def _module(importer, name, level, packages, files, test_roots=()):
     if level:
         parent = PurePosixPath(importer).parent
         if level > len(parent.parts) + 1:
@@ -84,17 +85,38 @@ def _module(importer, name, level, packages, files):
             parent = parent.parent
         stem = parent.joinpath(*filter(None, name.split(".")))
         return next((p for p in (f"{stem}.py", str(stem / "__init__.py")) if p in files), None)
-    return _resolve_py_module(name, packages, files)
+    known = _resolve_py_module(name, packages, files)
+    if known or not test_roots or not name:
+        return known
+    # Only fill gaps. Do not redirect a known package's missing child into a different tree.
+    head = name.split(".", 1)[0]
+    if head in sys.stdlib_module_names or ("." in name and _resolve_py_module(head, packages, files)):
+        return None
+    for root in test_roots:
+        stem = root + "/" + name.replace(".", "/")
+        for candidate in (stem + ".py", stem + "/__init__.py"):
+            if candidate in files:
+                return candidate
+    return None
 
 
 class _PythonMap(ast.NodeVisitor):
     """Keep file:line evidence for static candidates. Never load reviewed modules."""
 
-    def __init__(self, path, module, files, packages, area):
+    def __init__(self, path, module, files, packages, area, fixtures=()):
         self.path = path
         self.owner = path
         self.files = files
         self.packages = packages
+        self.test_roots = ()
+        self.test_paths = None
+        self.conftest = fixtures[0]["file"] if fixtures else None
+        if "test" in area["roles"] or PurePosixPath(path).name == "conftest.py":
+            setup = test_setup(path, module, fixtures)
+            if PurePosixPath(path).name == "conftest.py":
+                area["_pytest_setup"] = setup
+            self.test_paths = setup["paths"]
+            self.test_roots = tuple(root for config in (setup, *fixtures) for root in config["roots"])
         self.params = []
         self.area = area
         self.edges = []
@@ -130,14 +152,20 @@ class _PythonMap(ast.NodeVisitor):
         self.evidence("definition", node, node.name)
         self.names = bindings.copy()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            paths = self.test_paths.copy() if self.test_paths else {}
             self.params = [a.arg for a in (*node.args.posonlyargs, *node.args.args)]
             for arg in ast.walk(node.args):
                 if isinstance(arg, ast.arg):
                     self.names.pop(arg.arg, None)
+                    paths.pop(arg.arg, None)
             # Local assignments shadow module bindings throughout this function.
             for child in ast.walk(node):
                 if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
                     self.names.pop(child.id, None)
+                    paths.pop(child.id, None)
+            if paths:
+                for expr, target in generated_js_imports(node, paths, self.files):
+                    self.edge("imports", target, expr, name=target)
         self.generic_visit(node)
         self.owner, self.names, self.params = outer, bindings, params
 
@@ -147,11 +175,13 @@ class _PythonMap(ast.NodeVisitor):
         for alias in node.names:
             source = (node.module or "") if isinstance(node, ast.ImportFrom) else alias.name
             level = getattr(node, "level", 0)
-            target = _module(self.path, source, level, self.packages, self.files)
+            target = _module(self.path, source, level, self.packages, self.files, self.test_roots)
+            if not level and source == "conftest" and not target:
+                target = self.conftest
             symbol = target
             if isinstance(node, ast.ImportFrom):
                 submodule = ".".join(filter(None, (source, alias.name)))
-                child = _module(self.path, submodule, level, self.packages, self.files)
+                child = _module(self.path, submodule, level, self.packages, self.files, self.test_roots)
                 if child:
                     target = symbol = child
                 elif target:
@@ -342,7 +372,7 @@ def _example_inventory(module, source):
     return documented, sorted(leads, key=lambda lead: -lead["rank"])[:4]
 
 
-def _analyse(root, path, oid, files, packages, area, *, discovery=False, index=None, read=None):
+def _analyse(root, path, oid, files, packages, area, *, discovery=False, index=None, read=None, fixtures=()):
     """Read one supported source file from the snapshot; return its edges.
 
     With `index` (an opt-in `--polyglot` `PolyglotIndex` already finalized over the whole
@@ -378,7 +408,7 @@ def _analyse(root, path, oid, files, packages, area, *, discovery=False, index=N
         search_roots = {packages[path]}
         if str(name.parent / "__init__.py") not in files:
             search_roots.add(str(name.parent))
-        scan = _PythonMap(path, module, files, search_roots, area)
+        scan = _PythonMap(path, module, files, search_roots, area, fixtures)
     except (SyntaxError, ValueError, RecursionError):
         area.update(status="boundary", reason="unparseable_python", evidence=[])
         return []
@@ -507,7 +537,16 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False, sh
     # Static pass over the whole snapshot (whole-snapshot modes): priority must not
     # depend on the budget. In the selected-shard budget mode the pre-read selection
     # below is the read scope, and this pass only inventories deferred files.
-    for path in sorted(files):
+    # Process visible pytest setup first, even when a test sorts before its conftest.
+    # The ordinary shard and budget checks below still gate every blob read.
+    fixtures = {}
+
+    def setup_order(path):
+        if PurePosixPath(path).name == "conftest.py":
+            return (0, path.count("/"), path)
+        return (1, 0, path)
+
+    for path in sorted(files, key=setup_order):
         mode, oid, size = entries[path]
         name = PurePosixPath(path)
         area = dict(
@@ -562,13 +601,13 @@ def snapshot_map(root, ref, budget=None, *, analyse=_analyse, polyglot=False, sh
             )
         else:
             analysable.add(path)
-            # Only the built-in analyser knows the counted reader; custom analysers
-            # (discovery inventory) keep their existing signature.
-            # `index` and `read` are the built-in analyser's polyglot/counted-reader
-            # hooks; custom analysers (the discovery inventory cache) keep their
-            # historical signature and never see them.
             extra = {"index": index, "read": _read_blob} if analyse is _analyse else {}
+            if fixtures and name.suffix == ".py" and ("test" in area["roles"] or name.name == "conftest.py"):
+                extra["fixtures"] = tuple(fixtures[parent] for parent in name.parents if parent in fixtures)
             edges.extend(analyse(root, path, oid, files, packages, area, **extra))
+            # Internal static facts also travel through the discovery cache, never the public map.
+            if setup := area.pop("_pytest_setup", None):
+                fixtures[name.parent] = setup
 
     polyglot_pending = sorted(path for path, area in areas.items() if area.get("reason") == "polyglot_unbudgeted")
     edges.extend(_queue_handoffs(areas, edges))
