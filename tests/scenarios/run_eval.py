@@ -83,7 +83,6 @@ _PY_RE = re.compile(r"(?:python|pypy)[0-9.]*")
 _ASSIGN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.DOTALL)
 _ASSIGN_NAME_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=")
 _VAR_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
-_LCB_BIN_TOKENS = frozenset({"$LCB_BIN", "${LCB_BIN}"})  # adapters export LCB_BIN as the path of lcb.py
 _SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
 # lcb.py's parsers keep argparse's `allow_abbrev`, so any prefix of `--help` asks for help. Where the prefix is
 # ambiguous (`sandbox-profile --h` could be `--harness`) argparse exits 2 instead; either way nothing runs. No lcb.py
@@ -601,12 +600,12 @@ def _lcb_subcommand(args: list[str], lcb_repo: Path | None) -> str | None:
 def _argv_lcb_subcommands(argv: list[str], lcb_repo: Path | None, depth: int) -> list[str]:
     while argv:
         name = argv[0].rsplit("/", 1)[-1]
-        if argv[0] in _LCB_BIN_TOKENS or name == "lcb.py":
+        if name == "lcb.py":
             sub = _lcb_subcommand(argv[1:], lcb_repo)
             return [sub] if sub else []
         if _PY_RE.fullmatch(name):
             argv = _python_script(argv)
-            if not argv or not (argv[0] in _LCB_BIN_TOKENS or argv[0].rsplit("/", 1)[-1] == "lcb.py"):
+            if not argv or argv[0].rsplit("/", 1)[-1] != "lcb.py":
                 return []
         elif name in _SHELLS:
             code = _shell_command_string(argv)
@@ -638,7 +637,7 @@ def lcb_subcommands(
     backtick, exactly as the unquoted `$(...)` form always did through the `(`/`)` operators, so its own
     command is counted once on the same terms ('' + '`echo `python3 .../lcb.py validate``' + '' counts
     `validate`). A segment counts when its argv runs lcb: `.../lcb.py` or
-    `$LCB_BIN` as argv[0], `python* [options] .../lcb.py`, behind `VAR=value` prefixes, `env`, `time`, `nice`,
+    an expanded `$LCB_BIN` as argv[0], `python* [options] .../lcb.py`, behind `VAR=value` prefixes, `env`, `time`, `nice`,
     `nohup`, `exec`, `coproc`, `timeout DURATION` or `uv run`, or inside `bash -c "..."` (and other shells' `-c`).
     A variable assigned earlier on the same line (`L=.../lcb.py; python3 $L triage`) is expanded, and word-split
     when unquoted. A command substitution inside double quotes (`[ -n "$(.../lcb.py validate)" ]`, backticks
@@ -660,12 +659,14 @@ def lcb_subcommands(
     # A double-quoted substitution runs while bash builds the segment's words, so the variables assigned
     # earlier on the line are in scope inside it; the recursive scan gets a copy (an assignment inside the
     # substitution must not leak back into the outer line's later segments).
-    variables: dict[str, str] = dict(_variables) if _variables else {}
+    # Model the adapter's exported path while quote modes are still available. A literal
+    # dollar in the resulting argv must never trigger a second expansion.
+    variables = {"LCB_BIN": "lcb.py"} if _variables is None else _variables.copy()
     found: list[str] = []
     for (words, reserved), substs in zip(segments, substitutions, strict=True):
         for code in substs:
             if _depth < _MAX_SHELL_DEPTH:
-                found += lcb_subcommands(code, lcb_repo=lcb_repo, _depth=_depth + 1, _variables=dict(variables))
+                found += lcb_subcommands(code, lcb_repo=lcb_repo, _depth=_depth + 1, _variables=variables)
         words = _strip_command_keywords(words, reserved)
         if not words:  # `then` / `do` / `else` alone on its line
             continue
