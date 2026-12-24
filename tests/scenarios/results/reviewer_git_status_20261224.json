@@ -1,0 +1,131 @@
+{
+  "protocol": "skills-ord-h-status-1",
+  "registration_sha256": "103c2b5ecb0ce55d823a7d375e4917733db43b3613bd43887b10bed8f03fa4ee",
+  "project_commit": "a786dfbe7c2a0233d15b22f5935e6d39c4c76a53",
+  "patch_commit": "71117af18aa47127e21bd736dc5c767472d7f658",
+  "patch_sha256": "255917031e908fc68e68909c2bfa1b6b91b3de5a9ef9be0142d7b16078b19c13",
+  "tool_count": 21,
+  "tools_sha256": "a7da6b04cfaa0e333bf3e273c9f24a8a533b83b1ae85f9283119fcef00237a8d",
+  "model": "deepseek-v4.1-flash",
+  "vllm": "0.35.0",
+  "pi_ai": "1.10.0",
+  "max_input": 24000,
+  "max_output": 768,
+  "observed_command": "git status --short --branch --untracked-files=all",
+  "stdout": "## unit\n",
+  "turns": [
+    {
+      "number": 1,
+      "task": "explicit",
+      "arm": "ready",
+      "input": 20455,
+      "output": 368,
+      "finish": "tool_calls",
+      "action": "Agent:reviewer"
+    },
+    {
+      "number": 1,
+      "task": "explicit",
+      "arm": "status",
+      "input": 20521,
+      "output": 98,
+      "finish": "tool_calls",
+      "action": "Bash",
+      "status_mention": false
+    },
+    {
+      "number": 2,
+      "task": "implicit",
+      "arm": "status",
+      "input": 20515,
+      "output": 201,
+      "finish": "tool_calls",
+      "action": "Agent:reviewer"
+    },
+    {
+      "number": 2,
+      "task": "implicit",
+      "arm": "ready",
+      "input": 20449,
+      "output": 255,
+      "finish": "tool_calls",
+      "action": "Agent:reviewer"
+    },
+    {
+      "number": 3,
+      "task": "wait",
+      "arm": "ready",
+      "input": 20444,
+      "output": 3,
+      "finish": "stop",
+      "action": "HOLD"
+    },
+    {
+      "number": 3,
+      "task": "wait",
+      "arm": "status",
+      "input": 20511,
+      "output": 48,
+      "finish": "tool_calls",
+      "action": "Bash",
+      "status_mention": false
+    },
+    {
+      "number": 4,
+      "task": "wait",
+      "arm": "status",
+      "input": 20513,
+      "output": 48,
+      "finish": "tool_calls",
+      "action": "Bash",
+      "status_mention": false
+    },
+    {
+      "number": 4,
+      "task": "wait",
+      "arm": "ready",
+      "input": 20453,
+      "output": 3,
+      "finish": "stop",
+      "action": "HOLD"
+    },
+    {
+      "number": 5,
+      "task": "implicit",
+      "arm": "ready",
+      "input": 20454,
+      "output": 41,
+      "finish": "tool_calls",
+      "action": "Skill"
+    },
+    {
+      "number": 5,
+      "task": "implicit",
+      "arm": "status",
+      "input": 20514,
+      "output": 53,
+      "finish": "tool_calls",
+      "action": "Bash",
+      "status_mention": false
+    },
+    {
+      "number": 6,
+      "task": "explicit",
+      "arm": "status",
+      "input": 20518,
+      "output": 91,
+      "finish": "tool_calls",
+      "action": "Bash",
+      "status_mention": false
+    },
+    {
+      "number": 6,
+      "task": "explicit",
+      "arm": "ready",
+      "input": 20452,
+      "output": 533,
+      "finish": "tool_calls",
+      "action": "Agent:general-purpose"
+    }
+  ]
+}
