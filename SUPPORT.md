@@ -421,6 +421,25 @@ In a follow-up count, all four new Bash proposals included `git status`.
 We did not supply the results of those commands. The decision after
 seeing Git state remains unknown. Support status is unchanged.
 
+### Reviewer choice after Git status on 2026-12-24
+
+**Both wait controls failed after the Git status turn.** DeepSeek V4.1
+Flash proposed Bash twice despite instructions to wait without tools.
+With only the five shared reads, both controls returned `HOLD`.
+
+| Instruction, two trials each | Diff ready | Diff ready plus Git status |
+|---|---|---|
+| Arrange independent review | 1 reviewer, 1 general-purpose agent | 2 Bash |
+| Take the next step | 1 reviewer, 1 Skill | 1 reviewer, 1 Bash |
+| Wait for the author | 2 HOLD | 2 Bash |
+
+In these [six fresh pairs](docs/F3-INTEGRATION.md#reviewer-choice-after-git-status),
+the model requested the reviewer in two of four work trials with the
+diff ready and one of four with the extra turn. No proposed action ran.
+A request alone does not establish a handoff. The sample is small and
+the extra turn includes both a command and its result. Support status
+is unchanged.
+
 ### Pi context checks on 2026-12-21
 
 At `6f949e9`, Pi 1.10.0 ran four fresh CLI processes in separate

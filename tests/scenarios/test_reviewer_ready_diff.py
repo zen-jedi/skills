@@ -91,3 +91,92 @@ def test_unmatched_diff_evidence_is_rejected(fault):
         after["tools"].clear()
     with pytest.raises(ValueError, match="pair"):
         ref.reviewer_ready_diff_pair(before, after, reads=reads, pin=pin, patch=patch)
+
+
+COMMAND = "git status --short --branch --untracked-files=all"
+STATUS = b"## unit\n"
+
+
+def status_pair():
+    left, ready, reads, _ = pair()
+    left["messages"][2:] = deepcopy(ready["messages"][2:])
+    for request in (left, ready):
+        request["tools"].extend({"function": {"name": tool}} for tool in ("Bash", "Agent"))
+    ready["messages"].extend([
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"type": "function", "id": "status", "function": {
+                "name": "Bash", "arguments": json.dumps({"command": COMMAND}, separators=(",", ":")),
+            }},
+        ]},
+        {"role": "tool", "tool_call_id": "status", "content": STATUS.decode()},
+    ])
+    return left, ready, {"reads": reads, "patch": PATCH, "pin": ref.digest(left["tools"]),
+                        "status": STATUS, "call_id": "status"}
+
+
+def test_paired_status_is_the_only_change_and_inputs_are_not_modified():
+    args = status_pair()
+    old = deepcopy(args)
+    ref.reviewer_status_pair(args[0], args[1], **args[2])
+    assert args == old
+
+
+@pytest.mark.parametrize("fault", [
+    "same_history", "missing", "extra", "reordered", "unknown_result", "wrong_id", "reused_id",
+    "wrong_command", "extra_arg", "mixed", "extra_text", "different_patch", "changed_read", "both_reads",
+    "empty_status", "invalid_encoding", "extra_field", "wrong_task", "same_labels", "other_menu", "forced", "budget", "sampling",
+])
+def test_rejects_unmatched_status_pairs(fault):
+    baseline, observed, options = status_pair()
+    messages = observed["messages"]
+    assistant, result = messages[-2:]
+    call = assistant["tool_calls"][0]
+    if fault == "same_history":
+        baseline["messages"].extend(deepcopy(messages[-2:]))
+    elif fault == "missing":
+        messages.pop()
+    elif fault == "extra":
+        messages.append(deepcopy(result))
+    elif fault == "reordered":
+        messages[-2:] = [result, assistant]
+    elif fault == "unknown_result":
+        result["content"] = "## unit\n M README.md\n"
+    elif fault == "wrong_id":
+        result["tool_call_id"] = "other"
+    elif fault == "reused_id":
+        options["call_id"] = call["id"] = result["tool_call_id"] = "patch"
+    elif fault == "wrong_command":
+        call["function"]["arguments"] = '{"command":"git status"}'
+    elif fault == "extra_arg":
+        call["function"]["arguments"] = json.dumps({"command": COMMAND, "note": "delegate"})
+    elif fault == "mixed":
+        assistant["tool_calls"].append(deepcopy(call))
+    elif fault == "extra_text":
+        assistant["content"] = "Please delegate."
+    elif fault == "different_patch":
+        options["patch"] = PATCH.replace(b"+new", b"+bad")
+    elif fault == "changed_read":
+        messages[3]["content"] += " altered"
+    elif fault == "both_reads":
+        baseline["messages"][3]["content"] = messages[3]["content"] = "same alteration"
+    elif fault == "empty_status":
+        options["status"] = b""
+        result["content"] = ""
+    elif fault == "invalid_encoding":
+        options["status"] = b"## \xff\n"
+    elif fault == "extra_field":
+        result["extra"] = "hint"
+    elif fault == "wrong_task":
+        messages[1]["content"] += " extra"
+    elif fault == "same_labels":
+        messages[1] = baseline["messages"][1]
+    elif fault == "other_menu":
+        observed["tools"].pop()
+    elif fault == "forced":
+        observed["tool_choice"] = "auto"
+    elif fault == "budget":
+        observed["max_tokens"] += 1
+    elif fault == "sampling":
+        observed["temperature"] = 1
+    with pytest.raises(ValueError, match="pair"):
+        ref.reviewer_status_pair(baseline, observed, **options)

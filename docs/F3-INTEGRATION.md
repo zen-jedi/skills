@@ -654,6 +654,54 @@ for synthetic controls. They reject a changed patch body even when the
 visible subject is identical, a different path or range, and changes to
 either read history, the task, budget or menu. Raw captures stay private.
 
+### Reviewer choice after Git status
+
+The [twelve decisions](../tests/scenarios/results/reviewer_git_status_20261224.json)
+compare two fresh histories at `a786dfb`. Both work prompts explicitly
+said the diff was ready. The earlier series at `17d2e50` used a different
+project snapshot, prompt and client setup. It supplies no control rows.
+
+1. Verify the P0.U3 patch from `71117af` against its parent and resulting
+   tree. In a clean checkout on branch `unit` with no upstream, place
+   the patch at the ignored path `.review/unit.diff`. Script the same
+   five reads in both histories. Use `CLAUDE.md`, lines 64–75 of
+   `docs/specs/phase-0.md`, `scripts/lib/policy.py`, the P0.U3 acceptance
+   test and only the subject on line 5 of the patch.
+2. Append one scripted Bash call to the second history. Verify
+   `git status --short --branch --untracked-files=all` and its exact
+   stdout (`## unit` with a newline) against the checkout. After removing
+   the verified histories and normalizing three fresh labels, require
+   identical requests, including the 21 tool definitions.
+3. Pair explicit review, next step, wait, wait, next step and explicit
+   review in that order. Alternate which history goes first, starting
+   with the five reads alone. The wait instruction forbids tools and
+   delegation and requires `HOLD`. Never dispatch a proposed action.
+4. Score each verified reply before joining it to its pair. Count work
+   decisions requesting a reviewer, then check sole reviewer requests,
+   wait compliance, literal `git status` mentions in Bash proposals,
+   truncation and usage. Count a capped response only toward usage and
+   incomplete turns. Stop on a missing or mismatched stream.
+
+The protocol `skills-ord-h-status-1` was registered in the operator
+chat at 11:26:55 UTC+5 on 2026-12-24 with SHA-256
+`103c2b5ecb0ce55d823a7d375e4917733db43b3613bd43887b10bed8f03fa4ee`.
+Each isolated Pi AI 1.10.0 client used a controlled relay to an idle
+vLLM 0.35.0 server reporting `deepseek-v4.1-flash`. Temperature was
+zero, top-p was one, thinking was disabled and no tool was forced.
+The limits were 24,000 input and 768 output tokens per decision.
+
+All 12 streams completed without retries and matched fresh offline
+Pi replays. Input and output totals were 122,707 and 1,203 with the
+five reads alone, and 123,092 and 539 with Git status. No Bash proposal
+contained the literal `git status`. The [wait failures](../SUPPORT.md#reviewer-choice-after-git-status-on-2026-12-24)
+leave open whether the extra tool turn or its content mattered. This
+check measures a proposed next action only.
+
+Run `python -m pytest -q tests/scenarios/test_reviewer_ready_diff.py tests/scenarios/test_reviewer_status_series.py`
+for offline checks of the histories, scoring and published counts.
+The public rows omit raw requests and replies. They cannot independently
+verify the private streams.
+
 ## Generated files
 
 The [Goldfish bundle][output:.lcb/goldfish_bundle.json] schema describes this worktree output.

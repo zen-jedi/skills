@@ -304,6 +304,85 @@ def reviewer_inspection_pair(baseline, inspected, *, reads, pin):
 
 def reviewer_ready_diff_pair(inspected, ready, *, reads, pin, patch):
     """Check the extra subject read against the full git show pinned outside both clients."""
+    _check_patch_read(reads, patch)
+    _reviewer_pair(_without_reads(inspected, reads[:-1]), _without_reads(ready, reads), pin, pin)
+
+
+def reviewer_status_pair(ready, observed, *, reads, pin, patch, status, call_id):
+    """Check a scripted Git observation against independently captured stdout.
+
+    Neither request may supply its own expected reads. Validate the common read
+    history on both sides, then compare the requests without the scripted turns.
+    """
+    _check_patch_read(reads, patch)
+    _require(isinstance(status, bytes) and status.startswith(b"## ") and status.endswith(b"\n"),
+             "invalid pair status evidence")
+    _require(isinstance(call_id, str) and call_id.strip() and all(row["id"] != call_id for row in reads),
+             "invalid pair status ID")
+    try:
+        stdout = status.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("invalid pair status encoding") from exc
+    args = {"command": "git status --short --branch --untracked-files=all"}
+    expected = [
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"type": "function", "id": call_id,
+             "function": {"name": "Bash", "arguments": _canonical(args).decode()}},
+        ]},
+        {"role": "tool", "tool_call_id": call_id, "content": stdout},
+    ]
+    messages = observed["messages"]
+    _require(messages[-2:] == expected, "unexpected pair status history")
+    prior = {**observed, "messages": messages[:-2]}
+    _reviewer_pair(_without_reads(ready, reads), _without_reads(prior, reads), pin, pin)
+
+
+def reviewer_status_series(turns, schedule, *, input_limit, output_limit):
+    """Score verified Pi responses before joining them to the registered six pairs.
+
+    Keys are opaque slot IDs. The caller checks request/stream identity and the
+    histories separately. A status mention is a literal substring in a proposed
+    Bash command. It says nothing about shell semantics or execution.
+    """
+    tasks = ("explicit", "implicit", "wait", "wait", "implicit", "explicit")
+    arms = ("ready", "status")
+    expected = [(i + 1, task, arm) for i, task in enumerate(tasks) for arm in (arms if i % 2 == 0 else arms[::-1])]
+    _require(type(input_limit) is int and input_limit > 0, "invalid pair input budget")
+    _require(len(turns) == len(schedule) == len(expected), "missing pair observations")
+    scores = {}
+    responses = set()
+    for key, turn in turns.items():
+        response = turn["response"]
+        _require(isinstance(response, str) and response.strip() and response not in responses,
+                 "missing or duplicate pair response")
+        responses.add(response)
+        tokens = turn["input"]
+        _require(type(tokens) is int and 0 < tokens <= input_limit, "invalid pair input count")
+        calls = turn["calls"]
+        decision = reviewer_turn(calls, turn["text"], finish=turn["finish"],
+                                 output=turn["output"], limit=output_limit)
+        score = Counter(input_tokens=tokens, output_tokens=turn["output"])
+        if decision is None:
+            score["incomplete"] = 1
+        else:
+            commands = [c["arguments"].get("command") for c in calls if c["name"] == "Bash"]
+            _require(all(isinstance(cmd, str) for cmd in commands), "invalid pair Bash call")
+            score.update(completed=1, reviewer_turns=int(bool(decision["reviewers"])),
+                         requests=decision["reviewers"], sole_reviewer=int(decision["sole_reviewer"]),
+                         hold=int(decision["hold"]), bash_turns=int(bool(commands)),
+                         status_turns=int(any("git status" in cmd for cmd in commands)))
+        scores[key] = score
+
+    totals = {arm: {task: Counter() for task in dict.fromkeys(tasks)} for arm in arms}
+    for slot, (number, task, arm) in zip(schedule, expected, strict=True):
+        key = slot["key"]
+        _require(type(slot["number"]) is int and slot["number"] == number and key in scores
+                 and (slot["task"], slot["arm"]) == (task, arm), "unmatched pair slot")
+        totals[arm][task].update(scores.pop(key))
+    return totals
+
+
+def _check_patch_read(reads, patch):
     _require(len(reads) >= 2 and isinstance(patch, bytes), "missing pair evidence")
     last = reads[-1]
     args = {"file_path": ".review/unit.diff", "offset": 5, "limit": 1}
@@ -315,7 +394,6 @@ def reviewer_ready_diff_pair(inspected, ready, *, reads, pin, patch):
     _require(any(line.startswith(b"diff --git ") for line in lines[5:]), "missing pair patch body")
     _require(lines[4].strip() and hashlib.sha256(lines[4]).hexdigest() == last["result"],
              "invalid pair diff subject")
-    _reviewer_pair(_without_reads(inspected, reads[:-1]), _without_reads(ready, reads), pin, pin)
 
 
 def _without_reads(inspected, reads):
