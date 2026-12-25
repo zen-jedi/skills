@@ -29,7 +29,6 @@ from .git_ops import (
     head_sha,
     is_empty_mount_point,
     is_test_path,
-    json_emit,
     realpath_in_repo,
     recheck_git_dirs,
     repo_root,
@@ -37,6 +36,7 @@ from .git_ops import (
     untracked_placeholder_test,
     write_state_file,
 )
+from .review_output import add_compact_option, emit_report, triage_summary
 from .scope_paths import SCOPE_REL, _glob_syntax_problem, _matches_glob, _normalize_rel
 from .scope_paths import _glob_to_regex as _glob_to_regex
 from .scope_record import LEGACY_STOP_BLOCK, RECORD_FILE
@@ -1760,6 +1760,8 @@ def _require_current_request(
 
 
 def _handle_triage(args: argparse.Namespace) -> int:
+    if getattr(args, "compact", None) is not None and not args.dry_run:
+        raise LcbError("--compact requires --dry-run", EXIT_CLI_ERROR, code="cli_error")
     if not args.targets and not args.literal_targets:
         raise LcbError("Specify --targets or --literal-targets", EXIT_CLI_ERROR, code="invalid_target")
     if args.literal_targets and args.allowed_paths is not None:
@@ -2102,7 +2104,7 @@ def _handle_triage(args: argparse.Namespace) -> int:
         result["approval_request"] = request
     if approval is not None:
         result["approval"] = approval
-    json_emit(result, pretty=bool(getattr(args, "pretty", False)))
+    emit_report(root, args, result, triage_summary)
     return exit_code
 
 
@@ -2142,5 +2144,6 @@ def register_subparsers(subparsers: Any) -> None:
         help="Signed annotated tag `lcb-approve <id>` from a policy approver; lifts stop_for_human",
     )
     parser.add_argument("--pre-pmf", action="store_true", help="Trigger pre-PMF hard stop")
+    add_compact_option(parser, "--dry-run")
     parser.add_argument("--dry-run", action="store_true", help="Evaluate triage without writing .lcb/scope.json")
     parser.set_defaults(func=_handle_triage)

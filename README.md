@@ -131,6 +131,20 @@ checked-in schema using a Markdown reference definition such as the ones under
 The schema must have the same filename stem and end in `.schema.json`. A link directly
 to the output still requires that file.
 
+### Save full ground and triage reports
+
+Use `--compact FILE` for a short JSON summary on stdout and the full UTF-8 report in a new file outside the checkout. Use an existing directory on a filesystem that supports hard links. The path is relative to the working directory. Existing files are never replaced.
+
+```bash
+python3 scripts/lcb.py --repo /path/to/repo ground --assumptions --compact /tmp/assumptions.json
+python3 scripts/lcb.py --repo /path/to/repo triage --targets src/foo.py --dry-run --compact /tmp/triage.json
+```
+
+Each summary includes the absolute path, byte count and SHA-256 in `full_json`. Preview lists pair `items` with an `omitted` count. The 50,000-byte stdout limit applies even with `--pretty`. Without `--compact`, the full report still goes to stdout.
+
+- `ground-summary-v1` reports occurrence counts, files scanned, reasons for skips and examples. Combine `--assumptions` with citations, diff, link or TypeScript checks. A failing check still returns 3 and saves the full report. A rejected `--review-sha` publishes nothing.
+- `triage-summary-v1` reports the lane, stop criteria, warnings, impact counts and next action. A human stop retains the approval request and exit 4. Only `--dry-run` accepts this option. No scope is installed. The proposed scope, its timestamp, all tests and all next steps remain in the file.
+
 ### Compare project specifications
 
 Run `python3 scripts/lcb.py --repo . project spec-diff --old before.json --new after.json`

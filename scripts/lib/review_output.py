@@ -1,4 +1,4 @@
-"""Present one pinned snapshot as the original map or a bounded summary and a full file."""
+"""Bounded JSON summaries and lossless file output for review, ground and triage."""
 
 from __future__ import annotations
 
@@ -9,22 +9,22 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
-from .git_ops import EXIT_CLI_ERROR, LcbError, json_emit, recheck_git_dirs
+from .git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_POLICY_FAIL, LcbError, json_emit, recheck_git_dirs
 
 SUMMARY_BYTES = 50_000
 TOP_AREAS = 10
 
 
-def add_compact_option(parser):
+def add_compact_option(parser, requires="--ref"):
     parser.add_argument(
         "--compact",
         type=Path,
         metavar="FILE",
-        help="With --ref, save the full snapshot to a new file outside the checkout and print a short JSON summary",
+        help=f"With {requires}, save full JSON to a new file outside the checkout and print a short JSON summary",
     )
 
 
-def _summary(snapshot, full_json):
+def _snapshot_summary(snapshot, full_json):
     areas = snapshot["areas"]
     reads = snapshot["blob_reads"]
     summary = {
@@ -48,20 +48,89 @@ def _summary(snapshot, full_json):
         if selected := plan.get("selected"):
             summary["shards"]["selected"] = {k: selected[k] for k in ("shard_id", "index", "count", "coverage")}
 
-    # Pretty, ASCII-escaped JSON bounds both normal encodings, including the final newline.
-    # Drop whole preview rows, never truncate paths or the authoritative snapshot.
-    while len(json.dumps(summary, indent=2, ensure_ascii=True)) + 1 > SUMMARY_BYTES:
-        if not summary["top_areas"]:
-            raise LcbError("Snapshot summary exceeds the byte limit", EXIT_CLI_ERROR, code="summary_too_large")
-        summary["top_areas"].pop()
+    return summary
+
+
+def _preview(items, limit=5):
+    """Keep whole rows and make every omission visible, even for one very long path."""
+    rows = items[:limit]
+    while rows and len(json.dumps(rows, indent=2, ensure_ascii=True)) > 4096:
+        rows.pop()
+    return {"items": rows, "omitted": len(items) - len(rows)}
+
+
+def ground_summary(report, full_json):
+    footprint = report["assumption_footprint"]
+    drift = report["diff_drift"]
+    return {
+        "format": "ground-summary-v1",
+        "ok": report["ok"],
+        "exit_code": EXIT_OK if report["ok"] else EXIT_POLICY_FAIL,
+        "full_json": full_json,
+        "review_sha": report.get("review_sha"),
+        "assumption_footprint": {
+            "counts": footprint["counts"],
+            "total": footprint["total"],
+            "scanned_files": len(footprint["scanned_files"]),
+            "not_scanned": len(footprint["not_scanned"]),
+            "not_scanned_reasons": Counter(row["reason"] for row in footprint["not_scanned"]),
+            "examples": _preview(footprint["occurrences"]),
+        },
+        "counts": {k: len(report[k]) for k in ("citations", "links", "errors", "tsc_projects", "tsc_diagnostics")},
+        "tsc_checked": report["tsc_checked"],
+        "tsc_ok": report["tsc_ok"],
+        "diff_drift": None if drift is None else {
+            "base_sha": drift["base_sha"],
+            "head_sha": drift["head_sha"],
+            **{k: len(drift[k]) for k in (
+                "changed_source_files", "linked_docs", "removed_or_renamed_symbols", "stale_mentions", "missing_files"
+            )},
+        },
+        "error_kinds": Counter(row["kind"] for row in report["errors"]),
+        "errors": _preview(report["errors"]),
+    }
+
+
+def triage_summary(report, full_json):
+    scope = report["scope"]
+    summary = {
+        "format": "triage-summary-v1",
+        **{k: report[k] for k in (
+            "ok", "exit_code", "dry_run", "scope_path", "base_ref", "lane", "door_kind",
+            "plan_required", "stop_criteria_triggered", "hotspot_percentile"
+        )},
+        "full_json": full_json,
+        "created_at": scope["created_at"],
+        "max_nontest_files": scope["max_nontest_files"],
+        "wave_id": scope["wave_id"],
+        "counts": {
+            **{k: len(report[k]) for k in (
+                "targets", "planned_targets", "packages", "temporal_coupling", "cross_package_imports",
+                "impacted_nontest_files", "discovered_tests", "warnings"
+            )},
+            "allowed_paths": len(scope["allowed_paths"]),
+            "locked_test_paths": len(scope["locked_test_paths"]),
+        },
+        "targets": _preview(report["targets"]),
+        "warnings": _preview(report["warnings"]),
+        "next_steps": _preview(report["next_steps"], limit=5 if "approval_request" in report else 1),
+        "approved": "approval" in report,
+    }
+    if "approval_request" in report:
+        summary["approval_request"] = report["approval_request"]
     return summary
 
 
 def emit_snapshot(root, args, snapshot):
-    """Keep the default stdout contract. Publish a requested file once, without replacing any entry."""
+    emit_report(root, args, snapshot, _snapshot_summary)
+
+
+def emit_report(root, args, report, summarize):
+    """Publish the same result that would have gone to stdout, never replacing an existing file."""
     path = getattr(args, "compact", None)
+    pretty = bool(getattr(args, "pretty", False))
     if path is None:
-        json_emit(snapshot, pretty=args.pretty)
+        json_emit(report, pretty=pretty)
         return
     try:
         target = path.parent.resolve(strict=True) / path.name
@@ -74,16 +143,21 @@ def emit_snapshot(root, args, snapshot):
         temp = tempfile.NamedTemporaryFile(mode="w+", encoding="utf-8", newline="\n", dir=target.parent, delete=False)
         try:
             with temp:
-                json_emit(snapshot, pretty=args.pretty, stream=temp)
+                json_emit(report, pretty=pretty, stream=temp)
                 os.fsync(temp.fileno())
                 size = temp.buffer.tell()
                 temp.buffer.seek(0)
                 digest = hashlib.file_digest(temp.buffer, "sha256").hexdigest()
-            summary = _summary(snapshot, {"path": str(target), "bytes": size, "sha256": digest})
+            summary = summarize(report, {"path": str(target), "bytes": size, "sha256": digest})
+            # Count the largest encoding before publication, including the final newline.
+            while len(json.dumps(summary, indent=2, ensure_ascii=True)) + 1 > SUMMARY_BYTES:
+                if not summary.get("top_areas"):
+                    raise LcbError("Summary exceeds the byte limit", EXIT_CLI_ERROR, code="summary_too_large")
+                summary["top_areas"].pop()
             recheck_git_dirs()
             os.link(temp.name, target)
         finally:
             Path(temp.name).unlink(missing_ok=True)
     except (OSError, RuntimeError) as exc:
-        raise LcbError(f"Cannot save snapshot: {exc}", EXIT_CLI_ERROR, code="invalid_snapshot_output") from exc
-    json_emit(summary, pretty=args.pretty)
+        raise LcbError(f"Cannot save JSON: {exc}", EXIT_CLI_ERROR, code="invalid_snapshot_output") from exc
+    json_emit(summary, pretty=pretty)

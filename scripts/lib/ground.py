@@ -32,6 +32,7 @@ from .git_ops import (
     untracked_placeholder_test,
     without_crash_hook,
 )
+from .review_output import add_compact_option, emit_report, ground_summary
 from .ts_lexer import TsToken, _TsLexer
 
 PY_EXTENSIONS = frozenset({".py", ".pyi"})
@@ -2348,10 +2349,9 @@ def _require_review_snapshot(root: Path, sha: str, evidence: set[str] | None = N
 
 def handle_ground(args: argparse.Namespace) -> int:
     """Execute `lcb.py ground` and emit `ground_result.schema.json` payload."""
-    from .git_ops import json_emit
-
+    if getattr(args, "compact", None) is not None and getattr(args, "assumptions", None) is None:
+        raise LcbError("--compact requires --assumptions", EXIT_CLI_ERROR, code="cli_error")
     root = repo_root(getattr(args, "repo", "."))
-    pretty = bool(getattr(args, "pretty", False))
     review_sha = getattr(args, "review_sha", None)
     if review_sha is not None:
         _require_review_snapshot(root, review_sha)
@@ -2475,7 +2475,7 @@ def handle_ground(args: argparse.Namespace) -> int:
             evidence.update(payload["assumption_footprint"]["scanned_files"])
         _require_review_snapshot(root, review_sha, evidence)
         payload["review_sha"] = review_sha.lower()
-    json_emit(payload, pretty=pretty)
+    emit_report(root, args, payload, ground_summary)
     return EXIT_OK if ok else EXIT_POLICY_FAIL
 
 
@@ -2520,4 +2520,5 @@ def register_subparsers(subparsers: Any) -> None:
         "--review-sha",
         help="Require a clean checkout at this full commit ID before and after grounding review evidence.",
     )
+    add_compact_option(parser, "--assumptions")
     parser.set_defaults(func=handle_ground)
