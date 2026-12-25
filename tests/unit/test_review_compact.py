@@ -201,3 +201,56 @@ def test_failed_block_write_does_not_publish_a_partial_report(tmp_path, monkeypa
                                   {"path": "x" * 150000}, lambda _, meta: meta)
     assert err.value.code == "invalid_snapshot_output"
     assert not capsys.readouterr().out and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("pretty", [False, True])
+def test_full_report_is_written_before_the_last_row_is_visited(tmp_path, pretty):
+    # The old writer split one fully serialized string into small writes.
+    # Counting writes alone would let it pass.
+    row = {"файл": 'src/🚀"\\\n.py', "value": [1.5, -0.0, True, None, {}, []]}
+    rows = [row] * 4096
+
+    class ObservedRows(list):
+        def __iter__(self):
+            for index, item in enumerate(super().__iter__()):
+                if index == len(self) - 1:
+                    assert stream.tell() > 0, "the encoder consumed every row before starting to write"
+                yield item
+
+    dest = tmp_path / "full.json"
+    with dest.open("wb") as stream:
+        size, digest = review_output._write_full_json(stream, {"rows": ObservedRows(rows)}, pretty)
+    fmt = {"indent": 2} if pretty else {"separators": (",", ":")}
+    expected = (json.dumps({"rows": rows}, ensure_ascii=False, **fmt) + "\n").encode()
+    assert dest.read_bytes() == expected
+    assert (size, digest) == (len(expected), hashlib.sha256(expected).hexdigest())
+
+
+@pytest.mark.parametrize("pretty", [False, True])
+def test_stream_splits_long_tokens_and_restarts_for_a_late_invalid_key(tmp_path, pretty):
+    report = {"начало": ["🚀" * 70000, "a\nb", 0], "tail": {"\udcff": None}}
+    dest = tmp_path / "streamed.json"
+
+    class LimitedWriter:
+        def write(self, data):
+            assert 0 < len(data) <= 65536
+            return stream.write(data)
+
+        def __getattr__(self, name):
+            return getattr(stream, name)
+
+    with dest.open("wb") as stream:
+        size, digest = review_output._write_full_json(LimitedWriter(), report, pretty)
+    fmt = {"indent": 2} if pretty else {"separators": (",", ":")}
+    expected = (json.dumps(report, ensure_ascii=True, **fmt) + "\n").encode()
+    assert dest.read_bytes() == expected
+    assert (size, digest) == (len(expected), hashlib.sha256(expected).hexdigest())
+
+
+def test_preview_stops_counting_when_a_nested_row_exceeds_the_limit():
+    class OversizedRow(list):
+        def __iter__(self):
+            yield "x" * 4097
+            pytest.fail("the preview kept serializing an omitted row")
+
+    assert review_output._preview([OversizedRow([1])]) == {"items": [], "omitted": 1}
