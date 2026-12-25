@@ -8,7 +8,6 @@ resolves inside that tree. These tests run the step's `run:` block through bash 
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -16,7 +15,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from conftest import git_run, init_git_repo
+from conftest import ci_step_env, git_run, init_git_repo
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 INSTALL_STEP = "Install test dependencies, run the policy oracle (ci_commands) and check locked tests ran"
@@ -84,7 +83,7 @@ def _run_install_step(repo: Path, base: str, tmp_path: Path) -> subprocess.Compl
     script.write_text(run_block.replace("${{ github.event.pull_request.base.sha || github.before }}", base))
     runner_temp = tmp_path / "runner_temp"
     runner_temp.mkdir()
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("PIP_", "LCB_", "BASE_", "GITHUB_"))}
+    env = ci_step_env("PIP_", "LCB_", "BASE_", "GITHUB_")
     env.update(
         HOME=str(tmp_path / "home"),
         RUNNER_TEMP=str(runner_temp),
@@ -122,12 +121,14 @@ def _working_base_files() -> dict[str, str]:
 
 
 def test_install_step_installs_export_ignored_base_requirements_from_a_real_base_tree(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The export-ignored nested requirements file is still installed, and the base's relative
     `-e .` resolves inside the base tree: the venv imports the base-only value even though the
     checkout under review now carries a different one."""
     repo, base = _base_repo(tmp_path, _working_base_files())
+    # A developer's exported git function must not shadow the runner's real git.
+    monkeypatch.setenv("BASH_FUNC_git%%", "() { return 97; }")
     proc = _run_install_step(repo, base, tmp_path)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "Successfully installed" in proc.stdout, proc.stdout + proc.stderr
