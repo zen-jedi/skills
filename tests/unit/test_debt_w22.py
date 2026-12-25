@@ -26,7 +26,11 @@ import json
 import os
 import subprocess
 import sys
+from argparse import Namespace
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from conftest import LCB_ENTRYPOINT, init_git_repo
 
@@ -260,3 +264,52 @@ def test_segment_cap_counts_pieces_behind_ampersand(tmp_path: Path) -> None:
     assert _bash(repo, under, scoped=False)[0] == "allow"
     under_bad = under + " & rm migrations/001.sql"
     assert _bash(repo, under_bad, scoped=False)[0] == "deny"
+
+
+@pytest.mark.parametrize("command", ["bash -c 'touch src/app.py & touch src/z'", "touch src/app.py src/z"])
+def test_claude_shell_deadline_is_shared_and_returns_a_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str,
+) -> None:
+    from lib import guard, shell_work
+
+    repo = _repo(tmp_path)
+    _scope(repo)
+    event = {"cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": command}}
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(repo))
+    monkeypatch.setattr(guard, "_read_hook_stdin", lambda: (event, None))
+    args = Namespace(mode="hook-claude-pretool", repo=str(repo), scope=guard.SCOPE_REL, base_ref=None)
+    now = 123.0
+    clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr(guard, "time", clock)
+    monkeypatch.setattr(shell_work, "time", clock)
+    seen = []
+    check = guard._check_proposed_write
+
+    def slow_check(*args, **kwargs):
+        nonlocal now
+        seen.append(args[3])
+        now += guard._CLAUDE_SHELL_SECONDS
+        return check(*args, **kwargs)
+
+    monkeypatch.setattr(guard, "_check_proposed_write", slow_check)
+    denied = guard._pretool_decision(args)["hookSpecificOutput"]
+    assert denied["permissionDecision"] == "deny"
+    assert "time budget" in denied["permissionDecisionReason"] and "Next:" in denied["permissionDecisionReason"]
+    assert seen == ["src/app.py"]
+    # The next call has its own deadline. Other hosts keep their own limits.
+    monkeypatch.setattr(guard, "_check_proposed_write", check)
+    assert guard._pretool_decision(args) == {}
+    monkeypatch.setattr(guard, "_check_proposed_write", slow_check)
+    args.mode = "hook-zcode-pretool"
+    assert guard._pretool_decision(args)["hookSpecificOutput"]["permissionDecision"] == "allow"
+    assert seen[-1] == "src/z"
+    args.mode = "hook-codex-pretool"
+    assert guard._pretool_decision(args) == {}
+
+
+def test_claude_shell_deadline_leaves_room_for_startup_and_output() -> None:
+    from lib import guard
+
+    hooks = json.loads((LCB_ENTRYPOINT.parents[1] / "adapters/claude/hooks/hooks.json").read_text())
+    timeout = hooks["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"]
+    assert 0 < guard._CLAUDE_SHELL_SECONDS <= timeout - 5

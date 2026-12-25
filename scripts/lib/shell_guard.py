@@ -1949,6 +1949,40 @@ def _recurse_script(
     )
 
 
+def _literal_env_cwd(root: Path, cwd: Path, tokens: list[str], inner: list[str]) -> Path:
+    """Rebase only a direct file command with one unambiguous env directory.
+
+    Both option readers must agree on the complete child argv. Keep the
+    conservative outer check for aliases, expansions and other wrappers.
+    """
+    if tokens[0] not in ("env", "/bin/env", "/usr/bin/env"):
+        return cwd
+    name = Path(inner[0]).name
+    if name not in {"rm", "rmdir", "unlink", "touch", "tee", "cp", "mv", "truncate", "install"}:
+        return cwd
+    if inner[0] not in (name, f"/bin/{name}", f"/usr/bin/{name}"):
+        return cwd
+    read = _read_wrapper_options(tokens)
+    if read is None or not read[0]:
+        return cwd
+    directory, _, _, index = read
+    options = tuple(tokens[1:1 + index])
+    if options not in {
+        ("-C", directory), ("--chdir", directory), (f"-C{directory}",), (f"--chdir={directory}",),
+    }:
+        return cwd
+    if tokens[1 + index:] != inner or any(ch in directory for ch in "$`~*?[{"):
+        return cwd
+    # Require an existing directory, with no symlink components or parent traversal.
+    target = cwd / directory
+    try:
+        if target.is_relative_to(root) and target.resolve(strict=True) == target and target.is_dir():
+            return target
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return cwd
+
+
 def _wrapper_chdir_denial(
     root: Path,
     cur_cwd: Path,
@@ -1963,8 +1997,8 @@ def _wrapper_chdir_denial(
 ) -> str | None:
     """Deny-only addition for wrappers that change directory (`env -C`/`--chdir`, `sudo -D`/
     `--chdir`) or re-split a string (`env -S`): the inner command is checked AGAIN from the changed
-    directory (or the split string as its own command line), in addition to main's check from the
-    outer cwd. A chdir value that cannot be evaluated exactly (dynamic, or an oversized glob) is
+    directory (or the split string as its own command line), independently of the first
+    unwrap check. A chdir value that cannot be evaluated exactly (dynamic, or an oversized glob) is
     refused under a policy or an active scope; without either, main's result stands."""
     if not tokens:
         return None
@@ -2164,8 +2198,8 @@ def _main_wrapper_chdir_denial(
 ) -> str | None:
     """Deny-only addition for wrappers that change directory (`env -C`/`--chdir`, `sudo -D`/
     `--chdir`) or re-split a string (`env -S`): the inner command is checked AGAIN from the changed
-    directory (or the split string as its own command line), in addition to main's check from the
-    outer cwd. A chdir value that cannot be evaluated exactly (dynamic, or an oversized glob) is
+    directory (or the split string as its own command line), independently of the first
+    unwrap check. A chdir value that cannot be evaluated exactly (dynamic, or an oversized glob) is
     refused under a policy or an active scope; without either, main's result stands."""
     if not tokens:
         return None
@@ -2196,8 +2230,7 @@ def _main_wrapper_chdir_denial(
             "the guard cannot see what the inner command changes",
             "use a literal directory below the repository root.",
         )
-    # the inner command: everything after the wrapper's options (main's unwrap already checked it
-    # from the outer cwd; here it is checked from each candidate directory)
+    # Recheck the legacy option interpretation from each candidate directory.
     inner_line = _main_wrapper_inner_line(tokens)
     if inner_line is None:
         return None
@@ -2493,6 +2526,7 @@ def _check_run_command(
     policy: dict[str, Any] | None = None,
     *,
     check_write: WriteCheck,
+    deadline: float | None = None,
     _depth: int = 0,
     _work_budget: list[int] | None = None,
     _standalone_c: bool = False,
@@ -2503,6 +2537,10 @@ def _check_run_command(
     work = _work_budget if isinstance(_work_budget, _Budget) else _Budget(
         _work_budget if _work_budget is not None else [_MAX_NEW_CHECK_WORK]
     )
+    if _work_budget is None:
+        work.deadline = deadline
+    if timed_out := work.time_denial():
+        return timed_out
     if _depth > 4:
         return _with_next("Blocked deeply nested wrapper commands", "run the inner command directly.")
     init_recheck_allowance(work, cmd_line)
@@ -2535,6 +2573,8 @@ def _check_run_command(
             )
             if denial:
                 work.word_denial = denial
+        if timed_out := work.time_denial():
+            return timed_out
         return None if _depth and work is _work_budget else work.word_denial
     except _BraceOverflow as error:
         return _with_next(
@@ -2628,6 +2668,8 @@ def _walk_program(
     may_have_written = False
     parent_compound, parent_uncertain = _work_budget.compound, _work_budget.uncertain
     for index, (seg, cwd) in enumerate(_locations(parsed, base_cwd, _work_budget)):
+        if timed_out := _work_budget.time_denial():
+            return timed_out
         raw_tokens = list(seg.argv)
         tokens = _strip_env_prefix(raw_tokens)
         cmd = Path(tokens[0]).name if tokens else ""
@@ -2747,8 +2789,16 @@ def _walk_program(
             )
             if _depth >= 4:
                 return _with_next("Blocked deeply nested wrapper commands", "run the inner command directly.")
+            inner_cwd = cur_cwd
+            if (
+                cmd == "env" and inner_argv and scope is not None and not scope.get("tampered")
+                and scope.get("lane") in ("direct", "plan", "wave") and not cwd_uncertain
+                and len(raw_tokens) == len(tokens) and _direct_literals(parsed, seg, _depth)
+                and _single_static_command(parsed)
+            ):
+                inner_cwd = _literal_env_cwd(root, cur_cwd, tokens, inner_argv)
             inner_denial = _check_run_command(
-                root, cur_cwd, scope, inner_line, child_nontest, policy, check_write=check_write,
+                root, inner_cwd, scope, inner_line, child_nontest, policy, check_write=check_write,
                 _depth=_depth + 1, _work_budget=_work_budget,
                 _standalone_c=cmd in _SHELLS and inner_script is tokens[-1],
                 _arguments=creation_arguments(tokens, inner_script)
@@ -3038,6 +3088,8 @@ def _walk_program(
                         "run it on fewer, literal paths below the repository root.",
                     )
                 for candidate in candidates:
+                    if timed_out := _work_budget.time_denial():
+                        return timed_out
                     denial = check_write(
                         root,
                         seg_cwd,

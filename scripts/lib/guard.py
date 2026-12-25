@@ -181,6 +181,7 @@ _WRITE_TOOLS = frozenset(
 _ZCODE_WRITE_TOOLS = frozenset({"write", "edit", "notebookedit"})
 _PATCH_TOOLS = frozenset({"applypatch", "apply_patch", "patch"})
 _ZCODE_PATCH_TOOLS = _PATCH_TOOLS
+_CLAUDE_SHELL_SECONDS = 10.0  # Reserve 5 s of the 15 s PreToolUse timeout for startup and output.
 _ZCODE_SHELL_TOOLS = frozenset({"bash", "run_command", "shell", "local_shell"})  # shell/local_shell: Codex CLI
 _OPENCODE_MULTIEDIT_TOOLS = frozenset({"multiedit"})
 _PROJECT_MEMORY_ROOTS = (
@@ -1677,6 +1678,7 @@ def _handle_hook_zcode_pretool(args: argparse.Namespace) -> int:
 
 
 def _pretool_decision(args: argparse.Namespace) -> dict[str, Any]:
+    deadline = time.monotonic() + _CLAUDE_SHELL_SECONDS if args.mode == "hook-claude-pretool" else None
     allow, deny = _pretool_output(args.mode)
     payload, stdin_err = _read_hook_stdin()
     if stdin_err is not None:
@@ -1750,7 +1752,8 @@ def _pretool_decision(args: argparse.Namespace) -> dict[str, Any]:
         )
     elif tool_name in _ZCODE_SHELL_TOOLS:
         cmd_line = _shell_command_from_input(tool_input, argv_lists=True)  # Codex CLI sends an argv array
-        denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest, policy, check_write=check_write)
+        denial = _check_run_command(root, base_cwd, scope, cmd_line, existing_nontest, policy,
+                                    check_write=check_write, deadline=deadline)
 
     return deny(denial) if denial is not None else allow()
 
