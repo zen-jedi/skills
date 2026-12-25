@@ -1,0 +1,151 @@
+"""The short snapshot is a pointer to the exact full result, including incomplete coverage."""
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from collections import Counter
+from types import SimpleNamespace
+
+import pytest
+
+from conftest import SCRIPTS_DIR, git_run, init_git_repo
+
+sys.path.insert(0, str(SCRIPTS_DIR))
+
+from lib import review_output  # noqa: E402
+from lib.git_ops import LcbError  # noqa: E402
+
+
+@pytest.mark.parametrize("command", [
+    ("review", "start"),
+    ("goldfish", "pack", "--pretty"),
+    ("review", "start", "--budget", "0"),
+    ("review", "start", "--polyglot", "--budget", "0"),
+    ("review", "start", "--shard-size", "2"),
+    ("review", "start", "--shard-size", "2", "--shard", "0", "--budget", "1", "--pretty"),
+])
+def test_full_file_matches_normal_stdout_and_summary_counts(tmp_path, run_lcb, command):
+    root = init_git_repo(tmp_path / "repo", files={
+        "a.py": "import b\nb.f()\n", "b.py": "def f(): pass\n", "c.py": "# code\n",
+        "d.go": "package d\n", "é.py": "# UTF-8\n", "guide.md": "# Notes\n",
+    })
+    args = ("--repo", str(root), *command, "--ref", "HEAD")
+    normal = run_lcb(*args, cwd=tmp_path)
+    assert normal.returncode == 0, normal.stdout
+    full = json.loads(normal.stdout)
+    dest = tmp_path / "карта.json"
+    assert not dest.exists()
+    result = run_lcb(*args, "--compact", dest.name, cwd=tmp_path)
+    assert result.returncode == 0, result.stdout
+    data = dest.read_bytes()
+    assert data == normal.stdout.encode()
+    assert len(result.stdout.encode()) <= 50_000
+    summary = json.loads(result.stdout)
+    assert summary["format"] == "review-summary-v1"
+    assert summary["full_json"] == {"path": str(dest), "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    for key in ("ok", "sha", "status", "budget", "inspected"):
+        assert summary[key] == full[key]
+    for key in ("areas", "packages", "edges", "remaining", "shard_excluded", "polyglot_pending"):
+        assert summary["counts"][key] == len(full.get(key, []))
+    assert summary["area_statuses"] == Counter(a["status"] for a in full["areas"])
+    assert summary["area_reasons"] == Counter(a["reason"] for a in full["areas"] if a["reason"])
+    assert summary["edge_kinds"] == Counter(e["kind"] for e in full["edges"])
+    assert [a["path"] for a in summary["top_areas"]] == [a["path"] for a in full["areas"]]
+    assert "areas" not in summary and "edges" not in summary and "remaining" not in summary
+    if "--shard-size" in command:
+        assert summary["shards"]["coverage"] == full["shards"]["coverage"]
+        assert "shards" not in summary["shards"]
+    if "--shard" in command:
+        assert summary["counts"]["shard_excluded"] > 0 and summary["counts"]["remaining"] > 0
+        assert summary["blob_reads"] == len(full["blob_reads"]) == 1
+        assert summary["shards"]["selected"]["shard_id"] == full["shards"]["selected"]["shard_id"]
+        assert "paths" not in summary["shards"]["selected"]
+    else:
+        assert summary["blob_reads"] == full["blob_reads"]
+    assert not git_run(root, "status", "--porcelain").stdout
+
+
+@pytest.mark.parametrize("options", [(), ("--no-scope",), ("--spec", "foo", "--ref", "HEAD")])
+def test_compact_requires_goldfish_snapshot(temp_repo, tmp_path, run_lcb, options):
+    dest = tmp_path / "map.json"
+    result = run_lcb("--repo", str(temp_repo), "goldfish", "pack", *options, "--compact", str(dest))
+    assert result.returncode == 2 and json.loads(result.stdout)["code"] == "cli_error"
+    assert not dest.exists() and not (temp_repo / ".lcb").exists()
+
+
+def test_refuse_existing_files_and_paths_inside_checkout(temp_repo, tmp_path, run_lcb):
+    old = tmp_path / "kept"
+    old.write_bytes(b"keep")
+    alias = tmp_path / "alias"
+    alias.symlink_to(temp_repo, target_is_directory=True)
+    dangling = tmp_path / "dangling"
+    dangling.symlink_to(tmp_path / "absent")
+    for path in (old, temp_repo / "x", alias / "x", dangling, tmp_path / "absent" / "x"):
+        result = run_lcb("--repo", str(temp_repo), "review", "start", "--ref", "HEAD", "--compact", str(path))
+        assert result.returncode == 2 and json.loads(result.stdout)["code"] == "invalid_snapshot_output"
+    assert old.read_bytes() == b"keep" and dangling.is_symlink()
+    assert not (temp_repo / "x").exists() and not (tmp_path / "absent").exists()
+
+
+def _large_snapshot():
+    paths = ["\x01😃" * 450 + str(i) for i in range(100)]
+    areas = [dict(path=p, priority=0, status="deferred", reason="budget_exhausted", consumers=[]) for p in paths]
+    return dict(ok=True, sha="a" * 40, status="partial", budget=0, inspected=0, blob_reads=0,
+                areas=areas, remaining=paths, edges=[], packages=[], polyglot_pending=[])
+
+
+def test_pretty_summary_bounds_escaped_paths_without_losing_any_in_file(tmp_path, capsys):
+    snapshot = _large_snapshot()
+    args = SimpleNamespace(pretty=True, compact=tmp_path / "snapshot.json")
+    review_output.emit_snapshot(tmp_path / "repo", args, snapshot)
+    output = capsys.readouterr().out
+    summary = json.loads(output)
+    assert len(output.encode()) <= 50_000
+    assert len((json.dumps(summary, indent=2, ensure_ascii=True) + "\n").encode()) <= 50_000
+    assert 0 < len(summary["top_areas"]) < 10
+    assert summary["counts"]["remaining"] == 100
+    assert json.loads(args.compact.read_bytes()) == snapshot
+
+
+@pytest.mark.parametrize("failure", ["race", "recheck", "fsync"])
+def test_failed_publication_leaves_no_temporary_file_or_success(tmp_path, monkeypatch, capsys, failure):
+    dest = tmp_path / "snapshot.json"
+
+    def fail(*args):
+        if failure == "race":
+            dest.write_bytes(b"other writer")
+            raise FileExistsError
+        if failure == "recheck":
+            raise LcbError("git metadata changed", code="unexpected_commondir")
+        raise OSError("disk full")
+
+    if failure == "recheck":
+        monkeypatch.setattr(review_output, "recheck_git_dirs", fail)
+    else:
+        monkeypatch.setattr(review_output.os, "link" if failure == "race" else "fsync", fail)
+    with pytest.raises(LcbError) as err:
+        review_output.emit_snapshot(tmp_path / "repo", SimpleNamespace(pretty=False, compact=dest), _large_snapshot())
+    assert err.value.code == ("unexpected_commondir" if failure == "recheck" else "invalid_snapshot_output")
+    assert not capsys.readouterr().out
+    if failure == "race":
+        assert list(tmp_path.iterdir()) == [dest] and dest.read_bytes() == b"other writer"
+    else:
+        assert not list(tmp_path.iterdir())
+
+
+def test_goldfish_ref_equals_leaves_embedded_cli_untouched(temp_repo, tmp_path, clean_home):
+    tools = temp_repo / "tools"
+    shutil.copytree(SCRIPTS_DIR, tools, ignore=shutil.ignore_patterns("__pycache__"))
+    env = dict(os.environ, HOME=str(clean_home))
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    dest = tmp_path / "map.json"
+    result = subprocess.run(
+        [sys.executable, str(tools / "lcb.py"), "goldfish", "pack", "--ref=HEAD", "--compact", str(dest)],
+        cwd=temp_repo, env=env, capture_output=True,
+    )
+    assert result.returncode == 0, result.stdout
+    assert dest.is_file()
+    assert not list(tools.rglob("__pycache__"))

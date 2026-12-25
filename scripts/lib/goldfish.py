@@ -25,6 +25,7 @@ from .git_ops import (
     write_state_file,
 )
 from .guard import QUIRKS_REL, _collect_diff_changes, _collect_working_changes, _commands_match, _is_quirks_log
+from .review_output import add_compact_option, emit_snapshot
 from .triage import SCOPE_REL, read_active_scope
 
 BUNDLE_REL = ".lcb/goldfish_bundle.json"
@@ -128,6 +129,8 @@ def _handle_goldfish_pack(args: argparse.Namespace) -> int:
             EXIT_CLI_ERROR,
             code="cli_error",
         )
+    if getattr(args, "compact", None) is not None and (ref is None or spec is not None):
+        raise LcbError("--compact requires --ref without --spec", EXIT_CLI_ERROR, code="cli_error")
     if spec is not None:
         from . import alignment
 
@@ -137,7 +140,7 @@ def _handle_goldfish_pack(args: argparse.Namespace) -> int:
     if ref is not None:
         from .review_map import snapshot_map
 
-        json_emit(snapshot_map(root, ref), pretty=args.pretty)
+        emit_snapshot(root, args, snapshot_map(root, ref))
         return EXIT_OK
     head = head_sha(root)
     if no_scope:
@@ -178,6 +181,7 @@ def register_subparsers(subparsers: Any) -> None:
         "pack",
         help=f"Write {BUNDLE_REL} from git and `.lcb/` state (no conversation text)",
     )
+    add_compact_option(pack)
     pack.add_argument("--ref", help="Emit a fresh-context snapshot map on stdout (or bind a ref into --spec)")
     pack.add_argument(
         "--no-scope",

@@ -6,8 +6,9 @@ import hashlib
 from collections import Counter
 
 from . import conformance
-from .git_ops import EXIT_CLI_ERROR, EXIT_INTERNAL, LcbError, json_emit, repo_root
+from .git_ops import EXIT_CLI_ERROR, EXIT_INTERNAL, LcbError, repo_root
 from .review_map import snapshot_map
+from .review_output import add_compact_option, emit_snapshot
 
 SHARD_UNION_PATH_LIMIT = 5000
 """Maximum number of paths echoed in the plan-level union listing; larger unions report
@@ -146,7 +147,7 @@ def _review(args):
         shards = review_shards(payload, args.shard_size)
         if shards is not None:
             payload["shards"] = shards
-        json_emit(payload, pretty=args.pretty)
+        emit_snapshot(root, args, payload)
         return 0
     # Single-shard selection: enumerate the tree metadata once (no blob reads) to build
     # the plan, then read only the selected shard's blobs. A read counter proves the
@@ -186,7 +187,7 @@ def _review(args):
     payload["shards"] = plan
     payload["shards"]["selected"] = dict(selected)
     payload["blob_reads"] = sorted(set(reads))
-    json_emit(payload, pretty=args.pretty)
+    emit_snapshot(root, args, payload)
     return 0
 
 
@@ -211,6 +212,7 @@ def register_subparsers(subparsers):
     conformance.register_subparsers(conf_parser)
 
     start = actions.add_parser("start", help="Map review areas and edges")
+    add_compact_option(start)
     start.add_argument("--ref", required=True, help="Git revision to resolve once")
     start.add_argument("--budget", type=int, help="Maximum source files to inspect")
     start.add_argument(

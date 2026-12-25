@@ -12,7 +12,9 @@ from collections.abc import Sequence
 from pathlib import Path
 
 # A self-review must also leave untracked Python caches untouched.
-if __name__ == "__main__" and ("review" in sys.argv[1:] or ("goldfish" in sys.argv[1:] and "--ref" in sys.argv[1:])):
+if __name__ == "__main__" and (
+    "review" in sys.argv[1:] or ("goldfish" in sys.argv[1:] and any(a.split("=", 1)[0] == "--ref" for a in sys.argv[1:]))
+):
     sys.dont_write_bytecode = True
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
