@@ -254,3 +254,33 @@ def test_preview_stops_counting_when_a_nested_row_exceeds_the_limit():
             pytest.fail("the preview kept serializing an omitted row")
 
     assert review_output._preview([OversizedRow([1])]) == {"items": [], "omitted": 1}
+
+
+@pytest.mark.parametrize("pretty", [False, True])
+def test_small_json_tokens_are_batched_before_utf8_encoding(monkeypatch, pretty):
+    """Count direct token encodings so a per-token conversion regression fails deterministically."""
+    encoder = review_output.json_encoder(pretty=pretty, ensure_ascii=False)
+    original = encoder.iterencode
+    conversions = 0
+
+    class Token(str):
+        def encode(self, *args, **kwargs):
+            nonlocal conversions
+            conversions += 1
+            return super().encode(*args, **kwargs)
+
+    monkeypatch.setattr(encoder, "iterencode", lambda obj: map(Token, original(obj)))
+    monkeypatch.setattr(review_output, "json_encoder", lambda **kwargs: encoder)
+    report = {"rows": [{"city": "Алматы", "n": n, "flag": n % 2 == 0} for n in range(500)]}
+    blocks = list(review_output._json_blocks(report, pretty, False))
+    fmt = {"indent": 2} if pretty else {"separators": (",", ":")}
+    assert b"".join(blocks) == (json.dumps(report, ensure_ascii=False, **fmt) + "\n").encode()
+    assert conversions <= len(blocks) < len(report["rows"])
+
+
+def test_long_unicode_token_between_batches_keeps_order_and_byte_limit():
+    report = {"head": [1, 2, 3], "text": "🐟" * 40000, "tail": ["ё", "\n", None]}
+    blocks = list(review_output._json_blocks(report, False, False))
+    assert all(0 < len(block) <= 65536 for block in blocks)
+    expected = json.dumps(report, ensure_ascii=False, separators=(",", ":")) + "\n"
+    assert b"".join(blocks) == expected.encode()
