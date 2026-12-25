@@ -63,6 +63,13 @@ def diag(message: str) -> None:
     sys.stderr.flush()
 
 
+def json_text(payload: Any, *, pretty: bool, ensure_ascii: bool) -> str:
+    """Serialize the CLI and full report formats identically, without the final newline."""
+    if pretty:
+        return json.dumps(payload, indent=2, ensure_ascii=ensure_ascii)
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=ensure_ascii)
+
+
 def json_emit(
     payload: Any,
     pretty: bool = False,
@@ -76,18 +83,11 @@ def json_emit(
     """
     out = stream if stream is not None else sys.stdout
 
-    def serialize(ensure_ascii: bool) -> str:
-        return (
-            json.dumps(payload, indent=2, ensure_ascii=ensure_ascii)
-            if pretty
-            else json.dumps(payload, separators=(",", ":"), ensure_ascii=ensure_ascii)
-        )
-
-    serialized = serialize(False)
+    serialized = json_text(payload, pretty=pretty, ensure_ascii=False)
     try:
         out.write(f"{serialized}\n")
     except UnicodeEncodeError:
-        serialized = serialize(True)
+        serialized = json_text(payload, pretty=pretty, ensure_ascii=True)
         out.write(f"{serialized}\n")
     out.flush()
 

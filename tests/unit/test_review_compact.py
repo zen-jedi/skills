@@ -149,3 +149,55 @@ def test_goldfish_ref_equals_leaves_embedded_cli_untouched(temp_repo, tmp_path, 
     assert result.returncode == 0, result.stdout
     assert dest.is_file()
     assert not list(tools.rglob("__pycache__"))
+
+
+@pytest.mark.parametrize("pretty", [False, True])
+@pytest.mark.parametrize("last", ["🚀", "\udcfe"])
+def test_compact_hashes_exact_bytes_without_reading_back_the_report(
+    tmp_path, monkeypatch, capsys, pretty, last,
+):
+    # An unencodable filename after the first block makes even earlier Unicode
+    # use the CLI's ASCII fallback. Neither the prefix nor its hash may survive.
+    report = {"rows": ["путь/🚀" * 30000, "after", last]}
+    dest = tmp_path / "report.json"
+    args = SimpleNamespace(compact=dest, pretty=pretty)
+
+    def write_only(*args, **kwargs):
+        file = new_file(*args, **kwargs)
+        assert not file.readable(), "compact output must not need a second pass over the file"
+        return file
+
+    new_file = review_output.tempfile.NamedTemporaryFile
+    monkeypatch.setattr(review_output.tempfile, "NamedTemporaryFile", write_only)
+    review_output.emit_report(tmp_path / "repo", args, report, lambda _, meta: {"full_json": meta})
+    fmt = {"indent": 2} if pretty else {"separators": (",", ":")}
+    expected = (json.dumps(report, ensure_ascii=last == "\udcfe", **fmt) + "\n").encode("utf-8")
+    assert dest.read_bytes() == expected
+    assert json.loads(capsys.readouterr().out)["full_json"] == {
+        "path": str(dest), "bytes": len(expected), "sha256": hashlib.sha256(expected).hexdigest(),
+    }
+    assert list(tmp_path.iterdir()) == [dest]
+
+
+def test_failed_block_write_does_not_publish_a_partial_report(tmp_path, monkeypatch, capsys):
+    dest = tmp_path / "report.json"
+    new_file = review_output.tempfile.NamedTemporaryFile
+
+    def interrupted(*args, **kwargs):
+        file = new_file(*args, **kwargs)
+        write = file.write
+
+        def write_first_block_only(block):
+            if file.tell():
+                raise OSError("disk full after first block")
+            return write(block)
+
+        file.write = write_first_block_only
+        return file
+
+    monkeypatch.setattr(review_output.tempfile, "NamedTemporaryFile", interrupted)
+    with pytest.raises(LcbError, match="disk full after first block") as err:
+        review_output.emit_report(tmp_path / "repo", SimpleNamespace(compact=dest),
+                                  {"path": "x" * 150000}, lambda _, meta: meta)
+    assert err.value.code == "invalid_snapshot_output"
+    assert not capsys.readouterr().out and not list(tmp_path.iterdir())
