@@ -91,8 +91,8 @@ def _is_triage_command(argv: Sequence[str]) -> bool:
     return False
 
 
-def build_parser(*, triage_only: bool = False) -> LcbArgumentParser:
-    """Build the complete CLI by default, including for help and introspection."""
+def _root_parser() -> tuple[LcbArgumentParser, argparse._SubParsersAction]:
+    """Create the same root for full registration and for an unambiguous triage invocation."""
     parser = LcbArgumentParser(
         prog="lcb.py",
         description="Autonomous, harness-independent large-codebase CLI sensors.",
@@ -103,15 +103,26 @@ def build_parser(*, triage_only: bool = False) -> LcbArgumentParser:
         parser_class=LcbArgumentParser,
     )
 
-    if triage_only:
-        triage.register_subparsers(subparsers)
-    else:
-        from lib import goldfish, ground, guard, pack, project_commands, review, run_commands, worktree
+    return parser, subparsers
 
-        # Keep the complete registration tuple visible to pack's static command discovery.
-        for module in (triage, guard, ground, worktree, pack, goldfish, sandbox, run_commands, review, project_commands):
-            module.register_subparsers(subparsers)
 
+def build_parser() -> LcbArgumentParser:
+    """Construct the root CLI parser and register all subsystem subparsers."""
+    from lib import goldfish, ground, guard, pack, review, worktree
+    from lib import project_commands as project
+    from lib import run_commands as run
+
+    parser, subparsers = _root_parser()
+    for module in (triage, guard, ground, worktree, pack, goldfish, sandbox, run, review, project):
+        module.register_subparsers(subparsers)
+
+    _attach_global_options(parser, is_root=True)
+    return parser
+
+
+def _triage_parser() -> LcbArgumentParser:
+    parser, subparsers = _root_parser()
+    triage.register_subparsers(subparsers)
     _attach_global_options(parser, is_root=True)
     return parser
 
@@ -162,7 +173,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         sandbox.require_single_repo(argv_list)
-        parser = build_parser(triage_only=_is_triage_command(argv_list))
+        parser = _triage_parser() if _is_triage_command(argv_list) else build_parser()
         args = parser.parse_args(argv_list)
         sandbox.require_parsed_repo(argv_list, str(getattr(args, "repo", ".")))
         pretty = bool(getattr(args, "pretty", pretty))
