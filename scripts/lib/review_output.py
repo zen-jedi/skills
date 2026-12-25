@@ -12,6 +12,7 @@ from .git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_POLICY_FAIL, LcbError, json_e
 
 SUMMARY_BYTES = 50_000
 TOP_AREAS = 10
+_PREVIEW_BYTES = 4096
 _BLOCK_BYTES = 64 * 1024
 # Keep the list of live encoder fragments small, even for punctuation-heavy input.
 _BATCH_CHARS = 2048
@@ -62,10 +63,21 @@ def _fits_pretty_json(value, limit):
     return True
 
 
+def _preview_fits(rows):
+    # In indented ASCII JSON a string list costs two bytes plus six per row
+    # for punctuation and whitespace. A code point needs at most two Unicode escapes.
+    budget = (_PREVIEW_BYTES - 2 - 6 * len(rows)) // 12
+    for row in rows:
+        if type(row) is not str or len(row) > budget:
+            return _fits_pretty_json(rows, _PREVIEW_BYTES)
+        budget -= len(row)
+    return True
+
+
 def _preview(items, limit=5):
     """Keep whole rows and make every omission visible, even for one very long path."""
     rows = items[:limit]
-    while rows and not _fits_pretty_json(rows, 4096):
+    while rows and not _preview_fits(rows):
         rows.pop()
     return {"items": rows, "omitted": len(items) - len(rows)}
 
@@ -198,9 +210,11 @@ def emit_report(root, args, report, summarize):
         temp = tempfile.NamedTemporaryFile(mode="wb", buffering=4096, dir=target.parent, delete=False)
         try:
             with temp:
-                size, digest = _write_full_json(temp, report, pretty)
-                temp.flush()
-                os.fsync(temp.fileno())
+                # Keep the named file's lifetime, but avoid forwarding each I/O call through its wrapper.
+                stream = temp.file
+                size, digest = _write_full_json(stream, report, pretty)
+                stream.flush()
+                os.fsync(stream.fileno())
             summary = summarize(report, {"path": str(target), "bytes": size, "sha256": digest})
             # Count the largest encoding before publication, including the final newline.
             while not _fits_pretty_json(summary, SUMMARY_BYTES - 1):

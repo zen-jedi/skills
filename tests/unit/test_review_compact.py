@@ -181,21 +181,20 @@ def test_compact_hashes_exact_bytes_without_reading_back_the_report(
 
 def test_failed_block_write_does_not_publish_a_partial_report(tmp_path, monkeypatch, capsys):
     dest = tmp_path / "report.json"
-    new_file = review_output.tempfile.NamedTemporaryFile
+    write_json = review_output._write_full_json
 
-    def interrupted(*args, **kwargs):
-        file = new_file(*args, **kwargs)
-        write = file.write
+    def interrupted(stream, report, pretty):
+        write = stream.write
 
         def write_first_block_only(block):
-            if file.tell():
+            if stream.tell():
                 raise OSError("disk full after first block")
             return write(block)
 
-        file.write = write_first_block_only
-        return file
+        stream.write = write_first_block_only
+        return write_json(stream, report, pretty)
 
-    monkeypatch.setattr(review_output.tempfile, "NamedTemporaryFile", interrupted)
+    monkeypatch.setattr(review_output, "_write_full_json", interrupted)
     with pytest.raises(LcbError, match="disk full after first block") as err:
         review_output.emit_report(tmp_path / "repo", SimpleNamespace(compact=dest),
                                   {"path": "x" * 150000}, lambda _, meta: meta)
@@ -284,3 +283,23 @@ def test_long_unicode_token_between_batches_keeps_order_and_byte_limit():
     assert all(0 < len(block) <= 65536 for block in blocks)
     expected = json.dumps(report, ensure_ascii=False, separators=(",", ":")) + "\n"
     assert b"".join(blocks) == expected.encode()
+
+
+def test_short_string_previews_skip_the_extra_encoder(monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("a bounded string preview should not need another JSON pass")
+
+    monkeypatch.setattr(review_output, "json_encoder", unexpected)
+    rows = ["🐟" * 66, "a" * 68, "ё" * 68, "\n" * 68, '"' * 68, "omitted"]
+    assert review_output._preview(rows) == {"items": rows[:5], "omitted": 1}
+
+
+@pytest.mark.parametrize(
+    "row", ["a" * 4088, "a" * 4089, "🐟" * 341, {"key": ["🐟" * 342]}],
+    ids=["exact-limit", "one-over", "surrogate-pairs", "nested"],
+)
+def test_preview_falls_back_to_exact_escaped_size(row):
+    rows = [row]
+    size = len(json.dumps(rows, indent=2, ensure_ascii=True))
+    expected = rows if size <= 4096 else []
+    assert review_output._preview(rows) == {"items": expected, "omitted": 1 - len(expected)}
