@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -173,6 +174,7 @@ class _Directories:
 class _Budget(list[int]):
     """Shared counters. Restore the caller's execution context on return."""
 
+    deadline: float | None = None
     compound = False
     uncertain = False
     location: _Directories | None = None
@@ -183,6 +185,15 @@ class _Budget(list[int]):
     _tracked_dirs: set[str] | None = None
     _creation_dirs: tuple[str, ...] | None = None
     _wildcard_dirs: dict[str, tuple[str, ...]] | None = None
+
+    def time_denial(self) -> str | None:
+        """Check the host deadline shared by all scripts and targets in this invocation."""
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            return _with_next(
+                "Blocked shell command: the guard reached its time budget",
+                "split the command into smaller steps with fewer targets.",
+            )
+        return None
 
     def protected(self, root: Path, policy: dict[str, Any]) -> list[str]:
         """One index snapshot for this invocation and its nested shell walks only."""

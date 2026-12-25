@@ -1,7 +1,7 @@
 """debt-w1b: LCB-state shell bypasses (FOLLOWUPS lines 44, 50, 51, 52, 53).
 
-Each test pins one fix in `scripts/lib/shell_guard.py` as an additional denial on top of every
-existing check: no command `origin/main` denies may turn allowed, and no allow `origin/main` pins
+The original wave pinned additional denials in `scripts/lib/shell_guard.py`. Except for the explicitly
+adjudicated literal env chdir below, no command `origin/main` denies may turn allowed, and no allow `origin/main` pins
 (for the frozen acceptance goldens) may turn denied. The `origin/main`-denied controls run the
 same helper with the same fixtures so a regression shows as a flipped assertion.
 """
@@ -317,10 +317,68 @@ def test_env_chdir_into_allowed_directory_stays_allowed(repo: Path) -> None:
     assert _run(repo, "env -C src cat app.py", SCOPE) is None
 
 
-def test_env_chdir_inner_write_against_outer_cwd_still_denied(repo: Path) -> None:
-    # origin/main denies the inner write judged against the outer cwd; the chdir recursion only adds
-    # the same command judged from the changed directory, never lifts this deny.
-    assert _run(repo, "env -C src rm app.py", SCOPE) is not None
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "env -C src rm app.py",
+        "env -Csrc touch app.py",
+        "env -C src /bin/cp app.py copy.py",
+        "env -C src mv app.py renamed.py",
+        "env -C src tee output.txt",
+        "env -C src rmdir old",
+        "env -C src unlink old",
+        "env -C src truncate -s0 app.py",
+        "env -C src install app.py copy.py",
+        "env --chdir src rm -- app.py",
+        "/usr/bin/env --chdir=src touch 'new file.py'",
+    ],
+)
+def test_env_chdir_checks_literal_write_from_child_cwd(repo: Path, cmd: str) -> None:
+    # FOLLOWUPS 316: the old outer-cwd assertion pinned a false refusal.
+    assert _run(repo, "rm app.py", SCOPE, POLICY) is not None
+    assert _run(repo, cmd, SCOPE, POLICY) is None
+
+
+def test_env_chdir_uses_actual_directory_and_scope(repo: Path) -> None:
+    sub = repo / "src" / "two words"
+    sub.mkdir()
+    for lane in ("direct", "plan", "wave"):
+        assert _run(repo, f'env -C "{sub}" touch new.py', {**SCOPE, "lane": lane}) is None
+    assert _run(repo, "env -C tests touch test_a.py", {**SCOPE, "locked_test_paths": ["tests/test_a.py"]})
+    assert _run(repo, "env -C migrations touch 001.sql", WIDE_SCOPE, POLICY)
+    assert _run(repo, "env -C src touch app.py", {**SCOPE, "lane": "stop_for_human"})
+    at_cap = {**SCOPE, "max_nontest_files": 1}
+    assert _run(repo, "env -C src touch app.py", at_cap) is None
+    assert _run(repo, "env -C src touch app.py new.py", at_cap)
+    assert _run(repo, "env -C src touch app.py", {**SCOPE, "tampered": "changed"})
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "env -C src touch ../README.md",
+        "env -C docs touch src/app.py",
+        "env -C src touch app.py > README.md",
+        "env -C src > README.md",
+        "env -C src/missing touch x",
+        "env -C src/app.py touch x",
+        'env -C "$dir" touch app.py',
+        "env -C s?c touch app.py",
+        "env -C src touch *.py",
+        "env -C src -C src touch app.py",
+        "env -C src env touch app.py",
+        "sudo -D src touch app.py",
+    ],
+)
+def test_env_chdir_retains_other_refusals(repo: Path, cmd: str) -> None:
+    assert _run(repo, cmd, SCOPE, POLICY) is not None
+
+
+def test_env_chdir_does_not_rebase_outer_redirection_or_follow_directory_alias(repo: Path) -> None:
+    assert _run(repo, "env -C src cat app.py > src/log", SCOPE) is None
+    assert _run(repo, "env -C src cat app.py > log", SCOPE) is not None
+    (repo / "alias").symlink_to("src", target_is_directory=True)
+    assert _run(repo, "env -C alias touch app.py", SCOPE) is not None
 
 
 def test_env_chdir_policy_only_stays_allowed(repo: Path) -> None:
