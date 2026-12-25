@@ -63,11 +63,15 @@ def diag(message: str) -> None:
     sys.stderr.flush()
 
 
-def json_text(payload: Any, *, pretty: bool, ensure_ascii: bool) -> str:
-    """Serialize the CLI and full report formats identically, without the final newline."""
+def json_encoder(*, pretty: bool, ensure_ascii: bool) -> json.JSONEncoder:
+    """Use the same separators and indentation for stdout and streamed reports."""
     if pretty:
-        return json.dumps(payload, indent=2, ensure_ascii=ensure_ascii)
-    return json.dumps(payload, separators=(",", ":"), ensure_ascii=ensure_ascii)
+        return json.JSONEncoder(indent=2, ensure_ascii=ensure_ascii)
+    return json.JSONEncoder(separators=(",", ":"), ensure_ascii=ensure_ascii)
+
+
+def json_text(payload: Any, *, pretty: bool, ensure_ascii: bool) -> str:
+    return json_encoder(pretty=pretty, ensure_ascii=ensure_ascii).encode(payload)
 
 
 def json_emit(

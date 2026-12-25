@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import tempfile
 from collections import Counter
 from pathlib import Path
 
-from .git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_POLICY_FAIL, LcbError, json_emit, json_text, recheck_git_dirs
+from .git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_POLICY_FAIL, LcbError, json_emit, json_encoder, recheck_git_dirs
 
 SUMMARY_BYTES = 50_000
 TOP_AREAS = 10
-_BLOCK_CHARS = 64 * 1024
+_BLOCK_BYTES = 64 * 1024
 
 
 def add_compact_option(parser, requires="--ref"):
@@ -52,10 +51,19 @@ def _snapshot_summary(snapshot, full_json):
     return summary
 
 
+def _fits_pretty_json(value, limit):
+    """Count the largest encoding one token at a time and stop as soon as it exceeds the limit."""
+    for token in json_encoder(pretty=True, ensure_ascii=True).iterencode(value):
+        limit -= len(token)
+        if limit < 0:
+            return False
+    return True
+
+
 def _preview(items, limit=5):
     """Keep whole rows and make every omission visible, even for one very long path."""
     rows = items[:limit]
-    while rows and len(json.dumps(rows, indent=2, ensure_ascii=True)) > 4096:
+    while rows and not _fits_pretty_json(rows, 4096):
         rows.pop()
     return {"items": rows, "omitted": len(items) - len(rows)}
 
@@ -126,25 +134,46 @@ def emit_snapshot(root, args, snapshot):
     emit_report(root, args, snapshot, _snapshot_summary)
 
 
+def _json_blocks(report, pretty, ensure_ascii):
+    """Coalesce small tokens. The encoder can also yield a whole long string in one token."""
+    encoder = json_encoder(pretty=pretty, ensure_ascii=ensure_ascii)
+    pending = bytearray()
+    # A Unicode code point takes at most four UTF-8 bytes.
+    chars = _BLOCK_BYTES // 4
+    for token in encoder.iterencode(report):
+        if len(token) > chars:
+            if pending:
+                yield pending
+                pending = bytearray()
+            for start in range(0, len(token), chars):
+                yield token[start:start + chars].encode("utf-8")
+            continue
+        data = token.encode("utf-8")
+        if len(pending) + len(data) > _BLOCK_BYTES:
+            yield pending
+            pending = bytearray()
+        pending.extend(data)
+    if pending:
+        yield pending
+    yield b"\n"
+
+
 def _write_full_json(stream, report, pretty):
-    """Hash the bytes as written without building a second full-sized string or byte buffer."""
-    def write(text):
+    """Hash exactly what is written, restarting both the file and digest on ASCII fallback."""
+    def write(ensure_ascii):
         digest = hashlib.sha256()
-        for start in range(0, len(text), _BLOCK_CHARS):
-            block = text[start:start + _BLOCK_CHARS].encode("utf-8")
+        for block in _json_blocks(report, pretty, ensure_ascii):
             stream.write(block)
             digest.update(block)
-        stream.write(b"\n")
-        digest.update(b"\n")
         return stream.tell(), digest.hexdigest()
 
     try:
-        return write(json_text(report, pretty=pretty, ensure_ascii=False))
+        return write(False)
     except UnicodeEncodeError:
         # Match json_emit for a non-UTF-8 filename, even after earlier blocks were written.
         stream.seek(0)
         stream.truncate()
-    return write(json_text(report, pretty=pretty, ensure_ascii=True))
+    return write(True)
 
 
 def emit_report(root, args, report, summarize):
@@ -170,7 +199,7 @@ def emit_report(root, args, report, summarize):
                 os.fsync(temp.fileno())
             summary = summarize(report, {"path": str(target), "bytes": size, "sha256": digest})
             # Count the largest encoding before publication, including the final newline.
-            while len(json.dumps(summary, indent=2, ensure_ascii=True)) + 1 > SUMMARY_BYTES:
+            while not _fits_pretty_json(summary, SUMMARY_BYTES - 1):
                 if not summary.get("top_areas"):
                     raise LcbError("Summary exceeds the byte limit", EXIT_CLI_ERROR, code="summary_too_large")
                 summary["top_areas"].pop()
