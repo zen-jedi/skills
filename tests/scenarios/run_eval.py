@@ -190,6 +190,16 @@ def lcb_known_subcommands(lcb_repo: Path | None = None) -> frozenset[str]:
     return frozenset(_lcb_parser(lcb_repo).children)
 
 
+def _ansi_quote_end(text: str, start: int) -> int:
+    """Index past an unquoted $'...' word part, or -1. Only an unescaped apostrophe closes it."""
+    i = start + 2
+    while i < len(text):
+        if text[i] == "'":
+            return i + 1
+        i += 2 if text[i] == "\\" else 1
+    return -1
+
+
 def _shell_tokens(line: str) -> list[tuple[str, Any]]:
     """("op", operator) and ("word", parts) tokens of a shell line, with the quoting of every word part kept.
 
@@ -251,6 +261,21 @@ def _shell_tokens(line: str) -> list[tuple[str, Any]]:
                 parts.append((line[i + 1], "s"))
                 in_word = True
             i += 2
+        elif line.startswith("$$", i):
+            unquoted.append("$$")  # the PID consumes both dollars, even before a single quote
+            in_word = True
+            i += 2
+        elif line.startswith("$'", i):
+            end = _ansi_quote_end(line, i)
+            if end < 0:
+                raise ValueError("unterminated ANSI-C quote")
+            flush_unquoted()
+            # A nested bash -c sees the unquoted script. Decode escaped quotes and
+            # backslashes only; the metric does not interpret numeric character codes.
+            literal = re.sub(r"""\\(['"\\])""", r"\1", line[i + 2 : end - 1])
+            parts.append((literal, "s"))
+            in_word = True
+            i = end
         elif ch == "'":
             end = line.find("'", i + 1)
             if end < 0:
@@ -406,6 +431,12 @@ def _substitution_end(text: str, start: int) -> int:
             i += 1
         elif ch == "\\":
             i += 2
+        elif not in_double and text.startswith("$$", i):
+            i += 2
+        elif not in_double and text.startswith("$'", i):
+            i = _ansi_quote_end(text, i)
+            if i < 0:
+                return -1
         elif ch == "'" and not in_double:
             frames[-1] = (backtick, depth, True, in_double)
             i += 1

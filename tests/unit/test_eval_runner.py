@@ -1017,11 +1017,45 @@ def test_transcript_distinguishes_literal_lcb_bin_from_an_attempt(tmp_path: Path
 
 
 @pytest.mark.parametrize(
+    ("cmd", "actions", "reads"),
+    [
+        (r"echo $'\'; python3 scripts/lcb.py triage #'", [], []),
+        (r"echo $'a\'b'; python3 scripts/lcb.py validate", ["validate"], []),
+        (r"echo $'\\'; python3 scripts/lcb.py triage", ["triage"], []),
+        (r"echo $'\\\'; cat skills/x/SKILL.md #'", [], []),
+        (r"echo x$'\'; cat skills/x/SKILL.md #'; cat skills/y/SKILL.md", [], ["skills/y/SKILL.md"]),
+        (r"""echo "$(echo $'\')'; python3 scripts/lcb.py validate)" """, ["validate"], []),
+        (r"""echo "$(echo $'\')'; cat skills/x/SKILL.md)" """, [], ["skills/x/SKILL.md"]),
+        (r"echo `echo $'a\'b'; python3 scripts/lcb.py triage`", ["triage"], []),
+        (r"echo $'\'$(python3 scripts/lcb.py triage)'; $LCB_BIN validate", ["validate"], []),
+        (r"""echo "$'$(python3 scripts/lcb.py triage)'" """, ["triage"], []),
+        (r"""echo $"$(python3 scripts/lcb.py triage)" """, ["triage"], []),
+        (r"echo \$'\'; python3 scripts/lcb.py validate", ["validate"], []),
+        (r"echo $$'\'; python3 scripts/lcb.py validate", ["validate"], []),
+        (r"$'python3' scripts/lcb.py $'tri'age; cat $'skills/x/SKILL.md'", ["triage"], ["skills/x/SKILL.md"]),
+        (r"$'$LCB_BIN' triage", [], []),
+        (r"bash -c $'echo \'a;b\'; python3 scripts/lcb.py triage'", ["triage"], []),
+        (r"python3 scripts/lcb.py triage; echo $'unfinished\'", [], []),
+        (r"""echo "$(echo $'unfinished\')"; cat skills/x/SKILL.md""", [], []),
+    ],
+)
+def test_ansi_c_quotes_keep_data_out_of_transcript_actions(cmd: str, actions: list[str], reads: list[str]) -> None:
+    assert run_eval.lcb_subcommands(cmd) == actions
+    assert run_eval.skill_file_reads(cmd) == reads
+
+
+def test_transcript_preserves_the_real_call_after_ansi_c_data(tmp_path: Path) -> None:
+    fake = r"echo $'\'; python3 scripts/lcb.py triage #'"
+    real = r"echo $'it\'s'; python3 scripts/lcb.py validate"
+    parsed = run_eval.parse_agy_run_artifacts(_run_command_stream(fake, real), "", tmp_path)
+    assert parsed["lcb_calls"] == [real]
+
+
+@pytest.mark.parametrize(
     "cmd",
     [
         # Known over-counts, accepted for an offline eval counter: docs/FOLLOWUPS.md, "2026-12-10 P11.U5 review
         # round 2". bash runs no lcb in any of these; the counter counts one. A fix makes these fail on purpose.
-        "echo $'\\'; python3 scripts/lcb.py triage #'",  # ANSI-C quoting: `\'` does not end a `$'...'` string
         "(L=scripts/lcb.py); python3 $L triage",  # assigned in a subshell
         "L=scripts/lcb.py | true; python3 $L triage",  # assigned in a pipeline stage
         "false && L=scripts/lcb.py; python3 $L triage",  # assigned in a skipped branch
