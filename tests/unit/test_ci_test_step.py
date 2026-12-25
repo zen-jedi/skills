@@ -10,9 +10,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
-from conftest import git_run, init_git_repo
+from conftest import ci_step_env, git_run, init_git_repo
 
 CI_WORKFLOW = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
 # Phase 1 with U1 and U2 ticked; the next commit unticks U2, whose file keeps a passing and a planted
@@ -31,14 +32,15 @@ def _run_test_step(repo: Path, tmp_path: Path) -> subprocess.CompletedProcess[st
     python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
     python.chmod(0o755)
     (script := tmp_path / "test-step.sh").write_text(run, encoding="utf-8")
-    drop = ("PYTEST", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
-    env = {k: v for k, v in os.environ.items() if not k.startswith(drop)}
+    env = ci_step_env("PYTEST", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
     env.update(PATH=f"{bindir}{os.pathsep}{env['PATH']}", PYTEST_ADDOPTS="", GIT_CONFIG_NOSYSTEM="1")
     return subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", str(script)], cwd=repo,
                           env=env, capture_output=True, text=True, timeout=300)
 
 
-def test_a_historically_ticked_units_planted_failure_fails_the_test_step(tmp_path: Path) -> None:
+def test_a_historically_ticked_units_planted_failure_fails_the_test_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     repo = init_git_repo(tmp_path / "repo", files={
         "docs/PROGRESS.md": "- [x] P1.U1 always ticked\n- [x] P1.U2 ticked only in the former commit\n",
         "tests/acceptance/phase1/test_u1_unit.py": "def test_u1_passes():\n    assert True\n",
@@ -48,6 +50,9 @@ def test_a_historically_ticked_units_planted_failure_fails_the_test_step(tmp_pat
         "- [x] P1.U1 always ticked\n- [ ] P1.U2 ticked only in the former commit\n", encoding="utf-8")
     git_run(repo, "add", "-A")
     git_run(repo, "commit", "-q", "-m", "untick U2")
+    startup = tmp_path / "local-startup.sh"
+    startup.write_text("exit 93\n", encoding="utf-8")
+    monkeypatch.setenv("BASH_ENV", str(startup))
     proc = _run_test_step(repo, tmp_path)
     out = proc.stdout + proc.stderr
     # Inclusion, not nodeid order: `1 failed, 2 passed` shows both units' files ran. The failed

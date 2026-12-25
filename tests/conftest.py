@@ -28,6 +28,14 @@ def _no_ambient_claude_project(request: pytest.FixtureRequest, monkeypatch: pyte
         monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
 
 
+def ci_step_env(*excluded_prefixes: str) -> dict[str, str]:
+    """Bash imports functions and sources BASH_ENV even with --noprofile --norc."""
+    return {
+        key: value for key, value in os.environ.items()
+        if key != "BASH_ENV" and not key.startswith(("BASH_FUNC_", *excluded_prefixes))
+    }
+
+
 def git_run(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     """Run git in an isolated repo directory without ambient GIT_DIR interference."""
     env = os.environ.copy()

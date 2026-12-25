@@ -12,11 +12,16 @@ import importlib.util
 import json
 import os
 import re
+import selectors
 import socket
 import sqlite3
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection
 from pathlib import Path
 
 import pytest
@@ -2059,31 +2064,72 @@ def test_browser_driver_reports_an_engine_that_never_answers_as_red_not_infrastr
     assert json.loads(out.stdout) == {"loaded": False, "reason": "engine_exited"}
 
 
+# Observe the actual listener in the child. Reserving a port and releasing it before
+# spawning serve.py would let another worker take it between the two binds.
+_REPORT_BROWSER_PORT = """
+import runpy, socketserver, sys
+
+activate = socketserver.TCPServer.server_activate
+
+def report_port(server):
+    activate(server)
+    print(server.server_address[1], flush=True)
+
+socketserver.TCPServer.server_activate = report_port
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+@contextmanager
+def _browser_page_server(entry: Path) -> Iterator[int]:
+    cmd = [sys.executable, "-I", "-S", "-B", "-c", _REPORT_BROWSER_PORT, str(BROWSER_SERVE), str(entry), "0"]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                if not selector.select(timeout=5):
+                    pytest.fail("page server did not report its listening port")
+                port = proc.stdout.readline().strip()
+                if not port.isdigit():
+                    pytest.fail(f"page server failed to start (port={port!r}, exit={proc.poll()})")
+            yield int(port)
+        finally:
+            proc.kill()
+
+
+def _page_get(port: int, path: str = "/") -> tuple[int, bytes]:
+    # Connect directly to our loopback listener regardless of the host's HTTP proxy.
+    with closing(HTTPConnection("127.0.0.1", port, timeout=2)) as client:
+        client.request("GET", path)
+        with client.getresponse() as response:
+            return response.status, response.read()
+
+
 def test_browser_serve_answers_only_the_entry(tmp_path: Path) -> None:
     entry = tmp_path / "page.html"
     entry.write_text("<html><title>x</title></html>", encoding="utf-8")
-    with subprocess.Popen([sys.executable, "-I", "-S", "-B", str(BROWSER_SERVE), str(entry), "8123"],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
-        try:
-            import urllib.error
-            import urllib.request
+    with _browser_page_server(entry) as port:
+        assert _page_get(port) == (200, entry.read_bytes())
+        assert _page_get(port, "/other.html")[0] == 404
 
-            for _ in range(50):
-                try:
-                    body = urllib.request.urlopen("http://127.0.0.1:8123/", timeout=2).read()
-                    break
-                except OSError:
-                    time.sleep(0.05)
-            else:
-                pytest.fail("page server never answered")
-            assert body == entry.read_bytes()
-            try:
-                urllib.request.urlopen("http://127.0.0.1:8123/other.html", timeout=2)
-                pytest.fail("served a file that is not the entrypoint")
-            except urllib.error.HTTPError as exc:
-                assert exc.code == 404
-        finally:
-            proc.kill()
+
+def test_browser_servers_are_independent_of_each_other_and_proxies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first, second = tmp_path / "first.html", tmp_path / "second.html"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    with socket.socket() as unavailable:
+        unavailable.bind(("127.0.0.1", 0))
+        for name in ("http_proxy", "HTTP_PROXY"):
+            monkeypatch.setenv(name, f"http://127.0.0.1:{unavailable.getsockname()[1]}")
+        for name in ("no_proxy", "NO_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+        with _browser_page_server(first) as one, _browser_page_server(second) as two:
+            assert one != two
+            assert _page_get(one) == (200, first.read_bytes())
+            assert _page_get(two) == (200, second.read_bytes())
 
 
 def test_browser_serve_is_threaded_and_serves_two_concurrent_gets(tmp_path: Path) -> None:
@@ -2104,27 +2150,8 @@ def test_browser_serve_is_threaded_and_serves_two_concurrent_gets(tmp_path: Path
 
     entry = tmp_path / "page.html"
     entry.write_text("<html><title>Hi</title></html>", encoding="utf-8")
-    with subprocess.Popen([sys.executable, "-I", "-S", "-B", str(BROWSER_SERVE), str(entry), "8123"],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
-        try:
-            import urllib.request
-            from concurrent.futures import ThreadPoolExecutor
-
-            for _ in range(50):
-                try:
-                    urllib.request.urlopen("http://127.0.0.1:8123/", timeout=2).read()
-                    break
-                except OSError:
-                    time.sleep(0.05)
-            else:
-                pytest.fail("page server never answered")
-            # Two healthy concurrent GETs of the same authored entry both return its bytes.
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                bodies = list(pool.map(
-                    lambda _: urllib.request.urlopen("http://127.0.0.1:8123/", timeout=2).read(), range(2)))
-            assert bodies == [entry.read_bytes()] * 2
-        finally:
-            proc.kill()
+    with _browser_page_server(entry) as port, ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(_page_get, [port, port])) == [(200, entry.read_bytes())] * 2
 
 
 def test_browser_driver_rejects_bad_usage(tmp_path: Path) -> None:
