@@ -23,9 +23,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-from lib import goldfish, ground, guard, pack, review, sandbox, triage, worktree  # noqa: E402
-from lib import project_commands as project  # noqa: E402
-from lib import run_commands as run  # noqa: E402
+from lib import sandbox, triage  # noqa: E402
 from lib.git_ops import (  # noqa: E402
     EXIT_CLI_ERROR,
     EXIT_INTERNAL,
@@ -78,8 +76,23 @@ def _attach_global_options(parser: argparse.ArgumentParser, *, is_root: bool) ->
                 _attach_global_options(child, is_root=False)
 
 
-def build_parser() -> LcbArgumentParser:
-    """Construct the root CLI parser and register all subsystem subparsers."""
+def _is_triage_command(argv: Sequence[str]) -> bool:
+    """Recognize only unambiguous root prefixes. Leave all parsing to argparse."""
+    tokens = iter(argv)
+    for token in tokens:
+        if token == "--pretty" or token.startswith("--repo="):
+            continue
+        if token == "--repo":
+            value = next(tokens, None)
+            if value is None or value.startswith("-"):
+                return False
+            continue
+        return token == "triage"
+    return False
+
+
+def _root_parser() -> tuple[LcbArgumentParser, argparse._SubParsersAction]:
+    """Create the same root for full registration and for an unambiguous triage invocation."""
     parser = LcbArgumentParser(
         prog="lcb.py",
         description="Autonomous, harness-independent large-codebase CLI sensors.",
@@ -90,9 +103,26 @@ def build_parser() -> LcbArgumentParser:
         parser_class=LcbArgumentParser,
     )
 
+    return parser, subparsers
+
+
+def build_parser() -> LcbArgumentParser:
+    """Construct the root CLI parser and register all subsystem subparsers."""
+    from lib import goldfish, ground, guard, pack, review, worktree
+    from lib import project_commands as project
+    from lib import run_commands as run
+
+    parser, subparsers = _root_parser()
     for module in (triage, guard, ground, worktree, pack, goldfish, sandbox, run, review, project):
         module.register_subparsers(subparsers)
 
+    _attach_global_options(parser, is_root=True)
+    return parser
+
+
+def _triage_parser() -> LcbArgumentParser:
+    parser, subparsers = _root_parser()
+    triage.register_subparsers(subparsers)
     _attach_global_options(parser, is_root=True)
     return parser
 
@@ -120,6 +150,8 @@ def _run_rechecked(args: argparse.Namespace, pretty: bool) -> int:
         recheck_git_dirs()
     except LcbError as exc:
         if args.command == "guard" and str(getattr(args, "mode", "")).startswith("hook-"):
+            from lib import guard
+
             # `_handle_guard` put the payload back on sys.stdin as an io.StringIO(raw); a repeated
             # stop is released exactly as the mode's own handler releases it (an empty or unparsable
             # payload keeps the failure answer), pretool modes always keep the failure answer.
@@ -141,7 +173,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         sandbox.require_single_repo(argv_list)
-        parser = build_parser()
+        parser = _triage_parser() if _is_triage_command(argv_list) else build_parser()
         args = parser.parse_args(argv_list)
         sandbox.require_parsed_repo(argv_list, str(getattr(args, "repo", ".")))
         pretty = bool(getattr(args, "pretty", pretty))

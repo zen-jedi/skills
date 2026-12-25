@@ -156,3 +156,43 @@ def test_compact_embedded_cli_leaves_no_python_caches(temp_repo, tmp_path, clean
     )
     assert proc.returncode == 0 and dest.exists(), proc.stdout
     assert not list(tools.rglob("__pycache__"))
+
+
+def test_triage_dry_run_loads_only_its_command_tree(tmp_path, temp_repo, clean_home):
+    dest = tmp_path / "triage.json"
+    probe = """
+import sys
+import lcb
+rc = lcb.main(sys.argv[1:])
+unrelated = {"lib.guard", "lib.goldfish", "lib.pack", "lib.review", "lib.project_commands"}
+assert not unrelated.intersection(sys.modules), sorted(unrelated.intersection(sys.modules))
+raise SystemExit(rc)
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", probe, "--repo", str(temp_repo), "triage",
+         "--targets", "src/app.py", "--dry-run", "--pretty", "--compact", str(dest),
+         "--verification-cmd", "python -m pytest"],
+        cwd=SCRIPTS_DIR, env={**os.environ, "HOME": str(clean_home)}, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["full_json"]["bytes"] == dest.stat().st_size
+    assert json.loads(dest.read_bytes())["dry_run"] is True
+
+
+@pytest.mark.parametrize("argv", [
+    ["triage", "--help"],
+    ["--pretty", "--repo=.", "triage", "--help"],
+    ["--repo", "triage", "--pretty", "triage", "--help"],
+    ["--help", "triage"],
+    ["--repo", "triage", "guard", "--help"],
+    ["--repo=triage", "review", "--help"],
+    ["verify", "--help", "--", "triage"],
+])
+def test_triage_dispatch_preserves_help_even_when_triage_is_an_argument(argv, capsys):
+    with pytest.raises(SystemExit) as full:
+        lcb.build_parser().parse_args(argv)
+    expected = capsys.readouterr()
+    with pytest.raises(SystemExit) as selected:
+        lcb.main(argv)
+    assert selected.value.code == full.value.code == 0
+    assert capsys.readouterr() == expected

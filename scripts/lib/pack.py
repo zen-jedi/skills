@@ -883,18 +883,22 @@ def _discover_cli_subcommands(root: Path) -> tuple[list[str], str | None]:
     except (LcbError, OSError, UnicodeDecodeError, SyntaxError) as exc:
         return [], f"failed to parse scripts/lcb.py: {exc}"
 
-    # Resolve the aliases used by the registration loop without importing the CLI.
-    aliases = {
-        alias.asname: alias.name
-        for node in lcb_tree.body
-        if isinstance(node, ast.ImportFrom) and not node.level and node.module == "lib"
-        for alias in node.names if alias.asname
-    }
+    # Registration may import commands locally to keep other CLI paths lightweight.
+    def module_aliases(body: list[ast.stmt]) -> dict[str, str]:
+        return {
+            alias.asname or alias.name: alias.name
+            for node in body
+            if isinstance(node, ast.ImportFrom) and not node.level and node.module == "lib"
+            for alias in node.names
+        }
+
+    aliases = module_aliases(lcb_tree.body)
     reg_modules: list[str] = []
     loop_vars: set[str] = set()
     direct_cmds: list[str] = []
     for node in lcb_tree.body:
         if isinstance(node, ast.FunctionDef) and node.name == "build_parser":
+            aliases.update(module_aliases(node.body))
             for sub in ast.walk(node):
                 if isinstance(sub, ast.For) and isinstance(sub.iter, (ast.Tuple, ast.List)):
                     if any(
