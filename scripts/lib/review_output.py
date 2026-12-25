@@ -9,10 +9,11 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
-from .git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_POLICY_FAIL, LcbError, json_emit, recheck_git_dirs
+from .git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_POLICY_FAIL, LcbError, json_emit, json_text, recheck_git_dirs
 
 SUMMARY_BYTES = 50_000
 TOP_AREAS = 10
+_BLOCK_CHARS = 64 * 1024
 
 
 def add_compact_option(parser, requires="--ref"):
@@ -125,6 +126,27 @@ def emit_snapshot(root, args, snapshot):
     emit_report(root, args, snapshot, _snapshot_summary)
 
 
+def _write_full_json(stream, report, pretty):
+    """Hash the bytes as written without building a second full-sized string or byte buffer."""
+    def write(text):
+        digest = hashlib.sha256()
+        for start in range(0, len(text), _BLOCK_CHARS):
+            block = text[start:start + _BLOCK_CHARS].encode("utf-8")
+            stream.write(block)
+            digest.update(block)
+        stream.write(b"\n")
+        digest.update(b"\n")
+        return stream.tell(), digest.hexdigest()
+
+    try:
+        return write(json_text(report, pretty=pretty, ensure_ascii=False))
+    except UnicodeEncodeError:
+        # Match json_emit for a non-UTF-8 filename, even after earlier blocks were written.
+        stream.seek(0)
+        stream.truncate()
+    return write(json_text(report, pretty=pretty, ensure_ascii=True))
+
+
 def emit_report(root, args, report, summarize):
     """Publish the same result that would have gone to stdout, never replacing an existing file."""
     path = getattr(args, "compact", None)
@@ -140,14 +162,12 @@ def emit_report(root, args, report, summarize):
                 EXIT_CLI_ERROR,
                 code="invalid_snapshot_output",
             )
-        temp = tempfile.NamedTemporaryFile(mode="w+", encoding="utf-8", newline="\n", dir=target.parent, delete=False)
+        temp = tempfile.NamedTemporaryFile(mode="wb", dir=target.parent, delete=False)
         try:
             with temp:
-                json_emit(report, pretty=pretty, stream=temp)
+                size, digest = _write_full_json(temp, report, pretty)
+                temp.flush()
                 os.fsync(temp.fileno())
-                size = temp.buffer.tell()
-                temp.buffer.seek(0)
-                digest = hashlib.file_digest(temp.buffer, "sha256").hexdigest()
             summary = summarize(report, {"path": str(target), "bytes": size, "sha256": digest})
             # Count the largest encoding before publication, including the final newline.
             while len(json.dumps(summary, indent=2, ensure_ascii=True)) + 1 > SUMMARY_BYTES:
