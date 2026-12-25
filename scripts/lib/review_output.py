@@ -13,6 +13,8 @@ from .git_ops import EXIT_CLI_ERROR, EXIT_OK, EXIT_POLICY_FAIL, LcbError, json_e
 SUMMARY_BYTES = 50_000
 TOP_AREAS = 10
 _BLOCK_BYTES = 64 * 1024
+# Keep the list of live encoder fragments small, even for punctuation-heavy input.
+_BATCH_CHARS = 2048
 
 
 def add_compact_option(parser, requires="--ref"):
@@ -135,26 +137,27 @@ def emit_snapshot(root, args, snapshot):
 
 
 def _json_blocks(report, pretty, ensure_ascii):
-    """Coalesce small tokens. The encoder can also yield a whole long string in one token."""
+    """Encode small fragments together and split long strings into bounded UTF-8 writes."""
     encoder = json_encoder(pretty=pretty, ensure_ascii=ensure_ascii)
-    pending = bytearray()
-    # A Unicode code point takes at most four UTF-8 bytes.
-    chars = _BLOCK_BYTES // 4
+    parts = []
+    used = 0
     for token in encoder.iterencode(report):
-        if len(token) > chars:
-            if pending:
-                yield pending
-                pending = bytearray()
-            for start in range(0, len(token), chars):
-                yield token[start:start + chars].encode("utf-8")
-            continue
-        data = token.encode("utf-8")
-        if len(pending) + len(data) > _BLOCK_BYTES:
-            yield pending
-            pending = bytearray()
-        pending.extend(data)
-    if pending:
-        yield pending
+        used += len(token)
+        if used > _BATCH_CHARS:
+            if parts:
+                yield "".join(parts).encode("utf-8")
+                parts.clear()
+            used = len(token)
+            if used > _BATCH_CHARS:
+                # One Unicode code point takes at most four UTF-8 bytes.
+                chars = _BLOCK_BYTES // 4
+                for start in range(0, used, chars):
+                    yield token[start:start + chars].encode("utf-8")
+                used = 0
+                continue
+        parts.append(token)
+    if parts:
+        yield "".join(parts).encode("utf-8")
     yield b"\n"
 
 
@@ -191,7 +194,8 @@ def emit_report(root, args, report, summarize):
                 EXIT_CLI_ERROR,
                 code="invalid_snapshot_output",
             )
-        temp = tempfile.NamedTemporaryFile(mode="wb", dir=target.parent, delete=False)
+        # The writer already batches data. Avoid a second large platform-dependent buffer.
+        temp = tempfile.NamedTemporaryFile(mode="wb", buffering=4096, dir=target.parent, delete=False)
         try:
             with temp:
                 size, digest = _write_full_json(temp, report, pretty)
