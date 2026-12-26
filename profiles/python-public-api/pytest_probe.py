@@ -213,7 +213,12 @@ def _test_rows(path, target, boundary=False, witness=False):
                 return None
             parts.append(literal)
         witness = f"{name}({', '.join(parts)})"
-        return witness if len(witness) <= 256 else None
+        if len(witness) > 256:
+            return None
+        # Keep quotes, newlines and repeated spaces distinct from pytest's
+        # human-readable diff. Dynamic oracles keep the existing transcript.
+        expected = _return_literal(other.value) if isinstance(other, ast.Constant) and type(other.value) is str else None
+        return witness, expected
 
     pending = {}
 
@@ -290,6 +295,17 @@ def _test_rows(path, target, boundary=False, witness=False):
             finally:
                 sys.setprofile(None)
 
+        def attach_witness(self, row, line):
+            if not witness or not self.witnesses.get(line):
+                return
+            row["witness"], expected = self.witnesses[line]
+            returned = self.returns.get(line)
+            if returned is not None:
+                if row["status"] == "defect" or expected is not None:
+                    row["return_literal"] = returned
+                if expected is not None:
+                    row["expected_literal"] = expected
+
         def pytest_runtest_logreport(self, report):
             if sampler and report.when == "call" and (report.failed or self.owners[report.nodeid] in sampler.focus):
                 name = self.owners[report.nodeid]
@@ -319,8 +335,7 @@ def _test_rows(path, target, boundary=False, witness=False):
                             "edges": [],
                             "status": "guarded",
                         }
-                        if witness and self.witnesses.get(i):
-                            row["witness"] = self.witnesses[i]
+                        self.attach_witness(row, i)
                         rows.append(row)
                 if rows:
                     print(json.dumps({"examples": rows}), file=stream, flush=True)
@@ -372,12 +387,7 @@ def _test_rows(path, target, boundary=False, witness=False):
                 "status": "defect",
                 "edges": [],
             }
-            if witness and self.witnesses.get(crash.lineno):
-                row["witness"] = self.witnesses[crash.lineno]
-                # Keep the display diagnostic intact. Its abbreviated strings
-                # cannot establish what the direct call actually returned.
-                if self.returns.get(crash.lineno) is not None:
-                    row["return_literal"] = self.returns[crash.lineno]
+            self.attach_witness(row, crash.lineno)
 
             print(json.dumps({"examples": [row]}), file=stream, flush=True)
 

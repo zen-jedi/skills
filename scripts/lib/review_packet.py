@@ -319,6 +319,8 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
             **({"contract_probe": True} if r.get("contract_probe") else {}),
             **({"test": r["test"], "test_line": r["test_line"]} if "test" in r else {}),
         }
+        if extended and r.get("witness") and r.get("expected_literal") and r.get("return_literal"):
+            option["comparison"] = f"{r['witness']} -> {r['return_literal']} (expected {r['expected_literal']})"
         options.append(option)
         if extended:
             ballot_sources[id(option)] = observations[id(r)]
@@ -493,6 +495,11 @@ def ballots(packet):
 def contract_prompt(packet):
     v5 = packet.get("ballot_version") in (5, 6)
     rows = ballots(packet)
+    comparisons = {
+        f"P{i}": option["comparison"]
+        for i, option in enumerate(packet["options"], 1)
+        if packet.get("ballot_version") == 6 and option.get("comparison")
+    }
     if v5:
         # One self-contained, neutral decision contract: a schema-valid empty
         # sample answer, guidance only for the row types actually present, and
@@ -515,12 +522,17 @@ def contract_prompt(packet):
         }
         if packet.get("vote_format") == "independent-v1":
             lines[0] = "Judge each repeated observation separately. Return one JSON object, no tools or prose."
+            pytest_help = (
+                "For pytest, compare exact returned and expected literals when shown. "
+                "For assertion transcripts, 'assertion passed' means the expected assertion held. "
+                if comparisons else "For pytest, expected is the assertion itself. 'assertion passed' means it held. "
+            )
             guides["P"] = (
                 "P rows are twice-replayed checks. A vote endorses the row's CLASSIFICATION. "
                 "For defect, accept if the evidence demonstrates a contract violation, including a wrong output. "
                 "For guarded, accept if the evidence demonstrates agreement. When evidence contradicts the label "
                 "or is inconclusive, abstain and explain the ID in gaps. Judge each row independently of its cause. "
-                "For pytest, expected is the assertion itself. 'assertion passed' means it held. "
+                f"{pytest_help}"
                 "For documented examples, compare expected and observed values. "
                 "Use literal P IDs in accept, or PUBLIC for all P rows except those in omit."
             )
@@ -566,7 +578,11 @@ def contract_prompt(packet):
         )
     for k, r in rows.items():
         evidence = " ".join(r["behavior"].split())
-        if k.startswith("P"):
+        if k in comparisons:
+            # The direct call and both literals are independently bounded. Do
+            # not collapse whitespace or abbreviate them a second time.
+            evidence = f"{r['status']} {comparisons[k]}"
+        elif k.startswith("P"):
             case, _, observation = evidence.partition(" | observed ")
             case, _, expected = case.partition(" | expected ")
             # Keep comparisons compact, without dumping assertion-debug traces.

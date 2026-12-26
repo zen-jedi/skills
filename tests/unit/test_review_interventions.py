@@ -300,8 +300,10 @@ def test_long_pytest_returns_require_an_exact_replayed_value(tmp_path, reversed_
         "def card(n): return title(n) + '!'\n"
         "def copy(n):\n    text = title(n)\n    return text + '!'\n"
         "def separate(n): return title(n) + '?'\n"
+        f"def control(n): return {wanted!r}\n"
     )
-    tests = "from store import title, card, copy, separate\n"
+    tests = "from store import title, card, copy, separate, control\n"
+    tests += f"def test_control():\n    assert control(1) == {wanted!r}\n"
     for name in ("title", "card", "copy", "separate"):
         lhs, rhs = f"{name}(1)", repr(wanted if name == "title" else wanted + "!")
         if reversed_equality:
@@ -310,7 +312,11 @@ def test_long_pytest_returns_require_an_exact_replayed_value(tmp_path, reversed_
     repo = init_git_repo(tmp_path / "subject", files={"store.py": code, "test_store.py": tests})
     if not findings._namespace_works(tmp_path, 20):
         pytest.skip("requires the read-only snapshot namespace")
-    packet = _cli(repo)["packet"]
+    envelope = _cli(repo)
+    packet = envelope["packet"]
+    prompt = envelope["prompt"]
+    assert f"defect title(1) -> {actual!r} (expected {wanted!r})" in prompt
+    assert f"guarded control(1) -> {wanted!r} (expected {wanted!r})" in prompt
     result = _expand(packet, ["PUBLIC"])
     assert {r["component"] for r in result["findings"] if r["status"] == "defect"} == {
         "store.py::title", "store.py::separate",
