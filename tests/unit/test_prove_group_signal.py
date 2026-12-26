@@ -45,7 +45,7 @@ def test_group_term_and_inherited_signal_state(tmp_path, mode, expected):
     error = tmp_path / "supervisor.err"
     result = subprocess.run(
         [sys.executable, "-I", "-c", _LAUNCH, mode, str(supervisor), str(os.getpid()), str(error),
-         sys.executable, "-I", "-c", _RUNNER, mode],
+         os.path.realpath(sys.executable), sys.executable, "-I", "-c", _RUNNER, mode],
         cwd=tmp_path, start_new_session=True, timeout=15, capture_output=True,
     )
     assert not error.exists()

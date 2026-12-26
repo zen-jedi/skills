@@ -11,7 +11,8 @@ removed before the next run starts, so the two runs see the same layout around t
 
 The runner (the command's program, and the program `uv run` wraps) is never a path into the snapshot: a
 relative path is refused, a bare name is resolved on PATH before the snapshot becomes the working directory,
-and a program that resolves inside the repository is refused (`unsupported_test_runner`).
+and a program that resolves inside the repository is refused (`unsupported_test_runner`). Both launches
+use the selected external executable. Python still receives the original venv path as argv[0].
 
 pytest counts come from an lcb-owned JUnit report whose naming flags lcb forces after the command's own options
 (as `verify` does); which node ran, which failed and how comes from a probe plugin with a per-run module name
@@ -327,7 +328,8 @@ import sys
 
 PR_SET_PDEATHSIG = 1
 parent = int(sys.argv[1])
-runner = sys.argv[3:]  # argv[1]: lcb's pid, argv[2]: the supervisor error file, argv[3:]: the runner
+executable = sys.argv[3]  # selected external file, independent of the runner's venv argv[0]
+runner = sys.argv[4:]
 
 
 def _kill_group(*_args):  # a signal handler is handed (signum, frame); it may also be called directly
@@ -360,7 +362,8 @@ if os.getppid() != parent:  # lcb died before the death signal was armed: the fo
     _kill_group()
 try:
     # This supervisor is single-threaded. Caught handlers reset on exec.
-    proc = subprocess.Popen(runner, preexec_fn=restore_runner_signals if ignored or blocked else None)
+    proc = subprocess.Popen(runner, executable=executable,
+                            preexec_fn=restore_runner_signals if ignored or blocked else None)
 except OSError as exc:
     # debt-w13 review: lcb's own Popen would have raised this OSError; hand its errno back so lcb can
     # raise it again in its own process (the file is read after the leader is reaped, then removed).
@@ -711,12 +714,13 @@ def _unittest_result(result: dict[str, Any], cmd: list[str], out_stats: _Unittes
         result["executed_per_test"][rel] = result["tests_executed"] if rel == credited else 0
 
 
-def _run(cmd: list[str], root: Path, tree: str, tests: list[str], tmp: Path, shadowed: set[str]) -> dict[str, Any]:
+def _run(cmd: list[str], root: Path, tree: str, tests: list[str], tmp: Path, shadowed: set[str],
+         *, runner: _Runner | None = None) -> dict[str, Any]:
     """Check `tree` out, run `cmd` in it and record what it executed and how it failed; the run directory
     is gone again when this returns (a run that leaves it behind fails the proof)."""
     cwd, rundir = _materialise(root, tree, tmp)
     try:
-        return _run_in(cmd, cwd, rundir, tests, tmp, shadowed)
+        return _run_in(cmd, cwd, rundir, tests, tmp, shadowed, runner=runner)
     finally:
         _remove_tree(rundir.parent)
         if os.path.lexists(rundir.parent):
@@ -930,7 +934,7 @@ def _kill_runner_group(pgid: int) -> None:
 
 
 def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path,
-            shadowed: set[str]) -> dict[str, Any]:
+            shadowed: set[str], *, runner: _Runner | None = None) -> dict[str, Any]:
     from .ci_guard import _pycache_argv
 
     env = without_crash_hook(without_graft_env(os.environ.copy()))
@@ -959,6 +963,9 @@ def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path
         argv = with_pytest_flags(cmd, [f"--junitxml={report}", "-o", "junit_family=xunit1", "--junit-prefix=",
                                        f"--rootdir={cwd}", "-p", "no:cacheprovider", "-p", module])
     argv = _pycache_argv(argv, str(rundir / "pycache"))
+    # Popen's executable selects the file without rewriting argv[0]. Replacing
+    # argv[0] with realpath would make Python ignore the selected pyvenv.cfg.
+    executable = runner.path if runner else argv[0]
     if _PDEATHSIG:
         # debt-w13: the supervisor leads the run's session and group and dies with lcb (see its source
         # above). It is started with `-I` so the probe directory on PYTHONPATH (whose sitecustomize is the
@@ -967,7 +974,8 @@ def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path
         # `-X pycache_prefix`, rides behind the supervisor's own arguments unchanged.
         (rundir / "supervisor.py").write_text(_SUPERVISOR_SOURCE, encoding="utf-8")
         argv = [sys.executable, "-I", str(rundir / "supervisor.py"), str(os.getpid()),
-                str(rundir / "supervisor.err"), *argv]
+                str(rundir / "supervisor.err"), executable, *argv]
+        executable = sys.executable
     try:
         # Bounded capture (both lanes): the runner writes to private temporary files, so neither stream is ever
         # held whole. The pytest lane keeps only each stream's last _OUTPUT_TAIL characters, read in fixed-size
@@ -987,7 +995,9 @@ def _run_in(cmd: list[str], cwd: Path, rundir: Path, tests: list[str], tmp: Path
             pending: list[int] = []  # SIGTERM/SIGHUP that arrived before the pgid was known
             reaped: list[bool] = []  # the leader is being reaped: its pgid may be recycled
             with _runner_signals(runner_pgid, pending, reaped) as drain:
-                leader = subprocess.Popen(argv, cwd=str(cwd), env=env,
+                if runner:
+                    runner.check(cmd)
+                leader = subprocess.Popen(argv, executable=executable, cwd=str(cwd), env=env,
                                           stdout=out, stderr=err, start_new_session=True)
                 runner_pgid.append(leader.pid)
                 drain()  # a signal from the fork window is delivered now that the group is known
@@ -1148,6 +1158,31 @@ def _runner_error(cmd: list[str], program: str, why: str) -> LcbError:
                     EXIT_CLI_ERROR, code="unsupported_test_runner", details={"cmd": cmd, "program": program})
 
 
+def _runner_identity(path: str) -> tuple[int, int, int, int, int]:
+    info = os.stat(path)
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@dataclasses.dataclass(frozen=True)
+class _Runner:
+    """Bind both snapshots to one external launcher.
+
+    A path and stat check catches persistent changes across runs. It does
+    not lock the filesystem or freeze the interpreter's dependencies.
+    """
+
+    path: str
+    identity: tuple[int, int, int, int, int]
+
+    def check(self, cmd: list[str]) -> None:
+        try:
+            if os.path.realpath(cmd[0]) == self.path and _runner_identity(self.path) == self.identity:
+                return
+        except OSError:
+            pass
+        raise _runner_error(cmd, cmd[0], "changed during prove-test")
+
+
 def _resolve_runner(cmd: list[str], roots: list[str]) -> tuple[list[str], str]:
     """`(cmd with its program as an absolute path, that path's real path)`, fixed before the snapshot becomes
     the working directory. A relative path (it would run a file of the snapshot) is refused; so is a program
@@ -1245,8 +1280,16 @@ def handle(args: argparse.Namespace) -> int:
             if receipt["runner"] == "unittest":
                 shadowed = _shadowed_tests(tests, set(cand_entries), set(_tree_entries(root, base_tree)))
             # One run directory at a time: the candidate's is removed before the base snapshot is checked out.
-            cand = _run(run_cmd, root, tree_hash, tests, tmp, shadowed)
-            base = _run(run_cmd, root, base_tree, tests, tmp, shadowed)
+            try:
+                runner = _Runner(runner_real, _runner_identity(runner_real))
+            except FileNotFoundError as exc:
+                raise LcbError(f"Test command not found: {cmd[0]}", EXIT_MISSING_BINARY, code="missing_binary",
+                               details={"executable": cmd[0], "cmd": cmd}) from exc
+            except OSError as exc:
+                raise _runner_error(cmd, cmd[0], f"cannot be inspected ({exc.strerror})") from exc
+            cand = _run(run_cmd, root, tree_hash, tests, tmp, shadowed, runner=runner)
+            base = _run(run_cmd, root, base_tree, tests, tmp, shadowed, runner=runner)
+            runner.check(run_cmd)
             cand_reason, base_reason = _candidate_reason(cand), _base_reason(base)
             receipt.update(candidate=cand, base=base, reason=cand_reason or base_reason)
     finally:

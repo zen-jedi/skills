@@ -789,6 +789,105 @@ def test_runners_from_the_repository_or_snapshot_are_unsupported(tmp_path: Path,
     _refused(repo, tmp_path, [TEST], cmd, 2, "unsupported_test_runner", env=env)
 
 
+@pytest.mark.parametrize("name", ["python", "absolute"])
+def test_proof_keeps_the_selected_virtualenv(tmp_path: Path, name: str) -> None:
+    import venv
+
+    repo = _repo(tmp_path, {".gitignore": ".venv/\n", "tests/__init__.py": ""})
+    prefix = repo / ".venv"
+    venv.EnvBuilder(symlinks=True, with_pip=False).create(prefix)
+    python = prefix / "bin" / "python"
+    site = subprocess.check_output(
+        [str(python), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], text=True,
+    ).strip()
+    assert Path(site).is_relative_to(prefix)
+    (Path(site) / "prove_venv_marker.py").write_text("selected = True\n", encoding="utf-8")
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, (
+        "import sys\nimport prove_venv_marker\n"
+        f"assert sys.prefix == {str(prefix)!r} and sys.executable == {str(python)!r}\n"
+        "assert prove_venv_marker.selected\n" + UNIT_REGRESSION
+    ))
+    cmd = [str(python) if name == "absolute" else name, "-m", "unittest", TEST]
+    code, out = _prove(repo, tmp_path, [TEST], cmd, env={"PATH": f"{python.parent}{os.pathsep}{os.defpath}"})
+    assert code == 0, out
+    receipt = _receipt(repo, out)
+    assert receipt["verdict"] == "PROVEN" and receipt["cmd"] == cmd
+    assert receipt["candidate"]["tests_executed"] == receipt["base"]["tests_executed"] == 1
+
+
+def test_proof_direct_launch_uses_the_selected_console_script(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lib import prove_test
+
+    repo = _repo(tmp_path, {".gitignore": "bin/\n"})
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, REGRESSION)
+    launcher = tmp_path / "external" / "pytest"
+    _shim(launcher)
+    link = repo / "bin" / "pytest"
+    link.parent.mkdir()
+    link.symlink_to(launcher)
+    launched = []
+    popen = subprocess.Popen
+
+    def trace(argv, **kwargs):
+        if kwargs.get("start_new_session"):
+            launched.append((argv[0], kwargs.get("executable")))
+        return popen(argv, **kwargs)
+
+    monkeypatch.setattr(prove_test, "_PDEATHSIG", False)
+    monkeypatch.setattr(prove_test.subprocess, "Popen", trace)
+    cmd = [str(link), "-q", TEST]
+    args = SimpleNamespace(repo=str(repo), test=[TEST], cmd=cmd, base_ref="HEAD")
+    assert prove_test.handle(args) == 0
+    assert launched == [(str(link), str(launcher.resolve()))] * 2
+    receipt = json.loads((repo / ".lcb" / "prove_receipt.json").read_text())
+    assert receipt["cmd"] == cmd and receipt["verdict"] == "PROVEN"
+
+
+@pytest.mark.parametrize("change", ["retarget", "replace", "remove", "after_base"])
+def test_proof_refuses_a_changed_runner_without_writing_a_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    """Rotate equivalent external tools from the harness at a snapshot boundary."""
+    from lib import prove_test
+
+    repo = _repo(tmp_path, {".gitignore": "bin/\n"})
+    _write(repo, "calc.py", FIXED)
+    _write(repo, TEST, REGRESSION)
+    first, other = (tmp_path / folder / "pytest" for folder in ("first", "other"))
+    _shim(first)
+    _shim(other)
+    link = repo / "bin" / "pytest"
+    link.parent.mkdir()
+    link.symlink_to(first)
+    args = SimpleNamespace(repo=str(repo), test=[TEST], cmd=[str(link), "-q", TEST], base_ref="HEAD")
+    calls = 0
+    run = prove_test._run
+
+    def rotate(*args, **kwargs):
+        nonlocal calls
+        result = run(*args, **kwargs)
+        calls += 1
+        if calls == (2 if change == "after_base" else 1):
+            if change == "replace":
+                other.replace(first)
+            else:
+                link.unlink()
+                if change != "remove":
+                    link.symlink_to(other)
+        return result
+
+    monkeypatch.setattr(prove_test, "_run", rotate)
+    with pytest.raises(LcbError) as caught:
+        prove_test.handle(args)
+    assert (caught.value.code, caught.value.exit_code) == ("unsupported_test_runner", 2)
+    assert calls == (2 if change == "after_base" else 1)
+    assert not (repo / ".lcb" / "prove_receipt.json").exists()
+
+
 # --- TD-31: a failed call report with no exception metadata is a test error, never an assertion ------------
 # Direct, in-memory classification by the probe's own code (no run, no fixture): a failed pytest call report
 # whose `call` carries no `excinfo` is unreadable, so its kind is `unknown` (a test error), never the empty tag

@@ -101,7 +101,9 @@ Without a policy, hook behavior is unchanged.
 
 **Contract.**
 - With a policy: `verify` refuses argv outside `verify_commands` (exit 3, `verify_command_not_allowed`, no passing receipt written), and `triage --verification-cmd` does the same.
-- With or without a policy: when the command is pytest (`pytest`, `py.test`, or `<python> -m pytest`), `verify` parses the summary line and records `tests_executed` (an integer) in the receipt. Zero executed tests with exit 0 is a failure: exit 3, `empty_oracle`, receipt `passed: false`.
+- With or without a policy, `verify` records `tests_executed` in its receipt. For pytest (`pytest`, `py.test`, or `<python> -m pytest`), the count comes from the JUnit report specified in P0.U10.
+- For `<python> -m unittest`, including discovery, `verify` and `guard --mode ci --run-verify` use the same best-effort count across stdout and stderr. Take the smallest reported `Ran N tests` count, subtract the largest reported `skipped` and `expected failures` counts, and floor the result at zero. For example, five tests with two skips and one expected failure count as two. A missing summary gives `null`. This evidence depends on output controlled by the test process.
+- If a recognized runner exits 0 with zero executed tests or no usable count, `verify` exits 3 with `empty_oracle` and records `passed: false`. CI reports `verify_failed` for that command. A nonzero runner exit is already a failure, including when discovery found no tests.
 - For runners `lcb` does not recognize, `tests_executed` is `null` and the empty-oracle check does not apply.
 
 **May touch.** `scripts/lib/guard.py`, `scripts/lib/triage.py`, `scripts/lib/policy.py`, `schemas/verify_receipt.schema.json`, `scripts/lib/README.md`, `tests/unit/`.
