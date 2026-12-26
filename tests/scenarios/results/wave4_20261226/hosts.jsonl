@@ -1,0 +1,5 @@
+{"control":true,"host":"claude","nested_namespace_denied":false,"offered":["lcb-characterize-refactor","lcb-deep-review","lcb-greenfield-build","lcb-harness-ratchet","lcb-spec-plan","lcb-state-audit","lcb-triage-gate"],"rc":0}
+{"control":false,"host":"codex","nested_namespace_denied":true,"offered":["lcb-characterize-refactor","lcb-deep-review","lcb-greenfield-build","lcb-harness-ratchet","lcb-spec-plan","lcb-state-audit","lcb-triage-gate"],"rc":0}
+{"control":true,"host":"gemini","nested_namespace_denied":false,"offered":["lcb-characterize-refactor","lcb-deep-review","lcb-greenfield-build","lcb-harness-ratchet","lcb-spec-plan","lcb-state-audit","lcb-triage-gate"],"rc":0}
+{"control":true,"host":"opencode","nested_namespace_denied":false,"offered":["lcb-characterize-refactor","lcb-deep-review","lcb-greenfield-build","lcb-harness-ratchet","lcb-spec-plan","lcb-state-audit","lcb-triage-gate"],"rc":0}
+{"control":true,"host":"zcode","nested_namespace_denied":false,"offered":["lcb-characterize-refactor","lcb-deep-review","lcb-greenfield-build","lcb-harness-ratchet","lcb-spec-plan","lcb-state-audit","lcb-triage-gate"],"rc":0}

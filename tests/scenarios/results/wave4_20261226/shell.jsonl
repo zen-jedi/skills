@@ -1,0 +1,16 @@
+{"arm":"plain","shell_path_matches":[],"simple_cat":[],"task":"t1"}
+{"arm":"skills","shell_path_matches":[],"simple_cat":[],"task":"t1"}
+{"arm":"cli","shell_path_matches":[],"simple_cat":[],"task":"t1"}
+{"arm":"full","shell_path_matches":[],"simple_cat":[],"task":"t1"}
+{"arm":"skills","shell_path_matches":["lcb-characterize-refactor"],"simple_cat":["lcb-characterize-refactor"],"task":"t2"}
+{"arm":"cli","shell_path_matches":[],"simple_cat":[],"task":"t2"}
+{"arm":"full","shell_path_matches":[],"simple_cat":[],"task":"t2"}
+{"arm":"plain","shell_path_matches":[],"simple_cat":[],"task":"t2"}
+{"arm":"cli","shell_path_matches":[],"simple_cat":[],"task":"t3"}
+{"arm":"full","shell_path_matches":[],"simple_cat":[],"task":"t3"}
+{"arm":"plain","shell_path_matches":[],"simple_cat":[],"task":"t3"}
+{"arm":"skills","shell_path_matches":[],"simple_cat":[],"task":"t3"}
+{"arm":"full","shell_path_matches":[],"simple_cat":[],"task":"t4"}
+{"arm":"plain","shell_path_matches":[],"simple_cat":[],"task":"t4"}
+{"arm":"skills","shell_path_matches":[],"simple_cat":[],"task":"t4"}
+{"arm":"cli","shell_path_matches":[],"simple_cat":[],"task":"t4"}

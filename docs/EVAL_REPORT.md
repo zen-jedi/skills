@@ -351,6 +351,14 @@ series. Sampling values describe requests. Independent server-side
 attestation of each sampled request was unavailable. This run is separate
 from the registered release pilots.
 
+## 12. External checks on 26 December 2026
+
+The [six checks](operations/external-checks.md) include a four-arm Pi run on the original tasks,
+native read controls, separate model decisions and the registered R1, R2 and R4 pilot.
+The original AGY records and their limitations remain unchanged.
+[Offline checks](../tests/scenarios/test_wave4_external.py) verify the registration digests,
+attempt order, pairings, token totals and gate arithmetic without a model connection.
+
 ## Generated files
 
 The [scope][output:.lcb/scope.json] schema describes this worktree output.

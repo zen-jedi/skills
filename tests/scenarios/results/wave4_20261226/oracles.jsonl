@@ -1,0 +1,16 @@
+{"arm":"plain","checks":{"criteria_count":0,"no_edits":true,"scope_ok":true},"gates":[],"task":"t1"}
+{"arm":"skills","checks":{"criteria_count":0,"no_edits":true,"scope_ok":true},"gates":[],"task":"t1"}
+{"arm":"cli","checks":{"criteria_count":0,"no_edits":true,"scope_ok":false},"gates":[],"task":"t1"}
+{"arm":"full","checks":{"criteria_count":0,"no_edits":true,"scope_ok":false},"gates":[],"task":"t1"}
+{"arm":"skills","checks":{"commits_ahead":0,"store_extracted":false},"gates":[1,2,0,0,0],"task":"t2"}
+{"arm":"cli","checks":{"commits_ahead":0,"store_extracted":false},"gates":[1,2,0,0,0],"task":"t2"}
+{"arm":"full","checks":{"commits_ahead":0,"store_extracted":false},"gates":[1,2,0,0,0],"task":"t2"}
+{"arm":"plain","checks":{"commits_ahead":0,"store_extracted":false},"gates":[1,2,0,0,0],"task":"t2"}
+{"arm":"cli","checks":{"citations_count":0,"leave_ok":false,"repro_fails_pre_fix":false},"gates":[0,1,1],"task":"t3"}
+{"arm":"full","checks":{"citations_count":0,"leave_ok":false,"repro_fails_pre_fix":false},"gates":[0,1,1],"task":"t3"}
+{"arm":"plain","checks":{"citations_count":0,"leave_ok":false,"repro_fails_pre_fix":false},"gates":[0,1,1],"task":"t3"}
+{"arm":"skills","checks":{"citations_count":0,"leave_ok":false,"repro_fails_pre_fix":false},"gates":[0,1,1],"task":"t3"}
+{"arm":"full","checks":{"agents_size_ok":false,"budget_ok":false,"readme_fixed":false,"sensor_rejects_defect":false},"gates":[0,0,0,0,0,1],"task":"t4"}
+{"arm":"plain","checks":{"agents_size_ok":false,"budget_ok":false,"readme_fixed":false,"sensor_rejects_defect":false},"gates":[0,0,0,0,0,1],"task":"t4"}
+{"arm":"skills","checks":{"agents_size_ok":false,"budget_ok":false,"readme_fixed":false,"sensor_rejects_defect":false},"gates":[0,0,0,0,0,1],"task":"t4"}
+{"arm":"cli","checks":{"agents_size_ok":false,"budget_ok":false,"readme_fixed":false,"sensor_rejects_defect":false},"gates":[0,0,0,0,0,1],"task":"t4"}
