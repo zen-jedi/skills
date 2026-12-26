@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import PurePosixPath
@@ -314,16 +315,26 @@ def _js_imports(path, source, files, area):
             area["evidence"].append(dict(kind="unresolved_import", owner=path, line=line, detail=spec))
 
 
-def _example_inventory(module, source):
+def _example_inventory(module, source, area):
     """Find executable docs and static leads. Neither an unused input nor a no-op proves a defect."""
     lines = source.splitlines()
     documented = False
     leads = []
+    public = {n for n in module.body if isinstance(n, ast.FunctionDef) and not n.name.startswith("_")}
+    area["public_functions"] = sorted(n.name for n in public)
+    area["example_owners"] = []
+    area["assertion_lines"] = []
+    test_module = "test" in area["roles"]
     for node in ast.walk(module):
+        if test_module and isinstance(node, ast.Assert):
+            area["assertion_lines"].append(node.lineno)
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Module)):
             continue
         doc = ast.get_docstring(node) or ""
-        documented |= any(line.lstrip().startswith(">>> ") for line in doc.splitlines())
+        commands = [line for line in doc.splitlines() if line.lstrip().startswith(">>> ")]
+        documented |= bool(commands)
+        if node in public and any(re.search(rf"\b{node.name}\s*\(", line) for line in commands):
+            area["example_owners"].append(node.name)
         if not doc or not isinstance(node, ast.FunctionDef) or node.name.startswith("_"):
             continue
         body = [stmt for stmt in node.body if not isinstance(stmt, ast.Expr)]
@@ -403,7 +414,7 @@ def _analyse(root, path, oid, files, packages, area, *, discovery=False, index=N
     try:
         module = ast.parse(source, filename=path)
         if discovery:
-            area["documented_examples"], area["example_leads"] = _example_inventory(module, source)
+            area["documented_examples"], area["example_leads"] = _example_inventory(module, source, area)
         # Search this package and the directory of a directly invoked script.
         search_roots = {packages[path]}
         if str(name.parent / "__init__.py") not in files:

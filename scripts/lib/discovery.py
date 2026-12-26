@@ -16,7 +16,10 @@ from .review_map import _analyse, snapshot_map
 
 LIB = Path(__file__).parent
 PROBE = LIB / "example_probe.py"
-FIELDS = ("status", "reason", "evidence", "documented_examples", "example_leads", "_pytest_setup")
+FIELDS = (
+    "status", "reason", "evidence", "documented_examples", "example_leads", "_pytest_setup",
+    "public_functions", "example_owners", "assertion_lines",
+)
 
 # Cache schema of the static inventory. Generation 2 adds the review ballot
 # generation to the cache identity so an extended (v6) run never reuses or
@@ -206,10 +209,43 @@ def _review_input(rows, gaps, leads):
     }
 
 
-def _paired_test(path, paths):
+def _linked_tests(areas, edges):
+    """Index prospective pytest owners once. Only replay can confirm an assertion."""
+    assertions = {a["path"]: set(a["assertion_lines"]) for a in areas if a.get("assertion_lines")}
+    public = {
+        a["path"]: set(a["public_functions"])
+        for a in areas if a.get("public_functions") and "test" not in a["roles"]
+    }
+    linked = {}
+    for edge in edges:
+        test = edge["path"]
+        if edge["kind"] != "calls" or edge["line"] not in assertions.get(test, ()):
+            continue
+        path, _, api = edge["target"].partition("::")
+        if api not in public.get(path, ()):
+            continue
+        owner = edge["source"].rsplit("::", 1)[-1]
+        if owner == f"test_{api}" or owner.startswith(f"test_{api}_"):
+            linked.setdefault(path, {}).setdefault(test, set()).add(api)
+    # Prefer additional owners beyond those already exercised in documentation.
+    scores = {}
+    for area in areas:
+        path = area["path"]
+        if path in linked:
+            docs = set(area.get("example_owners", ()))
+            scores[path] = {test: (len(names - docs), len(names)) for test, names in linked[path].items()}
+    return scores
+
+
+def _paired_test(path, paths, linked=None):
     module = Path(path)
     names = {f"test_{module.stem}.py", f"{module.stem}_test.py"}
     matches = [p for p in paths if Path(p).name in names]
+    if linked:
+        # Equal API breadth favours a conventional name, then proximity and path.
+        breadth = max(linked.values())
+        best = [p for p, score in linked.items() if score == breadth]
+        matches = [p for p in best if Path(p).name in names] or best
 
     def distance(p):
         parts = Path(p).parent.parts
@@ -243,20 +279,26 @@ def discover(args):
     planned, findings, gaps = [], [], []
     local = args.scope == "public-api"
     areas = mapped["areas"]
+    extended_pairing = local and getattr(args, "paired_tests", False) and getattr(args, "ballot_version", 0) == 6
+    linked = _linked_tests(areas, mapped["edges"]) if extended_pairing else {}
+
+    def breadth(area):
+        # One paired test per module. Repeated calls to one API buy no extra priority.
+        owners = set(area.get("example_owners", ()))
+        tests = linked.get(area["path"], {})
+        return len(owners) + max((extra for extra, _ in tests.values()), default=0)
+
     if local:
         areas = sorted(
             areas,
             key=lambda area: (
+                -breadth(area) if extended_pairing else 0,
                 -max((lead["rank"] for lead in area.get("example_leads", [])), default=0),
                 area["path"].endswith("/__init__.py"),
                 -area["priority"],
                 area["path"],
             ),
         )
-    # The extended review profile (explicit ballot version 6) uses the richer
-    # ordinary-pytest pairing; the released default (v5) keeps the pre-#52
-    # selection and canonical pairing of documented modules only.
-    extended_pairing = local and getattr(args, "paired_tests", False) and getattr(args, "ballot_version", 0) == 6
     # One index of test paths by filename: pairing a module never rescans the inventory.
     test_names = {}
     if getattr(args, "paired_tests", False):
@@ -272,26 +314,16 @@ def discover(args):
             *(test_names.get(f"{module.stem}_test.py", [])),
         ]
 
-    # Blind public-api paired-tests mode also replays the canonically paired test of an
-    # ordinary source module that has no executable doctest. Nothing else changes: the
-    # module stays an ordinary source file, other scopes keep documented-only selection,
-    # and documented modules keep their historical claim on the budget first, so the
-    # paired-test-only candidates fill remaining slots in the same stable area order.
-    paired_only = {}
+    # Documented modules retain first claim on the budget. A bare __init__
+    # basename is ambiguous, but a resolved call to a locally defined API is not.
+    paired_only = set()
     if extended_pairing:
         for area in areas:
             path = area["path"]
-            module = Path(path)
-            if (
-                area.get("documented_examples")
-                or not path.endswith(".py")
-                or module.stem == "__init__"
-                or area["reason"]
-                or is_test_path(path)
-            ):
+            if area.get("documented_examples") or area["reason"] or not path.endswith(".py") or is_test_path(path):
                 continue
-            if candidates(path):
-                paired_only[path] = True
+            if path in linked or (Path(path).stem != "__init__" and candidates(path)):
+                paired_only.add(path)
     for area in areas:
         path = area["path"]
         for signal in area["evidence"]:
@@ -304,14 +336,14 @@ def discover(args):
                 planned.append(path)
                 continue
             reason = "budget_exhausted"
-        elif paired_only.get(path):
+        elif path in paired_only:
             continue  # decided after the documented modules, in the same area order
         else:
             reason = area["reason"] or "no_executable_docstring"
         gaps.append({"path": path, "reason": reason})
     for area in areas:
         path = area["path"]
-        if not paired_only.get(path) or path in planned:
+        if path not in paired_only:
             continue
         if len(planned) < args.budget:
             planned.append(path)
@@ -342,7 +374,8 @@ def discover(args):
                     gaps.append({"path": path, "reason": problem})
                 else:
                     if test_names:
-                        test = _paired_test(path, candidates(path) if extended_pairing else all_paths)
+                        paths = candidates(path) if extended_pairing else all_paths
+                        test = _paired_test(path, paths, linked.get(path))
                     else:
                         test = None
                     # The released default passes the paired-tests flag as the
