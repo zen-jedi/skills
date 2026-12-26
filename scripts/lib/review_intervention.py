@@ -36,17 +36,12 @@ def _contract(row):
             call, result = result, call
         expected = ast.literal_eval(result)
         if row["status"] == "defect":
-            # Require the same concrete mismatch as the original assertion.
-            line = row["observed"].splitlines()[0].removeprefix("AssertionError: ").removeprefix("assert ")
-            comparison = ast.parse(line, mode="eval").body
-            if (
-                not isinstance(comparison, ast.Compare)
-                or len(comparison.ops) != 1
-                or not isinstance(comparison.ops[0], ast.Eq)
-            ):
+            # Only the traced return from this assertion can establish the
+            # baseline. Pytest may have abbreviated either side for display.
+            literal = row.get("return_literal")
+            if not row.get("witness") or not isinstance(literal, str) or len(literal) > 128:
                 raise ValueError
-            actual = comparison.left if call is test.left else comparison.comparators[0]
-            observed = _scalar(ast.literal_eval(actual))
+            observed = _scalar(ast.literal_eval(literal))
         else:
             observed = expected
     else:

@@ -116,6 +116,24 @@ def _test_rows(path, target, boundary=False, witness=False):
         budget[0] -= len(text)
         return text
 
+    def _return_literal(value):
+        """Capture only inert scalars within the intervention worker's literal budget."""
+        kind = type(value)
+        if kind is str:
+            if len(value) > 128:
+                return None
+        elif kind is int:
+            # Bound conversion before repr, then apply the exact length cap below.
+            if value.bit_length() > 128 * 4:
+                return None
+        elif kind is float:
+            if not math.isfinite(value):
+                return None
+        elif kind is not bool and value is not None:
+            return None
+        text = repr(value)
+        return text if len(text) <= 128 else None
+
     def _witness_oracle(node, params):
         """Whether an equality's opposite side is a literal or a parametrized param."""
         if isinstance(node, ast.Name):
@@ -232,10 +250,16 @@ def _test_rows(path, target, boundary=False, witness=False):
             name = self.owners[item.nodeid]
             self.call_lines = set()
             self.witnesses = {}
+            self.returns = {}
+            pending_returns = {}
             callspec = getattr(item, "callspec", None)
             self.params = frozenset(getattr(callspec, "params", ()) or ())
 
             def trace(frame, event, arg):
+                if event == "return" and pending_returns:
+                    line = pending_returns.pop(id(frame), None)
+                    if line is not None:
+                        self.returns[line] = _return_literal(arg)
                 if event == "call" and frame.f_code.co_name == name and frame.f_code.co_filename == str(path):
                     if sampler:
                         sampler.capture(frame)
@@ -244,10 +268,18 @@ def _test_rows(path, target, boundary=False, witness=False):
                         caller = caller.f_back
                     if caller:
                         self.call_lines.add(caller.f_lineno)
-                        direct = caller is frame.f_back
-                        witness = _witness_args(frame, name, source_lines[caller.f_lineno - 1].strip(), self.params) if direct else None
-                        # A second invocation on the same line stays ambiguous, so that line keeps no witness.
-                        self.witnesses[caller.f_lineno] = witness if caller.f_lineno not in self.witnesses else None
+                        if witness:
+                            line = caller.f_lineno
+                            # A second invocation on the line invalidates both
+                            # the arguments and any previously captured result.
+                            if caller is not frame.f_back or line in self.witnesses:
+                                self.witnesses[line] = None
+                            else:
+                                self.witnesses[line] = _witness_args(
+                                    frame, name, source_lines[line - 1].strip(), self.params
+                                )
+                                if self.witnesses[line]:
+                                    pending_returns[id(frame)] = line
 
             import random
 
@@ -342,6 +374,10 @@ def _test_rows(path, target, boundary=False, witness=False):
             }
             if witness and self.witnesses.get(crash.lineno):
                 row["witness"] = self.witnesses[crash.lineno]
+                # Keep the display diagnostic intact. Its abbreviated strings
+                # cannot establish what the direct call actually returned.
+                if self.returns.get(crash.lineno) is not None:
+                    row["return_literal"] = self.returns[crash.lineno]
 
             print(json.dumps({"examples": [row]}), file=stream, flush=True)
 

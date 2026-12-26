@@ -288,3 +288,79 @@ def test_module_example_cannot_supply_its_own_call_witness(tmp_path):
     example.update(source="test", test="test_fare.py::test_fare", test_line=5)
     assert review_packet.blind(repo, report, 5)["options"] == []
     assert [o["component"] for o in review_packet.blind(repo, report, 6)["options"]] == ["fare.py::fare"]
+
+
+@pytest.mark.parametrize("reversed_equality", [False, True])
+def test_long_pytest_returns_require_an_exact_replayed_value(tmp_path, reversed_equality):
+    # The middle differs, while the prefix, suffix and literal ellipses are shared.
+    wanted = "catalogue... " + "A" * 28 + "✓" + "B" * 30 + " 'tail'"
+    actual = wanted.replace("✓", "×")
+    code = (
+        f"def title(n): return {actual!r}\n"
+        "def card(n): return title(n) + '!'\n"
+        "def copy(n):\n    text = title(n)\n    return text + '!'\n"
+        "def separate(n): return title(n) + '?'\n"
+    )
+    tests = "from store import title, card, copy, separate\n"
+    for name in ("title", "card", "copy", "separate"):
+        lhs, rhs = f"{name}(1)", repr(wanted if name == "title" else wanted + "!")
+        if reversed_equality:
+            lhs, rhs = rhs, lhs
+        tests += f"def test_{name}():\n    assert {lhs} == {rhs}\n"
+    repo = init_git_repo(tmp_path / "subject", files={"store.py": code, "test_store.py": tests})
+    if not findings._namespace_works(tmp_path, 20):
+        pytest.skip("requires the read-only snapshot namespace")
+    packet = _cli(repo)["packet"]
+    result = _expand(packet, ["PUBLIC"])
+    assert {r["component"] for r in result["findings"] if r["status"] == "defect"} == {
+        "store.py::title", "store.py::separate",
+    }
+    assert {r["component"] for r in result["secondary_symptoms"]} == {"store.py::card", "store.py::copy"}
+    for row in result["secondary_symptoms"]:
+        assert row["cause_component"] == "store.py::title"
+        proof = row["evidence"]
+        assert proof["observed"] == actual and proof["substitute"] == wanted
+        assert proof["caller_before"] == actual + "!" and proof["caller_after"] == wanted + "!"
+        assert proof["replays"] == 2
+
+
+def test_over_budget_return_never_collapses_a_caller(tmp_path):
+    repo = init_git_repo(
+        tmp_path / "subject",
+        files={
+            "store.py": "def title(n): return 'z' * 129\ndef card(n): return title(n) + '!'\n",
+            "test_store.py": (
+                "from store import title, card\n"
+                "def test_title():\n    assert title(1) == 'ok'\n"
+                "def test_card():\n    assert card(1) == 'ok!'\n"
+            ),
+        },
+    )
+    if not findings._namespace_works(tmp_path, 20):
+        pytest.skip("requires the read-only snapshot namespace")
+    packet = _cli(repo)["packet"]
+    assert not packet["interventions"]
+    result = _expand(packet, ["PUBLIC"])
+    assert len([r for r in result["findings"] if r.get("causal_role") == "unresolved"]) == 2
+
+
+def test_repeated_call_line_cannot_donate_an_earlier_return(tmp_path):
+    repo = init_git_repo(
+        tmp_path / "subject",
+        files={
+            "store.py": "def title(x): return x + '!'\ndef card(x): return title(x) + '?'\n",
+            "test_store.py": (
+                "from store import title, card\n"
+                "def test_title():\n"
+                "    for x in ('a', 'b'):\n"
+                "        assert title(x) == 'a!'\n"
+                "def test_card():\n    assert card('b') == 'a!?'\n"
+            ),
+        },
+    )
+    if not findings._namespace_works(tmp_path, 20):
+        pytest.skip("requires the read-only snapshot namespace")
+    packet = _cli(repo)["packet"]
+    assert not packet["interventions"]
+    owner, = [r for r in packet["options"] if r["component"] == "store.py::title"]
+    assert owner["status"] == "defect" and "assert title(x)" in owner["behavior"].split(" | ", 1)[0]
