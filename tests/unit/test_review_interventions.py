@@ -240,3 +240,51 @@ def test_slow_speculative_input_cannot_erase_completed_public_checks(tmp_path):
     data = _expand(result["packet"], ["PUBLIC"])
     assert [s["component"] for s in data["secondary_symptoms"]] == ["battery.py::display"]
     assert [r["component"] for r in data["findings"] if r["status"] == "defect"] == ["battery.py::level"]
+
+
+def test_same_named_module_keeps_only_concrete_direct_test_calls(tmp_path):
+    repo = init_git_repo(
+        tmp_path / "subject",
+        files={
+            "fare.py": (
+                "def fare(x): return x + 1\n"
+                "def journey(x): return fare(x) * 2\n"
+            ),
+            "test_fare.py": (
+                "from fare import fare, journey\n"
+                "def test_fare_low():\n    assert fare(2) == 2\n"
+                "def test_fare_high():\n    assert fare(4) == 5\n"
+                "def test_fare_pair():\n    assert fare(3) + fare(3) == 6\n"
+                "def test_journey():\n    assert journey(2) == 4\n"
+            ),
+        },
+    )
+    if not findings._namespace_works(tmp_path, 20):
+        pytest.skip("requires the read-only snapshot namespace")
+    packet = _cli(repo)["packet"]
+    rows = [r for r in packet["options"] if r["component"] == "fare.py::fare"]
+    assert [(r["status"], r["behavior"].split(" | ")[0]) for r in rows] == [
+        ("defect", "fare(2)"),
+        ("guarded", "fare(4)"),
+    ]
+    vote = _expand(packet, ["PUBLIC"])
+    symptom, = vote["secondary_symptoms"]
+    assert symptom["component"] == "fare.py::journey"
+    assert symptom["cause_component"] == "fare.py::fare"
+
+
+def test_module_example_cannot_supply_its_own_call_witness(tmp_path):
+    repo = init_git_repo(tmp_path / "module", files={"fare.py": "def fare(n): return n + 1\n"})
+    sha = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
+    example = dict(
+        name="fare", path="fare.py", status="defect", expression="fare(2)", expected="2",
+        observed="3", line=1, witness="fare(2)",
+    )
+    report = {
+        "sha": sha, "selected": ["fare.py"], "findings": [example],
+        "review_input": {"gap_counts": {}, "static_leads_to_verify": []},
+    }
+    assert review_packet.blind(repo, report, 6)["options"] == []
+    example.update(source="test", test="test_fare.py::test_fare", test_line=5)
+    assert review_packet.blind(repo, report, 5)["options"] == []
+    assert [o["component"] for o in review_packet.blind(repo, report, 6)["options"]] == ["fare.py::fare"]
