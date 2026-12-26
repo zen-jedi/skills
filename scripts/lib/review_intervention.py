@@ -80,9 +80,22 @@ def _load(path):
 def _delegation(node):
     """Do not attribute branches, multiple dependencies or effects to one failing call."""
     body = node.body[1:] if ast.get_docstring(node) is not None else node.body
-    if len(body) != 1 or not isinstance(body[0], ast.Return) or node.decorator_list:
+    if not body or not isinstance(body[-1], ast.Return) or node.decorator_list:
         return None
-    nodes = list(ast.walk(body[0]))
+    nodes = list(ast.walk(body[-1]))
+    if len(body) == 2 and isinstance(body[0], ast.Assign):
+        assignment = body[0]
+        if len(assignment.targets) != 1 or not isinstance(assignment.targets[0], ast.Name):
+            return None
+        local = assignment.targets[0].id
+        if (
+            not isinstance(assignment.value, ast.Call)
+            or sum(isinstance(n, ast.Name) and n.id == local for n in nodes) != 1
+        ):
+            return None
+        nodes.extend(ast.walk(assignment.value))
+    elif len(body) != 1:
+        return None
     allowed = (
         ast.Return,
         ast.Call,

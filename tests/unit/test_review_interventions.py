@@ -169,3 +169,38 @@ def test_multiple_or_contradictory_oracles_remain_unresolved(tmp_path):
             "invoice.py::fee",
             "invoice.py::cost",
         }
+
+
+def test_local_delegation_requires_a_single_consumed_assignment(tmp_path):
+    repo = init_git_repo(
+        tmp_path / "local",
+        files={
+            "gateway.py": (
+                "def units(n): return n + 2\n"
+                "def quoted(n):\n    item = units(n)\n    return item + 1\n"
+                "def reset(n):\n    item = units(n)\n    item = n\n    return item\n"
+                "def either(n):\n    item = units(n)\n    return item if n else 0\n"
+                "def other(n):\n    item = units(n)\n    return n\n"
+            ),
+            "test_gateway.py": (
+                "from gateway import units, quoted, reset, either, other\n"
+                "def test_units():\n    assert units(2) == 3\n"
+                "def test_quoted():\n    assert quoted(2) == 4\n"
+                "def test_reset():\n    assert reset(2) == 3\n"
+                "def test_either():\n    assert either(2) == 3\n"
+                "def test_other():\n    assert other(2) == 3\n"
+            ),
+        },
+    )
+    result = _cli(repo)
+    if not findings._namespace_works(tmp_path, 20):
+        assert result["probe_diagnostics"]["isolation_unavailable"]
+        return
+    data = _expand(result["packet"], ["PUBLIC"])
+    assert [s["component"] for s in data["secondary_symptoms"]] == ["gateway.py::quoted"]
+    assert {r["component"].split("::")[1] for r in data["findings"] if r["status"] == "defect"} == {
+        "units",
+        "reset",
+        "either",
+        "other",
+    }
