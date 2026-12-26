@@ -76,6 +76,10 @@ calls it, in the disposable runner environment.
   `browser-static-v1` qualification run by `.github/workflows/f12-browser.yml` and its
   CI-only engine package provisioning step (`f12_browser_node.py` is the runner-side node
   probe). See the F12 paragraphs below for the real route, controls and provisioning flow.
+- `found_by.py` — the one exception here: no CI step runs it. Run by hand, it reads
+  `git log` and prints the share of fix commits that carry a `Found-by` trailer, by
+  value. See [the trailer reference](../../docs/found-by.md). It only reports and
+  never fails a job.
 
 The F12 qualification route (`f12_browser_gh.py`, provisioned by
 `f12_provision_chrome.py`) runs in `.github/workflows/f12-browser.yml` (an ordinary pull_request/push

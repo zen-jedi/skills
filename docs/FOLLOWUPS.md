@@ -1,6 +1,6 @@
 # Follow-ups
 
-One line each: date, unit, what, why it was not done now.
+One line each: date, unit, what found it, what, why it was not done now. Name the source with a value from [the Found-by list](found-by.md), so a later fix can copy it into its trailer.
 
 - 2026-12-01 P0.U3: shell directory targets are expanded to their tracked files for protected checks, so `cp x .` is denied in a repo whose root holds `.lcb-policy.json`; telling copy-into-dir from delete-dir needs per-command target kinds (fits U8 false-block work). Accepted as a known limit on 2026-12-14 (debt triage): fails closed; separating copy-into-dir from delete-dir needs per-command target kinds (new contract).
 - 2026-12-01 P0.U3: without an active scope, a write after a dynamic `cd $X` is denied only when its relative target matches part of a tracked protected file; creating a new file there (`cd "$X" && touch 002.sql`) is not caught. CI (U7) is the backstop. The 2026-12-18 P0.U3 follow-up below closes this example.
