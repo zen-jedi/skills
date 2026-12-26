@@ -206,8 +206,10 @@ def test_documented_modules_claim_the_budget_first(monkeypatch, tmp_path):
     assert {"path": "invoice.py", "reason": "budget_exhausted"} in report["gaps"]
 
 
-def _cli_packet(repo, ballot_version=None):
+def _cli_packet(repo, ballot_version=None, *, budget=None):
     argv = [sys.executable, LCB_ENTRYPOINT, "--repo", repo, "review", "packet", "--ref", "HEAD"]
+    if budget is not None:
+        argv += ["--budget", str(budget)]
     if ballot_version is not None:
         argv += ["--ballot-version", str(ballot_version)]
     call = subprocess.run(argv, capture_output=True, text=True, check=True)
@@ -541,3 +543,89 @@ def test_huge_string_argument_is_declined_before_repr(monkeypatch, tmp_path):
     assert rows[4]["witness"] == "tag('short')"
     assert "witness" not in rows[5]
     assert all(r["observed"] == "assertion passed" for r in rows.values())
+
+
+def test_resolved_assertions_beat_filename_and_repeat_from_cache(monkeypatch, tmp_path):
+    repo = init_git_repo(
+        tmp_path / "linked",
+        files={
+            "src/shop/__init__.py": "",
+            "src/shop/rates.py": "def gross(x): return x + 2\ndef net(x): return x - 2\n",
+            "tests/test_rates.py": "from shop.rates import net\ndef test_net():\n    assert net(5) == 3\n    assert net(2) == 0\n",
+            "tests/test_checkout.py": (
+                "import shop.rates as rates\n"
+                "def test_gross_amount():\n    assert rates.gross(5) == 6\n"
+                "def test_net():\n    assert rates.net(5) == 3\n"
+            ),
+        },
+    )
+    assert _run(monkeypatch, tmp_path, repo)["selected"] == []
+    for _ in range(2):
+        result = _run(monkeypatch, tmp_path, repo, ballot_version=6, budget=1, cache_dir=tmp_path / "cache")
+        assert result["selected"] == ["src/shop/rates.py"]
+        rows = [(r["test"], r["status"]) for r in result["findings"] if r.get("test")]
+        assert sorted(rows) == [
+            ("tests/test_checkout.py::test_gross_amount", "defect"),
+            ("tests/test_checkout.py::test_net", "guarded"),
+        ]
+
+
+def test_noncanonical_pair_needs_a_test_call_to_a_local_public_function(monkeypatch, tmp_path):
+    repo = init_git_repo(
+        tmp_path / "direct",
+        files={
+            "basket/__init__.py": "from other import price\ndef subtotal(x): return x + 1\n",
+            "other.py": "def price(x): return x\n",
+            "unused.py": "def pay(x): return x\ndef _private(x): return x\n",
+            "tests/test_cart.py": (
+                "import basket, unused\n"
+                "from unused import pay\n"
+                "def test_subtotal():\n    assert basket.subtotal(3) == 3\n"
+                "def test_price():\n    assert basket.price(1) == 1\n"
+                "def test_pay(pay):\n    assert pay(3) == 3\n"
+                "def test_other():\n    assert unused.pay(2) == 2\n"
+                "def test__private():\n    assert unused._private(2) == 2\n"
+                "def test_pay_setup():\n    unused.pay(1)\n    assert True\n"
+            ),
+        },
+    )
+    no_budget = _run(monkeypatch, tmp_path, repo, ballot_version=6, budget=0)
+    assert no_budget["selected"] == []
+    assert [g["path"] for g in no_budget["gaps"] if g["reason"] == "budget_exhausted"] == ["basket/__init__.py"]
+    result = _run(monkeypatch, tmp_path, repo, ballot_version=6)
+    assert result["selected"] == ["basket/__init__.py"]
+    assert [r["name"] for r in result["findings"] if r["status"] == "defect"] == ["subtotal"]
+
+
+def test_v6_spends_documentation_budget_on_more_distinct_owners(tmp_path):
+    repo = init_git_repo(
+        tmp_path / "owners",
+        files={
+            "a.py": 'def f():\n    """\n    >>> f()\n    1\n    >>> f()\n    1\n    """\n    return 1\n',
+            "z.py": "".join(f'def {n}():\n    """\n    >>> {n}()\n    1\n    """\n    return 2\n' for n in ("g", "h")),
+        },
+    )
+    assert _cli_packet(repo, budget=1)["packet"]["selected"] == ["a.py"]
+    result = _cli_packet(repo, ballot_version=6, budget=1)
+    packet = result["packet"]
+    assert packet["selected"] == ["z.py"]
+    if findings._namespace_works(tmp_path, 20):
+        assert {r["component"] for r in packet["options"] if r["status"] == "defect"} == {"z.py::g", "z.py::h"}
+    else:
+        assert result["probe_diagnostics"]["isolation_unavailable"] == 1
+
+
+def test_v6_binds_src_package_doctest_to_its_source_definition(tmp_path):
+    repo = init_git_repo(
+        tmp_path / "src-doc",
+        files={
+            "src/shop/__init__.py": 'def tax(x):\n    """\n    >>> tax(5)\n    1\n    """\n    return x + 1\n',
+        },
+    )
+    result = _cli_packet(repo, ballot_version=6)
+    packet = result["packet"]
+    if findings._namespace_works(tmp_path, 20):
+        assert [r["component"] for r in packet["options"] if r["status"] == "defect"] == ["src/shop/__init__.py::tax"]
+        assert [r["line"] for r in packet["topics"]] == [1]
+    else:
+        assert result["probe_diagnostics"]["isolation_unavailable"] == 1

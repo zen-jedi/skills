@@ -213,6 +213,13 @@ def inspect(request, stream=None):
             result = observer.run(test, out=lambda _: None)
         finally:
             sys.setprofile(None)
+        if request.get("witness") and observer.rows:
+            # Packet components use the checkout path. The actual import prefix
+            # can omit src/ and __init__; retain any class qualification.
+            prefix = ".".join(path.relative_to(ROOT).with_suffix("").parts)
+            for row in observer.rows:
+                if row["name"].startswith(module.__name__ + "."):
+                    row["name"] = prefix + row["name"][len(module.__name__) :]
         if sampler and observer.rows:
             name = test.name.rsplit(".", 1)[-1]
             if name in sampler.focus or any(row["status"] == "defect" for row in observer.rows):
