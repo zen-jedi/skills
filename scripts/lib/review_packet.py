@@ -288,7 +288,13 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
             if r["status"] == "guarded" and not (extended and r.get("witness"))
             else (r["expression"], r["expected"], r["observed"], r.get("witness") if extended else None)
         )
-        if key in seen or name == module or not qualname:
+        # A module doctest also reports the bare module name. Only the v6
+        # pytest observer can bind that bare name to a traced direct call.
+        if name == module and not (
+            extended and r.get("source") == "test" and r.get("test") and r.get("witness")
+        ):
+            continue
+        if key in seen or not qualname:
             continue
         if r["status"] == "defect" and _same_literal(r["expected"], r["observed"]):
             continue

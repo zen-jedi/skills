@@ -56,3 +56,32 @@ Six fixed ballots per faulty packet cover invalid vote elements, duplicate IDs, 
 Pi time includes inference and excludes the relay’s load checks. Those checks and waits took 43.11 → 15.56 seconds in stage 3. Packet preparation counts 16 reusable packets per arm. Stage 3 prompt/output tokens were 27,356/1,216 → 29,922/1,960. No monetary rate was supplied. The final candidate met 85% recall but missed 90% precision. None of the six cells met both thresholds.
 
 The operator archive `skills-r1-votes-1aabe31-20261226.zip` has SHA-256 `afdeea292d8a22bd7ed33a706bbcb8d06b6320204c315b2f90e1696e070fec4d`. After extraction, run `python -I -B verify.py` at its root to check the pins, snapshot trees, load receipts, answer hashes, recorded attempts, scores and evidence links offline. The check reads the recorded outputs without executing the subject code.
+
+## Follow-up wave on same-named functions
+
+[PR 209](https://github.com/zen-jedi/skills/pull/209) reached main at `0a56191`. The follow-up compares that merge with `b492da9` on a fresh, targeted cohort. Both generate v6 packets. A bare name can denote a module example. The new exception requires a paired pytest row and the direct call captured by the v6 observer. A module example alone, two calls in one assertion and v5 keep the previous behavior. Two new regression tests failed on the parent and passed on the candidate.
+
+The [registration](../../tests/scenarios/results/r1_owner_20261226/registration.json) was posted at 18:50:20 UTC+05 as `skills-r1-function-owner-v1` with SHA-256 `9c68b0d7d83bdfcd7fecdfcfb72beb02db9741ad6f4a36a1d84bf858bd1ed022`. The first model request went out at 18:53:32. The [plan](../../tests/scenarios/results/r1_owner_20261226/plan.json) fixes eight other Exercism families, including Say with its original module name. The other seven filenames were deliberately changed to match the API. All 114 original tests passed before mutation. All eight fault masks were verified per family. The two arms received identical trees, selected files, budgets and seeds. The new owner changed the ballot options and the resulting evidence. The previous holdout was left untouched.
+
+| Measure | PR 209 | Same-name fix |
+| --- | ---: | ---: |
+| Direct owners on fault snapshots | 0/8 | 8/8 |
+| Hits / root occurrences | 32/48 | 48/48 |
+| Misses | 16 | 0 |
+| Hits / claims | 32/64 (50.0%) | 48/52 (92.3%) |
+| Explained / propagated failures | 0/32 | 28/32 |
+| False merges | 0 | 0 |
+| Correct clean observations | 80/96 | 96/96 |
+| Rejected live replies / timeouts | 0 / 0 | 0 / 0 |
+| Exact offline ballots | 48/48 | 48/48 |
+| Prompt + completion tokens | 34,928 + 3,203 | 34,876 + 2,141 |
+| Total Pi seconds / median per turn | 100.18 / 2.932 | 94.98 / 2.738 |
+| Inference seconds within Pi | 10.62 | 8.82 |
+| Relay checks and waits in seconds | 38.33 | 39.59 |
+| Seconds to prepare 16 packets | 87.39 | 80.85 |
+
+The same isolated Pi setup and load limits applied. Peak k3s usage at dispatch was 45% CPU and 11% memory. All 64 replies were verified without retries. Host load varied, so timing differences are descriptive. Compare the [packets](../../tests/scenarios/results/r1_owner_20261226/packets.jsonl), [votes](../../tests/scenarios/results/r1_owner_20261226/votes.jsonl) and [adjudication](../../tests/scenarios/results/r1_owner_20261226/gates.jsonl).
+
+The remaining four attribution misses are two Markdown callers, display and quote, repeated under both seeds. Pytest abbreviated both compared strings on the assertion line. The intervention required an exact reproduced value, so these symptoms stayed unresolved and counted against precision. The 52 claims include 14 root candidates and 38 unresolved observations. The 48 correct matches come from the independent mutation labels. This targeted cohort met both thresholds. General blind R1 qualification remains open. A future check should capture complete bounded values at the assertion and keep shortened or ambiguous values unresolved.
+
+The operator archive `skills-r1-owner-b492da9-20261226.zip` has SHA-256 `338e67f6060ff68c87d5d3ad52f95e0024c4c72c14fafe727ed38db854fdc6ac`. Its offline verifier uses the same command as above.
