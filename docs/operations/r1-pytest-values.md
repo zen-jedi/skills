@@ -64,3 +64,5 @@ The private operator archives include the plans, source trees, historical replay
 | --- | --- |
 | `skills-r1-pytest-values-33937e0-20261226.zip` | `6512cf38d258749dc20f725182b902e4a5cf7b1e5ad97154299f52e32a8df9a9` |
 | `skills-r1-pytest-values-bce55bf-20261226.zip` | `3210d4d6ac6d2c870384de6931368fc296c51526b795fa5d7785fd7026c1265c` |
+
+[General R1 qualification on six held-out projects](r1-general.md) checks the extended ballot on full repository snapshots.
