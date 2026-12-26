@@ -204,3 +204,12 @@ def test_local_delegation_requires_a_single_consumed_assignment(tmp_path):
         "either",
         "other",
     }
+
+
+def test_pytest_outcome_guidance_is_bound_to_new_packets():
+    packet = _packet()
+    packet["topics"] = []
+    packet["options"][0].update(status="guarded", behavior="assert tax(1) == 2 | observed 'assertion passed'")
+    assert "'assertion passed' means it held" in review_packet.prompt(packet)
+    del packet["vote_format"]
+    assert "'assertion passed' means it held" not in review_packet.prompt(packet)
