@@ -85,3 +85,5 @@ The same isolated Pi setup and load limits applied. Peak k3s usage at dispatch w
 The remaining four attribution misses are two Markdown callers, display and quote, repeated under both seeds. Pytest abbreviated both compared strings on the assertion line. The intervention required an exact reproduced value, so these symptoms stayed unresolved and counted against precision. The 52 claims include 14 root candidates and 38 unresolved observations. The 48 correct matches come from the independent mutation labels. This targeted cohort met both thresholds. General blind R1 qualification remains open. A future check should capture complete bounded values at the assertion and keep shortened or ambiguous values unresolved.
 
 The operator archive `skills-r1-owner-b492da9-20261226.zip` has SHA-256 `338e67f6060ff68c87d5d3ad52f95e0024c4c72c14fafe727ed38db854fdc6ac`. Its offline verifier uses the same command as above.
+
+The [pytest string follow-up](r1-pytest-values.md) replays these four historical misses and compares the fix on two fresh cohorts.
