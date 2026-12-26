@@ -65,6 +65,8 @@ The snapshots included multi-package and mixed-language trees. All target mutati
 
 With the functions and input cases supplied, confirmation required the exact changed line in the numbered fragment. The [12 attempts](../../tests/scenarios/results/wave4_20261226/review.jsonl) give **34/42 recall (81.0%)** and **34/48 precision (70.8%)** on this route, with 28/42 correct controls. It missed `partition` both times. These routes change both evidence and response format. Their difference cannot be attributed solely to model quality. Neither reached both 85% recall and 90% precision. Human confirmation of real findings remains outstanding. A broader review claim needs better candidate coverage and new held-out evidence.
 
+A [follow-up discovery comparison](r1-discovery.md) measures candidate selection and exact component binding separately on fresh repositories.
+
 ## X5. R2 build acceptance
 
 Each of three storage variants of `records-cli-v1` started from an empty repository five times per arm. The same seeds drove paired slots. A pass required both deliveries, two commits and all seven external checks against the submitted snapshot in a fresh isolated environment. Managed runs additionally required the intermediate checks, verification and an accepted workflow. No operator supplied a fix. These tasks cover one contract family. A clean sandbox on this host does not independently qualify another machine.
