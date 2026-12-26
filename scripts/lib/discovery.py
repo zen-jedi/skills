@@ -255,6 +255,55 @@ def _paired_test(path, paths, linked=None):
     return min(matches, key=lambda p: (distance(p), p), default=None)
 
 
+def _interventions(source, findings, timeout, gaps):
+    """Check a bounded batch twice, sharing a single additional time allowance."""
+    cases = [
+        i for i, row in enumerate(findings)
+        if row["status"] in ("defect", "guarded") and not row.get("contract_probe")
+    ]
+    # Do not drop a conflicting oracle just to fit the batch.
+    if len(cases) > 64:
+        gaps.append({"reason": "intervention_budget_exhausted"})
+        return []
+    rows = [findings[i] for i in cases]
+    if len({(r["path"], r["name"]) for r in rows if r["status"] == "defect"}) < 2:
+        return []
+    results = []
+    for _ in range(2):
+        result = _isolated(
+            source, ["/usr/bin/python3", "-s", "-P", "-B", "/reviewer.py"], min(2.0, timeout / 2),
+            reviewer=LIB / "review_intervention.py", request=rows,
+        )
+        output = result.get("output")
+        if not isinstance(output, list) or len(output) > len(rows):
+            gaps.append({"reason": "intervention_unavailable"})
+            return []
+        results.append(output)
+    if results[0] != results[1]:
+        gaps.append({"reason": "unstable_intervention"})
+        return []
+    links = []
+    for link in results[0]:
+        if not isinstance(link, list) or len(link) != 3:
+            continue
+        child, parent, proof = link
+        if not all(type(i) is int and 0 <= i < len(rows) and rows[i]["status"] == "defect" for i in (child, parent)):
+            continue
+        if not isinstance(proof, dict) or set(proof) != {
+            "call", "observed", "substitute", "caller_before", "caller_after"
+        }:
+            continue
+        if not all(type(v) in (str, int, float, bool, type(None)) and len(repr(v)) <= 1024 for v in proof.values()):
+            continue
+        cause = rows[parent]["name"].rsplit(".", 1)[-1]
+        if not isinstance(proof["call"], str) or not proof["call"].startswith(cause + "("):
+            continue
+        if child == parent or proof["observed"] == proof["substitute"] or proof["caller_before"] == proof["caller_after"]:
+            continue
+        links.append((cases[child], cases[parent], dict(proof, replays=2)))
+    return links
+
+
 def discover(args):
     root = repo_root(args.repo)
     if args.budget < 0 or not math.isfinite(args.timeout) or args.timeout <= 0:
@@ -362,6 +411,7 @@ def discover(args):
     )
     if not mapped["areas"]:
         gaps.append({"reason": "empty_snapshot"})
+    links = []
     if planned:
         with tempfile.TemporaryDirectory(prefix="lcb-discover-") as tmp:
             source = Path(tmp)
@@ -392,7 +442,10 @@ def discover(args):
                         boundary=getattr(args, "paired_tests", False),
                         witness=extended_pairing,
                     )
+            if extended_pairing and not problem:
+                links = _interventions(source, findings, args.timeout, gaps)
     return {
+        **({"interventions": links} if links else {}),
         "schema_version": "1.0",
         "sha": sha,
         "status": "partial" if gaps or not findings else "surveyed",

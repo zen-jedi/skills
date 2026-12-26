@@ -1,0 +1,171 @@
+"""Isolated counterfactuals and partial ballot failures, including negative controls."""
+
+import json
+import subprocess
+import sys
+
+import pytest
+
+from conftest import LCB_ENTRYPOINT, init_git_repo
+from lib import discovery, findings, review_packet
+
+
+def _packet():
+    return {
+        "ballot_version": 6,
+        "mode": "blind",
+        "vote_format": "independent-v1",
+        "options": [
+            dict(component="m.py::" + n, line=i, behavior="replay", status="defect")
+            for i, n in enumerate(("tax", "total", "copy"), 1)
+        ],
+        "relations": [],
+        "topics": [dict(component="m.py::tax", line=1, samples=[["tax(1)", "2"]])],
+        "interventions": [],
+    }
+
+
+def _expand(packet, accept, **kwargs):
+    data = dict(packet=review_packet.packet_id(packet), accept=accept, **kwargs)
+    return review_packet.expand(packet, json.dumps(data))
+
+
+def test_mixed_bad_votes_and_known_boundary_omission_are_local():
+    packet = _packet()
+    data = _expand(packet, ["P1", "P1", 2, None, "3", "W4", "P3"], omit=["W4", "P3"], gaps=["check", {}])
+    assert [r["component"] for r in data["findings"]] == ["m.py::tax"]
+    assert "Conflicting vote: W4" in data["gaps"]
+    assert "Conflicting vote: P3" in data["gaps"]
+    assert "Unknown ballot ID: 3" in data["gaps"]
+    assert len(_expand(packet, ["PUBLIC"], omit=["W4"])["findings"]) == 3
+
+
+def test_bad_exception_withholds_only_implicit_assent():
+    packet = _packet()
+    result = _expand(packet, ["PUBLIC", "P2"], omit=["P99", 1], extra=[{"component": "unknown"}])
+    assert [r["component"] for r in result["findings"]] == ["m.py::total"]
+    assert "PUBLIC withheld: ambiguous omission" in result["gaps"]
+    assert not result["unverified_extra"]
+    with pytest.raises(ValueError):
+        _expand(packet, "PUBLIC")
+    with pytest.raises(ValueError):
+        review_packet.expand(packet, '{"packet":"mismatch","accept":["P1"]}')
+    with pytest.raises(ValueError):
+        review_packet.expand(packet, '{"accept":["P1"],"accept":["P2"]}', from_journal=True)
+
+
+def test_v5_contract_is_strict_and_model_cannot_provide_proof():
+    packet = _packet()
+    data = _expand(packet, ["P1", "P2"], interventions=[{"cause": "P1", "symptom": "P2"}])
+    assert len(data["findings"]) == 2 and "secondary_symptoms" not in data
+    packet.pop("vote_format")
+    packet["ballot_version"] = 5
+    with pytest.raises(ValueError):
+        _expand(packet, ["P1"], omit=["W4"])
+
+
+def test_intervention_timeout_or_disagreement_keeps_both_observations(monkeypatch):
+    rows = [dict(status="defect", name=name, path="m.py") for name in ("a", "b")]
+    for responses, reason in (
+        ([{"error": "timeout"}], "intervention_unavailable"),
+        ([{"output": []}, {"output": [[0, 1, {}]]}], "unstable_intervention"),
+    ):
+        monkeypatch.setattr(discovery, "_isolated", lambda *a, batch=responses, **kw: batch.pop(0))
+        gaps = []
+        assert discovery._interventions(None, rows, 1, gaps) == []
+        assert gaps == [{"reason": reason}]
+
+
+def _cli(repo):
+    call = subprocess.run(
+        [
+            sys.executable,
+            LCB_ENTRYPOINT,
+            "--repo",
+            repo,
+            "review",
+            "packet",
+            "--ref",
+            "HEAD",
+            "--ballot-version",
+            "6",
+            "--timeout",
+            "8",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(call.stdout)
+
+
+@pytest.mark.parametrize("doctest", [False, True])
+def test_only_the_matching_failing_input_is_explained(tmp_path, doctest):
+    contracts = {
+        "tax": (3, "x + 2"),
+        "total": (6, "tax(x) * 2"),
+        "separate": (6, "tax(x) * 2 + 1"),
+        "same": (3, "x + 2"),
+        "other": (4, "tax(x + 1)"),
+        "multi": (6, "tax(x) + tax(x)"),
+    }
+    code, tests = "", ""
+    for name, (expected, body) in contracts.items():
+        code += f"def {name}(x):\n"
+        if doctest:
+            code += f'    """\n    >>> {name}(2)\n    {expected}\n    """\n'
+        code += f"    return {body}\n"
+        tests += f"def test_{name}():\n    assert {name}(2) == {expected}\n"
+    files = {"billing.py": code}
+    if not doctest:
+        files["tests/test_receipts.py"] = "from billing import " + ", ".join(contracts) + "\n" + tests
+    repo = init_git_repo(tmp_path / "subject", files=files)
+    result = _cli(repo)
+    if not findings._namespace_works(tmp_path, 20):
+        assert result["probe_diagnostics"]["isolation_unavailable"]
+        return
+    packet = result["packet"]
+    (link,) = packet["interventions"]
+    assert link["replays"] == 2 and link["caller_before"] == 8 and link["caller_after"] == 6
+    assert link["observed"] == 4 and link["substitute"] == 3
+    data = _expand(packet, ["PUBLIC"])
+    (symptom,) = data["secondary_symptoms"]
+    assert symptom["component"] == "billing.py::total"
+    assert symptom["cause_component"] == "billing.py::tax"
+    roles = {r["component"].split("::")[1]: r["causal_role"] for r in data["findings"] if r["status"] == "defect"}
+    assert roles.pop("tax") == "root_candidate"
+    assert roles == dict.fromkeys(["separate", "same", "other", "multi"], "unresolved")
+    alone = _expand(packet, [link["symptom"]])
+    assert "secondary_symptoms" not in alone
+    assert alone["findings"][0]["causal_role"] == "unresolved"
+    assert alone["gaps"]
+
+
+def test_chains_and_conflicting_interventions_cannot_silently_collapse():
+    packet = _packet()
+    proof = {"symptom": "P2", "cause": "P1", "replays": 2}
+    for other in ({"symptom": "P1", "cause": "P2"}, {"symptom": "P2", "cause": "P3"}):
+        packet["interventions"] = [proof, dict(other, replays=2)]
+        data = _expand(packet, ["PUBLIC"])
+        assert len(data["findings"]) == 3 and "secondary_symptoms" not in data
+        assert all(f["causal_role"] == "unresolved" for f in data["findings"])
+        assert data["gaps"]
+
+
+def test_multiple_or_contradictory_oracles_remain_unresolved(tmp_path):
+    repo = init_git_repo(
+        tmp_path / "competing",
+        files={
+            "invoice.py": (
+                'def fee(x):\n    """\n    >>> fee(1)\n    2\n    >>> fee(1)\n    3\n    """\n    return 4\n'
+                'def cost(x):\n    """\n    >>> cost(1)\n    2\n    """\n    return fee(x)\n'
+            )
+        },
+    )
+    result = _cli(repo)
+    assert not result["packet"]["interventions"]
+    if findings._namespace_works(tmp_path, 20):
+        assert {r["component"] for r in result["packet"]["options"] if r["status"] == "defect"} == {
+            "invoice.py::fee",
+            "invoice.py::cost",
+        }

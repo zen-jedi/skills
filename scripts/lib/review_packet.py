@@ -266,6 +266,8 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
     # default (5) keeps the released classic selection byte-for-byte.
     extended = version == GENERATION_VERSIONS.extended
     options, replays, seen = [], [], set()
+    observations = {id(row): i for i, row in enumerate(report["findings"])} if extended else {}
+    ballot_sources = {}
     rows = sorted(
         (r for r in report["findings"] if r["status"] in ("defect", "guarded")),
         key=lambda r: (r["status"] != "defect", r.get("source") != "test"),
@@ -312,6 +314,8 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
             **({"test": r["test"], "test_line": r["test_line"]} if "test" in r else {}),
         }
         options.append(option)
+        if extended:
+            ballot_sources[id(option)] = observations[id(r)]
         if r["status"] == "guarded":
             replays.append(option)
     defects = (
@@ -386,7 +390,22 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
                 "samples": cases[:16],
             }
         )
+    policy = {}
+    if extended:
+        # Bind the instructions and both ends of every intervention to the
+        # selected ballot. Dropped evidence cannot suppress a finding.
+        shown = {
+            ballot_sources[id(option)]: f"P{i}"
+            for i, option in enumerate(selected, 1) if id(option) in ballot_sources
+        }
+        links = [
+            dict(proof, symptom=shown[child], cause=shown[parent])
+            for child, parent, proof in report.get("interventions", ())
+            if child in shown and parent in shown
+        ]
+        policy = {"vote_format": "independent-v1", "interventions": sorted(links, key=lambda link: link["symptom"])}
     return {
+        **policy,
         "mode": "blind",
         "ballot_version": version,
         "sha": report["sha"],
@@ -488,6 +507,17 @@ def contract_prompt(packet):
             "reported output is correct under the printed contract; otherwise leave it out and state the "
             "reason in gaps.",
         }
+        if packet.get("vote_format") == "independent-v1":
+            lines[0] = "Judge each repeated observation separately. Return one JSON object, no tools or prose."
+            guides["P"] = (
+                "P rows are twice-replayed public checks. Vote on the reported outcome, not its cause. "
+                "Use literal P IDs in accept, or PUBLIC for all P rows except those in omit."
+            )
+            lines.append(
+                "accept and omit are lists of exact printed IDs. Leave uncertain IDs out of accept. "
+                "Use omit only for P exceptions to PUBLIC. Never put PUBLIC in omit. "
+                "Explain disputed or uncertain rows in gaps. Do not infer extra findings."
+            )
         for kind, present in (
             ("P", any(k.startswith("P") for k in rows)),
             ("R", bool(packet["relations"])),
@@ -495,10 +525,11 @@ def contract_prompt(packet):
         ):
             if present:
                 lines.append(guides[kind])
-        lines.append(
-            "Use IDs exactly as printed. Put residual uncertainty in gaps as short strings. "
-            "Additional findings, if any, go in extra with component, line, status and behavior."
-        )
+        if packet.get("vote_format") != "independent-v1":
+            lines.append(
+                "Use IDs exactly as printed. Put residual uncertainty in gaps as short strings. "
+                "Additional findings, if any, go in extra with component, line, status and behavior."
+            )
     else:
         # Supply the observed mismatch as well as its triggering expression.
         lines = [
@@ -677,25 +708,88 @@ def extra_findings(packet, extra, by_name):
     return findings
 
 
-def expand_ballot(packet, data):
+def _votes(packet, rows, data):
+    """A bad exception can invalidate group consent, never an unrelated explicit vote."""
     accepts, omitted, gaps = data.get("accept"), data.get("omit", []), data.get("gaps", [])
-    if not all(isinstance(v, list) and all(isinstance(x, str) for x in v) for v in (accepts, omitted, gaps)):
-        raise ValueError("Expected literal ballot IDs and string gaps")
-    rows = ballots(packet)
+    if not isinstance(accepts, list):
+        raise ValueError("Expected an array of accepted IDs")
     public = [k for k in rows if k.startswith("P")]
-    if any(k not in public for k in omitted):
-        raise ValueError("Unknown public omission")
-    findings, unverified_extra, unresolved = [], [], list(gaps)
-    keys = [k for k in public if k not in omitted] if "PUBLIC" in accepts else []
-    for k in dict.fromkeys([*keys, *accepts]):
-        if k == "PUBLIC" or k in omitted:
-            continue
-        if k not in rows:
-            unresolved.append(f"Unknown ballot ID: {k}")
+    if packet.get("ballot_version") != 6:
+        if not all(isinstance(v, list) and all(isinstance(x, str) for x in v) for v in (accepts, omitted, gaps)):
+            raise ValueError("Expected literal ballot IDs and string gaps")
+        if any(k not in public for k in omitted):
+            raise ValueError("Unknown public omission")
+    if not isinstance(omitted, list):
+        raise ValueError("Expected an array of omitted IDs")
+    if not isinstance(gaps, list):
+        gaps = ["Invalid gaps array"]
+    unresolved = [g if isinstance(g, str) else "Invalid gap" for g in gaps]
+    exclude = set()
+    bulk = "PUBLIC" in accepts
+    for key in omitted:
+        if not isinstance(key, str) or key not in rows:
+            unresolved.append(f"Unknown omission: {key!r}")
+            if bulk:
+                unresolved.append("PUBLIC withheld: ambiguous omission")
+                bulk = False
         else:
-            entry = _with_provenance(rows[k], PROVENANCE_REPLAYED)
-            if entry not in findings:
-                findings.append(entry)
+            exclude.add(key)
+            if key not in public:
+                unresolved.append(f"Non-public omission: {key}")
+    selected = dict.fromkeys(k for k in public if bulk and k not in exclude)
+    for key in accepts:
+        if key == "PUBLIC":
+            continue
+        if not isinstance(key, str) or key not in rows:
+            unresolved.append(f"Unknown ballot ID: {key}")
+        elif key in exclude:
+            if packet.get("ballot_version") == 6:
+                unresolved.append(f"Conflicting vote: {key}")
+        else:
+            selected[key] = None
+    return selected, unresolved
+
+
+def _separate_symptoms(packet, accepted, gaps):
+    """Move an observation only if its independently supported cause was also accepted."""
+    links = {}
+    for link in packet.get("interventions", ()):
+        links.setdefault(link["symptom"], []).append(link)
+    secondary = []
+    for key, candidates in links.items():
+        if key not in accepted:
+            continue
+        if len(candidates) != 1:
+            gaps.append(f"{key}: ambiguous intervention")
+            continue
+        link, = candidates
+        cause = link["cause"]
+        if (
+            cause not in accepted or cause in links or link.get("replays") != 2
+            or accepted[key]["status"] != "defect" or accepted[cause]["status"] != "defect"
+            or accepted[key]["component"] == accepted[cause]["component"]
+        ):
+            gaps.append(f"{key}: unresolved cause {cause}")
+            continue
+        accepted[cause]["causal_role"] = "root_candidate"
+        secondary.append({**accepted.pop(key), "evidence": link, "cause_component": accepted[cause]["component"]})
+    return secondary
+
+
+def expand_ballot(packet, data):
+    rows = ballots(packet)
+    keys, unresolved = _votes(packet, rows, data)
+    accepted = {k: _with_provenance(rows[k], PROVENANCE_REPLAYED) for k in keys}
+    secondary = []
+    if packet.get("vote_format") == "independent-v1":
+        for entry in accepted.values():
+            if entry["status"] == "defect":
+                entry["causal_role"] = "unresolved"
+        secondary = _separate_symptoms(packet, accepted, unresolved)
+    findings, unverified_extra = [], []
+    for entry in accepted.values():
+        if entry not in findings:
+            findings.append(entry)
     if data.get("extra"):
         by_name = {t["component"]: t for t in packet.get("topics", [])}
         for t in packet.get("topics", []):
@@ -717,7 +811,10 @@ def expand_ballot(packet, data):
                     unverified_extra.extend(extra_findings(packet, [item], by_name))
                 except (ValueError, TypeError):
                     unresolved.append(f"Unbound extra finding {index + 1}: " + json.dumps(item, ensure_ascii=False))
-    return {"findings": findings, "unverified_extra": unverified_extra, "gaps": unresolved}
+    result = {"findings": findings, "unverified_extra": unverified_extra, "gaps": unresolved}
+    if secondary:
+        result["secondary_symptoms"] = secondary
+    return result
 
 
 def prompt(packet):

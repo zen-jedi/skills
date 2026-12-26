@@ -1,0 +1,179 @@
+"""Counterfactual check for direct Python delegations. Run only inside the snapshot namespace."""
+
+import ast
+import contextlib
+import importlib
+import io
+import json
+import math
+import resource
+import sys
+from pathlib import Path
+from types import FunctionType
+
+ROOT = Path("/snapshot")
+
+
+def _scalar(value):
+    if type(value) not in (bool, int, str, float, type(None)) or len(repr(value)) > 128:
+        raise ValueError("unsupported witness")
+    if type(value) is float and not math.isfinite(value):
+        raise ValueError("non-finite witness")
+    return value
+
+
+def _contract(row):
+    """Require an executable literal oracle. No parsing the model's text or pytest diagnostics."""
+    if row.get("test"):
+        (statement,) = ast.parse(row["expected"]).body
+        if not isinstance(statement, ast.Assert):
+            raise ValueError
+        test = statement.test
+        if not isinstance(test, ast.Compare) or len(test.ops) != 1 or not isinstance(test.ops[0], ast.Eq):
+            raise ValueError
+        call, result = test.left, test.comparators[0]
+        if not isinstance(call, ast.Call):
+            call, result = result, call
+        expected = ast.literal_eval(result)
+        if row["status"] == "defect":
+            # Require the same concrete mismatch as the original assertion.
+            line = row["observed"].splitlines()[0].removeprefix("AssertionError: ").removeprefix("assert ")
+            comparison = ast.parse(line, mode="eval").body
+            if (
+                not isinstance(comparison, ast.Compare)
+                or len(comparison.ops) != 1
+                or not isinstance(comparison.ops[0], ast.Eq)
+            ):
+                raise ValueError
+            actual = comparison.left if call is test.left else comparison.comparators[0]
+            observed = _scalar(ast.literal_eval(actual))
+        else:
+            observed = expected
+    else:
+        call = ast.parse(row["expression"], mode="eval").body
+        expected = ast.literal_eval(row["expected"])
+        observed = _scalar(ast.literal_eval(row["observed"]))
+    name = row["name"].rsplit(".", 1)[-1]
+    if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != name or call.keywords:
+        raise ValueError
+    args = tuple(_scalar(ast.literal_eval(arg)) for arg in call.args)
+    return name, args, _scalar(expected), observed
+
+
+def _load(path):
+    file = ROOT / path
+    if not file.resolve().is_relative_to(ROOT):
+        raise ValueError("outside snapshot")
+    parent = file.parent
+    while parent != ROOT and (parent / "__init__.py").is_file():
+        parent = parent.parent
+    parts = list(file.relative_to(parent).with_suffix("").parts)
+    if parts[-1] == "__init__":
+        parts.pop()
+    sys.path.insert(0, str(parent))
+    module = importlib.import_module(".".join(parts))
+    if Path(module.__file__).resolve() != file:
+        raise ValueError("module origin mismatch")
+    return module, ast.parse(file.read_text())
+
+
+def _delegation(node):
+    """Do not attribute branches, multiple dependencies or effects to one failing call."""
+    body = node.body[1:] if ast.get_docstring(node) is not None else node.body
+    if len(body) != 1 or not isinstance(body[0], ast.Return) or node.decorator_list:
+        return None
+    nodes = list(ast.walk(body[0]))
+    allowed = (
+        ast.Return,
+        ast.Call,
+        ast.Name,
+        ast.Load,
+        ast.Constant,
+        ast.BinOp,
+        ast.Add,
+        ast.Sub,
+        ast.Mult,
+        ast.UnaryOp,
+        ast.USub,
+        ast.UAdd,
+    )
+    calls = [n for n in nodes if isinstance(n, ast.Call)]
+    if len(calls) != 1 or not isinstance(calls[0].func, ast.Name) or not all(isinstance(n, allowed) for n in nodes):
+        return None
+    return calls[0].func.id
+
+
+def _check(fn, args, expected, baseline, binding, contracts):
+    dependency = fn.__globals__[binding]
+    if type(dependency) is not FunctionType or dependency is fn:
+        return None
+    actual = _scalar(fn(*args))
+    if actual == expected or repr(actual) != repr(baseline):
+        return None
+    hits = []
+
+    def substitute(*values):
+        observed = _scalar(dependency(*values))
+        key = dependency, tuple(repr(_scalar(value)) for value in values)
+        matches = contracts.get(key, [])
+        if len(matches) != 1:
+            raise ValueError
+        index, wanted, original, failing = matches[0]
+        if not failing or observed == wanted or repr(observed) != repr(original):
+            raise ValueError
+        hits.append((index, {"call": _format_call(dependency, values), "observed": observed, "substitute": wanted}))
+        return wanted
+
+    # A private globals dictionary changes one binding for one call. Never
+    # modify a module or the checkout, even when the function raises.
+    patched = FunctionType(fn.__code__, {**fn.__globals__, binding: substitute}, fn.__name__, fn.__defaults__)
+    corrected = _scalar(patched(*args))
+    if len(hits) != 1 or repr(corrected) != repr(expected) or repr(_scalar(fn(*args))) != repr(actual):
+        return None
+    index, proof = hits[0]
+    return index, dict(proof, caller_before=actual, caller_after=corrected)
+
+
+def _format_call(fn, values):
+    return fn.__name__ + "(" + ", ".join(map(repr, values)) + ")"
+
+
+def intervene(rows):
+    modules, contracts, candidates = {}, {}, []
+    for index, row in enumerate(rows):
+        try:
+            name, args, expected, observed = _contract(row)
+            path = row["path"]
+            if path not in modules:
+                modules[path] = _load(path)
+            module, tree = modules[path]
+            fn = vars(module)[name]
+            if type(fn) is not FunctionType or fn.__name__ != name or fn.__code__.co_filename != str(ROOT / path):
+                continue
+            (node,) = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name]
+            if node.decorator_list or node.lineno != fn.__code__.co_firstlineno:
+                continue
+            failing = row["status"] == "defect"
+            key = fn, tuple(map(repr, args))
+            contracts.setdefault(key, []).append((index, expected, observed, failing))
+            binding = _delegation(node)
+            if binding and failing:
+                candidates.append((index, fn, args, expected, observed, binding))
+        except Exception:
+            continue  # Unsupported or unavailable evidence leaves the observation independent.
+    links = []
+    for index, fn, args, expected, observed, binding in candidates:
+        try:
+            result = _check(fn, args, expected, observed, binding, contracts)
+            if result:
+                links.append([index, *result])
+        except Exception:
+            continue
+    return links
+
+
+if __name__ == "__main__":
+    resource.setrlimit(resource.RLIMIT_AS, (512 << 20, 512 << 20))
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        result = intervene(json.load(sys.stdin))
+    print(json.dumps(result, allow_nan=False))
