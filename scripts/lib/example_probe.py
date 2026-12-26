@@ -148,6 +148,8 @@ def collect_stream(argv, request, deadline, timeout_reason):
         except (ValueError, UnicodeDecodeError):
             continue
         if isinstance(event, dict):
+            if event.get("sampling") is True:
+                timeout_reason = "boundary_sampling_incomplete"
             if event.get("error"):
                 gaps.append({"reason": str(event["error"])})
             rows.extend(event.get("examples", []))
@@ -202,6 +204,7 @@ def inspect(request, stream=None):
         return {"error": "module_origin_mismatch"}
     examples, gaps = [], []
     sampler = runpy.run_path("/boundaries.py")["Sampler"](path) if request.get("boundary") else None
+    pending = {}
     for test in doctest.DocTestFinder().find(module):
         if not test.examples or Path(test.filename).resolve() != path:
             continue
@@ -223,13 +226,25 @@ def inspect(request, stream=None):
         if sampler and observer.rows:
             name = test.name.rsplit(".", 1)[-1]
             if name in sampler.focus or any(row["status"] == "defect" for row in observer.rows):
-                observer.rows.extend(sampler.collect(name))
+                if request.get("witness"):
+                    pending[name] = None
+                else:
+                    observer.rows.extend(sampler.collect(name))
         if stream is None:
             examples.extend(observer.rows)
         elif observer.rows:
             print(json.dumps({"examples": observer.rows}), file=stream, flush=True)
         if result.attempted < len(test.examples):
             gaps.append({"name": test.name, "reason": "skipped_or_unreached_examples"})
+    # Keep v6 public examples ahead of speculative inputs under the same deadline.
+    if pending and stream is not None:
+        print(json.dumps({"sampling": True}), file=stream, flush=True)
+    for name in pending:
+        rows = sampler.collect(name)
+        if stream is None:
+            examples.extend(rows)
+        elif rows:
+            print(json.dumps({"examples": rows}), file=stream, flush=True)
     return {"examples": examples, "gaps": gaps}
 
 

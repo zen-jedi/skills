@@ -510,9 +510,12 @@ def contract_prompt(packet):
         if packet.get("vote_format") == "independent-v1":
             lines[0] = "Judge each repeated observation separately. Return one JSON object, no tools or prose."
             guides["P"] = (
-                "P rows are twice-replayed public checks. Judge the reported outcome separately from its cause. "
-                "For pytest, expected is the assertion itself. 'assertion passed' means it held, and an assertion "
-                "failure records a mismatch. For documented examples, compare the values. "
+                "P rows are twice-replayed checks. A vote endorses the row's CLASSIFICATION. "
+                "For defect, accept if the evidence demonstrates a contract violation, including a wrong output. "
+                "For guarded, accept if the evidence demonstrates agreement. When evidence contradicts the label "
+                "or is inconclusive, abstain and explain the ID in gaps. Judge each row independently of its cause. "
+                "For pytest, expected is the assertion itself. 'assertion passed' means it held. "
+                "For documented examples, compare expected and observed values. "
                 "Use literal P IDs in accept, or PUBLIC for all P rows except those in omit."
             )
             lines.append(

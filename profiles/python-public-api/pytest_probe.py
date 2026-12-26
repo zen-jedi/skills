@@ -197,6 +197,13 @@ def _test_rows(path, target, boundary=False, witness=False):
         witness = f"{name}({', '.join(parts)})"
         return witness if len(witness) <= 256 else None
 
+    pending = {}
+
+    def sample(name):
+        rows = sampler.collect(name)
+        if rows:
+            print(json.dumps({"examples": rows}), file=stream, flush=True)
+
     class Plugin:
         def pytest_collection_modifyitems(self, items):
             # An executable contract must identify the reviewed API. Unrelated tests
@@ -253,9 +260,11 @@ def _test_rows(path, target, boundary=False, witness=False):
 
         def pytest_runtest_logreport(self, report):
             if sampler and report.when == "call" and (report.failed or self.owners[report.nodeid] in sampler.focus):
-                rows = sampler.collect(self.owners[report.nodeid])
-                if rows:
-                    print(json.dumps({"examples": rows}), file=stream, flush=True)
+                name = self.owners[report.nodeid]
+                if witness:
+                    pending[name] = None
+                else:
+                    sample(name)
             if boundary and report.when == "call" and report.passed:
                 name = self.owners[report.nodeid]
                 rows = []
@@ -361,6 +370,12 @@ def _test_rows(path, target, boundary=False, witness=False):
             ],
             plugins=[Plugin()],
         )
+        # V6 runs speculative inputs last. A slow sample must not swallow
+        # finished assertions from this test or from the rest of the file.
+        if pending:
+            print(json.dumps({"sampling": True}), file=stream, flush=True)
+            for name in pending:
+                sample(name)
     return {"examples": [], "gaps": [] if code in (0, 1) else [{"reason": "paired_tests_unavailable"}]}
 
 

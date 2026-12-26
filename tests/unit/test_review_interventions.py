@@ -76,7 +76,7 @@ def test_intervention_timeout_or_disagreement_keeps_both_observations(monkeypatc
         assert gaps == [{"reason": reason}]
 
 
-def _cli(repo):
+def _cli(repo, timeout=8):
     call = subprocess.run(
         [
             sys.executable,
@@ -90,7 +90,7 @@ def _cli(repo):
             "--ballot-version",
             "6",
             "--timeout",
-            "8",
+            str(timeout),
         ],
         capture_output=True,
         text=True,
@@ -213,3 +213,30 @@ def test_pytest_outcome_guidance_is_bound_to_new_packets():
     assert "'assertion passed' means it held" in review_packet.prompt(packet)
     del packet["vote_format"]
     assert "'assertion passed' means it held" not in review_packet.prompt(packet)
+
+
+def test_slow_speculative_input_cannot_erase_completed_public_checks(tmp_path):
+    repo = init_git_repo(
+        tmp_path / "deferred",
+        files={
+            "battery.py": (
+                "import time\n"
+                "def level(x):\n"
+                "    if x < 0:\n        time.sleep(20)\n"
+                "    return x + 2\n"
+                "def display(x):\n    return level(x) + 1\n"
+            ),
+            "test_battery.py": (
+                "from battery import level, display\n"
+                "def test_level():\n    assert level(2) == 3\n"
+                "def test_display():\n    assert display(2) == 4\n"
+            ),
+        },
+    )
+    if not findings._namespace_works(tmp_path, 20):
+        pytest.skip("requires the read-only snapshot namespace")
+    result = _cli(repo, timeout=4)
+    assert result["probe_diagnostics"]["boundary_sampling_incomplete"] == 1
+    data = _expand(result["packet"], ["PUBLIC"])
+    assert [s["component"] for s in data["secondary_symptoms"]] == ["battery.py::display"]
+    assert [r["component"] for r in data["findings"] if r["status"] == "defect"] == ["battery.py::level"]
