@@ -67,6 +67,8 @@ With the functions and input cases supplied, confirmation required the exact cha
 
 A [follow-up discovery comparison](r1-discovery.md) measures candidate selection and exact component binding separately on fresh repositories.
 
+The [six-project R1 qualification](r1-general.md) measures the extended v6 ballot with fresh controls and separate named diagnostics.
+
 ## X5. R2 build acceptance
 
 Each of three storage variants of `records-cli-v1` started from an empty repository five times per arm. The same seeds drove paired slots. A pass required both deliveries, two commits and all seven external checks against the submitted snapshot in a fresh isolated environment. Managed runs additionally required the intermediate checks, verification and an accepted workflow. No operator supplied a fix. These tasks cover one contract family. A clean sandbox on this host does not independently qualify another machine.
