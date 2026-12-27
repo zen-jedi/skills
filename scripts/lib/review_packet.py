@@ -331,6 +331,10 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
                 f"Required {r['expected_literal']}, returned {r['return_literal']}"
             )
             option["unittest_failure"] = True
+        if extended and r.get("table_replay"):
+            option["table_replay"] = True
+        if extended and r.get("contract_probe") and (r.get("table_replay") or r.get("relation_kind") == "contract"):
+            option["comparison"] = f"{r['expression']} -> {r['observed']} (expected {r['expected']})"
         if extended and r.get("preservation_sha"):
             option["comparison"] = f"{r['expression']} -> {r['observed']} (expected {r['expected']})"
             option["behavior"] += " | preservation reference " + r["preservation_sha"]
@@ -355,6 +359,7 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
             + (
                 " | caller expectation: "
                 if r.get("relation_kind") == "caller"
+                else " | inferred contract: " if extended and r.get("relation_kind") == "contract"
                 else " | reversible conversion constraint: "
             )
             + r["expected"]
@@ -425,6 +430,8 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
             if child in shown and parent in shown
         ]
         policy = {"vote_format": "independent-v1", "interventions": sorted(links, key=lambda link: link["symptom"])}
+        if any(r.get("contract_probe") and r["status"] == "relation" for r in report["findings"]):
+            policy["inferred_contracts"] = True
     return {
         **policy,
         "mode": "blind",
@@ -535,6 +542,14 @@ def contract_prompt(packet):
         }
         if packet.get("vote_format") == "independent-v1":
             lines[0] = "Judge each repeated observation separately. Return one JSON object, no tools or prose."
+            if packet.get("inferred_contracts"):
+                guides["R"] = (
+                    "R rows are separately inferred contracts. Judge each ID against its signature, documentation "
+                    "or demonstrated caller requirement. Accept only supported violations by explicit R ID. "
+                    "PUBLIC never includes R. Explain ambiguity in gaps."
+                )
+            if any(o.get("table_replay") for o in packet["options"]):
+                lines.append("Literal table rows replay the direct equality from test data. Pytest collection failed.")
             if packet.get("preserve_behavior_from"):
                 lines.append(
                     "Under the requested preservation contract, reference calls must keep their result. "

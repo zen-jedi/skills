@@ -268,7 +268,14 @@ def _test_rows(path, target, boundary=False, witness=False):
 
     checks, aliases, identities = direct_checks() if witness and boundary else ({}, {}, {})
 
+    collection_failed = False
+
     class Plugin:
+        def pytest_collectreport(self, report):
+            nonlocal collection_failed
+            if report.failed:
+                collection_failed = True
+
         def pytest_collection_modifyitems(self, items):
             # An executable contract must identify the reviewed API. Unrelated tests
             # and fixture failures cannot establish a public behavior mismatch.
@@ -588,7 +595,10 @@ def _test_rows(path, target, boundary=False, witness=False):
             print(json.dumps({"sampling": True}), file=stream, flush=True)
             for name in pending:
                 sample(name)
-    return {"examples": [], "gaps": [] if code in (0, 1) else [{"reason": "paired_tests_unavailable"}]}
+    gap = {"reason": "paired_tests_unavailable"}
+    if witness and collection_failed:
+        gap["collection_failed"] = True
+    return {"examples": [], "gaps": [] if code in (0, 1) else [gap]}
 
 
 if __name__ == "__main__":

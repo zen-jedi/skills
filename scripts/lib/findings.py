@@ -287,6 +287,7 @@ def _isolated(
     reviewer=None,
     helper=None,
     sampler=None,
+    contracts=None,
     request=None,
     review_json=False,
     stream_events=False,
@@ -298,7 +299,8 @@ def _isolated(
         # Set these before Python and optional numerical libraries initialize.
         env.update(PYTHONHASHSEED="0", OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
     launch, unavailable = isolation.snapshot_launch(
-        source, argv, timeout, reviewer=reviewer, helper=helper, sampler=sampler
+        source, argv, timeout, reviewer=reviewer, helper=helper, sampler=sampler,
+        **({"contracts": contracts} if contracts else {}),
     )
     if unavailable is not None:
         return {"error": unavailable}

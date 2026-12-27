@@ -13,15 +13,60 @@ import runpy
 import subprocess
 import sys
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 ROOT = Path("/snapshot")
 
 
+def _ordered_display(source, want, got, returned):
+    """Ignore only a direct OrderedDict result rendered with different container syntax."""
+    if returned is None or max(len(source), len(want), len(got)) > 1024:
+        return False
+    name, value = returned
+    if type(value) is not OrderedDict:
+        return False
+    try:
+        call = ast.parse(source, mode="eval").body
+        expected = ast.parse(want.strip(), mode="eval").body
+        if not (
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id == name
+            and isinstance(expected, ast.Call)
+            and isinstance(expected.func, ast.Name)
+            and expected.func.id == "OrderedDict"
+            and not expected.keywords
+            and len(expected.args) == 1
+        ):
+            return False
+        arg = expected.args[0]
+        if isinstance(arg, ast.Dict):
+            pairs = list(zip(arg.keys, arg.values, strict=True))
+        elif isinstance(arg, ast.List) and all(isinstance(t, ast.Tuple) and len(t.elts) == 2 for t in arg.elts):
+            pairs = [t.elts for t in arg.elts]
+        else:
+            return False
+        if len(pairs) != len(value) or len(pairs) > 64:
+            return False
+        # No constructor evaluation, mapping equality, or user-defined repr/equality.
+        for pair, actual in zip(pairs, value.items(), strict=True):
+            for node, item in zip(pair, actual, strict=True):
+                if type(item) not in (str, bytes, int, bool, type(None)):
+                    return False
+                if not isinstance(node, ast.Constant) or type(node.value) is not type(item) or node.value != item:
+                    return False
+        return got == repr(value) + "\n"
+    except (SyntaxError, TypeError, ValueError, RecursionError):
+        return False
+
+
 class Observer(doctest.DocTestRunner):
     """Record only calls made during the example whose output is being judged."""
 
-    def __init__(self, local, sampler=None):
+    def __init__(self, local, sampler=None, *, witness=False):
+        self.witness = witness
+        self.returned = None
         super().__init__(verbose=True, optionflags=0 if local else doctest.FAIL_FAST)
         self.sampler = sampler
         self.local = local
@@ -33,6 +78,9 @@ class Observer(doctest.DocTestRunner):
 
     def profile(self, frame, event, arg):
         parent = frame.f_back
+        if self.witness and event == "return" and type(arg) is OrderedDict and parent is not None:
+            if parent.f_code.co_filename.startswith("<doctest "):
+                self.returned = frame.f_code.co_name, arg
         if event != "call" or parent is None:
             return
         a, b = parent.f_code.co_filename, frame.f_code.co_filename
@@ -49,6 +97,7 @@ class Observer(doctest.DocTestRunner):
         )
 
     def report_start(self, out, test, example):
+        self.returned = None
         self.edges.clear()
         self.called.clear()
         self.prior_expression = ""
@@ -117,6 +166,14 @@ class Observer(doctest.DocTestRunner):
 
     def report_failure(self, out, test, example, got):
         sys.setprofile(None)
+        if (
+            self.returned
+            and test.name.endswith("." + self.returned[0])
+            and self._called_owner(test)
+            and _ordered_display(example.source, example.want, got, self.returned)
+        ):
+            self.record(test, example, "representation_only", got)
+            return
         self.record(
             test,
             example,
@@ -171,10 +228,18 @@ def paired_observations(request):
     }
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         docs = pool.submit(
-            collect_stream, [sys.executable, "-s", "-P", "-B", __file__, "--docs"], request, deadline, "doctest_incomplete"
+            collect_stream,
+            [sys.executable, "-s", "-P", "-B", __file__, "--docs"],
+            request,
+            deadline,
+            "doctest_incomplete",
         )
         tests = pool.submit(
-            collect_stream, [sys.executable, "-s", "-P", "-B", "/probe_helper.py"], test, deadline, "paired_tests_unavailable"
+            collect_stream,
+            [sys.executable, "-s", "-P", "-B", "/probe_helper.py"],
+            test,
+            deadline,
+            "paired_tests_unavailable",
         )
         # Each observer publishes its finished records as it completes, whichever
         # finishes first: an outer wall-clock cutoff can then never discard the
@@ -185,6 +250,13 @@ def paired_observations(request):
         for future in concurrent.futures.as_completed((docs, tests)):
             examples, gaps = future.result()
             print(json.dumps({"examples": examples, "gaps": gaps}), file=sys.__stdout__, flush=True)
+            if future is tests and request.get("witness") and any(g.get("collection_failed") for g in gaps):
+                # A fresh interpreter can recover a literal assertion without loading
+                # the broken suite. Keep the original gap and the same wall deadline.
+                examples, gaps = collect_stream(
+                    [sys.executable, "-s", "-P", "-B", __file__, "--table"], request, deadline, "table_incomplete"
+                )
+                print(json.dumps({"examples": examples, "gaps": gaps}), file=sys.__stdout__, flush=True)
     return {"examples": [], "gaps": []}
 
 
@@ -198,11 +270,15 @@ def inspect(request, stream=None):
         parts.pop()
     if not parts or not all(p.isidentifier() for p in parts):
         return {"error": "unsupported_module_layout"}
+    contracts = runpy.run_path(str(Path(__file__).with_name("contracts.py"))) if request.get("witness") else None
     sys.path.insert(0, str(parent))
     module = importlib.import_module(".".join(parts))
     if Path(module.__file__).resolve() != path:
         return {"error": "module_origin_mismatch"}
     examples, gaps = [], []
+    if contracts and sys.argv[1:] == ["--table"]:
+        rows = contracts["probe"](module, path, ROOT, request["test"], gaps)
+        return {"examples": list(rows), "gaps": gaps}
     sampler = runpy.run_path("/boundaries.py")["Sampler"](path) if request.get("boundary") else None
     pending = {}
     for test in doctest.DocTestFinder().find(module):
@@ -211,7 +287,7 @@ def inspect(request, stream=None):
         if test.lineno is None:
             gaps.append({"name": test.name, "reason": "unknown_source_line"})
             continue
-        observer = Observer(request.get("local", False), sampler)
+        observer = Observer(request.get("local", False), sampler, witness=request.get("witness", False))
         try:
             result = observer.run(test, out=lambda _: None)
         finally:
@@ -245,6 +321,12 @@ def inspect(request, stream=None):
             examples.extend(rows)
         elif rows:
             print(json.dumps({"examples": rows}), file=stream, flush=True)
+    if contracts:
+        for row in contracts["probe"](module, path, ROOT, None, gaps):
+            if stream is None:
+                examples.append(row)
+            else:
+                print(json.dumps({"examples": [row]}), file=stream, flush=True)
     return {"examples": examples, "gaps": gaps}
 
 
@@ -254,7 +336,7 @@ if __name__ == "__main__":
     try:
         with contextlib.redirect_stdout(io.StringIO()):
             request = json.load(sys.stdin)
-            if sys.argv[1:] == ["--docs"] or not request.get("test"):
+            if sys.argv[1:] in (["--docs"], ["--table"]) or not request.get("test"):
                 # Stream every completed record, with or without a paired test:
                 # one slow later example must not discard the module's earlier
                 # finished observations when the replay is interrupted.
