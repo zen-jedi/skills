@@ -78,6 +78,9 @@ def _passthrough(monkeypatch, tmp_path, source):
     # /snapshot, /probe_helper.py and /boundaries.py exist only inside the real
     # namespace; the rewritten copies observe the source tree and the real probe
     # assets directly so the passthrough stays faithful to the production route.
+    # V6 loads its read-only contract worker alongside both observer scripts.
+    # The passthrough runs the rewritten helper here, outside the fake bindir.
+    (tmp_path / "contracts.py").write_bytes((SAMPLER.parent / "contract_probe.py").read_bytes())
     helper = tmp_path / "probe_helper.py"
     helper.write_text(
         HELPER.read_text()
