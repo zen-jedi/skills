@@ -259,6 +259,25 @@ def _control_selection(options, replays, defects, leads, extended):
     return controls
 
 
+def _peer_evidence(row, findings):
+    """Supplement a doc contradiction only with a unique, independently replayed sibling."""
+    contract = row.get("declaration")
+    if not contract or row["status"] != "defect":
+        return ""
+    path = PurePosixPath(row["path"])
+    peers = [
+        p for p in findings
+        if p.get("declaration") == contract and p["path"] != row["path"]
+        and PurePosixPath(p["path"]).parent == path.parent
+        and p["expression"] == row["expression"] and p["expected"] == row["expected"]
+    ]
+    if len(peers) != 1 or peers[0]["status"] != "sample" or peers[0]["observed"] != row["expected"]:
+        return ""
+    peer = peers[0]
+    return (f" Same snapshot, identical signature and docstring at {peer['path']}:{peer['line']}. "
+            f"That definition returned {peer['observed']} twice for the same input.")
+
+
 def _caller_bound(root, report, row):
     """Cite a selected sibling's documented width argument. No execution or new files."""
     if row.get("measurement") != "limit":
@@ -387,6 +406,7 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
             option["table_replay"] = True
         if extended and r.get("contract_probe") and (r.get("table_replay") or r.get("relation_kind") == "contract"):
             option["comparison"] = f"{r['expression']} -> {r['observed']} (expected {r['expected']})"
+            option["comparison"] += _peer_evidence(r, report["findings"])
         if extended and r.get("preservation_sha"):
             option["comparison"] = f"{r['expression']} -> {r['observed']} (expected {r['expected']})"
             option["behavior"] += " | preservation reference " + r["preservation_sha"]

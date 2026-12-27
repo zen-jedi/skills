@@ -364,7 +364,7 @@ class FieldTrace:
 
 
 def probe(module, path, root, test, gaps):
-    """Emit contradictions only. Discovery replays each in a new namespace before voting."""
+    """Replay challenges and retain matching literals only as peer corroboration."""
     if path.stat().st_size > 512_000:
         gaps.append({"reason": "contract_source_too_large"})
         return
@@ -425,13 +425,25 @@ def probe(module, path, root, test, gaps):
                     gaps.append({"reason": "contract_control_failed", "name": name})
                     continue
                 ok, expected, actual = _measure(fn, challenge, kind)
-                if not ok:
+                if not ok or (not inferred and actual == expected):
                     args = ", ".join(map(repr, challenge))
                     doc = " ".join((ast.get_docstring(node) or "").split())
                     quote = f" Docstring: {doc!r}" if doc and len(doc) <= 300 else ""
-                    yield row(
-                        name, f"{name}({args}) [{basis}]{quote}", expected, actual, inferred, relation_kind="contract",
-                        measurement=kind,
+                    evidence = row(
+                        name, f"{name}({args}) [{basis}]{quote}", expected, actual, inferred,
+                        relation_kind="contract", measurement=kind,
                     )
+                    if quote and not inferred:
+                        signature = ast.unparse(node.args), ast.unparse(node.returns) if node.returns else ""
+                        original = ast.get_docstring(node, clean=False)
+                        if len(original) <= 480 and sum(map(len, signature)) <= 256:
+                            evidence["declaration"] = [name, *signature, original]
+                    if ok:
+                        if "declaration" not in evidence:
+                            continue
+                        # Internal corroboration only. A passing implementation
+                        # is never itself a defect or automatically voted control.
+                        evidence["status"] = "sample"
+                    yield evidence
             except Exception:
                 gaps.append({"reason": "contract_measurement_unavailable", "name": name})

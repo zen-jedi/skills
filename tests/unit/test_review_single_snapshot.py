@@ -275,3 +275,23 @@ def format_cell(data, columns):
         assert review_packet._caller_bound(tmp_path, report, item) == ""
     report["selected"] = ["pkg/views.py"]
     assert review_packet._caller_bound(tmp_path, report, item) == ""
+
+
+def test_peer_measurements_require_a_unique_matching_contract(tmp_path):
+    source = '''
+        def serialize(data: str) -> str:
+            """Escape a string. Runs of non-alphanumeric/. characters are replaced."""
+            return data.replace(".", "-")
+    '''
+    (bad,), _ = run(tmp_path, source)
+    (good,), _ = run(tmp_path, source.replace('data.replace(".", "-")', 'data'))
+    bad["path"], good["path"] = "app/new.py", "app/old.py"
+    assert good["status"] == "sample"
+    assert "app/old.py:" in review_packet._peer_evidence(bad, [bad, good])
+    assert review_packet._peer_evidence(good, [bad, good]) == ""
+    assert review_packet._peer_evidence(bad, [bad, good, dict(good, path="app/third.py")]) == ""
+    for override in (
+        dict(declaration=["different"]), dict(path="other/old.py"), dict(status="defect"),
+        dict(expected="'other'"), dict(expression="other()"), dict(observed="'other'"),
+    ):
+        assert review_packet._peer_evidence(bad, [bad, {**good, **override}]) == ""
