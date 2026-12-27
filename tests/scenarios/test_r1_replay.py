@@ -1036,3 +1036,108 @@ def test_three_recoveries_require_their_own_intervention():
         assert public - after == {
             "tabulate/__init__.py::simple_separated_format", "unidecode/__init__.py::unidecode_expect_ascii",
         }
+
+
+INDIRECT = DATA.parent / "r1_indirect_20261228"
+
+
+def test_indirect_registration_and_matched_inputs():
+    raw = (INDIRECT / "registration.json").read_bytes()
+    assert digest(raw) == "daf353b11c7e0b7eba9ed60a53c6c77b52dfd8cd03153d44df823ca780b288d3"
+    reg = json.loads(raw)
+    plan = json.loads((INDIRECT / "plan.json").read_bytes())
+    assert digest((INDIRECT / "plan.json").read_bytes()) == reg["plan_sha256"]
+    check_bindings(INDIRECT, plan, reg, "bench/r1-indirect.json")
+    prior = (THREE / "plan.json").read_bytes()
+    assert plan["prior_plan"] == digest(prior)
+    older = json.loads(prior)
+    assert plan["history"] == older["history"] | older["corpus"]
+    assert not plan["cached_packets"] and set(plan["new"]) == set(plan["corpus"])
+    assert set(plan["new"]).isdisjoint(plan["history"])
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "793b6463795c58993c3bebd7df5068a31faa6c4f"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "089d782bac9d50e9c425e563acd7dfe7306d63e9"
+    fresh = list(product(("before", "after"), plan["new"], ("fault", "control", "clean"), (915181, 915191)))
+    historical = [(arm, n, m, 915197) for arm in ("history_before", "history_after")
+                  for n, c in plan["history"].items() for m in c["snapshots"]]
+    assert Counter(map(tuple, plan["order"])) == Counter(fresh + historical)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[1:] == b[1:] and a[0] != b[0]
+    for c in plan["corpus"].values():
+        clean = [item for change in c["functions"] for item in (change["expected"], change["control"])]
+        joint = clean.copy()
+        singles = []
+        for i, change in enumerate(c["functions"]):
+            one = clean.copy()
+            one[2 * i] = joint[2 * i] = change["observed"]
+            assert one != clean
+            singles.append(one)
+        assert c["oracle"] == [clean, *singles, joint, clean]
+    _panel_accounting(INDIRECT, "2026-12-28T02:14:02+05:00", 170, 20, packets_expected=134, history_total=47)
+
+
+def test_indirect_targets_match_their_own_failures():
+    plan = json.loads((INDIRECT / "plan.json").read_bytes())
+    targets = {c for names in plan["targets"].values() for c in names}
+    prior = {c for names in plan["retained"].values() for c in names}
+    assert not prior & targets and len(prior) == 44
+    assert targets == {
+        "arrow/locales.py::get_locale", "tabulate/__init__.py::simple_separated_format",
+        "unidecode/__init__.py::unidecode_expect_ascii",
+    }
+    corroborated = set()
+    for case in json.loads((INDIRECT / "causes.json").read_bytes()):
+        component = case["component"]
+        project = (plan["corpus"] | plan["history"])[case["name"]]
+        expected = [False, *[e["component"] == component for e in project["functions"]], True]
+        assert case["ballot"]["component"] == component and case["ballot"]["status"] == "defect"
+        if case["confirmed"]:
+            assert case["results"] == expected
+            if case["endorsed"]:
+                corroborated.add(component)
+    assert targets <= corroborated
+    assert all(c in corroborated for vote in rows("votes", INDIRECT) if vote["arm"] == "after"
+               for c in vote["confirmed"])
+    votes = rows("votes", INDIRECT)
+    historical = [v for v in votes if v["arm"] == "history_after"]
+    baseline = [v for v in votes if v["arm"] == "history_before"]
+    abstained = {"src/urllib3/fields.py::guess_content_type"}
+    assert {c for v in baseline for c in v["missed"]} == targets | abstained
+    assert {c for v in historical for c in v["missed"]} == abstained
+    assert {c for v in historical for c in v["confirmed"]} == (prior | targets) - abstained
+    assert all(v["confirmed"] == v["claimed"] for v in baseline + historical)
+    # The same historical input and answer abstained on both engines.
+    pair = [v for v in baseline + historical if v["name"] == "urllib3" and v["mode"] == "fault"]
+    older = [v for v in rows("votes", THREE) if v["name"] == "urllib3" and v["mode"] == "fault"]
+    assert len(pair) == len(older) == 2
+    assert len({v["packet_sha256"] for v in pair + older}) == 1
+    assert pair[0]["answer"] == pair[1]["answer"] and pair[0]["gap_detail"]
+    assert any(abstained.issubset(v["confirmed"]) for v in older)
+
+
+def test_indirect_transfer_separates_public_edits_and_unmatched_claims():
+    plan = json.loads((INDIRECT / "plan.json").read_bytes())
+    votes = rows("votes", INDIRECT)
+    public = {e["component"] for c in plan["corpus"].values()
+              if not c["project"].startswith("controlled/") for e in c["functions"]}
+    controlled = {e["component"] for c in plan["corpus"].values()
+                  if c["project"].startswith("controlled/") for e in c["functions"]}
+    assert len(public) == len(controlled) == 5
+    assert not public & controlled
+    for seed in plan["seeds"]:
+        paired = [v for v in votes if v["seed"] == seed]
+        before, after = ({c for v in paired if v["arm"] == arm for c in v["confirmed"]} for arm in ("before", "after"))
+        assert before < after
+        assert before & public == after & public == public - {"src/dateutil/utils.py::within_delta"}
+        assert len(before & controlled) == 3 and controlled <= after
+        # No new unmatched claim is introduced. The existing ones still count
+        # against precision, including those on clean and no-op snapshots.
+        unmatched = []
+        for arm in ("before", "after"):
+            arm_votes = [v for v in paired if v["arm"] == arm]
+            wrong = Counter((v["name"], v["mode"], c) for v in arm_votes
+                            for c in set(v["claimed"]) - set(v["confirmed"]))
+            assert sum(wrong.values()) == 9
+            assert {name for name, _, _ in wrong} == {"webcolors", "python-utils"}
+            assert sum(len(v["claimed"]) for v in arm_votes if v["name"] in {"webcolors", "python-utils", "dateutil"}) == 13
+            unmatched.append(wrong)
+        assert unmatched[0] == unmatched[1]
