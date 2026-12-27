@@ -1,0 +1,4 @@
+"""Supply the pinned broker module to the preregistered client script."""
+import runpy
+import broker
+runpy.run_path("live.py", init_globals={"broker": broker}, run_name="__main__")

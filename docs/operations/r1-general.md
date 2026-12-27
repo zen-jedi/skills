@@ -79,3 +79,5 @@ Run `python -B -m pytest -q -p no:cacheprovider tests/scenarios/test_r1_general.
 The next investigation should trace the 13 in-file losses from test discovery through replay to option selection. The five out-of-file losses need separate analysis. Treat these snapshots as regression cases from now on. A future general qualification needs a new held-out sample.
 
 The [follow-up replay study](r1-replay.md) checks all 13 in-file losses and reports fresh single-snapshot and reference-assisted results separately.
+
+The [second general qualification](r1-general-v2.md) tests six new projects and audits each offered regression against single-edit trees.
