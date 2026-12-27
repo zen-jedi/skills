@@ -250,3 +250,28 @@ def test_public_does_not_accept_inferred_relations():
         packet, json.dumps(dict(packet=review_packet.packet_id(packet), accept=["PUBLIC"], omit=[], gaps=[]))
     )
     assert not result["findings"]
+
+
+def test_width_limit_cites_only_a_selected_direct_caller(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    source = '''
+from .views import crop
+
+def format_cell(data, columns):
+    """columns : int, optional
+    The width of the returned row. The text must stay within this bound.
+    """
+    return crop(data, columns) if columns else data
+'''
+    item = dict(path="pkg/views.py", name="crop", measurement="limit")
+    report = dict(sha="abc", selected=["pkg/views.py", "pkg/grid.py"])
+    monkeypatch.setattr(review_packet, "run_git", lambda *a, **kw: SimpleNamespace(stdout=source))
+    assert "format_cell returns crop(data, columns)" in review_packet._caller_bound(tmp_path, report, item)
+    for before, after in [(".views", ".unrelated"), ("data, columns) if", "data, 5) if"),
+                          ("within this bound", "readable")]:
+        body = source.replace(before, after)
+        monkeypatch.setattr(review_packet, "run_git", lambda *a, body=body, **kw: SimpleNamespace(stdout=body))
+        assert review_packet._caller_bound(tmp_path, report, item) == ""
+    report["selected"] = ["pkg/views.py"]
+    assert review_packet._caller_bound(tmp_path, report, item) == ""

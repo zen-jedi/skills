@@ -430,7 +430,8 @@ def probe(module, path, root, test, gaps):
                     doc = " ".join((ast.get_docstring(node) or "").split())
                     quote = f" Docstring: {doc!r}" if doc and len(doc) <= 300 else ""
                     yield row(
-                        name, f"{name}({args}) [{basis}]{quote}", expected, actual, inferred, relation_kind="contract"
+                        name, f"{name}({args}) [{basis}]{quote}", expected, actual, inferred, relation_kind="contract",
+                        measurement=kind,
                     )
             except Exception:
                 gaps.append({"reason": "contract_measurement_unavailable", "name": name})

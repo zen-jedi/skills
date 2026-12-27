@@ -259,6 +259,58 @@ def _control_selection(options, replays, defects, leads, extended):
     return controls
 
 
+def _caller_bound(root, report, row):
+    """Cite a selected sibling's documented width argument. No execution or new files."""
+    if row.get("measurement") != "limit":
+        return ""
+    target, name = PurePosixPath(row["path"]), row["name"]
+    for path in report["selected"]:
+        sibling = PurePosixPath(path)
+        if sibling.parent != target.parent or sibling == target or sibling.suffix != ".py":
+            continue
+        raw = run_git(root, ["cat-file", "blob", f"{report['sha']}:{path}"], check=True).stdout
+        if len(raw) > MAX_SOURCE_BYTES:
+            continue
+        try:
+            tree = ast.parse(raw)
+        except (SyntaxError, ValueError, RecursionError):
+            continue
+        if not any(isinstance(i, ast.ImportFrom) and i.level == 1 and i.module == target.stem
+                   and any(a.name == name and not a.asname for a in i.names) for i in tree.body):
+            continue
+        for fn in ast.walk(tree):
+            if not isinstance(fn, ast.FunctionDef):
+                continue
+            doc = " ".join((ast.get_docstring(fn) or "").split())
+            if not doc or any(
+                isinstance(v, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and v is not fn
+                or isinstance(v, ast.arg) and v.arg == name
+                or isinstance(v, ast.Name) and isinstance(v.ctx, ast.Store) and v.id == name
+                for v in ast.walk(fn)
+            ):
+                continue
+            for stmt in ast.walk(fn):
+                if not isinstance(stmt, ast.Return):
+                    continue
+                call = stmt.value.body if isinstance(stmt.value, ast.IfExp) else stmt.value
+                if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == name
+                        and len(call.args) == 2 and isinstance(call.args[1], ast.Name) and not call.keywords):
+                    continue
+                param = call.args[1].id
+                if param not in {a.arg for a in fn.args.args + fn.args.kwonlyargs}:
+                    continue
+                if any(isinstance(v, ast.Name) and isinstance(v.ctx, ast.Store) and v.id == param for v in ast.walk(fn)):
+                    continue
+                match = re.search(
+                    rf"\b{re.escape(param)}\s*:\s*int\b.{{0,100}}?\bwidth\b.{{0,120}}?"
+                    r"\bwithin (?:this|the) (?:bound|limit)\b", doc, re.I,
+                )
+                if match:
+                    return (f" | static caller {path}:{stmt.lineno} {fn.name} returns {ast.unparse(call)[:140]}. "
+                            f"Caller docstring: {match[0]!r}")
+    return ""
+
+
 def blind(root, report, version=DEFAULT_BALLOT_VERSION):
     if version not in GENERATION_VERSIONS:
         raise ValueError(f"Unsupported ballot generation: {version}")
@@ -364,7 +416,8 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
             )
             + r["expected"]
             + " | observed: "
-            + r["observed"],
+            + r["observed"]
+            + (_caller_bound(root, report, r) if extended else ""),
         }
         for r in report["findings"]
         if r["status"] == "relation"
