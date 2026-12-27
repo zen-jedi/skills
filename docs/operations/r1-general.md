@@ -77,3 +77,5 @@ At send time k3s peaked at 44% CPU and 12% memory, with at least 28,224 MiB of h
 Run `python -B -m pytest -q -p no:cacheprovider tests/scenarios/test_r1_general.py`. The [offline checks](../../tests/scenarios/test_r1_general.py) verify the external commitment, both registrations, single-edit isolation, packet pairing, raw votes, detected sets and gate totals. The operator retains raw envelopes, model receipts, expansions and the offline verifier in a private archive with SHA-256 `4ebdc3b5eca98cb1db0b9fab05448f1ee1ef7db4a10562e8b74b72cb6e1a0cba`.
 
 The next investigation should trace the 13 in-file losses from test discovery through replay to option selection. The five out-of-file losses need separate analysis. Treat these snapshots as regression cases from now on. A future general qualification needs a new held-out sample.
+
+The [follow-up replay study](r1-replay.md) checks all 13 in-file losses and reports fresh single-snapshot and reference-assisted results separately.

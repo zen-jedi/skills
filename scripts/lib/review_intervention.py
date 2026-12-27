@@ -180,8 +180,50 @@ def intervene(rows):
     return links
 
 
+def _literal_result(value, depth=0):
+    """Never invoke a project-defined repr or compare custom objects."""
+    kind = type(value)
+    if depth < 3 and (kind is list or kind is tuple) and len(value) <= 8:
+        if all(_literal_result(v, depth + 1) is not None for v in value):
+            text = repr(value)
+            return text if len(text) <= 128 else None
+    if (kind is int and value.bit_length() > 128) or (kind is str and len(value) > 128):
+        return None
+    if kind is float and not math.isfinite(value):
+        return None
+    if kind is str or kind is int or kind is float or kind is bool or value is None:
+        text = repr(value)
+        return text if len(text) <= 128 else None
+    return None
+
+
+def _preservation(request):
+    path = request["path"]
+    module, tree = _load(path)
+    rows = []
+    for name, arguments in request["calls"]:
+        result = None
+        fn = vars(module).get(name)
+        nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name]
+        if (type(fn) is FunctionType and len(nodes) == 1 and not nodes[0].decorator_list
+                and fn.__code__.co_filename == str(ROOT / path) and fn.__code__.co_firstlineno == nodes[0].lineno
+                and fn.__qualname__ == name):
+            args = ast.literal_eval(arguments)
+            try:
+                value = fn(*args)
+            except (MemoryError, RecursionError, OSError):
+                pass
+            except Exception as exc:
+                result = "raises " + type(exc).__name__
+            else:
+                result = _literal_result(value) or "returned"
+        rows.append(result)
+    return rows
+
+
 if __name__ == "__main__":
     resource.setrlimit(resource.RLIMIT_AS, (512 << 20, 512 << 20))
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        result = intervene(json.load(sys.stdin))
+        request = json.load(sys.stdin)
+        result = _preservation(request) if isinstance(request, dict) else intervene(request)
     print(json.dumps(result, allow_nan=False))
