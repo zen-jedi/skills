@@ -1,8 +1,13 @@
 """Small, single-snapshot checks for the isolated v6 observer. No imports of test modules."""
 
 import ast
+import contextlib
 import datetime
+import io
+import itertools
 import re
+import sys
+import tokenize
 from types import FunctionType
 
 
@@ -22,6 +27,140 @@ def _bound(module, node, path):
         and not node.decorator_list
         and not node.name.startswith("_")
     )
+
+
+def surface(node, source):
+    """Recognize executable boundaries, independently of the observed answer."""
+    if node.decorator_list or node.name.startswith("_") or not node.args.args:
+        return
+    params = _parameters(node)
+    doc = " ".join((ast.get_docstring(node) or "").lower().split())
+    summary = doc.split(". ", 1)[0]
+    if re.search(r"\b(?:not|never|only|without|except|unless|unsupported|literal|lexicographic)\b", summary):
+        return
+    if len(params) == 1 and "import statement" in doc and "comment" in summary and "import" in summary:
+        if any(isinstance(v, ast.Constant) and v.value == "#" for v in ast.walk(node)):
+            return "comment"
+    if (len(params) >= 1 and len(params) - len(node.args.defaults) == 1
+            and re.search(r"\bnaturally sorted (?:list|sequence)|\bsorts? (?:an? )?(?:iterable|sequence|list) naturally\b", summary)):
+        return "natural"
+    if ("start" in [a.arg for a in node.args.args[1:]] and "equivalent" in summary
+            and re.search(r"\bbuilt-?in\s+[^a-z]*enumerate\b", summary)
+            and not node.args.posonlyargs and not node.args.vararg and not node.args.kwonlyargs
+            and len(node.args.args) - len(node.args.defaults) <= 1):
+        return "enumerate"
+    if (len(params) == 1 and "version" in params[0] and "version" in node.name
+            and re.search(r"encoded in nibbles\s+xxxx\.yy\.zz\b", source, re.I)
+            and {0xFFFF0000, 0xFF00, 0xFF} <= {v.value for v in ast.walk(node) if isinstance(v, ast.Constant)}):
+        return "packed"
+    if (node.name == "remove_whitespace" and len(params) == 2 and params[1] == "line_separator"
+            and len(node.args.defaults) == 1 and not doc
+            and any(isinstance(v, ast.Attribute) and v.attr == "replace" for v in ast.walk(node))):
+        return "spacing"
+    if (len(params) == 2 and not node.args.defaults and not doc
+            and {"True", "False", "bool"} <= {v.value for v in ast.walk(node) if isinstance(v, ast.Constant)}
+            and re.search(r"\bargv\b", source) and "bool, optional" in source):
+        return "switch"
+    # Existing assertions decide whether an escape operation mishandles a suffix.
+    if "escape" in summary and "markup" in summary and any(
+        isinstance(n, ast.Attribute) and n.attr == "endswith" for n in ast.walk(node)
+    ):
+        return "suffix"
+
+
+def _boundaries(kind):
+    if kind == "comment":
+        yield "Python import statement and comment (tokenize.COMMENT)", ("import os # ok",), ("import os # x # y",)
+    elif kind == "natural":
+        yield "natural order compares digit runs numerically", (["v2", "v1"],), (["v12", "v3"],)
+    elif kind == "enumerate":
+        yield "built-in enumerate with explicit start", (["x"], 0), (["x"], 7)
+    elif kind == "packed":
+        yield "module layout 'encoded in nibbles xxxx.yy.zz', masks 0xffff0000/0xff00/0xff", (0x00010002,), (0x00010203,)
+    elif kind == "spacing":
+        yield "equivalent Python imports with a whitespace-only line", ("import a\n \nimport b",), ("import a\n\f\nimport b",)
+
+
+def _observed(fn, args, kind):
+    """Compare only the relevant property. Unsupported result shapes produce a gap."""
+    x = args[0]
+    if kind == "comment":
+        tokens = tokenize.generate_tokens(io.StringIO(x).readline)
+        comment, = [t for t in tokens if t.type == tokenize.COMMENT]
+        expected = x[:comment.start[1]].strip(), comment.string[1:].strip()
+        result = fn(x)
+        if type(result) is not tuple or len(result) != 2 or not all(type(s) is str for s in result):
+            raise TypeError
+        actual = tuple(s.strip() for s in result)
+    elif kind == "natural":
+        expected = sorted(x, key=lambda s: int(s[1:]))
+        actual = fn(list(x))
+        if type(actual) is not list or not all(type(s) is str for s in actual) or sorted(actual) != sorted(x):
+            raise TypeError
+    elif kind == "packed":
+        raw = x.to_bytes(4, "big")
+        expected = int.from_bytes(raw[:2], "big"), raw[2], raw[3]
+        actual = fn(x)
+        if type(actual) is not tuple or len(actual) != 3 or not all(type(i) is int for i in actual):
+            raise TypeError
+    elif kind == "spacing":
+        expected = fn("import a\n\nimport b")
+        actual = fn(x)
+        if type(expected) is not str or type(actual) is not str or expected != "importaimportb":
+            raise TypeError
+    else:
+        expected = list(enumerate(x, start=args[1]))
+        actual = list(itertools.islice(fn(list(x), start=args[1]), len(x) + 1))
+        if (len(actual) != len(x) or type(actual[0]) is not tuple or len(actual[0]) != 2
+                or type(actual[0][0]) is not int or type(actual[0][1]) is not str or actual[0][1] != x[0]):
+            raise TypeError
+    if max(len(repr(expected)), len(repr(actual))) > 128:
+        raise ValueError
+    return actual == expected, repr(expected), repr(actual)
+
+
+def _bare_flag(module, tree, path, fn, node):
+    """A failed direct call on an advertised flag, with an explicit-value control."""
+    entry = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main"), None)
+    if not entry or not _bound(module, entry, path) or "argv" not in _parameters(entry):
+        return
+    flags = [
+        "--" + flag.replace("_", "-") for v in tree.body
+        if isinstance(v, ast.Assign) and isinstance(v.value, ast.Constant) and type(v.value.value) is str
+        for flag in re.findall(r"(?m)^\s*([a-z_]+)\s*:\s*bool, optional\s*$", v.value.value)
+    ]
+    if not flags or fn("True", "bool") is not True or fn("False", "bool") is not False:
+        return
+    main = vars(module)["main"]
+    old = sys.stdin
+    try:
+        sys.stdin = io.TextIOWrapper(io.BytesIO())
+        with contextlib.redirect_stdout(io.StringIO()) as help_text, contextlib.redirect_stderr(io.StringIO()):
+            try:
+                main(argv=["--help"])
+            except SystemExit as stop:
+                if stop.code not in (None, 0):
+                    return
+            displayed = set(re.findall(r"(?m)^\s*(--[a-z-]+)\s+:\s*bool\b", help_text.getvalue()))
+            flag = next((f for f in flags if f in displayed), None)
+            if not flag:
+                return
+            main(argv=[flag + "=True"])
+            try:
+                main(argv=[flag])
+            except Exception as exc:
+                frame = exc.__traceback__.tb_next
+                if not frame or frame.tb_frame.f_code is not main.__code__:
+                    return
+                origin = frame.tb_next
+                if not origin or origin.tb_next or origin.tb_frame.f_code is not fn.__code__:
+                    return
+                args = [origin.tb_frame.f_locals.get(k) for k in _parameters(node)]
+                if all(type(v) is str for v in args) and args == ["", "bool"]:
+                    return (f"main(argv=[{flag!r}]) per --help '{flag} : bool' calls {node.name}('', 'bool') "
+                            f"at line {frame.tb_lineno}. {flag}=True succeeded", type(exc).__name__)
+    finally:
+        sys.stdin = old
 
 
 def _contracts(node):
@@ -76,6 +215,8 @@ def _contracts(node):
 
 
 def _measure(fn, args, kind):
+    if kind in {"natural", "packed", "spacing", "comment", "enumerate"}:
+        return _observed(fn, args, kind)
     if kind == "iso":
         expected = datetime.date.fromisocalendar(*args).isoformat()
     elif kind in {"encode", "decode"}:
@@ -368,7 +509,9 @@ def probe(module, path, root, test, gaps):
     if path.stat().st_size > 512_000:
         gaps.append({"reason": "contract_source_too_large"})
         return
-    tree = ast.parse(path.read_bytes())
+    source = path.read_bytes()
+    tree = ast.parse(source)
+    text = source.decode("utf-8", errors="replace")
     functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef) and _bound(module, n, path)}
     prefix = ".".join(path.relative_to(root).with_suffix("").parts)
 
@@ -415,7 +558,20 @@ def probe(module, path, root, test, gaps):
     remaining = 32
     for name, node in functions.items():
         fn = vars(module)[name]
-        for basis, control, challenge, kind, inferred in _contracts(node):
+        boundary = surface(node, text)
+        if boundary == "switch" and remaining:
+            remaining -= 1
+            try:
+                failure = _bare_flag(module, tree, path, fn, node)
+                if failure:
+                    expression, error = failure
+                    yield row(name, expression, "accept advertised boolean flag", f"raises {error}", True,
+                              relation_kind="contract", measurement=boundary)
+            except (Exception, SystemExit):
+                gaps.append({"reason": "contract_measurement_unavailable", "name": name})
+        checks = ((basis, control, challenge, boundary, boundary in {"spacing", "comment", "packed"})
+                  for basis, control, challenge in _boundaries(boundary))
+        for basis, control, challenge, kind, inferred in itertools.chain(_contracts(node), checks):
             if not remaining:
                 gaps.append({"reason": "contract_measurement_budget"})
                 return
@@ -427,7 +583,13 @@ def probe(module, path, root, test, gaps):
                 ok, expected, actual = _measure(fn, challenge, kind)
                 if not ok or (not inferred and actual == expected):
                     args = ", ".join(map(repr, challenge))
+                    if kind == "packed":
+                        args = f"{challenge[0]:#010x}"
+                    if kind == "enumerate":
+                        args = f"{challenge[0]!r}, start={challenge[1]!r}"
                     doc = " ".join((ast.get_docstring(node) or "").split())
+                    if boundary and len(doc) > 300:
+                        doc = doc.split(". ", 1)[0][:250]
                     quote = f" Docstring: {doc!r}" if doc and len(doc) <= 300 else ""
                     evidence = row(
                         name, f"{name}({args}) [{basis}]{quote}", expected, actual, inferred,
@@ -445,5 +607,5 @@ def probe(module, path, root, test, gaps):
                         # is never itself a defect or automatically voted control.
                         evidence["status"] = "sample"
                     yield evidence
-            except Exception:
+            except (Exception, SystemExit):
                 gaps.append({"reason": "contract_measurement_unavailable", "name": name})

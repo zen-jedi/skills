@@ -821,3 +821,138 @@ def test_peer_contracts_only_corroborate_matched_defects():
     assert set(verified) >= targets
     assert verified.count("src/wheel/cli/convert.py::normalize") == 2
     assert {case["component"] for case in cases if not case["confirmed"]} == {"xmltodict.py::parse"}
+
+
+SURFACES = DATA.parent / "r1_surfaces_20261227"
+FORWARDING = DATA.parent / "r1_surfaces_v2_20261227"
+
+
+def _registered_surfaces(root, previous, expected, path, timestamp, seed, counts):
+    raw = (root / "registration.json").read_bytes()
+    assert digest(raw) == expected
+    reg = json.loads(raw)
+    plan = json.loads((root / "plan.json").read_bytes())
+    assert digest((root / "plan.json").read_bytes()) == reg["plan_sha256"]
+    check_bindings(root, plan, reg, path)
+    prior = json.loads((previous / "plan.json").read_bytes())
+    assert plan["prior_plan"] == digest((previous / "plan.json").read_bytes())
+    assert plan["history"] == prior["history"]
+    assert set(plan["new"]).isdisjoint(set(prior["corpus"]) | set(plan["history"]))
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "4dfabe143b884d6877cafead38d6e66cc691392e"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"]
+    for name, c in plan["corpus"].items():
+        clean = [item for r in c["functions"] for item in (r["expected"], r["control"])]
+        joint = clean.copy()
+        expected_runs = [clean]
+        for i, change in enumerate(c["functions"]):
+            single = clean.copy()
+            single[2 * i] = joint[2 * i] = change["observed"]
+            assert single != clean
+            expected_runs.append(single)
+        assert c["oracle"] == [*expected_runs, joint, clean]
+        if name not in plan["new"]:
+            assert c == prior["corpus"][name]
+    fresh = list(product(("before", "after"), plan["new"], ("fault", "control", "clean"), plan["seeds"]))
+    repeat = list(product(("before", "after"), plan["corpus"].keys() - set(plan["new"]),
+                          ("fault", "control", "clean"), [731221]))
+    historical = [(arm, n, m, seed) for arm in ("history_before", "history_after")
+                  for n, c in plan["history"].items() for m in c["snapshots"]]
+    assert Counter(map(tuple, plan["order"])) == Counter(fresh + repeat + historical)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[1:] == b[1:] and a[0] != b[0]
+    slots, packets, total = counts
+    _panel_accounting(root, timestamp, slots, total, packets_expected=packets, history_total=24)
+    return plan
+
+
+def test_boundary_panel_and_all_first_round_failures():
+    plan = _registered_surfaces(
+        SURFACES, PEER_CONTRACTS, "517e305dfb89c7b5f9dab6a27b343b143bfa56666df14cba7b7a0728cfb8cc42",
+        "bench/r1-surfaces.json", "2026-12-27T22:05:33+05:00", 637139, (86, 56, 20),
+    )
+    assert not plan["cached_packets"] and set(plan["new"]) == set(plan["corpus"])
+    assert plan["engines"]["after"] == "36379b40f7314a8d9da706c6a397cb9115e4c268"
+    votes = rows("votes", SURFACES)
+    for seed in plan["seeds"]:
+        for arm, hits, false in (("before", 1, []), ("after", 7, ["natsort/natsort.py::humansorted"])):
+            turns = [v for v in votes if v["arm"] == arm and v["seed"] == seed]
+            assert sum(v["hits"] for v in turns) == hits
+            assert [k for v in turns for k in set(v["claimed"]) - set(v["confirmed"])] == false
+    assert {k for v in votes if v["arm"] == "after" for k in v["missed"]} == {
+        "bundle/keys.py::decode_version", "humanfriendly/text.py::concatenate", "humanfriendly/text.py::compact_empty_lines",
+    }
+
+
+def test_forwarding_registration_and_independent_inputs():
+    plan = _registered_surfaces(
+        FORWARDING, SURFACES, "8c18ed24fb8412bf0ebf709e4e780863f10724d1d5df54b6d809eb3858dacbc8",
+        "bench/r1-surfaces-v2.json", "2026-12-27T22:13:30+05:00", 731233, (80, 68, 16),
+    )
+    assert plan["engines"]["after"] == "603a8b59057e5f5a2824a0478d3791ed5a7564e6"
+    assert set(plan["new"]) == {"carriage", "postbox"}
+    assert len({v["response_id"] for root in (SURFACES, FORWARDING) for v in rows("votes", root)}) == 166
+    for root in (SURFACES, FORWARDING):
+        packets = {"-".join((p["arm"], p["name"], p["mode"])): p for p in rows("packets", root)}
+        assert len(plan["cached_packets"]) == 28
+        assert all(packets[k]["packet"] == h for k, h in plan["cached_packets"].items())
+        assert all(p["chars"] < 58000 and not p["preservation_sha"] for p in packets.values())
+
+
+def test_seven_boundaries_require_individual_replays_and_preserve_the_controls():
+    for root in (SURFACES, FORWARDING):
+        plan = json.loads((root / "plan.json").read_bytes())
+        votes = rows("votes", root)
+        packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", root)}
+        cases = json.loads((root / "causes.json").read_bytes())
+        prior = {c for names in plan["retained"].values() for c in names}
+        targets = {c for names in plan["targets"].values() for c in names}
+        assert not prior & targets and (len(prior), len(targets)) == (17, 7)
+        verified = set()
+        for case in cases:
+            component = case["component"]
+            project = (plan["corpus"] | plan["history"])[case["name"]]
+            expected = [False, *[e["component"] == component for e in project["functions"]], True]
+            assert case["confirmed"] == (case["results"] == expected)
+            assert not case["endorsed"] or case["confirmed"]
+            if case["confirmed"] and case["endorsed"]:
+                verified.add(component)
+            assert case["ballot"]["component"] == component
+            assert case["ballot"]["status"] == "defect"
+        for name, components in plan["targets"].items():
+            if not components:
+                continue
+            old = packets["history_before", name, "fault"]
+            new = packets["history_after", name, "fault"]
+            paths = {s.split("::")[0] for s in components}
+            assert not paths.intersection(old["selected"])
+            assert paths <= set(new["selected"])
+            assert set(components) <= set(new["options"])
+        assert verified >= targets
+        accepted = {x for v in votes if v["arm"] == "history_after" for x in v["confirmed"]}
+        assert accepted == targets | prior
+        assert {x for v in votes if v["arm"] == "history_before" for x in v["missed"]} == (
+            targets | {"arrow/locales.py::get_locale"}
+        )
+        assert all(v["confirmed"] == v["claimed"] for v in votes if v["arm"] == "history_after")
+        assert packets["history_after", "requests", "clean"]["diagnostics"]["representation_only"] == 2
+        assert not packets["history_after", "requests", "clean"]["options"]
+
+
+def test_forwarding_needs_the_documented_input_and_identical_return():
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", FORWARDING)}
+    for name, underlying in (("natsort", "natsort/natsort.py::natsorted"), ("carriage", "entries.py::rank")):
+        packet = packets["after", name, "fault"]
+        assert packet["diagnostics"]["ambiguous_delegation"] == 1
+        assert set(packet["options"]) == {underlying}
+        assert not packets["after", name, "clean"]["options"]
+    assert set(packets["after", "postbox", "fault"]["options"]) == {"view.py::display", "view.py::select"}
+    votes = rows("votes", FORWARDING)
+    repeated = [v for v in votes if v["seed"] == 731221 and v["arm"] == "after"]
+    assert sum(v["hits"] for v in repeated) == 7
+    assert all(v["claimed"] == v["confirmed"] for v in repeated)
+    for seed in (731209, 731219):
+        turns = [v for v in votes if v["seed"] == seed and v["arm"] == "after"]
+        assert {c for v in turns for c in v["confirmed"]} == {
+            "entries.py::rank", "view.py::display", "view.py::select",
+        }
+        assert all(v["claimed"] == v["confirmed"] for v in turns)

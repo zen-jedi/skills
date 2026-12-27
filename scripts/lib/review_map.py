@@ -9,6 +9,7 @@ from collections import Counter, defaultdict
 from pathlib import PurePosixPath
 
 from .boundary_probe import direct_assertions
+from .contract_probe import _table, surface
 from .git_ops import EXIT_CLI_ERROR, EXIT_INTERNAL, LcbError, is_test_path, run_git
 from .polyglot_graph import POLYGLOT_SUFFIXES, PolyglotIndex
 from .review_imports import generated_js_imports, test_setup
@@ -316,7 +317,67 @@ def _js_imports(path, source, files, area):
             area["evidence"].append(dict(kind="unresolved_import", owner=path, line=line, detail=spec))
 
 
-def _example_inventory(module, source, area):
+def spacing_comparison(tree):
+    """Locate both sides of an ignore-whitespace comparison through one imported helper."""
+    imports = [stmt for stmt in tree.body if isinstance(stmt, ast.ImportFrom) and stmt.level == 1
+               and any(item.name == "remove_whitespace" and not item.asname for item in stmt.names)]
+    if len(imports) != 1 or not imports[0].module:
+        return
+    name = "remove_whitespace"
+    if any((alias.asname or alias.name) in (name, "*")
+           for stmt in ast.walk(tree) if isinstance(stmt, (ast.ImportFrom, ast.Import)) and stmt is not imports[0]
+           for alias in stmt.names):
+        return
+    if any(isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Store)
+           or isinstance(n, ast.arg) and n.arg == name
+           or isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name == name for n in ast.walk(tree)):
+        return
+    for branch in ast.walk(tree):
+        if not (isinstance(branch, ast.If) and isinstance(branch.test, ast.Name)
+                and branch.test.id == "ignore_whitespace" and len(branch.body) == 1
+                and isinstance(branch.body[0], ast.Return)):
+            continue
+        expr = branch.body[0].value
+        if not (isinstance(expr, ast.Compare) and len(expr.ops) == 1 and isinstance(expr.ops[0], ast.NotEq)):
+            continue
+        args = []
+        for side in (expr.left, expr.comparators[0]):
+            if not (isinstance(side, ast.Call) and not side.args and not side.keywords
+                    and isinstance(side.func, ast.Attribute) and side.func.attr == "strip"):
+                break
+            call = side.func.value
+            if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == name
+                    and len(call.args) == 1 and isinstance(call.args[0], ast.Name)
+                    and all(k.arg == "line_separator" and isinstance(k.value, ast.Name)
+                            and k.value.id == k.arg for k in call.keywords)):
+                break
+            args.append(call.args[0].id)
+        if len(set(args)) == 2:
+            return imports[0].module, branch.lineno, ast.unparse(expr)
+
+
+def _inventory_contracts(module, source, public, test_module):
+    if test_module:
+        # Literal pytest tables can run without importing a broken test suite.
+        for test in module.body:
+            if not isinstance(test, ast.FunctionDef) or not test.name.startswith("test_") or not test.decorator_list:
+                continue
+            names = {ast.unparse(n.func): test.name for n in ast.walk(test)
+                     if isinstance(n, ast.Call) and (isinstance(n.func, ast.Name) or
+                     isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name))}
+            if next(_table(test, names), None):
+                yield "table"
+                break
+        return
+    for node in public:
+        kind = surface(node, source)
+        if kind:
+            yield kind
+    if "ignore_whitespace" in source and spacing_comparison(module):
+        yield "caller"
+
+
+def _example_inventory(module, source, area, *, contracts=False):
     """Find executable docs and static leads. Neither an unused input nor a no-op proves a defect."""
     lines = source.splitlines()
     documented = False
@@ -326,6 +387,8 @@ def _example_inventory(module, source, area):
     area["example_owners"] = []
     area["assertion_lines"] = []
     test_module = "test" in area["roles"]
+    if contracts and len(source) <= 512_000:
+        area["contract_hints"] = sorted(set(_inventory_contracts(module, source, public, test_module)))
     if test_module:
         area["direct_assertions"] = [call.lineno for call, _ in direct_assertions(module, lines)]
     for node in ast.walk(module):
@@ -386,7 +449,7 @@ def _example_inventory(module, source, area):
     return documented, sorted(leads, key=lambda lead: -lead["rank"])[:4]
 
 
-def _analyse(root, path, oid, files, packages, area, *, discovery=False, index=None, read=None, fixtures=()):
+def _analyse(root, path, oid, files, packages, area, *, discovery=False, index=None, read=None, fixtures=(), contracts=False):
     """Read one supported source file from the snapshot; return its edges.
 
     With `index` (an opt-in `--polyglot` `PolyglotIndex` already finalized over the whole
@@ -417,7 +480,9 @@ def _analyse(root, path, oid, files, packages, area, *, discovery=False, index=N
     try:
         module = ast.parse(source, filename=path)
         if discovery:
-            area["documented_examples"], area["example_leads"] = _example_inventory(module, source, area)
+            area["documented_examples"], area["example_leads"] = _example_inventory(
+                module, source, area, contracts=contracts
+            )
         # Search this package and the directory of a directly invoked script.
         search_roots = {packages[path]}
         if str(name.parent / "__init__.py") not in files:

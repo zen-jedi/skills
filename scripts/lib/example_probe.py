@@ -8,13 +8,17 @@ import importlib
 import io
 import json
 import random
+import re
 import resource
 import runpy
 import subprocess
 import sys
 import time
 from collections import OrderedDict
+from enum import IntEnum
+from inspect import signature
 from pathlib import Path
+from types import FunctionType
 
 ROOT = Path("/snapshot")
 
@@ -61,12 +65,91 @@ def _ordered_display(source, want, got, returned):
         return False
 
 
+def _strings(value):
+    return type(value) is list and len(value) <= 16 and all(type(v) is str and len(v) <= 80 for v in value)
+
+
+def _delegation(test, example):
+    """Recognize one documented, same-module forwarding call. Never evaluate doc text."""
+    matches = re.findall(r"\bwrapper around\s+[\x60]*([a-zA-Z_]\w*)\((\w+),\s*(\w+)=(\w+)\.(\w+)\)", test.docstring or "")
+    if len(matches) != 1 or len(example.source) > 256:
+        return
+    callee, param, option, space, key = matches[0]
+    expression = re.fullmatch(r"(\w+)\((\w+)\)", example.source.strip())
+    if not expression or not test.name.endswith("." + expression[1]) or callee == expression[1]:
+        return
+    owner, target = (test.globs.get(n) for n in (expression[1], callee))
+    if not all(type(f) is FunctionType and f.__code__.co_filename == test.filename for f in (owner, target)):
+        return
+    if owner.__globals__.get(callee) is not target or owner.__code__.co_varnames[:1] != (param,):
+        return
+    values, enum = test.globs.get(expression[2]), test.globs.get(space)
+    if not _strings(values) or type(enum) is not type(IntEnum) or not issubclass(enum, IntEnum):
+        return
+    member = vars(enum).get(key)
+    if type(member) is not enum or key.startswith("_"):
+        return
+    return Delegation(owner, target, list(values), option, member)
+
+
+class Delegation:
+    """Keep an ambiguous location out of primary claims without inventing a root cause."""
+
+    def __init__(self, owner, target, values, option, member):
+        self.owner = owner
+        self.target = target
+        self.values = values
+        self.option = option
+        self.member = member
+        self.calls = 0
+        self.result = self.saved = self.arguments = None
+        self.forwarded = False
+
+    def observe(self, frame, event, result):
+        if event == "return" and frame.f_code is self.owner.__code__:
+            self.forwarded = self.result is result and _strings(result)
+        if frame.f_code is not self.target.__code__ or frame.f_back.f_code is not self.owner.__code__:
+            return
+        if event == "call":
+            self.calls += 1
+            self.arguments = {
+                k: list(v) if _strings(v) else v for k, v in frame.f_locals.items()
+            }
+        elif event == "return" and _strings(result):
+            self.result = result
+            self.saved = list(result)
+
+    def ambiguous(self, got):
+        if (not self.forwarded or self.calls != 1 or not self.arguments or not _strings(self.result)
+                or self.result != self.saved or got != repr(self.saved) + "\n"):
+            return False
+        try:
+            # Check the observed binding against the documented invocation,
+            # including every default. An independently misrouted option stays visible.
+            call = signature(self.target, follow_wrapped=False).bind(self.values, **{self.option: self.member})
+            call.apply_defaults()
+            for name, expected in call.arguments.items():
+                observed = self.arguments[name]
+                if expected is self.values:
+                    if not _strings(observed) or observed != expected:
+                        return False
+                elif expected is self.member:
+                    if observed is not expected and (type(observed) is not int or observed != int.__index__(expected)):
+                        return False
+                elif expected is not observed:
+                    return False
+            replay = self.target(list(self.values), **{self.option: self.member})
+            return _strings(replay) and replay == self.saved
+        except (Exception, SystemExit):
+            return False
+
+
 class Observer(doctest.DocTestRunner):
     """Record only calls made during the example whose output is being judged."""
 
     def __init__(self, local, sampler=None, *, witness=False):
         self.witness = witness
-        self.returned = None
+        self.returned = self.delegation = None
         super().__init__(verbose=True, optionflags=0 if local else doctest.FAIL_FAST)
         self.sampler = sampler
         self.local = local
@@ -78,6 +161,8 @@ class Observer(doctest.DocTestRunner):
 
     def profile(self, frame, event, arg):
         parent = frame.f_back
+        if self.delegation and parent is not None:
+            self.delegation.observe(frame, event, arg)
         if self.witness and event == "return" and type(arg) is OrderedDict and parent is not None:
             if parent.f_code.co_filename.startswith("<doctest "):
                 self.returned = frame.f_code.co_name, arg
@@ -98,6 +183,7 @@ class Observer(doctest.DocTestRunner):
 
     def report_start(self, out, test, example):
         self.returned = None
+        self.delegation = _delegation(test, example) if self.witness and example.want else None
         self.edges.clear()
         self.called.clear()
         self.prior_expression = ""
@@ -166,6 +252,9 @@ class Observer(doctest.DocTestRunner):
 
     def report_failure(self, out, test, example, got):
         sys.setprofile(None)
+        if self.delegation and self.delegation.ambiguous(got):
+            self.record(test, example, "ambiguous_delegation", got)
+            return
         if (
             self.returned
             and test.name.endswith("." + self.returned[0])

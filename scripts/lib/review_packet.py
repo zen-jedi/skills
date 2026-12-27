@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 from . import discovery
 from .findings import decode_review_json
 from .git_ops import EXIT_CLI_ERROR, LcbError, json_emit, repo_root, run_git
-from .review_map import MAX_SOURCE_BYTES, _snapshot
+from .review_map import MAX_SOURCE_BYTES, _snapshot, spacing_comparison
 
 # Every ballot version the expand path can still read. Versions 0..4 are
 # read/expand compatibility only: they are legacy packets from earlier
@@ -279,8 +279,8 @@ def _peer_evidence(row, findings):
 
 
 def _caller_bound(root, report, row):
-    """Cite a selected sibling's documented width argument. No execution or new files."""
-    if row.get("measurement") != "limit":
+    """Cite a selected sibling's bound or whitespace comparison. No extra execution."""
+    if row.get("measurement") not in ("limit", "spacing"):
         return ""
     target, name = PurePosixPath(row["path"]), row["name"]
     for path in report["selected"]:
@@ -293,6 +293,12 @@ def _caller_bound(root, report, row):
         try:
             tree = ast.parse(raw)
         except (SyntaxError, ValueError, RecursionError):
+            continue
+        if row["measurement"] == "spacing":
+            caller = spacing_comparison(tree)
+            if caller and caller[0] == target.stem and name == "remove_whitespace":
+                return (f" | static caller {path}:{caller[1]} under if ignore_whitespace: {caller[2][:200]}. "
+                        "A Python form feed is whitespace. Both import sequences parse identically.")
             continue
         if not any(isinstance(i, ast.ImportFrom) and i.level == 1 and i.module == target.stem
                    and any(a.name == name and not a.asname for a in i.names) for i in tree.body):
@@ -422,6 +428,20 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
     )
     leads = _packet_leads(root, report, defects)
     selected = defects[:16] + _control_selection(options, replays, defects, leads, extended)
+
+    missing_callers = 0
+
+    def relation_rows():
+        nonlocal missing_callers
+        for r in report["findings"]:
+            if r["status"] != "relation":
+                continue
+            citation = _caller_bound(root, report, r) if extended else ""
+            if extended and r.get("measurement") == "spacing" and not citation:
+                missing_callers += 1
+                continue
+            yield r, citation
+
     relations = [
         {
             "component": r["path"] + "::" + r["name"],
@@ -437,12 +457,13 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
             + r["expected"]
             + " | observed: "
             + r["observed"]
-            + (_caller_bound(root, report, r) if extended else ""),
+            + citation,
         }
-        for r in report["findings"]
-        if r["status"] == "relation"
+        for r, citation in relation_rows()
     ]
     coverage = dict(report["review_input"]["gap_counts"])
+    if missing_callers:
+        coverage["unconfirmed_caller"] = missing_callers
     if len(options) > len(selected):
         coverage["observations_outside_packet"] = len(options) - len(selected)
     if len(leads) > 4:

@@ -19,7 +19,7 @@ LIB = Path(__file__).parent
 PROBE = LIB / "example_probe.py"
 FIELDS = (
     "status", "reason", "evidence", "documented_examples", "example_leads", "_pytest_setup",
-    "public_functions", "example_owners", "assertion_lines", "direct_assertions",
+    "public_functions", "example_owners", "assertion_lines", "direct_assertions", "contract_hints",
 )
 
 # Cache schema of the static inventory. Generation 2 adds the review ballot
@@ -35,7 +35,8 @@ def _hash(value):
 class Inventory:
     """Cache only static facts. Name resolution depends on the complete tracked path layout."""
 
-    def __init__(self, directory, schema=CACHE_SCHEMA_VERSION):
+    def __init__(self, directory, schema=CACHE_SCHEMA_VERSION, *, contracts=False):
+        self.contracts = contracts
         self.directory = directory
         self.layout = None
         self.hits = []
@@ -47,10 +48,11 @@ class Inventory:
             [
                 CACHE_SCHEMA_VERSION,
                 schema,
+                self.contracts,
                 sys.version,
                 *(
                     hashlib.sha256((LIB / name).read_bytes()).hexdigest()
-                    for name in ("discovery.py", "review.py", "review_map.py", "review_imports.py", "triage.py", "boundary_probe.py")
+                    for name in ("discovery.py", "review.py", "review_map.py", "review_imports.py", "triage.py", "boundary_probe.py", "contract_probe.py")
                 ),
             ]
         )
@@ -70,7 +72,9 @@ class Inventory:
             except (FileNotFoundError, ValueError, TypeError):
                 pass
         self.parsed.append(path)
-        edges = _analyse(root, path, oid, files, packages, area, discovery=True, fixtures=fixtures)
+        edges = _analyse(
+            root, path, oid, files, packages, area, discovery=True, fixtures=fixtures, contracts=self.contracts
+        )
         if self.directory:
             facts = {k: area[k] for k in FIELDS if k in area}
             data = [_hash([key, facts, edges]), facts, edges]
@@ -342,13 +346,13 @@ def discover(args):
         except OSError as exc:
             raise LcbError(str(exc), EXIT_CLI_ERROR, code="invalid_cache_dir") from exc
     schema = f"review-ballot-{getattr(args, 'ballot_version', None) or 'default'}" if args.scope == "public-api" else CACHE_SCHEMA_VERSION
-    inventory = Inventory(directory, schema=schema)
+    local = args.scope == "public-api"
+    extended_pairing = local and getattr(args, "paired_tests", False) and getattr(args, "ballot_version", 0) == 6
+    inventory = Inventory(directory, schema=schema, contracts=extended_pairing)
     mapped = snapshot_map(root, args.ref, analyse=inventory.analyse)
     sha = mapped["sha"]
     planned, findings, gaps = [], [], []
-    local = args.scope == "public-api"
     areas = mapped["areas"]
-    extended_pairing = local and getattr(args, "paired_tests", False) and getattr(args, "ballot_version", 0) == 6
     linked = _linked_tests(areas, mapped["edges"]) if extended_pairing else {}
 
     def breadth(area):
@@ -357,19 +361,6 @@ def discover(args):
         tests = linked.get(area["path"], {})
         return len(owners) + max((extra for extra, _ in tests.values()), default=0)
 
-    if local:
-        areas = sorted(
-            areas,
-            key=lambda area: (
-                -breadth(area) if extended_pairing else 0,
-                # At equal breadth prefer existing documentation to a speculative pairing.
-                extended_pairing and not area.get("documented_examples"),
-                -max((lead["rank"] for lead in area.get("example_leads", [])), default=0),
-                area["path"].endswith("/__init__.py"),
-                -area["priority"],
-                area["path"],
-            ),
-        )
     # One index of test paths by filename: pairing a module never rescans the inventory.
     test_names = {}
     if getattr(args, "paired_tests", False):
@@ -385,6 +376,31 @@ def discover(args):
             *(test_names.get(f"{module.stem}_test.py", [])),
         ]
 
+    # Give each executable boundary at most one slot's worth of priority.
+    # Repeated hints never outrank a module with several independent owners.
+    tables = {a["path"] for a in areas if "table" in a.get("contract_hints", ())}
+
+    def boundary(area):
+        path = area["path"]
+        hints = set(area.get("contract_hints", ()))
+        return bool(hints - {"suffix", "table"} or ("suffix" in hints and path in linked)
+                    or (tables and tables.intersection(candidates(path))))
+
+    if local:
+        areas = sorted(
+            areas,
+            key=lambda area: (
+                -max(breadth(area), int(boundary(area))) if extended_pairing else 0,
+                extended_pairing and not boundary(area),
+                # At equal breadth prefer existing documentation to a speculative pairing.
+                extended_pairing and not area.get("documented_examples"),
+                -max((lead["rank"] for lead in area.get("example_leads", [])), default=0),
+                area["path"].endswith("/__init__.py"),
+                -area["priority"],
+                area["path"],
+            ),
+        )
+
     def eligible(area):
         path = area["path"]
         if not path.endswith(".py"):
@@ -394,7 +410,7 @@ def discover(args):
         if not extended_pairing or area["reason"] or is_test_path(path):
             return False
         # A resolved call can identify a package initializer. A basename cannot.
-        return path in linked or (Path(path).stem != "__init__" and bool(candidates(path)))
+        return path in linked or boundary(area) or (Path(path).stem != "__init__" and bool(candidates(path)))
 
     for area in areas:
         path = area["path"]
