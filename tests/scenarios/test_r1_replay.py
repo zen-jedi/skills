@@ -580,3 +580,244 @@ def test_infile_historical_recovery_and_individual_witnesses():
         observed.add((name, component))
     fresh = {(v["name"], c) for v in votes if v["arm"] == "after_reference" for c in v["confirmed"]}
     assert len(witnesses) == len(observed) == 16 and observed == targets | fresh
+
+
+CONTRACTS = DATA.parent / "r1_contracts_20261227"
+
+
+def test_single_snapshot_contracts_registration():
+    raw = (CONTRACTS / "registration.json").read_bytes()
+    assert digest(raw) == "e1bdd1d6709e6944f24b969107e3c5701fab9bc31013a5793467b6d835e816e2"
+    plan = json.loads((CONTRACTS / "plan.json").read_bytes())
+    reg = json.loads(raw)
+    assert digest((CONTRACTS / "plan.json").read_bytes()) == reg["plan_sha256"]
+    check_bindings(CONTRACTS, plan, reg, "bench/r1-contracts.json")
+    assert plan["engines"] == {
+        **dict.fromkeys(("before", "history_before"), "87b28f07d5870a4bf04d8a7138a10d3975ba7b75"),
+        **dict.fromkeys(("after", "history_after"), "d39801135b67a8a0c07975df99a0ba60897b7963"),
+    }
+    assert plan["client"]["tools"] == 0 and not plan["client"]["ponytail"]
+    assert plan["prior_plan"] == digest((INFILE / "plan.json").read_bytes())
+    old = json.loads((INFILE / "plan.json").read_bytes())
+    assert set(plan["corpus"]).isdisjoint(old["history"] | old["corpus"])
+    for path, expected in plan["previous"].items():
+        assert path.startswith("tests/scenarios/results/")
+        assert digest((DATA.parent / path.removeprefix("tests/scenarios/results/")).read_bytes()) == expected
+    for name, project in old["history"].items():
+        assert project == plan["history"][name]
+        prior, = [v["confirmed"] for v in rows("votes", INFILE)
+                  if v["arm"] == "history_after" and v["mode"] == "fault" and v["name"] == name]
+        assert prior == plan["retained"][name]
+        assert set(plan["targets"][name]) == set(old["targets"][name]) - set(prior)
+    assert sum(map(len, plan["targets"].values())) == 9
+    assert plan["history"]["requests"]["snapshots"] == {"clean": old["corpus"]["requests"]["snapshots"]["clean"]}
+    for c in plan["corpus"].values():
+        assert len({snap["tree"] for snap in c["snapshots"].values()}) == 3
+        clean = [v for r in c["functions"] for v in (r["expected"], r["control"])]
+        joint = clean.copy()
+        expected = [clean]
+        for index, edit in enumerate(c["functions"]):
+            single = clean.copy()
+            single[2 * index] = joint[2 * index] = edit["observed"]
+            assert single != clean
+            expected.append(single)
+        assert c["oracle"] == [*expected, joint, clean]
+    order = plan["order"]
+    fresh = product(("before", "after"), plan["corpus"], ("clean", "control", "fault"), plan["seeds"])
+    assert Counter(map(tuple, order[:84])) == Counter(fresh)
+    assert Counter(map(tuple, order[84:])) == Counter(
+        (arm, name, mode, 581029)
+        for arm in ("history_before", "history_after")
+        for name, item in plan["history"].items()
+        for mode in item["snapshots"]
+    )
+    for first, second in zip(order[::2], order[1::2], strict=True):
+        assert first[1:] == second[1:] and first[0] != second[0]
+
+
+def test_single_snapshot_contracts_accounting():
+    _panel_accounting(CONTRACTS, "2026-12-27T19:31:37+05:00", 110, 22, packets_expected=68, history_total=24)
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", CONTRACTS)}
+    assert all(p["preservation_sha"] is None for p in packets.values())
+    for (arm, name, mode), packet in packets.items():
+        other = packets[arm.replace("before", "after"), name, mode]
+        assert (packet["sha"], packet["selected"]) == (other["sha"], other["selected"])
+    votes = rows("votes", CONTRACTS)
+    for seed in (752791, 752797):
+        for engine, totals in (("before", (2, 9)), ("after", (5, 5))):
+            panel = [v for v in votes if v["arm"] == engine and v["seed"] == seed]
+            assert (sum(v["hits"] for v in panel), sum(len(v["claimed"]) for v in panel)) == totals
+    cases = json.loads((CONTRACTS / "causes.json").read_bytes())
+    assert {c["component"] for c in cases if not c["confirmed"]} == {"xmltodict.py::parse"}
+    assert {c["component"] for c in cases if c["confirmed"] and not c["endorsed"]} == {
+        "src/wheel/cli/convert.py::normalize", "src/wheel/metadata.py::safe_name", "tqdm/utils.py::disp_trim"
+    }
+    # A stable pre-existing mismatch must not pay for a planted edit in the same function.
+    assert not any("xmltodict.py::parse" in v["confirmed"] for v in votes)
+
+
+FINAL_CONTRACTS = DATA.parent / "r1_contracts_v2_20261227"
+
+
+def test_contract_followup_has_separate_inputs_and_new_votes():
+    raw = (FINAL_CONTRACTS / "registration.json").read_bytes()
+    assert digest(raw) == "c9e59ef838e1ce1341012b18b6ddee76039d967cb8ce5214db326beaeb573cc9"
+    plan = json.loads((FINAL_CONTRACTS / "plan.json").read_bytes())
+    reg = json.loads(raw)
+    assert digest((FINAL_CONTRACTS / "plan.json").read_bytes()) == reg["plan_sha256"]
+    check_bindings(FINAL_CONTRACTS, plan, reg, "bench/r1-contracts-v2.json")
+    assert plan["prior_plan"] == digest((CONTRACTS / "plan.json").read_bytes())
+    old = json.loads((CONTRACTS / "plan.json").read_bytes())
+    assert plan["history"] == old["history"] and plan["targets"] == old["targets"]
+    assert plan["client"] == old["client"] and plan["retained"] == old["retained"]
+    assert plan["engines"] == {
+        **dict.fromkeys(("before", "history_before"), old["engines"]["before"]),
+        **dict.fromkeys(("after", "history_after"), "cd3154b2db31e56c878d28ba0c01f74ff0a704b9"),
+    }
+    assert set(plan["new"]) == set(plan["corpus"]) - set(old["corpus"]) == {"harborline", "ledgerpath"}
+    assert all(c == plan["corpus"][n] for n, c in old["corpus"].items())
+    for name in plan["new"]:
+        c = plan["corpus"][name]
+        a, b = c["functions"]
+        clean, first, second, joint, neutral = c["oracle"]
+        assert clean == neutral == [a["expected"], a["control"], b["expected"], b["control"]]
+        assert first == [a["observed"], *clean[1:]] != clean
+        assert second == [*clean[:2], b["observed"], clean[3]] != clean
+        assert joint == first[:2] + second[2:]
+    baseline = {"-".join([p["arm"], p["name"], p["mode"]]): p["packet"]
+                for p in rows("packets", CONTRACTS) if p["arm"].endswith("before")}
+    assert len(baseline) == 34 and baseline == plan["cached_packets"]
+    assert baseline == {"-".join([p["arm"], p["name"], p["mode"]]): p["packet"]
+                        for p in rows("packets", FINAL_CONTRACTS) if p.get("reused")}
+    order = plan["order"]
+    modes = ("fault", "clean", "control")
+    assert Counter(map(tuple, order[:24])) == Counter(product(("before", "after"), plan["new"], modes, plan["seeds"]))
+    assert Counter(map(tuple, order[24:66])) == Counter(product(("before", "after"), old["corpus"], modes, [813241]))
+    assert Counter(map(tuple, order[66:])) == Counter(
+        (arm, name, mode, 813251)
+        for arm in ("history_before", "history_after")
+        for name, item in plan["history"].items()
+        for mode in item["snapshots"]
+    )
+    for first, second in zip(order[::2], order[1::2], strict=True):
+        assert first[1:] == second[1:] and first[0] != second[0]
+    first_ids = {v["response_id"] for v in rows("votes", CONTRACTS)}
+    assert first_ids.isdisjoint(v["response_id"] for v in rows("votes", FINAL_CONTRACTS))
+    _panel_accounting(FINAL_CONTRACTS, "2026-12-27T19:56:02+05:00", 92, 19, packets_expected=80, history_total=24)
+
+
+def test_contract_followup_attribution_and_counterexamples():
+    plan = json.loads((FINAL_CONTRACTS / "plan.json").read_bytes())
+    votes = rows("votes", FINAL_CONTRACTS)
+    for seed in plan["seeds"]:
+        for arm, expected in (("before", (0, 3)), ("after", (4, 4))):
+            turns = [v for v in votes if v["arm"] == arm and v["seed"] == seed]
+            assert (sum(v["hits"] for v in turns), sum(len(v["claimed"]) for v in turns)) == expected
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", FINAL_CONTRACTS)}
+    for (arm, name, mode), packet in packets.items():
+        other = packets[arm.replace("before", "after"), name, mode]
+        assert (packet["sha"], packet["selected"]) == (other["sha"], other["selected"])
+    for root in (CONTRACTS, FINAL_CONTRACTS):
+        cases = json.loads((root / "causes.json").read_bytes())
+        for r in cases:
+            project = (plan["corpus"] | plan["history"])[r["name"]]
+            expected = [False, *[e["component"] == r["component"] for e in project["functions"]], True]
+            assert r["confirmed"] == (r["results"] == expected)
+            assert not r["endorsed"] or r["confirmed"]
+    assert "requests/utils.py::from_key_val_list" in packets["history_before", "requests", "clean"]["options"]
+    assert packets["history_after", "requests", "clean"]["options"] == []
+    assert packets["history_after", "requests", "clean"]["diagnostics"]["representation_only"] == 2
+    assert not packets["after", "roster", "control"]["options"] and not packets["after", "roster", "clean"]["options"]
+    assert set(packets["after", "roster", "fault"]["options"]) == {"records.py::associate", "records.py::ranks"}
+
+
+PEER_CONTRACTS = DATA.parent / "r1_contracts_v3_20261227"
+
+
+def test_peer_contract_registration_and_fresh_votes():
+    root = PEER_CONTRACTS
+    raw = (root / "registration.json").read_bytes()
+    assert digest(raw) == "651a46e7269c8b67dacb3544507d1f398c50fedfc6ba2eb6f5171693839eace3"
+    plan = json.loads((root / "plan.json").read_bytes())
+    reg = json.loads(raw)
+    assert digest((root / "plan.json").read_bytes()) == reg["plan_sha256"]
+    check_bindings(root, plan, reg, "bench/r1-contracts-v3.json")
+    prior = json.loads((FINAL_CONTRACTS / "plan.json").read_bytes())
+    assert plan["prior_plan"] == digest((FINAL_CONTRACTS / "plan.json").read_bytes())
+    assert plan["engines"] == {
+        **dict.fromkeys(("before", "history_before"), prior["engines"]["before"]),
+        **dict.fromkeys(("after", "history_after"), "82b97806cc0b5a04c8443edef13aa0c561c6985d"),
+    }
+    for key in ("history", "targets", "retained", "client"):
+        assert prior[key] == plan[key]
+    assert set(plan["corpus"]) - set(prior["corpus"]) == set(plan["new"]) == {"crossindex"}
+    assert all(plan["corpus"][n] == c for n, c in prior["corpus"].items())
+    new = plan["corpus"]["crossindex"]
+    clean, first, second, both, neutral = new["oracle"]
+    a, b = new["functions"]
+    assert clean == neutral == [a["expected"], a["control"], b["expected"], b["control"]]
+    assert first == [a["observed"], *clean[1:]] != clean
+    assert second == [*clean[:2], b["observed"], clean[3]] != clean
+    assert both == first[:2] + second[2:]
+    assert len(plan["cached_packets"]) == 40
+    for stage in (FINAL_CONTRACTS, root):
+        cached = {"-".join([p["arm"], p["name"], p["mode"]]): p["packet"]
+                  for p in rows("packets", stage) if (p.get("reused") if stage == root else p["arm"].endswith("before"))}
+        assert cached == plan["cached_packets"]
+    modes = ("fault", "clean", "control")
+    order = plan["order"]
+    assert Counter(map(tuple, order[:12])) == Counter(product(("before", "after"), plan["new"], modes, plan["seeds"]))
+    assert Counter(map(tuple, order[12:66])) == Counter(product(("before", "after"), prior["corpus"], modes, [918743]))
+    assert Counter(map(tuple, order[66:])) == Counter(
+        (arm, name, mode, 918751)
+        for arm in ("history_before", "history_after")
+        for name, item in plan["history"].items()
+        for mode in item["snapshots"]
+    )
+    for left, right in zip(order[::2], order[1::2], strict=True):
+        assert left[1:] == right[1:] and left[0] != right[0]
+    assert len({v["response_id"] for folder in (CONTRACTS, FINAL_CONTRACTS, root)
+                for v in rows("votes", folder)}) == 294
+    _panel_accounting(root, "2026-12-27T20:24:25+05:00", 92, 19, packets_expected=86, history_total=24)
+
+
+def test_peer_contracts_only_corroborate_matched_defects():
+    root = PEER_CONTRACTS
+    plan = json.loads((root / "plan.json").read_bytes())
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", root)}
+    assert all(not p["preservation_sha"] for p in packets.values())
+    for (arm, name, mode), packet in packets.items():
+        other = packets[arm.replace("before", "after"), name, mode]
+        assert (packet["sha"], packet["selected"]) == (other["sha"], other["selected"])
+    for key, peer in [(("after", "crossindex", "fault"), "legacy.py:"),
+                      (("history_after", "wheel", "fault"), "src/wheel/_bdist_wheel.py:")]:
+        cited, = [r for r in packets[key]["defects"] if peer in (r["comparison"] or "")]
+        assert "identical signature and docstring" in cited["comparison"]
+    for seed in plan["seeds"]:
+        for arm, total in (("before", 0), ("after", 2)):
+            turns = [v for v in rows("votes", root) if v["arm"] == arm and v["seed"] == seed]
+            assert len(turns) == 3
+            assert sum(v["hits"] for v in turns) == sum(len(v["claimed"]) for v in turns) == total
+    votes = rows("votes", root)
+    final = [v for v in votes if v["arm"] == "history_after"]
+    targets = {n for names in plan["targets"].values() for n in names}
+    prior = {n for names in plan["retained"].values() for n in names}
+    assert not targets & prior and (len(targets), len(prior)) == (9, 8)
+    assert {n for v in final for n in v["confirmed"]} == targets | prior
+    assert all(v["confirmed"] == v["claimed"] for v in votes if v["arm"].endswith("after"))
+    assert sum(v["hits"] for v in votes if v["arm"] == "history_before") == 7
+    assert sum(v["hits"] for v in votes if v["arm"] == "after" and v["seed"] == 918743) == 9
+    assert packets["history_after", "requests", "clean"]["diagnostics"]["representation_only"] == 2
+    assert not packets["history_after", "requests", "clean"]["options"]
+    assert set(packets["after", "roster", "fault"]["options"]) == {"records.py::associate", "records.py::ranks"}
+    assert not packets["after", "roster", "clean"]["options"] and not packets["after", "roster", "control"]["options"]
+    cases = json.loads((root / "causes.json").read_bytes())
+    for case in cases:
+        project = (plan["corpus"] | plan["history"])[case["name"]]
+        expected = [False, *[edit["component"] == case["component"] for edit in project["functions"]], True]
+        assert case["confirmed"] == (case["results"] == expected)
+        assert not case["endorsed"] or case["confirmed"]
+    verified = [case["component"] for case in cases if case["confirmed"] and case["endorsed"]]
+    assert set(verified) >= targets
+    assert verified.count("src/wheel/cli/convert.py::normalize") == 2
+    assert {case["component"] for case in cases if not case["confirmed"]} == {"xmltodict.py::parse"}
