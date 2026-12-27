@@ -321,6 +321,16 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
         }
         if extended and r.get("witness") and r.get("expected_literal") and r.get("return_literal"):
             option["comparison"] = f"{r['witness']} -> {r['return_literal']} (expected {r['expected_literal']})"
+        if (extended and r.get("unittest_failure") is True and r["status"] == "defect"
+                and r.get("test") and r["expected"].startswith("self.assertEqual(")
+                and all(isinstance(r.get(k), str) and 0 < len(r[k]) <= 128
+                        for k in ("expected_literal", "return_literal"))):
+            option["comparison"] = (
+                f"unittest {r['test'][:180]} line {r['test_line']} failed twice. "
+                f"Executable assertion {r['expected']}. "
+                f"Required {r['expected_literal']}, returned {r['return_literal']}"
+            )
+            option["unittest_failure"] = True
         if extended and r.get("preservation_sha"):
             option["comparison"] = f"{r['expression']} -> {r['observed']} (expected {r['expected']})"
             option["behavior"] += " | preservation reference " + r["preservation_sha"]
@@ -536,6 +546,12 @@ def contract_prompt(packet):
                 "For assertion transcripts, 'assertion passed' means the expected assertion held. "
                 if comparisons else "For pytest, expected is the assertion itself. 'assertion passed' means it held. "
             )
+            if any(o.get("unittest_failure") for o in packet["options"]):
+                pytest_help += (
+                    "The cited unittest assertion is the executable contract for that input. "
+                    "Judge agreement or mismatch against its required value. The implementation "
+                    "explains the return and cannot override the assertion. "
+                )
             guides["P"] = (
                 "P rows are twice-replayed checks. A vote endorses the row's CLASSIFICATION. "
                 "For defect, accept if the evidence demonstrates a contract violation, including a wrong output. "

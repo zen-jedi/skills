@@ -117,9 +117,20 @@ def _test_rows(path, target, boundary=False, witness=False):
         budget[0] -= len(text)
         return text
 
+    def _text_type(cls):
+        # Use only the builtin equality semantics. Project __str__, __repr__
+        # and __len__ must never run in the profiler.
+        return (type(cls) is type and issubclass(cls, str)
+                and all("__eq__" not in vars(c) for c in cls.__mro__ if c is not str and c is not object))
+
     def _return_literal(value):
         """Capture only inert scalars within the intervention worker's literal budget."""
         kind = type(value)
+        if kind is not str and _text_type(kind):
+            if str.__len__(value) > 128:
+                return None
+            value = str.__str__(value)
+            kind = str
         if kind is str:
             if len(value) > 128:
                 return None
@@ -200,7 +211,19 @@ def _test_rows(path, target, boundary=False, witness=False):
             return None
         other = sides[1] if call is sides[0] else sides[0]
         if not _witness_oracle(other, params):
-            return None
+            # A text constructor is only a lead for isolated intervention.
+            # Never promote its argument to an expected literal here.
+            caller = frame.f_back
+            if not (
+                isinstance(other, ast.Call) and isinstance(other.func, ast.Name)
+                and len(other.args) == 1 and not other.keywords
+                and isinstance(other.args[0], ast.Constant) and type(other.args[0].value) is str
+                and caller is not None and other.func.id not in caller.f_locals
+                and other.func.id in frame.f_globals
+                and caller.f_globals.get(other.func.id) is frame.f_globals[other.func.id]
+                and _text_type(frame.f_globals[other.func.id])
+            ):
+                return None
         code = frame.f_code
         if code.co_flags & 0x0C or code.co_kwonlyargcount or len(call.args) != code.co_argcount:
             return None
@@ -319,6 +342,15 @@ def _test_rows(path, target, boundary=False, witness=False):
                         self.call_lines.add(caller.f_lineno)
                         if witness:
                             line = caller.f_lineno
+                            # unittest reports its own assertion helper as the crash
+                            # site. Bind a direct equality to the test traceback frame
+                            # just like a differently named test, retaining sampling.
+                            if (caller is frame.f_back and line in checks and checks[line][0] == name
+                                    and source_lines[line - 1].strip().startswith("self.assertEqual(")
+                                    and frame.f_code.co_qualname == name
+                                    and frame.f_code.co_firstlineno == definitions[name].lineno):
+                                self.direct[line] = name if line not in self.direct else None
+                                pending_returns[id(frame)] = line
                             # A second invocation on the line invalidates both
                             # the arguments and any previously captured result.
                             if caller is not frame.f_back or line in self.witnesses:
@@ -363,6 +395,8 @@ def _test_rows(path, target, boundary=False, witness=False):
                     # Require an exact, non-opaque return. A Python profile callback
                     # also receives None when unwinding an exception.
                     expected = checks[line][1]
+                    if name == self.owners[item.nodeid]:
+                        continue  # Existing named pass reporting owns this row.
                     if not name or expected in (None, "None") or self.returns.get(line) != expected:
                         continue
                     statement = source_lines[line - 1].strip()
@@ -388,6 +422,12 @@ def _test_rows(path, target, boundary=False, witness=False):
                         continue
                     observed = "raised " + call.excinfo.typename
                 elif call.excinfo.type is AssertionError:
+                    if source_lines[line - 1].strip().startswith("self.assertEqual("):
+                        import unittest
+
+                        if (index + 1 == len(frames)
+                                or frames[index + 1].frame.code.raw is not unittest.TestCase.assertEqual.__code__):
+                            continue
                     returned = self.returns.get(line)
                     expected = checks[line][1]
                     if returned is None or expected is None or returned == expected:
@@ -401,6 +441,10 @@ def _test_rows(path, target, boundary=False, witness=False):
                            status="defect", source="test", edges=[])
                 if not inside:
                     self.attach_witness(row, line)
+                    if statement.startswith("self.assertEqual("):
+                        # Keep both operands even when omitted default arguments
+                        # preclude a standalone replay witness.
+                        row.update(unittest_failure=True, expected_literal=expected, return_literal=returned)
                 print(json.dumps({"examples": [row]}), file=stream, flush=True)
                 break
 

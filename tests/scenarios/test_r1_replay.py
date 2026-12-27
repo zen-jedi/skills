@@ -296,3 +296,168 @@ def test_single_snapshot_funnel():
     assert wrapper["component"] == "src/markupsafe/__init__.py::escape_silent"
     assert wrapper["base"] == "pass" and wrapper["joint"] == "fail"
     assert wrapper["singles"] == {"src/markupsafe/__init__.py::escape": "fail"}
+
+
+UNIT = DATA.parent / "r1_unittest_20261227"
+
+
+FINAL_UNIT = DATA.parent / "r1_unittest_contract_20261227"
+
+
+def _unit_registration(root, published_digest, filename, seeds, split):
+
+    reg = json.loads((root / "registration.json").read_bytes())
+    assert digest((root / "registration.json").read_bytes()) == published_digest
+    raw = (root / "plan.json").read_bytes()
+    assert reg["plan_sha256"] == digest(raw)
+    plan = json.loads(raw)
+    check_bindings(root, plan, reg, filename)
+    old = json.loads((BLIND / "plan.json").read_bytes())
+    assert plan["history"] == {k: old["corpus"][k] for k in ("distlib", "markupsafe")}
+    assert set(plan["corpus"]).isdisjoint(old["corpus"])
+    assert plan["client"]["ponytail"] is False and plan["client"]["tools"] == 0
+    for prefix, panel, slots in (("", "corpus", slice(split)), ("history_", "history", slice(split, None))):
+        routes = [prefix + k for k in ("before", "after")]
+        expected = product(routes, plan[panel], ("fault", "clean"), seeds)
+        assert Counter(map(tuple, plan["order"][slots])) == Counter(expected)
+        for case in plan[panel].values():
+            tests = [r["test"] for r in case["functions"]]
+            assert case["failed_tests"] == [[], *([t] for t in tests), tests]
+            assert case["snapshots"]["clean"]["tree"] != case["snapshots"]["fault"]["tree"]
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[0] != b[0] and a[1:] == b[1:]
+    for c in plan["counterchecks"].values():
+        assert not c["checks"]["clean"]
+        assert set(c["checks"]["fault"]) == {c["cause"], c["symptom"]}
+
+
+def _unit_votes(packet, vote):
+    ballot = packet["ballot"]
+    answer = json.loads(vote["answer"])
+    assert answer["packet"] == packet["packet_id"]
+    selected, omitted = set(answer["accept"]), set(answer.get("omit", []))
+    if "PUBLIC" in selected and omitted <= ballot.keys():
+        selected.update(k for k in ballot if k.startswith("P"))
+    selected = selected.intersection(ballot) - omitted
+    symptoms = []
+    for proof in packet["interventions"]:
+        child, parent = proof["symptom"], proof["cause"]
+        assert proof["replays"] == 2 and proof["method"] == "text-subclass"
+        assert proof["control_call"] != proof["call"] and proof["control_before"] != proof["control_after"]
+        assert proof["observed"] == proof["caller_before"] != proof["caller_after"] == proof["substitute"]
+        assert ballot[child][2] == ballot[parent][2] == "defect"
+        if {child, parent} <= selected:
+            selected.remove(child)
+            symptoms.append(dict(component=ballot[child][0], cause=ballot[parent][0], evidence=proof))
+    assert vote["symptoms"] == symptoms and vote["secondary"] == len(symptoms)
+    return [ballot[key] for key in selected]
+
+
+def _unit_accounting(root, published, slots, denominator):
+    plan = json.loads((root / "plan.json").read_bytes())
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", root)}
+    votes = rows("votes", root)
+    assert len(packets) == slots // 2 and len({v["response_id"] for v in votes}) == len(votes) == slots
+    previous = datetime.fromisoformat(published)
+    for i, (order, v) in enumerate(zip(plan["order"], votes, strict=True), 1):
+        assert v["slot"] == i and [v[k] for k in ("arm", "name", "mode", "seed")] == order
+        arm, name, mode, _ = order
+        p = packets[arm, name, mode]
+        c = plan["history" if arm.startswith("history_") else "corpus"][name]
+        assert p["sha"] == c["snapshots"][mode]["sha"] and p["preservation_sha"] is None
+        assert p["packet"] == v["packet_sha256"] and len(p["selected"]) <= 8
+        assert v["issue"] is None and v["extras"] == v["tools"] == v["waiting"] == v["preemptions"] == 0
+        assert v["cpu"] < 75 and v["memory"] < 80 and v["available_mib"] > 8192 and v["kv"] < 0.1 and v["running"] <= 1
+        assert datetime.fromisoformat(v["at"]) > previous
+        previous = datetime.fromisoformat(v["at"])
+        assert v["tokens"] == v["prompt_tokens"] + v["completion_tokens"] and v["completion_tokens"] <= 2048
+        assert digest(v["answer"].encode()) == v["reply_sha256"]
+        targets = {r["component"]: r["span"] for r in c["functions"]}
+        selected = _unit_votes(p, v)
+        defects = [(n, line) for n, line, state in selected if state == "defect"]
+        truth = targets if mode == "fault" else {}
+        hits = {n for n, line in defects if n in truth and truth[n][0] <= line <= truth[n][1]}
+        guards = {n for n, _, state in selected if state == "guarded" and n in targets and mode == "clean"}
+        assert sorted({n for n, _ in defects}) == v["claimed"] and sorted(hits) == v["confirmed"]
+        assert sorted(truth.keys() - hits) == v["missed"] and sorted(guards) == v["guarded"]
+        assert (len(hits), len(truth), len(guards)) == (v["hits"], v["seeded"], v["controls_ok"])
+        assert [s["component"] for s in v["symptoms"] if s["component"] in truth] == v["false_merges"] == []
+    for gate in rows("gates", root):
+        arm = gate["route"]
+        turns = [v for v in votes if v["arm"] == arm]
+        assert gate["attempts"] == len(turns) == gate["expected_attempts"]
+        total = sum(v["seeded"] for v in turns)
+        assert gate["denominator"] == total == (6 if arm.startswith("history_") else denominator)
+        hits = sum(v["hits"] for v in turns)
+        claims = sum(len(v["claimed"]) for v in turns)
+        assert gate["scores"]["recall"] == hits / total
+        if claims:
+            assert gate["scores"]["precision"] == hits / claims
+        else:
+            assert "precision" not in gate["scores"]
+
+
+def test_unittest_and_text_panel_decisions():
+    votes = rows("votes", UNIT)
+    for seed in (982037, 982061):
+        def results(arm, field, seed=seed):
+            return {
+                (v["name"], name)
+                for v in votes if v["arm"] == arm and v["seed"] == seed
+                for name in v[field]
+            }
+
+        old, new = (results(arm, "confirmed") for arm in ("before", "after"))
+        assert old < new and (len(old), len(new)) == (2, 10)
+        assert {name.split("::")[-1] for _, name in old} == {"cover", "beacon"}
+        assert results("after", "claimed") == new
+        assert len(results("before", "claimed") - old) == 2
+        misses = {name.split("::")[-1] for _, name in results("after", "missed")}
+        assert misses == {"ilen", "stamp" if seed == 982037 else "first"}
+    assert votes[8]["request_sha256"] == votes[9]["request_sha256"]
+    assert votes[8]["confirmed"] != votes[9]["confirmed"]
+
+    cases = [v for v in votes if v["arm"] == "history_after" and v["mode"] == "fault"]
+    assert sum(v["hits"] for v in cases) == sum(v["secondary"] for v in cases) == 2
+    assert all(v["gaps"] == 3 and not v["claimed"] for v in cases if v["name"] == "distlib")
+
+
+def test_unittest_and_text_panel_registration():
+    _unit_registration(
+        UNIT, "ece7629e688a4cae12b1ef32b9d146b67302c28266ead6dbf613430899e907b8",
+        "bench/r1-unittest.json", (982037, 982061), 56,
+    )
+    _unit_accounting(UNIT, "2026-12-27T13:39:13+05:00", 72, 24)
+
+
+def test_executable_unittest_followup():
+    _unit_registration(
+        FINAL_UNIT, "31c88b9ccb995ffc13f0c413f2e55b8735455f74bb6774edb086fe2e40664ba9",
+        "bench/r1-unittest-contract.json", (300017, 300043), 32,
+    )
+    _unit_accounting(FINAL_UNIT, "2026-12-27T14:02:17+05:00", 48, 16)
+    plan = json.loads((FINAL_UNIT / "plan.json").read_bytes())
+    earlier = json.loads((UNIT / "plan.json").read_bytes())
+    assert plan["prior_registration"] == digest((UNIT / "registration.json").read_bytes())
+    assert plan["history"] == earlier["history"]
+    assert plan["corpus"].keys().isdisjoint(earlier["corpus"])
+    assert plan["engines"]["before"] == earlier["engines"]["before"]
+    assert plan["client"] == earlier["client"]
+    votes = rows("votes", FINAL_UNIT)
+    for arm, hits, symptoms in (
+        ("before", 2, 0), ("after", 16, 0), ("history_before", 0, 0), ("history_after", 6, 2),
+    ):
+        group = [v for v in votes if v["arm"] == arm]
+        assert sum(v["hits"] for v in group) == hits
+        assert sum(v["secondary"] for v in group) == symptoms
+        if arm.endswith("after"):
+            assert all(v["confirmed"] == v["claimed"] and not v["missed"] for v in group)
+    for v in votes:
+        if v["arm"] != "history_after" or v["mode"] != "fault":
+            continue
+        if v["name"] == "distlib":
+            assert {k.split("::")[-1] for k in v["confirmed"]} == {"ensure_slash", "path_to_cache_dir"}
+        else:
+            (symptom,) = v["symptoms"]
+            assert symptom["component"].endswith("::escape_silent")
+            assert symptom["cause"].endswith("::escape") and [symptom["cause"]] == v["confirmed"]
