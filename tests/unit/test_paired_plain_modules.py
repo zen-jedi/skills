@@ -591,9 +591,15 @@ def test_noncanonical_pair_needs_a_test_call_to_a_local_public_function(monkeypa
     )
     no_budget = _run(monkeypatch, tmp_path, repo, ballot_version=6, budget=0)
     assert no_budget["selected"] == []
-    assert [g["path"] for g in no_budget["gaps"] if g["reason"] == "budget_exhausted"] == ["basket/__init__.py"]
+    # test_other now supplies a resolved literal equality, independent of its title.
+    assert sorted(g["path"] for g in no_budget["gaps"] if g["reason"] == "budget_exhausted") == [
+        "basket/__init__.py", "unused.py"
+    ]
     result = _run(monkeypatch, tmp_path, repo, ballot_version=6)
-    assert result["selected"] == ["basket/__init__.py"]
+    assert sorted(result["selected"]) == ["basket/__init__.py", "unused.py"]
+    assert [(r["test"], r["status"]) for r in result["findings"] if r["name"] == "pay"] == [
+        ("tests/test_cart.py::test_other", "guarded")
+    ]
     assert [r["name"] for r in result["findings"] if r["status"] == "defect"] == ["subtotal"]
 
 
@@ -629,3 +635,63 @@ def test_v6_binds_src_package_doctest_to_its_source_definition(tmp_path):
         assert [r["line"] for r in packet["topics"]] == [1]
     else:
         assert result["probe_diagnostics"]["isolation_unavailable"] == 1
+
+
+def test_v6_prefers_more_distinct_direct_checks_under_one_file_budget(monkeypatch, tmp_path):
+    repo = init_git_repo(tmp_path / "direct_budget", files={
+        "a.py": 'def fee():\n    """\n    >>> fee()\n    1\n    """\n    return 1\n',
+        "b.py": "def one(x): return x\n",
+        "tests/test_repeat.py": "from b import one\ndef test_cart():\n" + "    assert one(1) == 1\n" * 6,
+        "src/prices/__init__.py": "def cost(x): return x\ndef credit(x): return x\n",
+        "tests/test_checkout.py": (
+            "import unittest\nfrom prices import cost as amount, credit\n"
+            "class Checkout(unittest.TestCase):\n"
+            "    def test_invoice(self):\n        self.assertEqual(amount(2), 3)\n"
+            "    def test_refund(self):\n        self.assertEqual(-1, credit(-1))\n"
+        ),
+    })
+    assert _run(monkeypatch, tmp_path, repo, budget=1)["selected"] == ["a.py"]
+    for _ in range(2):
+        result = _run(monkeypatch, tmp_path, repo, ballot_version=6, budget=1, cache_dir=tmp_path / "cache")
+        assert result["selected"] == ["src/prices/__init__.py"]
+        assert {g["path"] for g in result["gaps"] if g["reason"] == "budget_exhausted"} == {"a.py", "b.py"}
+        assert sorted((r["name"], r["status"]) for r in result["findings"] if r.get("test")) == [
+            ("cost", "defect"), ("credit", "guarded"),
+        ]
+        assert {r["witness"] for r in result["findings"] if r.get("test")} == {"cost(2)", "credit(-1)"}
+
+
+def test_v6_rejects_weak_links_and_ambiguous_returns(monkeypatch, tmp_path):
+    repo = init_git_repo(tmp_path / "weak", files={
+        "calc.py": "def debit(x): return x\n",
+        "other.py": "def fee(x): return x\ndef _hidden(x): return x\n",
+        "tests/test_invoice.py": (
+            "import pytest\nfrom calc import debit\nfrom other import fee, _hidden\n"
+            "def helper():\n    assert fee(1) == 0\n"
+            "def test_shadow(fee):\n    assert fee(1) == 0\n"
+            "def test_wrapped():\n    assert str(fee(1)) == '0'\n"
+            "def test_private():\n    assert _hidden(1) == 0\n"
+            "def test_prepare():\n    fee(1)\n    assert False\n"
+            "def test_repeat():\n    for x in (1, 2):\n        assert debit(x) == 1\n"
+            "@pytest.mark.xfail\ndef test_expected():\n    assert debit(3) == 4\n"
+            "def test_later():\n    assert debit(1) == 1\n    assert False\n"
+        ),
+    })
+    result = _run(monkeypatch, tmp_path, repo, ballot_version=6)
+    assert result["selected"] == ["calc.py"]
+    assert result["findings"] == []
+    assert {"path": "calc.py", "reason": "no_observed_public_oracle"} in result["gaps"]
+
+
+def test_v6_direct_failure_beats_test_name_and_adjacent_assignment(monkeypatch, tmp_path):
+    repo = init_git_repo(tmp_path / "binding", files={
+        "codec.py": "def encode(x): return x\ndef decode(x): return x + 1\n",
+        "tests/test_suite.py": (
+            "from codec import encode, decode\n"
+            "def test_encode_roundtrip():\n    value = encode(2)\n    assert decode(value) == 2\n"
+        ),
+    })
+    result = _run(monkeypatch, tmp_path, repo, ballot_version=6)
+    assert [(r["name"], r["test_line"]) for r in result["findings"] if r["status"] == "defect"] == [
+        ("decode", 4)
+    ]

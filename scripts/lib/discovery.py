@@ -19,7 +19,7 @@ LIB = Path(__file__).parent
 PROBE = LIB / "example_probe.py"
 FIELDS = (
     "status", "reason", "evidence", "documented_examples", "example_leads", "_pytest_setup",
-    "public_functions", "example_owners", "assertion_lines",
+    "public_functions", "example_owners", "assertion_lines", "direct_assertions",
 )
 
 # Cache schema of the static inventory. Generation 2 adds the review ballot
@@ -50,7 +50,7 @@ class Inventory:
                 sys.version,
                 *(
                     hashlib.sha256((LIB / name).read_bytes()).hexdigest()
-                    for name in ("discovery.py", "review.py", "review_map.py", "review_imports.py", "triage.py")
+                    for name in ("discovery.py", "review.py", "review_map.py", "review_imports.py", "triage.py", "boundary_probe.py")
                 ),
             ]
         )
@@ -213,6 +213,7 @@ def _review_input(rows, gaps, leads):
 def _linked_tests(areas, edges):
     """Index prospective pytest owners once. Only replay can confirm an assertion."""
     assertions = {a["path"]: set(a["assertion_lines"]) for a in areas if a.get("assertion_lines")}
+    direct = {a["path"]: set(a["direct_assertions"]) for a in areas if a.get("direct_assertions")}
     public = {
         a["path"]: set(a["public_functions"])
         for a in areas if a.get("public_functions") and "test" not in a["roles"]
@@ -220,13 +221,17 @@ def _linked_tests(areas, edges):
     linked = {}
     for edge in edges:
         test = edge["path"]
-        if edge["kind"] != "calls" or edge["line"] not in assertions.get(test, ()):
+        if edge["kind"] != "calls":
+            continue
+        literal = edge["line"] in direct.get(test, ())
+        if not literal and edge["line"] not in assertions.get(test, ()):
             continue
         path, _, api = edge["target"].partition("::")
         if api not in public.get(path, ()):
             continue
         owner = edge["source"].rsplit("::", 1)[-1]
-        if owner == f"test_{api}" or owner.startswith(f"test_{api}_"):
+        named = owner == f"test_{api}" or owner.startswith(f"test_{api}_")
+        if named or (literal and owner.startswith("test")):
             linked.setdefault(path, {}).setdefault(test, set()).add(api)
     # Prefer additional owners beyond those already exercised in documentation.
     scores = {}
@@ -343,6 +348,8 @@ def discover(args):
             areas,
             key=lambda area: (
                 -breadth(area) if extended_pairing else 0,
+                # At equal breadth prefer existing documentation to a speculative pairing.
+                extended_pairing and not area.get("documented_examples"),
                 -max((lead["rank"] for lead in area.get("example_leads", [])), default=0),
                 area["path"].endswith("/__init__.py"),
                 -area["priority"],
@@ -364,16 +371,17 @@ def discover(args):
             *(test_names.get(f"{module.stem}_test.py", [])),
         ]
 
-    # Documented modules retain first claim on the budget. A bare __init__
-    # basename is ambiguous, but a resolved call to a locally defined API is not.
-    paired_only = set()
-    if extended_pairing:
-        for area in areas:
-            path = area["path"]
-            if area.get("documented_examples") or area["reason"] or not path.endswith(".py") or is_test_path(path):
-                continue
-            if path in linked or (Path(path).stem != "__init__" and candidates(path)):
-                paired_only.add(path)
+    def eligible(area):
+        path = area["path"]
+        if not path.endswith(".py"):
+            return False
+        if area.get("documented_examples"):
+            return True
+        if not extended_pairing or area["reason"] or is_test_path(path):
+            return False
+        # A resolved call can identify a package initializer. A basename cannot.
+        return path in linked or (Path(path).stem != "__init__" and bool(candidates(path)))
+
     for area in areas:
         path = area["path"]
         for signal in area["evidence"]:
@@ -381,24 +389,14 @@ def discover(args):
                 gaps.append(
                     {"path": path, "line": signal["line"], "reason": signal["kind"], "detail": signal["detail"]}
                 )
-        if area.get("documented_examples") and path.endswith(".py"):
+        if eligible(area):
             if len(planned) < args.budget:
                 planned.append(path)
                 continue
             reason = "budget_exhausted"
-        elif path in paired_only:
-            continue  # decided after the documented modules, in the same area order
         else:
             reason = area["reason"] or "no_executable_docstring"
         gaps.append({"path": path, "reason": reason})
-    for area in areas:
-        path = area["path"]
-        if path not in paired_only:
-            continue
-        if len(planned) < args.budget:
-            planned.append(path)
-        else:
-            gaps.append({"path": path, "reason": "budget_exhausted"})
 
     # An explicit preservation request can use spare slots for changed modules
     # without a local test. Never displace a normal blind selection.

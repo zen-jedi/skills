@@ -77,3 +77,5 @@ For qualification, unassisted blind recall must reach 85% and precision 90%, wit
 Run `python -B -m pytest -q -p no:cacheprovider tests/scenarios/test_r1_replay.py` to check registrations, timing, historical targets, controls, ballots, attribution and gate counts from the public records. The [offline tests](../../tests/scenarios/test_r1_replay.py) do not execute subject code or contact a model.
 
 Across both registrations, 120 serial turns used 142,845 tokens. At send time k3s peaked at 25% CPU and 12% memory, with at least 21,711 MiB host memory available. There was no queue, active competing request, observed KV cache use or preemption at those checks. The private evidence archive contains the raw packets, replies, expansions, acquisition scripts, upstream license notices and offline verifiers. Its SHA-256 is `1be5ca666aab864e1bffe15482645379d8118960aefbd467219057dae923fe9a`.
+
+The [next single-snapshot study](r1-blind-checks.md) measures v6 file ranking, direct test discovery and ballot decisions on seven other releases.

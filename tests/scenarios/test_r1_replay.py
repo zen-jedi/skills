@@ -63,7 +63,8 @@ def test_claims_and_denominators():
     check_receipts(DATA, PLAN, "2026-12-27T07:09:27+05:00", 60, 96, 24)
 
 
-def check_receipts(root, plan, published, packet_count, slots, denominator):
+def check_receipts(root, plan, published, packet_count, slots, denominator, *, expected_unknown=None):
+    unknown = {}
     votes = rows("votes", root)
     packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", root)}
     assert len(packets) == packet_count
@@ -91,6 +92,13 @@ def check_receipts(root, plan, published, packet_count, slots, denominator):
         if "PUBLIC" in accepted:
             accepted.remove("PUBLIC")
             accepted.update(k for k in p["ballot"] if k.startswith("P") and k not in answer["omit"])
+        # An unknown v6 ID is a gap. Keep independent literal votes and
+        # require every such exception to be identified in the dataset.
+        invalid = accepted - p["ballot"].keys()
+        if invalid:
+            unknown[i] = invalid
+            assert v["gaps"] == len(answer["gaps"]) + len(invalid)
+            accepted -= invalid
         spans = {r["component"]: r["span"] for r in c["functions"]}
         expected = set(spans) if mode == "fault" else set()
         claims, confirmed = set(), set()
@@ -104,6 +112,7 @@ def check_receipts(root, plan, published, packet_count, slots, denominator):
         assert v["claimed"] == sorted(claims) and v["confirmed"] == sorted(confirmed)
         assert v["missed"] == sorted(expected - confirmed)
         assert (v["hits"], v["seeded"]) == (len(confirmed), len(expected))
+    assert unknown == (expected_unknown or {})
     for gate in rows("gates", root):
         local = [v for v in votes if v["arm"] == gate["route"]]
         assert len(local) == gate["expected_attempts"] == gate["attempts"]
@@ -210,3 +219,80 @@ def test_separate_direct_test_panel():
             assert {c for v in group for c in v["claimed"]} - hits == {
                 "src/werkzeug/urls.py::iri_to_uri", "src/werkzeug/routing/map.py::MapAdapter.match"
             }
+
+
+BLIND = DATA.parent / "r1_blind_checks_20261227"
+
+
+def test_single_snapshot_selection_protocol():
+    raw = (BLIND / "registration.json").read_bytes()
+    assert digest(raw) == "66ccd92c842ab36b803b0d004b5c8cca86d3365fe2a1f5f874d763fdc34fbe41"
+    reg = json.loads(raw)
+    plan = json.loads((BLIND / "plan.json").read_bytes())
+    assert reg["plan_sha256"] == digest((BLIND / "plan.json").read_bytes())
+    check_bindings(BLIND, plan, reg, "bench/r1-blind-checks.json")
+    prior = json.loads((DATA / "direct" / "plan.json").read_bytes())
+    assert set(plan["corpus"]).isdisjoint(PLAN["corpus"] | PLAN["history"] | prior["corpus"])
+    assert plan["client"] == PLAN["client"]
+    assert len(plan["corpus"]) == 7
+    assert sum(len(c["functions"]) for c in plan["corpus"].values()) == 10
+    assert set(plan["exclusions"]) == {"marshmallow::get_value", "requests::unquote_header_value"}
+    expected = product(FRESH[:2], plan["corpus"], ("fault", "clean"), (791759, 791801))
+    assert Counter(map(tuple, plan["order"])) == Counter(expected)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[0] != b[0] and a[1:] == b[1:]
+    for c in plan["corpus"].values():
+        tests = [r["test"] for r in c["functions"]]
+        assert c["failed_tests"] == [[], *([t] for t in tests), tests]
+        assert c["snapshots"]["clean"]["tree"] != c["snapshots"]["fault"]["tree"]
+    check_receipts(BLIND, plan, "2026-12-27T12:06:31+05:00", 28, 56, 20, expected_unknown={53: {"28"}})
+
+
+def test_single_snapshot_funnel():
+    plan = json.loads((BLIND / "plan.json").read_bytes())
+    votes = rows("votes", BLIND)
+    packets = rows("packets", BLIND)
+    counts = {}
+    for arm in FRESH[:2]:
+        runs = [v for v in votes if v["arm"] == arm]
+        ranks, offered = {}, set()
+        for p in packets:
+            assert p["preservation_sha"] is None
+            if p["arm"] != arm or p["mode"] != "fault":
+                continue
+            functions = plan["corpus"][p["name"]]["functions"]
+            for f in functions:
+                key = f["component"]
+                file = key.split("::")[0]
+                if file in p["selected"]:
+                    ranks[key] = p["selected"].index(file) + 1
+                if any(c == key and s == "defect" and f["span"][0] <= line <= f["span"][1]
+                       for c, line, s in p["ballot"].values()):
+                    offered.add(key)
+        assert offered <= ranks.keys()
+        by_seed = []
+        for seed in (791759, 791801):
+            group = [v for v in runs if v["seed"] == seed]
+            found = {c for v in group for c in v["confirmed"]}
+            assert found <= offered
+            errors = [len(set(v["claimed"]) - set(v["confirmed"])) for v in group]
+            by_seed.append((len(found), sum(errors)))
+        coverage = [sum(rank <= limit for rank in ranks.values()) for limit in (1, 2, 4, 8)]
+        counts[arm] = (coverage, len(offered), by_seed, sum(v["tokens"] for v in runs))
+    assert counts == {
+        "before": ([4, 4, 7, 9], 6, [(6, 4), (6, 5)], 61637),
+        "after": ([5, 7, 8, 10], 7, [(7, 5), (7, 5)], 61624),
+    }
+    for seed in (791759, 791801):
+        pair = {}
+        for arm in FRESH[:2]:
+            group = [v for v in votes if v["seed"] == seed and v["arm"] == arm]
+            pair[arm] = {component for v in group for component in v["confirmed"]}
+            assert sum(len(v["claimed"]) for v in group if v["mode"] == "clean") == 2
+            assert sum(v["controls_ok"] for v in group) == (7 if arm == "before" else 9)
+        assert pair["after"] == pair["before"] | {"faker/decode/__init__.py::unidecode"}
+    checks = json.loads((BLIND / "countercheck.json").read_bytes())
+    wrapper, = [c for c in checks if c["name"] == "markupsafe"]
+    assert wrapper["component"] == "src/markupsafe/__init__.py::escape_silent"
+    assert wrapper["base"] == "pass" and wrapper["joint"] == "fail"
+    assert wrapper["singles"] == {"src/markupsafe/__init__.py::escape": "fail"}
