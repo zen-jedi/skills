@@ -698,3 +698,24 @@ def test_v6_direct_failure_beats_test_name_and_adjacent_assignment(monkeypatch, 
     assert [(r["name"], r["test_line"]) for r in result["findings"] if r["status"] == "defect"] == [
         ("decode", 4)
     ]
+
+
+def test_dense_direct_checks_preserve_exception_and_literal_evidence(monkeypatch, tmp_path):
+    repo = init_git_repo(tmp_path / "dense", files={
+        "codes.py": (
+            "def get_code(name):\n    if name.isupper(): raise ValueError\n    return name\n"
+            "def amount(n): return n\n"
+        ),
+        "tests/test_codes.py": (
+            "from codes import get_code, amount\n"
+            "def test_pair():\n    assert get_code('a') is not None\n    assert get_code('B') is not None\n"
+            "def test_prices():\n    assert amount(2) == 3\n"
+            "def test_control():\n    assert amount(4) == 4\n"
+            "def test_setup():\n    assert False\n"
+            "def helper():\n" + "    assert True\n" * 110
+        ),
+    })
+    report = _run(monkeypatch, tmp_path, repo, ballot_version=6)
+    assert {(row["name"], row["observed"]) for row in report["findings"] if row.get("test")} == {
+        ("get_code", "raised ValueError"), ("amount", "returned 2"), ("amount", "assertion passed"),
+    }

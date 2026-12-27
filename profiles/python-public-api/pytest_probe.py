@@ -254,6 +254,8 @@ def _test_rows(path, target, boundary=False, witness=False):
         if rows:
             print(json.dumps({"examples": rows}), file=stream, flush=True)
 
+    test_limit = 100
+
     def direct_checks():
         tree = ast.parse(target.read_text())
         aliases = {
@@ -267,9 +269,13 @@ def _test_rows(path, target, boundary=False, witness=False):
                 checks[call.lineno] = name, _return_literal(expected)
                 if not isinstance(operator, ast.Eq):
                     identities[call.lineno] = isinstance(operator, ast.IsNot)
-        return checks, aliases, identities
+        # Pytest rewrites every assertion in the file before item selection.
+        # Dense suites with direct oracles already supply the source, line,
+        # return and traceback independently of the formatted assertion diff.
+        dense = bool(checks) and sum(isinstance(n, ast.Assert) for n in ast.walk(tree)) > test_limit
+        return checks, aliases, identities, dense
 
-    checks, aliases, identities = direct_checks() if witness and boundary else ({}, {}, {})
+    checks, aliases, identities, dense = direct_checks() if witness and boundary else ({}, {}, {}, False)
 
     collection_failed = False
 
@@ -308,7 +314,7 @@ def _test_rows(path, target, boundary=False, witness=False):
                 for i in range(max(map(len, groups.values()), default=0))
                 for group in groups.values()
                 if i < len(group)
-            ] + extra)[:100]
+            ] + extra)[:test_limit]
 
         @pytest.hookimpl(hookwrapper=True)
         def pytest_runtest_call(self, item):
@@ -596,7 +602,7 @@ def _test_rows(path, target, boundary=False, witness=False):
                 "--rootdir",
                 str(ROOT),
                 "--tb=short",
-                "--assert=rewrite",
+                "--assert=plain" if dense else "--assert=rewrite",
                 "-p",
                 "no:cacheprovider",
                 str(target),

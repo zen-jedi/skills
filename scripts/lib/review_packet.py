@@ -415,6 +415,9 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
             **({"contract_probe": True} if r.get("contract_probe") else {}),
             **({"test": r["test"], "test_line": r["test_line"]} if "test" in r else {}),
         }
+        if extended and r.get("factory_example") and r["status"] == "defect":
+            option["comparison"] = f"Doctest {r['expression']} failed twice. {r['factory_example']}"
+            option["factory_example"] = True
         if extended and r.get("string_example") is True and r["status"] == "defect":
             comparison = _string_comparison(r)
             if comparison:
@@ -678,6 +681,11 @@ def contract_prompt(packet):
                 "For assertion transcripts, 'assertion passed' means the expected assertion held. "
                 if comparisons else "For pytest, expected is the assertion itself. 'assertion passed' means it held. "
             )
+            if any(o.get("factory_example") for o in packet["options"]):
+                pytest_help += (
+                    "For a factory doctest, the expression is an equality required to be True. "
+                    "Compare the actual strings and judge the effect of changing one returned field. "
+                )
             if any(o.get("string_example") for o in packet["options"]):
                 pytest_help += (
                     "For an exact string doctest, judge whether the displayed return matches the required "
