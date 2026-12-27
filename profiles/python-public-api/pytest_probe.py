@@ -22,7 +22,8 @@ def _test_rows(path, target, boundary=False, witness=False):
 
     source_lines = target.read_text().splitlines()
     definitions = {n.name: n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef)}
-    sampler = runpy.run_path("/boundaries.py")["Sampler"](path) if boundary else None
+    helpers = runpy.run_path("/boundaries.py") if boundary else {}
+    sampler = helpers["Sampler"](path) if boundary else None
     stream = sys.__stdout__
 
     def consumes_api(statement, name):
@@ -228,33 +229,19 @@ def _test_rows(path, target, boundary=False, witness=False):
             print(json.dumps({"examples": rows}), file=stream, flush=True)
 
     def direct_checks():
-        """Index literal assertions even when a test covers multiple unrelated functions."""
+        tree = ast.parse(target.read_text())
+        aliases = {
+            alias.asname: alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+            for alias in node.names if alias.asname and alias.name in definitions
+        }
         checks = {}
-        for node in ast.walk(ast.parse(target.read_text())):
-            if not isinstance(node, ast.stmt) or node.lineno != node.end_lineno:
-                continue
-            if (isinstance(node, ast.Assert) and isinstance(node.test, ast.Compare)
-                    and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.Eq)):
-                sides = (node.test.left, node.test.comparators[0])
-            elif (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
-                  and isinstance(node.value.func, ast.Attribute) and node.value.func.attr == "assertEqual"
-                  and isinstance(node.value.func.value, ast.Name) and node.value.func.value.id == "self"
-                  and len(node.value.args) == 2 and not node.value.keywords):
-                sides = node.value.args
-            else:
-                continue
-            statement = source_lines[node.lineno - 1].strip()
-            if len(statement) >= 200 or ";" in statement or not statement.startswith(("assert ", "self.assertEqual(")):
-                continue
-            for call, expected in (sides, sides[::-1]):
-                if not isinstance(call, ast.Call) or not isinstance(expected, ast.Constant):
-                    continue
-                name = getattr(call.func, "attr", getattr(call.func, "id", None))
-                if name in definitions and sum(isinstance(v, ast.Call) for v in ast.walk(call)) == 1:
-                    checks[node.lineno] = name, _return_literal(expected.value)
-        return checks
+        for call, expected in helpers["direct_assertions"](tree, source_lines):
+            name = call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id
+            if name in definitions or name in aliases:
+                checks[call.lineno] = name, _return_literal(expected)
+        return checks, aliases
 
-    checks = direct_checks() if witness else {}
+    checks, aliases = direct_checks() if witness and boundary else ({}, {})
 
     class Plugin:
         def pytest_collection_modifyitems(self, items):
@@ -300,14 +287,22 @@ def _test_rows(path, target, boundary=False, witness=False):
             self.params = frozenset(getattr(callspec, "params", ()) or ())
 
             def trace(frame, event, arg):
-                if name is None and event == "call" and frame.f_code.co_filename == str(path):
+                if (checks and event == "call" and frame.f_code.co_filename == str(path)
+                        and frame.f_code.co_name != name):
                     caller = frame.f_back
                     if caller and caller.f_code.co_filename == str(target):
                         line = caller.f_lineno
                         symbol, _ = checks.get(line, (None, None))
-                        if (symbol == frame.f_code.co_name and frame.f_code.co_qualname == symbol
-                                and frame.f_code.co_firstlineno == definitions[symbol].lineno):
-                            self.direct[line] = symbol if line not in self.direct else None
+                        actual = frame.f_code.co_name
+                        if (actual in definitions and actual in (symbol, aliases.get(symbol))
+                                and frame.f_code.co_qualname == actual
+                                and frame.f_code.co_firstlineno == definitions[actual].lineno):
+                            self.direct[line] = actual if line not in self.direct else None
+                            if self.direct[line]:
+                                args = _witness_args(frame, symbol, source_lines[line - 1].strip(), self.params)
+                                if args:
+                                    call, expected = args
+                                    self.witnesses[line] = actual + call[len(symbol):], expected
                             pending_returns[id(frame)] = line
                     return
                 if event == "return" and pending_returns:
@@ -358,10 +353,26 @@ def _test_rows(path, target, boundary=False, witness=False):
         @pytest.hookimpl(hookwrapper=True)
         def pytest_runtest_makereport(self, item, call):
             outcome = yield
-            if call.when != "call" or self.owners.get(item.nodeid) is not None or not call.excinfo:
+            if call.when != "call" or not self.direct:
                 return
             report = outcome.get_result()
-            if not report.failed or hasattr(report, "wasxfail"):
+            if hasattr(report, "wasxfail"):
+                return
+            if report.passed:
+                for line, name in self.direct.items():
+                    # Require an exact, non-opaque return. A Python profile callback
+                    # also receives None when unwinding an exception.
+                    expected = checks[line][1]
+                    if not name or expected in (None, "None") or self.returns.get(line) != expected:
+                        continue
+                    statement = source_lines[line - 1].strip()
+                    row = dict(name=name, line=definitions[name].lineno, test=item.nodeid, test_line=line,
+                               expression=statement, expected=statement, observed="assertion passed",
+                               status="guarded", source="test", edges=[])
+                    self.attach_witness(row, line)
+                    print(json.dumps({"examples": [row]}), file=stream, flush=True)
+                return
+            if not report.failed or not call.excinfo:
                 return
             frames = call.excinfo.traceback
             for index, entry in enumerate(frames):
@@ -388,6 +399,8 @@ def _test_rows(path, target, boundary=False, witness=False):
                 row = dict(name=name, line=definitions[name].lineno, test=item.nodeid, test_line=line,
                            expression=statement, expected=statement, observed=observed,
                            status="defect", source="test", edges=[])
+                if not inside:
+                    self.attach_witness(row, line)
                 print(json.dumps({"examples": [row]}), file=stream, flush=True)
                 break
 
@@ -432,6 +445,8 @@ def _test_rows(path, target, boundary=False, witness=False):
             if not crash or Path(crash.path).resolve() != target:
                 return
             assertion = source_lines[crash.lineno - 1].strip()
+            if self.direct.get(crash.lineno):
+                return  # The exact failing call takes precedence over a neighbouring assignment.
             if not assertion.startswith(("assert ", "self.assertEqual(")):
                 return
             name = self.owners[report.nodeid]

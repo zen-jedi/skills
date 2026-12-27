@@ -10,6 +10,38 @@ from collections.abc import Iterator
 from types import ModuleType
 
 
+def direct_assertions(tree, lines):
+    """Share the v6 test grammar between static ranking and isolated replay."""
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Assert, ast.Expr)) or node.lineno != node.end_lineno:
+            continue
+        statement = lines[node.lineno - 1].strip()
+        if len(statement) >= 200 or ";" in statement or not statement.startswith(("assert ", "self.assertEqual(")):
+            continue
+        if (isinstance(node, ast.Assert) and isinstance(node.test, ast.Compare)
+                and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.Eq)):
+            if node.msg and any(isinstance(v, ast.Call) for v in ast.walk(node.msg)):
+                continue
+            sides = node.test.left, node.test.comparators[0]
+        elif (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+              and isinstance(node.value.func, ast.Attribute) and node.value.func.attr == "assertEqual"
+              and isinstance(node.value.func.value, ast.Name) and node.value.func.value.id == "self"
+              and len(node.value.args) == 2 and not node.value.keywords):
+            sides = node.value.args
+        else:
+            continue
+        for call, expected in (sides, sides[::-1]):
+            if not isinstance(call, ast.Call) or not isinstance(call.func, (ast.Name, ast.Attribute)):
+                continue
+            if any(isinstance(v, ast.Call) and v is not call for v in ast.walk(call)):
+                continue
+            if isinstance(expected, ast.Constant) or (
+                isinstance(expected, ast.UnaryOp) and isinstance(expected.op, (ast.UAdd, ast.USub))
+                and isinstance(expected.operand, ast.Constant) and type(expected.operand.value) in (int, float)
+            ):
+                yield call, ast.literal_eval(expected)
+
+
 def scalar(value):
     return value is None or type(value) in (str, int, bool, float) and len(repr(value)) <= 64
 

@@ -8,6 +8,7 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import PurePosixPath
 
+from .boundary_probe import direct_assertions
 from .git_ops import EXIT_CLI_ERROR, EXIT_INTERNAL, LcbError, is_test_path, run_git
 from .polyglot_graph import POLYGLOT_SUFFIXES, PolyglotIndex
 from .review_imports import generated_js_imports, test_setup
@@ -325,6 +326,8 @@ def _example_inventory(module, source, area):
     area["example_owners"] = []
     area["assertion_lines"] = []
     test_module = "test" in area["roles"]
+    if test_module:
+        area["direct_assertions"] = [call.lineno for call, _ in direct_assertions(module, lines)]
     for node in ast.walk(module):
         if test_module and isinstance(node, ast.Assert):
             area["assertion_lines"].append(node.lineno)
