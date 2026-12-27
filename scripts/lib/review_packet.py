@@ -289,9 +289,9 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
             else (r["expression"], r["expected"], r["observed"], r.get("witness") if extended else None)
         )
         # A module doctest also reports the bare module name. Only the v6
-        # pytest observer can bind that bare name to a traced direct call.
+        # pytest and preservation workers can bind it to a direct call.
         if name == module and not (
-            extended and r.get("source") == "test" and r.get("test") and r.get("witness")
+            extended and (r.get("preservation_sha") or (r.get("source") == "test" and r.get("test") and r.get("witness")))
         ):
             continue
         if key in seen or not qualname:
@@ -321,6 +321,9 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
         }
         if extended and r.get("witness") and r.get("expected_literal") and r.get("return_literal"):
             option["comparison"] = f"{r['witness']} -> {r['return_literal']} (expected {r['expected_literal']})"
+        if extended and r.get("preservation_sha"):
+            option["comparison"] = f"{r['expression']} -> {r['observed']} (expected {r['expected']})"
+            option["behavior"] += " | preservation reference " + r["preservation_sha"]
         options.append(option)
         if extended:
             ballot_sources[id(option)] = observations[id(r)]
@@ -522,6 +525,12 @@ def contract_prompt(packet):
         }
         if packet.get("vote_format") == "independent-v1":
             lines[0] = "Judge each repeated observation separately. Return one JSON object, no tools or prose."
+            if packet.get("preserve_behavior_from"):
+                lines.append(
+                    "Under the requested preservation contract, reference calls must keep their result. "
+                    "A normal return changing to an exception also violates this contract. "
+                    "This checks compatibility only, not intent or root cause."
+                )
             pytest_help = (
                 "For pytest, compare exact returned and expected literals when shown. "
                 "For assertion transcripts, 'assertion passed' means the expected assertion held. "
@@ -1051,6 +1060,8 @@ def ballot_version(args):
 def blind_envelope(root, args):
     report = discovery.discover(args)
     packet = blind(root, report, ballot_version(args))
+    if getattr(args, "preserve_behavior_from", None):
+        packet["preserve_behavior_from"] = args.preserve_behavior_from
     # Replay timings and rejected observations are execution diagnostics. Bind
     # the ballot to included claims and the explicitly uncovered source scope.
     diagnostics = packet["coverage"]
@@ -1066,6 +1077,8 @@ def blind_envelope(root, args):
 def sealed_envelope(root, args):
     sha, _, _ = _snapshot(root, args.ref)
     spec = {"sha": sha, "budget": args.budget, "timeout": args.timeout, "ballot_version": ballot_version(args)}
+    if getattr(args, "preserve_behavior_from", None):
+        spec["preserve_behavior_from"] = args.preserve_behavior_from
     path = args.seal
     if not path.exists():
         args.ref = sha
@@ -1099,6 +1112,12 @@ def sealed_envelope(root, args):
 def packet_command(args):
     root = repo_root(args.repo)
     try:
+        if getattr(args, "preserve_behavior_from", None) is not None:
+            if args.cases or ballot_version(args) != 6:
+                raise ValueError("Behavior preservation requires blind ballot version 6")
+            args.preserve_behavior_from, args.reference_entries, _ = _snapshot(
+                root, args.preserve_behavior_from, sizes=False
+            )
         if args.cases:
             if args.seal:
                 raise ValueError("Sealing is supported only for blind packets")
@@ -1144,6 +1163,8 @@ def register(actions):
     cmd = actions.add_parser("packet", help="Prepare a single-turn functional review at a commit")
     cmd.add_argument("--ref", required=True)
     cmd.add_argument("--seal", type=Path, help="Publish or reuse an immutable blind packet for this SHA and budget")
+    cmd.add_argument("--preserve-behavior-from", metavar="REF",
+                     help="v6 only: require selected changed functions to preserve results at a trusted Git revision")
     cmd.add_argument("--expect-id", help="Fail if the generated or sealed packet differs from this packet ID")
     cmd.add_argument("--cases", type=Path, help="Public named case briefs; omit for blind discovery")
     cmd.add_argument("--budget", type=int, default=16)

@@ -10,6 +10,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from . import review_preservation
 from .findings import _copy_snapshot, _isolated, _namespace_works
 from .git_ops import EXIT_CLI_ERROR, LcbError, is_test_path, json_emit, repo_root
 from .review_map import _analyse, snapshot_map
@@ -123,7 +124,7 @@ def _probe(source, path, timeout, local, test=None, boundary=False, witness=Fals
             isinstance(row.get(k), str) for k in ("status", "name", "expression", "expected", "observed")
         ):
             return {"error": "invalid_probe_output"}
-        if "witness" in row and not isinstance(row["witness"], str):
+        if "preservation_sha" in row or ("witness" in row and not isinstance(row["witness"], str)):
             return {"error": "invalid_probe_output"}
         edges = row.get("edges")
         if (
@@ -399,6 +400,18 @@ def discover(args):
         else:
             gaps.append({"path": path, "reason": "budget_exhausted"})
 
+    # An explicit preservation request can use spare slots for changed modules
+    # without a local test. Never displace a normal blind selection.
+    reference = getattr(args, "preserve_behavior_from", None) if extended_pairing else None
+    if reference and len(planned) < args.budget:
+        for area in areas:
+            path = area["path"]
+            entry = args.reference_entries.get(path)
+            if (entry and path not in planned and path.endswith(".py") and not is_test_path(path)
+                    and not area["reason"] and entry[1] != area["blob"]):
+                planned.append(path)
+                if len(planned) >= args.budget:
+                    break
     leads = (
         [
             {"path": area["path"], **lead}
@@ -444,6 +457,14 @@ def discover(args):
                     )
             if extended_pairing and not problem:
                 links = _interventions(source, findings, args.timeout, gaps)
+                if reference:
+                    with tempfile.TemporaryDirectory(prefix="lcb-reference-") as other:
+                        base = Path(other)
+                        error = _copy_snapshot(root, reference, base)
+                        if error:
+                            raise ValueError(f"Cannot materialize behavior reference ({error})")
+                        for path in planned:
+                            review_preservation.compare(base, source, path, reference, findings, gaps, args.timeout)
     return {
         **({"interventions": links} if links else {}),
         "schema_version": "1.0",

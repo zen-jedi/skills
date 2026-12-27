@@ -227,12 +227,42 @@ def _test_rows(path, target, boundary=False, witness=False):
         if rows:
             print(json.dumps({"examples": rows}), file=stream, flush=True)
 
+    def direct_checks():
+        """Index literal assertions even when a test covers multiple unrelated functions."""
+        checks = {}
+        for node in ast.walk(ast.parse(target.read_text())):
+            if not isinstance(node, ast.stmt) or node.lineno != node.end_lineno:
+                continue
+            if (isinstance(node, ast.Assert) and isinstance(node.test, ast.Compare)
+                    and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.Eq)):
+                sides = (node.test.left, node.test.comparators[0])
+            elif (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                  and isinstance(node.value.func, ast.Attribute) and node.value.func.attr == "assertEqual"
+                  and isinstance(node.value.func.value, ast.Name) and node.value.func.value.id == "self"
+                  and len(node.value.args) == 2 and not node.value.keywords):
+                sides = node.value.args
+            else:
+                continue
+            statement = source_lines[node.lineno - 1].strip()
+            if len(statement) >= 200 or ";" in statement or not statement.startswith(("assert ", "self.assertEqual(")):
+                continue
+            for call, expected in (sides, sides[::-1]):
+                if not isinstance(call, ast.Call) or not isinstance(expected, ast.Constant):
+                    continue
+                name = getattr(call.func, "attr", getattr(call.func, "id", None))
+                if name in definitions and sum(isinstance(v, ast.Call) for v in ast.walk(call)) == 1:
+                    checks[node.lineno] = name, _return_literal(expected.value)
+        return checks
+
+    checks = direct_checks() if witness else {}
+
     class Plugin:
         def pytest_collection_modifyitems(self, items):
             # An executable contract must identify the reviewed API. Unrelated tests
             # and fixture failures cannot establish a public behavior mismatch.
             self.owners = {}
             groups = {}
+            extra = []
             for item in items:
                 name = (getattr(item, "originalname", None) or item.name).removeprefix("test_")
                 options = [k for k in definitions if name == k or name.startswith(k + "_")]
@@ -243,17 +273,26 @@ def _test_rows(path, target, boundary=False, witness=False):
                     owner = max(options, key=len)
                     self.owners[item.nodeid] = owner
                     groups.setdefault(owner, []).append(item)
-            items[:] = [
+                elif checks:
+                    code = getattr(getattr(item, "obj", None), "__code__", None)
+                    if code and code.co_filename == str(target) and any(
+                        line in checks for _, _, line in code.co_lines()
+                    ):
+                        self.owners[item.nodeid] = None
+                        extra.append(item)
+            # Existing owners keep their slots, including on the released profile.
+            items[:] = ([
                 group[i]
                 for i in range(max(map(len, groups.values()), default=0))
                 for group in groups.values()
                 if i < len(group)
-            ][:100]
+            ] + extra)[:100]
 
         @pytest.hookimpl(hookwrapper=True)
         def pytest_runtest_call(self, item):
             name = self.owners[item.nodeid]
             self.call_lines = set()
+            self.direct = {}
             self.witnesses = {}
             self.returns = {}
             pending_returns = {}
@@ -261,6 +300,16 @@ def _test_rows(path, target, boundary=False, witness=False):
             self.params = frozenset(getattr(callspec, "params", ()) or ())
 
             def trace(frame, event, arg):
+                if name is None and event == "call" and frame.f_code.co_filename == str(path):
+                    caller = frame.f_back
+                    if caller and caller.f_code.co_filename == str(target):
+                        line = caller.f_lineno
+                        symbol, _ = checks.get(line, (None, None))
+                        if (symbol == frame.f_code.co_name and frame.f_code.co_qualname == symbol
+                                and frame.f_code.co_firstlineno == definitions[symbol].lineno):
+                            self.direct[line] = symbol if line not in self.direct else None
+                            pending_returns[id(frame)] = line
+                    return
                 if event == "return" and pending_returns:
                     line = pending_returns.pop(id(frame), None)
                     if line is not None:
@@ -306,7 +355,45 @@ def _test_rows(path, target, boundary=False, witness=False):
                 if expected is not None:
                     row["expected_literal"] = expected
 
+        @pytest.hookimpl(hookwrapper=True)
+        def pytest_runtest_makereport(self, item, call):
+            outcome = yield
+            if call.when != "call" or self.owners.get(item.nodeid) is not None or not call.excinfo:
+                return
+            report = outcome.get_result()
+            if not report.failed or hasattr(report, "wasxfail"):
+                return
+            frames = call.excinfo.traceback
+            for index, entry in enumerate(frames):
+                line = entry.lineno + 1
+                name = self.direct.get(line)
+                if not name or str(entry.path) != str(target):
+                    continue
+                # An exception from the direct call violates the literal expectation.
+                # A later failure in setup, another wrapper or another assertion does not.
+                inside = index + 1 < len(frames) and str(frames[index + 1].path) == str(path)
+                if inside:
+                    if frames[index + 1].name != name:
+                        continue
+                    observed = "raised " + call.excinfo.typename
+                elif call.excinfo.type is AssertionError:
+                    returned = self.returns.get(line)
+                    expected = checks[line][1]
+                    if returned is None or expected is None or returned == expected:
+                        continue
+                    observed = "returned " + returned
+                else:
+                    continue
+                statement = source_lines[line - 1].strip()
+                row = dict(name=name, line=definitions[name].lineno, test=item.nodeid, test_line=line,
+                           expression=statement, expected=statement, observed=observed,
+                           status="defect", source="test", edges=[])
+                print(json.dumps({"examples": [row]}), file=stream, flush=True)
+                break
+
         def pytest_runtest_logreport(self, report):
+            if self.owners.get(report.nodeid) is None:
+                return
             if sampler and report.when == "call" and (report.failed or self.owners[report.nodeid] in sampler.focus):
                 name = self.owners[report.nodeid]
                 if witness:
@@ -399,6 +486,19 @@ def _test_rows(path, target, boundary=False, witness=False):
     sys.path.insert(0, str(ROOT))
     if witness and ROOT / "src" in path.parents:
         sys.path.insert(1, str(ROOT / "src"))
+    if witness:
+        # Pytest can eagerly import a distribution dependency with the same
+        # package name as the subject. Only evict that third-party tree, in
+        # this one-shot worker, after loading the trusted test runner.
+        base = ROOT / "src" if ROOT / "src" in path.parents else ROOT
+        package = path.relative_to(base).parts[0]
+        loaded = getattr(sys.modules.get(package), "__file__", None)
+        if (loaded and (base / package / "__init__.py").is_file()
+                and package not in sys.stdlib_module_names and package not in {"pytest", "_pytest", "pluggy"}
+                and {"dist-packages", "site-packages"}.intersection(Path(loaded).parts)):
+            for key in list(sys.modules):
+                if key == package or key.startswith(package + "."):
+                    del sys.modules[key]
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         code = pytest.main(
             [
