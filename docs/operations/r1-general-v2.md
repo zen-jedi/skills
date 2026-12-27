@@ -62,3 +62,5 @@ At send time k3s peaked at 39% CPU and 11% memory. Host load averaged at most 36
 Run `python -B -m pytest -q -p no:cacheprovider tests/scenarios/test_r1_general.py` to [recompute both studies](../../tests/scenarios/test_r1_general.py) offline from their public receipts. The private archive includes raw packets, replies, replay checks and witness outputs. Its SHA-256 is `27db9a2283208ec0e55b6629e507be394770dfacca5ce13d0cc7e80f8f099cc7`. After extraction, run `python3 -I -B verify.py` or pass a trusted checkout of the pinned engine to re-expand the votes.
 
 Prioritize tracing the ten in-file losses through discovery, execution and ballot selection. Track file selection and Arrow abstentions separately. This panel is now regression material. Differences from the [first study](r1-general.md) cannot establish a change in quality because the subjects and client version changed.
+
+The [in-file replay study](r1-infile.md) separates the ten missing options from their recovery under an explicit preservation contract.

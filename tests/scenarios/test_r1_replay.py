@@ -353,18 +353,20 @@ def _unit_votes(packet, vote):
     return [ballot[key] for key in selected]
 
 
-def _unit_accounting(root, published, slots, denominator):
+def _panel_accounting(root, published, slots, denominator, *, packets_expected=None, history_total=6):
     plan = json.loads((root / "plan.json").read_bytes())
     packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", root)}
     votes = rows("votes", root)
-    assert len(packets) == slots // 2 and len({v["response_id"] for v in votes}) == len(votes) == slots
+    assert len(packets) == (slots // 2 if packets_expected is None else packets_expected)
+    assert len({v["response_id"] for v in votes}) == len(votes) == slots
     previous = datetime.fromisoformat(published)
     for i, (order, v) in enumerate(zip(plan["order"], votes, strict=True), 1):
         assert v["slot"] == i and [v[k] for k in ("arm", "name", "mode", "seed")] == order
         arm, name, mode, _ = order
         p = packets[arm, name, mode]
         c = plan["history" if arm.startswith("history_") else "corpus"][name]
-        assert p["sha"] == c["snapshots"][mode]["sha"] and p["preservation_sha"] is None
+        assert p["sha"] == c["snapshots"][mode]["sha"]
+        assert p["preservation_sha"] == (c["snapshots"]["clean"]["sha"] if arm.endswith("_reference") else None)
         assert p["packet"] == v["packet_sha256"] and len(p["selected"]) <= 8
         assert v["issue"] is None and v["extras"] == v["tools"] == v["waiting"] == v["preemptions"] == 0
         assert v["cpu"] < 75 and v["memory"] < 80 and v["available_mib"] > 8192 and v["kv"] < 0.1 and v["running"] <= 1
@@ -377,7 +379,7 @@ def _unit_accounting(root, published, slots, denominator):
         defects = [(n, line) for n, line, state in selected if state == "defect"]
         truth = targets if mode == "fault" else {}
         hits = {n for n, line in defects if n in truth and truth[n][0] <= line <= truth[n][1]}
-        guards = {n for n, _, state in selected if state == "guarded" and n in targets and mode == "clean"}
+        guards = {n for n, _, state in selected if state == "guarded" and n in targets and mode in ("clean", "control")}
         assert sorted({n for n, _ in defects}) == v["claimed"] and sorted(hits) == v["confirmed"]
         assert sorted(truth.keys() - hits) == v["missed"] and sorted(guards) == v["guarded"]
         assert (len(hits), len(truth), len(guards)) == (v["hits"], v["seeded"], v["controls_ok"])
@@ -387,7 +389,7 @@ def _unit_accounting(root, published, slots, denominator):
         turns = [v for v in votes if v["arm"] == arm]
         assert gate["attempts"] == len(turns) == gate["expected_attempts"]
         total = sum(v["seeded"] for v in turns)
-        assert gate["denominator"] == total == (6 if arm.startswith("history_") else denominator)
+        assert gate["denominator"] == total == (history_total if arm.startswith("history_") else denominator)
         hits = sum(v["hits"] for v in turns)
         claims = sum(len(v["claimed"]) for v in turns)
         assert gate["scores"]["recall"] == hits / total
@@ -427,7 +429,7 @@ def test_unittest_and_text_panel_registration():
         UNIT, "ece7629e688a4cae12b1ef32b9d146b67302c28266ead6dbf613430899e907b8",
         "bench/r1-unittest.json", (982037, 982061), 56,
     )
-    _unit_accounting(UNIT, "2026-12-27T13:39:13+05:00", 72, 24)
+    _panel_accounting(UNIT, "2026-12-27T13:39:13+05:00", 72, 24)
 
 
 def test_executable_unittest_followup():
@@ -435,7 +437,7 @@ def test_executable_unittest_followup():
         FINAL_UNIT, "31c88b9ccb995ffc13f0c413f2e55b8735455f74bb6774edb086fe2e40664ba9",
         "bench/r1-unittest-contract.json", (300017, 300043), 32,
     )
-    _unit_accounting(FINAL_UNIT, "2026-12-27T14:02:17+05:00", 48, 16)
+    _panel_accounting(FINAL_UNIT, "2026-12-27T14:02:17+05:00", 48, 16)
     plan = json.loads((FINAL_UNIT / "plan.json").read_bytes())
     earlier = json.loads((UNIT / "plan.json").read_bytes())
     assert plan["prior_registration"] == digest((UNIT / "registration.json").read_bytes())
@@ -461,3 +463,120 @@ def test_executable_unittest_followup():
             (symptom,) = v["symptoms"]
             assert symptom["component"].endswith("::escape_silent")
             assert symptom["cause"].endswith("::escape") and [symptom["cause"]] == v["confirmed"]
+
+
+INFILE = DATA.parent / "r1_infile_20261227"
+
+
+def test_infile_registration_and_controls():
+    reg = (INFILE / "registration.json").read_bytes()
+    assert digest(reg) == "5f433c15e1043b90ad395bb223aaa43602a3f4c72c57ff3fd52a23567520f8b3"
+    plan = json.loads((INFILE / "plan.json").read_bytes())
+    assert digest((INFILE / "plan.json").read_bytes()) == json.loads(reg)["plan_sha256"]
+    check_bindings(INFILE, plan, json.loads(reg), "bench/r1-infile.json")
+    assert plan["client"]["tools"] == 0 and not plan["client"]["ponytail"]
+    assert plan["engines"]["before"] == "edc505faeb14bf3f7e215e11bbd46807855c9c26"
+    assert plan["engines"]["after"] == "e0ebbb75803a1b5fac94fbfcef2d8b04490d469d"
+    for path, expected in plan["previous"].items():
+        assert path.startswith("tests/scenarios/results/")
+        assert digest((DATA.parent / path.removeprefix("tests/scenarios/results/")).read_bytes()) == expected
+    old = DATA.parent / "r1_general_v2_20261227"
+    prior = json.loads((old / "plan.json").read_bytes())
+    assert plan["prior_plan"] == digest((old / "plan.json").read_bytes())
+    assert plan["history"] == prior["corpus"]
+    assert len(plan["corpus"]) == 4 and plan["corpus"].keys().isdisjoint(plan["history"])
+    assert all(plan["corpus"].keys().isdisjoint(p["names"]) for p in prior["previous"].values())
+    for case in plan["corpus"].values():
+        a, b = case["functions"]
+        clean, first, second, both, neutral = case["oracle"]
+        assert clean == neutral == [v for f in (a, b) for v in (f["expected"], f["control"])]
+        assert first == [a["observed"], *clean[1:]] != clean
+        assert second == [*clean[:2], b["observed"], clean[3]] != clean
+        assert both == first[:2] + second[2:]
+        assert len({snap["tree"] for snap in case["snapshots"].values()}) == 3
+    for packet in rows("packets", old):
+        if packet["arm"] == "blind" and packet["mode"] == "fault":
+            name = packet["name"]
+            in_file = {r["component"] for r in plan["history"][name]["functions"]
+                       if r["component"].split("::")[0] in packet["selected"]}
+            assert sorted(in_file - set(packet["options"] + packet["relations"])) == plan["targets"][name]
+    assert sum(map(len, plan["targets"].values())) == 10
+
+
+def test_infile_paired_votes():
+    plan = json.loads((INFILE / "plan.json").read_bytes())
+    routes = ("before", "after", "before_reference", "after_reference")
+    fresh = product(routes, plan["corpus"], ("clean", "control", "fault"), (631099, 631103))
+    history = product(["history_" + k for k in routes], plan["history"], ("clean", "fault"), (581029,))
+    assert Counter(map(tuple, plan["order"][:96])) == Counter(fresh)
+    assert Counter(map(tuple, plan["order"][96:])) == Counter(history)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[0] != b[0] and a[1:] == b[1:]
+        assert a[0].replace("before", "after") == b[0].replace("before", "after")
+    for route, sha in plan["engines"].items():
+        assert sha == plan["engines"]["before" if "before" in route else "after"]
+    _panel_accounting(INFILE, "2026-12-27T17:30:50+05:00", 144, 16, packets_expected=96, history_total=24)
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", INFILE)}
+    for v in rows("votes", INFILE):
+        assert v["load1"] < 48 and not v["timed_out"]
+        assert len(v["gap_detail"]) == v["gaps"] and not v["unverified"]
+        assert all(r["provenance"] == "replayed" for r in v["expanded"])
+        packet = packets[v["arm"], v["name"], v["mode"]]
+        assert Counter(tuple(r) for r in _unit_votes(packet, v)) == Counter(
+            (r["component"], r["line"], r["status"]) for r in v["expanded"]
+        )
+    assert {g["route"] for g in rows("gates", INFILE)} == plan["engines"].keys()
+
+
+def test_infile_new_project_outcomes():
+    votes = rows("votes", INFILE)
+    expected = {
+        ("hpack", "encode_integer"), ("charset_normalizer", "identify_sig_or_bom"),
+        ("requests", "guess_json_utf"), ("requests", "to_native_string"),
+        ("itsdangerous", "int_to_bytes"), ("itsdangerous", "want_bytes"),
+    }
+    for seed, old_fp, new_fp in [(631099, 1, 2), (631103, 2, 1)]:
+        for arm, fp in [("before", 1), ("after", 1), ("before_reference", old_fp), ("after_reference", new_fp)]:
+            turns = [v for v in votes if v["arm"] == arm and v["seed"] == seed]
+            hits = {(v["name"], n.split("::")[-1]) for v in turns for n in v["confirmed"]}
+            assert hits == (expected if arm == "after_reference" else set())
+            false = [n for v in turns for n in set(v["claimed"]) - set(v["confirmed"])]
+            assert false == ["requests/utils.py::from_key_val_list"] * fp
+    # The second seed ties the model inputs on this neutral tree but changes
+    # the false vote. Pooled counts cannot establish per-seed non-regression.
+    pair = [v for v in votes if v["seed"] == 631103 and v["mode"] == "control" and v["name"] == "requests"
+            and v["arm"].endswith("_reference")]
+    assert len(pair) == 2 and pair[0]["request_sha256"] == pair[1]["request_sha256"]
+    assert pair[0]["claimed"] != pair[1]["claimed"]
+
+
+def test_infile_historical_recovery_and_individual_witnesses():
+    plan = json.loads((INFILE / "plan.json").read_bytes())
+    votes = rows("votes", INFILE)
+    targets = {(n, name) for n, names in plan["targets"].items() for name in names}
+    old = DATA.parent / "r1_general_v2_20261227"
+    prior = {(v["name"], c) for v in rows("votes", old) if v["arm"] == "blind" for c in v["confirmed"]}
+    assert len(prior) == 5 and not targets & prior
+    for arm, recovered, total in [
+        ("history_before", 0, 7), ("history_after", 1, 8),
+        ("history_before_reference", 4, 10), ("history_after_reference", 10, 17),
+    ]:
+        turns = [v for v in votes if v["arm"] == arm]
+        hits = {(v["name"], c) for v in turns for c in v["confirmed"]}
+        assert all(v["claimed"] == v["confirmed"] for v in turns)
+        assert prior <= hits and (len(hits & targets), len(hits)) == (recovered, total)
+    witnesses = json.loads((INFILE / "causes.json").read_bytes())
+    packets = {(p["arm"], p["name"]): p for p in rows("packets", INFILE) if p["mode"] == "fault"}
+    observed = set()
+    for row in witnesses:
+        name, component = row["name"], row["component"]
+        case = (plan["history"] | plan["corpus"])[name]
+        expected = ["passed"] + ["failed" if f["component"] == component else "passed" for f in case["functions"]]
+        assert expected.count("failed") == 1 and row["confirmed"] and row["results"] == expected
+        for route in row["arms"]:
+            assert any(all(r[k] == row[k] for k in ("component", "line", "test", "test_line", "comparison"))
+                       for r in packets[route, name]["defects"])
+        assert ("history_after_reference" if name in plan["history"] else "after_reference") in row["arms"]
+        observed.add((name, component))
+    fresh = {(v["name"], c) for v in votes if v["arm"] == "after_reference" for c in v["confirmed"]}
+    assert len(witnesses) == len(observed) == 16 and observed == targets | fresh
