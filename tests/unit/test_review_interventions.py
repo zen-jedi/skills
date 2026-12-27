@@ -374,7 +374,7 @@ def test_repeated_call_line_cannot_donate_an_earlier_return(tmp_path):
 
 def test_named_unittest_uses_the_failing_call_frame(tmp_path):
     repo = init_git_repo(tmp_path / "unit", files={
-        "names.py": "def tag(x): return x\ndef upper(x): return x.lower()\ndef echo(x): return x\n",
+        "names.py": "def tag(x, prefix=''): return prefix + x\ndef upper(x): return x.lower()\ndef echo(x): return x\n",
         "tests/test_names.py": (
             "import unittest\nfrom names import tag, upper, echo\n"
             "class Names(unittest.TestCase):\n"
@@ -392,6 +392,11 @@ def test_named_unittest_uses_the_failing_call_frame(tmp_path):
     if findings._namespace_works(tmp_path, 20):
         rows = [(r["test_line"], r["status"]) for r in packet["options"] if r.get("test")]
         assert sorted(rows) == [(5, "defect"), (7, "defect"), (9, "guarded")]
+        prompt = review_packet.prompt(packet)
+        assert "unittest tests/test_names.py::Names::test_tag line 5 failed twice" in prompt
+        assert "self.assertEqual(tag(''), '!'). Required '!', returned ''" in prompt
+        assert "self.assertEqual('OK', upper('Ok')). Required 'OK', returned 'ok'" in prompt
+        assert "executable contract for that input" in prompt
 
 
 def test_text_replay_requires_two_independent_repairs_and_transparent_forwarding(tmp_path):

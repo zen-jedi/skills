@@ -441,6 +441,10 @@ def _test_rows(path, target, boundary=False, witness=False):
                            status="defect", source="test", edges=[])
                 if not inside:
                     self.attach_witness(row, line)
+                    if statement.startswith("self.assertEqual("):
+                        # Keep both operands even when omitted default arguments
+                        # preclude a standalone replay witness.
+                        row.update(unittest_failure=True, expected_literal=expected, return_literal=returned)
                 print(json.dumps({"examples": [row]}), file=stream, flush=True)
                 break
 
