@@ -24,6 +24,7 @@ def _scalar(value):
 
 def _contract(row):
     """Require an executable literal oracle. No parsing the model's text or pytest diagnostics."""
+    constructor = None
     if row.get("test"):
         (statement,) = ast.parse(row["expected"]).body
         if not isinstance(statement, ast.Assert):
@@ -34,6 +35,10 @@ def _contract(row):
         call, result = test.left, test.comparators[0]
         if not isinstance(call, ast.Call):
             call, result = result, call
+        if (isinstance(result, ast.Call) and isinstance(result.func, ast.Name) and not result.keywords
+                and len(result.args) == 1 and row["status"] == "defect"):
+            constructor = result.func.id
+            result = result.args[0]
         expected = ast.literal_eval(result)
         if row["status"] == "defect":
             # Only the traced return from this assertion can establish the
@@ -52,7 +57,7 @@ def _contract(row):
     if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != name or call.keywords:
         raise ValueError
     args = tuple(_scalar(ast.literal_eval(arg)) for arg in call.args)
-    return name, args, _scalar(expected), observed
+    return name, args, _scalar(expected), observed, constructor
 
 
 def _load(path):
@@ -146,11 +151,87 @@ def _format_call(fn, values):
     return fn.__name__ + "(" + ", ".join(map(repr, values)) + ")"
 
 
+class _PlainText(str):
+    """Change only the concrete input type, preserving its text."""
+
+
+def _forwarded_text(node):
+    """One unmodified argument and result, optionally behind a None guard."""
+    body = node.body[1:] if ast.get_docstring(node) is not None else node.body
+    (param,) = node.args.posonlyargs + node.args.args
+    if len(body) == 2 and isinstance(body[0], ast.If) and not body[0].orelse:
+        guard = body[0].test
+        if not (isinstance(guard, ast.Compare) and isinstance(guard.left, ast.Name)
+                and guard.left.id == param.arg and len(guard.ops) == 1 and isinstance(guard.ops[0], ast.Is)
+                and isinstance(guard.comparators[0], ast.Constant) and guard.comparators[0].value is None):
+            raise ValueError
+        body = body[1:]
+    (ret,) = body
+    if (not isinstance(ret, ast.Return) or not isinstance(ret.value, ast.Call)
+            or not isinstance(ret.value.func, ast.Name) or ret.value.keywords
+            or node.args.vararg or node.args.kwarg or node.args.kwonlyargs):
+        raise ValueError
+    (arg,) = ret.value.args
+    if not isinstance(arg, ast.Name) or arg.id != param.arg:
+        raise ValueError
+    return ret.value.func.id
+
+
+def _text_check(fn, node, args, expected, baseline, constructor, contracts):
+    """Require one independent failing oracle and a shared, executable repair.
+
+    Never infer the dependency's result from the wrapper's expectation.
+    Run the dependency on both actual inputs with the same inert str subtype.
+    A change confined to that binding must repair both assertions.
+    """
+    binding = _forwarded_text(node)
+    dep = fn.__globals__[binding]
+    cls = fn.__globals__[constructor]
+    (arg,) = args
+    if (type(arg) is not str or type(expected) is not str or type(baseline) is not str or expected == baseline
+            or type(dep) is not FunctionType or dep is fn or type(cls) is not type or not issubclass(cls, str)
+            or cls is str or any("__eq__" in vars(c) for c in cls.__mro__ if c is not str and c is not object)):
+        return None
+
+    def text(value):
+        if type(value) is not cls or str.__len__(value) > 128:
+            raise ValueError
+        return str.__str__(value)
+
+    if text(cls(expected)) != expected or text(fn(arg)) != baseline or text(dep(arg)) != baseline:
+        return None
+    # A competing check on either input must not be ignored.
+    (key, entries), = [(key, entries) for (func, key), entries in contracts.items() if func is dep]
+    (parent, wanted, observed, failing), = entries
+    (literal,) = key
+    original = ast.literal_eval(literal)
+    if (not failing or type(original) is not str or original == arg or type(wanted) is not str
+            or type(observed) is not str or wanted == observed or text(dep(original)) != observed
+            or text(dep(_PlainText(original))) != wanted):
+        return None
+    hits = []
+
+    def substitute(value):
+        if value is not arg:
+            raise ValueError
+        result = dep(_PlainText(value))
+        hits.append(text(result))
+        return result
+
+    patched = FunctionType(fn.__code__, {**fn.__globals__, binding: substitute})
+    if (text(patched(arg)) != expected or hits != [expected] or text(fn(arg)) != baseline
+            or text(dep(original)) != observed):
+        return None
+    return parent, dict(call=_format_call(dep, args), observed=baseline, substitute=expected,
+                        caller_before=baseline, caller_after=expected, method="text-subclass",
+                        control_call=_format_call(dep, (original,)), control_before=observed, control_after=wanted)
+
+
 def intervene(rows):
-    modules, contracts, candidates = {}, {}, []
+    modules, contracts, candidates, text_candidates = {}, {}, [], []
     for index, row in enumerate(rows):
         try:
-            name, args, expected, observed = _contract(row)
+            name, args, expected, observed, constructor = _contract(row)
             path = row["path"]
             if path not in modules:
                 modules[path] = _load(path)
@@ -160,6 +241,9 @@ def intervene(rows):
                 continue
             (node,) = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name]
             if node.decorator_list or node.lineno != fn.__code__.co_firstlineno:
+                continue
+            if constructor:
+                text_candidates.append((index, fn, node, args, expected, observed, constructor))
                 continue
             failing = row["status"] == "defect"
             key = fn, tuple(map(repr, args))
@@ -173,6 +257,13 @@ def intervene(rows):
     for index, fn, args, expected, observed, binding in candidates:
         try:
             result = _check(fn, args, expected, observed, binding, contracts)
+            if result:
+                links.append([index, *result])
+        except Exception:
+            continue
+    for index, *candidate in text_candidates:
+        try:
+            result = _text_check(*candidate, contracts)
             if result:
                 links.append([index, *result])
         except Exception:

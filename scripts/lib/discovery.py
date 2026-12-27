@@ -295,9 +295,22 @@ def _interventions(source, findings, timeout, gaps):
         child, parent, proof = link
         if not all(type(i) is int and 0 <= i < len(rows) and rows[i]["status"] == "defect" for i in (child, parent)):
             continue
-        if not isinstance(proof, dict) or set(proof) != {
-            "call", "observed", "substitute", "caller_before", "caller_after"
-        }:
+        if not isinstance(proof, dict):
+            continue
+        fields = {"call", "observed", "substitute", "caller_before", "caller_after"}
+        if proof.get("method") == "text-subclass":
+            fields.update(("method", "control_call", "control_before", "control_after"))
+            if (not all(type(v) is str for v in proof.values())
+                    or proof.get("control_call") != rows[parent].get("witness")
+                    or proof.get("call") == proof.get("control_call")
+                    or repr(proof.get("control_before")) != rows[parent].get("return_literal")
+                    or repr(proof.get("control_after")) != rows[parent].get("expected_literal")
+                    or proof.get("control_before") == proof.get("control_after")
+                    or repr(proof.get("observed")) != rows[child].get("return_literal")
+                    or proof.get("observed") != proof.get("caller_before")
+                    or proof.get("substitute") != proof.get("caller_after")):
+                continue
+        if set(proof) != fields:
             continue
         if not all(type(v) in (str, int, float, bool, type(None)) and len(repr(v)) <= 1024 for v in proof.values()):
             continue

@@ -16,7 +16,12 @@ def direct_assertions(tree, lines):
         if not isinstance(node, (ast.Assert, ast.Expr)) or node.lineno != node.end_lineno:
             continue
         statement = lines[node.lineno - 1].strip()
-        if len(statement) >= 200 or ";" in statement or not statement.startswith(("assert ", "self.assertEqual(")):
+        if len(statement) >= 200 or not statement.startswith(("assert ", "self.assertEqual(")):
+            continue
+        # AST columns are UTF-8 byte offsets. A semicolon in a string
+        # (for example an HTML entity) is part of the value.
+        line = lines[node.lineno - 1].encode()
+        if line[:node.col_offset].strip() or line[node.end_col_offset:].lstrip().startswith(b";"):
             continue
         if (isinstance(node, ast.Assert) and isinstance(node.test, ast.Compare)
                 and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.Eq)):

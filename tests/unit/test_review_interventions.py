@@ -370,3 +370,65 @@ def test_repeated_call_line_cannot_donate_an_earlier_return(tmp_path):
     assert not packet["interventions"]
     owner, = [r for r in packet["options"] if r["component"] == "store.py::title"]
     assert owner["status"] == "defect" and "assert title(x)" in owner["behavior"].split(" | ", 1)[0]
+
+
+def test_named_unittest_uses_the_failing_call_frame(tmp_path):
+    repo = init_git_repo(tmp_path / "unit", files={
+        "names.py": "def tag(x): return x\ndef upper(x): return x.lower()\ndef echo(x): return x\n",
+        "tests/test_names.py": (
+            "import unittest\nfrom names import tag, upper, echo\n"
+            "class Names(unittest.TestCase):\n"
+            "    def test_tag(self):\n        self.assertEqual(tag(''), '!')\n"
+            "    def test_upper_case(self):\n        self.assertEqual('OK', upper('Ok'))\n"
+            "    def test_echo(self):\n        self.assertEqual(echo(4), 4)\n"
+            "    def test_tag_later(self):\n        self.assertEqual(tag('a'), 'a')\n        self.fail('later')\n"
+            "    def test_upper_twice(self):\n        for s in ('a', 'B'):\n            self.assertEqual(upper(s), s)\n"
+            "class Custom(unittest.TestCase):\n"
+            "    def assertEqual(self, a, b): raise AssertionError('different check')\n"
+            "    def test_echo(self):\n        self.assertEqual(echo(3), 4)\n"
+        ),
+    })
+    packet = _cli(repo)["packet"]
+    if findings._namespace_works(tmp_path, 20):
+        rows = [(r["test_line"], r["status"]) for r in packet["options"] if r.get("test")]
+        assert sorted(rows) == [(5, "defect"), (7, "defect"), (9, "guarded")]
+
+
+def test_text_replay_requires_two_independent_repairs_and_transparent_forwarding(tmp_path):
+    repo = init_git_repo(tmp_path / "text", files={
+        "tags.py": (
+            "class Label(str):\n"
+            "    def __repr__(self): return 'masked'\n"
+            "    def __str__(self): return 'masked'\n"
+            "    def __len__(self): return 1000\n"
+            "class Special(str):\n    def __eq__(self, other): return False\n"
+            "def spell(s): return Label(s if type(s) is str else s.upper() + ';')\n"
+            "def optional(s):\n    if s is None: return Label()\n    return spell(s)\n"
+            "def changed(s): return spell(s.strip())\n"
+            "def own(s): return spell(s)\n"
+            "def opaque(s): return Special(s)\n"
+            "def skip(s): return Label(s)\n"
+        ),
+        "tests/test_tags.py": (
+            "from tags import Label, spell, optional, changed, own, opaque, skip\n"
+            "def test_words():\n    assert spell('é') == 'É;'\n"
+            "def test_optional():\n    assert optional('a') == Label('A;')\n"
+            "def test_changed():\n    assert changed('c') == Label('C;')\n"
+            "def test_own():\n    assert own('b') == Label('other')\n"
+            "def test_custom():\n    assert opaque('q') == 'Q'\n"
+            "def test_combined():\n    assert skip('a') == 'A'; assert skip('b') == 'B'\n"
+        ),
+    })
+    packet = _cli(repo)["packet"]
+    if not findings._namespace_works(tmp_path, 20):
+        return
+    (proof,) = packet["interventions"]
+    assert proof["replays"] == 2 and proof["method"] == "text-subclass"
+    assert (proof["control_call"], proof["control_before"], proof["control_after"]) == ("spell('é')", "é", "É;")
+    assert (proof["call"], proof["caller_before"], proof["caller_after"]) == ("spell('a')", "a", "A;")
+    data = _expand(packet, ["PUBLIC"])
+    assert [r["component"] for r in data["secondary_symptoms"]] == ["tags.py::optional"]
+    assert {r["component"] for r in data["findings"] if r["status"] == "defect"} == {
+        "tags.py::spell", "tags.py::changed", "tags.py::own",
+    }
+    assert "secondary_symptoms" not in _expand(packet, [proof["symptom"]])
