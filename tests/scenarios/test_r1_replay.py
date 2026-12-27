@@ -956,3 +956,83 @@ def test_forwarding_needs_the_documented_input_and_identical_return():
             "entries.py::rank", "view.py::display", "view.py::select",
         }
         assert all(v["claimed"] == v["confirmed"] for v in turns)
+
+
+THREE = DATA.parent / "r1_three_20261227"
+
+
+def test_three_registration_and_matched_inputs():
+    raw = (THREE / "registration.json").read_bytes()
+    assert digest(raw) == "1d25762fdaa1d6a0df3258d48b2e86e1432bf6b144c9457523b3ec6e2c326dbc"
+    reg = json.loads(raw)
+    plan = json.loads((THREE / "plan.json").read_bytes())
+    assert digest((THREE / "plan.json").read_bytes()) == reg["plan_sha256"]
+    check_bindings(THREE, plan, reg, "bench/r1-three.json")
+    prior = (FORWARDING / "plan.json").read_bytes()
+    assert plan["prior_plan"] == digest(prior)
+    older = json.loads(prior)
+    assert plan["history"] == older["history"] | older["corpus"]
+    assert not plan["cached_packets"] and set(plan["new"]) == set(plan["corpus"])
+    assert set(plan["new"]).isdisjoint(plan["history"])
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "6a323c392cbc5ba7e6bb3a120d098c6a7af8868c"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "4d5df0bee7728e861b10cdc227e7f663a298c293"
+    fresh = list(product(("before", "after"), plan["new"], ("fault", "control", "clean"), (811123, 811127)))
+    historical = [(arm, n, m, 811129) for arm in ("history_before", "history_after")
+                  for n, c in plan["history"].items() for m in c["snapshots"]]
+    assert Counter(map(tuple, plan["order"])) == Counter(fresh + historical)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[1:] == b[1:] and a[0] != b[0]
+    for c in plan["corpus"].values():
+        clean = [item for change in c["functions"] for item in (change["expected"], change["control"])]
+        joint = clean.copy()
+        singles = []
+        for i, change in enumerate(c["functions"]):
+            one = clean.copy()
+            one[2 * i] = joint[2 * i] = change["observed"]
+            assert one != clean
+            singles.append(one)
+        assert c["oracle"] == [clean, *singles, joint, clean]
+    _panel_accounting(THREE, "2026-12-27T23:39:54+05:00", 128, 20, packets_expected=98, history_total=37)
+
+
+def test_three_recoveries_require_their_own_intervention():
+    plan = json.loads((THREE / "plan.json").read_bytes())
+    votes = rows("votes", THREE)
+    targets = {c for names in plan["targets"].values() for c in names}
+    prior = {c for names in plan["retained"].values() for c in names}
+    assert not prior & targets and len(prior) == 34
+    assert targets == {
+        "bundle/keys.py::decode_version", "humanfriendly/text.py::concatenate", "humanfriendly/text.py::compact_empty_lines",
+    }
+    corroborated = set()
+    for case in json.loads((THREE / "causes.json").read_bytes()):
+        component = case["component"]
+        project = (plan["corpus"] | plan["history"])[case["name"]]
+        expected = [False, *[e["component"] == component for e in project["functions"]], True]
+        assert case["ballot"]["component"] == component and case["ballot"]["status"] == "defect"
+        if case["endorsed"]:
+            assert case["confirmed"] and case["results"] == expected
+            corroborated.add(component)
+    assert targets <= corroborated
+    historical = [v for v in votes if v["arm"] == "history_after"]
+    # The previous all-34 retention criterion failed. Keep the absent locale case in both denominators.
+    baseline = [v for v in votes if v["arm"] == "history_before"]
+    shared_miss = {"arrow/locales.py::get_locale"}
+    assert {c for v in baseline for c in v["missed"]} == targets | shared_miss
+    assert {c for v in historical for c in v["missed"]} == shared_miss
+    assert {c for v in historical for c in v["confirmed"]} == (prior | targets) - shared_miss
+    arrow = [p for p in rows("packets", THREE) if p["name"] == "arrow" and p["mode"] == "fault"]
+    assert len(arrow) == 2 and arrow[0]["packet"] == arrow[1]["packet"]
+    assert shared_miss.isdisjoint(arrow[0]["options"])
+    assert all(v["claimed"] == v["confirmed"] and not v["false_merges"] for v in votes if v["arm"].endswith("after"))
+    for seed in plan["seeds"]:
+        paired = [v for v in votes if v["seed"] == seed]
+        before, after = ({c for v in paired if v["arm"] == arm for c in v["confirmed"]} for arm in ("before", "after"))
+        assert before < after <= corroborated
+        assert (len(before), len(after)) == (5, 8)
+        public = {e["component"] for c in plan["corpus"].values()
+                  if not c["project"].startswith("controlled/") for e in c["functions"]}
+        assert before & public == after & public
+        assert public - after == {
+            "tabulate/__init__.py::simple_separated_format", "unidecode/__init__.py::unidecode_expect_ascii",
+        }
