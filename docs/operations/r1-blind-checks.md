@@ -64,3 +64,5 @@ Pi 1.10.0 ran in fresh isolated bubblewrap clients with no Ponytail, extensions,
 Keep this ranking in the opt-in v6 profile. R1 remains unqualified. Before considering a change of default, address lost unittest failures, distinguish wrapper symptoms and verify the expected type of doctest values on fresh controls. The seven projects are now regression cases.
 
 Run `python -B -m pytest -q -p no:cacheprovider tests/scenarios/test_r1_replay.py` for the [offline recount](../../tests/scenarios/test_r1_replay.py). The private evidence archive contains all 28 sealed packets, raw replies, expanded decisions, load receipts, acquisition scripts and offline verifier. Re-expanding all 56 replies with their original engines reproduced the recorded decisions. Its SHA-256 is `25e8c38009458cf9aa363abc5bc01a337af13144bd0ea1d668fba0d467f61e02`.
+
+[Follow-up on unittest and text forwarding](r1-unittest.md) traces the three historical misses through replay and voting, with separate independent comparisons.
