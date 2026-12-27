@@ -41,6 +41,39 @@ def _boundaries():
     yield ({"a": "A"}, "a", ["a", "b"], None, True)
 
 
+def _source_inputs(node, low, high):
+    """Derive small positional probes from the trusted definition, never from a diff or a test label."""
+    parameters = [a.arg for a in (*node.args.posonlyargs, *node.args.args)]
+    if low <= 1 <= high:
+        # Decorated text, NULs and binary payloads exercise transforms plain ASCII cannot.
+        for value in ("\x1b[1mA\x1b[0m", b"\x00", b"x", b"\xc3\xa9"):
+            yield (value,)
+    if low <= 2 <= high and parameters[1] in ("encoding", "codec", "charset"):
+        for encoding in ("latin-1", "utf-16-le"):
+            yield ("ü", encoding)
+            yield ("ü".encode(encoding), encoding)
+    for expr in ast.walk(node):
+        if (low <= 1 <= high and isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute)
+                and expr.func.attr in {"replace", "split", "partition", "removeprefix", "removesuffix"}
+                and expr.args and isinstance(expr.args[0], ast.Constant)):
+            token = expr.args[0].value
+            if isinstance(token, (str, bytes)) and 0 < len(token) <= 32:
+                yield (token,)
+        if not (1 <= low <= 4 and isinstance(expr, ast.Compare)):
+            continue
+        # Vary one directly compared argument. Use a leap year for calendar
+        # signatures and positive defaults for the other required arguments.
+        operands = [expr.left, *expr.comparators]
+        for left, right in zip(operands, operands[1:], strict=False):
+            if isinstance(left, ast.Constant):
+                left, right = right, left
+            if (isinstance(left, ast.Name) and left.id in parameters[:low]
+                    and isinstance(right, ast.Constant) and type(right.value) is int and abs(right.value) <= 4096):
+                for value in (right.value, right.value - 1, right.value + 1):
+                    yield tuple(value if p == left.id else 2004 if p.split("_")[-1] == "year" else 1
+                                for p in parameters[:low])
+
+
 def _calls(name, node, seeds):
     low = len(node.args.args) + len(node.args.posonlyargs) - len(node.args.defaults)
     high = low + len(node.args.defaults)
@@ -63,10 +96,17 @@ def _calls(name, node, seeds):
             for match in re.finditer(r"[-_.:/ ]", value):
                 i = match.end()
                 calls[repr((value[:i] + value,))] = None
+    # Keep earlier probes first when picking a discrepancy. Reserve up to
+    # twelve slots for typed and source-derived inputs in a full batch.
+    extra = {}
+    for args in _source_inputs(node, low, high):
+        extra[repr(args)] = None
+        if len(extra) == 12:
+            break
     for args in _boundaries():
-        if low <= len(args) <= high:
+        if low <= len(args) <= high and len(calls) < 48 - len(extra):
             calls[repr(args)] = None
-    return list(calls)[:48]
+    return list(calls | extra)[:48]
 
 
 def _run(source, path, calls, deadline):
@@ -103,7 +143,7 @@ def compare(base, current, path, sha, findings, gaps, timeout):
         if any(r["status"] == "defect" for r in known):
             continue
         seeds = [r.get("witness") or r["expression"] for r in known if r["status"] == "guarded"]
-        args = _calls(name, node, seeds[:16])
+        args = _calls(name, old, seeds[:16])
         if not compatible or not args or len(calls) + len(args) > 512:
             gaps.append({"path": path, "name": name, "reason": "preservation_input_gap"})
             continue

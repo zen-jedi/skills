@@ -278,11 +278,11 @@ def _literal_result(value, depth=0):
         if all(_literal_result(v, depth + 1) is not None for v in value):
             text = repr(value)
             return text if len(text) <= 128 else None
-    if (kind is int and value.bit_length() > 128) or (kind is str and len(value) > 128):
+    if (kind is int and value.bit_length() > 128) or ((kind is str or kind is bytes) and len(value) > 128):
         return None
     if kind is float and not math.isfinite(value):
         return None
-    if kind is str or kind is int or kind is float or kind is bool or value is None:
+    if kind is str or kind is bytes or kind is int or kind is float or kind is bool or value is None:
         text = repr(value)
         return text if len(text) <= 128 else None
     return None

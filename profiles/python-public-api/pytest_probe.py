@@ -257,14 +257,16 @@ def _test_rows(path, target, boundary=False, witness=False):
             alias.asname: alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
             for alias in node.names if alias.asname and alias.name in definitions
         }
-        checks = {}
-        for call, expected in helpers["direct_assertions"](tree, source_lines):
+        checks, identities = {}, {}
+        for call, expected, operator in helpers["direct_comparisons"](tree, source_lines):
             name = call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id
             if name in definitions or name in aliases:
                 checks[call.lineno] = name, _return_literal(expected)
-        return checks, aliases
+                if not isinstance(operator, ast.Eq):
+                    identities[call.lineno] = isinstance(operator, ast.IsNot)
+        return checks, aliases, identities
 
-    checks, aliases = direct_checks() if witness and boundary else ({}, {})
+    checks, aliases, identities = direct_checks() if witness and boundary else ({}, {}, {})
 
     class Plugin:
         def pytest_collection_modifyitems(self, items):
@@ -342,11 +344,10 @@ def _test_rows(path, target, boundary=False, witness=False):
                         self.call_lines.add(caller.f_lineno)
                         if witness:
                             line = caller.f_lineno
-                            # unittest reports its own assertion helper as the crash
-                            # site. Bind a direct equality to the test traceback frame
-                            # just like a differently named test, retaining sampling.
+                            # Bind identity checks and unittest helpers to the
+                            # direct frame even in a test named after this API.
                             if (caller is frame.f_back and line in checks and checks[line][0] == name
-                                    and source_lines[line - 1].strip().startswith("self.assertEqual(")
+                                    and (line in identities or source_lines[line - 1].strip().startswith("self.assertEqual("))
                                     and frame.f_code.co_qualname == name
                                     and frame.f_code.co_firstlineno == definitions[name].lineno):
                                 self.direct[line] = name if line not in self.direct else None
@@ -395,7 +396,7 @@ def _test_rows(path, target, boundary=False, witness=False):
                     # Require an exact, non-opaque return. A Python profile callback
                     # also receives None when unwinding an exception.
                     expected = checks[line][1]
-                    if name == self.owners[item.nodeid]:
+                    if line in identities or name == self.owners[item.nodeid]:
                         continue  # Existing named pass reporting owns this row.
                     if not name or expected in (None, "None") or self.returns.get(line) != expected:
                         continue
@@ -430,7 +431,13 @@ def _test_rows(path, target, boundary=False, witness=False):
                             continue
                     returned = self.returns.get(line)
                     expected = checks[line][1]
-                    if returned is None or expected is None or returned == expected:
+                    if returned is None or expected is None:
+                        continue
+                    # Literal spelling distinguishes the singletons from 0 and 1.
+                    # With "is not", only the prohibited singleton is evidence.
+                    negated = identities.get(line, False)
+                    violated = returned == expected if negated else returned != expected
+                    if not violated:
                         continue
                     observed = "returned " + returned
                 else:
