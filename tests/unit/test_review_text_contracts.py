@@ -1,0 +1,107 @@
+"""R1 boundaries need corroboration within the single reviewed snapshot."""
+
+import doctest
+import textwrap
+from types import ModuleType
+
+import pytest
+
+from lib import contract_probe, example_probe, review_packet
+
+
+def measure(path, code):
+    path.write_text(textwrap.dedent(code))
+    module = ModuleType(path.stem)
+    exec(compile(path.read_bytes(), str(path), "exec"), vars(module))
+    gaps = []
+    return list(contract_probe.probe(module, path, path.parent, None, gaps)), gaps
+
+
+@pytest.mark.parametrize("shift", ["major >> 1", "middle >> 1", "minor - (minor % 2)"])
+def test_isolate_each_field_as_an_inference(tmp_path, shift):
+    parts = ["major", "middle", "minor"]
+    parts[parts.index(shift.split()[0])] = shift
+    rows, gaps = measure(tmp_path / "wire.py", f"""
+        # Format encoded in nibbles xxxx.yy.zz
+        def unpack_version(version):
+            major = (version & 0xffff0000) >> 16
+            middle = (version & 0xff00) >> 8
+            minor = version & 0xff
+            return {', '.join(parts)}
+    """)
+    assert not gaps
+    row, = rows
+    assert row["status"] == "relation" and row["expected"] == "(1, 2, 3)"
+    assert "Isolated" in row["expression"] and "Controls" in row["expression"]
+
+
+@pytest.mark.parametrize(("body", "reason"), [
+    ("return 0, 0, low", "contract_control_failed"),
+    ("return (0 if mid else high), mid, low", "contract_control_failed"),
+    ("return 0, mid, low if high else 0", "contract_control_failed"),
+    ("return False, mid, low", "contract_measurement_unavailable"),
+    ("raise ValueError", "contract_measurement_unavailable"),
+])
+def test_do_not_infer_uncorroborated_layout(tmp_path, body, reason):
+    rows, gaps = measure(tmp_path / "wire.py", f"""
+        # Format encoded in nibbles xxxx.yy.zz
+        def unpack_version(version):
+            high, mid, low = (version & 0xffff0000) >> 16, (version & 0xff00) >> 8, version & 0xff
+            {body}
+    """)
+    assert not rows and gaps == [{"name": "unpack_version", "reason": reason}]
+
+
+def test_use_explicit_blank_line_contract_only(tmp_path):
+    rows, gaps = measure(tmp_path / "docs.py", '''
+        def flatten(text):
+            """Replace repeating empty lines with a single empty line."""
+            return text
+
+        def conditional(text):
+            """Collapse consecutive blank lines to one blank line inside quotes."""
+            return text
+
+        def unrelated(text):
+            """Reduce runs of blank lines to one blank line."""
+            return text.upper()
+    ''')
+    row, = rows
+    assert row["name"] == "docs.flatten" and row["status"] == "defect"
+    assert row["expected"] == repr("top\n\nbottom") and row["observed"] == repr("top\n\n\nbottom")
+    assert [g["name"] for g in gaps] == ["unrelated"]
+
+
+def observe(witness):
+    path = "/snapshot/words.py"
+    module = ModuleType("words")
+    module.__file__ = path
+    exec(compile(textwrap.dedent("""
+        def join(value):
+            '''
+            >>> join(['x', 'y'])
+            'x, y'
+            >>> join(value=['x'])
+            'x '
+            >>> print(join(['a']))
+            'a '
+            >>> join(list('ab'))
+            'a, b'
+            >>> join(['x'])
+            42
+            '''
+            return ' '.join(value)
+    """), path, "exec"), vars(module))
+    test, = doctest.DocTestFinder().find(module)
+    observer = example_probe.Observer(True, witness=witness)
+    observer.run(test)
+    return observer.rows
+
+
+def test_show_only_direct_literal_returns_in_the_new_observer():
+    rows = observe(True)
+    assert [r.get("string_example", False) for r in rows] == [True, True, False, False, False]
+    assert "index 1: expected ',', returned ' '" in review_packet._string_comparison(rows[0])
+    assert "returned end of string" in review_packet._string_comparison(rows[1])
+    assert not review_packet._string_comparison(rows[-1])
+    assert all("string_example" not in r for r in observe(False))

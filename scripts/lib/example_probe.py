@@ -144,12 +144,34 @@ class Delegation:
             return False
 
 
+def _string_example(test, example, got, returned):
+    """Bind one direct, literal call and its displayed string to the same owner."""
+    if not returned or max(len(example.source), len(example.want), len(got)) > 180:
+        return False
+    code, value = returned
+    if (code.co_filename != test.filename or not test.name.endswith("." + code.co_name)
+            or got != repr(value) + "\n" or code.co_qualname != code.co_name):
+        return False
+    try:
+        call = ast.parse(example.source, mode="eval").body
+        want = ast.parse(example.want.strip(), mode="eval").body
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == code.co_name
+                and all(k.arg is not None for k in call.keywords)
+                and isinstance(want, ast.Constant) and type(want.value) is str and want.value != value):
+            return False
+        for arg in [*call.args, *(k.value for k in call.keywords)]:
+            ast.literal_eval(arg)
+    except (SyntaxError, ValueError, TypeError, RecursionError):
+        return False
+    return True
+
+
 class Observer(doctest.DocTestRunner):
     """Record only calls made during the example whose output is being judged."""
 
     def __init__(self, local, sampler=None, *, witness=False):
         self.witness = witness
-        self.returned = self.delegation = None
+        self.returned = self.delegation = self.string_return = None
         super().__init__(verbose=True, optionflags=0 if local else doctest.FAIL_FAST)
         self.sampler = sampler
         self.local = local
@@ -163,9 +185,12 @@ class Observer(doctest.DocTestRunner):
         parent = frame.f_back
         if self.delegation and parent is not None:
             self.delegation.observe(frame, event, arg)
-        if self.witness and event == "return" and type(arg) is OrderedDict and parent is not None:
-            if parent.f_code.co_filename.startswith("<doctest "):
+        if (self.witness and event == "return" and parent is not None
+                and parent.f_code.co_filename.startswith("<doctest ")):
+            if type(arg) is OrderedDict:
                 self.returned = frame.f_code.co_name, arg
+            elif type(arg) is str and len(arg) <= 180:
+                self.string_return = frame.f_code, arg
         if event != "call" or parent is None:
             return
         a, b = parent.f_code.co_filename, frame.f_code.co_filename
@@ -182,7 +207,7 @@ class Observer(doctest.DocTestRunner):
         )
 
     def report_start(self, out, test, example):
-        self.returned = None
+        self.returned = self.string_return = None
         self.delegation = _delegation(test, example) if self.witness and example.want else None
         self.edges.clear()
         self.called.clear()
@@ -271,6 +296,9 @@ class Observer(doctest.DocTestRunner):
             else "unconfirmed_mismatch",
             got,
         )
+
+        if self.rows[-1]["status"] == "defect" and _string_example(test, example, got, self.string_return):
+            self.rows[-1]["string_example"] = True
 
     def report_unexpected_exception(self, out, test, example, exc_info):
         sys.setprofile(None)

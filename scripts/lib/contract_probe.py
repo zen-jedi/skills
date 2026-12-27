@@ -38,6 +38,11 @@ def surface(node, source):
     summary = doc.split(". ", 1)[0]
     if re.search(r"\b(?:not|never|only|without|except|unless|unsupported|literal|lexicographic)\b", summary):
         return
+    if (len(params) == 1 and re.search(
+            r"\b(?:replace|collapse|reduce|compress|squeeze)s? (?:runs of |consecutive |repeated |repeating |multiple )"
+            r"(?:empty|blank) lines (?:with|to|into) (?:a single|one) (?:empty|blank) line\b", summary)
+            and not re.search(r"\b(?:except|unless|outside|limit|leading|trailing|preserve|keep|only|inside|within|when|if)\b", doc)):
+        return "blank_lines"
     if len(params) == 1 and "import statement" in doc and "comment" in summary and "import" in summary:
         if any(isinstance(v, ast.Constant) and v.value == "#" for v in ast.walk(node)):
             return "comment"
@@ -75,8 +80,8 @@ def _boundaries(kind):
         yield "natural order compares digit runs numerically", (["v2", "v1"],), (["v12", "v3"],)
     elif kind == "enumerate":
         yield "built-in enumerate with explicit start", (["x"], 0), (["x"], 7)
-    elif kind == "packed":
-        yield "module layout 'encoded in nibbles xxxx.yy.zz', masks 0xffff0000/0xff00/0xff", (0x00010002,), (0x00010203,)
+    elif kind == "blank_lines":
+        yield "two interior empty lines collapse to one", ("top\n\nbottom",), ("top\n\n\nbottom",)
     elif kind == "spacing":
         yield "equivalent Python imports with a whitespace-only line", ("import a\n \nimport b",), ("import a\n\f\nimport b",)
 
@@ -97,11 +102,10 @@ def _observed(fn, args, kind):
         actual = fn(list(x))
         if type(actual) is not list or not all(type(s) is str for s in actual) or sorted(actual) != sorted(x):
             raise TypeError
-    elif kind == "packed":
-        raw = x.to_bytes(4, "big")
-        expected = int.from_bytes(raw[:2], "big"), raw[2], raw[3]
+    elif kind == "blank_lines":
+        expected = "top\n\nbottom"
         actual = fn(x)
-        if type(actual) is not tuple or len(actual) != 3 or not all(type(i) is int for i in actual):
+        if type(actual) is not str or len(actual) > 128 or not re.fullmatch(r"top\n+bottom", actual):
             raise TypeError
     elif kind == "spacing":
         expected = fn("import a\n\nimport b")
@@ -117,6 +121,47 @@ def _observed(fn, args, kind):
     if max(len(repr(expected)), len(repr(actual))) > 128:
         raise ValueError
     return actual == expected, repr(expected), repr(actual)
+
+
+class _FieldDisagreement(Exception):
+    """An isolated field does not corroborate the mixed measurement."""
+
+
+def _packed_fields(fn):
+    """Require the same single-field mismatch in isolation and in a mixed word."""
+    parts = (0x00010000, 0x00000200, 0x00000003)
+    mixed = sum(parts)
+
+    def decode(word):
+        data = word.to_bytes(4, "big")
+        expected = (int.from_bytes(data[:2], "big"), data[2], data[3])
+        value = fn(word)
+        if (type(value) is not tuple or len(value) != 3
+                or not all(type(v) is int and 0 <= v <= 0xffff for v in value)):
+            raise TypeError
+        return expected, value
+
+    expected, actual = decode(mixed)
+    if actual == expected:
+        return None
+    changed = [i for i in range(3) if expected[i] != actual[i]]
+    if len(changed) != 1:
+        raise _FieldDisagreement
+    field, = changed
+    controls = []
+    for i, word in enumerate(parts):
+        required, observed = decode(word)
+        if i != field:
+            if required != observed:
+                raise _FieldDisagreement
+            controls.append(f"{word:#010x}")
+        else:
+            if observed != tuple(actual[j] if j == field else v for j, v in enumerate(required)):
+                raise _FieldDisagreement
+            isolated = f"{word:#010x} returned {observed}, expected {required}"
+    detail = (f"module layout 'encoded in nibbles xxxx.yy.zz', masks 0xffff0000/0xff00/0xff. "
+              f"Isolated {isolated}. Controls {', '.join(controls)} passed")
+    return mixed, expected, actual, detail
 
 
 def _bare_flag(module, tree, path, fn, node):
@@ -215,7 +260,7 @@ def _contracts(node):
 
 
 def _measure(fn, args, kind):
-    if kind in {"natural", "packed", "spacing", "comment", "enumerate"}:
+    if kind in {"natural", "blank_lines", "spacing", "comment", "enumerate"}:
         return _observed(fn, args, kind)
     if kind == "iso":
         expected = datetime.date.fromisocalendar(*args).isoformat()
@@ -559,6 +604,21 @@ def probe(module, path, root, test, gaps):
     for name, node in functions.items():
         fn = vars(module)[name]
         boundary = surface(node, text)
+        if boundary == "packed":
+            if not remaining:
+                gaps.append({"reason": "contract_measurement_budget"})
+                return
+            remaining -= 1
+            try:
+                mismatch = _packed_fields(fn)
+                if mismatch:
+                    word, expected, actual, detail = mismatch
+                    yield row(name, f"{name}({word:#010x}) [{detail}]", repr(expected), repr(actual), True,
+                              relation_kind="contract", measurement=boundary)
+            except _FieldDisagreement:
+                gaps.append({"reason": "contract_control_failed", "name": name})
+            except (Exception, SystemExit):
+                gaps.append({"reason": "contract_measurement_unavailable", "name": name})
         if boundary == "switch" and remaining:
             remaining -= 1
             try:
@@ -569,7 +629,7 @@ def probe(module, path, root, test, gaps):
                               relation_kind="contract", measurement=boundary)
             except (Exception, SystemExit):
                 gaps.append({"reason": "contract_measurement_unavailable", "name": name})
-        checks = ((basis, control, challenge, boundary, boundary in {"spacing", "comment", "packed"})
+        checks = ((basis, control, challenge, boundary, boundary in {"spacing", "comment"})
                   for basis, control, challenge in _boundaries(boundary))
         for basis, control, challenge, kind, inferred in itertools.chain(_contracts(node), checks):
             if not remaining:
@@ -583,8 +643,6 @@ def probe(module, path, root, test, gaps):
                 ok, expected, actual = _measure(fn, challenge, kind)
                 if not ok or (not inferred and actual == expected):
                     args = ", ".join(map(repr, challenge))
-                    if kind == "packed":
-                        args = f"{challenge[0]:#010x}"
                     if kind == "enumerate":
                         args = f"{challenge[0]!r}, start={challenge[1]!r}"
                     doc = " ".join((ast.get_docstring(node) or "").split())

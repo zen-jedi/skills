@@ -336,6 +336,25 @@ def _caller_bound(root, report, row):
     return ""
 
 
+def _string_comparison(row):
+    """Display a verified value mismatch without nesting or truncating its quotes."""
+    try:
+        expected, actual = (ast.literal_eval(row[k]) for k in ("expected", "observed"))
+    except (ValueError, SyntaxError, TypeError, RecursionError):
+        return
+    if type(expected) is not str or type(actual) is not str or expected == actual:
+        return
+    offset = next((i for i, pair in enumerate(zip(expected, actual, strict=False)) if pair[0] != pair[1]),
+                  min(len(expected), len(actual)))
+
+    def character(text):
+        return repr(text[offset]) if offset < len(text) else "end of string"
+
+    return (f"Executable doctest {row['expression']} failed twice. "
+            f"Expected {expected!r}, returned {actual!r}. First difference at index {offset}: "
+            f"expected {character(expected)}, returned {character(actual)}.")
+
+
 def blind(root, report, version=DEFAULT_BALLOT_VERSION):
     if version not in GENERATION_VERSIONS:
         raise ValueError(f"Unsupported ballot generation: {version}")
@@ -396,6 +415,10 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
             **({"contract_probe": True} if r.get("contract_probe") else {}),
             **({"test": r["test"], "test_line": r["test_line"]} if "test" in r else {}),
         }
+        if extended and r.get("string_example") is True and r["status"] == "defect":
+            comparison = _string_comparison(r)
+            if comparison:
+                option.update(string_example=True, comparison=comparison)
         if extended and r.get("witness") and r.get("expected_literal") and r.get("return_literal"):
             option["comparison"] = f"{r['witness']} -> {r['return_literal']} (expected {r['expected_literal']})"
         if (extended and r.get("unittest_failure") is True and r["status"] == "defect"
@@ -655,6 +678,12 @@ def contract_prompt(packet):
                 "For assertion transcripts, 'assertion passed' means the expected assertion held. "
                 if comparisons else "For pytest, expected is the assertion itself. 'assertion passed' means it held. "
             )
+            if any(o.get("string_example") for o in packet["options"]):
+                pytest_help += (
+                    "For an exact string doctest, judge whether the displayed return matches the required "
+                    "literal for that call, including punctuation and whitespace. The implementation alone "
+                    "cannot establish that the documented expectation is wrong. "
+                )
             if any(o.get("unittest_failure") for o in packet["options"]):
                 pytest_help += (
                     "The cited unittest assertion is the executable contract for that input. "
