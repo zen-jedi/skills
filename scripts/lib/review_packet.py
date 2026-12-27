@@ -259,6 +259,77 @@ def _control_selection(options, replays, defects, leads, extended):
     return controls
 
 
+def _peer_evidence(row, findings):
+    """Supplement a doc contradiction only with a unique, independently replayed sibling."""
+    contract = row.get("declaration")
+    if not contract or row["status"] != "defect":
+        return ""
+    path = PurePosixPath(row["path"])
+    peers = [
+        p for p in findings
+        if p.get("declaration") == contract and p["path"] != row["path"]
+        and PurePosixPath(p["path"]).parent == path.parent
+        and p["expression"] == row["expression"] and p["expected"] == row["expected"]
+    ]
+    if len(peers) != 1 or peers[0]["status"] != "sample" or peers[0]["observed"] != row["expected"]:
+        return ""
+    peer = peers[0]
+    return (f" Same snapshot, identical signature and docstring at {peer['path']}:{peer['line']}. "
+            f"That definition returned {peer['observed']} twice for the same input.")
+
+
+def _caller_bound(root, report, row):
+    """Cite a selected sibling's documented width argument. No execution or new files."""
+    if row.get("measurement") != "limit":
+        return ""
+    target, name = PurePosixPath(row["path"]), row["name"]
+    for path in report["selected"]:
+        sibling = PurePosixPath(path)
+        if sibling.parent != target.parent or sibling == target or sibling.suffix != ".py":
+            continue
+        raw = run_git(root, ["cat-file", "blob", f"{report['sha']}:{path}"], check=True).stdout
+        if len(raw) > MAX_SOURCE_BYTES:
+            continue
+        try:
+            tree = ast.parse(raw)
+        except (SyntaxError, ValueError, RecursionError):
+            continue
+        if not any(isinstance(i, ast.ImportFrom) and i.level == 1 and i.module == target.stem
+                   and any(a.name == name and not a.asname for a in i.names) for i in tree.body):
+            continue
+        for fn in ast.walk(tree):
+            if not isinstance(fn, ast.FunctionDef):
+                continue
+            doc = " ".join((ast.get_docstring(fn) or "").split())
+            if not doc or any(
+                isinstance(v, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and v is not fn
+                or isinstance(v, ast.arg) and v.arg == name
+                or isinstance(v, ast.Name) and isinstance(v.ctx, ast.Store) and v.id == name
+                for v in ast.walk(fn)
+            ):
+                continue
+            for stmt in ast.walk(fn):
+                if not isinstance(stmt, ast.Return):
+                    continue
+                call = stmt.value.body if isinstance(stmt.value, ast.IfExp) else stmt.value
+                if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == name
+                        and len(call.args) == 2 and isinstance(call.args[1], ast.Name) and not call.keywords):
+                    continue
+                param = call.args[1].id
+                if param not in {a.arg for a in fn.args.args + fn.args.kwonlyargs}:
+                    continue
+                if any(isinstance(v, ast.Name) and isinstance(v.ctx, ast.Store) and v.id == param for v in ast.walk(fn)):
+                    continue
+                match = re.search(
+                    rf"\b{re.escape(param)}\s*:\s*int\b.{{0,100}}?\bwidth\b.{{0,120}}?"
+                    r"\bwithin (?:this|the) (?:bound|limit)\b", doc, re.I,
+                )
+                if match:
+                    return (f" | static caller {path}:{stmt.lineno} {fn.name} returns {ast.unparse(call)[:140]}. "
+                            f"Caller docstring: {match[0]!r}")
+    return ""
+
+
 def blind(root, report, version=DEFAULT_BALLOT_VERSION):
     if version not in GENERATION_VERSIONS:
         raise ValueError(f"Unsupported ballot generation: {version}")
@@ -331,6 +402,11 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
                 f"Required {r['expected_literal']}, returned {r['return_literal']}"
             )
             option["unittest_failure"] = True
+        if extended and r.get("table_replay"):
+            option["table_replay"] = True
+        if extended and r.get("contract_probe") and (r.get("table_replay") or r.get("relation_kind") == "contract"):
+            option["comparison"] = f"{r['expression']} -> {r['observed']} (expected {r['expected']})"
+            option["comparison"] += _peer_evidence(r, report["findings"])
         if extended and r.get("preservation_sha"):
             option["comparison"] = f"{r['expression']} -> {r['observed']} (expected {r['expected']})"
             option["behavior"] += " | preservation reference " + r["preservation_sha"]
@@ -355,11 +431,13 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
             + (
                 " | caller expectation: "
                 if r.get("relation_kind") == "caller"
+                else " | inferred contract: " if extended and r.get("relation_kind") == "contract"
                 else " | reversible conversion constraint: "
             )
             + r["expected"]
             + " | observed: "
-            + r["observed"],
+            + r["observed"]
+            + (_caller_bound(root, report, r) if extended else ""),
         }
         for r in report["findings"]
         if r["status"] == "relation"
@@ -425,6 +503,8 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
             if child in shown and parent in shown
         ]
         policy = {"vote_format": "independent-v1", "interventions": sorted(links, key=lambda link: link["symptom"])}
+        if any(r.get("contract_probe") and r["status"] == "relation" for r in report["findings"]):
+            policy["inferred_contracts"] = True
     return {
         **policy,
         "mode": "blind",
@@ -535,6 +615,14 @@ def contract_prompt(packet):
         }
         if packet.get("vote_format") == "independent-v1":
             lines[0] = "Judge each repeated observation separately. Return one JSON object, no tools or prose."
+            if packet.get("inferred_contracts"):
+                guides["R"] = (
+                    "R rows are separately inferred contracts. Judge each ID against its signature, documentation "
+                    "or demonstrated caller requirement. Accept only supported violations by explicit R ID. "
+                    "PUBLIC never includes R. Explain ambiguity in gaps."
+                )
+            if any(o.get("table_replay") for o in packet["options"]):
+                lines.append("Literal table rows replay the direct equality from test data. Pytest collection failed.")
             if packet.get("preserve_behavior_from"):
                 lines.append(
                     "Under the requested preservation contract, reference calls must keep their result. "

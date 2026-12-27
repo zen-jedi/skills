@@ -91,6 +91,7 @@ def _probe(source, path, timeout, local, test=None, boundary=False, witness=Fals
         timeout,
         reviewer=PROBE,
         sampler=LIB / "boundary_probe.py" if boundary else None,
+        **({"contracts": LIB / "contract_probe.py"} if witness else {}),
         helper=LIB.parents[1] / "profiles/python-public-api/pytest_probe.py" if test else None,
         request={
             "path": path,
