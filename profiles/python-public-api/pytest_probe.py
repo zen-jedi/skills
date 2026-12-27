@@ -21,7 +21,10 @@ def _test_rows(path, target, boundary=False, witness=False):
     import pytest
 
     source_lines = target.read_text().splitlines()
-    definitions = {n.name: n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef)}
+    tree = ast.parse(path.read_text())
+    definitions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    trace_type = runpy.run_path(str(Path(__file__).with_name("contracts.py")))["FieldTrace"] if witness else None
+    fields = trace_type(path, tree) if trace_type else None
     helpers = runpy.run_path("/boundaries.py") if boundary else {}
     sampler = helpers["Sampler"](path) if boundary else None
     stream = sys.__stdout__
@@ -310,6 +313,8 @@ def _test_rows(path, target, boundary=False, witness=False):
         @pytest.hookimpl(hookwrapper=True)
         def pytest_runtest_call(self, item):
             name = self.owners[item.nodeid]
+            if fields:
+                fields.reset()
             self.call_lines = set()
             self.direct = {}
             self.witnesses = {}
@@ -319,6 +324,8 @@ def _test_rows(path, target, boundary=False, witness=False):
             self.params = frozenset(getattr(callspec, "params", ()) or ())
 
             def trace(frame, event, arg):
+                if fields and fields.calls and fields.destinations and frame.f_code.co_filename == fields.path:
+                    fields.capture(frame, event, arg)
                 if (checks and event == "call" and frame.f_code.co_filename == str(path)
                         and frame.f_code.co_name != name):
                     caller = frame.f_back
@@ -393,11 +400,18 @@ def _test_rows(path, target, boundary=False, witness=False):
         @pytest.hookimpl(hookwrapper=True)
         def pytest_runtest_makereport(self, item, call):
             outcome = yield
-            if call.when != "call" or not self.direct:
+            if call.when != "call" or not (self.direct or (fields and fields.outputs)):
                 return
             report = outcome.get_result()
             if hasattr(report, "wasxfail"):
                 return
+            if fields and report.failed and call.excinfo and call.excinfo.type is ValueError:
+                try:
+                    evidence = fields.failure(call.excinfo.traceback, item.nodeid, ROOT)
+                except (AttributeError, OSError, TypeError, ValueError, SyntaxError, RecursionError):
+                    evidence = None
+                if evidence:
+                    print(json.dumps({"examples": [evidence]}), file=stream, flush=True)
             if report.passed:
                 for line, name in self.direct.items():
                     # Require an exact, non-opaque return. A Python profile callback

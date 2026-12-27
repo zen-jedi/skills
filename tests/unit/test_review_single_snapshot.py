@@ -171,34 +171,64 @@ def test_control_required(tmp_path):
     assert rows == [] and gaps == [{"reason": "contract_control_failed", "name": "count"}]
 
 
-def test_delimited_field_requires_accepted_capture_and_rejecting_consumer(tmp_path):
-    source = r"""
-        import re
-        pattern = re.compile(r"(?P<kind>basic|two-part)")
-        def convert(x): return x
-        class Item:
-            def __init__(self, text):
-                if match := pattern.fullmatch(text):
-                    self.kind = convert(match.group("kind"))
-        def parse_key(key):
-            group, category = key.split("-")
-            return group, category
-        def consume(text):
-            record = Item(text)
-            return parse_key(f"{record.code}-{record.kind}")
-    """
-    rows, gaps = run(tmp_path, source)
-    assert not gaps
-    (row,) = rows
-    assert row["status"] == "relation" and row["name"] == "convert"
-    assert "two-part" in row["expression"] and "ValueError" in row["observed"]
+def test_delimited_field_requires_runtime_failure_and_exact_origin(tmp_path):
+    import sys
+
+    source = """
+def render(x):
+    return x.replace('_', '-')
+
+class Item:
+    def __init__(self, text):
+        self.code = 'v1'
+        self.kind = render(text)
+        self.other = self.kind
+
+def parse_key(key):
+    group, category = key.split('-')
+    return group, category
+
+def consume(text):
+    record = Item(text)
+    return parse_key(f"{record.code}-{record.kind}")
+"""
+
+    def observe(code, value="two_part"):
+        path = tmp_path / "subject.py"
+        path.write_text(code)
+        module = ModuleType("subject")
+        exec(compile(code, str(path), "exec"), vars(module))
+        trace = contract_probe.FieldTrace(path, ast.parse(code))
+
+        def profile(frame, event, arg):
+            trace.capture(frame, event, arg)
+
+        with pytest.raises(ValueError) as error:
+            sys.setprofile(profile)
+            try:
+                module.consume(value)
+            finally:
+                sys.setprofile(None)
+        return trace.failure(error.traceback, "test_subject.py::test_consume", tmp_path)
+
+    row = observe(source)
+    assert row["status"] == "relation" and row["name"] == "render"
+    assert "render('two_part') -> 'two-part'" in row["expression"]
+    assert "'v1-two-part'" in row["observed"] and "'v1-two_part'" in row["observed"]
+    assert observe(source, "already-hyphenated") is None
+    rebound = source.replace("return x.replace('_', '-')", "x = x.replace('_', '-')\n    return x")
+    assert "render('two_part') -> 'two-part'" in observe(rebound)["expression"]
     for variant in (
-        source.replace("record.kind", "record.count"),
-        source.replace("two-part", "two_part"),
-        source.replace('key.split("-")', 'key.split("-", 1)'),
-        source.replace("return x", "return x.replace('-', '_')"),
+        source.replace("record.kind}", "record.other}"),
+        source.replace("self.code = 'v1'", "self.code = 'v-1'"),
+        source.replace("record = Item(text)", "record = Item(text)\n    record.kind = 'new-value'"),
+        source.replace("self.kind = render(text)", "self.kind = render(text)\n        self.kind = render(text)"),
+        source.replace("record.kind}", "record.kind!s}"),
+        source.replace("group, category = key.split('-')", "raise ValueError('oops')"),
     ):
-        assert run(tmp_path, variant)[0] == []
+        assert observe(variant) is None
+    # A static regex and string template alone provide no execution evidence.
+    assert run(tmp_path, source)[0] == []
 
 
 def test_public_does_not_accept_inferred_relations():

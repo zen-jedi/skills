@@ -211,85 +211,156 @@ def _tables(path, module, functions):
             yield from _table(stmt, bindings)
 
 
-def _fields(cls, module, functions):
-    """Follow a finite, literal regex choice into a single field assignment."""
-    for branch in ast.walk(cls):
-        if not isinstance(branch, ast.If) or not isinstance(branch.test, ast.NamedExpr):
-            continue
-        capture = branch.test
-        search = capture.value
-        if not (
-            isinstance(search, ast.Call)
-            and isinstance(search.func, ast.Attribute)
-            and search.func.attr in {"match", "search", "fullmatch"}
-        ):
-            continue
-        pattern = vars(module).get(ast.unparse(search.func.value))
-        if type(pattern) is not re.Pattern or type(pattern.pattern) is not str or pattern.flags & re.IGNORECASE:
-            continue
-        for field, choices in re.findall(r"\(\?P<(\w+)>([\w|-]{1,120})\)", pattern.pattern):
-            inputs = choices.split("|")
-            if len(inputs) < 2 or not all(inputs):
-                continue
-            for stmt in branch.body:
-                if not isinstance(stmt, ast.Assign) or not isinstance(stmt.value, ast.Call):
-                    continue
-                owner = ast.unparse(stmt.value.func)
-                match = ast.unparse(capture.target)
-                if owner in functions and ast.unparse(stmt) == f"self.{field} = {owner}({match}.group('{field}'))":
-                    yield field, owner, inputs, stmt.lineno
+class FieldTrace:
+    """Join a one-string field transformation to a failing unpack in the same test."""
 
-
-def _consumers(scope, module):
-    """Recognize parse_*(f'{obj.x}-{obj.y}-...') with one delimiter and no format conversions."""
-    for call in ast.walk(scope):
-        if not (
-            isinstance(call, ast.Call)
-            and len(call.args) == 1
-            and isinstance(call.args[0], ast.JoinedStr)
-            and not call.keywords
-        ):
-            continue
-        parser = vars(module).get(ast.unparse(call.func))
-        parts = call.args[0].values
-        if type(parser) is not FunctionType or not parser.__name__.startswith("parse"):
-            continue
-        if not (3 <= len(parts) <= 11 and len(parts) % 2 and isinstance(parts[1], ast.Constant)):
-            continue
-        delim = parts[1].value
-        if delim not in ("-", "_") or not all(isinstance(p, ast.Constant) and p.value == delim for p in parts[1::2]):
-            continue
-        fields = parts[::2]
-        if all(
-            isinstance(p, ast.FormattedValue)
-            and not p.format_spec
-            and p.conversion == -1
-            and isinstance(p.value, ast.Attribute)
-            and isinstance(p.value.value, ast.Name)
-            for p in fields
-        ):
-            objects = {p.value.value.id for p in fields}
-            if len(objects) == 1:
-                yield objects.pop(), parser, delim, [p.value.attr for p in fields], call.lineno
-
-
-def _parsers(tree, module, functions):
-    producers = {c.name: list(_fields(c, module, functions)) for c in tree.body if isinstance(c, ast.ClassDef)}
-    for scope in (s for s in tree.body if isinstance(s, ast.FunctionDef)):
-        for obj, parser, delim, fields, line in _consumers(scope, module):
-            for bind in ast.walk(scope):
-                if not (
-                    isinstance(bind, ast.Assign)
-                    and isinstance(bind.value, ast.Call)
-                    and ast.unparse(bind.targets[0]) == obj
-                    and bind.lineno < line
+    def __init__(self, path, tree):
+        self.path = str(path)
+        self.destinations = {}
+        self.calls = {}
+        self.reset()
+        functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef) and not n.decorator_list}
+        for stmt in ast.walk(tree):
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.value, ast.Call):
+                target, call = stmt.targets[0], stmt.value
+                fn = functions.get(getattr(call.func, "id", None))
+                if (
+                    fn
+                    and len(_parameters(fn)) == 1
+                    and isinstance(target, ast.Attribute)
+                    and isinstance(target.value, ast.Name)
+                    and not fn.name.startswith("_")
                 ):
-                    continue
-                for field, owner, inputs, origin in producers.get(ast.unparse(bind.value.func), ()):
-                    if fields.count(field) == 1:
-                        for item in inputs:
-                            if delim in item:
-                                yield owner, item, parser, fields, field, delim, origin, line
+                    self.destinations[stmt.lineno, fn.name, fn.lineno] = target.value.id, target.attr
+            if (
+                isinstance(stmt, ast.Call)
+                and isinstance(stmt.func, ast.Name)
+                and len(stmt.args) == 1
+                and isinstance(stmt.args[0], ast.JoinedStr)
+                and not stmt.keywords
+            ):
+                self.calls.setdefault(stmt.lineno, []).append(stmt)
+
+    def reset(self):
+        self.outputs = []
+        self.entered = {}
+
+    def capture(self, frame, event, result):
+        # Read the argument at entry, before the callee can rebind it.
+        if event == "return":
+            call = self.entered.pop(id(frame), None)
+            if call and type(result) is str and len(result) <= 80:
+                self.outputs.append((*call, result))
+            return
+        if event != "call" or len(self.outputs) + len(self.entered) >= 32:
+            return
+        caller, code = frame.f_back, frame.f_code
+        if not caller or caller.f_code.co_filename != self.path or code.co_filename != self.path:
+            return
+        binding = self.destinations.get((caller.f_lineno, code.co_name, code.co_firstlineno))
+        if not binding or code.co_qualname != code.co_name:
+            return
+        value = frame.f_locals.get(code.co_varnames[0])
+        obj = caller.f_locals.get(binding[0])
+        if obj is not None and type(value) is str and len(value) <= 80:
+            self.entered[id(frame)] = obj, binding[1], value, code.co_name, code.co_firstlineno, caller.f_lineno
+
+    def failure(self, frames, test, root):
+        if len(self.outputs) >= 32 or len(frames) < 2 or str(frames[-2].path) != self.path:
+            return
+        parent, failure = frames[-2:]
+        line = parent.lineno + 1
+        calls = self.calls.get(line, ())
+        source = root / str(failure.path)
+        if len(calls) != 1 or not source.resolve().is_relative_to(root) or source.stat().st_size > 512_000:
+            return
+        call = calls[0]
+        if call.func.id != failure.name:
+            return
+        parts = call.args[0].values
+        if not (3 <= len(parts) <= 11 and len(parts) % 2 and isinstance(parts[1], ast.Constant)):
+            return
+        delim = parts[1].value
+        if (
+            type(delim) is not str
+            or len(delim) != 1
+            or not all(isinstance(p, ast.Constant) and p.value == delim for p in parts[1::2])
+        ):
+            return
+        # Only a direct, exact field list with a matching fixed-width split contract.
+        unpack = [
+            n
+            for n in ast.walk(ast.parse(source.read_bytes()))
+            if isinstance(n, ast.Assign)
+            and n.lineno == failure.lineno + 1
+            and len(n.targets) == 1
+            and isinstance(n.targets[0], ast.Tuple)
+        ]
+        fields = parts[::2]
+        if len(unpack) != 1 or len(unpack[0].targets[0].elts) != len(fields):
+            return
+        split = unpack[0].value
+        if not (
+            isinstance(split, ast.Call)
+            and isinstance(split.func, ast.Attribute)
+            and isinstance(split.func.value, ast.Name)
+            and split.func.attr == "split"
+            and len(split.args) == 1
+            and isinstance(split.args[0], ast.Constant)
+            and split.args[0].value == delim
+            and not split.keywords
+        ):
+            return
+        text = failure.frame.f_locals.get(split.func.value.id)
+        if type(text) is not str or len(text) > 256 or len(text.split(delim)) <= len(fields):
+            return
+        values = []
+        matches = []
+        for part in fields:
+            attr = getattr(part, "value", None)
+            if not (
+                isinstance(part, ast.FormattedValue)
+                and part.conversion == -1
+                and not part.format_spec
+                and isinstance(attr, ast.Attribute)
+                and isinstance(attr.value, ast.Name)
+            ):
+                return
+            obj = parent.frame.f_locals.get(attr.value.id)
+            state = object.__getattribute__(obj, "__dict__") if obj is not None else None
+            if type(state) is not dict or type(state.get(attr.attr)) is not str:
+                return
+            value = state[attr.attr]
+            if len(value) > 80:
+                return
+            values.append(value)
+            owners = [entry for entry in self.outputs if entry[0] is obj and entry[1] == attr.attr]
+            if len(owners) > 1:
+                return
+            for _, key, arg, name, start, origin, result in owners:
+                if result is value and delim in result and delim not in arg:
+                    matches.append((len(values) - 1, name, start, origin, arg, result, key))
+        if len(matches) != 1 or delim.join(values) != text:
+            return
+        index, name, start, origin, arg, result, key = matches[0]
+        values[index] = arg
+        control = delim.join(values)
+        if len(control.split(delim)) != len(fields):
+            return
+        return dict(
+            name=name,
+            line=start,
+            status="relation",
+            contract_probe=True,
+            relation_kind="caller",
+            edges=[],
+            expression=f"pytest {test[:160]} failed. At line {origin}, {name}({arg!r}) -> {result!r} introduced "
+            f"the separator {delim!r} into field {key}. At line {line}, {ast.unparse(call)[:180]}",
+            expected=f"{source.name}:{failure.lineno + 1} unpacks split({delim!r}) into {len(fields)} fields",
+            observed=f"{failure.name}({text!r}) raised ValueError with {len(text.split(delim))} fields. "
+            f"Changing only {key} back to the input gives {control!r}, {len(fields)} fields. "
+            "This control checks only the split, not the rest of the test.",
+        )
 
 
 def probe(module, path, root, test, gaps):
@@ -356,38 +427,10 @@ def probe(module, path, root, test, gaps):
                 ok, expected, actual = _measure(fn, challenge, kind)
                 if not ok:
                     args = ", ".join(map(repr, challenge))
-                    yield row(name, f"{name}({args}) [{basis}]", expected, actual, inferred, relation_kind="contract")
+                    doc = " ".join((ast.get_docstring(node) or "").split())
+                    quote = f" Docstring: {doc!r}" if doc and len(doc) <= 300 else ""
+                    yield row(
+                        name, f"{name}({args}) [{basis}]{quote}", expected, actual, inferred, relation_kind="contract"
+                    )
             except Exception:
                 gaps.append({"reason": "contract_measurement_unavailable", "name": name})
-    for index, (name, arg, parser, fields, field, delim, producer, consumer) in enumerate(
-        _parsers(tree, module, functions)
-    ):
-        if index >= 8:
-            gaps.append({"reason": "contract_parser_budget"})
-            break
-        try:
-            result = vars(module)[name](arg)
-            if type(result) is not str or len(result) > 80 or delim not in result:
-                continue
-            # Synthetic siblings are fixed. Change only the delimiter inside the field.
-            text = delim.join(result if f == field else "a" for f in fields)
-            escaped = result.replace(delim, "_" if delim == "-" else "-")
-            control = delim.join(escaped if f == field else "a" for f in fields)
-            if not parser(control):
-                continue
-            try:
-                parser(text)
-            except ValueError:
-                expr = f"{name}({arg!r}) -> {result!r} (accepted capture line {producer})"
-                expected = f"fit {field} field of {parser.__name__} at line {consumer}"
-                yield row(
-                    name,
-                    expr,
-                    expected,
-                    f"{parser.__name__}({text!r}) raises ValueError, "
-                    f"{control!r} parses with the same synthetic siblings",
-                    True,
-                    relation_kind="caller",
-                )
-        except Exception:
-            gaps.append({"reason": "contract_parser_unavailable", "name": name})
