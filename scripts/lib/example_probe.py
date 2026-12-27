@@ -155,15 +155,119 @@ def _string_example(test, example, got, returned):
     try:
         call = ast.parse(example.source, mode="eval").body
         want = ast.parse(example.want.strip(), mode="eval").body
-        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == code.co_name
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
                 and all(k.arg is not None for k in call.keywords)
                 and isinstance(want, ast.Constant) and type(want.value) is str and want.value != value):
             return False
+        if call.func.id != code.co_name:
+            owner = test.globs.get(code.co_name)
+            if (type(owner) is not FunctionType or owner.__code__ is not code
+                    or test.globs.get(call.func.id) is not owner
+                    or test.name != f"{owner.__module__}.{owner.__qualname__}"):
+                return False
         for arg in [*call.args, *(k.value for k in call.keywords)]:
             ast.literal_eval(arg)
     except (SyntaxError, ValueError, TypeError, RecursionError):
         return False
     return True
+
+
+def _record_fields(value):
+    """Bound access to ordinary named tuple fields without invoking user getters."""
+    cls = type(value)
+    if type(cls) is not type or len(cls.__bases__) != 1 or cls.__base__ is not tuple:
+        return ()
+    fields = vars(cls).get("_fields")
+    if (type(fields) is not tuple or not 1 <= len(fields) == tuple.__len__(value) <= 12
+            or not all(type(f) is str and f.isidentifier() and len(f) <= 48 for f in fields)):
+        return ()
+    return fields
+
+
+def _field_change(record, supplied, expected, actual):
+    """Find one discrepant field with a matching peer in the same factory result."""
+    fields = _record_fields(record)
+    candidates = []
+    for i, outer in enumerate(fields):
+        part = tuple.__getitem__(record, i)
+        for j, inner in enumerate(_record_fields(part)):
+            old = tuple.__getitem__(part, j)
+            if type(old) is not str or old == supplied or len(old) > 16 or expected.replace(supplied, old) != actual:
+                continue
+            if not any(type(other) is type(part) and tuple.__len__(other) > j
+                       and type(tuple.__getitem__(other, j)) is str
+                       and tuple.__getitem__(other, j) == supplied for other in tuple.__iter__(record)):
+                continue
+            changed = list(tuple.__iter__(part))
+            changed[j] = supplied
+            updated = list(tuple.__iter__(record))
+            updated[i] = tuple.__new__(type(part), changed)
+            candidates.append((tuple.__new__(type(record), updated), f"{outer}.{inner}", old))
+    if len(candidates) == 1:
+        return candidates[0]
+
+
+def _factory_example(test, example, got, returned):
+    """Check a documented factory -> consumer comparison by varying one field.
+
+    None leaves ordinary doctests alone. False withholds ambiguous attribution.
+    """
+    if got != "False\n" or example.want != "True\n" or len(example.source) > 380:
+        return
+    body = ast.parse(example.source).body
+    if len(body) != 2 or not isinstance(body[0], ast.Assign) or not isinstance(body[1], ast.Expr):
+        return
+    binding, compare = body[0], body[1].value
+    maker = binding.value
+    if not (len(binding.targets) == 1 and isinstance(binding.targets[0], ast.Name)
+            and isinstance(maker, ast.Call) and isinstance(maker.func, ast.Name)
+            and test.name.endswith("." + maker.func.id) and len(maker.args) == 1 and not maker.keywords
+            and isinstance(maker.args[0], ast.Constant) and type(maker.args[0].value) is str
+            and isinstance(compare, ast.Compare) and len(compare.ops) == 1 and isinstance(compare.ops[0], ast.Eq)
+            and isinstance(compare.left, ast.Call) and isinstance(compare.left.func, ast.Name)
+            and isinstance(compare.comparators[0], ast.Constant) and type(compare.comparators[0].value) is str):
+        return
+    call, variable = compare.left, binding.targets[0].id
+    uses = [k.arg for k in call.keywords if isinstance(k.value, ast.Name) and k.value.id == variable]
+    if len(uses) != 1 or not uses[0]:
+        return
+    code, actual = returned
+    expected, supplied = compare.comparators[0].value, maker.args[0].value
+    producer = test.globs.get(maker.func.id)
+    if (type(producer) is not FunctionType or producer.__code__.co_filename != test.filename
+            or test.name != f"{producer.__module__}.{producer.__qualname__}"):
+        return False
+    consumer = test.globs.get(call.func.id)
+    record = test.globs.get(variable)
+    if (type(consumer) is not FunctionType or consumer.__code__ is not code or code.co_filename != test.filename
+            or not 0 < len(supplied) <= 16 or len(expected) > 180 or supplied not in expected or actual == expected):
+        return False
+    try:
+        change = _field_change(record, supplied, expected, actual)
+        if not change:
+            return False
+        revised, field, old = change
+
+        def run(config):
+            args = [ast.literal_eval(a) for a in call.args]
+            kwargs = {k.arg: ast.literal_eval(k.value) for k in call.keywords if k.arg != uses[0]}
+            return consumer(*args, **kwargs, **{uses[0]: config})
+
+        control = run(record)
+        if type(control) is not str or control != actual:
+            return False
+        replay = run(revised)
+        if type(replay) is not str or replay != expected:
+            return False
+        # A stateful consumer might return the right answer on a later call
+        # regardless of the argument. Restore the original input to check it.
+        restored = run(record)
+        if type(restored) is not str or restored != actual:
+            return False
+    except (Exception, SystemExit):
+        return False
+    return (f"Expected {expected!r}, returned {actual!r}. Changing only {variable}.{field} "
+            f"from {old!r} to the supplied argument {supplied!r} restored the expected output.")
 
 
 class Observer(doctest.DocTestRunner):
@@ -288,16 +392,26 @@ class Observer(doctest.DocTestRunner):
         ):
             self.record(test, example, "representation_only", got)
             return
+        direct = self._called_owner(test) and _string_example(test, example, got, self.string_return)
+        if self.local and self.witness and self.string_return and self._called_owner(test):
+            comparison = _factory_example(test, example, got, self.string_return)
+            if comparison is False:
+                self.record(test, example, "ambiguous_delegation", got)
+                return
+            if comparison:
+                self.record(test, example, "defect", got)
+                self.rows[-1]["factory_example"] = comparison
+                return
         self.record(
             test,
             example,
             "defect"
-            if self.localized(test, self.prior_expression + example.source) and example.want
+            if direct or (self.localized(test, self.prior_expression + example.source) and example.want)
             else "unconfirmed_mismatch",
             got,
         )
 
-        if self.rows[-1]["status"] == "defect" and _string_example(test, example, got, self.string_return):
+        if direct:
             self.rows[-1]["string_example"] = True
 
     def report_unexpected_exception(self, out, test, example, exc_info):
