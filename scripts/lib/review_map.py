@@ -9,7 +9,7 @@ from collections import Counter, defaultdict
 from pathlib import PurePosixPath
 
 from .boundary_probe import direct_assertions
-from .contract_probe import _range_contract, _table, surface
+from .contract_probe import _range_contract, _table, direct_tables, surface
 from .git_ops import EXIT_CLI_ERROR, EXIT_INTERNAL, LcbError, is_test_path, run_git
 from .polyglot_graph import POLYGLOT_SUFFIXES, PolyglotIndex
 from .review_imports import generated_js_imports, test_setup
@@ -394,6 +394,8 @@ def _example_inventory(module, source, area, *, contracts=False):
         area["contract_hints"] = sorted(set(_inventory_contracts(module, source, public, test_module)))
     if test_module:
         area["direct_assertions"] = [call.lineno for call, _ in direct_assertions(module, lines)]
+        if contracts and len(source) <= 512_000:
+            area["direct_assertions"].extend(call.lineno for call, _ in direct_tables(module))
     for node in ast.walk(module):
         if test_module and isinstance(node, ast.Assert):
             area["assertion_lines"].append(node.lineno)

@@ -314,12 +314,18 @@ def _test_rows(path, target, boundary=False, witness=False):
                 checks[call.lineno] = name, _return_literal(expected)
                 if not isinstance(operator, ast.Eq):
                     identities[call.lineno] = isinstance(operator, ast.IsNot)
+        for call, params in contracts["direct_tables"](tree):
+            name = call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id
+            if name in definitions or name in aliases:
+                tables[call.lineno] = params
+                checks[call.lineno] = name, None
         # Pytest rewrites every assertion in the file before item selection.
         # Dense suites with direct oracles already supply the source, line,
         # return and traceback independently of the formatted assertion diff.
         dense = bool(checks) and sum(isinstance(n, ast.Assert) for n in ast.walk(tree)) > test_limit
         return checks, aliases, identities, dense
 
+    tables = {}
     test_tree = ast.parse(target.read_text()) if witness and boundary else None
     checks, aliases, identities, dense = direct_checks(test_tree) if test_tree else ({}, {}, {}, False)
     results = contracts["ResultTrace"](path, target, definitions, test_tree) if test_tree else None
@@ -378,6 +384,7 @@ def _test_rows(path, target, boundary=False, witness=False):
             self.membership = {}
             self.failed_assertion = None
             self.returns = {}
+            self.table_expected = {}
             pending_returns = {}
             callspec = getattr(item, "callspec", None)
             self.params = frozenset(getattr(callspec, "params", ()) or ())
@@ -397,12 +404,23 @@ def _test_rows(path, target, boundary=False, witness=False):
                         if (actual in definitions and actual in (symbol, aliases.get(symbol))
                                 and frame.f_code.co_qualname == actual
                                 and frame.f_code.co_firstlineno == definitions[actual].lineno):
+                            if line in tables:
+                                # Bind both operands to this collected case and the actual call.
+                                x, y = tables[line]
+                                params = getattr(callspec, "params", {})
+                                if (type(params.get(x)) is not str or type(params.get(y)) is not str
+                                        or caller.f_locals.get(x) is not params[x]
+                                        or caller.f_locals.get(y) is not params[y]
+                                        or not frame.f_code.co_argcount
+                                        or frame.f_locals.get(frame.f_code.co_varnames[0]) is not params[x]):
+                                    return
+                                self.table_expected[line] = _return_literal(params[y])
                             self.direct[line] = actual if line not in self.direct else None
                             if self.direct[line]:
                                 args = _witness_args(frame, symbol, source_lines[line - 1].strip(), self.params)
                                 if args:
                                     call, expected = args
-                                    self.witnesses[line] = actual + call[len(symbol):], expected
+                                    self.witnesses[line] = actual + call[len(symbol):], self.table_expected.get(line, expected)
                             pending_returns[id(frame)] = line
                     return
                 if event == "return" and pending_returns:
@@ -501,7 +519,7 @@ def _test_rows(path, target, boundary=False, witness=False):
                 for line, name in self.direct.items():
                     # Require an exact, non-opaque return. A Python profile callback
                     # also receives None when unwinding an exception.
-                    expected = checks[line][1]
+                    expected = self.table_expected.get(line, checks[line][1])
                     if line in identities or name == self.owners[item.nodeid]:
                         continue  # Existing named pass reporting owns this row.
                     if not name or expected in (None, "None") or self.returns.get(line) != expected:
@@ -536,7 +554,7 @@ def _test_rows(path, target, boundary=False, witness=False):
                                 or frames[index + 1].frame.code.raw is not unittest.TestCase.assertEqual.__code__):
                             continue
                     returned = self.returns.get(line)
-                    expected = checks[line][1]
+                    expected = self.table_expected.get(line, checks[line][1])
                     if returned is None or expected is None:
                         continue
                     # Literal spelling distinguishes the singletons from 0 and 1.

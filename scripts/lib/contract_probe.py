@@ -339,10 +339,16 @@ def _table(test, bindings):
     ):
         return
     fields, rows = mark.args
+    if isinstance(fields, ast.Constant) and type(fields.value) is str:
+        names = tuple(x.strip() for x in fields.value.split(","))
+    elif isinstance(fields, (ast.Tuple, ast.List)) and all(
+        isinstance(e, ast.Constant) and type(e.value) is str for e in fields.elts
+    ):
+        names = tuple(e.value for e in fields.elts)
+    else:
+        return
     if not (
-        isinstance(fields, ast.Constant)
-        and type(fields.value) is str
-        and tuple(x.strip() for x in fields.value.split(",")) == params
+        names == params
         and isinstance(rows, (ast.Tuple, ast.List))
         and 1 <= len(rows.elts) <= 32
     ):
@@ -382,6 +388,25 @@ def _table(test, bindings):
     ):
         for row in rows.elts:
             yield name, unpack, row.lineno, row.elts[0].value, row.elts[1].value
+
+
+def direct_tables(tree):
+    """Locate exact single-call assertions backed by bounded literal pytest rows."""
+    for test in tree.body:
+        if not isinstance(test, ast.FunctionDef) or not test.decorator_list or len(test.body) != 1:
+            continue
+        check = test.body[0]
+        if not isinstance(check, ast.Assert) or not isinstance(check.test, ast.Compare):
+            continue
+        call = check.test.left
+        if not isinstance(call, ast.Call) or check.lineno != check.end_lineno:
+            continue
+        if not (isinstance(call.func, ast.Name) or
+                isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)):
+            continue
+        symbol = ast.unparse(call.func)
+        if next(_table(test, {symbol: symbol}), None):
+            yield call, _parameters(test)
 
 
 def _calendar_argument(node, constructors, values):
