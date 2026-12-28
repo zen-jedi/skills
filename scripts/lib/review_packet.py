@@ -415,6 +415,16 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
             **({"contract_probe": True} if r.get("contract_probe") else {}),
             **({"test": r["test"], "test_line": r["test_line"]} if "test" in r else {}),
         }
+        if extended and r["status"] == "defect" and r.get("identity_check"):
+            option["comparison"] = (
+                f"Executable doctest {r['expression']} requires the identity comparison to be {r['expected']}. "
+                f"Both runs evaluated it to {r['observed']}. {r['identity_check']}"
+            )
+        if extended and r["status"] == "defect" and r.get("result_field"):
+            option["comparison"] = (
+                f"Test {r['test'][:160]} line {r['test_line']} failed twice. {r['expression']}. "
+                f"The same object's field {r['result_field']} was {r['observed']} on return and at the assertion."
+            )
         if extended and r.get("factory_example") and r["status"] == "defect":
             option["comparison"] = f"Doctest {r['expression']} failed twice. {r['factory_example']}"
             option["factory_example"] = True

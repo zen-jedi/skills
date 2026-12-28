@@ -23,8 +23,8 @@ def _test_rows(path, target, boundary=False, witness=False):
     source_lines = target.read_text().splitlines()
     tree = ast.parse(path.read_text())
     definitions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
-    trace_type = runpy.run_path(str(Path(__file__).with_name("contracts.py")))["FieldTrace"] if witness else None
-    fields = trace_type(path, tree) if trace_type else None
+    contracts = runpy.run_path(str(Path(__file__).with_name("contracts.py"))) if witness else {}
+    fields = contracts["FieldTrace"](path, tree) if witness else None
     helpers = runpy.run_path("/boundaries.py") if boundary else {}
     sampler = helpers["Sampler"](path) if boundary else None
     stream = sys.__stdout__
@@ -287,8 +287,7 @@ def _test_rows(path, target, boundary=False, witness=False):
 
     test_limit = 100
 
-    def direct_checks():
-        tree = ast.parse(target.read_text())
+    def direct_checks(tree):
         aliases = {
             alias.asname: alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
             for alias in node.names if alias.asname and alias.name in definitions
@@ -306,7 +305,10 @@ def _test_rows(path, target, boundary=False, witness=False):
         dense = bool(checks) and sum(isinstance(n, ast.Assert) for n in ast.walk(tree)) > test_limit
         return checks, aliases, identities, dense
 
-    checks, aliases, identities, dense = direct_checks() if witness and boundary else ({}, {}, {}, False)
+    test_tree = ast.parse(target.read_text()) if witness and boundary else None
+    checks, aliases, identities, dense = direct_checks(test_tree) if test_tree else ({}, {}, {}, False)
+    results = contracts["ResultTrace"](path, target, definitions, test_tree) if test_tree else None
+    field_lines = set(results.checks) if results else set()
 
     collection_failed = False
 
@@ -332,10 +334,10 @@ def _test_rows(path, target, boundary=False, witness=False):
                     owner = max(options, key=len)
                     self.owners[item.nodeid] = owner
                     groups.setdefault(owner, []).append(item)
-                elif checks:
+                elif checks or field_lines:
                     code = getattr(getattr(item, "obj", None), "__code__", None)
                     if code and code.co_filename == str(target) and any(
-                        line in checks for _, _, line in code.co_lines()
+                        line in checks or line in field_lines for _, _, line in code.co_lines()
                     ):
                         self.owners[item.nodeid] = None
                         extra.append(item)
@@ -352,6 +354,8 @@ def _test_rows(path, target, boundary=False, witness=False):
             name = self.owners[item.nodeid]
             if fields:
                 fields.reset()
+            if field_lines:
+                results.reset()
             self.call_lines = set()
             self.direct = {}
             self.witnesses = {}
@@ -363,6 +367,8 @@ def _test_rows(path, target, boundary=False, witness=False):
             self.params = frozenset(getattr(callspec, "params", ()) or ())
 
             def trace(frame, event, arg):
+                if field_lines and frame.f_code.co_filename == results.path:
+                    results.capture(frame, event, arg)
                 if fields and fields.calls and fields.destinations and frame.f_code.co_filename == fields.path:
                     fields.capture(frame, event, arg)
                 if (checks and event == "call" and frame.f_code.co_filename == str(path)
@@ -452,6 +458,10 @@ def _test_rows(path, target, boundary=False, witness=False):
                 last = call.excinfo.traceback[-1]
                 if str(last.path) == str(target) and not hasattr(report, "wasxfail"):
                     self.failed_assertion = last.lineno + 1
+                    if field_lines and report.failed:
+                        evidence = results.failure(last, item.nodeid)
+                        if evidence:
+                            print(json.dumps({"examples": [evidence]}), file=stream, flush=True)
             if not (self.direct or (fields and fields.outputs)):
                 return
             if hasattr(report, "wasxfail"):

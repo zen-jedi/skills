@@ -270,6 +270,31 @@ def _factory_example(test, example, got, returned):
             f"from {old!r} to the supplied argument {supplied!r} restored the expected output.")
 
 
+def _identity_check(test, example):
+    """An exact doctest comparing the documented call with a module singleton."""
+    if example.want not in ("True\n", "False\n") or len(example.source) > 256:
+        return
+    try:
+        expr = ast.parse(example.source, mode="eval").body
+        if (not isinstance(expr, ast.Compare) or len(expr.ops) != 1
+                or not isinstance(expr.ops[0], (ast.Is, ast.IsNot))):
+            return
+        call, ref = expr.left, expr.comparators[0]
+        if (not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name)
+                or not isinstance(ref, ast.Name) or ref.id not in test.globs or call.keywords):
+            return
+        for arg in call.args:
+            ast.literal_eval(arg)
+    except (SyntaxError, ValueError, TypeError, RecursionError):
+        return
+    owner = test.globs.get(call.func.id)
+    sentinel = test.globs[ref.id]
+    if (type(owner) is FunctionType and owner.__code__.co_filename == test.filename
+            and test.name == f"{owner.__module__}.{owner.__qualname__}"
+            and ref.id in owner.__globals__ and owner.__globals__[ref.id] is sentinel):
+        return owner.__code__, ref.id, sentinel, isinstance(expr.ops[0], ast.IsNot), owner.__globals__
+
+
 def _exception_text(example, got):
     """Matching exception types with different messages do not identify a faulty owner."""
     if not example.exc_msg or not got.startswith("Traceback (most recent call last):"):
@@ -359,6 +384,7 @@ class Observer(doctest.DocTestRunner):
     def __init__(self, local, sampler=None, *, witness=False):
         self.witness = witness
         self.guarded_bytes = set()
+        self.identity = None
         self.callback = None
         self.returned = self.delegation = self.string_return = None
         super().__init__(verbose=True, optionflags=0 if local else doctest.FAIL_FAST)
@@ -381,6 +407,8 @@ class Observer(doctest.DocTestRunner):
             self.delegation.observe(frame, event, arg)
         if (self.witness and event == "return" and parent is not None
                 and parent.f_code.co_filename.startswith("<doctest ")):
+            if self.identity and frame.f_code is self.identity[0]:
+                self.identical = arg is self.identity[2]
             if type(arg) is OrderedDict:
                 self.returned = frame.f_code.co_name, arg
             elif type(arg) is bytes and len(arg) <= 180:
@@ -404,6 +432,8 @@ class Observer(doctest.DocTestRunner):
 
     def report_start(self, out, test, example):
         self.returned = self.string_return = self.byte_return = None
+        self.identity = _identity_check(test, example) if self.local and self.witness else None
+        self.identical = None
         self.callback = _callback_pair(test, example.source) if self.local and self.witness else None
         self.mapped = []
         self.delegation = _delegation(test, example) if self.witness and example.want else None
@@ -479,6 +509,16 @@ class Observer(doctest.DocTestRunner):
     def report_failure(self, out, test, example, got):
         sys.setprofile(None)
         if self.local and self.witness and self._called_owner(test):
+            if self.identity:
+                _, name, sentinel, negated, namespace = self.identity
+                if (self.identical is None or name not in test.globs or test.globs[name] is not sentinel
+                        or name not in namespace or namespace[name] is not sentinel
+                        or got != repr(self.identical != negated) + "\n" or got == example.want):
+                    self.record(test, example, "unconfirmed_mismatch", got)
+                    return
+                self.record(test, example, "defect", got)
+                self.rows[-1]["identity_check"] = f"Return object is {'also' if self.identical else 'distinct from'} {name}."
+                return
             if _exception_text(example, got):
                 self.record(test, example, "unconfirmed_exception_text", got)
                 return

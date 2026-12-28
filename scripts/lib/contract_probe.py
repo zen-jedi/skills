@@ -3,6 +3,7 @@
 import ast
 import contextlib
 import datetime
+import inspect
 import io
 import itertools
 import re
@@ -469,6 +470,105 @@ def _tables(path, module, functions):
             yield from _table(stmt, bindings)
 
 
+def _result_checks(test, definitions):
+    """Find a direct assignment followed by unmodified, literal field checks."""
+    for function in test.body:
+        if not isinstance(function, ast.FunctionDef) or not function.name.startswith("test_"):
+            continue
+        for index, stmt in enumerate(function.body):
+            if (not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name)
+                    or not isinstance(stmt.value, ast.Call) or not isinstance(stmt.value.func, ast.Name)):
+                continue
+            call = stmt.value
+            name, variable = call.func.id, stmt.targets[0].id
+            if (name not in definitions or name.startswith("_") or definitions[name].decorator_list
+                    or len(call.args) != 1 or call.keywords or not isinstance(call.args[0], ast.Constant)
+                    or type(call.args[0].value) is not str or len(call.args[0].value) > 1024):
+                continue
+            for check in function.body[index + 1:index + 9]:
+                if (not isinstance(check, ast.Assert) or check.msg or not isinstance(check.test, ast.Compare)
+                        or len(check.test.ops) != 1 or not isinstance(check.test.ops[0], ast.Eq)):
+                    break
+                attr, expected = check.test.left, check.test.comparators[0]
+                if (not isinstance(attr, ast.Attribute) or not isinstance(attr.value, ast.Name)
+                        or attr.value.id != variable or attr.attr.startswith("_")):
+                    break
+                if isinstance(expected, ast.Constant) and type(expected.value) is str and len(expected.value) <= 120:
+                    yield call.lineno, name, variable, call.args[0].value, check.lineno, attr.attr, expected.value
+                elif not (isinstance(expected, ast.Attribute) and isinstance(expected.value, ast.Name)):
+                    break
+
+
+class ResultTrace:
+    """Bind a failing field assertion to the same object and string observed on return."""
+
+    def __init__(self, path, target, definitions, test):
+        self.path, self.target = str(path), str(target)
+        self.definitions = definitions
+        self.checks = {}
+        for line, *check in _result_checks(test, definitions):
+            self.checks.setdefault(line, []).append(check)
+        self.reset()
+
+    def reset(self):
+        self.seen = set()
+        self.pending = {}
+        self.observed = {}
+
+    @staticmethod
+    def text(obj, key):
+        # Do not invoke dynamic getters on an untrusted test result.
+        if type(type(obj)) is not type or type(obj).__getattribute__ is not object.__getattribute__:
+            return
+        value = inspect.getattr_static(obj, key, None)
+        if type(value) is str and len(value) <= 120:
+            return value
+
+    def capture(self, frame, event, result):
+        if event == "return":
+            pending = self.pending.pop(id(frame), None)
+            if pending:
+                line, caller = pending
+                for name, variable, _, check, key, expected in self.checks[line]:
+                    actual = self.text(result, key)
+                    if actual is not None and actual != expected:
+                        self.observed[check] = line, caller, name, variable, result, key, expected, actual
+            return
+        caller, code = frame.f_back, frame.f_code
+        if event != "call" or caller is None or caller.f_code.co_filename != self.target:
+            return
+        line = caller.f_lineno
+        if line not in self.checks:
+            return
+        name, _, literal, *_ = self.checks[line][0]
+        if (code.co_qualname != name or code.co_firstlineno != self.definitions[name].lineno
+                or code.co_filename != self.path or not code.co_argcount):
+            return
+        if line in self.seen:
+            for _, _, _, check, _, _ in self.checks[line]:
+                self.observed.pop(check, None)
+            return
+        self.seen.add(line)
+        value = frame.f_locals.get(code.co_varnames[0])
+        if type(value) is str and value == literal:
+            self.pending[id(frame)] = line, caller
+
+    def failure(self, entry, test):
+        check = entry.lineno + 1
+        if str(entry.path) != self.target or check not in self.observed:
+            return
+        line, caller, name, var, obj, key, expected, actual = self.observed[check]
+        if (entry.frame.raw is not caller or caller.f_locals.get(var) is not obj
+                or self.text(obj, key) != actual):
+            return
+        literal = repr(self.checks[line][0][2])
+        argument = literal if len(literal) <= 380 else "..."
+        return dict(name=name, line=self.definitions[name].lineno, test=test, test_line=check,
+                    expression=f"{var} = {name}({argument}) at line {line}; assert {var}.{key} == {expected!r}",
+                    expected=repr(expected), observed=repr(actual), source="test", edges=[],
+                    status="defect", result_field=key)
+
+
 class FieldTrace:
     """Join a one-string field transformation to a failing unpack in the same test."""
 
@@ -621,6 +721,83 @@ class FieldTrace:
         )
 
 
+def _range_contract(functions):
+    """Recognize one documented half-open interval layout, including its bit width."""
+    layouts = []
+    for name, node in functions.items():
+        doc = " ".join((ast.get_docstring(node) or "").lower().split())
+        if len(_parameters(node)) != 1 or "range" not in doc or len(doc) > 800:
+            continue
+        bounds = re.findall(r"\b([a-z]+)(?:_i)?\s*<=\s*\w+\s*<\s*([a-z]+)(?:_i)?\b", doc)
+        packing = re.findall(r"\b([a-z]+)\s*<<\s*(\d{1,2})\s*\)?\s*\|\s*([a-z]+)\b", doc)
+        if len(bounds) != 1 or len(packing) != 1:
+            continue
+        # Qualifiers following the formula may describe a different representation.
+        if re.search(r"\b(?:not|never|inclusive)\b", doc.partition("|")[0]):
+            continue
+        start, bits, end = packing[0]
+        if bounds[0] == (start, end) and start != end and 4 <= int(bits) <= 64:
+            layouts.append((name, int(bits)))
+    if len(layouts) == 1:
+        return layouts[0]
+
+
+def _range_checks(module, functions, gaps):
+    """Probe producer and consumer separately. Never feed one suspect result to the other."""
+    layout = _range_contract(functions)
+    if not layout:
+        return
+    producer, bits = layout
+    contract = f"{producer} documents start <= x < end, packed as (start << {bits}) | end"
+    intervals = [(2, 5), (7, 11)]
+    try:
+        encode = vars(module)[producer]
+        empty = encode([])
+        if type(empty) is tuple and not empty:
+            examples = []
+            for lo, hi in intervals:
+                values = list(range(lo, hi))
+                got = encode(values.copy())
+                if type(got) is not tuple or len(got) != 1 or type(got[0]) is not int:
+                    break
+                if not 0 <= got[0] < 1 << (2 * bits):
+                    break
+                start, end = divmod(got[0], 1 << bits)
+                if (start, end) == (lo, hi):
+                    break
+                examples.append(f"{values} returned {got!r}, i.e. [{start}, {end}) instead of [{lo}, {hi})")
+            if len(examples) == len(intervals):
+                yield producer, contract, "represent exactly the input integers", "; ".join(examples)
+    except Exception:
+        gaps.append({"reason": "contract_measurement_unavailable", "name": producer})
+
+    consumers = []
+    for name, node in functions.items():
+        doc = " ".join((ast.get_docstring(node) or "").lower().split())
+        if (len(_parameters(node)) == 2 and isinstance(node.returns, ast.Name) and node.returns.id == "bool"
+                and re.search(r"\b(?:falls? (?:in|into)|belongs? to|is in)\b.{0,50}\branges?\b", doc)
+                and not re.search(r"\b(?:not|never|inclusive)\b", doc)):
+            consumers.append(name)
+    if len(consumers) != 1:
+        return
+    name = consumers[0]
+    contains = vars(module)[name]
+    examples = []
+    for lo, hi in intervals:
+        packed = ((lo << bits) | hi,)
+        try:
+            results = [contains(point, packed) for point in (lo - 1, lo, hi - 1, hi, hi + 1)]
+        except Exception:
+            gaps.append({"reason": "contract_measurement_unavailable", "name": name})
+            return
+        if not all(type(v) is bool for v in results) or results != [False, True, True, True, False]:
+            return
+        examples.append(f"{name}({hi}, {packed}) returned True for [{lo}, {hi})")
+    yield name, contract + ". Membership on independently packed ranges", (
+        "the right endpoint is excluded, so each call must return False"
+    ), "; ".join(examples) + ". The first and last included points passed. Both exterior neighbors were rejected"
+
+
 def probe(module, path, root, test, gaps):
     """Replay challenges and retain matching literals only as peer corroboration."""
     if path.stat().st_size > 512_000:
@@ -682,6 +859,8 @@ def probe(module, path, root, test, gaps):
         except Exception:
             gaps.append({"reason": "contract_table_unavailable"})
         return
+    for name, expression, expected, actual in _range_checks(module, functions, gaps):
+        yield row(name, expression, expected, actual, True, relation_kind="contract", measurement="packed_range")
     remaining = 32
     for name, node in functions.items():
         fn = vars(module)[name]
