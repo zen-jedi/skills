@@ -481,6 +481,109 @@ def _calendar_checks(path, module, functions):
         yield call.func.id, check.lineno, args, positive
 
 
+def _literal_bindings(tree, module, functions):
+    """Resolve explicit imports to the exact loaded API, including package exports."""
+    names = {"pytestmark", "__test__"}
+    bindings = {}
+    owners = {module.__name__, module.__name__.partition(".")[0]}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.FunctionDef):
+            if (stmt.name in names or stmt.name.startswith(("setup", "teardown", "pytest_"))
+                    or any("fixture" in ast.unparse(dec) for dec in stmt.decorator_list)):
+                return {}
+            names.add(stmt.name)
+        elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            for item in stmt.names:
+                key = item.asname or item.name.split(".")[0]
+                if key in names or item.name == "*" or getattr(stmt, "level", 0):
+                    return {}
+                names.add(key)
+                direct = isinstance(stmt, ast.ImportFrom)
+                source = stmt.module if direct else item.name if item.asname else key
+                owner = module if source == module.__name__ else sys.modules.get(source)
+                if (source not in owners or type(owner) is not type(sys)
+                        or not direct and item.name != module.__name__ and item.name not in sys.modules):
+                    continue
+                for name in functions:
+                    if direct and item.name != name:
+                        continue
+                    if vars(owner).get(name) is vars(module)[name]:
+                        bindings[key if direct else f"{key}.{name}"] = (owner, name, vars(module)[name])
+        elif isinstance(stmt, ast.Assign) and all(isinstance(t, ast.Name) for t in stmt.targets):
+            if any(t.id in names for t in stmt.targets):
+                return {}
+            try:
+                ast.literal_eval(stmt.value)
+            except (ValueError, TypeError, RecursionError):
+                return {}
+            names.update(t.id for t in stmt.targets)
+        elif isinstance(stmt, (ast.If, ast.Try)):
+            # Allow version and optional-import blocks only if they cannot
+            # skip the module, change a binding or run setup code.
+            conditional = set()
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.alias):
+                    conditional.add(node.asname or node.name.split(".")[0])
+                elif isinstance(node, ast.Call) or isinstance(node, ast.ExceptHandler) and node.name:
+                    return {}
+                elif isinstance(node, ast.stmt) and not isinstance(node, (ast.If, ast.Try, ast.Import, ast.ImportFrom)):
+                    return {}
+            if "*" in conditional or names & conditional:
+                return {}
+            names.update(conditional)
+        elif not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)):
+            return {}
+    return bindings
+
+
+def _literal_assertions(path, module, functions, gaps):
+    """Recover small independent equality tests without executing the uncollected file."""
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 256_000:
+        return
+    tree = ast.parse(path.read_bytes())
+    bindings = _literal_bindings(tree, module, functions)
+    if not bindings:
+        return
+    remaining = 32
+    for test in tree.body:
+        if (not isinstance(test, ast.FunctionDef) or not test.name.startswith("test_")
+                or test.decorator_list or test.args.args or test.args.posonlyargs or test.args.kwonlyargs
+                or test.args.vararg or test.args.kwarg or len(test.body) > 8
+                or not all(isinstance(s, ast.Assert) and not s.msg for s in test.body)):
+            continue
+        for check in test.body:
+            expr = check.test
+            if (not isinstance(expr, ast.Compare) or len(expr.ops) != 1 or not isinstance(expr.ops[0], ast.Eq)
+                    or not isinstance(expr.left, ast.Call) or not isinstance(expr.comparators[0], ast.Constant)):
+                break
+            call, want = expr.left, expr.comparators[0].value
+            binding = bindings.get(ast.unparse(call.func))
+            if (not binding or type(want) not in (str, bool, int) or len(repr(want)) > 128
+                    or len(call.args) != 1 or call.keywords or len(ast.unparse(call)) > 160):
+                break
+            arg = call.args[0]
+            if not (isinstance(arg, ast.Constant) or isinstance(arg, ast.Dict) and not arg.keys
+                    or isinstance(arg, (ast.List, ast.Tuple)) and not arg.elts):
+                break
+            owner, name, fn = binding
+            if vars(owner).get(name) is not fn or vars(module).get(name) is not fn:
+                break
+            if not remaining:
+                gaps.append({"reason": "literal_assertion_budget"})
+                return
+            remaining -= 1
+            try:
+                value = fn(ast.literal_eval(arg))
+            except (Exception, SystemExit):
+                gaps.append({"reason": "literal_assertion_unavailable"})
+                break
+            if type(value) is not type(want) or len(repr(value)) > 128:
+                break
+            if value != want:
+                yield name, check.lineno, ast.unparse(call), want, value
+                break
+
+
 def _tables(path, module, functions):
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 256_000:
         return
@@ -908,6 +1011,8 @@ def probe(module, path, root, test, gaps):
                 if type(value) is bool and value != expected:
                     expr = f"{name}({', '.join(map(repr, args))})"
                     yield row(name, expr, repr(expected), repr(value), test=test, test_line=line, calendar_replay=True)
+            for name, line, expr, expected, value in _literal_assertions(root / test, module, functions, gaps):
+                yield row(name, expr, repr(expected), repr(value), test=test, test_line=line, assertion_replay=True)
         except Exception:
             gaps.append({"reason": "contract_table_unavailable"})
         return

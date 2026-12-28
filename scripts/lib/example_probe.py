@@ -308,6 +308,44 @@ def _string_example(test, example, got, returned):
     return True
 
 
+def _ambiguous_print(test, example, got, returned):
+    """Keep a display-only discrepancy out of the defect ballot, never mark it as passing."""
+    if not returned or "print" in test.globs or max(len(example.source), len(example.want), len(got)) > 240:
+        return
+    code, value = returned
+    if (type(value) is not str or not value or got != value + "\n" or "\n" in value
+            or code.co_filename != test.filename or not test.name.endswith("." + code.co_name)):
+        return
+    try:
+        outer = ast.parse(example.source, mode="eval").body
+        if not (isinstance(outer, ast.Call) and isinstance(outer.func, ast.Name) and outer.func.id == "print"
+                and len(outer.args) == 1 and not outer.keywords):
+            return
+        call = outer.args[0]
+        if (not isinstance(call, ast.Call) or not call.args or any(k.arg is None for k in call.keywords)
+                or getattr(call.func, "attr", getattr(call.func, "id", None)) != code.co_name):
+            return
+        arg = ast.literal_eval(call.args[0])
+        for v in [*call.args[1:], *(k.value for k in call.keywords)]:
+            ast.literal_eval(v)
+    except (SyntaxError, ValueError, TypeError, RecursionError):
+        return
+    want = example.want.removesuffix("\n")
+    if type(arg) is not str or "\n" in want:
+        return
+    if want.startswith(value + " # ") and any(c.isalpha() for c in want[len(value) + 3:]):
+        return "possible_output_annotation"
+    if (value[-1] in "\ufe0e\ufe0f" and value[:-1] == want and want and not want[-1].isascii()
+            and want[-1] not in "\ufe0e\ufe0f" and value[-1] not in arg):
+        return "ambiguous_presentation_selector"
+    # The transformed suffix agrees, but a word copied from the input
+    # has extra leading letters in the expected transcript.
+    if want.endswith(value) and want[:-len(value)].isalpha() and value[0].isalpha():
+        prefix, space, tail = arg.rpartition(" ")
+        if prefix and space and tail and value.startswith(prefix + space) and value != arg and value[len(prefix) + 1:]:
+            return "inconsistent_example_prefix"
+
+
 def _abbreviated_sequence(example, got):
     """Withhold an elided middle only when both visible ends agree exactly."""
     want = example.want
@@ -711,6 +749,10 @@ class Observer(doctest.DocTestRunner):
     def report_failure(self, out, test, example, got):
         sys.setprofile(None)
         if self.local and self.witness and self._called_owner(test):
+            ambiguity = _ambiguous_print(test, example, got, self.direct_return)
+            if ambiguity:
+                self.record(test, example, ambiguity, got)
+                return
             if _abbreviated_sequence(example, got):
                 self.record(test, example, "abbreviated_sequence", got)
                 return
