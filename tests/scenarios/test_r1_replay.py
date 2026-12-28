@@ -1620,3 +1620,91 @@ def test_witness_history_keeps_all_false_votes_and_losses_in_the_denominator():
     assert sum(a["reply_sha256"] != b["reply_sha256"] for a, b in pairs) == 32
     assert [(a["slot"], b["slot"]) for a, b in pairs if a["confirmed"] != b["confirmed"]] == [(153, 154)]
     assert not any(v["false_merges"] for v in all_votes)
+
+
+ORIGIN = DATA.parent / "r1_origin_20261228"
+
+
+def test_origin_registration_and_matched_inputs():
+    raw = (ORIGIN / "registration.json").read_bytes()
+    assert digest(raw) == "b3c642c0fb34ae481fb54553aa65987c83c63744bd72cd6e2074c28d831aa726"
+    reg = json.loads(raw)
+    plan = json.loads((ORIGIN / "plan.json").read_bytes())
+    assert digest((ORIGIN / "plan.json").read_bytes()) == reg["plan_sha256"]
+    check_bindings(ORIGIN, plan, reg, "bench/r1-origin.json")
+    prior = (WITNESS / "plan.json").read_bytes()
+    assert plan["prior_plan"] == digest(prior)
+    older = json.loads(prior)
+    known = older["history"] | older["corpus"]
+    assert plan["history"] == {n: known[n] for n in plan["history"]}
+    assert not plan["cached_packets"] and set(plan["new"]) == set(plan["corpus"])
+    assert len(plan["new"]) == 6 and set(plan["new"]).isdisjoint(known)
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "ac42853b7b5195c7b6bda84bbe92e8395e36587f"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "132b1d5ceb4b1e6e03fe83a8fa5b974811f44969"
+    expected = []
+    for prefix, names in (("", plan["corpus"]), ("history_", plan["history"])):
+        expected.extend(product((prefix + "before", prefix + "after"), names,
+                                ("fault", "clean", "control"), (920021, 920023)))
+    assert Counter(map(tuple, plan["order"])) == Counter(expected)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[1:] == b[1:] and a[0] != b[0]
+    for c in plan["corpus"].values():
+        edit, = c["functions"]
+        clean = [edit["expected"], edit["control"]]
+        fault = [edit["observed"], edit["control"]]
+        assert fault != clean and c["oracle"] == [clean, fault, fault, clean]
+    _panel_accounting(ORIGIN, "2026-12-28T22:50:57+05:00", 168, 12, packets_expected=84, history_total=28)
+
+
+def test_origin_target_recoveries_need_replayed_votes_and_individual_changes():
+    plan = json.loads((ORIGIN / "plan.json").read_bytes())
+    targets = {c for group in plan["targets"].values() for c in group}
+    prior = rows("votes", WITNESS)
+    for seed in {v["seed"] for v in prior if v["arm"] == "after"}:
+        assert targets == {c for v in prior if v["arm"] == "after" and v["seed"] == seed for c in v["missed"]}
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", ORIGIN)}
+    assert not packets["history_before", "text-unidecode", "fault"]["selected"]
+    assert packets["history_before", "jaraco.functools", "fault"]["diagnostics"]["module_origin_mismatch"] == 1
+    translit = packets["history_after", "text-unidecode", "fault"]["defects"]
+    assert len(translit) == 4
+    assert all(r["test_line"] == 14 and r["test"].startswith("test_unidecode.py::test_transliterate[")
+               and "(expected " in r["comparison"] for r in translit)
+    fallback, = packets["history_after", "jaraco.functools", "fault"]["defects"]
+    assert "none_as(None, 'foo')" in fallback["behavior"]
+    votes = rows("votes", ORIGIN)
+    causes = json.loads((ORIGIN / "causes.json").read_bytes())
+    supported = set()
+    for case in causes:
+        if case["endorsed"]:
+            assert case["confirmed"] and case["results"] == [False, True, True]
+            supported.add(case["component"])
+    for seed in plan["seeds"]:
+        for arm in ("history_before", "history_after"):
+            selected = [v for v in votes if v["arm"] == arm and v["seed"] == seed]
+            found = {c for v in selected for c in v["confirmed"]}
+            assert found & targets == (targets if arm == "history_after" else set())
+        assert targets <= supported
+        assert {c for v in votes if v["arm"] == "after" and v["seed"] == seed for c in v["confirmed"]} <= supported
+
+
+def test_origin_separates_transfer_votes_from_candidate_coverage():
+    plan = json.loads((ORIGIN / "plan.json").read_bytes())
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", ORIGIN)}
+    votes = rows("votes", ORIGIN)
+    releases = {n for n, c in plan["corpus"].items() if not c["project"].startswith("controlled/")}
+    assert releases == {"jaraco.collections", "jaraco.itertools", "humps"}
+    for arm in ("before", "after"):
+        assert not packets[arm, "humps", "fault"]["selected"]
+    for mode in ("fault", "control", "clean"):
+        assert "jaraco/itertools.py::self_product" in packets["after", "jaraco.itertools", mode]["options"]
+    assert "jaraco/itertools.py::maybe_single" in packets["after", "jaraco.itertools", "fault"]["options"]
+    for seed, upstream_hits in [(920021, 2), (920023, 1)]:
+        transfer = [v for v in votes if v["seed"] == seed and v["arm"] == "after"]
+        assert sum(v["hits"] for v in transfer if v["name"] in releases) == upstream_hits
+        assert sum(v["hits"] for v in transfer if v["name"] not in releases) == 3
+        assert all(v["confirmed"] == v["claimed"] for v in transfer)
+        assert not any(v["claimed"] for v in votes if v["seed"] == seed and v["arm"] == "before")
+        for arm, total in (("history_before", 12), ("history_after", 14)):
+            history = [v for v in votes if v["arm"] == arm and v["seed"] == seed]
+            assert sum(v["hits"] for v in history) == total
+            assert all(v["confirmed"] == v["claimed"] for v in history)
