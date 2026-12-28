@@ -719,3 +719,26 @@ def test_dense_direct_checks_preserve_exception_and_literal_evidence(monkeypatch
     assert {(row["name"], row["observed"]) for row in report["findings"] if row.get("test")} == {
         ("get_code", "raised ValueError"), ("amount", "returned 2"), ("amount", "assertion passed"),
     }
+
+
+def test_membership_preserves_the_actual_parameter_and_bounded_choices(monkeypatch, tmp_path):
+    repo = init_git_repo(tmp_path / "membership", files={
+        "colors.py": (
+            "def shade(key, fallback='red'): return None\n"
+            "def style(key): return 'extra'\n"
+            "def mask(key): raise AssertionError('not the membership check')\n"
+        ),
+        "test_colors.py": (
+            "import pytest\nfrom colors import shade, style, mask\n"
+            "@pytest.mark.parametrize('key, allowed', [('dawn', ['pink', 'red'])])\n"
+            "def test_shade(key, allowed):\n    assert shade(key) in allowed\n"
+            "@pytest.mark.parametrize('key, allowed', [('tone', ['red'])])\n"
+            "def test_style(key, allowed):\n    assert style(key) in allowed + ['other']\n"
+            "@pytest.mark.parametrize('key, allowed', [('x', ['red'])])\n"
+            "def test_mask(key, allowed):\n    assert mask(key) in allowed\n"
+        ),
+    })
+    report = _run(monkeypatch, tmp_path, repo, ballot_version=6)
+    assert [r["membership"] for r in report["findings"] if r.get("membership")] == [
+        "shade('dawn') returned None. Required a member of ['pink', 'red']."
+    ]

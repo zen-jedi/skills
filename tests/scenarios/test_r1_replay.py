@@ -1141,3 +1141,105 @@ def test_indirect_transfer_separates_public_edits_and_unmatched_claims():
             assert sum(len(v["claimed"]) for v in arm_votes if v["name"] in {"webcolors", "python-utils", "dateutil"}) == 13
             unmatched.append(wrong)
         assert unmatched[0] == unmatched[1]
+
+
+PRECISION = DATA.parent / "r1_precision_20261228"
+
+
+def test_precision_registration_and_matched_inputs():
+    raw = (PRECISION / "registration.json").read_bytes()
+    assert digest(raw) == "7d4ca7ef10d6d714cb7b207e5c93562f8b3f474167b4a10ff47f04d2ff5dc262"
+    reg = json.loads(raw)
+    plan = json.loads((PRECISION / "plan.json").read_bytes())
+    assert digest((PRECISION / "plan.json").read_bytes()) == reg["plan_sha256"]
+    check_bindings(PRECISION, plan, reg, "bench/r1-precision.json")
+    prior = (INDIRECT / "plan.json").read_bytes()
+    assert plan["prior_plan"] == digest(prior)
+    older = json.loads(prior)
+    assert plan["history"] == older["history"] | older["corpus"]
+    assert not plan["cached_packets"] and set(plan["new"]) == set(plan["corpus"])
+    assert set(plan["new"]).isdisjoint(plan["history"])
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "09102ac17659d260b8188638a1e2da0a26d61c11"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "ac54ba997bc762710439596edf48f1e7f5c680ca"
+    fresh = list(product(("before", "after"), plan["new"], ("fault", "control", "clean"), (916077, 916087)))
+    historical = [(arm, n, m, 916091) for arm in ("history_before", "history_after")
+                  for n, c in plan["history"].items() for m in c["snapshots"]]
+    assert Counter(map(tuple, plan["order"])) == Counter(fresh + historical)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[1:] == b[1:] and a[0] != b[0]
+    for c in plan["corpus"].values():
+        clean = [item for change in c["functions"] for item in (change["expected"], change["control"])]
+        joint = clean.copy()
+        singles = []
+        for i, change in enumerate(c["functions"]):
+            one = clean.copy()
+            one[2 * i] = joint[2 * i] = change["observed"]
+            assert one != clean
+            singles.append(one)
+        assert c["oracle"] == [clean, *singles, joint, clean]
+    _panel_accounting(PRECISION, "2026-12-28T08:37:12+05:00", 206, 20, packets_expected=170, history_total=57)
+
+
+def test_precision_keeps_unmatched_controls_in_each_denominator():
+    plan = json.loads((PRECISION / "plan.json").read_bytes())
+    votes = rows("votes", PRECISION)
+
+    def unmatched(group):
+        return sorted([v["name"], v["mode"], c] for v in group for c in set(v["claimed"]) - set(v["confirmed"]))
+
+    previous = rows("votes", INDIRECT)
+    for seed in (915181, 915191):
+        older = [v for v in previous if v["arm"] == "after" and v["seed"] == seed]
+        assert unmatched(older) == plan["prior_unmatched"] and len(unmatched(older)) == 9
+
+    public = {e["component"] for c in plan["corpus"].values()
+              if not c["project"].startswith("controlled/") for e in c["functions"]}
+    assert len(public) == 4
+    for seed, wrong in [(916077, 6), (916087, 5)]:
+        before, after = ([v for v in votes if v["arm"] == arm and v["seed"] == seed] for arm in ("before", "after"))
+        assert len(before) == len(after) == 18
+        assert len(unmatched(before)) == wrong and not unmatched(after)
+        baseline, current = ({c for v in group for c in v["confirmed"]} for group in (before, after))
+        assert baseline < current and (len(baseline), len(current)) == (4, 6)
+        assert current - baseline == {"agenda.py::accepts", "agenda.py::extends"}
+        assert {c for v in after for c in v["missed"]} == public
+        assert {c for v in before for c in v["missed"]} == public | (current - baseline)
+
+    candidate = [v for v in votes if v["arm"] == "history_after"]
+    baseline_history = [v for v in votes if v["arm"] == "history_before"]
+    assert unmatched(baseline_history) == plan["prior_unmatched"]
+    assert {c for v in baseline_history for c in v["missed"]} == {"src/dateutil/utils.py::within_delta"}
+    assert not unmatched(candidate)
+    # Withholding the exception message on the clean code must preserve the
+    # independent wrong-value finding in the same function on the edited tree.
+    changed = next(v for v in candidate if v["name"] == "webcolors" and v["mode"] == "fault")
+    assert "src/webcolors/normalization.py::normalize_hex" in changed["confirmed"]
+
+
+def test_precision_uses_isolated_evidence_for_both_historical_targets():
+    plan = json.loads((PRECISION / "plan.json").read_bytes())
+    targets = {n for names in plan["targets"].values() for n in names}
+    retained = {n for names in plan["retained"].values() for n in names}
+    assert targets == {"src/dateutil/utils.py::within_delta", "src/urllib3/fields.py::guess_content_type"}
+    assert not targets & retained and len(retained) == 55
+    votes = rows("votes", PRECISION)
+    historical = [v for v in votes if v["arm"] == "history_after"]
+    assert {c for v in historical for c in v["confirmed"]} == targets | retained
+    witnessed = set()
+    for case in json.loads((PRECISION / "causes.json").read_bytes()):
+        name = case["component"]
+        project = (plan["corpus"] | plan["history"])[case["name"]]
+        assert case["ballot"]["component"] == name and case["ballot"]["status"] == "defect"
+        if case["endorsed"]:
+            assert case["confirmed"]
+            assert case["results"] == [False, *[e["component"] == name for e in project["functions"]], True]
+            witnessed.add(name)
+    assert targets <= witnessed
+    # Corroboration after the vote cannot retrospectively earn a hit.
+    assert "src/pytz/__init__.py::FixedOffset" not in witnessed
+    assert all(c in witnessed for v in votes if v["arm"] == "after" for c in v["confirmed"])
+    packets = [p for p in rows("packets", PRECISION) if p["arm"] == "history_after" and p["mode"] == "fault"]
+    evidence = {r["component"]: r["comparison"] for p in packets for r in p["defects"] if r["component"] in targets}
+    assert "timedelta(days=-1)" in evidence["src/dateutil/utils.py::within_delta"]
+    membership = evidence["src/urllib3/fields.py::guess_content_type"]
+    assert "guess_content_type('notsure') returned None" in membership and "['application/octet-stream']" in membership

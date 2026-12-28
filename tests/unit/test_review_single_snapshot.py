@@ -295,3 +295,43 @@ def test_peer_measurements_require_a_unique_matching_contract(tmp_path):
         dict(expected="'other'"), dict(expression="other()"), dict(observed="'other'"),
     ):
         assert review_packet._peer_evidence(bad, [bad, {**good, **override}]) == ""
+
+
+CALENDAR = """\
+from datetime import date, timedelta
+from unit import covers
+from unavailable import external
+
+def test_edge():
+    a = date(2025, 1, 1)
+    b = date(2025, 1, 2)
+    assert covers(a, b, timedelta(days=-1))
+"""
+
+
+def test_isolated_calendar_assertion_does_not_need_the_suite(tmp_path):
+    code = "def covers(a, b, delta): return abs(b - a) <= delta"
+    rows, gaps = run(tmp_path, code, CALENDAR)
+    (row,) = rows
+    assert not gaps and row["calendar_replay"] and row["test_line"] == 8
+    assert row["observed"] == "False" and row["expected"] == "True"
+    assert "datetime.timedelta(days=-1)" in row["expression"]
+    assert run(tmp_path, code.replace("<= delta", "<= abs(delta)"), CALENDAR) == ([], [])
+    assert run(tmp_path, "def covers(*args): return 0", CALENDAR) == ([], [])
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("from unit", "from other"),
+    ("def test_edge", "@skip\ndef test_edge"),
+    ("def test_edge", "pytestmark = skip\ndef test_edge"),
+    ("def test_edge", "def setup_module(): pass\ndef test_edge"),
+    ("def test_edge", "date = other\ndef test_edge"),
+    ("test_edge()", "test_edge(fixture)"),
+    ("days=-1", "days=external()"),
+    ("days=-1", "days=True"),
+    ("assert covers", "assert False\n    assert covers"),
+    ("assert covers", "assert True or covers"),
+    ("from datetime", "from other"),
+])
+def test_isolated_calendar_check_rejects_incomplete_bindings(tmp_path, old, new):
+    assert run(tmp_path, "def covers(*args): return False", CALENDAR.replace(old, new)) == ([], [])

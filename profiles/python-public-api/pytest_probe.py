@@ -247,6 +247,37 @@ def _test_rows(path, target, boundary=False, witness=False):
         expected = _return_literal(other.value) if isinstance(other, ast.Constant) and type(other.value) is str else None
         return witness, expected
 
+    def membership(frame, name, statement, params):
+        """Bind a direct 'assert api(arg) in choices' to the actual pytest parameters."""
+        if len(statement) >= 200 or not statement.startswith("assert "):
+            return
+        try:
+            check, = ast.parse(statement).body
+        except (ValueError, SyntaxError):
+            return
+        if (not isinstance(check, ast.Assert) or check.msg or not isinstance(check.test, ast.Compare)
+                or len(check.test.ops) != 1 or not isinstance(check.test.ops[0], ast.In)):
+            return
+        call, choices = check.test.left, check.test.comparators[0]
+        code = frame.f_code
+        if (not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != name
+                or len(call.args) != 1 or call.keywords or not isinstance(call.args[0], ast.Name)
+                or not isinstance(choices, ast.Name) or code.co_argcount < 1 or code.co_qualname != name
+                or code.co_firstlineno != definitions[name].lineno):
+            return
+        arg = call.args[0].id
+        scope = frame.f_back.f_locals
+        if (arg not in params or choices.id not in params or arg not in scope or choices.id not in scope
+                or frame.f_locals.get(code.co_varnames[0]) is not scope[arg]):
+            return
+        allowed = scope[choices.id]
+        if type(allowed) is not list and type(allowed) is not tuple:
+            return
+        actual = _witness_literal(scope[arg], 0, [96])
+        expected = _witness_literal(allowed, 0, [160])
+        if actual and expected:
+            return f"{name}({actual})", expected
+
     pending = {}
 
     def sample(name):
@@ -324,6 +355,8 @@ def _test_rows(path, target, boundary=False, witness=False):
             self.call_lines = set()
             self.direct = {}
             self.witnesses = {}
+            self.membership = {}
+            self.failed_assertion = None
             self.returns = {}
             pending_returns = {}
             callspec = getattr(item, "callspec", None)
@@ -364,6 +397,12 @@ def _test_rows(path, target, boundary=False, witness=False):
                         self.call_lines.add(caller.f_lineno)
                         if witness:
                             line = caller.f_lineno
+                            if caller is frame.f_back and line not in self.membership:
+                                self.membership[line] = membership(frame, name, source_lines[line - 1].strip(), self.params)
+                                if self.membership[line]:
+                                    pending_returns[id(frame)] = line
+                            else:
+                                self.membership[line] = None
                             # Bind identity checks and unittest helpers to the
                             # direct frame even in a test named after this API.
                             if (caller is frame.f_back and line in checks and checks[line][0] == name
@@ -406,9 +445,15 @@ def _test_rows(path, target, boundary=False, witness=False):
         @pytest.hookimpl(hookwrapper=True)
         def pytest_runtest_makereport(self, item, call):
             outcome = yield
-            if call.when != "call" or not (self.direct or (fields and fields.outputs)):
+            if call.when != "call":
                 return
             report = outcome.get_result()
+            if witness and call.excinfo and call.excinfo.type is AssertionError and call.excinfo.traceback:
+                last = call.excinfo.traceback[-1]
+                if str(last.path) == str(target) and not hasattr(report, "wasxfail"):
+                    self.failed_assertion = last.lineno + 1
+            if not (self.direct or (fields and fields.outputs)):
+                return
             if hasattr(report, "wasxfail"):
                 return
             if fields and report.failed and call.excinfo and call.excinfo.type is ValueError:
@@ -567,6 +612,12 @@ def _test_rows(path, target, boundary=False, witness=False):
                 "status": "defect",
                 "edges": [],
             }
+            pair = self.membership.get(crash.lineno)
+            result = self.returns.get(crash.lineno)
+            if pair and result is not None and self.failed_assertion == crash.lineno:
+                call, choices = pair
+                if ast.literal_eval(result) not in ast.literal_eval(choices):
+                    row["membership"] = f"{call} returned {result}. Required a member of {choices}."
             self.attach_witness(row, crash.lineno)
 
             print(json.dumps({"examples": [row]}), file=stream, flush=True)
