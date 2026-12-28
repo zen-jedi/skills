@@ -266,6 +266,63 @@ def _paired_test(path, paths, linked=None):
     return min(matches, key=lambda p: (distance(p), p), default=None)
 
 
+def _case_gaps(source, findings, timeout, gaps):
+    """Require independent, repeatable failures before withholding a composite mismatch."""
+    indices = [i for i, row in enumerate(findings) if row.get("case_transfer") and row["status"] == "defect"]
+    if not 2 <= len(indices) <= 9:
+        return
+    rows = [findings[i] for i in indices]
+    results = []
+    for _ in range(2):
+        result = _isolated(
+            source, ["/usr/bin/python3", "-s", "-P", "-B", "/reviewer.py"], min(2.0, timeout / 2),
+            reviewer=LIB / "review_intervention.py", request={"case_trials": rows},
+        ).get("output")
+        if not isinstance(result, list) or len(result) > len(rows):
+            gaps.append({"reason": "case_trial_unavailable"})
+            return
+        results.append(result)
+    if results[0] != results[1]:
+        gaps.append({"reason": "unstable_case_trial"})
+        return
+    withheld = {}
+    for item in results[0]:
+        if not isinstance(item, list) or len(item) != 3:
+            continue
+        i, peers, parts = item
+        if (not isinstance(peers, list) or not isinstance(parts, list) or len(peers) != len(parts)
+                or not all(type(k) is int and 0 <= k < len(rows) for k in [i, *peers])
+                or len({i, *peers}) != 1 + len(peers) or not peers
+                or not all(type(p) is str and 0 < len(p) <= 128 and p != p.lower() for p in parts)):
+            continue
+        transfer = rows[i]["case_transfer"]
+        if (not isinstance(transfer, list) or len(transfer) not in (2, 4)
+                or not all(type(v) is str for v in transfer)
+                or (len(transfer) == 2 and len(peers) < 2 and "case_actual" not in rows[i])):
+            continue
+        actual = rows[i].get("case_actual", transfer[0])
+        expected = transfer[1]
+        if (type(actual) is not str or not actual.isascii() or len(actual) > 128
+                or actual.lower() != expected or transfer[0].lower() != expected or actual == expected):
+            continue
+        for part in parts:
+            if actual.count(part) != 1:
+                break
+            actual = actual.replace(part, part.lower())
+        else:
+            if actual == expected:
+                withheld[i] = peers, parts
+    for i in sorted(withheld, reverse=True):
+        peers, parts = withheld[i]
+        if set(peers).intersection(withheld):
+            continue
+        row = rows[i]
+        gaps.append({"path": row["path"], "name": row["name"], "line": row["line"],
+                     "reason": "ambiguous_delegation", "observed": row["observed"], "replays": 2,
+                     "parts": parts, "dependencies": [rows[k]["name"] for k in peers]})
+        del findings[indices[i]]
+
+
 def _interventions(source, findings, timeout, gaps):
     """Check a bounded batch twice, sharing a single additional time allowance."""
     cases = [
@@ -484,6 +541,7 @@ def discover(args):
                         witness=extended_pairing,
                     )
             if extended_pairing and not problem:
+                _case_gaps(source, findings, args.timeout, gaps)
                 links = _interventions(source, findings, args.timeout, gaps)
                 if reference:
                     with tempfile.TemporaryDirectory(prefix="lcb-reference-") as other:

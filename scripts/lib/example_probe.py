@@ -18,7 +18,7 @@ from collections import OrderedDict
 from enum import IntEnum
 from inspect import signature
 from pathlib import Path
-from types import FunctionType
+from types import FunctionType, GetSetDescriptorType
 
 ROOT = Path("/snapshot")
 
@@ -63,6 +63,142 @@ def _ordered_display(source, want, got, returned):
         return got == repr(value) + "\n"
     except (SyntaxError, TypeError, ValueError, RecursionError):
         return False
+
+
+def _asserted_text(test, example, returned, argument):
+    """Read one failed direct string equality. Never evaluate a doc expression here."""
+    if not returned or example.want or example.exc_msg or len(example.source) > 384:
+        return
+    code, value = returned
+    owner = test.globs.get(code.co_name)
+    if (type(owner) is not FunctionType or owner.__code__ is not code or code.co_filename != test.filename
+            or code.co_qualname != code.co_name or test.name != f"{owner.__module__}.{owner.__qualname__}"):
+        return
+    try:
+        (statement,) = ast.parse(example.source).body
+        if not isinstance(statement, ast.Assert) or statement.msg is not None:
+            return
+        check = statement.test
+        if not isinstance(check, ast.Compare) or len(check.ops) != 1 or not isinstance(check.ops[0], ast.Eq):
+            return
+        call, expected = check.left, check.comparators[0]
+        if isinstance(expected, ast.Call):
+            call, expected = expected, call
+        if (not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name)
+                or call.func.id != code.co_name or call.keywords or not isinstance(expected, ast.Constant)
+                or type(expected.value) is not str or len(expected.value) > 180 or expected.value == value):
+            return
+        (arg,) = call.args
+        supplied = test.globs.get(arg.id) if isinstance(arg, ast.Name) else ast.literal_eval(arg)
+        if type(supplied) is str and len(supplied) <= 128 and type(argument) is str and argument == supplied:
+            return f"{code.co_name}({ascii(supplied)})", ascii(expected.value), ascii(value)
+    except (TypeError, ValueError, SyntaxError, RecursionError):
+        return
+
+
+def _conflicting_example(test, cls, method, field, supplied, want, actual):
+    """An asserted value may belong to a different input in the same snapshot.
+
+    Require a parameterized method test with both prefixed and bare inputs,
+    then run both controls here. A similar-looking string alone proves nothing.
+    """
+    if (not supplied or not actual.endswith(supplied) or not want or len(actual) != len(supplied) + 1
+            or actual[0].isalnum() or not want.startswith(actual[0]) or supplied.startswith(actual[0])):
+        return False
+    module = Path(test.filename).stem
+    fixture = ROOT / "tests" / f"test_{module}.py"
+    try:
+        if not fixture.is_file() or fixture.stat().st_size > 256_000:
+            return False
+        tree = ast.parse(fixture.read_bytes())
+        package = cls.__module__.rpartition(".")[0]
+        if not any(isinstance(n, ast.ImportFrom) and not n.level and n.module == package
+                   and any(a.name == module and not a.asname for a in n.names) for n in tree.body):
+            return False
+        (fn,) = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == f"test_{method}"]
+        (mark,) = fn.decorator_list
+        (param,) = fn.args.args
+        name = param.arg
+        if (not isinstance(mark, ast.Call) or ast.unparse(mark.func) != "pytest.mark.parametrize"
+                or mark.keywords or len(mark.args) != 2 or ast.literal_eval(mark.args[0]) != name):
+            return False
+        controls = ast.literal_eval(mark.args[1])
+        if (type(controls) not in (list, tuple) or len(controls) != 2 or not all(type(v) is str for v in controls)
+                or set(controls) != {want, want[1:]} or supplied in controls):
+            return False
+        assignment, assertion = fn.body[1:] if ast.get_docstring(fn) is not None else fn.body
+        if not isinstance(assignment, ast.Assign) or not isinstance(assertion, ast.Assert):
+            return False
+        (target,) = assignment.targets
+        if (not isinstance(target, ast.Name) or assertion.msg is not None
+                or ast.unparse(assignment.value) != f"{module}.{cls.__name__}().{method}({name})"
+                or ast.unparse(assertion.test) != f"{target.id}.{field} == {want!r}"):
+            return False
+        for arg in controls:
+            result = vars(cls)[method](cls(), arg)
+            if type(result) is not cls:
+                return False
+            item = object.__getattribute__(result, "__dict__")[field]
+            if type(item) is not str or item != want:
+                return False
+        return True
+    except (Exception, SystemExit):
+        return False
+
+
+def _record_display(test, example, got, returned):
+    """Match a fluent result to *all* its documented fields and exact unquoted display."""
+    if not returned or max(len(example.source), len(example.want), len(got)) > 1024:
+        return
+    code, value = returned
+    cls = type(value)
+    if (type(cls) is not type or cls.__base__ is not object or code.co_filename != test.filename
+            or test.name != f"{cls.__module__}.{code.co_qualname}" or test.globs.get(cls.__name__) is not cls
+            or code.co_qualname != f"{cls.__name__}.{code.co_name}"):
+        return
+    try:
+        call = ast.parse(example.source, mode="eval").body
+        expected = ast.parse(example.want.strip(), mode="eval").body
+        if (not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute)
+                or call.func.attr != code.co_name or not isinstance(call.func.value, ast.Call)
+                or not isinstance(call.func.value.func, ast.Name) or call.func.value.func.id != cls.__name__
+                or not isinstance(expected, ast.Call) or not isinstance(expected.func, ast.Name)
+                or expected.func.id != cls.__name__ or expected.args or not 1 <= len(expected.keywords) <= 16
+                or type(vars(cls).get("__dict__")) is not GetSetDescriptorType):
+            return
+        fields = object.__getattribute__(value, "__dict__")
+        keys = [k.arg for k in expected.keywords]
+        if (type(fields) is not dict or len(fields) != len(keys) or not all(type(k) is str for k in fields)
+                or set(keys) != fields.keys() or any(k in vars(cls) for k in keys)):
+            return
+        different = []
+        for kw in expected.keywords:
+            item = fields[kw.arg]
+            if (not isinstance(kw.value, ast.Constant) or type(kw.value.value) is not type(item)
+                    or type(item) not in (str, int, bool, type(None)) or len(str(item)) > 256):
+                return
+            if kw.value.value != item:
+                different.append((kw.arg, kw.value.value, item))
+        display = ", ".join(f"{k}={fields[k]}" for k in keys)
+        if got != f"{cls.__name__}({display})\n":
+            return
+        if not different:
+            return "representation_only", None
+        # Preserve genuine field changes. A disagreement about an identifier
+        # copied verbatim from the example is not enough to blame the method.
+        (field, want, actual), = different
+        (argument,) = call.args
+        if type(actual) is not str or not isinstance(argument, ast.Constant) or type(argument.value) is not str:
+            return
+        supplied = argument.value
+        if (not call.keywords and not call.func.value.args and not call.func.value.keywords
+                and _conflicting_example(test, cls, code.co_name, field, supplied, want, actual)):
+            return "conflicting_example", None
+        if (actual == supplied and want == actual.lower() and not call.keywords
+                and not call.func.value.args and not call.func.value.keywords):
+            return "defect", [actual, want, cls.__name__, field]
+    except (AttributeError, SyntaxError, TypeError, ValueError, RecursionError):
+        return
 
 
 def _strings(value):
@@ -409,6 +545,8 @@ class Observer(doctest.DocTestRunner):
                 and parent.f_code.co_filename.startswith("<doctest ")):
             if self.identity and frame.f_code is self.identity[0]:
                 self.identical = arg is self.identity[2]
+            if self.local and self.owner.endswith("." + frame.f_code.co_qualname) and arg is not None:
+                self.direct_return = frame.f_code, arg
             if type(arg) is OrderedDict:
                 self.returned = frame.f_code.co_name, arg
             elif type(arg) is bytes and len(arg) <= 180:
@@ -417,6 +555,9 @@ class Observer(doctest.DocTestRunner):
                 self.string_return = frame.f_code, arg
         if event != "call" or parent is None:
             return
+        if (self.witness and self.local and parent.f_code.co_filename.startswith("<doctest ")
+                and self.owner.endswith("." + frame.f_code.co_qualname) and frame.f_code.co_argcount):
+            self.argument = frame.f_locals.get(frame.f_code.co_varnames[0])
         a, b = parent.f_code.co_filename, frame.f_code.co_filename
         if self.sampler and b == self.sampler.path:
             self.sampler.capture(frame)
@@ -431,7 +572,9 @@ class Observer(doctest.DocTestRunner):
         )
 
     def report_start(self, out, test, example):
-        self.returned = self.string_return = self.byte_return = None
+        self.returned = self.string_return = self.byte_return = self.direct_return = None
+        self.owner = test.name
+        self.argument = None
         self.identity = _identity_check(test, example) if self.local and self.witness else None
         self.identical = None
         self.callback = _callback_pair(test, example.source) if self.local and self.witness else None
@@ -519,6 +662,13 @@ class Observer(doctest.DocTestRunner):
                 self.record(test, example, "defect", got)
                 self.rows[-1]["identity_check"] = f"Return object is {'also' if self.identical else 'distinct from'} {name}."
                 return
+            display = _record_display(test, example, got, self.direct_return)
+            if display:
+                status, transfer = display
+                self.record(test, example, status, got)
+                if transfer:
+                    self.rows[-1]["case_transfer"] = transfer
+                return
             if _exception_text(example, got):
                 self.record(test, example, "unconfirmed_exception_text", got)
                 return
@@ -563,6 +713,14 @@ class Observer(doctest.DocTestRunner):
 
     def report_unexpected_exception(self, out, test, example, exc_info):
         sys.setprofile(None)
+        if (self.local and self.witness and exc_info[0] is AssertionError and self._called_owner(test)
+                and not self.prior_expression):
+            result = _asserted_text(test, example, self.string_return, self.argument)
+            if result:
+                call, wanted, actual = result
+                self.record(test, example, "defect", actual)
+                self.rows[-1].update(expression=call, expected=wanted, string_example=True)
+                return
         self.record(test, example, "example_error", exc_info[0].__name__)
 
 

@@ -171,7 +171,7 @@ def _test_rows(path, target, boundary=False, witness=False):
             return kind is int or kind is float
         return False
 
-    def _witness_args(frame, name, statement, params):
+    def _witness_args(frame, name, statement, params, transfers=None):
         """Actual positional arguments of one direct same-line call of the owned function.
 
         The values come from the traced call itself, never from re-execution. Any
@@ -228,6 +228,21 @@ def _test_rows(path, target, boundary=False, witness=False):
             ):
                 return None
         code = frame.f_code
+        # A narrow additional lead for isolated component replay. It never
+        # relaxes the positional witness rules (including omitted defaults).
+        if (transfers is not None and len(call.args) == 1 and isinstance(call.func, ast.Name)
+                and isinstance(tree.body[0], ast.Assert) and len(tree.body) == 1 and code.co_argcount):
+            def text(node):
+                if isinstance(node, ast.Constant):
+                    return node.value
+                if isinstance(node, ast.Name) and node.id in params:
+                    return frame.f_back.f_locals.get(node.id)
+            supplied, wanted = text(call.args[0]), text(other)
+            if (type(supplied) is str and type(wanted) is str and supplied.isascii() and len(supplied) <= 128
+                    and supplied != wanted and supplied.lower() == wanted
+                    and type(frame.f_locals.get(code.co_varnames[0])) is str
+                    and frame.f_locals[code.co_varnames[0]] == supplied):
+                transfers[frame.f_back.f_lineno] = [supplied, wanted]
         if code.co_flags & 0x0C or code.co_kwonlyargcount or len(call.args) != code.co_argcount:
             return None
         budget = [256]
@@ -359,6 +374,7 @@ def _test_rows(path, target, boundary=False, witness=False):
             self.call_lines = set()
             self.direct = {}
             self.witnesses = {}
+            self.transfers = {}
             self.membership = {}
             self.failed_assertion = None
             self.returns = {}
@@ -420,12 +436,13 @@ def _test_rows(path, target, boundary=False, witness=False):
                             # A second invocation on the line invalidates both
                             # the arguments and any previously captured result.
                             if caller is not frame.f_back or line in self.witnesses:
+                                self.transfers.pop(line, None)
                                 self.witnesses[line] = None
                             else:
                                 self.witnesses[line] = _witness_args(
-                                    frame, name, source_lines[line - 1].strip(), self.params
+                                    frame, name, source_lines[line - 1].strip(), self.params, self.transfers
                                 )
-                                if self.witnesses[line]:
+                                if self.witnesses[line] or line in self.transfers:
                                     pending_returns[id(frame)] = line
 
             import random
@@ -438,6 +455,13 @@ def _test_rows(path, target, boundary=False, witness=False):
                 sys.setprofile(None)
 
         def attach_witness(self, row, line):
+            transfer = self.transfers.get(line)
+            if witness and transfer and row["status"] == "defect" and self.returns.get(line):
+                actual = ast.literal_eval(self.returns[line])
+                if type(actual) is str and actual.isascii() and actual != transfer[1] and actual.lower() == transfer[1]:
+                    row["case_transfer"] = transfer
+                    if actual != transfer[0]:
+                        row["case_actual"] = actual
             if not witness or not self.witnesses.get(line):
                 return
             row["witness"], expected = self.witnesses[line]

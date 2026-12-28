@@ -160,6 +160,8 @@ def test_blank_lines_show_interior_count_after_a_passing_control(tmp_path, retur
     row, = rows
     assert not gaps and row["status"] == "defect"
     assert f"input 2, required 1, returned {count}" in row["expression"]
+    assert f"Mismatch: {count} != 1" in row["expression"]
+    assert ("extra" if count > 1 else "missing") in row["expression"]
 
 
 def test_blank_line_control_must_preserve_an_existing_single_empty_line(tmp_path):

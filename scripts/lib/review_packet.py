@@ -348,7 +348,10 @@ def _string_comparison(row):
                   min(len(expected), len(actual)))
 
     def character(text):
-        return repr(text[offset]) if offset < len(text) else "end of string"
+        if offset == len(text):
+            return "end of string"
+        char = text[offset]
+        return repr(char) if char.isascii() else f"{char!r} (U+{ord(char):04X})"
 
     return (f"Executable doctest {row['expression']} failed twice. "
             f"Expected {expected!r}, returned {actual!r}. First difference at index {offset}: "
