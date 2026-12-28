@@ -742,3 +742,30 @@ def test_membership_preserves_the_actual_parameter_and_bounded_choices(monkeypat
     assert [r["membership"] for r in report["findings"] if r.get("membership")] == [
         "shade('dawn') returned None. Required a member of ['pink', 'red']."
     ]
+
+
+def test_result_field_requires_the_same_object_from_the_bound_call(monkeypatch, tmp_path):
+    repo = init_git_repo(tmp_path / "returned", files={
+        "reader.py": (
+            "class Info:\n    def __init__(self, title): self.title, self.kind = title, 'note'\n"
+            "def read(raw): return Info(raw.lower())\n"
+            "def other(raw): return Info(raw)\n"
+        ),
+        "tests/test_reader.py": (
+            "from reader import read, other\n"
+            "def test_notes():\n    result = read(\n        'Map'\n    )\n"
+            "    assert result.kind == 'note'\n    assert result.title == 'Map'\n"
+            "def test_mutated():\n    result = other('Right')\n    result.title = 'bad'\n"
+            "    assert result.title == 'Right'\n"
+            "def test_rebound():\n    result = read('Right')\n    result = other('bad')\n"
+            "    assert result.title == 'Right'\n"
+            "def test_fixture():\n    result = read('Fixed')\n    assert False\n"
+            "    assert result.title == 'Fixed'\n"
+        ),
+    })
+    report = _run(monkeypatch, tmp_path, repo, ballot_version=6)
+    matched = [r for r in report["findings"] if r.get("result_field")]
+    assert [(r["name"], r["test_line"], r["expected"], r["observed"]) for r in matched] == [
+        ("read", 7, "'Map'", "'map'"),
+        ("other", 15, "'Right'", "'bad'"),
+    ]

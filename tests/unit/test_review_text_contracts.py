@@ -105,3 +105,44 @@ def test_show_only_direct_literal_returns_in_the_new_observer():
     assert "returned end of string" in review_packet._string_comparison(rows[1])
     assert not review_packet._string_comparison(rows[-1])
     assert all("string_example" not in r for r in observe(False))
+
+
+RANGES = '''
+def runs(items):
+    """Integer ranges include exactly low <= n < high, stored as (low << 8) | high."""
+    if not items:
+        return ()
+    return ((items[0] << 8) | (items[-1] + 1),)
+
+def includes(n, segments) -> bool:
+    """Check if n is in the ranges."""
+    low, high = divmod(segments[0], 256)
+    return low <= n < high
+'''
+
+
+@pytest.mark.parametrize("encode,consume", [(False, False), (True, False), (False, True), (True, True)])
+def test_packed_ranges_do_not_use_the_encoder_as_the_membership_oracle(tmp_path, encode, consume):
+    source = RANGES
+    if encode:
+        source = source.replace("items[-1] + 1", "items[-1]")
+    if consume:
+        source = source.replace("return low <= n < high", "return low <= n <= high")
+    rows, gaps = measure(tmp_path / "segments.py", source)
+    assert not gaps
+    assert {r["name"] for r in rows} == {n for n, bad in (("runs", encode), ("includes", consume)) if bad}
+    assert all(r["status"] == "relation" and r["measurement"] == "packed_range" for r in rows)
+
+
+@pytest.mark.parametrize("old,new", [
+    ("(low << 8) | high", "encoded integer"),
+    ("low <= n < high", "low <= n <= high"),
+    ("(low << 8) | high", "(high << 8) | low"),
+    ("stored as", "never stored as"),
+    ("return low <= n < high", "return True"),
+    ("return low <= n < high", "return int(low <= n <= high)"),
+    ("Check if n is in", "Check if n is not in"),
+])
+def test_uncertain_range_format_or_failed_controls_do_not_imply_a_boundary(tmp_path, old, new):
+    source = RANGES.replace(old, new).replace("return low <= n < high", "return low <= n <= high")
+    assert measure(tmp_path / "segments.py", source) == ([], [])

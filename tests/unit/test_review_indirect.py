@@ -99,3 +99,30 @@ def test_reverting_the_field_must_restore_the_observed_failure():
     return ("-" if render.calls <= 2 else "/").join(cells)
     """)
     assert observe(unstable, "spec")["status"] == "ambiguous_delegation"
+
+
+IDENTITY = '''
+EMPTY = object()
+def marker(value):
+    """
+    >>> marker(0) is EMPTY
+    True
+    """
+    return object()
+'''
+
+
+def test_identity_compares_the_actual_return_with_the_documented_singleton():
+    row = observe(IDENTITY, "marker")
+    assert row["status"] == "defect" and "distinct from EMPTY" in row["identity_check"]
+    assert "identity_check" not in observe(IDENTITY, "marker", extended=False)
+    assert observe(IDENTITY.replace("return object()", "return EMPTY"), "marker")["status"] == "guarded"
+    opposite = IDENTITY.replace(" is EMPTY", " is not EMPTY").replace("    True", "    False")
+    assert observe(opposite, "marker")["observed"] == "True"
+
+
+def test_no_identity_detail_for_nested_call_or_rebound_reference():
+    nested = IDENTITY.replace("marker(0)", "marker(int('0'))")
+    assert "identity_check" not in observe(nested, "marker")
+    rebound = IDENTITY.replace("return object()", "global EMPTY\n    EMPTY = object()\n    return object()")
+    assert observe(rebound, "marker")["status"] == "unconfirmed_mismatch"
