@@ -1354,3 +1354,121 @@ def test_observe_keeps_a_divergent_vote_even_on_an_identical_request():
     assert before["reply_sha256"] != after["reply_sha256"]
     assert set(before["confirmed"]) - set(after["confirmed"]) == {"cleanup.py::squash"}
     assert after["missed"] == ["cleanup.py::squash"]
+
+
+EVIDENCE = DATA.parent / "r1_evidence_20261228"
+
+
+def test_evidence_registration_and_matched_inputs():
+    raw = (EVIDENCE / "registration.json").read_bytes()
+    assert digest(raw) == "ab182cbd8299b4e43d1773866292bbee44a2757e20e416f13bdde4e0ef9a3e0f"
+    reg = json.loads(raw)
+    plan = json.loads((EVIDENCE / "plan.json").read_bytes())
+    assert digest((EVIDENCE / "plan.json").read_bytes()) == reg["plan_sha256"]
+    check_bindings(EVIDENCE, plan, reg, "bench/r1-evidence.json")
+    prior = (OBSERVE / "plan.json").read_bytes()
+    assert plan["prior_plan"] == digest(prior)
+    older = json.loads(prior)
+    assert plan["history"] == older["history"] | older["corpus"]
+    assert not plan["cached_packets"] and set(plan["new"]) == set(plan["corpus"])
+    assert set(plan["new"]).isdisjoint(plan["history"])
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "6901da909faeaf938401e1cbe265335065bec587"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "21a295a026cceccb3f5ae0c60d9999d5deb38f0e"
+    fresh = list(product(("before", "after"), plan["new"], ("fault", "control", "clean"), (918049, 918059)))
+    historical = [(arm, n, m, 918067) for arm in ("history_before", "history_after")
+                  for n, c in plan["history"].items() for m in c["snapshots"]]
+    assert Counter(map(tuple, plan["order"])) == Counter(fresh + historical)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[1:] == b[1:] and a[0] != b[0]
+    for c in plan["corpus"].values():
+        clean = [item for change in c["functions"] for item in (change["expected"], change["control"])]
+        joint = clean.copy()
+        singles = []
+        for i, change in enumerate(c["functions"]):
+            one = clean.copy()
+            one[2 * i] = joint[2 * i] = change["observed"]
+            assert one != clean
+            singles.append(one)
+        assert c["oracle"] == [clean, *singles, joint, clean]
+    _panel_accounting(EVIDENCE, "2026-12-28T14:04:36+05:00", 278, 20, packets_expected=242, history_total=77)
+
+
+def test_evidence_follows_all_five_prior_misses_without_a_reference():
+    plan = json.loads((EVIDENCE / "plan.json").read_bytes())
+    prior = rows("votes", OBSERVE)
+    old = {c for v in prior if v["arm"] == "history_after" for c in v["missed"]}
+    targets = {c for group in plan["targets"].values() for c in group}
+    retained = {c for group in plan["retained"].values() for c in group}
+    assert old == {"src/urllib3/util/util.py::to_bytes", "src/urllib3/util/util.py::to_str", "cleanup.py::squash"}
+    for seed in (917111, 917117):
+        extra = {c for v in prior if v["arm"] == "after" and v["seed"] == seed for c in v["missed"]}
+        assert extra == {"bins.py::assigned", "bins.py::coalesce"}
+        assert targets == old | extra
+    assert len(retained) == 72 and targets.isdisjoint(retained)
+    packets = {(v["arm"], v["name"]): v for v in rows("packets", EVIDENCE) if v["mode"] == "fault"}
+    assert not packets["history_before", "aislebins"]["selected"]
+    bins = packets["history_after", "aislebins"]
+    assert bins["selected"] == ["bins.py"] and set(bins["relations"]) == set(plan["targets"]["aislebins"])
+    codecs = packets["history_after", "urllib3"]
+    assert set(plan["targets"]["urllib3"]) <= set(codecs["relations"])
+    tidy = packets["history_after", "linetidy"]
+    evidence = {r["component"]: r["comparison"] for r in tidy["defects"]}
+    assert "input 2, required 1, returned 0" in evidence["cleanup.py::squash"]
+    assert "input 2, required 1, returned 2" in evidence["cleanup.py::tidy"]
+
+
+def test_evidence_single_edits_reproduce_the_accepted_comparisons():
+    plan = json.loads((EVIDENCE / "plan.json").read_bytes())
+    cases = json.loads((EVIDENCE / "causes.json").read_bytes())
+    witnessed = set()
+    for case in cases:
+        name = case["component"]
+        project = (plan["corpus"] | plan["history"])[case["name"]]
+        assert case["ballot"]["component"] == name and case["ballot"]["status"] == "defect"
+        if case["name"] == "urllib3":
+            comparison = case["ballot"]["behavior"]
+            assert "encoding='utf-8'" in comparison and "encoding='latin-1'" in comparison
+            assert "both returned" in comparison and "inferred contract" in comparison
+        if case["endorsed"]:
+            assert case["confirmed"]
+            assert case["results"] == [False, *[e["component"] == name for e in project["functions"]], True]
+            witnessed.add(name)
+    targets = {c for group in plan["targets"].values() for c in group}
+    votes = rows("votes", EVIDENCE)
+    supported = {c for v in votes if v["arm"] == "after" for c in v["confirmed"]}
+    historical = {c for v in votes if v["arm"] == "history_after" for c in v["confirmed"]}
+    assert witnessed == supported | (historical & targets)
+
+
+def test_evidence_transfer_counts_repeated_unmatched_claims_and_lost_votes():
+    votes = rows("votes", EVIDENCE)
+    for seed, hits, unmatched in [(918049, 8, 31), (918059, 9, 30)]:
+        groups = [[v for v in votes if v["arm"] == arm and v["seed"] == seed] for arm in ("before", "after")]
+        for group, expected, wrong in zip(groups, (5, hits), (30, unmatched), strict=True):
+            assert len(group) == 18 and sum(v["hits"] for v in group) == expected
+            assert sum(v["hits"] for v in group if v["name"] in ("python-webencodings", "rfc3986", "pytimeparse")) == 3
+            extra = [(v["name"], v["mode"], c) for v in group for c in set(v["claimed"]) - set(v["confirmed"])]
+            assert len(extra) == wrong and {n for n, _, _ in extra} == {"rfc3986"}
+            assert len({c for _, _, c in extra}) == 11
+            assert Counter(m for _, m, _ in extra) == {"clean": 10, "control": 10, "fault": wrong - 20}
+            assert ("rfc3986", "fault", "src/rfc3986/api.py::normalize_uri") in extra
+        a, b = ({v["mode"]: v["request_sha256"] for v in g if v["name"] == "rfc3986"} for g in groups)
+        assert a == b
+        before, after = ({c for v in g for c in v["confirmed"]} for g in groups)
+        assert after - before == {"berths.py::blocks", "berths.py::occupied", "mailio.py::prepare", "mailio.py::restore"}
+        assert before - after == ({"poem.py::stanzas"} if seed == 918049 else set())
+
+
+def test_evidence_history_separates_two_gains_from_three_recoveries():
+    plan = json.loads((EVIDENCE / "plan.json").read_bytes())
+    votes = rows("votes", EVIDENCE)
+    before, after = ([v for v in votes if v["arm"] == arm] for arm in ("history_before", "history_after"))
+    assert len(before) == len(after) == 103
+    assert all(v["claimed"] == v["confirmed"] for v in before + after)
+    baseline, current = ({c for v in group for c in v["confirmed"]} for group in (before, after))
+    retained = {c for group in plan["retained"].values() for c in group}
+    assert retained <= baseline < current
+    assert (len(baseline), len(current)) == (75, 77)
+    assert current - baseline == {"bins.py::coalesce", "bins.py::assigned"}
+    assert baseline - retained == {"cleanup.py::squash", "src/urllib3/util/util.py::to_bytes",
+                                   "src/urllib3/util/util.py::to_str"}
