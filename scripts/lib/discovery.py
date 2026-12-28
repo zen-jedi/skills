@@ -19,7 +19,7 @@ LIB = Path(__file__).parent
 PROBE = LIB / "example_probe.py"
 FIELDS = (
     "status", "reason", "evidence", "documented_examples", "example_leads", "_pytest_setup",
-    "public_functions", "example_owners", "assertion_lines", "direct_assertions", "contract_hints",
+    "public_functions", "example_owners", "assertion_lines", "direct_assertions", "contract_hints", "package_exports",
 )
 
 # Cache schema of the static inventory. Generation 2 adds the review ballot
@@ -223,6 +223,7 @@ def _linked_tests(areas, edges):
         a["path"]: set(a["public_functions"])
         for a in areas if a.get("public_functions") and "test" not in a["roles"]
     }
+    exports = {a["path"]: a["package_exports"] for a in areas if a.get("package_exports")}
     linked = {}
     for edge in edges:
         test = edge["path"]
@@ -232,6 +233,13 @@ def _linked_tests(areas, edges):
         if not literal and edge["line"] not in assertions.get(test, ()):
             continue
         path, _, api = edge["target"].partition("::")
+        # Keep the static graph intact. Follow only the package's explicit
+        # imports for pairing. The isolated trace must still reach the owner.
+        for _ in range(8):
+            target = exports.get(path, {}).get(api)
+            if not target:
+                break
+            path = target
         if api not in public.get(path, ()):
             continue
         owner = edge["source"].rsplit("::", 1)[-1]

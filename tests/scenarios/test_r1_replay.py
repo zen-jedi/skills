@@ -1708,3 +1708,166 @@ def test_origin_separates_transfer_votes_from_candidate_coverage():
             history = [v for v in votes if v["arm"] == arm and v["seed"] == seed]
             assert sum(v["hits"] for v in history) == total
             assert all(v["confirmed"] == v["claimed"] for v in history)
+
+
+EXPORT = DATA.parent / "r1_export_20261229"
+
+
+def test_export_registration_separates_matched_seeds_from_stability_repeats():
+    raw = (EXPORT / "registration.json").read_bytes()
+    assert digest(raw) == "f52570c43b985f2abcbfbc6097ee576db9ab6931102dd198a301879966b68424"
+    reg = json.loads(raw)
+    data = (EXPORT / "plan.json").read_bytes()
+    plan = json.loads(data)
+    assert digest(data) == reg["plan_sha256"]
+    check_bindings(EXPORT, plan, reg, "bench/r1-export.json")
+    previous = (ORIGIN / "plan.json").read_bytes()
+    assert plan["prior_plan"] == digest(previous)
+    prior = json.loads(previous)
+    known = prior["history"] | prior["corpus"]
+    assert plan["history"] == {n: known[n] for n in plan["history"]}
+    assert set(plan["new"]) == set(plan["corpus"]) and set(plan["new"]).isdisjoint(known)
+    assert len(plan["new"]) == 6 and not plan["cached_packets"]
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "272dedc9a49c2368c9308e6908c13829a433c8f9"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "dd33f8ee21c1d1adaac9a2d27db0058aeb4fd67f"
+    for c in plan["corpus"].values():
+        edit, = c["functions"]
+        clean = [edit["expected"], edit["control"]]
+        fault = [edit["observed"], edit["control"]]
+        assert fault != clean and c["oracle"] == [clean, fault, fault, clean]
+    targets = {c for group in plan["targets"].values() for c in group}
+    assert targets == {c for v in rows("votes", ORIGIN) if v["arm"] == "after" for c in v["missed"]}
+    assert targets == {"humps/main.py::camelize", "jaraco/itertools.py::maybe_single"}
+    expected = []
+    for prefix, names in (("", plan["corpus"]), ("history_", plan["history"])):
+        expected.extend(product((prefix + "before", prefix + "after"), names,
+                                ("fault", "clean", "control"), (930037, 930041)))
+    expected.extend(product(("history_before", "history_after"), ("humps", "jaraco.itertools"), ("fault",),
+                            (920021, 920023, 930047, 930053, 930059, 930061)))
+    assert Counter(map(tuple, plan["order"])) == Counter(expected)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[1:] == b[1:] and a[0] != b[0]
+    _panel_accounting(EXPORT, "2026-12-29T00:16:53+05:00", 192, 12, packets_expected=84, history_total=32)
+
+
+def test_export_transfer_counts_unmatched_components_on_all_three_snapshots():
+    votes = rows("votes", EXPORT)
+    plan = json.loads((EXPORT / "plan.json").read_bytes())
+    upstream = {n for n, c in plan["corpus"].items() if not c["project"].startswith("controlled/")}
+    assert upstream == {"python-case-converter", "emoji", "tomli-w"}
+    for seed in plan["seeds"]:
+        for arm in ("before", "after"):
+            selected = [v for v in votes if v["arm"] == arm and v["seed"] == seed]
+            hits = {v["name"] for v in selected if v["hits"]}
+            assert hits & upstream == {"python-case-converter"}
+            assert hits - upstream == ({"jettylabels", "grainpack"} | ({"archsigns"} if arm == "after" else set()))
+            errors = {(v["name"], v["mode"], c) for v in selected for c in set(v["claimed"]) - set(v["confirmed"])}
+            assert errors == set(product(("emoji",), ("clean", "control", "fault"),
+                                         ("emoji/core.py::emojize", "emoji/core.py::demojize")))
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", EXPORT)}
+    assert not packets["before", "tomli-w", "fault"]["selected"]
+    assert packets["after", "tomli-w", "fault"]["selected"] == ["src/tomli_w/_writer.py"]
+    assert packets["after", "tomli-w", "fault"]["diagnostics"]["paired_tests_unavailable"] == 1
+    assert not packets["before", "archsigns", "fault"]["defects"]
+    title, = packets["after", "archsigns", "fault"]["defects"]
+    assert title["component"] == "archsigns/painter.py::title"
+
+
+def _target_votes(root, expected):
+    votes = rows("votes", root)
+    for arm, counts in zip(("history_before", "history_after"), expected, strict=True):
+        target = [v for v in votes if v["arm"] == arm and v["mode"] == "fault"]
+        names = ("humps", "jaraco.itertools")
+        assert all(len({v["seed"] for v in target if v["name"] == n}) == 8 for n in names)
+        assert [sum(v["hits"] for v in target if v["name"] == n) for n in names] == list(counts[:2])
+        extra = [c for v in votes if v["arm"] == arm for c in set(v["claimed"]) - set(v["confirmed"])]
+        assert extra == ["jaraco/itertools.py::self_product"] * counts[2]
+    causes = json.loads((root / "causes.json").read_bytes())
+    for case in causes:
+        if case["endorsed"]:
+            assert case["confirmed"] and case["results"] == [False, True, True]
+    supported = {case["component"] for case in causes if case["endorsed"]}
+    assert {"humps/main.py::camelize", "jaraco/itertools.py::maybe_single"} <= supported
+    assert {c for v in votes if v["arm"] == "after" for c in v["confirmed"]} <= supported
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", root)}
+    assert not packets["history_before", "humps", "fault"]["selected"]
+    found, = packets["history_after", "humps", "fault"]["defects"]
+    assert found["component"] == "humps/main.py::camelize"
+    assert found["test_line"] == 7 and found["test"] == "tests/test_humps.py::test_converting_strings"
+    evidence = packets["history_after", "jaraco.itertools", "fault"]["defects"]
+    singleton, = [r for r in evidence if r["component"] == "jaraco/itertools.py::maybe_single"]
+    assert "Required str 'a'. Both runs returned list ['a']" in singleton["comparison"]
+
+
+def test_export_original_run_preserves_the_unmatched_neighbor():
+    _target_votes(EXPORT, ((0, 2, 1), (8, 8, 8)))
+    original = rows("votes", EXPORT)
+    for a, b in zip(original[::2], original[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+
+
+CORRECTED = DATA.parent / "r1_export_v2_20261229"
+
+
+def test_corrective_comparison_is_independent_of_first_votes():
+    raw = (CORRECTED / "registration.json").read_bytes()
+    assert digest(raw) == "2e2f5af4506abff3cb482648555ae4c8a88bbc82a766e2f0e8719a63e78b051b"
+    reg = json.loads(raw)
+    data = (CORRECTED / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(CORRECTED, plan, reg, "bench/r1-export-v2.json")
+    previous = (EXPORT / "plan.json").read_bytes()
+    assert digest(previous) == plan["prior_plan"]
+    prior = json.loads(previous)
+    assert plan["history"] == {n: prior["history"][n] for n in ("humps", "jaraco.itertools")}
+    assert set(plan["corpus"]) == {"shoregrid", "plumcodes"}
+    assert set(plan["corpus"]).isdisjoint(prior["corpus"] | prior["history"])
+    assert not plan["cached_packets"]
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == prior["engines"]["before"]
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "b7322a6400a3a5be3c74f024dc3ffc32d74f8d9d"
+    expected = []
+    for prefix, names in (("", plan["corpus"]), ("history_", plan["history"])):
+        expected.extend(product((prefix + "before", prefix + "after"), names,
+                                ("fault", "clean", "control"), (940007, 940009)))
+    expected.extend(product(("history_before", "history_after"), plan["history"], ("fault",),
+                            (940013, 940019, 940021, 940033, 940049, 940057)))
+    assert Counter(map(tuple, plan["order"])) == Counter(expected)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[1:] == b[1:] and a[0] != b[0]
+    original = rows("votes", EXPORT)
+    current = rows("votes", CORRECTED)
+    assert {v["response_id"] for v in current}.isdisjoint(v["response_id"] for v in original)
+    assert {v["seed"] for v in current}.isdisjoint(v["seed"] for v in original)
+    _panel_accounting(CORRECTED, "2026-12-29T00:45:21+05:00", 72, 4, packets_expected=24, history_total=16)
+
+
+def test_corrected_transfer_packets_and_elided_examples():
+    checks = json.loads((CORRECTED / "transfer.json").read_bytes())
+    previous = {(p["name"], p["mode"]): p for p in rows("packets", EXPORT) if p["arm"] == "after"}
+    assert len(checks) == len(previous) == 18
+    assert {(c["name"], c["mode"]) for c in checks} == set(previous)
+    for check in checks:
+        source = previous[check["name"], check["mode"]]
+        assert check["sha"] == source["sha"]
+        assert check["ballot"] and check["prompt"] and source["packet"] == check["base"] == check["final"]
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", CORRECTED)}
+    for mode in ("clean", "control", "fault"):
+        for arm, name, function in (("history_after", "jaraco.itertools", "maybe_single"), ("after", "shoregrid", "unwrap")):
+            packet = packets[arm, name, mode]
+            assert packet["diagnostics"]["abbreviated_sequence"] == 1
+            assert [r["component"].split("::")[-1] for r in packet["defects"]] == ([function] if mode == "fault" else [])
+
+
+def test_corrected_targets_need_no_votes_for_neighboring_abbreviations():
+    _target_votes(CORRECTED, ((0, 3, 0), (8, 8, 0)))
+    votes = rows("votes", CORRECTED)
+    for seed in (940007, 940009):
+        assert {v["name"] for v in votes if v["arm"] == "before" and v["seed"] == seed and v["hits"]} == {"shoregrid"}
+        assert {v["name"] for v in votes if v["arm"] == "after" and v["seed"] == seed and v["hits"]} == {
+            "shoregrid", "plumcodes",
+        }
+    assert all(v["confirmed"] == v["claimed"] for v in votes)
+    assert all(not v["missed"] for v in votes if v["arm"].endswith("after"))
