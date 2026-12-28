@@ -1472,3 +1472,151 @@ def test_evidence_history_separates_two_gains_from_three_recoveries():
     assert current - baseline == {"bins.py::coalesce", "bins.py::assigned"}
     assert baseline - retained == {"cleanup.py::squash", "src/urllib3/util/util.py::to_bytes",
                                    "src/urllib3/util/util.py::to_str"}
+
+
+WITNESS = DATA.parent / "r1_witness_20261228"
+
+
+def test_witness_registration_and_matched_inputs():
+    raw = (WITNESS / "registration.json").read_bytes()
+    assert digest(raw) == "f920e5d0debc5fff3bc4852b11d15b41798c5ff64a2df5a8e8cac1d752e3de89"
+    reg = json.loads(raw)
+    plan = json.loads((WITNESS / "plan.json").read_bytes())
+    assert digest((WITNESS / "plan.json").read_bytes()) == reg["plan_sha256"]
+    check_bindings(WITNESS, plan, reg, "bench/r1-witness.json")
+    prior = (EVIDENCE / "plan.json").read_bytes()
+    assert plan["prior_plan"] == digest(prior)
+    older = json.loads(prior)
+    assert plan["history"] == older["history"] | older["corpus"]
+    assert not plan["cached_packets"] and set(plan["new"]) == set(plan["corpus"])
+    assert set(plan["new"]).isdisjoint(plan["history"])
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "0edb51307aa9631e4f7da832a9a7af2136386d00"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "0aedc8dd82198092080e8b2d6d7f8e7b53e0ed97"
+    fresh = list(product(("before", "after"), plan["new"], ("fault", "control", "clean"), (919031, 919039)))
+    historical = [(arm, n, m, 919043) for arm in ("history_before", "history_after")
+                  for n, c in plan["history"].items() for m in c["snapshots"]]
+    assert Counter(map(tuple, plan["order"])) == Counter(fresh + historical)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[1:] == b[1:] and a[0] != b[0]
+    for c in plan["corpus"].values():
+        clean = [item for change in c["functions"] for item in (change["expected"], change["control"])]
+        joint = clean.copy()
+        singles = []
+        for i, change in enumerate(c["functions"]):
+            one = clean.copy()
+            one[2 * i] = joint[2 * i] = change["observed"]
+            assert one != clean
+            singles.append(one)
+        assert c["oracle"] == [clean, *singles, joint, clean]
+    _panel_accounting(WITNESS, "2026-12-28T16:38:17+05:00", 314, 20, packets_expected=278, history_total=87)
+
+
+def test_witness_prior_attribution_and_observation_are_counted_separately():
+    plan = json.loads((WITNESS / "plan.json").read_bytes())
+    prior = rows("votes", EVIDENCE)
+    targets = {c for group in plan["targets"].values() for c in group}
+    retained = {c for group in plan["retained"].values() for c in group}
+    assert targets == {c for v in prior if v["arm"].endswith("after") for c in v["missed"]}
+    assert targets == {"webencodings/__init__.py::ascii_lower", "poem.py::stanzas"}
+    assert len(retained) == 85 and targets.isdisjoint(retained)
+    for seed, total in [(918049, 31), (918059, 30)]:
+        claims = [
+            {"mode": v["mode"], "components": sorted(set(v["claimed"]) - set(v["confirmed"]))}
+            for v in prior if v["arm"] == "after" and v["name"] == "rfc3986" and v["seed"] == seed
+        ]
+        assert plan["prior_unmatched"][str(seed)] == claims
+        assert sum(len(r["components"]) for r in claims) == total
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", WITNESS)}
+    for mode in ("clean", "control", "fault"):
+        new = packets["history_after", "rfc3986", mode]
+        expected = set(plan["retained"]["rfc3986"]) if mode == "fault" else set()
+        assert set(new["options"]) == expected
+        assert new["diagnostics"]["representation_only"] == (16 if mode == "fault" else 17)
+        assert new["diagnostics"]["conflicting_example"] == 1
+        assert new["diagnostics"].get("ambiguous_delegation", 0) == (2 if mode == "fault" else 0)
+    assert not packets["history_before", "python-webencodings", "fault"]["options"]
+    kelvin, = packets["history_after", "python-webencodings", "fault"]["defects"]
+    assert kelvin["component"] in targets and "U+212A" in kelvin["comparison"]
+    for arm in ("history_before", "history_after"):
+        stanza, = [r for r in packets[arm, "versewrap", "fault"]["defects"] if r["component"] in targets]
+        assert "input 2, required 1, returned 2" in stanza["comparison"]
+        assert ("2 != 1 (1 extra)" in stanza["comparison"]) == (arm == "history_after")
+
+
+def test_witness_single_edits_reproduce_the_accepted_comparisons():
+    plan = json.loads((WITNESS / "plan.json").read_bytes())
+    cases = json.loads((WITNESS / "causes.json").read_bytes())
+    witnessed = set()
+    for case in cases:
+        name = case["component"]
+        project = (plan["corpus"] | plan["history"])[case["name"]]
+        assert case["ballot"]["component"] == name and case["ballot"]["status"] == "defect"
+        if case["endorsed"]:
+            assert case["confirmed"]
+            assert case["results"] == [False, *[e["component"] == name for e in project["functions"]], True]
+            witnessed.add(name)
+    targets = {c for group in plan["targets"].values() for c in group}
+    votes = rows("votes", WITNESS)
+    supported = {c for v in votes if v["arm"] == "after" for c in v["confirmed"]}
+    historical = {c for v in votes if v["arm"] == "history_after" for c in v["confirmed"]}
+    assert witnessed == supported | (historical & targets)
+
+
+def test_witness_no_pooling_or_credit_for_omitted_modules():
+    votes = rows("votes", WITNESS)
+    packets = {(p["arm"], p["name"]): p for p in rows("packets", WITNESS) if p["mode"] == "fault"}
+    for arm in ("before", "after"):
+        assert not packets[arm, "text-unidecode"]["selected"]
+        package = packets[arm, "jaraco.functools"]
+        assert "jaraco/functools/__init__.py" in package["selected"]
+        assert package["diagnostics"]["module_origin_mismatch"] == 1 and not package["options"]
+    for seed, unmatched in [(919031, 4), (919039, 2)]:
+        before, after = [[v for v in votes if v["arm"] == a and v["seed"] == seed] for a in ("before", "after")]
+        old, new = ({c for v in group for c in v["confirmed"]} for group in (before, after))
+        assert old < new and (len(old), len(new)) == (6, 8)
+        assert new - old == {"labels.py::upper_label", "labels.py::strip_tag"}
+        assert {c for v in after for c in v["missed"]} == {
+            "jaraco/functools/__init__.py::none_as", "src/text_unidecode/__init__.py::unidecode"
+        }
+        extras = [c for v in before for c in set(v["claimed"]) - set(v["confirmed"])]
+        assert len(extras) == unmatched and set(extras) == {"keys.py::combine", "labels.py::Label.with_key"}
+        assert all(v["claimed"] == v["confirmed"] for v in after)
+
+
+def test_witness_distinguishes_reviewer_variation_from_packet_loss():
+    votes = rows("votes", WITNESS)
+    after, before = [v for v in votes if v["name"] == "funcy" and v["mode"] == "fault"]
+    assert (after["slot"], before["slot"]) == (153, 154)
+    assert after["packet_sha256"] == before["packet_sha256"]
+    assert after["request_sha256"] == before["request_sha256"]
+    assert after["seed"] == before["seed"] == 919043
+    assert after["reply_sha256"] != before["reply_sha256"]
+    assert set(after["missed"]) == set(before["confirmed"]) == {
+        "funcy/strings.py::cut_prefix", "funcy/strings.py::cut_suffix"
+    }
+    assert "name:alex"[len("name:") + 1:] == "lex"
+    assert "name.py"[:-len(".py") - 1] == "nam"
+
+
+def test_witness_history_keeps_all_false_votes_and_losses_in_the_denominator():
+    historical = [v for v in rows("votes", WITNESS) if v["arm"].startswith("history_")]
+    old, new = [[v for v in historical if v["arm"] == a] for a in ("history_before", "history_after")]
+    assert (sum(v["hits"] for v in old), sum(v["hits"] for v in new)) == (86, 85)
+    assert {c for v in old for c in v["missed"]} == {"webencodings/__init__.py::ascii_lower"}
+    assert {c for v in new for c in v["missed"]} == {"funcy/strings.py::cut_prefix", "funcy/strings.py::cut_suffix"}
+    assert sum(len(v["claimed"]) for v in old) == 116
+    assert all(v["claimed"] == v["confirmed"] for v in new)
+    unmatched = [
+        (v["name"], v["mode"]) for v in old for _ in set(v["claimed"]) - set(v["confirmed"])
+    ]
+    assert Counter(unmatched) == {("rfc3986", mode): 10 for mode in ("clean", "control", "fault")}
+    for arm in (old, new):
+        assert any("poem.py::stanzas" in v["confirmed"] for v in arm)
+        assert sum(v["hits"] for v in arm if v["name"] == "rfc3986") == 2
+    all_votes = rows("votes", WITNESS)
+    pairs = [(a, b) for a, b in zip(all_votes[::2], all_votes[1::2], strict=True)
+             if a["request_sha256"] == b["request_sha256"] and a["packet_sha256"] == b["packet_sha256"]]
+    assert len(pairs) == 139
+    assert sum(a["reply_sha256"] != b["reply_sha256"] for a, b in pairs) == 32
+    assert [(a["slot"], b["slot"]) for a, b in pairs if a["confirmed"] != b["confirmed"]] == [(153, 154)]
+    assert not any(v["false_merges"] for v in all_votes)
