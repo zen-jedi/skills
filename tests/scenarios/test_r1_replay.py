@@ -1243,3 +1243,114 @@ def test_precision_uses_isolated_evidence_for_both_historical_targets():
     assert "timedelta(days=-1)" in evidence["src/dateutil/utils.py::within_delta"]
     membership = evidence["src/urllib3/fields.py::guess_content_type"]
     assert "guess_content_type('notsure') returned None" in membership and "['application/octet-stream']" in membership
+
+
+OBSERVE = DATA.parent / "r1_observe_20261228"
+
+
+def test_observe_registration_and_matched_inputs():
+    raw = (OBSERVE / "registration.json").read_bytes()
+    assert digest(raw) == "72137663321e4254700a8091ce4a1aa0ad64926e9fd72e05ed1c8ad5444cab1f"
+    reg = json.loads(raw)
+    plan = json.loads((OBSERVE / "plan.json").read_bytes())
+    assert digest((OBSERVE / "plan.json").read_bytes()) == reg["plan_sha256"]
+    check_bindings(OBSERVE, plan, reg, "bench/r1-observe.json")
+    prior = (PRECISION / "plan.json").read_bytes()
+    assert plan["prior_plan"] == digest(prior)
+    older = json.loads(prior)
+    assert plan["history"] == older["history"] | older["corpus"]
+    assert not plan["cached_packets"] and set(plan["new"]) == set(plan["corpus"])
+    assert set(plan["new"]).isdisjoint(plan["history"])
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "e7973c17a2cac5fd236ece2fb0e5459edab2cde2"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "3042edb7afb273bfa8fc8b0f193c52c13bac93fe"
+    fresh = list(product(("before", "after"), plan["new"], ("fault", "control", "clean"), (917111, 917117)))
+    historical = [(arm, n, m, 917123) for arm in ("history_before", "history_after")
+                  for n, c in plan["history"].items() for m in c["snapshots"]]
+    assert Counter(map(tuple, plan["order"])) == Counter(fresh + historical)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[1:] == b[1:] and a[0] != b[0]
+    for c in plan["corpus"].values():
+        clean = [item for change in c["functions"] for item in (change["expected"], change["control"])]
+        joint = clean.copy()
+        singles = []
+        for i, change in enumerate(c["functions"]):
+            one = clean.copy()
+            one[2 * i] = joint[2 * i] = change["observed"]
+            assert one != clean
+            singles.append(one)
+        assert c["oracle"] == [clean, *singles, joint, clean]
+    _panel_accounting(OBSERVE, "2026-12-28T10:13:14+05:00", 242, 20, packets_expected=206, history_total=67)
+
+
+def test_observe_transfer_keeps_unselected_and_neutral_snapshots_in_the_score():
+    plan = json.loads((OBSERVE / "plan.json").read_bytes())
+    upstream = {n for n, c in plan["corpus"].items() if not c["project"].startswith("controlled/")}
+    assert upstream == {"funcy", "jaconv", "python-json-pointer"}
+    votes = rows("votes", OBSERVE)
+    for seed in (917111, 917117):
+        baseline, candidate = ([v for v in votes if v["arm"] == arm and v["seed"] == seed]
+                               for arm in ("before", "after"))
+        assert len(baseline) == len(candidate) == 18
+        for group in (baseline, candidate):
+            assert sum(v["hits"] for v in group if v["name"] in upstream) == 4
+            assert all(v["claimed"] == v["confirmed"] for v in group)
+        before, after = ({c for v in group for c in v["confirmed"]} for group in (baseline, candidate))
+        assert before < after and (len(before), len(after)) == (6, 8)
+        assert after - before == {"manifest.py::hub", "manifest.py::carrier"}
+        assert {c for v in candidate for c in v["missed"]} == {"bins.py::coalesce", "bins.py::assigned"}
+    empty = [p for p in rows("packets", OBSERVE) if p["name"] == "aislebins" and p["mode"] == "fault"]
+    assert len(empty) == 2 and empty[0]["packet"] == empty[1]["packet"]
+    assert all(not p["selected"] and not p["ballot"] for p in empty)
+
+
+def test_observe_separates_identity_and_returned_fields_from_inferred_ranges():
+    plan = json.loads((OBSERVE / "plan.json").read_bytes())
+    intervals = {"idna/intranges.py::intranges_from_list", "idna/intranges.py::intranges_contain"}
+    factory, parser = "src/pytz/__init__.py::FixedOffset", "docstring_parser/parser.py::parse"
+    targets = {c for group in plan["targets"].values() for c in group}
+    retained = {c for group in plan["retained"].values() for c in group}
+    assert targets == intervals | {factory, parser}
+    assert len(retained) == 63 and targets.isdisjoint(retained)
+    for seed in (916077, 916087):
+        prior = [v for v in rows("votes", PRECISION) if v["arm"] == "after" and v["seed"] == seed]
+        assert {c for v in prior for c in v["missed"]} == targets
+
+    packets = [p for p in rows("packets", OBSERVE) if p["arm"] == "history_after" and p["mode"] == "fault"]
+    assert intervals <= {c for p in packets for c in p["relations"]}
+    comparisons = {r["component"]: r["comparison"] for p in packets for r in p["defects"]
+                   if r["component"] in (factory, parser)}
+    assert "FixedOffset(0) is UTC" in comparisons[factory] and "distinct from UTC" in comparisons[factory]
+    assert "short_description" in comparisons[parser] and "on return and at the assertion" in comparisons[parser]
+
+    supported = set()
+    for case in json.loads((OBSERVE / "causes.json").read_bytes()):
+        name = case["component"]
+        project = (plan["corpus"] | plan["history"])[case["name"]]
+        assert case["ballot"]["component"] == name and case["ballot"]["status"] == "defect"
+        if case["endorsed"]:
+            assert case["confirmed"]
+            assert case["results"] == [False, *[e["component"] == name for e in project["functions"]], True]
+            supported.add(name)
+    assert targets <= supported
+    votes = rows("votes", OBSERVE)
+    historical = [v for v in votes if v["arm"] == "history_after"]
+    both = {"src/urllib3/util/util.py::to_bytes", "src/urllib3/util/util.py::to_str"}
+    baseline = [v for v in votes if v["arm"] == "history_before"]
+    assert {c for v in baseline for c in v["missed"]} == targets | both
+    missed = both | {"cleanup.py::squash"}
+    assert {c for v in historical for c in v["missed"]} == missed
+    assert {c for v in historical for c in v["confirmed"]} == (retained | targets) - missed
+    assert all(v["claimed"] == v["confirmed"] for v in historical + baseline)
+    assert all(c in supported for v in votes if v["arm"] == "after" for c in v["confirmed"])
+
+
+def test_observe_keeps_a_divergent_vote_even_on_an_identical_request():
+    votes = rows("votes", OBSERVE)
+    pair = {v["arm"]: v for v in votes if v["name"] == "linetidy" and v["mode"] == "fault"}
+    before, after = pair["history_before"], pair["history_after"]
+    assert before["seed"] == after["seed"] == 917123
+    assert before["packet_sha256"] == after["packet_sha256"]
+    assert before["request_sha256"] == after["request_sha256"]
+    assert before["reply_sha256"] != after["reply_sha256"]
+    assert set(before["confirmed"]) - set(after["confirmed"]) == {"cleanup.py::squash"}
+    assert after["missed"] == ["cleanup.py::squash"]
