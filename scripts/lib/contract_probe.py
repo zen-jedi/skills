@@ -356,6 +356,78 @@ def _table(test, bindings):
             yield name, unpack, row.lineno, row.elts[0].value, row.elts[1].value
 
 
+def _calendar_argument(node, constructors, values):
+    """Interpret a bounded stdlib calendar constructor without executing test code."""
+    if isinstance(node, ast.Name) and node.id in values:
+        return values[node.id]
+    if (not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name)
+            or node.func.id not in constructors or len(node.args) + len(node.keywords) > 8):
+        raise ValueError
+    args = [ast.literal_eval(a) for a in node.args]
+    kwargs = {k.arg: ast.literal_eval(k.value) for k in node.keywords}
+    if (None in kwargs or len(kwargs) != len(node.keywords)
+            or not all(type(v) is int and v.bit_length() <= 32 for v in (*args, *kwargs.values()))):
+        raise ValueError
+    return constructors[node.func.id](*args, **kwargs)
+
+
+def _calendar_checks(path, module, functions):
+    """Recover standalone boolean assertions after suite collection failed."""
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 256_000:
+        return
+    tree = ast.parse(path.read_bytes())
+    constructors, names, imports = {}, set(), set()
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.ImportFrom, ast.Import)):
+            for item in stmt.names:
+                key = item.asname or item.name.split(".")[0]
+                if item.name == "*" or key in imports or getattr(stmt, "level", 0):
+                    return
+                imports.add(key)
+                if not isinstance(stmt, ast.ImportFrom) or item.asname:
+                    continue
+                if stmt.module == "datetime" and key in ("date", "datetime", "timedelta"):
+                    constructors[key] = getattr(datetime, key)
+                elif stmt.module == module and key in functions:
+                    names.add(key)
+        elif isinstance(stmt, ast.FunctionDef):
+            if stmt.name.startswith(("setup_", "teardown_", "pytest_")):
+                return
+        elif not (isinstance(stmt, ast.Assign) or isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)):
+            return
+    if not constructors or not names:
+        return
+    protected = imports | {"pytestmark"}
+    if any((isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id in protected)
+           or (isinstance(n, ast.FunctionDef) and n.name in protected) for n in ast.walk(tree)):
+        return
+    for test in tree.body:
+        if (not isinstance(test, ast.FunctionDef) or not test.name.startswith("test_")
+                or test.decorator_list or test.args.args or test.args.posonlyargs or test.args.kwonlyargs
+                or test.args.vararg or test.args.kwarg or len(test.body) > 9):
+            continue
+        check = test.body[-1]
+        if not isinstance(check, ast.Assert) or check.msg:
+            continue
+        expr = check.test
+        positive = not (isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not))
+        call = expr if positive else expr.operand
+        if (not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name)
+                or call.func.id not in names or call.keywords or not 1 <= len(call.args) <= 6):
+            continue
+        values = {}
+        try:
+            for binding in test.body[:-1]:
+                if (not isinstance(binding, ast.Assign) or len(binding.targets) != 1
+                        or not isinstance(binding.targets[0], ast.Name) or binding.targets[0].id in values):
+                    raise ValueError
+                values[binding.targets[0].id] = _calendar_argument(binding.value, constructors, values)
+            args = [_calendar_argument(a, constructors, values) for a in call.args]
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            continue
+        yield call.func.id, check.lineno, args, positive
+
+
 def _tables(path, module, functions):
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 256_000:
         return
@@ -597,6 +669,16 @@ def probe(module, path, root, test, gaps):
                         test_line=line,
                         table_replay=True,
                     )
+            for index, (name, line, args, expected) in enumerate(
+                _calendar_checks(root / test, module.__name__, functions)
+            ):
+                if index >= 16:
+                    gaps.append({"reason": "calendar_check_budget"})
+                    break
+                value = vars(module)[name](*args)
+                if type(value) is bool and value != expected:
+                    expr = f"{name}({', '.join(map(repr, args))})"
+                    yield row(name, expr, repr(expected), repr(value), test=test, test_line=line, calendar_replay=True)
         except Exception:
             gaps.append({"reason": "contract_table_unavailable"})
         return

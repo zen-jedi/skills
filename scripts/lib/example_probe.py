@@ -270,11 +270,96 @@ def _factory_example(test, example, got, returned):
             f"from {old!r} to the supplied argument {supplied!r} restored the expected output.")
 
 
+def _exception_text(example, got):
+    """Matching exception types with different messages do not identify a faulty owner."""
+    if not example.exc_msg or not got.startswith("Traceback (most recent call last):"):
+        return False
+    kind, sep, _ = example.exc_msg.partition(":")
+    return bool(sep and kind.isidentifier() and got.splitlines()[-1].startswith(kind + ":"))
+
+
+def _encoded_text(test, example, got, returned, guarded):
+    """Require a real bytes result and a previously accepted bytes example of this API."""
+    if not returned or returned[0] not in guarded or got != repr(returned[1]) + "\n":
+        return False
+    try:
+        code = returned[0]
+        if code.co_filename != test.filename or Path(test.filename).stat().st_size > 512_000:
+            return False
+        definitions = ast.parse(Path(test.filename).read_bytes()).body
+        if not any(isinstance(fn, ast.FunctionDef) and fn.lineno == code.co_firstlineno
+                   and fn.name == code.co_name and isinstance(fn.returns, ast.Name)
+                   and fn.returns.id == "bytes" for fn in definitions):
+            return False
+        expected = ast.literal_eval(example.want.strip())
+        expression = ast.parse(example.source, mode="eval").body
+        return (type(expected) is str and expected.encode() == returned[1]
+                and isinstance(expression, ast.Call) and isinstance(expression.func, ast.Name)
+                and expression.func.id == code.co_name)
+    except (SyntaxError, TypeError, ValueError, RecursionError, OSError):
+        return False
+
+
+def _callback_pair(test, source):
+    """Identify a documented mapping call with an explicit Python callback argument."""
+    if len(source) > 512:
+        return
+    try:
+        body = ast.parse(source).body
+    except (SyntaxError, ValueError, RecursionError):
+        return
+    if len(body) != 1 or not isinstance(body[0], (ast.Expr, ast.Assign)):
+        return
+    call = body[0].value
+    if (not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or len(call.args) != 2
+            or not isinstance(call.args[0], ast.Name) or call.keywords):
+        return
+    owner, callback = test.globs.get(call.func.id), test.globs.get(call.args[0].id)
+    if (type(owner) is FunctionType and type(callback) is FunctionType and owner is not callback
+            and owner.__code__.co_filename == callback.__code__.co_filename == test.filename
+            and test.name == f"{owner.__module__}.{owner.__qualname__}"
+            and callback.__code__.co_argcount == 1):
+        return owner.__code__, callback.__code__
+
+
+def _mapped_keys(want, got, pairs):
+    """Withhold a caller only when all changed keys came from observed callback returns."""
+    if not pairs or max(len(want), len(got)) > 1024:
+        return False
+    try:
+        expected, actual = ast.literal_eval(want), ast.literal_eval(got)
+    except (ValueError, TypeError, SyntaxError, RecursionError):
+        return False
+    # Match the whole nested structure. A missing item or altered payload is
+    # independent evidence that the callback's output alone cannot explain.
+    changed = False
+    keys = iter(pairs)
+
+    def matches(left, right):
+        nonlocal changed
+        if type(left) is not dict or type(right) is not dict:
+            return repr(left) == repr(right)
+        if len(left) != len(right):
+            return False
+        for (a, x), (b, y) in zip(left.items(), right.items(), strict=True):
+            if type(a) is not str or type(b) is not str or b != next(keys, None):
+                return False
+            if a != b:
+                changed = True
+            if not matches(x, y):
+                return False
+        return True
+
+    return matches(expected, actual) and changed and next(keys, None) is None
+
+
 class Observer(doctest.DocTestRunner):
     """Record only calls made during the example whose output is being judged."""
 
     def __init__(self, local, sampler=None, *, witness=False):
         self.witness = witness
+        self.guarded_bytes = set()
+        self.callback = None
         self.returned = self.delegation = self.string_return = None
         super().__init__(verbose=True, optionflags=0 if local else doctest.FAIL_FAST)
         self.sampler = sampler
@@ -287,12 +372,19 @@ class Observer(doctest.DocTestRunner):
 
     def profile(self, frame, event, arg):
         parent = frame.f_back
+        if self.callback and event == "return" and parent and frame.f_code is self.callback[1]:
+            caller = parent.f_back if parent.f_code.co_name == "<dictcomp>" else parent
+            if (caller and caller.f_code is self.callback[0] and type(arg) is str
+                    and len(arg) <= 128 and len(self.mapped) < 64):
+                self.mapped.append(arg)
         if self.delegation and parent is not None:
             self.delegation.observe(frame, event, arg)
         if (self.witness and event == "return" and parent is not None
                 and parent.f_code.co_filename.startswith("<doctest ")):
             if type(arg) is OrderedDict:
                 self.returned = frame.f_code.co_name, arg
+            elif type(arg) is bytes and len(arg) <= 180:
+                self.byte_return = frame.f_code, arg
             elif type(arg) is str and len(arg) <= 180:
                 self.string_return = frame.f_code, arg
         if event != "call" or parent is None:
@@ -311,15 +403,18 @@ class Observer(doctest.DocTestRunner):
         )
 
     def report_start(self, out, test, example):
-        self.returned = self.string_return = None
+        self.returned = self.string_return = self.byte_return = None
+        self.callback = _callback_pair(test, example.source) if self.local and self.witness else None
+        self.mapped = []
         self.delegation = _delegation(test, example) if self.witness and example.want else None
         self.edges.clear()
         self.called.clear()
         self.prior_expression = ""
         if self.assignment:
-            variable, expression, called = self.assignment
+            variable, expression, called, mapped = self.assignment
             if example.source.strip() == variable:
                 self.called.update(called)
+                self.mapped = mapped
                 self.prior_expression = expression + "\n"
             self.assignment = None
         sys.setprofile(self.profile)
@@ -340,6 +435,8 @@ class Observer(doctest.DocTestRunner):
     def report_success(self, out, test, example, got):
         sys.setprofile(None)
         if example.want and self.localized(test, self.prior_expression + example.source):
+            if self.byte_return and repr(self.byte_return[1]) + "\n" == example.want:
+                self.guarded_bytes.add(self.byte_return[0])
             self.record(test, example, "guarded", got)
         elif not example.want and self._called_owner(test):
             # Doctests often assign the return value, then display it on the next line.
@@ -347,7 +444,7 @@ class Observer(doctest.DocTestRunner):
             if len(statements) == 1 and isinstance(statements[0], ast.Assign):
                 targets = statements[0].targets
                 if len(targets) == 1 and isinstance(targets[0], ast.Name) and isinstance(statements[0].value, ast.Call):
-                    self.assignment = targets[0].id, example.source.rstrip(), set(self.called)
+                    self.assignment = targets[0].id, example.source.rstrip(), set(self.called), self.mapped
 
     def _called_owner(self, test):
         return self.local and any(
@@ -381,6 +478,16 @@ class Observer(doctest.DocTestRunner):
 
     def report_failure(self, out, test, example, got):
         sys.setprofile(None)
+        if self.local and self.witness and self._called_owner(test):
+            if _exception_text(example, got):
+                self.record(test, example, "unconfirmed_exception_text", got)
+                return
+            if _encoded_text(test, example, got, self.byte_return, self.guarded_bytes):
+                self.record(test, example, "conflicting_representation", got)
+                return
+            if _mapped_keys(example.want, got, self.mapped):
+                self.record(test, example, "ambiguous_delegation", got)
+                return
         if self.delegation and self.delegation.ambiguous(got):
             self.record(test, example, "ambiguous_delegation", got)
             return
