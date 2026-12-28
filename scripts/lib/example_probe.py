@@ -801,6 +801,12 @@ def inspect(request, stream=None):
     parent = path.parent
     while (parent / "__init__.py").is_file() and parent != ROOT:
         parent = parent.parent
+    if request.get("witness") and (parent != path.parent or path.stem in sys.stdlib_module_names):
+        # A package may sit below an implicit namespace (PEP 420). Dropping
+        # that prefix can resolve the leaf to an already loaded stdlib module.
+        base = ROOT / "src" if ROOT / "src" in path.parents else ROOT
+        if base in parent.parents and all(p.isidentifier() for p in parent.relative_to(base).parts):
+            parent = base
     parts = list(path.relative_to(parent).with_suffix("").parts)
     if parts[-1] == "__init__":
         parts.pop()
@@ -809,6 +815,8 @@ def inspect(request, stream=None):
     contracts = runpy.run_path(str(Path(__file__).with_name("contracts.py"))) if request.get("witness") else None
     sys.path.insert(0, str(parent))
     module = importlib.import_module(".".join(parts))
+    if request.get("witness") and not getattr(module, "__file__", None):
+        return {"error": "module_origin_mismatch"}
     if Path(module.__file__).resolve() != path:
         return {"error": "module_origin_mismatch"}
     examples, gaps = [], []
