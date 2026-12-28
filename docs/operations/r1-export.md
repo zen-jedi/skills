@@ -2,7 +2,7 @@
 
 ## What the reviewer sees
 
-In the opt-in v6 ballot, an explicit same-name import at module scope in a package initializer can connect a public assertion to its implementation. Discovery follows at most eight such edges. It leaves the original static graph intact and uses the resolved module only for pairing. Star imports, renamed exports, conflicting bindings and unresolved destinations do not qualify. A runtime trace must still reach the public function, two isolated observations must match and the voter must accept the finding.
+In the opt-in v6 ballot, an explicit same-name import at module scope in a package initializer can connect a public assertion to its implementation. Discovery follows at most eight such edges. Each transition must remain within the same regular Python package. It leaves the original static graph intact and uses the resolved module only for pairing. Star imports, renamed exports, conflicting bindings and unresolved destinations do not qualify. A runtime trace must still reach the public function, two isolated observations must match and the voter must accept the finding.
 
 For a direct doctest call with a literal one-element list or tuple, the observer can distinguish the scalar from the container in either direction. It checks the owner, direct return, exact built-in types and values and the complete expected and observed displays. It emits a typed comparison only when the two results differ in precisely that way. A voter can still withhold the finding. The [regression tests](../../tests/unit/test_review_export.py) cover rebound APIs, ambiguous imports, proxies, noisy output, bool versus int, unchanged containers and abstention. The released v5 profile stays unchanged.
 
@@ -35,9 +35,9 @@ The [original votes](../../tests/scenarios/results/r1_export_20261229/votes.json
 
 ## Corrective comparison
 
-The final observer records an evidence gap when an interior, unquoted ellipsis separates matching literal ends of the same list or tuple type. It requires the visible syntax and types to agree, a nonempty middle and no explicit prohibition of ellipsis matching. It does not infer either success or failure from the abbreviated example. A real mismatch in the displayed ends remains eligible. This rule was motivated by the earlier result and evaluated separately.
+The corrective observer records an evidence gap when an interior, unquoted ellipsis separates matching literal ends of the same list or tuple type. It requires the visible syntax and types to agree, a nonempty middle and no explicit prohibition of ellipsis matching. It does not infer either success or failure from the abbreviated example. A real mismatch in the displayed ends remains eligible. This rule was motivated by the earlier result and evaluated separately.
 
-[Second plan](../../tests/scenarios/results/r1_export_v2_20261229/plan.json) and [registration](../../tests/scenarios/results/r1_export_v2_20261229/registration.json) for `skills-r1-blind-export-v2` were published under SHA-256 `2e2f5af4506abff3cb482648555ae4c8a88bbc82a766e2f0e8719a63e78b051b` at 2026-12-29T00:45:21+05:00, before the first request at 00:45:32 local time. The original baseline and final engine `b7322a6` received 72 new paired requests on the two historical targets and two fresh constructed examples. Shoregrid pairs a singleton tuple with an unrelated abbreviated list. Plumcodes exports an implementation alongside a same-name decoy. The seeds differ from the first experiment.
+[Second plan](../../tests/scenarios/results/r1_export_v2_20261229/plan.json) and [registration](../../tests/scenarios/results/r1_export_v2_20261229/registration.json) for `skills-r1-blind-export-v2` were published under SHA-256 `2e2f5af4506abff3cb482648555ae4c8a88bbc82a766e2f0e8719a63e78b051b` at 2026-12-29T00:45:21+05:00, before the first request at 00:45:32 local time. The original baseline and corrective engine `b7322a6` received 72 new paired requests on the two historical targets and two fresh constructed examples. Shoregrid pairs a singleton tuple with an unrelated abbreviated list. Plumcodes exports an implementation alongside a same-name decoy. The seeds differ from the first experiment.
 
 | Corrective comparison | Original main | Final candidate |
 | --- | ---: | ---: |
@@ -49,7 +49,11 @@ The final observer records an evidence gap when an interior, unquoted ellipsis s
 
 All three final snapshots for jaraco.itertools and shoregrid record the abbreviated example as a gap. Only the singleton defect remains on each fault ballot. No hit was lost. These are eight votes on one fault packet per target, so they demonstrate repeatability under the recorded conditions. They cannot guarantee deterministic behavior. The two baseline results for maybe_single differ across the two sets of seeds.
 
-The final engine independently rebuilt the 18 transfer packets from the first experiment in 170.99 seconds. All 18 were byte-identical, including prompts. The [hashes](../../tests/scenarios/results/r1_export_v2_20261229/transfer.json) connect these outputs to the first experiment. No extra votes were counted. The six other historical projects were measured only in the first experiment.
+The corrective engine independently rebuilt the 18 transfer packets from the first experiment in 170.99 seconds. All 18 were byte-identical, including prompts. The [hashes](../../tests/scenarios/results/r1_export_v2_20261229/transfer.json) connect these outputs to the first experiment. No extra votes were counted. The six other historical projects were measured only in the first experiment.
+
+## Package boundary after the comparison
+
+The first CI run caught an extra budget entry for an initializer importing from an unrelated top-level module. The merge candidate restricts traversal to descendants of the outermost regular package, so imports from siblings outside it cannot consume review slots. The original [budget test](../../tests/unit/test_paired_plain_modules.py) is unchanged. The live results above refer to the pinned experiment commits. The boundary correction is a subsequent change.
 
 ## Cost and checks
 

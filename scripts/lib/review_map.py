@@ -454,8 +454,12 @@ def _example_inventory(module, source, area, *, contracts=False):
     return documented, sorted(leads, key=lambda lead: -lead["rank"])[:4]
 
 
-def _package_exports(module, names):
-    """Only follow unambiguous, same-name imports in a package initializer."""
+def _package_exports(module, names, package, files):
+    """Follow explicit imports only within the same regular Python package."""
+    if not package.parts:
+        return {}
+    while package.parent.parts and str(package.parent / "__init__.py") in files:
+        package = package.parent
     bindings = Counter()
     for node in ast.walk(module):
         if isinstance(node, ast.alias):
@@ -475,7 +479,7 @@ def _package_exports(module, names):
             if alias.asname not in (None, name) or bindings[name] != 1:
                 continue
             path, _, member = names.get(name, "").partition("::")
-            if member == name:
+            if member == name and package in PurePosixPath(path).parents:
                 exports[name] = path
     return exports
 
@@ -520,7 +524,7 @@ def _analyse(root, path, oid, files, packages, area, *, discovery=False, index=N
             search_roots.add(str(name.parent))
         scan = _PythonMap(path, module, files, search_roots, area, fixtures)
         if discovery and contracts and name.name == "__init__.py":
-            area["package_exports"] = _package_exports(module, scan.names)
+            area["package_exports"] = _package_exports(module, scan.names, name.parent, files)
     except (SyntaxError, ValueError, RecursionError):
         area.update(status="boundary", reason="unparseable_python", evidence=[])
         return []

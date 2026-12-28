@@ -18,6 +18,7 @@ TEST = "tests/test_signs.py"
 def subject(tmp_path, exports, check="import fleet as f\n\ndef test_gate():\n    assert f.sign('red') == 'RED'\n"):
     return init_git_repo(tmp_path / "subject", files={
         API: "def sign(s):\n    return s\n",
+        "src/fleet_extra/__init__.py": "def sign(s):\n    return s\n",
         "src/fleet/other.py": "def sign(s):\n    return s.upper()\n",
         "src/fleet/boards/__init__.py": "from ..formatting import sign\n",
         "src/fleet/__init__.py": exports + "\n",
@@ -53,6 +54,8 @@ def test_package_binding_is_a_v6_only_hint_even_with_cache(tmp_path, exports):
     "if False:\n    from .formatting import sign",
     "def later():\n    from .formatting import sign",
     "from .unknown import sign",
+    "from fleet_extra import sign",
+    "from ..fleet_extra import sign",
     "from fleet import sign",
 ])
 def test_no_guessing_an_implementation(tmp_path, exports):
