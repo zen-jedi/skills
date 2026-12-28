@@ -1871,3 +1871,113 @@ def test_corrected_targets_need_no_votes_for_neighboring_abbreviations():
         }
     assert all(v["confirmed"] == v["claimed"] for v in votes)
     assert all(not v["missed"] for v in votes if v["arm"].endswith("after"))
+
+
+LOCAL_ASSERTIONS = DATA.parent / "r1_local_20261229"
+
+
+def test_local_assertions_registration_and_untouched_controls():
+    raw = (LOCAL_ASSERTIONS / "registration.json").read_bytes()
+    assert digest(raw) == "92f5288be828cfa767705a7cd140ebcc26e9b2221d3220612061529b88623151"
+    reg = json.loads(raw)
+    data = (LOCAL_ASSERTIONS / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(LOCAL_ASSERTIONS, plan, reg, "bench/r1-local.json")
+    previous = (EXPORT / "plan.json").read_bytes()
+    assert digest(previous) == plan["prior_plan"]
+    prior = json.loads(previous)
+    known = prior["corpus"] | prior["history"]
+    assert plan["history"] == {name: known[name] for name in plan["history"]}
+    assert len(plan["history"]) == 8 and sum(len(c["functions"]) for c in plan["history"].values()) == 9
+    assert set(plan["new"]) == set(plan["corpus"]) and len(plan["new"]) == 6
+    assert set(plan["new"]).isdisjoint(known) and not plan["cached_packets"]
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "edd090600b9ed916c09a14ac23c68b83caa98d42"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "ce56d63739ce732f9ef5e3e243aff2c7ab3aa4d8"
+    for c in plan["corpus"].values():
+        edit, = c["functions"]
+        clean = [edit["expected"], edit["control"]]
+        fault = [edit["observed"], edit["control"]]
+        assert clean != fault and c["oracle"] == [clean, fault, fault, clean]
+    targets = {name for group in plan["targets"].values() for name in group}
+    assert targets == {"emoji/core.py::emoji_count", "src/tomli_w/_writer.py::dumps"}
+    for seed in prior["seeds"]:
+        assert targets == {c for v in rows("votes", EXPORT) if v["seed"] == seed and v["arm"] == "after" for c in v["missed"]}
+    expected = []
+    modes = ("clean", "control", "fault")
+    for prefix, names in (("", plan["corpus"]), ("history_", plan["history"])):
+        expected.extend(product((prefix + "before", prefix + "after"), names, modes, (950023, 950027)))
+    expected.extend(product(("history_before", "history_after"), ("emoji", "tomli-w"), modes, (950033, 950039)))
+    assert Counter(map(tuple, plan["order"])) == Counter(expected)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[1:] == b[1:] and a[0] != b[0]
+    _panel_accounting(LOCAL_ASSERTIONS, "2026-12-29T02:38:40+05:00", 192, 12, packets_expected=84, history_total=22)
+
+
+def test_local_assertions_do_not_hide_the_collection_failure():
+    packets = {(r["arm"], r["name"], r["mode"]): r for r in rows("packets", LOCAL_ASSERTIONS)}
+    for name, component, test, line in (
+        ("emoji", "emoji/core.py::emoji_count", "tests/test_core.py", 457),
+        ("tomli-w", "src/tomli_w/_writer.py::dumps", "tests/test_style.py", 25),
+    ):
+        for mode in ("fault", "control", "clean"):
+            before = packets["history_before", name, mode]
+            after = packets["history_after", name, mode]
+            assert before["selected"] == after["selected"] == [component.split("::")[0]]
+            assert before["diagnostics"]["paired_tests_unavailable"] == after["diagnostics"]["paired_tests_unavailable"] == 1
+            assert component not in before["options"]
+            if name == "emoji":
+                for reason in ("inconsistent_example_prefix", "possible_output_annotation", "ambiguous_presentation_selector"):
+                    assert after["diagnostics"][reason] == 1
+                assert set(before["options"]) == {"emoji/core.py::emojize", "emoji/core.py::demojize"}
+            if mode == "fault":
+                found, = after["defects"]
+                assert (found["component"], found["test"], found["test_line"]) == (component, test, line)
+                assert "Suite collection failed. Replayed the isolated assertion twice." in found["comparison"]
+            else:
+                assert not after["options"] and not after["defects"]
+
+
+def test_local_assertions_count_all_release_misses_and_unmatched_control_claims():
+    votes = rows("votes", LOCAL_ASSERTIONS)
+    plan = json.loads((LOCAL_ASSERTIONS / "plan.json").read_bytes())
+    releases = {n for n, c in plan["corpus"].items() if not c["project"].startswith("controlled/")}
+    assert releases == {"tomlkit", "pyiso8601", "python-slugify"}
+    for seed in plan["seeds"]:
+        for arm in ("before", "after"):
+            group = [v for v in votes if v["seed"] == seed and v["arm"] == arm]
+            assert sum(v["seeded"] for v in group if v["name"] in releases) == 3
+            assert not any(v["claimed"] for v in group if v["name"] in releases)
+            hits = {v["name"] for v in group if v["hits"]}
+            errors = {(v["name"], v["mode"], c) for v in group for c in set(v["claimed"]) - set(v["confirmed"])}
+            if arm == "before":
+                assert hits == {"yardticket"}
+                assert errors == set(product(("glyphcounts",), ("clean", "fault", "control"),
+                                             ("glyphcounts/letters.py::symbol", "glyphcounts/letters.py::number")))
+            else:
+                assert hits == {"yardticket", "glyphcounts", "maplepost"} and not errors
+
+
+def test_local_assertions_only_endorse_the_independently_reproduced_owner():
+    votes = rows("votes", LOCAL_ASSERTIONS)
+    causes = json.loads((LOCAL_ASSERTIONS / "causes.json").read_bytes())
+    supported = set()
+    for case in causes:
+        if case["endorsed"]:
+            assert case["confirmed"] and case["results"] == [False, True, True]
+            supported.add(case["component"])
+    assert {"emoji/core.py::emoji_count", "src/tomli_w/_writer.py::dumps"} <= supported
+    assert {c for v in votes if v["arm"] == "after" for c in v["confirmed"]} <= supported
+    for left, right in zip(votes[::2], votes[1::2], strict=True):
+        a, b = (left, right) if left["arm"].endswith("before") else (right, left)
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert b["claimed"] == b["confirmed"]
+    for name, component in (("emoji", "emoji/core.py::emoji_count"), ("tomli-w", "src/tomli_w/_writer.py::dumps")):
+        target = [v for v in votes if v["name"] == name]
+        faults = [v for v in target if v["mode"] == "fault"]
+        assert len(target) == 24 and len(faults) == 8
+        assert not any(v["hits"] for v in faults if v["arm"] == "history_before")
+        assert all(v["confirmed"] == [component] for v in faults if v["arm"] == "history_after")
+        prior = Counter(c for v in target if v["arm"] == "history_before" for c in v["claimed"])
+        expected = Counter({"emoji/core.py::emojize": 12, "emoji/core.py::demojize": 12}) if name == "emoji" else Counter()
+        assert prior == expected

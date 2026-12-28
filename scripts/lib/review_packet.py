@@ -451,7 +451,7 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
             option["unittest_failure"] = True
         if extended and r["status"] == "defect" and r.get("membership"):
             option["comparison"] = f"Assertion {r['expected']} failed twice. {r['membership']}"
-        if extended and r.get("calendar_replay"):
+        if extended and (r.get("calendar_replay") or r.get("assertion_replay")):
             option["comparison"] = (
                 f"Suite collection failed. Replayed the isolated assertion twice. "
                 f"{r['expression']} returned {r['observed']} (expected {r['expected']})"
