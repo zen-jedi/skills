@@ -146,3 +146,72 @@ def test_packed_ranges_do_not_use_the_encoder_as_the_membership_oracle(tmp_path,
 def test_uncertain_range_format_or_failed_controls_do_not_imply_a_boundary(tmp_path, old, new):
     source = RANGES.replace(old, new).replace("return low <= n < high", "return low <= n <= high")
     assert measure(tmp_path / "segments.py", source) == ([], [])
+
+
+@pytest.mark.parametrize("returned,count", [(r'"top\nbottom"', 0), ("text", 2)])
+def test_blank_lines_show_interior_count_after_a_passing_control(tmp_path, returned, count):
+    rows, gaps = measure(tmp_path / "notes.py", f'''
+        def compact(text):
+            """Reduce runs of empty lines to one empty line."""
+            if text.count("\\n") > 2:
+                return {returned}
+            return text
+    ''')
+    row, = rows
+    assert not gaps and row["status"] == "defect"
+    assert f"input 2, required 1, returned {count}" in row["expression"]
+
+
+def test_blank_line_control_must_preserve_an_existing_single_empty_line(tmp_path):
+    rows, gaps = measure(tmp_path / "notes.py", r'''
+        def compact(text):
+            """Reduce runs of empty lines to one empty line."""
+            return "top\nbottom"
+    ''')
+    assert not rows and [g["reason"] for g in gaps] == ["contract_control_failed"]
+
+
+def test_codec_contrast_holds_input_constant_and_stays_inferred(tmp_path):
+    rows, gaps = measure(tmp_path / "convert.py", '''
+        def save(text, encoding=None, errors=None) -> bytes:
+            return text.encode("utf-8", errors=errors or "strict")
+
+        def fetch(data, encoding=None, errors=None) -> str:
+            return data.decode("utf-8", errors=errors or "strict")
+
+        def correct(text, encoding=None, errors=None) -> bytes:
+            return text.encode(encoding or "utf-8")
+
+        def fixed(data, encoding=None, errors=None) -> str:
+            """Only UTF-8 is supported."""
+            return data.decode("utf-8")
+    ''')
+    assert not gaps and {r["name"] for r in rows} == {"save", "fetch"}
+    for row in rows:
+        assert row["status"] == "relation"
+        exp = row["expression"]
+        value = "é" if row["name"] == "save" else b"\xc3\xa9"
+        for encoding in ("utf-8", "latin-1"):
+            assert f"{row['name']}({value!a}, encoding={encoding!r})" in exp
+        assert "both returned" in exp and "had no effect" in exp
+
+
+@pytest.mark.parametrize("convert", [
+    lambda value, encoding: value.encode("latin-1"),
+    lambda value, encoding: value.encode(encoding),
+    lambda value, encoding: value.encode(encoding) if encoding == "utf-8" else b"other",
+    lambda value, encoding: value,
+])
+def test_inconsistent_or_nonidentical_codec_results_do_not_prove_invariance(convert):
+    assert not contract_probe._codec_contrast(convert, "convert", "encode")
+
+
+def test_unavailable_keyword_contrast_does_not_erase_a_separate_measurement(tmp_path):
+    rows, gaps = measure(tmp_path / "convert.py", r'''
+        def dump(text, encoding=None, errors=None) -> bytes:
+            if encoding == "utf-8":
+                raise ValueError("unsupported")
+            return text.encode()
+    ''')
+    row, = rows
+    assert not gaps and row["status"] == "relation" and "had no effect" not in row["expression"]

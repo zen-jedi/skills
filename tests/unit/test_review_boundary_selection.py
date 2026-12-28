@@ -200,3 +200,27 @@ def test_static_hints_are_scoped_and_cacheable(tmp_path):
         area, = review_map.snapshot_map(repo, "HEAD", analyse=inventory.analyse)["areas"]
         assert area.get("contract_hints", []) == (["natural"] if contracts else [])
     assert inventory.hits == ["sorter.py"]
+
+
+def test_standalone_contract_hints_require_one_supported_layout_or_a_codec(tmp_path):
+    layout = (
+        'def spans(values):\n'
+        '    """Store ranges with begin <= key < end as (begin << 12) | end."""\n'
+        '    return ()\n'
+    )
+    codec = 'def convert(x, encoding=None, errors=None) -> bytes:\n    return x.encode()\n'
+    repo = init_git_repo(tmp_path / "subject", files={
+        "layout.py": layout,
+        "repeat.py": layout + layout.replace("spans", "more"),
+        "wrong.py": layout.replace("begin <<", "end <<"),
+        "decorated.py": "@wrapper\n" + layout,
+        "codec.py": codec,
+        "unrelated.py": codec.replace("x.encode()", "bytes()"),
+        "test_layout.py": layout,
+    })
+    for enabled in (False, True):
+        inventory = discovery.Inventory(None, contracts=enabled)
+        areas = review_map.snapshot_map(repo, "HEAD", analyse=inventory.analyse)["areas"]
+        active = {a["path"]: a["contract_hints"] for a in areas if a.get("contract_hints")}
+        expected = {"layout.py": ["packed_range"], "codec.py": ["codec"]}
+        assert active == (expected if enabled else {})

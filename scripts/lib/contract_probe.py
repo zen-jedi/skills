@@ -36,6 +36,10 @@ def surface(node, source):
         return
     params = _parameters(node)
     doc = " ".join((ast.get_docstring(node) or "").lower().split())
+    if params[1:] == ("encoding", "errors") and any(
+        kind in {"encode", "decode"} for _, _, _, kind, _ in _contracts(node)
+    ):
+        return "codec"
     summary = doc.split(". ", 1)[0]
     if re.search(r"\b(?:not|never|only|without|except|unless|unsupported|literal|lexicographic)\b", summary):
         return
@@ -258,6 +262,29 @@ def _contracts(node):
         ):
             plain = "a" if method == "encode" else b"a"
             yield f"explicit encoding argument vs {method} codec", (plain, "ascii"), (sample, "latin-1"), method, True
+
+
+def _codec_contrast(fn, name, kind):
+    """Vary only the named codec on an input representable in both directions."""
+    value = "é" if kind == "encode" else b"\xc3\xa9"
+    convert = getattr(value, kind)
+    utf8, latin = convert("utf-8"), convert("latin-1")
+    try:
+        first = fn(value, encoding="utf-8")
+        second = fn(value, encoding="latin-1")
+    except (Exception, SystemExit):
+        # The original, separately measured mismatch remains an inference.
+        return ""
+    if type(first) is not type(utf8) or type(second) is not type(latin):
+        return ""
+    if first != utf8 or second != first or utf8 == latin:
+        return ""
+    return (
+        f"Only encoding changed: {name}({value!a}, encoding='utf-8') and "
+        f"{name}({value!a}, encoding='latin-1') both returned {first!a}. "
+        f"Python {kind} on the same input yields {utf8!a} and {latin!a} respectively. "
+        "The explicit encoding parameter had no effect on this input. Separate check: "
+    )
 
 
 def _measure(fn, args, kind):
@@ -914,6 +941,15 @@ def probe(module, path, root, test, gaps):
                         name, f"{name}({args}) [{basis}]{quote}", expected, actual, inferred,
                         relation_kind="contract", measurement=kind,
                     )
+                    if not ok and kind in {"encode", "decode"}:
+                        evidence["expression"] = _codec_contrast(fn, name, kind) + evidence["expression"]
+                    if not ok and kind == "blank_lines":
+                        # _observed accepts only the two fixed anchors separated by newlines.
+                        count = ast.literal_eval(actual).count("\n") - 1
+                        evidence["expression"] += (
+                            f" Interior empty lines between top and bottom: input 2, required 1, returned {count}. "
+                            "The control with one empty line was preserved."
+                        )
                     if quote and not inferred:
                         signature = ast.unparse(node.args), ast.unparse(node.returns) if node.returns else ""
                         original = ast.get_docstring(node, clean=False)

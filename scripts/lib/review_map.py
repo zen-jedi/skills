@@ -9,7 +9,7 @@ from collections import Counter, defaultdict
 from pathlib import PurePosixPath
 
 from .boundary_probe import direct_assertions
-from .contract_probe import _table, surface
+from .contract_probe import _range_contract, _table, surface
 from .git_ops import EXIT_CLI_ERROR, EXIT_INTERNAL, LcbError, is_test_path, run_git
 from .polyglot_graph import POLYGLOT_SUFFIXES, PolyglotIndex
 from .review_imports import generated_js_imports, test_setup
@@ -369,6 +369,9 @@ def _inventory_contracts(module, source, public, test_module):
                 yield "table"
                 break
         return
+    # The layout belongs to the module. A consumer need not repeat the formula.
+    if _range_contract({n.name: n for n in module.body if n in public and not n.decorator_list}):
+        yield "packed_range"
     for node in public:
         kind = surface(node, source)
         if kind:
