@@ -948,7 +948,8 @@ def probe(module, path, root, test, gaps):
                         count = ast.literal_eval(actual).count("\n") - 1
                         evidence["expression"] += (
                             f" Interior empty lines between top and bottom: input 2, required 1, returned {count}. "
-                            "The control with one empty line was preserved."
+                            f"Mismatch: {count} != 1 ({abs(count - 1)} {'extra' if count > 1 else 'missing'}). "
+                            "Separate control: 1 in, 1 out."
                         )
                     if quote and not inferred:
                         signature = ast.unparse(node.args), ast.unparse(node.returns) if node.returns else ""

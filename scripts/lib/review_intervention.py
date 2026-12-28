@@ -227,6 +227,108 @@ def _text_check(fn, node, args, expected, baseline, constructor, contracts):
                         control_call=_format_call(dep, (original,)), control_before=observed, control_after=wanted)
 
 
+def _case_trials(rows):
+    """Test a common transformation supported independently on each dependency.
+
+    Replay the composite call with only the exercised module bindings changed.
+    Withhold attribution, never infer a new finding or select a unique cause.
+    """
+    candidates = {}
+    for i, row in enumerate(rows):
+        transfer = row.get("case_transfer")
+        if not transfer or row["status"] != "defect":
+            continue
+        original, wanted, *fields = transfer
+        if (type(original) is not str or type(wanted) is not str or not 1 <= len(original) <= 128
+                or not original.isascii() or original == wanted or original.lower() != wanted):
+            continue
+        module, _ = _load(row["path"])
+        name = row["name"].split(".")[-1]
+        if fields:
+            cls, field = fields
+            constructor = vars(module)[cls]
+            method = vars(constructor)[name]
+
+            documented = ast.parse(row["expected"], mode="eval").body
+            other = {k.arg: ast.literal_eval(k.value) for k in documented.keywords if k.arg != field}
+
+            def fn(arg, cls=constructor, method=method, field=field, other=other):
+                obj = method(cls(), arg)
+                if type(obj) is not cls:
+                    raise ValueError
+                values = object.__getattribute__(obj, "__dict__")
+                if (values.keys() != other.keys() | {field}
+                        or any(type(values[k]) is not type(v) or values[k] != v for k, v in other.items())):
+                    raise ValueError
+                return values[field]
+        else:
+            fn = vars(module)[name]
+            if type(fn) is not FunctionType or fn.__code__.co_filename != str(ROOT / row["path"]):
+                continue
+        candidates[i] = module, name, fn, original, wanted, bool(fields)
+
+    def matches(fn, arg, expected):
+        result = fn(arg)
+        return type(result) is str and result == expected
+
+    links = []
+    for i, (_, _, fn, arg, expected, method) in candidates.items():
+        actual = rows[i].get("case_actual", arg)
+        peers = {j: row for j, row in candidates.items() if j != i and not row[-1] and "case_actual" not in rows[j]}
+        if not peers or len(peers) > 8 or not matches(fn, arg, actual):
+            continue
+        used = {}
+
+        def replace(j, dep, used=used, arg=arg):
+            def transform(value):
+                if (j in used or type(value) is not str or not value or arg.count(value) != 1
+                        or value.lower() == value or not matches(dep, value, value)):
+                    raise ValueError
+                used[j] = value
+                return value.lower()
+            return transform
+
+        # Check all independent oracles before any substitution. One of
+        # the prospective peers may itself be a caller of another peer.
+        if not all(vars(m)[n] is dep and matches(dep, sample, sample) and sample.lower() == want
+                   for m, n, dep, sample, want, _ in peers.values()):
+            continue
+        with contextlib.ExitStack() as stack:
+            for j, (module, name, dep, *_) in peers.items():
+                stack.callback(setattr, module, name, dep)
+                setattr(module, name, replace(j, dep))
+            restored = matches(fn, arg, expected)
+        if not restored or not used or not matches(fn, arg, actual):
+            continue
+        if not method and actual == arg and len(used) < 2:
+            continue
+        # Every contributing binding must be necessary. Incidental calls
+        # cannot explain a result already repaired without their help.
+        parts = used.copy()
+        for leave in parts:
+            used.clear()
+            with contextlib.ExitStack() as stack:
+                for j in parts.keys() - {leave}:
+                    module, name, dep, *_ = peers[j]
+                    stack.callback(setattr, module, name, dep)
+                    setattr(module, name, replace(j, dep))
+                if matches(fn, arg, expected):
+                    break
+        else:
+            if _reconstructs(actual, expected, parts.values()):
+                links.append([i, list(parts), list(parts.values())])
+    return links
+
+
+def _reconstructs(arg, expected, parts):
+    reconstructed = arg
+    for part in parts:
+        if reconstructed.count(part) != 1:
+            return False
+        reconstructed = reconstructed.replace(part, part.lower())
+    return reconstructed == expected
+
+
 def intervene(rows):
     modules, contracts, candidates, text_candidates = {}, {}, [], []
     for index, row in enumerate(rows):
@@ -316,5 +418,8 @@ if __name__ == "__main__":
     resource.setrlimit(resource.RLIMIT_AS, (512 << 20, 512 << 20))
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         request = json.load(sys.stdin)
-        result = _preservation(request) if isinstance(request, dict) else intervene(request)
+        if isinstance(request, dict) and "case_trials" in request:
+            result = _case_trials(request["case_trials"])
+        else:
+            result = _preservation(request) if isinstance(request, dict) else intervene(request)
     print(json.dumps(result, allow_nan=False))
