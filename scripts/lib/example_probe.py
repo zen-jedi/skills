@@ -308,6 +308,31 @@ def _string_example(test, example, got, returned):
     return True
 
 
+def _abbreviated_sequence(example, got):
+    """Withhold an elided middle only when both visible ends agree exactly."""
+    want = example.want
+    if ("..." not in want or max(len(want), len(got)) > 650
+            or example.options.get(doctest.ELLIPSIS) is False
+            or not doctest.OutputChecker().check_output(want, got, doctest.ELLIPSIS)):
+        return False
+    try:
+        shown, actual = (ast.parse(s.strip(), mode="eval").body for s in (want, got))
+        if not isinstance(shown, (ast.List, ast.Tuple)) or type(shown) is not type(actual):
+            return False
+        index, = [i for i, item in enumerate(shown.elts) if isinstance(item, ast.Constant) and item.value is ...]
+        if not 0 < index < len(shown.elts) - 1 or len(actual.elts) < len(shown.elts):
+            return False
+        # Limit the comparison to literal displays. AST equality keeps bool
+        # distinct from int and quoted dots distinct from an elision.
+        ast.literal_eval(shown)
+        ast.literal_eval(actual)
+        end = index + 1 - len(shown.elts)
+        visible = [*actual.elts[:index], shown.elts[index], *actual.elts[end:]]
+        return all(ast.dump(x) == ast.dump(y) for x, y in zip(shown.elts, visible, strict=True))
+    except (ValueError, SyntaxError, TypeError, RecursionError):
+        return False
+
+
 def _singleton_comparison(test, example, got, returned):
     """Bind a literal singleton example to its direct return, without formatting subject objects."""
     if not returned or max(len(example.source), len(example.want), len(got)) > 180:
@@ -686,6 +711,9 @@ class Observer(doctest.DocTestRunner):
     def report_failure(self, out, test, example, got):
         sys.setprofile(None)
         if self.local and self.witness and self._called_owner(test):
+            if _abbreviated_sequence(example, got):
+                self.record(test, example, "abbreviated_sequence", got)
+                return
             if self.identity:
                 _, name, sentinel, negated, namespace = self.identity
                 if (self.identical is None or name not in test.globs or test.globs[name] is not sentinel

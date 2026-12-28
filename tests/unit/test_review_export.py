@@ -147,3 +147,33 @@ def test_explicit_disagreement_still_withholds_the_singleton(tmp_path):
     reply.update(accept=[key], gaps=[])
     accepted, = review_packet.expand(data, json.dumps(reply))["findings"]
     assert accepted["component"] == "boxes.py::peel" and accepted["provenance"] == "replayed"
+
+
+@pytest.mark.parametrize(("want", "actual"), [
+    ("[(1, 2), ..., (5, 6)]", "[(1, 2), (2, 3), (3, 4), (5, 6)]"),
+    ("(1, ..., 3, 4)", "(1, 2, 3, 4)"),
+])
+def test_elision_records_uncertainty_only_in_extended_review(want, actual):
+    assert observe("[]", want, "return " + actual)["status"] == "abbreviated_sequence"
+    assert observe("[]", want, "return " + actual, witness=False)["status"] == "defect"
+
+
+@pytest.mark.parametrize(("want", "actual"), [
+    ("[1, ..., 3]", "[1, 2, 4]"),
+    ("[1, ..., 3]", "[True, 2, 3]"),
+    ("[1, ..., 3]", "(1, 2, 3)"),
+    ("[1, ..., 3]", "[1, 3]"),
+    ("[1, '...', 3]", "[1, 2, 3]"),
+    ("[1, ..., ..., 3]", "[1, 2, 3, 4]"),
+    ("[1, ..., 3]", "[1, 2, 3, 5]"),
+    ("[1, ..., 3]", "[1, 2, 3]  # note"),
+    ("[1, ..., 3]", "[1, value, 3]"),
+])
+def test_abbreviation_does_not_override_a_literal_failure(want, actual):
+    assert not example_probe._abbreviated_sequence(doctest.Example("f()", want), actual + "\n")
+
+
+def test_explicit_exact_doctest_and_noisy_return_keep_their_mismatch():
+    example = doctest.Example("f()", "[1, ..., 3]", options={doctest.ELLIPSIS: False})
+    assert not example_probe._abbreviated_sequence(example, "[1, 2, 3]\n")
+    assert observe("[]", "[1, ..., 3]", "print('note'); return [1, 2, 3]")["status"] == "defect"
