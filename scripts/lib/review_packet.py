@@ -418,6 +418,8 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
             **({"contract_probe": True} if r.get("contract_probe") else {}),
             **({"test": r["test"], "test_line": r["test_line"]} if "test" in r else {}),
         }
+        if extended and r["status"] == "defect" and r.get("singleton_comparison"):
+            option.update(singleton_example=True, comparison=r["singleton_comparison"])
         if extended and r["status"] == "defect" and r.get("identity_check"):
             option["comparison"] = (
                 f"Executable doctest {r['expression']} requires the identity comparison to be {r['expected']}. "
@@ -701,6 +703,12 @@ def contract_prompt(packet):
                 "For assertion transcripts, 'assertion passed' means the expected assertion held. "
                 if comparisons else "For pytest, expected is the assertion itself. 'assertion passed' means it held. "
             )
+            if any(o.get("singleton_example") for o in packet["options"]):
+                pytest_help += (
+                    "For a one-element sequence, use the exact input and return type in the executable "
+                    "example. An element and a container holding it are different results. "
+                    "Do not infer exceptions for a different container type. "
+                )
             if any(o.get("factory_example") for o in packet["options"]):
                 pytest_help += (
                     "For a factory doctest, the expression is an equality required to be True. "

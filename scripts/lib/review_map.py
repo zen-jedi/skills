@@ -454,6 +454,32 @@ def _example_inventory(module, source, area, *, contracts=False):
     return documented, sorted(leads, key=lambda lead: -lead["rank"])[:4]
 
 
+def _package_exports(module, names):
+    """Only follow unambiguous, same-name imports in a package initializer."""
+    bindings = Counter()
+    for node in ast.walk(module):
+        if isinstance(node, ast.alias):
+            if node.name == "*":
+                return {}
+            bindings[node.asname or node.name.split(".")[0]] += 1
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bindings[node.id] += 1
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bindings[node.name] += 1
+    exports = {}
+    for stmt in module.body:
+        if not isinstance(stmt, ast.ImportFrom):
+            continue
+        for alias in stmt.names:
+            name = alias.name
+            if alias.asname not in (None, name) or bindings[name] != 1:
+                continue
+            path, _, member = names.get(name, "").partition("::")
+            if member == name:
+                exports[name] = path
+    return exports
+
+
 def _analyse(root, path, oid, files, packages, area, *, discovery=False, index=None, read=None, fixtures=(), contracts=False):
     """Read one supported source file from the snapshot; return its edges.
 
@@ -493,6 +519,8 @@ def _analyse(root, path, oid, files, packages, area, *, discovery=False, index=N
         if str(name.parent / "__init__.py") not in files:
             search_roots.add(str(name.parent))
         scan = _PythonMap(path, module, files, search_roots, area, fixtures)
+        if discovery and contracts and name.name == "__init__.py":
+            area["package_exports"] = _package_exports(module, scan.names)
     except (SyntaxError, ValueError, RecursionError):
         area.update(status="boundary", reason="unparseable_python", evidence=[])
         return []

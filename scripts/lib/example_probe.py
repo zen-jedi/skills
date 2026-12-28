@@ -308,6 +308,40 @@ def _string_example(test, example, got, returned):
     return True
 
 
+def _singleton_comparison(test, example, got, returned):
+    """Bind a literal singleton example to its direct return, without formatting subject objects."""
+    if not returned or max(len(example.source), len(example.want), len(got)) > 180:
+        return
+    code, actual = returned
+    owner = test.globs.get(code.co_name)
+    if (type(owner) is not FunctionType or owner.__code__ is not code or code.co_filename != test.filename
+            or code.co_qualname != code.co_name or test.name != f"{owner.__module__}.{code.co_name}"):
+        return
+    try:
+        call = ast.parse(example.source, mode="eval").body
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == code.co_name
+                and len(call.args) == 1 and not call.keywords):
+            return
+        arg = ast.literal_eval(call.args[0])
+        want = ast.literal_eval(example.want.strip())
+    except (SyntaxError, ValueError, TypeError, RecursionError):
+        return
+    if type(arg) not in (list, tuple) or len(arg) != 1 or type(arg[0]) not in (str, bytes, bool, int):
+        return
+
+    def shape(value):
+        if type(value) is type(arg[0]) and value == arg[0]:
+            return type(value).__name__
+        if type(value) is type(arg) and len(value) == 1 and type(value[0]) is type(arg[0]) and value[0] == arg[0]:
+            return type(value).__name__
+
+    required, observed = shape(want), shape(actual)
+    if (required and observed and required != observed and got == repr(actual) + "\n"
+            and example.want == repr(want) + "\n"):
+        return (f"Executable doctest {example.source.strip()} with a one-element {type(arg).__name__}. "
+                f"Required {required} {want!r}. Both runs returned {observed} {actual!r}.")
+
+
 def _record_fields(value):
     """Bound access to ordinary named tuple fields without invoking user getters."""
     cls = type(value)
@@ -708,6 +742,10 @@ class Observer(doctest.DocTestRunner):
             got,
         )
 
+        if self.witness and self.local and self.rows[-1]["status"] == "defect":
+            comparison = _singleton_comparison(test, example, got, self.direct_return)
+            if comparison:
+                self.rows[-1]["singleton_comparison"] = comparison
         if direct:
             self.rows[-1]["string_example"] = True
 
