@@ -1,12 +1,13 @@
 """Skill frontmatter rules shared by `validate` and `pack` (Python 3 stdlib only).
 
 Agent Skills names (`KEBAB_RE`), the strict description window (`DESC_STRICT_LEN`), the description phrasing
-rules and the minimal YAML frontmatter parser live here so `pack.py` keeps only repository and bundle checks.
+rules, the hidden-text scan and the minimal YAML frontmatter parser live here so `pack.py` keeps only repository and bundle checks.
 """
 
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
 
 KEBAB_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -365,3 +366,44 @@ def description_issues(desc: str, *, strict: bool) -> list[tuple[str, str, bool]
         out.append(("description_workflow_leak",
                     "Skill description must describe trigger conditions only, not workflow steps", True))
     return out
+
+
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->|<!--", re.DOTALL)
+
+
+def _hidden_char_kind(ch: str) -> tuple[str, str] | None:
+    cp = ord(ch)
+    if 0xE0000 <= cp <= 0xE007F:
+        return "tag_char", "Unicode tag character"
+    if 0x2066 <= cp <= 0x2069:
+        return "bidi_isolate", "Unicode bidi isolate"
+    if unicodedata.category(ch) == "Cf":
+        return "format_char", "invisible Unicode format character"
+    if unicodedata.category(ch) == "Cc" and ch not in "\n\r\t":
+        return "control_char", "control character"
+    return None
+
+
+def scan_stealth_injection(text: str) -> list[dict[str, Any]]:
+    """Find text an agent reads but a person reviewing the rendered Markdown does not see.
+
+    Reports invisible and control characters (each code point once, at its first line) and every HTML
+    comment. Code blocks are not exempt: an exemption would be a place to hide.
+    Not covered: variation selectors, blank letters such as U+3164, hidden HTML elements.
+    """
+    findings: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    line = 1
+    for ch in text:
+        if ch == "\n":
+            line += 1
+        elif ch not in seen and (hit := _hidden_char_kind(ch)) is not None:
+            seen.add(ch)
+            subcode, label = hit
+            findings.append({"subcode": subcode, "line": line,
+                             "message": f"Disallowed {label} U+{ord(ch):04X} at line {line}"})
+    for match in _HTML_COMMENT_RE.finditer(text):
+        line = text.count("\n", 0, match.start()) + 1
+        findings.append({"subcode": "html_comment", "line": line,
+                         "message": f"Disallowed HTML comment at line {line}"})
+    return findings

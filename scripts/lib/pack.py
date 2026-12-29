@@ -40,6 +40,7 @@ from .pack_validate import (  # noqa: F401 - re-exported for callers of lib.pack
     _parse_frontmatter,
     _unquote_yaml_scalar,
     description_issues,
+    scan_stealth_injection,
 )
 from .project_cli import BROWSER_FILES, BROWSER_PROFILE
 
@@ -526,6 +527,11 @@ def _validate_markdown_links_and_at_loads(
                 )
 
 
+def _reject_hidden_text(text: str, rel: str, errors: list[dict[str, Any]]) -> None:
+    for hit in scan_stealth_injection(text):
+        errors.append(_issue("stealth_injection", hit["message"], path=rel, line=hit["line"], subcode=hit["subcode"]))
+
+
 def _validate_skills(
     root: Path,
     *,
@@ -596,6 +602,7 @@ def _validate_skills(
             continue
 
         raw_text = resolved_skill.read_text(encoding="utf-8")
+        _reject_hidden_text(raw_text, skill_rel, errors)
         fm, body, _ = _parse_frontmatter(raw_text)
         if fm is None:
             errors.append(_issue("invalid_frontmatter", "Missing or malformed YAML frontmatter", path=skill_rel))
@@ -685,6 +692,7 @@ def _validate_skills(
                     errors.append(_issue("symlink_escape", exc.message, path=_rel_posix(root, ref_md)))
                     continue
                 if resolved_ref.is_file():
+                    _reject_hidden_text(resolved_ref.read_text(encoding="utf-8"), _rel_posix(root, ref_md), errors)
                     _validate_markdown_links_and_at_loads(root, resolved_ref, errors)
 
         skill_bodies[skill_rel] = body
