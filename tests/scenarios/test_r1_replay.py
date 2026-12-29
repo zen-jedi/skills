@@ -2417,3 +2417,102 @@ def test_table_paths_historical_hits_are_stable_and_interventions_are_specific()
                 assert a["missed"] == b["confirmed"] == [target]
             else:
                 assert a["confirmed"] == b["confirmed"]
+
+
+CELLREFS = DATA.parent / "r1_cellrefs_20261229"
+CELL_TARGETS = {"xlwt": "xlwt/Utils.py::rowcol_to_cell"}
+
+
+def test_a1_columns_registration_covers_previous_misses():
+    raw = (CELLREFS / "registration.json").read_bytes()
+    assert digest(raw) == "53ec705aa6d569a7d65676bfeb8dd1bc988e63038fb20724bd2afe104bf509fd"
+    reg = json.loads(raw)
+    data = (CELLREFS / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(CELLREFS, plan, reg, "bench/r1-cellrefs.json")
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "7f7c21f81a2577edf6459ea81168caab7f5ca574"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "bd46fd458b998bb4ee37f23de45b766a6acf32a4"
+    prior = (PATHCOLS / "plan.json").read_bytes()
+    assert digest(prior) == plan["prior_plan"]
+    previous = json.loads(prior)
+    known = previous["corpus"] | previous["history"]
+    assert plan["history"] == {n: known[n] for n in plan["history"]}
+    assert sum(len(c["functions"]) for c in plan["history"].values()) == 14
+    assert {k: v for k, v in plan["targets"].items() if v} == {n: [c] for n, c in CELL_TARGETS.items()}
+    for seed in previous["seeds"]:
+        missed = {c for v in rows("votes", PATHCOLS) if v["arm"] == "after" and v["seed"] == seed for c in v["missed"]}
+        assert missed == set(CELL_TARGETS.values())
+    assert set(plan["new"]) == set(plan["corpus"]) and len(plan["new"]) == 6
+    assert set(plan["new"]).isdisjoint(known) and not plan["cached_packets"]
+    for case in plan["corpus"].values():
+        edit, = case["functions"]
+        assert edit["expected"] != edit["observed"]
+        clean, fault = [[edit[k], edit["control"]] for k in ("expected", "observed")]
+        assert case["oracle"] == [clean, fault, fault, clean]
+        assert len({s["tree"] for s in case["snapshots"].values()}) == 3
+    modes = ("clean", "fault", "control")
+    expected = list(product(("before", "after"), plan["corpus"], modes, (1000023, 1000029)))
+    arms = ("history_before", "history_after")
+    expected.extend(product(arms, plan["history"], modes, (1000023, 1000029)))
+    expected.extend(product(arms, CELL_TARGETS, modes, (1000031, 1000043)))
+    assert Counter(map(tuple, plan["order"])) == Counter(expected)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[1:] == b[1:] and a[0] != b[0]
+    _panel_accounting(CELLREFS, "2026-12-29T23:36:35+05:00", 240, 12, packets_expected=114, history_total=30)
+
+
+def test_a1_columns_require_replayed_adjacent_reversals_on_the_edited_root():
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", CELLREFS)}
+    for mode in ("clean", "fault", "control"):
+        before = packets["history_before", "xlwt", mode]
+        after = packets["history_after", "xlwt", mode]
+        assert "xlwt/Utils.py" not in before["selected"] and not before["options"]
+        assert "xlwt/Utils.py" in after["selected"]
+        assert after["options"] == ([CELL_TARGETS["xlwt"]] if mode == "fault" else [])
+        assert before["diagnostics"]["probe_error"] == after["diagnostics"]["probe_error"] == 3
+    row, = packets["history_after", "xlwt", "fault"]["defects"]
+    assert row["component"] == CELL_TARGETS["xlwt"]
+    assert all(f"rowcol_to_cell(0, {col})" in row["behavior"] for col in (27, 28))
+    assert "['AB1', 'AC1']" in row["comparison"] and "['BA1', 'CA1']" in row["comparison"]
+    assert "Z1 to AA1 controls passed" in row["comparison"]
+
+
+def test_a1_columns_separate_controlled_gains_and_unresolved_public_projects():
+    plan = json.loads((CELLREFS / "plan.json").read_bytes())
+    public = {n for n, c in plan["corpus"].items() if not c["project"].startswith("controlled/")}
+    assert public == {"pylightxl", "python-a1-notation-converter", "int-to-a1"}
+    votes = rows("votes", CELLREFS)
+    for seed in plan["seeds"]:
+        for arm in ("before", "after"):
+            group = [v for v in votes if v["seed"] == seed and v["arm"] == arm]
+            assert len(group) == 18 and all(v["claimed"] == v["confirmed"] for v in group)
+            hits = {v["name"] for v in group if v["hits"]}
+            assert hits == ({"tilecodes", "cellroute", "gridstamp"} if arm == "after" else {"gridstamp"})
+    for p in rows("packets", CELLREFS):
+        if p["name"] in public and p["mode"] == "fault":
+            edit, = plan["corpus"][p["name"]]["functions"]
+            selected = edit["component"].split("::")[0] in p["selected"]
+            assert selected == (p["name"] != "int-to-a1")
+            assert not p["defects"] and not p["relations"]
+
+
+def test_a1_columns_historical_hits_are_stable_and_interventions_are_specific():
+    votes = rows("votes", CELLREFS)
+    causes = json.loads((CELLREFS / "causes.json").read_bytes())
+    endorsed = [c for c in causes if c["endorsed"]]
+    assert all(c["confirmed"] and c["results"] == [False, True, True] for c in endorsed)
+    assert {c["component"] for c in endorsed} == set(CELL_TARGETS.values()) | {
+        component for v in votes if v["arm"] == "after" for component in v["confirmed"]
+    }
+    for left, right in zip(votes[::2], votes[1::2], strict=True):
+        a, b = (left, right) if left["arm"].endswith("before") else (right, left)
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert a["claimed"] == a["confirmed"] and b["claimed"] == b["confirmed"]
+        if a["arm"] == "history_before":
+            assert not b["missed"]
+            if a["mode"] == "fault" and a["name"] in CELL_TARGETS:
+                target = CELL_TARGETS[a["name"]]
+                assert a["missed"] == b["confirmed"] == [target]
+            else:
+                assert a["confirmed"] == b["confirmed"]
