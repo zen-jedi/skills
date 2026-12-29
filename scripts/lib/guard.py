@@ -19,7 +19,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from . import host_hooks, host_verify
+from . import host_hooks, host_verify, isolation
 from .approval import approved_targets, request_for_id, scope_request_id, verify_approval
 from .ci_guard import (
     _PYTEST_ENV_OVERRIDES,
@@ -757,10 +757,10 @@ def run_verification(
         if isolated:
             run_argv, launch, replay = host_verify.prepare_isolated(root, cmd_list, run_argv, run_env, reply, report)
         try:
-            proc = host_verify.replay_review_check(root, replay) if replay is not None else subprocess.run(
+            run = isolation.run_bwrap if isolated else subprocess.run
+            proc = host_verify.replay_review_check(root, replay) if replay is not None else run(
                 run_argv,
-                cwd=str(root),
-                shell=False,
+                cwd=str(root), shell=False,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
