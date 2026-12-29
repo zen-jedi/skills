@@ -75,6 +75,39 @@ def _check_examples(fn, examples):
                 f"control {control!r} => {value!r} passed]", repr(expected), repr(actual))
 
 
+def _a1_columns(fn, node):
+    """Check A1 column order across the first rollover without a reference implementation."""
+    row_first = node.args.args[0].arg == "row"
+
+    def coordinates(row, col):
+        return (row, col) if row_first else (col, row)
+
+    def cell(row, col):
+        value = fn(*coordinates(row, col))
+        if type(value) is not str or not re.fullmatch(r"[A-Z]{1,3}[1-9][0-9]{0,6}", value):
+            raise TypeError
+        return value
+
+    # (1, 1) is valid with either indexing convention. Never try a negative index.
+    base = {"A1": 1, "B2": 0}.get(cell(1, 1))
+    if base is None:
+        raise _FieldDisagreement
+    controls = [cell(base, base + offset) for offset in (0, 1, 2, 25, 26)]
+    if controls != ["A1", "B1", "C1", "Z1", "AA1"]:
+        raise _FieldDisagreement
+    # The next two columns keep the prefix and repeat the single-letter sequence.
+    first = controls[0][0]
+    expected = [first + ref for ref in controls[1:3]]
+    actual = [cell(base, base + offset) for offset in (27, 28)]
+    if actual == expected:
+        return
+    if actual != [ref[0] + controls[0] for ref in controls[1:3]]:
+        raise _FieldDisagreement
+    calls = ", ".join(f"{fn.__name__}{coordinates(base, col)}" for col in (base + 27, base + 28))
+    return (f"{calls} [documented A1 notation, base {base}. A1, B1, C1 and Z1 to AA1 controls passed. "
+            "The next two columns must keep the A prefix]", repr(expected), repr(actual))
+
+
 def _absolute_path(fn):
     """Test injectivity on existing directories and require a matching shallow control."""
     with tempfile.TemporaryDirectory() as directory:
@@ -153,6 +186,16 @@ def surface(node, source):
     doc = " ".join(original.lower().split())
     if len(params) == 1 and _inline_examples(original):
         return "inline_examples"
+    if (len(params) in (2, 4) and len(node.args.defaults) == len(params) - 2
+            and set(params[:2]) in ({"row", "col"}, {"row", "column"})
+            and all(isinstance(v, ast.Constant) and v.value is False for v in node.args.defaults)
+            and (len(params) == 2 or set(params[2:]) in ({"row_abs", "col_abs"}, {"abs_row", "abs_col"}))
+            and len(doc) <= 600 and re.fullmatch(
+                r"(?:converts? [^.]+? (?:to|into)|returns?) (?:an? )?(?:excel )?"
+                r"(?:(?:cell (?:address|reference)(?: string)? in )?a1 notation|a1 (?:cell )?(?:reference|address))\.?",
+                doc.split(". ", 1)[0])
+            and not re.search(r"\b(?:not|never|except|unless|if|when|only|without|sometimes|may|range|reversed?|custom)\b", doc)):
+        return "a1_columns"
     if (len(params) == 1 and not node.args.defaults and len(doc) <= 600
             and re.search(r"(?:^|\. )(?:any|all) non-directories (?:will be|are) yielded as-is\.$", doc)
             and not re.search(r"\b(?:unless|only|except|excluding|sometimes)\b", doc)
@@ -1470,7 +1513,7 @@ def probe(module, path, root, test, gaps):
     for name, node in functions.items():
         fn = vars(module)[name]
         boundary = surface(node, text)
-        if boundary in {"inline_examples", "path_identity", "absolute_path", "escape_mode"}:
+        if boundary in {"inline_examples", "path_identity", "absolute_path", "escape_mode", "a1_columns"}:
             if not remaining:
                 gaps.append({"reason": "contract_measurement_budget"})
                 return
@@ -1480,6 +1523,8 @@ def probe(module, path, root, test, gaps):
                     check = _check_examples(fn, _inline_examples(ast.get_docstring(node)))
                 elif boundary == "path_identity":
                     check = _path_identity(fn)
+                elif boundary == "a1_columns":
+                    check = _a1_columns(fn, node)
                 elif boundary == "absolute_path":
                     check = _absolute_path(fn)
                 else:
