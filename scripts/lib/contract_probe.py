@@ -9,6 +9,7 @@ import itertools
 import re
 import sys
 import tokenize
+from pathlib import Path
 from types import FunctionType
 
 
@@ -481,11 +482,12 @@ def _calendar_checks(path, module, functions):
         yield call.func.id, check.lineno, args, positive
 
 
-def _literal_bindings(tree, module, functions):
+def _literal_bindings(tree, module, functions, *, sibling=False):
     """Resolve explicit imports to the exact loaded API, including package exports."""
     names = {"pytestmark", "__test__"}
     bindings = {}
     owners = {module.__name__, module.__name__.partition(".")[0]}
+    imported = set()
     for stmt in tree.body:
         if isinstance(stmt, ast.FunctionDef):
             if (stmt.name in names or stmt.name.startswith(("setup", "teardown", "pytest_"))
@@ -495,14 +497,27 @@ def _literal_bindings(tree, module, functions):
         elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
             for item in stmt.names:
                 key = item.asname or item.name.split(".")[0]
-                if key in names or item.name == "*" or getattr(stmt, "level", 0):
+                if isinstance(stmt, ast.Import) and not item.asname:
+                    if key in imported and "." in item.name:
+                        continue  # import pkg.child leaves the existing pkg binding intact
+                    imported.add(key)
+                if key in names or item.name == "*":
                     return {}
                 names.add(key)
                 direct = isinstance(stmt, ast.ImportFrom)
-                source = stmt.module if direct else item.name if item.asname else key
+                if direct and stmt.level:
+                    parent, _, leaf = module.__name__.rpartition(".")
+                    package = sys.modules.get(parent)
+                    if (not sibling or stmt.level != 1 or stmt.module or item.name != leaf
+                            or type(package) is not type(sys) or vars(package).get(leaf) is not module):
+                        return {}
+                    direct = False
+                    source = module.__name__
+                else:
+                    source = stmt.module if direct else item.name if item.asname else key
                 owner = module if source == module.__name__ else sys.modules.get(source)
                 if (source not in owners or type(owner) is not type(sys)
-                        or not direct and item.name != module.__name__ and item.name not in sys.modules):
+                        or not direct and source != module.__name__ and item.name not in sys.modules):
                     continue
                 for name in functions:
                     if direct and item.name != name:
@@ -536,34 +551,90 @@ def _literal_bindings(tree, module, functions):
     return bindings
 
 
+def _parameter_assertions(test):
+    """Only the first unconditional predicate, projected onto its literal input column."""
+    if len(test.decorator_list) != 1 or not _parameters(test) or test.args.defaults:
+        return
+    mark, first = test.decorator_list[0], test.body[0]
+    if (not isinstance(mark, ast.Call) or ast.unparse(mark.func) != "pytest.mark.parametrize"
+            or len(mark.args) != 2 or mark.keywords or not isinstance(mark.args[0], ast.Constant)
+            or type(mark.args[0].value) is not str or not isinstance(mark.args[1], (ast.List, ast.Tuple))
+            or not isinstance(first, ast.Assert) or first.msg):
+        return
+    columns = tuple(s.strip() for s in mark.args[0].value.split(","))
+    if columns != _parameters(test) or len(set(columns)) != len(columns):
+        return
+    expr = first.test
+    if (not isinstance(expr, ast.Compare) or len(expr.ops) != 1 or not isinstance(expr.ops[0], ast.Is)
+            or not isinstance(expr.comparators[0], ast.Constant) or type(expr.comparators[0].value) is not bool
+            or not isinstance(expr.left, ast.Call) or expr.left.keywords or len(expr.left.args) != 1
+            or not isinstance(expr.left.args[0], ast.Name) or expr.left.args[0].id not in columns):
+        return
+    column = columns.index(expr.left.args[0].id)
+    func = ast.unparse(expr.left.func)
+    root = func.split(".")[0]
+    if root in columns or any(
+        (isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.id == root)
+        or isinstance(n, (ast.Import, ast.ImportFrom, ast.Yield, ast.YieldFrom))
+        for n in ast.walk(test)
+    ):
+        return
+    for row in mark.args[1].elts:
+        if len(columns) == 1:
+            arg = row
+        elif isinstance(row, (ast.Tuple, ast.List)) and len(row.elts) == len(columns) and not any(
+            isinstance(item, ast.Starred) for item in row.elts
+        ):
+            arg = row.elts[column]
+        else:
+            continue
+        if isinstance(arg, ast.Constant) and type(arg.value) is str and len(repr(arg.value)) <= 100:
+            yield first.lineno, func, arg, expr.comparators[0].value
+
+
+def _assertion_inputs(test, pytest_import):
+    if test.decorator_list:
+        if pytest_import:
+            yield from _parameter_assertions(test)
+        return
+    if (test.args.args or test.args.posonlyargs or test.args.kwonlyargs
+            or test.args.vararg or test.args.kwarg or len(test.body) > 8
+            or not all(isinstance(s, ast.Assert) and not s.msg for s in test.body)):
+        return
+    for check in test.body:
+        expr = check.test
+        if (not isinstance(expr, ast.Compare) or len(expr.ops) != 1 or not isinstance(expr.ops[0], ast.Eq)
+                or not isinstance(expr.left, ast.Call) or not isinstance(expr.comparators[0], ast.Constant)):
+            break
+        call, want = expr.left, expr.comparators[0].value
+        if (type(want) not in (str, bool, int) or len(repr(want)) > 128
+                or len(call.args) != 1 or call.keywords or len(ast.unparse(call)) > 160):
+            break
+        arg = call.args[0]
+        if not (isinstance(arg, ast.Constant) or isinstance(arg, ast.Dict) and not arg.keys
+                or isinstance(arg, (ast.List, ast.Tuple)) and not arg.elts):
+            break
+        yield check.lineno, ast.unparse(call.func), arg, want
+
+
 def _literal_assertions(path, module, functions, gaps):
     """Recover small independent equality tests without executing the uncollected file."""
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 256_000:
         return
     tree = ast.parse(path.read_bytes())
-    bindings = _literal_bindings(tree, module, functions)
+    sibling = getattr(module, "__file__", None) and path.parent == Path(module.__file__).parent
+    bindings = _literal_bindings(tree, module, functions, sibling=sibling)
     if not bindings:
         return
     remaining = 32
+    pytest_import = any(isinstance(s, ast.Import) and any(a.name == "pytest" and not a.asname for a in s.names)
+                        for s in tree.body)
     for test in tree.body:
-        if (not isinstance(test, ast.FunctionDef) or not test.name.startswith("test_")
-                or test.decorator_list or test.args.args or test.args.posonlyargs or test.args.kwonlyargs
-                or test.args.vararg or test.args.kwarg or len(test.body) > 8
-                or not all(isinstance(s, ast.Assert) and not s.msg for s in test.body)):
+        if not isinstance(test, ast.FunctionDef) or not test.name.startswith("test_"):
             continue
-        for check in test.body:
-            expr = check.test
-            if (not isinstance(expr, ast.Compare) or len(expr.ops) != 1 or not isinstance(expr.ops[0], ast.Eq)
-                    or not isinstance(expr.left, ast.Call) or not isinstance(expr.comparators[0], ast.Constant)):
-                break
-            call, want = expr.left, expr.comparators[0].value
-            binding = bindings.get(ast.unparse(call.func))
-            if (not binding or type(want) not in (str, bool, int) or len(repr(want)) > 128
-                    or len(call.args) != 1 or call.keywords or len(ast.unparse(call)) > 160):
-                break
-            arg = call.args[0]
-            if not (isinstance(arg, ast.Constant) or isinstance(arg, ast.Dict) and not arg.keys
-                    or isinstance(arg, (ast.List, ast.Tuple)) and not arg.elts):
+        for line, func, arg, want in _assertion_inputs(test, pytest_import):
+            binding = bindings.get(func)
+            if not binding:
                 break
             owner, name, fn = binding
             if vars(owner).get(name) is not fn or vars(module).get(name) is not fn:
@@ -580,7 +651,7 @@ def _literal_assertions(path, module, functions, gaps):
             if type(value) is not type(want) or len(repr(value)) > 128:
                 break
             if value != want:
-                yield name, check.lineno, ast.unparse(call), want, value
+                yield name, line, f"{func}({ast.unparse(arg)})", want, value
                 break
 
 
@@ -625,8 +696,46 @@ def _tables(path, module, functions):
             yield from _table(stmt, bindings)
 
 
+def _unittest_assignments(test, definitions):
+    """A single text call followed by a literal TestCase assertion on its result."""
+    for cls in test.body:
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        for method in cls.body:
+            if not isinstance(method, ast.FunctionDef) or not method.name.startswith("test_"):
+                continue
+            for i, assign in enumerate(method.body[:-1]):
+                stmt = method.body[i + 1]
+                if (not isinstance(assign, ast.Assign) or len(assign.targets) != 1
+                        or not isinstance(assign.targets[0], ast.Name) or not isinstance(assign.value, ast.Call)
+                        or not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call)
+                        or assign.lineno != assign.end_lineno or stmt.lineno != stmt.end_lineno
+                        or stmt.lineno <= assign.lineno):
+                    continue
+                call, check, var = assign.value, stmt.value, assign.targets[0].id
+                if (not isinstance(call.func, ast.Name) or call.func.id not in definitions
+                        or call.func.id.startswith("_") or definitions[call.func.id].decorator_list
+                        or len(call.args) != 1 or len(call.keywords) > 3 or len(ast.unparse(call)) > 160
+                        or any(not k.arg or not isinstance(k.value, ast.Constant) for k in call.keywords)
+                        or ast.unparse(check.func) != "self.assertEqual" or len(check.args) != 2 or check.keywords
+                        or not isinstance(check.args[0], ast.Name) or check.args[0].id != var
+                        or not isinstance(check.args[1], ast.Constant) or type(check.args[1].value) is not str
+                        or len(repr(check.args[1].value)) > 128):
+                    continue
+                arg = call.args[0]
+                if isinstance(arg, ast.Name) and i:
+                    prev = method.body[i - 1]
+                    if (not isinstance(prev, ast.Assign) or len(prev.targets) != 1
+                            or not isinstance(prev.targets[0], ast.Name) or prev.targets[0].id != arg.id):
+                        continue
+                    arg = prev.value
+                if isinstance(arg, ast.Constant) and type(arg.value) is str and len(repr(arg.value)) <= 120:
+                    yield call.lineno, call.func.id, var, arg.value, stmt.lineno, None, check.args[1].value
+
+
 def _result_checks(test, definitions):
     """Find a direct assignment followed by unmodified, literal field checks."""
+    yield from _unittest_assignments(test, definitions)
     for function in test.body:
         if not isinstance(function, ast.FunctionDef) or not function.name.startswith("test_"):
             continue
@@ -655,7 +764,7 @@ def _result_checks(test, definitions):
 
 
 class ResultTrace:
-    """Bind a failing field assertion to the same object and string observed on return."""
+    """Tie an assertion to an unchanged return value or a field on the same object."""
 
     def __init__(self, path, target, definitions, test):
         self.path, self.target = str(path), str(target)
@@ -672,6 +781,8 @@ class ResultTrace:
 
     @staticmethod
     def text(obj, key):
+        if key is None:
+            return obj if type(obj) is str and len(obj) <= 120 and len(repr(obj)) <= 128 else None
         # Do not invoke dynamic getters on an untrusted test result.
         if type(type(obj)) is not type or type(obj).__getattribute__ is not object.__getattribute__:
             return
@@ -708,13 +819,30 @@ class ResultTrace:
         if type(value) is str and value == literal:
             self.pending[id(frame)] = line, caller
 
-    def failure(self, entry, test):
+    def failure(self, entry, test, *, equal_frame=None):
         check = entry.lineno + 1
         if str(entry.path) != self.target or check not in self.observed:
             return
         line, caller, name, var, obj, key, expected, actual = self.observed[check]
         if (entry.frame.raw is not caller or caller.f_locals.get(var) is not obj
                 or self.text(obj, key) != actual):
+            return
+        if key is None:
+            import unittest
+
+            if equal_frame is None or equal_frame.f_code is not unittest.TestCase.assertEqual.__code__:
+                return
+            operands = equal_frame.f_locals
+            if (operands.get("first") is not obj or type(operands.get("second")) is not str
+                    or operands["second"] != expected):
+                return
+            assertion = f"self.assertEqual({var}, {expected!r})"
+            return dict(name=name, line=self.definitions[name].lineno, test=test, test_line=check,
+                        expression=f"{var} = {name}(...) at line {line}, {assertion}",
+                        expected=assertion, observed="returned " + repr(actual), source="test", edges=[],
+                        status="defect", unittest_failure=True, expected_literal=repr(expected),
+                        return_literal=repr(actual))
+        if equal_frame is not None:
             return
         literal = repr(self.checks[line][0][2])
         argument = literal if len(literal) <= 380 else "..."
