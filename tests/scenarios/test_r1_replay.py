@@ -2099,3 +2099,106 @@ def test_triplet_historical_hits_are_stable_and_interventions_are_specific():
                 assert a["missed"] == b["confirmed"] == [target]
             else:
                 assert a["confirmed"] == b["confirmed"]
+
+
+CALLERS = DATA.parent / "r1_callers_20261229"
+CALLER_TARGETS = {"shortuuid": "shortuuid/main.py::int_to_string", "backoff": "backoff/_wait_gen.py::expo"}
+
+
+def test_callers_registration_and_pairing():
+    raw = (CALLERS / "registration.json").read_bytes()
+    assert digest(raw) == "72626e67971185ef22b921e9ef8837838cee0f86ebed1ba4d0b5909eacc3fbf9"
+    reg = json.loads(raw)
+    data = (CALLERS / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(CALLERS, plan, reg, "bench/r1-callers.json")
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "6965c8c1f339e7b192f29b0dc378e01daceb6e83"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "431b8887e3b723d89a0b85a393da9ddb78fc9c38"
+    prior = (TRIPLET / "plan.json").read_bytes()
+    assert digest(prior) == plan["prior_plan"]
+    previous = json.loads(prior)
+    known = previous["corpus"] | previous["history"]
+    assert plan["history"] == {n: known[n] for n in plan["history"]}
+    assert sum(len(c["functions"]) for c in plan["history"].values()) == 11
+    assert {k: v for k, v in plan["targets"].items() if v} == {n: [c] for n, c in CALLER_TARGETS.items()}
+    for seed in previous["seeds"]:
+        missed = {c for v in rows("votes", TRIPLET) if v["arm"] == "after" and v["seed"] == seed for c in v["missed"]}
+        assert missed == set(CALLER_TARGETS.values())
+    assert set(plan["new"]) == set(plan["corpus"]) and len(plan["new"]) == 6
+    assert set(plan["new"]).isdisjoint(known) and not plan["cached_packets"]
+    for case in plan["corpus"].values():
+        edit, = case["functions"]
+        assert edit["expected"] != edit["observed"]
+        clean, fault = [[edit[k], edit["control"]] for k in ("expected", "observed")]
+        assert case["oracle"] == [clean, fault, fault, clean]
+        assert len({s["tree"] for s in case["snapshots"].values()}) == 3
+    modes = ("clean", "fault", "control")
+    expected = list(product(("before", "after"), plan["corpus"], modes, (970023, 970029)))
+    arms = ("history_before", "history_after")
+    expected.extend(product(arms, plan["history"], modes, (970023, 970029)))
+    expected.extend(product(arms, CALLER_TARGETS, modes, (970031, 970043)))
+    assert Counter(map(tuple, plan["order"])) == Counter(expected)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[1:] == b[1:] and a[0] != b[0]
+    _panel_accounting(CALLERS, "2026-12-29T11:29:09+05:00", 216, 12, packets_expected=96, history_total=26)
+
+
+def test_callers_packets_require_concrete_evidence_on_fault_only():
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", CALLERS)}
+    for name, component in CALLER_TARGETS.items():
+        for mode in ("clean", "fault", "control"):
+            before = packets["history_before", name, mode]
+            after = packets["history_after", name, mode]
+            path = component.split("::")[0]
+            assert path not in before["selected"] and path in after["selected"]
+            assert not before["options"]
+            assert set(after["options"]) == ({component} if mode == "fault" else set())
+        row, = packets["history_after", name, "fault"]["defects"]
+        assert row["component"] == component
+        if name == "backoff":
+            assert row["test_line"] == 38 and row["test"].endswith("::test_expo_max_value")
+            assert "yielded 2 at the failing comparison, expected 1" in row["comparison"]
+        else:
+            assert "Single digit controls passed" in row["behavior"]
+            assert all(row["behavior"].count(f"in base {base}") == 2 for base in (3, 4))
+
+
+def test_callers_transfer_separates_releases_from_constructed_projects():
+    plan = json.loads((CALLERS / "plan.json").read_bytes())
+    releases = {n for n, c in plan["corpus"].items() if not c["project"].startswith("controlled/")}
+    assert releases == {"colorama", "pyflakes", "xlrd"}
+    votes = rows("votes", CALLERS)
+    for seed in plan["seeds"]:
+        for arm in ("before", "after"):
+            group = [v for v in votes if v["seed"] == seed and v["arm"] == arm]
+            assert len(group) == 18 and all(v["claimed"] == v["confirmed"] for v in group)
+            hits = {v["name"] for v in group if v["hits"]}
+            assert not hits & releases
+            assert hits == ({"cindersteps", "glyphmeter", "lanternrows"} if arm == "after" else {"cindersteps"})
+    for p in rows("packets", CALLERS):
+        if p["name"] in releases and p["mode"] == "fault":
+            edit, = plan["corpus"][p["name"]]["functions"]
+            assert (edit["component"].split("::")[0] in p["selected"]) == (p["name"] != "xlrd")
+            assert not p["defects"] and not p["relations"]
+
+
+def test_callers_historical_hits_are_stable_and_interventions_are_specific():
+    votes = rows("votes", CALLERS)
+    causes = json.loads((CALLERS / "causes.json").read_bytes())
+    endorsed = [c for c in causes if c["endorsed"]]
+    assert all(c["confirmed"] and c["results"] == [False, True, True] for c in endorsed)
+    assert {c["component"] for c in endorsed} == set(CALLER_TARGETS.values()) | {
+        component for v in votes if v["arm"] == "after" for component in v["confirmed"]
+    }
+    for left, right in zip(votes[::2], votes[1::2], strict=True):
+        a, b = (left, right) if left["arm"].endswith("before") else (right, left)
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert a["claimed"] == a["confirmed"] and b["claimed"] == b["confirmed"]
+        if a["arm"] == "history_before":
+            assert not b["missed"]
+            if a["mode"] == "fault" and a["name"] in CALLER_TARGETS:
+                target = CALLER_TARGETS[a["name"]]
+                assert a["missed"] == b["confirmed"] == [target]
+            else:
+                assert a["confirmed"] == b["confirmed"]
