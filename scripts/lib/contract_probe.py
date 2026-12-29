@@ -8,6 +8,7 @@ import io
 import itertools
 import re
 import sys
+import tempfile
 import tokenize
 from collections import Counter
 from pathlib import Path
@@ -32,12 +33,116 @@ def _bound(module, node, path):
     )
 
 
+def _inline_examples(doc):
+    """Read a complete table of scalar reST pairs without evaluating expressions."""
+    if len(doc) > 512 or "=>" not in doc:
+        return ()
+    doc = re.sub(r"^(?:utility function|examples?|mapping):\s*", "", doc, flags=re.I)
+    parts = re.split(r"(?<=``),\s*(?=``)", doc)
+    if not 2 <= len(parts) <= 8:
+        return ()
+    token = r"""``(-?[0-9]{1,12}|'[^'`\\\n]{0,48}'|"[^"`\\\n]{0,48}")``"""
+    examples = {}
+    for part in parts:
+        match = re.fullmatch(token + r"\s*=>\s*" + token, part)
+        if not match:
+            return ()
+        try:
+            argument, answer = map(ast.literal_eval, match.groups())
+        except (SyntaxError, ValueError):
+            return ()
+        if argument in examples:
+            return ()
+        examples[argument] = answer
+    return tuple(examples.items())
+
+
+def _check_examples(fn, examples):
+    """Require both agreement and disagreement within the same documented table."""
+    matched, failed = [], []
+    for arg, expected in examples:
+        actual = fn(arg)
+        if (type(actual) is not type(expected) or (type(actual) is str and len(actual) > 100)
+                or (type(actual) is int and actual.bit_length() > 128)):
+            raise TypeError
+        (matched if actual == expected else failed).append((arg, expected, actual))
+    if failed and not matched:
+        raise _FieldDisagreement
+    if failed:
+        arg, expected, actual = failed[0]
+        control, value, _ = matched[0]
+        return (f"{fn.__name__}({arg!r}) [docstring {arg!r} => {expected!r}, "
+                f"control {control!r} => {value!r} passed]", repr(expected), repr(actual))
+
+
+def _path_identity(fn):
+    """Exercise real non-directory inputs with equal basenames, in an isolated cwd."""
+    with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
+        Path("nested").mkdir()
+        for name in ("unit.py", "nested/unit.py"):
+            Path(name).touch()
+            values = list(itertools.islice(fn([name]), 2))
+            if len(values) != 1 or type(values[0]) is not str:
+                raise TypeError
+            if values[0] != name:
+                if name == "unit.py":
+                    raise _FieldDisagreement
+                if values[0] == "unit.py":
+                    return (f"{fn.__name__}([{name!r}]) [docstring requires non-directories yielded as-is. "
+                            "Existing files, bare filename control passed]", repr([name]), repr(values))
+
+
+def _escape_mode(fn, node, root):
+    """Match an ESC table row by its action and parameter, independently of the return code."""
+    commands = set()
+    for file in ("README.rst", "README.md"):
+        path = root / file
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 128_000:
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if len(line) > 240:
+                continue
+            match = re.fullmatch(r"\s*ESC\s+\[\s+mode\s+([A-Za-z])\s+#\s*([a-z ]+)\s*", line)
+            if match and "_".join(w for w in match[2].split() if w != "the") == node.name:
+                commands.add(match[1])
+    if len(commands) != 1:
+        return
+    code, = commands
+    default = node.args.defaults[0].value
+    outputs = [fn(i) for i in (0, 1, 2)]
+    if any(type(s) is not str or not re.fullmatch(r"\x1b\[[012]" + code, s) for s in outputs):
+        raise TypeError
+    if len(set(outputs)) != 1:
+        return
+    implicit = fn()
+    if type(implicit) is not str or implicit != outputs[default]:
+        raise _FieldDisagreement
+    # One explicit mode agrees. The other two are independently contradicted.
+    mode = next(i for i in (default, 0, 1) if outputs[i] != f"\x1b[{i}{code}")
+    return (f"{node.name}(mode={mode}) [README: ESC [ mode {code} for {node.name.replace('_', ' ')}. "
+            "Explicit modes 0, 1, 2 and the default all produced the same sequence]",
+            repr(f"\x1b[{mode}{code}"), repr(outputs[mode]))
+
+
 def surface(node, source):
     """Recognize executable boundaries, independently of the observed answer."""
     if node.decorator_list or node.name.startswith("_") or not node.args.args:
         return
     params = _parameters(node)
-    doc = " ".join((ast.get_docstring(node) or "").lower().split())
+    original = ast.get_docstring(node) or ""
+    doc = " ".join(original.lower().split())
+    if len(params) == 1 and _inline_examples(original):
+        return "inline_examples"
+    if (len(params) == 1 and not node.args.defaults and len(doc) <= 600
+            and re.search(r"(?:^|\. )(?:any|all) non-directories (?:will be|are) yielded as-is\.$", doc)
+            and not re.search(r"\b(?:unless|only|except|excluding|sometimes)\b", doc)
+            and any(isinstance(v, ast.Yield) for v in ast.walk(node))):
+        return "path_identity"
+    if (params == ("mode",) and len(node.args.defaults) == 1 and not doc
+            and isinstance(node.args.defaults[0], ast.Constant) and type(node.args.defaults[0].value) is int
+            and node.args.defaults[0].value in (0, 1, 2)
+            and any(isinstance(v, ast.Name) and v.id == "CSI" for v in ast.walk(node))):
+        return "escape_mode"
     if (len(params) >= 2 and params[1] == "alphabet" and len(params) - len(node.args.defaults) == 2
             and len(doc) <= 600 and "alphabet" in doc
             and re.search(r"\b(?:output|result) (?:has |is )?(?:the )?most significant digit first\b", doc)
@@ -1249,6 +1354,24 @@ def probe(module, path, root, test, gaps):
     for name, node in functions.items():
         fn = vars(module)[name]
         boundary = surface(node, text)
+        if boundary in {"inline_examples", "path_identity", "escape_mode"}:
+            if not remaining:
+                gaps.append({"reason": "contract_measurement_budget"})
+                return
+            remaining -= 1
+            try:
+                if boundary == "inline_examples":
+                    check = _check_examples(fn, _inline_examples(ast.get_docstring(node)))
+                elif boundary == "path_identity":
+                    check = _path_identity(fn)
+                else:
+                    check = _escape_mode(fn, node, root)
+                if check:
+                    yield row(name, *check, relation_kind="contract", measurement=boundary)
+            except _FieldDisagreement:
+                gaps.append({"reason": "contract_control_failed", "name": name})
+            except (Exception, SystemExit):
+                gaps.append({"reason": "contract_measurement_unavailable", "name": name})
         if boundary == "packed":
             if not remaining:
                 gaps.append({"reason": "contract_measurement_budget"})
