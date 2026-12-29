@@ -75,6 +75,26 @@ def _check_examples(fn, examples):
                 f"control {control!r} => {value!r} passed]", repr(expected), repr(actual))
 
 
+def _absolute_path(fn):
+    """Test injectivity on existing directories and require a matching shallow control."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        names = ("leaf", "left/leaf", "right/leaf")
+        for name in names:
+            (root / name).mkdir(parents=True)
+        outputs = [fn(str(root), name) for name in names]
+        if any(type(v) is not str or len(v) > 4096 or not Path(v).is_absolute() for v in outputs):
+            raise TypeError
+        paths = tuple(Path(v).resolve(strict=True) for v in outputs)
+        if paths == tuple(root / name for name in names):
+            return
+        if paths != (root / names[0],) * 3:
+            raise _FieldDisagreement
+        return (f"{fn.__name__}(root, 'left/leaf') [docstring requires an absolute version of the requested "
+                "relative path under the source tree. Existing leaf control passed. Both left/leaf and "
+                "right/leaf resolved to the same leaf under root]", "root/left/leaf", "root/leaf")
+
+
 def _path_identity(fn):
     """Exercise real non-directory inputs with equal basenames, in an isolated cwd."""
     with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
@@ -138,6 +158,13 @@ def surface(node, source):
             and not re.search(r"\b(?:unless|only|except|excluding|sometimes)\b", doc)
             and any(isinstance(v, ast.Yield) for v in ast.walk(node))):
         return "path_identity"
+    if (len(params) == 2 and not node.args.defaults and len(doc) <= 600
+            and re.fullmatch(r"(?:source|base|root)(?:_tree|_dir|_root)?", params[0])
+            and re.fullmatch(r"(?:requested|relative|rel)(?:_path)?|path", params[1])
+            and re.search(r"\brelative path\b.*\bunder (?:the )?(?:given )?(?:source tree|root|base directory)\.", doc)
+            and re.search(r"(?:^|\. )returns? an absolute version of the requested path\.$", doc)
+            and not re.search(r"\b(?:not|never|except|unless|if|when|only|without|sometimes|may|basename|flatten)\b", doc)):
+        return "absolute_path"
     if (params == ("mode",) and len(node.args.defaults) == 1 and not doc
             and isinstance(node.args.defaults[0], ast.Constant) and type(node.args.defaults[0].value) is int
             and node.args.defaults[0].value in (0, 1, 2)
@@ -807,6 +834,72 @@ def _tables(path, module, functions):
             yield from _table(stmt, bindings)
 
 
+def unittest_tables(tree):
+    """Link a direct TestCase call to a bounded literal table. Only a failed trace can confirm it."""
+    for cls in tree.body:
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        for method in cls.body:
+            if (not isinstance(method, ast.FunctionDef) or not method.name.startswith("test_")
+                    or method.decorator_list or _parameters(method) != ("self",)):
+                continue
+            for table, loop in itertools.pairwise(method.body):
+                if (not isinstance(table, ast.Assign) or len(table.targets) != 1
+                        or not isinstance(table.targets[0], ast.Name)
+                        or not isinstance(table.value, (ast.List, ast.Tuple)) or not 2 <= len(table.value.elts) <= 32
+                        or not isinstance(loop, ast.For) or not isinstance(loop.iter, ast.Name)
+                        or loop.iter.id != table.targets[0].id or not isinstance(loop.target, ast.Tuple)
+                        or len(loop.target.elts) != 2 or not all(isinstance(v, ast.Name) for v in loop.target.elts)):
+                    continue
+                values = {}
+                for pair in table.value.elts:
+                    if not isinstance(pair, (ast.List, ast.Tuple)) or len(pair.elts) != 2:
+                        break
+                    key, value = pair.elts
+                    if (not isinstance(value, ast.Constant) or type(value.value) is not str or len(repr(value.value)) > 128
+                            or not isinstance(key, (ast.Constant, ast.UnaryOp))):
+                        break
+                    try:
+                        index = ast.literal_eval(key)
+                    except (ValueError, TypeError):
+                        break
+                    if type(index) is not int or index.bit_length() > 64 or index in values:
+                        break
+                    values[index] = value.value
+                else:
+                    yield from _table_loop(loop, values)
+
+
+def _table_loop(loop, values):
+    argument, expected = (v.id for v in loop.target.elts)
+    body = loop.body
+    if len(body) >= 3 and isinstance(body[0], ast.Assign) and isinstance(body[0].value, ast.Name):
+        alias = body[0]
+        if len(alias.targets) != 1 or not isinstance(alias.targets[0], ast.Name) or alias.value.id != expected:
+            return
+        expected, body = alias.targets[0].id, body[1:]
+    if len(body) not in (2, 3):
+        return
+    if len(body) == 3 and not (isinstance(body[1], ast.Expr) and isinstance(body[1].value, ast.Call)):
+        return
+    assign, assertion = body[0], body[-1]
+    if (not isinstance(assign, ast.Assign) or len(assign.targets) != 1 or not isinstance(assign.targets[0], ast.Name)
+            or not isinstance(assign.value, ast.Call) or not isinstance(assertion, ast.Expr)
+            or not isinstance(assertion.value, ast.Call) or assign.lineno != assign.end_lineno
+            or assertion.lineno <= assign.end_lineno or assertion.lineno != assertion.end_lineno):
+        return
+    call, result, check = assign.value, assign.targets[0].id, assertion.value
+    if (not isinstance(call.func, ast.Name) or len(call.args) != 1 or call.keywords
+            or not isinstance(call.args[0], ast.Name) or call.args[0].id != argument
+            or len({argument, expected, result, "self", call.func.id}) != 5
+            or not isinstance(check.func, ast.Attribute) or check.func.attr != "assertEqual"
+            or not isinstance(check.func.value, ast.Name) or check.func.value.id != "self"
+            or len(check.args) != 2 or check.keywords or not all(isinstance(a, ast.Name) for a in check.args)
+            or {a.id for a in check.args} != {expected, result}):
+        return
+    yield call, result, assertion.lineno, check.args[0].id == expected, values
+
+
 def _unittest_assignments(test, definitions):
     """A single text call followed by a literal TestCase assertion on its result."""
     for cls in test.body:
@@ -917,6 +1010,11 @@ class ResultTrace:
         self.definitions = definitions
         self.checks = {}
         self.iterations = {}
+        self.tables = {}
+        for call, result, check, reverse, values in unittest_tables(test):
+            name = call.func.id
+            if name in definitions and not definitions[name].decorator_list and not name.startswith("_"):
+                self.tables[call.lineno] = name, result, check, reverse, values
         for factory, variable, line, expected in generator_checks(test):
             name = factory.func.id if isinstance(factory.func, ast.Name) else factory.func.attr
             if name in definitions and not definitions[name].decorator_list and not name.startswith("_"):
@@ -968,30 +1066,44 @@ class ResultTrace:
                 self._yield(frame, result)
             pending = self.pending.pop(id(frame), None)
             if pending:
-                line, caller = pending
-                for name, variable, _, check, key, expected in self.checks[line]:
+                line, caller, index = pending
+                if index is not None:
+                    name, variable, check, _, values = self.tables[line]
+                    checks = [(name, variable, index, check, None, values[index])]
+                else:
+                    checks = self.checks[line]
+                for name, variable, _, check, key, expected in checks:
                     actual = self.text(result, key)
                     if actual is not None and actual != expected:
-                        self.observed[check] = line, caller, name, variable, result, key, expected, actual
+                        self.observed[check] = line, caller, name, variable, result, key, expected, actual, index
             return
         caller, code = frame.f_back, frame.f_code
         if event != "call" or caller is None or caller.f_code.co_filename != self.target:
             return
         line = caller.f_lineno
-        if line not in self.checks:
+        if line in self.tables:
+            name, _, check, _, values = self.tables[line]
+            # A failed iteration must never borrow a previous row's result.
+            self.observed.pop(check, None)
+        elif line in self.checks:
+            name, _, literal, *_ = self.checks[line][0]
+        else:
             return
-        name, _, literal, *_ = self.checks[line][0]
         if (code.co_qualname != name or code.co_firstlineno != self.definitions[name].lineno
                 or code.co_filename != self.path or not code.co_argcount):
+            return
+        value = frame.f_locals.get(code.co_varnames[0])
+        if line in self.tables:
+            if type(value) is int and value in values:
+                self.pending[id(frame)] = line, caller, value
             return
         if line in self.seen:
             for _, _, _, check, _, _ in self.checks[line]:
                 self.observed.pop(check, None)
             return
         self.seen.add(line)
-        value = frame.f_locals.get(code.co_varnames[0])
         if type(value) is str and value == literal:
-            self.pending[id(frame)] = line, caller
+            self.pending[id(frame)] = line, caller, None
 
     def failure(self, entry, test, *, equal_frame=None):
         check = entry.lineno + 1
@@ -1008,7 +1120,7 @@ class ResultTrace:
                         status="defect", yielded_value=True)
         if str(entry.path) != self.target or check not in self.observed:
             return
-        line, caller, name, var, obj, key, expected, actual = self.observed[check]
+        line, caller, name, var, obj, key, expected, actual, index = self.observed[check]
         if (entry.frame.raw is not caller or caller.f_locals.get(var) is not obj
                 or self.text(obj, key) != actual):
             return
@@ -1018,12 +1130,16 @@ class ResultTrace:
             if equal_frame is None or equal_frame.f_code is not unittest.TestCase.assertEqual.__code__:
                 return
             operands = equal_frame.f_locals
-            if (operands.get("first") is not obj or type(operands.get("second")) is not str
-                    or operands["second"] != expected):
+            reverse = index is not None and self.tables[line][3]
+            observed, required = ("second", "first") if reverse else ("first", "second")
+            if (operands.get(observed) is not obj or type(operands.get(required)) is not str
+                    or operands[required] != expected):
                 return
-            assertion = f"self.assertEqual({var}, {expected!r})"
+            args = f"{expected!r}, {var}" if reverse else f"{var}, {expected!r}"
+            assertion = f"self.assertEqual({args})"
+            argument = "..." if index is None else str(index)
             return dict(name=name, line=self.definitions[name].lineno, test=test, test_line=check,
-                        expression=f"{var} = {name}(...) at line {line}, {assertion}",
+                        expression=f"{var} = {name}({argument}) at line {line}, {assertion}",
                         expected=assertion, observed="returned " + repr(actual), source="test", edges=[],
                         status="defect", unittest_failure=True, expected_literal=repr(expected),
                         return_literal=repr(actual))
@@ -1354,7 +1470,7 @@ def probe(module, path, root, test, gaps):
     for name, node in functions.items():
         fn = vars(module)[name]
         boundary = surface(node, text)
-        if boundary in {"inline_examples", "path_identity", "escape_mode"}:
+        if boundary in {"inline_examples", "path_identity", "absolute_path", "escape_mode"}:
             if not remaining:
                 gaps.append({"reason": "contract_measurement_budget"})
                 return
@@ -1364,6 +1480,8 @@ def probe(module, path, root, test, gaps):
                     check = _check_examples(fn, _inline_examples(ast.get_docstring(node)))
                 elif boundary == "path_identity":
                     check = _path_identity(fn)
+                elif boundary == "absolute_path":
+                    check = _absolute_path(fn)
                 else:
                     check = _escape_mode(fn, node, root)
                 if check:
