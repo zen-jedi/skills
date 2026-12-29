@@ -425,6 +425,11 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
                 f"Executable doctest {r['expression']} requires the identity comparison to be {r['expected']}. "
                 f"Both runs evaluated it to {r['observed']}. {r['identity_check']}"
             )
+        if extended and r["status"] == "defect" and r.get("yielded_value"):
+            option["comparison"] = (
+                f"pytest {r['test'][:180]} line {r['test_line']} failed twice. {r['expression']}. "
+                f"The same generator yielded {r['observed']} at the failing comparison, expected {r['expected']}."
+            )
         if extended and r["status"] == "defect" and r.get("result_field"):
             option["comparison"] = (
                 f"Test {r['test'][:160]} line {r['test_line']} failed twice. {r['expression']}. "

@@ -9,8 +9,9 @@ import itertools
 import re
 import sys
 import tokenize
+from collections import Counter
 from pathlib import Path
-from types import FunctionType
+from types import FunctionType, GeneratorType
 
 
 def _parameters(node):
@@ -37,6 +38,11 @@ def surface(node, source):
         return
     params = _parameters(node)
     doc = " ".join((ast.get_docstring(node) or "").lower().split())
+    if (len(params) >= 2 and params[1] == "alphabet" and len(params) - len(node.args.defaults) == 2
+            and len(doc) <= 600 and "alphabet" in doc
+            and re.search(r"\b(?:output|result) (?:has |is )?(?:the )?most significant digit first\b", doc)
+            and not re.search(r"\b(?:not|never|except|unless|least|reversed|if|when|little|lsb|only|without|sometimes|might|may)\b", doc)):
+        return "digit_order"
     if params[1:] == ("encoding", "errors") and any(
         kind in {"encode", "decode"} for _, _, _, kind, _ in _contracts(node)
     ):
@@ -763,6 +769,41 @@ def _result_checks(test, definitions):
                     break
 
 
+def generator_checks(tree):
+    """Link a generator factory to a later equality. Never evaluate the test here."""
+    for test in tree.body:
+        if not isinstance(test, ast.FunctionDef) or not test.name.startswith("test"):
+            continue
+        assignments = {}
+        for stmt in test.body:
+            if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
+                    and isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, (ast.Name, ast.Attribute))):
+                assignments[stmt.targets[0].id] = stmt.value
+        if not assignments:
+            continue
+        writes = Counter(node.id for node in ast.walk(test)
+                         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)))
+        lines = Counter(node.lineno for node in ast.walk(test) if isinstance(node, ast.stmt))
+        loops = (stmt.body for stmt in test.body if isinstance(stmt, ast.For))
+        for check in itertools.chain(test.body, *loops):
+            if (not isinstance(check, ast.Assert) or check.msg or check.lineno != check.end_lineno
+                    or lines[check.lineno] != 1
+                    or not isinstance(check.test, ast.Compare) or len(check.test.ops) != 1
+                    or not isinstance(check.test.ops[0], ast.Eq)):
+                continue
+            left, right = check.test.left, check.test.comparators[0]
+            call, expected = (left, right) if isinstance(left, ast.Call) else (right, left)
+            if (not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "next"
+                    or len(call.args) != 1 or call.keywords or not isinstance(call.args[0], ast.Name)
+                    or not isinstance(expected, (ast.Name, ast.Constant))):
+                continue
+            variable = call.args[0].id
+            factory = assignments.get(variable)
+            if (factory and writes[variable] == lines[factory.lineno] == 1 and factory.end_lineno < check.lineno
+                    and len(ast.unparse(factory)) <= 160):
+                yield factory, variable, check.lineno, expected
+
+
 class ResultTrace:
     """Tie an assertion to an unchanged return value or a field on the same object."""
 
@@ -770,6 +811,11 @@ class ResultTrace:
         self.path, self.target = str(path), str(target)
         self.definitions = definitions
         self.checks = {}
+        self.iterations = {}
+        for factory, variable, line, expected in generator_checks(test):
+            name = factory.func.id if isinstance(factory.func, ast.Name) else factory.func.attr
+            if name in definitions and not definitions[name].decorator_list and not name.startswith("_"):
+                self.iterations[line] = name, variable, expected, ast.unparse(factory)
         for line, *check in _result_checks(test, definitions):
             self.checks.setdefault(line, []).append(check)
         self.reset()
@@ -778,6 +824,7 @@ class ResultTrace:
         self.seen = set()
         self.pending = {}
         self.observed = {}
+        self.yielded = {}
 
     @staticmethod
     def text(obj, key):
@@ -790,8 +837,30 @@ class ResultTrace:
         if type(value) is str and len(value) <= 120:
             return value
 
+    def _yield(self, frame, value):
+        caller = frame.f_back
+        if not caller or caller.f_code.co_filename != self.target or caller.f_lineno not in self.iterations:
+            return
+        line = caller.f_lineno
+        self.yielded.pop(line, None)
+        name, variable, expected, factory = self.iterations[line]
+        iterator = caller.f_locals.get(variable)
+        if (type(iterator) is not GeneratorType or iterator.gi_frame is not frame
+                or frame.f_code.co_qualname != name or frame.f_code.co_firstlineno != self.definitions[name].lineno
+                or frame.f_code.co_filename != self.path or "next" in caller.f_locals or "next" in caller.f_globals
+                or caller.f_builtins.get("next") is not next):
+            return
+        want = caller.f_locals.get(expected.id) if isinstance(expected, ast.Name) else expected.value
+        if (type(want) not in (int, str, bool) or type(value) is not type(want) or value == want
+                or (type(want) is int and max(want.bit_length(), value.bit_length()) > 128)
+                or (type(want) is str and max(len(want), len(value)) > 100)):
+            return
+        self.yielded[line] = caller, iterator, frame, want, value
+
     def capture(self, frame, event, result):
         if event == "return":
+            if self.iterations:
+                self._yield(frame, result)
             pending = self.pending.pop(id(frame), None)
             if pending:
                 line, caller = pending
@@ -821,6 +890,17 @@ class ResultTrace:
 
     def failure(self, entry, test, *, equal_frame=None):
         check = entry.lineno + 1
+        if equal_frame is None and check in self.yielded and str(entry.path) == self.target:
+            name, variable, expected, factory = self.iterations[check]
+            caller, iterator, frame, want, value = self.yielded[check]
+            if (caller is not entry.frame.raw or caller.f_locals.get(variable) is not iterator
+                    or iterator.gi_frame is not frame or not iterator.gi_suspended
+                    or isinstance(expected, ast.Name) and caller.f_locals.get(expected.id) is not want):
+                return
+            return dict(name=name, line=self.definitions[name].lineno, test=test, test_line=check,
+                        expression=f"{variable} = {factory}, assertion on next({variable})",
+                        expected=repr(want), observed=repr(value), source="test", edges=[],
+                        status="defect", yielded_value=True)
         if str(entry.path) != self.target or check not in self.observed:
             return
         line, caller, name, var, obj, key, expected, actual = self.observed[check]
@@ -1004,6 +1084,25 @@ class FieldTrace:
         )
 
 
+def _digit_order(fn):
+    """Isolate order from digit mapping with two bases and both permutations."""
+    examples = []
+    for alphabet in ("abc", "WXYZ"):
+        base = len(alphabet)
+        for digit in (1, 2):
+            value = fn(digit, list(alphabet))
+            if type(value) is not str or value != alphabet[digit]:
+                return
+        for high, low in ((1, 2), (2, 1)):
+            number = high * base + low
+            want = alphabet[high] + alphabet[low]
+            got = fn(number, list(alphabet))
+            if type(got) is not str or got != want[::-1]:
+                return
+            examples.append(f"{number} in base {base} with alphabet {alphabet!r}: expected {want!r}, got {got!r}")
+    return ". ".join(examples)
+
+
 def _range_contract(functions):
     """Recognize one documented half-open interval layout, including its bit width."""
     layouts = []
@@ -1163,6 +1262,16 @@ def probe(module, path, root, test, gaps):
                               relation_kind="contract", measurement=boundary)
             except _FieldDisagreement:
                 gaps.append({"reason": "contract_control_failed", "name": name})
+            except (Exception, SystemExit):
+                gaps.append({"reason": "contract_measurement_unavailable", "name": name})
+        if boundary == "digit_order" and remaining:
+            remaining -= 1
+            try:
+                failures = _digit_order(fn)
+                if failures:
+                    yield row(name, f"{name}(number, alphabet) documents most significant digit first",
+                              "high digit followed by low digit", failures + ". Single digit controls passed.",
+                              relation_kind="contract", measurement=boundary)
             except (Exception, SystemExit):
                 gaps.append({"reason": "contract_measurement_unavailable", "name": name})
         if boundary == "switch" and remaining:
