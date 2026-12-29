@@ -329,7 +329,7 @@ def _test_rows(path, target, boundary=False, witness=False):
     test_tree = ast.parse(target.read_text()) if witness and boundary else None
     checks, aliases, identities, dense = direct_checks(test_tree) if test_tree else ({}, {}, {}, False)
     results = contracts["ResultTrace"](path, target, definitions, test_tree) if test_tree else None
-    field_lines = set(results.checks) | set(results.iterations) if results else set()
+    field_lines = set(results.checks) | set(results.iterations) | set(results.tables) if results else set()
 
     collection_failed = False
 
