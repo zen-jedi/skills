@@ -113,7 +113,7 @@ def _snapshot_blobs(root, entries):
         yield from _blob_batch(root, batch)
 
 
-def _copy_snapshot(root, sha, dest):
+def _copy_snapshot(root, sha, dest, *, omit_test_gitlinks=False):
     # Archive attributes can omit files or substitute their contents. Read the blobs directly.
     entries = run_git(root, ["ls-tree", "-rlz", sha], check=True, binary_output=True).stdout
     links = []
@@ -124,9 +124,14 @@ def _copy_snapshot(root, sha, dest):
         if not entry:
             continue
         meta, raw = entry.split(b"\t", 1)
-        mode, _, blob, size = meta.split()
+        mode, kind, blob, size = meta.split()
         if any(part.lower() in (b"", b".", b"..", b".git") for part in raw.split(b"/")):
             return "invalid_snapshot_path"
+        # Blind discovery can still inspect independent public examples.
+        # Keep the mapped submodule gap. Never enter or populate the gitlink.
+        if (omit_test_gitlinks and mode == b"160000" and kind == b"commit"
+                and raw.startswith((b"tests/", b"test/"))):
+            continue
         if mode not in (b"100644", b"100755", b"120000"):
             return "unsupported_snapshot_entry"
         blobs.append((dest / os.fsdecode(raw), mode, blob, int(size)))

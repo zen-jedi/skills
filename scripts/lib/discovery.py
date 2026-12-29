@@ -1,5 +1,6 @@
 """Find and replay executable Python documentation that exercises more than one package."""
 
+import ast
 import hashlib
 import json
 import math
@@ -274,6 +275,24 @@ def _paired_test(path, paths, linked=None):
     return min(matches, key=lambda p: (distance(p), p), default=None)
 
 
+def _literal_doc_mismatch(row):
+    """Partial snapshots support direct, comparable literal examples only."""
+    if (row["status"] != "defect" or row.get("test") or row.get("contract_probe")
+            or max(len(row[k]) for k in ("expression", "expected", "observed")) > 320):
+        return False
+    try:
+        call = ast.parse(row["expression"].strip(), mode="eval").body
+        if (not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name)
+                or call.func.id != row["name"].rsplit(".", 1)[-1] or call.keywords):
+            return False
+        for arg in call.args:
+            ast.literal_eval(arg)
+        want, got = (ast.literal_eval(row[key]) for key in ("expected", "observed"))
+        return type(want) is type(got) and want != got
+    except (ValueError, TypeError, SyntaxError, RecursionError):
+        return False
+
+
 def _case_gaps(source, findings, timeout, gaps):
     """Require independent, repeatable failures before withholding a composite mismatch."""
     indices = [i for i, row in enumerate(findings) if row.get("case_transfer") and row["status"] == "defect"]
@@ -521,7 +540,11 @@ def discover(args):
     if planned:
         with tempfile.TemporaryDirectory(prefix="lcb-discover-") as tmp:
             source = Path(tmp)
-            problem = _copy_snapshot(root, sha, source)
+            partial = extended_pairing and not reference and any(a.get("reason") == "submodule" for a in areas)
+            if partial:
+                problem = _copy_snapshot(root, sha, source, omit_test_gitlinks=True)
+            else:
+                problem = _copy_snapshot(root, sha, source)
             if not problem and not _namespace_works(source, args.timeout):
                 problem = "isolation_unavailable"
             all_paths = [a["path"] for a in areas]
@@ -529,7 +552,7 @@ def discover(args):
                 if problem:
                     gaps.append({"path": path, "reason": problem})
                 else:
-                    if test_names:
+                    if test_names and not partial:
                         paths = candidates(path) if extended_pairing else all_paths
                         test = _paired_test(path, paths, linked.get(path))
                     else:
@@ -545,9 +568,19 @@ def discover(args):
                         gaps,
                         local,
                         test,
-                        boundary=getattr(args, "paired_tests", False),
+                        boundary=getattr(args, "paired_tests", False) and not partial,
                         witness=extended_pairing,
                     )
+            if partial and not problem:
+                # A missing test tree is never a passing suite. In particular
+                # do not infer a defect from an opaque repr or exception.
+                confirmed = []
+                for row in findings:
+                    if _literal_doc_mismatch(row):
+                        confirmed.append(row)
+                    else:
+                        gaps.append({"path": row["path"], "reason": "partial_snapshot_unverified"})
+                findings = confirmed
             if extended_pairing and not problem:
                 _case_gaps(source, findings, args.timeout, gaps)
                 links = _interventions(source, findings, args.timeout, gaps)

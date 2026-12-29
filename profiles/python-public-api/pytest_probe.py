@@ -504,6 +504,13 @@ def _test_rows(path, target, boundary=False, witness=False):
                         evidence = results.failure(last, item.nodeid)
                         if evidence:
                             print(json.dumps({"examples": [evidence]}), file=stream, flush=True)
+                elif field_lines and report.failed and not hasattr(report, "wasxfail"):
+                    frames = call.excinfo.traceback
+                    for entry, helper in zip(frames, frames[1:], strict=False):
+                        evidence = results.failure(entry, item.nodeid, equal_frame=helper.frame.raw)
+                        if evidence:
+                            print(json.dumps({"examples": [evidence]}), file=stream, flush=True)
+                            break
             if not (self.direct or (fields and fields.outputs)):
                 return
             if hasattr(report, "wasxfail"):

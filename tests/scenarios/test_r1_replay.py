@@ -1981,3 +1981,121 @@ def test_local_assertions_only_endorse_the_independently_reproduced_owner():
         prior = Counter(c for v in target if v["arm"] == "history_before" for c in v["claimed"])
         expected = Counter({"emoji/core.py::emojize": 12, "emoji/core.py::demojize": 12}) if name == "emoji" else Counter()
         assert prior == expected
+
+
+TRIPLET = DATA.parent / "r1_triplet_20261229"
+TRIPLET_TARGETS = {
+    "pyiso8601": "iso8601/iso8601.py::is_iso8601",
+    "python-slugify": "slugify/slugify.py::slugify",
+    "tomlkit": "tomlkit/api.py::array",
+}
+
+
+def test_triplet_registration_covers_all_previous_misses_and_new_inputs():
+    raw = (TRIPLET / "registration.json").read_bytes()
+    assert digest(raw) == "dfbf6379117d29e503799cf9b34fe792c079b1b520518f1a4e17c6dc50a87f77"
+    reg = json.loads(raw)
+    data = (TRIPLET / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(TRIPLET, plan, reg, "bench/r1-triplet.json")
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "e1391b1675d2c021aee63aa039631c835f91237f"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "e5ddd258b0b9eb9b615d56352e5e7c4e7263638e"
+    prior = (LOCAL_ASSERTIONS / "plan.json").read_bytes()
+    assert digest(prior) == plan["prior_plan"]
+    previous = json.loads(prior)
+    known = previous["corpus"] | previous["history"]
+    assert plan["history"] == {n: known[n] for n in plan["history"]}
+    assert sum(len(c["functions"]) for c in plan["history"].values()) == 9
+    assert {k: v for k, v in plan["targets"].items() if v} == {n: [c] for n, c in TRIPLET_TARGETS.items()}
+    for seed in previous["seeds"]:
+        missed = {c for v in rows("votes", LOCAL_ASSERTIONS) if v["arm"] == "after" and v["seed"] == seed for c in v["missed"]}
+        assert missed == set(TRIPLET_TARGETS.values())
+    assert set(plan["new"]) == set(plan["corpus"]) and len(plan["new"]) == 6
+    assert set(plan["new"]).isdisjoint(known) and not plan["cached_packets"]
+    for case in plan["corpus"].values():
+        edit, = case["functions"]
+        assert edit["expected"] != edit["observed"]
+        clean, fault = [[edit[k], edit["control"]] for k in ("expected", "observed")]
+        assert case["oracle"] == [clean, fault, fault, clean]
+        assert len({s["tree"] for s in case["snapshots"].values()}) == 3
+    expected = []
+    modes = ("clean", "fault", "control")
+    for prefix, names in (("", plan["corpus"]), ("history_", plan["history"])):
+        expected.extend(product((prefix + "before", prefix + "after"), names, modes, (960023, 960029)))
+    expected.extend(product(("history_before", "history_after"), TRIPLET_TARGETS, modes, (960031, 960043)))
+    assert Counter(map(tuple, plan["order"])) == Counter(expected)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[1:] == b[1:] and a[0] != b[0]
+    _panel_accounting(TRIPLET, "2026-12-29T09:52:19+05:00", 204, 12, packets_expected=84, history_total=24)
+
+
+def test_triplet_packets_keep_missing_evidence_visible():
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", TRIPLET)}
+    for name, component in TRIPLET_TARGETS.items():
+        for mode in ("clean", "fault", "control"):
+            before = packets["history_before", name, mode]
+            after = packets["history_after", name, mode]
+            assert component.split("::")[0] in before["selected"] == after["selected"]
+            assert not before["options"]
+            assert set(after["options"]) == ({component} if mode == "fault" else set())
+            if name == "tomlkit":
+                assert before["diagnostics"]["unsupported_snapshot_entry"] == len(before["selected"])
+                assert after["diagnostics"]["submodule"] == 1
+                assert after["diagnostics"]["partial_snapshot_unverified"] > 0
+            elif name == "pyiso8601":
+                assert after["diagnostics"]["paired_tests_unavailable"] == 1
+            if mode != "fault":
+                assert not after["defects"]
+                continue
+            defects = after["defects"]
+            assert {item["component"] for item in defects} == {component}
+            if name == "pyiso8601":
+                row, = defects
+                assert row["test_line"] == 248 and "Replayed the isolated assertion twice" in row["comparison"]
+            elif name == "python-slugify":
+                assert len(defects) > 1
+                assert all("assertEqual" in r["comparison"] and "failed twice" in r["comparison"] for r in defects)
+            else:
+                row, = defects
+                assert row["line"] == 175 and "observed '[]'" in row["behavior"]
+
+
+def test_triplet_transfer_separates_release_and_constructed_hits():
+    plan = json.loads((TRIPLET / "plan.json").read_bytes())
+    releases = {n for n, c in plan["corpus"].items() if not c["project"].startswith("controlled/")}
+    assert releases == {"pycodestyle", "shortuuid", "backoff"}
+    votes = rows("votes", TRIPLET)
+    for seed in plan["seeds"]:
+        for arm in ("before", "after"):
+            group = [v for v in votes if v["seed"] == seed and v["arm"] == arm]
+            assert len(group) == 18 and all(v["claimed"] == v["confirmed"] for v in group)
+            hits = {v["name"] for v in group if v["hits"]}
+            assert hits & releases == {"pycodestyle"}
+            assert hits - releases == ({"duneclock", "hollowwords", "batchcrate"} if arm == "after" else set())
+    for p in rows("packets", TRIPLET):
+        if p["name"] in ("shortuuid", "backoff") and p["mode"] == "fault":
+            edit, = plan["corpus"][p["name"]]["functions"]
+            assert edit["component"].split("::")[0] not in p["selected"]
+            assert not p["defects"] and not p["relations"]
+
+
+def test_triplet_historical_hits_are_stable_and_interventions_are_specific():
+    votes = rows("votes", TRIPLET)
+    causes = json.loads((TRIPLET / "causes.json").read_bytes())
+    endorsed = [c for c in causes if c["endorsed"]]
+    assert all(c["confirmed"] and c["results"] == [False, True, True] for c in endorsed)
+    assert {c["component"] for c in endorsed} == set(TRIPLET_TARGETS.values()) | {
+        component for v in votes if v["arm"] == "after" for component in v["confirmed"]
+    }
+    for left, right in zip(votes[::2], votes[1::2], strict=True):
+        a, b = (left, right) if left["arm"].endswith("before") else (right, left)
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert a["claimed"] == a["confirmed"] and b["claimed"] == b["confirmed"]
+        if a["arm"] == "history_before":
+            assert not b["missed"]
+            if a["mode"] == "fault" and a["name"] in TRIPLET_TARGETS:
+                target = TRIPLET_TARGETS[a["name"]]
+                assert a["missed"] == b["confirmed"] == [target]
+            else:
+                assert a["confirmed"] == b["confirmed"]
