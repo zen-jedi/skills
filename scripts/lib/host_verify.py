@@ -142,8 +142,8 @@ def _host_namespace(root: Path, argv: list[str], env: dict[str, str],
     command.extend(["--chdir", str(root)])
     # The probe: a no-op in the same namespace, with no variable at all and stdin closed.
     no_op = "/usr/bin/true" if os.path.exists("/usr/bin/true") else "/bin/true"
-    probe = subprocess.run([*command, "--", no_op], env={}, stdin=subprocess.DEVNULL, capture_output=True,
-                           check=False)
+    probe = isolation.run_bwrap([*command, "--", no_op], env={}, stdin=subprocess.DEVNULL, capture_output=True,
+                                check=False)
     if probe.returncode:
         why = probe.stderr.decode(errors="replace").strip()[:200]
         raise isolation._isolation_unavailable(f"`bwrap` cannot create the namespace here ({why})")

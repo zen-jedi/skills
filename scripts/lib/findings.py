@@ -172,7 +172,7 @@ def _namespace_works(source, timeout):
     if command is None:
         return False
     try:
-        probe = subprocess.run(
+        probe = isolation.run_bwrap(
             [*command, "--", "true"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -338,7 +338,7 @@ def _isolated(
                             env=isolation._client_env(),
                         )
                 else:
-                    result = subprocess.run(
+                    result = isolation.run_bwrap(
                         [*launch, "--", *argv],
                         input=json.dumps(request).encode() if request else b"",
                         stdout=out,

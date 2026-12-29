@@ -119,11 +119,26 @@ can remove; no wide removal is ever performed.
 - **Unmeasured platforms:** macOS is never a native verifier; a Darwin host may only be a
   client to a managed Linux VM. No macOS capability is claimed from any Linux smoke.
 
+## System call filter of the bwrap launches
+
+`isolation.run_bwrap` starts bwrap with `--seccomp` and a filter built by `isolation.seccomp_program`.
+It covers `run resume`'s own verification and the reviewer, probes and replays of `review`.
+
+- **Refused with `EPERM`:** `socket(AF_VSOCK, ...)`, which reaches the hypervisor from any network
+  namespace; `io_uring_setup`, `io_uring_enter` and `io_uring_register`, which open sockets without
+  the system calls a filter sees; and, on x86-64, every call in the x32 numbering.
+- **Killed:** a program of a foreign ABI, such as a 32-bit one on x86-64.
+- **Allowed on purpose:** `ptrace`. It reaches only processes of the same PID namespace, and
+  LeakSanitizer needs it: refusing it fails a correct program built with AddressSanitizer.
+- **Machines:** x86-64 and aarch64. Elsewhere the namespace runs without the filter, as before.
+- **Not covered:** the profile observers (`project check`). They are pinned files that start bwrap
+  themselves, so passing them a filter changes their hashes. The OCI backend keeps Podman's own profile.
+
 ## Where the seam plugs in
 
 `findings._namespace_works` and `findings._isolated` resolve their launch through
-`isolation.snapshot_launch`; with the default backend both produce byte-identical bwrap
-argv and behavior (the frozen `test_probe_stream.py` bind-faking double still passes).
+`isolation.snapshot_launch`; with the default backend both use the same bwrap argv (the frozen
+`test_probe_stream.py` bind-faking double still passes), started through `isolation.run_bwrap`.
 `host_verify._host_namespace` and `project_cli.check` call `isolation.assert_supported_role`
 first. `verify_budget.run_bounded`, `_allowed_env`/`_ENV` contents and the profile observer
 files are untouched (no pin event).

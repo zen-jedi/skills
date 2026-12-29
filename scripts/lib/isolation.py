@@ -29,9 +29,13 @@ Full operator documentation: `docs/operations/isolation-backend.md`.
 
 from __future__ import annotations
 
+import errno
 import os
+import platform
 import re
+import struct
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -314,6 +318,57 @@ def _bwrap_command(source, reviewer=None, helper=None, sampler=None, contracts=N
     if reviewer:
         command.extend(["--ro-bind", str(reviewer), "/reviewer.py"])
     return command
+
+
+# The namespace does not cover two ways out: AF_VSOCK reaches the hypervisor whatever the network namespace, and
+# io_uring opens sockets without the system calls a filter sees. The classic-BPF filter below refuses both.
+# machine: (AUDIT_ARCH, socket)
+_SECCOMP_ARCH = {"x86_64": (0xC000003E, 41), "aarch64": (0xC00000B7, 198)}
+_IO_URING = (425, 426, 427)  # setup, enter, register: the same numbers on both
+_X32_BIT = 0x40000000  # x86-64's second numbering of the same calls, under the same AUDIT_ARCH
+_AF_VSOCK = 40
+_LOAD, _JEQ, _JGE, _RET = 0x20, 0x15, 0x35, 0x06
+_ALLOW, _DENY, _KILL = 0x7FFF0000, 0x00050000 | errno.EPERM, 0x80000000
+
+
+def seccomp_program(machine=None):
+    """The filter for `bwrap --seccomp`, or None where lcb has no call numbers (the namespace then runs without
+    it, as before). A foreign ABI (a 32-bit program) is killed: its numbers mean other calls. Only the low half
+    of socket()'s family is compared, because the kernel ignores the high half."""
+    arch = _SECCOMP_ARCH.get(machine or platform.machine()) if sys.platform == "linux" else None
+    if arch is None:
+        return None
+    audit_arch, socket_call = arch
+    rows = [
+        (_LOAD, 0, 0, 4),  # seccomp_data.arch
+        (_JEQ, 1, 0, audit_arch),
+        (_RET, 0, 0, _KILL),
+        (_LOAD, 0, 0, 0),  # seccomp_data.nr
+        (_JGE, 7, 0, _X32_BIT),  # to the final deny
+        *((_JEQ, 6 - i, 0, nr) for i, nr in enumerate(_IO_URING)),
+        (_JEQ, 0, 2, socket_call),
+        (_LOAD, 0, 0, 16),  # args[0], low half (both machines are little-endian)
+        (_JEQ, 1, 0, _AF_VSOCK),
+        (_RET, 0, 0, _ALLOW),
+        (_RET, 0, 0, _DENY),
+    ]
+    return b"".join(struct.pack("<HBBI", *row) for row in rows)
+
+
+def run_bwrap(command, *, pass_fds=(), **kwargs):
+    """`subprocess.run` for a bwrap argv, with the system call filter attached. bwrap reads the program from an
+    inherited fd, so every launch gets a pipe of its own."""
+    program = seccomp_program()
+    if program is None:
+        return subprocess.run(command, pass_fds=pass_fds, **kwargs)
+    read_end, write_end = os.pipe()
+    try:
+        with os.fdopen(write_end, "wb") as pipe:
+            pipe.write(program)  # far below a pipe's capacity: it never blocks
+        return subprocess.run([command[0], "--seccomp", str(read_end), *command[1:]],
+                              pass_fds=(*pass_fds, read_end), **kwargs)
+    finally:
+        os.close(read_end)
 
 
 def snapshot_launch(source, argv, timeout, *, reviewer=None, helper=None, sampler=None, contracts=None):
