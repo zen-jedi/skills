@@ -2311,3 +2311,109 @@ def test_documented_inputs_historical_hits_are_stable_and_interventions_are_spec
                 assert a["missed"] == b["confirmed"] == [target]
             else:
                 assert a["confirmed"] == b["confirmed"]
+
+
+PATHCOLS = DATA.parent / "r1_pathcols_20261229"
+PATH_TARGETS = {
+    "XlsxWriter": "xlsxwriter/utility.py::xl_col_to_name",
+    "pyproject-hooks": "src/pyproject_hooks/_impl.py::norm_and_check",
+}
+
+
+def test_table_paths_registration_covers_previous_misses():
+    raw = (PATHCOLS / "registration.json").read_bytes()
+    assert digest(raw) == "b1948f630456b44423d2c9d42de875c4c065344674915861a6db4dc99dcf92e9"
+    reg = json.loads(raw)
+    data = (PATHCOLS / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(PATHCOLS, plan, reg, "bench/r1-pathcols.json")
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "9d0127e8d9d3141527438ca404045f3afa7d51ac"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "cd34e7f733d24719eafa37866d6e36ee84a98e6c"
+    prior = (DOC_INPUTS / "plan.json").read_bytes()
+    assert digest(prior) == plan["prior_plan"]
+    previous = json.loads(prior)
+    known = previous["corpus"] | previous["history"]
+    assert plan["history"] == {n: known[n] for n in plan["history"]}
+    assert sum(len(c["functions"]) for c in plan["history"].values()) == 11
+    assert {k: v for k, v in plan["targets"].items() if v} == {n: [c] for n, c in PATH_TARGETS.items()}
+    for seed in previous["seeds"]:
+        missed = {c for v in rows("votes", DOC_INPUTS) if v["arm"] == "after" and v["seed"] == seed for c in v["missed"]}
+        assert missed == set(PATH_TARGETS.values())
+    assert set(plan["new"]) == set(plan["corpus"]) and len(plan["new"]) == 6
+    assert set(plan["new"]).isdisjoint(known) and not plan["cached_packets"]
+    for case in plan["corpus"].values():
+        edit, = case["functions"]
+        assert edit["expected"] != edit["observed"]
+        clean, fault = [[edit[k], edit["control"]] for k in ("expected", "observed")]
+        assert case["oracle"] == [clean, fault, fault, clean]
+        assert len({s["tree"] for s in case["snapshots"].values()}) == 3
+    modes = ("clean", "fault", "control")
+    expected = list(product(("before", "after"), plan["corpus"], modes, (990023, 990029)))
+    arms = ("history_before", "history_after")
+    expected.extend(product(arms, plan["history"], modes, (990023, 990029)))
+    expected.extend(product(arms, PATH_TARGETS, modes, (990031, 990043)))
+    assert Counter(map(tuple, plan["order"])) == Counter(expected)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[1:] == b[1:] and a[0] != b[0]
+    _panel_accounting(PATHCOLS, "2026-12-29T20:42:36+05:00", 216, 12, packets_expected=96, history_total=26)
+
+
+def test_table_paths_pair_the_omitted_modules_and_confirm_only_on_the_edit():
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", PATHCOLS)}
+    for name, component in PATH_TARGETS.items():
+        path = component.split("::")[0]
+        for mode in ("clean", "fault", "control"):
+            before = packets["history_before", name, mode]
+            after = packets["history_after", name, mode]
+            assert path not in before["selected"] and not before["options"]
+            assert path in after["selected"]
+            assert after["options"] == ([component] if mode == "fault" else [])
+        row, = packets["history_after", name, "fault"]["defects"]
+        assert row["component"] == component
+        if name == "XlsxWriter":
+            assert row["test_line"] == 49 and "xl_col_to_name(254)" in row["behavior"]
+            assert "Required 'IU', returned 'UI'" in row["comparison"]
+        else:
+            assert "left/leaf" in row["comparison"] and "right/leaf" in row["comparison"]
+            assert "root/leaf (expected root/left/leaf)" in row["comparison"]
+
+
+def test_table_paths_separate_transfer_and_controlled_gains():
+    plan = json.loads((PATHCOLS / "plan.json").read_bytes())
+    releases = {n for n, c in plan["corpus"].items() if not c["project"].startswith("controlled/")}
+    assert releases == {"xlwt", "jmespath.py", "iniconfig"}
+    votes = rows("votes", PATHCOLS)
+    for seed in plan["seeds"]:
+        for arm in ("before", "after"):
+            group = [v for v in votes if v["seed"] == seed and v["arm"] == arm]
+            assert len(group) == 18 and all(v["claimed"] == v["confirmed"] for v in group)
+            hits = {v["name"] for v in group if v["hits"]}
+            assert hits & releases == {"iniconfig", "jmespath.py"}
+            assert hits - releases == ({"branchroute", "ranktiles", "leafmark"} if arm == "after" else {"leafmark"})
+    for p in rows("packets", PATHCOLS):
+        if p["name"] == "xlwt" and p["mode"] == "fault":
+            assert "xlwt/Utils.py" not in p["selected"]
+            assert not p["defects"] and not p["relations"]
+            assert p["diagnostics"]["probe_error"] > 0
+
+
+def test_table_paths_historical_hits_are_stable_and_interventions_are_specific():
+    votes = rows("votes", PATHCOLS)
+    causes = json.loads((PATHCOLS / "causes.json").read_bytes())
+    endorsed = [c for c in causes if c["endorsed"]]
+    assert all(c["confirmed"] and c["results"] == [False, True, True] for c in endorsed)
+    assert {c["component"] for c in endorsed} == set(PATH_TARGETS.values()) | {
+        component for v in votes if v["arm"] == "after" for component in v["confirmed"]
+    }
+    for left, right in zip(votes[::2], votes[1::2], strict=True):
+        a, b = (left, right) if left["arm"].endswith("before") else (right, left)
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert a["claimed"] == a["confirmed"] and b["claimed"] == b["confirmed"]
+        if a["arm"] == "history_before":
+            assert not b["missed"]
+            if a["mode"] == "fault" and a["name"] in PATH_TARGETS:
+                target = PATH_TARGETS[a["name"]]
+                assert a["missed"] == b["confirmed"] == [target]
+            else:
+                assert a["confirmed"] == b["confirmed"]
