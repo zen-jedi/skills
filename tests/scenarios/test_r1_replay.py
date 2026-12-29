@@ -2202,3 +2202,112 @@ def test_callers_historical_hits_are_stable_and_interventions_are_specific():
                 assert a["missed"] == b["confirmed"] == [target]
             else:
                 assert a["confirmed"] == b["confirmed"]
+
+
+DOC_INPUTS = DATA.parent / "r1_docinputs_20261229"
+DOC_TARGETS = {
+    "colorama": "colorama/ansi.py::clear_line",
+    "pyflakes": "pyflakes/api.py::iterSourceCode",
+    "xlrd": "xlrd/formula.py::colname",
+}
+
+
+def test_documented_inputs_registration_covers_previous_misses():
+    raw = (DOC_INPUTS / "registration.json").read_bytes()
+    assert digest(raw) == "777ad62748d6365b92ec6d4ce98f4bedc3b70c62f47e11a339379e1911cfb20d"
+    reg = json.loads(raw)
+    data = (DOC_INPUTS / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(DOC_INPUTS, plan, reg, "bench/r1-docinputs.json")
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "0247c6674e49396fea89d0bb226e196d27f95243"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "44c9df977fd1dbfdc87a72d0d9bf8ffb7011ad60"
+    prior = (CALLERS / "plan.json").read_bytes()
+    assert digest(prior) == plan["prior_plan"]
+    previous = json.loads(prior)
+    known = previous["corpus"] | previous["history"]
+    assert plan["history"] == {n: known[n] for n in plan["history"]}
+    assert sum(len(c["functions"]) for c in plan["history"].values()) == 12
+    assert {k: v for k, v in plan["targets"].items() if v} == {n: [c] for n, c in DOC_TARGETS.items()}
+    for seed in previous["seeds"]:
+        missed = {c for v in rows("votes", CALLERS) if v["arm"] == "after" and v["seed"] == seed for c in v["missed"]}
+        assert missed == set(DOC_TARGETS.values())
+    assert set(plan["new"]) == set(plan["corpus"]) and len(plan["new"]) == 6
+    assert set(plan["new"]).isdisjoint(known) and not plan["cached_packets"]
+    for case in plan["corpus"].values():
+        edit, = case["functions"]
+        assert edit["expected"] != edit["observed"]
+        clean, fault = [[edit[k], edit["control"]] for k in ("expected", "observed")]
+        assert case["oracle"] == [clean, fault, fault, clean]
+        assert len({s["tree"] for s in case["snapshots"].values()}) == 3
+    modes = ("clean", "fault", "control")
+    expected = list(product(("before", "after"), plan["corpus"], modes, (980023, 980029)))
+    arms = ("history_before", "history_after")
+    expected.extend(product(arms, plan["history"], modes, (980023, 980029)))
+    expected.extend(product(arms, DOC_TARGETS, modes, (980031, 980043)))
+    assert Counter(map(tuple, plan["order"])) == Counter(expected)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[1:] == b[1:] and a[0] != b[0]
+    _panel_accounting(DOC_INPUTS, "2026-12-29T18:44:11+05:00", 240, 12, packets_expected=102, history_total=30)
+
+
+def test_documented_inputs_separate_missing_selection_from_missing_comparison():
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", DOC_INPUTS)}
+    for name, component in DOC_TARGETS.items():
+        path = component.split("::")[0]
+        for mode in ("clean", "fault", "control"):
+            before = packets["history_before", name, mode]
+            after = packets["history_after", name, mode]
+            assert (path in before["selected"]) == (name != "xlrd")
+            assert path in after["selected"] and not before["options"]
+            assert set(after["options"]) == ({component} if mode == "fault" else set())
+        row, = packets["history_after", name, "fault"]["defects"]
+        assert row["component"] == component
+        if name == "colorama":
+            assert "ESC [ mode K" in row["comparison"] and "0, 1, 2" in row["comparison"]
+        elif name == "pyflakes":
+            assert "nested/unit.py" in row["comparison"] and "bare filename control passed" in row["comparison"]
+        else:
+            assert "control 7 => 'H' passed" in row["comparison"] and "27 => 'AB'" in row["comparison"]
+
+
+def test_documented_inputs_transfer_keeps_release_misses_visible():
+    plan = json.loads((DOC_INPUTS / "plan.json").read_bytes())
+    releases = {n for n, c in plan["corpus"].items() if not c["project"].startswith("controlled/")}
+    assert releases == {"XlsxWriter", "pyproject-hooks", "termcolor"}
+    votes = rows("votes", DOC_INPUTS)
+    for seed in plan["seeds"]:
+        for arm in ("before", "after"):
+            group = [v for v in votes if v["seed"] == seed and v["arm"] == arm]
+            assert len(group) == 18 and all(v["claimed"] == v["confirmed"] for v in group)
+            hits = {v["name"] for v in group if v["hits"]}
+            assert hits & releases == {"termcolor"}
+            assert hits - releases == ({"footpathbox", "prismterm", "radixkey"} if arm == "after" else set())
+    for p in rows("packets", DOC_INPUTS):
+        if p["name"] in {"XlsxWriter", "pyproject-hooks"} and p["mode"] == "fault":
+            edit, = plan["corpus"][p["name"]]["functions"]
+            assert edit["component"].split("::")[0] not in p["selected"]
+            assert not p["defects"] and not p["relations"]
+            if p["name"] == "XlsxWriter":
+                assert p["diagnostics"]["probe_error"] > 0
+
+
+def test_documented_inputs_historical_hits_are_stable_and_interventions_are_specific():
+    votes = rows("votes", DOC_INPUTS)
+    causes = json.loads((DOC_INPUTS / "causes.json").read_bytes())
+    endorsed = [c for c in causes if c["endorsed"]]
+    assert all(c["confirmed"] and c["results"] == [False, True, True] for c in endorsed)
+    assert {c["component"] for c in endorsed} == set(DOC_TARGETS.values()) | {
+        component for v in votes if v["arm"] == "after" for component in v["confirmed"]
+    }
+    for left, right in zip(votes[::2], votes[1::2], strict=True):
+        a, b = (left, right) if left["arm"].endswith("before") else (right, left)
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert a["claimed"] == a["confirmed"] and b["claimed"] == b["confirmed"]
+        if a["arm"] == "history_before":
+            assert not b["missed"]
+            if a["mode"] == "fault" and a["name"] in DOC_TARGETS:
+                target = DOC_TARGETS[a["name"]]
+                assert a["missed"] == b["confirmed"] == [target]
+            else:
+                assert a["confirmed"] == b["confirmed"]
