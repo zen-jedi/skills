@@ -5,7 +5,7 @@ from __future__ import annotations
 import glob
 import re
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
@@ -87,6 +87,28 @@ def _parse_git_invocation(
     return c_dirs, global_opts, None, []
 
 
+def timed_or_sized_files(cmd: str, rest: list[str]) -> Iterator[str]:
+    """Files named by `touch` or `truncate`, without the date, size or reference file an option takes.
+
+    A value is left out only when it is certainly one word and comes before the first file. The shell can turn a
+    pattern or an expansion into a value plus more files, and POSIX option order makes a later value a file.
+    """
+    values = {"--reference", "--date" if cmd == "touch" else "--size"}
+    short_value = r"-[acfmh]*[rdt]" if cmd == "touch" else r"-[co]*[rs]"
+    words = iter(rest)
+    seen_file = False
+    for word in words:
+        if word == "--":
+            yield from words
+        elif word in values or re.fullmatch(short_value, word):
+            value = next(words, "")
+            if value and (seen_file or any(c in value for c in "*?[{($`") or getattr(value, "unresolved", False)):
+                yield value
+        elif not word.startswith("-"):
+            seen_file = True
+            yield word
+
+
 def command_write_targets(segment: shell.Command) -> tuple[list[tuple[str, bool]], bool]:
     """Return (candidate_write_paths, has_mutating_command) for a single shell pipeline segment.
 
@@ -101,7 +123,7 @@ def command_write_targets(segment: shell.Command) -> tuple[list[tuple[str, bool]
     targets: list[tuple[str, bool]] = [
         ("./" + word if word.startswith("&") else word, True) for word in segment.outputs
     ]
-    mutating = bool(targets)
+    mutating = any(word not in _NULL_OUTPUTS for word in segment.outputs)
     tokens = list(segment.argv)
     tokens = _strip_env_prefix(tokens)
     if not tokens:
@@ -142,7 +164,9 @@ def command_write_targets(segment: shell.Command) -> tuple[list[tuple[str, bool]
         # `truncate` and `shred` rewrite the file's content in place; `rm`/`unlink`/`rmdir` only remove a
         # name and `touch` only updates timestamps, so none of them changes a hard link's shared inode.
         content = cmd in ("truncate", "shred")
-        targets.extend((arg, content) for arg in rest if not arg.startswith("-"))
+        files = timed_or_sized_files(cmd, rest) if cmd in ("touch", "truncate") else (
+            arg for arg in rest if not arg.startswith("-"))
+        targets.extend((arg, content) for arg in files)
     elif cmd == "ln":
         mutating = True
         pos: list[str] = []

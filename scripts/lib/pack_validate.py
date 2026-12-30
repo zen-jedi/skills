@@ -371,8 +371,17 @@ def description_issues(desc: str, *, strict: bool) -> list[tuple[str, str, bool]
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->|<!--", re.DOTALL)
 
 
-def _hidden_char_kind(ch: str) -> tuple[str, str] | None:
+_BLANK_LETTERS = frozenset("\u115f\u1160\u2800\u3164\uffa0")
+
+
+def _hidden_char_kind(ch: str, before: str) -> tuple[str, str] | None:
     cp = ord(ch)
+    if 0xFE00 <= cp <= 0xFE0F or 0xE0100 <= cp <= 0xE01EF:
+        # U+FE0E and U+FE0F choose text or emoji style for the symbol or digit they follow.
+        styled = cp in (0xFE0E, 0xFE0F) and (before == "\u2139" or unicodedata.category(before or " ") in {"So", "Sm", "Po", "Pd", "Nd"})
+        return None if styled else ("variation_selector", "invisible Unicode variation selector")
+    if ch in _BLANK_LETTERS:
+        return "blank_char", "blank Unicode character"
     if 0xE0000 <= cp <= 0xE007F:
         return "tag_char", "Unicode tag character"
     if 0x2066 <= cp <= 0x2069:
@@ -384,25 +393,27 @@ def _hidden_char_kind(ch: str) -> tuple[str, str] | None:
     return None
 
 
-def scan_stealth_injection(text: str) -> list[dict[str, Any]]:
+def scan_stealth_injection(text: str, *, comments: bool = True) -> list[dict[str, Any]]:
     """Find text an agent reads but a person reviewing the rendered Markdown does not see.
 
     Reports invisible and control characters (each code point once, at its first line) and every HTML
     comment. Code blocks are not exempt: an exemption would be a place to hide.
-    Not covered: variation selectors, blank letters such as U+3164, hidden HTML elements.
+    Not covered: link-definition comments, hidden HTML elements.
     """
     findings: list[dict[str, Any]] = []
     seen: set[str] = set()
     line = 1
+    before = ""
     for ch in text:
         if ch == "\n":
             line += 1
-        elif ch not in seen and (hit := _hidden_char_kind(ch)) is not None:
+        elif ch not in seen and (hit := _hidden_char_kind(ch, before)) is not None:
             seen.add(ch)
             subcode, label = hit
             findings.append({"subcode": subcode, "line": line,
                              "message": f"Disallowed {label} U+{ord(ch):04X} at line {line}"})
-    for match in _HTML_COMMENT_RE.finditer(text):
+        before = ch
+    for match in _HTML_COMMENT_RE.finditer(text) if comments else ():
         line = text.count("\n", 0, match.start()) + 1
         findings.append({"subcode": "html_comment", "line": line,
                          "message": f"Disallowed HTML comment at line {line}"})
