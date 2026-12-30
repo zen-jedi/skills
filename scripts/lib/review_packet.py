@@ -390,7 +390,11 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
         # A module doctest also reports the bare module name. Only the v6
         # pytest and preservation workers can bind it to a direct call.
         if name == module and not (
-            extended and (r.get("preservation_sha") or (r.get("source") == "test" and r.get("test") and r.get("witness")))
+            extended and (
+                r.get("preservation_sha")
+                or (r.get("source") == "test" and r.get("test")
+                    and (r.get("witness") or r.get("callable_export") is True))
+            )
         ):
             continue
         if key in seen or not qualname:

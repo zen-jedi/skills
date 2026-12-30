@@ -15,6 +15,23 @@ from pathlib import Path
 from types import FunctionType, GeneratorType
 
 
+def callable_export(tree, stem):
+    """Recognize a single public function replacing its own module at import."""
+    if stem.startswith("_") or stem == "sys":
+        return
+    body = tree.body[1:] if ast.get_docstring(tree, clean=False) is not None else tree.body
+    # No rebinding, competing writes, conditional exports or decorated factories.
+    match body:
+        case [
+            ast.Import(names=[ast.alias(name="sys", asname=None)]),
+            ast.FunctionDef(name=name, decorator_list=[]),
+            ast.Assign(targets=[ast.Subscript(
+                value=ast.Attribute(value=ast.Name(id="sys"), attr="modules"), slice=ast.Name(id="__name__"),
+            )], value=ast.Name(id=value)),
+        ] if name == value == stem:
+            return name
+
+
 def _parameters(node):
     args = node.args
     if args.vararg or args.kwarg or args.kwonlyargs or args.posonlyargs:
