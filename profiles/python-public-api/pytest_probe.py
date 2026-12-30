@@ -330,7 +330,9 @@ def _test_rows(path, target, boundary=False, witness=False):
     checks, aliases, identities, dense = direct_checks(test_tree) if test_tree else ({}, {}, {}, False)
     exported = contracts["callable_export"](tree, path.stem) if test_tree else None
     results = contracts["ResultTrace"](path, target, definitions, test_tree) if test_tree else None
-    field_lines = set(results.checks) | set(results.iterations) | set(results.tables) if results else set()
+    field_lines = set()
+    if results:
+        field_lines.update(results.checks, results.iterations, results.tables, results.durations)
 
     collection_failed = False
 
@@ -395,7 +397,7 @@ def _test_rows(path, target, boundary=False, witness=False):
                 if field_lines and frame.f_code.co_filename == results.path:
                     results.capture(frame, event, arg)
                 elif field_lines and event == "call" and frame.f_code is results.equal_code:
-                    results.compare_list(frame)
+                    results.compare(frame)
                 if fields and fields.calls and fields.destinations and frame.f_code.co_filename == fields.path:
                     fields.capture(frame, event, arg)
                 if (exported and event == "call" and frame.f_code.co_name == exported
@@ -527,8 +529,8 @@ def _test_rows(path, target, boundary=False, witness=False):
                         if evidence:
                             print(json.dumps({"examples": [evidence]}), file=stream, flush=True)
                             break
-            if field_lines and report.passed and results.comparisons and not hasattr(report, "wasxfail"):
-                evidence = results.list_evidence(item.nodeid)
+            if field_lines and report.passed and not hasattr(report, "wasxfail"):
+                evidence = results.duration_evidence(item.nodeid) or results.list_evidence(item.nodeid)
                 if evidence:
                     print(json.dumps({"examples": [evidence]}), file=stream, flush=True)
             if not (self.direct or (fields and fields.outputs)):

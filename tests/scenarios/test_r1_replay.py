@@ -2922,3 +2922,94 @@ def test_saved_list_transfer_and_ambiguous_cases_on_each_seed():
                 expected.update(("CodeCoolAdvancesPythonTasks", "turnqueue", "placemarks"))
             assert {v["name"] for v in group if v["hits"]} == expected
             assert {"Fizzbuzz", "five-programming-problems"} <= {v["name"] for v in group if v["missed"]}
+
+
+TIMEDELTA = DATA.parent / "r1_timedelta_20261231"
+DURATION_TARGET = "durationpy/duration.py::from_str"
+
+
+def test_duration_table_panel_and_registration():
+    raw = (TIMEDELTA / "registration.json").read_bytes()
+    assert digest(raw) == "bceb6611b555ce42cb1e41d20739368e11012826e95379f7022cf06f998f7ae5"
+    reg = json.loads(raw)
+    data = (TIMEDELTA / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(TIMEDELTA, plan, reg, "bench/r1-timedelta.json")
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "2d7333ec54d87859fce13c6fc5a6badca4c5cf74"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "1f2ad082130f51fc41ff12c35ceb8eb568613768"
+    prior = (ROOTCASE / "plan.json").read_bytes()
+    assert digest(prior) == plan["prior_plan"]
+    earlier = json.loads(prior)
+    assert plan["client"] == earlier["client"]
+    assert plan["history"] == {"durationpy": earlier["corpus"]["durationpy"]}
+    assert plan["targets"] == {"durationpy": [DURATION_TARGET]}
+    assert set(plan["new"]) == set(plan["corpus"]) and len(plan["new"]) == 6
+    assert set(plan["new"]).isdisjoint(earlier["corpus"] | earlier["history"])
+    for example in plan["corpus"].values():
+        edit, = example["functions"]
+        assert edit["expected"] != edit["observed"]
+        clean, fault = [[edit[k], edit["control"]] for k in ("expected", "observed")]
+        assert example["oracle"] == [clean, fault, fault, clean]
+    all_trees = plan["corpus"] | plan["history"]
+    assert len({s["tree"] for c in all_trees.values() for s in c["snapshots"].values()}) == 21
+    assert not plan["cached_packets"]
+    modes = ("clean", "fault", "control")
+    seeds = (1060023, 1060029)
+    order = list(product(("before", "after"), plan["corpus"], modes, seeds))
+    order.extend(product(("history_before", "history_after"), ["durationpy"], modes, (*seeds, 1060031, 1060043)))
+    assert Counter(map(tuple, plan["order"])) == Counter(order)
+    assert {v["response_id"] for v in rows("votes", ROOTCASE)}.isdisjoint(v["response_id"] for v in rows("votes", TIMEDELTA))
+    _panel_accounting(TIMEDELTA, "2026-12-31T02:52:54+05:00", 96, 12, packets_expected=42, history_total=4)
+
+
+def test_duration_table_tracks_negative_input_and_keeps_formatter_out_of_primary_claims():
+    prior = [v for v in rows("votes", ROOTCASE)
+             if v["arm"] == "after" and v["name"] == "durationpy" and v["mode"] == "fault"]
+    assert [v["missed"] for v in prior] == [[DURATION_TARGET]] * 2
+    packets = {(p["arm"], p["mode"]): p for p in rows("packets", TIMEDELTA) if p["name"] == "durationpy"}
+    assert not packets["history_before", "fault"]["selected"]
+    current = packets["history_after", "fault"]
+    assert current["selected"] == ["durationpy/duration.py"]
+    defect, = current["defects"]
+    assert (defect["component"], defect["line"], defect["test_line"]) == (DURATION_TARGET, 39, 125)
+    assert "from_str('-5s').total_seconds() * 1000" in defect["behavior"]
+    assert "expected = -5000" in defect["behavior"] and "actual = 5000.0" in defect["behavior"]
+    votes = [v for v in rows("votes", TIMEDELTA) if v["name"] == "durationpy"]
+    for v in votes:
+        expected = [DURATION_TARGET] if v["arm"] == "history_after" and v["mode"] == "fault" else []
+        assert v["claimed"] == v["confirmed"] == expected
+    assert sum(v["controls_ok"] for v in votes if v["arm"] == "history_after") == 8
+    causes = json.loads((TIMEDELTA / "causes.json").read_bytes())
+    supported = [c for c in causes if c["endorsed"] and c["confirmed"]]
+    assert any(c["component"] == DURATION_TARGET and c["results"] == [False, True, True] for c in supported)
+
+
+def test_duration_table_paired_transfer_and_ambiguous_round_trip():
+    votes = rows("votes", TIMEDELTA)
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[key] == b[key] for key in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert a["claimed"] == a["confirmed"] and b["claimed"] == b["confirmed"]
+    for packet in rows("packets", TIMEDELTA):
+        if packet["name"] == "brokenroute":
+            assert "hops.py" not in packet["selected"]
+    for seed in (1060023, 1060029):
+        for arm in ("before", "after"):
+            group = [v for v in votes if v["arm"] == arm and v["seed"] == seed]
+            expected = {"goduration-python", "duration_parser", "brokenroute"}
+            if arm == "after":
+                expected.add("frameholds")
+                if seed == 1060029:
+                    expected.add("tideclock")
+            assert {v["name"] for v in group if v["hits"]} == expected
+            assert any(v["name"] == "gitlab-duration-parser" and v["missed"] for v in group)
+    # Both seeds got the same replay. One reviewer abstained.
+    pair = [v for v in votes if v["arm"] == "after" and v["name"] == "tideclock" and v["mode"] == "fault"]
+    assert len({v["packet_sha256"] for v in pair}) == 1
+    assert {v["seed"]: v["hits"] for v in pair} == {1060023: 0, 1060029: 1}
+    abstention, = [v for v in pair if v["missed"]]
+    assert abstention["gaps"] and not abstention["expanded"]

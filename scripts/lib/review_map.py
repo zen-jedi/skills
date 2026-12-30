@@ -14,6 +14,7 @@ from .contract_probe import (
     _table,
     callable_export,
     direct_tables,
+    duration_checks,
     generator_checks,
     saved_list_checks,
     surface,
@@ -423,6 +424,7 @@ def _example_inventory(module, source, area, *, contracts=False):
         area["direct_assertions"] = list(_root_unittest_lines(module, lines))
     if contracts and len(source) <= 512_000 and (test_module or area.get("path") == "test.py"):
         area["direct_assertions"].extend(line for line, *_ in saved_list_checks(module))
+        area["direct_assertions"].extend(line for line, _ in duration_checks(module))
     for node in ast.walk(module):
         if test_module and isinstance(node, ast.Assert):
             area["assertion_lines"].append(node.lineno)
