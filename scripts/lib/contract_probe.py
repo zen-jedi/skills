@@ -6,6 +6,7 @@ import datetime
 import inspect
 import io
 import itertools
+import math
 import re
 import sys
 import tempfile
@@ -13,6 +14,7 @@ import tokenize
 from collections import Counter
 from pathlib import Path
 from types import FunctionType, GeneratorType
+from typing import NamedTuple
 
 
 def callable_export(tree, stem):
@@ -1080,6 +1082,102 @@ def testcase_methods(module):
                 yield method
 
 
+class DurationCheck(NamedTuple):
+    """One direct duration projection in the positive arm of a table test."""
+
+    name: str
+    table: str
+    argument: str
+    flag: str
+    expected: str
+    result: str
+    scale: int
+    assertion: int
+    reverse: bool
+
+    def row(self, caller):
+        local = caller.f_locals
+        key, expected = local.get(self.argument), local.get(self.expected)
+        table = caller.f_globals.get(self.table)
+        if (local.get(self.flag) is not True or type(key) is not str or len(key) > 128 or len(repr(key)) > 128
+                or not (type(expected) is int and expected.bit_length() <= 64
+                        or type(expected) is float and math.isfinite(expected))
+                or (type(table) is not list and type(table) is not tuple) or not 1 <= len(table) <= 128):
+            return
+        # Only one row can own this input. Never run a user-defined comparison.
+        match = None
+        for row in table:
+            if (type(row) is not list and type(row) is not tuple) or len(row) != 3 or type(row[0]) is not str:
+                return
+            if row[0] == key:
+                if match or row[0] is not key or row[1] is not True or row[2] is not expected:
+                    return
+                match = key, expected
+        return match
+
+
+def duration_checks(module):
+    """Use the test's numeric operand, never evaluate its table expressions."""
+    tables = {s.targets[0].id for s in module.body
+              if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)
+              and isinstance(s.value, (ast.List, ast.Tuple)) and 1 <= len(s.value.elts) <= 128}
+    for method in testcase_methods(module):
+        if _parameters(method) != ("self",) or len(method.body) != 1:
+            continue
+        loop = method.body[0]
+        if (not isinstance(loop, ast.For) or loop.orelse or len(loop.body) != 1
+                or not isinstance(loop.iter, ast.Name) or loop.iter.id not in tables
+                or not isinstance(loop.target, (ast.List, ast.Tuple)) or len(loop.target.elts) != 3
+                or not all(isinstance(v, ast.Name) for v in loop.target.elts)):
+            continue
+        argument, flag, expected = (v.id for v in loop.target.elts)
+        branch = loop.body[0]
+        if (not isinstance(branch, ast.If) or not isinstance(branch.test, ast.Name)
+                or branch.test.id != flag or len(branch.body) != 2):
+            continue
+        assign, assertion = branch.body
+        if (not isinstance(assign, ast.Assign) or len(assign.targets) != 1
+                or not isinstance(assign.targets[0], ast.Name) or assign.lineno != assign.end_lineno
+                or not isinstance(assertion, ast.Expr) or assertion.lineno <= assign.lineno
+                or not isinstance(assertion.value, ast.Call)):
+            continue
+        result, check = assign.targets[0].id, assertion.value
+        if (len({argument, flag, expected, result, loop.iter.id, "self"}) != 6
+                or ast.unparse(check.func) != "self.assertEqual" or check.keywords or len(check.args) not in (2, 3)
+                or not all(isinstance(a, ast.Name) for a in check.args[:2])
+                or {a.id for a in check.args[:2]} != {expected, result}):
+            continue
+        if len(check.args) == 3:
+            msg = check.args[2]
+            if (not isinstance(msg, ast.Call) or not isinstance(msg.func, ast.Attribute) or msg.func.attr != "format"
+                    or not isinstance(msg.func.value, ast.Constant) or type(msg.func.value.value) is not str
+                    or msg.keywords or not all(isinstance(a, ast.Name) and a.id in (argument, expected, result)
+                                               for a in msg.args)):
+                continue
+        projection, scale = assign.value, 1
+        if isinstance(projection, ast.BinOp) and isinstance(projection.op, ast.Mult):
+            if (not isinstance(projection.right, ast.Constant) or type(projection.right.value) is not int
+                    or not 1 <= projection.right.value <= 10**9):
+                continue
+            projection, scale = projection.left, projection.right.value
+        if (not isinstance(projection, ast.Call) or projection.args or projection.keywords
+                or not isinstance(projection.func, ast.Attribute) or projection.func.attr != "total_seconds"):
+            continue
+        call = projection.func.value
+        if (not isinstance(call, ast.Call) or len(call.args) != 1 or call.keywords
+                or not isinstance(call.args[0], ast.Name) or call.args[0].id != argument):
+            continue
+        if isinstance(call.func, ast.Name):
+            name = call.func.id
+        elif isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+            name = call.func.attr
+        else:
+            continue
+        if not name.startswith("_"):
+            yield call.lineno, DurationCheck(name, loop.iter.id, argument, flag, expected, result, scale,
+                                             assertion.lineno, check.args[0].id == expected)
+
+
 def _integer_list(value):
     """Freeze a short, flat list without calling any user-defined hooks."""
     if type(value) is not list or len(value) > 32:
@@ -1242,13 +1340,18 @@ class ResultTrace:
                 self.iterations[line] = name, variable, expected, ast.unparse(factory)
         for line, *check in _result_checks(test, definitions):
             self.checks.setdefault(line, []).append(check)
+        self.durations = {line: spec for line, spec in duration_checks(test)
+                          if spec.name in definitions and not definitions[spec.name].decorator_list}
         self.equal_code = None
+        has_lists = False
         for line, name, var, arg, check, expected in saved_list_checks(test):
             if name in definitions and not definitions[name].decorator_list:
-                import unittest
-
-                self.equal_code = unittest.TestCase.assertEqual.__code__
+                has_lists = True
                 self.checks[line] = [(name, var, arg, check, None, expected)]
+        if has_lists or self.durations:
+            import unittest
+
+            self.equal_code = unittest.TestCase.assertEqual.__code__
         self.reset()
 
     def reset(self):
@@ -1257,6 +1360,7 @@ class ResultTrace:
         self.observed = {}
         self.yielded = {}
         self.comparisons = {}
+        self.duration_pending = self.duration_return = self.duration_comparison = None
 
     @staticmethod
     def text(obj, key):
@@ -1291,6 +1395,12 @@ class ResultTrace:
 
     def capture(self, frame, event, result):
         if event == "return":
+            if self.duration_pending and self.duration_pending[0] is frame:
+                _, caller, check, row = self.duration_pending
+                self.duration_pending = None
+                if type(result) is datetime.timedelta:
+                    self.duration_return = caller, check, row, result.total_seconds() * check.scale
+                return
             if self.iterations:
                 self._yield(frame, result)
             pending = self.pending.pop(id(frame), None)
@@ -1311,6 +1421,9 @@ class ResultTrace:
         if event != "call" or caller is None or caller.f_code.co_filename != self.target:
             return
         line = caller.f_lineno
+        if line in self.durations:
+            self.duration_call(frame, caller, self.durations[line])
+            return
         if line in self.tables:
             name, _, check, _, values = self.tables[line]
             # A failed iteration must never borrow a previous row's result.
@@ -1335,12 +1448,51 @@ class ResultTrace:
         if type(value) is type(literal) and value == literal:
             self.pending[id(frame)] = line, caller, None
 
-    def compare_list(self, frame):
-        """Remember only a direct stdlib comparison on the unchanged returned list."""
+    def duration_call(self, frame, caller, check):
+        # A later iteration may skip the call or return an unrelated type.
+        self.duration_pending = self.duration_return = self.duration_comparison = None
+        row = check.row(caller)
+        code = frame.f_code
+        if (row and code.co_filename == self.path and code.co_qualname == check.name and code.co_argcount
+                and code.co_firstlineno == self.definitions[check.name].lineno
+                and frame.f_locals.get(code.co_varnames[0]) is row[0]):
+            self.duration_pending = frame, caller, check, row
+
+    def duration_evidence(self, test, *, failure=None):
+        if not self.duration_comparison:
+            return
+        frame, caller, check, row, observed = self.duration_comparison
+        key, expected = row
+        if check.row(caller) != row:
+            return
+        if failure is None:
+            if expected != observed:
+                return
+        elif (expected == observed or failure[0].frame.raw is not caller
+              or failure[0].lineno + 1 != check.assertion or failure[1] is not frame):
+            return
+        projection = f"{check.name}({key!r}).total_seconds() * {check.scale}"
+        operands = f"{check.expected}, {check.result}" if check.reverse else f"{check.result}, {check.expected}"
+        return dict(name=check.name, line=self.definitions[check.name].lineno, test=test, test_line=check.assertion,
+                    expression=f"{check.result} = {projection}, self.assertEqual({operands})",
+                    expected=f"{check.expected} = {expected!r}", observed=f"{check.result} = {observed!r}",
+                    source="test", edges=[], status="defect" if failure is not None else "guarded")
+
+    def compare(self, frame):
+        """Remember a direct stdlib comparison only with the traced operands."""
         caller = frame.f_back
         if not caller or caller.f_code.co_filename != self.target:
             return
         check = caller.f_lineno
+        if self.duration_return:
+            owner, spec, row, observed = self.duration_return
+            if owner is caller and spec.assertion == check:
+                self.duration_return = None
+                value = caller.f_locals.get(spec.result)
+                left, right = (row[1], value) if spec.reverse else (value, row[1])
+                if (type(value) is float and observed == value and spec.row(caller) == row
+                        and frame.f_locals.get("first") is left and frame.f_locals.get("second") is right):
+                    self.duration_comparison = frame, caller, spec, row, observed
         if check not in self.observed:
             return
         _, owner, _, var, obj, _, expected, actual, _ = self.observed[check]
@@ -1386,6 +1538,8 @@ class ResultTrace:
                         expression=f"{variable} = {factory}, assertion on next({variable})",
                         expected=repr(want), observed=repr(value), source="test", edges=[],
                         status="defect", yielded_value=True)
+        if self.duration_comparison:
+            return self.duration_evidence(test, failure=(entry, equal_frame))
         if str(entry.path) != self.target or check not in self.observed:
             return
         line, caller, name, var, obj, key, expected, actual, index = self.observed[check]
