@@ -80,3 +80,6 @@ Only failures of the instrument (server or transport error, judge timeout) are r
   and a server cache under 10%. The finished runs stay, the 3 unfinished ones start again.
 - 2026-12-30, after 11 runs of round 1, none read: the owner raised the load limit from 48 to 80, because other builds
   on the machine kept it above 48. Everything else stays.
+- 2026-12-30, after 15 runs, none read: saving a patch with binary files crashed after judging, so both arms of one task
+  are run again. Six agents instead of three work side by side; the model still gets one request at a time. The wall
+  limit, not stated above, is 3600 seconds of the agent's own time; the longest run so far took 488.

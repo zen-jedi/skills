@@ -209,6 +209,7 @@ def git(cwd, *a):
         check=True,
         capture_output=True,
         text=True,
+        errors="replace",
     ).stdout
 
 
@@ -374,7 +375,7 @@ def agent(task, arm, seed, out, lcb):
     row["model_seconds"] = round(row["model_seconds"], 1)
     row.update(judge(task, work, base))
     row.update(uses(out / "events.jsonl"))
-    (out / "patch.diff").write_text(git(work, "diff", "--cached", base))
+    (out / "patch.diff").write_text(git(work, "diff", "--cached", base, "--", "*.py", ":!.lcb"), errors="replace")
     shutil.rmtree(work)
     shutil.rmtree(home, ignore_errors=True)
     (out / "row.json").write_text(json.dumps(row))
