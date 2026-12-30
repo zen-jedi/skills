@@ -308,6 +308,33 @@ def _string_example(test, example, got, returned):
     return True
 
 
+def _plain_text_display(test, example, got, returned):
+    """Unquoted prose may document the text rather than its interactive display."""
+    if not returned or max(len(example.source), len(example.want), len(got)) > 180:
+        return False
+    code, value = returned
+    if (type(value) is not str or not value or not value.isprintable() or example.want != value + "\n"
+            or got != repr(value) + "\n" or code.co_filename != test.filename or code.co_qualname != code.co_name):
+        return False
+    try:
+        call = ast.parse(example.source, mode="eval").body
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != code.co_name:
+            return False
+        owner = test.globs.get(call.func.id)
+        if type(owner) is not FunctionType or owner.__code__ is not code or test.name != f"{owner.__module__}.{owner.__name__}":
+            return False
+        for arg in [*call.args, *(k.value for k in call.keywords)]:
+            ast.literal_eval(arg)
+    except (SyntaxError, ValueError, TypeError, RecursionError):
+        return False
+    try:
+        # Valid Python output could specify a different type (e.g. 42 versus '42').
+        ast.parse(value.strip(), mode="eval")
+    except SyntaxError:
+        return True
+    return False
+
+
 def _ambiguous_print(test, example, got, returned):
     """Keep a display-only discrepancy out of the defect ballot, never mark it as passing."""
     if not returned or "print" in test.globs or max(len(example.source), len(example.want), len(got)) > 240:
@@ -749,6 +776,9 @@ class Observer(doctest.DocTestRunner):
     def report_failure(self, out, test, example, got):
         sys.setprofile(None)
         if self.local and self.witness and self._called_owner(test):
+            if _plain_text_display(test, example, got, self.direct_return):
+                self.record(test, example, "representation_only", got)
+                return
             ambiguity = _ambiguous_print(test, example, got, self.direct_return)
             if ambiguity:
                 self.record(test, example, ambiguity, got)
