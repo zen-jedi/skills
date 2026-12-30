@@ -46,7 +46,7 @@ The driver supports one contract, `records-cli-v1`, in three storage formats, so
   passes each prompt to the same model. The adapter pins the label `glm-5.3`; the model is deepseek.
 - **Equal information:** the driver tells its model that an internal blank line rejects the batch, which the contract
   leaves out. The plain prompt says it too.
-- **Judge:** `release_matrix/judge.py` as in wave 4. It shares code with the driver's own checks, so `indep.py`, written
+- **Judge:** `tests/scenarios/release_matrix/judge.py` as in wave 4. It shares code with the driver's own checks, so `indep.py`, written
   from the contract without LCB code, is the second account, and a pass needs both.
 - **Decision:** the driver is worth keeping if it passes more often (exact McNemar p < 0.05), or if the lower 95% bound
   of the difference is at least -10 points and it uses at most half of the tokens. Otherwise its removal is proposed.
