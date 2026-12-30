@@ -706,9 +706,13 @@ def _find_start_points(args: list[str]) -> list[str]:
     return starts
 
 
+# None of these has an option that writes a file or runs a command.
+_XARGS_READERS = frozenset({"cat", "echo", "printf", "wc", "grep", "head", "tail", "ls", "stat", "sha256sum"})
+
+
 def _xargs_reader_prefix(args: list[str], index: int) -> bool:
     """Only direct readers with self-contained options. No wrapper or command substitution."""
-    if index == len(args) or args[index] not in {"cat", "echo", "printf", "wc"}:
+    if index == len(args) or args[index] not in _XARGS_READERS:
         return False
     for i, word in enumerate(args[:index + 1]):
         if isinstance(word, shell.Word) and (word.dynamic or word.unresolved):
@@ -822,6 +826,8 @@ def _archive_destination(cmd: str, rest: list[str]) -> str | None:
                 return arg.split("=", 1)[1]
         return "."
     if cmd == "unzip":
+        if _archive_lists_only(cmd, rest):
+            return None
         for idx, arg in enumerate(rest):
             if arg == "-d" and idx + 1 < len(rest):
                 return rest[idx + 1]
@@ -2464,17 +2470,7 @@ def _creation_targets(seg: shell.Command, cmd: str, rest: list[str], targets: li
     yield from outputs
     operands = targets[len(outputs):]
     if cmd in {"touch", "truncate"}:
-        values = {"--reference", "--date" if cmd == "touch" else "--size"}
-        short_value = r"-[acfmh]*[rdt]" if cmd == "touch" else r"-[co]*[rs]"
-        words = iter(rest)
-        for word in words:
-            if word == "--":
-                yield from words
-                break
-            if word in values or re.fullmatch(short_value, word):
-                next(words, None)
-            elif not word.startswith("-"):
-                yield word
+        yield from shell_commands.timed_or_sized_files(cmd, rest)
     elif cmd in {"tee", "dd", "rsync"} or cmd in _FILE_WRAPPERS:
         yield from (name for name, _ in operands)
     elif cmd in {"cp", "install", "mv"}:
@@ -3071,7 +3067,7 @@ def _walk_program(
         if scope is not None:
             if cmd == "patch" and "--dry-run" not in rest:
                 return _with_next("Blocked shell patch command while LCB scope lock is active", _NEXT_EDIT_TOOLS)
-            if cwd_uncertain and (write_targets or is_mutating):
+            if cwd_uncertain and is_mutating:
                 return _with_next(
                     "Blocked mutating command after dynamic cd/pushd/popd: cannot prove allowed_paths",
                     _NEXT_LITERAL_CD,

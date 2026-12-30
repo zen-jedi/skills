@@ -23,7 +23,7 @@ from .policy import (
 from .scope_paths import _normalize_rel
 
 _DIR_CHANGE_CMDS = ("cd", "pushd", "popd")
-_DIR_CHANGE_PREFIXES = ("builtin", "command")
+_DIR_CHANGE_PREFIXES = ("builtin", "command", "time")
 # Tokens after which a word is at command position in a token list (`&` included: a single `&`
 # separates commands exactly as `;` does).
 _SEGMENT_STARTERS = (";", "&&", "||", "|", "&", "do", "then", "else", "{", "}", "(")
@@ -31,7 +31,7 @@ _SEGMENT_STARTERS = (";", "&&", "||", "|", "&", "do", "then", "else", "{", "}", 
 
 def is_dir_change_at(toks: list[str], i: int) -> bool:
     """`toks[i]` is `cd`/`pushd`/`popd` run as a command: at command position, or after any chain
-    of `builtin`/`command` prefixes and their options (`command -p cd`, `builtin command cd`)
+    of `builtin`/`command`/`time` prefixes and their options (`command -p cd`, `time -p cd`)
     that itself starts at command position."""
     if toks[i] not in _DIR_CHANGE_CMDS:
         return False
