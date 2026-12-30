@@ -380,6 +380,26 @@ def _inventory_contracts(module, source, public, test_module):
         yield "caller"
 
 
+def _root_unittest_lines(module, lines):
+    """Collect direct checks from imported TestCase subclasses in a root test.py."""
+    bases = set()
+    for stmt in module.body:
+        if isinstance(stmt, ast.Import):
+            bases.update(f"{n.asname or n.name}.TestCase" for n in stmt.names if n.name == "unittest")
+        elif isinstance(stmt, ast.ImportFrom) and not stmt.level and stmt.module == "unittest":
+            bases.update(n.asname or n.name for n in stmt.names if n.name == "TestCase")
+    if not bases:
+        return
+    for cls in module.body:
+        if not isinstance(cls, ast.ClassDef) or cls.decorator_list:
+            continue
+        if not any(ast.unparse(base) in bases for base in cls.bases):
+            continue
+        for method in cls.body:
+            if isinstance(method, ast.FunctionDef) and method.name.startswith("test") and not method.decorator_list:
+                yield from (call.lineno for call, _ in direct_assertions(method, lines))
+
+
 def _example_inventory(module, source, area, *, contracts=False):
     """Find executable docs and static leads. Neither an unused input nor a no-op proves a defect."""
     lines = source.splitlines()
@@ -398,6 +418,9 @@ def _example_inventory(module, source, area, *, contracts=False):
             area["direct_assertions"].extend(call.lineno for call, _ in direct_tables(module))
             area["direct_assertions"].extend(call.lineno for call, *_ in generator_checks(module))
             area["direct_assertions"].extend(call.lineno for call, *_ in unittest_tables(module))
+    elif contracts and area.get("path") == "test.py" and len(source) <= 512_000:
+        # This v6 lead does not reclassify the file for guard or test locking.
+        area["direct_assertions"] = list(_root_unittest_lines(module, lines))
     for node in ast.walk(module):
         if test_module and isinstance(node, ast.Assert):
             area["assertion_lines"].append(node.lineno)

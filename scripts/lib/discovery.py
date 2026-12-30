@@ -552,7 +552,8 @@ def discover(args):
                 if problem:
                     gaps.append({"path": path, "reason": problem})
                 else:
-                    if test_names and not partial:
+                    # A resolved v6 assertion can be the only test in the snapshot.
+                    if not partial and (test_names or path in linked):
                         paths = candidates(path) if extended_pairing else all_paths
                         test = _paired_test(path, paths, linked.get(path))
                     else:
