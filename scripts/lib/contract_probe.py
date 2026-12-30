@@ -1060,6 +1060,67 @@ def _table_loop(loop, values):
     yield call, result, assertion.lineno, check.args[0].id == expected, values
 
 
+def testcase_methods(module):
+    """Undecorated test methods with an explicitly imported unittest base."""
+    bases = set()
+    for stmt in module.body:
+        if isinstance(stmt, ast.Import):
+            bases.update(f"{n.asname or n.name}.TestCase" for n in stmt.names if n.name == "unittest")
+        elif isinstance(stmt, ast.ImportFrom) and not stmt.level and stmt.module == "unittest":
+            bases.update(n.asname or n.name for n in stmt.names if n.name == "TestCase")
+    if not bases:
+        return
+    for cls in module.body:
+        if not isinstance(cls, ast.ClassDef) or cls.decorator_list:
+            continue
+        if not any(ast.unparse(base) in bases for base in cls.bases):
+            continue
+        for method in cls.body:
+            if isinstance(method, ast.FunctionDef) and method.name.startswith("test") and not method.decorator_list:
+                yield method
+
+
+def _integer_list(value):
+    """Freeze a short, flat list without calling any user-defined hooks."""
+    if type(value) is not list or len(value) > 32:
+        return
+    frozen = tuple(value)
+    if all(type(i) is int and i.bit_length() <= 63 for i in frozen) and len(repr(frozen)) <= 128:
+        return frozen
+
+
+def saved_list_checks(module):
+    """Bind a literal list check to one preceding assignment, without following branches."""
+    for method in testcase_methods(module):
+        if len(method.body) != 2:
+            continue
+        assign, stmt = method.body
+        if (not isinstance(assign, ast.Assign) or len(assign.targets) != 1
+                or not isinstance(assign.targets[0], ast.Name) or not isinstance(assign.value, ast.Call)
+                or not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call)
+                or assign.lineno != assign.end_lineno or stmt.lineno != stmt.end_lineno
+                or assign.lineno >= stmt.lineno):
+            continue
+        call, check, var = assign.value, stmt.value, assign.targets[0].id
+        if isinstance(call.func, ast.Name):
+            name = call.func.id
+        elif isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+            name = call.func.attr
+        else:
+            continue
+        if (name.startswith("_") or len(call.args) != 1 or call.keywords
+                or not isinstance(call.args[0], ast.Constant) or type(call.args[0].value) is not int
+                or call.args[0].value.bit_length() > 63 or len(ast.unparse(call)) > 160
+                or ast.unparse(check.func) != "self.assertEqual" or len(check.args) != 2 or check.keywords
+                or not isinstance(check.args[0], ast.Name) or check.args[0].id != var
+                or not isinstance(check.args[1], ast.List) or len(check.args[1].elts) > 32
+                or not all(isinstance(e, ast.Constant) for e in check.args[1].elts)):
+            continue
+        expected = _integer_list([e.value for e in check.args[1].elts])
+        if expected is not None:
+            yield call.lineno, name, var, call.args[0].value, stmt.lineno, expected
+
+
 def _unittest_assignments(test, definitions):
     """A single text call followed by a literal TestCase assertion on its result."""
     for cls in test.body:
@@ -1181,6 +1242,13 @@ class ResultTrace:
                 self.iterations[line] = name, variable, expected, ast.unparse(factory)
         for line, *check in _result_checks(test, definitions):
             self.checks.setdefault(line, []).append(check)
+        self.equal_code = None
+        for line, name, var, arg, check, expected in saved_list_checks(test):
+            if name in definitions and not definitions[name].decorator_list:
+                import unittest
+
+                self.equal_code = unittest.TestCase.assertEqual.__code__
+                self.checks[line] = [(name, var, arg, check, None, expected)]
         self.reset()
 
     def reset(self):
@@ -1188,6 +1256,7 @@ class ResultTrace:
         self.pending = {}
         self.observed = {}
         self.yielded = {}
+        self.comparisons = {}
 
     @staticmethod
     def text(obj, key):
@@ -1233,8 +1302,9 @@ class ResultTrace:
                 else:
                     checks = self.checks[line]
                 for name, variable, _, check, key, expected in checks:
-                    actual = self.text(result, key)
-                    if actual is not None and actual != expected:
+                    saved = type(expected) is tuple
+                    actual = _integer_list(result) if saved else self.text(result, key)
+                    if actual is not None and (saved or actual != expected):
                         self.observed[check] = line, caller, name, variable, result, key, expected, actual, index
             return
         caller, code = frame.f_back, frame.f_code
@@ -1262,8 +1332,46 @@ class ResultTrace:
                 self.observed.pop(check, None)
             return
         self.seen.add(line)
-        if type(value) is str and value == literal:
+        if type(value) is type(literal) and value == literal:
             self.pending[id(frame)] = line, caller, None
+
+    def compare_list(self, frame):
+        """Remember only a direct stdlib comparison on the unchanged returned list."""
+        caller = frame.f_back
+        if not caller or caller.f_code.co_filename != self.target:
+            return
+        check = caller.f_lineno
+        if check not in self.observed:
+            return
+        _, owner, _, var, obj, _, expected, actual, _ = self.observed[check]
+        if (type(expected) is tuple and owner is caller and caller.f_locals.get(var) is obj
+                and frame.f_locals.get("first") is obj and _integer_list(obj) == actual
+                and _integer_list(frame.f_locals.get("second")) == expected):
+            self.comparisons[check] = frame
+
+    def list_evidence(self, test, *, failure=None):
+        for check, frame in self.comparisons.items():
+            if check not in self.observed:
+                continue
+            line, caller, name, var, obj, _, expected, actual, _ = self.observed[check]
+            if failure is not None:
+                if (actual == expected or failure[0].frame.raw is not caller
+                        or failure[0].lineno + 1 != check or failure[1] is not frame):
+                    continue
+            elif actual != expected:
+                continue
+            if (caller.f_locals.get(var) is not obj or _integer_list(obj) != actual
+                    or _integer_list(frame.f_locals.get("second")) != expected):
+                continue
+            arg = self.checks[line][0][2]
+            assertion = f"self.assertEqual({var}, {list(expected)!r})"
+            row = dict(name=name, line=self.definitions[name].lineno, test=test, test_line=check,
+                       expression=f"{var} = {name}({arg}) at line {line}, {assertion}",
+                       expected=assertion, observed="returned " + repr(list(actual)), source="test", edges=[],
+                       status="defect" if failure is not None else "guarded")
+            if failure is not None:
+                row.update(unittest_failure=True, expected_literal=repr(list(expected)), return_literal=repr(list(actual)))
+            return row
 
     def failure(self, entry, test, *, equal_frame=None):
         check = entry.lineno + 1
@@ -1281,6 +1389,8 @@ class ResultTrace:
         if str(entry.path) != self.target or check not in self.observed:
             return
         line, caller, name, var, obj, key, expected, actual, index = self.observed[check]
+        if type(expected) is tuple:
+            return self.list_evidence(test, failure=(entry, equal_frame))
         if (entry.frame.raw is not caller or caller.f_locals.get(var) is not obj
                 or self.text(obj, key) != actual):
             return

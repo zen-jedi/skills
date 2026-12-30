@@ -394,6 +394,8 @@ def _test_rows(path, target, boundary=False, witness=False):
             def trace(frame, event, arg):
                 if field_lines and frame.f_code.co_filename == results.path:
                     results.capture(frame, event, arg)
+                elif field_lines and event == "call" and frame.f_code is results.equal_code:
+                    results.compare_list(frame)
                 if fields and fields.calls and fields.destinations and frame.f_code.co_filename == fields.path:
                     fields.capture(frame, event, arg)
                 if (exported and event == "call" and frame.f_code.co_name == exported
@@ -525,6 +527,10 @@ def _test_rows(path, target, boundary=False, witness=False):
                         if evidence:
                             print(json.dumps({"examples": [evidence]}), file=stream, flush=True)
                             break
+            if field_lines and report.passed and results.comparisons and not hasattr(report, "wasxfail"):
+                evidence = results.list_evidence(item.nodeid)
+                if evidence:
+                    print(json.dumps({"examples": [evidence]}), file=stream, flush=True)
             if not (self.direct or (fields and fields.outputs)):
                 return
             if hasattr(report, "wasxfail"):
