@@ -78,3 +78,5 @@ Only failures of the instrument (server or transport error, judge timeout) are r
 - 2026-12-30, after 9 runs of round 1, none read: the code also demanded at most one running request of other users,
   which this plan never said and which stopped the work for an hour. It now asks what the plan says, an empty queue,
   and a server cache under 10%. The finished runs stay, the 3 unfinished ones start again.
+- 2026-12-30, after 11 runs of round 1, none read: the owner raised the load limit from 48 to 80, because other builds
+  on the machine kept it above 48. Everything else stays.

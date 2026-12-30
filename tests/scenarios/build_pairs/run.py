@@ -43,7 +43,7 @@ def quiet():
         return False
     server = got[names[0]] == 0 and got[names[1]] < 0.1
     free = next(int(x.split()[1]) for x in open("/proc/meminfo") if x.startswith("MemAvailable")) >> 20
-    return server and os.getloadavg()[0] < 48 and free > 8
+    return server and os.getloadavg()[0] < 80 and free > 8
 
 
 def calm():
