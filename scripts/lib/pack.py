@@ -527,8 +527,8 @@ def _validate_markdown_links_and_at_loads(
                 )
 
 
-def _reject_hidden_text(text: str, rel: str, errors: list[dict[str, Any]]) -> None:
-    for hit in scan_stealth_injection(text):
+def _reject_hidden_text(text: str, rel: str, errors: list[dict[str, Any]], *, comments: bool = True) -> None:
+    for hit in scan_stealth_injection(text, comments=comments):
         errors.append(_issue("stealth_injection", hit["message"], path=rel, line=hit["line"], subcode=hit["subcode"]))
 
 
@@ -685,13 +685,19 @@ def _validate_skills(
 
         refs_dir = sdir / "references"
         if refs_dir.is_dir():
-            for ref_md in sorted(refs_dir.rglob("*.md"), key=lambda p: p.as_posix().encode("utf-8")):
+            for ref_md in sorted(refs_dir.rglob("*"), key=lambda p: p.as_posix().encode("utf-8")):
                 try:
                     resolved_ref = realpath_in_repo(root, ref_md)
                 except LcbError as exc:
                     errors.append(_issue("symlink_escape", exc.message, path=_rel_posix(root, ref_md)))
                     continue
-                if resolved_ref.is_file():
+                if resolved_ref.is_file() and ref_md.suffix != ".md":
+                    if "__pycache__" not in ref_md.parts:  # pack ships every other file here
+                        _reject_hidden_text(
+                            resolved_ref.read_bytes().decode("utf-8", errors="ignore"), _rel_posix(root, ref_md), errors,
+                            comments=False,
+                        )
+                elif resolved_ref.is_file():
                     _reject_hidden_text(resolved_ref.read_text(encoding="utf-8"), _rel_posix(root, ref_md), errors)
                     _validate_markdown_links_and_at_loads(root, resolved_ref, errors)
 
