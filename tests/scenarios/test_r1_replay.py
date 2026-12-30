@@ -2840,3 +2840,85 @@ def test_callable_module_separates_fresh_positives_and_competing_exports():
             assert {v["name"] for v in group if v["hits"]} == expected
             assert all(v["claimed"] == v["confirmed"] for v in group)
             assert {"python-stringcase", "python-titlecase"} <= {v["name"] for v in group if v["missed"]}
+
+
+LISTRESULT = DATA.parent / "r1_listresult_20261231"
+LIST_TARGET = "fibonacci.py::sequence_calc"
+
+
+def test_saved_list_panel_and_registration():
+    raw = (LISTRESULT / "registration.json").read_bytes()
+    assert digest(raw) == "10d8369909e4a30de93f2fa967f06c4005ad50e988b94884a739e2dde6e8963b"
+    reg = json.loads(raw)
+    data = (LISTRESULT / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(LISTRESULT, plan, reg, "bench/r1-listresult.json")
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "9b8d12ff0f4fd111f172fa8a0f5ca636c39090f0"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "9e6ea148ec71f7b139c4ff68bd4d5929caf039f9"
+    prior = (ROOTCASE / "plan.json").read_bytes()
+    assert digest(prior) == plan["prior_plan"]
+    earlier = json.loads(prior)
+    assert plan["client"] == earlier["client"]
+    assert plan["history"] == {"fibonacci-calculator": earlier["corpus"]["fibonacci-calculator"]}
+    assert plan["targets"] == {"fibonacci-calculator": [LIST_TARGET]}
+    assert set(plan["new"]) == set(plan["corpus"]) and len(plan["new"]) == 6
+    assert set(plan["new"]).isdisjoint(earlier["corpus"] | earlier["history"])
+    for example in plan["corpus"].values():
+        edit, = example["functions"]
+        assert edit["expected"] != edit["observed"]
+        clean, fault = [[edit[k], edit["control"]] for k in ("expected", "observed")]
+        assert example["oracle"] == [clean, fault, fault, clean]
+    all_trees = plan["corpus"] | plan["history"]
+    assert len({s["tree"] for c in all_trees.values() for s in c["snapshots"].values()}) == 21
+    assert not plan["cached_packets"]
+    modes = ("clean", "fault", "control")
+    seeds = (1050023, 1050029)
+    order = list(product(("before", "after"), plan["corpus"], modes, seeds))
+    order.extend(product(("history_before", "history_after"), ["fibonacci-calculator"], modes, (*seeds, 1050031, 1050043)))
+    assert Counter(map(tuple, plan["order"])) == Counter(order)
+    assert {v["response_id"] for v in rows("votes", ROOTCASE)}.isdisjoint(v["response_id"] for v in rows("votes", LISTRESULT))
+    _panel_accounting(LISTRESULT, "2026-12-31T01:25:49+05:00", 96, 12, packets_expected=42, history_total=4)
+
+
+def test_saved_list_replays_the_previous_miss_and_retains_the_leading_zero_on_controls():
+    name = "fibonacci-calculator"
+    prior = [v for v in rows("votes", ROOTCASE) if v["arm"] == "after" and v["name"] == name and v["mode"] == "fault"]
+    assert [v["missed"] for v in prior] == [[LIST_TARGET]] * 2
+    packets = {(p["arm"], p["mode"]): p for p in rows("packets", LISTRESULT) if p["name"] == name}
+    assert not packets["history_before", "fault"]["selected"]
+    current = packets["history_after", "fault"]
+    assert current["selected"] == ["fibonacci.py"]
+    defect, = current["defects"]
+    assert (defect["component"], defect["line"], defect["test_line"]) == (LIST_TARGET, 9, 8)
+    assert "sequence_calc(10) at line 7" in defect["behavior"]
+    assert "returned [1, 1, 2, 3, 5, 8, 13, 21, 34]" in defect["behavior"]
+    votes = [v for v in rows("votes", LISTRESULT) if v["name"] == name]
+    assert sum(v["hits"] for v in votes if v["arm"] == "history_after") == 4
+    assert not any(v["claimed"] for v in votes if v["arm"] == "history_before" or v["mode"] != "fault")
+    assert sum(v["controls_ok"] for v in votes if v["arm"] == "history_after") == 8
+    causes = json.loads((LISTRESULT / "causes.json").read_bytes())
+    supported = [c for c in causes if c["endorsed"] and c["confirmed"]]
+    assert any(c["component"] == LIST_TARGET and c["results"] == [False, True, True] for c in supported)
+
+
+def test_saved_list_transfer_and_ambiguous_cases_on_each_seed():
+    votes = rows("votes", LISTRESULT)
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[key] == b[key] for key in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert a["claimed"] == a["confirmed"] and b["claimed"] == b["confirmed"]
+    for packet in rows("packets", LISTRESULT):
+        if packet["name"] == "trailbox":
+            assert "mirrors.py" not in packet["selected"]
+    for seed in (1050023, 1050029):
+        for arm in ("before", "after"):
+            group = [v for v in votes if v["arm"] == arm and v["seed"] == seed]
+            expected = {"trailbox"}
+            if arm == "after":
+                expected.update(("CodeCoolAdvancesPythonTasks", "turnqueue", "placemarks"))
+            assert {v["name"] for v in group if v["hits"]} == expected
+            assert {"Fizzbuzz", "five-programming-problems"} <= {v["name"] for v in group if v["missed"]}

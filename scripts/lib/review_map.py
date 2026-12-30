@@ -15,7 +15,9 @@ from .contract_probe import (
     callable_export,
     direct_tables,
     generator_checks,
+    saved_list_checks,
     surface,
+    testcase_methods,
     unittest_tables,
 )
 from .git_ops import EXIT_CLI_ERROR, EXIT_INTERNAL, LcbError, is_test_path, run_git
@@ -390,22 +392,8 @@ def _inventory_contracts(module, source, public, test_module):
 
 def _root_unittest_lines(module, lines):
     """Collect direct checks from imported TestCase subclasses in a root test.py."""
-    bases = set()
-    for stmt in module.body:
-        if isinstance(stmt, ast.Import):
-            bases.update(f"{n.asname or n.name}.TestCase" for n in stmt.names if n.name == "unittest")
-        elif isinstance(stmt, ast.ImportFrom) and not stmt.level and stmt.module == "unittest":
-            bases.update(n.asname or n.name for n in stmt.names if n.name == "TestCase")
-    if not bases:
-        return
-    for cls in module.body:
-        if not isinstance(cls, ast.ClassDef) or cls.decorator_list:
-            continue
-        if not any(ast.unparse(base) in bases for base in cls.bases):
-            continue
-        for method in cls.body:
-            if isinstance(method, ast.FunctionDef) and method.name.startswith("test") and not method.decorator_list:
-                yield from (call.lineno for call, _ in direct_assertions(method, lines))
+    for method in testcase_methods(module):
+        yield from (call.lineno for call, _ in direct_assertions(method, lines))
 
 
 def _example_inventory(module, source, area, *, contracts=False):
@@ -433,6 +421,8 @@ def _example_inventory(module, source, area, *, contracts=False):
     elif contracts and area.get("path") == "test.py" and len(source) <= 512_000:
         # This v6 lead does not reclassify the file for guard or test locking.
         area["direct_assertions"] = list(_root_unittest_lines(module, lines))
+    if contracts and len(source) <= 512_000 and (test_module or area.get("path") == "test.py"):
+        area["direct_assertions"].extend(line for line, *_ in saved_list_checks(module))
     for node in ast.walk(module):
         if test_module and isinstance(node, ast.Assert):
             area["assertion_lines"].append(node.lineno)
