@@ -9,8 +9,9 @@ changes in isolated copies. They do not describe defects in upstream projects.
 
 On a fresh single-commit copy the baseline selected no file. A separate
 unscored path experiment kept the assertion and implementation fixed.
-Moving the same file to any of `test_examples.py`, `test_main.py` or
-`tests/test.py` restored the correct candidate only on the edited snapshot.
+Renaming the file to `test_examples.py` or `test_main.py`, or moving it
+unchanged into the tests directory, restored the correct candidate only
+on the edited snapshot.
 There were three snapshots per path including the original `test.py`.
 
 The [inventory](../../scripts/lib/review_map.py) now looks for direct
@@ -22,7 +23,8 @@ stay unchanged. Static evidence alone earns no credit.
 
 [Line 20 of the test](https://github.com/AntoninaG/A1notation/blob/d1c1ea8069f20e8e26640f9441ed397d040705b3/test.py#L20)
 expects AB from `convert(28)`. Reversing the concatenation at line 17
-returns BA twice under observation. The replay identifies `main.py::convert`
+returns BA twice under observation. The replay identifies
+[the convert function](https://github.com/AntoninaG/A1notation/blob/d1c1ea8069f20e8e26640f9441ed397d040705b3/main.py#L12)
 at its definition on line 12. A separate scorer checks 109 (DE becomes ED)
 and unaffected input 9. Reverting the single edit removes the failure.
 No second implementation or prior revision is needed to find it.
