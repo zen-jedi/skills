@@ -328,6 +328,7 @@ def _test_rows(path, target, boundary=False, witness=False):
     tables = {}
     test_tree = ast.parse(target.read_text()) if witness and boundary else None
     checks, aliases, identities, dense = direct_checks(test_tree) if test_tree else ({}, {}, {}, False)
+    exported = contracts["callable_export"](tree, path.stem) if test_tree else None
     results = contracts["ResultTrace"](path, target, definitions, test_tree) if test_tree else None
     field_lines = set(results.checks) | set(results.iterations) | set(results.tables) if results else set()
 
@@ -379,6 +380,7 @@ def _test_rows(path, target, boundary=False, witness=False):
                 results.reset()
             self.call_lines = set()
             self.direct = {}
+            self.export_calls = set()
             self.witnesses = {}
             self.transfers = {}
             self.membership = {}
@@ -394,6 +396,15 @@ def _test_rows(path, target, boundary=False, witness=False):
                     results.capture(frame, event, arg)
                 if fields and fields.calls and fields.destinations and frame.f_code.co_filename == fields.path:
                     fields.capture(frame, event, arg)
+                if (exported and event == "call" and frame.f_code.co_name == exported
+                        and frame.f_code.co_filename == str(path)):
+                    caller = frame.f_back
+                    binding = sys.modules.get(exported)
+                    if (caller and caller.f_code.co_filename == str(target)
+                            and type(binding) is type(trace) and binding.__code__ is frame.f_code
+                            and binding.__globals__ is frame.f_globals and frame.f_globals.get(exported) is binding
+                            and caller.f_globals.get(exported) is binding and exported not in caller.f_locals):
+                        self.export_calls.add(caller.f_lineno)
                 if (checks and event == "call" and frame.f_code.co_filename == str(path)
                         and frame.f_code.co_name != name):
                     caller = frame.f_back
@@ -473,6 +484,9 @@ def _test_rows(path, target, boundary=False, witness=False):
                 sys.setprofile(None)
 
         def attach_witness(self, row, line):
+            # Export identity is evidence of ownership, never of omitted arguments.
+            if line in self.export_calls and self.direct.get(line) == row["name"] == exported:
+                row["callable_export"] = True
             transfer = self.transfers.get(line)
             if witness and transfer and row["status"] == "defect" and self.returns.get(line):
                 actual = ast.literal_eval(self.returns[line])

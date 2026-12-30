@@ -2758,3 +2758,85 @@ def test_root_text_keeps_independent_evidence_and_display_uncertainty():
         assert {v["name"] for v in current if v["hits"]} == {"decamelize", "tocamelcase", "signaltext", "daycount"}
         assert [v["name"] for v in current if v["missed"]] == ["truncate"]
         assert not any(set(v["claimed"]) - set(v["confirmed"]) for v in current)
+
+
+CALLMODULE = DATA.parent / "r1_callmodule_20261230"
+CALLABLE_TARGET = "truncate.py::truncate"
+
+
+def test_callable_module_panel_and_registration():
+    raw = (CALLMODULE / "registration.json").read_bytes()
+    assert digest(raw) == "c5af64987c742c84bcbef4e1eb9e0acb0cea7e1ab650336eb1d27ec705e8bc24"
+    reg = json.loads(raw)
+    data = (CALLMODULE / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(CALLMODULE, plan, reg, "bench/r1-callmodule.json")
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "c027224a3fc76f53245f2cc792e2af4ab80ffa3a"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "58e9bf529e03aa48da9bad0de0427475bb87b09c"
+    prior = (ROOTTEXT / "plan.json").read_bytes()
+    assert digest(prior) == plan["prior_plan"]
+    earlier = json.loads(prior)
+    assert plan["client"] == earlier["client"]
+    assert plan["history"] == {"truncate": earlier["corpus"]["truncate"]}
+    assert plan["targets"] == {"truncate": [CALLABLE_TARGET]}
+    assert set(plan["new"]) == set(plan["corpus"]) and len(plan["new"]) == 6
+    assert set(plan["new"]).isdisjoint(earlier["corpus"] | earlier["history"])
+    for example in plan["corpus"].values():
+        edit, = example["functions"]
+        assert edit["expected"] != edit["observed"]
+        clean, fault = [[edit[k], edit["control"]] for k in ("expected", "observed")]
+        assert example["oracle"] == [clean, fault, fault, clean]
+    all_trees = plan["corpus"] | plan["history"]
+    assert len({s["tree"] for c in all_trees.values() for s in c["snapshots"].values()}) == 21
+    assert not plan["cached_packets"]
+    modes = ("clean", "fault", "control")
+    seeds = (1040023, 1040029)
+    order = list(product(("before", "after"), plan["corpus"], modes, seeds))
+    order.extend(product(("history_before", "history_after"), ["truncate"], modes, (*seeds, 1040031, 1040043)))
+    assert Counter(map(tuple, plan["order"])) == Counter(order)
+    assert {v["response_id"] for v in rows("votes", ROOTTEXT)}.isdisjoint(v["response_id"] for v in rows("votes", CALLMODULE))
+    _panel_accounting(CALLMODULE, "2026-12-30T21:40:23+05:00", 96, 12, packets_expected=42, history_total=4)
+
+
+def test_callable_module_replays_the_earlier_miss_without_a_reference():
+    prior = rows("votes", ROOTTEXT)
+    assert [v["missed"] for v in prior if v["arm"] == "after" and v["missed"]] == [[CALLABLE_TARGET]] * 2
+    packets = {(p["arm"], p["mode"]): p for p in rows("packets", CALLMODULE) if p["name"] == "truncate"}
+    assert not packets["history_before", "fault"]["selected"]
+    current = packets["history_after", "fault"]
+    assert current["selected"] == ["truncate.py"]
+    assert current["diagnostics"]["module_origin_mismatch"] == 1
+    assert {r["component"] for r in current["defects"]} == {CALLABLE_TARGET}
+    assert all(r["test_line"] in {7, 11} and r["line"] == 3 for r in current["defects"])
+    assert any("returned 'heqing...'" in r["behavior"] for r in current["defects"])
+    votes = [v for v in rows("votes", CALLMODULE) if v["name"] == "truncate"]
+    assert sum(v["hits"] for v in votes if v["arm"] == "history_after") == 4
+    assert not any(v["claimed"] for v in votes if v["arm"] == "history_before" or v["mode"] != "fault")
+    assert sum(v["controls_ok"] for v in votes if v["arm"] == "history_after") == 8
+    causes = json.loads((CALLMODULE / "causes.json").read_bytes())
+    supported = [c for c in causes if c["endorsed"] and c["confirmed"]]
+    assert any(c["component"] == CALLABLE_TARGET and c["results"] == [False, True, True] for c in supported)
+
+
+def test_callable_module_separates_fresh_positives_and_competing_exports():
+    votes = rows("votes", CALLMODULE)
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[key] == b[key] for key in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert set(b["claimed"]) - set(b["confirmed"]) <= set(a["claimed"]) - set(a["confirmed"])
+    for packet in rows("packets", CALLMODULE):
+        if packet["name"] == "sidelamp":
+            assert "sidelamp.py" not in packet["selected"]
+    for seed in (1040023, 1040029):
+        for arm in ("before", "after"):
+            group = [v for v in votes if v["arm"] == arm and v["seed"] == seed]
+            expected = {"base62", "sidelamp"}
+            if arm == "after":
+                expected.update(("edgepad", "rotalabel"))
+            assert {v["name"] for v in group if v["hits"]} == expected
+            assert all(v["claimed"] == v["confirmed"] for v in group)
+            assert {"python-stringcase", "python-titlecase"} <= {v["name"] for v in group if v["missed"]}
