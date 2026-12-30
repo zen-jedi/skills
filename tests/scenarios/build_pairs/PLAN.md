@@ -69,6 +69,26 @@ Only failures of the instrument (server or transport error, judge timeout) are r
 - Limits known in advance: library code may be in the model's training data for both arms; docstrings do not settle
   every detail the hidden tests check; one model and one host.
 
+## Round 1 and the short skill
+
+Written before round 2. Round 1: `plain` passed 26 of 88 runs, `lcb` 28 of 88, difference +2.3 points, 95% interval -5.0
+to +9.2, p = 0.76. The same with `--strict`. LCB used 53% more tokens. So the skill is shortened by the rule. A step
+counts as exposing a fault when its failure was followed by a change of the module; unclear cases were read by hand.
+
+| Step of the skill | Runs of 88 | Exposed a fault then fixed | Kept |
+|---|---|---|---|
+| failing test file before the code | 22 | yes, up to 14 runs | yes |
+| `verify -- <tests>` after the code | 28 | yes, 2 runs, both through the project's test command | yes |
+| `triage` | 49 | 0 | no |
+| `guard` | 27 | 0; 18 runs were refused for its own bookkeeping | no |
+| wave report | 22 | 0 | no |
+| `scope release` | 9 | 0 | no |
+| spec check, `project`, `run`, waves, types, constraints | at most 2 | 0 | no |
+
+In 25 runs `triage` or `guard` demanded a human, who does not exist in this setting; 9 runs then rewrote `scope.json`, 7
+tried to approve themselves (all refused), 18 deleted `.lcb`. The short text is [`lean.md`](lean.md). It replaces the
+body of the skill in the copy of LCB used by arm `lean` in round 2; everything else in that copy is unchanged.
+
 ## Repairs
 
 - 2026-12-30, before any result was read: the wait for a free server counted towards the wall limit of a run, and Pi
