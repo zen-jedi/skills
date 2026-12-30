@@ -81,6 +81,21 @@ Each of three storage variants of `records-cli-v1` started from an empty reposit
 
 The [first failed checks](../../tests/scenarios/results/wave4_20261226/outcomes.jsonl) include seven syntax failures, eleven other external failures and one malformed delivery. The trial counts include early stops. Plain Pi could reach the second delivery without an intermediate gate. Managed workflows also supplied scope and could refuse a first delivery before the second. Comparing entire workflows cannot isolate the effect of any single intervention. Among managed runs the number accepted by the workflow and passing the external judge was seven per arm.
 
+### What stopped the managed builds
+
+On 30 December 2026 the eight failures of the manual LCB arm were read again. The registered protocol allowed two author calls and no repair. A managed run ended at its first failed check, while plain Pi went on to its second delivery and could replace a bad first one.
+
+| Stopped at | Syntax error | Wrong behavior |
+| --- | ---: | ---: |
+| First delivery | 3 | 2 |
+| Second delivery | 1 | 2 |
+
+Among runs that reached the second delivery, manual LCB passed 7/10, LCB with advisory review 7/11 and plain Pi 12/15.
+
+An earlier unpublished pilot of the same protocol kept every repository. The first-delivery check was applied to copies of its 15 plain Pi builds, without a model. Plain Pi had passed 13/15. The check rejects the first delivery of four of those 13, which leaves 9/15. Manual LCB passed 9/15 in that pilot. The gap there equals the effect of a check without a repair turn. `lcb project build` does return the failed observation to the author and accepts 1 to 20 attempts per task, so neither trial measured that route.
+
+All six pilot runs with a syntax error, and both wave four errors whose text survives, show the same slip: a docstring closed with four quotes. Syntax errors appear in 1/30 plain and 8/30 manual LCB runs over both trials (two-sided Fisher test, p = 0.026, chosen after seeing the data). The managed prompt ends with a line of scope JSON that the plain prompt lacks. Whether that line causes the slip is untested.
+
 ## X6. R4 cost of a successful result
 
 R4 reuses the same [45 builds](../../tests/scenarios/results/wave4_20261226/build.jsonl) once. Each task had a 300-second workflow budget. Each author could produce 3,200 tokens per stage. Only the review arm could use the remaining 512 tokens for advice. First attempt means the first registered seed for each format. The full-repeat column counts formats with five successes.
