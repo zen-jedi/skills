@@ -75,7 +75,74 @@ def _check_examples(fn, examples):
                 f"control {control!r} => {value!r} passed]", repr(expected), repr(actual))
 
 
-def _a1_columns(fn, node):
+def _a1_order(read, suffix=""):
+    """Establish the rollover, then require two consistent transpositions."""
+    controls = [read(i) for i in (0, 1, 2, 25, 26)]
+    if controls != [label + suffix for label in ("A", "B", "C", "Z", "AA")]:
+        raise _FieldDisagreement
+    expected = [controls[0][0] + ref for ref in controls[1:3]]
+    actual = [read(i) for i in (27, 28)]
+    if actual == expected:
+        return
+    if actual != [ref[0] + controls[0] for ref in controls[1:3]]:
+        raise _FieldDisagreement
+    return expected, actual
+
+
+def _a1_letters(fn):
+    """Only the documented standard alphabet is a valid probe input."""
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+    def read(offset):
+        value = fn(offset + 1, alphabet)
+        if type(value) is not str or not re.fullmatch(r"[A-Z]{1,3}", value):
+            raise TypeError
+        return value
+
+    result = _a1_order(read)
+    if result:
+        expected, actual = result
+        return (f"{fn.__name__}(28, A-Z), {fn.__name__}(29, A-Z) [documented one-based A1 column letters, "
+                "ASCII uppercase alphabet. A, B, C and Z to AA controls passed. The next two columns keep "
+                "the A prefix]", repr(expected), repr(actual))
+
+
+def _column_return(fn, args, col, label, functions):
+    """Observe one direct, locally defined column producer on this actual call."""
+    if sys.getprofile() is not None:
+        raise _FieldDisagreement
+    pending = set()
+    matches = []
+
+    def trace(frame, event, value):
+        caller = frame.f_back
+        if caller is None or caller.f_code is not fn.__code__:
+            return
+        code = frame.f_code
+        definition = functions.get(code.co_qualname)
+        if (definition is None or code.co_filename != fn.__code__.co_filename
+                or code.co_firstlineno != definition.lineno or not code.co_argcount):
+            return
+        if event == "call":
+            arg = frame.f_locals.get(code.co_varnames[0])
+            if type(arg) is int and arg == col:
+                pending.add(id(frame))
+        elif event == "return" and id(frame) in pending:
+            pending.remove(id(frame))
+            if type(value) is str and len(matches) < 2:
+                matches.append((code.co_name, value == label))
+
+    try:
+        sys.setprofile(trace)
+        output = fn(*args)
+    finally:
+        sys.setprofile(None)
+    if len(matches) != 1 or not matches[0][1]:
+        raise _FieldDisagreement
+    return output, matches[0][0]
+
+
+def _a1_columns(fn, node, boundary, functions):
     """Check A1 column order across the first rollover without a reference implementation."""
     row_first = node.args.args[0].arg == "row"
 
@@ -90,21 +157,40 @@ def _a1_columns(fn, node):
 
     # (1, 1) is valid with either indexing convention. Never try a negative index.
     base = {"A1": 1, "B2": 0}.get(cell(1, 1))
-    if base is None:
+    if base is None or (boundary == "excel_address" and base != 1):
         raise _FieldDisagreement
-    controls = [cell(base, base + offset) for offset in (0, 1, 2, 25, 26)]
-    if controls != ["A1", "B1", "C1", "Z1", "AA1"]:
-        raise _FieldDisagreement
-    # The next two columns keep the prefix and repeat the single-letter sequence.
-    first = controls[0][0]
-    expected = [first + ref for ref in controls[1:3]]
-    actual = [cell(base, base + offset) for offset in (27, 28)]
-    if actual == expected:
+    result = _a1_order(lambda offset: cell(base, base + offset), "1")
+    if not result:
         return
-    if actual != [ref[0] + controls[0] for ref in controls[1:3]]:
-        raise _FieldDisagreement
-    calls = ", ".join(f"{fn.__name__}{coordinates(base, col)}" for col in (base + 27, base + 28))
-    return (f"{calls} [documented A1 notation, base {base}. A1, B1, C1 and Z1 to AA1 controls passed. "
+    expected, actual = result
+    columns = (base + 27, base + 28)
+    evidence = "documented A1 notation"
+    if boundary != "a1_columns":
+        # A broken helper can make a correct wrapper fail every address check.
+        # Require the correct letters to reach the wrapper before attributing it.
+        helpers = set()
+        for col, want, got in zip(columns, expected, actual, strict=True):
+            output, helper = _column_return(fn, coordinates(base, col), col, want[:-1], functions)
+            if type(output) is not str or output != got:
+                raise _FieldDisagreement
+            helpers.add(helper)
+        if len(helpers) != 1:
+            raise _FieldDisagreement
+        evidence = "documented Excel address"
+        if boundary == "a1_pair":
+            inverse = "a1_to_" + node.name.removesuffix("_to_a1")
+            if inverse not in functions or len(_parameters(functions[inverse])) != 1:
+                raise _FieldDisagreement
+            for col, label in zip((base, base + 26, *columns), ("A1", "AA1", *expected), strict=True):
+                decoded = fn.__globals__[inverse](label)
+                if (type(decoded) is not dict or len(decoded) != 2
+                        or any(type(k) is not str or type(v) is not int for k, v in decoded.items())
+                        or decoded != dict(zip(_parameters(node), coordinates(base, col), strict=True))):
+                    raise _FieldDisagreement
+            evidence = f"A1 conversion. {inverse} decoded AB1 and AC1 to the input coordinates"
+        evidence += f". Direct helper {helpers.pop()} returned AB and AC before assembly"
+    calls = ", ".join(f"{fn.__name__}{coordinates(base, col)}" for col in columns)
+    return (f"{calls} [{evidence}, base {base}. A1, B1, C1 and Z1 to AA1 controls passed. "
             "The next two columns must keep the A prefix]", repr(expected), repr(actual))
 
 
@@ -196,6 +282,20 @@ def surface(node, source):
                 doc.split(". ", 1)[0])
             and not re.search(r"\b(?:not|never|except|unless|if|when|only|without|sometimes|may|range|reversed?|custom)\b", doc)):
         return "a1_columns"
+    if (len(params) == 2 and not node.args.defaults and len(doc) <= 600
+            and not re.search(r"\b(?:not|never|only|except|unless|if|when|may|custom|reversed?|range|zero)\b", doc)):
+        if (params[1] == "alphabet" and re.search(r"\bcolumn (?:position|number|index)\b.*\bto\b.*\ba1 notation\b", doc)
+                and re.search(r"\b(?:1|one)[ -](?:indexed|based)\b", doc)
+                and re.search(r"\b(?:ascii (?:26 )?(?:lowercase or )?uppercase|uppercase ascii) letters\b", doc)):
+            return "a1_letters"
+        if set(params) in ({"row", "col"}, {"row", "column"}):
+            column = "col" if "col" in params else "column"
+            if not doc and node.name == "_".join(params) + "_to_a1":
+                return "a1_pair"
+            if (re.match(r"converts? (?:index )?row/col(?:umn)? to (?:an )?excel (?:cell )?address\b", doc)
+                    and re.search(r":param row: [^:]*\bstart(?:ing)? at 1\b", doc)
+                    and re.search(rf""":param {column}: [^:]*\bstart(?:ing)? at 1\b[^:]*column ["']a["']""", doc)):
+                return "excel_address"
     if (len(params) == 1 and not node.args.defaults and len(doc) <= 600
             and re.search(r"(?:^|\. )(?:any|all) non-directories (?:will be|are) yielded as-is\.$", doc)
             and not re.search(r"\b(?:unless|only|except|excluding|sometimes)\b", doc)
@@ -1513,7 +1613,8 @@ def probe(module, path, root, test, gaps):
     for name, node in functions.items():
         fn = vars(module)[name]
         boundary = surface(node, text)
-        if boundary in {"inline_examples", "path_identity", "absolute_path", "escape_mode", "a1_columns"}:
+        if boundary in {"inline_examples", "path_identity", "absolute_path", "escape_mode", "a1_columns",
+                        "a1_pair", "excel_address", "a1_letters"}:
             if not remaining:
                 gaps.append({"reason": "contract_measurement_budget"})
                 return
@@ -1523,14 +1624,16 @@ def probe(module, path, root, test, gaps):
                     check = _check_examples(fn, _inline_examples(ast.get_docstring(node)))
                 elif boundary == "path_identity":
                     check = _path_identity(fn)
-                elif boundary == "a1_columns":
-                    check = _a1_columns(fn, node)
+                elif boundary == "a1_letters":
+                    check = _a1_letters(fn)
+                elif boundary in {"a1_columns", "excel_address", "a1_pair"}:
+                    check = _a1_columns(fn, node, boundary, functions)
                 elif boundary == "absolute_path":
                     check = _absolute_path(fn)
                 else:
                     check = _escape_mode(fn, node, root)
                 if check:
-                    yield row(name, *check, relation_kind="contract", measurement=boundary)
+                    yield row(name, *check, inferred=boundary == "a1_pair", relation_kind="contract", measurement=boundary)
             except _FieldDisagreement:
                 gaps.append({"reason": "contract_control_failed", "name": name})
             except (Exception, SystemExit):

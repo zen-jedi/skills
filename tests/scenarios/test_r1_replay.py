@@ -2516,3 +2516,119 @@ def test_a1_columns_historical_hits_are_stable_and_interventions_are_specific():
                 assert a["missed"] == b["confirmed"] == [target]
             else:
                 assert a["confirmed"] == b["confirmed"]
+
+
+SHEETOPS = DATA.parent / "r1_sheetops_20261230"
+SHEET_TARGETS = {
+    "int-to-a1": "int_to_a1.py::int_to_a1",
+    "pylightxl": "pylightxl/pylightxl.py::utility_index2address",
+    "python-a1-notation-converter": "src/a1_notation_converter/a1_converter.py::column_row_to_a1",
+}
+
+
+def test_sheet_contracts_registration_covers_previous_misses():
+    raw = (SHEETOPS / "registration.json").read_bytes()
+    assert digest(raw) == "2117c10f03cda5bc39ca393cfe09e082e31e5f4baca6477b9928e4a00c3c9b41"
+    reg = json.loads(raw)
+    data = (SHEETOPS / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(SHEETOPS, plan, reg, "bench/r1-sheetops.json")
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "a272dfc05b3e68f50c4969ba0a5382aa96c3304b"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "3dc7f0b571ed623c60173810c3258cab9b94c917"
+    prior = (CELLREFS / "plan.json").read_bytes()
+    assert digest(prior) == plan["prior_plan"]
+    previous = json.loads(prior)
+    known = previous["corpus"] | previous["history"]
+    assert plan["history"] == {n: known[n] for n in plan["history"]}
+    assert sum(len(c["functions"]) for c in plan["history"].values()) == 17
+    assert {k: v for k, v in plan["targets"].items() if v} == {n: [c] for n, c in SHEET_TARGETS.items()}
+    for seed in previous["seeds"]:
+        missed = {c for v in rows("votes", CELLREFS) if v["arm"] == "after" and v["seed"] == seed for c in v["missed"]}
+        assert missed == set(SHEET_TARGETS.values())
+    assert set(plan["new"]) == set(plan["corpus"]) and len(plan["new"]) == 6
+    assert set(plan["new"]).isdisjoint(known) and not plan["cached_packets"]
+    for case in plan["corpus"].values():
+        edit, = case["functions"]
+        assert edit["expected"] != edit["observed"]
+        clean, fault = [[edit[k], edit["control"]] for k in ("expected", "observed")]
+        assert case["oracle"] == [clean, fault, fault, clean]
+        assert len({s["tree"] for s in case["snapshots"].values()}) == 3
+    modes = ("clean", "fault", "control")
+    expected = list(product(("before", "after"), plan["corpus"], modes, (1010023, 1010029)))
+    arms = ("history_before", "history_after")
+    expected.extend(product(arms, plan["history"], modes, (1010023, 1010029)))
+    expected.extend(product(arms, SHEET_TARGETS, modes, (1010031, 1010043)))
+    assert Counter(map(tuple, plan["order"])) == Counter(expected)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[1:] == b[1:] and a[0] != b[0]
+    _panel_accounting(SHEETOPS, "2026-12-30T10:08:08+05:00", 300, 12, packets_expected=132, history_total=40)
+
+
+def test_sheet_contracts_observe_the_actual_assembly_and_keep_inference_separate():
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", SHEETOPS)}
+    for name, target in SHEET_TARGETS.items():
+        path = target.split("::")[0]
+        for mode in ("clean", "fault", "control"):
+            a = packets["history_before", name, mode]
+            b = packets["history_after", name, mode]
+            assert (path in a["selected"]) == (name != "int-to-a1")
+            assert path in b["selected"] and not a["options"]
+            assert b["options"] == ([target] if mode == "fault" else [])
+            if mode != "fault":
+                assert not b["relations"]
+                continue
+            if name == "python-a1-notation-converter":
+                assert b["relations"] == [target] and not b["defects"]
+                assert b["ballot"]["R1"][0] == target
+            else:
+                defect, = b["defects"]
+                assert not b["relations"] and defect["component"] == target
+                evidence = "ASCII uppercase alphabet" if name == "int-to-a1" else "utility_num2columnletters returned AB and AC"
+                assert evidence in defect["behavior"]
+
+
+def test_sheet_contracts_separate_public_misses_and_propagated_failures():
+    plan = json.loads((SHEETOPS / "plan.json").read_bytes())
+    public = {n for n, c in plan["corpus"].items() if not c["project"].startswith("controlled/")}
+    assert public == {"A1notation", "a1col", "pyxlsb"}
+    votes = rows("votes", SHEETOPS)
+    for seed in plan["seeds"]:
+        for arm in ("before", "after"):
+            group = [v for v in votes if v["seed"] == seed and v["arm"] == arm]
+            assert len(group) == 18
+            assert {v["name"] for v in group if v["hits"] and v["name"] in public} == {"a1col"}
+            assert {v["name"] for v in group if v["missed"] and v["name"] in public} == {"A1notation", "pyxlsb"}
+            assert {v["name"] for v in group if v["hits"] and v["name"] not in public} == (
+                {"runletters", "bookaxes", "tilecoord"} if arm == "after" else set()
+            )
+            for v in group:
+                unmatched = set(v["claimed"]) - set(v["confirmed"])
+                if v["name"] == "a1col" and v["mode"] == "fault":
+                    assert unmatched == {"src/a1col/_columns.py::index0_to_column", "src/a1col/_r1c1.py::r1c1_to_a1"}
+                else:
+                    assert not unmatched
+    for p in rows("packets", SHEETOPS):
+        if p["name"] in {"A1notation", "pyxlsb"}:
+            edit, = plan["corpus"][p["name"]]["functions"]
+            assert edit["component"].split("::")[0] not in p["selected"]
+
+
+def test_sheet_contracts_check_every_historical_pair_and_replay_the_single_edit():
+    votes = rows("votes", SHEETOPS)
+    causes = json.loads((SHEETOPS / "causes.json").read_bytes())
+    endorsed = [c for c in causes if c["endorsed"]]
+    assert all(c["confirmed"] and c["results"] == [False, True, True] for c in endorsed)
+    assert {c["component"] for c in endorsed} == set(SHEET_TARGETS.values()) | {
+        component for v in votes if v["arm"] == "after" for component in v["confirmed"]
+    }
+    for left, right in zip(votes[::2], votes[1::2], strict=True):
+        a, b = (left, right) if left["arm"].endswith("before") else (right, left)
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        if a["arm"] == "history_before":
+            assert not b["missed"]
+            assert a["claimed"] == a["confirmed"] and b["claimed"] == b["confirmed"]
+            if a["mode"] == "fault" and a["name"] in SHEET_TARGETS:
+                assert a["missed"] == b["confirmed"] == [SHEET_TARGETS[a["name"]]]
+            else:
+                assert a["confirmed"] == b["confirmed"]
