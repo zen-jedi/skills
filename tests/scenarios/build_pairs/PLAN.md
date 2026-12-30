@@ -83,3 +83,8 @@ Only failures of the instrument (server or transport error, judge timeout) are r
 - 2026-12-30, after 15 runs, none read: saving a patch with binary files crashed after judging, so both arms of one task
   are run again. Six agents instead of three work side by side; the model still gets one request at a time. The wall
   limit, not stated above, is 3600 seconds of the agent's own time; the longest run so far took 488.
+- 2026-12-30, after round 1 ended, before its totals were computed: three attempts of `plain` were repeated because the
+  judge timed out, as registered. `rejudge.py` shows that all three hang again, so the agent's code hangs and the
+  repeats gave `plain` extra tries. The registered count stays the primary one; `analyze.py --strict` counts the first
+  attempt as failed and is reported beside it. `analyze.py` also counted the set-aside attempts themselves; it now
+  skips them. The outcomes of four single runs were seen in a log during the round; nothing was changed because of them.

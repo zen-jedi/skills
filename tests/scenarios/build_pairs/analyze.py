@@ -101,8 +101,21 @@ def wilson(k, n, z=1.959964):
     return mid - half, mid + half
 
 
+def load(roots, strict=False):
+    """Final rows. `strict` takes the first attempt where the judge timed out, so a hang of the agent's code counts."""
+    out = []
+    for root in map(Path, roots):
+        for p in sorted(root.glob("*/row.json")):
+            if not p.parent.name.startswith("infra-"):
+                first = sorted(root.glob(f"infra-{p.parent.name}-0-*/row.json")) if strict else []
+                out.append(json.loads((first or [p])[0].read_text()))
+    return out
+
+
 if __name__ == "__main__":
-    found = [json.loads(p.read_text()) for root in sys.argv[3:] for p in sorted(Path(root).glob("*/row.json"))]
+    strict = "--strict" in sys.argv
+    sys.argv = [a for a in sys.argv if a != "--strict"]
+    found = load(sys.argv[3:], strict)
     if sys.argv[1] == "driver":
         print(json.dumps(driver(found), indent=1))
         sys.exit()
