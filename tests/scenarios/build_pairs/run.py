@@ -291,6 +291,7 @@ def agent(task, arm, seed, out, lcb):
     stats = dict(requests=0, prompt=0, completion=0, model_seconds=0.0, exhausted=False)
     work = out / "work"
     base = prepare(task, work)
+    shutil.copytree(work / ".git", out / "git")
     sockdir = Path(tempfile.mkdtemp(prefix="s", dir=W / "tmp"))
     server = relay(sockdir / "s", seed, stats)
     home = out / "pi"
@@ -373,6 +374,10 @@ def agent(task, arm, seed, out, lcb):
     shutil.rmtree(sockdir)
     row = {"task": task["id"], "arm": arm, "seed": seed, "exit": code, "wall": round(time.monotonic() - t0, 1), **stats}
     row["model_seconds"] = round(row["model_seconds"], 1)
+    if not (work / ".git" / "HEAD").exists():  # the agent may delete it, which says nothing about its code
+        shutil.rmtree(work / ".git", ignore_errors=True)
+        shutil.copytree(out / "git", work / ".git")
+    shutil.rmtree(out / "git")
     row.update(judge(task, work, base))
     row.update(uses(out / "events.jsonl"))
     (out / "patch.diff").write_text(git(work, "diff", "--cached", base, "--", "*.py", ":!.lcb"), errors="replace")

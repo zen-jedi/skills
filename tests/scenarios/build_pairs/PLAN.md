@@ -108,3 +108,6 @@ body of the skill in the copy of LCB used by arm `lean` in round 2; everything e
   repeats gave `plain` extra tries. The registered count stays the primary one; `analyze.py --strict` counts the first
   attempt as failed and is reported beside it. `analyze.py` also counted the set-aside attempts themselves; it now
   skips them. The outcomes of four single runs were seen in a log during the round; nothing was changed because of them.
+- 2026-12-30, during round 2, outcomes unread: the agent of `h11-5aaabb.lean.0` deleted `.git` with its first command,
+  and the judge could not list its changes. The run is not repeated, because that would be an extra try;
+  `rejudge.py` scores the files it left. From now on the judge restores `.git` from a copy.
