@@ -1,0 +1,2618 @@
+[
+ {
+  "id": "box-210565",
+  "repo": "https://github.com/cdgriffith/Box",
+  "sha": "ee7d668d0c0f3eae58b6d110e85c7d994ce0dd48",
+  "module": "box/from_file.py",
+  "functions": [
+   "box_from_string",
+   "box_from_file"
+  ],
+  "removed_lines": 42,
+  "hidden": [
+   "test/test_coverage_paths.py",
+   "test/test_from_file.py"
+  ],
+  "run": [
+   "test/test_coverage_paths.py",
+   "test/test_edge_cases.py",
+   "test/test_from_file.py",
+   "test/test_json_lines_strings.py"
+  ],
+  "stub_sha256": "86ef0c175294b050497631cbbb94ac257f108f30ee57e534ef7a8aa26d496284",
+  "round": 1,
+  "target_tests": 7,
+  "other_tests": 137,
+  "test_ids_sha256": "72e40b8ab17bf19f7c93a9d45ba085523469dc063f0e6d984953f5e33c8cbd9f"
+ },
+ {
+  "id": "python-statemachine-7eb6ec",
+  "repo": "https://github.com/fgmacedo/python-statemachine",
+  "sha": "2935366bf7c05055e5bea9e3432f906da415462f",
+  "module": "statemachine/contrib/diagram/renderers/mermaid.py",
+  "functions": [
+   "MermaidRenderer._resolve_endpoint",
+   "MermaidRenderer._render_scope_transitions"
+  ],
+  "removed_lines": 36,
+  "hidden": [
+   "tests/test_mermaid_renderer.py",
+   "tests/test_optional_pydot.py",
+   "tests/test_statechart_initial_transition.py"
+  ],
+  "run": [
+   "tests/test_contrib_diagram.py",
+   "tests/test_mermaid_renderer.py",
+   "tests/test_optional_pydot.py",
+   "tests/test_statechart_initial_transition.py",
+   "tests/test_translation_names.py",
+   "tests/test_uml_statemachine.py"
+  ],
+  "stub_sha256": "6bf11751dd2bdcfea49eb7dfc7e86ba9293879b450538d522689ac32babcdbc6",
+  "round": 1,
+  "target_tests": 45,
+  "other_tests": 31,
+  "test_ids_sha256": "e9dac114f65ce7af433a5bc9f8a7cd042dd9ce59f8e6e74371d1cd4f682bff0e"
+ },
+ {
+  "id": "networkx-b895bb",
+  "repo": "https://github.com/networkx/networkx",
+  "sha": "ff26f6b8ed8ef327652ab195791981514c49adcc",
+  "module": "networkx/algorithms/dag.py",
+  "functions": [
+   "antichains",
+   "dag_longest_path",
+   "dag_longest_path_length",
+   "root_to_leaf_paths",
+   "dag_to_branching",
+   "v_structures",
+   "colliders",
+   "has_cycle",
+   "antichain_width",
+   "topological_generations"
+  ],
+  "removed_lines": 115,
+  "hidden": [
+   "networkx/algorithms/tests/test_dag.py"
+  ],
+  "run": [
+   "networkx/algorithms/community/tests/test_infomap.py",
+   "networkx/algorithms/community/tests/test_quality.py",
+   "networkx/algorithms/tests/test_dag.py"
+  ],
+  "stub_sha256": "3e1dee98e8bae90952a348f9de1c29a20b4c992a717ae1066acf0e0521ac099c",
+  "round": 1,
+  "target_tests": 38,
+  "other_tests": 138,
+  "test_ids_sha256": "310355f491465b9751cf08041afb4aef6cb3cb0eea6fdfed74c5e6b0b65a089a"
+ },
+ {
+  "id": "python-sortedcontainers-913d1b",
+  "repo": "https://github.com/grantjenks/python-sortedcontainers",
+  "sha": "3ac358631f58c1347f1d6d2d92784117db0f38ed",
+  "module": "src/sortedcontainers/sortedset.py",
+  "functions": [
+   "SortedSet.intersection_update",
+   "SortedSet.symmetric_difference_update",
+   "SortedSet.update",
+   "SortedSet.__repr__",
+   "SortedSet.__init__",
+   "SortedSet._fromset"
+  ],
+  "removed_lines": 61,
+  "hidden": [
+   "tests/test_coverage_sorteddict.py",
+   "tests/test_coverage_sortedset.py",
+   "tests/test_stress_sortedset.py"
+  ],
+  "run": [
+   "tests/test_coverage_sorteddict.py",
+   "tests/test_coverage_sortedkeylist_modulo.py",
+   "tests/test_coverage_sortedkeylist_negate.py",
+   "tests/test_coverage_sortedlist.py",
+   "tests/test_coverage_sortedset.py",
+   "tests/test_stress_sortedkeylist.py",
+   "tests/test_stress_sortedlist.py",
+   "tests/test_stress_sortedset.py"
+  ],
+  "stub_sha256": "0cd75b4d45bcc390270b0f447315aa8a4cbc1d2d526c7a78b9d47c0fb82e4b18",
+  "round": 1,
+  "target_tests": 54,
+  "other_tests": 240,
+  "test_ids_sha256": "fa486382e874113e62f6faedbd366af7f8afd2a84c17d2b3582cd571d0ec4c3d"
+ },
+ {
+  "id": "networkx-848c55",
+  "repo": "https://github.com/networkx/networkx",
+  "sha": "ff26f6b8ed8ef327652ab195791981514c49adcc",
+  "module": "networkx/algorithms/connectivity/edge_kcomponents.py",
+  "functions": [
+   "general_k_edge_subgraphs",
+   "k_edge_components",
+   "k_edge_subgraphs",
+   "bridge_components",
+   "EdgeComponentAuxGraph.construct"
+  ],
+  "removed_lines": 106,
+  "hidden": [
+   "networkx/algorithms/connectivity/tests/test_edge_augmentation.py",
+   "networkx/algorithms/connectivity/tests/test_edge_kcomponents.py"
+  ],
+  "run": [
+   "networkx/algorithms/connectivity/tests/test_edge_augmentation.py",
+   "networkx/algorithms/connectivity/tests/test_edge_kcomponents.py",
+   "networkx/algorithms/tests/test_cycles.py",
+   "networkx/generators/tests/test_random_graphs.py"
+  ],
+  "stub_sha256": "09859ab34dcb71afe28218a4f3e4f8b6df27b45221d3afbba39478bf33ee3024",
+  "round": 1,
+  "target_tests": 36,
+  "other_tests": 227,
+  "test_ids_sha256": "46ffc8840821e30e07e98591897aa3d175618a824813c02fae775e4e6b75fe00"
+ },
+ {
+  "id": "coveragepy-033a14",
+  "repo": "https://github.com/nedbat/coveragepy",
+  "sha": "cbbf0fc9fede1285a59396cc6ff6483d89a4f0b6",
+  "module": "coverage/phystokens.py",
+  "functions": [
+   "_phys_tokens",
+   "source_token_lines"
+  ],
+  "removed_lines": 112,
+  "hidden": [
+   "tests/test_phystokens.py"
+  ],
+  "run": [
+   "tests/test_phystokens.py"
+  ],
+  "stub_sha256": "4f58129302d885ca1bf6f39fb731aa644eff4f421c46d5d2eed82223e02bbbe3",
+  "round": 1,
+  "target_tests": 14,
+  "other_tests": 8,
+  "test_ids_sha256": "df4987e21711e145beedf10a8d0fbdf8647f2a74314b1660012d8cd02b9bea6e"
+ },
+ {
+  "id": "itsdangerous-9a4750",
+  "repo": "https://github.com/pallets/itsdangerous",
+  "sha": "672971d66a2ef9f85151e53283113f33d642dabd",
+  "module": "src/itsdangerous/serializer.py",
+  "functions": [
+   "Serializer._loads_unsafe_impl",
+   "Serializer.load_payload",
+   "Serializer.make_signer",
+   "Serializer.iter_unsigners",
+   "Serializer.dumps"
+  ],
+  "removed_lines": 53,
+  "hidden": [
+   "tests/test_itsdangerous/test_serializer.py"
+  ],
+  "run": [
+   "tests/test_itsdangerous/test_serializer.py",
+   "tests/test_itsdangerous/test_timed.py"
+  ],
+  "stub_sha256": "e673594556a481a6269d75aa53ea1f69e4c215daa882d22ec1f866abd2fbd5b1",
+  "round": 1,
+  "target_tests": 40,
+  "other_tests": 1,
+  "test_ids_sha256": "f431ee62fd78ce413e8d689856ff9758985caf3ab90b16ffd9b4f94788e29ebb"
+ },
+ {
+  "id": "construct-974159",
+  "repo": "https://github.com/construct/construct",
+  "sha": "28c6e5779f2b76d55474914607291a3821502000",
+  "module": "construct/lib/binary.py",
+  "functions": [
+   "swapbytesinbits",
+   "integer2bits",
+   "integer2bytes",
+   "bits2integer",
+   "bytes2integer"
+  ],
+  "removed_lines": 42,
+  "hidden": [
+   "tests/lib/test_binary.py"
+  ],
+  "run": [
+   "tests/lib/test_binary.py"
+  ],
+  "stub_sha256": "a576a23b01d7b06f93921c09076fb1b78b8a900d07fe9f729556a87a49935074",
+  "round": 1,
+  "target_tests": 10,
+  "other_tests": 0,
+  "test_ids_sha256": "55ee3b771288cdebbd36ff0be218e6c9a0aaa8258a1d9f234c53adb9b49394f1"
+ },
+ {
+  "id": "mido-c08df3",
+  "repo": "https://github.com/mido/mido",
+  "sha": "d261ee41db32717fb73dfaa14162159fb6529ef5",
+  "module": "mido/ports.py",
+  "functions": [
+   "BaseOutput.panic",
+   "multi_receive",
+   "panic_messages",
+   "BasePort.close",
+   "BaseInput.__init__",
+   "BaseInput.receive",
+   "BaseOutput.send"
+  ],
+  "removed_lines": 67,
+  "hidden": [
+   "tests/test_ports.py"
+  ],
+  "run": [
+   "tests/test_ports.py"
+  ],
+  "stub_sha256": "53fd1d4d9eff19bdfecb228a80259076e766782943da4b5ddaf035e9777a1f22",
+  "round": 1,
+  "target_tests": 6,
+  "other_tests": 0,
+  "test_ids_sha256": "2dde496858f361605500ffa2bd37c769bf41a44592c0016fdfaad850110ef11a"
+ },
+ {
+  "id": "box-d4eed2",
+  "repo": "https://github.com/cdgriffith/Box",
+  "sha": "ee7d668d0c0f3eae58b6d110e85c7d994ce0dd48",
+  "module": "box/box_list.py",
+  "functions": [
+   "BoxList._comment_slice_get",
+   "BoxList._comment_repeat",
+   "BoxList.to_json",
+   "BoxList.from_json",
+   "BoxList._comment_after_slice_set"
+  ],
+  "removed_lines": 53,
+  "hidden": [
+   "test/test_edge_cases.py",
+   "test/test_json_lines_strings.py"
+  ],
+  "run": [
+   "test/test_box.py",
+   "test/test_box_defaults.py",
+   "test/test_box_keys_8.py",
+   "test/test_box_list.py",
+   "test/test_comments.py",
+   "test/test_config_box.py",
+   "test/test_config_box_case.py",
+   "test/test_converters.py",
+   "test/test_edge_cases.py",
+   "test/test_json_lines_strings.py",
+   "test/test_strict_box.py"
+  ],
+  "stub_sha256": "506acbc44fe58ce68c56b0a527e2ee85d696132ad7379558d2ebe361868bdc97",
+  "round": 1,
+  "target_tests": 16,
+  "other_tests": 220,
+  "test_ids_sha256": "d4aebf86f6e7cecc174644488683f4e3ad57744ffab7a9563f6b69448b21a771"
+ },
+ {
+  "id": "netaddr-7cb42b",
+  "repo": "https://github.com/netaddr/netaddr",
+  "sha": "ebfa314737a0f6c71c22e8df99bd7d5d031cf434",
+  "module": "netaddr/strategy/__init__.py",
+  "functions": [
+   "bytes_to_bits",
+   "valid_words",
+   "int_to_words",
+   "words_to_int",
+   "valid_bits",
+   "bits_to_int",
+   "int_to_bits"
+  ],
+  "removed_lines": 69,
+  "hidden": [
+   "netaddr/tests/ip/test_old_specs.py",
+   "netaddr/tests/ip/test_platform_osx.py",
+   "netaddr/tests/strategy/test_eui48_strategy.py",
+   "netaddr/tests/strategy/test_ipv4_strategy.py",
+   "netaddr/tests/strategy/test_ipv6_strategy.py"
+  ],
+  "run": [
+   "netaddr/tests/ip/test_old_specs.py",
+   "netaddr/tests/ip/test_platform_osx.py",
+   "netaddr/tests/strategy/test_eui48_strategy.py",
+   "netaddr/tests/strategy/test_ipv4_strategy.py",
+   "netaddr/tests/strategy/test_ipv6_strategy.py"
+  ],
+  "stub_sha256": "23dccb57bd41cccce5d835b4764fc27a0d345eec712d488b076a1b26696e1561",
+  "round": 1,
+  "target_tests": 69,
+  "other_tests": 0,
+  "test_ids_sha256": "116e094c8135c901fc3281be1805dcd81c93461ab2e2b310be8172a4d5cd7ebe"
+ },
+ {
+  "id": "multipledispatch-1c095a",
+  "repo": "https://github.com/mrocklin/multipledispatch",
+  "sha": "a55aff03d19573f2bab40d0648f8e85c07a5d77b",
+  "module": "multipledispatch/utils.py",
+  "functions": [
+   "reverse_dict",
+   "groupby",
+   "typename",
+   "expand_tuples",
+   "_toposort"
+  ],
+  "removed_lines": 41,
+  "hidden": [
+   "multipledispatch/tests/test_core.py",
+   "multipledispatch/tests/test_dispatcher.py"
+  ],
+  "run": [
+   "multipledispatch/tests/test_core.py",
+   "multipledispatch/tests/test_dispatcher.py"
+  ],
+  "stub_sha256": "8b3461e40416267577440901856f803a3cf2e9f8d5afefe5acd234586d48a29c",
+  "round": 1,
+  "target_tests": 25,
+  "other_tests": 14,
+  "test_ids_sha256": "3d4e7243c949744a2c5e4f45fe0e61d4531e71bc88d7ad146c3743c5f9ae3666"
+ },
+ {
+  "id": "parsimonious-ea7a46",
+  "repo": "https://github.com/erikrose/parsimonious",
+  "sha": "eb79639859a9697a86c0992a045174a8856b5fb0",
+  "module": "parsimonious/nodes.py",
+  "functions": [
+   "NodeVisitor.visit",
+   "NodeVisitor._parse_or_match",
+   "rule",
+   "Node.prettily"
+  ],
+  "removed_lines": 41,
+  "hidden": [
+   "parsimonious/tests/test_expressions.py",
+   "parsimonious/tests/test_grammar.py",
+   "parsimonious/tests/test_nodes.py"
+  ],
+  "run": [
+   "parsimonious/tests/test_expressions.py",
+   "parsimonious/tests/test_grammar.py",
+   "parsimonious/tests/test_nodes.py"
+  ],
+  "stub_sha256": "57534df0ce6fbf64a20ab80953c52a1d1883126017e058d142da474fa3503c4b",
+  "round": 1,
+  "target_tests": 81,
+  "other_tests": 0,
+  "test_ids_sha256": "27fb7cd9b180ccf7fe99fc98c527239ef74a1cd2ee79e178120df23f88d48093"
+ },
+ {
+  "id": "python-statemachine-a8f8a6",
+  "repo": "https://github.com/fgmacedo/python-statemachine",
+  "sha": "2935366bf7c05055e5bea9e3432f906da415462f",
+  "module": "statemachine/io/loader.py",
+  "functions": [
+   "_resolve_source",
+   "_build",
+   "build_processor"
+  ],
+  "removed_lines": 59,
+  "hidden": [
+   "tests/io/test_loader.py",
+   "tests/test_internal_triggers.py"
+  ],
+  "run": [
+   "tests/io/test_loader.py",
+   "tests/io/test_ports.py",
+   "tests/io/test_readers.py",
+   "tests/test_internal_triggers.py",
+   "tests/test_names_and_scoping.py"
+  ],
+  "stub_sha256": "8585b07bdf4ed9a393f3de904e0b40277fec0e9b58621521f3f067f0cba4b95e",
+  "round": 1,
+  "target_tests": 17,
+  "other_tests": 53,
+  "test_ids_sha256": "d87f4c9524ce55573296c190d5e837f445db0514e61479607caa85a18dccaa79"
+ },
+ {
+  "id": "python-statemachine-f98d90",
+  "repo": "https://github.com/fgmacedo/python-statemachine",
+  "sha": "2935366bf7c05055e5bea9e3432f906da415462f",
+  "module": "statemachine/contrib/diagram/extract.py",
+  "functions": [
+   "_format_event_names",
+   "_resolve_initial_states"
+  ],
+  "removed_lines": 42,
+  "hidden": [
+   "tests/test_expanded_event_ids.py",
+   "tests/test_transition_table.py"
+  ],
+  "run": [
+   "tests/test_contrib_diagram.py",
+   "tests/test_expanded_event_ids.py",
+   "tests/test_transition_table.py",
+   "tests/test_translation_names.py",
+   "tests/test_uml_statemachine.py"
+  ],
+  "stub_sha256": "bfdc41e7d9a79199583219153cbbb066778a433a428bba93378120dd010eb6f5",
+  "round": 1,
+  "target_tests": 5,
+  "other_tests": 84,
+  "test_ids_sha256": "12b218a1c5e0c4bccab2ba1424d58d17de0b3c05a2f3bf7343a0a0cdd242d5f4"
+ },
+ {
+  "id": "univers-887f94",
+  "repo": "https://github.com/aboutcode-org/univers",
+  "sha": "92b1a2498e60779775ac9351fd7c38a035f97eb1",
+  "module": "src/univers/gem.py",
+  "functions": [
+   "GemRequirement.__init__",
+   "GemRequirement.from_string",
+   "GemRequirement.for_lockfile",
+   "GemRequirement.simplify",
+   "GemRequirement.create",
+   "GemRequirement.parse",
+   "GemRequirement.satisfied_by"
+  ],
+  "removed_lines": 58,
+  "hidden": [
+   "tests/test_bundler_version_ranges_spec.py",
+   "tests/test_gem.py",
+   "tests/test_rubygems_gem_requirement.py",
+   "tests/test_rubygems_gem_version.py"
+  ],
+  "run": [
+   "tests/nuget/test_nuget_floating_range.py",
+   "tests/nuget/test_nuget_semver_201_spec.py",
+   "tests/nuget/test_nuget_version.py",
+   "tests/nuget/test_nuget_version_comparer.py",
+   "tests/nuget/test_nuget_version_parsing.py",
+   "tests/nuget/test_nuget_version_range.py",
+   "tests/test_bundler_version_ranges_spec.py",
+   "tests/test_debian_version.py",
+   "tests/test_debian_version_python_deb_pkg_tools.py",
+   "tests/test_gem.py",
+   "tests/test_gentoo_pkgcore.py",
+   "tests/test_nuget.py",
+   "tests/test_python_semver.py",
+   "tests/test_rubygems_gem_requirement.py",
+   "tests/test_rubygems_gem_version.py",
+   "tests/test_vers.py",
+   "tests/test_version_constraint.py",
+   "tests/test_version_range.py"
+  ],
+  "stub_sha256": "12654dddfcc5336ea034fd56eaae42ddb5a4967e263cbef2ceb499894e8a06c9",
+  "round": 1,
+  "target_tests": 34,
+  "other_tests": 37,
+  "test_ids_sha256": "cc7a671022f6abf388e2208da69e52d003a64a31e2a72cb9328756c75d6c8a48"
+ },
+ {
+  "id": "netaddr-4ed7f0",
+  "repo": "https://github.com/netaddr/netaddr",
+  "sha": "ebfa314737a0f6c71c22e8df99bd7d5d031cf434",
+  "module": "netaddr/ip/glob.py",
+  "functions": [
+   "glob_to_iptuple",
+   "glob_to_iprange",
+   "iprange_to_globs",
+   "cidr_to_glob"
+  ],
+  "removed_lines": 89,
+  "hidden": [
+   "netaddr/tests/ip/test_ip_globs.py"
+  ],
+  "run": [
+   "netaddr/tests/ip/test_ip_globs.py"
+  ],
+  "stub_sha256": "55609a86f9e74f4ff0dd8beee051d9136a56b0ebfcde2a6f018aed5e123189ed",
+  "round": 1,
+  "target_tests": 7,
+  "other_tests": 1,
+  "test_ids_sha256": "aec8914a4b077f043ddd2b9ec351d1fb92ce964365f18d84a50563cb6d7e8caa"
+ },
+ {
+  "id": "parsy-980c33",
+  "repo": "https://github.com/python-parsy/parsy",
+  "sha": "14aeec93f64f37cc3c39f03b726831db64b4f5b3",
+  "module": "src/parsy/__init__.py",
+  "functions": [
+   "Parser.until",
+   "Parser.sep_by",
+   "Parser.desc",
+   "Parser.mark"
+  ],
+  "removed_lines": 53,
+  "hidden": [
+   "tests/test_parsy.py",
+   "tests/test_sexpr.py"
+  ],
+  "run": [
+   "tests/test_parsy.py",
+   "tests/test_sexpr.py"
+  ],
+  "stub_sha256": "66af900cb16917f2e9c78e56f7cc4cae42232de2da7edf73c11b7af1590dc2a8",
+  "round": 1,
+  "target_tests": 17,
+  "other_tests": 68,
+  "test_ids_sha256": "dd30f265affb94a31270d8fcc75f39f82eeab6b41106d9634bb8b675fbb32869"
+ },
+ {
+  "id": "parsimonious-593169",
+  "repo": "https://github.com/erikrose/parsimonious",
+  "sha": "eb79639859a9697a86c0992a045174a8856b5fb0",
+  "module": "parsimonious/expressions.py",
+  "functions": [
+   "Expression.match_core",
+   "Expression.as_rule",
+   "expression",
+   "Expression.parse",
+   "Expression.match"
+  ],
+  "removed_lines": 75,
+  "hidden": [
+   "parsimonious/tests/test_benchmarks.py",
+   "parsimonious/tests/test_expressions.py",
+   "parsimonious/tests/test_grammar.py",
+   "parsimonious/tests/test_nodes.py"
+  ],
+  "run": [
+   "parsimonious/tests/test_benchmarks.py",
+   "parsimonious/tests/test_expressions.py",
+   "parsimonious/tests/test_grammar.py",
+   "parsimonious/tests/test_nodes.py"
+  ],
+  "stub_sha256": "742c637d8f1de62544b584b976275e5054b968dc235b83ea703a43d010c4156e",
+  "round": 1,
+  "target_tests": 84,
+  "other_tests": 0,
+  "test_ids_sha256": "04bf0ca89ed10dc0bad469f7ae3b65c46f6dc8165b9a23fac01c5381419cbc63"
+ },
+ {
+  "id": "netaddr-95b4e0",
+  "repo": "https://github.com/netaddr/netaddr",
+  "sha": "ebfa314737a0f6c71c22e8df99bd7d5d031cf434",
+  "module": "netaddr/strategy/eui64.py",
+  "functions": [
+   "int_to_str",
+   "packed_to_int",
+   "valid_str",
+   "str_to_int"
+  ],
+  "removed_lines": 42,
+  "hidden": [
+   "netaddr/tests/eui/test_eui.py"
+  ],
+  "run": [
+   "netaddr/tests/eui/test_eui.py",
+   "netaddr/tests/ip/test_platform_osx.py",
+   "netaddr/tests/strategy/test_eui48_strategy.py",
+   "netaddr/tests/strategy/test_ipv4_strategy.py",
+   "netaddr/tests/strategy/test_ipv6_strategy.py"
+  ],
+  "stub_sha256": "ddba3846bf32b5090543843c56a267fae198cf03102b5a338fd83e5808a75bdb",
+  "round": 1,
+  "target_tests": 10,
+  "other_tests": 82,
+  "test_ids_sha256": "d09ada2b24e3f0aedda96294bd5f16701f929931fc9888c5b46f0b2169d90c2a"
+ },
+ {
+  "id": "dateutil-d0555a",
+  "repo": "https://github.com/dateutil/dateutil",
+  "sha": "b06a4e661a5439e7214497413363c81686d8e1e0",
+  "module": "src/dateutil/parser/isoparser.py",
+  "functions": [
+   "isoparser.parse_isotime",
+   "isoparser._calculate_weekdate",
+   "isoparser.__init__",
+   "isoparser.isoparse",
+   "isoparser.parse_isodate"
+  ],
+  "removed_lines": 35,
+  "hidden": [
+   "tests/test_isoparser.py",
+   "tests/test_parser.py",
+   "tests/test_tz.py"
+  ],
+  "run": [
+   "tests/property/test_isoparse_prop.py",
+   "tests/test_isoparser.py",
+   "tests/test_parser.py",
+   "tests/test_rrule.py",
+   "tests/test_tz.py",
+   "tests/test_tzfile.py"
+  ],
+  "stub_sha256": "144a77d6b7d873f1177fc12469c19403b65f1e9845937748612aab0182a01e69",
+  "round": 1,
+  "target_tests": 1163,
+  "other_tests": 0,
+  "test_ids_sha256": "d0d00d683e22fcb67a95fbcb0892f6f4ff1f221c830bd09d67a44a3189fb8dab"
+ },
+ {
+  "id": "schema-927b6d",
+  "repo": "https://github.com/keleshev/schema",
+  "sha": "310a1239b62f500284ce3bd91b7dabf70467f23e",
+  "module": "schema/__init__.py",
+  "functions": [
+   "Schema.is_valid",
+   "Schema._prepend_schema_name",
+   "SchemaError.code",
+   "And.validate",
+   "Or.validate",
+   "Regex.validate"
+  ],
+  "removed_lines": 57,
+  "hidden": [
+   "test_schema.py"
+  ],
+  "run": [
+   "test_mypy_use_callable.py",
+   "test_schema.py"
+  ],
+  "stub_sha256": "53fb6d5b76665735d1639b2a45f09d3be6da9a0948562c607b2e605a534c1e2c",
+  "round": 1,
+  "target_tests": 47,
+  "other_tests": 73,
+  "test_ids_sha256": "ab95eecf73fbb81ebef8777ef6b0b4aa4e0b6ef0538e7b56dddbfe0938128fc6"
+ },
+ {
+  "id": "networkx-95184c",
+  "repo": "https://github.com/networkx/networkx",
+  "sha": "ff26f6b8ed8ef327652ab195791981514c49adcc",
+  "module": "networkx/algorithms/tournament.py",
+  "functions": [
+   "is_tournament",
+   "hamiltonian_path",
+   "random_tournament",
+   "is_reachable",
+   "index_satisfying"
+  ],
+  "removed_lines": 56,
+  "hidden": [
+   "networkx/algorithms/tests/test_tournament.py"
+  ],
+  "run": [
+   "networkx/algorithms/tests/test_simple_paths.py",
+   "networkx/algorithms/tests/test_tournament.py",
+   "networkx/tests/test_all_random_functions.py"
+  ],
+  "stub_sha256": "95206453d67832435eebdd38fac14d584ab975796a863004fa11d45f809be3b4",
+  "round": 1,
+  "target_tests": 18,
+  "other_tests": 81,
+  "test_ids_sha256": "bbb1c7e2de01eb8d3b4b85874711a0b0874b34f8bf624f80c68ceeab3f9fddb3"
+ },
+ {
+  "id": "parsimonious-afae7f",
+  "repo": "https://github.com/erikrose/parsimonious",
+  "sha": "eb79639859a9697a86c0992a045174a8856b5fb0",
+  "module": "parsimonious/grammar.py",
+  "functions": [
+   "Grammar._copy",
+   "Grammar.__str__",
+   "BootstrappingGrammar._expressions_from_rules",
+   "LazyReference.resolve_refs",
+   "RuleVisitor.visit_or_term",
+   "RuleVisitor.visit_rules",
+   "Grammar.__init__"
+  ],
+  "removed_lines": 91,
+  "hidden": [
+   "parsimonious/tests/test_expressions.py",
+   "parsimonious/tests/test_grammar.py",
+   "parsimonious/tests/test_nodes.py"
+  ],
+  "run": [
+   "parsimonious/tests/test_expressions.py",
+   "parsimonious/tests/test_grammar.py",
+   "parsimonious/tests/test_nodes.py"
+  ],
+  "stub_sha256": "bad298795fba3932083902e455531f7e3544980de084cc8c096fccecdb616809",
+  "round": 1,
+  "target_tests": 81,
+  "other_tests": 0,
+  "test_ids_sha256": "27fb7cd9b180ccf7fe99fc98c527239ef74a1cd2ee79e178120df23f88d48093"
+ },
+ {
+  "id": "mido-23abab",
+  "repo": "https://github.com/mido/mido",
+  "sha": "d261ee41db32717fb73dfaa14162159fb6529ef5",
+  "module": "mido/messages/messages.py",
+  "functions": [
+   "BaseMessage.dict",
+   "BaseMessage.is_cc",
+   "Message.copy",
+   "Message.from_bytes",
+   "parse_string_stream"
+  ],
+  "removed_lines": 43,
+  "hidden": [
+   "tests/messages/test_messages.py",
+   "tests/midifiles/test_midifiles.py",
+   "tests/midifiles/test_tracks.py",
+   "tests/test_parser.py",
+   "tests/test_ports.py",
+   "tests/test_syx.py"
+  ],
+  "run": [
+   "tests/messages/test_checks.py",
+   "tests/messages/test_decode.py",
+   "tests/messages/test_encode.py",
+   "tests/messages/test_messages.py",
+   "tests/messages/test_strings.py",
+   "tests/midifiles/test_meta.py",
+   "tests/midifiles/test_midifiles.py",
+   "tests/midifiles/test_tracks.py",
+   "tests/test_frozen.py",
+   "tests/test_parser.py",
+   "tests/test_ports.py",
+   "tests/test_syx.py",
+   "tests/test_tokenizer.py"
+  ],
+  "stub_sha256": "bd551eef6047cad214607cc20de233191cddcbd83cf57089ec4cf4d9b13893ff",
+  "round": 1,
+  "target_tests": 27,
+  "other_tests": 85,
+  "test_ids_sha256": "3ad1cc20df7304fbee42617818c078792d085760a5a22d5748254599c857b5da"
+ },
+ {
+  "id": "coveragepy-fc0643",
+  "repo": "https://github.com/nedbat/coveragepy",
+  "sha": "cbbf0fc9fede1285a59396cc6ff6483d89a4f0b6",
+  "module": "coverage/inorout.py",
+  "functions": [
+   "canonical_path",
+   "name_for_module",
+   "file_and_path_for_module",
+   "InOrOut.set_matchers_depending_on_syspath",
+   "InOrOut.check_include_omit_etc"
+  ],
+  "removed_lines": 118,
+  "hidden": [
+   "tests/test_api.py"
+  ],
+  "run": [
+   "tests/test_api.py",
+   "tests/test_files.py",
+   "tests/test_oddball.py"
+  ],
+  "stub_sha256": "2f89e0a071f77c73b4aa371e9fe4953bb86d3c17ff82b4b7fde18329cc6737ca",
+  "round": 1,
+  "target_tests": 86,
+  "other_tests": 263,
+  "test_ids_sha256": "6c434b6f3425c8ec686dec304520a71e97b25f495b690bbe2f9a3ab0a69449d9"
+ },
+ {
+  "id": "voluptuous-cee158",
+  "repo": "https://github.com/alecthomas/voluptuous",
+  "sha": "fd16503e8cd71ab1e1e83baf1a187a42f79e5115",
+  "module": "voluptuous/validators.py",
+  "functions": [
+   "PathExists",
+   "truth",
+   "IsFalse",
+   "Boolean",
+   "Email",
+   "FqdnUrl",
+   "Url",
+   "IsFile",
+   "IsDir"
+  ],
+  "removed_lines": 63,
+  "hidden": [
+   "voluptuous/tests/test_dataclasses.py",
+   "voluptuous/tests/tests.py"
+  ],
+  "run": [
+   "voluptuous/tests/test_dataclasses.py",
+   "voluptuous/tests/tests.py"
+  ],
+  "stub_sha256": "1193221e393343f7cd1bb6fbaa465fe8958ff5cc49198971842d6dbf8344feb1",
+  "round": 1,
+  "target_tests": 240,
+  "other_tests": 0,
+  "test_ids_sha256": "d7c809d45d91cfaa5b754f62778a8b569200fc0e1024b5059b5ce4d420f55be1"
+ },
+ {
+  "id": "python-sortedcontainers-8b430c",
+  "repo": "https://github.com/grantjenks/python-sortedcontainers",
+  "sha": "3ac358631f58c1347f1d6d2d92784117db0f38ed",
+  "module": "src/sortedcontainers/sorteddict.py",
+  "functions": [
+   "_view_delitem",
+   "SortedItemsView.__getitem__",
+   "SortedValuesView.__getitem__",
+   "SortedDict.__init__",
+   "SortedDict.iloc",
+   "SortedDict.__setitem__",
+   "SortedDict.pop",
+   "SortedDict.popitem",
+   "SortedDict.setdefault",
+   "SortedDict.update",
+   "SortedDict.__repr__"
+  ],
+  "removed_lines": 107,
+  "hidden": [
+   "tests/test_coverage_sorteddict.py",
+   "tests/test_stress_sorteddict.py"
+  ],
+  "run": [
+   "tests/test_coverage_sorteddict.py",
+   "tests/test_coverage_sortedkeylist_modulo.py",
+   "tests/test_coverage_sortedkeylist_negate.py",
+   "tests/test_coverage_sortedlist.py",
+   "tests/test_coverage_sortedset.py",
+   "tests/test_stress_sorteddict.py",
+   "tests/test_stress_sortedkeylist.py",
+   "tests/test_stress_sortedlist.py",
+   "tests/test_stress_sortedset.py"
+  ],
+  "stub_sha256": "241ef7163218721c87f1eef68c7ce56554f13464f6927011b98cf7615237fb31",
+  "round": 1,
+  "target_tests": 59,
+  "other_tests": 237,
+  "test_ids_sha256": "c332b1fccc5934fab198c4ee315674c349fff77c9efd35add2d1150b8e5e524b"
+ },
+ {
+  "id": "packageurl-python-59513a",
+  "repo": "https://github.com/package-url/packageurl-python",
+  "sha": "0b90d7ec12ce23821dac5bd4e7c5cb3aeea71bac",
+  "module": "src/packageurl/contrib/url2purl.py",
+  "functions": [
+   "build_bitbucket_purl",
+   "build_gitlab_purl"
+  ],
+  "removed_lines": 87,
+  "hidden": [
+   "tests/contrib/test_url2purl.py"
+  ],
+  "run": [
+   "tests/contrib/test_get_path_segments.py",
+   "tests/contrib/test_purl2url.py",
+   "tests/contrib/test_url2purl.py"
+  ],
+  "stub_sha256": "ea6ecb4aca34d487b9c35322de39ad5317903ed25f06063b9f78d8b56ccf1d5c",
+  "round": 1,
+  "target_tests": 33,
+  "other_tests": 332,
+  "test_ids_sha256": "33c97e38ff59cfad2e0d84805e9799f0899fea0dfc68785ffc6eaa110a4bc285"
+ },
+ {
+  "id": "python-sortedcontainers-3a1a8d",
+  "repo": "https://github.com/grantjenks/python-sortedcontainers",
+  "sha": "3ac358631f58c1347f1d6d2d92784117db0f38ed",
+  "module": "src/sortedcontainers/sortedlist.py",
+  "functions": [
+   "SortedList.update",
+   "SortedList.__contains__",
+   "SortedList.discard",
+   "SortedList.remove",
+   "SortedList._delete",
+   "SortedList._loc"
+  ],
+  "removed_lines": 100,
+  "hidden": [
+   "tests/test_coverage_sorteddict.py",
+   "tests/test_coverage_sortedkeylist_modulo.py",
+   "tests/test_coverage_sortedkeylist_negate.py",
+   "tests/test_coverage_sortedlist.py",
+   "tests/test_coverage_sortedset.py",
+   "tests/test_stress_sortedkeylist.py",
+   "tests/test_stress_sortedlist.py",
+   "tests/test_stress_sortedset.py"
+  ],
+  "run": [
+   "tests/test_coverage_sorteddict.py",
+   "tests/test_coverage_sortedkeylist_modulo.py",
+   "tests/test_coverage_sortedkeylist_negate.py",
+   "tests/test_coverage_sortedlist.py",
+   "tests/test_coverage_sortedset.py",
+   "tests/test_stress_sortedkeylist.py",
+   "tests/test_stress_sortedlist.py",
+   "tests/test_stress_sortedset.py"
+  ],
+  "stub_sha256": "0b873f81ae591d123bff2885a82abf9313721bd58950a472b32f03c2b691295f",
+  "round": 1,
+  "target_tests": 167,
+  "other_tests": 127,
+  "test_ids_sha256": "6c2c283c3390065b206574bc57852c0b701cb9180405f30392f93791a7947d81"
+ },
+ {
+  "id": "tinydb-845f6e",
+  "repo": "https://github.com/msiemens/tinydb",
+  "sha": "378f4af53c4f02fa70228fc21e2658fc2ec7c2db",
+  "module": "tinydb/table.py",
+  "functions": [
+   "Table.__iter__",
+   "Table._read_table",
+   "Table._update_table",
+   "Table.insert"
+  ],
+  "removed_lines": 81,
+  "hidden": [
+   "tests/test_middlewares.py",
+   "tests/test_queries.py",
+   "tests/test_storages.py",
+   "tests/test_tables.py",
+   "tests/test_tinydb.py"
+  ],
+  "run": [
+   "tests/test_middlewares.py",
+   "tests/test_queries.py",
+   "tests/test_storages.py",
+   "tests/test_tables.py",
+   "tests/test_tinydb.py"
+  ],
+  "stub_sha256": "e227ecac04c379113763457b2a26bca62abd7c8352ae59566aea818848dc7738",
+  "round": 1,
+  "target_tests": 170,
+  "other_tests": 64,
+  "test_ids_sha256": "0807f5bda56cc374005f4ef614d65b4c2c38dd6684affaf4a57d5defc963d0c6"
+ },
+ {
+  "id": "packageurl-python-93b3d7",
+  "repo": "https://github.com/package-url/packageurl-python",
+  "sha": "0b90d7ec12ce23821dac5bd4e7c5cb3aeea71bac",
+  "module": "src/packageurl/contrib/route.py",
+  "functions": [
+   "Router.route",
+   "Router.process",
+   "Router.resolve",
+   "Router.is_routable",
+   "Router.append"
+  ],
+  "removed_lines": 39,
+  "hidden": [
+   "tests/contrib/test_url2purl.py"
+  ],
+  "run": [
+   "tests/contrib/test_url2purl.py",
+   "tests/test_purl_spec.py"
+  ],
+  "stub_sha256": "b0ded7129a1eb65525f66846450ea89d8cac2eda533b0e22f0e3ca363cd675a5",
+  "round": 1,
+  "target_tests": 357,
+  "other_tests": 0,
+  "test_ids_sha256": "96cfecad02cb0e593091113451478bd99a505bf194f3988642acf82e2c749312"
+ },
+ {
+  "id": "voluptuous-c75fb8",
+  "repo": "https://github.com/alecthomas/voluptuous",
+  "sha": "fd16503e8cd71ab1e1e83baf1a187a42f79e5115",
+  "module": "voluptuous/schema_builder.py",
+  "functions": [
+   "Schema._compile_sequence",
+   "Schema._compile_set",
+   "Schema.extend"
+  ],
+  "removed_lines": 120,
+  "hidden": [
+   "voluptuous/tests/tests.py"
+  ],
+  "run": [
+   "voluptuous/tests/tests.py"
+  ],
+  "stub_sha256": "b13207063bb3b500363bc3d4b761b63d56fa02fc6ea45add9cea583e360fd781",
+  "round": 1,
+  "target_tests": 40,
+  "other_tests": 181,
+  "test_ids_sha256": "cc1c4cde97ca176397f33f07678b897053523080e830f943c547732a070f424f"
+ },
+ {
+  "id": "multipledispatch-626d7e",
+  "repo": "https://github.com/mrocklin/multipledispatch",
+  "sha": "a55aff03d19573f2bab40d0648f8e85c07a5d77b",
+  "module": "multipledispatch/dispatcher.py",
+  "functions": [
+   "Dispatcher.dispatch",
+   "Dispatcher.resolve",
+   "variadic_signature_matches_iter",
+   "Dispatcher.register",
+   "Dispatcher.add"
+  ],
+  "removed_lines": 71,
+  "hidden": [
+   "bench/test_simple.py",
+   "multipledispatch/tests/test_benchmark.py",
+   "multipledispatch/tests/test_core.py",
+   "multipledispatch/tests/test_dispatcher.py",
+   "multipledispatch/tests/test_dispatcher_3only.py"
+  ],
+  "run": [
+   "bench/test_simple.py",
+   "multipledispatch/tests/test_benchmark.py",
+   "multipledispatch/tests/test_conflict.py",
+   "multipledispatch/tests/test_core.py",
+   "multipledispatch/tests/test_dispatcher.py",
+   "multipledispatch/tests/test_dispatcher_3only.py"
+  ],
+  "stub_sha256": "6ee85ce21e972d8aac2a08c789bbeb8d2f1d2f12e1aa29fe05b3409cab0e2242",
+  "round": 1,
+  "target_tests": 45,
+  "other_tests": 10,
+  "test_ids_sha256": "c9b4fda54256bb876c8430571fc5b57833c6a1f5dc02496f9306c80869ebe6b1"
+ },
+ {
+  "id": "construct-88c561",
+  "repo": "https://github.com/construct/construct",
+  "sha": "28c6e5779f2b76d55474914607291a3821502000",
+  "module": "construct/core.py",
+  "functions": [
+   "Construct.__rmul__",
+   "Bitwise",
+   "Bytewise",
+   "PaddedString",
+   "PascalString",
+   "CString",
+   "GreedyString",
+   "Timestamp"
+  ],
+  "removed_lines": 100,
+  "hidden": [
+   "tests/test_core.py"
+  ],
+  "run": [
+   "tests/lib/test_bitstream.py",
+   "tests/test_benchmarks.py",
+   "tests/test_compiler.py",
+   "tests/test_core.py"
+  ],
+  "stub_sha256": "ab4800d6a9ec04611c0c7f4331a1db9db488b3240b56995217f2375c585fa284",
+  "round": 1,
+  "target_tests": 31,
+  "other_tests": 137,
+  "test_ids_sha256": "7893627a5b19adb416faacea13fe4044e5af28f02de02aac1e7a74f99038d2af"
+ },
+ {
+  "id": "simpleeval-14a668",
+  "repo": "https://github.com/danthedeckie/simpleeval",
+  "sha": "3b30888d0d5954df8a11b7e5ef26d17e19a96c29",
+  "module": "simpleeval.py",
+  "functions": [
+   "ModuleWrapper.__init__",
+   "SimpleEval.__init__",
+   "SimpleEval._check_disallowed_items"
+  ],
+  "removed_lines": 67,
+  "hidden": [
+   "tests/test_allowed_attributes.py",
+   "tests/test_basics.py",
+   "tests/test_compound_types.py",
+   "tests/test_comprehensions.py",
+   "tests/test_deliberately_missed_features.py",
+   "tests/test_disallowed_functions.py",
+   "tests/test_evaluator.py",
+   "tests/test_extending_the_class.py",
+   "tests/test_functions.py",
+   "tests/test_method_chaining.py",
+   "tests/test_module_wrapper.py",
+   "tests/test_names.py",
+   "tests/test_no_entries.py",
+   "tests/test_reference_cleanup.py",
+   "tests/test_security.py",
+   "tests/test_simple_eval_function.py",
+   "tests/test_unusual_comparisons.py"
+  ],
+  "run": [
+   "tests/test_allowed_attributes.py",
+   "tests/test_basics.py",
+   "tests/test_compound_types.py",
+   "tests/test_comprehensions.py",
+   "tests/test_deliberately_missed_features.py",
+   "tests/test_disallowed_functions.py",
+   "tests/test_evaluator.py",
+   "tests/test_exceptions.py",
+   "tests/test_extending_the_class.py",
+   "tests/test_functions.py",
+   "tests/test_method_chaining.py",
+   "tests/test_module_wrapper.py",
+   "tests/test_names.py",
+   "tests/test_no_entries.py",
+   "tests/test_reference_cleanup.py",
+   "tests/test_security.py",
+   "tests/test_simple_eval_function.py",
+   "tests/test_unusual_comparisons.py"
+  ],
+  "stub_sha256": "9ebe1df560f926d9811128e09f1c87ce032b5d0f29aca397cb0ccfa91fc9c28b",
+  "round": 1,
+  "target_tests": 148,
+  "other_tests": 3,
+  "test_ids_sha256": "c2b6a91480e77492e7b85c65b8d6047313424f2a99247b826e1f9fe4edb02b08"
+ },
+ {
+  "id": "tinydb-72d4c7",
+  "repo": "https://github.com/msiemens/tinydb",
+  "sha": "378f4af53c4f02fa70228fc21e2658fc2ec7c2db",
+  "module": "tinydb/queries.py",
+  "functions": [
+   "Query.__gt__",
+   "Query.__ge__",
+   "Query.matches",
+   "Query.search",
+   "Query.test",
+   "Query.any",
+   "Query.all",
+   "Query.one_of",
+   "Query.noop",
+   "Query.map",
+   "Query._generate_test",
+   "Query.__eq__",
+   "Query.__ne__",
+   "Query.__lt__",
+   "Query.__le__"
+  ],
+  "removed_lines": 103,
+  "hidden": [
+   "tests/test_queries.py",
+   "tests/test_storages.py",
+   "tests/test_tables.py",
+   "tests/test_tinydb.py"
+  ],
+  "run": [
+   "tests/test_middlewares.py",
+   "tests/test_queries.py",
+   "tests/test_storages.py",
+   "tests/test_tables.py",
+   "tests/test_tinydb.py"
+  ],
+  "stub_sha256": "7946df7a2bc7cfc74be9b27fcb119367a559aa566b3ba244055fe3a23c98e2ab",
+  "round": 1,
+  "target_tests": 127,
+  "other_tests": 107,
+  "test_ids_sha256": "6cde0ddef7670e2b1ab4edaa2bd94cb3c01a8e891c7a273eca6e120cf2fa0a82"
+ },
+ {
+  "id": "coveragepy-c0e6ee",
+  "repo": "https://github.com/nedbat/coveragepy",
+  "sha": "cbbf0fc9fede1285a59396cc6ff6483d89a4f0b6",
+  "module": "coverage/execfile.py",
+  "functions": [
+   "run_python_module",
+   "run_python_file",
+   "find_module",
+   "PyRunner.prepare",
+   "PyRunner._prepare2"
+  ],
+  "removed_lines": 94,
+  "hidden": [
+   "tests/test_execfile.py"
+  ],
+  "run": [
+   "tests/test_cmdline.py",
+   "tests/test_execfile.py",
+   "tests/test_venv.py"
+  ],
+  "stub_sha256": "3c267b27b4ef9825cfceb6e7ee880b5b9e850ea48e27430e7cca9a3adce4662f",
+  "round": 1,
+  "target_tests": 26,
+  "other_tests": 91,
+  "test_ids_sha256": "e096b145987691d700e2b70ac65510faf606cced3794ad1dcda9c1d5bc84b4d7"
+ },
+ {
+  "id": "toolz-5f0382",
+  "repo": "https://github.com/pytoolz/toolz",
+  "sha": "451af60dec590a6010e2babdbf391ea8f815122f",
+  "module": "toolz/functoolz.py",
+  "functions": [
+   "is_arity",
+   "apply",
+   "thread_first",
+   "thread_last",
+   "instanceproperty",
+   "memoize"
+  ],
+  "removed_lines": 80,
+  "hidden": [
+   "bench/test_memoize.py",
+   "bench/test_memoize_kwargs.py",
+   "toolz/tests/test_curried.py",
+   "toolz/tests/test_dicttoolz.py",
+   "toolz/tests/test_functoolz.py",
+   "toolz/tests/test_inspect_args.py",
+   "toolz/tests/test_serialization.py",
+   "toolz/tests/test_tlz.py"
+  ],
+  "run": [
+   "bench/test_memoize.py",
+   "bench/test_memoize_kwargs.py",
+   "toolz/tests/test_curried.py",
+   "toolz/tests/test_dicttoolz.py",
+   "toolz/tests/test_functoolz.py",
+   "toolz/tests/test_inspect_args.py",
+   "toolz/tests/test_serialization.py",
+   "toolz/tests/test_tlz.py"
+  ],
+  "stub_sha256": "6f87cdc184760cda77befcd354cb56da50547202c74c25d7675884ae4176fc7b",
+  "round": 1,
+  "target_tests": 130,
+  "other_tests": 0,
+  "test_ids_sha256": "449f153fceed7cf1d9afb555a376a0a039c9456c7087a0a128b04e1579b924c6"
+ },
+ {
+  "id": "geojson-19d626",
+  "repo": "https://github.com/jazzband/geojson",
+  "sha": "9c43bd1c865a8f19d53d0a65d54768ce2aab215e",
+  "module": "geojson/utils.py",
+  "functions": [
+   "generate_random",
+   "coords",
+   "map_coords",
+   "map_tuples",
+   "map_geometries"
+  ],
+  "removed_lines": 114,
+  "hidden": [
+   "tests/test_coords.py",
+   "tests/test_utils.py"
+  ],
+  "run": [
+   "tests/test_base.py",
+   "tests/test_constructor.py",
+   "tests/test_coords.py",
+   "tests/test_utils.py"
+  ],
+  "stub_sha256": "0eabc2515b81b3efedb2637564d915fdb08fdbeade8326d6505152f1cb2df2d6",
+  "round": 1,
+  "target_tests": 22,
+  "other_tests": 8,
+  "test_ids_sha256": "7563b406076555bd305df7e4de766286358bb49ae4ed7cd0439c7ec7d6dbc91f"
+ },
+ {
+  "id": "xmltodict-b2a88d",
+  "repo": "https://github.com/martinblech/xmltodict",
+  "sha": "78383af1dbe0a180c762fed93acd25baf85d5091",
+  "module": "xmltodict.py",
+  "functions": [
+   "parse",
+   "_convert_value_to_string",
+   "_validate_name",
+   "unparse"
+  ],
+  "removed_lines": 91,
+  "hidden": [
+   "tests/test_comment_short_empty_elements.py",
+   "tests/test_dicttoxml.py",
+   "tests/test_xmltodict.py"
+  ],
+  "run": [
+   "tests/test_comment_short_empty_elements.py",
+   "tests/test_dicttoxml.py",
+   "tests/test_xmltodict.py"
+  ],
+  "stub_sha256": "2a517035ec7f67ba0c568bdaa4c3adc653362a0ee92ca6e5ebfed0555763eb38",
+  "round": 1,
+  "target_tests": 329,
+  "other_tests": 0,
+  "test_ids_sha256": "6e387f4c45b8e55be36e10f1107f76a5fd2ba0a4276eb4df6e13c5d867e1bc8f"
+ },
+ {
+  "id": "toolz-de1129",
+  "repo": "https://github.com/pytoolz/toolz",
+  "sha": "451af60dec590a6010e2babdbf391ea8f815122f",
+  "module": "toolz/itertoolz.py",
+  "functions": [
+   "count",
+   "pluck",
+   "join",
+   "diff",
+   "topk",
+   "peek",
+   "peekn",
+   "random_sample"
+  ],
+  "removed_lines": 90,
+  "hidden": [
+   "bench/test_join.py",
+   "bench/test_pluck.py",
+   "toolz/sandbox/tests/test_core.py",
+   "toolz/tests/test_itertoolz.py",
+   "toolz/tests/test_recipes.py"
+  ],
+  "run": [
+   "bench/test_join.py",
+   "bench/test_pluck.py",
+   "toolz/sandbox/tests/test_core.py",
+   "toolz/tests/test_curried.py",
+   "toolz/tests/test_functoolz.py",
+   "toolz/tests/test_inspect_args.py",
+   "toolz/tests/test_itertoolz.py",
+   "toolz/tests/test_recipes.py"
+  ],
+  "stub_sha256": "d95bcda98b5d24f022008b4777a38ca06a9cf056f4241b69968761990e001732",
+  "round": 1,
+  "target_tests": 21,
+  "other_tests": 107,
+  "test_ids_sha256": "880c5f68d3850704a87b67afa14d7ca5fc43bb358133772a25ab07387467a263"
+ },
+ {
+  "id": "toolz-93a815",
+  "repo": "https://github.com/pytoolz/toolz",
+  "sha": "451af60dec590a6010e2babdbf391ea8f815122f",
+  "module": "toolz/dicttoolz.py",
+  "functions": [
+   "dissoc",
+   "update_in",
+   "get_in"
+  ],
+  "removed_lines": 37,
+  "hidden": [
+   "toolz/tests/test_dicttoolz.py"
+  ],
+  "run": [
+   "toolz/tests/test_dicttoolz.py",
+   "toolz/tests/test_inspect_args.py"
+  ],
+  "stub_sha256": "ccb62234a1829342b1e6307f468f1db16c5f33a0afe6c083d8da2a278fe167df",
+  "round": 1,
+  "target_tests": 12,
+  "other_tests": 56,
+  "test_ids_sha256": "7fa1a583822fa1ca287c8a585c7dfd826df4e37196c9ed75860a8238525cde93"
+ },
+ {
+  "id": "voluptuous-3ca2e0",
+  "repo": "https://github.com/alecthomas/voluptuous",
+  "sha": "fd16503e8cd71ab1e1e83baf1a187a42f79e5115",
+  "module": "voluptuous/dataclasses_support.py",
+  "functions": [
+   "DataclassSchema.__init__",
+   "get_dataclass_fields"
+  ],
+  "removed_lines": 52,
+  "hidden": [
+   "voluptuous/tests/test_dataclasses.py",
+   "voluptuous/tests/tests.py"
+  ],
+  "run": [
+   "voluptuous/tests/test_dataclasses.py",
+   "voluptuous/tests/tests.py"
+  ],
+  "stub_sha256": "e82ac659855ab2f3394d81734b679c9d00b6193e141db6dd8c2f89ec6f1445a9",
+  "round": 1,
+  "target_tests": 30,
+  "other_tests": 210,
+  "test_ids_sha256": "f816dc4055989d053df7bcfb1c048ac60db86af375ebbc6a020b0b52f99a926e"
+ },
+ {
+  "id": "flake8-c8d6b5",
+  "repo": "https://github.com/PyCQA/flake8",
+  "sha": "7773f57fbe72d55f0bc32908ed4b81c34b8d3a29",
+  "module": "src/flake8/utils.py",
+  "functions": [
+   "matches_filename",
+   "get_python_version",
+   "parse_comma_separated_list",
+   "parse_files_to_codes_mapping",
+   "fnmatch"
+  ],
+  "removed_lines": 80,
+  "hidden": [
+   "tests/integration/test_main.py",
+   "tests/unit/test_discover_files.py",
+   "tests/unit/test_style_guide.py",
+   "tests/unit/test_utils.py"
+  ],
+  "run": [
+   "tests/integration/test_main.py",
+   "tests/unit/test_discover_files.py",
+   "tests/unit/test_file_processor.py",
+   "tests/unit/test_style_guide.py",
+   "tests/unit/test_utils.py"
+  ],
+  "stub_sha256": "f3c23b110fceed2e28beab24b8222f09dcee3c69d1b9e810ae32a76c43db6f16",
+  "round": 2,
+  "target_tests": 68,
+  "other_tests": 95,
+  "test_ids_sha256": "a99c3ea40381c2a8d2074eb1a0254ea66d49127e8697be7187ec1bb4c6c0dd04"
+ },
+ {
+  "id": "flake8-92d7db",
+  "repo": "https://github.com/PyCQA/flake8",
+  "sha": "7773f57fbe72d55f0bc32908ed4b81c34b8d3a29",
+  "module": "src/flake8/style_guide.py",
+  "functions": [
+   "StyleGuide.handle_error",
+   "DecisionEngine.was_selected",
+   "DecisionEngine.was_ignored",
+   "DecisionEngine.decision_for",
+   "StyleGuideManager.populate_style_guides_with",
+   "StyleGuideManager.handle_error",
+   "StyleGuide.applies_to"
+  ],
+  "removed_lines": 57,
+  "hidden": [
+   "tests/unit/test_decision_engine.py",
+   "tests/unit/test_style_guide.py"
+  ],
+  "run": [
+   "tests/integration/test_api_legacy.py",
+   "tests/integration/test_checker.py",
+   "tests/unit/test_checker_manager.py",
+   "tests/unit/test_decision_engine.py",
+   "tests/unit/test_legacy_api.py",
+   "tests/unit/test_style_guide.py"
+  ],
+  "stub_sha256": "c302067d7e6886f6655fefc5df4463618c28ff69f73f71f2801c4c8df76411d7",
+  "round": 2,
+  "target_tests": 75,
+  "other_tests": 36,
+  "test_ids_sha256": "9eccc51921400c6071a3cdca814acc81834584cb3351908966dbccd88bc488a9"
+ },
+ {
+  "id": "validators-6facbd",
+  "repo": "https://github.com/python-validators/validators",
+  "sha": "22786cc6e7283a0fa452c179797e447f798db9f0",
+  "module": "src/validators/domain.py",
+  "functions": [
+   "domain",
+   "_relies_on_idna_mapping"
+  ],
+  "removed_lines": 40,
+  "hidden": [
+   "tests/test_domain.py",
+   "tests/test_email.py",
+   "tests/test_url.py"
+  ],
+  "run": [
+   "tests/test_domain.py",
+   "tests/test_email.py",
+   "tests/test_url.py"
+  ],
+  "stub_sha256": "b9d10c2e5dba0e7d290c964ed2afb40a08ff92bdd45e75a0ec371e6d627dbde1",
+  "round": 2,
+  "target_tests": 287,
+  "other_tests": 201,
+  "test_ids_sha256": "372c7b330d3ea70ced0b98794331275093d95f2fe7886ca41cdcb77e585bb12c"
+ },
+ {
+  "id": "python-rsa-50a836",
+  "repo": "https://github.com/sybrenstuvel/python-rsa",
+  "sha": "42b0e14ffbeeb9d99d1037e6440a2cc61780e4ea",
+  "module": "rsa/pkcs1.py",
+  "functions": [
+   "verify",
+   "find_signature_hash",
+   "yield_fixedblocks",
+   "compute_hash",
+   "_find_method_hash"
+  ],
+  "removed_lines": 45,
+  "hidden": [
+   "tests/test_pkcs1.py"
+  ],
+  "run": [
+   "tests/test_cli.py",
+   "tests/test_pkcs1.py"
+  ],
+  "stub_sha256": "ad0bc21c7d489bccaf783bafeed4cd973f1820d55820db847705a92c1c16a6c1",
+  "round": 2,
+  "target_tests": 10,
+  "other_tests": 4,
+  "test_ids_sha256": "710b8589a66feb974ace73be6fb3299ba0f650f5897fd1afb1fa2a6d8192f749"
+ },
+ {
+  "id": "validators-0f15cc",
+  "repo": "https://github.com/python-validators/validators",
+  "sha": "22786cc6e7283a0fa452c179797e447f798db9f0",
+  "module": "src/validators/uri.py",
+  "functions": [
+   "_telnet_url",
+   "uri"
+  ],
+  "removed_lines": 70,
+  "hidden": [
+   "tests/test_uri.py"
+  ],
+  "run": [
+   "tests/test_uri.py"
+  ],
+  "stub_sha256": "2c286f017055a4024f1c5e9f39926569933412f757a1650084be0c08fdc08bef",
+  "round": 2,
+  "target_tests": 61,
+  "other_tests": 0,
+  "test_ids_sha256": "b4a01a5503fcf9c2e5bf9abbd5a36ad08de982579ef74e2de0f6ce0e39c1a752"
+ },
+ {
+  "id": "dominate-84123b",
+  "repo": "https://github.com/Knio/dominate",
+  "sha": "a24e4d7b2388c5eee96398a151f5c95c1e0ae09e",
+  "module": "dominate/dom_tag.py",
+  "functions": [
+   "dom_tag.__init__",
+   "dom_tag.get",
+   "dom_tag.clean_attribute"
+  ],
+  "removed_lines": 52,
+  "hidden": [
+   "tests/test_dom_tag.py",
+   "tests/test_dom_tag_async.py",
+   "tests/test_utils.py"
+  ],
+  "run": [
+   "tests/test_dom_tag.py",
+   "tests/test_dom_tag_async.py",
+   "tests/test_utils.py"
+  ],
+  "stub_sha256": "27d6d256046337626e56b2d5d1486ff681348cac9982d88aef5655293cf2ca00",
+  "round": 2,
+  "target_tests": 13,
+  "other_tests": 5,
+  "test_ids_sha256": "158964b376e024029b39b452703568a9483d88ade053f1755c2610206e7bed29"
+ },
+ {
+  "id": "flake8-49bb40",
+  "repo": "https://github.com/PyCQA/flake8",
+  "sha": "7773f57fbe72d55f0bc32908ed4b81c34b8d3a29",
+  "module": "src/flake8/main/options.py",
+  "functions": [
+   "JobsArgument.__init__",
+   "stage1_arg_parser"
+  ],
+  "removed_lines": 57,
+  "hidden": [
+   "tests/integration/test_aggregator.py",
+   "tests/integration/test_main.py",
+   "tests/unit/test_checker_manager.py",
+   "tests/unit/test_main_options.py",
+   "tests/unit/test_option_manager.py"
+  ],
+  "run": [
+   "tests/integration/test_aggregator.py",
+   "tests/integration/test_checker.py",
+   "tests/integration/test_main.py",
+   "tests/integration/test_plugins.py",
+   "tests/unit/plugins/finder_test.py",
+   "tests/unit/plugins/reporter_test.py",
+   "tests/unit/test_application.py",
+   "tests/unit/test_base_formatter.py",
+   "tests/unit/test_checker_manager.py",
+   "tests/unit/test_decision_engine.py",
+   "tests/unit/test_file_checker.py",
+   "tests/unit/test_file_processor.py",
+   "tests/unit/test_filenameonly_formatter.py",
+   "tests/unit/test_legacy_api.py",
+   "tests/unit/test_main_options.py",
+   "tests/unit/test_nothing_formatter.py",
+   "tests/unit/test_option.py",
+   "tests/unit/test_option_manager.py",
+   "tests/unit/test_options_config.py",
+   "tests/unit/test_style_guide.py"
+  ],
+  "stub_sha256": "0872dd6c30de8140d8d1fe7679d5190aef3083d4600e3c7b9f519bf995d6fe9d",
+  "round": 2,
+  "target_tests": 18,
+  "other_tests": 261,
+  "test_ids_sha256": "3df3ffc85c51be128d87fb244d8976e83159634304fd830b0aff84774ae7bfc6"
+ },
+ {
+  "id": "distlib-8cfb52",
+  "repo": "https://github.com/pypa/distlib",
+  "sha": "7d2829354b1c396c5c537adcc3010c2d24fa75cf",
+  "module": "distlib/database.py",
+  "functions": [
+   "InstalledDistribution.write_installed_files",
+   "InstalledDistribution.check_installed_files",
+   "InstalledDistribution.shared_locations",
+   "InstalledDistribution.write_shared_locations",
+   "InstalledDistribution.get_distinfo_file",
+   "InstalledDistribution.list_distinfo_files",
+   "EggInfoDistribution.check_installed_files"
+  ],
+  "removed_lines": 103,
+  "hidden": [
+   "tests/test_database.py",
+   "tests/test_wheel.py"
+  ],
+  "run": [
+   "tests/test_database.py",
+   "tests/test_locators.py",
+   "tests/test_wheel.py"
+  ],
+  "stub_sha256": "690b70fc1452719c124417949a276b66671b545e3b6be071247bfe51d05cad0f",
+  "round": 2,
+  "target_tests": 14,
+  "other_tests": 68,
+  "test_ids_sha256": "a64e98d32cbe7f73ae1fee26a08c61cccc53d6fde1d75571044ffaf60cb29490"
+ },
+ {
+  "id": "python-semver-7471b2",
+  "repo": "https://github.com/python-semver/python-semver",
+  "sha": "982606660ee2f908084d38e7db6b82398bc4f501",
+  "module": "src/semver/cli.py",
+  "functions": [
+   "main",
+   "cmd_bump",
+   "cmd_check",
+   "createparser",
+   "process"
+  ],
+  "removed_lines": 76,
+  "hidden": [
+   "tests/test_cli_typing.py",
+   "tests/test_deprecated_functions.py",
+   "tests/test_deprecated_typing.py",
+   "tests/test_pysemver-cli.py"
+  ],
+  "run": [
+   "tests/test_cli_typing.py",
+   "tests/test_deprecated_functions.py",
+   "tests/test_deprecated_typing.py",
+   "tests/test_pysemver-cli.py"
+  ],
+  "stub_sha256": "0dc5de9220a8b18eef077ec959e3bf4b374b265ccb6a27d80aa5ceb574cf2178",
+  "round": 2,
+  "target_tests": 30,
+  "other_tests": 29,
+  "test_ids_sha256": "9fc6be3246286f4310696fb9f8dde0fe08b45ec06db42652f2bcb5f46ec7d574"
+ },
+ {
+  "id": "rfc3986-3d0e4d",
+  "repo": "https://github.com/python-hyper/rfc3986",
+  "sha": "3bd3832b72eb981d080514a8192046e3177263be",
+  "module": "src/rfc3986/builder.py",
+  "functions": [
+   "URIBuilder.extend_query_with",
+   "URIBuilder.add_query",
+   "URIBuilder.add_fragment",
+   "URIBuilder.finalize",
+   "URIBuilder.__init__",
+   "URIBuilder.from_uri",
+   "URIBuilder.add_scheme",
+   "URIBuilder.add_credentials",
+   "URIBuilder.add_host",
+   "URIBuilder.add_port"
+  ],
+  "removed_lines": 108,
+  "hidden": [
+   "tests/test_builder.py"
+  ],
+  "run": [
+   "tests/test_builder.py"
+  ],
+  "stub_sha256": "4850a5f05a058225b8f6aa541b3b02884b97ef9fabbe772aacaef5a7a99eeaf5",
+  "round": 2,
+  "target_tests": 73,
+  "other_tests": 0,
+  "test_ids_sha256": "a664457d7a12cebaf376144f39b313abc23e9b6571a049728523ceda13696bf3"
+ },
+ {
+  "id": "mimesis-bad782",
+  "repo": "https://github.com/lk-geimfari/mimesis",
+  "sha": "46fa294b37c2567b8f8e0cf3f4525a79bdd42311",
+  "module": "mimesis/providers/cryptographic.py",
+  "functions": [
+   "Cryptographic.certificate_fingerprint",
+   "Cryptographic.hash",
+   "Cryptographic.jwt",
+   "Cryptographic.api_key"
+  ],
+  "removed_lines": 37,
+  "hidden": [
+   "tests/test_providers/test_generic.py",
+   "tests/test_providers/test_universal/test_cryptographic.py"
+  ],
+  "run": [
+   "tests/test_keys.py",
+   "tests/test_providers/test_generic.py",
+   "tests/test_providers/test_registry.py",
+   "tests/test_providers/test_universal/test_cryptographic.py"
+  ],
+  "stub_sha256": "9f960e3a49a14fdbff19839946c3fbb4508688d41ea9b07b2cca546eb7cfd66c",
+  "round": 2,
+  "target_tests": 52,
+  "other_tests": 1198,
+  "test_ids_sha256": "938808c4d0f47780b0935862d7eff4aef2f37dc14adf3fc6f269340cd4ac754e"
+ },
+ {
+  "id": "cerberus-483034",
+  "repo": "https://github.com/pyeve/cerberus",
+  "sha": "83f5dada76aa3179ef21b677a7f4235bf20c1566",
+  "module": "cerberus/errors.py",
+  "functions": [
+   "ErrorTree.add",
+   "ErrorTree.fetch_errors_from",
+   "ErrorTree.fetch_node_from",
+   "encode_unicode",
+   "BasicErrorHandler._insert_error",
+   "ValidationError.definitions_errors"
+  ],
+  "removed_lines": 55,
+  "hidden": [
+   "cerberus/tests/test_customization.py",
+   "cerberus/tests/test_errors.py",
+   "cerberus/tests/test_normalization.py",
+   "cerberus/tests/test_registries.py",
+   "cerberus/tests/test_schema.py",
+   "cerberus/tests/test_validation.py"
+  ],
+  "run": [
+   "cerberus/benchmarks/test_overall_performance_1.py",
+   "cerberus/benchmarks/test_overall_performance_2.py",
+   "cerberus/tests/test_customization.py",
+   "cerberus/tests/test_errors.py",
+   "cerberus/tests/test_normalization.py",
+   "cerberus/tests/test_registries.py",
+   "cerberus/tests/test_schema.py",
+   "cerberus/tests/test_validation.py"
+  ],
+  "stub_sha256": "318179dc94228deabb7a4b80f968998294e52a6b67b17100f581b3e5e0669dae",
+  "round": 2,
+  "target_tests": 235,
+  "other_tests": 0,
+  "test_ids_sha256": "b2292b7e8e5d8c66aaac5c1b4cb13c98fccfa37ac169dd3dcf706a5a79a7575c"
+ },
+ {
+  "id": "falcon-502848",
+  "repo": "https://github.com/falconry/falcon",
+  "sha": "7151833b8539fa16e9d3d7f4148d038a670ea121",
+  "module": "falcon/request_helpers.py",
+  "functions": [
+   "_header_property",
+   "_parse_etags",
+   "_parse_cookie_header"
+  ],
+  "removed_lines": 64,
+  "hidden": [
+   "tests/test_request_attrs.py"
+  ],
+  "run": [
+   "tests/test_request_attrs.py"
+  ],
+  "stub_sha256": "5b754485d11f8bdc43a1b0615826b58254fb695ce607809030bc77248b817594",
+  "round": 2,
+  "target_tests": 283,
+  "other_tests": 0,
+  "test_ids_sha256": "06745966dfbb28925ae4c8626d64bdf6874cafcc7ff50bb33eb8cf4bc122f61b"
+ },
+ {
+  "id": "rfc3986-a1dca1",
+  "repo": "https://github.com/python-hyper/rfc3986",
+  "sha": "3bd3832b72eb981d080514a8192046e3177263be",
+  "module": "src/rfc3986/iri.py",
+  "functions": [
+   "IRIReference.from_string",
+   "IRIReference.encode"
+  ],
+  "removed_lines": 52,
+  "hidden": [
+   "tests/test_iri.py"
+  ],
+  "run": [
+   "tests/test_iri.py",
+   "tests/test_parseresult.py",
+   "tests/test_unicode_support.py",
+   "tests/test_uri.py"
+  ],
+  "stub_sha256": "75632551bd4d264c1c340f2da9e7b7cced16d5861d8d20aae79e2fa91e10cb97",
+  "round": 2,
+  "target_tests": 11,
+  "other_tests": 2686,
+  "test_ids_sha256": "177762302e381d3f7fe1415881e12ce32c3522261c61ad0c8e211dc1bd61b3b3"
+ },
+ {
+  "id": "python-constraint-29ac2d",
+  "repo": "https://github.com/python-constraint/python-constraint",
+  "sha": "3ef6d5883a79ae3a9f8f83341edc13a38f9f1670",
+  "module": "constraint/constraints.py",
+  "functions": [
+   "VariableMaxSumConstraint.__init__",
+   "VariableExactProdConstraint._get_product_bounds",
+   "SomeInSetConstraint.__init__",
+   "SomeNotInSetConstraint.__init__",
+   "Constraint.preProcess",
+   "Constraint.forwardCheck"
+  ],
+  "removed_lines": 57,
+  "hidden": [
+   "tests/test_constraint.py",
+   "tests/test_doctests.py",
+   "tests/test_solvers.py",
+   "tests/test_weighted_sum.py"
+  ],
+  "run": [
+   "tests/test_constraint.py",
+   "tests/test_doctests.py",
+   "tests/test_parser.py",
+   "tests/test_solvers.py",
+   "tests/test_weighted_sum.py"
+  ],
+  "stub_sha256": "2e8a4278205640b88d71626b61fc7a95feadc7fe9d14ddef578eaf58daa7fcb9",
+  "round": 2,
+  "target_tests": 199,
+  "other_tests": 8,
+  "test_ids_sha256": "6bb20f1dda99f98b52c87452d0a5a66cb653a969682d0ab7c3c8fea3c31d5234"
+ },
+ {
+  "id": "boolean.py-eff765",
+  "repo": "https://github.com/bastikr/boolean.py",
+  "sha": "8a443837e68dc027004294fb17fe1857cf783410",
+  "module": "boolean/boolean.py",
+  "functions": [
+   "Expression.__eq__",
+   "Function.pretty",
+   "NOT.simplify",
+   "NOT.cancel",
+   "NOT.demorgan",
+   "NOT.pretty"
+  ],
+  "removed_lines": 58,
+  "hidden": [
+   "boolean/test_boolean.py"
+  ],
+  "run": [
+   "boolean/test_boolean.py"
+  ],
+  "stub_sha256": "6e03aadea2764cee6d6292b041122942c778464bb0637bb9920e0a1a58aa3f47",
+  "round": 2,
+  "target_tests": 25,
+  "other_tests": 57,
+  "test_ids_sha256": "1c0fed5e68049bbbc98894ec6d88e1ea0e5033475ba7afedc7ba73f1bd3916ee"
+ },
+ {
+  "id": "distlib-60e2a0",
+  "repo": "https://github.com/pypa/distlib",
+  "sha": "7d2829354b1c396c5c537adcc3010c2d24fa75cf",
+  "module": "distlib/markers.py",
+  "functions": [
+   "Evaluator.evaluate",
+   "interpret",
+   "_match_wildcard",
+   "_is_wildcard"
+  ],
+  "removed_lines": 52,
+  "hidden": [
+   "tests/test_markers.py"
+  ],
+  "run": [
+   "tests/test_markers.py",
+   "tests/test_version.py"
+  ],
+  "stub_sha256": "1b3c56fb3ee583aec2419ef4285c77331a2e5e85ad07b19c5fa87bedfee738a9",
+  "round": 2,
+  "target_tests": 16,
+  "other_tests": 54,
+  "test_ids_sha256": "dcd31e5356b2ca69de488bed66164b7f2c3410047dd75a86d4349d60c9a48f0a"
+ },
+ {
+  "id": "python-semver-bd10f1",
+  "repo": "https://github.com/python-semver/python-semver",
+  "sha": "982606660ee2f908084d38e7db6b82398bc4f501",
+  "module": "src/semver/version.py",
+  "functions": [
+   "Version._increment_prerelease",
+   "Version._increment_string",
+   "Version.bump_prerelease",
+   "Version.bump_build",
+   "Version.compare"
+  ],
+  "removed_lines": 87,
+  "hidden": [
+   "tests/test_buffer_types.py",
+   "tests/test_bump.py",
+   "tests/test_bump_build_digitless.py",
+   "tests/test_bump_token_validation.py",
+   "tests/test_cli_typing.py",
+   "tests/test_compare.py",
+   "tests/test_compare_invalid_operands.py",
+   "tests/test_convert2semver.py",
+   "tests/test_deprecated_functions.py",
+   "tests/test_deprecated_typing.py",
+   "tests/test_match.py",
+   "tests/test_max-min.py",
+   "tests/test_parsing.py",
+   "tests/test_prefixed_example.py",
+   "tests/test_pysemver-cli.py",
+   "tests/test_replace.py",
+   "tests/test_semver.py",
+   "tests/test_subclass.py",
+   "tests/test_subclass_typing.py",
+   "tests/test_typeerror-274.py"
+  ],
+  "run": [
+   "tests/test_buffer_types.py",
+   "tests/test_bump.py",
+   "tests/test_bump_build_digitless.py",
+   "tests/test_bump_token_validation.py",
+   "tests/test_cli_typing.py",
+   "tests/test_compare.py",
+   "tests/test_compare_invalid_operands.py",
+   "tests/test_convert2semver.py",
+   "tests/test_deprecated_functions.py",
+   "tests/test_deprecated_typing.py",
+   "tests/test_format.py",
+   "tests/test_get_version.py",
+   "tests/test_immutable.py",
+   "tests/test_index.py",
+   "tests/test_iterator_typing.py",
+   "tests/test_match.py",
+   "tests/test_max-min.py",
+   "tests/test_negative_fractional_parts.py",
+   "tests/test_optional_native_backend.py",
+   "tests/test_parsing.py",
+   "tests/test_prefixed_example.py",
+   "tests/test_pysemver-cli.py",
+   "tests/test_replace.py",
+   "tests/test_semver.py",
+   "tests/test_strict_parsing.py",
+   "tests/test_subclass.py",
+   "tests/test_subclass_typing.py",
+   "tests/test_typeerror-274.py"
+  ],
+  "stub_sha256": "45b014cb861429972153221ef6de75e403ece9278a56dfe9865748ecdeb6eeca",
+  "round": 2,
+  "target_tests": 259,
+  "other_tests": 479,
+  "test_ids_sha256": "a855df94ffb6143debfcda0e957ae4c5044e7c5d7aa2129402c9f276fb1dd6a5"
+ },
+ {
+  "id": "mimesis-a3800a",
+  "repo": "https://github.com/lk-geimfari/mimesis",
+  "sha": "46fa294b37c2567b8f8e0cf3f4525a79bdd42311",
+  "module": "mimesis/providers/payment.py",
+  "functions": [
+   "Payment.ethereum_address",
+   "Payment.credit_card_number",
+   "Payment.credit_card_expiration_date",
+   "Payment.credit_card_owner",
+   "Payment.__init__",
+   "Payment.bitcoin_address"
+  ],
+  "removed_lines": 46,
+  "hidden": [
+   "tests/test_providers/test_generic.py",
+   "tests/test_providers/test_universal/test_payment.py"
+  ],
+  "run": [
+   "tests/test_keys.py",
+   "tests/test_plugins/test_factory/test_field_handlers.py",
+   "tests/test_plugins/test_factory/test_field_params.py",
+   "tests/test_plugins/test_factory/test_locale_override.py",
+   "tests/test_plugins/test_factory/test_raw_factories.py",
+   "tests/test_plugins/test_factory/test_raw_objects.py",
+   "tests/test_providers/test_generic.py",
+   "tests/test_providers/test_registry.py",
+   "tests/test_providers/test_universal/test_payment.py"
+  ],
+  "stub_sha256": "b75158ef88a0565adcab78be03635789115931713afafde596e00c71800243ce",
+  "round": 2,
+  "target_tests": 72,
+  "other_tests": 1136,
+  "test_ids_sha256": "19cd1dec8b39dd2da7f367024b62d17417cd484aa66db583cb03034876001ac8"
+ },
+ {
+  "id": "multipart-417b4c",
+  "repo": "https://github.com/defnull/multipart",
+  "sha": "a19b90f39aa9882dd2cf47b45e0f5980aecdc4d9",
+  "module": "multipart.py",
+  "functions": [
+   "content_disposition_unquote",
+   "parse_options_header",
+   "parse_content_disposition",
+   "_safe_charset"
+  ],
+  "removed_lines": 51,
+  "hidden": [
+   "test/test_header_utils.py",
+   "test/test_legacy_parser.py",
+   "test/test_push_parser.py",
+   "test/test_wsgi_parser.py"
+  ],
+  "run": [
+   "test/test_header_utils.py",
+   "test/test_legacy_parser.py",
+   "test/test_multdict.py",
+   "test/test_push_parser.py",
+   "test/test_wsgi_parser.py"
+  ],
+  "stub_sha256": "1a85c2457dfe0524b03bd333e12b628b1575b742c33b4e8f3ff05b7a9519c57e",
+  "round": 2,
+  "target_tests": 123,
+  "other_tests": 13,
+  "test_ids_sha256": "82fbab97f2d5a705a444ed68934e62660ffe9a7aef556161fbf66f72eb6264f9"
+ },
+ {
+  "id": "distlib-395725",
+  "repo": "https://github.com/pypa/distlib",
+  "sha": "7d2829354b1c396c5c537adcc3010c2d24fa75cf",
+  "module": "distlib/locators.py",
+  "functions": [
+   "Locator.locate",
+   "PyPIRPCLocator.__init__",
+   "Page.__init__",
+   "Page.links",
+   "SimpleScrapingLocator.__init__",
+   "SimpleScrapingLocator._prepare_threads",
+   "SimpleScrapingLocator._wait_threads",
+   "SimpleScrapingLocator._process_download",
+   "SimpleScrapingLocator._should_queue"
+  ],
+  "removed_lines": 145,
+  "hidden": [
+   "tests/test_locators.py"
+  ],
+  "run": [
+   "tests/test_locators.py",
+   "tests/test_resources.py",
+   "tests/test_util.py",
+   "tests/test_wheel.py"
+  ],
+  "stub_sha256": "7b180caf93a3720d9807e144a220ca347b2f58f8985fbcbf4af1f4012c8d79ca",
+  "round": 2,
+  "target_tests": 13,
+  "other_tests": 110,
+  "test_ids_sha256": "82d649c12b5b56be30067fa2e64b0665cec8cbe343260b31f9dfc173b98d4469"
+ },
+ {
+  "id": "python-constraint-1db35e",
+  "repo": "https://github.com/python-constraint/python-constraint",
+  "sha": "3ef6d5883a79ae3a9f8f83341edc13a38f9f1670",
+  "module": "constraint/solvers.py",
+  "functions": [
+   "RecursiveBacktrackingSolver.recursiveBacktracking",
+   "RecursiveBacktrackingSolver.recursiveBacktrackingIter",
+   "ParallelSolver.__init__",
+   "compile_to_function",
+   "sequential_optimized_backtrack"
+  ],
+  "removed_lines": 119,
+  "hidden": [
+   "tests/test_doctests.py",
+   "tests/test_solvers.py"
+  ],
+  "run": [
+   "tests/test_doctests.py",
+   "tests/test_examples.py",
+   "tests/test_solvers.py"
+  ],
+  "stub_sha256": "15dea1c8a6070e48ac63417f5f0e806876812704702cbcabbce84e1041063fa4",
+  "round": 2,
+  "target_tests": 7,
+  "other_tests": 10,
+  "test_ids_sha256": "c427b4689d95849350d5a4abf3668eda84ceaf66d0cf0ff0b5331c9e3337b94d"
+ },
+ {
+  "id": "abseil-py-4bb067",
+  "repo": "https://github.com/abseil/abseil-py",
+  "sha": "9add56d0d103b9fe9115155fe842469da60d9a0d",
+  "module": "absl/flags/_defines.py",
+  "functions": [
+   "DEFINE_integer",
+   "DEFINE_enum",
+   "DEFINE_enum_class",
+   "DEFINE_list",
+   "DEFINE_spaceseplist"
+  ],
+  "removed_lines": 57,
+  "hidden": [
+   "absl/flags/tests/_flagvalues_test.py",
+   "absl/flags/tests/_validators_test.py",
+   "absl/flags/tests/argparse_flags_test.py",
+   "absl/flags/tests/flags_helpxml_test.py",
+   "absl/flags/tests/flags_numeric_bounds_test.py",
+   "absl/flags/tests/flags_test.py",
+   "absl/testing/tests/flagsaver_test.py"
+  ],
+  "run": [
+   "absl/flags/tests/_flagvalues_test.py",
+   "absl/flags/tests/_validators_test.py",
+   "absl/flags/tests/argparse_flags_test.py",
+   "absl/flags/tests/flags_helpxml_test.py",
+   "absl/flags/tests/flags_numeric_bounds_test.py",
+   "absl/flags/tests/flags_test.py",
+   "absl/testing/tests/flagsaver_test.py"
+  ],
+  "stub_sha256": "e1af1308ad7a5a8a113f2e012b0d0262ff9d0ef5cabaea83df4f48c391233b19",
+  "round": 2,
+  "target_tests": 407,
+  "other_tests": 0,
+  "test_ids_sha256": "8097850b54176bc50b89bb1a1278fdc169829fd7c5a570e590b1c40c45856982"
+ },
+ {
+  "id": "gunicorn-b85515",
+  "repo": "https://github.com/benoitc/gunicorn",
+  "sha": "5ced50eedef45f46fa77702f6a6c5e3272bb9278",
+  "module": "gunicorn/config.py",
+  "functions": [
+   "validate_list_of_files_or_patterns",
+   "validate_proxy_protocol",
+   "validate_http_protocols",
+   "_get_default_control_socket",
+   "Config.validate"
+  ],
+  "removed_lines": 68,
+  "hidden": [
+   "examples/dirty_example/test_worker_integration.py",
+   "tests/dirty/test_multi_app_routing.py",
+   "tests/dirty/test_per_app_worker_allocation.py",
+   "tests/dirty/test_streaming_integration.py",
+   "tests/test_arbiter.py",
+   "tests/test_asgi_compliance.py",
+   "tests/test_asgi_config_cache.py",
+   "tests/test_asgi_disconnect.py",
+   "tests/test_asgi_error_handling.py",
+   "tests/test_asgi_forwarded_headers.py",
+   "tests/test_asgi_header_security.py",
+   "tests/test_asgi_http2_response.py",
+   "tests/test_asgi_http_scope.py",
+   "tests/test_asgi_invalid_requests.py",
+   "tests/test_asgi_keepalive_background.py",
+   "tests/test_asgi_keepalive_smuggling.py",
+   "tests/test_asgi_lifespan.py",
+   "tests/test_asgi_nr_conns_shutdown.py",
+   "tests/test_asgi_protocol_compat.py",
+   "tests/test_asgi_protocol_http.py",
+   "tests/test_asgi_request_base.py",
+   "tests/test_asgi_request_build.py",
+   "tests/test_asgi_response_headers.py",
+   "tests/test_asgi_streaming.py",
+   "tests/test_asgi_uwsgi.py",
+   "tests/test_asgi_valid_requests.py",
+   "tests/test_asgi_websocket_protocol.py",
+   "tests/test_asgi_worker.py",
+   "tests/test_bare_lf.py"
+  ],
+  "run": [
+   "examples/deep/test.py",
+   "examples/dirty_example/test_worker_integration.py",
+   "examples/http2_features/test_http2.py",
+   "examples/test.py",
+   "tests/ctl/test_handlers.py",
+   "tests/ctl/test_server.py",
+   "tests/dirty/test_arbiter_signals.py",
+   "tests/dirty/test_multi_app_routing.py",
+   "tests/dirty/test_per_app_worker_allocation.py",
+   "tests/dirty/test_streaming_integration.py",
+   "tests/docker/dirty_arbiter/test_parent_death.py",
+   "tests/docker/per_app_allocation/test_per_app_e2e.py",
+   "tests/docker/stress/test_faults.py",
+   "tests/docker/stress/test_stress.py",
+   "tests/test_arbiter.py",
+   "tests/test_asgi_compliance.py",
+   "tests/test_asgi_config_cache.py",
+   "tests/test_asgi_disconnect.py",
+   "tests/test_asgi_error_handling.py",
+   "tests/test_asgi_forwarded_headers.py",
+   "tests/test_asgi_header_security.py",
+   "tests/test_asgi_http2_response.py",
+   "tests/test_asgi_http_scope.py",
+   "tests/test_asgi_invalid_requests.py",
+   "tests/test_asgi_keepalive_background.py",
+   "tests/test_asgi_keepalive_smuggling.py",
+   "tests/test_asgi_lifespan.py",
+   "tests/test_asgi_nr_conns_shutdown.py",
+   "tests/test_asgi_protocol_compat.py",
+   "tests/test_asgi_protocol_http.py",
+   "tests/test_asgi_proxy_protocol.py",
+   "tests/test_asgi_request_base.py",
+   "tests/test_asgi_request_build.py",
+   "tests/test_asgi_response_headers.py",
+   "tests/test_asgi_streaming.py",
+   "tests/test_asgi_uwsgi.py",
+   "tests/test_asgi_valid_requests.py",
+   "tests/test_asgi_websocket_protocol.py",
+   "tests/test_asgi_worker.py",
+   "tests/test_bare_lf.py"
+  ],
+  "stub_sha256": "4c9d16cf1da8b4acb1371e19697979e56d4da82983d7e2c62fc66b70cdb6149c",
+  "round": 2,
+  "target_tests": 524,
+  "other_tests": 175,
+  "test_ids_sha256": "754cb5a6267d904e0d0916012dede7b90510cb5fbba63279e681fa27a24c7c5f"
+ },
+ {
+  "id": "inflection-8f9bbf",
+  "repo": "https://github.com/jpvanhal/inflection",
+  "sha": "53f306e850b2bf3e580dd40c0a4141d9f18ebb93",
+  "module": "inflection/__init__.py",
+  "functions": [
+   "singularize",
+   "titleize",
+   "underscore",
+   "_irregular",
+   "camelize",
+   "humanize",
+   "ordinal"
+  ],
+  "removed_lines": 79,
+  "hidden": [
+   "test_inflection.py"
+  ],
+  "run": [
+   "test_inflection.py"
+  ],
+  "stub_sha256": "8d7c17c553159fb9dc004337b703942c7969db2c211377f22a0b1043ddacef97",
+  "round": 2,
+  "target_tests": 517,
+  "other_tests": 0,
+  "test_ids_sha256": "b53511d6a04e8f73773a5995e9907f617e4f298e1a197f40e512f8f264de5c8c"
+ },
+ {
+  "id": "abseil-py-74fe83",
+  "repo": "https://github.com/abseil/abseil-py",
+  "sha": "9add56d0d103b9fe9115155fe842469da60d9a0d",
+  "module": "absl/flags/_validators.py",
+  "functions": [
+   "mark_flags_as_mutual_exclusive",
+   "mark_bool_flags_as_mutual_exclusive",
+   "register_validator",
+   "validator",
+   "register_multi_flags_validator",
+   "multi_flags_validator",
+   "mark_flag_as_required"
+  ],
+  "removed_lines": 80,
+  "hidden": [
+   "absl/flags/tests/_flagvalues_test.py",
+   "absl/flags/tests/_validators_test.py",
+   "absl/flags/tests/argparse_flags_test.py",
+   "absl/flags/tests/flags_numeric_bounds_test.py",
+   "absl/flags/tests/flags_test.py",
+   "absl/testing/tests/flagsaver_test.py"
+  ],
+  "run": [
+   "absl/flags/tests/_flagvalues_test.py",
+   "absl/flags/tests/_validators_test.py",
+   "absl/flags/tests/argparse_flags_test.py",
+   "absl/flags/tests/flags_numeric_bounds_test.py",
+   "absl/flags/tests/flags_test.py",
+   "absl/testing/tests/flagsaver_test.py"
+  ],
+  "stub_sha256": "b3f57f1fa33a8869b93465f441c5171f6bded60af2defc33448dc283eb5178b8",
+  "round": 2,
+  "target_tests": 159,
+  "other_tests": 230,
+  "test_ids_sha256": "9c15c88e55e025f36028d209612b13027ab6b896dc03a130a4283fdb7666f274"
+ },
+ {
+  "id": "elementpath-710e5e",
+  "repo": "https://github.com/sissaschool/elementpath",
+  "sha": "62f1f7f586ef4157db6850396bbcd68a19505455",
+  "module": "elementpath/xpath1/xpath1_parser.py",
+  "functions": [
+   "XPath1Parser.expected_next",
+   "XPath1Parser.get_function"
+  ],
+  "removed_lines": 44,
+  "hidden": [
+   "tests/test_xpath1_parser.py"
+  ],
+  "run": [
+   "tests/test_xpath1_parser.py"
+  ],
+  "stub_sha256": "893282a8eb79897d47dc6373c2e88d3a64f00f009b629c31ce6e5cfbc46b7d7c",
+  "round": 2,
+  "target_tests": 56,
+  "other_tests": 23,
+  "test_ids_sha256": "551799b154375538d3b8664d816bb3356cda207630eddd12684a249fdc90593e"
+ },
+ {
+  "id": "elementpath-db83ff",
+  "repo": "https://github.com/sissaschool/elementpath",
+  "sha": "62f1f7f586ef4157db6850396bbcd68a19505455",
+  "module": "elementpath/xpath_context.py",
+  "functions": [
+   "XPathSchemaContext.iter_matching_nodes",
+   "XPathContext.get_context_item",
+   "XPathContext.iter_product",
+   "XPathContext.iter_matching_nodes",
+   "XPathContext.iter_siblings"
+  ],
+  "removed_lines": 124,
+  "hidden": [
+   "tests/test_xpath_context.py",
+   "tests/test_xpath_tokens.py"
+  ],
+  "run": [
+   "tests/test_xpath_context.py",
+   "tests/test_xpath_nodes.py",
+   "tests/test_xpath_tokens.py"
+  ],
+  "stub_sha256": "3ab3a9834fe1df8499b92b01b4d7114e94f4baadf3a272d12c9be34820603e1e",
+  "round": 2,
+  "target_tests": 19,
+  "other_tests": 101,
+  "test_ids_sha256": "db97ba094e9cb8b07cea1417f5fcad767918e811fb4d3758305b115e02a78cc8"
+ },
+ {
+  "id": "lark-a53ef3",
+  "repo": "https://github.com/lark-parser/lark",
+  "sha": "68c8727e1ed13d07c267cd08b780c256b3fee63f",
+  "module": "lark/visitors.py",
+  "functions": [
+   "visit_children_decor",
+   "v_args",
+   "merge_transformers"
+  ],
+  "removed_lines": 40,
+  "hidden": [
+   "tests/test_parser.py",
+   "tests/test_tools.py",
+   "tests/test_tree_forest_transformer.py",
+   "tests/test_trees.py"
+  ],
+  "run": [
+   "tests/test_parser.py",
+   "tests/test_tools.py",
+   "tests/test_tree_forest_transformer.py",
+   "tests/test_trees.py"
+  ],
+  "stub_sha256": "8e578a6a722a2cababb401396dab524abee7d19bf9304c3bc576d9c4db995cf4",
+  "round": 2,
+  "target_tests": 1019,
+  "other_tests": 13,
+  "test_ids_sha256": "fc11795f0928d25656b034b02047ae1287780f682c4049907622f091a323376b"
+ },
+ {
+  "id": "lark-bc4c5c",
+  "repo": "https://github.com/lark-parser/lark",
+  "sha": "68c8727e1ed13d07c267cd08b780c256b3fee63f",
+  "module": "lark/load_grammar.py",
+  "functions": [
+   "sha256_digest",
+   "EBNF_to_BNF._add_repeat_rule",
+   "EBNF_to_BNF._add_repeat_opt_rule",
+   "EBNF_to_BNF._generate_repeats",
+   "list_grammar_imports"
+  ],
+  "removed_lines": 48,
+  "hidden": [
+   "tests/test_grammar.py"
+  ],
+  "run": [
+   "tests/test_grammar.py"
+  ],
+  "stub_sha256": "94f1b9f9f73da8ae0cd48b4842c1abf8b6f551f137afe6ddb7be03a522545abf",
+  "round": 2,
+  "target_tests": 10,
+  "other_tests": 18,
+  "test_ids_sha256": "65b83a150e34de45e1cb1d05431b4cf84d41663b647cf3583565b682ce3ed4ee"
+ },
+ {
+  "id": "click-62570c",
+  "repo": "https://github.com/pallets/click",
+  "sha": "fb0a8e1a6283e5267478120a6cc0a01909fff3b0",
+  "module": "src/click/shell_completion.py",
+  "functions": [
+   "_is_incomplete_argument",
+   "_is_incomplete_option",
+   "_resolve_context"
+  ],
+  "removed_lines": 63,
+  "hidden": [
+   "tests/test_shell_completion.py"
+  ],
+  "run": [
+   "tests/test_shell_completion.py",
+   "tests/unit/test_shell_completion/test_CompletionItem.py",
+   "tests/unit/test_shell_completion/test_FishComplete.py",
+   "tests/unit/test_shell_completion/test_PowerShellComplete.py",
+   "tests/unit/test_shell_completion/test_add_completion_class.py",
+   "tests/unit/test_shell_completion/test_shell_complete.py",
+   "tests/unit/test_shell_completion/test_split_arg_string.py"
+  ],
+  "stub_sha256": "d7a07bac38bf660cca9632ed3a4a3d9391bdd22233731a42a441fe7eaa608676",
+  "round": 2,
+  "target_tests": 51,
+  "other_tests": 16,
+  "test_ids_sha256": "0a23325a40b5f93db6cd9e07bc728bc4f8cec6895695f0aede57c0e4a1c22b0f"
+ },
+ {
+  "id": "abseil-py-ec2018",
+  "repo": "https://github.com/abseil/abseil-py",
+  "sha": "9add56d0d103b9fe9115155fe842469da60d9a0d",
+  "module": "absl/logging/converter.py",
+  "functions": [
+   "standard_to_absl",
+   "get_initial_for_level",
+   "absl_to_cpp",
+   "absl_to_standard"
+  ],
+  "removed_lines": 40,
+  "hidden": [
+   "absl/logging/tests/converter_test.py"
+  ],
+  "run": [
+   "absl/logging/tests/converter_test.py"
+  ],
+  "stub_sha256": "7da3d339d68c19febb0ee7b6cbf99a28557454cbb94d05a401764d98c22c5c9e",
+  "round": 2,
+  "target_tests": 65,
+  "other_tests": 0,
+  "test_ids_sha256": "bc85373bd9dcef2b671d710422b2072226c739cfbcded13751ba596ce0582dcf"
+ },
+ {
+  "id": "click-a9f459",
+  "repo": "https://github.com/pallets/click",
+  "sha": "fb0a8e1a6283e5267478120a6cc0a01909fff3b0",
+  "module": "src/click/formatting.py",
+  "functions": [
+   "HelpFormatter.write_dl",
+   "HelpFormatter.section",
+   "join_options",
+   "wrap_text",
+   "HelpFormatter.write_usage"
+  ],
+  "removed_lines": 117,
+  "hidden": [
+   "tests/test_arguments.py",
+   "tests/test_defaults.py",
+   "tests/unit/test_formatting/test_HelpFormatter.py",
+   "tests/unit/test_formatting/test_wrap_text.py"
+  ],
+  "run": [
+   "tests/test_arguments.py",
+   "tests/test_defaults.py",
+   "tests/unit/test_formatting/test_HelpFormatter.py",
+   "tests/unit/test_formatting/test_wrap_text.py"
+  ],
+  "stub_sha256": "74c70bde00981fdcd817945d4b059ede9043d2be12597fe0797079051042a8a2",
+  "round": 2,
+  "target_tests": 81,
+  "other_tests": 108,
+  "test_ids_sha256": "48681db4ac812af9a6699afe5e0a258de8e1584b4c3f3609d77b1746f5b4cca3"
+ },
+ {
+  "id": "h11-5aaabb",
+  "repo": "https://github.com/python-hyper/h11",
+  "sha": "db194cfc436a6f803cc5f0640029f5453d025f0e",
+  "module": "h11/_connection.py",
+  "functions": [
+   "Connection.send",
+   "Connection.send_with_data_passthrough",
+   "Connection.start_next_cycle",
+   "Connection.receive_data",
+   "Connection.next_event"
+  ],
+  "removed_lines": 66,
+  "hidden": [
+   "h11/tests/test_against_stdlib_http.py",
+   "h11/tests/test_connection.py"
+  ],
+  "run": [
+   "h11/tests/test_against_stdlib_http.py",
+   "h11/tests/test_connection.py",
+   "h11/tests/test_state.py"
+  ],
+  "stub_sha256": "42c02e7d42d51c8ad51f4ec0fedd13c2f8b82ea6249031fd04f6aa962ccca684",
+  "round": 2,
+  "target_tests": 32,
+  "other_tests": 12,
+  "test_ids_sha256": "c2aaf8baaad57d229b2b08c7305a75a634afd24713f5baef45ff058a93f6add1"
+ },
+ {
+  "id": "python-constraint-17af78",
+  "repo": "https://github.com/python-constraint/python-constraint",
+  "sha": "3ef6d5883a79ae3a9f8f83341edc13a38f9f1670",
+  "module": "constraint/problem.py",
+  "functions": [
+   "Problem.addConstraint",
+   "Problem.getSolution",
+   "Problem.getSolutions",
+   "Problem.getSolutionIter",
+   "Problem.getSolutionsOrderedList",
+   "Problem.getSolutionsAsListDict",
+   "Problem.__init__"
+  ],
+  "removed_lines": 64,
+  "hidden": [
+   "test.py",
+   "tests/test_constraint.py",
+   "tests/test_doctests.py",
+   "tests/test_problem.py",
+   "tests/test_solvers.py",
+   "tests/test_weighted_sum.py"
+  ],
+  "run": [
+   "test.py",
+   "tests/test_constraint.py",
+   "tests/test_doctests.py",
+   "tests/test_problem.py",
+   "tests/test_solvers.py",
+   "tests/test_util_benchmark.py",
+   "tests/test_weighted_sum.py"
+  ],
+  "stub_sha256": "fb3c9ca4cabd49d23d75f0c620fec585f2db31761ecf091d763cc5ad19b398aa",
+  "round": 2,
+  "target_tests": 205,
+  "other_tests": 0,
+  "test_ids_sha256": "80ed0227248e282b36f7ef383bd81a39c2e94a45b09eafd8c6bc47fdfcf7ad8a"
+ },
+ {
+  "id": "ptyprocess-77b309",
+  "repo": "https://github.com/pexpect/ptyprocess",
+  "sha": "12d3221806c0a7cf114b894101814b1f9e338ed4",
+  "module": "ptyprocess/ptyprocess.py",
+  "functions": [
+   "PtyProcess.getecho",
+   "PtyProcess.setecho",
+   "PtyProcess.read",
+   "PtyProcess.readline",
+   "PtyProcess.sendcontrol",
+   "PtyProcess.terminate"
+  ],
+  "removed_lines": 87,
+  "hidden": [
+   "tests/test_echo.py",
+   "tests/test_spawn.py"
+  ],
+  "run": [
+   "tests/test_echo.py",
+   "tests/test_invalid_binary.py",
+   "tests/test_preexec_fn.py",
+   "tests/test_spawn.py",
+   "tests/test_wait.py"
+  ],
+  "stub_sha256": "d15a7d4e814759c7286b21a0bb5e38501e03bb02ba896ebd6eb5a1fa99ff2b0a",
+  "round": 2,
+  "target_tests": 8,
+  "other_tests": 7,
+  "test_ids_sha256": "cf9204c29d717df39223dab80b8f79033d85168b7d69154d48f7d4da857748f8"
+ },
+ {
+  "id": "gunicorn-8bb996",
+  "repo": "https://github.com/benoitc/gunicorn",
+  "sha": "5ced50eedef45f46fa77702f6a6c5e3272bb9278",
+  "module": "gunicorn/dirty/pidfile.py",
+  "functions": [
+   "read_trusted_pid",
+   "write_pidfile",
+   "process_owned_by_us"
+  ],
+  "removed_lines": 38,
+  "hidden": [
+   "tests/test_arbiter.py",
+   "tests/test_dirty_arbiter.py",
+   "tests/test_dirty_pidfile.py"
+  ],
+  "run": [
+   "tests/ctl/test_handlers.py",
+   "tests/ctl/test_server.py",
+   "tests/test_arbiter.py",
+   "tests/test_dirty_arbiter.py",
+   "tests/test_dirty_pidfile.py",
+   "tests/test_pidfile.py"
+  ],
+  "stub_sha256": "3b56d9f1974123d592818ceaf5ae417b878b916d0ead5f2fd9caff3078f5eeb5",
+  "round": 2,
+  "target_tests": 11,
+  "other_tests": 129,
+  "test_ids_sha256": "19bdd27d16bab4791b3e0fcce580d80e291b12a6580f65eed08c9d15430371e5"
+ },
+ {
+  "id": "elementpath-e8a1b7",
+  "repo": "https://github.com/sissaschool/elementpath",
+  "sha": "62f1f7f586ef4157db6850396bbcd68a19505455",
+  "module": "elementpath/datatypes/datetime.py",
+  "functions": [
+   "Duration.__init__",
+   "Duration.fromstring",
+   "Duration._compare_durations",
+   "get_comparable_datetimes",
+   "AbstractDateTime.fromstring"
+  ],
+  "removed_lines": 93,
+  "hidden": [
+   "tests/test_collations.py",
+   "tests/test_datatypes.py",
+   "tests/test_helpers.py",
+   "tests/test_xpath1_parser.py",
+   "tests/test_xpath2_constructors.py",
+   "tests/test_xpath2_functions.py",
+   "tests/test_xpath2_parser.py",
+   "tests/test_xpath30.py",
+   "tests/test_xpath31.py",
+   "tests/test_xpath_context.py",
+   "tests/test_xpath_nodes.py"
+  ],
+  "run": [
+   "tests/run_w3c_tests.py",
+   "tests/test_collations.py",
+   "tests/test_datatypes.py",
+   "tests/test_helpers.py",
+   "tests/test_package.py",
+   "tests/test_xpath1_parser.py",
+   "tests/test_xpath2_constructors.py",
+   "tests/test_xpath2_functions.py",
+   "tests/test_xpath2_parser.py",
+   "tests/test_xpath30.py",
+   "tests/test_xpath31.py",
+   "tests/test_xpath_context.py",
+   "tests/test_xpath_nodes.py"
+  ],
+  "stub_sha256": "611ca36064841f2dc19bfdd0bda6a5cc1dd060dad3452d4232bb9af59cd9c349",
+  "round": 2,
+  "target_tests": 1226,
+  "other_tests": 4,
+  "test_ids_sha256": "927b2bf59805d17ba9ca32f6d48492df46c83877a2bbbd8a38625cae081f6c10"
+ }
+]
