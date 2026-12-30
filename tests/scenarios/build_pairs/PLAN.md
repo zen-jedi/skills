@@ -75,3 +75,6 @@ Only failures of the instrument (server or transport error, judge timeout) are r
   could give up on a long wait and send its request twice. Both would hurt the arm with more requests. The relay now
   answers at once with comment lines, and waiting is excluded from the limit. The runs made until then (4 finished) were
   set aside unread and round 1 started again.
+- 2026-12-30, after 9 runs of round 1, none read: the code also demanded at most one running request of other users,
+  which this plan never said and which stopped the work for an hour. It now asks what the plan says, an empty queue,
+  and a server cache under 10%. The finished runs stay, the 3 unfinished ones start again.

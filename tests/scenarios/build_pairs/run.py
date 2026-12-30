@@ -34,18 +34,16 @@ def quiet():
     c.request("GET", "/metrics")
     body = c.getresponse().read().decode()
     c.close()
-    got = {}
+    names = ("vllm:num_requests_waiting", "vllm:kv_cache_usage_perc")
+    got = dict.fromkeys(names, 0.0)
     for line in body.splitlines():
-        key = line.split("{")[0]
-        if key in ("vllm:num_requests_running", "vllm:num_requests_waiting"):
-            got[key] = got.get(key, 0) + float(line.split()[-1])
+        if line.split("{")[0] in names:
+            got[line.split("{")[0]] += float(line.split()[-1])
+    if names[0] + "{" not in body:
+        return False
+    server = got[names[0]] == 0 and got[names[1]] < 0.1
     free = next(int(x.split()[1]) for x in open("/proc/meminfo") if x.startswith("MemAvailable")) >> 20
-    return (
-        got.get("vllm:num_requests_waiting", 1) == 0
-        and got["vllm:num_requests_running"] <= 1
-        and os.getloadavg()[0] < 48
-        and free > 8
-    )
+    return server and os.getloadavg()[0] < 48 and free > 8
 
 
 def calm():
