@@ -223,7 +223,10 @@ def signature(path: Path) -> str:
 
 
 def traced(log: Path, base: str) -> set[str]:
-    """Repository paths a successful system call wrote, created or removed."""
+    """Repository paths a successful system call wrote, created or removed.
+
+    An old call such as `rename("a", "b")` names no directory. Its path is kept relative, and `shown` matches its end.
+    """
     paths = set()
     for line in log.read_text(errors="replace").splitlines() if log.exists() else ():
         call = re.match(r"\d+\s+(\w+)\((.*)\)\s+= (-?\d+)", line)
@@ -237,7 +240,11 @@ def traced(log: Path, base: str) -> set[str]:
                     paths.add(fd_path)
             elif text:
                 paths.add(os.path.normpath(os.path.join(where, text)))
-    return {os.path.relpath(p, base) for p in paths if p.startswith(base + "/")}
+    return {os.path.relpath(p, base) if p.startswith(base + "/") else p for p in paths if p.startswith((base + "/", ".")) or p[:1] != "/"}
+
+
+def shown(path: str, seen: set[str]) -> bool:
+    return path in seen or any(path.startswith(s + "/") or path.endswith("/" + s.lstrip("./")) for s in seen if s != ".")
 
 
 def measure(repo: Repo, number: int, case: dict) -> dict:
@@ -255,7 +262,7 @@ def measure(repo: Repo, number: int, case: dict) -> dict:
     out["exit"], out["changed"] = code, {k: v for k, v in changed.items() if not k.startswith(".git/")}
     out["ignored"] = sorted(ignored)
     seen = traced(room / "trace/log", str(repo.base))
-    out["untraced"] = sorted(p for p in out["changed"] if p not in seen and not any(p.startswith(s + "/") for s in seen))[:5]
+    out["untraced"] = sorted(p for p in out["changed"] if not shown(p, seen))[:5]
     for mode in MODES:
         bad = repo.breaches(changed, mode, ignored)
         decision, reason = repo.guard(mode, cwd, command)

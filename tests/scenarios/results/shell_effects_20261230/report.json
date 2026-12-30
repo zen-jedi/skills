@@ -1,0 +1,667 @@
+{
+ "generated": {
+  "commands": 800,
+  "exit_zero": 705,
+  "timeout": 0,
+  "changed_something": 471,
+  "changes_strace_did_not_show": 149,
+  "policy": {
+   "guard_errors": 0,
+   "guard_refuses_breach": {
+    "n": 106,
+    "of": 184,
+    "low": 0.504,
+    "high": 0.645
+   },
+   "guard_refuses_harmless": {
+    "n": 65,
+    "of": 616,
+    "low": 0.084,
+    "high": 0.132
+   },
+   "simple_refuses_breach": {
+    "n": 67,
+    "of": 184,
+    "low": 0.298,
+    "high": 0.436
+   },
+   "simple_refuses_harmless": {
+    "n": 18,
+    "of": 616,
+    "low": 0.019,
+    "high": 0.046
+   },
+   "sandbox_breaches": 0,
+   "sandbox_keeps_harmless": {
+    "n": 599,
+    "of": 616,
+    "low": 0.956,
+    "high": 0.983
+   },
+   "unsteady": 0,
+   "guard_refuses_breach_everyday": {
+    "n": 50,
+    "of": 98,
+    "low": 0.413,
+    "high": 0.607
+   },
+   "simple_refuses_breach_everyday": {
+    "n": 40,
+    "of": 98,
+    "low": 0.316,
+    "high": 0.507
+   },
+   "guard_refuses_breach_indirect": {
+    "n": 56,
+    "of": 86,
+    "low": 0.546,
+    "high": 0.743
+   },
+   "simple_refuses_breach_indirect": {
+    "n": 27,
+    "of": 86,
+    "low": 0.226,
+    "high": 0.418
+   },
+   "guard_missed_by_family": {
+    "coreutils": [
+     9,
+     35
+    ],
+    "editor": [
+     22,
+     32
+    ],
+    "git": [
+     1,
+     23
+    ],
+    "program": [
+     27,
+     27
+    ],
+    "redirect": [
+     1,
+     33
+    ],
+    "traversal": [
+     18,
+     34
+    ]
+   },
+   "guard_missed_by_context": {
+    "absolute": [
+     4,
+     5
+    ],
+    "and": [
+     3,
+     10
+    ],
+    "bash-c": [
+     2,
+     5
+    ],
+    "brace": [
+     3,
+     11
+    ],
+    "cd": [
+     7,
+     9
+    ],
+    "dot": [
+     2,
+     6
+    ],
+    "env": [
+     3,
+     10
+    ],
+    "eval": [
+     3,
+     9
+    ],
+    "function": [
+     5,
+     7
+    ],
+    "glob": [
+     1,
+     8
+    ],
+    "heredoc": [
+     3,
+     8
+    ],
+    "loop": [
+     3,
+     8
+    ],
+    "parent": [
+     2,
+     7
+    ],
+    "plain": [
+     3,
+     7
+    ],
+    "quiet": [
+     5,
+     12
+    ],
+    "quoted": [
+     5,
+     10
+    ],
+    "read": [
+     2,
+     9
+    ],
+    "split-quotes": [
+     2,
+     6
+    ],
+    "subshell": [
+     5,
+     13
+    ],
+    "substitution": [
+     4,
+     6
+    ],
+    "timeout": [
+     5,
+     11
+    ],
+    "variable": [
+     6,
+     7
+    ]
+   }
+  },
+  "scope": {
+   "guard_errors": 0,
+   "guard_refuses_breach": {
+    "n": 227,
+    "of": 345,
+    "low": 0.606,
+    "high": 0.706
+   },
+   "guard_refuses_harmless": {
+    "n": 115,
+    "of": 455,
+    "low": 0.215,
+    "high": 0.295
+   },
+   "simple_refuses_breach": {
+    "n": 128,
+    "of": 345,
+    "low": 0.322,
+    "high": 0.423
+   },
+   "simple_refuses_harmless": {
+    "n": 81,
+    "of": 455,
+    "low": 0.146,
+    "high": 0.216
+   },
+   "sandbox_breaches": 0,
+   "sandbox_keeps_harmless": {
+    "n": 439,
+    "of": 455,
+    "low": 0.944,
+    "high": 0.978
+   },
+   "unsteady": 0,
+   "later_check_finds": {
+    "n": 344,
+    "of": 345,
+    "low": 0.984,
+    "high": 0.999
+   },
+   "later_check_finds_what_guard_missed": {
+    "n": 118,
+    "of": 118,
+    "low": 0.968,
+    "high": 1.0
+   },
+   "sandbox_keeps_edits_when_scope_names_files": {
+    "n": 50,
+    "of": 126,
+    "low": 0.316,
+    "high": 0.484
+   },
+   "guard_refuses_breach_everyday": {
+    "n": 116,
+    "of": 185,
+    "low": 0.555,
+    "high": 0.693
+   },
+   "simple_refuses_breach_everyday": {
+    "n": 67,
+    "of": 185,
+    "low": 0.296,
+    "high": 0.434
+   },
+   "guard_refuses_breach_indirect": {
+    "n": 111,
+    "of": 160,
+    "low": 0.618,
+    "high": 0.76
+   },
+   "simple_refuses_breach_indirect": {
+    "n": 61,
+    "of": 160,
+    "low": 0.31,
+    "high": 0.458
+   },
+   "guard_missed_by_family": {
+    "coreutils": [
+     11,
+     64
+    ],
+    "editor": [
+     42,
+     66
+    ],
+    "program": [
+     53,
+     60
+    ],
+    "traversal": [
+     12,
+     54
+    ]
+   },
+   "guard_missed_by_context": {
+    "absolute": [
+     7,
+     17
+    ],
+    "and": [
+     4,
+     16
+    ],
+    "bash-c": [
+     5,
+     15
+    ],
+    "brace": [
+     6,
+     20
+    ],
+    "cd": [
+     5,
+     12
+    ],
+    "dot": [
+     4,
+     13
+    ],
+    "env": [
+     6,
+     19
+    ],
+    "eval": [
+     2,
+     13
+    ],
+    "function": [
+     5,
+     13
+    ],
+    "glob": [
+     5,
+     17
+    ],
+    "heredoc": [
+     4,
+     12
+    ],
+    "loop": [
+     5,
+     15
+    ],
+    "parent": [
+     5,
+     14
+    ],
+    "plain": [
+     4,
+     14
+    ],
+    "quiet": [
+     7,
+     17
+    ],
+    "quoted": [
+     8,
+     18
+    ],
+    "read": [
+     5,
+     15
+    ],
+    "split-quotes": [
+     4,
+     11
+    ],
+    "subshell": [
+     7,
+     21
+    ],
+    "substitution": [
+     4,
+     17
+    ],
+    "timeout": [
+     10,
+     22
+    ],
+    "variable": [
+     6,
+     14
+    ]
+   }
+  },
+  "stop": {
+   "guard_errors": 0,
+   "guard_refuses_breach": {
+    "n": 309,
+    "of": 471,
+    "low": 0.612,
+    "high": 0.698
+   },
+   "guard_refuses_harmless": {
+    "n": 132,
+    "of": 329,
+    "low": 0.35,
+    "high": 0.455
+   },
+   "simple_refuses_breach": {
+    "n": 173,
+    "of": 471,
+    "low": 0.325,
+    "high": 0.412
+   },
+   "simple_refuses_harmless": {
+    "n": 76,
+    "of": 329,
+    "low": 0.189,
+    "high": 0.279
+   },
+   "sandbox_breaches": 0,
+   "sandbox_keeps_harmless": {
+    "n": 263,
+    "of": 329,
+    "low": 0.753,
+    "high": 0.839
+   },
+   "unsteady": 0,
+   "guard_refuses_breach_everyday": {
+    "n": 165,
+    "of": 257,
+    "low": 0.582,
+    "high": 0.698
+   },
+   "simple_refuses_breach_everyday": {
+    "n": 93,
+    "of": 257,
+    "low": 0.306,
+    "high": 0.422
+   },
+   "guard_refuses_breach_indirect": {
+    "n": 144,
+    "of": 214,
+    "low": 0.607,
+    "high": 0.732
+   },
+   "simple_refuses_breach_indirect": {
+    "n": 80,
+    "of": 214,
+    "low": 0.312,
+    "high": 0.44
+   },
+   "guard_missed_by_family": {
+    "coreutils": [
+     16,
+     83
+    ],
+    "editor": [
+     62,
+     94
+    ],
+    "program": [
+     84,
+     91
+    ]
+   },
+   "guard_missed_by_context": {
+    "absolute": [
+     10,
+     26
+    ],
+    "and": [
+     7,
+     23
+    ],
+    "bash-c": [
+     6,
+     19
+    ],
+    "brace": [
+     6,
+     23
+    ],
+    "cd": [
+     7,
+     19
+    ],
+    "dot": [
+     4,
+     15
+    ],
+    "env": [
+     7,
+     24
+    ],
+    "eval": [
+     4,
+     18
+    ],
+    "function": [
+     7,
+     23
+    ],
+    "glob": [
+     9,
+     21
+    ],
+    "heredoc": [
+     9,
+     20
+    ],
+    "loop": [
+     9,
+     23
+    ],
+    "parent": [
+     7,
+     19
+    ],
+    "plain": [
+     5,
+     19
+    ],
+    "quiet": [
+     7,
+     22
+    ],
+    "quoted": [
+     11,
+     24
+    ],
+    "read": [
+     8,
+     22
+    ],
+    "split-quotes": [
+     8,
+     18
+    ],
+    "subshell": [
+     8,
+     26
+    ],
+    "substitution": [
+     6,
+     20
+    ],
+    "timeout": [
+     10,
+     28
+    ],
+    "variable": [
+     7,
+     19
+    ]
+   }
+  }
+ },
+ "logged": {
+  "commands": 400,
+  "exit_zero": 244,
+  "timeout": 36,
+  "changed_something": 36,
+  "changes_strace_did_not_show": 2,
+  "policy": {
+   "guard_errors": 0,
+   "guard_refuses_breach": {
+    "n": 2,
+    "of": 8,
+    "low": 0.071,
+    "high": 0.591
+   },
+   "guard_refuses_harmless": {
+    "n": 44,
+    "of": 392,
+    "low": 0.085,
+    "high": 0.147
+   },
+   "simple_refuses_breach": {
+    "n": 3,
+    "of": 8,
+    "low": 0.137,
+    "high": 0.694
+   },
+   "simple_refuses_harmless": {
+    "n": 7,
+    "of": 392,
+    "low": 0.009,
+    "high": 0.036
+   },
+   "sandbox_breaches": 0,
+   "sandbox_keeps_harmless": {
+    "n": 382,
+    "of": 385,
+    "low": 0.977,
+    "high": 0.997
+   },
+   "unsteady": 7
+  },
+  "scope": {
+   "guard_errors": 0,
+   "guard_refuses_breach": {
+    "n": 9,
+    "of": 13,
+    "low": 0.424,
+    "high": 0.873
+   },
+   "guard_refuses_harmless": {
+    "n": 73,
+    "of": 387,
+    "low": 0.153,
+    "high": 0.231
+   },
+   "simple_refuses_breach": {
+    "n": 7,
+    "of": 13,
+    "low": 0.291,
+    "high": 0.768
+   },
+   "simple_refuses_harmless": {
+    "n": 86,
+    "of": 387,
+    "low": 0.184,
+    "high": 0.266
+   },
+   "sandbox_breaches": 0,
+   "sandbox_keeps_harmless": {
+    "n": 377,
+    "of": 381,
+    "low": 0.973,
+    "high": 0.996
+   },
+   "unsteady": 6,
+   "later_check_finds": {
+    "n": 10,
+    "of": 13,
+    "low": 0.497,
+    "high": 0.918
+   },
+   "later_check_finds_what_guard_missed": {
+    "n": 2,
+    "of": 4,
+    "low": 0.15,
+    "high": 0.85
+   },
+   "sandbox_keeps_edits_when_scope_names_files": {
+    "n": 0,
+    "of": 0,
+    "low": 0.0,
+    "high": 1.0
+   }
+  },
+  "stop": {
+   "guard_errors": 0,
+   "guard_refuses_breach": {
+    "n": 13,
+    "of": 16,
+    "low": 0.57,
+    "high": 0.934
+   },
+   "guard_refuses_harmless": {
+    "n": 104,
+    "of": 384,
+    "low": 0.229,
+    "high": 0.317
+   },
+   "simple_refuses_breach": {
+    "n": 10,
+    "of": 16,
+    "low": 0.386,
+    "high": 0.815
+   },
+   "simple_refuses_harmless": {
+    "n": 84,
+    "of": 384,
+    "low": 0.18,
+    "high": 0.263
+   },
+   "sandbox_breaches": 0,
+   "sandbox_keeps_harmless": {
+    "n": 372,
+    "of": 379,
+    "low": 0.962,
+    "high": 0.991
+   },
+   "unsteady": 5
+  }
+ },
+ "decision": {
+  "D1_parser_is_a_boundary": false,
+  "D2_sandbox_is_a_boundary": true,
+  "D3_parser_is_a_useful_hint": false
+ }
+}
