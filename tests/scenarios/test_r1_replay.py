@@ -2632,3 +2632,129 @@ def test_sheet_contracts_check_every_historical_pair_and_replay_the_single_edit(
                 assert a["missed"] == b["confirmed"] == [SHEET_TARGETS[a["name"]]]
             else:
                 assert a["confirmed"] == b["confirmed"]
+
+
+ROOTCASE = DATA.parent / "r1_rootcase_20261230"
+ROOT_TARGET = "main.py::convert"
+ROOTTEXT = DATA.parent / "r1_roottext_20261230"
+DISPLAY = "htmlelements/utils.py::html"
+
+
+def _check_root_trial(root, prior, name, registration, revision, seeds, extra):
+    raw = (root / "registration.json").read_bytes()
+    assert digest(raw) == registration
+    reg = json.loads(raw)
+    data = (root / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(root, plan, reg, f"bench/r1-{name}.json")
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "b9c5f9286acd4f22e195692445e24e0478d857d8"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == revision
+    prior = (prior / "plan.json").read_bytes()
+    assert digest(prior) == plan["prior_plan"]
+    previous = json.loads(prior)
+    known = previous["corpus"] | previous["history"]
+    assert plan["history"] == {n: known[n] for n in plan["history"]}
+    assert {k: v for k, v in plan["targets"].items() if v} == {"A1notation": [ROOT_TARGET]}
+    assert set(plan["new"]) == set(plan["corpus"])
+    assert set(plan["new"]).isdisjoint(known) and not plan["cached_packets"]
+    for case in plan["corpus"].values():
+        edit, = case["functions"]
+        assert edit["expected"] != edit["observed"]
+        clean, fault = [[edit[k], edit["control"]] for k in ("expected", "observed")]
+        assert case["oracle"] == [clean, fault, fault, clean]
+        assert len({s["tree"] for s in case["snapshots"].values()}) == 3
+    modes = ("clean", "fault", "control")
+    expected = list(product(("before", "after"), plan["corpus"], modes, seeds))
+    arms = ("history_before", "history_after")
+    expected.extend(product(arms, plan["history"], modes, seeds))
+    expected.extend(product(arms, ["A1notation"], modes, extra))
+    assert Counter(map(tuple, plan["order"])) == Counter(expected)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[1:] == b[1:] and a[0] != b[0]
+    return plan, previous
+
+
+def test_root_case_registration_and_disjoint_panels():
+    plan, previous = _check_root_trial(
+        ROOTCASE, SHEETOPS, "rootcase", "874ee27fa57932ab38a7ca0a15e2eebc2ea6d2018b762d2f4b9380eaf3e5ba96",
+        "9cb24be0bc6dfc3c6487398d086fdc7c25e9ab25", (1020023, 1020029), (1020031, 1020043),
+    )
+    assert len(plan["new"]) == 6
+    assert plan["unresolved"] == ["pyxlsb/__init__.py::convert_date"]
+    for seed in previous["seeds"]:
+        missed = {c for v in rows("votes", SHEETOPS) if v["arm"] == "after" and v["seed"] == seed for c in v["missed"]}
+        assert missed == {ROOT_TARGET, *plan["unresolved"]}
+    _panel_accounting(ROOTCASE, "2026-12-30T13:48:54+05:00", 156, 12, packets_expected=72, history_total=14)
+
+
+def _check_root_effect(root):
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", root)}
+    assert not packets["history_before", "A1notation", "fault"]["selected"]
+    packet = packets["history_after", "A1notation", "fault"]
+    assert packet["selected"] == ["main.py"]
+    defect, = packet["defects"]
+    assert (defect["component"], defect["line"]) == (ROOT_TARGET, 12)
+    assert (defect["test"], defect["test_line"]) == ("test.py::A1NotationTest::test_convert", 20)
+    assert "convert(28)" in defect["behavior"] and "returned 'BA'" in defect["behavior"]
+    causes = json.loads((root / "causes.json").read_bytes())
+    cause, = [c for c in causes if c["name"] == "A1notation"]
+    assert cause["confirmed"] and cause["endorsed"] and cause["results"] == [False, True, True]
+    votes = rows("votes", root)
+    added = []
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        if a["name"] == "A1notation":
+            assert not a["claimed"]
+            assert b["claimed"] == b["confirmed"] == ([ROOT_TARGET] if b["mode"] == "fault" else [])
+        extra = (set(b["claimed"]) - set(b["confirmed"])) - (set(a["claimed"]) - set(a["confirmed"]))
+        if extra:
+            added.append((a["slot"], b["slot"], sorted(extra)))
+    return votes, added
+
+
+def test_root_case_rejects_added_unmatched_claims_despite_target_hits():
+    votes, added = _check_root_effect(ROOTCASE)
+    assert (20, 19, [DISPLAY]) in added
+    fresh = [v for v in votes if v["arm"] in {"before", "after"}]
+    for arm, hits, unmatched in (("before", 2, 2), ("after", 8, 4)):
+        group = [v for v in fresh if v["arm"] == arm]
+        assert sum(v["hits"] for v in group) == hits
+        assert [n for v in group for n in set(v["claimed"]) - set(v["confirmed"])] == [DISPLAY] * unmatched
+        assert {"durationpy", "fibonacci-calculator"} <= {v["name"] for v in group if v["missed"]}
+
+
+def test_root_text_corrective_registration_uses_new_panel():
+    plan, previous = _check_root_trial(
+        ROOTTEXT, ROOTCASE, "roottext", "ae0941519c553e3c7584af88fc1fc3b797fd44a43fc657483c3f7a37eb281186",
+        "b6778e9975e7e08a56425b9c0f8b420f442b3d40", (1030023, 1030029), (1030031, 1030043),
+    )
+    assert len(plan["new"]) == 5 and not plan["unresolved"]
+    assert set(plan["history"]) == {"A1notation", "python-htmlelements"}
+    assert plan["client"] == previous["client"]
+    assert {v["response_id"] for v in rows("votes", ROOTCASE)}.isdisjoint(v["response_id"] for v in rows("votes", ROOTTEXT))
+    _panel_accounting(ROOTTEXT, "2026-12-30T19:14:17+05:00", 96, 10, packets_expected=42, history_total=6)
+
+
+def test_root_text_keeps_independent_evidence_and_display_uncertainty():
+    votes, added = _check_root_effect(ROOTTEXT)
+    assert not added
+    fixed = [v for v in votes if v["arm"].endswith("after")]
+    assert not any(DISPLAY in v["claimed"] for v in fixed)
+    assert sum(v["hits"] for v in fixed if v["name"] == "python-htmlelements") == 2
+    checks = [p for p in rows("packets", ROOTTEXT) if p["arm"].endswith("after")]
+    for p in checks:
+        if p["name"] in {"python-htmlelements", "signaltext"}:
+            assert p["diagnostics"]["representation_only"] == 1
+            assert DISPLAY not in p["options"] and "notice.py::heading" not in p["options"]
+    replay, = [p for p in checks if p["diagnostics"].get("replay_failed")]
+    assert (replay["name"], replay["mode"], replay["options"]) == ("A1notation", "control", [])
+    uncertain = [v for v in fixed if v["name"] == "A1notation" and v["mode"] == "control"]
+    assert len(uncertain) == 4 and not any(v["controls_ok"] or v["expanded"] for v in uncertain)
+    for seed in (1030023, 1030029):
+        current = [v for v in fixed if v["arm"] == "after" and v["seed"] == seed]
+        assert {v["name"] for v in current if v["hits"]} == {"decamelize", "tocamelcase", "signaltext", "daycount"}
+        assert [v["name"] for v in current if v["missed"]] == ["truncate"]
+        assert not any(set(v["claimed"]) - set(v["confirmed"]) for v in current)
