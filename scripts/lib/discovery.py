@@ -360,8 +360,13 @@ def _order_matches(child, parent, proof):
             or not proof["inverse"].isidentifier() or parent.get("test") or not child.get("test")
             or proof["control_call"] != parent.get("expression")
             or repr(proof["control_before"]) != parent.get("observed")
-            or repr(proof["control_after"]) != parent.get("expected")
-            or child.get("observed") != f"returned {proof['caller_before']!r}"):
+            or repr(proof["control_after"]) != parent.get("expected")):
+        return False
+    if "return_literal" in child or "witness" in child:
+        if (not child.get("witness") or child.get("return_literal") != repr(proof["caller_before"])
+                or child.get("expected_literal") != repr(proof["caller_after"])):
+            return False
+    elif child.get("observed") != f"returned {proof['caller_before']!r}":
         return False
     try:
         statement, = ast.parse(child["expected"]).body

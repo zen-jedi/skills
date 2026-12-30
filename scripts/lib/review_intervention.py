@@ -452,7 +452,15 @@ def _order_trial(row, fn, module, codec, contracts):
     raw, = results
     if owner is not dep.__globals__ or type(number) is not int or type(raw) is not str:
         raise ValueError
-    if (type(original) is not str or original == expected or row["observed"] != f"returned {original!r}"
+    # Named tests carry the traced literals alongside an abbreviated pytest diff.
+    # Never reconstruct a value by parsing that diff or ignore a contradictory witness.
+    if "return_literal" in row or "witness" in row:
+        if (row.get("witness") != _format_call(fn, (arg,)) or options
+                or row.get("return_literal") != repr(original) or row.get("expected_literal") != repr(expected)):
+            raise ValueError
+    elif row.get("observed") != f"returned {original!r}":
+        raise ValueError
+    if (type(original) is not str or original == expected
             or not Path(namespace["__file__"]).resolve().is_relative_to(ROOT)):
         raise ValueError
     binding, = [k for k, v in namespace.items() if v is dep]
@@ -489,7 +497,7 @@ def _order_links(rows, contracts):
     codec, = codecs
     links = []
     for i, row in enumerate(rows):
-        if row.get("status") != "defect" or not row.get("test") or not row.get("observed", "").startswith("returned "):
+        if row.get("status") != "defect" or not row.get("test"):
             continue
         try:
             module, tree = _load(row["path"])

@@ -153,3 +153,21 @@ def test_order_evidence_must_bind_both_replayed_observations(monkeypatch, field,
     assert discovery._interventions(None, rows(), 1, [])
     proof[field] = bad
     assert not discovery._interventions(None, rows(), 1, [])
+
+
+def test_named_test_uses_traced_literals_even_when_pytest_truncates_the_diff(tmp_path):
+    evidence = rows()
+    evidence[3].update(witness="show(2)", return_literal="'[DFE]'", expected_literal="'[DEF]'",
+                       observed="AssertionError: assert '[D…")
+    (child, parent, proof), = links(tmp_path, evidence=evidence)
+    assert (child, parent, proof["caller_after"]) == (3, 0, "[DEF]")
+
+
+@pytest.mark.parametrize(("field", "bad"), [
+    ("witness", "show(1)"), ("return_literal", "'[DEF]'"), ("expected_literal", None),
+])
+def test_contradictory_trace_is_not_overridden_by_display_text(tmp_path, field, bad):
+    evidence = rows()
+    evidence[3].update(witness="show(2)", return_literal="'[DFE]'", expected_literal="'[DEF]'")
+    evidence[3][field] = bad
+    assert not links(tmp_path, evidence=evidence)
