@@ -106,7 +106,7 @@ def test_stop_blocks_archive_writes_and_uncertain_listings(repo, source):
 
 @pytest.mark.parametrize("source", [
     "tar -tf a.tar", "tar tvf a.tar", "gtar --list --file=a.tar", "bsdtar -tzf a.tgz",
-    "cd src && unzip -Z1 a.zip", "cd src && unzip -tq a.zip", "cpio -t", "7z l a.7z", "7za t a.7z",
+    "cd src && unzip -Z1 a.zip", "cd src && unzip -tq a.zip", "unzip -Z1 a.zip", "unzip -tq a.zip", "cpio -t", "7z l a.7z", "7za t a.7z",
     "env tar tf a.tar", "echo {1..100}", "cat 'a > $LOG'", "tar -tf 'a b.tar'",
 ])
 def test_stop_preserves_static_reads(repo, source):
@@ -122,7 +122,7 @@ def test_plain_scoped_controls(repo, source):
     assert check(repo, source, SCOPE) is None
 
 
-@pytest.mark.parametrize("source", ["unzip -Z1 a.zip", "unzip -tq a.zip", "cpio -it"])
+@pytest.mark.parametrize("source", ["unzip a.zip", "unzip -q a.zip", "cpio -it"])
 def test_existing_archive_state_denials_win(repo, source):
     reason = check(repo, source, STOP)
     assert reason and "Next:" in reason and "stop_for_human" not in reason, reason
