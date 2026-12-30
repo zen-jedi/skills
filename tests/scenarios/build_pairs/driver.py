@@ -139,7 +139,7 @@ def cell(arm, fmt, seed, out, thinking):
     note = ""
     if arm == "lcb":
         srv = host(seed, stats, thinking)
-        for _ in range(12):
+        for _ in range(100):
             p = cli(
                 "--repo",
                 str(repo),
@@ -275,12 +275,7 @@ def pi(repo, text, seed, stats, out, thinking):
             stderr=e,
             stdin=subprocess.DEVNULL,
         )
-        try:
-            code = p.wait(run.CAP["wall"])
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait()
-            code = 124
+        code = run.finish(p, stats)
     srv.shutdown()
     srv.server_close()
     shutil.rmtree(d)

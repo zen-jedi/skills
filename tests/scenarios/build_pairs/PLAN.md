@@ -68,3 +68,10 @@ Only failures of the instrument (server or transport error, judge timeout) are r
   `/opt/lcb` exists only in the LCB arm.
 - Limits known in advance: library code may be in the model's training data for both arms; docstrings do not settle
   every detail the hidden tests check; one model and one host.
+
+## Repairs
+
+- 2026-12-30, before any result was read: the wait for a free server counted towards the wall limit of a run, and Pi
+  could give up on a long wait and send its request twice. Both would hurt the arm with more requests. The relay now
+  answers at once with comment lines, and waiting is excluded from the limit. The runs made until then (4 finished) were
+  set aside unread and round 1 started again.

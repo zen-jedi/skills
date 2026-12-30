@@ -48,6 +48,28 @@ def quiet():
     )
 
 
+def calm():
+    try:
+        return quiet()
+    except OSError:
+        return False
+
+
+def finish(process, stats):
+    """The wall limit counts the agent's own time, not the time spent waiting for a free server."""
+    start = time.monotonic()
+    while True:
+        try:
+            return process.wait(5)
+        except subprocess.TimeoutExpired:
+            now = time.monotonic()
+            waiting = stats.get("waited", 0.0) + (now - stats["since"] if "since" in stats else 0.0)
+            if now - start - waiting > CAP["wall"]:
+                process.kill()
+                process.wait()
+                return 124
+
+
 class Relay(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
@@ -70,6 +92,13 @@ def relay(path, seed, stats):
             self.wfile.write(b)
             self.close_connection = True
 
+        def alive(self):
+            self.wfile.write(b": waiting\n\n")
+            self.wfile.flush()
+
+        def waited(self):
+            stats["waited"] = stats.get("waited", 0.0) + time.monotonic() - stats.pop("since", time.monotonic())
+
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if not self.path.endswith("/chat/completions"):
@@ -85,18 +114,28 @@ def relay(path, seed, stats):
                 stream_options={"include_usage": True},
             )
             body.pop("max_completion_tokens", None)
-            t0 = time.monotonic()
-            with LOCK:
-                while True:
-                    try:
-                        if quiet():
-                            break
-                    except OSError:
-                        pass
-                    if time.monotonic() - t0 > 1800:
-                        stats["error"] = "server busy"
-                        return self.fail(400, "server busy")
+            # The answer starts at once and carries comment lines while it waits for its turn. Otherwise the
+            # client gives up on a slow start and sends the same request again.
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            stats["since"] = time.monotonic()
+            try:
+                while not LOCK.acquire(timeout=10):
+                    self.alive()
+            except OSError:
+                return self.waited()
+            try:
+                while not calm():
+                    self.alive()
                     time.sleep(3)
+            except OSError:
+                LOCK.release()
+                return self.waited()
+            self.waited()
+            try:
                 t1 = time.monotonic()
                 stats["requests"] += 1
                 try:
@@ -106,12 +145,8 @@ def relay(path, seed, stats):
                     if r.status != 200:
                         text = r.read(3000).decode(errors="replace")
                         stats["error"] = f"{r.status} {text[:300]}"
-                        return self.fail(400, text[:300])
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    self.close_connection = True
+                        self.wfile.write(b'data: {"error": {"message": "server error"}}\n\n')
+                        return
                     usage = None
                     for line in r:
                         if line.startswith(b"data: {") and b'"usage"' in line:
@@ -128,6 +163,8 @@ def relay(path, seed, stats):
                     return
                 finally:
                     stats["model_seconds"] += time.monotonic() - t1
+            finally:
+                LOCK.release()
             if usage:
                 stats["prompt"] += usage["prompt_tokens"]
                 stats["completion"] += usage["completion_tokens"]
@@ -331,12 +368,7 @@ def agent(task, arm, seed, out, lcb):
     ]
     with (out / "events.jsonl").open("wb") as f, (out / "stderr.txt").open("wb") as e:
         p = subprocess.Popen(cmd, stdout=f, stderr=e, stdin=subprocess.DEVNULL)
-        try:
-            code = p.wait(CAP["wall"])
-        except subprocess.TimeoutExpired:
-            p.kill()
-            code = 124
-            p.wait()
+        code = finish(p, stats)
     server.shutdown()
     server.server_close()
     shutil.rmtree(sockdir)
