@@ -3412,3 +3412,66 @@ def test_sequence_order_keeps_independent_edits_and_ambiguous_orders_visible():
     causes = json.loads((COMPOSITION / "causes.json").read_bytes())
     supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
     assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
+
+
+ROOTUNIT = DATA.parent / "r1_rootunit_20261231"
+ROOTUNIT_TARGET = "word2number/w2n.py::word_to_num"
+
+
+def test_rootunit_panel_and_registration():
+    plan = _paired_replay_panel(
+        ROOTUNIT, ORDERTRACE, "w2n", ROOTUNIT_TARGET, filename="bench/r1-rootunit.json",
+        registration="2d2931e0c5b2fd52098f4a685dce76666e29566218df72c01c448cebc8b30a96",
+        baseline="8341f59c91e370b66af5a90a48b0d90c14fb019c",
+        candidate="155f4d12bd9b87cceb9d1c48f0373cec45746e4f",
+        published="2026-12-31T09:54:10+05:00", start=1120000, edits_count=6,
+    )
+    assert digest((COMPOSITION / "plan.json").read_bytes()) == plan["prior_composition"]
+    prior = [(v["slot"], v["missed"]) for v in rows("votes", ORDERTRACE)
+             if v["arm"] == "after" and v["name"] == "w2n" and v["missed"]]
+    assert prior == [(24, [ROOTUNIT_TARGET]), (52, [ROOTUNIT_TARGET])]
+
+
+def test_rootunit_direct_assertion_only_fails_on_edit():
+    for p in rows("packets", ROOTUNIT):
+        if p["name"] != "w2n":
+            continue
+        if p["arm"] == "history_before":
+            assert not p["selected"] and not p["ballot"]
+            continue
+        assert p["selected"] == ["word2number/w2n.py"]
+        if p["mode"] != "fault":
+            assert not p["defects"] and len(p["ballot"]) == 26
+            continue
+        failure, = p["defects"]
+        assert failure["component"] == ROOTUNIT_TARGET and failure["line"] == 132
+        assert failure["test"] == "unit_testing.py::TestW2N::test_positives" and failure["test_line"] == 7
+        assert "2003984" in failure["comparison"] and "2003985" in failure["comparison"]
+    for v in rows("votes", ROOTUNIT):
+        if v["name"] == "w2n":
+            expected = [ROOTUNIT_TARGET] if v["mode"] == "fault" and v["arm"] == "history_after" else []
+            assert v["claimed"] == v["confirmed"] == expected
+
+
+def test_rootunit_transfer_keeps_conventional_hits_and_excludes_skips():
+    votes = rows("votes", ROOTUNIT)
+    gains = Counter()
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[k] == b[k] for k in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert b["claimed"] == b["confirmed"] and not b["false_merges"]
+        if b["arm"] == "after" and b["hits"] > a["hits"]:
+            gains[b["name"]] += 1
+    assert gains == {"SSW-567": 2, "wordmeter": 2, "braceprice": 2}
+    for p in rows("packets", ROOTUNIT):
+        if p["name"] == "stillbill" and p["arm"] == "after":
+            assert p["diagnostics"]["paired_owner_unverified"] == 1
+            assert all(r[0] != "fare.py::duration" for r in p["ballot"].values())
+        if p["name"] == "SimpleTitleCap":
+            assert not p["selected"] and not p["defects"]
+    causes = json.loads((ROOTUNIT / "causes.json").read_bytes())
+    supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
+    assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
