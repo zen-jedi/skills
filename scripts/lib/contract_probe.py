@@ -13,7 +13,7 @@ import tempfile
 import tokenize
 from collections import Counter
 from pathlib import Path
-from types import FunctionType, GeneratorType
+from types import FunctionType, GeneratorType, ModuleType
 from typing import NamedTuple
 
 
@@ -1211,28 +1211,87 @@ def testcase_methods(module):
                 yield method
 
 
+class DictionaryLoop(NamedTuple):
+    key: str
+    module: str | None
+    rows: tuple[tuple[str, str], ...]
+
+
+def _dictionary_loop(prefix, loop):
+    """Only a fresh literal and a direct iteration, without other executable statements."""
+    if (len(prefix) != 1 or not isinstance(prefix[0], ast.Assign) or len(prefix[0].targets) != 1
+            or not isinstance(prefix[0].targets[0], ast.Name) or not isinstance(prefix[0].value, ast.Dict)
+            or not isinstance(loop.target, ast.Name) or not isinstance(loop.iter, ast.Name)
+            or loop.iter.id != prefix[0].targets[0].id or loop.orelse or len(loop.body) != 1):
+        return
+    data = prefix[0].value
+    if not 1 <= len(data.keys) <= 32:
+        return
+    rows = {}
+    for k, v in zip(data.keys, data.values, strict=True):
+        if (not all(isinstance(item, ast.Constant) and type(item.value) is str and _saved_scalar(item.value)
+                    for item in (k, v)) or k.value in rows):
+            return
+        rows[k.value] = v.value
+    return tuple(rows.items())
+
+
+def _dictionary_check(method, loop, rows, call, local, reverse):
+    table, key = loop.iter.id, loop.target.id
+    if (not isinstance(local, ast.Subscript) or not isinstance(local.value, ast.Name) or local.value.id != table
+            or not isinstance(local.slice, ast.Name) or local.slice.id != key
+            or not isinstance(call, ast.Call) or call.keywords or len(call.args) != 1
+            or not isinstance(call.args[0], ast.Name) or call.args[0].id != key):
+        return
+    if isinstance(call.func, ast.Name):
+        module, name = None, call.func.id
+    elif isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+        module, name = call.func.value.id, call.func.attr
+    else:
+        return
+    if name.startswith("_") or len({table, key, "self", module or name}) != 4:
+        return
+    return SavedExpected(method.lineno, name, table, None, reverse, DictionaryLoop(key, module, rows))
+
+
+
 class SavedExpected(NamedTuple):
     method: int
     name: str
     local: str
     value: object
     reverse: bool
+    loop: DictionaryLoop | None = None
 
 
 def saved_expected_checks(module, lines):
-    """Straight-line TestCase methods ending in one direct check of a local literal."""
+    """TestCase methods checking one local literal or a bounded literal dictionary."""
     for method in testcase_methods(module):
         args = method.args
         if (not 2 <= len(method.body) <= 9 or args.posonlyargs or args.kwonlyargs or args.defaults
                 or args.vararg or args.kwarg or len(args.args) != 1 or args.args[0].arg != "self"):
             continue
         *prefix, end = method.body
+        loop = end if isinstance(end, ast.For) else None
+        if loop:
+            rows = _dictionary_loop(prefix, loop)
+            if not rows:
+                continue
+            end = loop.body[0]
         if (not isinstance(end, ast.Expr) or not isinstance(end.value, ast.Call)
                 or end.lineno != end.end_lineno or end.value.keywords or len(end.value.args) != 2):
             continue
         text = lines[end.lineno - 1].strip()
         if (len(text) >= 200 or not text.startswith("self.assertEqual(")
                 or ast.unparse(end.value.func) != "self.assertEqual"):
+            continue
+        first, second = end.value.args
+        reverse = isinstance(second, ast.Call)
+        call, local = (second, first) if reverse else (first, second)
+        if loop:
+            check = _dictionary_check(method, loop, rows, call, local, reverse)
+            if check:
+                yield end.lineno, check
             continue
         values = {}
         for stmt in prefix:
@@ -1244,9 +1303,6 @@ def saved_expected_checks(module, lines):
                 break
             values[stmt.targets[0].id] = stmt.value.value
         else:
-            first, second = end.value.args
-            reverse = isinstance(second, ast.Call)
-            call, local = (second, first) if reverse else (first, second)
             if (not isinstance(local, ast.Name) or local.id not in values
                     or not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name)
                     or call.func.id in values or call.func.id.startswith("_") or call.keywords
@@ -1272,23 +1328,71 @@ class SavedComparison:
         self.caller = self.frame = self.comparison = None
         self.result = None
         self.valid = True
+        self.value = check.value
+        self.table = self.argument = None
+        self.position = 0
+
+    def _iteration(self, caller):
+        """Advance only after an observed match. Verify the live table on both calls."""
+        spec = self.check.loop
+        local = caller.f_locals
+        data = local.get(self.check.local)
+        key = local.get(spec.key)
+        if (type(data) is not dict or len(data) != len(spec.rows) or type(key) is not str
+                or not all(type(k) is str and type(v) is str for k, v in data.items())
+                or tuple(data.items()) != spec.rows):
+            return False
+        if self.table is None:
+            self.table = data
+        if data is not self.table or (self.caller is not None and self.caller is not caller):
+            return False
+        if self.comparison is not None:
+            if self.result != self.value:
+                return False
+            self.position += 1
+            self.comparison = self.result = self.frame = None
+        if self.position >= len(spec.rows) or key != spec.rows[self.position][0]:
+            return False
+        self.argument = key
+        self.value = data[key]
+        return True
+
+    def _binding(self, caller, frame):
+        check, code = self.check, frame.f_code
+        scope = caller.f_globals
+        if check.loop:
+            if (code.co_argcount != 1 or code.co_kwonlyargcount or code.co_flags & 0x0C
+                    or frame.f_locals.get(code.co_varnames[0]) is not self.argument):
+                return False
+            if check.loop.module:
+                module = scope.get(check.loop.module)
+                if type(module) is not ModuleType:
+                    return False
+                scope = vars(module)
+        binding = scope.get(check.name)
+        return (type(binding) is FunctionType and binding.__code__ is code
+                and binding.__globals__ is frame.f_globals and frame.f_globals.get(check.name) is binding)
+
 
     def capture(self, frame, event, arg):
+        if not self.valid:
+            return
         if frame is self.frame and event == "return":
             self.result = arg if _saved_scalar(arg) else None
         if event != "call" or not frame.f_back or frame.f_back.f_code is not self.code:
             return
         caller = frame.f_back
         check = self.check
-        local = caller.f_locals.get(check.local)
+        if check.loop and not self._iteration(caller):
+            self.valid = False
+            return
+        local = self.value if check.loop else caller.f_locals.get(check.local)
         obj = caller.f_locals.get("self")
-        if (type(local) is not type(check.value) or local != check.value
+        if (type(local) is not type(self.value) or local != self.value
                 or type(type(obj)) is not type or not any(b is self.base for b in type(obj).__bases__)):
             self.valid = False
-        elif self.caller is None:
-            binding = caller.f_globals.get(check.name)
-            if (type(binding) is not FunctionType or binding.__code__ is not frame.f_code
-                    or binding.__globals__ is not frame.f_globals or frame.f_globals.get(check.name) is not binding):
+        elif self.frame is None:
+            if not self._binding(caller, frame):
                 self.valid = False
             self.caller, self.frame = caller, frame
         elif frame.f_code is self.equal and caller is self.caller and self.comparison is None:
@@ -1303,8 +1407,8 @@ class SavedComparison:
         if not self.valid or self.comparison is None or hasattr(report, "wasxfail"):
             return False
         if report.passed:
-            return self.result == self.check.value
-        if (report.failed and error and error.type is AssertionError and self.result != self.check.value):
+            return self.result == self.value and (not self.check.loop or self.position + 1 == len(self.check.loop.rows))
+        if (report.failed and error and error.type is AssertionError and self.result != self.value):
             frames = error.traceback
             return any(a.frame.raw is self.caller and a.lineno + 1 == line and b.frame.raw is self.comparison
                        for a, b in zip(frames, frames[1:], strict=False))
