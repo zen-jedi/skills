@@ -890,6 +890,26 @@ def collect_stream(argv, request, deadline, timeout_reason):
     return rows, gaps
 
 
+def _script_observations(request, deadline):
+    # A fresh process per owner prevents earlier examples from supplying
+    # state. Keep the paired observer's single deadline and literal call cap.
+    examples, gaps = [], []
+    names = request["script_names"]
+    if len(names) > 32:
+        gaps.append({"reason": "literal_assertion_budget"})
+    for name in names[:32]:
+        if time.monotonic() >= deadline:
+            gaps.append({"reason": "script_incomplete"})
+            break
+        rows, issues = collect_stream(
+            [sys.executable, "-s", "-P", "-B", __file__, "--table"],
+            dict(request, script_owner=name), deadline, "script_incomplete",
+        )
+        examples.extend(rows)
+        gaps.extend(issues)
+    return examples, gaps
+
+
 def paired_observations(request):
     # Both observers share the same wall clock and namespace. The parent can
     # return a finished public assertion when the doctest stream times out.
@@ -908,13 +928,16 @@ def paired_observations(request):
             deadline,
             "doctest_incomplete",
         )
-        tests = pool.submit(
-            collect_stream,
-            [sys.executable, "-s", "-P", "-B", "/probe_helper.py"],
-            test,
-            deadline,
-            "paired_tests_unavailable",
-        )
+        if request.get("witness") and request.get("script_names"):
+            tests = pool.submit(_script_observations, request, deadline)
+        else:
+            tests = pool.submit(
+                collect_stream,
+                [sys.executable, "-s", "-P", "-B", "/probe_helper.py"],
+                test,
+                deadline,
+                "paired_tests_unavailable",
+            )
         # Each observer publishes its finished records as it completes, whichever
         # finishes first: an outer wall-clock cutoff can then never discard the
         # records a second time. The final summary carries no rows, so a stream
@@ -959,7 +982,7 @@ def inspect(request, stream=None):
         return {"error": "module_origin_mismatch"}
     examples, gaps = [], []
     if contracts and sys.argv[1:] == ["--table"]:
-        rows = contracts["probe"](module, path, ROOT, request["test"], gaps)
+        rows = contracts["probe"](module, path, ROOT, request["test"], gaps, script_owner=request.get("script_owner"))
         return {"examples": list(rows), "gaps": gaps}
     sampler = runpy.run_path("/boundaries.py")["Sampler"](path) if request.get("boundary") else None
     pending = {}

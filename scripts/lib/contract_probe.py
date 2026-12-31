@@ -950,6 +950,102 @@ def _assertion_inputs(test, pytest_import):
         yield check.lineno, ast.unparse(call.func), arg, want
 
 
+def script_checks(tree, path):
+    """Extract independent literal inputs from a straight-line test entry point.
+
+    The guard is an intent signal only. Never evaluate the header or run the
+    entry point. Reject the entire script on control flow or dynamic setup.
+    """
+    if len(tree.body) < 3:
+        return
+    *header, entry, guard = tree.body
+    if (not isinstance(entry, ast.FunctionDef) or entry.name.startswith(("test", "__"))
+            or entry.decorator_list or entry.returns or ast.unparse(entry.args)
+            or getattr(entry, "type_params", None)
+            or not isinstance(guard, ast.If) or guard.orelse or len(guard.body) != 1
+            or ast.unparse(guard.test) != "__name__ == '__main__'"
+            or ast.unparse(guard.body[0]) != f"{entry.name}()"):
+        return
+    imports = []
+    bound = {entry.name, "__name__", "__file__", "__test__", "pytestmark", "str", "print"}
+    plain = set()
+    # Only a literal project-root bootstrap can be ignored. Imports are
+    # independently resolved against the exact module already in the sandbox.
+    parents = ".parent" * len(Path(path).parts)
+    bootstrap = f"sys.path.insert(0, str(pathlib.Path(__file__){parents}.resolve()))"
+    for i, node in enumerate(header):
+        if i == 0 and ast.get_docstring(tree, clean=False) is not None:
+            continue
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and not getattr(node, "level", 0):
+            for alias in node.names:
+                key = alias.asname or alias.name.partition(".")[0]
+                if key in bound or key == "*" or key.startswith("test") and isinstance(node, ast.ImportFrom):
+                    return
+                bound.add(key)
+                if isinstance(node, ast.Import) and not alias.asname:
+                    plain.add(alias.name)
+            imports.append(node)
+        elif (isinstance(node, ast.Assign) and len(node.targets) == 1
+              and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "__version__"
+              and isinstance(node.value, ast.Constant) and "__version__" not in bound):
+            bound.add("__version__")
+        elif bootstrap and {"sys", "pathlib"} <= plain and ast.unparse(node) == bootstrap:
+            bootstrap = None
+        else:
+            return
+
+    checks = []
+    for i, stmt in enumerate(entry.body):
+        if i == 0 and ast.get_docstring(entry, clean=False) is not None:
+            continue
+        if isinstance(stmt, ast.Expr) and stmt is entry.body[-1]:
+            call = stmt.value
+            if (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "print"
+                    and not call.keywords and all(isinstance(a, ast.Constant) for a in call.args)):
+                continue
+        if (not isinstance(stmt, ast.Assert) or stmt.msg or not isinstance(stmt.test, ast.Compare)
+                or len(stmt.test.ops) != 1 or not isinstance(stmt.test.ops[0], ast.Eq)):
+            return
+        call, expected = stmt.test.left, stmt.test.comparators[0]
+        if isinstance(call, ast.Constant):
+            call, expected = expected, call
+        if (not isinstance(expected, ast.Constant) or not isinstance(call, ast.Call)
+                or not isinstance(call.func, (ast.Name, ast.Attribute))
+                or isinstance(call.func, ast.Attribute) and not isinstance(call.func.value, ast.Name)
+                or len(call.args) != 1 or not isinstance(call.args[0], ast.Constant)
+                or any(not kw.arg or not isinstance(kw.value, (ast.Constant, ast.List))
+                       or isinstance(kw.value, ast.List) and not all(isinstance(v, ast.Constant) for v in kw.value.elts)
+                       for kw in call.keywords)):
+            return
+        if (not call.keywords and type(expected.value) in (str, bool, int)
+                and len(repr(expected.value)) <= 128 and len(ast.unparse(call)) <= 160):
+            checks.append((stmt.lineno, call, expected.value))
+    if checks:
+        return ast.Module(body=imports, type_ignores=[]), checks
+
+
+def _script_example(path, test, module, functions, name):
+    """Replay at most the first literal example of one exact exported owner."""
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 256_000:
+        return
+    parsed = script_checks(ast.parse(path.read_bytes()), test)
+    if not parsed:
+        return
+    header, checks = parsed
+    bindings = _literal_bindings(header, module, functions)
+    for line, call, expected in checks:
+        binding = bindings.get(ast.unparse(call.func))
+        if not binding or binding[1] != name:
+            continue
+        owner, _, fn = binding
+        if vars(owner).get(name) is not fn or vars(module).get(name) is not fn:
+            return
+        value = fn(call.args[0].value)
+        if type(value) is type(expected) and len(repr(value)) <= 128:
+            return line, ast.unparse(call), expected, value
+        return
+
+
 def _literal_assertions(path, module, functions, gaps):
     """Recover small independent equality tests without executing the uncollected file."""
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 256_000:
@@ -1858,7 +1954,7 @@ def _range_checks(module, functions, gaps):
     ), "; ".join(examples) + ". The first and last included points passed. Both exterior neighbors were rejected"
 
 
-def probe(module, path, root, test, gaps):
+def probe(module, path, root, test, gaps, *, script_owner=None):
     """Replay challenges and retain matching literals only as peer corroboration."""
     if path.stat().st_size > 512_000:
         gaps.append({"reason": "contract_source_too_large"})
@@ -1882,6 +1978,19 @@ def probe(module, path, root, test, gaps):
             **extra,
         )
 
+    if script_owner is not None:
+        try:
+            example = _script_example(root / test, test, module, functions, script_owner)
+        except (Exception, SystemExit):
+            example = None
+        if example is None:
+            gaps.append({"reason": "script_example_unavailable", "name": script_owner})
+            return
+        line, expr, want, actual = example
+        result = row(script_owner, expr, repr(want), repr(actual), test=test, test_line=line, script_replay=True)
+        result["status"] = "guarded" if actual == want else "defect"
+        yield result
+        return
     if test:
         try:
             for index, (name, unpack, line, arg, expected) in enumerate(

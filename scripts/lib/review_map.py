@@ -17,6 +17,7 @@ from .contract_probe import (
     duration_checks,
     generator_checks,
     saved_list_checks,
+    script_checks,
     surface,
     testcase_methods,
     unittest_tables,
@@ -460,6 +461,10 @@ def _example_inventory(module, source, area, *, contracts=False):
     if test_module:
         area["direct_assertions"] = [call.lineno for call, _ in direct_assertions(module, lines)]
         if contracts and len(source) <= 512_000:
+            if len(source) <= 256_000 and area.get("path"):
+                script = script_checks(module, area["path"])
+                if script:
+                    area["script_lines"] = [line for line, _, _ in script[1]]
             area["direct_assertions"].extend(call.lineno for call, _ in direct_tables(module))
             area["direct_assertions"].extend(call.lineno for call, *_ in generator_checks(module))
             area["direct_assertions"].extend(call.lineno for call, *_ in unittest_tables(module))

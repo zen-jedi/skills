@@ -465,6 +465,11 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
                 f"Suite collection failed. Replayed the isolated assertion twice. "
                 f"{r['expression']} returned {r['observed']} (expected {r['expected']})"
             )
+        if extended and r.get("script_replay"):
+            option["comparison"] = (
+                f"Replayed the literal example twice in isolation. The script itself was not run. "
+                f"{r['expression']} returned {r['observed']} (expected {r['expected']})"
+            )
         if extended and r.get("table_replay"):
             option["table_replay"] = True
         if extended and r.get("contract_probe") and (r.get("table_replay") or r.get("relation_kind") == "contract"):
