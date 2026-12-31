@@ -3328,3 +3328,74 @@ def test_pair_coverage_transfer_preserves_hits_and_excludes_skipped_checks():
     causes = json.loads((COVERAGE / "causes.json").read_bytes())
     supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
     assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
+
+
+COMPOSITION = DATA.parent / "r1_composition_20261231"
+COMPOSED_CALLS = {
+    "romnomnom": ("src/romnomnom/lexer.py::lex", "src/romnomnom/parser.py::parse"),
+    "deckruns": ("lanes.py::draws", "ranker.py::tally"),
+}
+
+
+def test_sequence_order_panel_and_registration():
+    producer, consumer = COMPOSED_CALLS["romnomnom"]
+    plan = _paired_replay_panel(
+        COMPOSITION, ORDERTRACE, "romnomnom", producer, filename="bench/r1-composition.json",
+        registration="fa99e555fd7993957e0e290aeea6133307f6562ec1bc8bf249cb3ab4d95914d8",
+        baseline="4003edf39d81a031bff7f17e7252ddaa35758183",
+        candidate="c2eda384de810038bdf6dfbd26a833b193532bd8",
+        published="2026-12-31T08:38:56+05:00", start=1110000, edits_count=7,
+    )
+    assert digest((COVERAGE / "plan.json").read_bytes()) == plan["prior_coverage"]
+    assert plan["prior_extras"] == [consumer]
+    prior = [v for v in rows("votes", ORDERTRACE)
+             if v["arm"] == "after" and v["name"] == "romnomnom" and v["mode"] == "fault"]
+    assert [v["slot"] for v in prior] == [22, 53]
+    assert all(v["confirmed"] == [producer] and set(v["claimed"]) == {producer, consumer} for v in prior)
+
+
+def test_sequence_order_links_both_replayed_examples_and_keeps_the_cause():
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", COMPOSITION)}
+    for v in rows("votes", COMPOSITION):
+        p = packets[v["arm"], v["name"], v["mode"]]
+        if v["mode"] != "fault" or v["name"] not in COMPOSED_CALLS:
+            assert not p["interventions"] and not v["symptoms"]
+            continue
+        cause, consumer = COMPOSED_CALLS[v["name"]]
+        assert v["confirmed"] == [cause]
+        if v["arm"].endswith("before"):
+            assert set(v["claimed"]) == {cause, consumer} and not v["symptoms"] and not p["interventions"]
+            continue
+        assert v["claimed"] == [cause]
+        symptom, = v["symptoms"]
+        link, = p["interventions"]
+        assert symptom["evidence"] == link and symptom["component"] == consumer
+        assert symptom["cause_component"] == cause
+        assert link["method"] == "sequence-order" and link["replays"] == 2
+        assert p["ballot"][link["cause"]][0] == cause and p["ballot"][link["symptom"]][0] == consumer
+        for component, before, after in [(cause, "observed", "substitute"), (consumer, "caller_before", "caller_after")]:
+            defect, = [d for d in p["defects"] if d["component"] == component]
+            assert f"expected {link[after]!r} | observed {link[before]!r}" in defect["behavior"]
+
+
+def test_sequence_order_keeps_independent_edits_and_ambiguous_orders_visible():
+    votes = rows("votes", COMPOSITION)
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[k] == b[k] for k in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"]) and not b["false_merges"]
+        assert set(b["claimed"]) - set(b["confirmed"]) <= set(a["claimed"]) - set(a["confirmed"])
+        if b["mode"] != "fault":
+            assert not a["claimed"] and not b["claimed"]
+        elif b["name"] == "dualstamps":
+            assert set(b["confirmed"]) == {"strips.py::count", "strips.py::roll"}
+        elif b["name"] == "repeatrack":
+            assert b["confirmed"] == ["wires.py::weave"]
+            assert b["claimed"] == a["claimed"] == ["wires.py::render", "wires.py::weave"]
+        elif b["name"] in {"rom", "python-base45"}:
+            assert a["hits"] == b["hits"] == 0 and a["missed"] == b["missed"]
+    causes = json.loads((COMPOSITION / "causes.json").read_bytes())
+    supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
+    assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
