@@ -1,5 +1,6 @@
 """Recount the preregistered replay comparison without Git, live services or subject code."""
 
+import ast
 import hashlib
 import json
 from collections import Counter
@@ -343,7 +344,19 @@ def _unit_votes(packet, vote):
     for proof in packet["interventions"]:
         child, parent = proof["symptom"], proof["cause"]
         assert proof["replays"] == 2
-        assert proof["control_call"] != proof["call"] and proof["control_before"] != proof["control_after"]
+        if proof["method"] == "sequence-order":
+            left, right = [ast.parse(proof[k], mode="eval").body for k in ("observed", "substitute")]
+            assert isinstance(left, ast.List) and isinstance(right, ast.List)
+            actual, wanted = [[ast.dump(item) for item in node.elts] for node in (left, right)]
+            assert 2 <= len(actual) <= 8 and len(actual) == len(set(actual))
+            assert actual != wanted and sorted(actual) == sorted(wanted)
+            assert proof["caller_before"] != proof["caller_after"] and ballot[child][0] != ballot[parent][0]
+            for key, expr in [(parent, "list"), (child, ballot[child][0].split("::")[-1])]:
+                defect = packet["defects"][int(key[1:]) - 1]
+                assert defect["behavior"].startswith(f"{expr}({proof['call']}) | expected ")
+                assert [defect["component"], defect["line"]] == ballot[key][:2]
+        else:
+            assert proof["control_call"] != proof["call"] and proof["control_before"] != proof["control_after"]
         assert ballot[child][2] == ballot[parent][2] == "defect"
         if proof["method"] == "inverse-order":
             observed, substitute = proof["observed"], proof["substitute"]
@@ -351,12 +364,12 @@ def _unit_votes(packet, vote):
             assert proof["caller_before"].count(observed) == 1
             assert proof["caller_before"].replace(observed, substitute) == proof["caller_after"]
             assert ballot[child][0] != ballot[parent][0]
-        else:
+        elif proof["method"] != "sequence-order":
             assert proof["method"] == "text-subclass"
             assert proof["observed"] == proof["caller_before"] != proof["caller_after"] == proof["substitute"]
         if {child, parent} <= selected:
             selected.remove(child)
-            if proof["method"] == "inverse-order":
+            if proof["method"] in {"inverse-order", "sequence-order"}:
                 component, line, status = ballot[child]
                 defect = packet["defects"][int(child[1:]) - 1]
                 assert [defect["component"], defect["line"]] == [component, line]
