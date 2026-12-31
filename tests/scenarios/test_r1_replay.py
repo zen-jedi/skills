@@ -3036,7 +3036,9 @@ ORDER_TARGET = "src/a1col/_columns.py::index_to_column"
 ORDERTRACE = DATA.parent / "r1_ordertrace_20261231"
 
 
-def _order_panel(root, previous, subject, target, *, filename, registration, candidate, published, start, edits_count):
+def _paired_replay_panel(
+    root, previous, subject, target, *, filename, registration, baseline, candidate, published, start, edits_count,
+):
     raw = (root / "registration.json").read_bytes()
     assert digest(raw) == registration
     reg = json.loads(raw)
@@ -3044,7 +3046,7 @@ def _order_panel(root, previous, subject, target, *, filename, registration, can
     assert digest(data) == reg["plan_sha256"]
     plan = json.loads(data)
     check_bindings(root, plan, reg, filename)
-    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "1b45d6cde4da49033809c0443ccb9f413d131db8"
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == baseline
     assert plan["engines"]["after"] == plan["engines"]["history_after"] == candidate
     prior = (previous / "plan.json").read_bytes()
     assert digest(prior) == plan["prior_plan"]
@@ -3080,9 +3082,10 @@ def _order_panel(root, previous, subject, target, *, filename, registration, can
 
 
 def test_propagation_panel_and_registration():
-    plan = _order_panel(
+    plan = _paired_replay_panel(
         PROPAGATION, ROOTCASE, "a1col", ORDER_TARGET, filename="bench/r1-propagation.json",
         registration="82930aa2f640c4b67660d3c9d2c3e75d726a953741506c835fd5ccb90c00db05",
+        baseline="1b45d6cde4da49033809c0443ccb9f413d131db8",
         candidate="e9550b3e121f65b71b04a2a82357628ea24266e8",
         published="2026-12-31T04:11:30+05:00", start=1070000, edits_count=9,
     )
@@ -3144,9 +3147,10 @@ def test_propagation_rejects_unresolved_rotation_and_keeps_independent_faults():
 
 
 def test_ordertrace_panel_and_registration():
-    plan = _order_panel(
+    plan = _paired_replay_panel(
         ORDERTRACE, PROPAGATION, "orbitlabels", "fleet.py::beacon", filename="bench/r1-ordertrace.json",
         registration="2e78baad270748ca670e2ecc379bba3b9c56c4f4170764d17b297c8c13b60065",
+        baseline="1b45d6cde4da49033809c0443ccb9f413d131db8",
         candidate="8125364035b4d9b5879274dcf8b18e4f87bb4afa",
         published="2026-12-31T04:28:02+05:00", start=1080000, edits_count=8,
     )
@@ -3191,5 +3195,74 @@ def test_ordertrace_preserves_both_independent_faults_and_all_paired_hits():
         elif b["name"] in {"stripeframes", "bookbins"}:
             assert b["hits"] == 2 and not b["symptoms"]
     causes = json.loads((ORDERTRACE / "causes.json").read_bytes())
+    supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
+    assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
+
+
+NUMERIC = DATA.parent / "r1_numeric_20261231"
+NUMERIC_TARGET = "gitlab_duration_parser/_parser.py::parse"
+
+
+def test_numeric_table_panel_and_registration():
+    plan = _paired_replay_panel(
+        NUMERIC, TIMEDELTA, "gitlab-duration-parser", NUMERIC_TARGET, filename="bench/r1-numeric.json",
+        registration="3bf3001984b602877399ccd27e4d6444b29bd7825bc52808120bb6b8a243ef62",
+        baseline="70cd623861f74646b643f1b25500e7efd0bfa7ce",
+        candidate="dd35fdba0029f9cfbd8a2d51c864926221e16a57",
+        published="2026-12-31T06:00:39+05:00", start=1090000, edits_count=6,
+    )
+    assert plan["separate_abstention"] == {"tideclock": [24, 60]}
+    assert "tideclock" not in plan["history"] | plan["corpus"]
+    previous = [v for v in rows("votes", TIMEDELTA) if v["arm"] == "after" and v["missed"]]
+    assert [(v["slot"], v["missed"]) for v in previous] == [
+        (7, [NUMERIC_TARGET]), (24, ["cycles.py::delay"]), (65, [NUMERIC_TARGET]),
+    ]
+
+
+def test_numeric_table_binds_both_signed_rows_to_one_reexported_function():
+    packets = [p for p in rows("packets", NUMERIC) if p["name"] == "gitlab-duration-parser"]
+    assert len(packets) == 6
+    for p in packets:
+        if p["arm"] == "history_before":
+            assert not p["selected"] and not p["defects"]
+            continue
+        assert p["selected"] == ["gitlab_duration_parser/_parser.py"]
+        if p["mode"] != "fault":
+            assert not p["defects"]
+            continue
+        assert {(o["component"], o["line"], o["test_line"]) for o in p["defects"]} == {(NUMERIC_TARGET, 15, 18)}
+        assert {o["comparison"] for o in p["defects"]} == {
+            "parse('subtracted 1h 6s of time') -> 3606.0 (expected -3606)",
+            "parse('subtracted 4h 30m of time') -> 16200.0 (expected -16200)",
+        }
+    votes = [v for v in rows("votes", NUMERIC) if v["arm"].startswith("history_")]
+    for v in votes:
+        expected = [NUMERIC_TARGET] if v["mode"] == "fault" and v["arm"] == "history_after" else []
+        assert v["claimed"] == v["confirmed"] == expected
+
+
+def test_numeric_table_transfer_and_nonexecution():
+    votes = rows("votes", NUMERIC)
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[k] == b[k] for k in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert set(b["claimed"]) - set(b["confirmed"]) <= set(a["claimed"]) - set(a["confirmed"])
+    # Unrecognised tokens remain gaps. They cannot stand in for the missing
+    # ballot IDs or cancel an independent primary on the same reply.
+    for slot, token in ((33, "26"), (37, "13")):
+        v = votes[slot - 1]
+        accepted = json.loads(v["answer"])["accept"]
+        assert token in accepted and "P" + token not in accepted
+        assert v["gap_detail"] == ["Unknown ballot ID: " + token] and v["issue"] is None
+    assert votes[32]["confirmed"] == ["clock/parse.py::parse_duration"]
+    hits = Counter(v["name"] for v in votes if v["arm"] == "after" and v["hits"])
+    assert hits["clock"] == 2 and max(hits["tagmeter"], hits["rankstream"]) == 2
+    for p in rows("packets", NUMERIC):
+        if p["name"] == "droppedcase":
+            assert all(r[0] != "frames.py::frequency" for r in p["ballot"].values())
+    causes = json.loads((NUMERIC / "causes.json").read_bytes())
     supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
     assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported

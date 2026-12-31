@@ -314,10 +314,12 @@ def _test_rows(path, target, boundary=False, witness=False):
                 checks[call.lineno] = name, _return_literal(expected)
                 if not isinstance(operator, ast.Eq):
                     identities[call.lineno] = isinstance(operator, ast.IsNot)
-        for call, params in contracts["direct_tables"](tree):
+        for call, params, numeric in contracts["direct_tables"](tree, with_rows=True):
             name = call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id
             if name in definitions or name in aliases:
                 tables[call.lineno] = params
+                if numeric:
+                    numeric_rows[call.lineno] = numeric
                 checks[call.lineno] = name, None
         # Pytest rewrites every assertion in the file before item selection.
         # Dense suites with direct oracles already supply the source, line,
@@ -326,6 +328,7 @@ def _test_rows(path, target, boundary=False, witness=False):
         return checks, aliases, identities, dense
 
     tables = {}
+    numeric_rows = {}
     test_tree = ast.parse(target.read_text()) if witness and boundary else None
     checks, aliases, identities, dense = direct_checks(test_tree) if test_tree else ({}, {}, {}, False)
     exported = contracts["callable_export"](tree, path.stem) if test_tree else None
@@ -389,6 +392,7 @@ def _test_rows(path, target, boundary=False, witness=False):
             self.failed_assertion = None
             self.returns = {}
             self.table_expected = {}
+            self.numeric_matches = {}
             pending_returns = {}
             callspec = getattr(item, "callspec", None)
             self.params = frozenset(getattr(callspec, "params", ()) or ())
@@ -423,11 +427,17 @@ def _test_rows(path, target, boundary=False, witness=False):
                                 # Bind both operands to this collected case and the actual call.
                                 x, y = tables[line]
                                 params = getattr(callspec, "params", {})
-                                if (type(params.get(x)) is not str or type(params.get(y)) is not str
+                                if (type(params.get(x)) is not str or y not in params
                                         or caller.f_locals.get(x) is not params[x]
                                         or caller.f_locals.get(y) is not params[y]
                                         or not frame.f_code.co_argcount
                                         or frame.f_locals.get(frame.f_code.co_varnames[0]) is not params[x]):
+                                    return
+                                if line in numeric_rows:
+                                    if (type(params[y]) is not int and type(params[y]) is not float
+                                            or (params[x], _return_literal(params[y])) not in numeric_rows[line]):
+                                        return
+                                elif type(params[y]) is not str:
                                     return
                                 self.table_expected[line] = _return_literal(params[y])
                             self.direct[line] = actual if line not in self.direct else None
@@ -442,6 +452,10 @@ def _test_rows(path, target, boundary=False, witness=False):
                     line = pending_returns.pop(id(frame), None)
                     if line is not None:
                         self.returns[line] = _return_literal(arg)
+                        if line in numeric_rows and self.returns[line] is not None and (type(arg) is int or type(arg) is float):
+                            # Compare exact builtin values, preserving their original
+                            # spellings for the witness (2 == 2.0 and -0.0 == 0).
+                            self.numeric_matches[line] = arg == ast.literal_eval(self.table_expected[line])
                 if event == "call" and frame.f_code.co_name == name and frame.f_code.co_filename == str(path):
                     if sampler:
                         sampler.capture(frame)
@@ -551,7 +565,12 @@ def _test_rows(path, target, boundary=False, witness=False):
                     expected = self.table_expected.get(line, checks[line][1])
                     if line in identities or name == self.owners[item.nodeid]:
                         continue  # Existing named pass reporting owns this row.
-                    if not name or expected in (None, "None") or self.returns.get(line) != expected:
+                    if line in numeric_rows:
+                        if not self.numeric_matches.get(line) or not self.witnesses.get(line):
+                            continue
+                    elif self.returns.get(line) != expected:
+                        continue
+                    if not name or expected in (None, "None"):
                         continue
                     statement = source_lines[line - 1].strip()
                     row = dict(name=name, line=definitions[name].lineno, test=item.nodeid, test_line=line,
@@ -567,6 +586,11 @@ def _test_rows(path, target, boundary=False, witness=False):
                 line = entry.lineno + 1
                 name = self.direct.get(line)
                 if not name or str(entry.path) != str(target):
+                    continue
+                if line in numeric_rows and (
+                    self.numeric_matches.get(line) is not False or not self.witnesses.get(line)
+                    or index + 1 != len(frames)
+                ):
                     continue
                 # An exception from the direct call violates the literal expectation.
                 # A later failure in setup, another wrapper or another assertion does not.
