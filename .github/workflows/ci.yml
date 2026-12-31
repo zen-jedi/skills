@@ -16,6 +16,11 @@ jobs:
       matrix:
         # 3.11 is the oldest Python the test suite supports (tomllib); 3.14 is the verified host.
         python-version: ["3.11", "3.14"]
+        # Temporary draft-PR experiment. Every normal push and PR retains the full Test.
+        group: >-
+          ${{ fromJSON((github.event_name == 'pull_request' && github.head_ref == 'codex/ci-file-pilot-20261231' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          startsWith(github.event.pull_request.title, '[CI pilot B ')) && '[1,2]' || '[0]') }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -286,7 +291,7 @@ jobs:
           cp "$fixture_root"/receipts/*.json "$GITHUB_WORKSPACE/f6-receipts/"
           cp "$overlay_root"/receipts/*.json "$GITHUB_WORKSPACE/f6-receipts/"
       - name: Retain F6 deployment receipts
-        if: matrix.python-version == '3.11'
+        if: matrix.python-version == '3.11' && matrix.group != 2
         uses: actions/upload-artifact@v4
         with:
           name: f6-deployment-receipts
@@ -316,6 +321,7 @@ jobs:
       - name: Test
         id: tests
         env:
+          LCB_CI_GROUP: ${{ matrix.group }}
           LCB_CI_RESULTS: ${{ runner.temp }}/pytest-results.json
         # Like the local Stop hook: everything outside tests/acceptance, plus the acceptance file of
         # every unit ever ticked in docs/PROGRESS.md (unticking a unit does not drop its tests).
@@ -352,6 +358,12 @@ jobs:
             # Test fixtures also run this script in miniature repos without the CI plugin.
             unset LCB_CI_RESULTS
           fi
+          case "${LCB_CI_GROUP:-0}" in
+            0) ;;
+            1|2) report+=(-p scripts.ci.file_groups --ci-file-group "$LCB_CI_GROUP") ;;
+            *) exit 2 ;;
+          esac
+          unset LCB_CI_GROUP
           test_home="$(mktemp -d)"
           trap 'rm -rf -- "$test_home"' EXIT
           HOME="$test_home" python -m pytest -q -rs -p no:cacheprovider --durations=50 \
@@ -361,7 +373,45 @@ jobs:
         if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pytest-results-${{ matrix.python-version }}
+          name: pytest-results-${{ matrix.python-version }}${{ matrix.group != 0 && format('-{0}', matrix.group) || '' }}
           path: ${{ runner.temp }}/pytest-results.json
           if-no-files-found: error
           retention-days: 7
+
+  verify-file-groups:
+    if: >-
+      ${{ !cancelled() && github.event_name == 'pull_request' && github.head_ref == 'codex/ci-file-pilot-20261231' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          startsWith(github.event.pull_request.title, '[CI pilot B ') }}
+    needs: check
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Verify both groups against the unsplit run on this tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PILOT_TITLE: ${{ github.event.pull_request.title }}
+          CHECK_RESULT: ${{ needs.check.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CHECK_RESULT" == success ]]
+          [[ "$PILOT_TITLE" =~ ^\[CI\ pilot\ B\ ([0-9]+)\] ]]
+          full="${BASH_REMATCH[1]}"
+          repo="$GITHUB_REPOSITORY"
+          reference=$(gh api "repos/$repo/actions/runs/$full" --jq \
+            'select(.name == "CI" and .event == "pull_request" and .conclusion == "success") | .head_sha')
+          [[ "$reference" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(gh api "repos/$repo/git/commits/$reference" --jq .tree.sha)" == "$(git rev-parse 'HEAD^{tree}')" ]]
+          results=$(mktemp -d)
+          trap 'rm -rf -- "$results"' EXIT
+          gh run download "$full" -R "$repo" -p 'pytest-results-*' -D "$results"
+          gh run download "$GITHUB_RUN_ID" -R "$repo" -p 'pytest-results-*-?' -D "$results"
+          unset GH_TOKEN
+          python -B -m scripts.ci.file_groups "$results"
