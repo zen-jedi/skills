@@ -3879,3 +3879,46 @@ def test_srcroot_only_credits_reproduced_edits():
             else:
                 assert not v["claimed"]
         assert seen == confirmed
+
+
+PREDICATE = DATA.parent / "r1_predicate_20261231"
+
+
+def test_predicate_registration_and_stable_file_selection():
+    raw = (PREDICATE / "registration.json").read_bytes()
+    assert digest(raw) == "2e75659ff0d443d233818a3910199b165e8719be32da8b72ea9f404b6ef79da2"
+    reg = json.loads(raw)
+    data = (PREDICATE / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(PREDICATE, plan, reg, "bench/r1-predicate.json")
+    assert plan["prior_plan"] == digest((SRC_ROOT / "plan.json").read_bytes())
+    assert len(plan["corpus"]) == 3 and {c["kind"] for c in plan["corpus"].values()} == {"constructed"}
+    expected = product(("before", "after"), plan["corpus"], ("clean", "control", "fault"), (916879, 916887))
+    assert Counter(map(tuple, plan["order"])) == Counter(expected)
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", PREDICATE)}
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[0] != b[0] and a[1:] == b[1:]
+        left, right = (packets[tuple(x[:3])] for x in (a, b))
+        assert left["selected"] == right["selected"] and left["sha"] == right["sha"]
+    assert len({v["request_sha256"] for v in rows("votes", PREDICATE)}) == 36
+    _panel_accounting(PREDICATE, "2026-12-31T18:33:41+00:00", 36, 6)
+
+
+def test_predicate_credited_items_agree_with_replayed_witnesses():
+    causes = json.loads((PREDICATE / "causes.json").read_bytes())
+    supported = {c["component"]: c["ballot"] for c in causes if c["endorsed"] and c["confirmed"]}
+    assert len(supported) == len(causes) == 3
+    assert all(c["results"] == [False, True, True] for c in causes)
+    for p in rows("packets", PREDICATE):
+        if p["arm"] == "after" and p["mode"] == "fault":
+            defect, = p["defects"]
+            assert defect["test"] in defect["behavior"] and "predicate was False" in defect["behavior"]
+            assert supported[defect["component"]]["behavior"] == defect["behavior"]
+        else:
+            assert not p["defects"]
+    for seed in (916879, 916887):
+        votes = [v for v in rows("votes", PREDICATE) if v["seed"] == seed]
+        assert Counter(c for v in votes for c in v["claimed"]) == Counter(supported.keys())
+        assert all(not v["claimed"] for v in votes if v["arm"] == "before" or v["mode"] != "fault")
+        assert sum(v["hits"] for v in votes) == 3
