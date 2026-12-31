@@ -3693,3 +3693,63 @@ def test_dictloop_transfer_keeps_conventional_hits_and_excludes_skips():
     causes = json.loads((DICT_LOOP / "causes.json").read_bytes())
     supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
     assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
+
+
+IF_RAISE = DATA.parent / "r1_ifraise_20261231"
+SUBTRACT_TARGET = "src/mathpack/maths.py::subtract"
+
+
+def test_ifraise_paired_panel_and_original_misses():
+    plan = _paired_replay_panel(
+        IF_RAISE, COVERAGE, "ci-tests", SUBTRACT_TARGET, filename="bench/r1-ifraise.json",
+        registration="a2d08b8446c820486a1f6b53170f75184e65c4be3ac7f0fb57dce85037556504",
+        baseline="b67dfef22698e2775b741c1f040d0838ade9c442",
+        candidate="2e5cf82d573ea751bad01fe0105d82a150f8ca50",
+        published="2026-12-31T17:02:35+05:00", start=1160000, edits_count=6,
+    )
+    assert digest((DICT_LOOP / "plan.json").read_bytes()) == plan["prior_dictloop"]
+    misses = [(v["slot"], v["missed"]) for v in rows("votes", COVERAGE)
+              if v["arm"] == "after" and v["name"] == "ci-tests" and v["missed"]]
+    assert misses == [(24, [SUBTRACT_TARGET]), (61, [SUBTRACT_TARGET])]
+
+
+def test_ifraise_only_raised_branch_earns_defect_credit():
+    for p in rows("packets", IF_RAISE):
+        if p["name"] != "ci-tests":
+            continue
+        if p["arm"] == "history_before":
+            assert not p["selected"] and not p["ballot"]
+            continue
+        assert p["selected"] == ["src/mathpack/maths.py"]
+        assert {v[0] for v in p["ballot"].values()} == {
+            "src/mathpack/maths.py::" + name for name in ("addition", "divide", "multiply", "subtract")
+        }
+        if p["mode"] != "fault":
+            assert not p["defects"]
+            continue
+        failure, = p["defects"]
+        assert failure["component"] == SUBTRACT_TARGET and failure["line"] == 6
+        assert failure["test"] == "tests/test_subtract.py::test_subtract_integers" and failure["test_line"] == 9
+        assert failure["comparison"] == "subtract(15, 7) -> 22 (expected 8)"
+    for v in rows("votes", IF_RAISE):
+        if v["name"] == "ci-tests":
+            expected = [SUBTRACT_TARGET] if v["mode"] == "fault" and v["arm"] == "history_after" else []
+            assert v["claimed"] == v["confirmed"] == expected
+
+
+def test_ifraise_transfer_preserves_existing_hits_and_ignores_inert_checks():
+    votes = rows("votes", IF_RAISE)
+    gains = Counter()
+    for x, y in zip(votes[::2], votes[1::2], strict=True):
+        a, b = (x, y) if x["arm"].endswith("before") else (y, x)
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[k] == b[k] for k in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert b["claimed"] == b["confirmed"] and not b["false_merges"]
+        if b["arm"] == "after" and b["hits"] > a["hits"]:
+            gains[b["name"]] += 1
+    assert gains == {"milecode": 2, "riverfees": 2}
+    assert all(v[0] != "prints.py::spare" for p in rows("packets", IF_RAISE) for v in p["ballot"].values())
+    causes = json.loads((IF_RAISE / "causes.json").read_bytes())
+    supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
+    assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
