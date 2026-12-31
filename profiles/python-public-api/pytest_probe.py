@@ -424,12 +424,19 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
                     trace_saved.capture(frame, event, arg)
                     if event == "call" and frame is trace_saved.frame:
                         line, spec = self.saved_line, trace_saved.check
+                        self.witnesses.pop(line, None)
                         if (frame.f_code.co_filename == str(path) and frame.f_code.co_qualname == spec.name
                                 and frame.f_code.co_firstlineno == definitions[spec.name].lineno
                                 and frame.f_back.f_lineno == line):
-                            args = _witness_args(frame, spec.name, source_lines[line - 1].strip(), {spec.local})
+                            if spec.loop:
+                                # capture() already bound this exact argument to the current key.
+                                args = (f"{spec.name}({trace_saved.argument!r})",)
+                            else:
+                                args = _witness_args(frame, spec.name, source_lines[line - 1].strip(), {spec.local})
                             if args:
-                                self.witnesses[line] = args[0], _return_literal(spec.value)
+                                self.witnesses[line] = args[0], _return_literal(trace_saved.value)
+                        else:
+                            trace_saved.valid = False
                     return
                 if field_lines and frame.f_code.co_filename == results.path:
                     results.capture(frame, event, arg)
