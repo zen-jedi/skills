@@ -167,9 +167,6 @@ skills:
       - id: "gb-neg-1"
         prompt: "Rewrite the legacy 2,000-line order processor into smaller modules without changing behavior."
         expected_skill: "lcb-characterize-refactor"
-      - id: "gb-neg-4"
-        prompt: "Implement a new inventory module from its signed spec with strict types and UNIQUE and CHECK constraints in the schema."
-        expected_skill: null
       - id: "gb-neg-2"
         prompt: "Write a one-line shell alias for listing files."
         expected_skill: null

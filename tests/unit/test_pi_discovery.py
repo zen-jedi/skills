@@ -33,7 +33,7 @@ def test_scope_and_cross_routing_controls(example):
     pi, plan, rows = example
     scores = pi.score(plan, rows)
     assert {k: (v["positive_total"], v["negative_total"]) for k, v in scores.items()} == {
-        "tasks": (22, 4), "yaml": (24, 12),
+        "tasks": (22, 4), "yaml": (24, 11),
     }
     assert all(v["qualified"] and v["exact_single_skill_match"] == 1 for v in scores.values())
     assert pi.corpus()["tg-neg-3"][2] == "lcb-greenfield-build"

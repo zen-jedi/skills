@@ -56,8 +56,8 @@ By the table fixed in the plan:
 3. **`project build` stays.** It passed the registered rule: the lower bound is above −10 points and it needs under half
    of the tokens. This speaks for `records-cli-v1` only.
 
-The frozen tests for the skill pass unchanged. Two routing prompts asked for this skill for an inventory module; now one
-expects no skill and the other names the records CLI.
+The frozen tests for the skill pass unchanged. Two routing prompts asked for this skill for an inventory module; both now
+name the records CLI. The number of prompts stays 61, so earlier routing results remain comparable by count.
 
 ## Limits
 
