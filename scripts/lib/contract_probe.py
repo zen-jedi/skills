@@ -1272,6 +1272,18 @@ class ItemCheck(NamedTuple):
     local: str | None
     value: object
     predicate: bool = False
+    parameter: str | None = None
+
+
+def _guarded_assertion(stmt, params):
+    """Identify the value branch of a table with a separate None sentinel."""
+    match stmt:
+        case ast.If(
+            test=ast.Compare(left=ast.Name(id=name), ops=[ast.Is()], comparators=[ast.Constant(value=None)]),
+            orelse=[ast.Assert(test=ast.Compare(ops=[ast.Eq()], comparators=[ast.Name(id=expected)])) as check],
+        ) if name == expected and name in params:
+            return check, name
+    return stmt, None
 
 
 def _item_bodies(module):
@@ -1279,8 +1291,9 @@ def _item_bodies(module):
         if not isinstance(fn, ast.FunctionDef):
             continue
         body = fn.body
-        if (len(body) == 2 and ast.get_docstring(fn) is not None and isinstance(body[1], ast.Assert)
-                and isinstance(body[1].test, ast.Call)):
+        if (len(body) == 2 and ast.get_docstring(fn) is not None
+                and (isinstance(body[1], ast.If)
+                     or isinstance(body[1], ast.Assert) and isinstance(body[1].test, ast.Call))):
             body = body[1:]
         if fn.name.startswith("test_") and len(fn.decorator_list) == len(body) == 1:
             mark = fn.decorator_list[0]
@@ -1304,8 +1317,9 @@ def _item_bodies(module):
 
 
 def item_checks(module, lines):
-    """Leads inside already paired files. Neither test names nor collection prove ownership."""
+    """Static leads only. The isolated pytest item must still prove ownership."""
     for first, stmt, params, local in _item_bodies(module):
+        stmt, parameter = _guarded_assertion(stmt, params)
         if (not isinstance(stmt, ast.Assert) or stmt.msg or stmt.lineno != stmt.end_lineno
                 or len(lines[stmt.lineno - 1]) > 200 or ";" in lines[stmt.lineno - 1]):
             continue
@@ -1324,7 +1338,10 @@ def item_checks(module, lines):
                 or not all(isinstance(v, ast.Name) and v.id != local for v in operands)):
             continue
         value = None
-        if local:
+        if parameter:
+            if any(v.id == parameter or v.id not in params for v in operands):
+                continue
+        elif local:
             if not isinstance(other, ast.Name) or other.id != local:
                 continue
         else:
@@ -1332,7 +1349,7 @@ def item_checks(module, lines):
             if not _branch_literal(value) or {v.id for v in operands} != set(params):
                 continue
         yield stmt.lineno, ItemCheck(first, call.func.id, tuple(v.id for v in call.args),
-                                     tuple((k.arg, k.value.id) for k in call.keywords), local, value, predicate)
+                                     tuple((k.arg, k.value.id) for k in call.keywords), local, value, predicate, parameter)
 
 
 class ItemComparison:
@@ -1357,8 +1374,14 @@ class ItemComparison:
             return False
         self.caller = caller
         local = caller.f_locals
-        self.value = local.get(spec.local) if spec.local else spec.value
-        if (spec.name in local or not _branch_literal(self.value)
+        if spec.parameter:
+            inputs = {*spec.args, *(v for _, v in spec.keywords)}
+            if node.decorator_list or not (inputs | {spec.parameter}) <= self.params.keys():
+                return False
+            self.value = self.params[spec.parameter]
+        else:
+            self.value = local.get(spec.local) if spec.local else spec.value
+        if (spec.name in local or not self._supported(self.value)
                 or any(local.get(k) is not v for k, v in self.params.items())):
             return False
         self.args = [local.get(k, self.scope.get(k)) for k in spec.args]
@@ -1370,6 +1393,9 @@ class ItemComparison:
                     and self.original.__globals__ is frame.f_globals)
         self.original = binding
         return self._bind(frame)
+
+    def _supported(self, value):
+        return _branch_literal(value) or (self.check.parameter is not None and type(value) is datetime.datetime)
 
     def _bind(self, frame):
         node, code = self.definition, frame.f_code
@@ -1402,7 +1428,7 @@ class ItemComparison:
                 self.valid = self._bind(frame)
         elif event == "return":
             if frame is self.frame:
-                self.result = arg if _branch_literal(arg) else None
+                self.result = arg if self._supported(arg) else None
                 self.returned = self.wrapper is None
             elif frame is self.wrapper:
                 self.returned = self.result is not None and arg is self.result
@@ -1410,6 +1436,13 @@ class ItemComparison:
     def confirmed(self, report, error, line):
         if not self.valid or not self.returned or self.result is None or hasattr(report, "wasxfail"):
             return False
+        if self.check.parameter and type(self.result) is not type(self.value):
+            return False
+        if type(self.result) is datetime.datetime:
+            # Do not re-enter a project's tzinfo methods for equality or repr.
+            # Only describe a wall-time difference corroborated by the actual assert.
+            self.result = "wall time " + self.result.replace(tzinfo=None).isoformat()
+            self.value = "wall time " + self.value.replace(tzinfo=None).isoformat()
         if report.passed:
             return self.result == self.value
         if report.failed and self.result != self.value and error and error.type is AssertionError and error.traceback:
