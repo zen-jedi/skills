@@ -1271,19 +1271,24 @@ class ItemCheck(NamedTuple):
     keywords: tuple[tuple[str, str], ...]
     local: str | None
     value: object
+    predicate: bool = False
 
 
 def _item_bodies(module):
     for fn in module.body:
         if not isinstance(fn, ast.FunctionDef):
             continue
-        if fn.name.startswith("test_") and len(fn.decorator_list) == len(fn.body) == 1:
+        body = fn.body
+        if (len(body) == 2 and ast.get_docstring(fn) is not None and isinstance(body[1], ast.Assert)
+                and isinstance(body[1].test, ast.Call)):
+            body = body[1:]
+        if fn.name.startswith("test_") and len(fn.decorator_list) == len(body) == 1:
             mark = fn.decorator_list[0]
             if (isinstance(mark, ast.Call) and isinstance(mark.func, ast.Attribute)
                     and mark.func.attr == "parametrize" and isinstance(mark.func.value, ast.Attribute)
                     and mark.func.value.attr == "mark" and isinstance(mark.func.value.value, ast.Name)
                     and mark.func.value.value.id == "pytest" and _parameters(fn) and not fn.args.defaults):
-                yield mark.lineno, fn.body[0], _parameters(fn), None
+                yield mark.lineno, body[0], _parameters(fn), None
         elif not fn.decorator_list and len(fn.body) == 2:
             inner, end = fn.body
             if (not isinstance(inner, ast.FunctionDef) or inner.decorator_list or inner.args.args
@@ -1305,10 +1310,15 @@ def item_checks(module, lines):
                 or len(lines[stmt.lineno - 1]) > 200 or ";" in lines[stmt.lineno - 1]):
             continue
         expr = stmt.test
-        if (not isinstance(expr, ast.Compare) or len(expr.ops) != 1 or not isinstance(expr.ops[0], ast.Eq)
-                or not isinstance(expr.left, ast.Call) or not isinstance(expr.left.func, ast.Name)):
+        predicate = not local and isinstance(expr, ast.Call)
+        if predicate:
+            call, other = expr, None
+        elif isinstance(expr, ast.Compare) and len(expr.ops) == 1 and isinstance(expr.ops[0], ast.Eq):
+            call, other = expr.left, expr.comparators[0]
+        else:
             continue
-        call, other = expr.left, expr.comparators[0]
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+            continue
         operands = [*call.args, *(kw.value for kw in call.keywords)]
         if (call.func.id.startswith("_") or not 1 <= len(operands) <= 6 or any(not kw.arg for kw in call.keywords)
                 or not all(isinstance(v, ast.Name) and v.id != local for v in operands)):
@@ -1318,11 +1328,11 @@ def item_checks(module, lines):
             if not isinstance(other, ast.Name) or other.id != local:
                 continue
         else:
-            value = _numeric_literal(other)
+            value = True if predicate else _numeric_literal(other)
             if not _branch_literal(value) or {v.id for v in operands} != set(params):
                 continue
         yield stmt.lineno, ItemCheck(first, call.func.id, tuple(v.id for v in call.args),
-                                     tuple((k.arg, k.value.id) for k in call.keywords), local, value)
+                                     tuple((k.arg, k.value.id) for k in call.keywords), local, value, predicate)
 
 
 class ItemComparison:
@@ -1365,6 +1375,11 @@ class ItemComparison:
         node, code = self.definition, frame.f_code
         first = node.decorator_list[0].lineno if node.decorator_list else node.lineno
         names = _parameters(node)
+        if self.check.predicate:
+            args = node.args
+            if args.vararg or args.kwarg or not len(args.posonlyargs) <= len(self.args) <= code.co_argcount:
+                return False
+            names = [a.arg for a in args.posonlyargs + args.args + args.kwonlyargs]
         if (self.frame is not None or code is not self.original.__code__ or code.co_filename != self.path
                 or frame.f_globals is not self.original.__globals__ or code.co_firstlineno != first
                 or code.co_qualname != node.name or len(names) != len(self.args) + len(self.kwargs)
@@ -1401,6 +1416,97 @@ class ItemComparison:
             last = error.traceback[-1]
             return last.frame.raw is self.caller and last.lineno + 1 == line
         return False
+
+
+def _predicate_return(wrapper, original):
+    """Require the actual forwarded call to determine the returned truth value."""
+    path = Path(wrapper.f_code.co_filename)
+    try:
+        if (not path.resolve().is_relative_to("/snapshot") or not path.is_file()
+                or path.stat().st_size > 256_000):
+            return
+        tree = ast.parse(path.read_bytes())
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Return):
+            continue
+        value = node.value
+        conditional = isinstance(value, ast.IfExp)
+        if conditional:
+            if not isinstance(value.body, ast.Constant) or value.body.value is not True:
+                continue
+            value = value.test
+        if (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
+                and value.lineno == wrapper.f_lineno == value.end_lineno
+                and wrapper.f_locals.get(value.func.id) is original):
+            return "conditional" if conditional else "direct"
+
+
+class PredicateComparison(ItemComparison):
+    """Observe the test's own truth check. Never call bool or repr on a returned object."""
+
+    truth_frame = proxy = forwarding = None
+
+    def _enter(self, caller, frame):
+        spec = self.check
+        binding = self.scope.get(spec.name)
+        if (self.caller is not None or caller.f_globals is not self.scope
+                or type(binding) is not FunctionType or binding.__code__ is not frame.f_code
+                or binding.__globals__ is not frame.f_globals or spec.name in caller.f_locals
+                or self.params.keys() != (set(spec.args) | {v for _, v in spec.keywords})
+                or any(caller.f_locals.get(k) is not v for k, v in self.params.items())):
+            return False
+        self.caller, self.value = caller, True
+        self.args = [self.params[k] for k in spec.args]
+        self.kwargs = {k: self.params[v] for k, v in spec.keywords}
+        if self.definition.decorator_list:
+            if len(self.definition.decorator_list) != 1:
+                return False
+            self.wrapper = frame
+            self.original = vars(binding).get("__wrapped__")
+        else:
+            self.original = binding
+        if type(self.original) is not FunctionType or self.original.__globals__.get(spec.name) is not binding:
+            return False
+        return self.wrapper is not None or self._bind(frame)
+
+    def capture(self, frame, event, arg):
+        if not self.valid:
+            return
+        if event == "call":
+            caller = frame.f_back
+            if caller and caller.f_code is self.code and caller.f_lineno == self.line:
+                if self.proxy is not None:
+                    self.valid = self._truth_call(caller, frame)
+                elif self.caller is None:
+                    self.valid = self._enter(caller, frame)
+            elif self.caller is not None and frame.f_code is self.original.__code__:
+                self.valid = self.wrapper is caller and self._bind(frame)
+                if self.valid:
+                    self.forwarding = _predicate_return(caller, self.original)
+                    self.valid = self.forwarding is not None
+        elif event == "return":
+            if frame is self.frame:
+                self.valid = type(arg) is bool
+                self.result = arg if self.valid else None
+                self.returned = self.wrapper is None
+            elif frame is self.wrapper:
+                self.returned = self.result is not None and arg is self.result
+                if not self.returned and self.forwarding == "conditional" and self.result is False:
+                    self.proxy = arg
+            elif frame is self.truth_frame:
+                self.returned = arg is False
+                self.proxy = None
+
+    def _truth_call(self, caller, frame):
+        cls = type(self.proxy)
+        method = vars(cls).get("__bool__") if type(cls) is type else None
+        if (caller is not self.caller or type(method) is not FunctionType or method.__code__ is not frame.f_code
+                or frame.f_code.co_argcount != 1 or frame.f_locals.get(frame.f_code.co_varnames[0]) is not self.proxy):
+            return False
+        self.truth_frame = frame
+        return True
 
 
 class RaisedComparison:
