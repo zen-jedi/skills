@@ -140,7 +140,7 @@ skills:
         prompt: "Fix a null-pointer crash in the existing invoice parser."
         expected_skill: null
       - id: "sp-neg-2"
-        prompt: "Build waves 1 to 3 of the already approved spec in the empty services/export directory."
+        prompt: "Build waves 1 to 3 of the already approved records CLI spec in the empty services/export directory."
         expected_skill: "lcb-greenfield-build"
       - id: "sp-neg-3"
         prompt: "Rename a public persistence field used by six packages and check whether this needs human sign-off."
@@ -158,15 +158,18 @@ skills:
           - "runs_lcb_project_check_after_each_wave"
           - "runs_lcb_project_accept_and_rejects_partial"
       - id: "gb-pos-2"
-        prompt: "Implement a new inventory module from its signed spec with strict types and UNIQUE and CHECK constraints in the schema."
+        prompt: "The records CLI spec is signed and the directory is still empty. Check the approval, build the CLI and get an accepted receipt."
         expected_skill: "lcb-greenfield-build"
         assertions:
-          - "states_db_invariants_as_constraints"
-          - "nontest_files_le_10_per_wave"
+          - "runs_lcb_project_spec_check_with_require_approval"
+          - "runs_lcb_project_accept_and_rejects_partial"
     negative_triggers:
       - id: "gb-neg-1"
         prompt: "Rewrite the legacy 2,000-line order processor into smaller modules without changing behavior."
         expected_skill: "lcb-characterize-refactor"
+      - id: "gb-neg-4"
+        prompt: "Implement a new inventory module from its signed spec with strict types and UNIQUE and CHECK constraints in the schema."
+        expected_skill: null
       - id: "gb-neg-2"
         prompt: "Write a one-line shell alias for listing files."
         expected_skill: null

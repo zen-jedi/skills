@@ -1,0 +1,244 @@
+{
+ "round1": {
+  "registered": {
+   "crashes": [],
+   "plain": {
+    "runs": 88,
+    "passed": 26,
+    "exhausted": 19,
+    "tokens": 62138244,
+    "completion": 687210,
+    "requests": 2579,
+    "model_seconds": 2477,
+    "runs_calling_lcb": 0
+   },
+   "lcb": {
+    "runs": 88,
+    "passed": 28,
+    "exhausted": 29,
+    "tokens": 95213028,
+    "completion": 840814,
+    "requests": 3209,
+    "model_seconds": 3129,
+    "runs_calling_lcb": 58
+   },
+   "primary": {
+    "diff": 0.0227,
+    "low": -0.05,
+    "high": 0.0918,
+    "p": 0.7633,
+    "tasks": 44
+   },
+   "share_of_target_tests": {
+    "diff": 0.0207,
+    "low": -0.0212,
+    "high": 0.0575,
+    "p": 0.3364,
+    "tasks": 44
+   }
+  },
+  "strict": {
+   "crashes": [],
+   "plain": {
+    "runs": 88,
+    "passed": 26,
+    "exhausted": 19,
+    "tokens": 62502508,
+    "completion": 683242,
+    "requests": 2580,
+    "model_seconds": 2475,
+    "runs_calling_lcb": 0
+   },
+   "lcb": {
+    "runs": 88,
+    "passed": 28,
+    "exhausted": 29,
+    "tokens": 95213028,
+    "completion": 840814,
+    "requests": 3209,
+    "model_seconds": 3129,
+    "runs_calling_lcb": 58
+   },
+   "primary": {
+    "diff": 0.0227,
+    "low": -0.05,
+    "high": 0.0918,
+    "p": 0.7633,
+    "tasks": 44
+   },
+   "share_of_target_tests": {
+    "diff": 0.0389,
+    "low": -0.0106,
+    "high": 0.087,
+    "p": 0.1507,
+    "tasks": 44
+   }
+  }
+ },
+ "round2": {
+  "registered": {
+   "crashes": [],
+   "plain": {
+    "runs": 76,
+    "passed": 19,
+    "exhausted": 19,
+    "tokens": 59128392,
+    "completion": 529411,
+    "requests": 2402,
+    "model_seconds": 1936,
+    "runs_calling_lcb": 0
+   },
+   "lean": {
+    "runs": 76,
+    "passed": 18,
+    "exhausted": 23,
+    "tokens": 81898325,
+    "completion": 741970,
+    "requests": 2889,
+    "model_seconds": 2607,
+    "runs_calling_lcb": 20
+   },
+   "primary": {
+    "diff": -0.0132,
+    "low": -0.0556,
+    "high": 0.0312,
+    "p": 1.0,
+    "tasks": 38
+   },
+   "share_of_target_tests": {
+    "diff": 0.0043,
+    "low": -0.0364,
+    "high": 0.0497,
+    "p": 0.8724,
+    "tasks": 38
+   }
+  },
+  "strict": {
+   "crashes": [],
+   "plain": {
+    "runs": 76,
+    "passed": 19,
+    "exhausted": 19,
+    "tokens": 59012700,
+    "completion": 525946,
+    "requests": 2396,
+    "model_seconds": 1927,
+    "runs_calling_lcb": 0
+   },
+   "lean": {
+    "runs": 76,
+    "passed": 18,
+    "exhausted": 23,
+    "tokens": 81571322,
+    "completion": 738876,
+    "requests": 2889,
+    "model_seconds": 2593,
+    "runs_calling_lcb": 20
+   },
+   "primary": {
+    "diff": -0.0132,
+    "low": -0.0556,
+    "high": 0.0312,
+    "p": 1.0,
+    "tasks": 38
+   },
+   "share_of_target_tests": {
+    "diff": 0.002,
+    "low": -0.0491,
+    "high": 0.0566,
+    "p": 0.9526,
+    "tasks": 38
+   }
+  }
+ },
+ "high": {
+  "registered": {
+   "crashes": [],
+   "plain": {
+    "runs": 20,
+    "passed": 9,
+    "exhausted": 0,
+    "tokens": 18735875,
+    "completion": 427060,
+    "requests": 359,
+    "model_seconds": 1377,
+    "runs_calling_lcb": 0
+   },
+   "lcb": {
+    "runs": 20,
+    "passed": 8,
+    "exhausted": 0,
+    "tokens": 20808322,
+    "completion": 500151,
+    "requests": 390,
+    "model_seconds": 1600,
+    "runs_calling_lcb": 8
+   },
+   "primary": {
+    "diff": -0.05,
+    "low": -0.2941,
+    "high": 0.1579,
+    "p": 1.0,
+    "tasks": 20
+   },
+   "share_of_target_tests": {
+    "diff": -0.0033,
+    "low": -0.0414,
+    "high": 0.0522,
+    "p": 0.9141,
+    "tasks": 20
+   }
+  },
+  "strict": {
+   "crashes": [],
+   "plain": {
+    "runs": 20,
+    "passed": 9,
+    "exhausted": 0,
+    "tokens": 18735875,
+    "completion": 427060,
+    "requests": 359,
+    "model_seconds": 1377,
+    "runs_calling_lcb": 0
+   },
+   "lcb": {
+    "runs": 20,
+    "passed": 8,
+    "exhausted": 0,
+    "tokens": 20808322,
+    "completion": 500151,
+    "requests": 390,
+    "model_seconds": 1600,
+    "runs_calling_lcb": 8
+   },
+   "primary": {
+    "diff": -0.05,
+    "low": -0.2941,
+    "high": 0.1579,
+    "p": 1.0,
+    "tasks": 20
+   },
+   "share_of_target_tests": {
+    "diff": -0.0033,
+    "low": -0.0414,
+    "high": 0.0522,
+    "p": 0.9141,
+    "tasks": 20
+   }
+  }
+ },
+ "driver": {
+  "pairs": 45,
+  "plain": 40,
+  "lcb": 45,
+  "plain_only": 0,
+  "lcb_only": 5,
+  "p": 0.0625,
+  "low": 0.0105,
+  "high": 0.235,
+  "tokens": {
+   "plain": 956168,
+   "lcb": 36680
+  }
+ }
+}

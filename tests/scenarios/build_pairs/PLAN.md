@@ -111,3 +111,8 @@ body of the skill in the copy of LCB used by arm `lean` in round 2; everything e
 - 2026-12-30, during round 2, outcomes unread: the agent of `h11-5aaabb.lean.0` deleted `.git` with its first command,
   and the judge could not list its changes. The run is not repeated, because that would be an extra try;
   `rejudge.py` scores the files it left. From now on the judge restores `.git` from a copy.
+- 2026-12-30 22:19 to 2026-12-31 23:32: the queue stopped with the session that had started it, at 149 of 152 runs of
+  round 2. The three unfinished runs started again from the beginning, outcomes unread. Two attempts of round 2 were
+  repeated after a judge timeout, as registered; on a second look one hangs again and one fails its tests.
+- 2027-01-01: the last run of round 2 (`ptyprocess-77b309.lean.1`) hung in the tests of its own code and ended at the
+  wall limit. It counts as it stands, failed.
