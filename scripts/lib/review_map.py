@@ -16,6 +16,7 @@ from .contract_probe import (
     direct_tables,
     duration_checks,
     generator_checks,
+    saved_expected_checks,
     saved_list_checks,
     script_checks,
     surface,
@@ -475,6 +476,10 @@ def _example_inventory(module, source, area, *, contracts=False):
           and "/" not in area["path"] and _standalone_unittest(module)):
         # Store separately. Only blind v6 may use this lead, even on a cache hit.
         area["runner_assertions"] = list(_root_unittest_lines(module, lines))
+    if contracts and len(source) <= 512_000 and ("direct_assertions" in area or "runner_assertions" in area):
+        saved = [line for line, _ in saved_expected_checks(module, lines)]
+        if saved:
+            area["saved_assertions"] = saved
     if contracts and len(source) <= 512_000 and (test_module or area.get("path") == "test.py"):
         area["direct_assertions"].extend(line for line, *_ in saved_list_checks(module))
         area["direct_assertions"].extend(line for line, _ in duration_checks(module))

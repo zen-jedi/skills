@@ -1211,6 +1211,106 @@ def testcase_methods(module):
                 yield method
 
 
+class SavedExpected(NamedTuple):
+    method: int
+    name: str
+    local: str
+    value: object
+    reverse: bool
+
+
+def saved_expected_checks(module, lines):
+    """Straight-line TestCase methods ending in one direct check of a local literal."""
+    for method in testcase_methods(module):
+        args = method.args
+        if (not 2 <= len(method.body) <= 9 or args.posonlyargs or args.kwonlyargs or args.defaults
+                or args.vararg or args.kwarg or len(args.args) != 1 or args.args[0].arg != "self"):
+            continue
+        *prefix, end = method.body
+        if (not isinstance(end, ast.Expr) or not isinstance(end.value, ast.Call)
+                or end.lineno != end.end_lineno or end.value.keywords or len(end.value.args) != 2):
+            continue
+        text = lines[end.lineno - 1].strip()
+        if (len(text) >= 200 or not text.startswith("self.assertEqual(")
+                or ast.unparse(end.value.func) != "self.assertEqual"):
+            continue
+        values = {}
+        for stmt in prefix:
+            if (not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1
+                    or not isinstance(stmt.targets[0], ast.Name) or stmt.lineno != stmt.end_lineno
+                    or stmt.targets[0].id in values or stmt.targets[0].id == "self"
+                    or not isinstance(stmt.value, ast.Constant)
+                    or not _saved_scalar(stmt.value.value)):
+                break
+            values[stmt.targets[0].id] = stmt.value.value
+        else:
+            first, second = end.value.args
+            reverse = isinstance(second, ast.Call)
+            call, local = (second, first) if reverse else (first, second)
+            if (not isinstance(local, ast.Name) or local.id not in values
+                    or not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name)
+                    or call.func.id in values or call.func.id.startswith("_") or call.keywords
+                    or not all(isinstance(a, ast.Name) and a.id in values and a.id != local.id
+                               or isinstance(a, ast.Constant) and _saved_scalar(a.value) for a in call.args)):
+                continue
+            yield end.lineno, SavedExpected(method.lineno, call.func.id, local.id, values[local.id], reverse)
+
+
+def _saved_scalar(value):
+    return (type(value) is str and len(value) <= 96 and len(repr(value)) <= 128
+            or type(value) is int and value.bit_length() <= 64 or type(value) is bool)
+
+
+class SavedComparison:
+    """Bind the returned object to the real TestCase call in the same test frame."""
+
+    def __init__(self, check, code, base, equal):
+        self.check = check
+        self.code = code
+        self.base = base
+        self.equal = equal
+        self.caller = self.frame = self.comparison = None
+        self.result = None
+        self.valid = True
+
+    def capture(self, frame, event, arg):
+        if frame is self.frame and event == "return":
+            self.result = arg if _saved_scalar(arg) else None
+        if event != "call" or not frame.f_back or frame.f_back.f_code is not self.code:
+            return
+        caller = frame.f_back
+        check = self.check
+        local = caller.f_locals.get(check.local)
+        obj = caller.f_locals.get("self")
+        if (type(local) is not type(check.value) or local != check.value
+                or type(type(obj)) is not type or not any(b is self.base for b in type(obj).__bases__)):
+            self.valid = False
+        elif self.caller is None:
+            binding = caller.f_globals.get(check.name)
+            if (type(binding) is not FunctionType or binding.__code__ is not frame.f_code
+                    or binding.__globals__ is not frame.f_globals or frame.f_globals.get(check.name) is not binding):
+                self.valid = False
+            self.caller, self.frame = caller, frame
+        elif frame.f_code is self.equal and caller is self.caller and self.comparison is None:
+            left, right = ("second", "first") if check.reverse else ("first", "second")
+            if (frame.f_locals.get("self") is obj and frame.f_locals.get(right) is local
+                    and self.result is not None and frame.f_locals.get(left) is self.result):
+                self.comparison = frame
+        else:
+            self.valid = False
+
+    def confirmed(self, report, error, line):
+        if not self.valid or self.comparison is None or hasattr(report, "wasxfail"):
+            return False
+        if report.passed:
+            return self.result == self.check.value
+        if (report.failed and error and error.type is AssertionError and self.result != self.check.value):
+            frames = error.traceback
+            return any(a.frame.raw is self.caller and a.lineno + 1 == line and b.frame.raw is self.comparison
+                       for a, b in zip(frames, frames[1:], strict=False))
+        return False
+
+
 class DurationCheck(NamedTuple):
     """One direct duration projection in the positive arm of a table test."""
 

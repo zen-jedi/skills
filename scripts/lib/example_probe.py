@@ -919,6 +919,7 @@ def paired_observations(request):
         "test": request["test"],
         "boundary": request.get("boundary", False),
         "witness": request.get("witness", False),
+        "saved_lines": request.get("saved_lines", ()),
     }
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         docs = pool.submit(
