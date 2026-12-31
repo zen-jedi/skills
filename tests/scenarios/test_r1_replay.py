@@ -3753,3 +3753,89 @@ def test_ifraise_transfer_preserves_existing_hits_and_ignores_inert_checks():
     causes = json.loads((IF_RAISE / "causes.json").read_bytes())
     supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
     assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
+
+
+ITEM_OWNER = DATA.parent / "r1_itemowner_20261231"
+ITEM_TARGETS = {"haversine": ["haversine/haversine.py::haversine"], "python-semver": ["semver.py::compare"]}
+
+
+def test_itemowner_panel_and_original_misses():
+    raw = (ITEM_OWNER / "registration.json").read_bytes()
+    assert digest(raw) == "40624ca4235627b407429e1a277ea3a12d55ee4a0a74f8c043f3e02b6a15e562"
+    reg = json.loads(raw)
+    data = (ITEM_OWNER / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(ITEM_OWNER, plan, reg, "bench/r1-itemowner.json")
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "3eb59636363ce031b044f9a4d42b623612b56c9e"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "7f6715c467035c609b5c2cffc0d8db919bba8fc3"
+    prior = (IF_RAISE / "plan.json").read_bytes()
+    assert digest(prior) == plan["prior_plan"]
+    earlier = json.loads(prior)
+    assert plan["targets"] == ITEM_TARGETS
+    assert plan["history"] == {n: earlier["corpus"][n] for n in ITEM_TARGETS}
+    assert len(plan["corpus"]) == 6 and set(plan["new"]) == set(plan["corpus"])
+    assert set(plan["new"]).isdisjoint(earlier["corpus"] | earlier["history"])
+    misses = [(v["slot"], v["missed"]) for v in rows("votes", IF_RAISE) if v["arm"] == "after" and v["missed"]]
+    assert misses == [(slot, ITEM_TARGETS[name]) for slot, name in (
+        (16, "python-semver"), (26, "haversine"), (44, "python-semver"), (64, "haversine")
+    )]
+    assert {v["response_id"] for v in rows("votes", IF_RAISE)}.isdisjoint(v["response_id"] for v in rows("votes", ITEM_OWNER))
+    subjects = plan["corpus"] | plan["history"]
+    assert not plan["cached_packets"] and len({t["tree"] for c in subjects.values() for t in c["snapshots"].values()}) == 24
+    for c in subjects.values():
+        edit, = c["functions"]
+        clean = [edit["expected"], edit["control"]]
+        changed = [edit["observed"], edit["control"]]
+        assert changed != clean and c["oracle"] == [clean, changed, changed, clean]
+    modes, seeds = ("clean", "fault", "control"), (1170023, 1170029)
+    order = list(product(("before", "after"), plan["corpus"], modes, seeds))
+    order.extend(product(("history_before", "history_after"), ITEM_TARGETS, modes, seeds))
+    assert Counter(map(tuple, plan["order"])) == Counter(order)
+    _panel_accounting(ITEM_OWNER, "2026-12-31T18:32:34+05:00", 96, 12, packets_expected=48, history_total=4)
+
+
+def test_itemowner_original_tests_and_controls():
+    for p in rows("packets", ITEM_OWNER):
+        assert all(row[0] != "stamp.py::sum_plus_one" for row in p["ballot"].values())
+        name = p["name"]
+        if name not in ITEM_TARGETS:
+            continue
+        target, = ITEM_TARGETS[name]
+        assert p["selected"] == [target.split("::")[0]]
+        assert (target in {v[0] for v in p["ballot"].values()}) == (p["arm"] == "history_after")
+        if p["mode"] != "fault" or p["arm"] == "history_before":
+            assert not p["defects"]
+            continue
+        assert {d["component"] for d in p["defects"]} == {target}
+        for defect in p["defects"]:
+            if name == "haversine":
+                assert defect["test_line"] == 17 and defect["test"].startswith("tests/test_haversine.py::test_")
+                assert "::test_haversine_" not in defect["test"]
+            else:
+                assert defect["test_line"] in (186, 203, 302, 309, 322)
+                assert defect["test"].startswith("test_semver.py::test_should_")
+    for v in rows("votes", ITEM_OWNER):
+        if v["name"] in ITEM_TARGETS:
+            expected = ITEM_TARGETS[v["name"]] if v["mode"] == "fault" and v["arm"] == "history_after" else []
+            assert v["claimed"] == v["confirmed"] == expected
+
+
+def test_itemowner_transfer_and_limits():
+    votes = rows("votes", ITEM_OWNER)
+    gains = Counter()
+    for x, y in zip(votes[::2], votes[1::2], strict=True):
+        a, b = (x, y) if x["arm"].endswith("before") else (y, x)
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[k] == b[k] for k in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert a["claimed"] == a["confirmed"] and b["claimed"] == b["confirmed"]
+        if b["arm"] == "after" and b["hits"] > a["hits"]:
+            gains[b["name"]] += 1
+    assert gains == {"itemprices": 2, "stepscale": 2}
+    public = [v for v in votes if v["name"] in ("validators", "isodate", "html2text") and v["mode"] == "fault"]
+    assert len(public) == 12 and all(v["missed"] and not v["hits"] for v in public)
+    causes = json.loads((ITEM_OWNER / "causes.json").read_bytes())
+    assert all(c["confirmed"] and c["results"] == [False, True, True] for c in causes if c["endorsed"])
+    supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
+    assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} == supported

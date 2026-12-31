@@ -21,7 +21,7 @@ PROBE = LIB / "example_probe.py"
 FIELDS = (
     "status", "reason", "evidence", "documented_examples", "example_leads", "_pytest_setup",
     "public_functions", "example_owners", "assertion_lines", "direct_assertions", "runner_assertions",
-    "contract_hints", "package_exports", "callable_export", "script_lines", "saved_assertions",
+    "contract_hints", "package_exports", "callable_export", "script_lines", "saved_assertions", "item_assertions",
 )
 
 # Cache schema of the static inventory. Generation 2 adds the review ballot
@@ -227,7 +227,8 @@ def _unittest_shadowed(areas):
 
 
 def _saved_lines(areas):
-    return {a["path"]: a["saved_assertions"] for a in areas if a.get("saved_assertions")}
+    return {a["path"]: [*a.get("saved_assertions", ()), *a.get("item_assertions", ())]
+            for a in areas if a.get("saved_assertions") or a.get("item_assertions")}
 
 
 def _linked_tests(areas, edges, *, with_owners=False, standalone=False):
@@ -239,7 +240,8 @@ def _linked_tests(areas, edges, *, with_owners=False, standalone=False):
     runners = {}
     saved = {}
     if standalone and not _unittest_shadowed(areas):
-        saved = {path: set(lines) for path, lines in _saved_lines(areas).items()}
+        # Collected item hints may fill unused slots inside a pair, never select files.
+        saved = {a["path"]: set(a["saved_assertions"]) for a in areas if a.get("saved_assertions")}
         runners = {a["path"]: set(a["runner_assertions"]) for a in areas if a.get("runner_assertions")}
         direct.update(runners)
     public = {
