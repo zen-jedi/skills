@@ -3631,3 +3631,65 @@ def test_savedexpected_transfer_keeps_conventional_hits_and_excludes_skips():
     causes = json.loads((SAVED_EXPECTED / "causes.json").read_bytes())
     supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
     assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
+
+
+DICT_LOOP = DATA.parent / "r1_dictloop_20261231"
+DICT_LOOP_TARGET = "camelcase.py::first_word"
+
+
+def test_dictloop_panel_and_registration():
+    plan = _paired_replay_panel(
+        DICT_LOOP, PROPAGATION, "CamelCaseWithTests", DICT_LOOP_TARGET, filename="bench/r1-dictloop.json",
+        registration="f231cc4ba0ca9357478e44af9a97d7c1d0cabf136097c6f604450989480a7432",
+        baseline="29a05b2a5b3b344e69ceb657aa368680d7471b7d",
+        candidate="6e97096b6afad322c92ae2ba879c08296c85f71a",
+        published="2026-12-31T15:26:07+05:00", start=1150000, edits_count=6,
+    )
+    assert digest((SAVED_EXPECTED / "plan.json").read_bytes()) == plan["prior_savedexpected"]
+    prior = [(v["slot"], v["missed"]) for v in rows("votes", PROPAGATION)
+             if v["arm"] == "after" and v["name"] == "CamelCaseWithTests" and v["missed"]]
+    assert prior == [(23, [DICT_LOOP_TARGET]), (64, [DICT_LOOP_TARGET])]
+
+
+def test_dictloop_direct_assertion_only_fails_on_edit():
+    for p in rows("packets", DICT_LOOP):
+        if p["name"] != "CamelCaseWithTests":
+            continue
+        if p["arm"] == "history_before":
+            assert not p["selected"] and not p["ballot"]
+            continue
+        assert p["selected"] == ["camelcase.py"] and len(p["ballot"]) == 2
+        assert {v[0] for v in p["ballot"].values()} == {DICT_LOOP_TARGET, "camelcase.py::camelcase_word"}
+        if p["mode"] != "fault":
+            assert not p["defects"]
+            continue
+        failure, = p["defects"]
+        assert failure["component"] == DICT_LOOP_TARGET and failure["line"] == 50
+        assert failure["test_line"] == 44 and "first_word('ZEBRA')" in failure["behavior"]
+        assert "Required 'zebra', returned 'ZEBRA'" in failure["comparison"]
+        assert failure["test"].endswith("::TestCamelCase::test_first_word")
+    for v in rows("votes", DICT_LOOP):
+        if v["name"] == "CamelCaseWithTests":
+            expected = [DICT_LOOP_TARGET] if v["mode"] == "fault" and v["arm"] == "history_after" else []
+            assert v["claimed"] == v["confirmed"] == expected
+
+
+def test_dictloop_transfer_keeps_conventional_hits_and_excludes_skips():
+    votes = rows("votes", DICT_LOOP)
+    gains = Counter()
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[k] == b[k] for k in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert b["claimed"] == b["confirmed"] and not b["false_merges"]
+        if b["arm"] == "after" and b["hits"] > a["hits"]:
+            gains[b["name"]] += 1
+    assert gains == {"lanecode": 2, "streamprefix": 2}
+    for p in rows("packets", DICT_LOOP):
+        if p["name"] == "foilmarks":
+            assert all(r[0] != "seals.py::tag" for r in p["ballot"].values())
+    causes = json.loads((DICT_LOOP / "causes.json").read_bytes())
+    supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
+    assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
