@@ -1264,6 +1264,145 @@ def _bound_function(scope, name, frame):
             and binding.__globals__ is frame.f_globals and frame.f_globals.get(name) is binding)
 
 
+class ItemCheck(NamedTuple):
+    method: int
+    name: str
+    args: tuple[str, ...]
+    keywords: tuple[tuple[str, str], ...]
+    local: str | None
+    value: object
+
+
+def _item_bodies(module):
+    for fn in module.body:
+        if not isinstance(fn, ast.FunctionDef):
+            continue
+        if fn.name.startswith("test_") and len(fn.decorator_list) == len(fn.body) == 1:
+            mark = fn.decorator_list[0]
+            if (isinstance(mark, ast.Call) and isinstance(mark.func, ast.Attribute)
+                    and mark.func.attr == "parametrize" and isinstance(mark.func.value, ast.Attribute)
+                    and mark.func.value.attr == "mark" and isinstance(mark.func.value.value, ast.Name)
+                    and mark.func.value.value.id == "pytest" and _parameters(fn) and not fn.args.defaults):
+                yield mark.lineno, fn.body[0], _parameters(fn), None
+        elif not fn.decorator_list and len(fn.body) == 2:
+            inner, end = fn.body
+            if (not isinstance(inner, ast.FunctionDef) or inner.decorator_list or inner.args.args
+                    or inner.args.posonlyargs or inner.args.kwonlyargs or inner.args.vararg or inner.args.kwarg
+                    or not isinstance(end, ast.Return) or not isinstance(end.value, ast.Name)
+                    or end.value.id != inner.name or len(inner.body) < 2):
+                continue
+            init = inner.body[0]
+            if (isinstance(init, ast.Assign) and len(init.targets) == 1 and isinstance(init.targets[0], ast.Name)
+                    and isinstance(init.value, ast.Subscript) and isinstance(init.value.value, ast.Name)
+                    and isinstance(init.value.slice, ast.Name) and init.value.slice.id in _parameters(fn)):
+                yield inner.lineno, inner.body[1], (), init.targets[0].id
+
+
+def item_checks(module, lines):
+    """Leads inside already paired files. Neither test names nor collection prove ownership."""
+    for first, stmt, params, local in _item_bodies(module):
+        if (not isinstance(stmt, ast.Assert) or stmt.msg or stmt.lineno != stmt.end_lineno
+                or len(lines[stmt.lineno - 1]) > 200 or ";" in lines[stmt.lineno - 1]):
+            continue
+        expr = stmt.test
+        if (not isinstance(expr, ast.Compare) or len(expr.ops) != 1 or not isinstance(expr.ops[0], ast.Eq)
+                or not isinstance(expr.left, ast.Call) or not isinstance(expr.left.func, ast.Name)):
+            continue
+        call, other = expr.left, expr.comparators[0]
+        operands = [*call.args, *(kw.value for kw in call.keywords)]
+        if (call.func.id.startswith("_") or not 1 <= len(operands) <= 6 or any(not kw.arg for kw in call.keywords)
+                or not all(isinstance(v, ast.Name) and v.id != local for v in operands)):
+            continue
+        value = None
+        if local:
+            if not isinstance(other, ast.Name) or other.id != local:
+                continue
+        else:
+            value = _numeric_literal(other)
+            if not _branch_literal(value) or {v.id for v in operands} != set(params):
+                continue
+        yield stmt.lineno, ItemCheck(first, call.func.id, tuple(v.id for v in call.args),
+                                     tuple((k.arg, k.value.id) for k in call.keywords), local, value)
+
+
+class ItemComparison:
+    """Follow one direct API call, allowing one transparent same-module decorator."""
+
+    def __init__(self, check, line, item, path, definition):
+        self.check, self.line = check, line
+        self.code, self.scope = item.obj.__code__, item.obj.__globals__
+        self.caller = self.wrapper = self.frame = self.result = self.value = None
+        self.path, self.definition = str(path), definition
+        self.returned = False
+        self.params = getattr(getattr(item, "callspec", None), "params", {})
+        self.valid = (self.scope.get(getattr(item, "originalname", None) or item.name) is item.obj
+                      and bool(self.params) == (check.local is None)
+                      and item.get_closest_marker("xfail") is None)
+
+    def _enter(self, caller, frame):
+        spec, node = self.check, self.definition
+        binding = self.scope.get(spec.name)
+        if (self.caller is not None or caller.f_globals is not self.scope or caller.f_lineno != self.line
+                or not _bound_function(self.scope, spec.name, frame) or frame.f_code.co_filename != self.path):
+            return False
+        self.caller = caller
+        local = caller.f_locals
+        self.value = local.get(spec.local) if spec.local else spec.value
+        if (spec.name in local or not _branch_literal(self.value)
+                or any(local.get(k) is not v for k, v in self.params.items())):
+            return False
+        self.args = [local.get(k, self.scope.get(k)) for k in spec.args]
+        self.kwargs = {k: local.get(v, self.scope.get(v)) for k, v in spec.keywords}
+        if node.decorator_list:
+            self.original = vars(binding).get("__wrapped__")
+            self.wrapper = frame
+            return (len(node.decorator_list) == 1 and type(self.original) is FunctionType
+                    and self.original.__globals__ is frame.f_globals)
+        self.original = binding
+        return self._bind(frame)
+
+    def _bind(self, frame):
+        node, code = self.definition, frame.f_code
+        first = node.decorator_list[0].lineno if node.decorator_list else node.lineno
+        names = _parameters(node)
+        if (self.frame is not None or code is not self.original.__code__ or code.co_filename != self.path
+                or frame.f_globals is not self.original.__globals__ or code.co_firstlineno != first
+                or code.co_qualname != node.name or len(names) != len(self.args) + len(self.kwargs)
+                or set(names[len(self.args):]) != self.kwargs.keys()):
+            return False
+        self.frame = frame
+        local = frame.f_locals
+        return (all(local[k] is v for k, v in zip(names, self.args, strict=False))
+                and all(local[k] is v for k, v in self.kwargs.items()))
+
+    def capture(self, frame, event, arg):
+        if not self.valid:
+            return
+        if event == "call":
+            caller = frame.f_back
+            if (caller and caller.f_code is self.code and caller.f_lineno == self.line
+                    and frame.f_code.co_filename == self.path):
+                self.valid = self._enter(caller, frame)
+            elif self.wrapper and caller is self.wrapper and frame.f_code is self.original.__code__:
+                self.valid = self._bind(frame)
+        elif event == "return":
+            if frame is self.frame:
+                self.result = arg if _branch_literal(arg) else None
+                self.returned = self.wrapper is None
+            elif frame is self.wrapper:
+                self.returned = self.result is not None and arg is self.result
+
+    def confirmed(self, report, error, line):
+        if not self.valid or not self.returned or self.result is None or hasattr(report, "wasxfail"):
+            return False
+        if report.passed:
+            return self.result == self.value
+        if report.failed and self.result != self.value and error and error.type is AssertionError and error.traceback:
+            last = error.traceback[-1]
+            return last.frame.raw is self.caller and last.lineno + 1 == line
+        return False
+
+
 class RaisedComparison:
     """Bind a single return to the branch and the actual pytest outcome in that frame."""
 

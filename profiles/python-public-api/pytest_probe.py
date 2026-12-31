@@ -334,6 +334,7 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
     exported = contracts["callable_export"](tree, path.stem) if test_tree else None
     results = contracts["ResultTrace"](path, target, definitions, test_tree) if test_tree else None
     saved = {}
+    unowned = {}
     if test_tree and saved_lines:
         # Capture the standard comparator before loading the snapshot.
         from unittest import TestCase
@@ -343,6 +344,10 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
         for line, check in contracts["saved_expected_checks"](test_tree, source_lines):
             if line in allowed and check.name in definitions and not definitions[check.name].decorator_list:
                 saved[check.method] = line, check
+        for line, check in contracts["item_checks"](test_tree, source_lines):
+            if (line in allowed and check.name in definitions
+                    and (check.local or definitions[check.name].decorator_list)):
+                unowned[check.method] = line, check
     field_lines = set()
     if results:
         field_lines.update(results.checks, results.iterations, results.tables, results.durations)
@@ -362,6 +367,8 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
             groups = {}
             extra = []
             late = []
+            remaining = []
+            self.fallback = {}
             for item in items:
                 name = (getattr(item, "originalname", None) or item.name).removeprefix("test_")
                 options = [k for k in definitions if name == k or name.startswith(k + "_")]
@@ -372,23 +379,33 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
                     owner = max(options, key=len)
                     self.owners[item.nodeid] = owner
                     groups.setdefault(owner, []).append(item)
-                elif checks or field_lines or saved:
+                elif checks or field_lines or saved or unowned:
                     code = getattr(getattr(item, "obj", None), "__code__", None)
                     if code and code.co_filename == str(target) and any(
                         line in checks or line in field_lines for _, _, line in code.co_lines()
                     ):
                         self.owners[item.nodeid] = None
                         extra.append(item)
+                        # A decorator hides the real call from the direct frame check.
+                        # Preserve this item's slot and trace that specific wrapper.
+                        hint = unowned.get(code.co_firstlineno)
+                        if hint and not hint[1].local and not item.cls and type(item.obj) is type(sample):
+                            self.fallback[item.nodeid] = hint
                     elif code and code.co_filename == str(target) and code.co_firstlineno in saved:
                         self.owners[item.nodeid] = None
                         late.append(item)
+                    elif (code and not item.cls and code.co_filename == str(target)
+                          and code.co_firstlineno in unowned and type(item.obj) is type(sample)):
+                        self.owners[item.nodeid] = None
+                        self.fallback[item.nodeid] = unowned[code.co_firstlineno]
+                        remaining.append(item)
             # Existing owners keep their slots, including on the released profile.
             items[:] = ([
                 group[i]
                 for i in range(max(map(len, groups.values()), default=0))
                 for group in groups.values()
                 if i < len(group)
-            ] + extra + late)[:test_limit]
+            ] + extra + late + remaining)[:test_limit]
 
         @pytest.hookimpl(hookwrapper=True)
         def pytest_runtest_call(self, item):
@@ -412,7 +429,11 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
             self.params = frozenset(getattr(callspec, "params", ()) or ())
 
             self.saved_line = None
-            if saved:
+            self.by_item = item.nodeid in self.fallback
+            if self.by_item:
+                self.saved_line, spec = self.fallback[item.nodeid]
+                self.comparison = contracts["ItemComparison"](spec, self.saved_line, item, path, definitions[spec.name])
+            elif saved:
                 code = getattr(getattr(item, "obj", None), "__code__", None)
                 if code and code.co_filename == str(target) and code.co_firstlineno in saved:
                     self.saved_line, spec = saved[code.co_firstlineno]
@@ -425,6 +446,8 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
                 if self.saved_line is not None:
                     trace_saved = self.comparison
                     trace_saved.capture(frame, event, arg)
+                    if self.by_item:
+                        return
                     if event == "call" and frame is trace_saved.frame:
                         line, spec = self.saved_line, trace_saved.check
                         self.witnesses.pop(line, None)
@@ -576,15 +599,17 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
             if self.saved_line is not None:
                 line = self.saved_line
                 comparison = self.comparison
-                if self.witnesses.get(line) and comparison.confirmed(report, call.excinfo, line):
+                if (self.by_item or self.witnesses.get(line)) and comparison.confirmed(report, call.excinfo, line):
                     name = comparison.check.name
-                    self.returns[line] = _return_literal(comparison.result)
+                    self.returns[line] = repr(comparison.result) if self.by_item else _return_literal(comparison.result)
                     statement = source_lines[line - 1].strip()
                     row = dict(name=name, line=definitions[name].lineno, test=item.nodeid, test_line=line,
                                expression=statement, expected=statement, source="test", edges=[],
                                observed="assertion passed" if report.passed else "returned " + self.returns[line],
                                status="guarded" if report.passed else "defect")
-                    if report.failed and not isinstance(comparison.check, contracts["RaisedCheck"]):
+                    if self.by_item and report.failed:
+                        row["observed"] += f" (expected {comparison.value!r})"
+                    elif report.failed and not isinstance(comparison.check, contracts["RaisedCheck"]):
                         row["unittest_failure"] = True
                     self.attach_witness(row, line)
                     print(json.dumps({"examples": [row]}), file=stream, flush=True)
