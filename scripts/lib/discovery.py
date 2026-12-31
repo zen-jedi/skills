@@ -353,6 +353,38 @@ def _case_gaps(source, findings, timeout, gaps):
         del findings[indices[i]]
 
 
+def _order_matches(child, parent, proof):
+    """Bind both the independent example and the corrected caller to replayed rows."""
+    if (type(proof["guard_input"]) is not int or proof["guard_input"].bit_length() > 64
+            or any(type(v) is not str or len(v) > 128 for k, v in proof.items() if k != "guard_input")
+            or not proof["inverse"].isidentifier() or parent.get("test") or not child.get("test")
+            or proof["control_call"] != parent.get("expression")
+            or repr(proof["control_before"]) != parent.get("observed")
+            or repr(proof["control_after"]) != parent.get("expected")):
+        return False
+    if "return_literal" in child or "witness" in child:
+        if (not child.get("witness") or child.get("return_literal") != repr(proof["caller_before"])
+                or child.get("expected_literal") != repr(proof["caller_after"])):
+            return False
+    elif child.get("observed") != f"returned {proof['caller_before']!r}":
+        return False
+    try:
+        statement, = ast.parse(child["expected"]).body
+        if not isinstance(statement, ast.Assert) or not isinstance(statement.test, ast.Compare):
+            return False
+        compare = statement.test
+        expected, = compare.comparators
+    except (ValueError, SyntaxError, KeyError, TypeError, RecursionError):
+        return False
+    actual, wanted = proof["observed"], proof["substitute"]
+    return (isinstance(compare.ops[0], ast.Eq) and isinstance(expected, ast.Constant)
+            and isinstance(compare.left, ast.Call) and isinstance(compare.left.func, ast.Name)
+            and compare.left.func.id == child["name"] and expected.value == proof["caller_after"]
+            and 2 <= len(actual) <= 4 and sorted(actual) == sorted(wanted)
+            and proof["caller_before"].count(actual) == 1
+            and proof["caller_before"].replace(actual, wanted) == proof["caller_after"])
+
+
 def _interventions(source, findings, timeout, gaps):
     """Check a bounded batch twice, sharing a single additional time allowance."""
     cases = [
@@ -390,6 +422,11 @@ def _interventions(source, findings, timeout, gaps):
         if not isinstance(proof, dict):
             continue
         fields = {"call", "observed", "substitute", "caller_before", "caller_after"}
+        if proof.get("method") == "inverse-order":
+            fields.update(("method", "inverse", "guard_input", "guard_output", "control_call",
+                           "control_before", "control_after"))
+            if set(proof) != fields or not _order_matches(rows[child], rows[parent], proof):
+                continue
         if proof.get("method") == "text-subclass":
             fields.update(("method", "control_call", "control_before", "control_after"))
             if (not all(type(v) is str for v in proof.values())

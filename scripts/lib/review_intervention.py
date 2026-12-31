@@ -3,7 +3,9 @@
 import ast
 import contextlib
 import importlib
+import inspect
 import io
+import itertools
 import json
 import math
 import resource
@@ -329,6 +331,189 @@ def _reconstructs(arg, expected, parts):
     return reconstructed == expected
 
 
+def _reorder(inverse, number, text):
+    """Find one independently reversible ordering, without seeing the caller's expectation."""
+    if (type(text) is not str or not 2 <= len(text) <= 4 or not text.isascii()
+            or type(number) is not int or number.bit_length() > 64):
+        raise ValueError
+    # At most 24 trials. A collision, including the observed spelling, is inconclusive.
+    matches = []
+    for value in sorted({"".join(chars) for chars in itertools.permutations(text)}):
+        decoded = inverse(value)
+        if type(decoded) is not int:
+            raise ValueError
+        if decoded == number:
+            matches.append(value)
+    if len(matches) != 1 or matches[0] == text:
+        raise ValueError
+    return matches[0]
+
+
+def _codec_pairs(contracts, rows):
+    """A failed direct example needs a reciprocal passing pair in the same module."""
+    guards = {}
+    for (fn, args), observations in contracts.items():
+        if len(args) == len(observations) == 1 and not observations[0][3]:
+            guards[fn, args[0]] = observations[0][1]
+    for (fn, args), observations in contracts.items():
+        if len(args) != 1 or len(observations) != 1:
+            continue
+        parent, expected, actual, failed = observations[0]
+        if not failed or rows[parent].get("test") or type(expected) is not str or type(actual) is not str:
+            continue
+        try:
+            index = ast.literal_eval(args[0])
+            if (type(index) is not int or len(actual) != len(expected) or not 2 <= len(actual) <= 4
+                    or sorted(actual) != sorted(expected) or _scalar(fn(index)) != actual):
+                continue
+            inverses = {}
+            for (encoder, literal), control in guards.items():
+                if encoder is not fn or type(control) is not str:
+                    continue
+                for (other, key), number in guards.items():
+                    if (other is not fn and other.__globals__ is fn.__globals__ and key == repr(control)
+                            and type(number) is int and repr(number) == literal and number != index):
+                        inverses[other] = number, control
+            (inverse, (number, control)), = inverses.items()
+            if (any(f is inverse and any(x[3] for x in cases) for (f, _), cases in contracts.items())
+                    or _scalar(fn(number)) != control or repr(_scalar(inverse(control))) != repr(number)
+                    or _reorder(inverse, index, actual) != expected):
+                continue
+            yield parent, fn, inverse, dict(method="inverse-order", inverse=inverse.__name__,
+                                           control_call=_format_call(fn, (index,)), control_before=actual,
+                                           control_after=expected, guard_input=number, guard_output=control)
+        except Exception:
+            continue
+
+
+def _direct_text_call(row, module):
+    """Replay only a literal assertion, optionally using an explicitly imported package constant."""
+    statement, = ast.parse(row["expected"]).body
+    if not isinstance(statement, ast.Assert) or not isinstance(statement.test, ast.Compare):
+        raise ValueError
+    test = statement.test
+    call, expected = test.left, test.comparators[0]
+    if (len(test.ops) != 1 or not isinstance(test.ops[0], ast.Eq) or not isinstance(call, ast.Call)
+            or not isinstance(call.func, ast.Name) or call.func.id != row["name"]
+            or len(call.args) != 1 or len(call.keywords) > 1):
+        raise ValueError
+    expected = _scalar(ast.literal_eval(expected))
+    if type(expected) is not str:
+        raise ValueError
+    options = {}
+    if call.keywords:
+        kw, = call.keywords
+        if not kw.arg or not isinstance(kw.value, ast.Name) or not kw.value.id.isupper():
+            raise ValueError
+        path = (ROOT / row["test"].split("::")[0]).resolve()
+        if not path.is_relative_to(ROOT) or path.stat().st_size > 512_000:
+            raise ValueError
+        tree = ast.parse(path.read_text())
+        package = module.__package__
+        names = {row["name"], kw.value.id}
+        imported = [s for s in tree.body if isinstance(s, ast.ImportFrom) and not s.level and s.module == package
+                    and names <= {a.name for a in s.names if not a.asname}]
+        if (len(imported) != 1 or any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+                                     and n.id in names for n in ast.walk(tree))):
+            raise ValueError
+        namespace = vars(sys.modules[package])
+        if namespace[row["name"]] is not vars(module)[row["name"]]:
+            raise ValueError
+        options[kw.arg] = namespace[kw.value.id]
+    return _scalar(ast.literal_eval(call.args[0])), options, expected
+
+
+def _order_trial(row, fn, module, codec, contracts):
+    _, dep, inverse, evidence = codec
+    arg, options, expected = _direct_text_call(row, module)
+    calls, results = [], []
+    code = dep.__code__
+    if code.co_argcount != 1 or code.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS):
+        raise ValueError
+    name, *keys = code.co_varnames[:1 + code.co_kwonlyargcount]
+
+    def trace(frame, event, result):
+        if frame.f_code is not code:
+            return
+        if event == "call":
+            local = frame.f_locals
+            calls.append((frame.f_back.f_globals, frame.f_globals, local[name], {k: local[k] for k in keys}))
+        elif event == "return":
+            results.append(result)
+
+    # Record the actual binding, including imports in intermediate helpers.
+    previous = sys.getprofile()
+    sys.setprofile(trace)
+    try:
+        original = _scalar(fn(arg, **options))
+    finally:
+        sys.setprofile(previous)
+    (namespace, owner, number, parameters), = calls
+    raw, = results
+    if owner is not dep.__globals__ or type(number) is not int or type(raw) is not str:
+        raise ValueError
+    # Named tests carry the traced literals alongside an abbreviated pytest diff.
+    # Never reconstruct a value by parsing that diff or ignore a contradictory witness.
+    if "return_literal" in row or "witness" in row:
+        if (row.get("witness") != _format_call(fn, (arg,)) or options
+                or row.get("return_literal") != repr(original) or row.get("expected_literal") != repr(expected)):
+            raise ValueError
+    elif row.get("observed") != f"returned {original!r}":
+        raise ValueError
+    if (type(original) is not str or original == expected
+            or not Path(namespace["__file__"]).resolve().is_relative_to(ROOT)):
+        raise ValueError
+    binding, = [k for k, v in namespace.items() if v is dep]
+    hits = []
+
+    def replace(value, **kwargs):
+        hits.append(value)
+        defaults = dep.__kwdefaults__ or {}
+        if (len(hits) != 1 or type(value) is not int or value != number or (dep, (repr(value),)) in contracts
+                or any(kwargs.get(k, defaults.get(k)) is not v for k, v in parameters.items())
+                or _scalar(dep(value, **kwargs)) != raw or _scalar(dep(value)) != raw):
+            raise ValueError
+        return wanted
+
+    # One namespace in this disposable worker. Always undo the substitution.
+    wanted = _reorder(inverse, number, raw)
+    namespace[binding] = replace
+    try:
+        corrected = _scalar(fn(arg, **options))
+    finally:
+        namespace[binding] = dep
+    if (len(hits) != 1 or corrected != expected or original.count(raw) != 1
+            or original.replace(raw, wanted) != corrected
+            or _scalar(fn(arg, **options)) != original):
+        raise ValueError
+    return dict(evidence, call=_format_call(dep, (number,)), observed=raw, substitute=wanted,
+                caller_before=original, caller_after=corrected)
+
+
+def _order_links(rows, contracts):
+    codecs = list(_codec_pairs(contracts, rows))
+    if len(codecs) != 1:
+        return []
+    codec, = codecs
+    links = []
+    for i, row in enumerate(rows):
+        if row.get("status") != "defect" or not row.get("test"):
+            continue
+        try:
+            module, tree = _load(row["path"])
+            fn = vars(module)[row["name"]]
+            node, = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == row["name"]]
+            if (type(fn) is not FunctionType or fn is codec[1] or node.decorator_list
+                    or fn.__code__.co_filename != str(ROOT / row["path"])
+                    or fn.__code__.co_firstlineno != node.lineno or node.lineno != row["line"]):
+                continue
+            proof = _order_trial(row, fn, module, codec, contracts)
+            links.append([i, codec[0], proof])
+        except Exception:
+            continue
+    return links
+
+
 def intervene(rows):
     modules, contracts, candidates, text_candidates = {}, {}, [], []
     for index, row in enumerate(rows):
@@ -370,6 +555,7 @@ def intervene(rows):
                 links.append([index, *result])
         except Exception:
             continue
+    links.extend(_order_links(rows, contracts))
     return links
 
 
