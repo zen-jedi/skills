@@ -87,4 +87,3 @@ def test_substitution_or_skip_never_gives_credit(tmp_path, override):
         suite = suite.replace("wanted = 6", "wanted = 5")
     p = ballot(subject(tmp_path, suite))
     assert not [o for o in p["options"] + p["relations"] if o.get("test")]
-
