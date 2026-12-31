@@ -3839,3 +3839,43 @@ def test_itemowner_transfer_and_limits():
     assert all(c["confirmed"] and c["results"] == [False, True, True] for c in causes if c["endorsed"])
     supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
     assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} == supported
+
+
+SRC_ROOT = DATA.parent / "r1_srcroot_20261231"
+
+
+def test_srcroot_paired_panel_keeps_both_arms_blind():
+    raw = (SRC_ROOT / "registration.json").read_bytes()
+    assert digest(raw) == "836f1dbd58988b09db9ac40a280227173c91620384105c1ba9023dedc4172e44"
+    reg = json.loads(raw)
+    data = (SRC_ROOT / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(SRC_ROOT, plan, reg, "bench/r1-srcroot.json")
+    assert digest((ITEM_OWNER / "plan.json").read_bytes()) == plan["prior_plan"]
+    assert len(plan["corpus"]) == 3 and all(c["kind"] == "constructed" for c in plan["corpus"].values())
+    assert len({s["tree"] for c in plan["corpus"].values() for s in c["snapshots"].values()}) == 9
+    expected = product(("before", "after"), plan["corpus"], ("clean", "control", "fault"), (803227, 803231))
+    assert Counter(map(tuple, plan["order"])) == Counter(expected)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[0] != b[0] and a[1:] == b[1:]
+    assert len({v["request_sha256"] for v in rows("votes", SRC_ROOT)}) == 36
+    _panel_accounting(SRC_ROOT, "2026-12-31T17:16:36+00:00", 36, 6)
+
+
+def test_srcroot_only_credits_reproduced_edits():
+    causes = json.loads((SRC_ROOT / "causes.json").read_bytes())
+    confirmed = {r["component"] for r in causes if r["confirmed"] and r["endorsed"]}
+    assert len(confirmed) == 3
+    assert all(r["results"] == [False, True, True] for r in causes if r["endorsed"])
+    for seed in (803227, 803231):
+        seen = set()
+        for v in rows("votes", SRC_ROOT):
+            if v["seed"] != seed:
+                continue
+            if v["arm"] == "after" and v["mode"] == "fault":
+                assert v["claimed"] == v["confirmed"] and len(v["confirmed"]) == 1
+                seen.update(v["confirmed"])
+            else:
+                assert not v["claimed"]
+        assert seen == confirmed
