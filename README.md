@@ -16,7 +16,7 @@ Autonomous, harness-independent large-codebase CLI sensors (`scripts/lcb.py`) an
 - `adapters`: [`./adapters/README.md`](./adapters/README.md) — Host integrations for `antigravity`, `claude`, `codex`, `gemini`, `opencode` and `zcode`, plus `git-hooks` and `github-actions`. The [Pi extension](SUPPORT.md#pausing-pi) handles pause and resume separately.
 - `skills/lcb-spec-plan`: [`./skills/lcb-spec-plan/SKILL.md`](./skills/lcb-spec-plan/SKILL.md) — Pre-code TBD interview, door marking, and wave slicing.
 - `skills/lcb-triage-gate`: [`./skills/lcb-triage-gate/SKILL.md`](./skills/lcb-triage-gate/SKILL.md) — Blast-radius triage & hard stop-criteria gate before reads/edits.
-- `skills/lcb-greenfield-build`: [`./skills/lcb-greenfield-build/SKILL.md`](./skills/lcb-greenfield-build/SKILL.md) — Spec-driven `0 -> 1 -> N` build in `<=10`-file waves.
+- `skills/lcb-greenfield-build`: [`./skills/lcb-greenfield-build/SKILL.md`](./skills/lcb-greenfield-build/SKILL.md) — Records CLI from an approved spec, checked with `project init/check/accept`.
 - `skills/lcb-characterize-refactor`: [`./skills/lcb-characterize-refactor/SKILL.md`](./skills/lcb-characterize-refactor/SKILL.md) — Pre-refactor characterization pins, test locking, `<=10`-file waves.
 - `skills/lcb-state-audit`: [`./skills/lcb-state-audit/SKILL.md`](./skills/lcb-state-audit/SKILL.md) — Replay-verified `[file:line]` multi-handler state audit & fast repro.
 - `skills/lcb-deep-review`: [`./skills/lcb-deep-review/SKILL.md`](./skills/lcb-deep-review/SKILL.md) — Read-only replay-backed review with a two-axis merge verdict.
@@ -70,7 +70,7 @@ All `7` canonical skills (`<= 450` words strict; byte budgets and SHA-256 digest
 |---|---|
 | [`lcb-spec-plan`](skills/lcb-spec-plan/SKILL.md) | Before code: one-question TBD interview, `two_way`/`one_way` doors, `<=10`-file waves |
 | [`lcb-triage-gate`](skills/lcb-triage-gate/SKILL.md) | Blast-radius triage & hard stop-criteria gate before reads/edits |
-| [`lcb-greenfield-build`](skills/lcb-greenfield-build/SKILL.md) | `0 -> 1 -> N` build from an approved spec with `project init/check/accept` |
+| [`lcb-greenfield-build`](skills/lcb-greenfield-build/SKILL.md) | Records CLI from an approved spec with `project init/check/accept`; [no measured gain](docs/adr/0002-build-skill.md) for other new code |
 | [`lcb-characterize-refactor`](skills/lcb-characterize-refactor/SKILL.md) | Pre-refactor characterization pins, test locking, mutant-backed `prove-test`, `<=10`-file waves |
 | [`lcb-state-audit`](skills/lcb-state-audit/SKILL.md) | Replay-verified `[file:line]` multi-handler state audit & fast repro proven with `prove-test` |
 | [`lcb-deep-review`](skills/lcb-deep-review/SKILL.md) | Read-only PR/subsystem review: replayed findings vs `unverified_extra`, merge danger |
