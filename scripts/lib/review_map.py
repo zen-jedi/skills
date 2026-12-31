@@ -391,8 +391,52 @@ def _inventory_contracts(module, source, public, test_module):
         yield "caller"
 
 
+def _standalone_unittest(module):
+    """Recognise a dedicated suite with its own explicit unittest entry point."""
+    if not module.body or not isinstance(module.body[-1], ast.If):
+        return False
+    guard = module.body[-1]
+    if (guard.orelse or len(guard.body) != 1 or not isinstance(guard.body[0], ast.Expr)
+            or ast.unparse(guard.test) != "__name__ == '__main__'"):
+        return False
+    launch = guard.body[0].value
+    if not isinstance(launch, ast.Call) or launch.args or launch.keywords:
+        return False
+
+    # Restrict this fallback to unambiguous imports followed by test classes.
+    # Ordinary application code or reassignment is not an entry-point hint.
+    bases, runners, bound = set(), set(), {"__name__"}
+    classes = False
+    for index, node in enumerate(module.body[:-1]):
+        if index == 0 and isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            continue
+        if isinstance(node, ast.ClassDef):
+            if (node.name in bound or node.decorator_list or node.keywords or len(node.bases) != 1
+                    or ast.unparse(node.bases[0]) not in bases):
+                return False
+            bound.add(node.name)
+            classes = True
+            continue
+        if classes or not isinstance(node, (ast.Import, ast.ImportFrom)):
+            return False
+        for alias in node.names:
+            name = alias.asname or alias.name.split(".")[0]
+            if name == "*" or name in bound:
+                return False
+            bound.add(name)
+            if isinstance(node, ast.Import) and alias.name == "unittest":
+                bases.add(f"{name}.TestCase")
+                runners.add(f"{name}.main")
+            elif isinstance(node, ast.ImportFrom) and not node.level and node.module == "unittest":
+                if alias.name == "TestCase":
+                    bases.add(name)
+                elif alias.name == "main":
+                    runners.add(name)
+    return classes and ast.unparse(launch.func) in runners
+
+
 def _root_unittest_lines(module, lines):
-    """Collect direct checks from imported TestCase subclasses in a root test.py."""
+    """Collect direct checks from imported TestCase subclasses in a root suite."""
     for method in testcase_methods(module):
         yield from (call.lineno for call, _ in direct_assertions(method, lines))
 
@@ -422,6 +466,10 @@ def _example_inventory(module, source, area, *, contracts=False):
     elif contracts and area.get("path") == "test.py" and len(source) <= 512_000:
         # This v6 lead does not reclassify the file for guard or test locking.
         area["direct_assertions"] = list(_root_unittest_lines(module, lines))
+    elif (contracts and len(source) <= 512_000 and area.get("path", "").endswith(".py")
+          and "/" not in area["path"] and _standalone_unittest(module)):
+        # Store separately. Only blind v6 may use this lead, even on a cache hit.
+        area["runner_assertions"] = list(_root_unittest_lines(module, lines))
     if contracts and len(source) <= 512_000 and (test_module or area.get("path") == "test.py"):
         area["direct_assertions"].extend(line for line, *_ in saved_list_checks(module))
         area["direct_assertions"].extend(line for line, _ in duration_checks(module))

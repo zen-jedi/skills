@@ -20,7 +20,8 @@ LIB = Path(__file__).parent
 PROBE = LIB / "example_probe.py"
 FIELDS = (
     "status", "reason", "evidence", "documented_examples", "example_leads", "_pytest_setup",
-    "public_functions", "example_owners", "assertion_lines", "direct_assertions", "contract_hints", "package_exports", "callable_export",
+    "public_functions", "example_owners", "assertion_lines", "direct_assertions", "runner_assertions",
+    "contract_hints", "package_exports", "callable_export",
 )
 
 # Cache schema of the static inventory. Generation 2 adds the review ballot
@@ -216,10 +217,16 @@ def _review_input(rows, gaps, leads):
     }
 
 
-def _linked_tests(areas, edges, *, with_owners=False):
+def _linked_tests(areas, edges, *, with_owners=False, standalone=False):
     """Index prospective pytest owners once. Only replay can confirm an assertion."""
     assertions = {a["path"]: set(a["assertion_lines"]) for a in areas if a.get("assertion_lines")}
     direct = {a["path"]: set(a["direct_assertions"]) for a in areas if a.get("direct_assertions")}
+    runners = {}
+    if standalone and not any(
+        ("/" + a["path"]).endswith(("/unittest.py", "/unittest/__init__.py")) for a in areas
+    ):
+        runners = {a["path"]: set(a["runner_assertions"]) for a in areas if a.get("runner_assertions")}
+        direct.update(runners)
     public = {
         a["path"]: set(a["public_functions"])
         for a in areas if a.get("public_functions") and "test" not in a["roles"]
@@ -251,13 +258,16 @@ def _linked_tests(areas, edges, *, with_owners=False):
         if named or (literal and owner.startswith("test")):
             linked.setdefault(path, {}).setdefault(test, set()).add(api)
     # Prefer additional owners beyond those already exercised in documentation.
-    scores = {}
+    scores, fallback = {}, {}
     for area in areas:
         path = area["path"]
         if path in linked:
             docs = set(area.get("example_owners", ()))
-            scores[path] = {test: (len(names - docs), len(names)) for test, names in linked[path].items()}
-    return (scores, linked) if with_owners else scores
+            for test, names in linked[path].items():
+                target = fallback if test in runners else scores
+                target.setdefault(path, {})[test] = (len(names - docs), len(names))
+    return (scores, linked, fallback) if with_owners else scores
+
 
 
 def _extra_pairs(primary, owners, remaining, gaps):
@@ -544,8 +554,11 @@ def discover(args):
     sha = mapped["sha"]
     planned, findings, gaps = [], [], []
     areas = mapped["areas"]
-    linked, owners_by_test = (
-        _linked_tests(areas, mapped["edges"], with_owners=True) if extended_pairing else ({}, {})
+    reference = getattr(args, "preserve_behavior_from", None) if extended_pairing else None
+    partial = extended_pairing and not reference and any(a.get("reason") == "submodule" for a in areas)
+    linked, owners_by_test, fallback = (
+        _linked_tests(areas, mapped["edges"], with_owners=True, standalone=not reference and not partial)
+        if extended_pairing else ({}, {}, {})
     )
 
     def breadth(area):
@@ -605,6 +618,10 @@ def discover(args):
         # A resolved call can identify a package initializer. A basename cannot.
         return path in linked or boundary(area) or (Path(path).stem != "__init__" and bool(candidates(path)))
 
+    if fallback:
+        # A nonstandard suite can fill a free slot, never evict an existing module.
+        areas.sort(key=lambda a: a["path"] in fallback and not eligible(a))
+
     for area in areas:
         path = area["path"]
         for signal in area["evidence"]:
@@ -612,7 +629,7 @@ def discover(args):
                 gaps.append(
                     {"path": path, "line": signal["line"], "reason": signal["kind"], "detail": signal["detail"]}
                 )
-        if eligible(area):
+        if eligible(area) or (path in fallback and not area["reason"]):
             if len(planned) < args.budget:
                 planned.append(path)
                 continue
@@ -623,7 +640,6 @@ def discover(args):
 
     # An explicit preservation request can use spare slots for changed modules
     # without a local test. Never displace a normal blind selection.
-    reference = getattr(args, "preserve_behavior_from", None) if extended_pairing else None
     if reference and len(planned) < args.budget:
         for area in areas:
             path = area["path"]
@@ -649,7 +665,6 @@ def discover(args):
     if planned:
         with tempfile.TemporaryDirectory(prefix="lcb-discover-") as tmp:
             source = Path(tmp)
-            partial = extended_pairing and not reference and any(a.get("reason") == "submodule" for a in areas)
             if partial:
                 problem = _copy_snapshot(root, sha, source, omit_test_gitlinks=True)
             else:
@@ -663,9 +678,11 @@ def discover(args):
                     gaps.append({"path": path, "reason": problem})
                 else:
                     # A resolved v6 assertion can be the only test in the snapshot.
-                    if not partial and (test_names or path in linked):
+                    if not partial and (test_names or path in linked or path in fallback):
                         paths = candidates(path) if extended_pairing else all_paths
                         test = _paired_test(path, paths, linked.get(path))
+                        if test is None and path in fallback:
+                            test = _paired_test(path, (), fallback[path])
                     else:
                         test = None
                     primary[path] = test
