@@ -216,7 +216,7 @@ def _review_input(rows, gaps, leads):
     }
 
 
-def _linked_tests(areas, edges):
+def _linked_tests(areas, edges, *, with_owners=False):
     """Index prospective pytest owners once. Only replay can confirm an assertion."""
     assertions = {a["path"]: set(a["assertion_lines"]) for a in areas if a.get("assertion_lines")}
     direct = {a["path"]: set(a["direct_assertions"]) for a in areas if a.get("direct_assertions")}
@@ -257,7 +257,40 @@ def _linked_tests(areas, edges):
         if path in linked:
             docs = set(area.get("example_owners", ()))
             scores[path] = {test: (len(names - docs), len(names)) for test, names in linked[path].items()}
-    return scores
+    return (scores, linked) if with_owners else scores
+
+
+def _extra_pairs(primary, owners, remaining, gaps):
+    """Spend spare slots on distinct public functions after every first choice."""
+    covered = {p: set(owners.get(p, {}).get(test, ())) for p, test in primary.items()}
+    choices = [(p, t, names) for p in primary for t, names in sorted(owners.get(p, {}).items())]
+    while choices:
+        offers = [(p, t, names - covered[p]) for p, t, names in choices if not names <= covered[p]]
+        if not offers:
+            return
+        if remaining <= 0:
+            for path, name in sorted({(p, n) for p, _, names in offers for n in names}):
+                gaps.append({"path": path, "name": name, "reason": "paired_test_budget_exhausted"})
+            return
+        # Equal gains retain the primary module order, then lexical test path.
+        path, test, fresh = max(offers, key=lambda offer: len(offer[2]))
+        remaining -= 1
+        covered[path].update(fresh)
+        yield path, test, fresh
+
+
+def _observe_extra(source, path, test, names, timeout, findings, gaps):
+    """Only new owners witnessed by this test can extend the primary evidence."""
+    rows = []
+    _observe(source, path, timeout, rows, gaps, True, test, boundary=True, witness=True)
+    confirmed = set()
+    for row in rows:
+        if (row.get("source") == "test" and row["name"] in names
+                and (row.get("test") or "").partition("::")[0] == test):
+            findings.append(row)
+            confirmed.add(row["name"])
+    for name in sorted(names - confirmed):
+        gaps.append({"path": path, "name": name, "reason": "paired_owner_unverified"})
 
 
 def _paired_test(path, paths, linked=None):
@@ -477,10 +510,12 @@ def discover(args):
     sha = mapped["sha"]
     planned, findings, gaps = [], [], []
     areas = mapped["areas"]
-    linked = _linked_tests(areas, mapped["edges"]) if extended_pairing else {}
+    linked, owners_by_test = (
+        _linked_tests(areas, mapped["edges"], with_owners=True) if extended_pairing else ({}, {})
+    )
 
     def breadth(area):
-        # One paired test per module. Repeated calls to one API buy no extra priority.
+        # Only primary pairs determine module priority. Repeated calls to one API buy no extra priority.
         owners = set(area.get("example_owners", ()))
         tests = linked.get(area["path"], {})
         return len(owners) + max((extra for extra, _ in tests.values()), default=0)
@@ -588,6 +623,7 @@ def discover(args):
             if not problem and not _namespace_works(source, args.timeout):
                 problem = "isolation_unavailable"
             all_paths = [a["path"] for a in areas]
+            primary = {}
             for path in planned:
                 if problem:
                     gaps.append({"path": path, "reason": problem})
@@ -598,6 +634,7 @@ def discover(args):
                         test = _paired_test(path, paths, linked.get(path))
                     else:
                         test = None
+                    primary[path] = test
                     # The released default passes the paired-tests flag as the
                     # boundary flag, exactly as before; the extended profile
                     # additionally requests verified concrete call witnesses.
@@ -612,6 +649,9 @@ def discover(args):
                         boundary=getattr(args, "paired_tests", False) and not partial,
                         witness=extended_pairing,
                     )
+            if extended_pairing and not reference and not partial and not problem:
+                for path, test, names in _extra_pairs(primary, owners_by_test, args.budget - len(planned), gaps):
+                    _observe_extra(source, path, test, names, args.timeout, findings, gaps)
             if partial and not problem:
                 # A missing test tree is never a passing suite. In particular
                 # do not infer a defect from an opaque repr or exception.
