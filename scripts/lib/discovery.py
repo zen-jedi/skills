@@ -418,6 +418,36 @@ def _order_matches(child, parent, proof):
             and proof["caller_before"].replace(actual, wanted) == proof["caller_after"])
 
 
+def _sequence_matches(child, parent, proof):
+    """Require the exact nested call and a permutation of distinct observed items."""
+    if (child.get("test") or parent.get("test")
+            or any(type(v) is not str or len(v) > 320 for v in proof.values())
+            or proof["observed"] != parent.get("observed") or proof["substitute"] != parent.get("expected")
+            or proof["caller_before"] != child.get("observed") or proof["caller_after"] != child.get("expected")):
+        return False
+    call = proof["call"]
+    name = child["name"].rsplit(".", 1)[-1]
+    if parent.get("expression") != f"list({call})" or child.get("expression") != f"{name}({call})":
+        return False
+
+    def parts(text):
+        values = ast.parse(text, mode="eval").body
+        if not isinstance(values, ast.List) or not 2 <= len(values.elts) <= 8:
+            raise ValueError
+        return [ast.get_source_segment(text, v) for v in values.elts]
+
+    try:
+        inner = ast.parse(call, mode="eval").body
+        if (not isinstance(inner, ast.Call) or not isinstance(inner.func, ast.Name) or inner.keywords
+                or len(inner.args) != 1 or inner.func.id != parent["name"].rsplit(".", 1)[-1]
+                or type(ast.literal_eval(inner.args[0])) not in (bool, int, str, float, type(None))):
+            return False
+        actual, wanted = parts(proof["observed"]), parts(proof["substitute"])
+        return len(set(actual)) == len(actual) and actual != wanted and sorted(actual) == sorted(wanted)
+    except (ValueError, SyntaxError, RecursionError, TypeError):
+        return False
+
+
 def _interventions(source, findings, timeout, gaps):
     """Check a bounded batch twice, sharing a single additional time allowance."""
     cases = [
@@ -455,6 +485,10 @@ def _interventions(source, findings, timeout, gaps):
         if not isinstance(proof, dict):
             continue
         fields = {"call", "observed", "substitute", "caller_before", "caller_after"}
+        if proof.get("method") == "sequence-order":
+            fields.add("method")
+            if set(proof) != fields or not _sequence_matches(rows[child], rows[parent], proof):
+                continue
         if proof.get("method") == "inverse-order":
             fields.update(("method", "inverse", "guard_input", "guard_output", "control_call",
                            "control_before", "control_after"))
