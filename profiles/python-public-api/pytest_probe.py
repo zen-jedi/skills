@@ -416,7 +416,10 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
                 code = getattr(getattr(item, "obj", None), "__code__", None)
                 if code and code.co_filename == str(target) and code.co_firstlineno in saved:
                     self.saved_line, spec = saved[code.co_firstlineno]
-                    self.comparison = contracts["SavedComparison"](spec, code, TestCase, equal)
+                    if isinstance(spec, contracts["RaisedCheck"]):
+                        self.comparison = contracts["RaisedComparison"](spec, code)
+                    else:
+                        self.comparison = contracts["SavedComparison"](spec, code, TestCase, equal)
 
             def trace(frame, event, arg):
                 if self.saved_line is not None:
@@ -428,7 +431,9 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
                         if (frame.f_code.co_filename == str(path) and frame.f_code.co_qualname == spec.name
                                 and frame.f_code.co_firstlineno == definitions[spec.name].lineno
                                 and frame.f_back.f_lineno == line):
-                            if spec.loop:
+                            if isinstance(spec, contracts["RaisedCheck"]):
+                                args = (f"{spec.name}({', '.join(map(repr, spec.arguments))})",)
+                            elif spec.loop:
                                 # capture() already bound this exact argument to the current key.
                                 args = (f"{spec.name}({trace_saved.argument!r})",)
                             else:
@@ -579,7 +584,7 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
                                expression=statement, expected=statement, source="test", edges=[],
                                observed="assertion passed" if report.passed else "returned " + self.returns[line],
                                status="guarded" if report.passed else "defect")
-                    if report.failed:
+                    if report.failed and not isinstance(comparison.check, contracts["RaisedCheck"]):
                         row["unittest_failure"] = True
                     self.attach_witness(row, line)
                     print(json.dumps({"examples": [row]}), file=stream, flush=True)
