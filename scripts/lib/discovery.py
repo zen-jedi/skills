@@ -21,7 +21,7 @@ PROBE = LIB / "example_probe.py"
 FIELDS = (
     "status", "reason", "evidence", "documented_examples", "example_leads", "_pytest_setup",
     "public_functions", "example_owners", "assertion_lines", "direct_assertions", "runner_assertions",
-    "contract_hints", "package_exports", "callable_export",
+    "contract_hints", "package_exports", "callable_export", "script_lines",
 )
 
 # Cache schema of the static inventory. Generation 2 adds the review ballot
@@ -90,7 +90,7 @@ class Inventory:
         return edges
 
 
-def _probe(source, path, timeout, local, test=None, boundary=False, witness=False):
+def _probe(source, path, timeout, local, test=None, boundary=False, witness=False, *, script_names=()):
     result = _isolated(
         source,
         ["/usr/bin/python3", "-s", "-P", "-B", "/reviewer.py"],
@@ -107,6 +107,7 @@ def _probe(source, path, timeout, local, test=None, boundary=False, witness=Fals
             # The extended (v6) review profile asks the paired-test observer for
             # verified concrete call witnesses; the released v5 default never does.
             "witness": witness,
+            "script_names": script_names,
             "timeout": timeout,
             "deadline": time.monotonic() + timeout,
         },
@@ -153,8 +154,9 @@ def _probe(source, path, timeout, local, test=None, boundary=False, witness=Fals
     return output
 
 
-def _observe(source, path, timeout, findings, gaps, local, test=None, boundary=False, witness=False):
-    first = _probe(source, path, timeout, local, test, boundary, witness)
+def _observe(source, path, timeout, findings, gaps, local, test=None, boundary=False, witness=False, *, script_names=()):
+    extra = {"script_names": script_names} if script_names else {}
+    first = _probe(source, path, timeout, local, test, boundary, witness, **extra)
     if "error" in first:
         gaps.append({"path": path, "reason": first["error"], "detail": first.get("detail")})
         return
@@ -164,7 +166,7 @@ def _observe(source, path, timeout, findings, gaps, local, test=None, boundary=F
             {"path": path, "reason": "no_observed_public_oracle" if local else "no_observed_cross_package_oracle"}
         )
         return
-    second = _probe(source, path, timeout, local, test, boundary, witness)
+    second = _probe(source, path, timeout, local, test, boundary, witness, **extra)
     if "error" in second:
         gaps.append({"path": path, "reason": "replay_failed", "detail": second["error"]})
         return
@@ -221,6 +223,8 @@ def _linked_tests(areas, edges, *, with_owners=False, standalone=False):
     """Index prospective pytest owners once. Only replay can confirm an assertion."""
     assertions = {a["path"]: set(a["assertion_lines"]) for a in areas if a.get("assertion_lines")}
     direct = {a["path"]: set(a["direct_assertions"]) for a in areas if a.get("direct_assertions")}
+    scripts = {a["path"]: set(a["script_lines"]) for a in areas if standalone and a.get("script_lines")}
+    direct.update(scripts)
     runners = {}
     if standalone and not any(
         ("/" + a["path"]).endswith(("/unittest.py", "/unittest/__init__.py")) for a in areas
@@ -255,7 +259,7 @@ def _linked_tests(areas, edges, *, with_owners=False, standalone=False):
             continue
         owner = edge["source"].rsplit("::", 1)[-1]
         named = owner == f"test_{api}" or owner.startswith(f"test_{api}_")
-        if named or (literal and owner.startswith("test")):
+        if named or (literal and (owner.startswith("test") or test in scripts)):
             linked.setdefault(path, {}).setdefault(test, set()).add(api)
     # Prefer additional owners beyond those already exercised in documentation.
     scores, fallback = {}, {}
@@ -264,13 +268,13 @@ def _linked_tests(areas, edges, *, with_owners=False, standalone=False):
         if path in linked:
             docs = set(area.get("example_owners", ()))
             for test, names in linked[path].items():
-                target = fallback if test in runners else scores
+                target = fallback if test in runners or test in scripts else scores
                 target.setdefault(path, {})[test] = (len(names - docs), len(names))
     return (scores, linked, fallback) if with_owners else scores
 
 
 
-def _extra_pairs(primary, owners, remaining, gaps):
+def _extra_pairs(primary, owners, remaining, gaps, scripts=()):
     """Spend spare slots on distinct public functions after every first choice."""
     covered = {p: set(owners.get(p, {}).get(test, ())) for p, test in primary.items()}
     choices = [(p, t, names) for p in primary for t, names in sorted(owners.get(p, {}).items())]
@@ -283,22 +287,33 @@ def _extra_pairs(primary, owners, remaining, gaps):
                 gaps.append({"path": path, "name": name, "reason": "paired_test_budget_exhausted"})
             return
         # Equal gains retain the primary module order, then lexical test path.
-        path, test, fresh = max(offers, key=lambda offer: len(offer[2]))
+        path, test, fresh = max(offers, key=lambda offer: (offer[1] not in scripts, len(offer[2])))
         remaining -= 1
         covered[path].update(fresh)
         yield path, test, fresh
 
 
-def _observe_extra(source, path, test, names, timeout, findings, gaps):
+def _script_args(path, test, scripts, names, gaps):
+    if test not in scripts or not names:
+        return {}
+    omitted = scripts[test] - len(names)
+    if omitted > 0:
+        gaps.append({"path": path, "test": test, "reason": "script_examples_omitted", "count": omitted})
+    return {"script_names": sorted(names)}
+
+
+def _observe_extra(source, path, test, names, timeout, findings, gaps, *, scripts=()):
     """Only new owners witnessed by this test can extend the primary evidence."""
     rows = []
-    _observe(source, path, timeout, rows, gaps, True, test, boundary=True, witness=True)
+    extra = _script_args(path, test, scripts, names, gaps)
+    _observe(source, path, timeout, rows, gaps, True, test, boundary=True, witness=True, **extra)
     confirmed = set()
     for row in rows:
-        if (row.get("source") == "test" and row["name"] in names
+        name = row["name"].rsplit(".", 1)[-1] if row.get("script_replay") else row["name"]
+        if ((row.get("source") == "test" or row.get("script_replay")) and name in names
                 and (row.get("test") or "").partition("::")[0] == test):
             findings.append(row)
-            confirmed.add(row["name"])
+            confirmed.add(name)
     for name in sorted(names - confirmed):
         gaps.append({"path": path, "name": name, "reason": "paired_owner_unverified"})
 
@@ -561,6 +576,10 @@ def discover(args):
         if extended_pairing else ({}, {}, {})
     )
 
+    scripts = {}
+    if extended_pairing and not (partial or reference):
+        scripts = {a["path"]: len(a["assertion_lines"]) for a in areas if a.get("script_lines")}
+
     def breadth(area):
         # Only primary pairs determine module priority. Repeated calls to one API buy no extra priority.
         owners = set(area.get("example_owners", ()))
@@ -620,7 +639,13 @@ def discover(args):
 
     if fallback:
         # A nonstandard suite can fill a free slot, never evict an existing module.
-        areas.sort(key=lambda a: a["path"] in fallback and not eligible(a))
+        def fallback_priority(area):
+            path = area["path"]
+            if path not in fallback or eligible(area):
+                return 0
+            return 2 if all(test in scripts for test in fallback[path]) else 1
+
+        areas.sort(key=fallback_priority)
 
     for area in areas:
         path = area["path"]
@@ -682,10 +707,12 @@ def discover(args):
                         paths = candidates(path) if extended_pairing else all_paths
                         test = _paired_test(path, paths, linked.get(path))
                         if test is None and path in fallback:
-                            test = _paired_test(path, (), fallback[path])
+                            runners = {t: score for t, score in fallback[path].items() if t not in scripts}
+                            test = _paired_test(path, (), runners or fallback[path])
                     else:
                         test = None
                     primary[path] = test
+                    extra = _script_args(path, test, scripts, owners_by_test.get(path, {}).get(test), gaps)
                     # The released default passes the paired-tests flag as the
                     # boundary flag, exactly as before; the extended profile
                     # additionally requests verified concrete call witnesses.
@@ -699,10 +726,11 @@ def discover(args):
                         test,
                         boundary=getattr(args, "paired_tests", False) and not partial,
                         witness=extended_pairing,
+                        **extra,
                     )
             if extended_pairing and not reference and not partial and not problem:
-                for path, test, names in _extra_pairs(primary, owners_by_test, args.budget - len(planned), gaps):
-                    _observe_extra(source, path, test, names, args.timeout, findings, gaps)
+                for path, test, names in _extra_pairs(primary, owners_by_test, args.budget - len(planned), gaps, scripts):
+                    _observe_extra(source, path, test, names, args.timeout, findings, gaps, scripts=scripts)
             if partial and not problem:
                 # A missing test tree is never a passing suite. In particular
                 # do not infer a defect from an opaque repr or exception.

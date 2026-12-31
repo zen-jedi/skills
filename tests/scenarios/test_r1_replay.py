@@ -3066,7 +3066,8 @@ def _paired_replay_panel(
     earlier = json.loads(prior)
     assert plan["client"] == earlier["client"]
     assert plan["history"] == {subject: (earlier["history"] | earlier["corpus"])[subject]}
-    assert plan["targets"] == {subject: [target]}
+    targets = [target] if isinstance(target, str) else target
+    assert plan["targets"] == {subject: targets}
     assert set(plan["new"]) == set(plan["corpus"]) and len(plan["new"]) == 6
     assert set(plan["new"]).isdisjoint(earlier["corpus"] | earlier["history"])
     assert sum(len(x["functions"]) for x in plan["corpus"].values()) == edits_count
@@ -3090,7 +3091,7 @@ def _paired_replay_panel(
     order.extend(product(("history_before", "history_after"), [subject], modes, (*seeds, start + 31, start + 43)))
     assert Counter(map(tuple, plan["order"])) == Counter(order)
     assert {v["response_id"] for v in rows("votes", previous)}.isdisjoint(v["response_id"] for v in rows("votes", root))
-    _panel_accounting(root, published, 96, 2 * edits_count, packets_expected=42, history_total=4)
+    _panel_accounting(root, published, 96, 2 * edits_count, packets_expected=42, history_total=4 * len(targets))
     return plan
 
 
@@ -3474,4 +3475,91 @@ def test_rootunit_transfer_keeps_conventional_hits_and_excludes_skips():
             assert not p["selected"] and not p["defects"]
     causes = json.loads((ROOTUNIT / "causes.json").read_bytes())
     supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
+    assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
+
+
+ENTRY_SCRIPT = DATA.parent / "r1_entryscript_20261231"
+SCRIPT_OWNERS = ["casefy/casefy.py::constcase", "casefy/casefy.py::sentencecase"]
+
+
+def test_entryscript_panel_and_registration():
+    plan = _paired_replay_panel(
+        ENTRY_SCRIPT, PROPAGATION, "python-casefy", SCRIPT_OWNERS, filename="bench/r1-entryscript.json",
+        registration="6428fc3f5b68be78aced0b9a988122fbdf49d81183723f02501af0fd6d74a156",
+        baseline="ff0b803ac43fd414a7a298b10742d9783a6b3737",
+        candidate="330177f8ff888f9d797371eac9dddf8aa22753e5",
+        published="2026-12-31T11:09:05+05:00", start=1130000, edits_count=6,
+    )
+    assert digest((ROOTUNIT / "plan.json").read_bytes()) == plan["prior_rootunit"]
+    prior = [(v["slot"], v["missed"]) for v in rows("votes", PROPAGATION)
+             if v["arm"] == "after" and v["name"] == "python-casefy" and v["missed"]]
+    assert prior == [(21, SCRIPT_OWNERS), (70, SCRIPT_OWNERS)]
+
+
+def _entryscript_supported():
+    causes = (ENTRY_SCRIPT / "causes.json").read_bytes()
+    audit = json.loads((ENTRY_SCRIPT / "endorsements.json").read_bytes())
+    assert audit["causes_sha256"] == digest(causes)
+    votes = rows("votes", ENTRY_SCRIPT)
+    for cause, item in zip(json.loads(causes), audit["rows"], strict=True):
+        assert item["witness_sha256"] == cause["witness_sha256"]
+        assert item["original"] == cause["endorsed"] is False
+        assert item["component"] == cause["component"]
+        target = cause["ballot"]
+        slots = [
+            v["slot"] for v in votes
+            if v["arm"].endswith("after") and v["name"] == cause["name"] and v["mode"] == "fault"
+            and any(r["provenance"] == "replayed" and all(r[k] == target[k] for k in ("component", "line", "status"))
+                    for r in v["expanded"])
+        ]
+        assert slots == item["slots"] and slots
+        assert cause["confirmed"]
+        yield cause
+
+
+def test_entryscript_replays_two_independent_examples_without_claiming_script_execution():
+    for p in rows("packets", ENTRY_SCRIPT):
+        if p["name"] != "python-casefy":
+            continue
+        assert p["selected"] == ["casefy/casefy.py"]
+        if p["arm"] == "history_before":
+            assert not p["defects"]
+            continue
+        assert p["diagnostics"]["script_examples_omitted"] == 1
+        assert len(p["ballot"]) == 12
+        if p["mode"] != "fault":
+            assert not p["defects"]
+            continue
+        assert {o["component"]: o["test_line"] for o in p["defects"]} == dict(zip(SCRIPT_OWNERS, (81, 156), strict=True))
+        assert all("in isolation" in o["comparison"] and "script itself was not run" in o["comparison"]
+                   for o in p["defects"])
+    for v in rows("votes", ENTRY_SCRIPT):
+        if v["name"] == "python-casefy":
+            expected = SCRIPT_OWNERS if v["arm"] == "history_after" and v["mode"] == "fault" else []
+            assert v["confirmed"] == v["claimed"] == expected
+    actual = {c["component"]: c["results"] for c in _entryscript_supported() if c["name"] == "python-casefy"}
+    assert actual == {SCRIPT_OWNERS[0]: [False, True, False, True], SCRIPT_OWNERS[1]: [False, False, True, True]}
+
+
+def test_entryscript_paired_transfer_and_counterexamples():
+    votes = rows("votes", ENTRY_SCRIPT)
+    gains = Counter()
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[k] == b[k] for k in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert set(b["claimed"]) - set(b["confirmed"]) <= set(a["claimed"]) - set(a["confirmed"])
+        if b["arm"] == "after" and b["hits"] > a["hits"]:
+            gains[b["name"]] += 1
+    assert gains == {"labelwidth": 2, "parcelfees": 2}
+    for p in rows("packets", ENTRY_SCRIPT):
+        if p["name"] == "stopcounts":
+            assert all(b[0] != "stops.py::route" for b in p["ballot"].values())
+        if p["name"] == "toml":
+            assert p["diagnostics"]["probe_error"] and not p["defects"]
+        if p["name"] == "mccabe" and p["mode"] != "fault":
+            assert {o["component"] for o in p["defects"]} == {"mccabe.py::get_module_complexity"}
+    supported = {c["component"] for c in _entryscript_supported()}
     assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
