@@ -3266,3 +3266,65 @@ def test_numeric_table_transfer_and_nonexecution():
     causes = json.loads((NUMERIC / "causes.json").read_bytes())
     supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
     assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
+
+
+COVERAGE = DATA.parent / "r1_coverage_20261231"
+COVERAGE_TARGET = "humansize/__init__.py::parse"
+
+
+def test_pair_coverage_panel_and_registration():
+    _paired_replay_panel(
+        COVERAGE, NUMERIC, "humansize", COVERAGE_TARGET, filename="bench/r1-coverage.json",
+        registration="91078e7e57259a3cf3760f72d85296d502aa5ca3ae5f473548d70defc98daa34",
+        baseline="ebee07d4b202a88d2bf465a8663db9edf8211e4d",
+        candidate="59e3fdf0df2e9b9dcacc9300699e6a904f778ee4",
+        published="2026-12-31T07:27:00+05:00", start=1100000, edits_count=6,
+    )
+    misses = [(v["slot"], v["missed"]) for v in rows("votes", NUMERIC) if v["arm"] == "after" and v["missed"]]
+    assert misses == [(6, [COVERAGE_TARGET]), (69, [COVERAGE_TARGET])]
+
+
+def test_pair_coverage_adds_two_signed_examples_for_one_cause():
+    packets = rows("packets", COVERAGE)
+    primary = {(p["name"], p["mode"]): p["selected"] for p in packets if p["arm"].endswith("before")}
+    for p in packets:
+        assert p["selected"] == primary[p["name"], p["mode"]]
+        if p["name"] != "humansize":
+            continue
+        if p["arm"] != "history_after" or p["mode"] != "fault":
+            assert not p["defects"]
+            continue
+        assert len(p["defects"]) == 2
+        assert {(o["component"], o["line"], o["test_line"]) for o in p["defects"]} == {(COVERAGE_TARGET, 67, 60)}
+        assert {o["test"] for o in p["defects"]} == {
+            "tests/test_parse.py::test_parse_rounding_and_sign[-2.5B--3]",
+            "tests/test_parse.py::test_parse_rounding_and_sign[-1KiB--1024]",
+        }
+    for v in rows("votes", COVERAGE):
+        if v["arm"].startswith("history_"):
+            expected = [COVERAGE_TARGET] if v["mode"] == "fault" and v["arm"] == "history_after" else []
+            assert v["claimed"] == v["confirmed"] == expected
+
+
+def test_pair_coverage_transfer_preserves_hits_and_excludes_skipped_checks():
+    votes = rows("votes", COVERAGE)
+    gains = Counter()
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[k] == b[k] for k in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert b["claimed"] == b["confirmed"] and not b["false_merges"]
+        if b["arm"] == "after" and b["hits"] > a["hits"]:
+            gains[b["name"]] += 1
+    assert gains == {"software-factory": 2, "fieldweights": 2}
+    for p in rows("packets", COVERAGE):
+        if p["name"] == "framemargin" and p["arm"] == "after":
+            assert p["diagnostics"]["paired_owner_unverified"] == 1
+            assert all(r[0] != "frames.py::frequency" for r in p["ballot"].values())
+        if p["name"] == "ci-tests":
+            assert not p["selected"] and not p["defects"]
+    causes = json.loads((COVERAGE / "causes.json").read_bytes())
+    supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
+    assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
