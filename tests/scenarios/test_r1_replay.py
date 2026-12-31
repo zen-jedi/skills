@@ -1,5 +1,6 @@
 """Recount the preregistered replay comparison without Git, live services or subject code."""
 
+import ast
 import hashlib
 import json
 from collections import Counter
@@ -342,13 +343,41 @@ def _unit_votes(packet, vote):
     symptoms = []
     for proof in packet["interventions"]:
         child, parent = proof["symptom"], proof["cause"]
-        assert proof["replays"] == 2 and proof["method"] == "text-subclass"
-        assert proof["control_call"] != proof["call"] and proof["control_before"] != proof["control_after"]
-        assert proof["observed"] == proof["caller_before"] != proof["caller_after"] == proof["substitute"]
+        assert proof["replays"] == 2
+        if proof["method"] == "sequence-order":
+            left, right = [ast.parse(proof[k], mode="eval").body for k in ("observed", "substitute")]
+            assert isinstance(left, ast.List) and isinstance(right, ast.List)
+            actual, wanted = [[ast.dump(item) for item in node.elts] for node in (left, right)]
+            assert 2 <= len(actual) <= 8 and len(actual) == len(set(actual))
+            assert actual != wanted and sorted(actual) == sorted(wanted)
+            assert proof["caller_before"] != proof["caller_after"] and ballot[child][0] != ballot[parent][0]
+            for key, expr in [(parent, "list"), (child, ballot[child][0].split("::")[-1])]:
+                defect = packet["defects"][int(key[1:]) - 1]
+                assert defect["behavior"].startswith(f"{expr}({proof['call']}) | expected ")
+                assert [defect["component"], defect["line"]] == ballot[key][:2]
+        else:
+            assert proof["control_call"] != proof["call"] and proof["control_before"] != proof["control_after"]
         assert ballot[child][2] == ballot[parent][2] == "defect"
+        if proof["method"] == "inverse-order":
+            observed, substitute = proof["observed"], proof["substitute"]
+            assert observed != substitute and sorted(observed) == sorted(substitute)
+            assert proof["caller_before"].count(observed) == 1
+            assert proof["caller_before"].replace(observed, substitute) == proof["caller_after"]
+            assert ballot[child][0] != ballot[parent][0]
+        elif proof["method"] != "sequence-order":
+            assert proof["method"] == "text-subclass"
+            assert proof["observed"] == proof["caller_before"] != proof["caller_after"] == proof["substitute"]
         if {child, parent} <= selected:
             selected.remove(child)
-            symptoms.append(dict(component=ballot[child][0], cause=ballot[parent][0], evidence=proof))
+            if proof["method"] in {"inverse-order", "sequence-order"}:
+                component, line, status = ballot[child]
+                defect = packet["defects"][int(child[1:]) - 1]
+                assert [defect["component"], defect["line"]] == [component, line]
+                symptoms.append(dict(component=component, line=line, status=status, behavior=defect["behavior"],
+                                     cause_component=ballot[parent][0], causal_role="unresolved",
+                                     provenance="replayed", evidence=proof))
+            else:
+                symptoms.append(dict(component=ballot[child][0], cause=ballot[parent][0], evidence=proof))
     assert vote["symptoms"] == symptoms and vote["secondary"] == len(symptoms)
     return [ballot[key] for key in selected]
 
@@ -2632,3 +2661,1264 @@ def test_sheet_contracts_check_every_historical_pair_and_replay_the_single_edit(
                 assert a["missed"] == b["confirmed"] == [SHEET_TARGETS[a["name"]]]
             else:
                 assert a["confirmed"] == b["confirmed"]
+
+
+ROOTCASE = DATA.parent / "r1_rootcase_20261230"
+ROOT_TARGET = "main.py::convert"
+ROOTTEXT = DATA.parent / "r1_roottext_20261230"
+DISPLAY = "htmlelements/utils.py::html"
+
+
+def _check_root_trial(root, prior, name, registration, revision, seeds, extra):
+    raw = (root / "registration.json").read_bytes()
+    assert digest(raw) == registration
+    reg = json.loads(raw)
+    data = (root / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(root, plan, reg, f"bench/r1-{name}.json")
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "b9c5f9286acd4f22e195692445e24e0478d857d8"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == revision
+    prior = (prior / "plan.json").read_bytes()
+    assert digest(prior) == plan["prior_plan"]
+    previous = json.loads(prior)
+    known = previous["corpus"] | previous["history"]
+    assert plan["history"] == {n: known[n] for n in plan["history"]}
+    assert {k: v for k, v in plan["targets"].items() if v} == {"A1notation": [ROOT_TARGET]}
+    assert set(plan["new"]) == set(plan["corpus"])
+    assert set(plan["new"]).isdisjoint(known) and not plan["cached_packets"]
+    for case in plan["corpus"].values():
+        edit, = case["functions"]
+        assert edit["expected"] != edit["observed"]
+        clean, fault = [[edit[k], edit["control"]] for k in ("expected", "observed")]
+        assert case["oracle"] == [clean, fault, fault, clean]
+        assert len({s["tree"] for s in case["snapshots"].values()}) == 3
+    modes = ("clean", "fault", "control")
+    expected = list(product(("before", "after"), plan["corpus"], modes, seeds))
+    arms = ("history_before", "history_after")
+    expected.extend(product(arms, plan["history"], modes, seeds))
+    expected.extend(product(arms, ["A1notation"], modes, extra))
+    assert Counter(map(tuple, plan["order"])) == Counter(expected)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[1:] == b[1:] and a[0] != b[0]
+    return plan, previous
+
+
+def test_root_case_registration_and_disjoint_panels():
+    plan, previous = _check_root_trial(
+        ROOTCASE, SHEETOPS, "rootcase", "874ee27fa57932ab38a7ca0a15e2eebc2ea6d2018b762d2f4b9380eaf3e5ba96",
+        "9cb24be0bc6dfc3c6487398d086fdc7c25e9ab25", (1020023, 1020029), (1020031, 1020043),
+    )
+    assert len(plan["new"]) == 6
+    assert plan["unresolved"] == ["pyxlsb/__init__.py::convert_date"]
+    for seed in previous["seeds"]:
+        missed = {c for v in rows("votes", SHEETOPS) if v["arm"] == "after" and v["seed"] == seed for c in v["missed"]}
+        assert missed == {ROOT_TARGET, *plan["unresolved"]}
+    _panel_accounting(ROOTCASE, "2026-12-30T13:48:54+05:00", 156, 12, packets_expected=72, history_total=14)
+
+
+def _check_root_effect(root):
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", root)}
+    assert not packets["history_before", "A1notation", "fault"]["selected"]
+    packet = packets["history_after", "A1notation", "fault"]
+    assert packet["selected"] == ["main.py"]
+    defect, = packet["defects"]
+    assert (defect["component"], defect["line"]) == (ROOT_TARGET, 12)
+    assert (defect["test"], defect["test_line"]) == ("test.py::A1NotationTest::test_convert", 20)
+    assert "convert(28)" in defect["behavior"] and "returned 'BA'" in defect["behavior"]
+    causes = json.loads((root / "causes.json").read_bytes())
+    cause, = [c for c in causes if c["name"] == "A1notation"]
+    assert cause["confirmed"] and cause["endorsed"] and cause["results"] == [False, True, True]
+    votes = rows("votes", root)
+    added = []
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        if a["name"] == "A1notation":
+            assert not a["claimed"]
+            assert b["claimed"] == b["confirmed"] == ([ROOT_TARGET] if b["mode"] == "fault" else [])
+        extra = (set(b["claimed"]) - set(b["confirmed"])) - (set(a["claimed"]) - set(a["confirmed"]))
+        if extra:
+            added.append((a["slot"], b["slot"], sorted(extra)))
+    return votes, added
+
+
+def test_root_case_rejects_added_unmatched_claims_despite_target_hits():
+    votes, added = _check_root_effect(ROOTCASE)
+    assert (20, 19, [DISPLAY]) in added
+    fresh = [v for v in votes if v["arm"] in {"before", "after"}]
+    for arm, hits, unmatched in (("before", 2, 2), ("after", 8, 4)):
+        group = [v for v in fresh if v["arm"] == arm]
+        assert sum(v["hits"] for v in group) == hits
+        assert [n for v in group for n in set(v["claimed"]) - set(v["confirmed"])] == [DISPLAY] * unmatched
+        assert {"durationpy", "fibonacci-calculator"} <= {v["name"] for v in group if v["missed"]}
+
+
+def test_root_text_corrective_registration_uses_new_panel():
+    plan, previous = _check_root_trial(
+        ROOTTEXT, ROOTCASE, "roottext", "ae0941519c553e3c7584af88fc1fc3b797fd44a43fc657483c3f7a37eb281186",
+        "b6778e9975e7e08a56425b9c0f8b420f442b3d40", (1030023, 1030029), (1030031, 1030043),
+    )
+    assert len(plan["new"]) == 5 and not plan["unresolved"]
+    assert set(plan["history"]) == {"A1notation", "python-htmlelements"}
+    assert plan["client"] == previous["client"]
+    assert {v["response_id"] for v in rows("votes", ROOTCASE)}.isdisjoint(v["response_id"] for v in rows("votes", ROOTTEXT))
+    _panel_accounting(ROOTTEXT, "2026-12-30T19:14:17+05:00", 96, 10, packets_expected=42, history_total=6)
+
+
+def test_root_text_keeps_independent_evidence_and_display_uncertainty():
+    votes, added = _check_root_effect(ROOTTEXT)
+    assert not added
+    fixed = [v for v in votes if v["arm"].endswith("after")]
+    assert not any(DISPLAY in v["claimed"] for v in fixed)
+    assert sum(v["hits"] for v in fixed if v["name"] == "python-htmlelements") == 2
+    checks = [p for p in rows("packets", ROOTTEXT) if p["arm"].endswith("after")]
+    for p in checks:
+        if p["name"] in {"python-htmlelements", "signaltext"}:
+            assert p["diagnostics"]["representation_only"] == 1
+            assert DISPLAY not in p["options"] and "notice.py::heading" not in p["options"]
+    replay, = [p for p in checks if p["diagnostics"].get("replay_failed")]
+    assert (replay["name"], replay["mode"], replay["options"]) == ("A1notation", "control", [])
+    uncertain = [v for v in fixed if v["name"] == "A1notation" and v["mode"] == "control"]
+    assert len(uncertain) == 4 and not any(v["controls_ok"] or v["expanded"] for v in uncertain)
+    for seed in (1030023, 1030029):
+        current = [v for v in fixed if v["arm"] == "after" and v["seed"] == seed]
+        assert {v["name"] for v in current if v["hits"]} == {"decamelize", "tocamelcase", "signaltext", "daycount"}
+        assert [v["name"] for v in current if v["missed"]] == ["truncate"]
+        assert not any(set(v["claimed"]) - set(v["confirmed"]) for v in current)
+
+
+CALLMODULE = DATA.parent / "r1_callmodule_20261230"
+CALLABLE_TARGET = "truncate.py::truncate"
+
+
+def test_callable_module_panel_and_registration():
+    raw = (CALLMODULE / "registration.json").read_bytes()
+    assert digest(raw) == "c5af64987c742c84bcbef4e1eb9e0acb0cea7e1ab650336eb1d27ec705e8bc24"
+    reg = json.loads(raw)
+    data = (CALLMODULE / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(CALLMODULE, plan, reg, "bench/r1-callmodule.json")
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "c027224a3fc76f53245f2cc792e2af4ab80ffa3a"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "58e9bf529e03aa48da9bad0de0427475bb87b09c"
+    prior = (ROOTTEXT / "plan.json").read_bytes()
+    assert digest(prior) == plan["prior_plan"]
+    earlier = json.loads(prior)
+    assert plan["client"] == earlier["client"]
+    assert plan["history"] == {"truncate": earlier["corpus"]["truncate"]}
+    assert plan["targets"] == {"truncate": [CALLABLE_TARGET]}
+    assert set(plan["new"]) == set(plan["corpus"]) and len(plan["new"]) == 6
+    assert set(plan["new"]).isdisjoint(earlier["corpus"] | earlier["history"])
+    for example in plan["corpus"].values():
+        edit, = example["functions"]
+        assert edit["expected"] != edit["observed"]
+        clean, fault = [[edit[k], edit["control"]] for k in ("expected", "observed")]
+        assert example["oracle"] == [clean, fault, fault, clean]
+    all_trees = plan["corpus"] | plan["history"]
+    assert len({s["tree"] for c in all_trees.values() for s in c["snapshots"].values()}) == 21
+    assert not plan["cached_packets"]
+    modes = ("clean", "fault", "control")
+    seeds = (1040023, 1040029)
+    order = list(product(("before", "after"), plan["corpus"], modes, seeds))
+    order.extend(product(("history_before", "history_after"), ["truncate"], modes, (*seeds, 1040031, 1040043)))
+    assert Counter(map(tuple, plan["order"])) == Counter(order)
+    assert {v["response_id"] for v in rows("votes", ROOTTEXT)}.isdisjoint(v["response_id"] for v in rows("votes", CALLMODULE))
+    _panel_accounting(CALLMODULE, "2026-12-30T21:40:23+05:00", 96, 12, packets_expected=42, history_total=4)
+
+
+def test_callable_module_replays_the_earlier_miss_without_a_reference():
+    prior = rows("votes", ROOTTEXT)
+    assert [v["missed"] for v in prior if v["arm"] == "after" and v["missed"]] == [[CALLABLE_TARGET]] * 2
+    packets = {(p["arm"], p["mode"]): p for p in rows("packets", CALLMODULE) if p["name"] == "truncate"}
+    assert not packets["history_before", "fault"]["selected"]
+    current = packets["history_after", "fault"]
+    assert current["selected"] == ["truncate.py"]
+    assert current["diagnostics"]["module_origin_mismatch"] == 1
+    assert {r["component"] for r in current["defects"]} == {CALLABLE_TARGET}
+    assert all(r["test_line"] in {7, 11} and r["line"] == 3 for r in current["defects"])
+    assert any("returned 'heqing...'" in r["behavior"] for r in current["defects"])
+    votes = [v for v in rows("votes", CALLMODULE) if v["name"] == "truncate"]
+    assert sum(v["hits"] for v in votes if v["arm"] == "history_after") == 4
+    assert not any(v["claimed"] for v in votes if v["arm"] == "history_before" or v["mode"] != "fault")
+    assert sum(v["controls_ok"] for v in votes if v["arm"] == "history_after") == 8
+    causes = json.loads((CALLMODULE / "causes.json").read_bytes())
+    supported = [c for c in causes if c["endorsed"] and c["confirmed"]]
+    assert any(c["component"] == CALLABLE_TARGET and c["results"] == [False, True, True] for c in supported)
+
+
+def test_callable_module_separates_fresh_positives_and_competing_exports():
+    votes = rows("votes", CALLMODULE)
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[key] == b[key] for key in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert set(b["claimed"]) - set(b["confirmed"]) <= set(a["claimed"]) - set(a["confirmed"])
+    for packet in rows("packets", CALLMODULE):
+        if packet["name"] == "sidelamp":
+            assert "sidelamp.py" not in packet["selected"]
+    for seed in (1040023, 1040029):
+        for arm in ("before", "after"):
+            group = [v for v in votes if v["arm"] == arm and v["seed"] == seed]
+            expected = {"base62", "sidelamp"}
+            if arm == "after":
+                expected.update(("edgepad", "rotalabel"))
+            assert {v["name"] for v in group if v["hits"]} == expected
+            assert all(v["claimed"] == v["confirmed"] for v in group)
+            assert {"python-stringcase", "python-titlecase"} <= {v["name"] for v in group if v["missed"]}
+
+
+LISTRESULT = DATA.parent / "r1_listresult_20261231"
+LIST_TARGET = "fibonacci.py::sequence_calc"
+
+
+def test_saved_list_panel_and_registration():
+    raw = (LISTRESULT / "registration.json").read_bytes()
+    assert digest(raw) == "10d8369909e4a30de93f2fa967f06c4005ad50e988b94884a739e2dde6e8963b"
+    reg = json.loads(raw)
+    data = (LISTRESULT / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(LISTRESULT, plan, reg, "bench/r1-listresult.json")
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "9b8d12ff0f4fd111f172fa8a0f5ca636c39090f0"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "9e6ea148ec71f7b139c4ff68bd4d5929caf039f9"
+    prior = (ROOTCASE / "plan.json").read_bytes()
+    assert digest(prior) == plan["prior_plan"]
+    earlier = json.loads(prior)
+    assert plan["client"] == earlier["client"]
+    assert plan["history"] == {"fibonacci-calculator": earlier["corpus"]["fibonacci-calculator"]}
+    assert plan["targets"] == {"fibonacci-calculator": [LIST_TARGET]}
+    assert set(plan["new"]) == set(plan["corpus"]) and len(plan["new"]) == 6
+    assert set(plan["new"]).isdisjoint(earlier["corpus"] | earlier["history"])
+    for example in plan["corpus"].values():
+        edit, = example["functions"]
+        assert edit["expected"] != edit["observed"]
+        clean, fault = [[edit[k], edit["control"]] for k in ("expected", "observed")]
+        assert example["oracle"] == [clean, fault, fault, clean]
+    all_trees = plan["corpus"] | plan["history"]
+    assert len({s["tree"] for c in all_trees.values() for s in c["snapshots"].values()}) == 21
+    assert not plan["cached_packets"]
+    modes = ("clean", "fault", "control")
+    seeds = (1050023, 1050029)
+    order = list(product(("before", "after"), plan["corpus"], modes, seeds))
+    order.extend(product(("history_before", "history_after"), ["fibonacci-calculator"], modes, (*seeds, 1050031, 1050043)))
+    assert Counter(map(tuple, plan["order"])) == Counter(order)
+    assert {v["response_id"] for v in rows("votes", ROOTCASE)}.isdisjoint(v["response_id"] for v in rows("votes", LISTRESULT))
+    _panel_accounting(LISTRESULT, "2026-12-31T01:25:49+05:00", 96, 12, packets_expected=42, history_total=4)
+
+
+def test_saved_list_replays_the_previous_miss_and_retains_the_leading_zero_on_controls():
+    name = "fibonacci-calculator"
+    prior = [v for v in rows("votes", ROOTCASE) if v["arm"] == "after" and v["name"] == name and v["mode"] == "fault"]
+    assert [v["missed"] for v in prior] == [[LIST_TARGET]] * 2
+    packets = {(p["arm"], p["mode"]): p for p in rows("packets", LISTRESULT) if p["name"] == name}
+    assert not packets["history_before", "fault"]["selected"]
+    current = packets["history_after", "fault"]
+    assert current["selected"] == ["fibonacci.py"]
+    defect, = current["defects"]
+    assert (defect["component"], defect["line"], defect["test_line"]) == (LIST_TARGET, 9, 8)
+    assert "sequence_calc(10) at line 7" in defect["behavior"]
+    assert "returned [1, 1, 2, 3, 5, 8, 13, 21, 34]" in defect["behavior"]
+    votes = [v for v in rows("votes", LISTRESULT) if v["name"] == name]
+    assert sum(v["hits"] for v in votes if v["arm"] == "history_after") == 4
+    assert not any(v["claimed"] for v in votes if v["arm"] == "history_before" or v["mode"] != "fault")
+    assert sum(v["controls_ok"] for v in votes if v["arm"] == "history_after") == 8
+    causes = json.loads((LISTRESULT / "causes.json").read_bytes())
+    supported = [c for c in causes if c["endorsed"] and c["confirmed"]]
+    assert any(c["component"] == LIST_TARGET and c["results"] == [False, True, True] for c in supported)
+
+
+def test_saved_list_transfer_and_ambiguous_cases_on_each_seed():
+    votes = rows("votes", LISTRESULT)
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[key] == b[key] for key in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert a["claimed"] == a["confirmed"] and b["claimed"] == b["confirmed"]
+    for packet in rows("packets", LISTRESULT):
+        if packet["name"] == "trailbox":
+            assert "mirrors.py" not in packet["selected"]
+    for seed in (1050023, 1050029):
+        for arm in ("before", "after"):
+            group = [v for v in votes if v["arm"] == arm and v["seed"] == seed]
+            expected = {"trailbox"}
+            if arm == "after":
+                expected.update(("CodeCoolAdvancesPythonTasks", "turnqueue", "placemarks"))
+            assert {v["name"] for v in group if v["hits"]} == expected
+            assert {"Fizzbuzz", "five-programming-problems"} <= {v["name"] for v in group if v["missed"]}
+
+
+TIMEDELTA = DATA.parent / "r1_timedelta_20261231"
+DURATION_TARGET = "durationpy/duration.py::from_str"
+
+
+def test_duration_table_panel_and_registration():
+    raw = (TIMEDELTA / "registration.json").read_bytes()
+    assert digest(raw) == "bceb6611b555ce42cb1e41d20739368e11012826e95379f7022cf06f998f7ae5"
+    reg = json.loads(raw)
+    data = (TIMEDELTA / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(TIMEDELTA, plan, reg, "bench/r1-timedelta.json")
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "2d7333ec54d87859fce13c6fc5a6badca4c5cf74"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "1f2ad082130f51fc41ff12c35ceb8eb568613768"
+    prior = (ROOTCASE / "plan.json").read_bytes()
+    assert digest(prior) == plan["prior_plan"]
+    earlier = json.loads(prior)
+    assert plan["client"] == earlier["client"]
+    assert plan["history"] == {"durationpy": earlier["corpus"]["durationpy"]}
+    assert plan["targets"] == {"durationpy": [DURATION_TARGET]}
+    assert set(plan["new"]) == set(plan["corpus"]) and len(plan["new"]) == 6
+    assert set(plan["new"]).isdisjoint(earlier["corpus"] | earlier["history"])
+    for example in plan["corpus"].values():
+        edit, = example["functions"]
+        assert edit["expected"] != edit["observed"]
+        clean, fault = [[edit[k], edit["control"]] for k in ("expected", "observed")]
+        assert example["oracle"] == [clean, fault, fault, clean]
+    all_trees = plan["corpus"] | plan["history"]
+    assert len({s["tree"] for c in all_trees.values() for s in c["snapshots"].values()}) == 21
+    assert not plan["cached_packets"]
+    modes = ("clean", "fault", "control")
+    seeds = (1060023, 1060029)
+    order = list(product(("before", "after"), plan["corpus"], modes, seeds))
+    order.extend(product(("history_before", "history_after"), ["durationpy"], modes, (*seeds, 1060031, 1060043)))
+    assert Counter(map(tuple, plan["order"])) == Counter(order)
+    assert {v["response_id"] for v in rows("votes", ROOTCASE)}.isdisjoint(v["response_id"] for v in rows("votes", TIMEDELTA))
+    _panel_accounting(TIMEDELTA, "2026-12-31T02:52:54+05:00", 96, 12, packets_expected=42, history_total=4)
+
+
+def test_duration_table_tracks_negative_input_and_keeps_formatter_out_of_primary_claims():
+    prior = [v for v in rows("votes", ROOTCASE)
+             if v["arm"] == "after" and v["name"] == "durationpy" and v["mode"] == "fault"]
+    assert [v["missed"] for v in prior] == [[DURATION_TARGET]] * 2
+    packets = {(p["arm"], p["mode"]): p for p in rows("packets", TIMEDELTA) if p["name"] == "durationpy"}
+    assert not packets["history_before", "fault"]["selected"]
+    current = packets["history_after", "fault"]
+    assert current["selected"] == ["durationpy/duration.py"]
+    defect, = current["defects"]
+    assert (defect["component"], defect["line"], defect["test_line"]) == (DURATION_TARGET, 39, 125)
+    assert "from_str('-5s').total_seconds() * 1000" in defect["behavior"]
+    assert "expected = -5000" in defect["behavior"] and "actual = 5000.0" in defect["behavior"]
+    votes = [v for v in rows("votes", TIMEDELTA) if v["name"] == "durationpy"]
+    for v in votes:
+        expected = [DURATION_TARGET] if v["arm"] == "history_after" and v["mode"] == "fault" else []
+        assert v["claimed"] == v["confirmed"] == expected
+    assert sum(v["controls_ok"] for v in votes if v["arm"] == "history_after") == 8
+    causes = json.loads((TIMEDELTA / "causes.json").read_bytes())
+    supported = [c for c in causes if c["endorsed"] and c["confirmed"]]
+    assert any(c["component"] == DURATION_TARGET and c["results"] == [False, True, True] for c in supported)
+
+
+def test_duration_table_paired_transfer_and_ambiguous_round_trip():
+    votes = rows("votes", TIMEDELTA)
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[key] == b[key] for key in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert a["claimed"] == a["confirmed"] and b["claimed"] == b["confirmed"]
+    for packet in rows("packets", TIMEDELTA):
+        if packet["name"] == "brokenroute":
+            assert "hops.py" not in packet["selected"]
+    for seed in (1060023, 1060029):
+        for arm in ("before", "after"):
+            group = [v for v in votes if v["arm"] == arm and v["seed"] == seed]
+            expected = {"goduration-python", "duration_parser", "brokenroute"}
+            if arm == "after":
+                expected.add("frameholds")
+                if seed == 1060029:
+                    expected.add("tideclock")
+            assert {v["name"] for v in group if v["hits"]} == expected
+            assert any(v["name"] == "gitlab-duration-parser" and v["missed"] for v in group)
+    # Both seeds got the same replay. One reviewer abstained.
+    pair = [v for v in votes if v["arm"] == "after" and v["name"] == "tideclock" and v["mode"] == "fault"]
+    assert len({v["packet_sha256"] for v in pair}) == 1
+    assert {v["seed"]: v["hits"] for v in pair} == {1060023: 0, 1060029: 1}
+    abstention, = [v for v in pair if v["missed"]]
+    assert abstention["gaps"] and not abstention["expanded"]
+
+
+PROPAGATION = DATA.parent / "r1_propagation_20261231"
+ORDER_TARGET = "src/a1col/_columns.py::index_to_column"
+ORDERTRACE = DATA.parent / "r1_ordertrace_20261231"
+
+
+def _paired_replay_panel(
+    root, previous, subject, target, *, filename, registration, baseline, candidate, published, start, edits_count,
+):
+    raw = (root / "registration.json").read_bytes()
+    assert digest(raw) == registration
+    reg = json.loads(raw)
+    data = (root / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(root, plan, reg, filename)
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == baseline
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == candidate
+    prior = (previous / "plan.json").read_bytes()
+    assert digest(prior) == plan["prior_plan"]
+    earlier = json.loads(prior)
+    assert plan["client"] == earlier["client"]
+    assert plan["history"] == {subject: (earlier["history"] | earlier["corpus"])[subject]}
+    targets = [target] if isinstance(target, str) else target
+    assert plan["targets"] == {subject: targets}
+    assert set(plan["new"]) == set(plan["corpus"]) and len(plan["new"]) == 6
+    assert set(plan["new"]).isdisjoint(earlier["corpus"] | earlier["history"])
+    assert sum(len(x["functions"]) for x in plan["corpus"].values()) == edits_count
+    for example in plan["corpus"].values():
+        edits = example["functions"]
+        clean = [value for e in edits for value in (e["expected"], e["control"])]
+        joint = clean.copy()
+        changes = []
+        for index, edit in enumerate(edits):
+            assert edit["expected"] != edit["observed"]
+            single = clean.copy()
+            single[2 * index] = joint[2 * index] = edit["observed"]
+            changes.append(single)
+        assert example["oracle"] == [clean, *changes, joint, clean]
+    all_trees = plan["corpus"] | plan["history"]
+    assert len({s["tree"] for c in all_trees.values() for s in c["snapshots"].values()}) == 21
+    assert not plan["cached_packets"]
+    modes = ("clean", "fault", "control")
+    seeds = (start + 23, start + 29)
+    order = list(product(("before", "after"), plan["corpus"], modes, seeds))
+    order.extend(product(("history_before", "history_after"), [subject], modes, (*seeds, start + 31, start + 43)))
+    assert Counter(map(tuple, plan["order"])) == Counter(order)
+    assert {v["response_id"] for v in rows("votes", previous)}.isdisjoint(v["response_id"] for v in rows("votes", root))
+    _panel_accounting(root, published, 96, 2 * edits_count, packets_expected=42, history_total=4 * len(targets))
+    return plan
+
+
+def test_propagation_panel_and_registration():
+    plan = _paired_replay_panel(
+        PROPAGATION, ROOTCASE, "a1col", ORDER_TARGET, filename="bench/r1-propagation.json",
+        registration="82930aa2f640c4b67660d3c9d2c3e75d726a953741506c835fd5ccb90c00db05",
+        baseline="1b45d6cde4da49033809c0443ccb9f413d131db8",
+        candidate="e9550b3e121f65b71b04a2a82357628ea24266e8",
+        published="2026-12-31T04:11:30+05:00", start=1070000, edits_count=9,
+    )
+    sheet = (SHEETOPS / "plan.json").read_bytes()
+    assert digest(sheet) == plan["prior_sheet"]
+    assert plan["history"]["a1col"] == json.loads(sheet)["corpus"]["a1col"]
+
+
+def test_propagation_keeps_the_primary_and_explains_both_previous_extras():
+    extras = {"src/a1col/_columns.py::index0_to_column", "src/a1col/_r1c1.py::r1c1_to_a1"}
+    for source, arm in ((SHEETOPS, "after"), (ROOTCASE, "history_after")):
+        earlier = [v for v in rows("votes", source)
+                   if v["arm"] == arm and v["name"] == "a1col" and v["mode"] == "fault"]
+        assert len(earlier) == 2
+        assert all(v["confirmed"] == [ORDER_TARGET] and set(v["claimed"]) == {ORDER_TARGET} | extras for v in earlier)
+    packets = {(p["arm"], p["mode"]): p for p in rows("packets", PROPAGATION) if p["name"] == "a1col"}
+    assert not packets["history_before", "fault"]["interventions"]
+    packet = packets["history_after", "fault"]
+    assert {(i["caller_before"], i["caller_after"]) for i in packet["interventions"]} == {
+        ("DFX", "XFD"), ("VI", "IV"), ("$VI$1", "$IV$1")
+    }
+    for v in rows("votes", PROPAGATION):
+        if v["arm"] != "history_after":
+            continue
+        if v["mode"] != "fault":
+            assert not v["claimed"] and not v["symptoms"]
+            continue
+        assert v["claimed"] == v["confirmed"] == [ORDER_TARGET]
+        assert {s["component"] for s in v["symptoms"]} == extras
+        for s in v["symptoms"]:
+            proof = s["evidence"]
+            assert proof in packet["interventions"] and proof["replays"] == 2
+            assert proof["method"] == "inverse-order" and proof["inverse"] == "column_to_index"
+            assert packet["ballot"][proof["cause"]][0] == s["cause_component"] == ORDER_TARGET
+            assert packet["ballot"][proof["symptom"]][0] == s["component"]
+            assert proof["caller_before"].replace(proof["observed"], proof["substitute"]) == proof["caller_after"]
+
+
+def test_propagation_rejects_unresolved_rotation_and_keeps_independent_faults():
+    votes = rows("votes", PROPAGATION)
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[key] == b[key] for key in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert set(b["claimed"]) - set(b["confirmed"]) <= set(a["claimed"]) - set(a["confirmed"])
+        if b["mode"] != "fault":
+            continue
+        if b["name"] in {"twinsigns", "markqueue"}:
+            assert b["hits"] == 2 and not b["symptoms"]
+        if b["name"] == "orbitlabels":
+            assert b["confirmed"] == ["fleet.py::beacon"]
+            assert set(b["claimed"]) == {"fleet.py::beacon", "fleet.py::label"}
+            assert not b["symptoms"]
+    causes = json.loads((PROPAGATION / "causes.json").read_bytes())
+    supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
+    assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
+
+
+def test_ordertrace_panel_and_registration():
+    plan = _paired_replay_panel(
+        ORDERTRACE, PROPAGATION, "orbitlabels", "fleet.py::beacon", filename="bench/r1-ordertrace.json",
+        registration="2e78baad270748ca670e2ecc379bba3b9c56c4f4170764d17b297c8c13b60065",
+        baseline="1b45d6cde4da49033809c0443ccb9f413d131db8",
+        candidate="8125364035b4d9b5879274dcf8b18e4f87bb4afa",
+        published="2026-12-31T04:28:02+05:00", start=1080000, edits_count=8,
+    )
+    assert plan["previous_archive"] == "656abc5b34c4134f9c526119dc892cf250097d95fda6571787d26bcd963667ba"
+    assert plan["prior_extras"] == ["fleet.py::label"]
+    assert {v["request_sha256"] for v in rows("votes", PROPAGATION)}.isdisjoint(
+        v["request_sha256"] for v in rows("votes", ORDERTRACE)
+    )
+
+
+def test_ordertrace_preserves_primary_and_requires_observed_effect_on_new_input():
+    for name, root, symptom, expected in (
+        ("orbitlabels", "fleet.py::beacon", "fleet.py::label", 4),
+        ("lotserials", "mint.py::token", "mint.py::serial", 2),
+    ):
+        votes = [v for v in rows("votes", ORDERTRACE) if v["name"] == name and v["mode"] == "fault"]
+        assert len(votes) == 2 * expected
+        for v in votes:
+            assert v["confirmed"] == [root]
+            if v["arm"].endswith("before"):
+                assert not v["symptoms"]
+                continue
+            assert v["claimed"] == [root]
+            secondary, = v["symptoms"]
+            assert secondary["component"] == symptom and secondary["cause_component"] == root
+            proof = secondary["evidence"]
+            assert proof["method"] == "inverse-order" and proof["replays"] == 2
+            assert proof["call"] != proof["control_call"] and len(proof["observed"]) >= 3
+
+
+def test_ordertrace_preserves_both_independent_faults_and_all_paired_hits():
+    votes = rows("votes", ORDERTRACE)
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[key] == b[key] for key in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert set(b["claimed"]) - set(b["confirmed"]) <= set(a["claimed"]) - set(a["confirmed"])
+        if b["mode"] != "fault":
+            assert not b["claimed"] and not b["symptoms"]
+        elif b["name"] in {"stripeframes", "bookbins"}:
+            assert b["hits"] == 2 and not b["symptoms"]
+    causes = json.loads((ORDERTRACE / "causes.json").read_bytes())
+    supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
+    assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
+
+
+NUMERIC = DATA.parent / "r1_numeric_20261231"
+NUMERIC_TARGET = "gitlab_duration_parser/_parser.py::parse"
+
+
+def test_numeric_table_panel_and_registration():
+    plan = _paired_replay_panel(
+        NUMERIC, TIMEDELTA, "gitlab-duration-parser", NUMERIC_TARGET, filename="bench/r1-numeric.json",
+        registration="3bf3001984b602877399ccd27e4d6444b29bd7825bc52808120bb6b8a243ef62",
+        baseline="70cd623861f74646b643f1b25500e7efd0bfa7ce",
+        candidate="dd35fdba0029f9cfbd8a2d51c864926221e16a57",
+        published="2026-12-31T06:00:39+05:00", start=1090000, edits_count=6,
+    )
+    assert plan["separate_abstention"] == {"tideclock": [24, 60]}
+    assert "tideclock" not in plan["history"] | plan["corpus"]
+    previous = [v for v in rows("votes", TIMEDELTA) if v["arm"] == "after" and v["missed"]]
+    assert [(v["slot"], v["missed"]) for v in previous] == [
+        (7, [NUMERIC_TARGET]), (24, ["cycles.py::delay"]), (65, [NUMERIC_TARGET]),
+    ]
+
+
+def test_numeric_table_binds_both_signed_rows_to_one_reexported_function():
+    packets = [p for p in rows("packets", NUMERIC) if p["name"] == "gitlab-duration-parser"]
+    assert len(packets) == 6
+    for p in packets:
+        if p["arm"] == "history_before":
+            assert not p["selected"] and not p["defects"]
+            continue
+        assert p["selected"] == ["gitlab_duration_parser/_parser.py"]
+        if p["mode"] != "fault":
+            assert not p["defects"]
+            continue
+        assert {(o["component"], o["line"], o["test_line"]) for o in p["defects"]} == {(NUMERIC_TARGET, 15, 18)}
+        assert {o["comparison"] for o in p["defects"]} == {
+            "parse('subtracted 1h 6s of time') -> 3606.0 (expected -3606)",
+            "parse('subtracted 4h 30m of time') -> 16200.0 (expected -16200)",
+        }
+    votes = [v for v in rows("votes", NUMERIC) if v["arm"].startswith("history_")]
+    for v in votes:
+        expected = [NUMERIC_TARGET] if v["mode"] == "fault" and v["arm"] == "history_after" else []
+        assert v["claimed"] == v["confirmed"] == expected
+
+
+def test_numeric_table_transfer_and_nonexecution():
+    votes = rows("votes", NUMERIC)
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[k] == b[k] for k in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert set(b["claimed"]) - set(b["confirmed"]) <= set(a["claimed"]) - set(a["confirmed"])
+    # Unrecognised tokens remain gaps. They cannot stand in for the missing
+    # ballot IDs or cancel an independent primary on the same reply.
+    for slot, token in ((33, "26"), (37, "13")):
+        v = votes[slot - 1]
+        accepted = json.loads(v["answer"])["accept"]
+        assert token in accepted and "P" + token not in accepted
+        assert v["gap_detail"] == ["Unknown ballot ID: " + token] and v["issue"] is None
+    assert votes[32]["confirmed"] == ["clock/parse.py::parse_duration"]
+    hits = Counter(v["name"] for v in votes if v["arm"] == "after" and v["hits"])
+    assert hits["clock"] == 2 and max(hits["tagmeter"], hits["rankstream"]) == 2
+    for p in rows("packets", NUMERIC):
+        if p["name"] == "droppedcase":
+            assert all(r[0] != "frames.py::frequency" for r in p["ballot"].values())
+    causes = json.loads((NUMERIC / "causes.json").read_bytes())
+    supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
+    assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
+
+
+COVERAGE = DATA.parent / "r1_coverage_20261231"
+COVERAGE_TARGET = "humansize/__init__.py::parse"
+
+
+def test_pair_coverage_panel_and_registration():
+    _paired_replay_panel(
+        COVERAGE, NUMERIC, "humansize", COVERAGE_TARGET, filename="bench/r1-coverage.json",
+        registration="91078e7e57259a3cf3760f72d85296d502aa5ca3ae5f473548d70defc98daa34",
+        baseline="ebee07d4b202a88d2bf465a8663db9edf8211e4d",
+        candidate="59e3fdf0df2e9b9dcacc9300699e6a904f778ee4",
+        published="2026-12-31T07:27:00+05:00", start=1100000, edits_count=6,
+    )
+    misses = [(v["slot"], v["missed"]) for v in rows("votes", NUMERIC) if v["arm"] == "after" and v["missed"]]
+    assert misses == [(6, [COVERAGE_TARGET]), (69, [COVERAGE_TARGET])]
+
+
+def test_pair_coverage_adds_two_signed_examples_for_one_cause():
+    packets = rows("packets", COVERAGE)
+    primary = {(p["name"], p["mode"]): p["selected"] for p in packets if p["arm"].endswith("before")}
+    for p in packets:
+        assert p["selected"] == primary[p["name"], p["mode"]]
+        if p["name"] != "humansize":
+            continue
+        if p["arm"] != "history_after" or p["mode"] != "fault":
+            assert not p["defects"]
+            continue
+        assert len(p["defects"]) == 2
+        assert {(o["component"], o["line"], o["test_line"]) for o in p["defects"]} == {(COVERAGE_TARGET, 67, 60)}
+        assert {o["test"] for o in p["defects"]} == {
+            "tests/test_parse.py::test_parse_rounding_and_sign[-2.5B--3]",
+            "tests/test_parse.py::test_parse_rounding_and_sign[-1KiB--1024]",
+        }
+    for v in rows("votes", COVERAGE):
+        if v["arm"].startswith("history_"):
+            expected = [COVERAGE_TARGET] if v["mode"] == "fault" and v["arm"] == "history_after" else []
+            assert v["claimed"] == v["confirmed"] == expected
+
+
+def test_pair_coverage_transfer_preserves_hits_and_excludes_skipped_checks():
+    votes = rows("votes", COVERAGE)
+    gains = Counter()
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[k] == b[k] for k in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert b["claimed"] == b["confirmed"] and not b["false_merges"]
+        if b["arm"] == "after" and b["hits"] > a["hits"]:
+            gains[b["name"]] += 1
+    assert gains == {"software-factory": 2, "fieldweights": 2}
+    for p in rows("packets", COVERAGE):
+        if p["name"] == "framemargin" and p["arm"] == "after":
+            assert p["diagnostics"]["paired_owner_unverified"] == 1
+            assert all(r[0] != "frames.py::frequency" for r in p["ballot"].values())
+        if p["name"] == "ci-tests":
+            assert not p["selected"] and not p["defects"]
+    causes = json.loads((COVERAGE / "causes.json").read_bytes())
+    supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
+    assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
+
+
+COMPOSITION = DATA.parent / "r1_composition_20261231"
+COMPOSED_CALLS = {
+    "romnomnom": ("src/romnomnom/lexer.py::lex", "src/romnomnom/parser.py::parse"),
+    "deckruns": ("lanes.py::draws", "ranker.py::tally"),
+}
+
+
+def test_sequence_order_panel_and_registration():
+    producer, consumer = COMPOSED_CALLS["romnomnom"]
+    plan = _paired_replay_panel(
+        COMPOSITION, ORDERTRACE, "romnomnom", producer, filename="bench/r1-composition.json",
+        registration="fa99e555fd7993957e0e290aeea6133307f6562ec1bc8bf249cb3ab4d95914d8",
+        baseline="4003edf39d81a031bff7f17e7252ddaa35758183",
+        candidate="c2eda384de810038bdf6dfbd26a833b193532bd8",
+        published="2026-12-31T08:38:56+05:00", start=1110000, edits_count=7,
+    )
+    assert digest((COVERAGE / "plan.json").read_bytes()) == plan["prior_coverage"]
+    assert plan["prior_extras"] == [consumer]
+    prior = [v for v in rows("votes", ORDERTRACE)
+             if v["arm"] == "after" and v["name"] == "romnomnom" and v["mode"] == "fault"]
+    assert [v["slot"] for v in prior] == [22, 53]
+    assert all(v["confirmed"] == [producer] and set(v["claimed"]) == {producer, consumer} for v in prior)
+
+
+def test_sequence_order_links_both_replayed_examples_and_keeps_the_cause():
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", COMPOSITION)}
+    for v in rows("votes", COMPOSITION):
+        p = packets[v["arm"], v["name"], v["mode"]]
+        if v["mode"] != "fault" or v["name"] not in COMPOSED_CALLS:
+            assert not p["interventions"] and not v["symptoms"]
+            continue
+        cause, consumer = COMPOSED_CALLS[v["name"]]
+        assert v["confirmed"] == [cause]
+        if v["arm"].endswith("before"):
+            assert set(v["claimed"]) == {cause, consumer} and not v["symptoms"] and not p["interventions"]
+            continue
+        assert v["claimed"] == [cause]
+        symptom, = v["symptoms"]
+        link, = p["interventions"]
+        assert symptom["evidence"] == link and symptom["component"] == consumer
+        assert symptom["cause_component"] == cause
+        assert link["method"] == "sequence-order" and link["replays"] == 2
+        assert p["ballot"][link["cause"]][0] == cause and p["ballot"][link["symptom"]][0] == consumer
+        for component, before, after in [(cause, "observed", "substitute"), (consumer, "caller_before", "caller_after")]:
+            defect, = [d for d in p["defects"] if d["component"] == component]
+            assert f"expected {link[after]!r} | observed {link[before]!r}" in defect["behavior"]
+
+
+def test_sequence_order_keeps_independent_edits_and_ambiguous_orders_visible():
+    votes = rows("votes", COMPOSITION)
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[k] == b[k] for k in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"]) and not b["false_merges"]
+        assert set(b["claimed"]) - set(b["confirmed"]) <= set(a["claimed"]) - set(a["confirmed"])
+        if b["mode"] != "fault":
+            assert not a["claimed"] and not b["claimed"]
+        elif b["name"] == "dualstamps":
+            assert set(b["confirmed"]) == {"strips.py::count", "strips.py::roll"}
+        elif b["name"] == "repeatrack":
+            assert b["confirmed"] == ["wires.py::weave"]
+            assert b["claimed"] == a["claimed"] == ["wires.py::render", "wires.py::weave"]
+        elif b["name"] in {"rom", "python-base45"}:
+            assert a["hits"] == b["hits"] == 0 and a["missed"] == b["missed"]
+    causes = json.loads((COMPOSITION / "causes.json").read_bytes())
+    supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
+    assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
+
+
+ROOTUNIT = DATA.parent / "r1_rootunit_20261231"
+ROOTUNIT_TARGET = "word2number/w2n.py::word_to_num"
+
+
+def test_rootunit_panel_and_registration():
+    plan = _paired_replay_panel(
+        ROOTUNIT, ORDERTRACE, "w2n", ROOTUNIT_TARGET, filename="bench/r1-rootunit.json",
+        registration="2d2931e0c5b2fd52098f4a685dce76666e29566218df72c01c448cebc8b30a96",
+        baseline="8341f59c91e370b66af5a90a48b0d90c14fb019c",
+        candidate="155f4d12bd9b87cceb9d1c48f0373cec45746e4f",
+        published="2026-12-31T09:54:10+05:00", start=1120000, edits_count=6,
+    )
+    assert digest((COMPOSITION / "plan.json").read_bytes()) == plan["prior_composition"]
+    prior = [(v["slot"], v["missed"]) for v in rows("votes", ORDERTRACE)
+             if v["arm"] == "after" and v["name"] == "w2n" and v["missed"]]
+    assert prior == [(24, [ROOTUNIT_TARGET]), (52, [ROOTUNIT_TARGET])]
+
+
+def test_rootunit_direct_assertion_only_fails_on_edit():
+    for p in rows("packets", ROOTUNIT):
+        if p["name"] != "w2n":
+            continue
+        if p["arm"] == "history_before":
+            assert not p["selected"] and not p["ballot"]
+            continue
+        assert p["selected"] == ["word2number/w2n.py"]
+        if p["mode"] != "fault":
+            assert not p["defects"] and len(p["ballot"]) == 26
+            continue
+        failure, = p["defects"]
+        assert failure["component"] == ROOTUNIT_TARGET and failure["line"] == 132
+        assert failure["test"] == "unit_testing.py::TestW2N::test_positives" and failure["test_line"] == 7
+        assert "2003984" in failure["comparison"] and "2003985" in failure["comparison"]
+    for v in rows("votes", ROOTUNIT):
+        if v["name"] == "w2n":
+            expected = [ROOTUNIT_TARGET] if v["mode"] == "fault" and v["arm"] == "history_after" else []
+            assert v["claimed"] == v["confirmed"] == expected
+
+
+def test_rootunit_transfer_keeps_conventional_hits_and_excludes_skips():
+    votes = rows("votes", ROOTUNIT)
+    gains = Counter()
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[k] == b[k] for k in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert b["claimed"] == b["confirmed"] and not b["false_merges"]
+        if b["arm"] == "after" and b["hits"] > a["hits"]:
+            gains[b["name"]] += 1
+    assert gains == {"SSW-567": 2, "wordmeter": 2, "braceprice": 2}
+    for p in rows("packets", ROOTUNIT):
+        if p["name"] == "stillbill" and p["arm"] == "after":
+            assert p["diagnostics"]["paired_owner_unverified"] == 1
+            assert all(r[0] != "fare.py::duration" for r in p["ballot"].values())
+        if p["name"] == "SimpleTitleCap":
+            assert not p["selected"] and not p["defects"]
+    causes = json.loads((ROOTUNIT / "causes.json").read_bytes())
+    supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
+    assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
+
+
+ENTRY_SCRIPT = DATA.parent / "r1_entryscript_20261231"
+SCRIPT_OWNERS = ["casefy/casefy.py::constcase", "casefy/casefy.py::sentencecase"]
+
+
+def test_entryscript_panel_and_registration():
+    plan = _paired_replay_panel(
+        ENTRY_SCRIPT, PROPAGATION, "python-casefy", SCRIPT_OWNERS, filename="bench/r1-entryscript.json",
+        registration="6428fc3f5b68be78aced0b9a988122fbdf49d81183723f02501af0fd6d74a156",
+        baseline="ff0b803ac43fd414a7a298b10742d9783a6b3737",
+        candidate="330177f8ff888f9d797371eac9dddf8aa22753e5",
+        published="2026-12-31T11:09:05+05:00", start=1130000, edits_count=6,
+    )
+    assert digest((ROOTUNIT / "plan.json").read_bytes()) == plan["prior_rootunit"]
+    prior = [(v["slot"], v["missed"]) for v in rows("votes", PROPAGATION)
+             if v["arm"] == "after" and v["name"] == "python-casefy" and v["missed"]]
+    assert prior == [(21, SCRIPT_OWNERS), (70, SCRIPT_OWNERS)]
+
+
+def _entryscript_supported():
+    causes = (ENTRY_SCRIPT / "causes.json").read_bytes()
+    audit = json.loads((ENTRY_SCRIPT / "endorsements.json").read_bytes())
+    assert audit["causes_sha256"] == digest(causes)
+    votes = rows("votes", ENTRY_SCRIPT)
+    for cause, item in zip(json.loads(causes), audit["rows"], strict=True):
+        assert item["witness_sha256"] == cause["witness_sha256"]
+        assert item["original"] == cause["endorsed"] is False
+        assert item["component"] == cause["component"]
+        target = cause["ballot"]
+        slots = [
+            v["slot"] for v in votes
+            if v["arm"].endswith("after") and v["name"] == cause["name"] and v["mode"] == "fault"
+            and any(r["provenance"] == "replayed" and all(r[k] == target[k] for k in ("component", "line", "status"))
+                    for r in v["expanded"])
+        ]
+        assert slots == item["slots"] and slots
+        assert cause["confirmed"]
+        yield cause
+
+
+def test_entryscript_replays_two_independent_examples_without_claiming_script_execution():
+    for p in rows("packets", ENTRY_SCRIPT):
+        if p["name"] != "python-casefy":
+            continue
+        assert p["selected"] == ["casefy/casefy.py"]
+        if p["arm"] == "history_before":
+            assert not p["defects"]
+            continue
+        assert p["diagnostics"]["script_examples_omitted"] == 1
+        assert len(p["ballot"]) == 12
+        if p["mode"] != "fault":
+            assert not p["defects"]
+            continue
+        assert {o["component"]: o["test_line"] for o in p["defects"]} == dict(zip(SCRIPT_OWNERS, (81, 156), strict=True))
+        assert all("in isolation" in o["comparison"] and "script itself was not run" in o["comparison"]
+                   for o in p["defects"])
+    for v in rows("votes", ENTRY_SCRIPT):
+        if v["name"] == "python-casefy":
+            expected = SCRIPT_OWNERS if v["arm"] == "history_after" and v["mode"] == "fault" else []
+            assert v["confirmed"] == v["claimed"] == expected
+    actual = {c["component"]: c["results"] for c in _entryscript_supported() if c["name"] == "python-casefy"}
+    assert actual == {SCRIPT_OWNERS[0]: [False, True, False, True], SCRIPT_OWNERS[1]: [False, False, True, True]}
+
+
+def test_entryscript_paired_transfer_and_counterexamples():
+    votes = rows("votes", ENTRY_SCRIPT)
+    gains = Counter()
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[k] == b[k] for k in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert set(b["claimed"]) - set(b["confirmed"]) <= set(a["claimed"]) - set(a["confirmed"])
+        if b["arm"] == "after" and b["hits"] > a["hits"]:
+            gains[b["name"]] += 1
+    assert gains == {"labelwidth": 2, "parcelfees": 2}
+    for p in rows("packets", ENTRY_SCRIPT):
+        if p["name"] == "stopcounts":
+            assert all(b[0] != "stops.py::route" for b in p["ballot"].values())
+        if p["name"] == "toml":
+            assert p["diagnostics"]["probe_error"] and not p["defects"]
+        if p["name"] == "mccabe" and p["mode"] != "fault":
+            assert {o["component"] for o in p["defects"]} == {"mccabe.py::get_module_complexity"}
+    supported = {c["component"] for c in _entryscript_supported()}
+    assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
+
+
+SAVED_EXPECTED = DATA.parent / "r1_savedexpected_20261231"
+SAVED_EXPECTED_TARGET = "simpcap.py::convert_to_title_case"
+
+
+def test_savedexpected_panel_and_registration():
+    plan = _paired_replay_panel(
+        SAVED_EXPECTED, ROOTUNIT, "SimpleTitleCap", SAVED_EXPECTED_TARGET, filename="bench/r1-savedexpected.json",
+        registration="d50e2aae767508ab84b71096e982971a6e76f10785dc01fddcc6ed4a9ac0f9fa",
+        baseline="129b5a57286ad79d196309ea9e57a2c4c4d4faef",
+        candidate="4396014737c2bb80e0ddc99f72e1850d546aba51",
+        published="2026-12-31T13:09:56+05:00", start=1140000, edits_count=6,
+    )
+    assert digest((ENTRY_SCRIPT / "plan.json").read_bytes()) == plan["prior_entryscript"]
+    prior = [(v["slot"], v["missed"]) for v in rows("votes", ROOTUNIT)
+             if v["arm"] == "after" and v["name"] == "SimpleTitleCap" and v["missed"]]
+    assert prior == [(31, [SAVED_EXPECTED_TARGET]), (72, [SAVED_EXPECTED_TARGET])]
+
+
+def test_savedexpected_direct_assertion_only_fails_on_edit():
+    for p in rows("packets", SAVED_EXPECTED):
+        if p["name"] != "SimpleTitleCap":
+            continue
+        if p["arm"] == "history_before":
+            assert not p["selected"] and not p["ballot"]
+            continue
+        assert p["selected"] == ["simpcap.py"] and len(p["ballot"]) == 4
+        if p["mode"] != "fault":
+            assert not p["defects"]
+            continue
+        assert {r["test_line"] for r in p["defects"]} == {14, 19, 24, 29}
+        for failure in p["defects"]:
+            assert failure["component"] == SAVED_EXPECTED_TARGET and failure["line"] == 33
+            assert "expected_output" in failure["comparison"]
+            assert failure["test"].startswith("unitTests.py::TestTitleCaseConversion::")
+    for v in rows("votes", SAVED_EXPECTED):
+        if v["name"] == "SimpleTitleCap":
+            expected = [SAVED_EXPECTED_TARGET] if v["mode"] == "fault" and v["arm"] == "history_after" else []
+            assert v["claimed"] == v["confirmed"] == expected
+
+
+def test_savedexpected_transfer_keeps_conventional_hits_and_excludes_skips():
+    votes = rows("votes", SAVED_EXPECTED)
+    gains = Counter()
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[k] == b[k] for k in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert not b["false_merges"]
+        extra = set(b["claimed"]) - set(b["confirmed"])
+        assert extra <= set(a["claimed"]) - set(a["confirmed"])
+        if b["name"] == "python-string-utils" and b["mode"] == "fault":
+            assert extra == {"string_utils/manipulation.py::roman_decode"}
+            assert b["missed"] == ["string_utils/manipulation.py::reverse"]
+        else:
+            assert not extra
+        if b["arm"] == "after" and b["hits"] > a["hits"]:
+            gains[b["name"]] += 1
+    assert gains == {"faretiers": 2, "pinlabels": 2, "simple-invoice-time-tracker": 2}
+    for p in rows("packets", SAVED_EXPECTED):
+        if p["name"] == "unitbox":
+            assert all(r[0] != "weights.py::fee" for r in p["ballot"].values())
+    causes = json.loads((SAVED_EXPECTED / "causes.json").read_bytes())
+    supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
+    assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
+
+
+DICT_LOOP = DATA.parent / "r1_dictloop_20261231"
+DICT_LOOP_TARGET = "camelcase.py::first_word"
+
+
+def test_dictloop_panel_and_registration():
+    plan = _paired_replay_panel(
+        DICT_LOOP, PROPAGATION, "CamelCaseWithTests", DICT_LOOP_TARGET, filename="bench/r1-dictloop.json",
+        registration="f231cc4ba0ca9357478e44af9a97d7c1d0cabf136097c6f604450989480a7432",
+        baseline="29a05b2a5b3b344e69ceb657aa368680d7471b7d",
+        candidate="6e97096b6afad322c92ae2ba879c08296c85f71a",
+        published="2026-12-31T15:26:07+05:00", start=1150000, edits_count=6,
+    )
+    assert digest((SAVED_EXPECTED / "plan.json").read_bytes()) == plan["prior_savedexpected"]
+    prior = [(v["slot"], v["missed"]) for v in rows("votes", PROPAGATION)
+             if v["arm"] == "after" and v["name"] == "CamelCaseWithTests" and v["missed"]]
+    assert prior == [(23, [DICT_LOOP_TARGET]), (64, [DICT_LOOP_TARGET])]
+
+
+def test_dictloop_direct_assertion_only_fails_on_edit():
+    for p in rows("packets", DICT_LOOP):
+        if p["name"] != "CamelCaseWithTests":
+            continue
+        if p["arm"] == "history_before":
+            assert not p["selected"] and not p["ballot"]
+            continue
+        assert p["selected"] == ["camelcase.py"] and len(p["ballot"]) == 2
+        assert {v[0] for v in p["ballot"].values()} == {DICT_LOOP_TARGET, "camelcase.py::camelcase_word"}
+        if p["mode"] != "fault":
+            assert not p["defects"]
+            continue
+        failure, = p["defects"]
+        assert failure["component"] == DICT_LOOP_TARGET and failure["line"] == 50
+        assert failure["test_line"] == 44 and "first_word('ZEBRA')" in failure["behavior"]
+        assert "Required 'zebra', returned 'ZEBRA'" in failure["comparison"]
+        assert failure["test"].endswith("::TestCamelCase::test_first_word")
+    for v in rows("votes", DICT_LOOP):
+        if v["name"] == "CamelCaseWithTests":
+            expected = [DICT_LOOP_TARGET] if v["mode"] == "fault" and v["arm"] == "history_after" else []
+            assert v["claimed"] == v["confirmed"] == expected
+
+
+def test_dictloop_transfer_keeps_conventional_hits_and_excludes_skips():
+    votes = rows("votes", DICT_LOOP)
+    gains = Counter()
+    for a, b in zip(votes[::2], votes[1::2], strict=True):
+        if a["arm"].endswith("after"):
+            a, b = b, a
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[k] == b[k] for k in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert b["claimed"] == b["confirmed"] and not b["false_merges"]
+        if b["arm"] == "after" and b["hits"] > a["hits"]:
+            gains[b["name"]] += 1
+    assert gains == {"lanecode": 2, "streamprefix": 2}
+    for p in rows("packets", DICT_LOOP):
+        if p["name"] == "foilmarks":
+            assert all(r[0] != "seals.py::tag" for r in p["ballot"].values())
+    causes = json.loads((DICT_LOOP / "causes.json").read_bytes())
+    supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
+    assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
+
+
+IF_RAISE = DATA.parent / "r1_ifraise_20261231"
+SUBTRACT_TARGET = "src/mathpack/maths.py::subtract"
+
+
+def test_ifraise_paired_panel_and_original_misses():
+    plan = _paired_replay_panel(
+        IF_RAISE, COVERAGE, "ci-tests", SUBTRACT_TARGET, filename="bench/r1-ifraise.json",
+        registration="a2d08b8446c820486a1f6b53170f75184e65c4be3ac7f0fb57dce85037556504",
+        baseline="b67dfef22698e2775b741c1f040d0838ade9c442",
+        candidate="2e5cf82d573ea751bad01fe0105d82a150f8ca50",
+        published="2026-12-31T17:02:35+05:00", start=1160000, edits_count=6,
+    )
+    assert digest((DICT_LOOP / "plan.json").read_bytes()) == plan["prior_dictloop"]
+    misses = [(v["slot"], v["missed"]) for v in rows("votes", COVERAGE)
+              if v["arm"] == "after" and v["name"] == "ci-tests" and v["missed"]]
+    assert misses == [(24, [SUBTRACT_TARGET]), (61, [SUBTRACT_TARGET])]
+
+
+def test_ifraise_only_raised_branch_earns_defect_credit():
+    for p in rows("packets", IF_RAISE):
+        if p["name"] != "ci-tests":
+            continue
+        if p["arm"] == "history_before":
+            assert not p["selected"] and not p["ballot"]
+            continue
+        assert p["selected"] == ["src/mathpack/maths.py"]
+        assert {v[0] for v in p["ballot"].values()} == {
+            "src/mathpack/maths.py::" + name for name in ("addition", "divide", "multiply", "subtract")
+        }
+        if p["mode"] != "fault":
+            assert not p["defects"]
+            continue
+        failure, = p["defects"]
+        assert failure["component"] == SUBTRACT_TARGET and failure["line"] == 6
+        assert failure["test"] == "tests/test_subtract.py::test_subtract_integers" and failure["test_line"] == 9
+        assert failure["comparison"] == "subtract(15, 7) -> 22 (expected 8)"
+    for v in rows("votes", IF_RAISE):
+        if v["name"] == "ci-tests":
+            expected = [SUBTRACT_TARGET] if v["mode"] == "fault" and v["arm"] == "history_after" else []
+            assert v["claimed"] == v["confirmed"] == expected
+
+
+def test_ifraise_transfer_preserves_existing_hits_and_ignores_inert_checks():
+    votes = rows("votes", IF_RAISE)
+    gains = Counter()
+    for x, y in zip(votes[::2], votes[1::2], strict=True):
+        a, b = (x, y) if x["arm"].endswith("before") else (y, x)
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[k] == b[k] for k in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert b["claimed"] == b["confirmed"] and not b["false_merges"]
+        if b["arm"] == "after" and b["hits"] > a["hits"]:
+            gains[b["name"]] += 1
+    assert gains == {"milecode": 2, "riverfees": 2}
+    assert all(v[0] != "prints.py::spare" for p in rows("packets", IF_RAISE) for v in p["ballot"].values())
+    causes = json.loads((IF_RAISE / "causes.json").read_bytes())
+    supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
+    assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} <= supported
+
+
+ITEM_OWNER = DATA.parent / "r1_itemowner_20261231"
+ITEM_TARGETS = {"haversine": ["haversine/haversine.py::haversine"], "python-semver": ["semver.py::compare"]}
+
+
+def test_itemowner_panel_and_original_misses():
+    raw = (ITEM_OWNER / "registration.json").read_bytes()
+    assert digest(raw) == "40624ca4235627b407429e1a277ea3a12d55ee4a0a74f8c043f3e02b6a15e562"
+    reg = json.loads(raw)
+    data = (ITEM_OWNER / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(ITEM_OWNER, plan, reg, "bench/r1-itemowner.json")
+    assert plan["engines"]["before"] == plan["engines"]["history_before"] == "3eb59636363ce031b044f9a4d42b623612b56c9e"
+    assert plan["engines"]["after"] == plan["engines"]["history_after"] == "7f6715c467035c609b5c2cffc0d8db919bba8fc3"
+    prior = (IF_RAISE / "plan.json").read_bytes()
+    assert digest(prior) == plan["prior_plan"]
+    earlier = json.loads(prior)
+    assert plan["targets"] == ITEM_TARGETS
+    assert plan["history"] == {n: earlier["corpus"][n] for n in ITEM_TARGETS}
+    assert len(plan["corpus"]) == 6 and set(plan["new"]) == set(plan["corpus"])
+    assert set(plan["new"]).isdisjoint(earlier["corpus"] | earlier["history"])
+    misses = [(v["slot"], v["missed"]) for v in rows("votes", IF_RAISE) if v["arm"] == "after" and v["missed"]]
+    assert misses == [(slot, ITEM_TARGETS[name]) for slot, name in (
+        (16, "python-semver"), (26, "haversine"), (44, "python-semver"), (64, "haversine")
+    )]
+    assert {v["response_id"] for v in rows("votes", IF_RAISE)}.isdisjoint(v["response_id"] for v in rows("votes", ITEM_OWNER))
+    subjects = plan["corpus"] | plan["history"]
+    assert not plan["cached_packets"] and len({t["tree"] for c in subjects.values() for t in c["snapshots"].values()}) == 24
+    for c in subjects.values():
+        edit, = c["functions"]
+        clean = [edit["expected"], edit["control"]]
+        changed = [edit["observed"], edit["control"]]
+        assert changed != clean and c["oracle"] == [clean, changed, changed, clean]
+    modes, seeds = ("clean", "fault", "control"), (1170023, 1170029)
+    order = list(product(("before", "after"), plan["corpus"], modes, seeds))
+    order.extend(product(("history_before", "history_after"), ITEM_TARGETS, modes, seeds))
+    assert Counter(map(tuple, plan["order"])) == Counter(order)
+    _panel_accounting(ITEM_OWNER, "2026-12-31T18:32:34+05:00", 96, 12, packets_expected=48, history_total=4)
+
+
+def test_itemowner_original_tests_and_controls():
+    for p in rows("packets", ITEM_OWNER):
+        assert all(row[0] != "stamp.py::sum_plus_one" for row in p["ballot"].values())
+        name = p["name"]
+        if name not in ITEM_TARGETS:
+            continue
+        target, = ITEM_TARGETS[name]
+        assert p["selected"] == [target.split("::")[0]]
+        assert (target in {v[0] for v in p["ballot"].values()}) == (p["arm"] == "history_after")
+        if p["mode"] != "fault" or p["arm"] == "history_before":
+            assert not p["defects"]
+            continue
+        assert {d["component"] for d in p["defects"]} == {target}
+        for defect in p["defects"]:
+            if name == "haversine":
+                assert defect["test_line"] == 17 and defect["test"].startswith("tests/test_haversine.py::test_")
+                assert "::test_haversine_" not in defect["test"]
+            else:
+                assert defect["test_line"] in (186, 203, 302, 309, 322)
+                assert defect["test"].startswith("test_semver.py::test_should_")
+    for v in rows("votes", ITEM_OWNER):
+        if v["name"] in ITEM_TARGETS:
+            expected = ITEM_TARGETS[v["name"]] if v["mode"] == "fault" and v["arm"] == "history_after" else []
+            assert v["claimed"] == v["confirmed"] == expected
+
+
+def test_itemowner_transfer_and_limits():
+    votes = rows("votes", ITEM_OWNER)
+    gains = Counter()
+    for x, y in zip(votes[::2], votes[1::2], strict=True):
+        a, b = (x, y) if x["arm"].endswith("before") else (y, x)
+        assert a["arm"].endswith("before") and b["arm"].endswith("after")
+        assert all(a[k] == b[k] for k in ("name", "mode", "seed"))
+        assert set(a["confirmed"]) <= set(b["confirmed"])
+        assert a["claimed"] == a["confirmed"] and b["claimed"] == b["confirmed"]
+        if b["arm"] == "after" and b["hits"] > a["hits"]:
+            gains[b["name"]] += 1
+    assert gains == {"itemprices": 2, "stepscale": 2}
+    public = [v for v in votes if v["name"] in ("validators", "isodate", "html2text") and v["mode"] == "fault"]
+    assert len(public) == 12 and all(v["missed"] and not v["hits"] for v in public)
+    causes = json.loads((ITEM_OWNER / "causes.json").read_bytes())
+    assert all(c["confirmed"] and c["results"] == [False, True, True] for c in causes if c["endorsed"])
+    supported = {c["component"] for c in causes if c["endorsed"] and c["confirmed"]}
+    assert {t for v in votes if v["arm"].endswith("after") for t in v["confirmed"]} == supported
+
+
+SRC_ROOT = DATA.parent / "r1_srcroot_20261231"
+
+
+def test_srcroot_paired_panel_keeps_both_arms_blind():
+    raw = (SRC_ROOT / "registration.json").read_bytes()
+    assert digest(raw) == "836f1dbd58988b09db9ac40a280227173c91620384105c1ba9023dedc4172e44"
+    reg = json.loads(raw)
+    data = (SRC_ROOT / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(SRC_ROOT, plan, reg, "bench/r1-srcroot.json")
+    assert digest((ITEM_OWNER / "plan.json").read_bytes()) == plan["prior_plan"]
+    assert len(plan["corpus"]) == 3 and all(c["kind"] == "constructed" for c in plan["corpus"].values())
+    assert len({s["tree"] for c in plan["corpus"].values() for s in c["snapshots"].values()}) == 9
+    expected = product(("before", "after"), plan["corpus"], ("clean", "control", "fault"), (803227, 803231))
+    assert Counter(map(tuple, plan["order"])) == Counter(expected)
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[0] != b[0] and a[1:] == b[1:]
+    assert len({v["request_sha256"] for v in rows("votes", SRC_ROOT)}) == 36
+    _panel_accounting(SRC_ROOT, "2026-12-31T17:16:36+00:00", 36, 6)
+
+
+def test_srcroot_only_credits_reproduced_edits():
+    causes = json.loads((SRC_ROOT / "causes.json").read_bytes())
+    confirmed = {r["component"] for r in causes if r["confirmed"] and r["endorsed"]}
+    assert len(confirmed) == 3
+    assert all(r["results"] == [False, True, True] for r in causes if r["endorsed"])
+    for seed in (803227, 803231):
+        seen = set()
+        for v in rows("votes", SRC_ROOT):
+            if v["seed"] != seed:
+                continue
+            if v["arm"] == "after" and v["mode"] == "fault":
+                assert v["claimed"] == v["confirmed"] and len(v["confirmed"]) == 1
+                seen.update(v["confirmed"])
+            else:
+                assert not v["claimed"]
+        assert seen == confirmed
+
+
+PREDICATE = DATA.parent / "r1_predicate_20261231"
+
+
+def test_predicate_registration_and_stable_file_selection():
+    raw = (PREDICATE / "registration.json").read_bytes()
+    assert digest(raw) == "2e75659ff0d443d233818a3910199b165e8719be32da8b72ea9f404b6ef79da2"
+    reg = json.loads(raw)
+    data = (PREDICATE / "plan.json").read_bytes()
+    assert digest(data) == reg["plan_sha256"]
+    plan = json.loads(data)
+    check_bindings(PREDICATE, plan, reg, "bench/r1-predicate.json")
+    assert plan["prior_plan"] == digest((SRC_ROOT / "plan.json").read_bytes())
+    assert len(plan["corpus"]) == 3 and {c["kind"] for c in plan["corpus"].values()} == {"constructed"}
+    expected = product(("before", "after"), plan["corpus"], ("clean", "control", "fault"), (916879, 916887))
+    assert Counter(map(tuple, plan["order"])) == Counter(expected)
+    packets = {(p["arm"], p["name"], p["mode"]): p for p in rows("packets", PREDICATE)}
+    for a, b in zip(plan["order"][::2], plan["order"][1::2], strict=True):
+        assert a[0] != b[0] and a[1:] == b[1:]
+        left, right = (packets[tuple(x[:3])] for x in (a, b))
+        assert left["selected"] == right["selected"] and left["sha"] == right["sha"]
+    assert len({v["request_sha256"] for v in rows("votes", PREDICATE)}) == 36
+    _panel_accounting(PREDICATE, "2026-12-31T18:33:41+00:00", 36, 6)
+
+
+def test_predicate_credited_items_agree_with_replayed_witnesses():
+    causes = json.loads((PREDICATE / "causes.json").read_bytes())
+    supported = {c["component"]: c["ballot"] for c in causes if c["endorsed"] and c["confirmed"]}
+    assert len(supported) == len(causes) == 3
+    assert all(c["results"] == [False, True, True] for c in causes)
+    for p in rows("packets", PREDICATE):
+        if p["arm"] == "after" and p["mode"] == "fault":
+            defect, = p["defects"]
+            assert defect["test"] in defect["behavior"] and "predicate was False" in defect["behavior"]
+            assert supported[defect["component"]]["behavior"] == defect["behavior"]
+        else:
+            assert not p["defects"]
+    for seed in (916879, 916887):
+        votes = [v for v in rows("votes", PREDICATE) if v["seed"] == seed]
+        assert Counter(c for v in votes for c in v["claimed"]) == Counter(supported.keys())
+        assert all(not v["claimed"] for v in votes if v["arm"] == "before" or v["mode"] != "fault")
+        assert sum(v["hits"] for v in votes) == 3

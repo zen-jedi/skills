@@ -308,6 +308,33 @@ def _string_example(test, example, got, returned):
     return True
 
 
+def _plain_text_display(test, example, got, returned):
+    """Unquoted prose may document the text rather than its interactive display."""
+    if not returned or max(len(example.source), len(example.want), len(got)) > 180:
+        return False
+    code, value = returned
+    if (type(value) is not str or not value or not value.isprintable() or example.want != value + "\n"
+            or got != repr(value) + "\n" or code.co_filename != test.filename or code.co_qualname != code.co_name):
+        return False
+    try:
+        call = ast.parse(example.source, mode="eval").body
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != code.co_name:
+            return False
+        owner = test.globs.get(call.func.id)
+        if type(owner) is not FunctionType or owner.__code__ is not code or test.name != f"{owner.__module__}.{owner.__name__}":
+            return False
+        for arg in [*call.args, *(k.value for k in call.keywords)]:
+            ast.literal_eval(arg)
+    except (SyntaxError, ValueError, TypeError, RecursionError):
+        return False
+    try:
+        # Valid Python output could specify a different type (e.g. 42 versus '42').
+        ast.parse(value.strip(), mode="eval")
+    except SyntaxError:
+        return True
+    return False
+
+
 def _ambiguous_print(test, example, got, returned):
     """Keep a display-only discrepancy out of the defect ballot, never mark it as passing."""
     if not returned or "print" in test.globs or max(len(example.source), len(example.want), len(got)) > 240:
@@ -749,6 +776,9 @@ class Observer(doctest.DocTestRunner):
     def report_failure(self, out, test, example, got):
         sys.setprofile(None)
         if self.local and self.witness and self._called_owner(test):
+            if _plain_text_display(test, example, got, self.direct_return):
+                self.record(test, example, "representation_only", got)
+                return
             ambiguity = _ambiguous_print(test, example, got, self.direct_return)
             if ambiguity:
                 self.record(test, example, ambiguity, got)
@@ -860,6 +890,26 @@ def collect_stream(argv, request, deadline, timeout_reason):
     return rows, gaps
 
 
+def _script_observations(request, deadline):
+    # A fresh process per owner prevents earlier examples from supplying
+    # state. Keep the paired observer's single deadline and literal call cap.
+    examples, gaps = [], []
+    names = request["script_names"]
+    if len(names) > 32:
+        gaps.append({"reason": "literal_assertion_budget"})
+    for name in names[:32]:
+        if time.monotonic() >= deadline:
+            gaps.append({"reason": "script_incomplete"})
+            break
+        rows, issues = collect_stream(
+            [sys.executable, "-s", "-P", "-B", __file__, "--table"],
+            dict(request, script_owner=name), deadline, "script_incomplete",
+        )
+        examples.extend(rows)
+        gaps.extend(issues)
+    return examples, gaps
+
+
 def paired_observations(request):
     # Both observers share the same wall clock and namespace. The parent can
     # return a finished public assertion when the doctest stream times out.
@@ -869,6 +919,7 @@ def paired_observations(request):
         "test": request["test"],
         "boundary": request.get("boundary", False),
         "witness": request.get("witness", False),
+        "saved_lines": request.get("saved_lines", ()),
     }
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         docs = pool.submit(
@@ -878,13 +929,16 @@ def paired_observations(request):
             deadline,
             "doctest_incomplete",
         )
-        tests = pool.submit(
-            collect_stream,
-            [sys.executable, "-s", "-P", "-B", "/probe_helper.py"],
-            test,
-            deadline,
-            "paired_tests_unavailable",
-        )
+        if request.get("witness") and request.get("script_names"):
+            tests = pool.submit(_script_observations, request, deadline)
+        else:
+            tests = pool.submit(
+                collect_stream,
+                [sys.executable, "-s", "-P", "-B", "/probe_helper.py"],
+                test,
+                deadline,
+                "paired_tests_unavailable",
+            )
         # Each observer publishes its finished records as it completes, whichever
         # finishes first: an outer wall-clock cutoff can then never discard the
         # records a second time. The final summary carries no rows, so a stream
@@ -904,6 +958,40 @@ def paired_observations(request):
     return {"examples": [], "gaps": []}
 
 
+def _declared_src_package(path):
+    """A pytest src root can have a documentation-only package marker."""
+    import importlib.util
+    import tomllib
+
+    src = ROOT / "src"
+    if src not in path.parents or path.parent == src:
+        return False
+    package = path.relative_to(src).parts[0]
+    if (not package.isidentifier() or package in sys.stdlib_module_names or package in sys.modules
+            or (ROOT / package).exists() or (ROOT / (package + ".py")).exists()
+            or not (src / package / "__init__.py").is_file() or importlib.util.find_spec(package) is not None):
+        return False
+    # Read only the exact declaration. Never run project configuration, evaluate
+    # paths supplied by it, or retry a failed import under another identity.
+    marker = src / "__init__.py"
+    settings = ROOT / "pyproject.toml"
+    try:
+        if (marker.is_symlink() or settings.is_symlink() or not settings.is_file()
+                or marker.stat().st_size > 4096 or settings.stat().st_size > 262144):
+            return False
+        tree = ast.parse(marker.read_bytes())
+        if tree.body and not (len(tree.body) == 1 and ast.get_docstring(tree) is not None):
+            return False
+        with settings.open("rb") as stream:
+            pytest = tomllib.load(stream)["tool"]["pytest"]
+        if not isinstance(pytest, dict) or ("ini_options" in pytest and "pythonpath" in pytest):
+            return False
+        options = pytest.get("ini_options", pytest)
+        return isinstance(options, dict) and options.get("pythonpath") == ["src"]
+    except (OSError, SyntaxError, LookupError, TypeError, ValueError, RecursionError):
+        return False
+
+
 def inspect(request, stream=None):
     path = ROOT / request["path"]
     parent = path.parent
@@ -915,13 +1003,20 @@ def inspect(request, stream=None):
         base = ROOT / "src" if ROOT / "src" in path.parents else ROOT
         if base in parent.parents and all(p.isidentifier() for p in parent.relative_to(base).parts):
             parent = base
+    declared_src = request.get("witness") and parent == ROOT and _declared_src_package(path)
+    if declared_src:
+        parent = ROOT / "src"
     parts = list(path.relative_to(parent).with_suffix("").parts)
     if parts[-1] == "__init__":
         parts.pop()
     if not parts or not all(p.isidentifier() for p in parts):
         return {"error": "unsupported_module_layout"}
     contracts = runpy.run_path(str(Path(__file__).with_name("contracts.py"))) if request.get("witness") else None
-    sys.path.insert(0, str(parent))
+    if declared_src:
+        # Keep the interpreter and previously installed packages ahead of src.
+        sys.path.append(str(parent))
+    else:
+        sys.path.insert(0, str(parent))
     module = importlib.import_module(".".join(parts))
     if request.get("witness") and not getattr(module, "__file__", None):
         return {"error": "module_origin_mismatch"}
@@ -929,7 +1024,7 @@ def inspect(request, stream=None):
         return {"error": "module_origin_mismatch"}
     examples, gaps = [], []
     if contracts and sys.argv[1:] == ["--table"]:
-        rows = contracts["probe"](module, path, ROOT, request["test"], gaps)
+        rows = contracts["probe"](module, path, ROOT, request["test"], gaps, script_owner=request.get("script_owner"))
         return {"examples": list(rows), "gaps": gaps}
     sampler = runpy.run_path("/boundaries.py")["Sampler"](path) if request.get("boundary") else None
     pending = {}

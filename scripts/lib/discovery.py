@@ -20,7 +20,8 @@ LIB = Path(__file__).parent
 PROBE = LIB / "example_probe.py"
 FIELDS = (
     "status", "reason", "evidence", "documented_examples", "example_leads", "_pytest_setup",
-    "public_functions", "example_owners", "assertion_lines", "direct_assertions", "contract_hints", "package_exports",
+    "public_functions", "example_owners", "assertion_lines", "direct_assertions", "runner_assertions",
+    "contract_hints", "package_exports", "callable_export", "script_lines", "saved_assertions", "item_assertions",
 )
 
 # Cache schema of the static inventory. Generation 2 adds the review ballot
@@ -89,7 +90,7 @@ class Inventory:
         return edges
 
 
-def _probe(source, path, timeout, local, test=None, boundary=False, witness=False):
+def _probe(source, path, timeout, local, test=None, boundary=False, witness=False, *, script_names=(), saved_lines=()):
     result = _isolated(
         source,
         ["/usr/bin/python3", "-s", "-P", "-B", "/reviewer.py"],
@@ -106,6 +107,8 @@ def _probe(source, path, timeout, local, test=None, boundary=False, witness=Fals
             # The extended (v6) review profile asks the paired-test observer for
             # verified concrete call witnesses; the released v5 default never does.
             "witness": witness,
+            "script_names": script_names,
+            "saved_lines": saved_lines,
             "timeout": timeout,
             "deadline": time.monotonic() + timeout,
         },
@@ -152,8 +155,11 @@ def _probe(source, path, timeout, local, test=None, boundary=False, witness=Fals
     return output
 
 
-def _observe(source, path, timeout, findings, gaps, local, test=None, boundary=False, witness=False):
-    first = _probe(source, path, timeout, local, test, boundary, witness)
+def _observe(source, path, timeout, findings, gaps, local, test=None, boundary=False, witness=False, *, script_names=(), saved_lines=()):
+    extra = {"script_names": script_names} if script_names else {}
+    if saved_lines:
+        extra["saved_lines"] = saved_lines
+    first = _probe(source, path, timeout, local, test, boundary, witness, **extra)
     if "error" in first:
         gaps.append({"path": path, "reason": first["error"], "detail": first.get("detail")})
         return
@@ -163,7 +169,7 @@ def _observe(source, path, timeout, findings, gaps, local, test=None, boundary=F
             {"path": path, "reason": "no_observed_public_oracle" if local else "no_observed_cross_package_oracle"}
         )
         return
-    second = _probe(source, path, timeout, local, test, boundary, witness)
+    second = _probe(source, path, timeout, local, test, boundary, witness, **extra)
     if "error" in second:
         gaps.append({"path": path, "reason": "replay_failed", "detail": second["error"]})
         return
@@ -216,24 +222,47 @@ def _review_input(rows, gaps, leads):
     }
 
 
-def _linked_tests(areas, edges):
+def _unittest_shadowed(areas):
+    return any(("/" + a["path"]).endswith(("/unittest.py", "/unittest/__init__.py")) for a in areas)
+
+
+def _saved_lines(areas):
+    return {a["path"]: [*a.get("saved_assertions", ()), *a.get("item_assertions", ())]
+            for a in areas if a.get("saved_assertions") or a.get("item_assertions")}
+
+
+def _linked_tests(areas, edges, *, with_owners=False, standalone=False):
     """Index prospective pytest owners once. Only replay can confirm an assertion."""
     assertions = {a["path"]: set(a["assertion_lines"]) for a in areas if a.get("assertion_lines")}
     direct = {a["path"]: set(a["direct_assertions"]) for a in areas if a.get("direct_assertions")}
+    scripts = {a["path"]: set(a["script_lines"]) for a in areas if standalone and a.get("script_lines")}
+    direct.update(scripts)
+    runners = {}
+    saved = {}
+    if standalone and not _unittest_shadowed(areas):
+        # Collected item hints may fill unused slots inside a pair, never select files.
+        saved = {a["path"]: set(a["saved_assertions"]) for a in areas if a.get("saved_assertions")}
+        runners = {a["path"]: set(a["runner_assertions"]) for a in areas if a.get("runner_assertions")}
+        direct.update(runners)
     public = {
         a["path"]: set(a["public_functions"])
         for a in areas if a.get("public_functions") and "test" not in a["roles"]
     }
     exports = {a["path"]: a["package_exports"] for a in areas if a.get("package_exports")}
+    callables = {a["path"]: a["callable_export"] for a in areas if a.get("callable_export")}
     linked = {}
+    additional = {}
     for edge in edges:
         test = edge["path"]
         if edge["kind"] != "calls":
             continue
-        literal = edge["line"] in direct.get(test, ())
+        local = edge["line"] in saved.get(test, ())
+        literal = local or edge["line"] in direct.get(test, ())
         if not literal and edge["line"] not in assertions.get(test, ()):
             continue
-        path, _, api = edge["target"].partition("::")
+        path, separator, api = edge["target"].partition("::")
+        if not separator and literal:
+            api = callables.get(path, "")
         # Keep the static graph intact. Follow only the package's explicit
         # imports for pairing. The isolated trace must still reach the owner.
         for _ in range(8):
@@ -245,16 +274,71 @@ def _linked_tests(areas, edges):
             continue
         owner = edge["source"].rsplit("::", 1)[-1]
         named = owner == f"test_{api}" or owner.startswith(f"test_{api}_")
-        if named or (literal and owner.startswith("test")):
-            linked.setdefault(path, {}).setdefault(test, set()).add(api)
+        if named or (literal and (owner.startswith("test") or test in scripts)):
+            pairs = additional if local else linked
+            pairs.setdefault(path, {}).setdefault(test, set()).add(api)
     # Prefer additional owners beyond those already exercised in documentation.
-    scores = {}
+    scores, fallback = {}, {}
     for area in areas:
         path = area["path"]
         if path in linked:
             docs = set(area.get("example_owners", ()))
-            scores[path] = {test: (len(names - docs), len(names)) for test, names in linked[path].items()}
-    return scores
+            for test, names in linked[path].items():
+                target = fallback if test in runners or test in scripts else scores
+                target.setdefault(path, {})[test] = (len(names - docs), len(names))
+        # New leads cannot buy a higher primary rank or a larger observation budget.
+        for test, names in additional.get(path, {}).items():
+            linked.setdefault(path, {}).setdefault(test, set()).update(names)
+            if test not in scores.get(path, {}):
+                fallback.setdefault(path, {}).setdefault(test, (0, 0))
+    return (scores, linked, fallback) if with_owners else scores
+
+
+
+def _extra_pairs(primary, owners, remaining, gaps, scripts=()):
+    """Spend spare slots on distinct public functions after every first choice."""
+    covered = {p: set(owners.get(p, {}).get(test, ())) for p, test in primary.items()}
+    choices = [(p, t, names) for p in primary for t, names in sorted(owners.get(p, {}).items())]
+    while choices:
+        offers = [(p, t, names - covered[p]) for p, t, names in choices if not names <= covered[p]]
+        if not offers:
+            return
+        if remaining <= 0:
+            for path, name in sorted({(p, n) for p, _, names in offers for n in names}):
+                gaps.append({"path": path, "name": name, "reason": "paired_test_budget_exhausted"})
+            return
+        # Equal gains retain the primary module order, then lexical test path.
+        path, test, fresh = max(offers, key=lambda offer: (offer[1] not in scripts, len(offer[2])))
+        remaining -= 1
+        covered[path].update(fresh)
+        yield path, test, fresh
+
+
+def _script_args(path, test, scripts, names, gaps):
+    if test not in scripts or not names:
+        return {}
+    omitted = scripts[test] - len(names)
+    if omitted > 0:
+        gaps.append({"path": path, "test": test, "reason": "script_examples_omitted", "count": omitted})
+    return {"script_names": sorted(names)}
+
+
+def _observe_extra(source, path, test, names, timeout, findings, gaps, *, scripts=(), saved_lines=()):
+    """Only new owners witnessed by this test can extend the primary evidence."""
+    rows = []
+    extra = _script_args(path, test, scripts, names, gaps)
+    if saved_lines:
+        extra["saved_lines"] = saved_lines
+    _observe(source, path, timeout, rows, gaps, True, test, boundary=True, witness=True, **extra)
+    confirmed = set()
+    for row in rows:
+        name = row["name"].rsplit(".", 1)[-1] if row.get("script_replay") else row["name"]
+        if ((row.get("source") == "test" or row.get("script_replay")) and name in names
+                and (row.get("test") or "").partition("::")[0] == test):
+            findings.append(row)
+            confirmed.add(name)
+    for name in sorted(names - confirmed):
+        gaps.append({"path": path, "name": name, "reason": "paired_owner_unverified"})
 
 
 def _paired_test(path, paths, linked=None):
@@ -350,6 +434,68 @@ def _case_gaps(source, findings, timeout, gaps):
         del findings[indices[i]]
 
 
+def _order_matches(child, parent, proof):
+    """Bind both the independent example and the corrected caller to replayed rows."""
+    if (type(proof["guard_input"]) is not int or proof["guard_input"].bit_length() > 64
+            or any(type(v) is not str or len(v) > 128 for k, v in proof.items() if k != "guard_input")
+            or not proof["inverse"].isidentifier() or parent.get("test") or not child.get("test")
+            or proof["control_call"] != parent.get("expression")
+            or repr(proof["control_before"]) != parent.get("observed")
+            or repr(proof["control_after"]) != parent.get("expected")):
+        return False
+    if "return_literal" in child or "witness" in child:
+        if (not child.get("witness") or child.get("return_literal") != repr(proof["caller_before"])
+                or child.get("expected_literal") != repr(proof["caller_after"])):
+            return False
+    elif child.get("observed") != f"returned {proof['caller_before']!r}":
+        return False
+    try:
+        statement, = ast.parse(child["expected"]).body
+        if not isinstance(statement, ast.Assert) or not isinstance(statement.test, ast.Compare):
+            return False
+        compare = statement.test
+        expected, = compare.comparators
+    except (ValueError, SyntaxError, KeyError, TypeError, RecursionError):
+        return False
+    actual, wanted = proof["observed"], proof["substitute"]
+    return (isinstance(compare.ops[0], ast.Eq) and isinstance(expected, ast.Constant)
+            and isinstance(compare.left, ast.Call) and isinstance(compare.left.func, ast.Name)
+            and compare.left.func.id == child["name"] and expected.value == proof["caller_after"]
+            and 2 <= len(actual) <= 4 and sorted(actual) == sorted(wanted)
+            and proof["caller_before"].count(actual) == 1
+            and proof["caller_before"].replace(actual, wanted) == proof["caller_after"])
+
+
+def _sequence_matches(child, parent, proof):
+    """Require the exact nested call and a permutation of distinct observed items."""
+    if (child.get("test") or parent.get("test")
+            or any(type(v) is not str or len(v) > 320 for v in proof.values())
+            or proof["observed"] != parent.get("observed") or proof["substitute"] != parent.get("expected")
+            or proof["caller_before"] != child.get("observed") or proof["caller_after"] != child.get("expected")):
+        return False
+    call = proof["call"]
+    name = child["name"].rsplit(".", 1)[-1]
+    if parent.get("expression") != f"list({call})" or child.get("expression") != f"{name}({call})":
+        return False
+
+    def parts(text):
+        values = ast.parse(text, mode="eval").body
+        if not isinstance(values, ast.List) or not 2 <= len(values.elts) <= 8:
+            raise ValueError
+        return [ast.get_source_segment(text, v) for v in values.elts]
+
+    try:
+        inner = ast.parse(call, mode="eval").body
+        if (not isinstance(inner, ast.Call) or not isinstance(inner.func, ast.Name) or inner.keywords
+                or len(inner.args) != 1 or inner.func.id != parent["name"].rsplit(".", 1)[-1]
+                or type(ast.literal_eval(inner.args[0])) not in (bool, int, str, float, type(None))):
+            return False
+        actual, wanted = parts(proof["observed"]), parts(proof["substitute"])
+        return len(set(actual)) == len(actual) and actual != wanted and sorted(actual) == sorted(wanted)
+    except (ValueError, SyntaxError, RecursionError, TypeError):
+        return False
+
+
 def _interventions(source, findings, timeout, gaps):
     """Check a bounded batch twice, sharing a single additional time allowance."""
     cases = [
@@ -387,6 +533,15 @@ def _interventions(source, findings, timeout, gaps):
         if not isinstance(proof, dict):
             continue
         fields = {"call", "observed", "substitute", "caller_before", "caller_after"}
+        if proof.get("method") == "sequence-order":
+            fields.add("method")
+            if set(proof) != fields or not _sequence_matches(rows[child], rows[parent], proof):
+                continue
+        if proof.get("method") == "inverse-order":
+            fields.update(("method", "inverse", "guard_input", "guard_output", "control_call",
+                           "control_before", "control_after"))
+            if set(proof) != fields or not _order_matches(rows[child], rows[parent], proof):
+                continue
         if proof.get("method") == "text-subclass":
             fields.update(("method", "control_call", "control_before", "control_after"))
             if (not all(type(v) is str for v in proof.values())
@@ -437,10 +592,22 @@ def discover(args):
     sha = mapped["sha"]
     planned, findings, gaps = [], [], []
     areas = mapped["areas"]
-    linked = _linked_tests(areas, mapped["edges"]) if extended_pairing else {}
+    reference = getattr(args, "preserve_behavior_from", None) if extended_pairing else None
+    partial = extended_pairing and not reference and any(a.get("reason") == "submodule" for a in areas)
+    linked, owners_by_test, fallback = (
+        _linked_tests(areas, mapped["edges"], with_owners=True, standalone=not reference and not partial)
+        if extended_pairing else ({}, {}, {})
+    )
+
+    scripts = {}
+    saved = {}
+    if extended_pairing and not (partial or reference):
+        if not _unittest_shadowed(areas):
+            saved = _saved_lines(areas)
+        scripts = {a["path"]: len(a["assertion_lines"]) for a in areas if a.get("script_lines")}
 
     def breadth(area):
-        # One paired test per module. Repeated calls to one API buy no extra priority.
+        # Only primary pairs determine module priority. Repeated calls to one API buy no extra priority.
         owners = set(area.get("example_owners", ()))
         tests = linked.get(area["path"], {})
         return len(owners) + max((extra for extra, _ in tests.values()), default=0)
@@ -496,6 +663,18 @@ def discover(args):
         # A resolved call can identify a package initializer. A basename cannot.
         return path in linked or boundary(area) or (Path(path).stem != "__init__" and bool(candidates(path)))
 
+    if fallback:
+        # A nonstandard suite can fill a free slot, never evict an existing module.
+        def fallback_priority(area):
+            path = area["path"]
+            if path not in fallback or eligible(area):
+                return 0
+            if all(score == (0, 0) for score in fallback[path].values()):
+                return 3
+            return 2 if all(test in scripts for test in fallback[path]) else 1
+
+        areas.sort(key=fallback_priority)
+
     for area in areas:
         path = area["path"]
         for signal in area["evidence"]:
@@ -503,7 +682,7 @@ def discover(args):
                 gaps.append(
                     {"path": path, "line": signal["line"], "reason": signal["kind"], "detail": signal["detail"]}
                 )
-        if eligible(area):
+        if eligible(area) or (path in fallback and not area["reason"]):
             if len(planned) < args.budget:
                 planned.append(path)
                 continue
@@ -514,7 +693,6 @@ def discover(args):
 
     # An explicit preservation request can use spare slots for changed modules
     # without a local test. Never displace a normal blind selection.
-    reference = getattr(args, "preserve_behavior_from", None) if extended_pairing else None
     if reference and len(planned) < args.budget:
         for area in areas:
             path = area["path"]
@@ -540,7 +718,6 @@ def discover(args):
     if planned:
         with tempfile.TemporaryDirectory(prefix="lcb-discover-") as tmp:
             source = Path(tmp)
-            partial = extended_pairing and not reference and any(a.get("reason") == "submodule" for a in areas)
             if partial:
                 problem = _copy_snapshot(root, sha, source, omit_test_gitlinks=True)
             else:
@@ -548,15 +725,24 @@ def discover(args):
             if not problem and not _namespace_works(source, args.timeout):
                 problem = "isolation_unavailable"
             all_paths = [a["path"] for a in areas]
+            primary = {}
             for path in planned:
                 if problem:
                     gaps.append({"path": path, "reason": problem})
                 else:
-                    if test_names and not partial:
+                    # A resolved v6 assertion can be the only test in the snapshot.
+                    if not partial and (test_names or path in linked or path in fallback):
                         paths = candidates(path) if extended_pairing else all_paths
                         test = _paired_test(path, paths, linked.get(path))
+                        if test is None and path in fallback:
+                            runners = {t: score for t, score in fallback[path].items() if t not in scripts and score[1]}
+                            test = _paired_test(path, (), runners or fallback[path])
                     else:
                         test = None
+                    primary[path] = test
+                    extra = _script_args(path, test, scripts, owners_by_test.get(path, {}).get(test), gaps)
+                    if test in saved:
+                        extra["saved_lines"] = saved[test]
                     # The released default passes the paired-tests flag as the
                     # boundary flag, exactly as before; the extended profile
                     # additionally requests verified concrete call witnesses.
@@ -570,7 +756,12 @@ def discover(args):
                         test,
                         boundary=getattr(args, "paired_tests", False) and not partial,
                         witness=extended_pairing,
+                        **extra,
                     )
+            if extended_pairing and not reference and not partial and not problem:
+                for path, test, names in _extra_pairs(primary, owners_by_test, args.budget - len(planned), gaps, scripts):
+                    _observe_extra(source, path, test, names, args.timeout, findings, gaps, scripts=scripts,
+                                   saved_lines=saved.get(test, ()))
             if partial and not problem:
                 # A missing test tree is never a passing suite. In particular
                 # do not infer a defect from an opaque repr or exception.

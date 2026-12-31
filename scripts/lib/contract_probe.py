@@ -6,13 +6,32 @@ import datetime
 import inspect
 import io
 import itertools
+import math
 import re
 import sys
 import tempfile
 import tokenize
 from collections import Counter
 from pathlib import Path
-from types import FunctionType, GeneratorType
+from types import FunctionType, GeneratorType, ModuleType
+from typing import NamedTuple
+
+
+def callable_export(tree, stem):
+    """Recognize a single public function replacing its own module at import."""
+    if stem.startswith("_") or stem == "sys":
+        return
+    body = tree.body[1:] if ast.get_docstring(tree, clean=False) is not None else tree.body
+    # No rebinding, competing writes, conditional exports or decorated factories.
+    match body:
+        case [
+            ast.Import(names=[ast.alias(name="sys", asname=None)]),
+            ast.FunctionDef(name=name, decorator_list=[]),
+            ast.Assign(targets=[ast.Subscript(
+                value=ast.Attribute(value=ast.Name(id="sys"), attr="modules"), slice=ast.Name(id="__name__"),
+            )], value=ast.Name(id=value)),
+        ] if name == value == stem:
+            return name
 
 
 def _parameters(node):
@@ -607,7 +626,21 @@ def _measure(fn, args, kind):
     return actual == expected, expected, actual
 
 
-def _table(test, bindings):
+def _numeric_literal(node):
+    """Return a bounded builtin number, excluding booleans and computed cells."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        atom = node.operand
+    else:
+        atom = node
+    if not isinstance(atom, ast.Constant):
+        return None
+    value = atom.value
+    if type(value) is int and value.bit_length() <= 400 or type(value) is float and math.isfinite(value):
+        return ast.literal_eval(node)
+    return None
+
+
+def _table(test, bindings, *, numerical=False):
     """Recognize a literal two-column table and an exact, side-effect-free assertion body."""
     params = _parameters(test)
     if len(params) != 2 or test.args.defaults or len(test.decorator_list) != 1 or not test.name.startswith("test_"):
@@ -662,17 +695,28 @@ def _table(test, bindings):
     if not isinstance(call, ast.Call) or ast.unparse(call) != f"{ast.unparse(call.func)}({x})":
         return
     name = bindings.get(ast.unparse(call.func))
-    if name and all(
-        isinstance(row, (ast.List, ast.Tuple))
-        and len(row.elts) == 2
-        and all(isinstance(e, ast.Constant) and type(e.value) is str and len(e.value) <= 100 for e in row.elts)
-        for row in rows.elts
-    ):
-        for row in rows.elts:
-            yield name, unpack, row.lineno, row.elts[0].value, row.elts[1].value
+    if not name or (numerical and unpack):
+        return
+    cases = []
+    for row in rows.elts:
+        if not isinstance(row, (ast.List, ast.Tuple)) or len(row.elts) != 2:
+            return
+        raw, expected = row.elts
+        if not isinstance(raw, ast.Constant) or type(raw.value) is not str or len(raw.value) > 100:
+            return
+        if numerical:
+            value = _numeric_literal(expected)
+            if value is None:
+                return
+        elif isinstance(expected, ast.Constant) and type(expected.value) is str and len(expected.value) <= 100:
+            value = expected.value
+        else:
+            return
+        cases.append((name, unpack, row.lineno, raw.value, value))
+    yield from cases
 
 
-def direct_tables(tree):
+def direct_tables(tree, *, with_rows=False):
     """Locate exact single-call assertions backed by bounded literal pytest rows."""
     for test in tree.body:
         if not isinstance(test, ast.FunctionDef) or not test.decorator_list or len(test.body) != 1:
@@ -687,8 +731,16 @@ def direct_tables(tree):
                 isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)):
             continue
         symbol = ast.unparse(call.func)
-        if next(_table(test, {symbol: symbol}), None):
-            yield call, _parameters(test)
+        bindings = {symbol: symbol}
+        numeric = None
+        if not next(_table(test, bindings), None):
+            # Numeric expectations require real pytest execution. The offline
+            # string-table fallback never infers a finding from these rows.
+            numeric = frozenset((x, repr(y)) for *_, x, y in _table(test, bindings, numerical=True))
+            if not numeric or len({raw for raw, _ in numeric}) != len(numeric):
+                continue
+        params = _parameters(test)
+        yield (call, params, numeric) if with_rows else (call, params)
 
 
 def _calendar_argument(node, constructors, values):
@@ -898,6 +950,102 @@ def _assertion_inputs(test, pytest_import):
         yield check.lineno, ast.unparse(call.func), arg, want
 
 
+def script_checks(tree, path):
+    """Extract independent literal inputs from a straight-line test entry point.
+
+    The guard is an intent signal only. Never evaluate the header or run the
+    entry point. Reject the entire script on control flow or dynamic setup.
+    """
+    if len(tree.body) < 3:
+        return
+    *header, entry, guard = tree.body
+    if (not isinstance(entry, ast.FunctionDef) or entry.name.startswith(("test", "__"))
+            or entry.decorator_list or entry.returns or ast.unparse(entry.args)
+            or getattr(entry, "type_params", None)
+            or not isinstance(guard, ast.If) or guard.orelse or len(guard.body) != 1
+            or ast.unparse(guard.test) != "__name__ == '__main__'"
+            or ast.unparse(guard.body[0]) != f"{entry.name}()"):
+        return
+    imports = []
+    bound = {entry.name, "__name__", "__file__", "__test__", "pytestmark", "str", "print"}
+    plain = set()
+    # Only a literal project-root bootstrap can be ignored. Imports are
+    # independently resolved against the exact module already in the sandbox.
+    parents = ".parent" * len(Path(path).parts)
+    bootstrap = f"sys.path.insert(0, str(pathlib.Path(__file__){parents}.resolve()))"
+    for i, node in enumerate(header):
+        if i == 0 and ast.get_docstring(tree, clean=False) is not None:
+            continue
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and not getattr(node, "level", 0):
+            for alias in node.names:
+                key = alias.asname or alias.name.partition(".")[0]
+                if key in bound or key == "*" or key.startswith("test") and isinstance(node, ast.ImportFrom):
+                    return
+                bound.add(key)
+                if isinstance(node, ast.Import) and not alias.asname:
+                    plain.add(alias.name)
+            imports.append(node)
+        elif (isinstance(node, ast.Assign) and len(node.targets) == 1
+              and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "__version__"
+              and isinstance(node.value, ast.Constant) and "__version__" not in bound):
+            bound.add("__version__")
+        elif bootstrap and {"sys", "pathlib"} <= plain and ast.unparse(node) == bootstrap:
+            bootstrap = None
+        else:
+            return
+
+    checks = []
+    for i, stmt in enumerate(entry.body):
+        if i == 0 and ast.get_docstring(entry, clean=False) is not None:
+            continue
+        if isinstance(stmt, ast.Expr) and stmt is entry.body[-1]:
+            call = stmt.value
+            if (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "print"
+                    and not call.keywords and all(isinstance(a, ast.Constant) for a in call.args)):
+                continue
+        if (not isinstance(stmt, ast.Assert) or stmt.msg or not isinstance(stmt.test, ast.Compare)
+                or len(stmt.test.ops) != 1 or not isinstance(stmt.test.ops[0], ast.Eq)):
+            return
+        call, expected = stmt.test.left, stmt.test.comparators[0]
+        if isinstance(call, ast.Constant):
+            call, expected = expected, call
+        if (not isinstance(expected, ast.Constant) or not isinstance(call, ast.Call)
+                or not isinstance(call.func, (ast.Name, ast.Attribute))
+                or isinstance(call.func, ast.Attribute) and not isinstance(call.func.value, ast.Name)
+                or len(call.args) != 1 or not isinstance(call.args[0], ast.Constant)
+                or any(not kw.arg or not isinstance(kw.value, (ast.Constant, ast.List))
+                       or isinstance(kw.value, ast.List) and not all(isinstance(v, ast.Constant) for v in kw.value.elts)
+                       for kw in call.keywords)):
+            return
+        if (not call.keywords and type(expected.value) in (str, bool, int)
+                and len(repr(expected.value)) <= 128 and len(ast.unparse(call)) <= 160):
+            checks.append((stmt.lineno, call, expected.value))
+    if checks:
+        return ast.Module(body=imports, type_ignores=[]), checks
+
+
+def _script_example(path, test, module, functions, name):
+    """Replay at most the first literal example of one exact exported owner."""
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 256_000:
+        return
+    parsed = script_checks(ast.parse(path.read_bytes()), test)
+    if not parsed:
+        return
+    header, checks = parsed
+    bindings = _literal_bindings(header, module, functions)
+    for line, call, expected in checks:
+        binding = bindings.get(ast.unparse(call.func))
+        if not binding or binding[1] != name:
+            continue
+        owner, _, fn = binding
+        if vars(owner).get(name) is not fn or vars(module).get(name) is not fn:
+            return
+        value = fn(call.args[0].value)
+        if type(value) is type(expected) and len(repr(value)) <= 128:
+            return line, ast.unparse(call), expected, value
+        return
+
+
 def _literal_assertions(path, module, functions, gaps):
     """Recover small independent equality tests without executing the uncollected file."""
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 256_000:
@@ -1043,6 +1191,717 @@ def _table_loop(loop, values):
     yield call, result, assertion.lineno, check.args[0].id == expected, values
 
 
+def testcase_methods(module):
+    """Undecorated test methods with an explicitly imported unittest base."""
+    bases = set()
+    for stmt in module.body:
+        if isinstance(stmt, ast.Import):
+            bases.update(f"{n.asname or n.name}.TestCase" for n in stmt.names if n.name == "unittest")
+        elif isinstance(stmt, ast.ImportFrom) and not stmt.level and stmt.module == "unittest":
+            bases.update(n.asname or n.name for n in stmt.names if n.name == "TestCase")
+    if not bases:
+        return
+    for cls in module.body:
+        if not isinstance(cls, ast.ClassDef) or cls.decorator_list:
+            continue
+        if not any(ast.unparse(base) in bases for base in cls.bases):
+            continue
+        for method in cls.body:
+            if isinstance(method, ast.FunctionDef) and method.name.startswith("test") and not method.decorator_list:
+                yield method
+
+
+class RaisedCheck(NamedTuple):
+    method: int
+    name: str
+    module: str | None
+    arguments: tuple
+    value: object
+    raise_line: int
+
+
+def _branch_literal(value):
+    return _saved_scalar(value) or type(value) is float and math.isfinite(value)
+
+
+def _raised_checks(module, lines):
+    """A lone comparison may lead to a paired replay. Never infer a failure here."""
+    for test in module.body:
+        if (not isinstance(test, ast.FunctionDef) or not test.name.startswith("test_") or test.decorator_list
+                or test.args.args or test.args.posonlyargs or test.args.kwonlyargs
+                or test.args.vararg or test.args.kwarg):
+            continue
+        body = test.body[1:] if ast.get_docstring(test, clean=False) is not None else test.body
+        match body:
+            case [ast.If(
+                test=ast.Compare(left=ast.Call(args=args, keywords=[]) as call, ops=[ast.NotEq()],
+                                 comparators=[ast.Constant(value=value)]),
+                body=[ast.Raise(exc=ast.Call(func=ast.Name(id="AssertionError"), args=[], keywords=[]),
+                                cause=None) as failure], orelse=[],
+            ) as branch]:
+                pass
+            case _:
+                continue
+        if (branch.lineno != call.lineno or branch.test.end_lineno != branch.lineno
+                or failure.lineno <= branch.lineno or failure.lineno != failure.end_lineno
+                or len(lines[branch.lineno - 1]) >= 200 or not _branch_literal(value)
+                or not 1 <= len(args) <= 4
+                or not all(isinstance(a, ast.Constant) and _branch_literal(a.value) for a in args)):
+            continue
+        match call.func:
+            case ast.Name(id=name):
+                alias = None
+            case ast.Attribute(value=ast.Name(id=alias), attr=name):
+                pass
+            case _:
+                continue
+        yield branch.lineno, RaisedCheck(test.lineno, name, alias, tuple(a.value for a in args), value, failure.lineno)
+
+
+def _bound_function(scope, name, frame):
+    binding = scope.get(name)
+    return (type(binding) is FunctionType and binding.__code__ is frame.f_code
+            and binding.__globals__ is frame.f_globals and frame.f_globals.get(name) is binding)
+
+
+class ItemCheck(NamedTuple):
+    method: int
+    name: str
+    args: tuple[str, ...]
+    keywords: tuple[tuple[str, str], ...]
+    local: str | None
+    value: object
+    predicate: bool = False
+
+
+def _item_bodies(module):
+    for fn in module.body:
+        if not isinstance(fn, ast.FunctionDef):
+            continue
+        body = fn.body
+        if (len(body) == 2 and ast.get_docstring(fn) is not None and isinstance(body[1], ast.Assert)
+                and isinstance(body[1].test, ast.Call)):
+            body = body[1:]
+        if fn.name.startswith("test_") and len(fn.decorator_list) == len(body) == 1:
+            mark = fn.decorator_list[0]
+            if (isinstance(mark, ast.Call) and isinstance(mark.func, ast.Attribute)
+                    and mark.func.attr == "parametrize" and isinstance(mark.func.value, ast.Attribute)
+                    and mark.func.value.attr == "mark" and isinstance(mark.func.value.value, ast.Name)
+                    and mark.func.value.value.id == "pytest" and _parameters(fn) and not fn.args.defaults):
+                yield mark.lineno, body[0], _parameters(fn), None
+        elif not fn.decorator_list and len(fn.body) == 2:
+            inner, end = fn.body
+            if (not isinstance(inner, ast.FunctionDef) or inner.decorator_list or inner.args.args
+                    or inner.args.posonlyargs or inner.args.kwonlyargs or inner.args.vararg or inner.args.kwarg
+                    or not isinstance(end, ast.Return) or not isinstance(end.value, ast.Name)
+                    or end.value.id != inner.name or len(inner.body) < 2):
+                continue
+            init = inner.body[0]
+            if (isinstance(init, ast.Assign) and len(init.targets) == 1 and isinstance(init.targets[0], ast.Name)
+                    and isinstance(init.value, ast.Subscript) and isinstance(init.value.value, ast.Name)
+                    and isinstance(init.value.slice, ast.Name) and init.value.slice.id in _parameters(fn)):
+                yield inner.lineno, inner.body[1], (), init.targets[0].id
+
+
+def item_checks(module, lines):
+    """Leads inside already paired files. Neither test names nor collection prove ownership."""
+    for first, stmt, params, local in _item_bodies(module):
+        if (not isinstance(stmt, ast.Assert) or stmt.msg or stmt.lineno != stmt.end_lineno
+                or len(lines[stmt.lineno - 1]) > 200 or ";" in lines[stmt.lineno - 1]):
+            continue
+        expr = stmt.test
+        predicate = not local and isinstance(expr, ast.Call)
+        if predicate:
+            call, other = expr, None
+        elif isinstance(expr, ast.Compare) and len(expr.ops) == 1 and isinstance(expr.ops[0], ast.Eq):
+            call, other = expr.left, expr.comparators[0]
+        else:
+            continue
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+            continue
+        operands = [*call.args, *(kw.value for kw in call.keywords)]
+        if (call.func.id.startswith("_") or not 1 <= len(operands) <= 6 or any(not kw.arg for kw in call.keywords)
+                or not all(isinstance(v, ast.Name) and v.id != local for v in operands)):
+            continue
+        value = None
+        if local:
+            if not isinstance(other, ast.Name) or other.id != local:
+                continue
+        else:
+            value = True if predicate else _numeric_literal(other)
+            if not _branch_literal(value) or {v.id for v in operands} != set(params):
+                continue
+        yield stmt.lineno, ItemCheck(first, call.func.id, tuple(v.id for v in call.args),
+                                     tuple((k.arg, k.value.id) for k in call.keywords), local, value, predicate)
+
+
+class ItemComparison:
+    """Follow one direct API call, allowing one transparent same-module decorator."""
+
+    def __init__(self, check, line, item, path, definition):
+        self.check, self.line = check, line
+        self.code, self.scope = item.obj.__code__, item.obj.__globals__
+        self.caller = self.wrapper = self.frame = self.result = self.value = None
+        self.path, self.definition = str(path), definition
+        self.returned = False
+        self.params = getattr(getattr(item, "callspec", None), "params", {})
+        self.valid = (self.scope.get(getattr(item, "originalname", None) or item.name) is item.obj
+                      and bool(self.params) == (check.local is None)
+                      and item.get_closest_marker("xfail") is None)
+
+    def _enter(self, caller, frame):
+        spec, node = self.check, self.definition
+        binding = self.scope.get(spec.name)
+        if (self.caller is not None or caller.f_globals is not self.scope or caller.f_lineno != self.line
+                or not _bound_function(self.scope, spec.name, frame) or frame.f_code.co_filename != self.path):
+            return False
+        self.caller = caller
+        local = caller.f_locals
+        self.value = local.get(spec.local) if spec.local else spec.value
+        if (spec.name in local or not _branch_literal(self.value)
+                or any(local.get(k) is not v for k, v in self.params.items())):
+            return False
+        self.args = [local.get(k, self.scope.get(k)) for k in spec.args]
+        self.kwargs = {k: local.get(v, self.scope.get(v)) for k, v in spec.keywords}
+        if node.decorator_list:
+            self.original = vars(binding).get("__wrapped__")
+            self.wrapper = frame
+            return (len(node.decorator_list) == 1 and type(self.original) is FunctionType
+                    and self.original.__globals__ is frame.f_globals)
+        self.original = binding
+        return self._bind(frame)
+
+    def _bind(self, frame):
+        node, code = self.definition, frame.f_code
+        first = node.decorator_list[0].lineno if node.decorator_list else node.lineno
+        names = _parameters(node)
+        if self.check.predicate:
+            args = node.args
+            if args.vararg or args.kwarg or not len(args.posonlyargs) <= len(self.args) <= code.co_argcount:
+                return False
+            names = [a.arg for a in args.posonlyargs + args.args + args.kwonlyargs]
+        if (self.frame is not None or code is not self.original.__code__ or code.co_filename != self.path
+                or frame.f_globals is not self.original.__globals__ or code.co_firstlineno != first
+                or code.co_qualname != node.name or len(names) != len(self.args) + len(self.kwargs)
+                or set(names[len(self.args):]) != self.kwargs.keys()):
+            return False
+        self.frame = frame
+        local = frame.f_locals
+        return (all(local[k] is v for k, v in zip(names, self.args, strict=False))
+                and all(local[k] is v for k, v in self.kwargs.items()))
+
+    def capture(self, frame, event, arg):
+        if not self.valid:
+            return
+        if event == "call":
+            caller = frame.f_back
+            if (caller and caller.f_code is self.code and caller.f_lineno == self.line
+                    and frame.f_code.co_filename == self.path):
+                self.valid = self._enter(caller, frame)
+            elif self.wrapper and caller is self.wrapper and frame.f_code is self.original.__code__:
+                self.valid = self._bind(frame)
+        elif event == "return":
+            if frame is self.frame:
+                self.result = arg if _branch_literal(arg) else None
+                self.returned = self.wrapper is None
+            elif frame is self.wrapper:
+                self.returned = self.result is not None and arg is self.result
+
+    def confirmed(self, report, error, line):
+        if not self.valid or not self.returned or self.result is None or hasattr(report, "wasxfail"):
+            return False
+        if report.passed:
+            return self.result == self.value
+        if report.failed and self.result != self.value and error and error.type is AssertionError and error.traceback:
+            last = error.traceback[-1]
+            return last.frame.raw is self.caller and last.lineno + 1 == line
+        return False
+
+
+def _predicate_return(wrapper, original):
+    """Require the actual forwarded call to determine the returned truth value."""
+    path = Path(wrapper.f_code.co_filename)
+    try:
+        if (not path.resolve().is_relative_to("/snapshot") or not path.is_file()
+                or path.stat().st_size > 256_000):
+            return
+        tree = ast.parse(path.read_bytes())
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Return):
+            continue
+        value = node.value
+        conditional = isinstance(value, ast.IfExp)
+        if conditional:
+            if not isinstance(value.body, ast.Constant) or value.body.value is not True:
+                continue
+            value = value.test
+        if (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
+                and value.lineno == wrapper.f_lineno == value.end_lineno
+                and wrapper.f_locals.get(value.func.id) is original):
+            return "conditional" if conditional else "direct"
+
+
+class PredicateComparison(ItemComparison):
+    """Observe the test's own truth check. Never call bool or repr on a returned object."""
+
+    truth_frame = proxy = forwarding = None
+
+    def _enter(self, caller, frame):
+        spec = self.check
+        binding = self.scope.get(spec.name)
+        if (self.caller is not None or caller.f_globals is not self.scope
+                or type(binding) is not FunctionType or binding.__code__ is not frame.f_code
+                or binding.__globals__ is not frame.f_globals or spec.name in caller.f_locals
+                or self.params.keys() != (set(spec.args) | {v for _, v in spec.keywords})
+                or any(caller.f_locals.get(k) is not v for k, v in self.params.items())):
+            return False
+        self.caller, self.value = caller, True
+        self.args = [self.params[k] for k in spec.args]
+        self.kwargs = {k: self.params[v] for k, v in spec.keywords}
+        if self.definition.decorator_list:
+            if len(self.definition.decorator_list) != 1:
+                return False
+            self.wrapper = frame
+            self.original = vars(binding).get("__wrapped__")
+        else:
+            self.original = binding
+        if type(self.original) is not FunctionType or self.original.__globals__.get(spec.name) is not binding:
+            return False
+        return self.wrapper is not None or self._bind(frame)
+
+    def capture(self, frame, event, arg):
+        if not self.valid:
+            return
+        if event == "call":
+            caller = frame.f_back
+            if caller and caller.f_code is self.code and caller.f_lineno == self.line:
+                if self.proxy is not None:
+                    self.valid = self._truth_call(caller, frame)
+                elif self.caller is None:
+                    self.valid = self._enter(caller, frame)
+            elif self.caller is not None and frame.f_code is self.original.__code__:
+                self.valid = self.wrapper is caller and self._bind(frame)
+                if self.valid:
+                    self.forwarding = _predicate_return(caller, self.original)
+                    self.valid = self.forwarding is not None
+        elif event == "return":
+            if frame is self.frame:
+                self.valid = type(arg) is bool
+                self.result = arg if self.valid else None
+                self.returned = self.wrapper is None
+            elif frame is self.wrapper:
+                self.returned = self.result is not None and arg is self.result
+                if not self.returned and self.forwarding == "conditional" and self.result is False:
+                    self.proxy = arg
+            elif frame is self.truth_frame:
+                self.returned = arg is False
+                self.proxy = None
+
+    def _truth_call(self, caller, frame):
+        cls = type(self.proxy)
+        method = vars(cls).get("__bool__") if type(cls) is type else None
+        if (caller is not self.caller or type(method) is not FunctionType or method.__code__ is not frame.f_code
+                or frame.f_code.co_argcount != 1 or frame.f_locals.get(frame.f_code.co_varnames[0]) is not self.proxy):
+            return False
+        self.truth_frame = frame
+        return True
+
+
+class RaisedComparison:
+    """Bind a single return to the branch and the actual pytest outcome in that frame."""
+
+    error = AssertionError  # Save the built-in before importing the test module.
+
+    def __init__(self, check, code):
+        self.check = check
+        self.code = code
+        self.value = check.value
+        self.frame = self.caller = self.result = None
+        self.valid = True
+
+    def _binding(self, caller, frame):
+        scope = caller.f_globals
+        if not _bound_function(scope, self.code.co_name, caller):
+            return False
+        if self.check.module:
+            module = scope.get(self.check.module)
+            if type(module) is not ModuleType:
+                return False
+            scope = vars(module)
+        code = frame.f_code
+        args = self.check.arguments
+        if (not _bound_function(scope, self.check.name, frame)
+                or code.co_argcount != len(args) or code.co_kwonlyargcount or code.co_flags & 0x0C):
+            return False
+        local = frame.f_locals
+        return all(type(local.get(k)) is type(v) and local[k] == v
+                   for k, v in zip(code.co_varnames[:len(args)], args, strict=True))
+
+    def capture(self, frame, event, arg):
+        if not self.valid:
+            return
+        if frame is self.frame and event == "return":
+            self.result = arg if _branch_literal(arg) else None
+        if event == "call" and frame.f_back and frame.f_back.f_code is self.code:
+            if self.frame is not None or not self._binding(frame.f_back, frame):
+                self.valid = False
+                return
+            self.caller, self.frame = frame.f_back, frame
+
+    def confirmed(self, report, error, line):
+        if (not self.valid or self.result is None or hasattr(report, "wasxfail")
+                or self.caller.f_globals.get("AssertionError", self.caller.f_builtins.get("AssertionError")) is not self.error):
+            return False
+        if report.passed:
+            return self.result == self.value
+        if (report.failed and self.result != self.value and error and error.type is self.error and error.traceback):
+            last = error.traceback[-1]
+            return last.frame.raw is self.caller and last.lineno + 1 == self.check.raise_line
+        return False
+
+
+class DictionaryLoop(NamedTuple):
+    key: str
+    module: str | None
+    rows: tuple[tuple[str, str], ...]
+
+
+def _dictionary_loop(prefix, loop):
+    """Only a fresh literal and a direct iteration, without other executable statements."""
+    if (len(prefix) != 1 or not isinstance(prefix[0], ast.Assign) or len(prefix[0].targets) != 1
+            or not isinstance(prefix[0].targets[0], ast.Name) or not isinstance(prefix[0].value, ast.Dict)
+            or not isinstance(loop.target, ast.Name) or not isinstance(loop.iter, ast.Name)
+            or loop.iter.id != prefix[0].targets[0].id or loop.orelse or len(loop.body) != 1):
+        return
+    data = prefix[0].value
+    if not 1 <= len(data.keys) <= 32:
+        return
+    rows = {}
+    for k, v in zip(data.keys, data.values, strict=True):
+        if (not all(isinstance(item, ast.Constant) and type(item.value) is str and _saved_scalar(item.value)
+                    for item in (k, v)) or k.value in rows):
+            return
+        rows[k.value] = v.value
+    return tuple(rows.items())
+
+
+def _dictionary_check(method, loop, rows, call, local, reverse):
+    table, key = loop.iter.id, loop.target.id
+    if (not isinstance(local, ast.Subscript) or not isinstance(local.value, ast.Name) or local.value.id != table
+            or not isinstance(local.slice, ast.Name) or local.slice.id != key
+            or not isinstance(call, ast.Call) or call.keywords or len(call.args) != 1
+            or not isinstance(call.args[0], ast.Name) or call.args[0].id != key):
+        return
+    if isinstance(call.func, ast.Name):
+        module, name = None, call.func.id
+    elif isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+        module, name = call.func.value.id, call.func.attr
+    else:
+        return
+    if name.startswith("_") or len({table, key, "self", module or name}) != 4:
+        return
+    return SavedExpected(method.lineno, name, table, None, reverse, DictionaryLoop(key, module, rows))
+
+
+
+class SavedExpected(NamedTuple):
+    method: int
+    name: str
+    local: str
+    value: object
+    reverse: bool
+    loop: DictionaryLoop | None = None
+
+
+def saved_expected_checks(module, lines):
+    """Fallback comparisons for an isolated replay, including explicit assertion raises."""
+    yield from _raised_checks(module, lines)
+    for method in testcase_methods(module):
+        args = method.args
+        if (not 2 <= len(method.body) <= 9 or args.posonlyargs or args.kwonlyargs or args.defaults
+                or args.vararg or args.kwarg or len(args.args) != 1 or args.args[0].arg != "self"):
+            continue
+        *prefix, end = method.body
+        loop = end if isinstance(end, ast.For) else None
+        if loop:
+            rows = _dictionary_loop(prefix, loop)
+            if not rows:
+                continue
+            end = loop.body[0]
+        if (not isinstance(end, ast.Expr) or not isinstance(end.value, ast.Call)
+                or end.lineno != end.end_lineno or end.value.keywords or len(end.value.args) != 2):
+            continue
+        text = lines[end.lineno - 1].strip()
+        if (len(text) >= 200 or not text.startswith("self.assertEqual(")
+                or ast.unparse(end.value.func) != "self.assertEqual"):
+            continue
+        first, second = end.value.args
+        reverse = isinstance(second, ast.Call)
+        call, local = (second, first) if reverse else (first, second)
+        if loop:
+            check = _dictionary_check(method, loop, rows, call, local, reverse)
+            if check:
+                yield end.lineno, check
+            continue
+        values = {}
+        for stmt in prefix:
+            if (not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1
+                    or not isinstance(stmt.targets[0], ast.Name) or stmt.lineno != stmt.end_lineno
+                    or stmt.targets[0].id in values or stmt.targets[0].id == "self"
+                    or not isinstance(stmt.value, ast.Constant)
+                    or not _saved_scalar(stmt.value.value)):
+                break
+            values[stmt.targets[0].id] = stmt.value.value
+        else:
+            if (not isinstance(local, ast.Name) or local.id not in values
+                    or not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name)
+                    or call.func.id in values or call.func.id.startswith("_") or call.keywords
+                    or not all(isinstance(a, ast.Name) and a.id in values and a.id != local.id
+                               or isinstance(a, ast.Constant) and _saved_scalar(a.value) for a in call.args)):
+                continue
+            yield end.lineno, SavedExpected(method.lineno, call.func.id, local.id, values[local.id], reverse)
+
+
+def _saved_scalar(value):
+    return (type(value) is str and len(value) <= 96 and len(repr(value)) <= 128
+            or type(value) is int and value.bit_length() <= 64 or type(value) is bool)
+
+
+class SavedComparison:
+    """Bind the returned object to the real TestCase call in the same test frame."""
+
+    def __init__(self, check, code, base, equal):
+        self.check = check
+        self.code = code
+        self.base = base
+        self.equal = equal
+        self.caller = self.frame = self.comparison = None
+        self.result = None
+        self.valid = True
+        self.value = check.value
+        self.table = self.argument = None
+        self.position = 0
+
+    def _iteration(self, caller):
+        """Advance only after an observed match. Verify the live table on both calls."""
+        spec = self.check.loop
+        local = caller.f_locals
+        data = local.get(self.check.local)
+        key = local.get(spec.key)
+        if (type(data) is not dict or len(data) != len(spec.rows) or type(key) is not str
+                or not all(type(k) is str and type(v) is str for k, v in data.items())
+                or tuple(data.items()) != spec.rows):
+            return False
+        if self.table is None:
+            self.table = data
+        if data is not self.table or (self.caller is not None and self.caller is not caller):
+            return False
+        if self.comparison is not None:
+            if self.result != self.value:
+                return False
+            self.position += 1
+            self.comparison = self.result = self.frame = None
+        if self.position >= len(spec.rows) or key != spec.rows[self.position][0]:
+            return False
+        self.argument = key
+        self.value = data[key]
+        return True
+
+    def _binding(self, caller, frame):
+        check, code = self.check, frame.f_code
+        scope = caller.f_globals
+        if check.loop:
+            if (code.co_argcount != 1 or code.co_kwonlyargcount or code.co_flags & 0x0C
+                    or frame.f_locals.get(code.co_varnames[0]) is not self.argument):
+                return False
+            if check.loop.module:
+                module = scope.get(check.loop.module)
+                if type(module) is not ModuleType:
+                    return False
+                scope = vars(module)
+        return _bound_function(scope, check.name, frame)
+
+
+    def capture(self, frame, event, arg):
+        if not self.valid:
+            return
+        if frame is self.frame and event == "return":
+            self.result = arg if _saved_scalar(arg) else None
+        if event != "call" or not frame.f_back or frame.f_back.f_code is not self.code:
+            return
+        caller = frame.f_back
+        check = self.check
+        if check.loop and not self._iteration(caller):
+            self.valid = False
+            return
+        local = self.value if check.loop else caller.f_locals.get(check.local)
+        obj = caller.f_locals.get("self")
+        if (type(local) is not type(self.value) or local != self.value
+                or type(type(obj)) is not type or not any(b is self.base for b in type(obj).__bases__)):
+            self.valid = False
+        elif self.frame is None:
+            if not self._binding(caller, frame):
+                self.valid = False
+            self.caller, self.frame = caller, frame
+        elif frame.f_code is self.equal and caller is self.caller and self.comparison is None:
+            left, right = ("second", "first") if check.reverse else ("first", "second")
+            if (frame.f_locals.get("self") is obj and frame.f_locals.get(right) is local
+                    and self.result is not None and frame.f_locals.get(left) is self.result):
+                self.comparison = frame
+        else:
+            self.valid = False
+
+    def confirmed(self, report, error, line):
+        if not self.valid or self.comparison is None or hasattr(report, "wasxfail"):
+            return False
+        if report.passed:
+            return self.result == self.value and (not self.check.loop or self.position + 1 == len(self.check.loop.rows))
+        if (report.failed and error and error.type is AssertionError and self.result != self.value):
+            frames = error.traceback
+            return any(a.frame.raw is self.caller and a.lineno + 1 == line and b.frame.raw is self.comparison
+                       for a, b in zip(frames, frames[1:], strict=False))
+        return False
+
+
+class DurationCheck(NamedTuple):
+    """One direct duration projection in the positive arm of a table test."""
+
+    name: str
+    table: str
+    argument: str
+    flag: str
+    expected: str
+    result: str
+    scale: int
+    assertion: int
+    reverse: bool
+
+    def row(self, caller):
+        local = caller.f_locals
+        key, expected = local.get(self.argument), local.get(self.expected)
+        table = caller.f_globals.get(self.table)
+        if (local.get(self.flag) is not True or type(key) is not str or len(key) > 128 or len(repr(key)) > 128
+                or not (type(expected) is int and expected.bit_length() <= 64
+                        or type(expected) is float and math.isfinite(expected))
+                or (type(table) is not list and type(table) is not tuple) or not 1 <= len(table) <= 128):
+            return
+        # Only one row can own this input. Never run a user-defined comparison.
+        match = None
+        for row in table:
+            if (type(row) is not list and type(row) is not tuple) or len(row) != 3 or type(row[0]) is not str:
+                return
+            if row[0] == key:
+                if match or row[0] is not key or row[1] is not True or row[2] is not expected:
+                    return
+                match = key, expected
+        return match
+
+
+def duration_checks(module):
+    """Use the test's numeric operand, never evaluate its table expressions."""
+    tables = {s.targets[0].id for s in module.body
+              if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)
+              and isinstance(s.value, (ast.List, ast.Tuple)) and 1 <= len(s.value.elts) <= 128}
+    for method in testcase_methods(module):
+        if _parameters(method) != ("self",) or len(method.body) != 1:
+            continue
+        loop = method.body[0]
+        if (not isinstance(loop, ast.For) or loop.orelse or len(loop.body) != 1
+                or not isinstance(loop.iter, ast.Name) or loop.iter.id not in tables
+                or not isinstance(loop.target, (ast.List, ast.Tuple)) or len(loop.target.elts) != 3
+                or not all(isinstance(v, ast.Name) for v in loop.target.elts)):
+            continue
+        argument, flag, expected = (v.id for v in loop.target.elts)
+        branch = loop.body[0]
+        if (not isinstance(branch, ast.If) or not isinstance(branch.test, ast.Name)
+                or branch.test.id != flag or len(branch.body) != 2):
+            continue
+        assign, assertion = branch.body
+        if (not isinstance(assign, ast.Assign) or len(assign.targets) != 1
+                or not isinstance(assign.targets[0], ast.Name) or assign.lineno != assign.end_lineno
+                or not isinstance(assertion, ast.Expr) or assertion.lineno <= assign.lineno
+                or not isinstance(assertion.value, ast.Call)):
+            continue
+        result, check = assign.targets[0].id, assertion.value
+        if (len({argument, flag, expected, result, loop.iter.id, "self"}) != 6
+                or ast.unparse(check.func) != "self.assertEqual" or check.keywords or len(check.args) not in (2, 3)
+                or not all(isinstance(a, ast.Name) for a in check.args[:2])
+                or {a.id for a in check.args[:2]} != {expected, result}):
+            continue
+        if len(check.args) == 3:
+            msg = check.args[2]
+            if (not isinstance(msg, ast.Call) or not isinstance(msg.func, ast.Attribute) or msg.func.attr != "format"
+                    or not isinstance(msg.func.value, ast.Constant) or type(msg.func.value.value) is not str
+                    or msg.keywords or not all(isinstance(a, ast.Name) and a.id in (argument, expected, result)
+                                               for a in msg.args)):
+                continue
+        projection, scale = assign.value, 1
+        if isinstance(projection, ast.BinOp) and isinstance(projection.op, ast.Mult):
+            if (not isinstance(projection.right, ast.Constant) or type(projection.right.value) is not int
+                    or not 1 <= projection.right.value <= 10**9):
+                continue
+            projection, scale = projection.left, projection.right.value
+        if (not isinstance(projection, ast.Call) or projection.args or projection.keywords
+                or not isinstance(projection.func, ast.Attribute) or projection.func.attr != "total_seconds"):
+            continue
+        call = projection.func.value
+        if (not isinstance(call, ast.Call) or len(call.args) != 1 or call.keywords
+                or not isinstance(call.args[0], ast.Name) or call.args[0].id != argument):
+            continue
+        if isinstance(call.func, ast.Name):
+            name = call.func.id
+        elif isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+            name = call.func.attr
+        else:
+            continue
+        if not name.startswith("_"):
+            yield call.lineno, DurationCheck(name, loop.iter.id, argument, flag, expected, result, scale,
+                                             assertion.lineno, check.args[0].id == expected)
+
+
+def _integer_list(value):
+    """Freeze a short, flat list without calling any user-defined hooks."""
+    if type(value) is not list or len(value) > 32:
+        return
+    frozen = tuple(value)
+    if all(type(i) is int and i.bit_length() <= 63 for i in frozen) and len(repr(frozen)) <= 128:
+        return frozen
+
+
+def saved_list_checks(module):
+    """Bind a literal list check to one preceding assignment, without following branches."""
+    for method in testcase_methods(module):
+        if len(method.body) != 2:
+            continue
+        assign, stmt = method.body
+        if (not isinstance(assign, ast.Assign) or len(assign.targets) != 1
+                or not isinstance(assign.targets[0], ast.Name) or not isinstance(assign.value, ast.Call)
+                or not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call)
+                or assign.lineno != assign.end_lineno or stmt.lineno != stmt.end_lineno
+                or assign.lineno >= stmt.lineno):
+            continue
+        call, check, var = assign.value, stmt.value, assign.targets[0].id
+        if isinstance(call.func, ast.Name):
+            name = call.func.id
+        elif isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+            name = call.func.attr
+        else:
+            continue
+        if (name.startswith("_") or len(call.args) != 1 or call.keywords
+                or not isinstance(call.args[0], ast.Constant) or type(call.args[0].value) is not int
+                or call.args[0].value.bit_length() > 63 or len(ast.unparse(call)) > 160
+                or ast.unparse(check.func) != "self.assertEqual" or len(check.args) != 2 or check.keywords
+                or not isinstance(check.args[0], ast.Name) or check.args[0].id != var
+                or not isinstance(check.args[1], ast.List) or len(check.args[1].elts) > 32
+                or not all(isinstance(e, ast.Constant) for e in check.args[1].elts)):
+            continue
+        expected = _integer_list([e.value for e in check.args[1].elts])
+        if expected is not None:
+            yield call.lineno, name, var, call.args[0].value, stmt.lineno, expected
+
+
 def _unittest_assignments(test, definitions):
     """A single text call followed by a literal TestCase assertion on its result."""
     for cls in test.body:
@@ -1164,6 +2023,18 @@ class ResultTrace:
                 self.iterations[line] = name, variable, expected, ast.unparse(factory)
         for line, *check in _result_checks(test, definitions):
             self.checks.setdefault(line, []).append(check)
+        self.durations = {line: spec for line, spec in duration_checks(test)
+                          if spec.name in definitions and not definitions[spec.name].decorator_list}
+        self.equal_code = None
+        has_lists = False
+        for line, name, var, arg, check, expected in saved_list_checks(test):
+            if name in definitions and not definitions[name].decorator_list:
+                has_lists = True
+                self.checks[line] = [(name, var, arg, check, None, expected)]
+        if has_lists or self.durations:
+            import unittest
+
+            self.equal_code = unittest.TestCase.assertEqual.__code__
         self.reset()
 
     def reset(self):
@@ -1171,6 +2042,8 @@ class ResultTrace:
         self.pending = {}
         self.observed = {}
         self.yielded = {}
+        self.comparisons = {}
+        self.duration_pending = self.duration_return = self.duration_comparison = None
 
     @staticmethod
     def text(obj, key):
@@ -1205,6 +2078,12 @@ class ResultTrace:
 
     def capture(self, frame, event, result):
         if event == "return":
+            if self.duration_pending and self.duration_pending[0] is frame:
+                _, caller, check, row = self.duration_pending
+                self.duration_pending = None
+                if type(result) is datetime.timedelta:
+                    self.duration_return = caller, check, row, result.total_seconds() * check.scale
+                return
             if self.iterations:
                 self._yield(frame, result)
             pending = self.pending.pop(id(frame), None)
@@ -1216,14 +2095,18 @@ class ResultTrace:
                 else:
                     checks = self.checks[line]
                 for name, variable, _, check, key, expected in checks:
-                    actual = self.text(result, key)
-                    if actual is not None and actual != expected:
+                    saved = type(expected) is tuple
+                    actual = _integer_list(result) if saved else self.text(result, key)
+                    if actual is not None and (saved or actual != expected):
                         self.observed[check] = line, caller, name, variable, result, key, expected, actual, index
             return
         caller, code = frame.f_back, frame.f_code
         if event != "call" or caller is None or caller.f_code.co_filename != self.target:
             return
         line = caller.f_lineno
+        if line in self.durations:
+            self.duration_call(frame, caller, self.durations[line])
+            return
         if line in self.tables:
             name, _, check, _, values = self.tables[line]
             # A failed iteration must never borrow a previous row's result.
@@ -1245,8 +2128,85 @@ class ResultTrace:
                 self.observed.pop(check, None)
             return
         self.seen.add(line)
-        if type(value) is str and value == literal:
+        if type(value) is type(literal) and value == literal:
             self.pending[id(frame)] = line, caller, None
+
+    def duration_call(self, frame, caller, check):
+        # A later iteration may skip the call or return an unrelated type.
+        self.duration_pending = self.duration_return = self.duration_comparison = None
+        row = check.row(caller)
+        code = frame.f_code
+        if (row and code.co_filename == self.path and code.co_qualname == check.name and code.co_argcount
+                and code.co_firstlineno == self.definitions[check.name].lineno
+                and frame.f_locals.get(code.co_varnames[0]) is row[0]):
+            self.duration_pending = frame, caller, check, row
+
+    def duration_evidence(self, test, *, failure=None):
+        if not self.duration_comparison:
+            return
+        frame, caller, check, row, observed = self.duration_comparison
+        key, expected = row
+        if check.row(caller) != row:
+            return
+        if failure is None:
+            if expected != observed:
+                return
+        elif (expected == observed or failure[0].frame.raw is not caller
+              or failure[0].lineno + 1 != check.assertion or failure[1] is not frame):
+            return
+        projection = f"{check.name}({key!r}).total_seconds() * {check.scale}"
+        operands = f"{check.expected}, {check.result}" if check.reverse else f"{check.result}, {check.expected}"
+        return dict(name=check.name, line=self.definitions[check.name].lineno, test=test, test_line=check.assertion,
+                    expression=f"{check.result} = {projection}, self.assertEqual({operands})",
+                    expected=f"{check.expected} = {expected!r}", observed=f"{check.result} = {observed!r}",
+                    source="test", edges=[], status="defect" if failure is not None else "guarded")
+
+    def compare(self, frame):
+        """Remember a direct stdlib comparison only with the traced operands."""
+        caller = frame.f_back
+        if not caller or caller.f_code.co_filename != self.target:
+            return
+        check = caller.f_lineno
+        if self.duration_return:
+            owner, spec, row, observed = self.duration_return
+            if owner is caller and spec.assertion == check:
+                self.duration_return = None
+                value = caller.f_locals.get(spec.result)
+                left, right = (row[1], value) if spec.reverse else (value, row[1])
+                if (type(value) is float and observed == value and spec.row(caller) == row
+                        and frame.f_locals.get("first") is left and frame.f_locals.get("second") is right):
+                    self.duration_comparison = frame, caller, spec, row, observed
+        if check not in self.observed:
+            return
+        _, owner, _, var, obj, _, expected, actual, _ = self.observed[check]
+        if (type(expected) is tuple and owner is caller and caller.f_locals.get(var) is obj
+                and frame.f_locals.get("first") is obj and _integer_list(obj) == actual
+                and _integer_list(frame.f_locals.get("second")) == expected):
+            self.comparisons[check] = frame
+
+    def list_evidence(self, test, *, failure=None):
+        for check, frame in self.comparisons.items():
+            if check not in self.observed:
+                continue
+            line, caller, name, var, obj, _, expected, actual, _ = self.observed[check]
+            if failure is not None:
+                if (actual == expected or failure[0].frame.raw is not caller
+                        or failure[0].lineno + 1 != check or failure[1] is not frame):
+                    continue
+            elif actual != expected:
+                continue
+            if (caller.f_locals.get(var) is not obj or _integer_list(obj) != actual
+                    or _integer_list(frame.f_locals.get("second")) != expected):
+                continue
+            arg = self.checks[line][0][2]
+            assertion = f"self.assertEqual({var}, {list(expected)!r})"
+            row = dict(name=name, line=self.definitions[name].lineno, test=test, test_line=check,
+                       expression=f"{var} = {name}({arg}) at line {line}, {assertion}",
+                       expected=assertion, observed="returned " + repr(list(actual)), source="test", edges=[],
+                       status="defect" if failure is not None else "guarded")
+            if failure is not None:
+                row.update(unittest_failure=True, expected_literal=repr(list(expected)), return_literal=repr(list(actual)))
+            return row
 
     def failure(self, entry, test, *, equal_frame=None):
         check = entry.lineno + 1
@@ -1261,9 +2221,13 @@ class ResultTrace:
                         expression=f"{variable} = {factory}, assertion on next({variable})",
                         expected=repr(want), observed=repr(value), source="test", edges=[],
                         status="defect", yielded_value=True)
+        if self.duration_comparison:
+            return self.duration_evidence(test, failure=(entry, equal_frame))
         if str(entry.path) != self.target or check not in self.observed:
             return
         line, caller, name, var, obj, key, expected, actual, index = self.observed[check]
+        if type(expected) is tuple:
+            return self.list_evidence(test, failure=(entry, equal_frame))
         if (entry.frame.raw is not caller or caller.f_locals.get(var) is not obj
                 or self.text(obj, key) != actual):
             return
@@ -1544,7 +2508,7 @@ def _range_checks(module, functions, gaps):
     ), "; ".join(examples) + ". The first and last included points passed. Both exterior neighbors were rejected"
 
 
-def probe(module, path, root, test, gaps):
+def probe(module, path, root, test, gaps, *, script_owner=None):
     """Replay challenges and retain matching literals only as peer corroboration."""
     if path.stat().st_size > 512_000:
         gaps.append({"reason": "contract_source_too_large"})
@@ -1568,6 +2532,19 @@ def probe(module, path, root, test, gaps):
             **extra,
         )
 
+    if script_owner is not None:
+        try:
+            example = _script_example(root / test, test, module, functions, script_owner)
+        except (Exception, SystemExit):
+            example = None
+        if example is None:
+            gaps.append({"reason": "script_example_unavailable", "name": script_owner})
+            return
+        line, expr, want, actual = example
+        result = row(script_owner, expr, repr(want), repr(actual), test=test, test_line=line, script_replay=True)
+        result["status"] = "guarded" if actual == want else "defect"
+        yield result
+        return
     if test:
         try:
             for index, (name, unpack, line, arg, expected) in enumerate(

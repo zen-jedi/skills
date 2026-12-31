@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path("/snapshot")
 
 
-def _test_rows(path, target, boundary=False, witness=False):
+def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
     """Observe the paired test module with the distribution's optional pytest, in the snapshot namespace."""
     import ast
     import math
@@ -314,10 +314,12 @@ def _test_rows(path, target, boundary=False, witness=False):
                 checks[call.lineno] = name, _return_literal(expected)
                 if not isinstance(operator, ast.Eq):
                     identities[call.lineno] = isinstance(operator, ast.IsNot)
-        for call, params in contracts["direct_tables"](tree):
+        for call, params, numeric in contracts["direct_tables"](tree, with_rows=True):
             name = call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id
             if name in definitions or name in aliases:
                 tables[call.lineno] = params
+                if numeric:
+                    numeric_rows[call.lineno] = numeric
                 checks[call.lineno] = name, None
         # Pytest rewrites every assertion in the file before item selection.
         # Dense suites with direct oracles already supply the source, line,
@@ -326,10 +328,29 @@ def _test_rows(path, target, boundary=False, witness=False):
         return checks, aliases, identities, dense
 
     tables = {}
+    numeric_rows = {}
     test_tree = ast.parse(target.read_text()) if witness and boundary else None
     checks, aliases, identities, dense = direct_checks(test_tree) if test_tree else ({}, {}, {}, False)
+    exported = contracts["callable_export"](tree, path.stem) if test_tree else None
     results = contracts["ResultTrace"](path, target, definitions, test_tree) if test_tree else None
-    field_lines = set(results.checks) | set(results.iterations) | set(results.tables) if results else set()
+    saved = {}
+    unowned = {}
+    if test_tree and saved_lines:
+        # Capture the standard comparator before loading the snapshot.
+        from unittest import TestCase
+
+        equal = TestCase.assertEqual.__code__
+        allowed = set(saved_lines)
+        for line, check in contracts["saved_expected_checks"](test_tree, source_lines):
+            if line in allowed and check.name in definitions and not definitions[check.name].decorator_list:
+                saved[check.method] = line, check
+        for line, check in contracts["item_checks"](test_tree, source_lines):
+            if (line in allowed and check.name in definitions
+                    and (check.predicate or check.local or definitions[check.name].decorator_list)):
+                unowned[check.method] = line, check
+    field_lines = set()
+    if results:
+        field_lines.update(results.checks, results.iterations, results.tables, results.durations)
 
     collection_failed = False
 
@@ -345,6 +366,10 @@ def _test_rows(path, target, boundary=False, witness=False):
             self.owners = {}
             groups = {}
             extra = []
+            late = []
+            remaining = []
+            predicates = []
+            self.fallback = {}
             for item in items:
                 name = (getattr(item, "originalname", None) or item.name).removeprefix("test_")
                 options = [k for k in definitions if name == k or name.startswith(k + "_")]
@@ -355,20 +380,35 @@ def _test_rows(path, target, boundary=False, witness=False):
                     owner = max(options, key=len)
                     self.owners[item.nodeid] = owner
                     groups.setdefault(owner, []).append(item)
-                elif checks or field_lines:
+                elif checks or field_lines or saved or unowned:
                     code = getattr(getattr(item, "obj", None), "__code__", None)
                     if code and code.co_filename == str(target) and any(
                         line in checks or line in field_lines for _, _, line in code.co_lines()
                     ):
                         self.owners[item.nodeid] = None
                         extra.append(item)
+                        # A decorator hides the real call from the direct frame check.
+                        # Preserve this item's slot and trace that specific wrapper.
+                        hint = unowned.get(code.co_firstlineno)
+                        if (hint and not hint[1].local and not hint[1].predicate
+                                and not item.cls and type(item.obj) is type(sample)):
+                            self.fallback[item.nodeid] = hint
+                    elif code and code.co_filename == str(target) and code.co_firstlineno in saved:
+                        self.owners[item.nodeid] = None
+                        late.append(item)
+                    elif (code and not item.cls and code.co_filename == str(target)
+                          and code.co_firstlineno in unowned and type(item.obj) is type(sample)):
+                        self.owners[item.nodeid] = None
+                        hint = unowned[code.co_firstlineno]
+                        self.fallback[item.nodeid] = hint
+                        (predicates if hint[1].predicate else remaining).append(item)
             # Existing owners keep their slots, including on the released profile.
             items[:] = ([
                 group[i]
                 for i in range(max(map(len, groups.values()), default=0))
                 for group in groups.values()
                 if i < len(group)
-            ] + extra)[:test_limit]
+            ] + extra + late + remaining + predicates)[:test_limit]
 
         @pytest.hookimpl(hookwrapper=True)
         def pytest_runtest_call(self, item):
@@ -379,21 +419,72 @@ def _test_rows(path, target, boundary=False, witness=False):
                 results.reset()
             self.call_lines = set()
             self.direct = {}
+            self.export_calls = set()
             self.witnesses = {}
             self.transfers = {}
             self.membership = {}
             self.failed_assertion = None
             self.returns = {}
             self.table_expected = {}
+            self.numeric_matches = {}
             pending_returns = {}
             callspec = getattr(item, "callspec", None)
             self.params = frozenset(getattr(callspec, "params", ()) or ())
 
+            self.saved_line = None
+            self.by_item = item.nodeid in self.fallback
+            if self.by_item:
+                self.saved_line, spec = self.fallback[item.nodeid]
+                observer = contracts["PredicateComparison" if spec.predicate else "ItemComparison"]
+                self.comparison = observer(spec, self.saved_line, item, path, definitions[spec.name])
+            elif saved:
+                code = getattr(getattr(item, "obj", None), "__code__", None)
+                if code and code.co_filename == str(target) and code.co_firstlineno in saved:
+                    self.saved_line, spec = saved[code.co_firstlineno]
+                    if isinstance(spec, contracts["RaisedCheck"]):
+                        self.comparison = contracts["RaisedComparison"](spec, code)
+                    else:
+                        self.comparison = contracts["SavedComparison"](spec, code, TestCase, equal)
+
             def trace(frame, event, arg):
+                if self.saved_line is not None:
+                    trace_saved = self.comparison
+                    trace_saved.capture(frame, event, arg)
+                    if self.by_item:
+                        return
+                    if event == "call" and frame is trace_saved.frame:
+                        line, spec = self.saved_line, trace_saved.check
+                        self.witnesses.pop(line, None)
+                        if (frame.f_code.co_filename == str(path) and frame.f_code.co_qualname == spec.name
+                                and frame.f_code.co_firstlineno == definitions[spec.name].lineno
+                                and frame.f_back.f_lineno == line):
+                            if isinstance(spec, contracts["RaisedCheck"]):
+                                args = (f"{spec.name}({', '.join(map(repr, spec.arguments))})",)
+                            elif spec.loop:
+                                # capture() already bound this exact argument to the current key.
+                                args = (f"{spec.name}({trace_saved.argument!r})",)
+                            else:
+                                args = _witness_args(frame, spec.name, source_lines[line - 1].strip(), {spec.local})
+                            if args:
+                                self.witnesses[line] = args[0], _return_literal(trace_saved.value)
+                        else:
+                            trace_saved.valid = False
+                    return
                 if field_lines and frame.f_code.co_filename == results.path:
                     results.capture(frame, event, arg)
+                elif field_lines and event == "call" and frame.f_code is results.equal_code:
+                    results.compare(frame)
                 if fields and fields.calls and fields.destinations and frame.f_code.co_filename == fields.path:
                     fields.capture(frame, event, arg)
+                if (exported and event == "call" and frame.f_code.co_name == exported
+                        and frame.f_code.co_filename == str(path)):
+                    caller = frame.f_back
+                    binding = sys.modules.get(exported)
+                    if (caller and caller.f_code.co_filename == str(target)
+                            and type(binding) is type(trace) and binding.__code__ is frame.f_code
+                            and binding.__globals__ is frame.f_globals and frame.f_globals.get(exported) is binding
+                            and caller.f_globals.get(exported) is binding and exported not in caller.f_locals):
+                        self.export_calls.add(caller.f_lineno)
                 if (checks and event == "call" and frame.f_code.co_filename == str(path)
                         and frame.f_code.co_name != name):
                     caller = frame.f_back
@@ -408,11 +499,17 @@ def _test_rows(path, target, boundary=False, witness=False):
                                 # Bind both operands to this collected case and the actual call.
                                 x, y = tables[line]
                                 params = getattr(callspec, "params", {})
-                                if (type(params.get(x)) is not str or type(params.get(y)) is not str
+                                if (type(params.get(x)) is not str or y not in params
                                         or caller.f_locals.get(x) is not params[x]
                                         or caller.f_locals.get(y) is not params[y]
                                         or not frame.f_code.co_argcount
                                         or frame.f_locals.get(frame.f_code.co_varnames[0]) is not params[x]):
+                                    return
+                                if line in numeric_rows:
+                                    if (type(params[y]) is not int and type(params[y]) is not float
+                                            or (params[x], _return_literal(params[y])) not in numeric_rows[line]):
+                                        return
+                                elif type(params[y]) is not str:
                                     return
                                 self.table_expected[line] = _return_literal(params[y])
                             self.direct[line] = actual if line not in self.direct else None
@@ -427,6 +524,10 @@ def _test_rows(path, target, boundary=False, witness=False):
                     line = pending_returns.pop(id(frame), None)
                     if line is not None:
                         self.returns[line] = _return_literal(arg)
+                        if line in numeric_rows and self.returns[line] is not None and (type(arg) is int or type(arg) is float):
+                            # Compare exact builtin values, preserving their original
+                            # spellings for the witness (2 == 2.0 and -0.0 == 0).
+                            self.numeric_matches[line] = arg == ast.literal_eval(self.table_expected[line])
                 if event == "call" and frame.f_code.co_name == name and frame.f_code.co_filename == str(path):
                     if sampler:
                         sampler.capture(frame)
@@ -473,6 +574,9 @@ def _test_rows(path, target, boundary=False, witness=False):
                 sys.setprofile(None)
 
         def attach_witness(self, row, line):
+            # Export identity is evidence of ownership, never of omitted arguments.
+            if line in self.export_calls and self.direct.get(line) == row["name"] == exported:
+                row["callable_export"] = True
             transfer = self.transfers.get(line)
             if witness and transfer and row["status"] == "defect" and self.returns.get(line):
                 actual = ast.literal_eval(self.returns[line])
@@ -496,6 +600,29 @@ def _test_rows(path, target, boundary=False, witness=False):
             if call.when != "call":
                 return
             report = outcome.get_result()
+            if self.saved_line is not None:
+                line = self.saved_line
+                comparison = self.comparison
+                if (self.by_item or self.witnesses.get(line)) and comparison.confirmed(report, call.excinfo, line):
+                    name = comparison.check.name
+                    self.returns[line] = repr(comparison.result) if self.by_item else _return_literal(comparison.result)
+                    statement = source_lines[line - 1].strip()
+                    row = dict(name=name, line=definitions[name].lineno, test=item.nodeid, test_line=line,
+                               expression=statement, expected=statement, source="test", edges=[],
+                               observed="assertion passed" if report.passed else "returned " + self.returns[line],
+                               status="guarded" if report.passed else "defect")
+                    if self.by_item and comparison.check.predicate:
+                        row["predicate_check"] = True
+                        row["expression"] = f"pytest {item.nodeid[:180]} line {line}: {statement}"
+                        if report.failed:
+                            row["observed"] = "predicate was False (expected True)"
+                    elif self.by_item and report.failed:
+                        row["observed"] += f" (expected {comparison.value!r})"
+                    elif report.failed and not isinstance(comparison.check, contracts["RaisedCheck"]):
+                        row["unittest_failure"] = True
+                    self.attach_witness(row, line)
+                    print(json.dumps({"examples": [row]}), file=stream, flush=True)
+                return
             if witness and call.excinfo and call.excinfo.type is AssertionError and call.excinfo.traceback:
                 last = call.excinfo.traceback[-1]
                 if str(last.path) == str(target) and not hasattr(report, "wasxfail"):
@@ -511,6 +638,10 @@ def _test_rows(path, target, boundary=False, witness=False):
                         if evidence:
                             print(json.dumps({"examples": [evidence]}), file=stream, flush=True)
                             break
+            if field_lines and report.passed and not hasattr(report, "wasxfail"):
+                evidence = results.duration_evidence(item.nodeid) or results.list_evidence(item.nodeid)
+                if evidence:
+                    print(json.dumps({"examples": [evidence]}), file=stream, flush=True)
             if not (self.direct or (fields and fields.outputs)):
                 return
             if hasattr(report, "wasxfail"):
@@ -529,7 +660,12 @@ def _test_rows(path, target, boundary=False, witness=False):
                     expected = self.table_expected.get(line, checks[line][1])
                     if line in identities or name == self.owners[item.nodeid]:
                         continue  # Existing named pass reporting owns this row.
-                    if not name or expected in (None, "None") or self.returns.get(line) != expected:
+                    if line in numeric_rows:
+                        if not self.numeric_matches.get(line) or not self.witnesses.get(line):
+                            continue
+                    elif self.returns.get(line) != expected:
+                        continue
+                    if not name or expected in (None, "None"):
                         continue
                     statement = source_lines[line - 1].strip()
                     row = dict(name=name, line=definitions[name].lineno, test=item.nodeid, test_line=line,
@@ -545,6 +681,11 @@ def _test_rows(path, target, boundary=False, witness=False):
                 line = entry.lineno + 1
                 name = self.direct.get(line)
                 if not name or str(entry.path) != str(target):
+                    continue
+                if line in numeric_rows and (
+                    self.numeric_matches.get(line) is not False or not self.witnesses.get(line)
+                    or index + 1 != len(frames)
+                ):
                     continue
                 # An exception from the direct call violates the literal expectation.
                 # A later failure in setup, another wrapper or another assertion does not.
@@ -740,6 +881,7 @@ if __name__ == "__main__":
                 ROOT / request["test"],
                 request.get("boundary", False),
                 request.get("witness", False),
+                request.get("saved_lines", ()),
             )
         )
     )
