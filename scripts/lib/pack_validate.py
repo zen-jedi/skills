@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from bisect import bisect_left
 from typing import Any
 
 KEBAB_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -369,6 +370,15 @@ def description_issues(desc: str, *, strict: bool) -> list[tuple[str, str, bool]
 
 
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->|<!--", re.DOTALL)
+# A renderer drops a definition line, whether or not something links to it: `[//]: # (text)`.
+_LINK_DEFINITION_RE = re.compile(r"^(?:[ \t>*+-]|\d{1,9}[.)])*\[(?!\s*\])(?:\\.|[^\[\]\\]){1,999}\]:", re.MULTILINE)
+# An attribute can hide its element in too many ways to list, so a tag with any value or `hidden` is refused.
+_TAG_START_RE = re.compile(r"</?[A-Za-z](?:[^\s/<>]*\s|[A-Za-z0-9-]*/)")
+_ATTRIBUTE_RE = re.compile(r"=|(?<=[\s/])hidden(?=[\s/>])", re.IGNORECASE)
+_UNRENDERED_RE = re.compile(
+    r"<(?:script|style|template|noscript|title|head|datalist|dialog|iframe|object|audio|video|canvas)\s*/?>|<![A-Za-z\[]|<\?",
+    re.IGNORECASE,
+)
 
 
 _BLANK_LETTERS = frozenset("\u115f\u1160\u2800\u3164\uffa0")
@@ -396,9 +406,11 @@ def _hidden_char_kind(ch: str, before: str) -> tuple[str, str] | None:
 def scan_stealth_injection(text: str, *, comments: bool = True) -> list[dict[str, Any]]:
     """Find text an agent reads but a person reviewing the rendered Markdown does not see.
 
-    Reports invisible and control characters (each code point once, at its first line) and every HTML
-    comment. Code blocks are not exempt: an exemption would be a place to hide.
-    Not covered: link-definition comments, hidden HTML elements.
+    Reports invisible and control characters (each code point once, at its first line) and, in Markdown
+    (`comments`), every HTML comment, link definition, tag with an attribute and element that is not rendered.
+    Code blocks are not exempt: an exemption would be a place to hide.
+    Not covered: titles and alt texts of inline links and images, a closed `<details>`, and words inside
+    a made-up tag, because skills write placeholders like `<path to the file>`.
     """
     findings: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -417,4 +429,16 @@ def scan_stealth_injection(text: str, *, comments: bool = True) -> list[dict[str
         line = text.count("\n", 0, match.start()) + 1
         findings.append({"subcode": "html_comment", "line": line,
                          "message": f"Disallowed HTML comment at line {line}"})
+    if comments:
+        hits = [(m.start(), "link_definition", "link definition (write the link inline)") for m in _LINK_DEFINITION_RE.finditer(text)]
+        hits += [(m.start(), "html_markup", "HTML element that is not rendered") for m in _UNRENDERED_RE.finditer(text)]
+        ends = [m.start() for m in re.finditer(">", text)]
+        attributes = [m.start() for m in _ATTRIBUTE_RE.finditer(text)]
+        for m in _TAG_START_RE.finditer(text):
+            end, attribute = bisect_left(ends, m.end()), bisect_left(attributes, m.end())
+            if end < len(ends) and attribute < len(attributes) and attributes[attribute] < ends[end]:
+                hits.append((m.start(), "html_markup", "HTML tag with attributes"))
+        for start, subcode, label in sorted(hits):
+            line = text.count("\n", 0, start) + 1
+            findings.append({"subcode": subcode, "line": line, "message": f"Disallowed {label} at line {line}"})
     return findings
