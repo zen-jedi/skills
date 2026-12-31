@@ -371,8 +371,16 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
         (r for r in report["findings"] if r["status"] in ("defect", "guarded")),
         key=lambda r: (r["status"] != "defect", r.get("source") != "test"),
     )
-    implicated = {(r["path"], r["name"].split(".")[-1]) for r in rows if r["status"] == "defect"}
-    rows.sort(key=lambda r: (r["status"] != "defect", (r["path"], r["name"].split(".")[-1]) not in implicated))
+    # A fallback pytest item must not reorder a full ballot, even by changing
+    # which components are considered implicated or related to a defect.
+    predicates = []
+    implicated = {(r["path"], r["name"].split(".")[-1]) for r in rows
+                  if r["status"] == "defect" and not (extended and r.get("predicate_check"))}
+    rows.sort(key=lambda r: (
+        extended and bool(r.get("predicate_check")),
+        r["status"] != "defect",
+        (r["path"], r["name"].split(".")[-1]) not in implicated,
+    ))
     for r in rows:
         path, name = r["path"], r["name"]
         module = ".".join(PurePosixPath(path).with_suffix("").parts)
@@ -478,9 +486,12 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
         if extended and r.get("preservation_sha"):
             option["comparison"] = f"{r['expression']} -> {r['observed']} (expected {r['expected']})"
             option["behavior"] += " | preservation reference " + r["preservation_sha"]
-        options.append(option)
         if extended:
             ballot_sources[id(option)] = observations[id(r)]
+            if r.get("predicate_check"):
+                predicates.append(option)
+                continue
+        options.append(option)
         if r["status"] == "guarded":
             replays.append(option)
     defects = (
@@ -489,7 +500,16 @@ def blind(root, report, version=DEFAULT_BALLOT_VERSION):
         else [o for o in options if o["status"] == "defect"]
     )
     leads = _packet_leads(root, report, defects)
-    selected = defects[:16] + _control_selection(options, replays, defects, leads, extended)
+    controls = _control_selection(options, replays, defects, leads, extended)
+    if predicates:
+        options.extend(predicates)
+        extra = _defect_selection([o for o in predicates if o["status"] == "defect"], 16 - len(defects))
+        defects.extend(extra)
+        covered = {o["component"] for o in extra}
+        leads = [lead for lead in leads if lead["component"] not in covered]
+        passing = [o for o in predicates if o["status"] == "guarded"]
+        controls.extend(_control_selection(passing, passing, [], [], True)[:28 - len(controls)])
+    selected = defects[:16] + controls
 
     missing_callers = 0
 

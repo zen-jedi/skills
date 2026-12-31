@@ -611,8 +611,11 @@ def _test_rows(path, target, boundary=False, witness=False, saved_lines=()):
                                expression=statement, expected=statement, source="test", edges=[],
                                observed="assertion passed" if report.passed else "returned " + self.returns[line],
                                status="guarded" if report.passed else "defect")
-                    if self.by_item and comparison.check.predicate and report.failed:
-                        row["observed"] = "predicate was False (expected True)"
+                    if self.by_item and comparison.check.predicate:
+                        row["predicate_check"] = True
+                        row["expression"] = f"pytest {item.nodeid[:180]} line {line}: {statement}"
+                        if report.failed:
+                            row["observed"] = "predicate was False (expected True)"
                     elif self.by_item and report.failed:
                         row["observed"] += f" (expected {comparison.value!r})"
                     elif report.failed and not isinstance(comparison.check, contracts["RaisedCheck"]):

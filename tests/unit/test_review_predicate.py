@@ -3,10 +3,11 @@
 import ast
 
 import pytest
+from test_review_defect_witnesses import _repo, _report, _row
 from test_review_unittest_runner import ballot
 
 from conftest import init_git_repo
-from lib import discovery
+from lib import discovery, review_packet
 from lib.contract_probe import item_checks
 
 API = '''from display import explain
@@ -128,3 +129,31 @@ def test_dims(x, y):
     module = WRAPPER.replace("True if fn(*args, **kw) else Rejection()", "fn(*args, **kw)")
     rows = observed(tmp_path, module + api.replace("from display import explain", ""), suite=suite)
     assert any(r["component"] == "loading.py::volume" and r["status"] == "defect" for r in rows)
+
+
+@pytest.mark.parametrize("status,cap", [("guarded", 28), ("defect", 16)])
+@pytest.mark.parametrize("free", [0, 1])
+def test_predicates_can_only_fill_free_ballot_slots(tmp_path, status, cap, free):
+    rows = [
+        _row("meter.py", f"measure_{i}", 1, status, observed="4" if status == "guarded" else "3")
+        for i in range(cap - free)
+    ]
+    late = _row("meter.py", "room", 2, status, "assert room(a)", "True", str(status == "guarded"),
+                predicate_check=True, source="test", test="test_meter.py::test_small[2]", test_line=4)
+
+    root, sha = _repo(tmp_path, rows)
+
+    def options(items):
+        return review_packet.blind(str(root), _report(items, sha), 6)["options"]
+
+    prior = options(rows)
+    assert len(prior) == cap - free
+    current = options([late, *rows])
+    assert len(current) == cap and current[:len(prior)] == prior
+    assert [o["component"] for o in current[len(prior):]] == ["meter.py::room"] * free
+
+
+def test_repeated_predicate_failures_keep_the_distinct_item_ids(tmp_path):
+    rows = observed(tmp_path, suite=SUITE.replace("(1, 3)", "(4, 4)"))
+    assert len(rows) == 2 and all(r["status"] == "defect" and r["test"] in r["behavior"] for r in rows)
+    assert len({r["test"] for r in rows}) == 2
